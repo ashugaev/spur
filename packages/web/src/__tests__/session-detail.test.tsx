@@ -86,6 +86,7 @@ vi.mock("@/components/DirectTerminal", () => ({
     closeButtonRef,
     closeButtonClassName,
     hideHeader,
+    phone,
     sessionId,
     title,
   }: {
@@ -93,6 +94,7 @@ vi.mock("@/components/DirectTerminal", () => ({
     closeButtonRef?: RefObject<HTMLButtonElement | null>;
     closeButtonClassName?: string;
     hideHeader?: boolean;
+    phone?: boolean;
     sessionId: string;
     title?: string;
   }) => {
@@ -114,7 +116,7 @@ vi.mock("@/components/DirectTerminal", () => ({
             onClick={onClose}
             type="button"
           >
-            Close terminal
+            {phone ? "Back" : "Close terminal"}
           </button>
         ) : null}
       </div>
@@ -422,10 +424,12 @@ describe("SessionDetail desktop dialog return focus", () => {
     });
   }
 
-  it("restores Runtime and its phone opener after closing a sidecar terminal", async () => {
+  it("restores the Sidecars sheet and its phone opener after closing a sidecar terminal", async () => {
     const fetch = vi.mocked(global.fetch);
     const fallback = fetch.getMockImplementation()!;
-    const sidecars = [{ name: "demo", alive: true, tmuxSession: "shared--demo" }];
+    const sidecars = [
+      { name: "demo", alive: true, tmuxSession: "shared--demo", url: "https://example.com/demo" },
+    ];
     fetch.mockImplementation(async (input, init) =>
       String(input) === "/api/sessions/api-a1"
         ? Response.json(sessionFixture({ sidecars }))
@@ -433,20 +437,73 @@ describe("SessionDetail desktop dialog return focus", () => {
     );
     phone = true;
     render(<SessionDetail sessionId="api-a1" />);
-    const opener = await screen.findByRole("button", { name: "Runtime" });
+    const opener = await screen.findByRole("button", { name: "Sidecars · 1" });
+    expect(screen.queryByRole("link", { name: "Open sidecar demo" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Runtime" }));
+    expect(screen.getByRole("dialog", { name: "Runtime" })).not.toHaveTextContent("Sidecars");
+    fireEvent.click(screen.getByRole("button", { name: "Close runtime" }));
     fireEvent.click(opener);
-    const sheet = screen.getByRole("dialog", { name: "Runtime" });
+    const sheet = screen.getByRole("dialog", { name: "Sidecars" });
+    expect(within(sheet).getByRole("link", { name: "Open" })).toHaveAttribute(
+      "href",
+      sidecars[0].url,
+    );
     const terminal = within(sheet).getByRole("button", { name: "Terminal" });
-    terminal.focus();
     fireEvent.click(terminal);
-    expect(screen.queryByRole("dialog", { name: "Runtime" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Sidecars" })).toBeNull();
     expect(screen.getByText("Direct terminal shared--demo")).toBeVisible();
     fireEvent.keyDown(window, { key: "Escape" });
     fireEvent.click(screen.getByRole("button", { name: "Close terminal" }));
-    expect(screen.getByRole("dialog", { name: "Runtime" })).toBe(sheet);
+    expect(screen.getByRole("dialog", { name: "Sidecars" })).toBe(sheet);
     expect(terminal).toHaveFocus();
     fireEvent.keyDown(terminal, { key: "Escape" });
     expect(opener).toHaveFocus();
+    fireEvent.click(opener);
+    switchToDesktop();
+    expect(screen.queryByRole("dialog", { name: "Sidecars" })).toBeNull();
+    expect(screen.getByRole("link", { name: "Open sidecar demo" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Stop sidecar demo" })).toBeVisible();
+    switchToPhone();
+    expect(screen.queryByRole("dialog", { name: "Sidecars" })).toBeNull();
+  });
+
+  it("lists stopped sidecars on phone and closes the sheet after the final removal", async () => {
+    const fetch = vi.mocked(global.fetch);
+    const fallback = fetch.getMockImplementation()!;
+    const sidecars = ["demo", "app", "preview"].map((name) => ({
+      name,
+      alive: false,
+      tmuxSession: "shared--" + name,
+    }));
+    const start = "/api/sessions/api-a1/sidecars/demo/start";
+    fetch.mockImplementation(async (input, init) => {
+      if (String(input) === "/api/sessions/api-a1")
+        return Response.json(sessionFixture({ sidecars }));
+      if (String(input) === start)
+        return Response.json({ error: "Cannot start demo" }, { status: 400 });
+      return fallback(input, init);
+    });
+    phone = true;
+    render(<SessionDetail sessionId="api-a1" />);
+    const trigger = await screen.findByRole("button", { name: "Sidecars · 3" });
+    expect(screen.getByRole("navigation", { name: "Agent" })).toContainElement(trigger);
+    fireEvent.click(trigger);
+    const sheet = screen.getByRole("dialog", { name: "Sidecars" });
+    expect(within(sheet).queryByRole("button", { name: "Terminal" })).toBeNull();
+    expect(within(sheet).getAllByRole("button", { name: /^Start sidecar/ })).toHaveLength(3);
+    const launch = within(sheet).getByRole("button", { name: "Start sidecar demo" });
+    fireEvent.click(launch);
+    fireEvent.click(launch);
+    expect(await screen.findByText("Cannot start demo")).toBeVisible();
+    expect(fetch.mock.calls.filter(([url]) => url === start)).toHaveLength(1);
+    sidecars.length = 0;
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60000);
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(screen.queryByRole("dialog", { name: "Sidecars" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Sidecars/ })).toBeNull();
+    expect(document.documentElement.style.overflow).toBe("");
   });
 
   it("keeps a pending phone wake disabled across resize and reopening", async () => {
@@ -6839,6 +6896,7 @@ describe("SessionDetail artifacts", () => {
       expect(await screen.findByRole("link", { name: /#101/ })).toHaveAttribute("href", pr);
       const links = within(screen.getByRole("navigation", { name: "Task" }));
       expect(links.getByRole("link", { name: /TEST-1/ })).toHaveAttribute("href", tracker);
+      expect(screen.getAllByRole("link", { name: /TEST-1/ })).toHaveLength(1);
       expect(screen.queryByRole("dialog")).toBeNull();
     });
 

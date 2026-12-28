@@ -35,7 +35,8 @@ export function SessionSidecarRows({
   pendingSidecars,
   onTerminal,
   onAction,
-}: SidecarProps) {
+  phone = false,
+}: SidecarProps & { phone?: boolean }) {
   return (
     <div className="space-y-2">
       {session.sidecars.map((sc) => {
@@ -43,7 +44,7 @@ export function SessionSidecarRows({
           pendingSidecars?.has(sc.name) ||
           busyAction === `sidecar:start:${sc.name}` ||
           busyAction === `sidecar:stop:${sc.name}`;
-        const linkClass = `${FOCUS_RING_CLASS} border border-[var(--color-border-strong)] px-2 py-0.5 font-bold uppercase text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)]`;
+        const linkClass = `${FOCUS_RING_CLASS} border border-[var(--color-border-strong)] px-2 py-0.5 font-bold uppercase text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)] ${phone ? "relative after:absolute after:inset-x-0 after:-inset-y-2.5" : ""}`;
         return (
           <div key={sc.name} className="border-b border-[var(--color-border-subtle)] py-1.5">
             <div className="flex flex-wrap items-start justify-between gap-2">
@@ -69,12 +70,21 @@ export function SessionSidecarRows({
                   </span>
                 ) : null}
               </div>
-              <div className="flex shrink-0 items-center gap-2">
+              <div
+                className={
+                  phone
+                    ? "flex min-h-11 shrink-0 items-center gap-3 pr-2"
+                    : "flex shrink-0 items-center gap-2"
+                }
+              >
                 {(sc.alive || sc.deadPane) && canAttach ? (
                   <button
                     type="button"
                     className={linkClass}
-                    onClick={() => onTerminal(sc.tmuxSession)}
+                    onClick={(event) => {
+                      if (phone) event.currentTarget.focus({ preventScroll: true });
+                      onTerminal(sc.tmuxSession);
+                    }}
                   >
                     Terminal
                   </button>
@@ -92,7 +102,7 @@ export function SessionSidecarRows({
                 <button
                   aria-label={`${sc.alive ? "Stop" : "Start"} sidecar ${sc.name}`}
                   aria-busy={pending || undefined}
-                  className={`${ICON_BUTTON_CLASS} h-6 w-6`}
+                  className={`${ICON_BUTTON_CLASS} h-6 w-6 ${phone ? "relative after:absolute after:-inset-2.5" : ""}`}
                   disabled={pending}
                   onClick={() => void onAction(sc.name, sc.alive ? "stop" : "start")}
                   type="button"
@@ -114,8 +124,8 @@ export function SessionSidecarRows({
   );
 }
 
-export function SessionSidecarShortcuts(props: SidecarProps & { phone?: boolean }) {
-  const { session, phone } = props;
+export function SessionSidecarShortcuts(props: SidecarProps) {
+  const { session } = props;
   const [open, setOpen] = useState(false);
   const { containerRef, buttonRef, menuRef, menuStyle } = useAnchoredMenu({
     open,
@@ -137,13 +147,13 @@ export function SessionSidecarShortcuts(props: SidecarProps & { phone?: boolean 
           <a
             key={sc.name}
             aria-label={`Open sidecar ${sc.name}`}
-            className={`${SECONDARY_BUTTON_CLASS} ${styles.stripControl} ${phone ? styles.phoneSidecar : ""} text-[var(--color-accent)]`}
+            className={`${SECONDARY_BUTTON_CLASS} ${styles.stripControl} text-[var(--color-accent)]`}
             href={sc.url!}
             target="_blank"
             rel="noreferrer"
           >
             <ArtifactOpenExternalIcon />
-            <span className={phone ? "sr-only" : "max-[50rem]:hidden"}>{sc.name}</span>
+            <span className="max-[50rem]:hidden">{sc.name}</span>
           </a>
         ))}
       </>
@@ -171,15 +181,13 @@ export function SessionSidecarShortcuts(props: SidecarProps & { phone?: boolean 
         aria-label={`Sidecars · ${session.sidecars.length}`}
         aria-expanded={open}
         aria-haspopup="dialog"
-        className={`${SECONDARY_BUTTON_CLASS} ${styles.stripControl} ${phone ? styles.phoneSidecar : ""}`}
+        className={`${SECONDARY_BUTTON_CLASS} ${styles.stripControl}`}
         onClick={() => setOpen((current) => !current)}
         ref={buttonRef}
         type="button"
       >
         <TerminalIcon />
-        <span className={phone ? "sr-only" : "max-sm:hidden"}>
-          Sidecars · {session.sidecars.length}
-        </span>
+        <span className="max-sm:hidden">Sidecars · {session.sidecars.length}</span>
       </button>
       {open ? (
         <div

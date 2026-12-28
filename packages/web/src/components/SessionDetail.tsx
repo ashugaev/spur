@@ -1734,7 +1734,7 @@ function RuntimeContainer({
   );
 }
 const chipClass = `${FOCUS_RING_CLASS} relative inline-flex h-6 min-w-11 shrink-0 items-center justify-center gap-1.5 border border-[var(--color-border-default)] px-2 uppercase hover:bg-[var(--color-hover-overlay)] after:absolute after:inset-x-0 after:-inset-y-2.5`;
-type PhonePane = keyof typeof phoneTitles | "runtime";
+type PhonePane = keyof typeof phoneTitles | "runtime" | "sidecars";
 
 const PANE_FULLSCREEN_EXIT_CLASS = `${ICON_BUTTON_CLASS} ${styles.paneFullscreen} ${styles.paneFullscreenExit} text-[var(--color-text-secondary)]`;
 
@@ -1777,7 +1777,8 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     if (!phone) closePhoneView();
   }, [phone, closePhoneView]);
   const runtimeOpen = phone && phoneView === "runtime";
-  const phonePane = phone && phoneView !== "runtime" ? phoneView : null;
+  const sidecarsOpen = phone && phoneView === "sidecars";
+  const phonePane = phone && phoneView !== "runtime" && phoneView !== "sidecars" ? phoneView : null;
   const pageRef = useRef<HTMLElement>(null);
   useEffect(() => {
     const viewport = window.visualViewport;
@@ -3143,11 +3144,20 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   useSessionPaneFocus(paneRef, Boolean(phonePane), covered, contextOpener.current, closePhoneView);
   useEffect(() => {
     if (
+      (sidecarsOpen && !session?.sidecars.length) ||
       (phonePane === "widgets" && !hasWidgets) ||
       (phonePane === "artifacts" && !genericArtifacts.length && !session?.artifactsTruncated)
     )
       closePhoneView();
-  }, [phonePane, hasWidgets, genericArtifacts.length, session?.artifactsTruncated, closePhoneView]);
+  }, [
+    phonePane,
+    sidecarsOpen,
+    session?.sidecars.length,
+    hasWidgets,
+    genericArtifacts.length,
+    session?.artifactsTruncated,
+    closePhoneView,
+  ]);
   const fullscreen = !phone && (mainTerminalOpen || expandedPane !== null);
   const fluidInlinePane = Boolean(session) && !phone && !fullscreen && activePane !== "artifacts";
   const paneId = `session-${sessionId}-view`;
@@ -3316,6 +3326,18 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   const wake = wakeSummary ? <span className="contents" ref={setWakeAnchor} /> : null;
 
   const RuntimeFields = phone ? "div" : "details";
+  const sidecars =
+    session && session.sidecars.length > 0 ? (
+      <SessionSidecarRows
+        session={session}
+        canAttach={Boolean(canAttach)}
+        busyAction={busyAction}
+        pendingSidecars={pendingSidecars}
+        onTerminal={syncTerminalFilter}
+        onAction={handleSidecarAction}
+        phone={phone}
+      />
+    ) : null;
   const services =
     session && session.services.length > 0 ? (
       <section id="session-services" tabIndex={-1}>
@@ -3358,9 +3380,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
       {session ? (
         <>
           <div
-            inert={
-              fullscreen || runtimeOpen || Boolean(phonePane) || sidecarTerminalOpen || undefined
-            }
+            inert={fullscreen || (phone && Boolean(phoneView)) || sidecarTerminalOpen || undefined}
           >
             {wakeSummary ? (
               <WakeControls
@@ -3474,6 +3494,20 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                   >
                     <IconSliders className="size-3.5" />
                   </button>
+                  {sidecars ? (
+                    <button
+                      type="button"
+                      aria-label={`Sidecars · ${session.sidecars.length}`}
+                      aria-haspopup="dialog"
+                      aria-expanded={sidecarsOpen}
+                      className={chipClass}
+                      onClick={(event) => openPhoneView("sidecars", event.currentTarget)}
+                    >
+                      <TerminalIcon />
+                      <span className="max-[360px]:sr-only">Sidecars</span>
+                      {session.sidecars.length}
+                    </button>
+                  ) : null}
                 </nav>
                 <SessionPaneButtons
                   canAttach={Boolean(canAttach)}
@@ -3590,7 +3624,6 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                   session={session}
                   title={phoneTitles[phonePane]}
                   onBack={closePhoneView}
-                  showState={phonePane === "chat"}
                 />
               ) : null}
               {phonePane === "task" ? (
@@ -4411,25 +4444,29 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                 {phone ? services : null}
 
                 {/* Sidecars */}
-                {session.sidecars.length > 0 ? (
+                {!phone && sidecars ? (
                   <section className="order-4 min-w-0">
                     <h2 className="flex items-center gap-2 py-2 text-label font-bold uppercase tracking-caps text-[var(--color-text-tertiary)]">
                       Sidecars
                       <div className="flex-1 border-t border-[var(--color-border-subtle)]" />
                     </h2>
-                    <SessionSidecarRows
-                      session={session}
-                      canAttach={Boolean(canAttach)}
-                      busyAction={busyAction}
-                      pendingSidecars={pendingSidecars}
-                      onTerminal={syncTerminalFilter}
-                      onAction={handleSidecarAction}
-                    />
+                    {sidecars}
                   </section>
                 ) : null}
               </RuntimeContainer>
             ) : null}
           </div>
+
+          {sidecarsOpen && sidecars ? (
+            <SessionSheet
+              title="Sidecars"
+              onClose={closePhoneView}
+              opener={contextOpener.current}
+              covered={covered}
+            >
+              {sidecars}
+            </SessionSheet>
+          ) : null}
 
           {/* Logs modal */}
           <div className="relative z-[100]" ref={setOverlayContainer}>
