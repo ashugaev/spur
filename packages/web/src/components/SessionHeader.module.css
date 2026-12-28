@@ -550,7 +550,7 @@
 
   .phoneBadge::before {
     position: absolute;
-    inset: 10px -1px;
+    inset: 9px -1px;
     border: 1px solid var(--color-border-default);
     content: "";
     pointer-events: none;

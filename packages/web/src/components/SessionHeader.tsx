@@ -31,7 +31,7 @@ import {
 } from "@/components/SessionHeaderMenu";
 import { SessionLinkBadge } from "@/components/SessionLinkBadge";
 import { SessionMutes } from "@/components/SessionMutes";
-import { TagEditor } from "@/components/TagEditor";
+import { TagEditor, TagPlusIcon } from "@/components/TagEditor";
 import { useTags } from "@/components/TagsContext";
 import {
   FOCUS_RING_CLASS,
@@ -647,6 +647,7 @@ export function SessionHeader(props: SessionHeaderProps) {
                     </SessionHeaderMenuItem>
                     {canAddTag ? (
                       <SessionHeaderMenuItem
+                        icon={<TagPlusIcon className="size-4" />}
                         onClick={() => {
                           close();
                           setTagOpener(taskButton.current);

@@ -3307,6 +3307,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
         session || !error
           ? styles.sessionPage
           : "max-w-[1500px] max-sm:min-h-[calc(100dvh-1.5rem)] sm:px-5 lg:px-6",
+        !session && !error && "min-[744px]:min-h-[calc(100dvh-1.5rem)]",
         fluidInlinePane && styles.inlinePanePage,
       )}
     >
