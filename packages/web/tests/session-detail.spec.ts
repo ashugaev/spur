@@ -766,7 +766,7 @@ test.describe("S1: Session detail header", () => {
 
     await rename.hover();
     await expect(tooltip).toHaveText(title);
-    const taskActions = page.getByRole("button", { name: "Task actions" });
+    const taskActions = page.getByRole("button", { name: "Task actions", exact: true });
     const tipBox = (await tooltip.boundingBox())!;
     expect(tipBox.x + tipBox.width).toBeLessThanOrEqual(390);
     await taskActions.click();
@@ -1281,7 +1281,10 @@ test.describe("S1: Session detail header", () => {
     await expect(wakeDialog.getByRole("alert")).toHaveCount(0);
 
     await page.setViewportSize({ width: 390, height: 844 });
-    await expect(page.getByRole("button", { name: "Agent actions" })).toBeVisible();
+    await expect(page.getByRole("navigation", { name: "Agent", exact: true })).toBeVisible();
+    await expect(wakeTrigger).toHaveAttribute("aria-expanded", "true");
+    await expect(intervalMessage).toHaveValue("Updated CI");
+    await page.keyboard.press("Escape");
     await expect(wakeDialog).toHaveCount(0);
     await wakeTrigger.click();
     await expect(wakeDialog).toBeVisible();
@@ -1538,7 +1541,9 @@ test.describe("S2: Actions bar", () => {
       });
       await mockTerminalWebSocket(page);
       await page.goto(`/sessions/${session.id}`);
-      await expect(page.getByText("A visible session error")).toBeVisible();
+      await expect(
+        page.getByRole("alert").filter({ hasText: "A visible session error" }),
+      ).toBeVisible();
       if (width === 1440) {
         await selectSessionChat(page);
         for (const name of ["Task & Handoff", "Runtime & Access"] as const) {
