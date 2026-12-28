@@ -2014,8 +2014,8 @@ type PsDeadlineRuntime = SessionRuntimeSnapshot & {
   paneChildFallback?: boolean;
 };
 
-interface DeferredAttentionRuntime {
-  runtime: PsDeadlineRuntime;
+interface AttentionRuntimeAllowance {
+  deadlineMs: number;
   session: SessionRecord;
   statusEpoch: number | undefined;
   lifecycleRevision: number;
@@ -4944,7 +4944,7 @@ export class SessionService {
   private attentionMonitorTimer: NodeJS.Timeout | null = null;
   private attentionMonitorRunning = false;
   private readonly attentionRuntimeReads = new Map<string, AbortController>();
-  private readonly deferredAttentionRuntime = new Map<string, DeferredAttentionRuntime>();
+  private readonly attentionRuntimeAllowances = new Map<string, AttentionRuntimeAllowance>();
   private attentionRuntimeNextWorkspace: string | undefined;
   // Ticks the re-entrancy guard dropped while the CURRENTLY running sweep was
   // in flight. Zeroed by pollAttentionStates at the point the guard PASSES
@@ -5584,7 +5584,7 @@ export class SessionService {
     cancelPendingPrLookups();
     this.deliveryStopped = true;
     for (const controller of this.attentionRuntimeReads.values()) controller.abort();
-    this.deferredAttentionRuntime.clear();
+    this.attentionRuntimeAllowances.clear();
     this.detachedOrphanSweepAbort.abort();
     this.sessionToolsSweepAbort.abort();
     this.codexPaneLimitObservedAt.clear();
@@ -10445,9 +10445,9 @@ export class SessionService {
       // liveIds, so nothing the loop is about to populate for a live id is at
       // risk of being evicted on this same pass.
       const liveIds = new Set(liveSessions.map((session) => session.id));
-      for (const [id, deferred] of this.deferredAttentionRuntime) {
-        if (!liveIds.has(id) || deferred.expiresAt < Date.now()) {
-          this.deferredAttentionRuntime.delete(id);
+      for (const [key, allowance] of this.attentionRuntimeAllowances) {
+        if (!liveIds.has(allowance.session.id) || allowance.expiresAt < Date.now()) {
+          this.attentionRuntimeAllowances.delete(key);
         }
       }
       this.pruneSessionScopedState(liveIds);
@@ -33983,56 +33983,52 @@ export class SessionService {
     const statusEpoch = this.statusEpochs.get(session.id);
     const lifecycle = this.lifecycle.snapshot(session.id);
     const configGeneration = this.configGeneration;
-    const saved = this.deferredAttentionRuntime.get(session.id);
-    this.deferredAttentionRuntime.delete(session.id);
-    const current = saved && !fresh ? readSession(this.config.dataDir, session.id) : null;
-    if (
-      saved &&
+    const key = `${session.id}\0${fresh}`;
+    const allowance = this.attentionRuntimeAllowances.get(key);
+    const current = allowance ? readSession(this.config.dataDir, session.id) : null;
+    const eligible =
+      allowance &&
       current &&
-      saved.expiresAt >= Date.now() &&
-      saved.statusEpoch === statusEpoch &&
-      saved.lifecycleRevision === lifecycle.revision &&
+      allowance.expiresAt >= Date.now() &&
+      allowance.statusEpoch === statusEpoch &&
+      allowance.lifecycleRevision === lifecycle.revision &&
       lifecycle.operation?.phase !== "pending" &&
-      saved.configGeneration === configGeneration &&
-      saved.session.status === session.status &&
-      saved.session.status === current.status &&
-      saved.session.agentLaunchId === session.agentLaunchId &&
-      saved.session.agentLaunchId === current.agentLaunchId &&
-      sameSessionRuntimeOwner(saved.session, session) &&
-      sameSessionRuntimeOwner(saved.session, current)
-    ) {
-      this.recordPaneChildFallback(session, saved.runtime.paneChildFallback === true);
-      return saved.runtime;
-    }
+      allowance.configGeneration === configGeneration &&
+      allowance.session.status === session.status &&
+      allowance.session.status === current.status &&
+      allowance.session.agentLaunchId === session.agentLaunchId &&
+      allowance.session.agentLaunchId === current.agentLaunchId &&
+      sameSessionRuntimeOwner(allowance.session, session) &&
+      sameSessionRuntimeOwner(allowance.session, current);
     if (this.attentionRuntimeReads.size >= ATTENTION_RUNTIME_READ_LIMIT) {
       this.attentionRuntimeNextWorkspace ??= workspaceId;
       throw new AttentionRuntimeReadDeferred();
     }
     const controller = new AbortController();
     this.attentionRuntimeReads.set(workspaceId, controller);
+    this.attentionRuntimeAllowances.delete(key);
     const startedAt = Date.now();
-    let expired = false;
-    // Late success is a single-use candidate for a later sweep. Keep the
-    // underlying read charged to its workspace until it actually settles.
+    // Slow success can extend the next read's budget. The old liveness
+    // result never feeds classification after its caller has timed out.
     const pending = this.readRuntimeSnapshot(session, { fresh, signal: controller.signal })
       .then((runtime) => {
         const completedAt = Date.now();
+        const durationMs = completedAt - startedAt;
         if (
-          expired &&
-          !fresh &&
           !controller.signal.aborted &&
-          runtime.runtimeAlive &&
-          runtime.paneUsable &&
-          runtime.processAlive &&
           !runtime.probeUnresponsive &&
-          completedAt - startedAt <= ATTENTION_POLL_INTERVAL_MS
+          durationMs >= ATTENTION_RUNTIME_READ_DEADLINE_MS &&
+          durationMs <= ATTENTION_POLL_INTERVAL_MS
         ) {
-          if (this.deferredAttentionRuntime.size >= ATTENTION_RUNTIME_READ_LIMIT) {
-            const oldest = this.deferredAttentionRuntime.keys().next();
-            if (!oldest.done) this.deferredAttentionRuntime.delete(oldest.value);
+          if (this.attentionRuntimeAllowances.size >= 2 * ATTENTION_RUNTIME_READ_LIMIT) {
+            const oldest = this.attentionRuntimeAllowances.keys().next();
+            if (!oldest.done) this.attentionRuntimeAllowances.delete(oldest.value);
           }
-          this.deferredAttentionRuntime.set(session.id, {
-            runtime,
+          this.attentionRuntimeAllowances.set(key, {
+            deadlineMs: Math.min(
+              durationMs + ATTENTION_RUNTIME_READ_DEADLINE_MS,
+              ATTENTION_POLL_INTERVAL_MS,
+            ),
             session,
             statusEpoch,
             lifecycleRevision: lifecycle.revision,
@@ -34047,10 +34043,10 @@ export class SessionService {
     const deferred = new Promise<never>((_, reject) => {
       const defer = () => reject(new AttentionRuntimeReadDeferred());
       controller.signal.addEventListener("abort", defer, { once: true });
-      deadline = setTimeout(() => {
-        expired = true;
-        defer();
-      }, ATTENTION_RUNTIME_READ_DEADLINE_MS);
+      deadline = setTimeout(
+        defer,
+        eligible ? allowance.deadlineMs : ATTENTION_RUNTIME_READ_DEADLINE_MS,
+      );
     });
     try {
       const runtime = await Promise.race([pending, deferred]);

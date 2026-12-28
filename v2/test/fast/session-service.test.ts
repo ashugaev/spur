@@ -28348,8 +28348,16 @@ describe("SessionService", () => {
       },
     );
 
-    it.each(["same launch", "replaced launch"] as const)(
-      "checks a 1.2s observation on the next tick only for the %s",
+    const slowRuntimeCases = [
+      "same launch",
+      "replaced launch",
+      "exited pane",
+      "slow absence",
+      "forced fresh",
+    ] as const;
+
+    it.each(slowRuntimeCases)(
+      "rechecks current runtime without reusing the liveness result of a completed slow observation: %s",
       async (mode) => {
         const { service, internals } = await bootServiceDrainedOfBaselineSweep();
         const record = runningSession({
@@ -28370,13 +28378,37 @@ describe("SessionService", () => {
           },
         });
         const sessions = createSessionStore(record);
-        let attentionReads = 0;
+        const attentionReads: boolean[] = [];
+        let present = mode !== "slow absence";
+        if (mode === "forced fresh") {
+          const delivery = internals as unknown as {
+            psDeadlineDelivery: Map<
+              string,
+              { session: SessionRecord; lifecycle: ReturnType<typeof internals.lifecycle.snapshot> }
+            >;
+          };
+          delivery.psDeadlineDelivery.set(record.id, {
+            session: record,
+            lifecycle: internals.lifecycle.snapshot(record.id),
+          });
+        }
         const readRuntime = internals.readRuntimeSnapshot.bind(internals);
         vi.spyOn(internals, "readRuntimeSnapshot").mockImplementation(
           async (session, options?: { fresh?: boolean; signal?: AbortSignal }) => {
             if (options?.signal) {
-              attentionReads += 1;
-              await new Promise<void>((resolve) => setTimeout(resolve, 1_200));
+              attentionReads.push(options.fresh ?? false);
+              if (mode !== "forced fresh" || options.fresh) {
+                await new Promise<void>((resolve) => setTimeout(resolve, 1_200));
+              }
+            }
+            if (!present) {
+              return {
+                runtimeAlive: false,
+                paneUsable: false,
+                processAlive: false,
+                probeUnresponsive: false,
+                tmuxActivityAt: null,
+              };
             }
             return readRuntime(session, options);
           },
@@ -28387,19 +28419,27 @@ describe("SessionService", () => {
           await vi.advanceTimersByTimeAsync(1_500);
           await first;
           expect(internals.attentionStates.has(record.id)).toBe(false);
-          expect(attentionReads).toBe(1);
+          expect(attentionReads).toEqual(mode === "forced fresh" ? [false, true] : [false]);
 
           if (mode === "replaced launch") {
             sessions.set(record.id, { ...record, agentLaunchId: "launch-b" });
           }
+          if (mode === "exited pane") present = false;
           vi.setSystemTime(start + 5_000);
           const second = internals.runAttentionMonitor(false);
           await vi.advanceTimersByTimeAsync(1_500);
           await second;
-          expect(attentionReads).toBe(mode === "same launch" ? 1 : 2);
-          expect(internals.attentionStates.get(record.id)).toBe(
-            mode === "same launch" ? "needs_input:current-question" : undefined,
+          expect(attentionReads).toEqual(
+            mode === "forced fresh" ? [false, true, false, true] : [false, false],
           );
+          expect(internals.attentionStates.get(record.id)).toBe(
+            mode === "same launch" || mode === "forced fresh"
+              ? "needs_input:current-question"
+              : undefined,
+          );
+          if (mode === "exited pane" || mode === "slow absence") {
+            expect(internals.lastObservedRunStates.get(record.id)).toBe("stopped");
+          }
         } finally {
           service.dispose();
         }
