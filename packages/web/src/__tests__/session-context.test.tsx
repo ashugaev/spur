@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { SessionPaneBar, SessionPaneButtons, SessionSheet } from "@/components/SessionContext";
+import headerStyles from "@/components/SessionHeader.module.css";
 
 describe("SessionPaneButtons", () => {
   it("keeps Chat visible without a terminal, widgets or files", () => {
@@ -51,7 +52,9 @@ describe("SessionPaneBar", () => {
     render(<SessionPaneBar session={session} title="Chat" onBack={onBack} />);
     expect(screen.getByTitle(session.id)).toHaveTextContent("agent-wi…entifier");
     expect(screen.getByText("needs input")).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    const back = screen.getByRole("button", { name: "Back" });
+    expect(back).toHaveClass("size-8", headerStyles.phoneTarget);
+    fireEvent.click(back);
     expect(onBack).toHaveBeenCalledOnce();
   });
 
@@ -98,6 +101,7 @@ describe("SessionSheet", () => {
     const sheet = screen.getByRole("dialog", { name: "Runtime" });
     expect(sheet).toHaveAttribute("aria-modal", "true");
     const close = within(sheet).getByRole("button", { name: "Close runtime" });
+    expect(close).toHaveClass("size-8", headerStyles.phoneTarget);
     expect(close).toHaveFocus();
     expect(document.documentElement.style.overflow).toBe("hidden");
     fireEvent.keyDown(close, { key: "Tab", shiftKey: true });

@@ -14,6 +14,7 @@ import { cn } from "@/lib/cn";
 import { truncateMiddle } from "@/lib/format";
 import { isTerminalSession, type DashboardSession } from "@/lib/types";
 import styles from "./SessionContext.module.css";
+import headerStyles from "./SessionHeader.module.css";
 
 const nestedOverlay = '[role="menu"], [role="dialog"], [role="tooltip"]';
 
@@ -111,6 +112,8 @@ export function useSessionPaneFocus(
   }, [ref, open, covered, onClose]);
 }
 
+const PHONE_ICON_TARGET = `size-8 ${headerStyles.phoneTarget}`;
+
 export function SessionSheet({
   title,
   children,
@@ -162,7 +165,7 @@ export function SessionSheet({
           <IconCloseButton
             label={`Close ${title.toLowerCase()}`}
             onClick={onClose}
-            sizeClass="relative size-8 after:absolute after:-inset-1.5"
+            sizeClass={PHONE_ICON_TARGET}
           />
         </div>
         <div className="min-h-0 overflow-y-auto overscroll-contain px-4 py-3.5 [overflow-wrap:anywhere]">
@@ -185,7 +188,7 @@ export function SessionPaneBack({ onBack }: { onBack: () => void }) {
   return (
     <button
       aria-label="Back"
-      className={`${ICON_BUTTON_CLASS} relative mr-1.5 size-8 shrink-0 after:absolute after:-inset-1.5 [&_svg]:size-4`}
+      className={`${ICON_BUTTON_CLASS} ${PHONE_ICON_TARGET} mr-1.5 [&_svg]:size-4`}
       onClick={onBack}
       type="button"
     >

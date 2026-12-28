@@ -475,7 +475,7 @@
 
   .row {
     height: 52px;
-    gap: 4px;
+    gap: 6px;
     border: 0;
   }
 
@@ -490,16 +490,25 @@
   }
 
   .phoneHeaderTarget {
-    position: relative;
     width: 32px;
     height: 32px;
     color: var(--color-text-secondary);
   }
 
+  .phoneHeaderTarget,
+  .phoneTarget {
+    position: relative;
+  }
+
   .crumb .back::after,
-  .phoneHeaderTarget::after {
+  .phoneHeaderTarget::after,
+  .phoneTarget::after {
     position: absolute;
-    inset: -6px;
+    inset: 50% auto auto 50%;
+    width: 100%;
+    min-width: 44px;
+    height: 44px;
+    transform: translate(-50%, -50%);
     content: "";
   }
 
@@ -633,7 +642,7 @@
 
   .deskTab:not(.selectedDeskTab)::after {
     position: absolute;
-    inset: -12px 0 0;
+    inset: -13px -1px -1px;
     content: "";
   }
 
