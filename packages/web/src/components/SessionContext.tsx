@@ -38,6 +38,8 @@ export function useSessionPaneFocus(
     const pane = ref.current;
     if (!open || !pane) return;
     const page = pane.closest<HTMLElement>("[data-session-page]");
+    const focusTarget =
+      opener ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
     const overflow = page?.style.overflowY;
     if (page) page.style.overflowY = "hidden";
     const rememberFocus = (event: FocusEvent) => {
@@ -48,7 +50,7 @@ export function useSessionPaneFocus(
       pane.removeEventListener("focusin", rememberFocus);
       if (page) page.style.overflowY = overflow ?? "";
       lastFocus.current = null;
-      if (opener?.isConnected) opener.focus({ preventScroll: true });
+      if (focusTarget?.isConnected) focusTarget.focus({ preventScroll: true });
       else if (opener?.dataset.sessionPane && pane.isConnected) {
         // The last file vanished with its trigger. Chat remains on the same page.
         page

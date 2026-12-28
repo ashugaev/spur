@@ -3,6 +3,7 @@
 import { useEffect, useRef } from "react";
 import { DirectTerminal } from "@/components/DirectTerminal";
 import { useSessionPaneFocus } from "@/components/SessionContext";
+import { SESSION_PHONE_QUERY, useMediaQuery } from "@/hooks/useMediaQuery";
 import { getSessionTitle } from "@/lib/format";
 import type { DashboardSession } from "@/lib/types";
 
@@ -12,7 +13,6 @@ const TERMINAL_MODAL_CLASS =
 interface TerminalModalProps {
   session: DashboardSession;
   onClose: () => void;
-  phone?: boolean;
   opener?: HTMLElement | null;
   /** Override the tmux session name (e.g. for sidecar terminals). */
   tmuxSessionOverride?: string;
@@ -39,12 +39,12 @@ function buildTerminalTitle(session: DashboardSession, titleSuffix?: string): st
 export function TerminalModal({
   session,
   onClose,
-  phone = false,
   opener = null,
   tmuxSessionOverride,
   titleSuffix,
 }: TerminalModalProps) {
   const panel = useRef<HTMLDivElement>(null);
+  const phone = useMediaQuery(SESSION_PHONE_QUERY) && !tmuxSessionOverride;
   const title = buildTerminalTitle(session, titleSuffix);
   // Keep Escape available to the terminal and its menus.
   useSessionPaneFocus(panel, phone, false, opener);

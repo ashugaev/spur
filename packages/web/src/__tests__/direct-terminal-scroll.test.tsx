@@ -382,10 +382,9 @@ describe("DirectTerminal embedded lifetime", () => {
     );
     expect(dot).toHaveAttribute("data-ws-status", "connected");
     expect(dot).toHaveAttribute("title", "needs input");
-    expect(toolbar.getByRole("button", { name: "Enter" }).parentElement).toHaveClass(
-      "[&_button]:min-h-11",
-      "[&_button]:min-w-11",
-    );
+    const enter = toolbar.getByRole("button", { name: "Enter" });
+    expect(enter.parentElement).toHaveClass("gap-1.5");
+    expect(enter).toHaveClass("min-h-9.5", "min-w-9.5", "after:absolute", "after:-inset-1");
     fireEvent.click(toolbar.getByRole("button", { name: "Open arrow controls" }));
     expect(toolbar.getByRole("menu", { name: "Arrow controls" })).toHaveClass("bottom-full");
     expect(toolbar.getByRole("menuitem", { name: "Arrow Up" })).toBeVisible();

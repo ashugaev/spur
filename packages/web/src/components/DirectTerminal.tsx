@@ -1002,10 +1002,20 @@ export function DirectTerminal({
     instance.options.theme = getTerminalTheme(theme);
   }, [theme]);
 
-  const terminalControlButtonClass =
-    "flex h-8 items-center justify-center border border-[var(--color-border-strong)] px-2 font-bold uppercase text-[var(--color-text-secondary)] transition hover:border-[var(--color-accent)] hover:text-[var(--color-accent)] active:bg-[var(--color-hover-overlay)] sm:px-3";
-  const terminalControlIconButtonClass =
-    "flex h-8 w-8 items-center justify-center border border-[var(--color-border-strong)] text-[var(--color-text-secondary)] transition hover:border-[var(--color-accent)] hover:text-[var(--color-accent)] active:bg-[var(--color-hover-overlay)] sm:w-10";
+  // Extend the 38px face by 3px per side beyond its 1px border.
+  const phoneControl = phone && "relative min-h-9.5 min-w-9.5 after:absolute after:-inset-1";
+  const terminalControlButtonClass = cn(
+    "flex h-8 items-center justify-center border border-[var(--color-border-strong)] px-2 font-bold uppercase text-[var(--color-text-secondary)] transition hover:border-[var(--color-accent)] hover:text-[var(--color-accent)] active:bg-[var(--color-hover-overlay)] sm:px-3",
+    phoneControl,
+  );
+  const terminalControlIconButtonClass = cn(
+    "flex h-8 items-center justify-center border border-[var(--color-border-strong)] text-[var(--color-text-secondary)] transition hover:border-[var(--color-accent)] hover:text-[var(--color-accent)] active:bg-[var(--color-hover-overlay)]",
+    phone ? phoneControl : "w-8 sm:w-10",
+  );
+  const floatingControls = cn(
+    "absolute right-0 z-20 flex flex-col items-end",
+    phone ? "gap-1.5" : "gap-1",
+  );
   const terminalFloatingControlIconButtonClass = cn(
     terminalControlIconButtonClass,
     "bg-[var(--color-bg-base)]",
@@ -1147,8 +1157,10 @@ export function DirectTerminal({
       >
         <div
           className={cn(
-            "flex flex-wrap items-center gap-1",
-            phone ? "[&_button]:min-h-11 [&_button]:min-w-11" : "sm:flex-nowrap",
+            "flex flex-wrap items-center",
+            phone
+              ? "gap-1.5 [&_[role=menu]_button]:min-h-11 [&_[role=menu]_button]:min-w-11"
+              : "gap-1 sm:flex-nowrap",
           )}
         >
           <div className="relative" ref={hotkeyMenuRef}>
@@ -1306,13 +1318,13 @@ export function DirectTerminal({
             {arrowsOpen ? (
               <div
                 aria-label="Arrow controls"
-                className="absolute bottom-full right-0 z-20 mb-1 flex flex-col items-end gap-1"
+                className={cn(floatingControls, "bottom-full mb-1")}
                 role="menu"
               >
                 {TERMINAL_ARROW_CONTROLS.map((arrow) => (
                   <button
                     aria-label={arrow.label}
-                    className={terminalFloatingControlIconButtonClass}
+                    className={cn(terminalFloatingControlIconButtonClass, phone && "after:hidden")}
                     key={arrow.label}
                     onClick={() => sendTerminalInput(arrow.sequence)}
                     role="menuitem"
@@ -1326,7 +1338,7 @@ export function DirectTerminal({
           </div>
           <div className="relative ml-2">
             {voice.recording && !voice.voiceModalOpen ? (
-              <div className="absolute bottom-full right-0 z-20 mb-1 flex flex-col items-end gap-1">
+              <div className={cn(floatingControls, "bottom-full", phone ? "mb-1.5" : "mb-1")}>
                 <button
                   aria-label="Edit voice transcript"
                   className={terminalFloatingVoiceButtonClass}
@@ -1376,9 +1388,9 @@ export function DirectTerminal({
                   terminalControlIconButtonClass,
                   voice.voiceBusy === "transcribing" && terminalActiveVoiceButtonClass,
                 )}
-                groupClassName="absolute bottom-0 right-0 z-20 flex flex-col items-end gap-1"
+                groupClassName={cn(floatingControls, "bottom-0")}
                 onRetrySend={submitVoiceDraft}
-                slotClassName={phone ? "relative size-11" : "relative h-8 w-8 sm:w-10"}
+                slotClassName={phone ? "relative size-9.5" : "relative h-8 w-8 sm:w-10"}
               />
             )}
           </div>

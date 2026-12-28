@@ -1,5 +1,5 @@
 import { fireEvent, render, screen } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/components/DirectTerminal", () => ({
   DirectTerminal: ({
@@ -36,6 +36,7 @@ vi.mock("@/components/DirectTerminal", () => ({
 }));
 
 import { TerminalModal } from "@/components/TerminalModal";
+import { SESSION_PHONE_QUERY } from "@/hooks/useMediaQuery";
 import type { DashboardSession } from "@/lib/types";
 
 function makeSession(): DashboardSession {
@@ -68,10 +69,32 @@ function makeSession(): DashboardSession {
   } as DashboardSession;
 }
 
+function matchPhone() {
+  const matchMedia = window.matchMedia.bind(window);
+  vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+    ...matchMedia(query),
+    matches: query === SESSION_PHONE_QUERY,
+  }));
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
 describe("TerminalModal", () => {
-  it("uses the phone Back bar with a single terminal and keeps connection status accessible", () => {
+  it.each(["dashboard", "agent"])("shares the phone Back bar and status from %s", (source) => {
+    matchPhone();
     const onClose = vi.fn();
-    const { unmount } = render(<TerminalModal phone session={makeSession()} onClose={onClose} />);
+    const trigger = document.createElement("button");
+    document.body.append(trigger);
+    if (source === "dashboard") trigger.focus();
+    const { unmount } = render(
+      <TerminalModal
+        opener={source === "agent" ? trigger : undefined}
+        session={makeSession()}
+        onClose={onClose}
+      />,
+    );
     expect(screen.getByTestId("direct-terminal")).toHaveAttribute("data-session", "tmux-1");
     expect(screen.getByTestId("direct-terminal")).toHaveAttribute("data-title", "My session");
     expect(screen.getByText("Connection status")).toBeVisible();
@@ -86,17 +109,21 @@ describe("TerminalModal", () => {
     fireEvent.click(screen.getByRole("button", { name: "Back" }));
     expect(onClose).toHaveBeenCalledOnce();
     unmount();
+    expect(trigger).toHaveFocus();
+    trigger.remove();
     expect(document.documentElement.style.overflow).toBe("");
   });
 
   it("uses the project on phones when the title would fall back to the session id", () => {
-    render(<TerminalModal session={{ ...makeSession(), title: null }} phone onClose={vi.fn()} />);
+    matchPhone();
+    render(<TerminalModal session={{ ...makeSession(), title: null }} onClose={vi.fn()} />);
     expect(screen.getByTestId("direct-terminal")).toHaveAttribute("data-title", "Project");
     expect(screen.getByRole("button", { name: "Back" })).toHaveFocus();
     expect(screen.queryByText("sess-1")).toBeNull();
   });
 
   it("retains the sidecar target and default header", () => {
+    matchPhone();
     render(
       <TerminalModal
         session={makeSession()}
