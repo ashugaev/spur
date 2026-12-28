@@ -143,6 +143,50 @@ describe("shared session tags", () => {
     expect(controller.isPending(toDashboardSession(source))).toBe(true);
   });
 
+  it.each(["503", "superseded", "changed"])("rechecks the summary after %s", async (caseName) => {
+    const controller = sessionTags(new QueryClient());
+    const source = view("desk-first");
+    const sibling = view("desk-sibling", ["external"]);
+    const nextTags = caseName === "changed" ? ["updated"] : ["external"];
+    const nextSummary = view(sibling.id, nextTags);
+    const pending = Promise.withResolvers<Response>();
+    controller.observe("first", [source], controller.beginRead());
+    const fetch = vi
+      .spyOn(globalThis, "fetch")
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce(Response.json(source))
+      .mockReturnValueOnce(pending.promise)
+      .mockResolvedValueOnce(Response.json(nextSummary));
+
+    await controller.apply(toDashboardSession(source), { add: ["bug"] });
+    controller.observe("first", [sibling], controller.beginRead());
+    controller.observe("first", [sibling], controller.beginRead());
+    expect(fetch).toHaveBeenCalledTimes(3);
+    if (caseName === "superseded") {
+      controller.observe("first", [view("desk-first", ["newer"])], controller.beginRead(), true);
+    } else if (caseName === "changed") {
+      controller.observe("first", [nextSummary], controller.beginRead());
+    }
+    pending.resolve(
+      caseName === "503" ? new Response(null, { status: 503 }) : Response.json(sibling),
+    );
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(fetch).toHaveBeenCalledTimes(3);
+
+    controller.observe("first", [nextSummary], controller.beginRead());
+    await vi.waitFor(() => {
+      expect(controller.project(toDashboardSession(source)).tags).toEqual([...nextTags, "bug"]);
+    });
+    controller.observe("first", [nextSummary], controller.beginRead());
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([
+      "/api/sessions/desk-first/tags",
+      "/api/sessions/desk-first",
+      "/api/sessions/desk-sibling",
+      "/api/sessions/desk-sibling",
+    ]);
+    expect(controller.isPending(toDashboardSession(source))).toBe(true);
+  });
+
   it("holds an inverse edit through partial and matching reads after an unconfirmed write", async () => {
     const controller = sessionTags(new QueryClient());
     const source = view("desk-first", ["retired"]);

@@ -180,18 +180,19 @@ export class SessionTags {
     rows: readonly SpurSessionView[],
   ) {
     if (edit.verifying) return;
-    const previous = (edit.summaryTags ??= new Map());
+    const summary = new Map(edit.summaryTags);
     let changedId: string | undefined;
     for (const row of rows) {
       if (row.lifecycle.instanceId !== instanceId || snapshotKey(row) !== key) continue;
       const tags = row.slots?.tags ?? [];
-      const seen = previous.get(row.id);
-      previous.set(row.id, tags);
+      const seen = summary.get(row.id);
+      summary.set(row.id, tags);
       if ((!seen || !sameTags(seen, tags)) && !sameTags(edit.confirmed, tags)) {
         changedId ??= row.id;
       }
     }
-    if (changedId) void this.verify(instanceId, key, edit, changedId);
+    if (changedId) void this.verify(instanceId, key, edit, changedId, summary);
+    else edit.summaryTags = summary;
   }
 
   project<T extends SessionTagTarget>(row: T): T {
@@ -322,7 +323,13 @@ export class SessionTags {
     if (ownsEdit()) this.invalidate();
   }
 
-  private async verify(instanceId: string, key: string, edit: TagEdit, id: string) {
+  private async verify(
+    instanceId: string,
+    key: string,
+    edit: TagEdit,
+    id: string,
+    summary?: Map<string, string[]>,
+  ) {
     if (edit.verifying) return;
     edit.verifying = true;
     const read = this.beginRead();
@@ -341,6 +348,8 @@ export class SessionTags {
         read <= edit.read
       )
         return;
+      // A failed or superseded read leaves the next poll eligible to check the same summary.
+      if (summary) edit.summaryTags = summary;
       this.observeTags(edit, receipt.tags, read);
     } catch {
       // A later read can refresh the displayed tags; it cannot settle the write.
