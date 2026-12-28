@@ -13,6 +13,7 @@ import {
   isSpurToolCommand,
   lastAgentWorkMs,
   listSnapshots,
+  listTaskSnapshotsView,
   parseSnapshotIncludeDone,
   parseSnapshotListQuery,
   readSnapshot,
@@ -223,6 +224,28 @@ describe("snapshot store", () => {
       expect(
         listSnapshots(dir, session, "live", { order: "desc", limit: 2 }).map((m) => m.version),
       ).toEqual([3, 2]);
+    });
+
+    it("bounds marked session reads while the task view checks every canonical file", async () => {
+      const dir = await dataDir();
+      const owner = { project: session.project, taskId: "1" };
+      const marked = { ...session, taskId: owner.taskId, taskDataVersion: 1 } as const;
+      for (const content of ["old", "new"]) {
+        writeSnapshot(dir, marked, { content, final: false }, context());
+      }
+      const oldest = readSnapshot(dir, marked, 1, "live", "route");
+      if (!oldest) throw new Error("missing oldest snapshot");
+      const oldestPath = join(taskSnapshotDir(dir, owner), "1.json");
+      await writeFile(oldestPath, JSON.stringify({ ...oldest, at: "2000-01-01T00:00:00.000Z" }));
+      expect(listTaskSnapshotsView(dir, owner, [], 1).snapshots).toMatchObject([{ version: 2 }]);
+      await writeFile(oldestPath, "{not json");
+      expect(
+        listSnapshots(dir, marked, "live", { order: "desc", limit: 1 }, "route"),
+      ).toMatchObject([{ version: 2, taskId: owner.taskId }]);
+      expect(() =>
+        listSnapshots(dir, marked, "live", { order: "desc", before: 2, limit: 1 }, "route"),
+      ).toThrow(SnapshotCorruptError);
+      expect(() => listTaskSnapshotsView(dir, owner, [], 1)).toThrow(SnapshotCorruptError);
     });
   });
 });

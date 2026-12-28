@@ -284,7 +284,10 @@ export function replayTodo(dataDir: string, owner: TodoOwner): TodoProjection {
   const task = taskDataOwner(owner);
   const corrupt = corruptFactory(owner.id, task);
   const path = ledgerPath(dataDir, owner);
-  if (task) return readTaskProjections(path, corrupt).get(owner.id) ?? emptyProjection();
+  if (task) {
+    const events = readTaskEventsByAuthor(path, corrupt).get(owner.id);
+    return events ? projectEvents(events, corrupt) : emptyProjection();
+  }
   if (!existsSync(path)) throw corrupt("ToDo ledger is missing", undefined, true);
   const text = readFileSync(path, "utf8");
   if (!text || !text.endsWith("\n"))
@@ -301,7 +304,10 @@ export function readTodoIfPresent(dataDir: string, owner: TodoOwner): TodoProjec
   const task = taskDataOwner(owner);
   const corrupt = corruptFactory(owner.id, task);
   const path = ledgerPath(dataDir, owner);
-  if (task) return readTaskProjections(path, corrupt).get(owner.id) ?? null;
+  if (task) {
+    const events = readTaskEventsByAuthor(path, corrupt).get(owner.id);
+    return events ? projectEvents(events, corrupt) : null;
+  }
   if (!existsSync(path)) return null;
   const text = readFileSync(path, "utf8");
   const complete = text.slice(0, text.lastIndexOf("\n") + 1);
@@ -315,16 +321,13 @@ export function readTaskLedgerSources(
   task: TaskDataOwner,
 ): Array<{ sessionId: string; projection: TodoProjection }> {
   const corrupt = corruptFactory(`${task.project}/${task.taskId}`, task);
-  return [...readTaskProjections(taskTodoPath(dataDir, task), corrupt)].map(
-    ([sessionId, projection]) => ({
-      sessionId,
-      projection,
-    }),
+  return [...readTaskEventsByAuthor(taskTodoPath(dataDir, task), corrupt)].map(
+    ([sessionId, events]) => ({ sessionId, projection: projectEvents(events, corrupt) }),
   );
 }
 
-/** Validate complete records and transitions across the ledger, projecting each author alone. */
-function readTaskProjections(path: string, corrupt: CorruptFactory): Map<string, TodoProjection> {
+/** Validate complete records and event IDs across the ledger before replaying any author. */
+function readTaskEventsByAuthor(path: string, corrupt: CorruptFactory): Map<string, TodoEvent[]> {
   if (!existsSync(path)) return new Map();
   const text = readFileSync(path, "utf8");
   const complete = text.slice(0, text.lastIndexOf("\n") + 1);
@@ -339,9 +342,7 @@ function readTaskProjections(path: string, corrupt: CorruptFactory): Map<string,
     if (authorEvents) authorEvents.push(event);
     else byAuthor.set(event.sessionId, [event]);
   }
-  return new Map(
-    [...byAuthor].map(([id, authorEvents]) => [id, projectEvents(authorEvents, corrupt)]),
-  );
+  return byAuthor;
 }
 
 function parseLines(

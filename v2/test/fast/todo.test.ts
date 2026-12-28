@@ -57,7 +57,7 @@ async function fixture(status: SessionRecord["status"] = "running") {
 }
 
 describe("Spur ToDo ledger", () => {
-  it("keeps shared revisions and items local, and reports an invalid sibling transition", async () => {
+  it("validates shared lines but replays transitions only for the requested author", async () => {
     const { dataDir, session } = await fixture();
     const first = { ...session, taskId: "7", taskDataVersion: 1, todoLedgerVersion: 1 } as const;
     const second = { ...first, id: "s-2" };
@@ -107,7 +107,18 @@ describe("Spur ToDo ledger", () => {
         }) +
         "\n",
     );
-    expect(() => replayTodo(dataDir, first)).toThrow(/Task test\/7 ToDo ledger.*unknown item/);
+    expect(replayTodo(dataDir, first)).toEqual(done);
+    expect(readTodoIfPresent(dataDir, first)).toEqual(done);
+    expect(() => replayTodo(dataDir, second)).toThrow(/Task test\/7 ToDo ledger.*unknown item/);
+    expect(() =>
+      readTaskLedgerSources(dataDir, { project: first.project, taskId: first.taskId }),
+    ).toThrow(/unknown item/);
+
+    for (const invalid of ["{", "{}", JSON.stringify(other.history[0])]) {
+      writeFileSync(path, text + invalid + "\n");
+      expect(() => replayTodo(dataDir, first)).toThrow(TodoLedgerCorruptError);
+      expect(() => readTodoIfPresent(dataDir, second)).toThrow(TodoLedgerCorruptError);
+    }
   });
 
   it("hands legacy items off to the task without appending task events to the session ledger", async () => {
