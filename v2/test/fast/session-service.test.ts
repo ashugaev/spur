@@ -28102,7 +28102,8 @@ describe("SessionService", () => {
       await vi.waitFor(() => expect(monitor.attentionRetryWorkspaces.size).toBe(0));
     }
 
-    it("discards an old launch's attention edge when its retry waits on a sibling", async () => {
+    const replacedAttentionOwners = ["replaced launch", "redeclared status"] as const;
+    it.each(replacedAttentionOwners)("discards the attention edge of a %s", async (change) => {
       const { service, internals } = await bootServiceDrainedOfBaselineSweep();
       const launch = "original-launch";
       const asked = {
@@ -28161,12 +28162,24 @@ describe("SessionService", () => {
       try {
         await vi.waitFor(() => expect(siblingWaiting).toBe(true));
         expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(1);
-        sessions.set(anchor.id, {
-          ...anchor,
-          agentLaunchId: "replacement-launch",
-          taskStatusRevision: 2,
-          taskStatus: { ...asked, agentLaunchId: "replacement-launch", revision: 2 },
-        });
+        if (change === "replaced launch") {
+          sessions.set(anchor.id, {
+            ...anchor,
+            agentLaunchId: "replacement-launch",
+            taskStatusRevision: 2,
+            taskStatus: { ...asked, agentLaunchId: "replacement-launch", revision: 2 },
+          });
+        } else {
+          vi.setSystemTime(new Date(asked.updatedAt));
+          try {
+            const owner = { agentLaunchId: launch, revision: 1 };
+            await service.writeTaskStatus(anchor.id, { ...owner, state: "clear" });
+            await service.writeTaskStatus(anchor.id, { ...owner, state: "needs_input" });
+            expect(sessions.get(anchor.id)?.taskStatus).toEqual(asked);
+          } finally {
+            vi.useRealTimers();
+          }
+        }
         release();
         await sweep;
         await drainAttentionRetries(internals);
@@ -28176,6 +28189,56 @@ describe("SessionService", () => {
         await internals.runAttentionMonitor(false);
         expect(sendDesktopNotificationMock.mock.calls.map(([notice]) => notice.title)).toEqual([
           "Spur needs input [anchor]",
+          "Spur needs input [anchor]",
+        ]);
+      } finally {
+        release();
+        await sweep;
+        service.dispose();
+      }
+    });
+
+    it("checks the replacement launch in the sweep that was waiting on accounts", async () => {
+      const { service, internals } = await bootServiceDrainedOfBaselineSweep();
+      const anchor = runningSession({
+        id: "anchor",
+        worktree: false,
+        agentLaunchId: "old-launch",
+        taskStatusRevision: 1,
+      });
+      const sessions = createSessionStore(anchor);
+      const fixture = internals as unknown as { computeClaudeAccountsView(): Promise<unknown> };
+      let entered!: () => void;
+      let release!: () => void;
+      const started = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const accounts = fixture.computeClaudeAccountsView.bind(fixture);
+      vi.spyOn(fixture, "computeClaudeAccountsView").mockImplementationOnce(async () => {
+        entered();
+        await held;
+        return accounts();
+      });
+      sendDesktopNotificationMock.mockClear();
+      const sweep = internals.runAttentionMonitor(false);
+      try {
+        await started;
+        sessions.set(anchor.id, {
+          ...anchor,
+          agentLaunchId: "new-launch",
+          taskStatus: {
+            state: "needs_input",
+            revision: 1,
+            agentLaunchId: "new-launch",
+            updatedAt: new Date().toISOString(),
+          },
+        });
+        release();
+        await sweep;
+        expect(sendDesktopNotificationMock.mock.calls.map(([notice]) => notice.title)).toEqual([
           "Spur needs input [anchor]",
         ]);
       } finally {

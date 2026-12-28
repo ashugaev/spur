@@ -5014,6 +5014,8 @@ export class SessionService {
   // the status came back (pause then resume). Field-only writes do not count, so
   // the classifier's own readout and healing writes never trip it.
   private readonly statusEpochs = new Map<string, number>();
+  // Clear and redeclare can preserve both the task revision and its timestamp.
+  private readonly taskStatusWrites = new Map<string, symbol>();
   private readonly lastWrittenStatuses = new Map<string, SessionStatus>();
   // Bumped by applyConfig: an enrichment started before a reload never serves after it.
   private configGeneration = 0;
@@ -10482,11 +10484,16 @@ export class SessionService {
             session: SessionRecord;
             lifecycle: SessionLifecycleSnapshot;
             statusEpoch: number | undefined;
+            taskStatusWrite: symbol | undefined;
           }
         >(),
       });
       type AttentionBatch = ReturnType<typeof createBatch>;
       const ordinary = createBatch();
+      const forgetAttention = (id: string): void => {
+        this.attentionStates.delete(id);
+        this.lastObservedRunStates.delete(id);
+      };
       const carryPrevious = (sessionId: string, batch: AttentionBatch): void => {
         const previousAttention = this.attentionStates.get(sessionId);
         if (previousAttention !== undefined) batch.attention.set(sessionId, previousAttention);
@@ -10507,17 +10514,22 @@ export class SessionService {
             continue;
           }
           const current = readSession(this.config.dataDir, id);
+          if (!current) {
+            forgetAttention(id);
+            continue;
+          }
           const lifecycle = this.lifecycle.snapshot(id);
           if (
-            !current ||
             isTerminalSessionStatus(current.status) ||
             owner.statusEpoch !== this.statusEpochs.get(id) ||
+            owner.taskStatusWrite !== this.taskStatusWrites.get(id) ||
             owner.lifecycle.instanceId !== lifecycle.instanceId ||
             owner.lifecycle.revision !== lifecycle.revision ||
             owner.lifecycle.operation !== lifecycle.operation ||
             current.status !== owner.session.status ||
             current.agentLaunchId !== owner.session.agentLaunchId ||
             current.taskStatusRevision !== owner.session.taskStatusRevision ||
+            !isDeepStrictEqual(current.taskStatus, owner.session.taskStatus) ||
             !sameSessionRuntimeOwner(current, owner.session)
           ) {
             continue;
@@ -10671,10 +10683,15 @@ export class SessionService {
         try {
           // Account and earlier-row reads may have outlived this snapshot.
           const current = readSession(this.config.dataDir, record.id);
-          if (!current) return;
+          if (!current) {
+            forgetAttention(record.id);
+            return;
+          }
           const session =
             attentionRuntimeMode === "ordinary" &&
-            (this.statusEpochs.get(record.id) ?? 0) === snapshotEpochs.get(record.id)
+            (this.statusEpochs.get(record.id) ?? 0) === snapshotEpochs.get(record.id) &&
+            record.agentLaunchId === current.agentLaunchId &&
+            sameSessionRuntimeOwner(record, current)
               ? record
               : current;
           if (isTerminalSessionStatus(session.status)) return;
@@ -10694,8 +10711,11 @@ export class SessionService {
           const observedEpoch = this.statusEpochs.get(record.id);
           const afterGate = await this.attentionEffectGate.run(async () => {
             const current = readSession(this.config.dataDir, record.id);
+            if (!current) {
+              forgetAttention(record.id);
+              return;
+            }
             if (
-              !current ||
               isTerminalSessionStatus(current.status) ||
               observedEpoch !== this.statusEpochs.get(record.id) ||
               current.status !== observation.classified.session.status ||
@@ -10709,6 +10729,7 @@ export class SessionService {
               session: current,
               lifecycle: this.lifecycle.snapshot(record.id),
               statusEpoch: observedEpoch,
+              taskStatusWrite: this.taskStatusWrites.get(record.id),
             });
             return applyObservation(current, observation, batch);
           });
@@ -10717,7 +10738,10 @@ export class SessionService {
           let failure = error;
           if (error instanceof SessionResourceNotFoundError) {
             try {
-              if (!readSession(this.config.dataDir, record.id)) return;
+              if (!readSession(this.config.dataDir, record.id)) {
+                forgetAttention(record.id);
+                return;
+              }
             } catch (readError) {
               failure = readError;
             }
@@ -10849,6 +10873,9 @@ export class SessionService {
   // runDashboardCacheTick owns their pruning.
   private pruneSessionScopedState(liveIds: ReadonlySet<string>): void {
     this.codexRateLimitPoller.prune(liveIds);
+    for (const id of this.taskStatusWrites.keys()) {
+      if (!liveIds.has(id)) this.taskStatusWrites.delete(id);
+    }
     for (const sessionId of this.latchGateAt.keys()) {
       if (!liveIds.has(sessionId)) this.latchGateAt.delete(sessionId);
     }
@@ -26061,6 +26088,7 @@ export class SessionService {
               },
             };
       writeSession(this.config.dataDir, record);
+      this.taskStatusWrites.set(sessionId, Symbol());
       await this.refreshDashboardCacheEntry(record);
       return taskStatusView(record);
     });
