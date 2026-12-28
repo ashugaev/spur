@@ -44,6 +44,8 @@ ICONS
   Sprite: DS canvas board 09 Icons lists every repo icon with its source file, proposed icons, and the migration table.
   Every new icon enters the sprite as proposed. One that supersedes an existing icon names what it replaces and where, and adds a migration row.
   Target: one icon per meaning in components/icons/; merge duplicates through the migration table. Implementation: #1514.
+  Use SidecarIcon (chain) for sidecar list controls.
+  Use the external-link icon for direct service links.
 
 
 VOICE INPUT

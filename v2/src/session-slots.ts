@@ -626,6 +626,13 @@ case "$action" in
     exit 2
     ;;
 esac
+if [ "$action" = "rename" ]; then
+  if [ "$#" -ne 1 ]; then
+    echo "Usage: ${BRANCH_TOOL_NAME} rename <branch>" >&2
+    exit 2
+  fi
+  exec "$SCRIPT_DIR/${SPUR_WRAPPER_NAME}" branch rename --project ${shellEscape(args.projectId)} --session ${shellEscape(args.sessionId)} -- "$1"
+fi
 exec "$SCRIPT_DIR/${SPUR_WRAPPER_NAME}" branch "$action" --project ${shellEscape(args.projectId)} "$@"
 `,
       { encoding: "utf8", mode: 0o755 },

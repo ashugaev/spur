@@ -1735,6 +1735,7 @@ function RuntimeContainer({
 }
 const chipClass = `${FOCUS_RING_CLASS} ${styles.phoneTarget} inline-flex h-6 min-w-11 shrink-0 items-center justify-center gap-1.5 border border-[var(--color-border-default)] px-2 uppercase hover:bg-[var(--color-hover-overlay)]`;
 type PhonePane = keyof typeof phoneTitles | "runtime" | "sidecars";
+const DEFAULT_SESSION_PANE: SessionPane = "terminal";
 
 const PANE_FULLSCREEN_EXIT_CLASS = `${ICON_BUTTON_CLASS} ${styles.paneFullscreen} ${styles.paneFullscreenExit} text-[var(--color-text-secondary)]`;
 
@@ -1761,7 +1762,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     draftGeneration.current += 1;
     setMessage(value);
   };
-  const [pane, setPane] = useState<SessionPane>("chat");
+  const [pane, setPane] = useState<SessionPane>(DEFAULT_SESSION_PANE);
   const todo = useSessionTodo(session?.id);
   const [phoneView, setPhoneView] = useState<PhonePane | null>(null);
   const contextOpener = useRef<HTMLElement | null>(null);
@@ -1929,7 +1930,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
 
   useEffect(() => {
     lifecycleRef.current = new SessionLifecycleConsumer();
-    setPane("chat");
+    setPane(DEFAULT_SESSION_PANE);
     setExpandedPane(null);
     setTerminalOpenedFor(null);
     setPendingSidecars(new Set());

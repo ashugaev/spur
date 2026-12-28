@@ -29,7 +29,7 @@ Swipe horizontally to find an agent, then tap its tab. The selected tab scrolls 
 Use Spawn agent to open another agent in the same checkout with the existing branch defaults.
 
 Select Terminal, Chat, Widgets or Artifacts beneath the status strip.
-Chat opens by default. Empty panes remain available.
+Terminal opens by default. Empty panes remain available.
 Pane changes preserve the selected agent's drafts, files and interactive state.
 Selecting another agent resets the pane.
 
