@@ -1,0 +1,30 @@
+import { render, screen } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import Loading from "@/app/sessions/[id]/loading";
+import { SessionLoading } from "@/components/SessionLoading";
+import styles from "@/components/SessionHeader.module.css";
+
+vi.mock("next/navigation", () => ({
+  useSearchParams: () => new URLSearchParams(window.location.search),
+}));
+
+describe("Session route loading", () => {
+  it.each([
+    ["", undefined, "/"],
+    ["?project=%20web%20team%20", "web team", "/?project=web%20team"],
+  ] as const)("uses the pending session layout for %s", (search, projectId, dashboard) => {
+    window.history.replaceState(null, "", `/sessions/agent${search}`);
+    const { rerender } = render(<Loading />);
+    const main = screen.getByRole("main");
+    expect(main).toHaveClass(styles.sessionPage);
+    expect(screen.getByRole("status")).toHaveAccessibleName("Loading session");
+    expect(screen.getByRole("link", { name: "Back to dashboard" })).toHaveAttribute(
+      "href",
+      dashboard,
+    );
+    expect(screen.queryByRole("button")).toBeNull();
+    const pending = main.innerHTML;
+    rerender(<SessionLoading projectId={projectId} />);
+    expect(screen.getByRole("status").parentElement?.innerHTML).toEqual(pending);
+  });
+});
