@@ -218,7 +218,7 @@ describe("shared session tags", () => {
     expect(controller.isPending(toDashboardSession(restarted))).toBe(false);
   });
 
-  it("reports unconfirmed delivery even when another client added the same tag first", async () => {
+  it("reports unconfirmed delivery and drops unsent toggles even after a matching read", async () => {
     const controller = sessionTags(new QueryClient());
     const source = view("desk-first");
     controller.observe("first", [source], controller.beginRead());
@@ -231,14 +231,22 @@ describe("shared session tags", () => {
       .mockReturnValueOnce(post.promise)
       .mockResolvedValueOnce(Response.json(view(source.id, sibling.slots?.tags)));
     const editing = controller.apply(toDashboardSession(source), { add: ["bug"] });
+    expect(controller.isToggleBlocked(toDashboardSession(source))).toBe(false);
+    await controller.apply(toDashboardSession(source), { toggle: "bug" });
+    await controller.apply(toDashboardSession(source), { toggle: "docs" });
+    expect(controller.project(toDashboardSession(sibling)).tags).toEqual(["docs"]);
+    expect(fetch).toHaveBeenCalledTimes(1);
     controller.observe("first", [sibling], controller.beginRead(), true);
     post.resolve(Response.json({ error: "Connection closed" }, { status: 502 }));
     await editing;
 
-    expect(report).toHaveBeenCalledWith("Connection closed. Refresh to check the tags.");
+    expect(report).toHaveBeenCalledWith(
+      "Connection closed. Queued changes were not sent. Refresh to check the tags and try again.",
+    );
     expect(controller.project(toDashboardSession(sibling)).tags).toEqual(["bug", "external"]);
     expect(controller.isPending(toDashboardSession(sibling))).toBe(true);
-    await controller.apply(toDashboardSession(sibling), { remove: ["bug"] });
+    expect(controller.isToggleBlocked(toDashboardSession(source))).toBe(true);
+    await controller.apply(toDashboardSession(source), { toggle: "bug" });
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
@@ -259,15 +267,18 @@ describe("shared session tags", () => {
     expect(controller.project(toDashboardSession(source)).tags).toEqual(["bug", "external"]);
   });
 
-  it("ignores an old receipt after restart even when the new session has the same ID", async () => {
+  it("ignores an old receipt and queued toggles after restart with the same session ID", async () => {
     const controller = sessionTags(new QueryClient());
     const old = view("desk-first");
     controller.observe("first", [old], controller.beginRead());
     const post = Promise.withResolvers<Response>();
-    vi.spyOn(globalThis, "fetch")
+    const fetch = vi
+      .spyOn(globalThis, "fetch")
       .mockReturnValueOnce(post.promise)
       .mockResolvedValueOnce(Response.json(view(old.id, ["new", "accepted"], "second")));
     const editing = controller.apply(toDashboardSession(old), { add: ["old"] });
+    await controller.apply(toDashboardSession(old), { toggle: "queued" });
+    expect(controller.project(toDashboardSession(old)).tags).toEqual(["old", "queued"]);
     const restarted = view(old.id, ["new"], "second");
     controller.observe("second", [restarted], controller.beginRead());
     await controller.apply(toDashboardSession(restarted), { add: ["accepted"] });
@@ -275,6 +286,7 @@ describe("shared session tags", () => {
     await editing;
     controller.observe("first", [old], controller.beginRead(), true);
     expect(controller.project(toDashboardSession(restarted)).tags).toEqual(["new", "accepted"]);
+    expect(fetch).toHaveBeenCalledTimes(2);
   });
 
   it("checks a differing warm list without hiding a real subsequent edit", async () => {

@@ -2,7 +2,7 @@
 
 import type { QueryClient } from "@tanstack/react-query";
 import { createContext, useContext, useSyncExternalStore } from "react";
-import { sessionTags, type SessionTagTarget, type TagChange } from "@/lib/session-tags";
+import { sessionTags, type SessionTagTarget, type TagIntent } from "@/lib/session-tags";
 import type { SpurTagDefinition } from "@/lib/types";
 
 export interface TagsContextValue {
@@ -10,12 +10,14 @@ export interface TagsContextValue {
   catalogStatus?: "pending" | "error" | "success";
   reloadCatalog?: () => void;
   isPending: (session: SessionTagTarget) => boolean;
-  applyTags: (session: SessionTagTarget, change: TagChange) => void;
+  isToggleBlocked: (session: SessionTagTarget) => boolean;
+  applyTags: (session: SessionTagTarget, intent: TagIntent) => void;
 }
 
 const defaultValue: TagsContextValue = {
   catalog: [],
   isPending: () => false,
+  isToggleBlocked: () => false,
   applyTags: () => {},
 };
 

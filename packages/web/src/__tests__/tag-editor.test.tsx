@@ -18,7 +18,13 @@ function renderEditor(
   catalogState: Pick<TagsContextValue, "catalogStatus" | "reloadCatalog"> = {},
 ) {
   const session: SessionTagTarget = { id: "api-a1", deskKey: "api-a1", status: "running", tags };
-  const value: TagsContextValue = { catalog, applyTags, isPending: () => false, ...catalogState };
+  const value: TagsContextValue = {
+    catalog,
+    applyTags,
+    isPending: () => false,
+    isToggleBlocked: () => false,
+    ...catalogState,
+  };
   function Editor() {
     const [opener, setOpener] = useState<HTMLElement | null>(null);
     if (variant !== "sheet") return <TagEditor session={session} variant={variant} />;
@@ -141,7 +147,7 @@ describe("TagEditor phone sheet", () => {
     expect(option).toHaveFocus();
     fireEvent.keyDown(option, { key: "Enter" });
     expect(applyTags).toHaveBeenCalledWith(expect.objectContaining({ id: "api-a1" }), {
-      add: ["bug"],
+      toggle: "bug",
     });
   });
 
@@ -155,7 +161,7 @@ describe("TagEditor phone sheet", () => {
     const option = screen.getByRole("checkbox", { name: "retired" });
     fireEvent.click(option);
     expect(applyTags).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: "api-a1" }), {
-      remove: ["retired"],
+      toggle: "retired",
     });
   });
 
@@ -170,12 +176,17 @@ describe("TagEditor phone sheet", () => {
     expect(screen.queryByText("No tags")).not.toBeInTheDocument();
   });
 
-  it("summarizes overflowing selected tags without hiding any removable option", () => {
+  it("shows all selected chips inside the sheet and keeps the trigger compact", () => {
     renderEditor(["bug", "docs", "retired", "other"], "sheet");
-    fireEvent.click(screen.getByRole("button", { name: "Tags · 4" }));
+    const trigger = screen.getByRole("button", { name: "Tags · 4" });
+    expect(trigger.querySelectorAll('[aria-hidden="true"]')).toHaveLength(3);
+    fireEvent.click(trigger);
     const selected = screen.getByRole("group", { name: "Selected tags" });
-    expect(within(selected).getByText("+1")).toHaveAttribute("title", "other");
-    expect(within(selected).queryByText("other")).not.toBeInTheDocument();
+    expect(selected).toHaveClass("flex-wrap");
+    expect(within(selected).queryByText("+1")).not.toBeInTheDocument();
+    for (const name of ["bug", "docs", "retired", "other"]) {
+      expect(within(selected).getByText(name)).toBeInTheDocument();
+    }
     expect(screen.getByRole("checkbox", { name: "other" })).toBeChecked();
     expect(screen.getByText("4 selected")).toBeInTheDocument();
   });
@@ -191,7 +202,7 @@ describe("TagEditor phone sheet", () => {
     fireEvent.change(filter, { target: { value: "" } });
     fireEvent.keyDown(filter, { key: "Backspace" });
     expect(applyTags).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: "api-a1" }), {
-      remove: ["docs"],
+      toggle: "docs",
     });
   });
 });

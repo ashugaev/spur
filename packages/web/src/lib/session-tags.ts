@@ -8,10 +8,12 @@ import {
   type SpurSessionView,
 } from "./types";
 
-export interface TagChange {
+interface TagChange {
   add?: string[];
   remove?: string[];
 }
+
+export type TagIntent = TagChange | { toggle: string };
 
 export type SessionTagTarget = Pick<
   DashboardSession,
@@ -19,6 +21,10 @@ export type SessionTagTarget = Pick<
 >;
 type TagSnapshot = { sessions: SpurSessionView[] };
 type Receipt = { id: string; deskKey: string; instanceId: string; tags: string[] };
+type WriteOutcome =
+  | { type: "accepted"; tags: string[] }
+  | { type: "rejected"; message: string }
+  | { type: "unknown"; message?: string };
 type TagEdit = {
   caller: string;
   deskKey: string;
@@ -27,6 +33,7 @@ type TagEdit = {
   confirmed: string[];
   read: number;
   phase: "sending" | "unknown" | "settled";
+  queued: TagChange[];
   matchingRead?: true;
   summaryTags?: Map<string, string[]>;
   verifying?: true;
@@ -210,6 +217,14 @@ export class SessionTags {
   isPending = (row: SessionTagTarget): boolean =>
     row.lifecycle?.instanceId === this.instanceId && this.pendingByDesk.has(row.deskKey);
 
+  isToggleBlocked = (row: SessionTagTarget): boolean => {
+    if (!this.isPending(row)) return false;
+    const pending = this.pendingByDesk.get(row.deskKey);
+    return (
+      pending?.phase !== "sending" || pending.caller !== row.id || this.editFor(row) !== pending
+    );
+  };
+
   private editFor(row: SessionTagTarget) {
     return row.lifecycle?.instanceId === this.instanceId
       ? this.edits.get(ownerKey(row))
@@ -253,74 +268,127 @@ export class SessionTags {
     this.publish();
   }
 
-  async apply(row: SessionTagTarget, change: TagChange) {
+  async apply(row: SessionTagTarget, intent: TagIntent) {
     const instanceId = row.lifecycle?.instanceId;
-    if (!instanceId || instanceId !== this.instanceId || this.isPending(row)) return;
+    if (!instanceId || instanceId !== this.instanceId) return;
+    const visible = this.project(row).tags;
+    const change =
+      "toggle" in intent
+        ? visible.includes(intent.toggle)
+          ? { remove: [intent.toggle] }
+          : { add: [intent.toggle] }
+        : intent;
+    const pending = this.pendingByDesk.get(row.deskKey);
+    if (pending) {
+      if (!("toggle" in intent) || this.isToggleBlocked(row)) return;
+      pending.queued.push(change);
+      pending.tags = applyChange(visible, change);
+      this.patchCaches();
+      this.publish();
+      return;
+    }
+    if (reflectsChange(visible, change)) return;
+
     const key = ownerKey(row);
-    const confirmed = this.project(row).tags;
-    const tags = applyChange(confirmed, change);
-    if (sameTags(confirmed, tags)) return;
+    const queued: TagChange[] = [];
+    let edit = this.startEdit(row, key, visible, change, queued);
+    const ownsEdit = () => this.instanceId === instanceId && this.edits.get(key) === edit;
+    for (;;) {
+      const outcome = await this.send(row, instanceId, edit.change);
+      if (!ownsEdit()) return;
+      edit.read = this.reads;
+      if (outcome.type === "unknown") {
+        const unsent = queued.length > 0;
+        queued.length = 0;
+        edit.phase = "unknown";
+        if (unsent) {
+          edit.tags = edit.matchingRead ? edit.confirmed : applyChange(edit.confirmed, edit.change);
+          this.patchCaches();
+        }
+        this.publish();
+        const message = outcome.message ?? "Tag change unconfirmed";
+        this.reportError(
+          unsent
+            ? `${message}. Queued changes were not sent. Refresh to check the tags and try again.`
+            : `${message}. Refresh to check the tags.`,
+        );
+        await this.verify(instanceId, key, edit, row.id);
+        if (!ownsEdit()) return;
+        this.invalidate();
+        return true;
+      }
+      if (outcome.type === "accepted" && !edit.matchingRead) edit.confirmed = outcome.tags;
+      if (outcome.type === "rejected") {
+        this.reportError(`${outcome.message}. Check the tag and try again.`);
+      }
+      let next = queued.shift();
+      while (next && reflectsChange(edit.confirmed, next)) next = queued.shift();
+      if (!next) {
+        this.reconcile(edit, edit.confirmed);
+        this.invalidate();
+        return true;
+      }
+      edit = this.startEdit(row, key, edit.confirmed, next, queued);
+    }
+  }
+
+  private startEdit(
+    row: SessionTagTarget,
+    key: string,
+    confirmed: string[],
+    change: TagChange,
+    queued: TagChange[],
+  ) {
     const edit: TagEdit = {
       caller: row.id,
       deskKey: row.deskKey,
       change,
-      tags,
+      tags: queued.reduce(applyChange, applyChange(confirmed, change)),
       confirmed,
       read: this.reads,
       phase: "sending",
+      queued,
     };
-    const ownsEdit = () => this.instanceId === instanceId && this.edits.get(key) === edit;
     this.edits.set(key, edit);
     this.pendingByDesk.set(row.deskKey, edit);
     this.patchCaches();
     this.publish();
-    const path = `/api/sessions/${encodeURIComponent(row.id)}`;
-    let failure: string | undefined;
+    return edit;
+  }
+
+  private async send(
+    row: SessionTagTarget,
+    instanceId: string,
+    change: TagChange,
+  ): Promise<WriteOutcome> {
     try {
-      const response = await fetch(`${path}/tags`, {
+      const response = await fetch(`/api/sessions/${encodeURIComponent(row.id)}/tags`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(change),
       });
-      if (!ownsEdit()) return;
       if (response.ok) {
         const receipt = readReceipt(await readResponsePayload(response));
-        if (!ownsEdit()) return;
         if (
           receipt?.id === row.id &&
           receipt.instanceId === instanceId &&
           receipt.deskKey === row.deskKey
         ) {
-          edit.read = this.reads;
-          if (!edit.matchingRead) edit.confirmed = receipt.tags;
-          this.reconcile(edit, edit.confirmed);
-          return;
+          return { type: "accepted", tags: receipt.tags };
         }
       } else {
-        failure = await readApiErrorMessage(response, `Failed to update tags (${response.status})`);
-        if (!ownsEdit()) return;
-        if (response.status >= 400 && response.status < 500) {
-          edit.read = this.reads;
-          this.reconcile(edit, edit.confirmed);
-          this.reportError(`${failure}. Check the tag and try again.`);
-          return;
-        }
+        const message = await readApiErrorMessage(
+          response,
+          `Failed to update tags (${response.status})`,
+        );
+        return response.status >= 400 && response.status < 500
+          ? { type: "rejected", message }
+          : { type: "unknown", message };
       }
     } catch {
       // A failed transport does not tell us whether the daemon wrote the tags.
-    } finally {
-      if (ownsEdit() && edit.phase === "settled") this.invalidate();
     }
-    if (!ownsEdit()) return;
-    edit.phase = "unknown";
-    edit.read = this.reads;
-    this.reportError(
-      failure
-        ? `${failure}. Refresh to check the tags.`
-        : "Tag change unconfirmed. Refresh to check the tags.",
-    );
-    await this.verify(instanceId, key, edit, row.id);
-    if (ownsEdit()) this.invalidate();
+    return { type: "unknown" };
   }
 
   private async verify(

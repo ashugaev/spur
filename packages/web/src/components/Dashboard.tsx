@@ -2762,8 +2762,9 @@ export function Dashboard() {
     () => ({
       catalog: tagCatalog,
       isPending: tags.isPending,
-      applyTags: (session, change) => {
-        void tags.apply(session, change);
+      isToggleBlocked: tags.isToggleBlocked,
+      applyTags: (session, intent) => {
+        void tags.apply(session, intent);
       },
     }),
     [tagCatalog, tags, tagVersion],
