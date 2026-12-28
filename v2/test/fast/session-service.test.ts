@@ -28114,6 +28114,8 @@ describe("SessionService", () => {
       "clearing during a staged native Claude prompt",
       "clearing during a staged Codex prompt whose pane cache expires",
       "replacing the launch behind a staged native Codex prompt",
+      "clearing during a staged Claude menu",
+      "replacing the launch behind a staged Claude menu",
       "ToDo clear and redeclare",
       "repeating pending consent",
     ] as const;
@@ -28122,17 +28124,20 @@ describe("SessionService", () => {
       const stagedNativeClaude = change === "clearing during a staged native Claude prompt";
       const expiredPaneCache =
         change === "clearing during a staged Codex prompt whose pane cache expires";
+      const replacedMenuLaunch = change === "replacing the launch behind a staged Claude menu";
+      const stagedMenu = replacedMenuLaunch || change === "clearing during a staged Claude menu";
       const nativeClaude =
-        stagedNativeClaude || change === "clearing during a native Claude prompt";
+        stagedMenu || stagedNativeClaude || change === "clearing during a native Claude prompt";
       const replacedNativeLaunch =
         change === "replacing the launch behind a staged native Codex prompt";
       const stagedNative =
+        stagedMenu ||
         stagedNativeClaude ||
         expiredPaneCache ||
         replacedNativeLaunch ||
         change === "clearing during a staged native Codex prompt";
       const nativeCodex =
-        (stagedNative && !stagedNativeClaude) || change === "clearing during a native Codex prompt";
+        (stagedNative && !nativeClaude) || change === "clearing during a native Codex prompt";
       const native = nativeClaude || nativeCodex;
       const todo = change === "ToDo clear and redeclare";
       const consent = change === "repeating pending consent";
@@ -28147,6 +28152,7 @@ describe("SessionService", () => {
       const anchor = runningSession({
         id: "anchor",
         ...(nativeCodex ? { agent: "codex" } : {}),
+        ...(stagedMenu ? { agentSessionId: "anchor-transcript" } : {}),
         worktree: false,
         agentLaunchId: launch,
         taskStatusRevision: 1,
@@ -28157,6 +28163,18 @@ describe("SessionService", () => {
         runningSession({ id: "sibling", workspaceId: anchor.id, worktree: false }),
       );
       if (nativeClaude) mockClaudeJsonlState("needs_input");
+      let menu = stagedMenu ? claudeMenuRecord("original-menu") : undefined;
+      if (stagedMenu) {
+        readClaudeJsonlStateMock.mockImplementation(async (_path, _reader, id) => ({
+          state: id === "anchor-transcript" ? "needs_input" : "waiting",
+          reader: {
+            filePath: "test.jsonl",
+            lastOffset: 0,
+            lastMtimeMs: Date.now(),
+            tailRecords: id === "anchor-transcript" && menu ? [menu] : [],
+          },
+        }));
+      }
       if (nativeCodex) {
         captureTmuxPaneMock.mockResolvedValue(
           [
@@ -28278,7 +28296,7 @@ describe("SessionService", () => {
             agentLaunchId: launch,
             revision: 1,
           });
-          if (replacedNativeLaunch) {
+          if (replacedNativeLaunch || replacedMenuLaunch) {
             sessions.set(anchor.id, { ...sessions.get(anchor.id)!, agentLaunchId: "new-launch" });
           }
         } else {
@@ -28305,14 +28323,25 @@ describe("SessionService", () => {
         await sweep;
         await drainAttentionRetries(internals);
         const keepsEdge =
-          (native && !replacedNativeLaunch) || consent || change === "identical status";
+          (native && !replacedNativeLaunch && !replacedMenuLaunch) ||
+          consent ||
+          change === "identical status";
         expect(internals.attentionStates.has(anchor.id)).toBe(keepsEdge);
+        if (stagedMenu && keepsEdge) {
+          expect(internals.attentionStates.get(anchor.id)).toBe("needs_input:original-menu");
+        }
         expect(internals.lastObservedRunStates.has(anchor.id)).toBe(keepsEdge || published);
         expect(anchorAlerts()).toHaveLength(duringPrLookup ? 0 : 1);
         await internals.runAttentionMonitor(false);
         await internals.runAttentionMonitor(false);
         const alerts = duringPrLookup || keepsEdge ? 1 : 2;
         expect(anchorAlerts()).toHaveLength(alerts);
+        if (stagedMenu) {
+          menu = claudeMenuRecord("replacement-menu");
+          await internals.runAttentionMonitor(false);
+          expect(internals.attentionStates.get(anchor.id)).toBe("needs_input:replacement-menu");
+          expect(anchorAlerts()).toHaveLength(alerts + 1);
+        }
       } finally {
         if (expiredPaneCache) vi.useRealTimers();
         release();

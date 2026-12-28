@@ -10479,6 +10479,7 @@ export class SessionService {
       this.prCheckGitBudget = { spentMs: 0 };
       const createBatch = () => ({
         attention: new Map<string, AttentionEdge>(),
+        detectedInputs: new Map<string, string | null>(),
         runStates: new Map<string, SessionState>(),
         owners: new Map<
           string,
@@ -10538,8 +10539,11 @@ export class SessionService {
             current.taskStatusRevision !== owner.session.taskStatusRevision ||
             !isDeepStrictEqual(current.taskStatus, owner.session.taskStatus);
           // A detected prompt's marker belongs to the observed runtime. The next
-          // observation retires it when the prompt goes away.
-          if (taskStatusChanged && attention !== DETECTED_INPUT_EDGE) continue;
+          // observation retires it when the prompt goes away. A menu can also be
+          // answered before this batch commits.
+          const detectedInput = batch.detectedInputs.get(id);
+          if (detectedInput === undefined && taskStatusChanged) continue;
+          if (detectedInput && this.answeredMenus.has(detectedInput)) continue;
           if (attention === undefined) this.attentionStates.delete(id);
           else this.attentionStates.set(id, attention);
           if (runState === undefined) this.lastObservedRunStates.delete(id);
@@ -10661,6 +10665,10 @@ export class SessionService {
               : `${attention}:${view.request?.id ?? ""}`;
         const dispatch = async (): Promise<void> => {
           batch.attention.set(view.id, edge);
+          if (edge === DETECTED_INPUT_EDGE) batch.detectedInputs.set(view.id, null);
+          else if (view.request?.kind === "menu" && launchHoldAt === undefined) {
+            batch.detectedInputs.set(view.id, view.request.id);
+          }
           const holdAlreadyAlerted =
             launchHoldAt !== undefined && this.launchHoldAlerted.get(view.id) === launchHoldAt;
           if (launchHoldAt !== undefined) this.launchHoldAlerted.set(view.id, launchHoldAt);
