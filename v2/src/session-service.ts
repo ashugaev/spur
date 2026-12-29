@@ -1138,7 +1138,7 @@ const ATTENTION_RUNTIME_RETRY_LIMIT_MS = 26_000;
 const ATTENTION_RUNTIME_READ_LIMIT = 2 * ATTENTION_OBSERVATION_CONCURRENCY;
 const TODO_NUDGE_BACKOFF_BASE_MS = 2 * 60 * 1000;
 const TODO_NUDGE_BACKOFF_MAX_MS = 30 * 60 * 1000;
-const TODO_NUDGE_SUPERSEDED = Symbol("todo-nudge-superseded");
+const TODO_NUDGE_SUPERSEDED = new Error("Waiting reminder was superseded");
 // Shared derivation, one path for every collapseWindowMs-scaled backoff
 // (todo nudge, sidecar start-conflict refusal): a tiny configured
 // collapseWindowMs must never shrink a backoff below its fixed floor, and
