@@ -18,6 +18,7 @@ import {
   mockClaudeJsonlState,
   mockTimerPromisesSleepWithFakeTimers,
   readClaudeJsonlStateMock,
+  readCursorJsonlStateMock,
   readCurrentBranchMock,
   readInterfaceConsentMock,
   readSessionArtifactMock,
@@ -579,10 +580,11 @@ describe("SessionService requests", () => {
             ...(cold ? { coldInput } : {}),
           },
         });
+        const provisional = sessions.get("api-1");
         const { revision } = await service.readTaskStatus("api-1");
         const { request } = await service.writeTaskStatus("api-1", { ...declaration, revision });
         if (!request) throw new Error("Missing fixture question");
-        const provisional = sessions.get("api-1");
+        if (cold) await service.removeQueuedMessage("api-1", ordinary);
 
         await service.answerRequest("api-1", {
           kind: "option",
@@ -594,12 +596,17 @@ describe("SessionService requests", () => {
         const persisted = sessions.get("api-1");
         const answer = persisted?.finalQuestionAnswers?.[0]?.message;
         expect(answer).toContain("Deploy now?");
-        expect(persisted?.queuedMessages?.messages).toEqual([ordinary, "Follower", answer]);
+        expect(persisted?.queuedMessages?.messages).toEqual(
+          cold ? ["Follower", answer] : [ordinary, "Follower", answer],
+        );
         expect(persisted?.queuedMessages?.todoResumeWakes).toBeUndefined();
-        expect(persisted?.queuedMessages?.coldInput).toEqual(cold ? coldInput : undefined);
+        expect(persisted?.queuedMessages?.coldInput).toEqual(
+          cold ? { ...coldInput, messages: ["Follower"] } : undefined,
+        );
         expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
         if (cold) {
-          if (!provisional || !persisted) throw new Error("Missing restore records");
+          if (!provisional?.queuedMessages || !persisted)
+            throw new Error("Missing restore records");
           const internals = service as unknown as {
             coldRestoreContextAuthority(
               provisional: SessionRecord,
@@ -611,6 +618,24 @@ describe("SessionService requests", () => {
           expect(
             internals.coldRestoreContextAuthority(provisional, persisted, "native-a", false),
           ).toBe("withheld");
+          const ordinaryHead = {
+            ...provisional,
+            queuedMessages: {
+              ...provisional.queuedMessages,
+              messages: [ordinary, wake, "Follower"],
+            },
+          };
+          expect(
+            internals.coldRestoreContextAuthority(ordinaryHead, persisted, "native-a", false),
+          ).toBe("stale");
+          expect(
+            internals.coldRestoreContextAuthority(
+              provisional,
+              { ...persisted, agentLaunchId: "foreign" },
+              "native-a",
+              false,
+            ),
+          ).toBe("stale");
         }
       },
     );
@@ -2345,12 +2370,13 @@ describe("SessionService requests", () => {
               ...(kind === "cold" ? { coldInput } : {}),
             },
           });
-          const consent = await f.declare(f.current().taskStatusRevision);
           if (kind === "cold") {
             f.internals.lifecycle.begin("restore", ["api-1"]);
             f.internals.launchesInFlight.add("api-1");
           }
           const provisional = structuredClone(f.current());
+          const consent = await f.declare(provisional.taskStatusRevision);
+          const declaration = f.current().taskStatus;
           if (kind === "cold") {
             // The first ordinary message follows the original, protected wake.
             await f.service.removeQueuedMessage("api-1", f.messages[0]);
@@ -2372,7 +2398,7 @@ describe("SessionService requests", () => {
           expect(readInterfaceConsentMock()).toMatchObject({ decision });
           expect(pruned.queuedMessages?.messages).toEqual(ordinary);
           expect(pruned.queuedMessages?.todoResumeWakes).toBeUndefined();
-          expect(pruned.taskStatus).toEqual(provisional.taskStatus);
+          expect(pruned.taskStatus).toEqual(declaration);
           if (kind === "cold") {
             const authority = f.internals.coldRestoreContextAuthority.bind(f.internals);
             expect(authority(provisional, pruned, "native-a", false)).toBe("withheld");
@@ -2490,6 +2516,90 @@ describe("SessionService requests", () => {
         }
       },
     );
+
+    it.each(["claude", "cursor"])("withholds %s consent after cold removal", async (agent) => {
+      const f = await queuedConsentFixture();
+      try {
+        if (agent === "cursor") {
+          f.store.set("api-1", { ...f.current(), agent, launchCommand: "cursor-agent" });
+          readCursorJsonlStateMock.mockResolvedValue({
+            state: "working",
+            reader: {
+              filePath: join(TEST_DATA_DIR, "cursor.jsonl"),
+              lastOffset: 0,
+              lastMtimeMs: Date.now(),
+              tailRecords: [],
+            },
+          });
+        }
+        const itemId = await holdReleaseWork(f.service);
+        await f.service.mutateTodo("api-1", { action: "resume", itemId }, operator);
+        const record = f.current();
+        const wake = record.queuedMessages?.todoResumeWakes?.[0];
+        if (!wake) throw new Error("Missing fixture wake");
+        f.store.set("api-1", {
+          ...record,
+          queuedMessages: {
+            messages: [wake.message, ...f.messages],
+            awaitingPrompt: false,
+            todoResumeWakes: [wake],
+            coldInput: { agentSessionId: "native-a", messages: f.messages },
+          },
+        });
+        f.internals.lifecycle.begin("restore", ["api-1"]);
+        f.internals.launchesInFlight.add("api-1");
+        const provisional = structuredClone(f.current());
+        const consent = await f.declare(provisional.taskStatusRevision);
+        for (const message of f.messages) await f.service.removeQueuedMessage("api-1", message);
+        expect(f.current().queuedMessages).toEqual({
+          messages: [wake.message],
+          awaitingPrompt: false,
+          todoResumeWakes: [wake],
+        });
+        const authority = f.internals.coldRestoreContextAuthority.bind(f.internals);
+        const answer = {
+          kind: "consent_decision",
+          challenge: consent.challenge,
+          decision: "rejected",
+        } as const;
+        writeInterfaceConsentMock.mockImplementationOnce(() => {
+          throw new Error("fixture consent write failed");
+        });
+        await expect(f.service.answerRequest("api-1", answer)).rejects.toThrow(
+          "fixture consent write failed",
+        );
+        const pruned = f.current();
+        expect(pruned.queuedMessages).toBeUndefined();
+        expect(readInterfaceConsentMock()).toEqual(consent);
+        expect(authority(provisional, pruned, "native-a", false)).toBe("withheld");
+        readInterfaceConsentMock.mockReturnValueOnce({ ...consent, challenge: "foreign" });
+        expect(authority(provisional, pruned, "native-a", false)).toBe("stale");
+
+        await f.service.answerRequest("api-1", answer);
+
+        const decided = f.current();
+        expect(decided.queuedMessages).toEqual({
+          messages: ["Answer to your interface approval request: rejected"],
+          awaitingPrompt: agent === "cursor",
+        });
+        expect(authority(provisional, decided, "native-a", false)).toBe("withheld");
+        expect(authority(provisional, decided, "foreign-native", false)).toBe("stale");
+        if (!provisional.queuedMessages || !decided.queuedMessages)
+          throw new Error("Missing restore queues");
+        const awaiting = {
+          ...provisional,
+          queuedMessages: { ...provisional.queuedMessages, awaitingPrompt: true },
+        };
+        const premature = {
+          ...decided,
+          queuedMessages: { ...decided.queuedMessages, awaitingPrompt: false },
+        };
+        expect(authority(awaiting, premature, "native-a", false)).toBe("stale");
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      } finally {
+        f.service.dispose();
+      }
+    });
 
     it.each(["queue", "consent"] as const)(
       "can retry consent after the %s write fails while pruning a ToDo wake",

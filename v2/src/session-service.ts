@@ -3735,10 +3735,7 @@ function matchesColdRestoreQueue(
   );
 }
 
-function matchesPrunedColdRestoreConsentQueue(
-  provisional: SessionRecord,
-  latest: SessionRecord,
-): boolean {
+function matchesPrunedColdRestoreQueue(provisional: SessionRecord, latest: SessionRecord): boolean {
   const head = queuedMessages(provisional)[0];
   // A pruned wake was the protected head. Its ordinary followers could be removed.
   const headPruned = head !== undefined && queuedTodoResumeWake(provisional, head) !== undefined;
@@ -3759,8 +3756,8 @@ function hasBoundColdRestoreAnswer(provisional: SessionRecord, latest: SessionRe
     finalQuestionAnswerOwnerMatches(latest, answer) &&
     isDeepStrictEqual(bindings.slice(0, -1), provisional.finalQuestionAnswers ?? []) &&
     queuedMessages(latest).at(-1) === answer.message &&
-    matchesColdRestoreQueue(
-      withoutQueuedTodoResumeWakes(provisional),
+    matchesPrunedColdRestoreQueue(
+      provisional,
       withQueuedMessages(latest, queuedMessages(latest).slice(0, -1)),
     ),
   );
@@ -24022,7 +24019,6 @@ export class SessionService {
         const message = formatRequestAnswer({ kind: "consent", decision: answer.decision });
         const operation = this.lifecycle.snapshot(sessionId).operation;
         if (
-          session.queuedMessages?.coldInput &&
           session.agentLaunchId &&
           operation?.action === "restore" &&
           operation.phase === "pending" &&
@@ -30871,10 +30867,7 @@ export class SessionService {
     )
       return "withheld";
     const challenge = currentConsentChallenge(latest);
-    const consentQueuePruned =
-      challenge &&
-      isDeepStrictEqual(latest.taskStatus, provisional.taskStatus) &&
-      matchesPrunedColdRestoreConsentQueue(provisional, latest);
+    const consentQueuePruned = challenge && matchesPrunedColdRestoreQueue(provisional, latest);
     if (
       (!matchesColdRestoreQueue(provisional, latest) && !consentQueuePruned) ||
       latest.taskStatusRevision !== provisional.taskStatusRevision ||
@@ -30906,17 +30899,24 @@ export class SessionService {
       queue.at(-1) !== reply.message
     )
       return false;
-    const beforeReply = withQueuedMessages(latest, queue.slice(0, -1));
+    const consent = this.interfaceConsentForChallenge(latest, reply.consent.challenge);
     if (
-      !matchesColdRestoreQueue(provisional, beforeReply) &&
-      !matchesPrunedColdRestoreConsentQueue(provisional, beforeReply)
+      consent?.decision !== reply.consent.decision ||
+      consent.generation !== reply.consent.generation ||
+      consent.decidedAt !== reply.consent.decidedAt
     )
       return false;
-    const consent = this.interfaceConsentForChallenge(latest, reply.consent.challenge);
+    const beforeReply = queue.slice(0, -1);
+    const matchesBeforeReply = (candidate: SessionRecord) =>
+      matchesColdRestoreQueue(provisional, candidate) ||
+      matchesPrunedColdRestoreQueue(provisional, candidate);
+    if (matchesBeforeReply(withQueuedMessages(latest, beforeReply))) return true;
     return (
-      consent?.decision === reply.consent.decision &&
-      consent.generation === reply.consent.generation &&
-      consent.decidedAt === reply.consent.decidedAt
+      latest.queuedMessages?.awaitingPrompt === true &&
+      !latest.queuedMessages.coldInput &&
+      agentBusyQueuedSendAwaitsPrompt(latest.agent) &&
+      // Warm reply admission can hold for a prompt after cold scope is gone.
+      matchesBeforeReply(withQueuedMessages(latest, beforeReply, false))
     );
   }
 
