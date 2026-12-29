@@ -2418,6 +2418,46 @@ describe("task-status persistence", () => {
     expect(readSession(dataDir, base.id)?.taskStatus).toBeUndefined();
     expect(readSession(dataDir, base.id)?.taskStatusRevision).toBeUndefined();
   });
+  it("round-trips notifiedDeclaration and drops non-strings", async () => {
+    const dataDir = await newDataDir();
+    writeSession(dataDir, { ...base, notifiedDeclaration: "launch-a:0:2026-11-15T00:00:00Z:bare" });
+    expect(readSession(dataDir, base.id)?.notifiedDeclaration).toBe(
+      "launch-a:0:2026-11-15T00:00:00Z:bare",
+    );
+    writeSession(dataDir, { ...base, notifiedDeclaration: 7 as unknown as string });
+    expect(readSession(dataDir, base.id)?.notifiedDeclaration).toBeUndefined();
+  });
+  it("round-trips taskStatusWriteSeq and drops invalid values", async () => {
+    const dataDir = await newDataDir();
+    writeSession(dataDir, { ...base, taskStatusWriteSeq: 3 });
+    expect(readSession(dataDir, base.id)?.taskStatusWriteSeq).toBe(3);
+    writeSession(dataDir, { ...base, taskStatusWriteSeq: -1 });
+    expect(readSession(dataDir, base.id)?.taskStatusWriteSeq).toBeUndefined();
+  });
+  it("round-trips lastDeliveredDeclaration and drops non-strings", async () => {
+    const dataDir = await newDataDir();
+    const subscription = {
+      id: "sub-1",
+      targetSessionId: "api-2",
+      states: ["needs_input" as const],
+      createdAt: "2026-11-15T00:00:00Z",
+      updatedAt: "2026-11-15T00:00:00Z",
+    };
+    writeSession(dataDir, {
+      ...base,
+      stateSubscriptions: [{ ...subscription, lastDeliveredDeclaration: "key-1" }],
+    });
+    expect(readSession(dataDir, base.id)?.stateSubscriptions?.[0]?.lastDeliveredDeclaration).toBe(
+      "key-1",
+    );
+    writeSession(dataDir, {
+      ...base,
+      stateSubscriptions: [{ ...subscription, lastDeliveredDeclaration: 5 as unknown as string }],
+    });
+    expect(
+      readSession(dataDir, base.id)?.stateSubscriptions?.[0]?.lastDeliveredDeclaration,
+    ).toBeUndefined();
+  });
 });
 
 describe("handoff idempotency receipt", () => {
