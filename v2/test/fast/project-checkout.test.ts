@@ -139,6 +139,17 @@ describe("checkProjectWorkspace D4", () => {
     expect(check?.detail).toContain("shared sessions: api-1, api-2");
   });
 
+  it("warns on tracked changes while on defaultBranch, ignoring untracked files", async () => {
+    const repo = await makeRepo();
+    writeFileSync(join(repo.checkout, "untracked.txt"), "x\n");
+    expect(d4(await checkProjectWorkspace(input(repo)))).toMatchObject({ ok: true });
+    writeFileSync(join(repo.checkout, "spur.yaml"), "v: 2\n");
+    const check = d4(await checkProjectWorkspace(input(repo)));
+    expect(check).toMatchObject({ ok: false, severity: "warn" });
+    expect(check?.detail).toContain("tracked changes present");
+    expect(check?.detail).not.toContain("not defaultBranch");
+  });
+
   it("names a detached HEAD", async () => {
     const repo = await makeRepo();
     await git(repo.checkout, "checkout", "--detach");
