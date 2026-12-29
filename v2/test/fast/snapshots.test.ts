@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import * as snapshotFs from "node:fs/promises";
 import { copyFile, mkdir, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { setImmediate } from "node:timers/promises";
+import * as snapshotTimers from "node:timers/promises";
 import { describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_SNAPSHOT_MAX_BYTES,
@@ -59,7 +59,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 });
 
 vi.mock("node:timers/promises", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("node:timers/promises")>();
+  const actual = await importOriginal<typeof snapshotTimers>();
   return { ...actual, setImmediate: vi.fn(actual.setImmediate) };
 });
 
@@ -325,13 +325,14 @@ describe("snapshot store", () => {
       }
       const open = vi.mocked(snapshotFs.open);
       open.mockClear();
-      const timers =
-        await vi.importActual<typeof import("node:timers/promises")>("node:timers/promises");
+      const timers = await vi.importActual<typeof snapshotTimers>("node:timers/promises");
       const yields: number[] = [];
-      const yieldToLoop = vi.mocked(setImmediate).mockImplementation((value, options) => {
-        yields.push(open.mock.calls.length);
-        return timers.setImmediate(value, options);
-      });
+      const yieldToLoop = vi
+        .mocked(snapshotTimers.setImmediate)
+        .mockImplementation((value, options) => {
+          yields.push(open.mock.calls.length);
+          return timers.setImmediate(value, options);
+        });
       try {
         expect(
           await listRouteSnapshots(dir, marked, "live", { order: "desc", limit: 1 }),
@@ -357,7 +358,7 @@ describe("snapshot store", () => {
       }
 
       const real = await vi.importActual<typeof snapshotFs>("node:fs/promises");
-      const releaseProbes = Promise.withResolvers<void>();
+      const releaseProbes = Promise.withResolvers<undefined>();
       let waiting = 0;
       const lstat = vi
         .mocked(snapshotFs.lstat)
@@ -406,7 +407,7 @@ describe("snapshot store", () => {
         for (const file of files) expect(file.readFile).toHaveBeenCalledTimes(1);
         expect(active).toBe(4);
         expect(completed).toBe(0);
-        releaseProbes.resolve();
+        releaseProbes.resolve(undefined);
         const pages = await Promise.all(scans);
         expect(peak).toBe(4);
         expect(open).toHaveBeenCalledTimes(versions * requests);
@@ -417,7 +418,7 @@ describe("snapshot store", () => {
           expect(page.truncated).toBe(true);
         }
       } finally {
-        releaseProbes.resolve();
+        releaseProbes.resolve(undefined);
         await Promise.allSettled(scans);
         lstat.mockReset();
         open.mockReset();
