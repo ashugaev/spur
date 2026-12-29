@@ -11,7 +11,9 @@ import {
   unlinkSync,
   writeSync,
 } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { createConcurrencyGate } from "./concurrency-gate.js";
 import {
   CLAUDE_SERVER_ERROR_REACTIVATION_PROMPT,
   RATE_LIMIT_REACTIVATION_PROMPT,
@@ -395,44 +397,105 @@ export interface TaskSnapshotMeta extends WorkSnapshotMeta {
   source: "task" | "session";
 }
 
-export function listTaskSnapshotsView(
+const taskSnapshotReadGate = createConcurrencyGate(4);
+
+function compareTaskSnapshots(a: TaskSnapshotMeta, b: TaskSnapshotMeta): number {
+  return (
+    Date.parse(b.at) - Date.parse(a.at) ||
+    Number(a.source === "session") - Number(b.source === "session") ||
+    a.sessionId.localeCompare(b.sessionId) ||
+    a.version - b.version
+  );
+}
+
+export async function listTaskSnapshotsView(
   dataDir: string,
   owner: TaskDataOwner,
   members: readonly { session: SessionRecord; location: SnapshotLocation }[],
   limit: number,
-): { snapshots: TaskSnapshotMeta[]; truncated: boolean } {
-  const dir = taskSnapshotDir(dataDir, owner);
-  const check: SnapshotOwnerCheck = {
-    kind: "task",
-    owner,
-    reader: `${owner.project}/${owner.taskId}`,
-  };
-  const snapshots: TaskSnapshotMeta[] = listVersions(dir).map((version) => ({
-    ...toMeta(readVersion(dir, check, version)),
-    source: "task",
-  }));
-  for (const { session, location } of members) {
-    const { dir, check } = readStore(dataDir, session, location, "own");
-    for (const version of listVersions(dir)) {
+): Promise<{ snapshots: TaskSnapshotMeta[]; truncated: boolean }> {
+  const snapshots: TaskSnapshotMeta[] = [];
+  let truncated = false;
+  const collect = async (
+    dir: string,
+    check: SnapshotOwnerCheck,
+    source: TaskSnapshotMeta["source"],
+    archiveDir?: string,
+  ) => {
+    let versions = listVersions(dir);
+    if (versions.length === 0 && archiveDir !== undefined) {
+      dir = archiveDir;
+      archiveDir = undefined;
+      versions = listVersions(dir);
+    }
+    for (const version of versions) {
+      let meta: TaskSnapshotMeta;
       try {
-        snapshots.push({ ...toMeta(readVersion(dir, check, version)), source: "session" });
+        meta = await taskSnapshotReadGate.run(async () => {
+          const name = `${version}.json`;
+          const text = await readFile(join(dir, name), "utf8").catch(
+            async (error: NodeJS.ErrnoException) => {
+              if (error.code !== "ENOENT" || archiveDir === undefined) {
+                throw error;
+              }
+              // Archiving can move a legacy member's whole directory between reads.
+              const archivedText = await readFile(join(archiveDir, name), "utf8");
+              dir = archiveDir;
+              archiveDir = undefined;
+              return archivedText;
+            },
+          );
+          return { ...toMeta(parseSnapshot(text, check, version)), source };
+        });
       } catch (error) {
         if (
-          !(error instanceof SnapshotCorruptError) &&
-          (error as NodeJS.ErrnoException).code !== "ENOENT"
-        )
-          throw error;
+          source === "session" &&
+          (error instanceof SnapshotCorruptError ||
+            (error as NodeJS.ErrnoException).code === "ENOENT")
+        ) {
+          continue;
+        }
+        throw error;
       }
+
+      if (snapshots.length === limit) {
+        truncated = true;
+        const last = snapshots.at(-1);
+        if (last === undefined || compareTaskSnapshots(meta, last) >= 0) continue;
+        snapshots.pop();
+      }
+      const index = snapshots.findIndex((entry) => compareTaskSnapshots(meta, entry) < 0);
+      if (index === -1) snapshots.push(meta);
+      else snapshots.splice(index, 0, meta);
     }
-  }
-  snapshots.sort(
-    (a, b) =>
-      Date.parse(b.at) - Date.parse(a.at) ||
-      Number(a.source === "session") - Number(b.source === "session") ||
-      a.sessionId.localeCompare(b.sessionId) ||
-      a.version - b.version,
+  };
+
+  // Capture canonical names synchronously, between the writer's link/rollback operations.
+  // Even a one-entry page must validate every canonical snapshot.
+  await collect(
+    taskSnapshotDir(dataDir, owner),
+    {
+      kind: "task",
+      owner,
+      reader: `${owner.project}/${owner.taskId}`,
+    },
+    "task",
   );
-  return { snapshots: snapshots.slice(0, limit), truncated: snapshots.length > limit };
+  const archivedIds = new Set(
+    members.filter(({ location }) => location === "archived").map(({ session }) => session.id),
+  );
+  for (const { session, location } of members) {
+    const { dir, check } = readStore(dataDir, session, location, "own");
+    await collect(
+      dir,
+      check,
+      "session",
+      location === "live" && !archivedIds.has(session.id)
+        ? snapshotDirAt(dataDir, session, "archived")
+        : undefined,
+    );
+  }
+  return { snapshots, truncated };
 }
 
 export interface SnapshotListQuery {

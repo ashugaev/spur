@@ -1,7 +1,9 @@
 import { execFileSync } from "node:child_process";
-import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import * as snapshotFs from "node:fs/promises";
+import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { setImmediate } from "node:timers/promises";
+import { describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_SNAPSHOT_MAX_BYTES,
   InvalidSnapshotRequestError,
@@ -20,6 +22,7 @@ import {
   snapshotAgeSeconds,
   snapshotRequestMessage,
   snapshotDir,
+  snapshotDirAt,
   snapshotDue,
   snapshotGateBlock,
   snapshotSettings,
@@ -42,6 +45,11 @@ import type { ProjectConfig, SessionRecord, TranscriptEntry } from "../../src/ty
 import { countCommitsSince, readWorktreeHead } from "../../src/workspace.js";
 import { createTempDir } from "../helpers/common.js";
 import { taskSnapshotDir } from "../../src/task-data.js";
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof snapshotFs>();
+  return { ...actual, readFile: vi.fn(actual.readFile) };
+});
 
 const session: SessionRecord = {
   id: "snap-1",
@@ -237,7 +245,10 @@ describe("snapshot store", () => {
       if (!oldest) throw new Error("missing oldest snapshot");
       const oldestPath = join(taskSnapshotDir(dir, owner), "1.json");
       await writeFile(oldestPath, JSON.stringify({ ...oldest, at: "2000-01-01T00:00:00.000Z" }));
-      expect(listTaskSnapshotsView(dir, owner, [], 1).snapshots).toMatchObject([{ version: 2 }]);
+      expect(await listTaskSnapshotsView(dir, owner, [], 1)).toMatchObject({
+        snapshots: [{ version: 2 }],
+        truncated: true,
+      });
       await writeFile(oldestPath, "{not json");
       expect(
         listSnapshots(dir, marked, "live", { order: "desc", limit: 1 }, "route"),
@@ -245,7 +256,142 @@ describe("snapshot store", () => {
       expect(() =>
         listSnapshots(dir, marked, "live", { order: "desc", before: 2, limit: 1 }, "route"),
       ).toThrow(SnapshotCorruptError);
-      expect(() => listTaskSnapshotsView(dir, owner, [], 1)).toThrow(SnapshotCorruptError);
+      await expect(
+        Promise.resolve().then(() => listTaskSnapshotsView(dir, owner, [], 1)),
+      ).rejects.toBeInstanceOf(SnapshotCorruptError);
+    });
+
+    it("yields during cold task history scans and bounds in-flight payload reads across requests", async () => {
+      const dir = await dataDir();
+      const owner = { project: session.project, taskId: "1" };
+      const marked = { ...session, taskId: owner.taskId, taskDataVersion: 1 } as const;
+      const versions = 12;
+      const requests = 6;
+      for (let i = 0; i < versions; i += 1) {
+        writeSnapshot(dir, marked, { content: "x".repeat(32768), final: false }, context());
+      }
+
+      const realRead = (await vi.importActual<typeof snapshotFs>("node:fs/promises")).readFile;
+      let active = 0;
+      let peak = 0;
+      let completed = 0;
+      const read = vi.mocked(snapshotFs.readFile).mockImplementation(async (...args) => {
+        active += 1;
+        peak = Math.max(peak, active);
+        try {
+          await setImmediate();
+          return await realRead(...args);
+        } finally {
+          active -= 1;
+        }
+      });
+
+      try {
+        const scans = Array.from({ length: requests }, async () => {
+          const page = await listTaskSnapshotsView(dir, owner, [], 1);
+          completed += 1;
+          return page;
+        });
+        await setImmediate();
+        const completedBeforeYield = completed;
+        const pages = await Promise.all(scans);
+        expect(completedBeforeYield).toBe(0);
+        expect(peak).toBe(4);
+        expect(read).toHaveBeenCalledTimes(versions * requests);
+        for (const page of pages) {
+          expect(page.snapshots).toHaveLength(1);
+          expect(page.snapshots[0]).not.toHaveProperty("content");
+          expect(page.truncated).toBe(true);
+        }
+      } finally {
+        read.mockReset();
+      }
+    });
+
+    it("preserves merged task history ordering and checks off-page corruption on the first read", async () => {
+      const dir = await dataDir();
+      const owner = { project: session.project, taskId: "1" };
+      const legacyA = { ...session, id: "a-legacy" };
+      const legacyB = { ...session, id: "b-legacy" };
+      const marked = {
+        ...session,
+        id: "z-marked",
+        taskId: owner.taskId,
+        taskDataVersion: 1,
+      } as const;
+      const members = [
+        { session: legacyB, location: "live" },
+        { session: legacyA, location: "archived" },
+      ] as const;
+      const input = { content: "body", final: false };
+      const tiedAt = "2026-10-15T00:00:00.000Z";
+      const canonicalDir = taskSnapshotDir(dir, owner);
+      for (let i = 0; i < 2; i += 1) {
+        const meta = writeSnapshot(dir, marked, input, context());
+        await writeFile(
+          join(canonicalDir, `${meta.version}.json`),
+          JSON.stringify({ ...meta, content: input.content, at: tiedAt }),
+        );
+      }
+      const offPage = writeSnapshot(dir, marked, input, context());
+      const offPageFile = join(canonicalDir, `${offPage.version}.json`);
+      const oldBody = { ...offPage, at: "2000-01-01T00:00:00.000Z" };
+      await writeFile(offPageFile, JSON.stringify({ ...oldBody, content: false }));
+      await expect(
+        Promise.resolve().then(() => listTaskSnapshotsView(dir, owner, members, 1)),
+      ).rejects.toMatchObject({ code: "snapshot_corrupt", version: offPage.version });
+      await writeFile(offPageFile, JSON.stringify({ ...oldBody, content: input.content }));
+
+      for (const { session: legacy, location } of members) {
+        const meta = writeSnapshot(dir, legacy, input, context());
+        const legacyDir = snapshotDirAt(dir, legacy, location);
+        await mkdir(legacyDir, { recursive: true });
+        await writeFile(
+          join(legacyDir, "1.json"),
+          JSON.stringify({ ...meta, content: input.content, at: tiedAt }),
+        );
+        await writeFile(join(legacyDir, "2.json"), "{invalid legacy snapshot");
+      }
+
+      const { snapshots, truncated } = await listTaskSnapshotsView(dir, owner, members, 4);
+      expect(truncated).toBe(true);
+      expect(
+        snapshots.map(({ source, sessionId, version }) => [source, sessionId, version]),
+      ).toEqual([
+        ["task", marked.id, 1],
+        ["task", marked.id, 2],
+        ["session", legacyA.id, 1],
+        ["session", legacyB.id, 1],
+      ]);
+      expect(await listTaskSnapshotsView(dir, owner, members, 5)).toMatchObject({
+        truncated: false,
+      });
+    });
+
+    it("omits a vanished legacy file and follows a member archived during the scan", async () => {
+      const dir = await dataDir();
+      const owner = { project: session.project, taskId: "1" };
+      for (let version = 1; version <= 3; version += 1) {
+        writeSnapshot(dir, session, { content: "body", final: false }, context());
+      }
+      const live = join(dir, "sessions", session.id);
+      const archive = join(dir, "sessions-archive", session.project);
+      await mkdir(archive, { recursive: true });
+      const liveSnapshots = snapshotDirAt(dir, session, "live");
+      const realRead = (await vi.importActual<typeof snapshotFs>("node:fs/promises")).readFile;
+      const read = vi.mocked(snapshotFs.readFile).mockImplementation(async (...args) => {
+        if (args[0] === join(liveSnapshots, "1.json")) await rm(args[0]);
+        if (args[0] === join(liveSnapshots, "2.json"))
+          await rename(live, join(archive, session.id));
+        return realRead(...args);
+      });
+      try {
+        const page = await listTaskSnapshotsView(dir, owner, [{ session, location: "live" }], 5);
+        expect(page.snapshots.map(({ version }) => version).sort()).toEqual([2, 3]);
+        expect(page.truncated).toBe(false);
+      } finally {
+        read.mockReset();
+      }
     });
   });
 });

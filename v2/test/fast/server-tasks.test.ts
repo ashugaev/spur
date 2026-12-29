@@ -78,6 +78,15 @@ it("serves task journals, revisioned knowledge, snapshots, ToDo and bound artifa
     status: 200,
     body: { snapshots: [], truncated: false },
   });
+  const snapshots = join(setup.dataDir, "tasks", "api", "1", "snapshots");
+  await mkdir(snapshots, { recursive: true });
+  const corrupt = join(snapshots, "1.json");
+  await writeFile(corrupt, "{invalid canonical snapshot");
+  expect(await call("GET", root + "/snapshots?limit=1")).toMatchObject({
+    status: 500,
+    body: { code: "snapshot_corrupt" },
+  });
+  await rm(corrupt);
   expect(await call("GET", root + "/todo")).toMatchObject({
     status: 200,
     body: { sources: [], items: [] },
