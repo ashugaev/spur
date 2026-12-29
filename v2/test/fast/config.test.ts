@@ -4404,6 +4404,9 @@ projects:
     expect(approval.send.prompt).toContain("$pr-comments-fix");
     expect(approval.send.prompt).toContain("repo agent-protocol.md MERGE AUTHORITY");
     expect(approval.send.prompt).toContain("gh pr merge <n> --auto --squash");
+    expect(approval.send.prompt).toContain("no required check failing");
+    expect(approval.send.prompt).toContain("native auto-merge waits for pending checks");
+    expect(approval.send.prompt).toContain("Board PRs: follow SP BOARD");
     expect(approval.send.prompt).not.toContain("caller-trusted");
   });
 

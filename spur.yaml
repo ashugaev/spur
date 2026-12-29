@@ -107,7 +107,7 @@ projects:
         source: gh
         event: github:approved
         send:
-          prompt: "Run $manager and $github. Continue fixes/review responses while CI pending/failing. Use $pr-comments-fix to close addressed threads. Follow repo agent-protocol.md MERGE AUTHORITY: both designated lanes APPROVED at current head, required checks green, no operator gate pending -> run `gh pr merge <n> --auto --squash` yourself; disarm before any push."
+          prompt: "Run $manager and $github. Continue fixes/review responses while CI pending/failing. Use $pr-comments-fix to close addressed threads. Follow repo agent-protocol.md MERGE AUTHORITY: both designated lanes APPROVED at current head, no required check failing, no operator gate pending -> run `gh pr merge <n> --auto --squash` yourself; native auto-merge waits for pending checks. Disarm before any push. Board PRs: follow SP BOARD."
       gh-changes-requested:
         source: gh
         event: github:changes_requested
