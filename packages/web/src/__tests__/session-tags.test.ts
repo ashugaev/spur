@@ -327,6 +327,41 @@ describe("shared session tags", () => {
     expect(controller.project(target).tags).toEqual([]);
   });
 
+  it("keeps an accepted workspace tag visible while a second closed-caller write is pending", async () => {
+    const client = new QueryClient();
+    const controller = sessionTags(client);
+    const closed = { ...view("desk-first", ["frozen"]), status: "completed" as const };
+    const target = toDashboardSession(closed);
+    client.setQueryData(["sessions"], { sessions: [closed] });
+    controller.observe("first", [closed], controller.beginRead());
+    const first = Promise.withResolvers<Response>();
+    const second = Promise.withResolvers<Response>();
+    const fetch = vi
+      .spyOn(globalThis, "fetch")
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise)
+      .mockResolvedValueOnce(Response.json(closed));
+    const editing = controller.apply(target, { toggle: "bug" });
+    await controller.apply(target, { toggle: "docs" });
+
+    first.resolve(Response.json(closed));
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+    controller.observe("first", [closed], controller.beginRead(), true);
+    const betweenReceipts = controller.project(target).tags;
+    await controller.apply(target, { toggle: "bug" });
+    second.resolve(Response.json(closed));
+    await editing;
+
+    expect(betweenReceipts).toEqual(["frozen", "bug", "docs"]);
+    expect(fetch.mock.calls.map(([, init]) => init?.body)).toEqual([
+      '{"add":["bug"]}',
+      '{"add":["docs"]}',
+      '{"remove":["bug"]}',
+    ]);
+    expect(controller.project(target).tags).toEqual(["frozen"]);
+    expect(client.getQueryData(["sessions"])).toEqual({ sessions: [closed] });
+  });
+
   it.each(["detail", "receipt", "workspace move", "stale detail", "stale summary"])(
     "fences queued toggles on a confirmed caller ownership change from %s",
     async (observation) => {

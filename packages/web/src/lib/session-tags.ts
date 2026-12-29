@@ -31,6 +31,7 @@ type TagEdit = {
   change: TagChange;
   tags: string[];
   confirmed: string[];
+  workspaceProjection?: string[];
   read: number;
   callerRead: number;
   ownerChanged?: true;
@@ -64,6 +65,12 @@ function reflectsChange(tags: string[], { add, remove }: TagChange): boolean {
 
 function applyChange(tags: string[], { add, remove }: TagChange): string[] {
   return [...new Set([...tags, ...(add ?? [])])].filter((tag) => !remove?.includes(tag));
+}
+
+function projectInFlight(edit: TagEdit): string[] {
+  return edit.matchingRead
+    ? edit.confirmed
+    : applyChange(edit.workspaceProjection ?? edit.confirmed, edit.change);
 }
 
 function readReceipt(value: unknown): Receipt | undefined {
@@ -281,6 +288,7 @@ export class SessionTags {
     const changed = edit.phase !== "settled" || !sameTags(edit.tags, tags);
     edit.tags = tags;
     edit.phase = "settled";
+    delete edit.workspaceProjection;
     if (this.pendingByDesk.get(edit.deskKey) === edit) this.pendingByDesk.delete(edit.deskKey);
     if (changed) {
       this.patchCaches();
@@ -292,10 +300,12 @@ export class SessionTags {
     edit.read = read;
     edit.confirmed = tags;
     if (edit.phase === "settled") return this.reconcile(edit, tags);
+    // Closed-session reads describe history, not the workspace being edited.
+    if (edit.workspaceProjection) return;
     // A matching read can reflect another client's write. Keep delivery unconfirmed.
     if (reflectsChange(tags, edit.change)) edit.matchingRead = true;
     if (edit.phase !== "unknown") return;
-    const visible = edit.matchingRead ? tags : applyChange(tags, edit.change);
+    const visible = projectInFlight(edit);
     if (sameTags(edit.tags, visible)) return;
     edit.tags = visible;
     this.patchCaches();
@@ -307,7 +317,7 @@ export class SessionTags {
     edit.ownerChanged = true;
     if (edit.queued.length > 0) {
       edit.queued.length = 0;
-      edit.tags = edit.matchingRead ? edit.confirmed : applyChange(edit.confirmed, edit.change);
+      edit.tags = projectInFlight(edit);
       this.patchCaches();
       this.reportError(
         "The session changed while saving tags. Queued changes were not sent. Reopen Tags to try again.",
@@ -339,7 +349,8 @@ export class SessionTags {
 
     const key = ownerKey(row);
     const queued: TagChange[] = [];
-    let edit = this.startEdit(row, key, visible, change, queued);
+    const workspaceProjection = isTerminalSession(row) ? visible : undefined;
+    let edit = this.startEdit(row, key, visible, change, queued, workspaceProjection);
     const ownsEdit = () => this.instanceId === instanceId && this.edits.get(key) === edit;
     for (;;) {
       const outcome = await this.send(row, instanceId, edit.change);
@@ -350,7 +361,7 @@ export class SessionTags {
         queued.length = 0;
         edit.phase = "unknown";
         if (unsent) {
-          edit.tags = edit.matchingRead ? edit.confirmed : applyChange(edit.confirmed, edit.change);
+          edit.tags = projectInFlight(edit);
           this.patchCaches();
         }
         this.publish();
@@ -372,8 +383,11 @@ export class SessionTags {
           if (!edit.matchingRead && !isTerminalSession(row)) {
             edit.confirmed = applyChange(edit.confirmed, edit.change);
           }
-        } else if (!edit.matchingRead) {
-          edit.confirmed = tags;
+        } else {
+          if (edit.workspaceProjection) {
+            edit.workspaceProjection = applyChange(edit.workspaceProjection, edit.change);
+          }
+          if (!edit.matchingRead) edit.confirmed = tags;
         }
       }
       if (outcome.type === "rejected") {
@@ -381,7 +395,7 @@ export class SessionTags {
       }
       let next = queued.shift();
       // A closed caller returns frozen tags while the write updates its workspace.
-      while (next && !isTerminalSession(row) && reflectsChange(edit.confirmed, next)) {
+      while (next && !edit.workspaceProjection && reflectsChange(edit.confirmed, next)) {
         next = queued.shift();
       }
       if (!next) {
@@ -389,7 +403,7 @@ export class SessionTags {
         this.invalidate();
         return true;
       }
-      edit = this.startEdit(row, key, edit.confirmed, next, queued);
+      edit = this.startEdit(row, key, edit.confirmed, next, queued, edit.workspaceProjection);
     }
   }
 
@@ -399,13 +413,15 @@ export class SessionTags {
     confirmed: string[],
     change: TagChange,
     queued: TagChange[],
+    workspaceProjection?: string[],
   ) {
     const edit: TagEdit = {
       caller: row.id,
       deskKey: row.deskKey,
       change,
-      tags: queued.reduce(applyChange, applyChange(confirmed, change)),
+      tags: queued.reduce(applyChange, applyChange(workspaceProjection ?? confirmed, change)),
       confirmed,
+      workspaceProjection,
       read: this.reads,
       callerRead: this.reads,
       phase: "sending",

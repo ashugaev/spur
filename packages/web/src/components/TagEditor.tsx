@@ -138,11 +138,8 @@ function MobileTagOptions({
   const previousChipHeight = useRef<number>(undefined);
   const needle = filter.trim().toLowerCase();
   const visible = [...new Set([...initiallyApplied, ...byName.keys(), ...applied])]
-    .flatMap((name) => {
-      const tag = byName.get(name);
-      if (tag) return [tag];
-      return applied.includes(name) ? [{ name, description: "", color: swatchColor(name) }] : [];
-    })
+    // An initially selected retired tag keeps its row after removal.
+    .map((name) => byName.get(name) ?? { name, description: "", color: swatchColor(name) })
     .filter((tag) =>
       [tag.name, tag.description].some((value) => value.toLowerCase().includes(needle)),
     );
@@ -255,16 +252,20 @@ function MobileTagOptions({
       <div className="mt-1" onKeyDown={onFilterKey} ref={listRef}>
         {visible.map((tag) => {
           const selected = applied.includes(tag.name);
+          const optionDisabled = disabled || (!selected && !byName.has(tag.name));
           return (
             <label
-              className="flex min-h-11 cursor-pointer items-center gap-2 px-2 hover:bg-[var(--color-hover-overlay)]"
+              className={cn(
+                "flex min-h-11 items-center gap-2 px-2",
+                !optionDisabled && "cursor-pointer hover:bg-[var(--color-hover-overlay)]",
+              )}
               key={tag.name}
             >
               <input
                 aria-label={tag.name}
                 checked={selected}
                 className={CHECKBOX_CLASS}
-                disabled={disabled}
+                disabled={optionDisabled}
                 onChange={() => toggle(tag.name)}
                 onKeyDown={(event) => {
                   if (event.key !== "Enter") return;
