@@ -1577,7 +1577,6 @@ type SessionServiceInternals = {
   captureAgentSessionId(session: SessionRecord, timeoutMs: number): Promise<SessionRecord>;
   agentSessionIdPersistBackoffUntil: Map<string, number>;
   lastSuccessfulTodoNudgeAt: Map<string, number>;
-  lastHumanHeldNudgeRevisions: Map<string, string>;
   triggerBatchYieldSince: Map<string, Map<string, number>>;
   triggerBatchHeadYield: Map<string, { head: string; since: number }>;
   pruneSessionScopedState(liveIds: ReadonlySet<string>): void;

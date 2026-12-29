@@ -2275,6 +2275,31 @@ describe("session workspaceId normalization", () => {
     expect(readSession(dataDir, "api-3")?.snapshotNudge).toBeUndefined();
   });
 
+  it("round-trips Waiting automation and drops invalid counters and timestamps", async () => {
+    const dataDir = await newDataDir();
+    const taskReminder = {
+      revision: 2,
+      attempts: 3,
+      attemptedAt: "2026-11-01T00:00:00.000Z",
+      clarified: true,
+      escalated: true,
+    } as const;
+    const record = { ...legacyBase, id: "api-2", tmuxSession: "api-2", taskReminder };
+    writeSession(dataDir, record);
+    expect(readSession(dataDir, record.id)?.taskReminder).toEqual(taskReminder);
+    for (const malformed of [
+      { ...taskReminder, revision: -1 },
+      { ...taskReminder, revision: Number.MAX_SAFE_INTEGER + 1 },
+      { ...taskReminder, attempts: 0 },
+      { ...taskReminder, attempts: 4 },
+      { ...taskReminder, attempts: 1.5 },
+      { ...taskReminder, attemptedAt: "not a date" },
+    ]) {
+      writeSession(dataDir, { ...record, taskReminder: malformed });
+      expect(readSession(dataDir, record.id)?.taskReminder).toBeUndefined();
+    }
+  });
+
   it("round-trips authChangePing and drops malformed claims", async () => {
     const dataDir = await newDataDir();
     const claim = { key: "2:backup", attempts: 2, pinged: false };

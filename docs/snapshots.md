@@ -14,7 +14,7 @@ Request text starts `Spur snapshot is stale:`. Sent when agent work lies more th
 
 - Pane: while the session waits, ahead of ToDo nudges. All agents.
 - Claude hooks: after a tool call (at most once per N/2 window) and at turn end. A complying agent's latest snapshot lags its last tool use by at most N + N/2.
-- Gap: 60 s after any delivered reminder. 3 attempts per snapshot version; a new snapshot resets them.
+- Pane requests use the shared [Waiting reminder budget](configuration.md#automatic-reminders).
 - Spur ToDo nudges and the request itself do not count as work.
 
 ## What counts as work

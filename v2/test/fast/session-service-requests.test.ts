@@ -33,6 +33,7 @@ import {
   sendTelegramReplyMock,
   timerPromisesSleepMock,
   writeInterfaceConsentMock,
+  writeSessionMock,
   writeTelegramOfferMock,
 } from "../helpers/session-service-harness.js";
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -90,6 +91,36 @@ const declaration = {
   agentLaunchId: "launch-a",
   questions: [deployQuestion],
 };
+
+const operator = { kind: "human", origin: "cli" } as const;
+const todoOwner = { kind: "agent", agent: "claude", sessionId: "api-1" } as const;
+
+async function holdReleaseWork(
+  service: Awaited<ReturnType<typeof createService>>,
+): Promise<string> {
+  const added = await service.mutateTodo(
+    "api-1",
+    { action: "add", text: "Release package", reason: "Package is ready" },
+    todoOwner,
+  );
+  const item = added.items.at(-1);
+  if (!item) throw new Error("Missing fixture ToDo");
+  await service.mutateTodo(
+    "api-1",
+    { action: "hold", itemId: item.id, blocker: "external", reason: "Waiting for CI" },
+    todoOwner,
+  );
+  return item.id;
+}
+
+function spyOnReleaseDelivery(service: Awaited<ReturnType<typeof createService>>) {
+  return vi
+    .spyOn(
+      service as unknown as { scheduleDeliveryRunner(sessionId: string): void },
+      "scheduleDeliveryRunner",
+    )
+    .mockImplementation(() => {});
+}
 
 // Two questions: a single choice, then a multi-select.
 const twoQuestions = {
@@ -175,6 +206,188 @@ describe("SessionService requests", () => {
   });
   afterEach(async () => {
     await disposeSessionServiceHarness();
+  });
+
+  describe("ToDo hold release", () => {
+    it("queues one wake on a human resume even with an exhausted reminder", async () => {
+      const sessions = createSessionStore(
+        runningSession({
+          taskReminder: {
+            revision: 0,
+            attempts: 3,
+            attemptedAt: new Date().toISOString(),
+            clarified: true,
+          },
+        }),
+      );
+      const service = await createService();
+      const runner = spyOnReleaseDelivery(service);
+      const itemId = await holdReleaseWork(service);
+      const request = { action: "resume", itemId } as const;
+
+      const projection = await service.mutateTodo("api-1", request, operator);
+
+      expect(projection.items).toMatchObject([{ id: itemId, status: "open" }]);
+      expect(sessions.get("api-1")).toMatchObject({
+        status: "running",
+        taskStatusRevision: 1,
+        queuedMessages: {
+          awaitingPrompt: true,
+          messages: [
+            expect.stringContaining(`Spur ToDo hold released for "Release package" (${itemId})`),
+          ],
+        },
+      });
+      expect(runner).toHaveBeenCalledExactlyOnceWith("api-1");
+      await expect(service.mutateTodo("api-1", request, operator)).rejects.toThrow(
+        "Only held items can resume",
+      );
+      expect(runner).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      { status: "running", actor: todoOwner },
+      { status: "stopped", actor: operator },
+      { status: "errored", actor: operator },
+    ] as const)(
+      "keeps a $status session quiet on resume by $actor.kind",
+      async ({ status, actor }) => {
+        const sessions = createSessionStore(runningSession({ status }));
+        const service = await createService();
+        const runner = spyOnReleaseDelivery(service);
+        const itemId = await holdReleaseWork(service);
+
+        const projection = await service.mutateTodo("api-1", { action: "resume", itemId }, actor);
+
+        expect(projection.items).toMatchObject([{ id: itemId, status: "open" }]);
+        expect(sessions.get("api-1")?.status).toBe(status);
+        expect(sessions.get("api-1")?.queuedMessages).toBeUndefined();
+        expect(runner).not.toHaveBeenCalled();
+      },
+    );
+
+    it("preserves an existing question on human resume", async () => {
+      const sessions = createSessionStore(runningSession({ agentLaunchId: "launch-a" }));
+      const service = await createService();
+      const runner = spyOnReleaseDelivery(service);
+      const itemId = await holdReleaseWork(service);
+      const question = await service.writeTaskStatus("api-1", declaration);
+
+      await service.mutateTodo("api-1", { action: "resume", itemId }, operator);
+
+      expect(await service.readTaskStatus("api-1")).toEqual(question);
+      expect((await service.get("api-1")).request).toMatchObject({
+        kind: "question",
+        id: question.request?.id,
+      });
+      expect(sessions.get("api-1")?.queuedMessages).toBeUndefined();
+      expect(runner).not.toHaveBeenCalled();
+    });
+
+    it("holds the release wake when a question arrives before the pane write", async () => {
+      const sessions = createSessionStore(runningSession({ agentLaunchId: "launch-a" }));
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      const itemId = await holdReleaseWork(service);
+      await service.mutateTodo("api-1", { action: "resume", itemId }, operator);
+      const queued = sessions.get("api-1")?.queuedMessages;
+      let question: Awaited<ReturnType<typeof service.writeTaskStatus>> | undefined;
+      createAgentSubmitAckBindingMock.mockImplementationOnce(async () => {
+        question = await service.writeTaskStatus("api-1", { ...declaration, revision: 1 });
+        return null;
+      });
+      const internals = service as unknown as {
+        tryDeliverQueuedMessage(sessionId: string): Promise<boolean>;
+      };
+      mockTimerPromisesSleepWithFakeTimers();
+
+      const drain = internals.tryDeliverQueuedMessage("api-1");
+      await vi.advanceTimersByTimeAsync(5_000);
+      await drain;
+
+      expect(question?.request).toBeDefined();
+      expect(await service.readTaskStatus("api-1")).toEqual(question);
+      expect(sessions.get("api-1")?.queuedMessages).toEqual(queued);
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+    });
+
+    it("settles a submitted release wake when the agent asks a question before ack", async () => {
+      const sessions = createSessionStore(runningSession({ agentLaunchId: "launch-a" }));
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      const itemId = await holdReleaseWork(service);
+      await service.mutateTodo("api-1", { action: "resume", itemId }, operator);
+      const baseline = { agent: "claude", file: join(TEST_DATA_DIR, "turn.jsonl"), size: 0 };
+      let question: Awaited<ReturnType<typeof service.writeTaskStatus>> | undefined;
+      createAgentSubmitAckBindingMock.mockResolvedValue({
+        baseline,
+        scan: vi.fn().mockImplementationOnce(async () => {
+          const { revision } = await service.readTaskStatus("api-1");
+          question = await service.writeTaskStatus("api-1", { ...declaration, revision });
+          return { found: true, lastScannedFile: baseline.file };
+        }),
+      });
+      const internals = service as unknown as {
+        tryDeliverQueuedMessage(sessionId: string): Promise<boolean>;
+      };
+      mockTimerPromisesSleepWithFakeTimers();
+
+      const drain = internals.tryDeliverQueuedMessage("api-1");
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(await drain).toBe(true);
+
+      expect(question?.request).toBeDefined();
+      expect(await service.readTaskStatus("api-1")).toEqual(question);
+      expect(sessions.get("api-1")?.queuedMessages?.messages ?? []).toEqual([]);
+      expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+      expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+    });
+
+    it("reports a failed wake without rejecting the committed resume", async () => {
+      const sessions = createSessionStore(runningSession());
+      const service = await createService();
+      const runner = spyOnReleaseDelivery(service);
+      const itemId = await holdReleaseWork(service);
+      writeSessionMock.mockImplementationOnce(() => {
+        throw new Error("fixture queue write failed");
+      });
+
+      const projection = await service.mutateTodo("api-1", { action: "resume", itemId }, operator);
+
+      expect(projection.items).toMatchObject([{ id: itemId, status: "open" }]);
+      expect(sessions.get("api-1")?.queuedMessages).toBeUndefined();
+      expect(runner).not.toHaveBeenCalled();
+      expect(logSpurEventMock).toHaveBeenCalledWith(
+        TEST_DATA_DIR,
+        expect.objectContaining({
+          event: "session.todo.resume_wake_failed",
+          level: "warn",
+          message: expect.stringContaining("spur send api-1"),
+        }),
+      );
+    });
+
+    it("schedules a durable wake when the queue write reports a post-commit error", async () => {
+      const sessions = createSessionStore(runningSession());
+      const service = await createService();
+      const runner = spyOnReleaseDelivery(service);
+      const itemId = await holdReleaseWork(service);
+      const write = writeSessionMock.getMockImplementation();
+      writeSessionMock.mockImplementationOnce((...args) => {
+        write?.(...args);
+        throw new Error("fixture queue observer failed");
+      });
+
+      const projection = await service.mutateTodo("api-1", { action: "resume", itemId }, operator);
+
+      expect(projection.items).toMatchObject([{ id: itemId, status: "open" }]);
+      expect(sessions.get("api-1")?.queuedMessages?.messages).toHaveLength(1);
+      expect(runner).toHaveBeenCalledExactlyOnceWith("api-1");
+      expect(logSpurEventMock).not.toHaveBeenCalledWith(
+        TEST_DATA_DIR,
+        expect.objectContaining({ event: "session.todo.resume_wake_failed" }),
+      );
+    });
   });
 
   describe("declared question", () => {
@@ -1239,6 +1452,23 @@ describe("SessionService requests", () => {
       consentRepositoryMock.mockResolvedValue("owner/repo");
       readCurrentBranchMock.mockResolvedValue(runningSession().branch);
     }
+
+    it("preserves pending approval on human ToDo resume", async () => {
+      const sessions = createSessionStore(runningSession({ agentLaunchId: "launch-a" }));
+      allowConsent();
+      const service = await createService();
+      const runner = spyOnReleaseDelivery(service);
+      const itemId = await holdReleaseWork(service);
+      await service.writeTaskStatus("api-1", consentDeclaration);
+      const before = (await service.get("api-1")).request;
+      expect(before?.kind).toBe("consent");
+
+      await service.mutateTodo("api-1", { action: "resume", itemId }, operator);
+
+      expect((await service.get("api-1")).request).toEqual(before);
+      expect(sessions.get("api-1")?.queuedMessages).toBeUndefined();
+      expect(runner).not.toHaveBeenCalled();
+    });
 
     async function staleConsentFixture() {
       const store = createSessionStore(

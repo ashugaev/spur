@@ -184,9 +184,12 @@ The same pass also runs a detect-only step over one shared process-table snapsho
 
 ## Automatic reminders
 
-Claude server-error continuation: 3 attempts, 30+ minutes apart. ToDo nudges: Waiting sessions without a declared outcome review open work, blockers, empty or resolved ToDo; up to 3 attempts per unchanged context — see [todo](commands.md#todo-snapshot). Pending automatic GitHub/Jira sends: 8 attempts per unchanged item. `ci_failed` pings once per head commit and failing check name, a re-run of the same check on that commit does not ping again, a new head commit does; no reminder loop. `merge_conflict` pings at most once per head+base pair. `out_of_date` pings once per head commit while the PR is behind its base without a conflict; a base move alone does not re-ping. Failing CI, a conflict, or an out-of-date branch present at a PR's first observation pings once; legacy/unclaimed persisted snapshots do not replay it. Explicit owner-return recheck: `v2/src/event-sources/github.ts`.
+Waiting automation: ToDo and pane snapshot reminders share 3 attempts per task revision, 60 s or more apart. Reserve 1 attempt for a status clarification. When no reminder remains eligible and Waiting lacks an outcome, log `session.todo.nudge_exhausted` and notify the desktop once, except during external-only holds — `v2/src/session-service.ts`.
+Claude server-error continuation: 3 attempts, 30+ minutes apart. Pending automatic GitHub/Jira sends: 8 attempts per unchanged item. `ci_failed` pings once per head commit and failing check name, a re-run of the same check on that commit does not ping again, a new head commit does; no reminder loop. `merge_conflict` pings at most once per head+base pair. `out_of_date` pings once per head commit while the PR is behind its base without a conflict; a base move alone does not re-ping. Failing CI, a conflict, or an out-of-date branch present at a PR's first observation pings once; legacy/unclaimed persisted snapshots do not replay it. Explicit owner-return recheck: `v2/src/event-sources/github.ts`.
 
 Snapshot requests: [snapshots](snapshots.md).
+
+`session.todo.resume_wake_failed`: wake failed after a human resumed a held ToDo item; the item stays open. `v2/src/session-service.ts`.
 
 A closeout owner whose `allowedTriggers` drops a send trigger gets one notice per trigger: `trigger.send.blocked_notice` event, Telegram if its topic exists — `v2/src/triggers.ts`, `v2/src/session-service.ts`.
 

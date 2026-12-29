@@ -987,6 +987,13 @@ const CLAUDE_SERVER_ERROR_REACTIVATION_MS = 30 * 60 * 1000;
 const PIPELINE_POLL_INTERVAL_MS = 1_000;
 const SCHEDULED_WAKE_POLL_INTERVAL_MS = 1_000;
 const AUTH_CHANGE_PING_MESSAGE = "Account changed. Continue.";
+const TODO_RESUME_WAKE_PREFIX = "Spur ToDo hold released for ";
+const TODO_RESUME_WAKE_SUFFIX =
+  'Continue work and update the task status using the revision from `"$SPUR_STATUS_COMMAND" --json`.';
+
+function isTodoResumeWake(message: string): boolean {
+  return message.startsWith(TODO_RESUME_WAKE_PREFIX) && message.endsWith(TODO_RESUME_WAKE_SUFFIX);
+}
 /** Continue ping after an automatic usage-limit release; claim keys carry QUOTA_CLAIM_PREFIX. */
 const QUOTA_RELEASE_PING_MESSAGE = "Usage limit reset. Continue.";
 const QUOTA_CLAIM_PREFIX = "quota:";
@@ -1891,18 +1898,16 @@ type PreparedTodoNudge = {
   lifecycleIds: string[];
   generation: PaneGeneration;
   stamp: SessionLifecycleStamp;
-  fingerprint: string;
   attempts: number;
-  session: AgentMessageTarget;
+  taskRevision: number;
+  session: SessionRecord;
   message: string;
 } & (
-  | { slot: "snapshotNudge" }
+  | { slot: "snapshotNudge"; snapshotNudge: NonNullable<SessionRecord["snapshotNudge"]> }
   | {
       slot: "todoNudge";
-      agentLaunchId: SessionRecord["agentLaunchId"];
-      taskRevision: number;
       ledgerRevision: string;
-      humanHoldKey?: string;
+      clarifies: boolean;
     }
 );
 
@@ -5288,8 +5293,6 @@ export class SessionService {
   private sidecarObservation: { value: SidecarObservation; completedAt: number } | undefined;
   private sidecarObservationRun: Promise<SidecarObservation> | undefined;
   private sidecarObservationRevision = 0;
-  // sessionId -> launch, task and ledger revisions of the last delivered human-hold nudge.
-  private readonly lastHumanHeldNudgeRevisions = new Map<string, string>();
   // Serializes sendAgentMessage per tmux pane so two trigger batches on one
   // session queue instead of racing two pastes into the same composer.
   private readonly paneWriteLocks = new Map<string, Promise<void>>();
@@ -11075,11 +11078,6 @@ export class SessionService {
         this.queuedMessageDeliveryLastFailure.delete(sessionId);
       }
     }
-    for (const sessionId of this.lastHumanHeldNudgeRevisions.keys()) {
-      if (!liveIds.has(sessionId)) {
-        this.lastHumanHeldNudgeRevisions.delete(sessionId);
-      }
-    }
     for (const sessionId of this.triggerBatchYieldSince.keys()) {
       if (!liveIds.has(sessionId)) this.triggerBatchYieldSince.delete(sessionId);
     }
@@ -13010,7 +13008,7 @@ export class SessionService {
   // Detached from the attention sweep and skipped while the session is busy:
   // a reminder never queues behind (or ahead of) a user send, and one pane's
   // ack wait never stalls the sweep for every other session. A skipped tick
-  // is retried by the next sweep; attempts stay bounded by todoNudge.
+  // is retried by the next sweep; attempts stay bounded by the task revision.
   private scheduleTodoNudge(session: SessionRecord, agentActivityAt: Date | null): void {
     if (
       this.todoNudgesInFlight.has(session.id) ||
@@ -13065,27 +13063,37 @@ export class SessionService {
           interactive: true,
           authorizeInput: (send) =>
             this.withSessionLifecycleLocks(prepared.lifecycleIds, async () => {
-              if (!(await this.todoNudgeMatches(prepared))) {
-                if (prepared.slot === "todoNudge") throw TODO_NUDGE_SUPERSEDED;
-                return false;
-              }
+              const current = await this.currentTodoNudgeOwner(prepared);
+              const reminder = current?.taskReminder;
+              const active = reminder?.revision === prepared.taskRevision ? reminder : undefined;
+              if (!current || (active?.attempts ?? 0) !== prepared.attempts)
+                throw TODO_NUDGE_SUPERSEDED;
+              writeSession(this.config.dataDir, {
+                ...current,
+                taskReminder: {
+                  revision: prepared.taskRevision,
+                  attempts: prepared.attempts + 1,
+                  attemptedAt: nowIso(),
+                  ...(active?.clarified || (prepared.slot === "todoNudge" && prepared.clarifies)
+                    ? { clarified: true }
+                    : {}),
+                  ...(active?.escalated ? { escalated: true } : {}),
+                },
+                ...(prepared.slot === "snapshotNudge"
+                  ? { snapshotNudge: prepared.snapshotNudge }
+                  : {}),
+              });
               await send();
               return true;
             }),
         });
 
         const outcome = await this.completeAgentMessage(submission, {
-          authorizeResend: (send) =>
-            this.withSessionLifecycleLocks(prepared.lifecycleIds, async () => {
-              if (!(await this.todoNudgeMatches(prepared))) return false;
-              await send();
-              return true;
-            }),
+          skipResends: true,
           recoveryGenerationMatches: () =>
             this.withSessionLifecycleLocks(prepared.lifecycleIds, async () => {
-              const matches = await this.todoNudgeMatches(prepared);
-              if (!matches && prepared.slot === "todoNudge") throw TODO_NUDGE_SUPERSEDED;
-              return matches;
+              if (!(await this.currentTodoNudgeOwner(prepared))) throw TODO_NUDGE_SUPERSEDED;
+              return true;
             }),
         }).catch((error: unknown) => {
           if (!isRecoveredSubmitAckTimeout(error)) throw error;
@@ -13093,10 +13101,7 @@ export class SessionService {
         });
         if (outcome === "stale") return;
         await this.withSessionLifecycleLocks(prepared.lifecycleIds, async () => {
-          if (!(await this.todoNudgeMatches(prepared))) return;
-          if (prepared.slot === "todoNudge" && prepared.humanHoldKey !== undefined) {
-            this.lastHumanHeldNudgeRevisions.set(prepared.sessionId, prepared.humanHoldKey);
-          }
+          if (!(await this.currentTodoNudgeOwner(prepared))) return;
           this.lastSuccessfulTodoNudgeAt.set(prepared.sessionId, Date.now());
           this.todoNudgeBackoff.delete(prepared.sessionId);
         });
@@ -13167,25 +13172,6 @@ export class SessionService {
       Date.now() - (this.lastSuccessfulTodoNudgeAt.get(session.id) ?? 0) < 60_000
     )
       return null;
-    const snapshotRequest = this.prepareSnapshotRequest(current, workAt);
-    // Rewrites the tools first: an older session may lack the wrapper, and a failed write
-    // must not burn one of the request attempts. Failure skips the request, not the ToDo nudge.
-    const command = snapshotRequest ? this.snapshotRequestCommand(current) : null;
-    if (snapshotRequest && command !== null) {
-      session = { ...current, snapshotNudge: snapshotRequest };
-      writeSession(this.config.dataDir, session);
-      return {
-        sessionId: session.id,
-        workspaceId: workspaceIdOf(session),
-        lifecycleIds,
-        generation: await this.capturePaneGeneration(session),
-        stamp: this.lifecycleStamp(session),
-        slot: "snapshotNudge",
-        ...snapshotRequest,
-        session,
-        message: snapshotRequestMessage(command),
-      };
-    }
     const taskStatus = taskStatusView(current);
     if (
       current.agentLaunchId !== session.agentLaunchId ||
@@ -13194,6 +13180,48 @@ export class SessionService {
     )
       return null;
     session = current;
+    let reminder =
+      current.taskReminder?.revision === taskStatus.revision ? current.taskReminder : undefined;
+    if (!current.taskReminder) {
+      const todoAttempts = current.todoNudge?.attempts ?? 0;
+      const attempts = Math.min(
+        todoAttempts + (current.snapshotNudge?.attempts ?? 0),
+        AUTOMATIC_REMINDER_MAX_ATTEMPTS,
+      );
+      if (attempts > 0) {
+        reminder = {
+          revision: taskStatus.revision,
+          attempts,
+          attemptedAt: nowIso(),
+          ...(todoAttempts > 0 ? { clarified: true } : {}),
+        };
+        session = { ...current, taskReminder: reminder };
+        writeSession(this.config.dataDir, session);
+      }
+    }
+    if (reminder && Date.now() - Date.parse(reminder.attemptedAt) < 60_000) return null;
+    const attempts = reminder?.attempts ?? 0;
+    const snapshotLimit = AUTOMATIC_REMINDER_MAX_ATTEMPTS - (reminder?.clarified ? 0 : 1);
+    const snapshotRequest =
+      attempts < snapshotLimit ? this.prepareSnapshotRequest(session, workAt) : null;
+    // Rewrites the tools first: an older session may lack the wrapper, and a failed write
+    // must not burn one of the request attempts. Failure skips the request, not the ToDo nudge.
+    const command = snapshotRequest ? this.snapshotRequestCommand(session) : null;
+    if (snapshotRequest && command !== null) {
+      return {
+        sessionId: session.id,
+        workspaceId: workspaceIdOf(session),
+        lifecycleIds,
+        generation: await this.capturePaneGeneration(session),
+        stamp: this.lifecycleStamp(session),
+        slot: "snapshotNudge",
+        snapshotNudge: snapshotRequest,
+        taskRevision: taskStatus.revision,
+        attempts,
+        session,
+        message: snapshotRequestMessage(command),
+      };
+    }
     const projection = ensureTodoLedger(this.config.dataDir, session);
     const ledgerSession = readSession(this.config.dataDir, session.id);
     if (!ledgerSession) return null;
@@ -13214,8 +13242,18 @@ export class SessionService {
     const humanHeld = held.flatMap(({ text, blocker }) =>
       blocker?.kind === "human" ? [`${text}. Required input: ${blocker.requiredAction}`] : [],
     );
+    const clarifies = !reminder?.clarified;
+    if (
+      attempts >= AUTOMATIC_REMINDER_MAX_ATTEMPTS ||
+      (!clarifies && open.length === 0 && projection.counts.total > 0)
+    ) {
+      const externalOnly = open.length === 0 && held.length > 0 && humanHeld.length === 0;
+      this.todoNudgeBackoff.delete(session.id);
+      if (reminder && !reminder.escalated && !externalOnly)
+        this.escalateTodoNudge(session, reminder);
+      return null;
+    }
     let message: string;
-    let humanHoldKey: string | undefined;
     if (open.length > 0) {
       message = `Spur ToDo still has open work:\n${open
         .map((item) => `- ${item.id}: ${item.text}`)
@@ -13223,15 +13261,6 @@ export class SessionService {
           "\n",
         )}\nResolve it with \`"$SPUR_TODO_COMMAND" complete|cancel|hold <itemId> --reason <reason>\`.`;
     } else if (humanHeld.length > 0) {
-      humanHoldKey = JSON.stringify([
-        session.agentLaunchId,
-        taskStatus.revision,
-        projection.revision,
-      ]);
-      if (this.lastHumanHeldNudgeRevisions.get(session.id) === humanHoldKey) {
-        this.todoNudgeBackoff.delete(session.id);
-        return null;
-      }
       message = `Spur ToDo needs human input:\n${humanHeld.join("\n")}`;
     } else if (held.length > 0) {
       message = `Spur ToDo is waiting on external work:\n${held.map((item) => item.text).join("\n")}`;
@@ -13240,55 +13269,48 @@ export class SessionService {
     } else {
       message = "Spur ToDo is resolved. Check whether the task is done.";
     }
-    const resolvedItemIds =
-      projection.status === "resolved" ? projection.items.map((item) => item.id) : [];
-    const fingerprint = createHash("sha256")
-      .update(
-        JSON.stringify([
-          session.agentLaunchId,
-          taskStatus.revision,
-          message,
-          resolvedItemIds,
-          humanHoldKey,
-        ]),
-      )
-      .digest("hex");
-    const priorAttempts =
-      session.todoNudge?.fingerprint === fingerprint ? session.todoNudge.attempts : 0;
-    if (priorAttempts >= AUTOMATIC_REMINDER_MAX_ATTEMPTS) return null;
-    const attempts = priorAttempts + 1;
-    session = { ...session, todoNudge: { fingerprint, attempts } };
-    writeSession(this.config.dataDir, session);
-    if (attempts === AUTOMATIC_REMINDER_MAX_ATTEMPTS) {
-      this.logEvent("session.todo.nudge_exhausted", {
-        level: "info",
-        sessionId: session.id,
-        projectId: session.project,
-        message: `Spur ToDo reminder budget exhausted for ${session.id}`,
-      });
-    }
-    const generation = await this.capturePaneGeneration(session);
     return {
       sessionId: session.id,
       workspaceId: workspaceIdOf(session),
       lifecycleIds,
-      generation,
+      generation: await this.capturePaneGeneration(session),
       stamp: this.lifecycleStamp(session),
       slot: "todoNudge",
-      agentLaunchId: session.agentLaunchId,
       taskRevision: taskStatus.revision,
       ledgerRevision: projection.revision,
-      ...(humanHoldKey !== undefined ? { humanHoldKey } : {}),
-      fingerprint,
+      clarifies,
       attempts,
       session,
-      message: [
-        message,
-        'Continue actionable work. When the task and Spur ToDo are resolved, run `"$SPUR_STATUS_COMMAND" completed --revision <retained-revision>`.',
-        'If a human reply blocks progress, run `"$SPUR_STATUS_COMMAND" needs_input --revision <retained-revision> --question "<question>"`. Name the blocker and exact input in the question.',
-        "Keep Waiting for a real external dependency such as CI or another agent. Record what is pending in the ToDo hold reason.",
-      ].join("\n"),
+      message: clarifies
+        ? [
+            message,
+            'Continue actionable work. When the task and Spur ToDo are resolved, run `"$SPUR_STATUS_COMMAND" completed --revision <retained-revision>`.',
+            'If a human reply blocks progress, run `"$SPUR_STATUS_COMMAND" needs_input --revision <retained-revision> --question "<question>"`. Name the blocker and exact input in the question.',
+            "Keep Waiting for a real external dependency such as CI or another agent. Record what is pending in the ToDo hold reason.",
+          ].join("\n")
+        : message,
     };
+  }
+
+  private escalateTodoNudge(
+    session: SessionRecord,
+    reminder: NonNullable<SessionRecord["taskReminder"]>,
+  ): void {
+    const message = "Agent is still Waiting without a task outcome. Check the session.";
+    writeSession(this.config.dataDir, {
+      ...session,
+      taskReminder: { ...reminder, escalated: true },
+    });
+    this.logEvent("session.todo.nudge_exhausted", {
+      level: "warn",
+      sessionId: session.id,
+      projectId: session.project,
+      message,
+      details: { revision: reminder.revision, attempts: reminder.attempts },
+    });
+    void sendDesktopNotification({ title: `Spur Waiting [${session.id}]`, message }).catch(
+      () => {},
+    );
   }
 
   private snapshotRequestCommand(session: SessionRecord): string | null {
@@ -13424,10 +13446,10 @@ export class SessionService {
     return { fingerprint, attempts: priorAttempts + 1 };
   }
 
-  private async todoNudgeMatches(prepared: PreparedTodoNudge): Promise<boolean> {
+  private async currentTodoNudgeOwner(prepared: PreparedTodoNudge): Promise<SessionRecord | null> {
+    if (!(await this.paneGenerationMatches(prepared.session, prepared.generation))) return null;
     const current = readSession(this.config.dataDir, prepared.sessionId);
-    return (
-      current !== null &&
+    return current !== null &&
       current.status === "running" &&
       current.tmuxSession === prepared.generation.tmuxSession &&
       workspaceIdOf(current) === prepared.workspaceId &&
@@ -13436,16 +13458,14 @@ export class SessionService {
       current.pipeline?.status !== "running" &&
       !submitPending(current) &&
       !hasPendingTelegramSend(this.config.dataDir, current.id) &&
-      current[prepared.slot]?.fingerprint === prepared.fingerprint &&
-      current[prepared.slot]?.attempts === prepared.attempts &&
       this.lifecycleStampMatches(current, prepared.stamp) &&
+      current.agentLaunchId === prepared.session.agentLaunchId &&
+      (current.taskStatusRevision ?? 0) === prepared.taskRevision &&
+      taskStatusView(current).state === undefined &&
       (prepared.slot === "snapshotNudge" ||
-        (current.agentLaunchId === prepared.agentLaunchId &&
-          (current.taskStatusRevision ?? 0) === prepared.taskRevision &&
-          taskStatusView(current).state === undefined &&
-          ensureTodoLedger(this.config.dataDir, current).revision === prepared.ledgerRevision)) &&
-      (await this.paneGenerationMatches(current, prepared.generation))
-    );
+        ensureTodoLedger(this.config.dataDir, current).revision === prepared.ledgerRevision)
+      ? current
+      : null;
   }
 
   /** Same resolution as spawn: configured, Shepherd, page and bootstrap projects; task routes share it. */
@@ -24183,6 +24203,7 @@ export class SessionService {
     if (options?.sensitive && (options.interactive || intent.kind !== "direct")) {
       throw new Error("Sensitive messages are delivered directly, never queued");
     }
+    const todoResumeWake = intent.kind === "queued-drain" && isTodoResumeWake(message);
     const forceQuota = intent.kind === "direct" && intent.forceQuota === true;
     const hint = readSession(this.config.dataDir, sessionId);
     if (!hint) throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
@@ -24715,6 +24736,11 @@ export class SessionService {
               if (options?.allowDelivery?.() === false) return false;
               const latest = readSession(this.config.dataDir, sessionId);
               if (!latest || !this.lifecycleStateMatches(latest, prepared.stamp)) return false;
+              if (
+                todoResumeWake &&
+                (latest.status !== "running" || this.hasColdInputRequest(latest))
+              )
+                return false;
               if (intent.kind === "queued-drain") this.assertQueueConsent(latest);
               if (
                 latest.queuedMessages?.coldInput &&
@@ -24737,7 +24763,7 @@ export class SessionService {
         const outcome = await this.completeAgentMessage(submission, {
           authorizeResend: authorizeGenerationResend,
           recoveryGenerationMatches: generationStillMatches,
-          ...(coldQueue ? { skipResends: true as const } : {}),
+          ...(coldQueue || todoResumeWake ? { skipResends: true as const } : {}),
           allowDelivery: allowAck,
         });
         if (outcome === "stale") {
@@ -26388,7 +26414,7 @@ export class SessionService {
     request: TodoMutationRequest,
     actor: TodoActor,
   ): Promise<TodoProjection> {
-    return this.withWorkspaceLifecycleLocks(sessionId, async () => {
+    const { projection, wake } = await this.withWorkspaceLifecycleLocks(sessionId, async () => {
       const session = readSession(this.config.dataDir, sessionId);
       if (!session) throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
       if (this.handoffsInFlight.has(sessionId)) {
@@ -26399,13 +26425,47 @@ export class SessionService {
         );
       }
       const projection = applyTodoMutation(this.config.dataDir, session, request, actor);
-      if (request.action === "add" || request.action === "resume") {
-        const latest = readSession(this.config.dataDir, sessionId) ?? session;
+      if (request.action !== "add" && request.action !== "resume")
+        return { projection, wake: false };
+
+      const latest = readSession(this.config.dataDir, sessionId) ?? session;
+      const humanResume = request.action === "resume" && actor.kind === "human";
+      if (humanResume && this.hasColdInputRequest(latest)) return { projection, wake: false };
+
+      const wake = humanResume && latest.status === "running" && !latest.queuedMessages?.coldInput;
+      if (wake) {
+        const item = projection.items.find((candidate) => candidate.id === request.itemId);
+        const label = item ? `${JSON.stringify(item.text)} (${item.id})` : request.itemId;
+        const message = `${TODO_RESUME_WAKE_PREFIX}${label}. ${TODO_RESUME_WAKE_SUFFIX}`;
+        try {
+          this.appendQueuedMessage(latest, message, true);
+        } catch (error) {
+          const persisted = readSession(this.config.dataDir, sessionId);
+          if (
+            !persisted ||
+            !queuedMessages(persisted).some((entry) => queuedEntryCarries(entry, message))
+          ) {
+            this.logEvent("session.todo.resume_wake_failed", {
+              level: "warn",
+              sessionId,
+              projectId: latest.project,
+              message: `ToDo hold released but the wake could not be queued. Run spur send ${sessionId} <message> to continue.`,
+              details: {
+                itemId: request.itemId,
+                error: error instanceof Error ? error.message : String(error),
+              },
+            });
+            return { projection, wake: false };
+          }
+        }
+      } else {
         this.writeTaskStatusRecord(latest, clearTaskStatus(latest));
-        this.patchDashboardRequest(sessionId, undefined);
       }
-      return projection;
+      this.patchDashboardRequest(sessionId, undefined);
+      return { projection, wake };
     });
+    if (wake) this.scheduleDeliveryRunner(sessionId);
+    return projection;
   }
 
   // Snapshot reads take no lock and never touch the pane or the record: versions are write-once,
@@ -33039,6 +33099,13 @@ export class SessionService {
     if (!this.shouldRunDelivery(session) || !hasQueuedMessages(session)) {
       return false;
     }
+    const head = queuedMessages(session)[0];
+    if (
+      head &&
+      isTodoResumeWake(head) &&
+      (session.status !== "running" || this.hasColdInputRequest(session))
+    )
+      return false;
     const probeRevision = this.lifecycle.snapshot(sessionId).revision;
     const cold = session.queuedMessages?.coldInput;
     if (
@@ -33149,7 +33216,11 @@ export class SessionService {
         }
 
         nextMessage = queuedMessages(latest)[0];
-        if (!nextMessage) {
+        if (
+          !nextMessage ||
+          (isTodoResumeWake(nextMessage) &&
+            (latest.status !== "running" || this.hasColdInputRequest(latest)))
+        ) {
           return false;
         }
 
@@ -37403,6 +37474,7 @@ export class SessionService {
       prAlertTransfer: _prAlertTransfer,
       terminalSlotsCaptured: _terminalSlotsCaptured,
       snapshotNudge: _snapshotNudge,
+      taskReminder: _taskReminder,
       authChangePing: _authChangePing,
       rateLimitedAt: _oldLimit,
       rateLimitResetAt: _oldReset,
@@ -38046,6 +38118,7 @@ export class SessionService {
       prAlertTransfer: _prAlertTransfer,
       terminalSlotsCaptured: _terminalSlotsCaptured,
       snapshotNudge: _snapshotNudge,
+      taskReminder: _taskReminder,
       authChangePing: _authChangePing,
       pipeline: _pipeline,
       ...sessionWithoutDetailFields

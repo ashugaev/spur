@@ -1546,6 +1546,14 @@ export interface SessionRecord {
   serverErrorReactivationAttempts?: number;
   todoNudge?: { fingerprint: string; attempts: number };
   snapshotNudge?: { fingerprint: string; attempts: number };
+  /** Daemon Waiting automation for one task revision. */
+  taskReminder?: {
+    revision: number;
+    attempts: number;
+    attemptedAt: string;
+    clarified?: true;
+    escalated?: true;
+  };
   stateSubscriptions?: SessionStateSubscription[];
   error?: string;
   /** Internal provenance for a retained session error; absent on legacy records. */
@@ -1685,6 +1693,7 @@ export interface SessionView extends Omit<
   | "errorSource"
   | "terminalSlotsCaptured"
   | "snapshotNudge"
+  | "taskReminder"
   | "authChangePing"
   | "pipeline"
 > {
@@ -1768,6 +1777,7 @@ export type DashboardOmittedField =
   | "errorSource"
   | "terminalSlotsCaptured"
   | "snapshotNudge"
+  | "taskReminder"
   | "authChangePing";
 
 export interface DashboardSessionView extends Omit<SessionRecord, DashboardOmittedField> {

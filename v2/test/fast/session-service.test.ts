@@ -4492,13 +4492,13 @@ describe("SessionService", () => {
       await internals.maybeNudgeTodo(session);
       expect(todo.ensureTodoLedger).not.toHaveBeenCalled();
       expect(send).not.toHaveBeenCalled();
-      expect(sessions.get(session.id)?.todoNudge).toBeUndefined();
+      expect(sessions.get(session.id)?.taskReminder).toBeUndefined();
 
       vi.setSystemTime(deadline);
       await internals.maybeNudgeTodo(session);
       expect(send).toHaveBeenCalledTimes(1);
       expect(send.mock.calls[0]?.[1]).toContain("Spur ToDo is empty");
-      expect(sessions.get(session.id)?.todoNudge?.attempts).toBe(1);
+      expect(sessions.get(session.id)?.taskReminder?.attempts).toBe(1);
       await internals.maybeNudgeTodo(session);
       expect(send).toHaveBeenCalledTimes(1);
     });
@@ -4516,7 +4516,7 @@ describe("SessionService", () => {
       await internals.maybeNudgeTodo(session);
 
       expect(send).not.toHaveBeenCalled();
-      expect(sessions.get(session.id)?.todoNudge).toBeUndefined();
+      expect(sessions.get(session.id)?.taskReminder).toBeUndefined();
     });
 
     it.each([
@@ -4597,12 +4597,12 @@ describe("SessionService", () => {
       }
       expect(todo.ensureTodoLedger).not.toHaveBeenCalled();
       expect(send).not.toHaveBeenCalled();
-      expect(sessions.get(session.id)?.todoNudge).toBeUndefined();
+      expect(sessions.get(session.id)?.taskReminder).toBeUndefined();
 
       vi.setSystemTime(deadline);
       await internals.maybeNudgeTodo(session);
       expect(send).toHaveBeenCalledTimes(1);
-      expect(sessions.get(session.id)?.todoNudge?.attempts).toBe(1);
+      expect(sessions.get(session.id)?.taskReminder?.attempts).toBe(1);
     });
 
     it("nudges an empty ledger, at most once per 60s", async () => {
@@ -4669,6 +4669,13 @@ describe("SessionService", () => {
         expect(reminder).toContain("Keep Waiting for a real external dependency");
         expect(isSpurReminder(reminder)).toBe(true);
         expect(sessions.get(session.id)?.taskStatusRevision).toBeUndefined();
+        if (kind === "external") {
+          vi.setSystemTime(Date.now() + 61_000);
+          await internals.maybeNudgeTodo(session);
+          expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+          expect(sendDesktopNotificationMock).not.toHaveBeenCalled();
+          expect(sessions.get(session.id)?.taskReminder?.escalated).toBeUndefined();
+        }
       },
     );
 
@@ -4712,11 +4719,11 @@ describe("SessionService", () => {
         await internals.maybeNudgeTodo(session);
 
         expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
-        expect(sessions.get(session.id)?.todoNudge).toBeUndefined();
+        expect(sessions.get(session.id)?.taskReminder).toBeUndefined();
       },
     );
 
-    it("re-arms exhausted resolved ToDo after new work is added and resolved between sweeps", async () => {
+    it("escalates unresolved Waiting status once after a minute despite ledger changes and restart", async () => {
       const session = runningSession({ agentLaunchId: "launch-a" });
       const sessions = createSessionStore(session);
       await useRealTodoLedger();
@@ -4733,18 +4740,32 @@ describe("SessionService", () => {
         await service.mutateTodo(session.id, { action: "complete", itemId, reason: "Done" }, actor);
       };
       await finishWork("First step");
-      for (let round = 0; round < 4; round++) {
-        await internals.maybeNudgeTodo(session);
-        vi.setSystemTime(Date.now() + 61_000);
-      }
-      expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(3);
-      expect(sessions.get(session.id)?.todoNudge?.attempts).toBe(3);
-
-      await finishWork("New step");
+      await internals.maybeNudgeTodo(session);
+      const t0 = Date.now();
+      vi.setSystemTime(t0 + 59_999);
+      await internals.maybeNudgeTodo(session);
+      expect(sendDesktopNotificationMock).not.toHaveBeenCalled();
+      vi.setSystemTime(t0 + 60_000);
       await internals.maybeNudgeTodo(session);
 
-      expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(4);
-      expect(sessions.get(session.id)?.todoNudge?.attempts).toBe(1);
+      expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(1);
+      expect(logSpurEventMock).toHaveBeenCalledWith(
+        TEST_DATA_DIR,
+        expect.objectContaining({ event: "session.todo.nudge_exhausted", level: "warn" }),
+      );
+
+      await finishWork("New step");
+      const restarted = await createDisposedSessionService();
+      await sessionServiceInternals(restarted).maybeNudgeTodo(session);
+
+      expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+      expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(1);
+      expect(sessions.get(session.id)?.taskReminder).toMatchObject({
+        revision: 0,
+        attempts: 1,
+        clarified: true,
+        escalated: true,
+      });
       expect(sessions.get(session.id)?.taskStatusRevision).toBeUndefined();
     });
 
@@ -4843,6 +4864,7 @@ describe("SessionService", () => {
       await internals.maybeNudgeTodo(session);
 
       expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      expect(sessions.get(session.id)?.taskReminder).toBeUndefined();
       expect(internals.todoNudgeBackoff.has(session.id)).toBe(false);
       expect(logSpurEventMock).not.toHaveBeenCalledWith(
         TEST_DATA_DIR,
@@ -4854,9 +4876,9 @@ describe("SessionService", () => {
       expect(sendMessageToTmuxMock.mock.calls[0]?.[1]).toContain("New work");
     });
 
-    it("drops a ToDo resend when the ledger changes after the first paste", async () => {
+    it("keeps an authorized attempt charged when the ledger changes before acknowledgement", async () => {
       const session = runningSession();
-      createSessionStore(session);
+      const sessions = createSessionStore(session);
       await useRealTodoLedger();
       const service = await createDisposedSessionService();
       const internals = sessionServiceInternals(service);
@@ -4876,8 +4898,12 @@ describe("SessionService", () => {
       await internals.maybeNudgeTodo(session);
 
       expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
-      expect(agentEarlySubmitResendAllowedMock).toHaveBeenCalled();
+      expect(agentEarlySubmitResendAllowedMock).not.toHaveBeenCalled();
       expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+      expect(sessions.get(session.id)?.taskReminder).toMatchObject({
+        attempts: 1,
+        clarified: true,
+      });
     });
 
     it("sends the ToDo reminder with the short interactive ack pacing", async () => {
@@ -5068,7 +5094,8 @@ describe("SessionService", () => {
         expect(send.mock.calls[0]?.[1]).toBe(REQUEST_MESSAGE);
         expect(send.mock.calls[0]?.[1]).not.toContain("Spur ToDo still has open work");
         expect(sessions.get(session.id)?.snapshotNudge?.attempts).toBe(1);
-        expect(sessions.get(session.id)?.todoNudge).toBeUndefined();
+        expect(sessions.get(session.id)?.taskReminder?.attempts).toBe(1);
+        expect(sessions.get(session.id)?.taskReminder?.clarified).toBeUndefined();
         service.dispose();
       });
 
@@ -5103,7 +5130,7 @@ describe("SessionService", () => {
         service.dispose();
       });
 
-      it("falls back to the ToDo reminder after three requests on one snapshot version", async () => {
+      it("reserves a status clarification after two snapshots and caps combined reminders at three", async () => {
         const { sessions, session, service, internals, send } = await snapshotSetup();
         vi.setSystemTime(T0);
         await service.writeSnapshot(session.id, { content: "# One", final: false });
@@ -5116,29 +5143,67 @@ describe("SessionService", () => {
         expect(send.mock.calls.map((call) => call[1] === REQUEST_MESSAGE)).toEqual([
           true,
           true,
-          true,
           false,
         ]);
-        expect(send.mock.calls[3]?.[1]).toContain("Spur ToDo still has open work");
-        expect(sessions.get(session.id)?.snapshotNudge?.attempts).toBe(3);
+        expect(send.mock.calls[2]?.[1]).toContain("completed --revision <retained-revision>");
+        expect(sessions.get(session.id)?.snapshotNudge?.attempts).toBe(2);
+        expect(sessions.get(session.id)?.taskReminder).toMatchObject({
+          revision: 0,
+          attempts: 3,
+          clarified: true,
+          escalated: true,
+        });
+        await service.writeSnapshot(session.id, { content: "# Two", final: false });
+        vi.setSystemTime(Date.now() + minutes(31));
+        await nudgeAt(internals, sessions, session, new Date());
+        expect(send).toHaveBeenCalledTimes(3);
         service.dispose();
       });
 
-      it("leaves the ToDo reminder budget untouched across a snapshot request", async () => {
+      it("charges a snapshot request against the same status clarification budget", async () => {
         const { sessions, session, service, internals, send } = await snapshotSetup();
         vi.setSystemTime(T0);
         await service.writeSnapshot(session.id, { content: "# One", final: false });
         await nudgeAt(internals, sessions, session, null);
-        const todoNudge = sessions.get(session.id)?.todoNudge;
-        expect(todoNudge?.attempts).toBe(1);
+        expect(sessions.get(session.id)?.taskReminder).toMatchObject({
+          attempts: 1,
+          clarified: true,
+        });
 
         vi.setSystemTime(new Date(T0.getTime() + minutes(31)));
         await nudgeAt(internals, sessions, session, new Date());
 
         expect(send).toHaveBeenCalledTimes(2);
         expect(send.mock.calls[1]?.[1]).toBe(REQUEST_MESSAGE);
-        expect(sessions.get(session.id)?.todoNudge).toEqual(todoNudge);
+        expect(sessions.get(session.id)?.taskReminder).toMatchObject({
+          attempts: 2,
+          clarified: true,
+        });
         expect(sessions.get(session.id)?.snapshotNudge?.attempts).toBe(1);
+        service.dispose();
+      });
+
+      it("adopts the bounded sum of legacy snapshot and ToDo attempts across restart", async () => {
+        const { sessions, session, service, internals, send } = await snapshotSetup();
+        sessions.set(session.id, {
+          ...requireFixtureValue(sessions.get(session.id)),
+          todoNudge: { fingerprint: "a".repeat(64), attempts: 2 },
+          snapshotNudge: { fingerprint: "b".repeat(64), attempts: 2 },
+        });
+        await nudgeAt(internals, sessions, session, null);
+        expect(sessions.get(session.id)?.taskReminder).toMatchObject({
+          attempts: 3,
+          clarified: true,
+        });
+        expect(sendDesktopNotificationMock).not.toHaveBeenCalled();
+
+        vi.setSystemTime(Date.now() + 60_000);
+        const restarted = await createDisposedSessionService();
+        await nudgeAt(sessionServiceInternals(restarted), sessions, session, null);
+
+        expect(send).not.toHaveBeenCalled();
+        expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(1);
+        expect(sessions.get(session.id)?.taskReminder?.escalated).toBe(true);
         service.dispose();
       });
 
@@ -5373,19 +5438,22 @@ describe("SessionService", () => {
         service.dispose();
       });
 
-      it("keeps snapshotNudge out of detail, list and dashboard views", async () => {
+      it("keeps private reminder counters out of detail, list and dashboard views", async () => {
         mockClaudeJsonlState("waiting");
         const { sessions, session, service } = await snapshotSetup();
         sessions.set(session.id, {
           ...session,
           snapshotNudge: { fingerprint: "a".repeat(64), attempts: 1 },
+          taskReminder: { revision: 0, attempts: 1, attemptedAt: T0.toISOString() },
         });
 
         expect(await service.get(session.id)).not.toHaveProperty("snapshotNudge");
+        expect(await service.get(session.id)).not.toHaveProperty("taskReminder");
         for (const view of ["dashboard", "full"] as const) {
           const listed = (await service.list({ view })).find((item) => item.id === session.id);
           expect(listed).toBeDefined();
           expect(listed).not.toHaveProperty("snapshotNudge");
+          expect(listed).not.toHaveProperty("taskReminder");
         }
         service.dispose();
       });
@@ -5817,7 +5885,7 @@ describe("SessionService", () => {
       await vi.advanceTimersByTimeAsync(0);
 
       expect(send).not.toHaveBeenCalled();
-      expect(sessions.get(session.id)?.todoNudge).toBeUndefined();
+      expect(sessions.get(session.id)?.taskReminder).toBeUndefined();
     });
 
     it("finishes the attention sweep while a ToDo reminder's ack is outstanding", async () => {
@@ -5875,7 +5943,12 @@ describe("SessionService", () => {
           await Promise.all([internals.maybeNudgeTodo(session), internals.maybeNudgeTodo(session)]);
         }
         expect(send).toHaveBeenCalledTimes(3);
-        expect(sessions.get(session.id)?.todoNudge?.attempts).toBe(3);
+        expect(sessions.get(session.id)?.taskReminder?.attempts).toBe(3);
+        expect(
+          send.mock.calls.filter(([, message]) =>
+            message.includes("completed --revision <retained-revision>"),
+          ),
+        ).toHaveLength(1);
         await service.mutateTodo(
           session.id,
           { action: "add", text: "New actionable task", reason: "New work" },
@@ -5883,8 +5956,20 @@ describe("SessionService", () => {
         );
         vi.setSystemTime(Date.now() + 3_600_000);
         await sessionServiceInternals(service).maybeNudgeTodo(session);
+        expect(send).toHaveBeenCalledTimes(3);
+        const nextTask = {
+          ...requireFixtureValue(sessions.get(session.id)),
+          taskStatusRevision: 1,
+        };
+        sessions.set(session.id, nextTask);
+        vi.setSystemTime(Date.now() + 3_600_000);
+        await sessionServiceInternals(service).maybeNudgeTodo(nextTask);
         expect(send).toHaveBeenCalledTimes(4);
-        expect(sessions.get(session.id)?.todoNudge?.attempts).toBe(1);
+        expect(sessions.get(session.id)?.taskReminder).toMatchObject({
+          revision: 1,
+          attempts: 1,
+          clarified: true,
+        });
       },
     );
 
@@ -5919,20 +6004,20 @@ describe("SessionService", () => {
         });
         const delivery = service.deliver(session.id, `Manual update ${round}`);
         await reached;
-        const prior = sessions.get(session.id)?.todoNudge;
+        const prior = sessions.get(session.id)?.taskReminder;
         const nudge = internals.maybeNudgeTodo(observed);
         try {
           await vi.advanceTimersByTimeAsync(0);
-          expect(sessions.get(session.id)?.todoNudge).toEqual(prior);
+          expect(sessions.get(session.id)?.taskReminder).toEqual(prior);
         } finally {
           release?.();
           await Promise.all([delivery, nudge]);
         }
         const current = requireFixtureValue(sessions.get(session.id));
         expect(current.taskStatusRevision).toBeGreaterThan(observed.taskStatusRevision ?? 0);
-        expect(current.todoNudge).toEqual(prior);
+        expect(current.taskReminder).toEqual(prior);
         await internals.maybeNudgeTodo(current);
-        expect(sessions.get(session.id)?.todoNudge?.attempts).toBe(1);
+        expect(sessions.get(session.id)?.taskReminder?.attempts).toBe(1);
         vi.setSystemTime(Date.now() + 60_001);
       }
       expect(
@@ -5954,14 +6039,11 @@ describe("SessionService", () => {
       await useRealTodoLedger();
       const { SessionService } = await loadSessionServiceModule();
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
-      const itemId = (
-        await service.mutateTodo(
-          session.id,
-          { action: "add", text: "Ship it", reason: "Session objective" },
-          { kind: "agent", agent: "claude", sessionId: session.id },
-        )
-      ).items[0]?.id;
-      if (!itemId) throw new Error("Expected added ToDo item");
+      await service.mutateTodo(
+        session.id,
+        { action: "add", text: "Ship it", reason: "Session objective" },
+        { kind: "agent", agent: "claude", sessionId: session.id },
+      );
       const internals = sessionServiceInternals(service);
       const send = sendMessageToTmuxMock
         .mockRejectedValueOnce(new Error("pane unavailable"))
@@ -5982,33 +6064,23 @@ describe("SessionService", () => {
       expect(send).toHaveBeenCalledTimes(2);
       expect(send.mock.calls[1]?.[1]).toContain("Spur ToDo still has open work");
 
-      await service.mutateTodo(
-        session.id,
-        {
-          action: "hold",
-          itemId,
-          reason: "Need operator input",
-          blocker: "human",
-          requiredHumanAction: "Choose the release window",
-        },
-        { kind: "agent", agent: "claude", sessionId: session.id },
-      );
       // 10:08:02 — call 5, >60s after the 10:07:01 success: throttle clears.
       vi.setSystemTime(new Date("2026-03-18T10:08:02.000Z"));
       await internals.maybeNudgeTodo(sessions.get(session.id) ?? session);
       expect(send).toHaveBeenCalledTimes(3);
-      expect(send.mock.calls.at(-1)?.[1]).toContain("Choose the release window");
+      expect(send.mock.calls.at(-1)?.[1]).toContain("Spur ToDo still has open work");
+      expect(send.mock.calls.at(-1)?.[1]).not.toContain("completed --revision");
       service.dispose();
     });
 
-    it("skips every refused ToDo reminder resend before authorizing it, and pastes once per nudge", async () => {
+    it("never resends a Waiting reminder when the original paste is unconfirmed", async () => {
       mockClaudeJsonlState("waiting");
       const sessions = createSessionStore();
       const session = runningSession();
       sessions.set(session.id, session);
       listSessionsMock.mockReturnValue([]);
       await useRealTodoLedger();
-      agentEarlySubmitResendAllowedMock.mockResolvedValue(false);
+      agentEarlySubmitResendAllowedMock.mockResolvedValue(true);
       createAgentSubmitAckBindingMock.mockImplementation(async (agent: string) =>
         agent === "claude" ? { scan: vi.fn() } : null,
       );
@@ -6027,27 +6099,6 @@ describe("SessionService", () => {
           windows.push(ms);
           return { found: false, lastScannedFile: "/x.jsonl" };
         });
-        const authorized = vi.fn();
-        const completeAgentMessage = (
-          service as unknown as {
-            completeAgentMessage: (
-              started: unknown,
-              options?: { authorizeResend?: (send: () => Promise<void>) => Promise<boolean> },
-            ) => Promise<unknown>;
-          }
-        ).completeAgentMessage.bind(service);
-        vi.spyOn(
-          service as unknown as { completeAgentMessage: typeof completeAgentMessage },
-          "completeAgentMessage",
-        ).mockImplementation((started, options) =>
-          completeAgentMessage(started, {
-            ...options,
-            authorizeResend: (send) => {
-              authorized();
-              return options?.authorizeResend?.(send) ?? Promise.resolve(false);
-            },
-          }),
-        );
         sendMessageToTmuxMock.mockClear();
         agentEarlySubmitResendAllowedMock.mockClear();
         sendSubmitKeyToTmuxMock.mockClear();
@@ -6055,8 +6106,7 @@ describe("SessionService", () => {
         await internals.maybeNudgeTodo(sessions.get(session.id) ?? session);
 
         expect(windows).toEqual([5_000, 5_000, 5_000, 5_000]);
-        expect(agentEarlySubmitResendAllowedMock).toHaveBeenCalledTimes(3);
-        expect(authorized).not.toHaveBeenCalled();
+        expect(agentEarlySubmitResendAllowedMock).not.toHaveBeenCalled();
         expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
         expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
       } finally {
@@ -6228,14 +6278,12 @@ describe("SessionService", () => {
         await internals.maybeNudgeTodo(sessions.get(session.id) ?? session);
       }
       expect(send).toHaveBeenCalledTimes(3);
-      expect(sessions.get(session.id)?.todoNudge?.attempts).toBe(3);
+      expect(sessions.get(session.id)?.taskReminder?.attempts).toBe(3);
       service.dispose();
     });
 
     it("a transient failure never permanently disables a session — clean-observation clear only", async () => {
-      // Isolates the `!message` clear (:5995). No success ever occurs in this
-      // test, so the success-path clear (:6000) never executes; a mutation
-      // that deletes ONLY :5995 must red this test.
+      // No successful delivery can clear backoff in this test.
       const sessions = createSessionStore();
       const session = runningSession();
       sessions.set(session.id, session);
@@ -6252,12 +6300,9 @@ describe("SessionService", () => {
       expect(send).toHaveBeenCalledTimes(1);
 
       // At the retry boundary the human hold has already been nudged.
-      const held = heldProjection("fixture-held", "Pick a window");
-      internals.lastHumanHeldNudgeRevisions.set(
-        session.id,
-        JSON.stringify([session.agentLaunchId, session.taskStatusRevision ?? 0, held.revision]),
+      vi.mocked(todo.ensureTodoLedger).mockReturnValueOnce(
+        heldProjection("fixture-held", "Pick a window"),
       );
-      vi.mocked(todo.ensureTodoLedger).mockReturnValueOnce(held);
       vi.setSystemTime(t0 + 120_000);
       await internals.maybeNudgeTodo(sessions.get(session.id) ?? session);
       expect(send).toHaveBeenCalledTimes(1);
@@ -6313,6 +6358,7 @@ describe("SessionService", () => {
       vi.setSystemTime(secondFailureAt);
       await internals.maybeNudgeTodo(sessions.get(session.id) ?? session);
       expect(send).toHaveBeenCalledTimes(3);
+      expect(internals.todoNudgeBackoff.get(session.id)?.failures).toBe(1);
 
       vi.setSystemTime(secondFailureAt + 119_999);
       await internals.maybeNudgeTodo(sessions.get(session.id) ?? session);
@@ -6321,7 +6367,6 @@ describe("SessionService", () => {
       vi.setSystemTime(secondFailureAt + 120_000);
       await internals.maybeNudgeTodo(sessions.get(session.id) ?? session);
       expect(send).toHaveBeenCalledTimes(3);
-      expect(internals.todoNudgeBackoff.get(session.id)?.failures).toBe(1);
       service.dispose();
     });
 
@@ -6717,7 +6762,7 @@ describe("SessionService", () => {
       service.dispose();
     });
 
-    it("nudges a human-held ledger once per revision", async () => {
+    it("clarifies a human-held ledger once per task revision", async () => {
       const sessions = createSessionStore();
       const session = runningSession();
       sessions.set(session.id, session);
@@ -6752,7 +6797,7 @@ describe("SessionService", () => {
 
       await internals.maybeNudgeTodo(session);
       expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
-      expect(internals.lastHumanHeldNudgeRevisions.has(session.id)).toBe(false);
+      expect(sessions.get(session.id)?.taskReminder).toBeUndefined();
       expect(internals.todoNudgeBackoff.has(session.id)).toBe(false);
       await internals.maybeNudgeTodo(session);
       expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
@@ -6761,10 +6806,13 @@ describe("SessionService", () => {
 
       expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
       expect(sendMessageToTmuxMock.mock.calls[0]?.[1]).toContain("Choose the release window");
-      expect(sessions.get(session.id)?.todoNudge?.attempts).toBe(1);
+      expect(sessions.get(session.id)?.taskReminder).toMatchObject({
+        attempts: 1,
+        clarified: true,
+      });
     });
 
-    it("re-arms the human-held nudge when the ledger revision changes", async () => {
+    it("does not re-arm a human-held clarification when only the ledger revision changes", async () => {
       const sessions = createSessionStore();
       const session = runningSession();
       sessions.set(session.id, session);
@@ -6778,7 +6826,7 @@ describe("SessionService", () => {
       await mockTodoLedger(heldProjection("r2", "Choose the release window"));
       await internals.maybeNudgeTodo(sessions.get(session.id) ?? session);
 
-      expect(send).toHaveBeenCalledTimes(2);
+      expect(send).toHaveBeenCalledTimes(1);
       service.dispose();
     });
 
@@ -6819,21 +6867,6 @@ describe("SessionService", () => {
       for (const call of send.mock.calls) {
         expect(call[1]).toContain("Spur ToDo still has open work");
       }
-      service.dispose();
-    });
-
-    it("prunes human-held nudge revisions for dead sessions and keeps live ones", async () => {
-      const service = await createDisposedSessionService();
-      const internals = sessionServiceInternals(service);
-      internals.lastHumanHeldNudgeRevisions.set("api-1", "r1");
-      internals.lastHumanHeldNudgeRevisions.set("api-2", "r2");
-
-      internals.pruneSessionScopedState(new Set(["api-2"]));
-
-      // Both directions: dropping a dead id stops the leak, keeping a live id
-      // is what makes the suppression last past one attention sweep.
-      expect(internals.lastHumanHeldNudgeRevisions.has("api-1")).toBe(false);
-      expect(internals.lastHumanHeldNudgeRevisions.get("api-2")).toBe("r2");
       service.dispose();
     });
   });
@@ -89462,7 +89495,7 @@ describe("SessionService", () => {
           String(message).includes("Spur ToDo is empty"),
         ),
       ).toHaveLength(0);
-      expect(sessions.get(session.id)?.todoNudge).toBeUndefined();
+      expect(sessions.get(session.id)?.taskReminder).toBeUndefined();
     });
 
     it("holds the next pipeline step while the launch prompt is pending", async () => {

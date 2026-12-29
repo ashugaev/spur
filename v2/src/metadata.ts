@@ -1739,6 +1739,7 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
   const declaration = normalizeTaskStatus(normalizedSession.taskStatus);
   const taskStatus =
     declaration?.agentLaunchId === normalizedSession.agentLaunchId ? declaration : undefined;
+  const reminder = normalizedSession.taskReminder;
   const sidecarProcs = normalizeSidecarProcs(normalizedSession.sidecarProcs);
   const sidecarLaunches: Record<string, string> = {};
   if (isRecord(normalizedSession.sidecarLaunches)) {
@@ -1976,6 +1977,23 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     normalizedSession.snapshotNudge.attempts >= 0 &&
     normalizedSession.snapshotNudge.attempts <= AUTOMATIC_REMINDER_MAX_ATTEMPTS
       ? { snapshotNudge: normalizedSession.snapshotNudge }
+      : {}),
+    ...(reminder &&
+    isTaskStatusRevision(reminder.revision) &&
+    Number.isInteger(reminder.attempts) &&
+    reminder.attempts >= 1 &&
+    reminder.attempts <= AUTOMATIC_REMINDER_MAX_ATTEMPTS &&
+    typeof reminder.attemptedAt === "string" &&
+    Number.isFinite(Date.parse(reminder.attemptedAt))
+      ? {
+          taskReminder: {
+            revision: reminder.revision,
+            attempts: reminder.attempts,
+            attemptedAt: reminder.attemptedAt,
+            ...(reminder.clarified === true ? { clarified: true as const } : {}),
+            ...(reminder.escalated === true ? { escalated: true as const } : {}),
+          },
+        }
       : {}),
     ...(normalizedSession.claudeAccountId
       ? { claudeAccountId: normalizedSession.claudeAccountId }
