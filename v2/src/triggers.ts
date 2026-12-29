@@ -1292,6 +1292,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       const delivery = deps.sessionService.deliver(submission.sessionId, submission.format(), {
         interrupt,
         sensitive: true,
+        ...(batch.batch.interactive ? { human: true as const } : {}),
         ...(batch.batch.interactive && dismissesNativePrompt(session)
           ? { dismissNativePrompt: true as const }
           : {}),

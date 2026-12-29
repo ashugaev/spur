@@ -796,6 +796,8 @@ import {
 import {
   clearTaskStatus,
   currentConsentChallenge,
+  declarationKey,
+  inputRetiresTaskStatus,
   projectTaskStatus,
   readTaskStatus as taskStatusView,
   TaskStatusError,
@@ -5019,6 +5021,12 @@ function telegramTopicName(session: Pick<SessionView, "id" | "agent" | "state" |
   const titleLimit = TELEGRAM_TOPIC_NAME_MAX - emoji.length - 1 - suffix.length;
   if (titleLimit < 1) return truncate(`${emoji} ${title}${suffix}`, TELEGRAM_TOPIC_NAME_MAX);
   return `${emoji} ${truncate(title, titleLimit)}${suffix}`;
+}
+
+/** A person sent the text. `keepDialog`: it retires a question but never cancels a native dialog. */
+export interface SendOrigin {
+  human: true;
+  keepDialog?: true;
 }
 
 export class SessionService {
@@ -10920,7 +10928,14 @@ export class SessionService {
                 ? BARE_DECLARATION_EDGE
                 : DETECTED_INPUT_EDGE
               : `${attention}:${view.request?.id ?? ""}`;
-        const dispatch = async (): Promise<void> => {
+        // A declared question notifies once per declaration, across working gaps and restarts.
+        const declaration =
+          attention === "needs_input" &&
+          launchHoldAt === undefined &&
+          view.stateSource === "task_status"
+            ? declarationKey(classified.session)
+            : undefined;
+        const dispatch = async (): Promise<boolean> => {
           batch.attention.set(view.id, edge);
           if (edge === DETECTED_INPUT_EDGE) batch.detectedInputs.set(view.id, null);
           else if (view.request?.kind === "menu" && launchHoldAt === undefined) {
@@ -10929,12 +10944,20 @@ export class SessionService {
           const holdAlreadyAlerted =
             launchHoldAt !== undefined && this.launchHoldAlerted.get(view.id) === launchHoldAt;
           if (launchHoldAt !== undefined) this.launchHoldAlerted.set(view.id, launchHoldAt);
-          if (!baseline && this.attentionStates.get(view.id) !== edge && !holdAlreadyAlerted) {
+          if (
+            !baseline &&
+            this.attentionStates.get(view.id) !== edge &&
+            !holdAlreadyAlerted &&
+            (declaration === undefined || session.notifiedDeclaration !== declaration)
+          ) {
             await this.notifyAttention(view, attention);
-          } else if (view.request?.kind === "question") {
+            return declaration !== undefined;
+          }
+          if (view.request?.kind === "question") {
             // A question missed during restart posts once through its marker.
             await this.postTelegramQuestion(view.id, view);
           }
+          return false;
         };
         if (view.request?.kind === "menu") {
           // The workspace still owns an observation slot, but transcript I/O
@@ -10949,7 +10972,11 @@ export class SessionService {
             await dispatch();
           };
         }
-        await dispatch();
+        const notified = await dispatch();
+        // The write takes the lifecycle lock, so it runs after the shared gate.
+        return notified && declaration !== undefined
+          ? () => this.recordNotifiedDeclaration(view.id, declaration)
+          : undefined;
       };
       const pollSession = async (
         record: SessionRecord,
@@ -12307,6 +12334,24 @@ export class SessionService {
     return request
       ? question?.id === request.id && question.answers.length === request.current
       : question === undefined && isDeepStrictEqual(current.taskStatus, observed.taskStatus);
+  }
+
+  /** Persists that a declaration's attention went out, only while that declaration is still current. */
+  private async recordNotifiedDeclaration(sessionId: string, key: string): Promise<void> {
+    try {
+      await this.withWorkspaceLifecycleLocks(sessionId, async () => {
+        const latest = readSession(this.config.dataDir, sessionId);
+        if (!latest || declarationKey(latest) !== key) return;
+        writeSession(this.config.dataDir, { ...latest, notifiedDeclaration: key });
+      });
+    } catch (error) {
+      // The notification already went out: worst case it repeats after a later working gap.
+      this.logEvent("session.attention.declaration_record_failed", {
+        level: "warn",
+        sessionId,
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
 
   private async notifyAttention(
@@ -23548,7 +23593,7 @@ export class SessionService {
   async sendFromRequest(
     sessionId: string,
     request: SendMessageRequest,
-    options?: { human: true },
+    options?: SendOrigin,
   ): Promise<SessionView | ColdPromptReceipt> {
     const target = readSession(this.config.dataDir, sessionId);
     if (request.wakeIfStopped === true) {
@@ -23666,6 +23711,7 @@ export class SessionService {
       undefined,
       undefined,
       true,
+      true,
     );
     if (writing) writing.promoted = true;
     this.ensureDeliveryRunner(sessionId);
@@ -23675,14 +23721,15 @@ export class SessionService {
   /**
    * `human` marks a CLI or web send with no agent caller: on a live Codex MCP
    * permission dialog it cancels the dialog and types the text directly,
-   * bypassing the queue so held automatic messages stay held.
+   * bypassing the queue so held automatic messages stay held. `keepDialog` keeps
+   * the human origin (question retirement) without that override.
    */
   async send(
     sessionId: string,
     request: SendMessageRequest,
-    options?: { human: true },
+    options?: SendOrigin,
   ): Promise<SessionView> {
-    if (options?.human && request.queue !== false) {
+    if (options?.human && !options.keepDialog && request.queue !== false) {
       const session = readSession(this.config.dataDir, sessionId);
       if (session) this.assertQueueConsent(session);
       if (
@@ -23696,16 +23743,19 @@ export class SessionService {
             { ...request, queue: false, interrupt: false },
             undefined,
             true,
+            true,
           )
         ).view;
       }
     }
     const appended =
-      request.queue !== false ? this.appendBehindTypingDelivery(sessionId, request) : null;
+      request.queue !== false
+        ? this.appendBehindTypingDelivery(sessionId, request, options?.human)
+        : null;
     if (appended) {
       return this.enrich(appended);
     }
-    const sent = await this.sendWithAttempt(sessionId, request);
+    const sent = await this.sendWithAttempt(sessionId, request, undefined, false, options?.human);
     // The typed marker also covers an attempt that wrote before registration.
     const { view, paneWrite } = {
       view: sent.view,
@@ -23727,6 +23777,7 @@ export class SessionService {
   private appendBehindTypingDelivery(
     sessionId: string,
     request: SendMessageRequest,
+    human?: true,
   ): SessionRecord | null {
     if (!this.queueDeliveryInFlight.has(sessionId) && !this.queuedDeliveryTyped.has(sessionId)) {
       return null;
@@ -23741,7 +23792,15 @@ export class SessionService {
     ) {
       return null;
     }
-    return this.appendQueuedMessage(session, this.stageQueuedMessage(session, request), true);
+    return this.appendQueuedMessage(
+      session,
+      this.stageQueuedMessage(session, request),
+      true,
+      undefined,
+      undefined,
+      false,
+      human,
+    );
   }
 
   // `attempt` is the queued message's own detached delivery attempt, null
@@ -23751,6 +23810,7 @@ export class SessionService {
     request: SendMessageRequest,
     wakeClaim?: ScheduledWakeClaim,
     queuedNativeOverride = false,
+    human?: true,
   ): Promise<{ view: SessionView; attempt: Promise<boolean> | null }> {
     const interruptRequestedAt =
       request.queue === false && request.interrupt === true ? Date.now() : undefined;
@@ -23774,6 +23834,7 @@ export class SessionService {
         ...(request.forceQuota === true ? { forceQuota: true } : {}),
         entryPoint: "send",
         hasAttachments: (request.attachments?.length ?? 0) > 0,
+        ...(human ? { human } : {}),
         ...(queuedNativeOverride
           ? {
               allowDelivery: () => {
@@ -23810,9 +23871,17 @@ export class SessionService {
         ? await this.withWorkspaceLifecycleLocks(sessionId, async () => {
             const current = readSession(this.config.dataDir, sessionId);
             if (!current) throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
-            return this.appendQueuedMessage(current, staged, true, wakeClaim);
+            return this.appendQueuedMessage(
+              current,
+              staged,
+              true,
+              wakeClaim,
+              undefined,
+              false,
+              human,
+            );
           })
-        : this.appendQueuedMessage(session, staged, true);
+        : this.appendQueuedMessage(session, staged, true, undefined, undefined, false, human);
       return { view: await this.enrich(queued), attempt: null };
     }
     if (session.queuedMessages?.coldInput) {
@@ -23823,6 +23892,9 @@ export class SessionService {
         this.stageQueuedMessage(session, request),
         session.queuedMessages.awaitingPrompt,
         wakeClaim,
+        undefined,
+        false,
+        human,
       );
       this.ensureDeliveryRunner(sessionId);
       return { view: await this.enrich(queued), attempt: null };
@@ -23861,6 +23933,9 @@ export class SessionService {
           sendState !== "waiting" ||
           submitPending(latest),
         wakeClaim,
+        undefined,
+        false,
+        human,
       );
     });
     const attempt =
@@ -24054,6 +24129,7 @@ export class SessionService {
     wakeClaim?: ScheduledWakeClaim,
     completedQuestion?: QuestionRequest,
     coldInput = false,
+    human?: true,
   ): SessionRecord {
     const latest = readSession(this.config.dataDir, base.id) ?? base;
     this.assertQueueConsent(latest);
@@ -24137,18 +24213,22 @@ export class SessionService {
       wakeClaim.stage = "accepted";
       return record;
     }
+    const retires =
+      completedBinding !== undefined || inputRetiresTaskStatus(latest, human === true);
+    const retained = {
+      ...retainFinalQuestionSubmit(completedBinding ? latest : acceptedBase, latest),
+      taskStatusRevision: latest.taskStatusRevision ?? 0,
+    };
     const queuedMessage =
-      completedBinding || todoResumeWake ? message : withRetiredAnswers(latest, message);
+      completedBinding || todoResumeWake || !retires
+        ? message
+        : withRetiredAnswers(latest, message);
     const wakeBindings = nextQueue.queuedMessages?.todoResumeWakes;
     let record = withQueuedMessages(
       {
-        ...clearTaskStatus(
-          {
-            ...retainFinalQuestionSubmit(completedBinding ? latest : acceptedBase, latest),
-            taskStatusRevision: latest.taskStatusRevision ?? 0,
-          },
-          true,
-        ),
+        ...(retires
+          ? clearTaskStatus(retained, true)
+          : { ...retained, ...(latest.taskStatus ? { taskStatus: latest.taskStatus } : {}) }),
         ...(completedBinding
           ? { finalQuestionAnswers: [...(latest.finalQuestionAnswers ?? []), completedBinding] }
           : {}),
@@ -24580,7 +24660,7 @@ export class SessionService {
       sessionId,
       requestId: settled.requestId,
     });
-    await this.send(sessionId, { message: settled.message });
+    await this.send(sessionId, { message: settled.message }, { human: true, keepDialog: true });
     // Publication calls GitHub: the answerer's ack never waits on it.
     if (answer.kind === "consent_decision") void this.reconcileConsentBestEffort(sessionId);
   }
@@ -24658,6 +24738,8 @@ export class SessionService {
       allowDelivery?: () => boolean;
       observeDelivery?: (stage: "input-started" | "accepted") => void;
       dismissNativePrompt?: true;
+      /** A person sent this text: it retires a pending question. Absent means automated. */
+      human?: true;
     },
   ): Promise<SessionView> {
     const session = readSession(this.config.dataDir, sessionId);
@@ -24677,6 +24759,7 @@ export class SessionService {
       ...(options?.sensitive ? { sensitive: true as const } : {}),
       ...(options?.allowDelivery ? { allowDelivery: options.allowDelivery } : {}),
       ...(options?.observeDelivery ? { observeDelivery: options.observeDelivery } : {}),
+      ...(options?.human ? { human: true as const } : {}),
       entryPoint: "deliver",
     });
   }
@@ -25155,6 +25238,7 @@ export class SessionService {
       beforeInput?: () => (() => void) | undefined;
       observeDelivery?: (stage: "input-started" | "accepted") => void;
       wakeClaim?: ScheduledWakeClaim;
+      human?: true;
     },
   ): Promise<{
     record: SessionRecord | null;
@@ -25198,7 +25282,15 @@ export class SessionService {
           if (options?.allowDelivery?.() === false) {
             throw new Error(`Session ${sessionId} changed during message delivery`);
           }
-          const queued = this.appendQueuedMessage(current, message, true, options?.wakeClaim);
+          const queued = this.appendQueuedMessage(
+            current,
+            message,
+            true,
+            options?.wakeClaim,
+            undefined,
+            false,
+            options?.human,
+          );
           options?.observeDelivery?.("accepted");
           this.scheduleDeliveryRunner(sessionId);
           return queued;
@@ -25277,7 +25369,13 @@ export class SessionService {
           const state = this.queuedDeliveryState(await this.classifySessionRecord(current));
           if (options.allowDelivery?.() === false) return false;
           if (state === "waiting") return false;
-          await this.queueAheadOfBusyTurn(current, message, state, options.observeDelivery);
+          await this.queueAheadOfBusyTurn(
+            current,
+            message,
+            state,
+            options.observeDelivery,
+            options.human,
+          );
           return true;
         });
         if (queuedAhead)
@@ -25461,8 +25559,9 @@ export class SessionService {
         });
       // The delivered text carries the answers of the request it retires: read
       // here, checked unchanged under the lock at retire.
+      const human = options?.human === true;
       const answersAtPrepare =
-        finalAnswer || todoResumeWake
+        finalAnswer || todoResumeWake || !inputRetiresTaskStatus(prepared.session, human)
           ? undefined
           : retiredAnswersBlock(taskStatusView(prepared.session).request);
       const typedMessage = answersAtPrepare ? `${answersAtPrepare}\n\n${message}` : message;
@@ -25484,6 +25583,12 @@ export class SessionService {
           return true;
         }
         if (taskRevisionRetired) return true;
+        if (!inputRetiresTaskStatus(current, human)) {
+          // The question stays; the input was already counted when it was queued.
+          beforeRetire?.();
+          taskRevisionRetired = true;
+          return true;
+        }
         if (retiredAnswersBlock(taskStatusView(current).request) !== answersAtPrepare) return false;
         const retired = clearTaskStatus(current, true);
         const rollback = beforeRetire?.();
@@ -25995,18 +26100,20 @@ export class SessionService {
     message: string,
     state: SessionState,
     observeDelivery?: (stage: "input-started" | "accepted") => void,
+    human?: true,
   ): Promise<SessionView> {
     const latest = readSession(this.config.dataDir, readySession.id) ?? readySession;
     const finalAnswer = assertFinalQuestionAnswerOwner(latest, message);
     const queue = withoutQueuedTodoResumeWakes(latest, message);
+    const retires = !finalAnswer && inputRetiresTaskStatus(latest, human === true);
     const record = withQueuedMessages(
       {
-        ...(finalAnswer ? queue : clearTaskStatus(queue, true)),
+        ...(retires ? clearTaskStatus(queue, true) : queue),
         status: "running",
         updatedAt: nowIso(),
       },
       [
-        finalAnswer ? message : withRetiredAnswers(latest, message),
+        finalAnswer || !retires ? message : withRetiredAnswers(latest, message),
         ...removeFirstOccurrence(queuedMessages(queue), message),
       ],
       true,
@@ -26043,6 +26150,7 @@ export class SessionService {
       observeDelivery?: (stage: "input-started" | "accepted") => void;
       wakeClaim?: ScheduledWakeClaim;
       forceQuota?: boolean;
+      human?: true;
     },
   ): Promise<SessionView> {
     // send and flush are user-driven: short ack pacing. deliver() (triggers)
@@ -26089,6 +26197,7 @@ export class SessionService {
           ...(options.beforeInput ? { beforeInput: options.beforeInput } : {}),
           ...(options.observeDelivery ? { observeDelivery: options.observeDelivery } : {}),
           ...(options.wakeClaim ? { wakeClaim: options.wakeClaim } : {}),
+          ...(options.human ? { human: true as const } : {}),
         },
       );
       const persisted = result.record ?? readSession(this.config.dataDir, sessionId);
@@ -27348,11 +27457,13 @@ export class SessionService {
         questions && request.interfaceManifest === undefined
           ? { id: randomUUID(), askedAt: nowIso(), questions, answers: [] }
           : undefined;
+      const written = { taskStatusWriteSeq: (session.taskStatusWriteSeq ?? 0) + 1 };
       const record =
         request.state === "clear"
-          ? clearTaskStatus(session)
+          ? { ...clearTaskStatus(session), ...written }
           : {
               ...session,
+              ...written,
               taskStatus: {
                 state: request.state,
                 revision: request.revision,
@@ -36317,11 +36428,12 @@ export class SessionService {
       toState: SessionState;
       source: StateSource;
     },
+    declaration: string | undefined,
   ): void {
     if (this.stateSubscriptionDispatchDepth > 0) {
       return;
     }
-    void this.dispatchStateSubscriptions(targetSession, transition).catch((error) => {
+    void this.dispatchStateSubscriptions(targetSession, transition, declaration).catch((error) => {
       const message = error instanceof Error ? error.message : String(error);
       this.logEvent("session.subscription.dispatch_failed", {
         level: "warn",
@@ -36344,6 +36456,8 @@ export class SessionService {
       toState: SessionState;
       source: StateSource;
     },
+    /** declarationKey of the target's declaration at the transition, never re-read at dispatch. */
+    declaration: string | undefined,
   ): Promise<void> {
     this.stateSubscriptionDispatchDepth += 1;
     try {
@@ -36363,7 +36477,8 @@ export class SessionService {
           (subscription) =>
             subscription.targetSessionId === targetSession.id &&
             subscription.states.includes(transition.toState) &&
-            subscription.lastDeliveredTransitionId !== transitionId,
+            subscription.lastDeliveredTransitionId !== transitionId &&
+            (declaration === undefined || subscription.lastDeliveredDeclaration !== declaration),
         );
         for (const subscription of deliverable) {
           try {
@@ -36385,6 +36500,7 @@ export class SessionService {
                 ? {
                     ...entry,
                     lastDeliveredTransitionId: transitionId,
+                    ...(declaration !== undefined ? { lastDeliveredDeclaration: declaration } : {}),
                     lastDeliveredAt: deliveredAt,
                   }
                 : entry,
@@ -36524,6 +36640,11 @@ export class SessionService {
     const lastEntry = history[history.length - 1];
     if (history.length === 0 || lastEntry?.state !== state) {
       const transitionAt = new Date().toISOString();
+      // One needs_input ping per declaration: the key binds to what this observation saw.
+      const declaration =
+        state === "needs_input" && stateSource === "task_status"
+          ? declarationKey(session)
+          : undefined;
       history.push({ state, at: transitionAt, source: stateSource });
       if (history.length > STATE_HISTORY_LIMIT) {
         history.splice(0, history.length - STATE_HISTORY_LIMIT);
@@ -36540,12 +36661,16 @@ export class SessionService {
           },
           historySourcePath,
         );
-        this.scheduleStateSubscriptionDispatch(session, {
-          at: transitionAt,
-          fromState: lastEntry.state,
-          toState: state,
-          source: stateSource,
-        });
+        this.scheduleStateSubscriptionDispatch(
+          session,
+          {
+            at: transitionAt,
+            fromState: lastEntry.state,
+            toState: state,
+            source: stateSource,
+          },
+          declaration,
+        );
       }
     }
     return history;
@@ -38771,6 +38896,8 @@ export class SessionService {
       claudeStatusOwner: _claudeStatusOwner,
       taskStatus: _taskStatus,
       taskStatusRevision: _taskStatusRevision,
+      notifiedDeclaration: _notifiedDeclaration,
+      taskStatusWriteSeq: _taskStatusWriteSeq,
       triggerBirthKey: _triggerBirthKey,
       triggerBirthRequest: _triggerBirthRequest,
       handoffIdempotency: _handoffIdempotency,
@@ -39457,6 +39584,8 @@ export class SessionService {
       claudeStatusOwner: _claudeStatusOwner,
       taskStatus: _taskStatus,
       taskStatusRevision: _taskStatusRevision,
+      notifiedDeclaration: _notifiedDeclaration,
+      taskStatusWriteSeq: _taskStatusWriteSeq,
       triggerBirthKey: _triggerBirthKey,
       triggerBirthRequest: _triggerBirthRequest,
       handoffIdempotency: _handoffIdempotency,
