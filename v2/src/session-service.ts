@@ -24254,7 +24254,7 @@ export class SessionService {
           !generationMatches ||
           !lifecycleMatches ||
           !ownsTyped ||
-          latest.submitUnconfirmedAt !== typed?.typedAt
+          latest.submitUnconfirmedAt !== typed.typedAt
         )
           return null;
         const { submitUnconfirmedAt: _confirmed, ...confirmed } = withoutTyped;
@@ -24715,12 +24715,14 @@ export class SessionService {
         written: boolean;
         acknowledged: boolean;
         retainedAfterWrite: boolean;
+        wakeDiscarded: boolean;
         attempt?: ColdQueuedInput["attempt"];
       } = {
         typed: null,
         written: false,
         acknowledged: false,
         retainedAfterWrite: false,
+        wakeDiscarded: false,
       };
       const promoted = () => this.ordinaryQueueWrites.get(sessionId)?.promoted === true;
       const allowAck = () => !promoted() && options?.allowDelivery?.() !== false;
@@ -24749,7 +24751,6 @@ export class SessionService {
         });
       let recovered: SubmitAckTimeoutError | null = null;
       let interrupted = false;
-      let wakeDiscarded = false;
       try {
         const submission = await this.beginAgentMessage(prepared.session, typedMessage, {
           interrupt,
@@ -24924,7 +24925,7 @@ export class SessionService {
               if (!latest || !this.lifecycleStateMatches(latest, prepared.stamp)) return false;
               if (todoResumeWake) {
                 if (!this.keepQueuedTodoResumeWake(latest, message)) {
-                  wakeDiscarded = true;
+                  pane.wakeDiscarded = true;
                   return false;
                 }
                 if (
@@ -24976,7 +24977,10 @@ export class SessionService {
         if (intent.kind === "queued-drain" && !coldQueue && (!finalAnswer || pane.acknowledged))
           this.queuedDeliveryAckedAt.set(sessionId, Date.now());
       } catch (error) {
-        if (wakeDiscarded || (todoResumeWake && pane.typed && isRecoveredSubmitAckTimeout(error)))
+        if (
+          pane.wakeDiscarded ||
+          (todoResumeWake && pane.typed && isRecoveredSubmitAckTimeout(error))
+        )
           return { record: null, recovered: null };
         if (intent.kind === "queued-drain" && error instanceof PendingQueueConsentError) {
           return { record: null, recovered: null };
