@@ -3217,7 +3217,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   const phoneAction =
     "relative h-8 min-w-11 justify-center border px-2 after:absolute after:inset-x-0 after:-inset-y-[7px]";
   const messageActions = (
-    <div className={cn("flex flex-wrap items-center justify-end", phone ? "ml-auto" : "gap-2")}>
+    <div className={cn("flex flex-nowrap items-center justify-end", !phone && "gap-2")}>
       <SlashSuggestions
         buttonClassName={phone ? `${FOCUS_RING_CLASS} size-11 border-0` : undefined}
         endpoint={session ? `/api/sessions/${encodeURIComponent(sessionId)}/slash-commands` : null}
@@ -3237,7 +3237,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
         onClick={() => void doSend({ queue: true })}
         className={cn(
           FOCUS_RING_CLASS,
-          "inline-flex items-center gap-2 border-[var(--color-border-strong)] py-1.5 font-bold uppercase text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)] disabled:opacity-50",
+          "inline-flex items-center gap-2 whitespace-nowrap border-[var(--color-border-strong)] py-1.5 font-bold uppercase text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)] disabled:opacity-50",
           phone ? phoneAction : "border px-3",
         )}
       >
@@ -3251,7 +3251,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
         onClick={() => void doSend({ queue: false, interrupt: true })}
         className={cn(
           FOCUS_RING_CLASS,
-          "inline-flex items-center gap-2 bg-[var(--color-accent)] py-1.5 font-bold uppercase text-[var(--color-text-inverse)] transition hover:bg-[var(--color-accent-hover)] disabled:opacity-50",
+          "inline-flex items-center gap-2 whitespace-nowrap bg-[var(--color-accent)] py-1.5 font-bold uppercase text-[var(--color-text-inverse)] transition hover:bg-[var(--color-accent-hover)] disabled:opacity-50",
           phone ? cn(phoneAction, "ml-1.5 border-[var(--color-accent)]") : "px-3",
         )}
       >
