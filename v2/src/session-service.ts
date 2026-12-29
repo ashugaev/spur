@@ -5222,6 +5222,7 @@ export class SessionService {
   private detachedOrphanScanUnavailable = false;
   // "<sessionId>:<kind>" owner failures already logged by the periodic sweep.
   private readonly detachedOrphanLogged = new Set<string>();
+  private readonly telegramTopicCreatesInFlight = new Set<string>();
   private telegramTopicGcRunning = false;
   private telegramTopicGcClaimAt: number | null = null;
   private backgroundLoopsStarted = false;
@@ -13108,6 +13109,11 @@ export class SessionService {
 
   private async syncTelegramTopicName(sessionId: string, titleChanged: boolean): Promise<void> {
     try {
+      if (
+        !this.telegramTopicCreatesInFlight.has(sessionId) &&
+        !this.resolveTelegramNotice(sessionId)
+      )
+        return;
       // Join any in-flight topic creation before checking the published target.
       await this.withWorkspaceLifecycleLocks(sessionId, async () => {
         const session = readSession(this.config.dataDir, sessionId);
@@ -22923,6 +22929,7 @@ export class SessionService {
     if (allocation.handoffSourceId)
       writeTelegramHandoffAllocation(this.config.dataDir, allocation.handoffSourceId, allocation);
     let topicId: number;
+    this.telegramTopicCreatesInFlight.add(sessionId);
     try {
       topicId = await createTelegramTopic(creationSource, chatId, name);
     } catch (error) {
@@ -22936,6 +22943,8 @@ export class SessionService {
       throw new InvalidSourceReplyInputError(
         "Telegram allocation outcome unknown; reconcile retained attempt before retry",
       );
+    } finally {
+      this.telegramTopicCreatesInFlight.delete(sessionId);
     }
     const allocated: TelegramTopicAllocation = {
       ...allocation,

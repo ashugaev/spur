@@ -15854,7 +15854,7 @@ describe("SessionService", () => {
   });
 
   describe("issue #907 pane-first delivery transaction", () => {
-    it.each(["slot update", "no edit", "replacement pane"] as const)(
+    it.each(["slot update", "no edit", "replacement pane", "stale Telegram allocation"] as const)(
       "commits from fresh owner metadata after generation lookup: %s (issue #907 AC4)",
       async (scenario) => {
         mockClaudeJsonlState("waiting");
@@ -15870,6 +15870,23 @@ describe("SessionService", () => {
         createAgentSubmitAckBindingMock.mockResolvedValue({ scan: vi.fn() });
         lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: process.pid });
         const service = await createDisposedSessionService({ realPaneGeneration: true });
+        if (scenario === "stale Telegram allocation") {
+          const metadata = sessionMetadataModule();
+          const allocation = {
+            sessionId: "api-1",
+            attemptId: "interrupted-create",
+            phase: "creating",
+            route: {
+              projectId: "api",
+              sourceId: "retired-forum",
+              chatId: -1001,
+              credentialHash: "0".repeat(64),
+              provenance: "default",
+            },
+          } as const;
+          metadata.writeTelegramAllocation(TEST_DATA_DIR, allocation);
+          expect(metadata.readTelegramAllocation(TEST_DATA_DIR, "api-1")).toEqual(allocation);
+        }
         const { readWorkspaceState } = await loadWorkspaceStoreModule();
         const internals = sessionServiceInternals(service);
         let acknowledged = false;
