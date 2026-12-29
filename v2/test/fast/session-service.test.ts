@@ -673,7 +673,11 @@ describe("SessionService", () => {
         const { service } = await setup();
         try {
           await service.writeTaskStatus("api-1", { state, revision: 0, agentLaunchId: "launch-a" });
-          await service.send("api-1", { message: "continue this task", queue: false });
+          await service.send(
+            "api-1",
+            { message: "continue this task", queue: false },
+            { human: true },
+          );
           expect(sendMessageToTmuxMock.mock.calls.map((call) => call[1])).toEqual([
             "continue this task",
           ]);
@@ -931,12 +935,14 @@ describe("SessionService", () => {
           { kind: "queued-drain", message: "task B" },
           { recoverOnLiveAckTimeout: true },
         );
+        // A drained entry was counted at enqueue: it never retires the question.
         const tokenB = (await service.readTaskStatus("api-1")).revision;
-        expect(tokenB).toBe(4);
+        expect(tokenB).toBe(tokenA);
+        expect(await service.readTaskStatus("api-1")).toMatchObject({ state: "needs_input" });
         await expect(
           service.writeTaskStatus("api-1", {
             state: "completed",
-            revision: tokenA,
+            revision: tokenA - 1,
             agentLaunchId: "launch-a",
           }),
         ).rejects.toMatchObject({ code: "stale_task_status" });
@@ -8804,6 +8810,160 @@ describe("SessionService", () => {
       expect.any(Object),
     );
     service.dispose();
+  });
+
+  describe("needs_input subscriptions per declaration", () => {
+    const ask = {
+      state: "needs_input" as const,
+      revision: 0,
+      agentLaunchId: "launch-a",
+      questions: [{ question: "Deploy now?", options: [], images: [] as string[] }],
+    };
+    const subscription = (id: string, targetSessionId: string, states: SessionState[]) => ({
+      id,
+      targetSessionId,
+      states,
+      message: "ping",
+      createdAt: "2026-03-18T10:00:00.000Z",
+      updatedAt: "2026-03-18T10:00:00.000Z",
+    });
+    let store = new Map<string, SessionRecord>();
+    // A ping is typed into a ready pane or held in the busy subscriber's queue.
+    const pings = (): string[] =>
+      [
+        ...sendMessageToTmuxMock.mock.calls.map(([, text]) => String(text)),
+        ...[...store.values()].flatMap((record) => record.queuedMessages?.messages ?? []),
+      ].filter((text) => text.endsWith("ping"));
+    const needsInputPings = () => pings().filter((text) => text.includes("-> needs_input"));
+
+    // Drives each target working -> waiting so a declared question re-enters needs_input.
+    async function reenter(service: Awaited<ReturnType<typeof createDisposedSessionService>>) {
+      for (const id of ["watched-1", "watched-2"]) {
+        mockClaudeJsonlState("working");
+        await service.get(id).catch(() => undefined);
+        await service.get(id).catch(() => undefined);
+      }
+      vi.setSystemTime(Date.now() + 60_000);
+      mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 30_000 });
+      for (const id of ["watched-1", "watched-2"]) {
+        await service.get(id).catch(() => undefined);
+        await service.get(id).catch(() => undefined);
+      }
+      await vi.advanceTimersByTimeAsync(500);
+    }
+
+    async function setup(states: SessionState[]) {
+      const sessions = createSessionStore();
+      store = sessions;
+      sessions.set(
+        "watched-1",
+        runningSession({ id: "watched-1", tmuxSession: "watched-1", agentLaunchId: "launch-a" }),
+      );
+      sessions.set(
+        "sub-1",
+        runningSession({
+          id: "sub-1",
+          agent: "codex",
+          tmuxSession: "sub-1",
+          stateSubscriptions: [subscription("s1", "watched-1", states)],
+        }),
+      );
+      mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 30_000 });
+      const service = await createDisposedSessionService();
+      await service.writeTaskStatus("watched-1", ask);
+      await service.get("watched-1");
+      return { sessions, service };
+    }
+
+    it.each<[SessionState[]]>([[["needs_input"]], [["needs_input", "working"]]])(
+      "pings a needs_input subscriber once per declaration across automated messages (%s)",
+      async (states) => {
+        const { service } = await setup([...states]);
+        for (let round = 0; round < 3; round += 1) {
+          await service.send("watched-1", { message: `automated ${round}`, queue: false });
+          await reenter(service);
+        }
+        expect(needsInputPings()).toHaveLength(1);
+        if (states.includes("working")) {
+          expect(pings()).toHaveLength(needsInputPings().length + 3);
+        }
+        const { revision } = await service.readTaskStatus("watched-1");
+        vi.setSystemTime(Date.now() + 1_000);
+        await service.writeTaskStatus("watched-1", {
+          ...ask,
+          revision,
+          questions: [{ question: "Another?", options: [], images: [] }],
+        });
+        await reenter(service);
+        expect(needsInputPings()).toHaveLength(2);
+        service.dispose();
+      },
+    );
+
+    it("a question replaced while the transition is logged keeps its own ping", async () => {
+      const { service } = await setup(["needs_input"]);
+      const internals = service as unknown as {
+        logStateTransition(...args: unknown[]): Promise<void>;
+      };
+      const log = internals.logStateTransition.bind(service);
+      let replaced = false;
+      vi.spyOn(internals, "logStateTransition").mockImplementation(async (...args) => {
+        const transition = args[1] as { toState: SessionState };
+        if (transition.toState === "needs_input" && !replaced) {
+          replaced = true;
+          const { revision } = await service.readTaskStatus("watched-1");
+          await service.writeTaskStatus("watched-1", {
+            ...ask,
+            revision,
+            questions: [{ question: "Replacement?", options: [], images: [] }],
+          });
+        }
+        return log(...args);
+      });
+      await reenter(service);
+      expect(replaced).toBe(true);
+      expect(needsInputPings()).toHaveLength(1);
+      await reenter(service);
+      expect(needsInputPings()).toHaveLength(2);
+      service.dispose();
+    });
+
+    it("subscription declaration dedup survives restart", async () => {
+      const { service } = await setup(["needs_input"]);
+      await reenter(service);
+      expect(pings()).toHaveLength(1);
+      service.dispose();
+      const restarted = await createDisposedSessionService();
+      await reenter(restarted);
+      expect(pings()).toHaveLength(1);
+      restarted.dispose();
+    });
+
+    it("mutual needs_input subscriptions do not ping-pong", async () => {
+      const sessions = createSessionStore();
+      store = sessions;
+      for (const [id, other] of [
+        ["watched-1", "watched-2"],
+        ["watched-2", "watched-1"],
+      ] as const) {
+        sessions.set(
+          id,
+          runningSession({
+            id,
+            tmuxSession: id,
+            agentLaunchId: "launch-a",
+            stateSubscriptions: [subscription(`s-${id}`, other, ["needs_input"])],
+          }),
+        );
+      }
+      mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 30_000 });
+      const service = await createDisposedSessionService();
+      await service.writeTaskStatus("watched-1", ask);
+      await service.writeTaskStatus("watched-2", ask);
+      for (let round = 0; round < 5; round += 1) await reenter(service);
+      expect(pings()).toHaveLength(2);
+      service.dispose();
+    });
   });
 
   it("logs a spawn_failed warning and keeps the session running when a spawn-time subscription target does not exist", async () => {
