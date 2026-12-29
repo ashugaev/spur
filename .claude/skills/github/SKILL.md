@@ -95,7 +95,7 @@ AFTER PUSH
   Spur triggers bring next step: `github:ci_failed`, `github:changes_requested`, `github:comment`, `github:approved`, `github:merge_conflict`, `github:out_of_date`, `github:merged`.
   Non-Board PR: auto-merge merges once gates pass.
   Board PR: worker merges per references/agent-protocol.md SP BOARD on Board handoff; required checks pending at that read: hold merge, end turn.
-  Allow one-shot status read; merge gate CI check is one read on trigger.
+  One-shot status read on trigger only, never loop.
 
 ISSUE REPORTING, for a problem outside the current request
 
