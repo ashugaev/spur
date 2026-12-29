@@ -56,7 +56,7 @@ if sys.argv[1:2] == ["--append-version"]:
     sys.exit(0)
 
 
-def worker_addressed(nodes, prefixes, workers, head, base, resolved):
+def worker_addressed(nodes, prefixes, workers, head, base, resolved, *, historical=False):
     addressed = False
     worker_seen = False
     legacy = True
@@ -76,7 +76,8 @@ def worker_addressed(nodes, prefixes, workers, head, base, resolved):
             worker_seen = True
             if body.startswith(MARKER_PREFIX):
                 addressed = False
-                if (record and record["kind"] == "addressed" and record.group("head", "base") == (head, base)
+                if (record and record["kind"] == "addressed"
+                        and (historical and resolved or record.group("head", "base") == (head, base))
                         and record["root"] == root_id and record["prior"] == str(prior["databaseId"])):
                     binding = record.group("version", "scope", "digest")
                     addressed = binding == ("2", "thread", prefix) or (
@@ -211,7 +212,7 @@ for thread_id, thread in threads.items():
         reason = "NO REPLY"
     elif must_resolve and not resolved:
         reason = "NOT RESOLVED"
-    elif spur and not worker_addressed(nodes, prefixes, workers, *revision[:2], resolved):
+    elif spur and not worker_addressed(nodes, prefixes, workers, *revision[:2], resolved, historical=True):
         reason = "RECONCILE LATER COMMENT"
     else:
         continue

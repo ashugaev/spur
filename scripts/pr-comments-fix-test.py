@@ -210,20 +210,51 @@ exit "$SEEN_EXIT"
         final = [page(*comments, inquiry, receipt, **resolved)]
         self.assertEqual(self.invoke(final, "verify-replies", "maintainer").returncode, 0)
 
-    def test_addressed_marker_does_not_cover_other_revision_thread_or_comment_version(self):
+    def test_addressed_marker_does_not_cover_other_thread_or_comment_version(self):
         prior = comment(4, "reviewer", "Still broken.", True)
         worker = disposition(5, "maintainer", SPUR, DELEGATED, prior)
         self.assertEqual(self.invoke([page(SPUR, DELEGATED, prior, worker, resolved=True)],
                                      "verify-replies", "maintainer").returncode, 0)
         for changed in (
-            page(SPUR, DELEGATED, prior, worker, resolved=True, head="c" * 40),
-            page(SPUR, DELEGATED, prior, worker, resolved=True, base="d" * 40),
             page(comment(8, "reviewer", "Unrelated finding."), DELEGATED, prior, worker, resolved=True),
             page(SPUR, DELEGATED, comment(4, "reviewer", "Edited objection."), worker, resolved=True),
             page(SPUR, DELEGATED, prior, comment(6, "reviewer", "New objection."), worker, resolved=True),
             page(SPUR, DELEGATED, prior, comment(5, "bystander", worker["body"]), resolved=True),
         ):
+            changed["data"]["repository"]["pullRequest"].update(headRefOid="c" * 40, baseRefOid="d" * 40)
             self.assertNotEqual(self.invoke([changed], "verify-replies", "maintainer").returncode, 0)
+
+    def test_historical_resolved_disposition_survives_revision_advance_only_in_readiness(self):
+        updated_head, updated_base = "c" * 40, "d" * 40
+        body_digest = hashlib.sha256(HUMAN["body"].encode()).hexdigest()
+        v1 = comment(2, "maintainer",
+                     f"<!-- spur-review-disposition-v1 addressed head={HEAD} base={BASE} "
+                     f"root=1 prior=1 prior-body={body_digest} -->\n\nAddressed.")
+        v2 = disposition(2, "maintainer", HUMAN)
+        for reply in (v1, v2):
+            for revision in (dict(head=updated_head), dict(base=updated_base),
+                             dict(head=updated_head, base=updated_base)):
+                advanced = [page(HUMAN, reply, resolved=True, **revision)]
+                check = self.invoke(advanced, "verify-replies", "maintainer")
+                self.assertEqual(check.returncode, 0, check.stderr)
+                self.assertFalse(self.writes.exists())
+            for resolved in (True, False):
+                advanced = [page(HUMAN, reply, resolved=resolved, head=updated_head, base=updated_base)]
+                result = self.invoke(advanced, "resolve-thread", "T1", version(HUMAN, reply),
+                                     updated_head, updated_base, "maintainer")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(self.writes.exists())
+            open_thread = [page(HUMAN, reply, head=updated_head, base=updated_base)]
+            self.assertNotEqual(self.invoke(open_thread, "verify-replies", "maintainer").returncode, 0)
+            for history in (
+                (HUMAN, reply, comment(3, "human", "It still fails.")),
+                (HUMAN, reply, disposition(3, "maintainer", HUMAN, reply, kind="discussion",
+                                           head=updated_head, base=updated_base)),
+                (dict(HUMAN, body="Edited concern."), reply),
+            ):
+                changed = [page(*history, resolved=True, head=updated_head, base=updated_base)]
+                self.assertNotEqual(self.invoke(changed, "verify-replies", "maintainer").returncode, 0)
+                self.assertFalse(self.writes.exists())
 
     def test_discussion_after_addressed_reply_requires_new_disposition_or_verification(self):
         answered = disposition(2, "maintainer", SPUR)
