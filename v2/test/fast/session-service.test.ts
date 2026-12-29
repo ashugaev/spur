@@ -34964,16 +34964,30 @@ describe("SessionService", () => {
       "runtime error during sidecar startup",
       "incomplete sidecar launch",
       "legacy incomplete sidecar launch",
+      "stopped with an incomplete sidecar",
+      "failed retry of an incomplete sidecar",
+      "failed retry of an incomplete sidecar dependency",
       "restart",
       "shutdown during absent runtime receipt",
     ] as const)("fences Codex argv startup recovery against %s", async (overlap) => {
+      const dependencyRetry = overlap === "failed retry of an incomplete sidecar dependency";
+      const failedSidecarRetry =
+        overlap === "failed retry of an incomplete sidecar" || dependencyRetry;
       const incompleteSidecarLaunch =
-        overlap === "incomplete sidecar launch" || overlap === "legacy incomplete sidecar launch";
+        overlap === "incomplete sidecar launch" ||
+        overlap === "legacy incomplete sidecar launch" ||
+        overlap === "stopped with an incomplete sidecar" ||
+        failedSidecarRetry;
       const config = durableConfig();
       config.projects.api.path = process.cwd();
       config.projects.api.worktree = false;
       if (incompleteSidecarLaunch || overlap === "runtime error during sidecar startup") {
-        config.projects.api.sidecars = { dev: { command: "fixture-sidecar", autoStart: true } };
+        config.projects.api.sidecars = {
+          dev: { command: "fixture-sidecar", autoStart: !dependencyRetry },
+          ...(dependencyRetry
+            ? { app: { command: "fixture-app", autoStart: true, dependsOn: ["dev"] } }
+            : {}),
+        };
         getSidecarTmuxPresenceMock.mockResolvedValue({ present: true, unresponsive: false });
       }
       setRecoveryMemory(20_000_000_000);
@@ -35171,11 +35185,31 @@ describe("SessionService", () => {
         if (overlap === "legacy incomplete sidecar launch")
           ready.error = 'Sidecar "dev" has an incomplete launch; stop the sidecar before retrying';
         sessions.set(accepted.id, ready);
+        if (overlap === "stopped with an incomplete sidecar") {
+          lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: null });
+          captureAgentProcessesForLaunchMock.mockResolvedValue({
+            status: "ok",
+            complete: true,
+            processes: [],
+          });
+        } else if (failedSidecarRetry) {
+          getSidecarTmuxPresenceMock.mockResolvedValue({ present: false, unresponsive: false });
+          createTmuxSidecarSessionMock.mockRejectedValueOnce(new Error("synthetic sidecar exit"));
+        }
         service.dispose();
         service = new SessionService("/tmp/spur.yaml", "2026-03-18T14:35:02.000Z", {
           deferBackgroundLoops: true,
         });
         await (service as unknown as DurableService).recoverDurableSpawns();
+        if (overlap === "stopped with an incomplete sidecar") {
+          expect(sessions.get(accepted.id)?.status).toBe("stopped");
+        } else if (failedSidecarRetry) {
+          expect(sessions.get(accepted.id)?.spawnIntent?.submission.state).toBe("confirmed");
+          expect(sessions.get(accepted.id)?.error).toEqual(ready.error);
+          expect(createTmuxSidecarSessionMock).toHaveBeenCalledTimes(1);
+          getSidecarTmuxPresenceMock.mockResolvedValue({ present: true, unresponsive: false });
+          await (service as unknown as DurableService).recoverDurableSpawns();
+        }
         expect(sessions.get(accepted.id)?.spawnIntent).toBeUndefined();
         expect(sessions.get(accepted.id)?.error).toBeUndefined();
       } else if (preserveRuntimeError) {

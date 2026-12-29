@@ -2406,19 +2406,21 @@ function startupRecoveryMessage(
   return `${startupRecoveryDiagnostics[reason]} for ${sessionId}`;
 }
 
-function hasStartupSidecarHold(record: SessionRecord): boolean {
+function startupSidecarHold(record: SessionRecord): string | undefined {
   const { error, errorSource, id } = record;
-  if (errorSource !== "other" || error === undefined) return false;
-  if (error.startsWith(startupSidecarRecoveryPrefix(id))) return true;
+  if (errorSource !== "other" || error === undefined) return undefined;
+  const prefix = startupSidecarRecoveryPrefix(id);
+  const tagged = error.startsWith(prefix);
   // Older confirmed checkpoints persisted the raw incomplete-launch exception.
+  if (!tagged && record.spawnIntent?.submission.state !== "confirmed") return undefined;
+  const message = tagged ? error.slice(prefix.length) : error;
   return (
-    record.spawnIntent?.submission.state === "confirmed" &&
-    (/^Sidecar "[^\r\n]+" (?:has an incomplete launch; stop the sidecar before retrying|launch ownership changed; retry after the current launch finishes)$/.test(
-      error,
-    ) ||
-      /^Sidecar [^\r\n]+ (?:pane|tmux) state is unreadable \(tmux did not answer\); retry shortly$/.test(
-        error,
-      ))
+    /^Sidecar "([^\r\n]+)" (?:has an incomplete launch; stop the sidecar before retrying|launch ownership changed; retry after the current launch finishes)$/.exec(
+      message,
+    )?.[1] ??
+    /^Sidecar ([^\r\n]+) (?:pane|tmux) state is unreadable \(tmux did not answer\); retry shortly$/.exec(
+      message,
+    )?.[1]
   );
 }
 
@@ -15711,6 +15713,7 @@ export class SessionService {
     clearPort?: number;
     skipNames?: ReadonlySet<string>;
     onStarted: (name: string, sidecar: ProjectConfig["sidecars"][string]) => void;
+    onReady?: (name: string) => void;
     operation?: RestoreOperationContext;
   }): Promise<SessionRecord> {
     args.operation?.assertActive();
@@ -15760,6 +15763,7 @@ export class SessionService {
         ...(clearPort !== undefined ? { clearPort } : {}),
         onStarted: () => args.onStarted(sidecarName, sidecar),
       });
+      args.onReady?.(sidecarName);
       if (owner.id === currentSession.id) {
         currentSession = updated;
       }
@@ -16890,6 +16894,7 @@ export class SessionService {
     project: ProjectConfig,
     skipNames?: ReadonlySet<string>,
     operation?: RestoreOperationContext,
+    onReady?: (name: string) => void,
   ): Promise<SessionRecord> {
     let updatedRecord = session;
     for (const [name, sidecar] of Object.entries(resolveSessionSidecars(session, project))) {
@@ -16904,6 +16909,7 @@ export class SessionService {
           sidecarDepth,
           ...(operation ? { operation } : {}),
           ...(skipNames ? { skipNames } : {}),
+          ...(onReady ? { onReady } : {}),
           onStarted: (startedName, startedSidecar) => {
             this.logEvent("session.sidecar.started", {
               level: "info",
@@ -21333,7 +21339,7 @@ export class SessionService {
       if (!sameStartupCheckpoint(current, recovery)) return;
       if (
         hasIndependentStartupError(current) &&
-        (!hasStartupSidecarHold(current) ||
+        (startupSidecarHold(current) === undefined ||
           !reason.startsWith(startupSidecarRecoveryPrefix(sessionId)))
       )
         return;
@@ -21593,7 +21599,11 @@ export class SessionService {
               current = latest;
             }
             const stopped: SessionRecord = { ...current, status: "stopped", updatedAt: nowIso() };
-            if (!fenceStartupReceipt || !hasIndependentStartupError(current)) {
+            if (
+              !fenceStartupReceipt ||
+              !hasIndependentStartupError(current) ||
+              startupSidecarHold(current) !== undefined
+            ) {
               delete stopped.error;
               delete stopped.errorSource;
             }
@@ -21747,8 +21757,16 @@ export class SessionService {
       launched = this.carrySpawnQueue(launched);
       writeSession(this.config.dataDir, launched);
       const project = this.getProject(launched.project);
+      const recoverySidecar = fenceStartupReceipt ? startupSidecarHold(latest) : undefined;
+      const readySidecars = new Set<string>();
       try {
-        launched = await this.startAutoStartSidecars(launched, project);
+        launched = await this.startAutoStartSidecars(
+          launched,
+          project,
+          undefined,
+          undefined,
+          recoverySidecar === undefined ? undefined : (name) => readySidecars.add(name),
+        );
       } catch (error) {
         if (!fenceStartupReceipt || !(error instanceof SidecarLaunchIncompleteError)) throw error;
         this.holdDurableSpawn(
@@ -21758,6 +21776,7 @@ export class SessionService {
         );
         return;
       }
+      if (recoverySidecar !== undefined && !readySidecars.has(recoverySidecar)) return;
       if (fenceStartupReceipt) {
         const current = this.readCurrentStartupCheckpoint(confirmed);
         if (!current) return;
@@ -21766,7 +21785,8 @@ export class SessionService {
       launched = this.applyRequestedStateSubscriptions(launched, intent.request.subscriptions);
       if (
         fenceStartupReceipt &&
-        (!hasIndependentStartupError(launched) || hasStartupSidecarHold(launched))
+        (!hasIndependentStartupError(launched) ||
+          (recoverySidecar !== undefined && startupSidecarHold(launched) === recoverySidecar))
       ) {
         const { error: _error, errorSource: _source, ...settled } = launched;
         launched = settled;
