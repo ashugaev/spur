@@ -16,6 +16,12 @@ import {
 import type { AgentModel, AgentModelsResponse } from "@/lib/types";
 
 const FAVORITES_STORAGE_KEY = "spur:model-favorites";
+const EMPTY_MODELS: AgentModel[] = [];
+
+type ModelCatalogResult = { agent: AgentName } & (
+  | { kind: "ready"; catalog: AgentModelsResponse }
+  | { kind: "error"; message: string }
+);
 
 export interface ModelCatalogState {
   agent: AgentName;
@@ -63,40 +69,33 @@ function favoriteKey(agent: AgentName, id: string): string {
   return `${agent}:${id}`;
 }
 
-export function ModelSelect({
+export function useModelSelect({
   agent,
   value,
   onChange,
   spawnDefaults,
   carry,
   onResolvedChange,
-  ariaLabel = "Model",
   onCatalogChange,
-}: ModelSelectProps) {
-  const [catalog, setCatalog] = useState<AgentModelsResponse | null>(null);
-  const [catalogAgent, setCatalogAgent] = useState<AgentName | null>(null);
+}: ModelSelectProps, query: string, lastUsedModel?: string) {
+  const [catalogResult, setCatalogResult] = useState<ModelCatalogResult | null>(null);
   const catalogCallback = useRef(onCatalogChange);
   catalogCallback.current = onCatalogChange;
-  const [open, setOpen] = useState(false);
-  const [models, setModels] = useState<AgentModel[]>([]);
-  // Starts true: the mount effect below always kicks off a fetch for the
-  // current agent, so the pre-effect render must not read as settled.
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [query, setQuery] = useState("");
   const favorites = useFavorites(FAVORITES_STORAGE_KEY);
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
   const onResolvedChangeRef = useRef(onResolvedChange);
   onResolvedChangeRef.current = onResolvedChange;
+  const current = catalogResult?.agent === agent ? catalogResult : null;
+  const loading = current === null;
+  const catalog = current?.kind === "ready" ? current.catalog : null;
+  const error = current?.kind === "error" ? current.message : null;
+  const models = catalog?.models ?? EMPTY_MODELS;
+  const currentModel = models.find((model) => model.id === value);
 
   useEffect(() => {
     let cancelled = false;
-    setLoading(true);
-    setCatalog(null);
-    setCatalogAgent(null);
-    setModels([]);
-    setError(null);
+    setCatalogResult(null);
     // Backstop above the server-side 8s spurRequest timeout (packages/web/
     // src/app/api/models/route.ts): that bound should always resolve this
     // first, but a client-side ceiling means a stalled request settles into
@@ -111,24 +110,18 @@ export function ModelSelect({
         if (!response.ok || !("models" in payload)) {
           const message =
             "error" in payload && payload.error ? payload.error : "Failed to load models";
-          setError(message);
-          setModels([]);
+          setCatalogResult({ agent, kind: "error", message });
           return;
         }
-        setModels(payload.models);
-        setCatalog(payload);
-        setCatalogAgent(agent);
+        setCatalogResult({ agent, kind: "ready", catalog: payload });
       })
       .catch((err: unknown) => {
         if (cancelled) return;
-        setError(err instanceof Error ? err.message : "Failed to load models");
-        setModels([]);
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setLoading(false);
-          setCatalogAgent(agent);
-        }
+        setCatalogResult({
+          agent,
+          kind: "error",
+          message: err instanceof Error ? err.message : "Failed to load models",
+        });
       });
     return () => {
       cancelled = true;
@@ -139,22 +132,19 @@ export function ModelSelect({
     catalogCallback.current?.({
       agent,
       model: value,
-      modelLabel: catalog?.models.find((model) => model.id === value)?.label,
-      loading: loading || catalogAgent !== agent || (value === null && models.length > 0),
+      modelLabel: currentModel?.label,
+      loading: loading || (value === null && models.length > 0),
       error: error ?? catalog?.reasoningError ?? null,
-      levels:
-        value === null
-          ? catalog?.defaultReasoningEfforts
-          : catalog?.models.find((model) => model.id === value)?.reasoningEfforts,
+      levels: value === null ? catalog?.defaultReasoningEfforts : currentModel?.reasoningEfforts,
     });
-  }, [agent, value, loading, error, catalog, catalogAgent, models]);
+  }, [agent, value, loading, error, catalog, currentModel, models.length]);
 
   // If the current selection is not part of the freshly loaded list, drop it.
   useEffect(() => {
-    if (value !== null && !loading && models.length > 0 && !models.some((m) => m.id === value)) {
+    if (value !== null && models.length > 0 && !currentModel) {
       onChangeRef.current(null);
     }
-  }, [models, loading, value]);
+  }, [currentModel, models.length, value]);
 
   const isFavorite = (model: AgentModel) => favorites.has(favoriteKey(agent, model.id));
 
@@ -190,7 +180,7 @@ export function ModelSelect({
   // reset above re-enters this by nulling a stale selection, and a resolved
   // id can never be re-nulled by this effect, so the two never loop.
   useEffect(() => {
-    if (value !== null || loading || spawnDefaults.loading) return;
+    if (value !== null || !settled) return;
     const favoriteIds = new Set(
       models.filter((model) => favorites.has(favoriteKey(agent, model.id))).map((m) => m.id),
     );
@@ -198,20 +188,20 @@ export function ModelSelect({
       agent,
       models,
       favoriteIds,
-      carry,
+      carry: carry ?? (lastUsedModel ? { agent, model: lastUsedModel } : null),
       projectDefaultModelId: spawnDefaults.model,
     });
     if (resolved !== null) onChangeRef.current(resolved);
   }, [
     value,
-    loading,
-    spawnDefaults.loading,
+    settled,
     spawnDefaults.model,
     models,
     favorites.keys,
     agent,
     carry?.agent,
     carry?.model,
+    lastUsedModel,
   ]);
 
   const orderedModels = useMemo(() => {
@@ -226,24 +216,40 @@ export function ModelSelect({
     return [...favoriteModels, ...rest];
   }, [models, query, favorites.keys, agent]);
 
-  const { containerRef, buttonRef, menuRef, menuStyle } = useAnchoredMenu({
-    open,
-    onClose: () => setOpen(false),
-    contentDeps: [loading, error, orderedModels],
-  });
-
   // null while unresolved: the button renders a motion-only Skeleton for
   // that case instead of a visible wait-text label like "Resolving…". A
   // settled error reads distinctly from a settled-but-genuinely-empty
   // catalog — both leave `value` null, but they are not the same fact.
   const selectedLabel =
     value !== null
-      ? (models.find((m) => m.id === value)?.label ?? value)
+      ? (currentModel?.label ?? value)
       : settled
         ? error !== null
           ? "Model list unavailable"
           : "No models"
         : null;
+
+  return {
+    selectedLabel,
+    loading,
+    error,
+    orderedModels,
+    isFavorite,
+    toggleFavorite: (model: AgentModel) => favorites.toggle(favoriteKey(agent, model.id)),
+  };
+}
+
+export function ModelSelect({ ariaLabel = "Model", ...props }: ModelSelectProps) {
+  const { onChange, value } = props;
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const { loading, error, orderedModels, selectedLabel, isFavorite, toggleFavorite } =
+    useModelSelect(props, query);
+  const { containerRef, buttonRef, menuRef, menuStyle } = useAnchoredMenu({
+    open,
+    onClose: () => setOpen(false),
+    contentDeps: [loading, error, orderedModels],
+  });
 
   return (
     <div className="relative" ref={containerRef}>
@@ -316,7 +322,7 @@ export function ModelSelect({
                       )}
                       onClick={(event) => {
                         event.stopPropagation();
-                        favorites.toggle(favoriteKey(agent, model.id));
+                        toggleFavorite(model);
                       }}
                       title={`${favorite ? "Remove favorite" : "Add favorite"} ${model.label}`}
                       type="button"

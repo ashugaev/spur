@@ -1,0 +1,261 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { useState } from "react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { SpawnModalMode } from "@/components/SpawnModal";
+import { SpawnModelMenu } from "@/components/SpawnModelMenu";
+import type { AgentName } from "@/lib/agents";
+import type { ReasoningIntent } from "@/lib/reasoning-effort";
+import type { AgentModelsResponse, AuthAccountSummary, AuthAccountsResponse } from "@/lib/types";
+
+const MODELS: AgentModelsResponse = {
+  models: [
+    { id: "steady", label: "Steady", reasoningEfforts: ["high", "low"] },
+    { id: "fast", label: "Fast", reasoningEfforts: ["low"] },
+    { id: "plain", label: "Plain", reasoningEfforts: [] },
+    { id: "project", label: "Project model", reasoningEfforts: [] },
+  ],
+};
+
+function account(id: string, fields: Partial<AuthAccountSummary> = {}): AuthAccountSummary {
+  return {
+    id,
+    provider: "claude",
+    displayName: `${id}@example.test`,
+    identity: { email: `${id}@example.test` },
+    authenticated: true,
+    status: "ready",
+    limited: false,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    ...fields,
+  };
+}
+
+const ACCOUNTS: AuthAccountsResponse = {
+  pools: {
+    claude: { defaultAccountId: "home", defaultGeneration: 1, autoRotate: true },
+    codex: { defaultAccountId: null, defaultGeneration: 1, autoRotate: false },
+  },
+  accounts: [
+    account("home", { quota: { leftPercent: 62, resetsAt: null, windows: [], fetchedAt: "2026-01-01T00:00:00.000Z" } }),
+    account("work", { quota: { leftPercent: 0, resetsAt: null, windows: [], fetchedAt: "2026-01-01T00:00:00.000Z" } }),
+    account("signed-out", { authenticated: false, status: "sign_in_required" }),
+    account("anonymous", { identity: undefined, authenticated: false, status: "sign_in_required" }),
+    account("codex", { provider: "codex", credential: "api_key", displayName: "API key ····a91f" }),
+  ],
+};
+
+function mockCatalog({ accounts, models = MODELS }: { accounts?: Promise<Response>; models?: AgentModelsResponse } = {}) {
+  const fetch = vi.fn(async (url: string) => {
+    if (url.startsWith("/api/models?")) return Response.json(models);
+    if (url === "/api/auth-accounts") return accounts ?? Response.json(ACCOUNTS);
+    return new Response(null, { status: 404 });
+  });
+  vi.stubGlobal("fetch", fetch);
+  return fetch;
+}
+
+function renderMenu({
+  initialAgent = "claude",
+  initialAccount = null,
+  initialReasoning = { kind: "default-new" },
+  variant = "spawn",
+  lastUsedModel,
+}: {
+  initialAgent?: AgentName;
+  initialAccount?: string | null;
+  initialReasoning?: ReasoningIntent;
+  variant?: "spawn" | "respawn";
+  lastUsedModel?: string;
+} = {}) {
+  function Composer() {
+    const [open, setOpen] = useState(false);
+    const [agent, setAgent] = useState(initialAgent);
+    const [auth, setAuth] = useState(initialAccount);
+    const [model, setModel] = useState<string | null>(null);
+    const [reasoning, setReasoning] = useState<ReasoningIntent>(initialReasoning);
+    const [valid, setValid] = useState(false);
+    const modelField = {
+      carry: variant === "respawn" ? { agent: initialAgent, model: "steady" } : null,
+      lastUsedModel,
+      onChange: setModel,
+      onResolvedChange: setValid,
+      onReasoningChange: setReasoning,
+      reasoningIntent: reasoning,
+      spawnDefaults: { model: "project", worktree: false, loading: false, error: null },
+      value: model,
+    };
+    const mode: SpawnModalMode = variant === "respawn" ? { kind: "respawn", model: modelField } : {
+      kind: "spawn",
+      model: modelField,
+      auth: { value: auth, onChange: setAuth },
+      project: { value: "project", onChange: vi.fn(), options: [] },
+      branch: { value: "main", onChange: vi.fn() },
+      workspaceMode: { value: "shared", onChange: vi.fn() },
+      planMode: { value: false, onChange: vi.fn() },
+      selfDestruct: { value: false, onChange: vi.fn() },
+      steps: { items: [], onUpdate: vi.fn(), onAdd: vi.fn(), onRemove: vi.fn() },
+    };
+    return (
+      <>
+        <SpawnModelMenu
+          agent={agent}
+          agentAriaLabel="Spawn agent"
+          mode={mode}
+          onAgentChange={(next) => {
+            setAgent(next);
+            setModel(null);
+            setReasoning({ kind: "default-new" });
+            setAuth(null);
+          }}
+          onOpenChange={setOpen}
+          open={open}
+          submitting={false}
+        />
+        <button disabled={!valid} type="button">Spawn</button>
+        <output aria-label="Selected account">{auth ?? "Auto"}</output>
+        <output aria-label="Reasoning intent">{reasoning.kind}</output>
+      </>
+    );
+  }
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(<QueryClientProvider client={client}><Composer /></QueryClientProvider>);
+}
+
+function openModelMenu() {
+  fireEvent.click(screen.getByRole("button", { name: "Spawn agent" }));
+  return within(screen.getByRole("dialog", { name: "Agent, account and model" }));
+}
+
+function expandAccounts(menu: ReturnType<typeof within>) {
+  fireEvent.click(menu.getByRole("button", { name: "Agent and account" }));
+}
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  window.localStorage.clear();
+});
+
+describe("SpawnModelMenu", () => {
+  it("resolves the project’s last-used model while closed and filters a favorites-first list", async () => {
+    mockCatalog();
+    window.localStorage.setItem("spur:model-favorites", JSON.stringify(["claude:fast"]));
+    renderMenu({ lastUsedModel: "steady" });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Spawn" })).toBeEnabled());
+    expect(screen.getByRole("button", { name: "Spawn agent" })).toHaveTextContent("Steady");
+
+    const menu = openModelMenu();
+    expect(menu.getAllByRole("menuitemradio")[0]).toHaveTextContent("Fast");
+    expect(menu.getByRole("menuitemradio", { name: "Steady Last used" })).toBeChecked();
+    expect(menu.getByRole("menuitemradio", { name: "Project model Default" })).toBeInTheDocument();
+    fireEvent.change(menu.getByRole("searchbox"), { target: { value: "plain" } });
+    expect(menu.getAllByRole("menuitemradio")).toHaveLength(1);
+    expect(menu.getByRole("radio", { name: "high" })).toBeInTheDocument();
+    fireEvent.click(menu.getByRole("menuitemcheckbox", { name: "Add favorite Plain" }));
+    expect(menu.getByRole("menuitemcheckbox", { name: "Remove favorite Plain" })).toBeChecked();
+    expect(menu.getByRole("menuitemradio", { name: "Plain" })).not.toBeChecked();
+  });
+
+  it("keeps the menu open, quietly corrects unsupported reasoning and permits spawning", async () => {
+    mockCatalog();
+    renderMenu({ lastUsedModel: "steady" });
+    const menu = openModelMenu();
+    fireEvent.click(await menu.findByRole("radio", { name: "high" }));
+    expect(screen.getByLabelText("Reasoning intent")).toHaveTextContent("explicit");
+    fireEvent.click(menu.getByRole("menuitemradio", { name: "Fast" }));
+    await waitFor(() => expect(menu.getByRole("radio", { name: "Default" })).toBeChecked());
+    expect(menu.getByText("High not offered by Fast, using Default")).toBeInTheDocument();
+    expect(menu.queryByRole("radio", { name: "high" })).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Spawn" })).toBeEnabled());
+    fireEvent.click(menu.getByRole("menuitemradio", { name: "Plain" }));
+    expect(await menu.findByText("No reasoning levels")).toBeInTheDocument();
+  });
+
+  it("shows quota left, disables signed-out accounts and distinguishes pinning from Auto", async () => {
+    mockCatalog();
+    renderMenu();
+    const menu = openModelMenu();
+    expect(await menu.findByText("home@example.test")).toBeInTheDocument();
+    expect(menu.getByLabelText("62% left")).toBeInTheDocument();
+    expandAccounts(menu);
+    const home = menu.getByRole("menuitemradio", { name: /home@example.test Default/ });
+    const work = menu.getByRole("menuitemradio", { name: /work@example.test/ });
+    expect(home).toBeChecked();
+    expect(within(work).getByLabelText("0% left")).toBeInTheDocument();
+    expect(menu.getByRole("menuitemradio", { name: /signed-out@example.test Signed out/ })).toBeDisabled();
+    expect(menu.queryByText("anonymous@example.test")).not.toBeInTheDocument();
+    home.focus();
+    fireEvent.keyDown(home, { key: "ArrowDown" });
+    expect(menu.getByRole("menuitemradio", { name: /home@example.test Pin account/ })).toHaveFocus();
+    fireEvent.click(work);
+    expect(screen.getByLabelText("Selected account")).toHaveTextContent("work");
+    expect(menu.getByRole("button", { name: "Agent and account" })).toHaveFocus();
+    expandAccounts(menu);
+    fireEvent.click(menu.getByRole("menuitemradio", { name: /home@example.test Pin account/ }));
+    expect(screen.getByLabelText("Selected account")).toHaveTextContent("home");
+    expandAccounts(menu);
+    fireEvent.click(menu.getByRole("menuitemradio", { name: /home@example.test Default/ }));
+    expect(screen.getByLabelText("Selected account")).toHaveTextContent("Auto");
+    expandAccounts(menu);
+    fireEvent.click(menu.getByRole("menuitemradio", { name: /API key/ }));
+    expect(screen.getByLabelText("Selected account")).toHaveTextContent("codex");
+    expect(await menu.findByRole("menuitemradio", { name: "Project model Default", checked: true })).toBeInTheDocument();
+    expandAccounts(menu);
+    fireEvent.click(menu.getByRole("menuitemradio", { name: "Cursor No accounts" }));
+    expect(screen.getByLabelText("Selected account")).toHaveTextContent("Auto");
+  });
+
+  it("clears an account pin after account discovery fails and leaves model validity independent", async () => {
+    let fail: ((result: Response) => void) | undefined;
+    const accounts = new Promise<Response>((resolve) => { fail = resolve; });
+    mockCatalog({ accounts });
+    renderMenu({ initialAccount: "work" });
+    const menu = openModelMenu();
+    expect(menu.getByRole("status", { name: "Loading accounts" })).toBeInTheDocument();
+    fail?.(Response.json({ error: "down" }, { status: 502 }));
+    expect(await menu.findByText("Accounts unavailable")).toBeInTheDocument();
+    expect(screen.getByLabelText("Selected account")).toHaveTextContent("Auto");
+    expect(screen.getByRole("button", { name: "Spawn" })).toBeEnabled();
+  });
+
+  it("keeps a valid carried Respawn model without offering account pins", async () => {
+    const fetch = mockCatalog();
+    window.localStorage.setItem("spur:model-favorites", JSON.stringify(["claude:fast"]));
+    renderMenu({ variant: "respawn", initialReasoning: { kind: "carried", level: "high" } });
+    const menu = openModelMenu();
+    expect(await menu.findByRole("menuitemradio", { name: "Steady Last used", checked: true })).toBeInTheDocument();
+    expect(await menu.findByRole("radio", { name: "high", checked: true })).toBeInTheDocument();
+    expandAccounts(menu);
+    expect(menu.getByRole("menuitemradio", { name: "Claude Default" })).toBeChecked();
+    expect(fetch.mock.calls.every(([url]) => url !== "/api/auth-accounts")).toBe(true);
+  });
+
+  it("does not load accounts for an accountless provider while the menu is closed", async () => {
+    const fetch = mockCatalog({ models: { models: [] } });
+    renderMenu({ initialAgent: "opencode" });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Spawn" })).toBeEnabled());
+    expect(fetch.mock.calls.every(([url]) => url !== "/api/auth-accounts")).toBe(true);
+    const menu = openModelMenu();
+    expect(menu.getByText("No models")).toBeInTheDocument();
+    expect(menu.getByText("Pick a model first")).toBeInTheDocument();
+  });
+
+  it("uses a phone sheet and returns focus to the model trigger on dismissal", async () => {
+    vi.stubGlobal("matchMedia", vi.fn(() => ({
+      matches: true,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    })));
+    mockCatalog();
+    renderMenu();
+    const menu = openModelMenu();
+    const close = menu.getByRole("button", { name: "Close agent, account and model" });
+    expect(close).toHaveFocus();
+    expect(await menu.findByRole("menuitemradio", { name: "Project model Default", checked: true })).toBeInTheDocument();
+    fireEvent.click(close);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Spawn agent" })).toHaveFocus();
+  });
+});
