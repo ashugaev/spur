@@ -52,7 +52,7 @@ PROCESS
        - Design (before architect, visible UI only): save proposed UI screenshot to artifacts; ask in session chat, declare request per agent-protocol.md. Reuse matching approval; missing approval stops dependent implementation.
        - Docs: same change as the surface; never stale or missing.
        - UI feedback: hand off request batch and prior published evidence per .agents/skills/github/references/pr-evidence.md ITERATIONS.
-       - Close-out: mandatory after any code change, never without an open PR.
+       - Close-out: mandatory after any code change, never without an open PR; enable auto-merge once .agents/skills/github/references/agent-protocol.md MERGE AUTHORITY conditions hold, ask operator for pending gates.
   4  Gate retry loop: run reviewer/tester/fix cycles while in-scope defects remain. `CHANGES_REQUESTED`/`FAIL` -> `developer` fixes -> same gate reruns. `SPEC_CHANGES_REQUESTED`/`SPEC_REJECTED` -> `architect` fixes, never `developer` -> `spec-critic` reruns. No verdict at all — subagent died, returned empty, no parsable verdict — is never a pass: rerun the same gate, no fix cycle first. Downstream gates run only when their input changed. Stop only for true external blocker, user cancellation, or new out-of-scope work requiring user decision; name blocker in Missing.
      Reviewer before close-out: local gate, publication NOT REQUIRED. Live review: dispatch trusted external contract path/digest and scoped receipt/network capability before PR reads. Publication BLOCKED: report external prerequisite, never retry as code failure or count as GitHub approval.
      Own designated live reviewers for own PR; local implementation gates stay local. Reconcile structured native state/current H, receipts, live jobs and pending recovery; preserve original UNKNOWN resolver and reuse active reviewing work.
@@ -70,7 +70,7 @@ RULES
   - Run only named test files for changed modules/direct callers, plus required named checks from AGENTS.md ALWAYS-ON RULES, locally; GitHub CI owns full suites, package/repo build, typecheck, lint and e2e. Enforce for workers, reviewers and testers.
   - Require isolated-sidecar manual/browser proof only for actual runtime/UI-flow changes, limited to affected flows/providers; use static checks for prompt/docs/tooling changes.
   - Block release without required changed-flow proof and required green CI on final revision; owner alone reads CI at authorized merge gate.
-  - Reviewers/workers never inspect, query or wait for CI; owner never polls CI. Consume completion notifications.
+  - Reviewers/workers never inspect, query or wait for CI; owner never polls CI. After github close-out and `self-verify`, end turn per github AFTER PUSH; Spur triggers and completion notifications bring next step.
 
 CONTEXT HANDOFF
 
