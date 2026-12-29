@@ -26,7 +26,6 @@ query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
         nodes {
           id
           isResolved
-          resolvedBy { login }
           comments(first: 100) {
             totalCount
             nodes {

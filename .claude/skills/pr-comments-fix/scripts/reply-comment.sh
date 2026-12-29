@@ -14,11 +14,16 @@ fi
 context=$(bash "$dir/fetch-comments.sh" "$mode" "$root" "$2" "$3" "$4")
 endpoint=$(jq -er '"repos/\(.repository)/pulls/\(.pr)/comments"' <<< "$context")
 thread=$(jq -er '.thread' <<< "$context")
-if ! receipt=$(gh api "$endpoint/$root/replies" -f body="$5"); then
+marker=$(jq -r '.disposition // empty' <<< "$context")
+body="$5"
+if [[ -n "$marker" ]]; then
+    body="$marker"$'\n\n'"$body"
+fi
+if ! receipt=$(gh api "$endpoint/$root/replies" -f body="$body"); then
     echo "Reply not confirmed. Read the thread before another write." >&2
     exit 1
 fi
-if ! reply=$(jq -er --arg root "$root" --arg body "$5" '
+if ! reply=$(jq -er --arg root "$root" --arg body "$body" '
     select((.in_reply_to_id | tostring) == $root and .body == $body and (.id | type) == "number")
     | [.id, (.user.login | strings | select(length > 0))] | select(length == 2) | @tsv
 ' <<< "$receipt"); then

@@ -1,5 +1,6 @@
 """Exercise the worker scripts with offline GitHub responses."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -35,12 +36,22 @@ VERIFIED = comment(3, "reviewer", f"Verified in {HEAD[:7]}.", True)
 DELEGATED = comment(2, "maintainer", f"Fixed in {HEAD}.")
 
 
+def disposition(number, actor, prior, kind="addressed", head=HEAD, base=BASE, root=1):
+    digest = hashlib.sha256(prior["body"].encode("utf-8")).hexdigest()
+    marker = (
+        f"<!-- spur-review-disposition-v1 {kind} head={head} base={base} "
+        f"root={root} prior={prior['databaseId']} prior-body={digest} -->"
+    )
+    return comment(number, actor, f"{marker}\n\nWorker response.")
+
+
 class Threads(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.directory = Path(temp.name)
         self.writes = self.directory / "writes"
+        self.posted = self.directory / "posted"
         gh = self.directory / "gh"
         gh.write_text("""#!/bin/bash
 case "$1 $2" in
@@ -52,16 +63,24 @@ case "$1 $2" in
         echo "$MUTATION"
     else
         [[ "$*" == *--paginate* && "$*" == *--slurp* ]] || exit 2
+      pages="$PAGES"
       if grep -qx mutation "$WRITES" 2>/dev/null; then
-        echo "$AFTER_RESOLUTION"
+        pages="$AFTER_RESOLUTION"
       elif grep -qx reply "$WRITES" 2>/dev/null; then
-        echo "$AFTER_REPLY"
+        pages="$AFTER_REPLY"
+      fi
+      if grep -qx reply "$WRITES" 2>/dev/null; then
+        jq --rawfile body "$POSTED" --arg id "$REPLY_ID" '
+          .[].data.repository.pullRequest.reviewThreads.nodes[].comments.nodes[]
+          |= (if (.databaseId | tostring) == $id then .body = $body else . end)
+        ' <<< "$pages"
       else
-        echo "$PAGES"
+        echo "$pages"
       fi
     fi ;;
   'api repos/ashugaev/spur/pulls/7/comments/1/replies')
     echo reply >> "$WRITES"
+    printf '%s' "${4#body=}" > "$POSTED"
     jq --arg body "${4#body=}" '.body = $body' <<< "$REPLY" ;;
   *) exit 3 ;;
 esac
@@ -79,8 +98,10 @@ exit "$SEEN_EXIT"
         spur.chmod(0o700)
 
     def invoke(self, pages, script="verify-replies", *args, resolved_id="T1",
-               after_reply=None, after_resolution=None, readback=True, reply_root=1, seen_exit=None):
+               after_reply=None, after_resolution=None, readback=True, reply_root=1, reply_id=2,
+               seen_exit=None):
         self.writes.unlink(missing_ok=True)
+        self.posted.unlink(missing_ok=True)
         replied = pages if after_reply is None else after_reply
         observed = json.loads(json.dumps(replied if after_resolution is None else after_resolution))
         for item in observed:
@@ -88,11 +109,11 @@ exit "$SEEN_EXIT"
                 if thread["id"] == resolved_id and readback:
                     thread["isResolved"] = True
         result = dict(data=dict(resolveReviewThread=dict(thread=dict(id=resolved_id, isResolved=True))))
-        reply = dict(id=2, in_reply_to_id=reply_root, user=dict(login="maintainer"))
+        reply = dict(id=reply_id, in_reply_to_id=reply_root, user=dict(login="maintainer"))
         env = dict(os.environ, PATH=f"{self.directory}:{os.environ['PATH']}", SPUR_PROJECT="",
                    PAGES=json.dumps(pages), MUTATION=json.dumps(result), WRITES=str(self.writes),
                    REPLY=json.dumps(reply), AFTER_REPLY=json.dumps(replied),
-                   AFTER_RESOLUTION=json.dumps(observed))
+                   AFTER_RESOLUTION=json.dumps(observed), POSTED=str(self.posted), REPLY_ID=str(reply_id))
         if seen_exit is not None:
             env.update(SPUR_PROJECT="spur-shepherd", SPUR_SESSION_TOOL_DIR=str(self.directory),
                        SEEN_EXIT=str(seen_exit))
@@ -122,24 +143,77 @@ exit "$SEEN_EXIT"
         self.assertFalse(self.writes.exists())
 
     def test_closed_thread_has_worker_reply_even_when_other_comment_is_latest(self):
-        thanks = comment(9, "reviewer", "Thanks, fixed.", True)
-        closed = [page(SPUR, DELEGATED, thanks, resolved=True, resolved_by="reviewer")]
-        self.assertNotEqual(self.invoke(closed).returncode, 0)
-        self.assertEqual(self.invoke(closed, "verify-replies", "maintainer").returncode, 0)
-        third_party = [page(
-            SPUR, DELEGATED, comment(6, "second-reviewer", "Still broken."), thanks,
-            resolved=True, resolved_by="reviewer",
-        )]
-        self.assertNotEqual(self.invoke(third_party, "verify-replies", "maintainer").returncode, 0)
-        worker_closed = [page(SPUR, DELEGATED, thanks, resolved=True, resolved_by="maintainer")]
-        self.assertNotEqual(self.invoke(worker_closed, "verify-replies", "maintainer").returncode, 0)
+        legacy = [page(SPUR, DELEGATED, resolved=True, resolved_by="reviewer")]
+        self.assertNotEqual(self.invoke(legacy).returncode, 0)
+        self.assertEqual(self.invoke(legacy, "verify-replies", "maintainer").returncode, 0)
         verified = [page(SPUR, DELEGATED, VERIFIED, resolved=True, resolved_by="maintainer")]
         self.assertEqual(self.invoke(verified, "verify-replies", "maintainer").returncode, 0)
-        open_thread = [page(SPUR, DELEGATED, thanks)]
+        open_thread = [page(SPUR, DELEGATED, comment(9, "reviewer", "Thanks, fixed.", True))]
         self.assertNotEqual(self.invoke(
             open_thread, "resolve-thread", "T1", "9", HEAD, BASE, "maintainer",
         ).returncode, 0)
         self.assertFalse(self.writes.exists())
+
+    def test_opener_resolution_does_not_date_their_objection(self):
+        objection = comment(4, "reviewer", "Still broken.", True)
+        comments = [SPUR, DELEGATED, objection]
+        resolved = dict(resolved=True, resolved_by="reviewer")
+        late = self.invoke([page(*comments, **resolved)], "verify-replies", "maintainer")
+        self.assertNotEqual(late.returncode, 0)
+        self.assertIn("RECONCILE LATER COMMENT", late.stderr)
+        self.assertFalse(self.writes.exists())
+        followup = self.invoke([page(*comments, **resolved)], "reply-comment", "1", "4", HEAD,
+                               BASE, "Can you share repro steps?", "--discussion", reply_id=5)
+        self.assertEqual(followup.returncode, 0, followup.stderr)
+        self.assertIn("spur-review-disposition-v1 discussion", self.posted.read_text())
+        self.assertEqual(self.writes.read_text().splitlines(), ["reply"])
+        inquiry = comment(5, "maintainer", self.posted.read_text())
+        pending = [page(*comments, inquiry, **resolved)]
+        self.assertNotEqual(self.invoke(pending, "verify-replies", "maintainer").returncode, 0)
+        self.assertNotEqual(self.invoke(pending, "resolve-thread", "T1", "5", HEAD, BASE,
+                                        "maintainer").returncode, 0)
+        self.assertFalse(self.writes.exists())
+
+        verified = [page(*comments, inquiry, comment(6, "reviewer", f"Verified in {HEAD}."), **resolved)]
+        self.assertEqual(self.invoke(verified, "verify-replies", "maintainer").returncode, 0)
+        with_later_objection = [page(
+            *comments, inquiry, comment(6, "reviewer", f"Verified in {HEAD}."),
+            comment(7, "reviewer", "It still fails after reload."), **resolved,
+        )]
+        self.assertNotEqual(self.invoke(with_later_objection, "verify-replies", "maintainer").returncode, 0)
+
+        other_objection = comment(7, "another-reviewer", "Keyboard fails.", True)
+        verification = comment(8, "reviewer", f"Verified in {HEAD}.", True)
+        other_pending = [page(*comments, inquiry, other_objection, verification, **resolved)]
+        self.assertNotEqual(self.invoke(other_pending, "verify-replies", "maintainer").returncode, 0)
+        other_verified = comment(9, "another-reviewer", f"Verified in {HEAD}.", True)
+        all_verified = [page(*comments, inquiry, other_objection, verification, other_verified, **resolved)]
+        self.assertEqual(self.invoke(all_verified, "verify-replies", "maintainer").returncode, 0)
+
+        after = [page(*comments, inquiry, comment(6, "maintainer", ""), **resolved)]
+        addressed = self.invoke(pending, "reply-comment", "1", "5", HEAD, BASE,
+                                "Fixed the reported reload case.", after_reply=after, reply_id=6)
+        self.assertEqual(addressed.returncode, 0, addressed.stderr)
+        self.assertIn("spur-review-disposition-v1 addressed", self.posted.read_text())
+        self.assertEqual(self.writes.read_text().splitlines(), ["reply"])
+        receipt = comment(6, "maintainer", self.posted.read_text())
+        final = [page(*comments, inquiry, receipt, **resolved)]
+        self.assertEqual(self.invoke(final, "verify-replies", "maintainer").returncode, 0)
+
+    def test_addressed_marker_does_not_cover_other_revision_thread_or_comment_version(self):
+        prior = comment(4, "reviewer", "Still broken.", True)
+        worker = disposition(5, "maintainer", prior)
+        self.assertEqual(self.invoke([page(SPUR, DELEGATED, prior, worker, resolved=True)],
+                                     "verify-replies", "maintainer").returncode, 0)
+        for changed in (
+            page(SPUR, DELEGATED, prior, worker, resolved=True, head="c" * 40),
+            page(SPUR, DELEGATED, prior, worker, resolved=True, base="d" * 40),
+            page(comment(8, "reviewer", "Unrelated finding."), DELEGATED, prior, worker, resolved=True),
+            page(SPUR, DELEGATED, comment(4, "reviewer", "Edited objection."), worker, resolved=True),
+            page(SPUR, DELEGATED, prior, comment(6, "reviewer", "New objection."), worker, resolved=True),
+            page(SPUR, DELEGATED, prior, comment(5, "bystander", worker["body"]), resolved=True),
+        ):
+            self.assertNotEqual(self.invoke([changed], "verify-replies", "maintainer").returncode, 0)
 
     def test_addressed_reply_resolves_automatically_and_checks_readback(self):
         args = ("reply-comment", "1", "1", HEAD, BASE, "Fixed.")
@@ -204,8 +278,6 @@ exit "$SEEN_EXIT"
         args = ("reply-comment", "1", "2", HEAD, BASE, "Follow-up issue filed.")
         for state in ("OPEN", "MERGED"):
             resolved = [page(HUMAN, FIX, resolved=True, state=state, resolved_by="owner")]
-            self.assertNotEqual(self.invoke(resolved, *args).returncode, 0)
-            self.assertFalse(self.writes.exists())
             self.assertEqual(self.invoke(resolved, *args, "--discussion").returncode, 0)
             self.assertEqual(self.writes.read_text().splitlines(), ["reply"])
             changed = [page(HUMAN, FIX, VERIFIED, resolved=True, state=state, resolved_by="owner")]
@@ -250,6 +322,16 @@ exit "$SEEN_EXIT"
         result = self.invoke([page(HUMAN)], "reply-comment", "1", "1", HEAD, BASE, "Fixed.",
                              after_reply=[page(HUMAN, DELEGATED, comment(4, "human", "Still broken."))])
         self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.writes.read_text().splitlines(), ["reply"])
+
+    def test_addressed_reply_cannot_cover_objection_arriving_before_its_post(self):
+        result = self.invoke(
+            [page(HUMAN)], "reply-comment", "1", "1", HEAD, BASE, "Fixed.",
+            after_reply=[page(HUMAN, comment(4, "human", "Still broken."), comment(5, "maintainer", ""))],
+            reply_id=5,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("addressed worker reply", result.stderr)
         self.assertEqual(self.writes.read_text().splitlines(), ["reply"])
 
     def test_stale_missing_or_unanswered_never_mutates(self):

@@ -1,5 +1,6 @@
-"""Read one PR's complete review threads for listing, resolution or final verification."""
+"""Read complete GitHub review threads and evaluate revision-bound reply dispositions."""
 
+import hashlib
 import json
 import re
 import sys
@@ -13,41 +14,56 @@ def fail(message):
     sys.exit(f"FAIL: {message}")
 
 
-def worker_answered_open(nodes, workers, head):
-    replied = False
-    for reply in nodes[1:]:
-        verification = re.fullmatch(
-            r"Verified in ([a-f0-9]{7,40})\.(?:\n\nWritten by Spur · [^\n]+)?",
-            reply["body"],
-        )
-        if login(reply) == login(nodes[0]) and verification and head.startswith(verification[1]):
-            continue
-        if is_worker(reply, workers):
-            replied = True
-        else:
-            replied = False
-    return replied
+MARKER_PREFIX = "<!-- spur-review-disposition-v1 "
+MARKER = re.compile(
+    re.escape(MARKER_PREFIX)
+    + r"(addressed|discussion) head=([a-f0-9]{40}) base=([a-f0-9]{40}) "
+    + r"root=(\d+) prior=(\d+) prior-body=([a-f0-9]{64}) -->\n\n",
+)
+VERIFICATION = re.compile(r"Verified in ([a-f0-9]{7,40})\.(?:\n\nWritten by Spur · [^\n]+)?")
 
 
 def is_worker(comment, workers):
     return (login(comment) or "").lower() in workers
 
 
-def closed_replies_reconciled(thread, nodes, workers, head):
-    if worker_answered_open(nodes, workers, head):
-        return True
-    # A reviewer can acknowledge their own follow-up by resolving the thread.
-    # A worker resolution cannot establish what a later reviewer comment meant.
+def comment_version(node):
+    return str(node["databaseId"]), hashlib.sha256(node["body"].encode("utf-8")).hexdigest()
+
+
+def worker_addressed(nodes, workers, head, base):
+    addressed = False
+    worker_seen = False
+    legacy = True
+    pending = set()
+    root_id = str(nodes[0]["databaseId"])
     opener = login(nodes[0])
-    resolver = (thread.get("resolvedBy") or {}).get("login")
-    if not opener or opener != resolver:
-        return False
-    for reply in reversed(nodes[1:]):
+    for prior, reply in zip(nodes, nodes[1:]):
+        body = reply["body"]
         if is_worker(reply, workers):
-            return True
-        if login(reply) != opener:
-            return False
-    return False
+            worker_seen = True
+            if body.startswith(MARKER_PREFIX):
+                legacy = False
+                record = MARKER.match(body)
+                if not record or record[4] != root_id or record.group(5, 6) != comment_version(prior):
+                    addressed = False
+                elif record[1] == "addressed":
+                    addressed = record.group(2, 3) == (head, base)
+                    if addressed:
+                        pending.clear()
+            elif legacy:
+                addressed = True
+            continue
+        legacy = False
+        reviewer = login(reply)
+        verification = VERIFICATION.fullmatch(body)
+        if worker_seen and reviewer and verification and head.startswith(verification[1]):
+            pending.discard(reviewer)
+            if reviewer == opener:
+                addressed = True
+        else:
+            pending.add(reviewer)
+    return addressed and not pending
 
 
 pages = json.load(sys.stdin)
@@ -123,11 +139,15 @@ for thread_id, thread in threads.items():
             continue
         if str(nodes[-1]["databaseId"]) != args[2]:
             fail("latest comment changed")
-        if resolved and mode == "--reply":
-            fail("thread already resolved")
+        prior_id, prior_body = comment_version(nodes[-1])
+        disposition = "addressed" if mode == "--reply" else "discussion"
         print(json.dumps({
             "repository": repo, "pr": pr["number"], "thread": thread_id,
             "resolveOnReply": mode == "--reply" and must_resolve,
+            "disposition": (
+                f"{MARKER_PREFIX}{disposition} head={revision[0]} base={revision[1]} "
+                f"root={args[1]} prior={prior_id} prior-body={prior_body} -->"
+            ) if spur else None,
         }))
         sys.exit(0)
 
@@ -136,12 +156,12 @@ for thread_id, thread in threads.items():
             continue
         if str(nodes[-1]["databaseId"]) != args[2]:
             fail("latest comment changed")
+        if spur and not worker_addressed(nodes, workers, *revision[:2]):
+            fail("thread requires an addressed worker reply and reconciled follow-up")
         if resolved:
-            if spur and not closed_replies_reconciled(thread, nodes, workers, revision[0]):
-                fail("resolved thread requires an addressed worker reply and reconciled follow-up")
             print("resolved")
             sys.exit(0)
-        if not must_resolve or (spur and not worker_answered_open(nodes, workers, revision[0])):
+        if not must_resolve:
             fail("thread requires an addressed worker reply")
         if len(nodes) < 2:
             fail("thread has no reply")
@@ -153,7 +173,7 @@ for thread_id, thread in threads.items():
         reason = "NO REPLY"
     elif must_resolve and not resolved:
         reason = "NOT RESOLVED"
-    elif spur and not closed_replies_reconciled(thread, nodes, workers, revision[0]):
+    elif spur and not worker_addressed(nodes, workers, *revision[:2]):
         reason = "RECONCILE LATER COMMENT"
     else:
         continue

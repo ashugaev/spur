@@ -32,7 +32,9 @@ WORKFLOW
   4  Re-read thread and current head. Verify disposition against code and latest objections.
      bash .claude/skills/pr-comments-fix/scripts/reply-comment.sh ROOT LAST HEAD BASE "ANSWER_WITH_FOOTER"
      Reply, resolve and verify in one command on addressed findings. On ashugaev/spur include human and Spur threads.
+     The helper binds disposition to head, base and the prior comment version on the GitHub reply.
      Use --discussion for open questions, unresolved findings or merged PR follow-ups, including on resolved threads.
+     Use an addressed reply to reconcile new feedback on a resolved thread in an open PR.
      Elsewhere only non-Spur bot threads auto-close.
      Reuse existing replies and handle "Verified in" updates without another reply:
      bash .claude/skills/pr-comments-fix/scripts/resolve-thread.sh THREAD LAST HEAD BASE
@@ -41,7 +43,9 @@ WORKFLOW
 
   5  bash .claude/skills/pr-comments-fix/scripts/verify-replies.sh
      Pass WORKER for delegated replies. Require worker replies and zero unresolved threads on ashugaev/spur.
-     Reconcile later objections even on resolved threads. Accept verified feedback or the thread opener's own resolution.
+     Reconcile later objections with an addressed reply or exact-head verification from the reviewer who raised them.
+     The opener's exact-head verification can confirm an earlier unmarked worker reply.
+     Discussion replies leave objections pending. Resolver identity alone supplies no ordering.
      Preserve independent App review and approvals.
 
   6  Report:
