@@ -274,8 +274,10 @@ describe("spur help", () => {
       throw new Error("Expected source reply command to be registered");
     }
 
-    expect(source.helpInformation()).toContain("Work with source-bound session messages.");
+    expect(source.helpInformation()).toContain("send through configured Telegram");
     const help = reply.helpInformation();
+    expect(help).toContain("session-owned Telegram topic");
+    expect(help).toContain("using its binding or instance default");
     expect(help).toContain("reply [options] <message...>");
     expect(help).toContain("--session <id>");
     expect(help).toContain("defaults to SPUR_SESSION");
