@@ -1,5 +1,8 @@
-import { readFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { chmod, readFile, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
+import { join } from "node:path";
+import { promisify } from "node:util";
 import { Script, constants } from "node:vm";
 import { expect, test, vi } from "vitest";
 import { parse } from "yaml";
@@ -14,6 +17,7 @@ import {
 } from "../../src/review-state.js";
 
 import { nativeReviewBody, parseRequest } from "../../src/review-app.js";
+import { createTempDir } from "../helpers/common.js";
 
 type Stage =
   | "quality"
@@ -53,7 +57,7 @@ interface AdmissionInput {
   signal?: AbortSignal;
 }
 interface Controller {
-  STAGES: Record<Stage, { workflow: string; seconds: number; predecessor: string | null }>;
+  STAGES: Record<Stage, { workflow: string; seconds: number }>;
   REQUIRED_CONTEXTS: string[];
   reviewReadiness: (
     value: typeof policy,
@@ -64,7 +68,6 @@ interface Controller {
   stageDeadline: (
     stage: Stage,
     run: unknown,
-    jobs: unknown[],
     wall: number,
     monotonic: number,
     remaining: number,
@@ -490,19 +493,6 @@ function harness(
     let data: unknown;
     if (path === `/repos/${repository}/actions/runs/10`) data = ownRun;
     else if (path === `/repos/${repository}/actions/runs/10/attempts/1`) data = ownAttempt;
-    else if (path === `/repos/${repository}/actions/runs/10/attempts/1/jobs`)
-      data = {
-        total_count: 1,
-        jobs: [
-          {
-            name: controller.STAGES[stage].predecessor,
-            run_attempt: 1,
-            status: "completed",
-            conclusion: "success",
-            completed_at: iso(),
-          },
-        ],
-      };
     else if (path === `/repos/${repository}/actions/runs/20`) data = candidateRun;
     else if (path === `/repos/${repository}/actions/runs/20/attempts/1`) data = candidateAttempt;
     else if (path === `/repos/${repository}/actions/runs/20/attempts/1/jobs`)
@@ -758,36 +748,76 @@ test("four CI, two Security, one onboarding fixed allocations total at most 600 
     totals.set(entry.workflow, (totals.get(entry.workflow) ?? 0) + entry.seconds);
   expect([...totals.values()]).toEqual([600, 600, 600]);
 });
-test.each(["playwright", "runtime-integration", "real-agent-smoke"] as const)(
-  "%s admission deadline anchors to successful Quality in the current attempt",
+test.each(Object.keys(controller.STAGES) as Stage[])(
+  "%s admission deadline anchors to run creation without renewing on delayed starts or retries",
   (stage) => {
-    expect(controller.STAGES[stage].predecessor).toBe("Quality");
-    const run = { created_at: iso(-19 * 60_000), run_attempt: 3 };
-    const jobs = [
-      {
-        name: "Quality",
-        status: "completed",
-        conclusion: "success",
-        run_attempt: 3,
-        completed_at: iso(),
-      },
-    ];
-    expect(controller.stageDeadline(stage, run, jobs, wall, 0, 150_000)).toBe(150_000);
-    expect(controller.stageDeadline(stage, run, jobs, wall + 90_000, 90_000, 150_000)).toBe(
-      150_000,
+    const allocation = controller.STAGES[stage].seconds * 1000;
+    const run = { created_at: iso(), run_attempt: 3 };
+    expect(controller.stageDeadline(stage, run, wall, 0, allocation)).toBe(allocation);
+    for (const elapsed of [90_000, allocation + 10_000])
+      expect(controller.stageDeadline(stage, run, wall + elapsed, elapsed, allocation)).toBe(
+        allocation,
+      );
+    expect(controller.stageDeadline(stage, { ...run, run_attempt: 4 }, wall, 0, allocation)).toBe(
+      allocation,
     );
-    expect(controller.stageDeadline(stage, run, jobs, wall + 160_000, 160_000, 150_000)).toBe(
-      150_000,
-    );
+    expect(controller.stageDeadline(stage, run, wall, 0, 20_000)).toBe(20_000);
+    expect(
+      controller.stageDeadline(stage, { created_at: iso(-allocation - 1) }, wall, 0, allocation),
+    ).toBe(-1);
     expect(() =>
-      controller.stageDeadline(stage, run, [{ ...jobs[0], run_attempt: 2 }], wall, 0, 150_000),
-    ).toThrow();
-    expect(() => controller.stageDeadline(stage, run, [], wall, 0, 150_000)).toThrow();
-    for (const conclusion of ["failure", "cancelled", "skipped"]) {
-      expect(() =>
-        controller.stageDeadline(stage, run, [{ ...jobs[0], conclusion }], wall, 0, 150_000),
-      ).toThrow();
-    }
+      controller.stageDeadline(stage, { created_at: "invalid" }, wall, 0, allocation),
+    ).toThrow("invalid-timestamp");
+  },
+);
+
+test.each(["quality", "playwright", "runtime-integration", "real-agent-smoke"] as const)(
+  "%s admission runs before any Quality job and retains current producer checks",
+  async (stage) => {
+    const h = harness(false, "before-quality", stage);
+    h.input.wait = async (ms) => {
+      h.advance(ms);
+      h.finishDemand();
+    };
+    const result = await controller.runAdmission(h.input);
+    expect(result.classification).toBe("ordinary");
+    expect(result.waitMs).toBe(30_000);
+    expect(h.trace).not.toContain(`/repos/${repository}/actions/runs/10/attempts/1/jobs`);
+    expect(h.trace).toContain(`/repos/${repository}/check-runs/50`);
+  },
+);
+
+test.each(["producer", "head", "name", "attempt"] as const)(
+  "parallel admission rejects candidate %s mismatch before creating a hold",
+  async (field) => {
+    const h = harness(false, "before-quality", "runtime-integration");
+    const transport = h.input.fetch;
+    h.input.fetch = async (url, options) => {
+      const response = await transport(url, options);
+      if (String(url).includes("/check-runs/")) {
+        const check = (await response.json()) as {
+          app: { id: number };
+          head_sha: string;
+          name: string;
+        };
+        if (field === "producer") check.app.id = 1;
+        if (field === "head") check.head_sha = "f".repeat(40);
+        if (field === "name") check.name = "unrelated";
+        return Response.json(check);
+      }
+      if (field === "attempt" && String(url).includes("/runs/20/attempts/1/jobs")) {
+        const listing = (await response.json()) as { jobs: Array<{ run_attempt: number }> };
+        for (const job of listing.jobs) job.run_attempt = 2;
+        return Response.json(listing);
+      }
+      return response;
+    };
+    const result = await controller.runAdmission(h.input);
+    expect(result.classification).toBe("ordinary");
+    expect(result.detail).toBe(
+      field === "attempt" ? "ci-job-provenance-mismatch" : "ci-check-provenance-mismatch",
+    );
+    expect(result.waitMs).toBe(0);
   },
 );
 
@@ -822,6 +852,8 @@ type Workflow = {
           ref?: string;
           "persist-credentials"?: boolean;
           "go-version-file"?: string;
+          "node-version"?: number;
+          "package-manager-cache"?: boolean;
           cache?: boolean;
           name?: string;
           path?: string;
@@ -838,6 +870,85 @@ async function workflow(name: string): Promise<Workflow> {
     await readFile(new URL(`../../../.github/workflows/${name}`, import.meta.url), "utf8"),
   ) as Workflow;
 }
+test.each([0, 1, 2])(
+  "secret-scan diagnostics retain exit %s and print bounded metadata without secret values",
+  async (exitCode) => {
+    const root = await createTempDir("spur-gitleaks-diagnostics-");
+    const stub = join(root, "gitleaks");
+    try {
+      await writeFile(
+        stub,
+        `#!/usr/bin/env node
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+assert.equal(args.length, 11);
+assert.deepEqual(args.slice(0, 8), ["detect", "--source", ".", "--log-opts=HEAD", "--redact=100", "--log-level", "warn", "--report-format"]);
+assert.equal(args[8], "json");
+assert.equal(args[9], "--report-path");
+if (${exitCode} !== 2) fs.writeFileSync(args[10], JSON.stringify(Array.from({length: ${exitCode === 0 ? 0 : 22}}, () => ({RuleID: "fixture-rule", File: "fixture.txt", StartLine: 7, Commit: "a".repeat(40), Secret: "secret sentinel", Match: "match sentinel"}))));
+process.exit(${exitCode});
+`,
+      );
+      await chmod(stub, 0o700);
+      const forbiddenJq = join(root, "jq");
+      await writeFile(forbiddenJq, "#!/bin/sh\necho unexpected-jq >&2\nexit 127\n");
+      await chmod(forbiddenJq, 0o700);
+      const definition = await workflow("security.yml");
+      expect(present(definition.jobs.gitleaks).steps).toContainEqual({
+        name: "Setup Node.js",
+        uses: "actions/setup-node@v5",
+        with: { "node-version": 22, "package-manager-cache": false },
+      });
+      const step = present(present(definition.jobs.gitleaks).steps).find(
+        (step) => step.name === "Run Gitleaks",
+      );
+      const script = present(present(step).run);
+      let status = 0;
+      let stdout = "";
+      try {
+        ({ stdout } = await promisify(execFile)("bash", ["-eo", "pipefail", "-c", script], {
+          env: { ...process.env, PATH: `${root}:${process.env.PATH}`, RUNNER_TEMP: root },
+          timeout: 10_000,
+        }));
+      } catch (error) {
+        if (
+          !(error instanceof Error) ||
+          !("code" in error) ||
+          typeof error.code !== "number" ||
+          !("stdout" in error) ||
+          typeof error.stdout !== "string"
+        )
+          throw error;
+        status = error.code;
+        stdout = error.stdout;
+      }
+      expect(status).toBe(exitCode);
+      expect(stdout).not.toContain("secret sentinel");
+      expect(stdout).not.toContain("match sentinel");
+      if (exitCode === 2) expect(stdout).toBe("");
+      else {
+        let summary: unknown;
+        try {
+          summary = JSON.parse(stdout);
+        } catch (error) {
+          throw new Error("Invalid redacted diagnostic summary", { cause: error });
+        }
+        expect(summary).toEqual({
+          count: exitCode === 0 ? 0 : 22,
+          findings: Array.from({ length: exitCode === 0 ? 0 : 20 }, () => ({
+            RuleID: "fixture-rule",
+            File: "fixture.txt",
+            StartLine: 7,
+            Commit: "a".repeat(40),
+          })),
+        });
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
 test("CI preserves dispatch and main pushes while admitting exactly the intended PR bases", async () => {
   const definition = await workflow("ci.yml");
   expect(definition.on).toEqual({
@@ -863,7 +974,7 @@ test.each([
   const definition = await workflow("ci.yml");
   expect(present(definition.on.pull_request).branches.includes(base)).toBe(admitted);
 });
-test("required jobs retain admission, fan out after Quality and preserve readonly permissions", async () => {
+test("required jobs retain independent admission, hosted runners and readonly permissions", async () => {
   const expected = {
     "ci.yml": ["quality", "playwright", "runtime-integration", "real-agent-smoke"],
     "security.yml": ["gitleaks", "npm-audit"],
@@ -901,14 +1012,8 @@ test("required jobs retain admission, fan out after Quality and preserve readonl
       expect(job.if).toContain("!cancelled()");
       expect(job.if).toContain("github.event_name != 'pull_request'");
       expect(job.if).not.toContain("always()");
-      if (file === "ci.yml" && id !== "quality") {
-        expect(gate.needs).toBe("quality");
-        expect(job.needs).toEqual(["quality", `${id}-admission`]);
-        expect(job.if).toContain("needs.quality.result == 'success'");
-      } else {
-        expect(gate.needs).toBeUndefined();
-        expect(job.needs).toBe(`${id}-admission`);
-      }
+      expect(gate.needs).toBeUndefined();
+      expect(job.needs).toBe(`${id}-admission`);
     }
   }
   const ci = await workflow("ci.yml");
@@ -919,6 +1024,59 @@ test("required jobs retain admission, fan out after Quality and preserve readonl
   ).toEqual(["Quality", "Playwright E2E", "Runtime Integration", "Real-Agent Smoke"]);
   for (const name of ["release.yml"])
     expect(JSON.stringify(await workflow(name))).not.toContain("ci-ready-admission");
+});
+
+test("parallel CI lanes retain every real validation command and checkout identity", async () => {
+  const ci = await workflow("ci.yml");
+  const commands = {
+    quality: [
+      "printf 'logical_cpus=%s\\n' \"$(getconf _NPROCESSORS_ONLN)\"\nprintf 'memory_bytes=%s\\n' \"$(( $(getconf _PHYS_PAGES) * $(getconf PAGE_SIZE) ))\"\n",
+      "pnpm install --frozen-lockfile",
+      "pnpm format:check",
+      "pnpm lint",
+      "pnpm typecheck",
+      "go -C companion/auth-proxy test -race -p 2 ./...",
+      "bash tests/package/auth-proxy-package.test.sh",
+      "bash v2/test/auth-proxy-licenses.test.sh",
+      "pnpm build",
+      "python3 tests/ci/test_quality_host_lock.py",
+      "python3 tests/ci/test_quality_suites.py",
+      "python3 scripts/ci-quality-test.py",
+      'python3 -m venv "$VOICE_TEST_VENV"\n"$VOICE_TEST_VENV/bin/python" -m pip install -r scripts/telegram-call/requirements.txt\n"$VOICE_TEST_VENV/bin/python" -m unittest discover -s scripts/telegram-call -p \'test_*.py\'\n',
+      "pnpm test:deploy",
+      "bash v2/test/npm-init.test.sh",
+      "bash v2/test/install-and-restart.test.sh",
+    ],
+    playwright: [
+      "pnpm install --frozen-lockfile",
+      "pnpm --dir packages/web exec playwright install chromium",
+      "pnpm --dir packages/web build",
+      "pnpm --dir packages/web exec playwright test",
+    ],
+    "runtime-integration": [
+      "tmux start-server",
+      "pnpm install --frozen-lockfile",
+      "pnpm --dir v2 build",
+      "pnpm --dir v2 exec vitest run --config vitest.runtime.config.ts --reporter=verbose",
+    ],
+    "real-agent-smoke": [
+      "tmux start-server",
+      "pnpm install --frozen-lockfile",
+      "pnpm --dir v2 build",
+      "pnpm --dir v2 test:smoke",
+    ],
+  };
+  for (const [id, expected] of Object.entries(commands)) {
+    const steps = present(present(ci.jobs[id]).steps);
+    expect(steps.filter((step) => step.run).map((step) => step.run)).toEqual(expected);
+    expect(steps[0]).toEqual({ uses: "actions/checkout@v5" });
+    for (const step of steps) {
+      expect(step).not.toHaveProperty("if");
+      expect(step).not.toHaveProperty("continue-on-error");
+    }
+    expect(ci.jobs[id]).not.toHaveProperty("continue-on-error");
+    expect(ci.jobs[id]).not.toHaveProperty("strategy");
+  }
 });
 
 test.each(["ci.yml", "security.yml", "onboarding-test.yml"])(
@@ -952,11 +1110,13 @@ test.each(["ci.yml", "security.yml", "onboarding-test.yml"])(
   },
 );
 
-test("PR install artifact follows Quality admission and binds the canonical export to exact head", async () => {
+test("PR install artifact shares Quality admission independently and binds canonical export to exact head", async () => {
   const definition = await workflow("ci.yml");
   const job = present(definition.jobs["install-candidate"]);
-  expect(job.if).toBe("github.event_name == 'pull_request'");
-  expect(job.needs).toBe("quality");
+  expect(job.if).toBe(
+    "${{ !cancelled() && github.event_name == 'pull_request' && needs.quality-admission.result == 'success' }}",
+  );
+  expect(job.needs).toBe("quality-admission");
   expect(present(definition.jobs.quality).needs).toBe("quality-admission");
   expect(job["runs-on"]).toBe("ubuntu-24.04");
   expect(job["timeout-minutes"]).toBe(20);
@@ -1084,7 +1244,6 @@ async function realChild(
   gate: "success" | "failure" | "cancelled" | "skipped",
   event: string,
   cancelled: boolean,
-  predecessor = "success",
   jobId = "playwright",
 ) {
   const definition = await workflow("ci.yml");
@@ -1094,26 +1253,32 @@ async function realChild(
   return new Script(condition).runInNewContext({
     cancelled: () => cancelled,
     github: { event_name: event },
-    needs: { quality: { result: predecessor }, [`${jobId}-admission`]: { result: gate } },
+    needs: {
+      [`${jobId === "install-candidate" ? "quality" : jobId}-admission`]: { result: gate },
+    },
   }) as boolean;
 }
-test.each(["playwright", "runtime-integration", "real-agent-smoke"])(
-  "%s requires Quality and its own PR admission without sibling dependencies",
+test.each(["quality", "playwright", "runtime-integration", "real-agent-smoke"])(
+  "%s requires its own PR admission without sibling dependencies",
   async (jobId) => {
-    expect(await realChild("success", "pull_request", false, "success", jobId)).toBe(true);
-    for (const state of ["failure", "cancelled", "skipped"] as const) {
-      expect(await realChild(state, "pull_request", false, "success", jobId)).toBe(false);
-      expect(await realChild("success", "pull_request", false, state, jobId)).toBe(false);
-    }
+    expect(await realChild("success", "pull_request", false, jobId)).toBe(true);
+    for (const state of ["failure", "cancelled", "skipped"] as const)
+      expect(await realChild(state, "pull_request", false, jobId)).toBe(false);
     for (const event of ["push", "workflow_dispatch"]) {
-      expect(await realChild("skipped", event, false, "success", jobId)).toBe(true);
-      for (const state of ["failure", "cancelled", "skipped"] as const) {
-        expect(await realChild("skipped", event, false, state, jobId)).toBe(false);
-      }
+      expect(await realChild("skipped", event, false, jobId)).toBe(true);
+      expect(await realChild("skipped", event, true, jobId)).toBe(false);
     }
-    expect(await realChild("success", "pull_request", true, "success", jobId)).toBe(false);
+    expect(await realChild("success", "pull_request", true, jobId)).toBe(false);
   },
 );
+test("install candidate requires shared admission and only runs for an uncancelled PR", async () => {
+  expect(await realChild("success", "pull_request", false, "install-candidate")).toBe(true);
+  for (const gate of ["failure", "cancelled", "skipped"] as const)
+    expect(await realChild(gate, "pull_request", false, "install-candidate")).toBe(false);
+  for (const event of ["push", "workflow_dispatch"])
+    expect(await realChild("success", event, false, "install-candidate")).toBe(false);
+  expect(await realChild("success", "pull_request", true, "install-candidate")).toBe(false);
+});
 test.each(["controller404", "invalid-import", "stall"] as const)(
   "actual wrapper %s finishes degraded admission and permits real child execution",
   async (mode) => {
@@ -1150,7 +1315,6 @@ test("actual wrappers charge source setup across concurrent CI/Security invocati
   expect(await realChild("cancelled", "pull_request", false)).toBe(false);
   expect(await realChild("success", "pull_request", true)).toBe(false);
   expect(await realChild("skipped", "push", false)).toBe(true);
-  expect(await realChild("success", "pull_request", false, "failure")).toBe(false);
 });
 
 test("review-app native review body is accepted by the ready class", () => {

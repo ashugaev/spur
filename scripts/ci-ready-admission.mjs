@@ -4,13 +4,13 @@ import { performance } from "node:perf_hooks";
 import { setTimeout, clearTimeout } from "node:timers";
 
 export const STAGES = Object.freeze({
-  quality: { workflow: "ci.yml", seconds: 150, predecessor: null },
-  playwright: { workflow: "ci.yml", seconds: 150, predecessor: "Quality" },
-  "runtime-integration": { workflow: "ci.yml", seconds: 150, predecessor: "Quality" },
-  "real-agent-smoke": { workflow: "ci.yml", seconds: 150, predecessor: "Quality" },
-  gitleaks: { workflow: "security.yml", seconds: 300, predecessor: null },
-  "npm-audit": { workflow: "security.yml", seconds: 300, predecessor: null },
-  "onboarding-test": { workflow: "onboarding-test.yml", seconds: 600, predecessor: null },
+  quality: { workflow: "ci.yml", seconds: 150 },
+  playwright: { workflow: "ci.yml", seconds: 150 },
+  "runtime-integration": { workflow: "ci.yml", seconds: 150 },
+  "real-agent-smoke": { workflow: "ci.yml", seconds: 150 },
+  gitleaks: { workflow: "security.yml", seconds: 300 },
+  "npm-audit": { workflow: "security.yml", seconds: 300 },
+  "onboarding-test": { workflow: "onboarding-test.yml", seconds: 600 },
 });
 export const REQUIRED_CONTEXTS = [
   "Quality",
@@ -415,21 +415,10 @@ export function reviewReadiness(policy, actors, snapshot) {
   };
 }
 
-export function stageDeadline(stage, run, jobs, wallNow, monotonicNow, remainingMs) {
+export function stageDeadline(stage, run, wallNow, monotonicNow, remainingMs) {
   const mapping = STAGES[stage];
   insist(mapping, "unknown-stage");
-  let anchor = timestamp(run.created_at);
-  if (mapping.predecessor) {
-    const rows = jobs.filter((job) => job.name === mapping.predecessor);
-    insist(
-      rows.length === 1 &&
-        rows[0].run_attempt === run.run_attempt &&
-        rows[0].status === "completed" &&
-        rows[0].conclusion === "success",
-      "predecessor-unavailable",
-    );
-    anchor = timestamp(rows[0].completed_at);
-  }
+  const anchor = timestamp(run.created_at);
   return Math.min(
     monotonicNow + Math.max(0, Math.min(remainingMs, mapping.seconds * 1000)),
     monotonicNow + anchor + mapping.seconds * 1000 - wallNow,
@@ -724,10 +713,7 @@ export async function runAdmission(input) {
         positive(eventPr.base.repo.id) === positive(initial.base.repo.id),
       "caller-pr-mismatch",
     );
-    const jobs = mapping.predecessor
-      ? await api.pages(`${prefix}/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs`, "jobs")
-      : [];
-    api.deadline = stageDeadline(input.stage, run, jobs, wallNow(), now(), api.remaining());
+    api.deadline = stageDeadline(input.stage, run, wallNow(), now(), api.remaining());
     const defaultBranch = text(input.defaultBranch);
     let polls = 0;
     while (api.remaining() > 0) {

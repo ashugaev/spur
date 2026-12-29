@@ -257,14 +257,22 @@ export async function tmuxSessionExists(
 // both fields from it has no such gap.
 export async function getTmuxSessionPresence(
   sessionName: string,
-  options?: { fresh?: boolean },
-): Promise<{ present: boolean; unresponsive: boolean; diagnostic?: string }> {
+  options?: { fresh?: boolean; alongside?: string },
+): Promise<{
+  present: boolean;
+  alongsidePresent?: boolean;
+  unresponsive: boolean;
+  diagnostic?: string;
+}> {
   if (options?.fresh) {
     fleetSessionCache.delete(FLEET_SESSION_CACHE_KEY);
   }
   const snapshot = await getFleetSessionSnapshot();
   return {
     present: snapshot.names.has(sessionName),
+    ...(options?.alongside === undefined
+      ? {}
+      : { alongsidePresent: snapshot.names.has(options.alongside) }),
     // unresponsive is only ever set true alongside readable:false in the
     // snapshot's own catch block, never otherwise — no `!snapshot.readable`
     // guard needed here.
@@ -2059,6 +2067,7 @@ export async function waitForTmuxReady(
     agent?: AgentName;
     operation?: RestoreOperationContext;
     claudeRegistration?: ClaudeLaunchRegistration;
+    readOnly?: boolean;
   },
 ): Promise<void> {
   const wait = <T>(promise: Promise<T>): Promise<T> => options?.operation?.wait(promise) ?? promise;
@@ -2151,6 +2160,7 @@ export async function waitForTmuxReady(
     }
     if (
       options?.agent === "cursor" &&
+      !options.readOnly &&
       cursorShowsWorkspaceTrustPrompt(capture) &&
       cursorTrustConfirmAttempts < CURSOR_TRUST_CONFIRM_MAX_ATTEMPTS &&
       Date.now() - lastCursorTrustConfirmAt >= CURSOR_TRUST_CONFIRM_DELAY_MS

@@ -542,6 +542,43 @@ describe("session slots", () => {
     expect(gitWrapper).toContain('"$SCRIPT_DIR/spur-branch" check "$branch"');
   });
 
+  it("branch binding: helper pins rename session and refuses flag overrides", async () => {
+    const dataDir = await createTempDir("spur-slots-fast-");
+    tempDirs.push(dataDir);
+    const toolDir = ensureSessionSlotTool({
+      dataDir,
+      sessionId: "own's-session",
+      configPath: "/tmp/spur.yaml",
+      projectId: "own's-project",
+      branchNamingRegex: ".*",
+    });
+    writeFileSync(join(toolDir, "spur"), '#!/usr/bin/env bash\nprintf "%s\\n" "$@"\n', {
+      mode: 0o755,
+    });
+    const helper = join(toolDir, "spur-branch");
+    expect(
+      execFileSync(helper, ["rename", "feature/after"], { encoding: "utf8" }).trim().split("\n"),
+    ).toEqual([
+      "branch",
+      "rename",
+      "--project",
+      "own's-project",
+      "--session",
+      "own's-session",
+      "--",
+      "feature/after",
+    ]);
+    for (const args of [
+      ["rename", "feature/after", "--session", "other"],
+      ["rename", "feature/after", "--project", "other"],
+      ["rename"],
+    ])
+      expect(spawnSync(helper, args).status).toBe(2);
+    expect(
+      execFileSync(helper, ["check", "feature/after"], { encoding: "utf8" }).trim().split("\n"),
+    ).toEqual(["branch", "check", "--project", "own's-project", "feature/after"]);
+  });
+
   it("writes spur-sidecar wrapper directly to the parent CLI", async () => {
     const dataDir = await createTempDir("spur-slots-fast-");
     tempDirs.push(dataDir);

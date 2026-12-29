@@ -51,7 +51,7 @@ import {
   type WorkItemLifecycleState,
 } from "./types.js";
 import { normalizeSessionPrBinding, parseSessionPrBinding } from "./session-pr.js";
-import { workspaceIdOf } from "./session-desk.js";
+import { normalizeWorkspaceReuse, workspaceIdOf } from "./session-desk.js";
 import { aggregateTokenUsage } from "./token-usage.js";
 import { normalizePreflightTotals } from "./preflight-usage-store.js";
 import { parseArtifactRelativePath } from "./session-artifacts.js";
@@ -1647,6 +1647,7 @@ function validateDurableSpawnFields(session: SessionRecord): void {
     [
       "version",
       "phase",
+      "keepClaudePreflightAuthorization",
       "request",
       "mode",
       "defaultBranch",
@@ -1717,7 +1718,6 @@ function validateDurableSpawnFields(session: SessionRecord): void {
     "model",
     "mode",
     "branch",
-    "reuseWorkspaceSessionId",
     "taskId",
     "preflightBatchId",
     "claudeAccountId",
@@ -1725,6 +1725,20 @@ function validateDurableSpawnFields(session: SessionRecord): void {
   ]) {
     durableCheck(request[key] === undefined || durableString(request[key]), `request ${key}`);
   }
+  durableCheck(
+    request["reuseWorkspaceSessionId"] === undefined ||
+      typeof request["reuseWorkspaceSessionId"] === "string",
+    "request reuseWorkspaceSessionId",
+  );
+  durableCheck(
+    intent["keepClaudePreflightAuthorization"] === undefined ||
+      (typeof intent["keepClaudePreflightAuthorization"] === "boolean" &&
+        session.agent === "claude" &&
+        session.worktree &&
+        request["branch"] === undefined &&
+        request["reuseWorkspaceSessionId"] === undefined),
+    "intent Claude preflight authorization",
+  );
   for (const key of ["prompt", "originalTaskPrompt"]) {
     durableCheck(request[key] === undefined || typeof request[key] === "string", `request ${key}`);
   }
@@ -2113,7 +2127,12 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
       : {}),
     prompt: normalizedSession.prompt,
     ...(normalizedSession.spawnIntent !== undefined
-      ? { spawnIntent: normalizedSession.spawnIntent }
+      ? {
+          spawnIntent: {
+            ...normalizedSession.spawnIntent,
+            request: normalizeWorkspaceReuse(normalizedSession.spawnIntent.request),
+          },
+        }
       : {}),
     ...(normalizedSession.spawnReceipt !== undefined
       ? { spawnReceipt: normalizedSession.spawnReceipt }

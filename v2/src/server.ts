@@ -115,6 +115,7 @@ import {
   QueueDeliveryInFlightError,
   RateLimitClearError,
   SessionAdmissionDeniedError,
+  SessionBranchRenameError,
   SessionEndedError,
   SessionNotReopenableError,
   SessionNotRestorableError,
@@ -979,14 +980,19 @@ function parseSpawnStateSubscriptions(raw: unknown): SubscribeSessionStatesReque
   return entries;
 }
 
-function mergeSpawnStateSubscriptions(body: SpawnSessionRequest): SpawnSessionRequest {
-  const account = z.string().trim().min(1).nullable().optional().safeParse(body.authAccountId);
+function parseRequestedAuthAccount(value: unknown): string | null | undefined {
+  const account = z.string().trim().min(1).nullable().optional().safeParse(value);
   if (!account.success)
     throw new AuthorizationError("authAccountId must be a nonblank string or null", 400);
+  return account.data;
+}
+
+function mergeSpawnStateSubscriptions(body: SpawnSessionRequest): SpawnSessionRequest {
+  const accountId = parseRequestedAuthAccount(body.authAccountId);
   const subscriptions = parseSpawnStateSubscriptions(body.subscriptions);
   return {
     ...body,
-    ...(account.data !== undefined ? { authAccountId: account.data } : {}),
+    ...(accountId !== undefined ? { authAccountId: accountId } : {}),
     ...(subscriptions ? { subscriptions } : {}),
   };
 }
@@ -1820,7 +1826,13 @@ export async function startServer(
         try {
           sessions = summary
             ? await service.listSummary(summary, links, abort.signal)
-            : await service.list({ includeCompleted, view, links, signal: abort.signal });
+            : await service.list({
+                includeCompleted,
+                view,
+                links,
+                signal: abort.signal,
+                refuseSupersededRecovery: true,
+              });
         } catch (error) {
           if (abort.signal.aborted) return;
           throw error;
@@ -2079,7 +2091,16 @@ export async function startServer(
       const preflightProjectId = path.match(/^\/projects\/([^/]+)\/preflight$/)?.[1];
       if (method === "POST" && preflightProjectId) {
         const body = await readJsonBody<PreflightRequest>(request);
-        sendJson(response, 200, await service.preflight({ ...body, project: preflightProjectId }));
+        const accountId = parseRequestedAuthAccount(body.authAccountId);
+        sendJson(
+          response,
+          200,
+          await service.preflight({
+            ...body,
+            project: preflightProjectId,
+            ...(accountId !== undefined ? { authAccountId: accountId } : {}),
+          }),
+        );
         return;
       }
 
@@ -2119,7 +2140,7 @@ export async function startServer(
 
       const sessionId = path.match(/^\/sessions\/([^/]+)$/)?.[1];
       if (method === "GET" && sessionId) {
-        sendJson(response, 200, await service.get(sessionId));
+        sendJson(response, 200, await service.get(sessionId, { refuseSupersededRecovery: true }));
         return;
       }
 
@@ -3181,6 +3202,25 @@ export async function startServer(
         return;
       }
 
+      const branchSessionId = path.match(/^\/sessions\/([^/]+)\/branch\/rename$/)?.[1];
+      if (method === "POST" && branchSessionId) {
+        const caller = request.headers["x-spur-caller-session"];
+        if (origin !== "cli" || (caller !== undefined && caller !== branchSessionId))
+          throw new SessionBranchRenameError("Branch rename requires the target CLI caller", 403);
+        const parsed = z
+          .object({
+            name: z.string().refine((name) => name.trim().length > 0),
+            project: z.string().trim().min(1),
+            cwdRoot: z.string().refine((cwdRoot) => cwdRoot.trim().length > 0),
+          })
+          .strict()
+          .safeParse(await readJsonBody<unknown>(request));
+        if (!parsed.success)
+          throw new SessionBranchRenameError("Expected name, project and cwdRoot strings", 400);
+        sendJson(response, 200, await service.renameBranch(branchSessionId, parsed.data));
+        return;
+      }
+
       const slotsSessionId = path.match(/^\/sessions\/([^/]+)\/slots$/)?.[1];
       if (method === "POST" && slotsSessionId) {
         const body = await readJsonBody<UpdateSessionSlotsRequest>(request);
@@ -3644,6 +3684,7 @@ export async function startServer(
         error instanceof AgentReasoningEffortError ||
         error instanceof AgentModelError ||
         error instanceof SessionResourceNotFoundError ||
+        error instanceof SessionBranchRenameError ||
         error instanceof InvalidClearPortError ||
         error instanceof InvalidConfigPathError ||
         error instanceof InvalidSourceReplyInputError ||

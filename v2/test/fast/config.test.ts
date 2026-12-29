@@ -4257,6 +4257,11 @@ projects:
     expect(config.projects["sp"]?.sources["gh"]?.type).toBe("github");
     expect(config.projects["sp"]?.triggers["gh-pr-review-spawn"]).toBeUndefined();
     expect(config.projects["sp"]?.sources["gh-pr-review"]).toBeUndefined();
+    const approval = config.projects["sp"]?.triggers["gh-approved"];
+    if (!approval || !("send" in approval)) throw new Error("expected gh-approved send trigger");
+    expect(approval.event).toBe("github:approved");
+    expect(approval.send.prompt).toContain("$pr-comments-fix");
+    expect(approval.send.prompt).toContain("caller-trusted agent-protocol.md merge authority");
   });
 
   it("parses the root PR-merged send trigger", async () => {

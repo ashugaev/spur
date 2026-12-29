@@ -2146,6 +2146,25 @@ describe("Spur web API routes", () => {
     );
   });
 
+  it.each([null, "saved-work"])(
+    "POST /api/preflight forwards account %s",
+    async (authAccountId) => {
+      mockedSpurRequestJson.mockResolvedValue({ branch: null });
+      await runPreflight(
+        new NextRequest("http://localhost:3000/api/preflight", {
+          method: "POST",
+          body: JSON.stringify({ projectId: "api", prompt: "Check the branch", authAccountId }),
+        }),
+      );
+      expect(mockedSpurRequestJson).toHaveBeenCalledWith(
+        "/projects/api/preflight",
+        expect.objectContaining({
+          body: JSON.stringify({ project: "api", prompt: "Check the branch", authAccountId }),
+        }),
+      );
+    },
+  );
+
   it("POST /api/preflight returns 400 when projectId missing", async () => {
     const response = await runPreflight(
       new NextRequest("http://localhost:3000/api/preflight", {

@@ -1475,7 +1475,7 @@ export interface SessionRecord {
   prompt: string;
   originalTaskPrompt?: string;
   startupAttachmentIds?: string[];
-  spawnIntent?: DurableSpawnIntent;
+  spawnIntent?: DurableSpawnIntent & { keepClaudePreflightAuthorization?: boolean };
   spawnReceipt?: DurableSpawnReceipt;
   branch: string;
   branchSource?: BranchSource;
@@ -1878,6 +1878,7 @@ export interface PreflightRequest {
   project: string;
   prompt: string;
   agent?: AgentName;
+  authAccountId?: string | null;
   overrides?: SpawnOverrides;
   preflightBatchId?: string;
 }
@@ -2387,6 +2388,12 @@ export interface HandoffIdempotencyReceipt {
 export interface HandoffSessionResponse extends SessionView {
   movedTodoItems: number;
   replayed?: true;
+}
+
+export interface SessionBranchRenameRequest {
+  name: string;
+  project: string;
+  cwdRoot: string;
 }
 
 export interface UpdateSessionSlotsRequest {

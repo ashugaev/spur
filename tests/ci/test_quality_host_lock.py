@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hermetic Quality lease checks; never execute the real pnpm."""
+"""Hermetic Quality lease checks; never execute the real suite runner."""
 
 import json
 import os
@@ -26,7 +26,7 @@ import sys
 import time
 
 root = Path.cwd()
-assert sys.argv[1:] == ["test"]
+assert len(sys.argv) == 2 and Path(sys.argv[1]).name == "ci-quality-suites.mjs"
 if (root / "must-be-dead").exists():
     for pid in (root / "must-be-dead").read_text().split():
         try:
@@ -82,7 +82,7 @@ class QualityHostLock(unittest.TestCase):
         self.home.mkdir(mode=0o700)
         self.bin = self.root / "bin"
         self.bin.mkdir()
-        stub = self.bin / "pnpm"
+        stub = self.bin / "node"
         stub.write_text(STUB)
         stub.chmod(0o700)
         self.env = dict(os.environ, HOME=str(self.home),
@@ -396,7 +396,8 @@ class QualityHostLock(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         self.assertEqual(workflow.count("python3 scripts/ci-quality-test.py"), 1)
         self.assertEqual(workflow.count("python3 tests/ci/test_quality_host_lock.py"), 1)
-        self.assertIn("      - run: pnpm build\n      - run: python3 tests/ci/test_quality_host_lock.py\n      - run: python3 scripts/ci-quality-test.py\n      - name: Telegram call offline boundaries", workflow)
+        self.assertEqual(workflow.count("python3 tests/ci/test_quality_suites.py"), 1)
+        self.assertIn("      - run: pnpm build\n      - run: python3 tests/ci/test_quality_host_lock.py\n      - run: python3 tests/ci/test_quality_suites.py\n      - run: python3 scripts/ci-quality-test.py\n      - name: Telegram call offline boundaries", workflow)
         self.assertNotIn("      - run: pnpm test\n", workflow)
 
     def test_fork_during_cleanup_cannot_release_lease(self):

@@ -18,6 +18,7 @@ interface FixtureChild {
   process: ChildProcessWithoutNullStreams;
   ownerFile: string;
   exited: Promise<void>;
+  closed: Promise<void>;
   finished: boolean;
   error: Error | null;
   stderr: string;
@@ -55,11 +56,11 @@ async function readWebOwner(child: FixtureChild): Promise<{ pid: number; startti
     throw new Error("Invalid fixture web owner");
   return { pid: value.pid, starttime: value.starttime };
 }
-async function exitedWithin(child: FixtureChild, milliseconds: number): Promise<boolean> {
+async function settlesWithin(settlement: Promise<void>, milliseconds: number): Promise<boolean> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
-      child.exited.then(() => true),
+      settlement.then(() => true),
       new Promise<boolean>((done) => {
         timer = setTimeout(() => done(false), Math.max(0, milliseconds));
       }),
@@ -72,9 +73,10 @@ function stopChild(child: FixtureChild): Promise<void> {
   child.stopping ??= (async () => {
     const deadline = performance.now() + CLEANUP_BUDGET_MS;
     if (!child.finished) child.process.kill("SIGTERM");
-    await exitedWithin(child, 500);
+    await settlesWithin(child.exited, 500);
+    // A foreground publisher can outlive the supervisor and still write into the fixture.
     if (!(await exists(`${child.ownerFile}.started`))) {
-      if (!(await exitedWithin(child, deadline - performance.now())))
+      if (!(await settlesWithin(child.closed, deadline - performance.now())))
         throw new Error("Fixture cleanup lacks web-start proof");
       return;
     }
@@ -95,7 +97,10 @@ function stopChild(child: FixtureChild): Promise<void> {
       await new Promise((done) => setTimeout(done, 10));
     if (!(await gone())) throw new Error("Fixture web cleanup deadline exceeded");
     if (!child.finished) child.process.kill("SIGKILL");
-    if (!(await exitedWithin(child, deadline - performance.now())) || performance.now() >= deadline)
+    if (
+      !(await settlesWithin(child.closed, deadline - performance.now())) ||
+      performance.now() >= deadline
+    )
       throw new Error("Fixture supervisor cleanup deadline exceeded");
   })();
   return child.stopping;
@@ -241,6 +246,7 @@ async function launcherFixture(
         process: supervisor,
         ownerFile,
         exited,
+        closed: new Promise<void>((done) => supervisor.once("close", () => done())),
         finished: false,
         error: null,
         stderr: "",

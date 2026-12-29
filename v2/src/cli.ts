@@ -30,6 +30,7 @@ import { createInterface as createPromptInterface } from "node:readline/promises
 import { setTimeout as sleep } from "node:timers/promises";
 import type { AuthLogin } from "./auth-proxy.js";
 import {
+  AuthorizationCooldownError,
   authProviderSchema,
   type AuthAccountSummary,
   type AuthPool,
@@ -230,6 +231,7 @@ import { getVersion } from "./version.js";
 import {
   checkProjectWorkspace,
   readDoctorBranchHint,
+  readGitWorkspaceIdentity,
   resolveDoctorRepoRoot,
   workspaceExists,
 } from "./workspace.js";
@@ -3882,6 +3884,7 @@ export function createProgram(cliEntrypoint: string): Command {
       await ensureCliSpawnSubscriptionTargetsExist(cliEntrypoint, configPath, subscriptions);
 
       let branch: string | undefined = options.branch;
+      const forceQuota = Boolean(options.force || options.forceQuota);
 
       // Interactive branch confirmation: TTY, no --json, no explicit --branch
       // A model-generated branch would differ between retries of one idempotency key.
@@ -3896,9 +3899,17 @@ export function createProgram(cliEntrypoint: string): Command {
           postPreflight(
             cliEntrypoint,
             project,
-            { prompt, agent: options.agent, ...(overrides !== undefined ? { overrides } : {}) },
+            {
+              prompt,
+              agent: options.agent,
+              authAccountId: (options.authAccount as string | undefined) ?? null,
+              ...(overrides !== undefined ? { overrides } : {}),
+            },
             configPath,
-          ),
+          ).catch((error: unknown) => {
+            if (forceQuota && error instanceof AuthorizationCooldownError) return { branch: null };
+            throw error;
+          }),
         );
         if (preflight.branch) {
           const confirmed = await text({
@@ -3935,7 +3946,7 @@ export function createProgram(cliEntrypoint: string): Command {
         ...(links.length > 0 ? { slots: { links } } : {}),
         ...(options.task !== undefined ? { taskId: options.task as string } : {}),
         ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
-        ...(options.force || options.forceQuota ? { forceQuota: true } : {}),
+        ...(forceQuota ? { forceQuota: true } : {}),
       };
       await outputResult({
         json: Boolean(options.json),
@@ -6380,13 +6391,31 @@ export function createProgram(cliEntrypoint: string): Command {
   branch
     .command("rename")
     .requiredOption("--project <id>", "Project id")
+    .option("--session <id>", "Session id; defaults to SPUR_SESSION")
     .argument("<name>", "Branch name")
-    .action((name: string, options, command) => {
+    .action(async (name: string, options: { project: string; session?: string }, command) => {
+      const explicitSession = options.session?.trim();
+      if (options.session !== undefined && !explicitSession)
+        throw new Error("branch rename --session must be non-empty");
+      const ambientSession = process.env["SPUR_SESSION"];
+      if (ambientSession !== undefined && ambientSession.length > 0 && !ambientSession.trim())
+        throw new Error("branch rename SPUR_SESSION must not be whitespace-only");
       const configPath = prepareInstanceConfig(
         (command.parent as Command).parent as Command,
       ).configPath;
-      assertBranchAllowed(configPath, options.project as string, name);
-      execFileSync("git", ["branch", "-m", name], { stdio: "inherit" });
+      assertBranchAllowed(configPath, options.project, name);
+      const sessionId = explicitSession ?? ambientSession?.trim();
+      if (!sessionId) {
+        execFileSync("git", ["branch", "-m", name], { stdio: "inherit" });
+        return;
+      }
+      const { root: cwdRoot } = await readGitWorkspaceIdentity(process.cwd());
+      await postJson<SessionView>(
+        cliEntrypoint,
+        `/sessions/${encodeURIComponent(sessionId)}/branch/rename`,
+        { name, project: options.project, cwdRoot },
+        configPath,
+      );
     });
 
   const source = program

@@ -33,6 +33,10 @@ STRUCTURE
   E18  arbitrary z-index                            review, #1513           layer token
   E19  inline svg duplicated across files           review, #1514           icons/ registry
   E20  hand-built tone chip or banner               review, #1515           Chip / Banner
+  E21  delayed or view-local tag changes            review                  TagEditor, patterns.md STATES
+  E22  empty phone agent shortcuts without actions  review                  patterns.md STATES
+  E23  visible or announced keyboard hints on phones  review                patterns.md COPY
+  E24  custom overlay header close controls         review                  IconCloseButton, patterns.md OVERLAYS
 
 
 PROMOTING A REVIEW CHECK TO THE GUARD

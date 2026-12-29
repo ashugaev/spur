@@ -37,23 +37,24 @@ function statusGlyph(item: SpurTodoProjection["items"][number]): { glyph: string
 function TodoItem({
   item,
   overrides,
-  compact = false,
+  variant = "full",
 }: {
   item: SpurTodoProjection["items"][number];
   overrides: SpurTodoProjection["finishOverrides"];
-  compact?: boolean;
+  variant?: "full" | "compact" | "phone";
 }) {
+  const phone = variant === "phone";
   const [expanded, setExpanded] = useState(false);
   const panelId = `todo-audit-${item.id}`;
   const status = statusGlyph(item);
   const held = item.status === "held";
   return (
-    <li className="bg-[var(--color-bg-surface)]">
+    <li className={phone ? "" : "bg-[var(--color-bg-surface)]"}>
       <button
         type="button"
         aria-expanded={expanded}
         aria-controls={panelId}
-        className={`${FOCUS_RING_CLASS} flex w-full items-start gap-2 px-2.5 py-2 text-left`}
+        className={`${FOCUS_RING_CLASS} flex w-full items-start gap-2 text-left ${phone ? "min-h-11 py-1.5 text-body" : "px-2.5 py-2"}`}
         onClick={() => setExpanded((value) => !value)}
       >
         <span
@@ -66,7 +67,7 @@ function TodoItem({
           {status.glyph}
         </span>
         <span className="min-w-0 flex-1">
-          {!compact || expanded ? (
+          {variant === "full" || expanded ? (
             <span
               className={`block font-mono text-[var(--color-text-secondary)] ${HARD_WRAP_TEXT_CLASS}`}
             >
@@ -74,13 +75,13 @@ function TodoItem({
             </span>
           ) : null}
           <span
-            className={`block text-[var(--color-text-primary)] ${expanded || held ? HARD_WRAP_TEXT_CLASS : "min-w-0 truncate"}`}
+            className={`block text-[var(--color-text-primary)] ${phone || expanded || held ? HARD_WRAP_TEXT_CLASS : "min-w-0 truncate"}`}
           >
             {item.text}
           </span>
-          {!compact || held || expanded ? (
+          {variant === "full" || held || expanded ? (
             <span
-              className={`block text-[var(--color-text-secondary)] ${held || expanded ? HARD_WRAP_TEXT_CLASS : "truncate"}`}
+              className={`block text-[var(--color-text-secondary)] ${phone ? "text-meta" : ""} ${held || expanded ? HARD_WRAP_TEXT_CLASS : "truncate"}`}
             >
               {secondaryLine(item)}
             </span>
@@ -97,7 +98,7 @@ function TodoItem({
       {expanded ? (
         <div
           id={panelId}
-          className="space-y-2 border-t border-[var(--color-border-subtle)] px-2.5 py-2 text-[var(--color-text-secondary)]"
+          className={`space-y-2 border-t border-[var(--color-border-subtle)] px-2.5 py-2 text-[var(--color-text-secondary)] ${HARD_WRAP_TEXT_CLASS}`}
         >
           {item.history.map((event) => (
             <div key={event.eventId}>
@@ -133,19 +134,18 @@ function TodoItem({
   );
 }
 
-export function SessionTodo({ sessionId }: { sessionId: string }) {
+export function useSessionTodo(sessionId: string | undefined) {
   const [projection, setProjection] = useState<SpurTodoProjection | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [allExpanded, setAllExpanded] = useState(false);
 
   useEffect(() => {
     setProjection(null);
     setError(null);
-    setAllExpanded(false);
   }, [sessionId]);
 
   const load = useCallback(
     async (signal: AbortSignal): Promise<PollOutcome> => {
+      if (!sessionId) return "ok";
       try {
         const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/todo`, {
           cache: "no-store",
@@ -176,16 +176,135 @@ export function SessionTodo({ sessionId }: { sessionId: string }) {
   usePoll(load, 5_000);
 
   const resolved = projection ? projection.counts.completed + projection.counts.cancelled : 0;
-  const currentItem = projection?.items.find((item) => item.status === "open");
-  const visibleItems =
-    projection?.items.filter(
-      (item) => item.status === "held" || (!allExpanded && item === currentItem),
-    ) ?? [];
+  return { projection, error, resolved };
+}
+
+export function activeTodoItems({ items }: SpurTodoProjection) {
+  const held = items.filter((item) => item.status === "held");
+  return [
+    ...held.filter((item) => item.latestTransition?.blocker?.kind === "human"),
+    ...held.filter((item) => item.latestTransition?.blocker?.kind !== "human"),
+    ...items.filter((item) => item.status === "open"),
+  ];
+}
+
+const PAGE_SIZE = 50;
+
+function PhoneTodoList({
+  items,
+  overrides,
+  history = false,
+}: {
+  items: SpurTodoProjection["items"];
+  overrides: SpurTodoProjection["finishOverrides"];
+  history?: boolean;
+}) {
+  const [limit, setLimit] = useState(history ? PAGE_SIZE : 6);
+  const remaining = items.length - limit;
+  if (!items.length) return null;
   return (
-    <section aria-labelledby="session-todo-heading">
+    <>
+      <ol
+        aria-label={history ? "Resolved Spur ToDo items" : "Spur ToDo items"}
+        className="divide-y divide-[var(--color-border-subtle)]"
+      >
+        {items.slice(0, limit).map((item) => (
+          <TodoItem key={item.id} item={item} overrides={overrides} variant="phone" />
+        ))}
+      </ol>
+      {remaining > 0 ? (
+        <button
+          type="button"
+          className={`${FOCUS_RING_CLASS} min-h-11 w-full text-left text-body text-[var(--color-accent)]`}
+          onClick={() => setLimit((count) => count + PAGE_SIZE)}
+        >
+          + {Math.min(remaining, PAGE_SIZE)} more
+          {remaining > PAGE_SIZE ? ` · ${remaining} left` : ""}
+        </button>
+      ) : null}
+    </>
+  );
+}
+
+function PhoneTodo({ projection, resolved }: { projection: SpurTodoProjection; resolved: number }) {
+  const [expanded, setExpanded] = useState(false);
+  const { counts, items, finishOverrides } = projection;
+  const history = items.filter(
+    (item) => item.status === "completed" || item.status === "cancelled",
+  );
+  const handedOff = history.filter((item) => item.handoffTo).length;
+  return (
+    <div className="text-meta text-[var(--color-text-secondary)]">
+      <div className="flex flex-wrap items-center gap-3 py-2 tabular-nums">
+        <strong
+          aria-label={`${resolved} of ${counts.total} ToDo items resolved`}
+          className="text-title text-[var(--color-text-primary)]"
+        >
+          {resolved}/{counts.total}
+        </strong>
+        {counts.held > 0 ? (
+          <span aria-label={`${counts.held} held`} className="text-[var(--color-status-attention)]">
+            Ⅱ {counts.held}
+          </span>
+        ) : null}
+        {counts.open > 0 ? <span aria-label={`${counts.open} open`}>○ {counts.open}</span> : null}
+      </div>
+      <PhoneTodoList items={activeTodoItems(projection)} overrides={finishOverrides} />
+      {resolved > 0 ? (
+        <>
+          <button
+            type="button"
+            aria-expanded={expanded}
+            className={`${FOCUS_RING_CLASS} flex min-h-11 w-full flex-wrap items-center gap-2 border-t border-[var(--color-border-default)] text-body`}
+            onClick={() => setExpanded((value) => !value)}
+          >
+            <span aria-hidden="true">{expanded ? "▾" : "▸"}</span>
+            {counts.completed > 0 ? (
+              <span className="text-[var(--color-status-ready)]">✓ {counts.completed} done</span>
+            ) : null}
+            {handedOff > 0 ? <span>→ {handedOff} handed off</span> : null}
+            {counts.cancelled > handedOff ? (
+              <span>× {counts.cancelled - handedOff} cancelled</span>
+            ) : null}
+          </button>
+          {expanded ? <PhoneTodoList items={history} overrides={finishOverrides} history /> : null}
+        </>
+      ) : null}
+    </div>
+  );
+}
+
+export function SessionTodo({
+  sessionId,
+  todo: { projection, error, resolved },
+  phone = false,
+}: {
+  sessionId: string;
+  todo: ReturnType<typeof useSessionTodo>;
+  phone?: boolean;
+}) {
+  const [allExpanded, setAllExpanded] = useState(false);
+  useEffect(() => setAllExpanded(false), [sessionId]);
+  if (!error && projection?.items.length === 0) return null;
+
+  const currentItem = projection?.items.find((item) => item.status === "open");
+  const visibleItems = phone
+    ? []
+    : (projection?.items.filter(
+        (item) => item.status === "held" || (!allExpanded && item === currentItem),
+      ) ?? []);
+  return (
+    <section
+      aria-labelledby="session-todo-heading"
+      className={phone ? undefined : "order-1 min-w-0"}
+    >
       <h2
         id="session-todo-heading"
-        className="flex items-center gap-2 py-2 text-label font-bold uppercase tracking-caps text-[var(--color-text-secondary)]"
+        className={
+          phone
+            ? "sr-only"
+            : "flex items-center gap-2 py-2 text-label font-bold uppercase tracking-caps text-[var(--color-text-secondary)]"
+        }
       >
         ToDo
         <div className="flex-1 border-t border-[var(--color-border-subtle)]" />
@@ -204,12 +323,10 @@ export function SessionTodo({ sessionId }: { sessionId: string }) {
           ToDo unavailable: {error}
         </div>
       ) : null}
-      {projection && projection.items.length === 0 ? (
-        <p className="border border-[var(--color-border-default)] bg-[var(--color-bg-surface)] px-3 py-2 text-[var(--color-text-tertiary)]">
-          No ToDo items yet.
-        </p>
+      {projection && projection.items.length > 0 && phone ? (
+        <PhoneTodo key={sessionId} projection={projection} resolved={resolved} />
       ) : null}
-      {projection && projection.items.length > 0 ? (
+      {projection && projection.items.length > 0 && !phone ? (
         <div className="space-y-2">
           <div className="flex items-center justify-between gap-2 border-b border-[var(--color-border-default)] py-2">
             <div
@@ -235,7 +352,7 @@ export function SessionTodo({ sessionId }: { sessionId: string }) {
                   key={`${sessionId}:${item.id}`}
                   item={item}
                   overrides={projection.finishOverrides}
-                  compact
+                  variant="compact"
                 />
               ))}
             </ol>
@@ -246,6 +363,7 @@ export function SessionTodo({ sessionId }: { sessionId: string }) {
             onToggle={(event) => setAllExpanded(event.currentTarget.open)}
           >
             <summary
+              tabIndex={0}
               className={`${FOCUS_RING_CLASS} cursor-pointer py-2 uppercase tracking-meta text-[var(--color-text-secondary)]`}
             >
               All tasks &amp; history

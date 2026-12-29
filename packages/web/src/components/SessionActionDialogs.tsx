@@ -5,6 +5,7 @@ import { AGENT_OPTIONS, type AgentName } from "@/lib/agents";
 import { AgentSelect } from "@/components/AgentSelect";
 import { BusyContent } from "@/components/BusyContent";
 import { FileAttachmentTextarea } from "@/components/FileAttachmentTextarea";
+import { IconCloseButton } from "@/components/IconCloseButton";
 import { ModelReasoningField } from "@/components/ModelReasoningField";
 import { QuotaOverrideDialog } from "@/components/QuotaOverrideDialog";
 import { RecoverActionDialog } from "@/components/RecoverActionDialog";
@@ -12,6 +13,7 @@ import { SpawnModal } from "@/components/SpawnModal";
 import { SwitchAuthDialog } from "@/components/SwitchAuthDialog";
 import { VoiceStatusHint, voicePlaceholder } from "@/components/VoiceInput";
 import { useInputHistory } from "@/hooks/useInputHistory";
+import { useMediaQuery, SESSION_PHONE_QUERY } from "@/hooks/useMediaQuery";
 import { useVoiceInput } from "@/hooks/useVoiceInput";
 import {
   fileAttachmentsFromFiles,
@@ -90,6 +92,7 @@ interface SessionActionDialogsOptions {
   onBusyChange?: (busy: SessionDialogBusy) => void;
   deskTitle?: "Desk agent" | "Spawn agent";
   deskErrorDismissInk?: "primary";
+  showShortcutHints?: boolean;
 }
 
 /** Handoff, Edit & Respawn, Desk agent, Switch auth, and Recover: shared by detail and dashboard. */
@@ -104,7 +107,12 @@ export function useSessionActionDialogs({
   onBusyChange,
   deskTitle = "Desk agent",
   deskErrorDismissInk,
+  showShortcutHints,
 }: SessionActionDialogsOptions) {
+  const phone = useMediaQuery(SESSION_PHONE_QUERY);
+  const showHints = showShortcutHints ?? !phone;
+  const phoneSpawn = phone && deskTitle === "Spawn agent";
+  const spawnFailure = phoneSpawn ? "Failed to spawn agent" : "Failed to spawn desk agent";
   // Snapshot from open time; the live row wins while the page still lists it,
   // unless the snapshot is a pinned full read.
   const [target, setTargetState] = useState<DashboardSession | null>(null);
@@ -511,7 +519,7 @@ export function useSessionActionDialogs({
       });
       if (!response.ok) {
         const failure = await readResponsePayload(response);
-        const message = responseErrorMessage(failure, "Failed to spawn desk agent");
+        const message = responseErrorMessage(failure, spawnFailure);
         // A cooldown refusal stays in the modal with Create anyway; other errors toast.
         if (isQuotaBlockedPayload(failure) && failure.code === "account_cooldown") {
           setDeskSpawnQuotaError(message);
@@ -528,7 +536,7 @@ export function useSessionActionDialogs({
     } catch (deskError) {
       // A later non-cooldown failure must not keep offering Create anyway.
       setDeskSpawnQuotaError(null);
-      showErrorToast(errorMessage(deskError, "Failed to spawn desk agent"));
+      showErrorToast(errorMessage(deskError, spawnFailure));
     } finally {
       deskSpawningRef.current = false;
       setDeskSpawning(false);
@@ -603,14 +611,11 @@ export function useSessionActionDialogs({
               >
                 Handoff
               </h2>
-              <button
-                className="text-[var(--color-text-tertiary)] transition hover:text-[var(--color-text-primary)]"
+              <IconCloseButton
+                label="Close handoff"
                 disabled={busy === "handoff"}
                 onClick={closeHandoff}
-                type="button"
-              >
-                ✕
-              </button>
+              />
             </div>
             {prLink ? (
               <div
@@ -664,7 +669,11 @@ export function useSessionActionDialogs({
                 onAddFiles={() => {}}
                 onChange={setHandoffNotes}
                 onRemoveAttachment={() => {}}
-                placeholder={voicePlaceholder("Optional notes for the next agent...", handoffVoice)}
+                placeholder={voicePlaceholder(
+                  "Optional notes for the next agent...",
+                  handoffVoice,
+                  showHints,
+                )}
                 textareaRef={handoffNotesRef}
                 value={handoffNotes}
                 voice={handoffVoice}
@@ -699,12 +708,14 @@ export function useSessionActionDialogs({
                   >
                     <BusyContent busy={busy === "handoff"}>
                       <span>Handoff</span>
-                      <span
-                        aria-hidden="true"
-                        className="ml-2 whitespace-nowrap font-mono text-label font-medium normal-case tracking-normal text-[var(--color-text-inverse)]/70"
-                      >
-                        {PRIMARY_SUBMIT_HINT}
-                      </span>
+                      {showHints ? (
+                        <span
+                          aria-hidden="true"
+                          className="ml-2 whitespace-nowrap font-mono text-label font-medium normal-case tracking-normal text-[var(--color-text-inverse)]/70"
+                        >
+                          {PRIMARY_SUBMIT_HINT}
+                        </span>
+                      ) : null}
                     </BusyContent>
                   </button>
                 </div>
@@ -815,13 +826,14 @@ export function useSessionActionDialogs({
       {deskSpawnOpen ? (
         <SpawnModal
           agent={deskSpawnAgent}
-          agentAriaLabel="Desk spawn agent"
+          agentAriaLabel={phoneSpawn ? "Agent" : "Desk spawn agent"}
           attachments={deskSpawnAttachments}
           canClose={!deskSpawning}
-          clearLabel="Clear desk agent prompt"
+          clearLabel={phoneSpawn ? "Clear agent prompt" : "Clear desk agent prompt"}
           history={{ entries: deskSpawnHistory.entries, onSelect: setDeskSpawnPrompt }}
           mode={{
             kind: "desk",
+            phone: phoneSpawn,
             model: {
               value: deskSpawnModel,
               reasoningIntent: deskSpawnReasoningIntent,
@@ -870,12 +882,12 @@ export function useSessionActionDialogs({
           }
           onSubmit={() => void handleDeskSpawn()}
           prompt={deskSpawnPrompt}
-          promptAriaLabel="Desk agent prompt"
+          promptAriaLabel={phoneSpawn ? "Agent prompt" : "Desk agent prompt"}
           promptPlaceholder="First message"
           promptRef={deskSpawnPromptRef}
           showCancel
           slashEndpoint={`/api/projects/${encodeURIComponent(session.projectId)}/slash-commands?agent=${encodeURIComponent(deskSpawnAgent)}`}
-          submitBusyAriaLabel="Spawning desk agent"
+          submitBusyAriaLabel={phoneSpawn ? "Spawning agent" : "Spawning desk agent"}
           submitDisabled={deskSpawning || !deskSpawnModelResolved}
           submitLabel="Spawn"
           submitting={deskSpawning}

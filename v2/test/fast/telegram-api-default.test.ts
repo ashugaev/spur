@@ -73,10 +73,14 @@ vi.mock("node:child_process", async (original) => {
       [...native.roots].some(
         (root) => path.resolve(cwd) === root || path.resolve(cwd).startsWith(`${root}${path.sep}`),
       );
+    const localeOnlyToplevelRead =
+      Array.isArray(argv) &&
+      JSON.stringify(argv) === JSON.stringify(["rev-parse", "--show-toplevel"]);
     if (
       typeof options === "object" &&
       options !== null &&
-      (("shell" in options && options.shell) || ("env" in options && options.env))
+      (("shell" in options && options.shell) ||
+        ("env" in options && options.env && !localeOnlyToplevelRead))
     )
       refuse("git options");
     if (
@@ -95,6 +99,7 @@ vi.mock("node:child_process", async (original) => {
         JSON.stringify(["rev-parse", "--is-inside-work-tree"]),
         JSON.stringify(["rev-parse", "--git-dir"]),
         JSON.stringify(["rev-parse", "--git-common-dir"]),
+        JSON.stringify(["rev-parse", "--show-toplevel"]),
       ].includes(read)
     )
       refuse(`git ${read}`);

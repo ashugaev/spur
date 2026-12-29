@@ -4,9 +4,10 @@ import { mkdir, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { appendEventLog, readEventLog, resetEventLogCollapse } from "../../src/event-log.js";
-import { archiveSessions, sessionFilePath, writeSession } from "../../src/metadata.js";
+import { archiveSessions, readSession, sessionFilePath, writeSession } from "../../src/metadata.js";
 import { startServer, type StartedServer } from "../../src/server.js";
 import { SessionService } from "../../src/session-service.js";
+import type { SessionTransitions } from "../../src/session-transitions.js";
 import type { SessionRecord, WorkSnapshot } from "../../src/types.js";
 import { createTempDir, findFreePort } from "../helpers/common.js";
 
@@ -68,7 +69,24 @@ async function fixture(extraProjectYaml: string[] = []) {
       headers: { "content-type": "application/json", ...headers },
       body: typeof body === "string" ? body : JSON.stringify(body),
     });
-  return { dataDir, session, url, post, repoDir };
+  return { dataDir, session, url, post, repoDir, server };
+}
+
+async function fixtureWithControlledJournal() {
+  // This test owns a synthetic state for a stopped record. Keep background
+  // classification out of its journal and run startup binding after seeding.
+  const loops = vi
+    .spyOn(SessionService.prototype, "startBackgroundLoops")
+    .mockImplementation(() => {});
+  const binding = vi
+    .spyOn(SessionService.prototype, "startTaskBindingSweep")
+    .mockImplementation(() => {});
+  try {
+    return await fixture();
+  } finally {
+    binding.mockRestore();
+    loops.mockRestore();
+  }
 }
 
 const agentHeaders = (id: string) => ({ "x-spur-origin": "cli", "x-spur-caller-session": id });
@@ -241,7 +259,7 @@ type Privates = {
   conversationReadChain: Map<string, unknown>;
   withWorkspaceLifecycleLocks: <T>(id: string, task: () => Promise<T>) => Promise<T>;
   withPaneWriteLock: <T>(pane: string, task: () => Promise<T>) => Promise<T>;
-  transitionsBinding?: { store: { observeState: (...args: unknown[]) => void } };
+  transitionsBinding?: { store: Pick<SessionTransitions, "observeState" | "observedState"> };
 };
 
 const privates = (server: StartedServer): Privates => server as unknown as Privates;
@@ -356,7 +374,7 @@ describe("snapshot reads", () => {
   });
 
   it("returns each matching session's latest, newest first, with status and state", async () => {
-    const { dataDir, session, url } = await fixture();
+    const { dataDir, session, url, server } = await fixtureWithControlledJournal();
     const completed = linked(session, "snap-done", { status: "completed" });
     const archived = linked(session, "snap-arch", { status: "completed" });
     const unmatched = linked(session, "snap-corrupt", {
@@ -375,11 +393,13 @@ describe("snapshot reads", () => {
     mkdirSync(join(dataDir, "sessions", unmatched.id, "snapshots"), { recursive: true });
     writeFileSync(join(dataDir, "sessions", unmatched.id, "snapshots", "1.json"), "{not json");
     archiveSessions(dataDir, [archived]);
-    privates(servers[0] as StartedServer).transitionsBinding?.store.observeState(
-      session,
-      "waiting",
-      [],
-    );
+    server.startTaskBindingSweep();
+    await server.settleBackgroundSpawns();
+    const owner = readSession(dataDir, session.id);
+    const store = privates(server).transitionsBinding?.store;
+    if (!owner?.taskId || !store) throw new Error("Expected a bound snapshot owner and journal");
+    store.observeState(owner, "waiting", []);
+    expect(store.observedState(owner.id)).toBe("waiting");
 
     const response = await fetch(
       `${url.replace("/sessions", "")}/snapshots/latest?link=PR=https://example.test/pr/1`,

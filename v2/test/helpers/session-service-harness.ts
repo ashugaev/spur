@@ -15,6 +15,7 @@ import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type {
   capturePaneAgentProcesses,
+  verifyPaneAgentLaunch,
   AgentProcessRef,
   AgentTerminationOutcome,
   DetachedSweepOutcome,
@@ -37,6 +38,7 @@ import type * as authProxyModule from "../../src/auth-proxy.js";
 import type * as openCodeModule from "../../src/agents/opencode.js";
 import type * as ghModule from "../../src/gh.js";
 import type * as registryModule from "../../src/registry.js";
+import type * as preflightModule from "../../src/preflight.js";
 import type * as metadataModule from "../../src/metadata.js";
 import type * as sessionArtifactsModule from "../../src/session-artifacts.js";
 let actualMetadataModule: typeof metadataModule;
@@ -259,6 +261,7 @@ const capturePaneAgentProcessesMock = vi.fn<typeof capturePaneAgentProcesses>(
       processes: [],
     }),
 );
+const verifyPaneAgentLaunchMock = vi.fn<typeof verifyPaneAgentLaunch>(async () => false);
 const terminateAgentProcessesMock = vi.fn<
   (processes: readonly AgentProcessRef[]) => Promise<AgentTerminationOutcome>
 >(() => Promise.resolve({ status: "clear" }));
@@ -350,6 +353,7 @@ const hasUncommittedChangesMock: Mock = vi.fn();
 const isGitWorktreeMock: Mock = vi.fn();
 const hasUnpushedCommitsMock: Mock = vi.fn();
 const readCurrentBranchMock: Mock = vi.fn();
+const readInPlaceCheckoutMock: Mock = vi.fn();
 const readWorktreeHeadMock: Mock = vi.fn();
 const countCommitsSinceMock: Mock = vi.fn();
 const readBranchDestinationMock: Mock = vi.fn();
@@ -694,6 +698,8 @@ vi.mock("../../src/auth-accounts.js", async (importOriginal) => ({
 
 vi.mock("../../src/auth-proxy.js", async (importOriginal) => ({
   authSessionSchema: (await importOriginal<typeof authProxyModule>()).authSessionSchema,
+  newPreflightAuthorizationId: (await importOriginal<typeof authProxyModule>())
+    .newPreflightAuthorizationId,
   authProxyBinaryPath: () => "/fixture/auth-proxy",
   AuthProxy: class {
     constructor(
@@ -821,7 +827,9 @@ vi.mock("../../src/config.js", () => ({
       .replace(/-+$/, "") || "project",
 }));
 
-vi.mock("../../src/preflight.js", () => ({
+vi.mock("../../src/preflight.js", async (importOriginal) => ({
+  ClaudePreflightLoginExpiredError: (await importOriginal<typeof preflightModule>())
+    .ClaudePreflightLoginExpiredError,
   PreflightBranchValidationError: MockPreflightBranchValidationError,
   PreflightQuotaError: MockPreflightQuotaError,
   runSpawnPreflight: runSpawnPreflightMock,
@@ -1176,6 +1184,7 @@ vi.mock("../../src/runtime-tmux.js", async (importOriginal) => {
 vi.mock("../../src/agent-processes.js", () => ({
   captureAgentProcessesForLaunch: captureAgentProcessesForLaunchMock,
   capturePaneAgentProcesses: capturePaneAgentProcessesMock,
+  verifyPaneAgentLaunch: verifyPaneAgentLaunchMock,
   terminateAgentProcesses: terminateAgentProcessesMock,
   terminateDetachedSessionProcesses: terminateDetachedSessionProcessesMock,
   listDetachedSessionOwners: listDetachedSessionOwnersMock,
@@ -1288,6 +1297,11 @@ vi.mock("../../src/workspace.js", () => ({
   isGitWorktree: isGitWorktreeMock,
   pruneRepoWorktrees: pruneRepoWorktreesMock,
   readCurrentBranch: readCurrentBranchMock,
+  readInPlaceCheckout: readInPlaceCheckoutMock,
+  readAttachedBranchAtCommit: async (cwd: string) => {
+    const branch = await readCurrentBranchMock(cwd);
+    return branch === "HEAD" ? null : branch;
+  },
   readWorktreeHead: readWorktreeHeadMock,
   countCommitsSince: countCommitsSinceMock,
   readBranchDestination: readBranchDestinationMock,
@@ -1744,6 +1758,7 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
   const timersPromises = await vi.importActual<typeof timersPromisesModule>("node:timers/promises");
   timerPromisesSleepMock.mockReset().mockImplementation((ms) => timersPromises.setTimeout(ms));
   rmSync(TEST_ARTIFACTS_ROOT, { recursive: true, force: true });
+  mkdirSync(TEST_ARTIFACTS_ROOT);
   resetAccountStoreMocks(accounts);
   readCodexUserConfigMock.mockReset().mockResolvedValue("");
 
@@ -2134,6 +2149,7 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
   killTmuxSessionMock.mockReset().mockResolvedValue(undefined);
   captureAgentProcessesForLaunchMock.mockReset().mockResolvedValue({ status: "ok", processes: [] });
   capturePaneAgentProcessesMock.mockReset().mockResolvedValue({ status: "ok", processes: [] });
+  verifyPaneAgentLaunchMock.mockReset().mockResolvedValue(false);
   terminateAgentProcessesMock.mockReset().mockResolvedValue({ status: "clear" });
   terminateDetachedSessionProcessesMock
     .mockReset()
@@ -2179,6 +2195,11 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
   hasUnpushedCommitsMock.mockReset().mockResolvedValue(false);
   isGitWorktreeMock.mockReset().mockResolvedValue(true);
   readCurrentBranchMock.mockReset().mockResolvedValue("main");
+  readInPlaceCheckoutMock.mockReset().mockImplementation(async (cwd: string) => ({
+    cwd,
+    root: cwd,
+    branch: await readCurrentBranchMock(cwd),
+  }));
   readWorktreeHeadMock.mockReset().mockResolvedValue({ branch: null, headSha: null, dirty: null });
   countCommitsSinceMock.mockReset().mockResolvedValue(null);
   readBranchDestinationMock
@@ -2506,6 +2527,7 @@ export {
   killTmuxSessionMock,
   captureAgentProcessesForLaunchMock,
   capturePaneAgentProcessesMock,
+  verifyPaneAgentLaunchMock,
   terminateAgentProcessesMock,
   terminateDetachedSessionProcessesMock,
   listDetachedSessionOwnersMock,
@@ -2532,6 +2554,7 @@ export {
   isGitWorktreeMock,
   hasUnpushedCommitsMock,
   readCurrentBranchMock,
+  readInPlaceCheckoutMock,
   readWorktreeHeadMock,
   countCommitsSinceMock,
   readBranchDestinationMock,
