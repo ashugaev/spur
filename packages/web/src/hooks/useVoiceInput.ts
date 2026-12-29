@@ -315,10 +315,10 @@ function captureInlineAudio(stream: MediaStream, onError: (error: Error) => void
 }
 
 function stopInlineTake(take: InlineTake | null) {
-  if (!take) return;
+  if (!take || take.controller.signal.aborted) return;
   window.clearTimeout(take.startupTimer);
-  take.controller.abort();
   void take.capture?.stop();
+  take.controller.abort();
   if (take.capture) take.capture.close();
   else take.stream?.getTracks().forEach((track) => track.stop());
   void take.session?.stop().catch(() => undefined);
@@ -695,16 +695,20 @@ export function useVoiceInput(options: {
     if (inlineTakeRef.current !== take) return Promise.resolve(false);
     if (take.completion) return take.completion;
     const capture = take.capture;
-    if (!capture || (!failure && take.realtime && !take.session?.finish)) return Promise.resolve(false);
+    if (!capture || (!failure && take.realtime && (take.startupTimer !== undefined || !take.session?.finish))) {
+      return Promise.resolve(false);
+    }
 
     setRecording(false);
     setVoiceBusy("transcribing");
     const { signal } = take.controller;
     take.completion = Promise.resolve().then(async () => {
+      if (inlineTakeRef.current !== take) return false;
       const captured = capture.stop();
+      if (failure) stopInlineTake(take);
       try {
-        signal.throwIfAborted();
         if (failure) throw failure;
+        signal.throwIfAborted();
         let text: string;
         if (take.session?.finish) {
           await take.session.finish();
@@ -722,14 +726,14 @@ export function useVoiceInput(options: {
         return !signal.aborted;
       } catch (error) {
         const audio = await captured;
-        if (signal.aborted) return false;
+        if (inlineTakeRef.current !== take) return false;
         if (audio.size) {
           void setRetainedTake({ blob: audio, mode: "insert", realtime: take.realtime });
         }
         setVoiceError(error instanceof Error ? error.message : TRANSCRIBE_ERROR);
         return false;
       } finally {
-        if (!signal.aborted) {
+        if (inlineTakeRef.current === take) {
           inlineTakeRef.current = null;
           stopInlineTake(take);
           clearInlinePreview();
@@ -779,7 +783,7 @@ export function useVoiceInput(options: {
         take.capture = captureInlineAudio(stream, handleError);
         if (take.realtime) {
           take.startupTimer = window.setTimeout(
-            () => failStartup("Realtime recording took too long to start. Try again."),
+            () => handleError(new Error("Realtime recording took too long to start. Try again.")),
             REALTIME_STARTUP_TIMEOUT_MS,
           );
           const token = await fetchRealtimeToken(signal);
