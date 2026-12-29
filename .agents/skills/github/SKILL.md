@@ -87,7 +87,7 @@ PR BODY: every publisher/body rewrite loads target repository's assets/pr-body.m
 CREATE OPEN PR
 
   Publish prepared --body-file with complete --attach manifest per references/pr-evidence.md. No visible change: no attachments.
-  Enable auto-merge per references/agent-protocol.md MERGE AUTHORITY.
+  Enable auto-merge when references/agent-protocol.md MERGE AUTHORITY conditions hold.
 
 ISSUE REPORTING, for a problem outside the current request
 

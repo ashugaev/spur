@@ -41,9 +41,10 @@ GITHUB PUBLICATION
 
 MERGE AUTHORITY
 
-  On ashugaev/spur, PR worker enables native auto-merge on own PR right after creating it: `gh pr merge <n> --auto --squash`. Repository ruleset enforces required checks and reviews. Board PRs: no creation-time auto-merge; follow SP BOARD.
-  Interface change (INTERFACE above) or critical change (high blast radius per shallow-scoring): skip auto-merge at creation; ask operator approval via `$SPUR_STATUS_COMMAND needs_input --question`; enable auto-merge after approval.
-  Interface or critical scope added after creation: before pushing it, `gh pr merge <n> --disable-auto` and confirm `autoMergeRequest` null in `gh pr view <n> --json autoMergeRequest`; then push and ask approval.
+  On ashugaev/spur, PR worker enables native auto-merge on own PR (`gh pr merge <n> --auto --squash`) once both designated lanes (code, browser/manual) are native APPROVED at current H and no operator gate is pending. Repository ruleset enforces required checks and reviews. Board PRs: follow SP BOARD.
+  Operator gates: interface consent (INTERFACE above), design approval for visible UI per design skill, critical change (high blast radius per shallow-scoring) needs operator yes via `$SPUR_STATUS_COMMAND needs_input --question`. Gate pending or declined: no auto-merge.
+  Scope gains an operator gate after arming: before pushing it, `gh pr merge <n> --disable-auto` and confirm `autoMergeRequest` null in `gh pr view <n> --json autoMergeRequest`; then push and ask.
+  Push after arming dismisses approvals per ruleset; GitHub waits for fresh approvals. No re-arm unless a gate was added.
   Require two distinct designated eligible non-author native APPROVED identities for target automated flow: code and browser/manual.
   Reject generic vote count, same-login lanes and local verdicts as target gate substitutes.
   Block strict success for pending/failing/missing/canceled/skipped/neutral required execution; no bypass.
