@@ -1384,6 +1384,8 @@ export interface SessionStateSubscription {
   createdAt: string;
   updatedAt: string;
   lastDeliveredTransitionId?: string;
+  /** declarationKey of the target's needs_input declaration last pinged: one ping per declaration. */
+  lastDeliveredDeclaration?: string;
   lastDeliveredAt?: string;
 }
 
@@ -1488,6 +1490,10 @@ export interface SessionRecord {
   agentLaunchId?: string;
   taskStatusRevision?: number;
   taskStatus?: TaskStatusDeclaration;
+  /** declarationKey of the needs_input declaration whose attention was last notified. */
+  notifiedDeclaration?: string;
+  /** Count of real task-status writes; keys a declaration even when two writes share a timestamp. */
+  taskStatusWriteSeq?: number;
   status: SessionStatus;
   /** "memory_shed" is written only by the critical memory shed's session stop. */
   stopReason?: "manual_pause" | "stale_timeout" | "memory_shed" | "token_budget" | "runtime_lost";
@@ -1703,6 +1709,8 @@ export interface SessionView extends Omit<
   | "claudeStatusOwner"
   | "taskStatusRevision"
   | "taskStatus"
+  | "notifiedDeclaration"
+  | "taskStatusWriteSeq"
   | "triggerBirthKey"
   | "triggerBirthRequest"
   | "handoffIdempotency"
@@ -1789,6 +1797,8 @@ export type DashboardOmittedField =
   | "claudeStatusOwner"
   | "taskStatusRevision"
   | "taskStatus"
+  | "notifiedDeclaration"
+  | "taskStatusWriteSeq"
   | "triggerBirthKey"
   | "triggerBirthRequest"
   | "handoffIdempotency"
