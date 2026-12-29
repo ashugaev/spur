@@ -8,25 +8,35 @@ import {
   type SpurSessionView,
 } from "./types";
 
-export interface TagChange {
+interface TagChange {
   add?: string[];
   remove?: string[];
 }
+
+export type TagIntent = TagChange | { toggle: string };
 
 export type SessionTagTarget = Pick<
   DashboardSession,
   "id" | "deskKey" | "status" | "lifecycle" | "tags"
 >;
 type TagSnapshot = { sessions: SpurSessionView[] };
-type Receipt = { id: string; deskKey: string; instanceId: string; tags: string[] };
+type Receipt = { id: string; deskKey: string; instanceId: string; tags: string[]; owner?: string };
+type WriteOutcome =
+  | { type: "accepted"; receipt: Receipt }
+  | { type: "rejected"; message: string }
+  | { type: "unknown"; message?: string };
 type TagEdit = {
   caller: string;
   deskKey: string;
   change: TagChange;
   tags: string[];
   confirmed: string[];
+  workspaceProjection?: string[];
   read: number;
+  callerRead: number;
+  ownerChanged?: true;
   phase: "sending" | "unknown" | "settled";
+  queued: TagChange[];
   matchingRead?: true;
   summaryTags?: Map<string, string[]>;
   verifying?: true;
@@ -34,7 +44,7 @@ type TagEdit = {
 
 const CACHE_KEYS = [["sessions"], ["dashboard-project-facets"]];
 
-function ownerKey(row: Pick<SessionTagTarget, "id" | "deskKey" | "status">): string {
+function ownerKey(row: { id: string; deskKey: string; status: string }): string {
   return isTerminalSession(row) ? `terminal:${row.id}` : `desk:${row.deskKey}`;
 }
 
@@ -55,6 +65,12 @@ function reflectsChange(tags: string[], { add, remove }: TagChange): boolean {
 
 function applyChange(tags: string[], { add, remove }: TagChange): string[] {
   return [...new Set([...tags, ...(add ?? [])])].filter((tag) => !remove?.includes(tag));
+}
+
+function projectInFlight(edit: TagEdit): string[] {
+  return edit.matchingRead
+    ? edit.confirmed
+    : applyChange(edit.workspaceProjection ?? edit.confirmed, edit.change);
 }
 
 function readReceipt(value: unknown): Receipt | undefined {
@@ -82,7 +98,14 @@ function readReceipt(value: unknown): Receipt | undefined {
         : undefined,
     deskId: "deskId" in value && typeof value.deskId === "string" ? value.deskId : undefined,
   });
-  return { id: value.id, deskKey, instanceId: lifecycle.instanceId, tags: tags ?? [] };
+  const status = "status" in value && typeof value.status === "string" ? value.status : undefined;
+  return {
+    id: value.id,
+    deskKey,
+    instanceId: lifecycle.instanceId,
+    tags: tags ?? [],
+    owner: status === undefined ? undefined : ownerKey({ id: value.id, deskKey, status }),
+  };
 }
 
 export class SessionTags {
@@ -135,15 +158,26 @@ export class SessionTags {
     if (this.retired.has(instanceId)) return false;
     if (instanceId !== this.instanceId) {
       if (read < this.instanceRead) return false;
+      this.queuedErrors = [];
       if (this.instanceId) {
         this.retired.add(this.instanceId);
-        for (const edit of this.pendingByDesk.values()) edit.tags = edit.confirmed;
+        for (const edit of this.pendingByDesk.values()) {
+          edit.tags = edit.confirmed;
+          const unsent = edit.queued.flatMap(({ add, remove }) => [
+            ...(add ?? []).map((tag) => `add “${tag}”`),
+            ...(remove ?? []).map((tag) => `remove “${tag}”`),
+          ]);
+          if (unsent.length > 0) {
+            this.reportError(
+              `Spur restarted while saving tags. Unsent changes: ${unsent.join(", ")}. Check the tags and apply these changes again.`,
+            );
+          }
+        }
         if (this.pendingByDesk.size) this.patchCaches();
       }
       this.instanceId = instanceId;
       this.edits.clear();
       this.pendingByDesk.clear();
-      this.queuedErrors = [];
       this.publish();
     }
     this.instanceRead = Math.max(read, this.instanceRead);
@@ -154,6 +188,17 @@ export class SessionTags {
     if (!instanceId || !this.acceptInstance(instanceId, read)) return;
     // One authoritative observation per desk and read; prefer the caller over a cached sibling.
     for (const [key, edit] of this.edits) {
+      if (detail && edit.phase === "sending" && read > edit.callerRead) {
+        const caller = rows.find(
+          (row) => row.id === edit.caller && row.lifecycle.instanceId === instanceId,
+        );
+        if (caller) {
+          edit.callerRead = read;
+          if (snapshotKey(caller) !== key || sessionDeskKey(caller) !== edit.deskKey) {
+            this.interruptQueue(edit);
+          }
+        }
+      }
       if (read <= edit.read) continue;
       if (!detail && edit.phase === "unknown") {
         this.verifyChangedSummary(instanceId, key, edit, rows);
@@ -210,6 +255,17 @@ export class SessionTags {
   isPending = (row: SessionTagTarget): boolean =>
     row.lifecycle?.instanceId === this.instanceId && this.pendingByDesk.has(row.deskKey);
 
+  isToggleBlocked = (row: SessionTagTarget): boolean => {
+    if (!this.isPending(row)) return false;
+    const pending = this.pendingByDesk.get(row.deskKey);
+    return (
+      pending?.phase !== "sending" ||
+      pending.ownerChanged === true ||
+      pending.caller !== row.id ||
+      this.editFor(row) !== pending
+    );
+  };
+
   private editFor(row: SessionTagTarget) {
     return row.lifecycle?.instanceId === this.instanceId
       ? this.edits.get(ownerKey(row))
@@ -232,6 +288,7 @@ export class SessionTags {
     const changed = edit.phase !== "settled" || !sameTags(edit.tags, tags);
     edit.tags = tags;
     edit.phase = "settled";
+    delete edit.workspaceProjection;
     if (this.pendingByDesk.get(edit.deskKey) === edit) this.pendingByDesk.delete(edit.deskKey);
     if (changed) {
       this.patchCaches();
@@ -243,84 +300,173 @@ export class SessionTags {
     edit.read = read;
     edit.confirmed = tags;
     if (edit.phase === "settled") return this.reconcile(edit, tags);
+    // Closed-session reads describe history, not the workspace being edited.
+    if (edit.workspaceProjection) return;
     // A matching read can reflect another client's write. Keep delivery unconfirmed.
     if (reflectsChange(tags, edit.change)) edit.matchingRead = true;
     if (edit.phase !== "unknown") return;
-    const visible = edit.matchingRead ? tags : applyChange(tags, edit.change);
+    const visible = projectInFlight(edit);
     if (sameTags(edit.tags, visible)) return;
     edit.tags = visible;
     this.patchCaches();
     this.publish();
   }
 
-  async apply(row: SessionTagTarget, change: TagChange) {
+  private interruptQueue(edit: TagEdit) {
+    if (edit.ownerChanged) return;
+    edit.ownerChanged = true;
+    if (edit.queued.length > 0) {
+      edit.queued.length = 0;
+      edit.tags = projectInFlight(edit);
+      this.patchCaches();
+      this.reportError(
+        "The session changed while saving tags. Queued changes were not sent. Reopen Tags to try again.",
+      );
+    }
+    this.publish();
+  }
+
+  async apply(row: SessionTagTarget, intent: TagIntent) {
     const instanceId = row.lifecycle?.instanceId;
-    if (!instanceId || instanceId !== this.instanceId || this.isPending(row)) return;
+    if (!instanceId || instanceId !== this.instanceId) return;
+    const visible = this.project(row).tags;
+    const change =
+      "toggle" in intent
+        ? visible.includes(intent.toggle)
+          ? { remove: [intent.toggle] }
+          : { add: [intent.toggle] }
+        : intent;
+    const pending = this.pendingByDesk.get(row.deskKey);
+    if (pending) {
+      if (!("toggle" in intent) || this.isToggleBlocked(row)) return;
+      pending.queued.push(change);
+      pending.tags = applyChange(visible, change);
+      this.patchCaches();
+      this.publish();
+      return;
+    }
+    if (reflectsChange(visible, change)) return;
+
     const key = ownerKey(row);
-    const confirmed = this.project(row).tags;
-    const tags = applyChange(confirmed, change);
-    if (sameTags(confirmed, tags)) return;
+    const queued: TagChange[] = [];
+    const workspaceProjection = isTerminalSession(row) ? visible : undefined;
+    let edit = this.startEdit(row, key, visible, change, queued, workspaceProjection);
+    const ownsEdit = () => this.instanceId === instanceId && this.edits.get(key) === edit;
+    for (;;) {
+      const outcome = await this.send(row, instanceId, edit.change);
+      if (!ownsEdit()) return;
+      edit.read = this.reads;
+      if (outcome.type === "unknown") {
+        const unsent = queued.length > 0;
+        queued.length = 0;
+        edit.phase = "unknown";
+        if (unsent) {
+          edit.tags = projectInFlight(edit);
+          this.patchCaches();
+        }
+        this.publish();
+        const message = outcome.message ?? "Tag change unconfirmed";
+        this.reportError(
+          unsent
+            ? `${message}. Queued changes were not sent. Refresh to check the tags and try again.`
+            : `${message}. Refresh to check the tags.`,
+        );
+        await this.verify(instanceId, key, edit, row.id);
+        if (!ownsEdit()) return;
+        this.invalidate();
+        return true;
+      }
+      if (outcome.type === "accepted") {
+        const { owner, tags } = outcome.receipt;
+        if (owner !== undefined && owner !== key) {
+          this.interruptQueue(edit);
+          if (!edit.matchingRead && !isTerminalSession(row)) {
+            edit.confirmed = applyChange(edit.confirmed, edit.change);
+          }
+        } else {
+          if (edit.workspaceProjection) {
+            edit.workspaceProjection = applyChange(edit.workspaceProjection, edit.change);
+          }
+          if (!edit.matchingRead) edit.confirmed = tags;
+        }
+      }
+      if (outcome.type === "rejected") {
+        this.reportError(`${outcome.message}. Check the tag and try again.`);
+      }
+      let next = queued.shift();
+      // A closed caller returns frozen tags while the write updates its workspace.
+      while (next && !edit.workspaceProjection && reflectsChange(edit.confirmed, next)) {
+        next = queued.shift();
+      }
+      if (!next) {
+        this.reconcile(edit, edit.confirmed);
+        this.invalidate();
+        return true;
+      }
+      edit = this.startEdit(row, key, edit.confirmed, next, queued, edit.workspaceProjection);
+    }
+  }
+
+  private startEdit(
+    row: SessionTagTarget,
+    key: string,
+    confirmed: string[],
+    change: TagChange,
+    queued: TagChange[],
+    workspaceProjection?: string[],
+  ) {
     const edit: TagEdit = {
       caller: row.id,
       deskKey: row.deskKey,
       change,
-      tags,
+      tags: queued.reduce(applyChange, applyChange(workspaceProjection ?? confirmed, change)),
       confirmed,
+      workspaceProjection,
       read: this.reads,
+      callerRead: this.reads,
       phase: "sending",
+      queued,
     };
-    const ownsEdit = () => this.instanceId === instanceId && this.edits.get(key) === edit;
     this.edits.set(key, edit);
     this.pendingByDesk.set(row.deskKey, edit);
     this.patchCaches();
     this.publish();
-    const path = `/api/sessions/${encodeURIComponent(row.id)}`;
-    let failure: string | undefined;
+    return edit;
+  }
+
+  private async send(
+    row: SessionTagTarget,
+    instanceId: string,
+    change: TagChange,
+  ): Promise<WriteOutcome> {
     try {
-      const response = await fetch(`${path}/tags`, {
+      const response = await fetch(`/api/sessions/${encodeURIComponent(row.id)}/tags`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(change),
       });
-      if (!ownsEdit()) return;
       if (response.ok) {
         const receipt = readReceipt(await readResponsePayload(response));
-        if (!ownsEdit()) return;
         if (
           receipt?.id === row.id &&
           receipt.instanceId === instanceId &&
           receipt.deskKey === row.deskKey
         ) {
-          edit.read = this.reads;
-          if (!edit.matchingRead) edit.confirmed = receipt.tags;
-          this.reconcile(edit, edit.confirmed);
-          return;
+          return { type: "accepted", receipt };
         }
       } else {
-        failure = await readApiErrorMessage(response, `Failed to update tags (${response.status})`);
-        if (!ownsEdit()) return;
-        if (response.status >= 400 && response.status < 500) {
-          edit.read = this.reads;
-          this.reconcile(edit, edit.confirmed);
-          this.reportError(`${failure}. Check the tag and try again.`);
-          return;
-        }
+        const message = await readApiErrorMessage(
+          response,
+          `Failed to update tags (${response.status})`,
+        );
+        return response.status >= 400 && response.status < 500
+          ? { type: "rejected", message }
+          : { type: "unknown", message };
       }
     } catch {
       // A failed transport does not tell us whether the daemon wrote the tags.
-    } finally {
-      if (ownsEdit() && edit.phase === "settled") this.invalidate();
     }
-    if (!ownsEdit()) return;
-    edit.phase = "unknown";
-    edit.read = this.reads;
-    this.reportError(
-      failure
-        ? `${failure}. Refresh to check the tags.`
-        : "Tag change unconfirmed. Refresh to check the tags.",
-    );
-    await this.verify(instanceId, key, edit, row.id);
-    if (ownsEdit()) this.invalidate();
+    return { type: "unknown" };
   }
 
   private async verify(

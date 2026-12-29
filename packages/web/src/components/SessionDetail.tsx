@@ -2108,9 +2108,11 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
         void reloadCatalog();
       },
       isPending: tags.isPending,
-      applyTags: async (target, change) => {
-        await tags.apply(target, change);
-        if (currentSessionIdRef.current === target.id) void loadSession();
+      isToggleBlocked: tags.isToggleBlocked,
+      applyTags: async (target, intent) => {
+        if ((await tags.apply(target, intent)) && currentSessionIdRef.current === target.id) {
+          void loadSession();
+        }
       },
     }),
     [tagCatalog, catalogStatus, reloadCatalog, tags, tagVersion, loadSession],
