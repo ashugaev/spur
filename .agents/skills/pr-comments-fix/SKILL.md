@@ -10,8 +10,8 @@ SCRIPTS, auto-detect repo and PR from current branch
   scripts/pr-info.sh                             PR number, title, URL, branch, state
   scripts/fetch-comments.sh                      review threads: thread_id, resolved status, diff hunks
   scripts/fetch-issue-comments.sh                issue-level, non-inline comments
-  scripts/reply-comment.sh <comment_id> <body>   reply to inline comment
-  scripts/resolve-thread.sh <thread_id> <last_comment_id>   resolve after checking latest reply
+  scripts/reply-comment.sh ROOT LAST HEAD BASE BODY [--discussion]
+  scripts/resolve-thread.sh THREAD LAST HEAD BASE [WORKER]
 
 WORKFLOW
 
@@ -30,18 +30,17 @@ WORKFLOW
   3  Apply fixes. Minimal change, verify no regressions.
 
   4  Re-read thread and current head. Verify disposition against code and latest objections.
-     Reuse existing worker reply. For missing answers, follow github/references/agent-protocol.md footer.
-     bash .claude/skills/pr-comments-fix/scripts/reply-comment.sh COMMENT_ID "ANSWER_WITH_FOOTER"
-     Read back reply and latest comment ID before resolving.
-     On ashugaev/spur, PR worker closes every addressed thread, including human and Spur reviews.
-     Handle "Verified in" updates without another reply. Reviewer App permissions and independent approvals stay unchanged.
-     Elsewhere resolve only non-Spur bot threads.
-     Leave unfixed findings, unanswered questions and outstanding human objections open.
-     bash .claude/skills/pr-comments-fix/scripts/resolve-thread.sh THREAD_ID LAST_COMMENT_ID
-     Unknown write outcome: reconcile live thread. Never replay an uncertain reply or resolution.
+     bash .claude/skills/pr-comments-fix/scripts/reply-comment.sh ROOT LAST HEAD BASE "ANSWER_WITH_FOOTER"
+     Reply, resolve and verify in one command on addressed findings. On ashugaev/spur include human and Spur threads.
+     Use --discussion for open questions or unresolved findings. Elsewhere only non-Spur bot threads auto-close.
+     Reuse existing replies and handle "Verified in" updates without another reply:
+     bash .claude/skills/pr-comments-fix/scripts/resolve-thread.sh THREAD LAST HEAD BASE
+     Use WORKER from an authenticated reply receipt for delegated replies.
+     Reconcile unknown results from live threads before another write.
 
   5  bash .claude/skills/pr-comments-fix/scripts/verify-replies.sh
-     Require worker replies and zero unresolved threads on ashugaev/spur. Report remaining blockers.
+     Pass WORKER for delegated replies. Require worker replies and zero unresolved threads on ashugaev/spur.
+     Preserve independent App review and approvals.
 
   6  Report:
 

@@ -16,6 +16,9 @@ query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
     nameWithOwner
     pullRequest(number: $number) {
       number
+      state
+      headRefOid
+      baseRefOid
       author { login }
       reviewThreads(first: 50, after: $endCursor) {
         pageInfo { hasNextPage endCursor }
@@ -28,7 +31,6 @@ query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
             nodes {
               databaseId: fullDatabaseId
               author { __typename login }
-              viewerDidAuthor
               path
               line
               body

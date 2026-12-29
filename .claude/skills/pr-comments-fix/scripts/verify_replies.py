@@ -13,19 +13,24 @@ def fail(message):
     sys.exit(f"FAIL: {message}")
 
 
-def worker_replied(nodes, owner):
+def worker_answered_open(nodes, workers, head):
     replied = False
     for reply in nodes[1:]:
-        if (owner and login(reply) == owner) or (
-            reply["viewerDidAuthor"] and login(reply) != login(nodes[0])
-        ):
+        verification = re.fullmatch(
+            r"Verified in ([a-f0-9]{7,40})\.(?:\n\nWritten by Spur · [^\n]+)?",
+            reply["body"],
+        )
+        if login(reply) == login(nodes[0]) and verification and head.startswith(verification[1]):
+            continue
+        if is_worker(reply, workers):
             replied = True
-        elif not (
-            login(reply) == login(nodes[0])
-            and re.fullmatch(r"Verified in [a-f0-9]{7,40}\.(?:\n\nWritten by Spur · [^\n]+)?", reply["body"])
-        ):
+        else:
             replied = False
     return replied
+
+
+def is_worker(comment, workers):
+    return (login(comment) or "").lower() in workers
 
 
 pages = json.load(sys.stdin)
@@ -34,13 +39,17 @@ if not pages or any(page.get("errors") for page in pages):
 repository = pages[0]["data"]["repository"]
 repo = repository["nameWithOwner"]
 pr = repository["pullRequest"]
-owner = login(pr)
 spur = repo.lower() == "ashugaev/spur"
+revision = (pr["headRefOid"], pr["baseRefOid"], pr["state"])
 threads = {}
 for page in pages:
     current = page["data"]["repository"]
     pull = current["pullRequest"]
-    if current["nameWithOwner"] != repo or pull["number"] != pr["number"]:
+    if (
+        current["nameWithOwner"] != repo
+        or pull["number"] != pr["number"]
+        or (pull["headRefOid"], pull["baseRefOid"], pull["state"]) != revision
+    ):
         fail("PR changed during pagination")
     connection = pull["reviewThreads"]
     for thread in connection["nodes"]:
@@ -56,19 +65,29 @@ if connection["pageInfo"]["hasNextPage"] or len(threads) != connection["totalCou
     fail("incomplete review threads")
 
 args = sys.argv[1:]
-if args and args != ["--verify"] and not (len(args) == 3 and args[0] == "--resolve"):
-    fail("expected --verify or --resolve THREAD_ID LAST_COMMENT_ID")
-if not args:
-    print(f"PR: {pr['number']} ({repo})")
-elif args[0] == "--resolve" and args[1] not in threads:
-    fail("thread absent from current PR")
+mode = args[0] if args else "--list"
+if (
+    (mode == "--list" and args)
+    or (mode == "--verify" and len(args) not in (1, 2))
+    or (mode == "--reply" and len(args) != 5)
+    or (mode == "--resolve" and len(args) not in (5, 6))
+    or mode not in ("--list", "--verify", "--reply", "--resolve")
+):
+    fail("expected --verify [WORKER] or --reply ROOT LAST HEAD BASE or --resolve THREAD LAST HEAD BASE [WORKER]")
+if mode in ("--reply", "--resolve") and (*args[3:5], "OPEN") != revision:
+    fail("PR head, base or open state changed")
+
+worker = args[-1] if (mode == "--verify" and len(args) == 2) or len(args) == 6 else None
+workers = {actor.lower() for actor in (login(pr), worker) if actor}
+if mode == "--list":
+    print(f"PR: {pr['number']} ({repo})\nhead: {revision[0]}\nbase: {revision[1]}")
 
 issues = []
 for thread_id, thread in threads.items():
     nodes = thread["comments"]["nodes"]
     first = nodes[0]
     resolved = thread["isResolved"] is True
-    if not args:
+    if mode == "--list":
         print(f"===THREAD===\nthread_id: {thread_id}\nresolved: {resolved}")
         print(f"comment_id: {first['databaseId']}\nuser: {login(first)}")
         print(f"path: {first['path']}\nline: {first['line']}\nbody: {first['body']}")
@@ -79,25 +98,41 @@ for thread_id, thread in threads.items():
 
     bot = (first.get("author") or {}).get("__typename") == "Bot"
     must_resolve = spur or (bot and "Written by Spur ·" not in first["body"])
-    replied = worker_replied(nodes, owner) if spur else len(nodes) > 1
-    if args[0] == "--resolve":
+    if mode == "--reply":
+        if str(first["databaseId"]) != args[1]:
+            continue
+        if resolved or str(nodes[-1]["databaseId"]) != args[2]:
+            fail("thread resolved or latest comment changed")
+        print(json.dumps({
+            "repository": repo, "pr": pr["number"], "thread": thread_id,
+            "resolveOnReply": must_resolve,
+        }))
+        sys.exit(0)
+
+    if mode == "--resolve":
         if thread_id != args[1]:
             continue
         if resolved:
             print("resolved")
-        elif not must_resolve or not replied:
-            fail("thread requires owner action or a worker reply")
-        elif spur and (not args[2] or str(nodes[-1]["databaseId"]) != args[2]):
-            fail("read latest comment before resolving")
-        else:
-            print("resolve")
-        break
+            sys.exit(0)
+        if str(nodes[-1]["databaseId"]) != args[2]:
+            fail("latest comment changed")
+        if not must_resolve or (spur and not worker_answered_open(nodes, workers, revision[0])):
+            fail("thread requires an addressed worker reply")
+        if len(nodes) < 2:
+            fail("thread has no reply")
+        print("resolve")
+        sys.exit(0)
 
+    replied = any(is_worker(reply, workers) for reply in nodes[1:]) if spur else len(nodes) > 1
     if not replied or (must_resolve and not resolved):
         reason = "NO REPLY" if not replied else "NOT RESOLVED"
         issues.append(f"[{reason}] comment_id={first['databaseId']} thread={thread_id}")
 
-if args == ["--verify"]:
+if mode in ("--reply", "--resolve"):
+    fail("thread absent from current PR")
+
+if mode == "--verify":
     if issues:
         fail("\n".join(issues))
     scope = "all threads" if spur else "non-Spur bot threads"
