@@ -2674,6 +2674,53 @@ describe("global Telegram default real service/store/API", () => {
     expect(readSession(f.dataDir, "dst-1")?.taskStatus).toBeUndefined();
   });
 
+  it("ambiguous default stays silent for an unbound question until a default is selected", async () => {
+    const f = await fixture();
+    const project = required(f.service().config.projects.source);
+    project.sources.other = {
+      type: "telegram",
+      token: "other-token",
+      chatId: -2002,
+      runOnStart: false,
+    };
+    delete f.service().config.telegram;
+    const body = {
+      state: "needs_input",
+      revision: 0,
+      agentLaunchId: "synthetic-shp-1",
+      questions: [{ question: "Choose ambiguous", options: [{ text: "Continue", value: "go" }] }],
+    };
+    expect(
+      (await f.api("shp-1", "task-status", body, { "x-spur-caller-session": "shp-1" })).status,
+    ).toBe(200);
+    await f.tick();
+    await vi.waitFor(() =>
+      expect(
+        readEventLog(f.dataDir).some(
+          (entry) => entry.event === "source.telegram.notify_failed" && entry.sessionId === "shp-1",
+        ),
+      ).toBe(true),
+    );
+    expect(f.calls.filter((call) => call.method === "createForumTopic")).toHaveLength(0);
+    expect(
+      f.calls.filter((call) => ["sendMessage", "sendPhoto"].includes(call.method)),
+    ).toHaveLength(0);
+    expect(readTelegramReplyTarget(f.dataDir, "shp-1")).toBeNull();
+
+    f.service().config.telegram = { defaultSource: { projectId: "source", sourceId: "other" } };
+    expect(
+      (await f.api("shp-1", "task-status", body, { "x-spur-caller-session": "shp-1" })).status,
+    ).toBe(200);
+    await f.tick();
+    await vi.waitFor(() =>
+      expect(f.calls.filter((call) => call.method === "createForumTopic")).toHaveLength(1),
+    );
+    expect(f.calls.find((call) => call.method === "createForumTopic")).toMatchObject({
+      token: "other-token",
+      body: { chat_id: -2002 },
+    });
+  });
+
   it.each(["menu", "consent"] as const)(
     "automatic %s accepted loss is claimed before send across unchanged ticks reentry and restart",
     async (kind) => {
