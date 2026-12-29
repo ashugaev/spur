@@ -1249,10 +1249,11 @@ function collectSignalsFromNode(
     headParts[0]?.toLowerCase() === expectedHead.owner.toLowerCase() &&
     headParts[1]?.toLowerCase() === expectedHead.name.toLowerCase();
   const ownsPr = !session.pr || matchingHead;
-  // A lane verdict wakes only the PR owner, and only when its publishing
-  // reviewer is another Spur session bound to this PR.
+  // A lane verdict wakes only the PR owner, only at the current head, and only
+  // when its publishing reviewer is another Spur session bound to this PR. B is
+  // not matched: the polled base is the live base tip, which moves with main.
   const issueComments = issueCommentsFromPrNode(node, (state) => {
-    if (!ownsPr || state.session === session.id) return false;
+    if (!ownsPr || state.session === session.id || state.H !== pr.headRefOid) return false;
     if (state.repo.toLowerCase() !== pr.repo.toLowerCase() || state.pr !== pr.number) return false;
     const reviewer = readSession(dataDir, state.session)?.pr;
     return reviewer?.number === pr.number && reviewer.repo.toLowerCase() === pr.repo.toLowerCase();

@@ -2847,7 +2847,7 @@ describe("github source", () => {
       status: "PENDING" | "BLOCKED",
       attempt: string,
       reason = "consent mismatch",
-      { session = "review-1", pr = 42 } = {},
+      { session = "review-1", pr = 42, head = H } = {},
     ) => ({
       id,
       body: stateBody({
@@ -2857,7 +2857,7 @@ describe("github source", () => {
         pr,
         session,
         attempt,
-        H,
+        H: head,
         B,
         status,
         evidenceDigest: attempt.padEnd(64, "0"),
@@ -2887,13 +2887,14 @@ describe("github source", () => {
       }
       return keys;
     };
-    const pollOnce = async (comments: unknown[]) => {
+    const currentPrView = (head = H) => prView({ headRefOid: head });
+    const pollOnce = async (comments: unknown[], head = H) => {
       readReviewSourceSnapshotsMock.mockReturnValue(
         new Map([["api-a1b2", storedSnapshot([])]]),
       );
       listSessionsMock.mockReturnValue([makeSession()]);
       ghMock
-        .mockResolvedValueOnce(prView())
+        .mockResolvedValueOnce(currentPrView(head))
         .mockResolvedValueOnce("[]")
         .mockResolvedValueOnce("[]")
         .mockResolvedValueOnce(JSON.stringify(comments))
@@ -2926,7 +2927,7 @@ describe("github source", () => {
         emit.mockClear();
         readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", previous]]));
         ghMock
-          .mockResolvedValueOnce(prView())
+          .mockResolvedValueOnce(currentPrView())
           .mockResolvedValueOnce("[]")
           .mockResolvedValueOnce("[]")
           .mockResolvedValueOnce(JSON.stringify(comments))
@@ -2949,6 +2950,14 @@ describe("github source", () => {
       expect(await pollOnce([other])).toEqual({});
     });
 
+    it("ignores a verdict for a head the PR has moved past", async () => {
+      const moved = "c".repeat(40);
+      const stale = laneComment(912, "BLOCKED", "1");
+      expect(await pollOnce([stale], moved)).toEqual({});
+      const current = laneComment(913, "BLOCKED", "2", "x", { head: moved });
+      expect(await pollOnce([stale, current], moved)).toEqual({ "api-a1b2": ["comment:913"] });
+    });
+
     it("routes the verdict to the PR owner only; human comments reach every bound session", async () => {
       const owner = makeSession();
       // The reviewer shares the head branch here, so only the author check keeps it out.
@@ -2966,7 +2975,7 @@ describe("github source", () => {
         ]),
       );
       ghMock
-        .mockResolvedValueOnce(prView())
+        .mockResolvedValueOnce(currentPrView())
         .mockResolvedValueOnce("[]")
         .mockResolvedValueOnce("[]")
         .mockResolvedValueOnce(
