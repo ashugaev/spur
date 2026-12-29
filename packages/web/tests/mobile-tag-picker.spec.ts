@@ -37,7 +37,7 @@ for (const theme of ["dark", "light"] as const) {
       await page.route(`**/api/sessions/${session.id}`, (route) =>
         route.fulfill({ json: session }),
       );
-      const firstSave = Promise.withResolvers<void>();
+      const firstSave = Promise.withResolvers<undefined>();
       const mutations: { add?: string[]; remove?: string[] }[] = [];
       await page.route(`**/api/sessions/${session.id}/tags`, async (route) => {
         const change = route.request().postDataJSON() as (typeof mutations)[number];
@@ -81,7 +81,7 @@ for (const theme of ["dark", "light"] as const) {
         const afterRemoval = await option.boundingBox();
         expect(Math.abs((afterRemoval?.y ?? -1) - before.y)).toBeLessThan(1);
         expect(mutations).toEqual([{ add: [TARGET] }]);
-        firstSave.resolve();
+        firstSave.resolve(undefined);
         await expect.poll(() => mutations).toEqual([{ add: [TARGET] }, { remove: [TARGET] }]);
         await expect(dialog.getByText(`${selectedCount} selected`)).toBeVisible();
         await option.tap();
@@ -93,7 +93,7 @@ for (const theme of ["dark", "light"] as const) {
           .poll(() => mutations)
           .toEqual([{ add: [TARGET] }, { remove: [TARGET] }, { add: [TARGET] }]);
       } finally {
-        firstSave.resolve();
+        firstSave.resolve(undefined);
       }
     });
   }
