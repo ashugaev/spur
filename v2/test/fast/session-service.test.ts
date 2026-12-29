@@ -610,8 +610,6 @@ async function createDisposedSessionService(options?: { realPaneGeneration?: boo
   return service;
 }
 
-// Only `revision`, `items[].status` and `items[].latestTransition.blocker` are
-// read by maybeNudgeTodo's human-held branch; the rest is shape filler.
 function heldProjection(revision: string, requiredAction: string): TodoProjection {
   const actor = { kind: "agent", agent: "claude", sessionId: "api-1" } as const;
   return {
@@ -4630,6 +4628,126 @@ describe("SessionService", () => {
       service.dispose();
     });
 
+    it.each(["resolved", "external"] as const)(
+      "clarifies Waiting with a %s ToDo at the attention sweep",
+      async (kind) => {
+        mockClaudeJsonlState("waiting");
+        const session = runningSession({ agentLaunchId: "launch-a" });
+        const sessions = createSessionStore(session);
+        await useRealTodoLedger();
+        const service = await createDisposedSessionService();
+        const internals = sessionServiceInternals(service);
+        const actor = { kind: "agent", agent: "claude", sessionId: session.id } as const;
+        const { items } = await service.mutateTodo(
+          session.id,
+          { action: "add", text: "Release", reason: "Task" },
+          actor,
+        );
+        const { id: itemId } = requireFixtureValue(items[0]);
+        await service.mutateTodo(
+          session.id,
+          kind === "resolved"
+            ? { action: "complete", itemId, reason: "Released" }
+            : { action: "hold", itemId, blocker: "external", reason: "Waiting for release CI" },
+          actor,
+        );
+
+        (internals as unknown as { deliveryStopped: boolean }).deliveryStopped = false;
+        await internals.pollAttentionStates(false);
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+        const reminder = requireFixtureValue(sendMessageToTmuxMock.mock.calls[0])[1];
+        expect(reminder).toContain(
+          kind === "resolved" ? "Spur ToDo is resolved." : "Release — Waiting for release CI",
+        );
+        expect(reminder).toContain("completed --revision <retained-revision>");
+        expect(reminder).toContain(
+          'needs_input --revision <retained-revision> --question "<question>"',
+        );
+        expect(reminder).toContain("Name the blocker and exact input");
+        expect(reminder).toContain("Keep Waiting for a real external dependency");
+        expect(isSpurReminder(reminder)).toBe(true);
+        expect(sessions.get(session.id)?.taskStatusRevision).toBeUndefined();
+      },
+    );
+
+    it.each(["completed", "needs_input"] as const)(
+      "suppresses Waiting clarification after a %s declaration",
+      async (state) => {
+        mockClaudeJsonlState("waiting");
+        const session = runningSession({ agentLaunchId: "launch-a" });
+        const sessions = createSessionStore(session);
+        await useRealTodoLedger();
+        const service = await createDisposedSessionService();
+        const actor = { kind: "agent", agent: "claude", sessionId: session.id } as const;
+        if (state === "completed") {
+          const { items } = await service.mutateTodo(
+            session.id,
+            { action: "add", text: "Release", reason: "Task" },
+            actor,
+          );
+          await service.mutateTodo(
+            session.id,
+            { action: "complete", itemId: requireFixtureValue(items[0]).id, reason: "Released" },
+            actor,
+          );
+        }
+        await service.writeTaskStatus(session.id, {
+          state,
+          revision: 0,
+          agentLaunchId: "launch-a",
+          ...(state === "needs_input"
+            ? {
+                questions: [
+                  { question: "Release needs approval. Release now?", options: [], images: [] },
+                ],
+              }
+            : {}),
+        });
+        const internals = sessionServiceInternals(service);
+
+        await internals.pollAttentionStates(false);
+        await vi.advanceTimersByTimeAsync(0);
+        await internals.maybeNudgeTodo(session);
+
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+        expect(sessions.get(session.id)?.todoNudge).toBeUndefined();
+      },
+    );
+
+    it("re-arms exhausted resolved ToDo after new work is added and resolved between sweeps", async () => {
+      const session = runningSession({ agentLaunchId: "launch-a" });
+      const sessions = createSessionStore(session);
+      await useRealTodoLedger();
+      const service = await createDisposedSessionService();
+      const internals = sessionServiceInternals(service);
+      const actor = { kind: "agent", agent: "claude", sessionId: session.id } as const;
+      const finishWork = async (text: string) => {
+        const { items } = await service.mutateTodo(
+          session.id,
+          { action: "add", text, reason: "Task" },
+          actor,
+        );
+        const { id: itemId } = requireFixtureValue(items.at(-1));
+        await service.mutateTodo(session.id, { action: "complete", itemId, reason: "Done" }, actor);
+      };
+      await finishWork("First step");
+      for (let round = 0; round < 4; round++) {
+        await internals.maybeNudgeTodo(session);
+        vi.setSystemTime(Date.now() + 61_000);
+      }
+      expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(3);
+      expect(sessions.get(session.id)?.todoNudge?.attempts).toBe(3);
+
+      await finishWork("New step");
+      await internals.maybeNudgeTodo(session);
+
+      expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(4);
+      expect(sessions.get(session.id)?.todoNudge?.attempts).toBe(1);
+      expect(sessions.get(session.id)?.taskStatusRevision).toBeUndefined();
+    });
+
     it("keeps same-session ToDo responsive while nudge acknowledgement is pending", async () => {
       const sessions = createSessionStore();
       const session = runningSession();
@@ -4694,6 +4812,72 @@ describe("SessionService", () => {
       await nudge;
       expect(internals.lastSuccessfulTodoNudgeAt.has(session.id)).toBe(false);
       service.dispose();
+    });
+
+    it("drops a resolved ToDo reminder when work appears before paste", async () => {
+      const session = runningSession({ agentLaunchId: "launch-a" });
+      const sessions = createSessionStore(session);
+      await useRealTodoLedger();
+      const service = await createDisposedSessionService();
+      const internals = sessionServiceInternals(service);
+      const actor = { kind: "agent", agent: "claude", sessionId: session.id } as const;
+      const { items } = await service.mutateTodo(
+        session.id,
+        { action: "add", text: "First step", reason: "Task" },
+        actor,
+      );
+      await service.mutateTodo(
+        session.id,
+        { action: "complete", itemId: requireFixtureValue(items[0]).id, reason: "Done" },
+        actor,
+      );
+      createAgentSubmitAckBindingMock.mockImplementationOnce(async () => {
+        await service.mutateTodo(
+          session.id,
+          { action: "add", text: "New work", reason: "Task changed" },
+          actor,
+        );
+        return null;
+      });
+
+      await internals.maybeNudgeTodo(session);
+
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      expect(internals.todoNudgeBackoff.has(session.id)).toBe(false);
+      expect(logSpurEventMock).not.toHaveBeenCalledWith(
+        TEST_DATA_DIR,
+        expect.objectContaining({ event: "session.todo.nudge_failed" }),
+      );
+
+      await internals.maybeNudgeTodo(requireFixtureValue(sessions.get(session.id)));
+      expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+      expect(sendMessageToTmuxMock.mock.calls[0]?.[1]).toContain("New work");
+    });
+
+    it("drops a ToDo resend when the ledger changes after the first paste", async () => {
+      const session = runningSession();
+      createSessionStore(session);
+      await useRealTodoLedger();
+      const service = await createDisposedSessionService();
+      const internals = sessionServiceInternals(service);
+      createAgentSubmitAckBindingMock.mockResolvedValue({ scan: vi.fn() });
+      agentEarlySubmitResendAllowedMock.mockResolvedValue(true);
+      vi.spyOn(internals, "waitForSubmitAck")
+        .mockImplementationOnce(async () => {
+          await service.mutateTodo(
+            session.id,
+            { action: "add", text: "New work", reason: "Task changed" },
+            { kind: "agent", agent: "claude", sessionId: session.id },
+          );
+          return { found: false, lastScannedFile: null };
+        })
+        .mockResolvedValue({ found: true, lastScannedFile: null });
+
+      await internals.maybeNudgeTodo(session);
+
+      expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+      expect(agentEarlySubmitResendAllowedMock).toHaveBeenCalled();
+      expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
     });
 
     it("sends the ToDo reminder with the short interactive ack pacing", async () => {
@@ -5704,7 +5888,7 @@ describe("SessionService", () => {
       },
     );
 
-    it("preserves the ToDo budget when delivery captured its session before a competing nudge", async () => {
+    it("drops a ToDo observation captured before a competing task message", async () => {
       const sessions = createSessionStore();
       const session = runningSession();
       sessions.set(session.id, session);
@@ -5718,6 +5902,7 @@ describe("SessionService", () => {
       const readySpy = vi.spyOn(internals, "ensureSessionReadyForSend");
       sendMessageToTmuxMock.mockClear();
       for (let round = 0; round < 5; round++) {
+        const observed = requireFixtureValue(sessions.get(session.id));
         let release: (() => void) | undefined;
         const gate = new Promise<void>((resolve) => {
           release = resolve;
@@ -5735,7 +5920,7 @@ describe("SessionService", () => {
         const delivery = service.deliver(session.id, `Manual update ${round}`);
         await reached;
         const prior = sessions.get(session.id)?.todoNudge;
-        const nudge = internals.maybeNudgeTodo(session);
+        const nudge = internals.maybeNudgeTodo(observed);
         try {
           await vi.advanceTimersByTimeAsync(0);
           expect(sessions.get(session.id)?.todoNudge).toEqual(prior);
@@ -5743,14 +5928,18 @@ describe("SessionService", () => {
           release?.();
           await Promise.all([delivery, nudge]);
         }
-        expect(sessions.get(session.id)?.todoNudge?.attempts).toBe(Math.min(round + 1, 3));
+        const current = requireFixtureValue(sessions.get(session.id));
+        expect(current.taskStatusRevision).toBeGreaterThan(observed.taskStatusRevision ?? 0);
+        expect(current.todoNudge).toEqual(prior);
+        await internals.maybeNudgeTodo(current);
+        expect(sessions.get(session.id)?.todoNudge?.attempts).toBe(1);
         vi.setSystemTime(Date.now() + 60_001);
       }
       expect(
         sendMessageToTmuxMock.mock.calls.filter(([, message]) =>
           message.includes("Spur ToDo is empty"),
         ),
-      ).toHaveLength(3);
+      ).toHaveLength(5);
       expect(
         sendMessageToTmuxMock.mock.calls.filter(([, message]) =>
           message.startsWith("Manual update"),
@@ -6062,15 +6251,13 @@ describe("SessionService", () => {
       await internals.maybeNudgeTodo(sessions.get(session.id) ?? session);
       expect(send).toHaveBeenCalledTimes(1);
 
-      // At the retry boundary, a clean observation (nothing to send) instead
-      // of a failure: this must clear the backoff via the `!message` path.
-      vi.mocked(todo.ensureTodoLedger).mockReturnValueOnce({
-        revision: "fixture-resolved",
-        status: "resolved",
-        counts: { total: 1, open: 0, held: 0, completed: 1, cancelled: 0 },
-        items: [],
-        finishOverrides: [],
-      });
+      // At the retry boundary the human hold has already been nudged.
+      const held = heldProjection("fixture-held", "Pick a window");
+      internals.lastHumanHeldNudgeRevisions.set(
+        session.id,
+        JSON.stringify([session.agentLaunchId, session.taskStatusRevision ?? 0, held.revision]),
+      );
+      vi.mocked(todo.ensureTodoLedger).mockReturnValueOnce(held);
       vi.setSystemTime(t0 + 120_000);
       await internals.maybeNudgeTodo(sessions.get(session.id) ?? session);
       expect(send).toHaveBeenCalledTimes(1);
@@ -6547,7 +6734,34 @@ describe("SessionService", () => {
 
       expect(send).toHaveBeenCalledTimes(1);
       expect(send.mock.calls[0]?.[1]).toContain("Choose the release window");
+      expect(send.mock.calls[0]?.[1]).toContain("Need operator input");
       service.dispose();
+    });
+
+    it("retries a human-hold reminder for the replacement launch when the first paste is superseded", async () => {
+      const session = runningSession({ agentLaunchId: "launch-a" });
+      const sessions = createSessionStore(session);
+      await mockTodoLedger(heldProjection("r1", "Choose the release window"));
+      const service = await createDisposedSessionService();
+      const internals = sessionServiceInternals(service);
+      createAgentSubmitAckBindingMock.mockImplementationOnce(async () => {
+        const current = requireFixtureValue(sessions.get(session.id));
+        sessions.set(session.id, { ...current, agentLaunchId: "launch-b" });
+        return null;
+      });
+
+      await internals.maybeNudgeTodo(session);
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      expect(internals.lastHumanHeldNudgeRevisions.has(session.id)).toBe(false);
+      expect(internals.todoNudgeBackoff.has(session.id)).toBe(false);
+      await internals.maybeNudgeTodo(session);
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+
+      await internals.maybeNudgeTodo(requireFixtureValue(sessions.get(session.id)));
+
+      expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+      expect(sendMessageToTmuxMock.mock.calls[0]?.[1]).toContain("Choose the release window");
+      expect(sessions.get(session.id)?.todoNudge?.attempts).toBe(1);
     });
 
     it("re-arms the human-held nudge when the ledger revision changes", async () => {

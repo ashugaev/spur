@@ -1131,6 +1131,7 @@ const ATTENTION_RUNTIME_RETRY_LIMIT_MS = 26_000;
 const ATTENTION_RUNTIME_READ_LIMIT = 2 * ATTENTION_OBSERVATION_CONCURRENCY;
 const TODO_NUDGE_BACKOFF_BASE_MS = 2 * 60 * 1000;
 const TODO_NUDGE_BACKOFF_MAX_MS = 30 * 60 * 1000;
+const TODO_NUDGE_SUPERSEDED = Symbol("todo-nudge-superseded");
 // Shared derivation, one path for every collapseWindowMs-scaled backoff
 // (todo nudge, sidecar start-conflict refusal): a tiny configured
 // collapseWindowMs must never shrink a backoff below its fixed floor, and
@@ -1890,12 +1891,20 @@ type PreparedTodoNudge = {
   lifecycleIds: string[];
   generation: PaneGeneration;
   stamp: SessionLifecycleStamp;
-  slot: "todoNudge" | "snapshotNudge";
   fingerprint: string;
   attempts: number;
   session: AgentMessageTarget;
   message: string;
-};
+} & (
+  | { slot: "snapshotNudge" }
+  | {
+      slot: "todoNudge";
+      agentLaunchId: SessionRecord["agentLaunchId"];
+      taskRevision: number;
+      ledgerRevision: string;
+      humanHoldKey?: string;
+    }
+);
 
 type DeliveryIntent =
   | { kind: "direct"; forceQuota?: true }
@@ -5279,8 +5288,7 @@ export class SessionService {
   private sidecarObservation: { value: SidecarObservation; completedAt: number } | undefined;
   private sidecarObservationRun: Promise<SidecarObservation> | undefined;
   private sidecarObservationRevision = 0;
-  // sessionId -> the ToDo projection revision whose human-held items were last
-  // nudged, so a static human-blocked ledger is nudged once, not once a sweep.
+  // sessionId -> launch, task and ledger revisions of the last delivered human-hold nudge.
   private readonly lastHumanHeldNudgeRevisions = new Map<string, string>();
   // Serializes sendAgentMessage per tmux pane so two trigger batches on one
   // session queue instead of racing two pastes into the same composer.
@@ -13057,7 +13065,10 @@ export class SessionService {
           interactive: true,
           authorizeInput: (send) =>
             this.withSessionLifecycleLocks(prepared.lifecycleIds, async () => {
-              if (!(await this.todoNudgeMatches(prepared))) return false;
+              if (!(await this.todoNudgeMatches(prepared))) {
+                if (prepared.slot === "todoNudge") throw TODO_NUDGE_SUPERSEDED;
+                return false;
+              }
               await send();
               return true;
             }),
@@ -13071,9 +13082,11 @@ export class SessionService {
               return true;
             }),
           recoveryGenerationMatches: () =>
-            this.withSessionLifecycleLocks(prepared.lifecycleIds, () =>
-              this.todoNudgeMatches(prepared),
-            ),
+            this.withSessionLifecycleLocks(prepared.lifecycleIds, async () => {
+              const matches = await this.todoNudgeMatches(prepared);
+              if (!matches && prepared.slot === "todoNudge") throw TODO_NUDGE_SUPERSEDED;
+              return matches;
+            }),
         }).catch((error: unknown) => {
           if (!isRecoveredSubmitAckTimeout(error)) throw error;
           return "submitted" as const;
@@ -13081,11 +13094,15 @@ export class SessionService {
         if (outcome === "stale") return;
         await this.withSessionLifecycleLocks(prepared.lifecycleIds, async () => {
           if (!(await this.todoNudgeMatches(prepared))) return;
+          if (prepared.slot === "todoNudge" && prepared.humanHoldKey !== undefined) {
+            this.lastHumanHeldNudgeRevisions.set(prepared.sessionId, prepared.humanHoldKey);
+          }
           this.lastSuccessfulTodoNudgeAt.set(prepared.sessionId, Date.now());
           this.todoNudgeBackoff.delete(prepared.sessionId);
         });
       });
     } catch (error) {
+      if (error === TODO_NUDGE_SUPERSEDED) return;
       if (
         (error instanceof TodoLedgerCorruptError && !error.transient) ||
         this.isMissingTmuxTarget(error)
@@ -13150,13 +13167,12 @@ export class SessionService {
       Date.now() - (this.lastSuccessfulTodoNudgeAt.get(session.id) ?? 0) < 60_000
     )
       return null;
-    session = current;
-    const snapshotRequest = this.prepareSnapshotRequest(session, workAt);
+    const snapshotRequest = this.prepareSnapshotRequest(current, workAt);
     // Rewrites the tools first: an older session may lack the wrapper, and a failed write
     // must not burn one of the request attempts. Failure skips the request, not the ToDo nudge.
-    const command = snapshotRequest ? this.snapshotRequestCommand(session) : null;
+    const command = snapshotRequest ? this.snapshotRequestCommand(current) : null;
     if (snapshotRequest && command !== null) {
-      session = { ...session, snapshotNudge: snapshotRequest };
+      session = { ...current, snapshotNudge: snapshotRequest };
       writeSession(this.config.dataDir, session);
       return {
         sessionId: session.id,
@@ -13170,6 +13186,14 @@ export class SessionService {
         message: snapshotRequestMessage(command),
       };
     }
+    const taskStatus = taskStatusView(current);
+    if (
+      current.agentLaunchId !== session.agentLaunchId ||
+      taskStatus.revision !== (session.taskStatusRevision ?? 0) ||
+      taskStatus.state !== undefined
+    )
+      return null;
+    session = current;
     const projection = ensureTodoLedger(this.config.dataDir, session);
     const ledgerSession = readSession(this.config.dataDir, session.id);
     if (!ledgerSession) return null;
@@ -13177,62 +13201,56 @@ export class SessionService {
     const open = projection.items
       .filter((item) => item.status === "open")
       .sort((a, b) => a.id.localeCompare(b.id));
-    const humanHeld = projection.items
-      .filter((item) => item.status === "held" && item.latestTransition?.blocker?.kind === "human")
-      .sort((a, b) => a.id.localeCompare(b.id));
-    let message: string | null = null;
+    const held = projection.items
+      .filter((item) => item.status === "held")
+      .sort((a, b) => a.id.localeCompare(b.id))
+      .map((item) => {
+        const reason = item.latestTransition?.reason;
+        return {
+          text: `- ${item.id}: ${item.text}${reason ? ` — ${reason}` : ""}`,
+          blocker: item.latestTransition?.blocker,
+        };
+      });
+    const humanHeld = held.flatMap(({ text, blocker }) =>
+      blocker?.kind === "human" ? [`${text}. Required input: ${blocker.requiredAction}`] : [],
+    );
+    let message: string;
+    let humanHoldKey: string | undefined;
     if (open.length > 0) {
       message = `Spur ToDo still has open work:\n${open
         .map((item) => `- ${item.id}: ${item.text}`)
         .join(
           "\n",
         )}\nResolve it with \`"$SPUR_TODO_COMMAND" complete|cancel|hold <itemId> --reason <reason>\`.`;
-    } else if (
-      humanHeld.length > 0 &&
-      this.lastHumanHeldNudgeRevisions.get(session.id) !== projection.revision
-    ) {
-      // A human blocker cannot be advanced by the agent, so repeating this
-      // nudge every sweep manufactures work. One per ledger revision: any
-      // append (resume, add, re-hold) re-arms it, a frozen ledger does not.
-      this.lastHumanHeldNudgeRevisions.set(session.id, projection.revision);
-      message = `Spur ToDo needs human input:\n${humanHeld
-        .map((item) => {
-          const blocker = item.latestTransition?.blocker;
-          return `- ${item.id}: ${blocker?.kind === "human" ? blocker.requiredAction : item.text}`;
-        })
-        .join("\n")}\nRequest the required input before continuing.`;
+    } else if (humanHeld.length > 0) {
+      humanHoldKey = JSON.stringify([
+        session.agentLaunchId,
+        taskStatus.revision,
+        projection.revision,
+      ]);
+      if (this.lastHumanHeldNudgeRevisions.get(session.id) === humanHoldKey) {
+        this.todoNudgeBackoff.delete(session.id);
+        return null;
+      }
+      message = `Spur ToDo needs human input:\n${humanHeld.join("\n")}`;
+    } else if (held.length > 0) {
+      message = `Spur ToDo is waiting on external work:\n${held.map((item) => item.text).join("\n")}`;
     } else if (projection.counts.total === 0) {
       message = `Spur ToDo is empty. Record the step you are on before continuing: "$SPUR_TODO_COMMAND" add --text <step> --reason <why>.`;
+    } else {
+      message = "Spur ToDo is resolved. Check whether the task is done.";
     }
-    if (!message) {
-      // A clean observation with nothing to send: #836's "cleared on a
-      // clean observation". Not moved above the ensureTodoLedger read —
-      // that read succeeds on every send-failure cycle, so clearing there
-      // would zero `failures` forever and flatten the backoff to the base.
-      this.todoNudgeBackoff.delete(session.id);
-      if (session.todoNudge) {
-        const { todoNudge: _todoNudge, ...base } = session;
-        writeSession(this.config.dataDir, base);
-      }
-      return null;
-    }
+    const resolvedItemIds =
+      projection.status === "resolved" ? projection.items.map((item) => item.id) : [];
     const fingerprint = createHash("sha256")
       .update(
-        JSON.stringify(
-          open.length
-            ? ["open", open.map((item) => [item.id, item.text])]
-            : humanHeld.length
-              ? [
-                  "human",
-                  humanHeld.map((item) => [
-                    item.id,
-                    item.latestTransition?.blocker?.kind === "human"
-                      ? item.latestTransition.blocker.requiredAction
-                      : item.text,
-                  ]),
-                ]
-              : ["empty"],
-        ),
+        JSON.stringify([
+          session.agentLaunchId,
+          taskStatus.revision,
+          message,
+          resolvedItemIds,
+          humanHoldKey,
+        ]),
       )
       .digest("hex");
     const priorAttempts =
@@ -13257,10 +13275,19 @@ export class SessionService {
       generation,
       stamp: this.lifecycleStamp(session),
       slot: "todoNudge",
+      agentLaunchId: session.agentLaunchId,
+      taskRevision: taskStatus.revision,
+      ledgerRevision: projection.revision,
+      ...(humanHoldKey !== undefined ? { humanHoldKey } : {}),
       fingerprint,
       attempts,
       session,
-      message,
+      message: [
+        message,
+        'Continue actionable work. When the task and Spur ToDo are resolved, run `"$SPUR_STATUS_COMMAND" completed --revision <retained-revision>`.',
+        'If a human reply blocks progress, run `"$SPUR_STATUS_COMMAND" needs_input --revision <retained-revision> --question "<question>"`. Name the blocker and exact input in the question.',
+        "Keep Waiting for a real external dependency such as CI or another agent. Record what is pending in the ToDo hold reason.",
+      ].join("\n"),
     };
   }
 
@@ -13412,6 +13439,11 @@ export class SessionService {
       current[prepared.slot]?.fingerprint === prepared.fingerprint &&
       current[prepared.slot]?.attempts === prepared.attempts &&
       this.lifecycleStampMatches(current, prepared.stamp) &&
+      (prepared.slot === "snapshotNudge" ||
+        (current.agentLaunchId === prepared.agentLaunchId &&
+          (current.taskStatusRevision ?? 0) === prepared.taskRevision &&
+          taskStatusView(current).state === undefined &&
+          ensureTodoLedger(this.config.dataDir, current).revision === prepared.ledgerRevision)) &&
       (await this.paneGenerationMatches(current, prepared.generation))
     );
   }
