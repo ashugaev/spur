@@ -18,12 +18,14 @@ import { ThemeProvider } from "@/lib/theme-context";
 import manifest from "@/app/manifest";
 import { metadata } from "@/app/layout";
 import { generateMetadata as generateSessionMetadata } from "@/app/sessions/[id]/page";
-import { DEFAULT_SELF_DESTRUCT_CONDITION } from "@/lib/self-destruct";
 import { readSpawnDraft, SPAWN_DRAFT_STORAGE_KEY, writeSpawnDraft } from "@/lib/spawn-draft";
 import { spurRequestJson } from "@/lib/spur-daemon";
 import type * as versionSwitchContextModule from "@/lib/version-switch-context";
 import type { VersionSwitchPhase } from "@/lib/version-switch-context";
 import { dashboardReadResponse } from "./fixtures/dashboard-responses";
+import {
+  chooseSpawnAccount, selectSpawnProject, spawnAgentTrigger, spawnOptions, spawnProject, workspaceRadio,
+} from "./fixtures/spawn-controls";
 
 vi.mock("@/lib/spur-daemon", () => ({
   spurRequestJson: vi.fn(),
@@ -160,8 +162,7 @@ function sessionsPayload() {
   };
 }
 
-const SPAWN_PROMPT_PLACEHOLDER = "Prompt...";
-const SPAWN_PROMPT_VOICE_PLACEHOLDER = "Prompt... Voice ⌘ + .";
+const SPAWN_PROMPT_PLACEHOLDER = "Give the agent something to chew on. / for commands";
 const MOBILE_COLLAPSED_CATEGORIES_STORAGE_KEY = "spur:mobile-collapsed-categories";
 
 function setMobileViewport(matches: boolean) {
@@ -278,12 +279,12 @@ describe("Dashboard", () => {
         "Work on WEB-17: Fix checkout\n\nhttps://jira.example.com/browse/WEB-17",
       );
     });
-    expect(screen.getByRole("combobox", { name: "Spawn project" })).toHaveValue("api");
+    expect(spawnProject()).toHaveTextContent("API");
     expect(fetchMock).not.toHaveBeenCalledWith("/api/backlog/take", expect.anything());
     expect(fetchMock).not.toHaveBeenCalledWith("/api/spawn", expect.anything());
     // Taking the task only opened the prefilled spawn modal; the backlog row
     // stays visible (and thus untouched) until a session is actually spawned.
-    expect(screen.getByRole("link", { name: /WEB-17/ })).toBeInTheDocument();
+    expect(backlogLink).toBeInTheDocument();
   });
 
   it.each([
@@ -353,7 +354,7 @@ describe("Dashboard", () => {
         expect(init?.method).toBe("POST");
         const detached =
           (submissions === 2 && (result === "removed" || result === "project")) ||
-          (submissions === 4 && result === "retry");
+          (submissions === 2 && result === "retry");
         let expectedPrompt = originalPrompt;
         if (result === "available" || (detached && result !== "project")) {
           expectedPrompt = replacementPrompt;
@@ -408,7 +409,7 @@ describe("Dashboard", () => {
     await waitFor(() => {
       expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveValue(originalPrompt);
     });
-    expect(screen.getByRole("combobox", { name: "Spawn project" })).toBeDisabled();
+    expect(spawnProject()).toBeDisabled();
 
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "Spawn" })).toBeEnabled();
@@ -438,8 +439,7 @@ describe("Dashboard", () => {
       }
       selectProjectFilter("Web");
       fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
-      expect(screen.getByRole("combobox", { name: "Spawn project" })).toHaveValue("api");
-      await waitFor(() => expect(screen.getByRole("button", { name: "Spawn" })).toBeEnabled());
+      expect(spawnProject()).toHaveTextContent("API");
       if (result === "retry") {
         expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveValue(takePrompt);
         fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
@@ -454,6 +454,8 @@ describe("Dashboard", () => {
         target: { value: replacementPrompt },
       });
     }
+    if (result !== "retry")
+      await waitFor(() => expect(screen.getByRole("button", { name: "Spawn" })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: "Spawn" }));
 
     if (result !== "available" && result !== "unsubmitted") {
@@ -462,15 +464,22 @@ describe("Dashboard", () => {
           ? committedTakeMessage
           : "Backlog item is no longer available. Close this form and choose another item.";
       expect(await screen.findByText(message)).toBeVisible();
-      await waitFor(() => expect(submissions).toBe(result === "retry" ? 2 : 1));
+      await waitFor(() => expect(submissions).toBe(1));
       expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveValue(
         result === "retry" ? correctedTakePrompt : originalPrompt,
       );
       if (result === "retry") {
-        fireEvent.click(screen.getByRole("button", { name: "Spawn" }));
-        await waitFor(() => expect(submissions).toBe(3));
-        expect(await screen.findByText(committedTakeMessage)).toBeVisible();
+        expect(screen.getByRole("button", { name: "Spawn" })).toBeDisabled();
+        expect(screen.getByRole("link", { name: "Open session" })).toHaveAttribute(
+          "href", "/sessions/api-backlog-1?project=api",
+        );
+        fireEvent.keyDown(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), { key: "Enter", ctrlKey: true });
+        expect(submissions).toBe(1);
         expect(batchSequence).toBe(1);
+        fireEvent.click(screen.getByRole("button", { name: "Close" }));
+        fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
+        expect(screen.getByRole("link", { name: "Open session" })).toBeVisible();
+        expect(screen.getByRole("button", { name: "Spawn" })).toBeDisabled();
       } else {
         fireEvent.click(screen.getByRole("button", { name: "Close" }));
         holdPreview = result === "removed";
@@ -478,13 +487,13 @@ describe("Dashboard", () => {
       }
 
       if (result === "project") {
-        const projectSelect = screen.getByRole("combobox", { name: "Spawn project" });
+        const projectSelect = spawnProject();
         expect(projectSelect).toBeDisabled();
-        fireEvent.change(projectSelect, { target: { value: "web" } });
-        expect(projectSelect).toHaveValue("api");
-        fireEvent.click(screen.getByRole("button", { name: "Clear prompt and leave Take" }));
+        fireEvent.click(projectSelect);
+        expect(projectSelect).toHaveTextContent("API");
+        fireEvent.click(screen.getByRole("button", { name: "Leave Take" }));
         expect(projectSelect).toBeEnabled();
-        fireEvent.change(projectSelect, { target: { value: "web" } });
+        selectSpawnProject("Web");
         fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
           target: { value: originalPrompt },
         });
@@ -495,7 +504,7 @@ describe("Dashboard", () => {
         fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
           target: { value: "" },
         });
-        fireEvent.click(screen.getByRole("button", { name: "Clear prompt and leave Take" }));
+        fireEvent.click(screen.getByRole("button", { name: "Leave Take" }));
         expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveFocus();
         fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
           target: { value: replacementPrompt },
@@ -515,10 +524,10 @@ describe("Dashboard", () => {
     }
 
     await waitFor(() =>
-      expect(screen.queryByRole("button", { name: "Spawn" })).not.toBeInTheDocument(),
+      expect(screen.queryByRole("dialog", { name: "Spawn Session" })).not.toBeInTheDocument(),
     );
     expect(submissions).toBe(
-      result === "retry" ? 4 : result === "available" || result === "unsubmitted" ? 1 : 2,
+      result === "available" || result === "unsubmitted" ? 1 : 2,
     );
   });
 
@@ -602,16 +611,10 @@ describe("Dashboard", () => {
       </QueryClientProvider>,
     );
     fireEvent.click(await screen.findByRole("button", { name: "Spawn Session" }));
-    const select = screen.getByRole("combobox", { name: "Spawn project" });
-    if (scenario !== "cold") await screen.findByRole("option", { name: "Web" });
-    expect(select).toHaveValue("");
-    expect(
-      screen.getByRole("option", {
-        name: scoped
-          ? `api (${scenario === "cold" ? "checking" : "unavailable"})`
-          : "Select a project",
-      }),
-    ).toBeDisabled();
+    const select = spawnProject();
+    await waitFor(() => expect(select).toHaveTextContent(
+      scoped ? `api (${scenario === "cold" ? "checking" : "unavailable"})` : "Select a project",
+    ));
     if (scoped) expect(select).toBeDisabled();
     expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveValue(prompt);
     expect(screen.getByRole("button", { name: "Spawn" })).toBeDisabled();
@@ -626,8 +629,8 @@ describe("Dashboard", () => {
     ).not.toEqual(expect.arrayContaining([expect.stringContaining("/spawn-defaults")]));
 
     if (scenario === "alternate") {
-      fireEvent.change(select, { target: { value: "web" } });
-      expect(select).toHaveValue("");
+      fireEvent.click(select);
+      expect(select).toHaveTextContent("api (unavailable)");
       expect(screen.getByRole("button", { name: "Spawn" })).toBeDisabled();
     }
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
@@ -643,10 +646,10 @@ describe("Dashboard", () => {
       expect(readSpawnDraft()).toMatchObject({ trackerProjectId: null, preflightBatchId: null });
     }
     fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
-    expect(screen.getByRole("combobox", { name: "Spawn project" })).toHaveValue("");
+    expect(spawnProject()).toHaveTextContent(scoped ? /api/ : "Select a project");
 
     if (scenario === "clear") {
-      fireEvent.click(screen.getByRole("button", { name: "Clear prompt and leave Take" }));
+      fireEvent.click(screen.getByRole("button", { name: "Leave Take" }));
       fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
         target: { value: "Independent work" },
       });
@@ -660,21 +663,19 @@ describe("Dashboard", () => {
         resolveCatalog?.(Response.json([api, web]));
       });
     } else {
-      fireEvent.change(screen.getByRole("combobox", { name: "Spawn project" }), {
-        target: { value: "api" },
-      });
+      selectSpawnProject("API");
     }
     if (scenario !== "clear") {
-      const confirmed = screen.getByRole("combobox", { name: "Spawn project" });
-      await waitFor(() => expect(confirmed).toHaveValue("api"));
+      const confirmed = spawnProject();
+      await waitFor(() => expect(confirmed).toHaveTextContent("API"));
       expect(confirmed).toBeDisabled();
       if (scenario === "alternate" || scenario === "legacy") {
-        fireEvent.change(confirmed, { target: { value: "web" } });
-        expect(confirmed).toHaveValue("api");
+        fireEvent.click(confirmed);
+        expect(confirmed).toHaveTextContent("API");
       }
     }
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Spawn model" })).toHaveTextContent("Opus");
+      expect(spawnAgentTrigger()).toHaveTextContent("Opus");
       expect(screen.getByRole("button", { name: "Spawn" })).toBeEnabled();
     });
     fireEvent.click(screen.getByRole("button", { name: "Spawn" }));
@@ -745,13 +746,12 @@ describe("Dashboard", () => {
     fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
       target: { value: "Edited checkout instructions" },
     });
+    spawnOptions();
     fireEvent.change(screen.getByLabelText("branch name"), {
       target: { value: "feature/checkout" },
     });
-    fireEvent.change(screen.getByRole("combobox", { name: "workspace mode" }), {
-      target: { value: "worktree" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "+ Step" }));
+    fireEvent.click(workspaceRadio("Worktree"));
+    fireEvent.click(screen.getByRole("button", { name: "Add follow-up" }));
     await waitFor(() => {
       expect(window.localStorage.getItem(SPAWN_DRAFT_STORAGE_KEY)).toContain(
         "Edited checkout instructions",
@@ -763,18 +763,20 @@ describe("Dashboard", () => {
     expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveValue(
       "Edited checkout instructions",
     );
+    spawnOptions();
     expect(screen.getByLabelText("branch name")).toHaveValue("feature/checkout");
-    expect(screen.getByRole("combobox", { name: "workspace mode" })).toHaveValue("worktree");
-    expect(screen.getByLabelText("step 1")).toBeInTheDocument();
+    expect(workspaceRadio("Worktree")).toBeChecked();
+    expect(screen.getByLabelText("Step 1")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
 
     fireEvent.click(screen.getAllByRole("button", { name: "Take task" })[1]);
     expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveValue(
       "Work on WEB-18: Fix billing\n\nhttps://jira.example.com/browse/WEB-18",
     );
+    spawnOptions();
     expect(screen.getByLabelText("branch name")).toHaveValue("");
-    expect(screen.getByRole("combobox", { name: "workspace mode" })).toHaveValue("worktree");
-    expect(screen.queryByLabelText("step 1")).not.toBeInTheDocument();
+    expect(workspaceRadio("Worktree")).toBeChecked();
+    expect(screen.queryByLabelText("Step 1")).not.toBeInTheDocument();
   });
 
   it("hides a backlog row while an active session references its tracker link", async () => {
@@ -1667,11 +1669,10 @@ describe("Dashboard", () => {
     expect(screen.getByRole("menuitemradio", { name: "Spur Core" })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
-    const spawnProjectSelect = screen.getByRole("combobox", { name: "Spawn project" });
-    expect(within(spawnProjectSelect).queryByRole("option", { name: "spur-local" })).toBeNull();
-    expect(
-      within(spawnProjectSelect).getByRole("option", { name: "Spur Core" }),
-    ).toBeInTheDocument();
+    fireEvent.click(spawnProject());
+    const picker = within(screen.getByRole("dialog", { name: "Projects" }));
+    expect(picker.queryByRole("button", { name: "spur-local" })).toBeNull();
+    expect(picker.getByText("Spur Core")).toBeInTheDocument();
   });
 
   it("marks the built-in Shepherd project in project selectors", async () => {
@@ -1719,11 +1720,7 @@ describe("Dashboard", () => {
     expect(screen.getByRole("button", { name: "Project filter: Shepherd" })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
-    expect(
-      within(screen.getByRole("combobox", { name: "Spawn project" })).getByRole("option", {
-        name: "Shepherd (Built In)",
-      }),
-    ).toBeInTheDocument();
+    expect(spawnProject()).toHaveTextContent("Shepherd (Built In)");
   });
 
   it("opens the spawn modal with Shepherd selected from the split spawn control", async () => {
@@ -1780,13 +1777,13 @@ describe("Dashboard", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Spawn Shepherd" }));
 
-    const spawnProjectSelect = await screen.findByRole("combobox", { name: "Spawn project" });
-    expect(spawnProjectSelect).toHaveValue("spur-shepherd");
-    expect(screen.getByRole("combobox", { name: "Spawn agent" })).toHaveValue("claude");
+    expect(spawnProject()).toHaveTextContent("Shepherd");
+    expect(spawnAgentTrigger()).toHaveTextContent(/Claude/i);
     expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveValue("");
+    spawnOptions();
     expect(screen.getByLabelText("branch name")).toHaveValue("");
-    expect(screen.getByRole("combobox", { name: "workspace mode" })).toHaveValue("worktree");
-    expect(screen.queryByLabelText("step 1")).not.toBeInTheDocument();
+    expect(workspaceRadio("Worktree")).toBeChecked();
+    expect(screen.queryByLabelText("Step 1")).not.toBeInTheDocument();
     expect(fetchMock).not.toHaveBeenCalledWith("/api/shepherd/spawn", expect.anything());
   });
 
@@ -1845,12 +1842,8 @@ describe("Dashboard", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
 
-    const agentSelect = screen.getByRole("combobox", { name: "Spawn agent" });
-    expect(within(agentSelect).getByRole("option", { name: "cursor" })).toBeInTheDocument();
-    fireEvent.change(agentSelect, { target: { value: "cursor" } });
-    fireEvent.change(screen.getByRole("combobox", { name: "Spawn project" }), {
-      target: { value: "api" },
-    });
+    chooseSpawnAccount(/Cursor/i);
+    selectSpawnProject("API");
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "Spawn" })).not.toBeDisabled();
     });
@@ -1915,9 +1908,7 @@ describe("Dashboard", () => {
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
-    fireEvent.change(screen.getByRole("combobox", { name: "Spawn project" }), {
-      target: { value: "api" },
-    });
+    selectSpawnProject("API");
 
     const spawnButton = screen.getByRole("button", { name: "Spawn" });
     await waitFor(() => {
@@ -1979,12 +1970,11 @@ describe("Dashboard", () => {
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
-    fireEvent.change(screen.getByRole("combobox", { name: "Spawn project" }), {
-      target: { value: "api" },
-    });
+    selectSpawnProject("API");
     fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
       target: { value: "Ship it" },
     });
+    spawnOptions();
     fireEvent.click(screen.getByRole("checkbox", { name: "Auto-close session" }));
     fireEvent.change(screen.getByLabelText("Auto-close conditions"), {
       target: { value: "  tests pass  " },
@@ -2019,6 +2009,7 @@ describe("Dashboard", () => {
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
+    spawnOptions();
     expect(screen.getByRole("checkbox", { name: "Auto-close session" })).not.toBeChecked();
     expect(screen.queryByLabelText("Auto-close conditions")).not.toBeInTheDocument();
   });
@@ -2053,18 +2044,17 @@ describe("Dashboard", () => {
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
-    fireEvent.change(screen.getByRole("combobox", { name: "Spawn project" }), {
-      target: { value: "api" },
-    });
+    selectSpawnProject("API");
     fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
       target: { value: "Ship it" },
     });
+    spawnOptions();
     fireEvent.click(screen.getByRole("checkbox", { name: "Auto-close session" }));
 
     const conditionsField = screen.getByLabelText("Auto-close conditions");
     expect(conditionsField).toHaveAttribute(
       "placeholder",
-      `Leave empty for default: ${DEFAULT_SELF_DESTRUCT_CONDITION}`,
+      "Leave empty to close when task objectives are done",
     );
     expect(conditionsField).toHaveValue("");
 
@@ -2133,9 +2123,7 @@ describe("Dashboard", () => {
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
-    fireEvent.change(screen.getByRole("combobox", { name: "Spawn project" }), {
-      target: { value: "api" },
-    });
+    selectSpawnProject("API");
     const prompt = screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER);
     fireEvent.change(prompt, { target: { value: "Ship image flow" } });
     fireEvent.paste(prompt, {
@@ -2145,7 +2133,7 @@ describe("Dashboard", () => {
     });
 
     await waitFor(() => {
-      expect(screen.getByAltText("spawn.png")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Remove spawn.png" })).toBeInTheDocument();
     });
 
     await waitFor(() => {
@@ -2194,7 +2182,7 @@ describe("Dashboard", () => {
     });
 
     await waitFor(() => {
-      expect(screen.getByAltText("picker.png")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Remove picker.png" })).toBeInTheDocument();
     });
   });
 
@@ -2283,33 +2271,25 @@ describe("Dashboard", () => {
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
-    fireEvent.change(screen.getByRole("combobox", { name: "Spawn project" }), {
-      target: { value: "api" },
-    });
-    const slashButton = screen.getByRole("button", { name: "Slash" });
-    expect(slashButton).toHaveTextContent("/");
-    fireEvent.click(slashButton);
+    selectSpawnProject("API");
+    const prompt = screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER);
+    fireEvent.change(prompt, { target: { value: "/" } });
     await waitFor(() => {
-      expect(screen.getByRole("menuitem", { name: /\/compact/i })).toBeInTheDocument();
+      expect(screen.getByRole("option", { name: /\/compact/i })).toBeInTheDocument();
     });
-    expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
-      "/compactCompact the chat",
-      "/reviewReview the current diff",
+    expect(screen.getAllByRole("option").map((item) => item.getAttribute("aria-label"))).toEqual([
+      "/compact",
+      "/review",
     ]);
     expect(screen.queryByText("Favorites")).not.toBeInTheDocument();
 
+    fireEvent.keyDown(prompt, { key: "ArrowDown" });
     const reviewFavoriteButton = screen.getByRole("button", { name: "Add favorite /review" });
-    expect(reviewFavoriteButton).toHaveClass("text-[var(--color-text-tertiary)]");
     fireEvent.click(reviewFavoriteButton);
-    expect(screen.getByRole("button", { name: "Remove favorite /review" })).toHaveClass(
-      "text-[var(--color-status-attention)]",
-    );
-    expect(screen.getByRole("button", { name: "Remove favorite /review" })).not.toHaveClass(
-      "text-[var(--color-text-tertiary)]",
-    );
-    expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
-      "/reviewReview the current diff",
-      "/compactCompact the chat",
+    expect(screen.getByRole("button", { name: "Remove favorite /review" })).toBeInTheDocument();
+    expect(screen.getAllByRole("option").map((item) => item.getAttribute("aria-label"))).toEqual([
+      "/review",
+      "/compact",
     ]);
     expect(screen.getAllByText(/^(Favorites|Commands)$/).map((item) => item.textContent)).toEqual([
       "Favorites",
@@ -2319,9 +2299,9 @@ describe("Dashboard", () => {
       JSON.stringify(["command:project:cmd-review"]),
     );
 
-    fireEvent.click(screen.getByRole("menuitem", { name: /\/compact/i }));
+    fireEvent.click(screen.getByRole("option", { name: /\/compact/i }));
 
-    expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveValue("/compact");
+    expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveValue("/compact ");
   });
 
   it("clears the spawn prompt from the corner button", async () => {
@@ -2343,9 +2323,7 @@ describe("Dashboard", () => {
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
-    fireEvent.change(screen.getByRole("combobox", { name: "Spawn project" }), {
-      target: { value: "api" },
-    });
+    selectSpawnProject("API");
     const prompt = screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER);
     fireEvent.change(prompt, { target: { value: "Clear this prompt" } });
     fireEvent.click(screen.getByRole("button", { name: "Clear spawn prompt" }));
@@ -2389,13 +2367,11 @@ describe("Dashboard", () => {
       });
 
       fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
-      fireEvent.change(screen.getByRole("combobox", { name: "Spawn project" }), {
-        target: { value: "api" },
-      });
+      selectSpawnProject("API");
       const prompt = screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER);
       fireEvent.change(prompt, { target: { value } });
       await waitFor(() => {
-        expect(screen.getByRole("button", { name: "Spawn model" })).toHaveTextContent("Opus");
+        expect(spawnAgentTrigger()).toHaveTextContent("Opus");
       });
       await waitFor(() => {
         expect(screen.getByRole("button", { name: "Spawn", exact: true })).toBeEnabled();
@@ -2446,9 +2422,7 @@ describe("Dashboard", () => {
     render(<Dashboard />);
     await screen.findByRole("button", { name: "Spawn Session" });
     fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
-    fireEvent.change(screen.getByRole("combobox", { name: "Spawn project" }), {
-      target: { value: "api" },
-    });
+    selectSpawnProject("API");
 
     expect(screen.getByRole("button", { name: "Spawn" })).toBeDisabled();
 
@@ -2486,14 +2460,12 @@ describe("Dashboard", () => {
     render(<Dashboard />);
     await screen.findByRole("button", { name: "Spawn Session" });
     fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
-    fireEvent.change(screen.getByRole("combobox", { name: "Spawn project" }), {
-      target: { value: "api" },
-    });
+    selectSpawnProject("API");
 
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "Spawn" })).not.toBeDisabled();
     });
-    expect(screen.getByRole("button", { name: "Spawn model" })).toHaveTextContent("No models");
+    expect(spawnAgentTrigger()).toHaveTextContent("No models");
     fireEvent.click(screen.getByRole("button", { name: "Spawn" }));
 
     await waitFor(() => {
@@ -2530,12 +2502,10 @@ describe("Dashboard", () => {
     render(<Dashboard />);
     await screen.findByRole("button", { name: "Spawn Session" });
     fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
-    fireEvent.change(screen.getByRole("combobox", { name: "Spawn project" }), {
-      target: { value: "api" },
-    });
+    selectSpawnProject("API");
 
     await waitFor(() => {
-      expect(screen.getByText(/couldn't load the model catalog: network down/)).toBeInTheDocument();
+      expect(screen.getByText(/couldn't load the model catalog: network down/i)).toBeInTheDocument();
     });
     expect(screen.getByRole("button", { name: "Spawn" })).toBeDisabled();
 
@@ -2572,21 +2542,61 @@ describe("Dashboard", () => {
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
-    fireEvent.change(screen.getByRole("combobox", { name: "Spawn project" }), {
-      target: { value: "api" },
-    });
+    selectSpawnProject("API");
 
-    const prompt = screen.getByPlaceholderText(SPAWN_PROMPT_VOICE_PLACEHOLDER);
+    const prompt = screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER);
 
+    const dialog = within(screen.getByRole("dialog", { name: "Spawn Session" }));
+    await dialog.findByRole("button", { name: "Start voice recording" });
     fireEvent.keyDown(prompt, { key: ".", metaKey: true });
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Stop voice recording" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Stop recording, keep the text" })).toBeInTheDocument();
     });
 
     fireEvent.keyDown(prompt, { key: ".", metaKey: true });
     await waitFor(() => {
       expect(screen.getByDisplayValue("Spawn voice transcript")).toBeInTheDocument();
     });
+  });
+
+  it.each(["button", "shortcut"] as const)("waits for voice finalization before Spawn via %s", async (entryPoint) => {
+    let finishDictation!: (response: Response) => void;
+    const transcription = new Promise<Response>((resolve) => { finishDictation = resolve; });
+    const launchBodies: Array<{ prompt: string }> = [];
+    const fetchMock = vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url === "/api/runtime/voice")
+        return Response.json({ available: true, language: "" });
+      if (url === "/api/runtime/voice/transcribe") return transcription;
+      if (url.startsWith("/api/models")) return Response.json({ models: [] });
+      if (url.includes("spawn-defaults")) return Response.json({ model: null, worktree: true });
+      if (url.endsWith("/preflight-batches")) return Response.json({ preflightBatchId: "voice-batch" });
+      if (url === "/api/preflight") return Response.json({ branch: null });
+      if (url === "/api/spawn") {
+        launchBodies.push(JSON.parse(String(init?.body)));
+        return Response.json({ ...sessionsPayload().sessions[0], id: "api-voice" }, { status: 201 });
+      }
+      return dashboardReadResponse(url, sessionsPayload()) ?? Response.json({ available: false });
+    });
+
+    render(<Dashboard />);
+    fireEvent.click(await screen.findByRole("button", { name: "Spawn Session" }));
+    const dialog = within(screen.getByRole("dialog", { name: "Spawn Session" }));
+    const mic = await dialog.findByRole("button", { name: "Start voice recording" });
+    const prompt = screen.getByLabelText("Prompt...");
+    fireEvent.change(prompt, { target: { value: "Typed first" } });
+    fireEvent.click(mic);
+    await screen.findByRole("button", { name: "Stop recording, keep the text" });
+    const submit = screen.getByRole("button", { name: "Spawn", exact: true });
+    await waitFor(() => expect(submit).toBeEnabled());
+    if (entryPoint === "button") fireEvent.click(submit);
+    else fireEvent.keyDown(prompt, { key: "Enter", metaKey: true });
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith("/api/runtime/voice/transcribe", expect.anything()));
+    expect(launchBodies).toHaveLength(0);
+    await act(async () => finishDictation(Response.json({ text: "Dictated last" })));
+    await waitFor(() => expect(launchBodies).toHaveLength(1));
+    expect(launchBodies[0]?.prompt).toBe("Typed first\nDictated last");
   });
 
   it("does not submit spawn on plain Enter in prompt textarea", async () => {
@@ -2613,9 +2623,7 @@ describe("Dashboard", () => {
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
-    fireEvent.change(screen.getByRole("combobox", { name: "Spawn project" }), {
-      target: { value: "api" },
-    });
+    selectSpawnProject("API");
     const prompt = screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER);
     fireEvent.change(prompt, { target: { value: "Do not submit" } });
     fireEvent.keyDown(prompt, { key: "Enter" });
@@ -2654,10 +2662,7 @@ describe("Dashboard", () => {
     selectProjectFilter("Spur Core");
     fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
 
-    const spawnProjectSelect = screen.getByRole("combobox", {
-      name: "Spawn project",
-    }) as HTMLSelectElement;
-    expect(spawnProjectSelect.value).toBe("sp");
+    expect(spawnProject()).toHaveTextContent("Spur Core");
   });
 
   it("keeps a manual spawn project override while the modal is open", async () => {
@@ -2691,14 +2696,8 @@ describe("Dashboard", () => {
     selectProjectFilter("Spur Core");
     fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
 
-    const spawnProjectSelect = screen.getByRole("combobox", {
-      name: "Spawn project",
-    }) as HTMLSelectElement;
-    fireEvent.change(spawnProjectSelect, { target: { value: "api" } });
-
-    expect(
-      (screen.getByRole("combobox", { name: "Spawn project" }) as HTMLSelectElement).value,
-    ).toBe("api");
+    selectSpawnProject("API");
+    expect(spawnProject()).toHaveTextContent("API");
   });
 
   it("uses stored spawn project for all-projects filter and ignores stale values", async () => {
@@ -2730,10 +2729,7 @@ describe("Dashboard", () => {
     expect(projectFilterButton()).toHaveTextContent("All Projects");
 
     fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
-    let spawnProjectSelect = screen.getByRole("combobox", {
-      name: "Spawn project",
-    }) as HTMLSelectElement;
-    expect(spawnProjectSelect.value).toBe("sp");
+    expect(spawnProject()).toHaveTextContent("Spur Core");
 
     unmount();
     window.localStorage.setItem("spur:last-spawn-project", "missing-project");
@@ -2744,10 +2740,7 @@ describe("Dashboard", () => {
       ).toBeInTheDocument();
     });
     fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
-    spawnProjectSelect = screen.getByRole("combobox", {
-      name: "Spawn project",
-    }) as HTMLSelectElement;
-    expect(spawnProjectSelect.value).toBe("api");
+    expect(spawnProject()).toHaveTextContent("API");
   });
 
   it("restores the complete non-sensitive spawn draft after close and remount", async () => {
@@ -2783,30 +2776,27 @@ describe("Dashboard", () => {
     const firstRender = render(<Dashboard />);
     await screen.findByRole("button", { name: "Spawn Session" });
     fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
-    fireEvent.change(screen.getByRole("combobox", { name: "Spawn agent" }), {
-      target: { value: "codex" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Spawn model" }));
-    fireEvent.click(await screen.findByRole("menuitem", { name: /GPT-5.6 Codex/ }));
+    chooseSpawnAccount(/Default/i, "Codex");
+    if (spawnAgentTrigger().getAttribute("aria-expanded") !== "true") fireEvent.click(spawnAgentTrigger());
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: /GPT-5.6 Codex/ }));
     fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
       target: { value: "Keep this draft" },
     });
+    spawnOptions();
     fireEvent.change(screen.getByLabelText("branch name"), {
       target: { value: "feature/keep-draft" },
     });
-    fireEvent.change(screen.getByRole("combobox", { name: "workspace mode" }), {
-      target: { value: "worktree" },
-    });
+    fireEvent.click(workspaceRadio("Worktree"));
     fireEvent.change(screen.getByPlaceholderText("Base branch"), {
       target: { value: "release" },
     });
-    fireEvent.click(screen.getByRole("checkbox", { name: "Plan" }));
     fireEvent.click(screen.getByRole("checkbox", { name: "Auto-close session" }));
     fireEvent.change(screen.getByLabelText("Auto-close conditions"), {
       target: { value: "After review" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "+ Step" }));
-    fireEvent.change(screen.getByLabelText("step 1"), { target: { value: "Run tests" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add follow-up" }));
+    fireEvent.change(screen.getByLabelText("Step 1"), { target: { value: "Run tests" } });
+    fireEvent.click(screen.getByRole("checkbox", { name: "Plan" }));
 
     await waitFor(() => {
       const stored = window.localStorage.getItem(SPAWN_DRAFT_STORAGE_KEY);
@@ -2817,9 +2807,9 @@ describe("Dashboard", () => {
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
     expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveValue("Keep this draft");
-    expect(screen.getByRole("combobox", { name: "Spawn agent" })).toHaveValue("codex");
+    expect(spawnAgentTrigger()).toHaveTextContent(/Codex/i);
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Spawn model" })).toHaveTextContent(
+      expect(spawnAgentTrigger()).toHaveTextContent(
         "GPT-5.6 Codex",
       );
     });
@@ -2833,20 +2823,20 @@ describe("Dashboard", () => {
     resolveHeldSessions?.(new Response(JSON.stringify(sessionsPayload()), { status: 200 }));
 
     await waitFor(() => {
-      expect(screen.getByRole("combobox", { name: "Spawn project" })).toHaveValue("api");
+      expect(spawnProject()).toHaveTextContent("API");
     });
     expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveValue("Keep this draft");
+    spawnOptions();
     expect(screen.getByLabelText("branch name")).toHaveValue("feature/keep-draft");
-    expect(screen.getByRole("combobox", { name: "workspace mode" })).toHaveValue("worktree");
+    expect(workspaceRadio("Worktree")).toBeChecked();
     expect(screen.getByPlaceholderText("Base branch")).toHaveValue("release");
     expect(screen.getByRole("checkbox", { name: "Plan" })).toBeChecked();
     expect(screen.getByRole("checkbox", { name: "Auto-close session" })).toBeChecked();
     expect(screen.getByLabelText("Auto-close conditions")).toHaveValue("After review");
-    expect(screen.getByLabelText("step 1")).toHaveValue("Run tests");
+    expect(screen.getByLabelText("Step 1")).toHaveValue("Run tests");
   });
 
   it("debounces spawn draft writes and flushes pending edits on every close path", async () => {
-    const windowRemoveListenerSpy = vi.spyOn(window, "removeEventListener");
     vi.spyOn(global, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input.url;
       if (url === "/api/runtime/resources")
@@ -2883,23 +2873,13 @@ describe("Dashboard", () => {
     expect(window.localStorage.getItem(SPAWN_DRAFT_STORAGE_KEY)).toContain("Latest edit");
 
     fireEvent.change(prompt, { target: { value: "Close now" } });
-    const removeCallCount = windowRemoveListenerSpy.mock.calls.length;
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     expect(window.localStorage.getItem(SPAWN_DRAFT_STORAGE_KEY)).toContain("Close now");
-    const preEditEscapeHandlers = windowRemoveListenerSpy.mock.calls
-      .slice(removeCallCount)
-      .filter(([type]) => type === "keydown")
-      .map(([, listener]) => listener as (event: KeyboardEvent) => void);
-    expect(preEditEscapeHandlers.length).toBeGreaterThan(0);
 
     fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
     const reopenedPrompt = screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER);
     fireEvent.change(reopenedPrompt, { target: { value: "Escape now" } });
-    act(() => {
-      for (const handler of preEditEscapeHandlers) {
-        handler(new KeyboardEvent("keydown", { key: "Escape" }));
-      }
-    });
+    fireEvent.keyDown(reopenedPrompt, { key: "Escape" });
     expect(window.localStorage.getItem(SPAWN_DRAFT_STORAGE_KEY)).toContain("Escape now");
     expect(screen.queryByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).not.toBeInTheDocument();
 
@@ -2984,6 +2964,7 @@ describe("Dashboard", () => {
         `"preflightBatchId":"${outcome === "replacement" ? "replacement-batch" : "server-batch"}"`,
       );
       expect(allocations).toBe(outcome === "lost-allocation" ? 2 : 1);
+      spawnOptions();
       expect(await screen.findByText("100", { exact: false })).toBeInTheDocument();
       expect(screen.getByLabelText("branch name")).toHaveValue("feature/result");
       fireEvent.change(prompt, { target: { value: "Recover corrupted batch" } });
@@ -3042,6 +3023,7 @@ describe("Dashboard", () => {
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
+    spawnOptions();
     expect(screen.getByLabelText("branch name")).toHaveValue("feature/explicit-branch");
 
     fireEvent.change(screen.getByLabelText("branch name"), { target: { value: "" } });
@@ -3083,6 +3065,7 @@ describe("Dashboard", () => {
     fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
       target: { value: "Generate a branch" },
     });
+    spawnOptions();
     const branchInput = screen.getByLabelText("branch name");
     fireEvent.change(branchInput, { target: { value: "?*:" } });
     fireEvent.blur(branchInput);
@@ -3128,6 +3111,7 @@ describe("Dashboard", () => {
     fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
       target: { value: "Generate a branch" },
     });
+    spawnOptions();
     const branchInput = screen.getByLabelText("branch name");
     await waitFor(
       () => {
@@ -3173,6 +3157,7 @@ describe("Dashboard", () => {
     render(<Dashboard />);
     await screen.findByRole("button", { name: "Spawn Session" });
     fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
+    spawnOptions();
     const branchInput = screen.getByLabelText("branch name");
     fireEvent.change(branchInput, { target: { value: "Test 2" } });
     fireEvent.blur(branchInput);
@@ -3223,7 +3208,7 @@ describe("Dashboard", () => {
     resolveSessions?.(new Response(JSON.stringify(sessionsPayload()), { status: 200 }));
 
     await waitFor(() => {
-      expect(screen.getByRole("combobox", { name: "Spawn project" })).toHaveValue("api");
+      expect(spawnProject()).toHaveTextContent("API");
     });
     expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveValue(
       "Typed while loading",
@@ -3261,7 +3246,7 @@ describe("Dashboard", () => {
     await screen.findByRole("link", { name: "Fix auth" });
 
     fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
-    expect(screen.getByRole("combobox", { name: "Spawn project" })).toHaveValue("api");
+    expect(spawnProject()).toHaveTextContent("API");
     fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
       target: { value: "API-only edits" },
     });
@@ -3275,7 +3260,7 @@ describe("Dashboard", () => {
     });
 
     await waitFor(() => {
-      expect(screen.getByRole("combobox", { name: "Spawn project" })).toHaveValue("sp");
+      expect(spawnProject()).toHaveTextContent("Spur");
     });
     expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveValue("API-only edits");
     expect(window.localStorage.getItem(SPAWN_DRAFT_STORAGE_KEY)).toContain("API-only edits");
@@ -3313,17 +3298,17 @@ describe("Dashboard", () => {
     fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
       target: { value: "My draft text" },
     });
+    spawnOptions();
     fireEvent.change(screen.getByLabelText("branch name"), {
       target: { value: "feature/my-branch" },
     });
 
-    fireEvent.change(screen.getByRole("combobox", { name: "Spawn project" }), {
-      target: { value: "sp" },
-    });
+    selectSpawnProject("Spur");
 
     expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveValue("My draft text");
+    spawnOptions();
     expect(screen.getByLabelText("branch name")).toHaveValue("feature/my-branch");
-    expect(screen.getByRole("combobox", { name: "Spawn project" })).toHaveValue("sp");
+    expect(spawnProject()).toHaveTextContent("Spur");
   });
 
   it("keeps All Projects selected after spawn, shows the placeholder, and remembers the last spawn project", async () => {
@@ -3378,21 +3363,21 @@ describe("Dashboard", () => {
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
-    const spawnProjectSelect = screen.getByRole("combobox", { name: "Spawn project" });
-    fireEvent.change(spawnProjectSelect, { target: { value: "sp" } });
+    selectSpawnProject("Spur Core");
     expect(window.localStorage.getItem("spur:last-spawn-project")).toBe("sp");
+    spawnOptions();
     fireEvent.change(screen.getByLabelText("branch name"), {
       target: { value: "feature/ship-it" },
     });
-    fireEvent.click(screen.getByRole("checkbox", { name: "Plan" }));
-    fireEvent.click(screen.getByRole("button", { name: "+ Step" }));
-    fireEvent.change(screen.getByLabelText("step 1"), {
-      target: { value: "Ship the fix" },
-    });
-
     fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
       target: { value: "Ship it" },
     });
+    fireEvent.click(screen.getByRole("button", { name: "Add follow-up" }));
+    fireEvent.change(screen.getByLabelText("Step 1"), {
+      target: { value: "Ship the fix" },
+    });
+    fireEvent.click(screen.getByRole("checkbox", { name: "Plan" }));
+    expect(screen.getByLabelText("Step 1")).toBeDisabled();
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "Spawn" })).not.toBeDisabled();
     });
@@ -3410,11 +3395,12 @@ describe("Dashboard", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
 
-    expect(screen.getByRole("combobox", { name: "Spawn project" })).toHaveValue("sp");
+    expect(spawnProject()).toHaveTextContent("Spur Core");
     expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveValue("");
+    spawnOptions();
     expect(screen.getByLabelText("branch name")).toHaveValue("");
     expect(screen.getByRole("checkbox", { name: "Plan" })).not.toBeChecked();
-    expect(screen.queryByLabelText("step 1")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Step 1")).not.toBeInTheDocument();
   });
 
   it.each([false, true])("keeps project on spawn (list held: %s)", async (holdSessionRead) => {
@@ -3549,9 +3535,7 @@ describe("Dashboard", () => {
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
-    fireEvent.change(screen.getByRole("combobox", { name: "Spawn project" }), {
-      target: { value: "sp" },
-    });
+    selectSpawnProject("Spur Core");
     fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
       target: { value: "Spawn in another project" },
     });
@@ -3600,7 +3584,7 @@ describe("Dashboard", () => {
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
-    fireEvent.change(screen.getAllByRole("combobox")[1], { target: { value: "api" } });
+    selectSpawnProject("API");
     fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
       target: { value: "Keep this prompt" },
     });
@@ -3663,7 +3647,7 @@ describe("Dashboard", () => {
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
-    fireEvent.change(screen.getAllByRole("combobox")[1], { target: { value: "api" } });
+    selectSpawnProject("API");
     fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
       target: { value: "Only one submit" },
     });
@@ -3983,19 +3967,17 @@ describe("Dashboard", () => {
       });
     }
 
-    it("shows the combobox preselected to the default mode for a project with modes", async () => {
+    it("shows the default mode selected for a project with modes", async () => {
       mockSpawnPickerFetch(() => new Response(JSON.stringify(sessionsPayload().sessions[0])));
 
       render(<Dashboard />);
       await screen.findByRole("button", { name: "Spawn Session" });
       fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
-      fireEvent.change(screen.getByRole("combobox", { name: "Spawn project" }), {
-        target: { value: "moded" },
-      });
-
-      const modeSelect = await screen.findByRole("combobox", { name: "Spawn session mode" });
-      expect(modeSelect).toHaveValue("manager");
-      expect(within(modeSelect).getByRole("option", { name: "council" })).toBeInTheDocument();
+      selectSpawnProject("Moded");
+      spawnOptions();
+      fireEvent.click(screen.getByRole("button", { name: /Mode manager/ }));
+      expect(screen.getByRole("radio", { name: "manager" })).toBeChecked();
+      expect(screen.getByRole("radio", { name: "council" })).toBeInTheDocument();
     });
 
     it("posts the picked non-default mode as `mode` on spawn", async () => {
@@ -4008,11 +3990,10 @@ describe("Dashboard", () => {
       render(<Dashboard />);
       await screen.findByRole("button", { name: "Spawn Session" });
       fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
-      fireEvent.change(screen.getByRole("combobox", { name: "Spawn project" }), {
-        target: { value: "moded" },
-      });
-      const modeSelect = await screen.findByRole("combobox", { name: "Spawn session mode" });
-      fireEvent.change(modeSelect, { target: { value: "council" } });
+      selectSpawnProject("Moded");
+      spawnOptions();
+      fireEvent.click(screen.getByRole("button", { name: /Mode manager/ }));
+      fireEvent.click(screen.getByRole("radio", { name: "council" }));
 
       await waitFor(() => {
         expect(screen.getByRole("button", { name: "Spawn" })).not.toBeDisabled();
@@ -4025,7 +4006,7 @@ describe("Dashboard", () => {
       expect(spawnBody).toMatchObject({ mode: "council" });
     });
 
-    it("renders no combobox and posts no mode key for a project without modes", async () => {
+    it("hides the mode picker and omits the mode key for a project without modes", async () => {
       let spawnBody: unknown = null;
       const fetchMock = mockSpawnPickerFetch((body) => {
         spawnBody = body;
@@ -4035,13 +4016,9 @@ describe("Dashboard", () => {
       render(<Dashboard />);
       await screen.findByRole("button", { name: "Spawn Session" });
       fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
-      fireEvent.change(screen.getByRole("combobox", { name: "Spawn project" }), {
-        target: { value: "api" },
-      });
-
-      expect(
-        screen.queryByRole("combobox", { name: "Spawn session mode" }),
-      ).not.toBeInTheDocument();
+      selectSpawnProject("API");
+      spawnOptions();
+      expect(screen.queryByRole("button", { name: /^Mode / })).toBeNull();
 
       await waitFor(() => {
         expect(screen.getByRole("button", { name: "Spawn" })).not.toBeDisabled();
@@ -4082,8 +4059,9 @@ describe("Dashboard", () => {
       await screen.findByRole("button", { name: "Spawn Session" });
       fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
 
-      const modeSelect = await screen.findByRole("combobox", { name: "Spawn session mode" });
-      expect(modeSelect).toHaveValue("manager");
+      await waitFor(() => expect(spawnProject()).toHaveTextContent("Moded"));
+      spawnOptions();
+      expect(screen.getByRole("button", { name: /Mode manager/ })).toBeInTheDocument();
 
       await waitFor(() => {
         expect(screen.getByRole("button", { name: "Spawn" })).not.toBeDisabled();
@@ -4106,17 +4084,13 @@ describe("Dashboard", () => {
       render(<Dashboard />);
       await screen.findByRole("button", { name: "Spawn Session" });
       fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
-      fireEvent.change(screen.getByRole("combobox", { name: "Spawn project" }), {
-        target: { value: "moded" },
-      });
-      await screen.findByRole("combobox", { name: "Spawn session mode" });
+      selectSpawnProject("Moded");
+      spawnOptions();
+      expect(screen.getByRole("button", { name: /Mode manager/ })).toBeInTheDocument();
 
-      fireEvent.change(screen.getByRole("combobox", { name: "Spawn project" }), {
-        target: { value: "api" },
-      });
-      expect(
-        screen.queryByRole("combobox", { name: "Spawn session mode" }),
-      ).not.toBeInTheDocument();
+      selectSpawnProject("API");
+      spawnOptions();
+      expect(screen.queryByRole("button", { name: /^Mode / })).toBeNull();
 
       await waitFor(() => {
         expect(screen.getByRole("button", { name: "Spawn" })).not.toBeDisabled();

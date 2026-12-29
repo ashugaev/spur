@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Dashboard } from "@/components/Dashboard";
 import { SessionDetail } from "@/components/SessionDetail";
 import type { SpurSessionView } from "@/lib/types";
+import { chooseSpawnAccount, spawnOptions, workspaceRadio } from "./fixtures/spawn-controls";
 
 vi.mock("@/components/DirectTerminal", () => ({ DirectTerminal: () => null }));
 vi.mock("next/navigation", () => ({
@@ -68,6 +69,10 @@ describe("spawn usage-limit override", () => {
       if (url === "/api/projects/demo/preflight-batches")
         return Response.json({ preflightBatchId: "batch-1" });
       if (url === "/api/preflight") return Response.json({ branch: null });
+      if (url.includes("/branches/exists?name=occupied"))
+        return Response.json({ exists: true, remote: false, checkedOutAt: "/other/worktree" });
+      if (url.includes("/branches/exists?name=current"))
+        return Response.json({ exists: true, remote: false, checkedOutAt: "/repo/demo" });
       if (url === "/api/spawn") {
         const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
         spawnBodies.push(body);
@@ -88,7 +93,7 @@ describe("spawn usage-limit override", () => {
     vi.restoreAllMocks();
   });
 
-  it("dashboard spawn offers Create anyway on account_cooldown and resubmits with forceQuota", async () => {
+  it("dashboard spawn offers Spawn anyway on account_cooldown and resubmits with forceQuota", async () => {
     render(
       <QueryClientProvider
         client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
@@ -109,9 +114,9 @@ describe("spawn usage-limit override", () => {
     gate = new Promise<void>((resolve) => {
       release = resolve;
     });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Create anyway" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Spawn anyway" }));
     await waitFor(() =>
-      expect(within(dialog).getByRole("button", { name: "Create anyway" })).toHaveAttribute(
+      expect(within(dialog).getByRole("button", { name: "Spawn anyway" })).toHaveAttribute(
         "aria-busy",
         "true",
       ),
@@ -141,10 +146,63 @@ describe("spawn usage-limit override", () => {
     await waitFor(() =>
       expect(within(dialog).getByRole("alert")).toHaveTextContent("Spawn failed"),
     );
-    expect(within(dialog).queryByRole("button", { name: "Create anyway" })).toBeNull();
+    expect(within(dialog).queryByRole("button", { name: "Spawn anyway" })).toBeNull();
   });
 
-  it("desk spawn keeps account_cooldown in the modal with Create anyway", async () => {
+  it("blocks click, shortcut and quota retry for an occupied branch, and allows the current shared checkout", async () => {
+    render(
+      <QueryClientProvider
+        client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+      >
+        <Dashboard />
+      </QueryClientProvider>,
+    );
+    fireEvent.click((await screen.findAllByRole("button", { name: "Spawn Session" }))[0]);
+    const dialog = screen.getByRole("dialog");
+    const submit = within(dialog).getByRole("button", { name: "Spawn", exact: true });
+    await waitFor(() => expect(submit).toBeEnabled());
+    fireEvent.click(submit);
+    expect(await within(dialog).findByRole("button", { name: "Spawn anyway" })).toBeEnabled();
+
+    spawnOptions();
+    fireEvent.change(within(dialog).getByLabelText("branch name"), { target: { value: "occupied" } });
+    await waitFor(() => expect(within(dialog).getByRole("alert")).toHaveTextContent(/checked out/i));
+    expect(submit).toBeDisabled();
+    expect(within(dialog).queryByRole("button", { name: "Spawn anyway" })).toBeNull();
+    fireEvent.click(submit);
+    fireEvent.keyDown(within(dialog).getByLabelText("Prompt..."), { key: "Enter", metaKey: true });
+    expect(spawnBodies).toHaveLength(1);
+
+    fireEvent.change(within(dialog).getByLabelText("branch name"), { target: { value: "current" } });
+    fireEvent.click(workspaceRadio("Worktree"));
+    await waitFor(() => expect(submit).toBeDisabled());
+    fireEvent.click(workspaceRadio("Shared"));
+    expect(submit).toBeEnabled();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Spawn anyway" }));
+    await waitFor(() => expect(spawnBodies).toHaveLength(2));
+    expect(spawnBodies[1]).toMatchObject({ forceQuota: true, branch: "current", overrides: { worktree: false } });
+  });
+
+  it("clears the cooldown override when the selected agent changes", async () => {
+    render(
+      <QueryClientProvider
+        client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+      >
+        <Dashboard />
+      </QueryClientProvider>,
+    );
+    fireEvent.click((await screen.findAllByRole("button", { name: "Spawn Session" }))[0]);
+    const dialog = screen.getByRole("dialog");
+    const submit = within(dialog).getByRole("button", { name: "Spawn", exact: true });
+    await waitFor(() => expect(submit).toBeEnabled());
+    fireEvent.click(submit);
+    expect(await within(dialog).findByRole("button", { name: "Spawn anyway" })).toBeEnabled();
+    chooseSpawnAccount(/Cursor/i);
+    expect(within(dialog).queryByRole("button", { name: "Spawn anyway" })).toBeNull();
+    expect(spawnBodies).toHaveLength(1);
+  });
+
+  it("desk spawn keeps account_cooldown in the modal with Spawn anyway", async () => {
     render(
       <QueryClientProvider
         client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
@@ -165,12 +223,12 @@ describe("spawn usage-limit override", () => {
         screen.getAllByRole("alert").some((alert) => alert.textContent?.includes(COOLDOWN.error)),
       ).toBe(true),
     );
-    fireEvent.click(screen.getByRole("button", { name: "Create anyway" }));
+    fireEvent.click(screen.getByRole("button", { name: "Spawn anyway" }));
     await waitFor(() => expect(spawnBodies).toHaveLength(2));
     expect(spawnBodies[1]).toMatchObject({ prompt: "Help", forceQuota: true });
   });
 
-  it("desk spawn drops Create anyway after a later non-cooldown failure", async () => {
+  it("desk spawn drops Spawn anyway after a later non-cooldown failure", async () => {
     render(
       <QueryClientProvider
         client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
@@ -186,10 +244,10 @@ describe("spawn usage-limit override", () => {
     const submit = screen.getAllByRole("button", { name: /^spawn$/i }).at(-1)!;
     await waitFor(() => expect(submit).toBeEnabled());
     fireEvent.click(submit);
-    expect(await screen.findByRole("button", { name: "Create anyway" })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Spawn anyway" })).toBeInTheDocument();
     plainFailure = true;
     fireEvent.click(submit);
     await waitFor(() => expect(spawnBodies).toHaveLength(2));
-    await waitFor(() => expect(screen.queryByRole("button", { name: "Create anyway" })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Spawn anyway" })).toBeNull());
   });
 });

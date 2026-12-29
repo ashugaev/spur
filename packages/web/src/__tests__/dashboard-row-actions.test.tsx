@@ -206,7 +206,7 @@ describe("Dashboard row actions", () => {
     [
       "Edit & Respawn",
       { ...running, status: "errored", state: "error", runtimeAlive: false },
-      "Edit & Respawn",
+      "Respawn",
     ],
   ] as const)("opens the detail-page %s editor from the row menu", async (label, row, title) => {
     mount(async (url) => {
@@ -255,8 +255,8 @@ describe("Dashboard row actions", () => {
     });
     await choose("Edit & Respawn");
     const dialog = await screen.findByRole("dialog");
-    expect(within(dialog).getByText("Keep existing images")).toBeInTheDocument();
-    expect(within(dialog).getByAltText("shot.png")).toBeInTheDocument();
+    expect(within(dialog).getByRole("group", { name: "Images from the last run" })).toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "shot.png" })).toBeInTheDocument();
   });
 
   it("toasts when the full session read fails and opens nothing", async () => {
@@ -289,7 +289,7 @@ describe("Dashboard row actions", () => {
       release(json(errored));
     });
     expect(screen.getAllByRole("dialog")).toHaveLength(1);
-    expect(screen.getByRole("dialog")).not.toHaveTextContent("Edit & Respawn");
+    expect(screen.getByRole("dialog")).toHaveTextContent("Handoff");
   });
 
   it("puts an icon before every row menu item", async () => {
