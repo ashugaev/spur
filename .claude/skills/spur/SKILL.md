@@ -75,7 +75,7 @@ DOCS
   Native PR alert ownership: docs/configuration.md#pr-alert-ownership.
   Closeout takeover and blocked-trigger notices: docs/commands.md, docs/configuration.md.
   Select models and reasoning effort per agent or session: docs/commands.md, docs/configuration.md, docs/daemon-api.md.
-  Saved accounts, pools, rotation, switching and restore constraints: docs/claude-accounts.md; `spur auth`: docs/commands.md; preflight fallback: docs/configuration.md#field-reference.
+  Saved accounts and rotation: docs/claude-accounts.md. Preview authorization: docs/daemon-api.md. Preflight fallback: docs/configuration.md#field-reference.
   Automatic updates and retry policy: docs/configuration.md#auto-update
   Full-access MCP: Pages source binding, backend controls/logs, cached attached PR status; setup: docs/mcp.md
   Interactive session snippets: docs/snippets.md; SDK and components: docs/spur-sdk.md

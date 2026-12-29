@@ -1139,6 +1139,9 @@ export function Dashboard() {
   const [spawnPreflightBatchId, setSpawnPreflightBatchId] = useState<string | null>(null);
   const spawnPreflightBatchIdRef = useRef<string | null>(null);
   const spawnPreflightOwnerRef = useRef({ project: "", queue: Promise.resolve() });
+  const spawnPreviewAccountGenerationRef = useRef(0);
+  const spawnPreviewDeferredRef = useRef(false);
+  const [spawnPreviewResume, setSpawnPreviewResume] = useState(0);
   const [spawnPreflightUsage, setSpawnPreflightUsage] =
     useState<SpurPreflightTokenUsageView | null>(null);
   const [spawnPreflightStatus, setSpawnPreflightStatus] = useState<"idle" | "pending" | "error">(
@@ -2015,15 +2018,17 @@ export function Dashboard() {
 
   const applySpawnDraft = (nextProjectId: string, draft: SpawnDraft | null, ordinary = false) => {
     const trackerUrl = draft?.trackerUrl ?? null;
+    const agent = draft?.agent ?? "claude";
+    spawnPreviewAccountGenerationRef.current++;
     setSpawnRestoredTake(ordinary && trackerUrl !== null);
     setSpawnProjectId(nextProjectId);
     setSpawnPrompt(draft?.prompt ?? "");
-    setSpawnAgent(draft?.agent ?? "claude");
+    setSpawnAgent(agent);
     setSpawnAuthAccountId(null);
     setSpawnModel(draft?.model ?? null);
     setSpawnReasoningIntent(draft?.reasoningIntent ?? initialReasoningIntent(false));
     setSpawnSessionMode(draft?.sessionMode ?? null);
-    setSpawnBranch(draft?.branch ?? "");
+    setSpawnBranch(agent === "claude" && !draft?.branchIsExplicit ? "" : (draft?.branch ?? ""));
     spawnBranchExplicitRef.current = draft?.branchIsExplicit ?? false;
     setSpawnPlanMode(draft?.planMode ?? false);
     setSpawnSelfDestruct(draft?.selfDestruct ?? false);
@@ -2101,6 +2106,12 @@ export function Dashboard() {
 
   function changeSpawnPrompt(next: string) {
     if (!spawningRef.current) setSpawnPrompt(next);
+  }
+
+  function invalidateSpawnAccountPreview() {
+    spawnPreviewAccountGenerationRef.current++;
+    if (!spawnBranchExplicitRef.current) setSpawnBranch("");
+    setSpawnPreflightStatus("idle");
   }
 
   function clearRestoredTake() {
@@ -2304,6 +2315,8 @@ export function Dashboard() {
     setSpawnSteps((prev) => prev.map((s) => (s.id === id ? { ...s, value } : s)));
   };
 
+  const spawnPreviewAccountId = spawnAgent === "claude" ? spawnAuthAccountId : undefined;
+
   useEffect(() => {
     const project = spawnTargetProjectId;
     const prompt = spawnPrompt.trim();
@@ -2322,11 +2335,23 @@ export function Dashboard() {
     }
 
     setSpawnPreflightStatus("pending");
+    const generation = spawnPreviewAccountGenerationRef.current;
     let cancelled = false;
     const timer = setTimeout(() => {
       const owner = spawnPreflightOwnerRef.current;
+      const isCurrent = () =>
+        !cancelled &&
+        owner === spawnPreflightOwnerRef.current &&
+        generation === spawnPreviewAccountGenerationRef.current;
+      const canRequestPreview = () => {
+        if (!isCurrent()) return false;
+        if (!spawningRef.current) return true;
+        spawnPreviewDeferredRef.current = true;
+        setSpawnPreflightStatus("idle");
+        return false;
+      };
       owner.queue = owner.queue.then(async () => {
-        if (cancelled || owner !== spawnPreflightOwnerRef.current || spawningRef.current) return;
+        if (!canRequestPreview()) return;
         try {
           let batchId = spawnPreflightBatchIdRef.current;
           if (!batchId) {
@@ -2335,12 +2360,15 @@ export function Dashboard() {
             batchId = allocated;
             persistSpawnPreflightBatch(project, batchId);
           }
-          if (cancelled || owner !== spawnPreflightOwnerRef.current || spawningRef.current) return;
+          if (!canRequestPreview()) return;
           const overrides = buildSpawnOverrides(spawnWorkspaceMode, spawnDefaultBranch);
           const payload: Record<string, unknown> = {
             projectId: project,
             prompt,
             agent: spawnAgent,
+            ...(spawnPreviewAccountId !== undefined
+              ? { authAccountId: spawnPreviewAccountId }
+              : {}),
             overrides,
             preflightBatchId: batchId,
           };
@@ -2361,21 +2389,27 @@ export function Dashboard() {
               } | null,
             }))
             .then(({ ok, status, result }) => {
-              if (owner !== spawnPreflightOwnerRef.current) return;
+              if (
+                owner !== spawnPreflightOwnerRef.current ||
+                batchId !== spawnPreflightBatchIdRef.current
+              )
+                return;
               if (!result) {
-                if (!cancelled) setSpawnPreflightStatus("error");
+                if (isCurrent()) setSpawnPreflightStatus("error");
                 return;
               }
               // An in-flight submit owns the batch: its own 409 rotates it and
               // shows the error, so rotating here would spawn a duplicate.
               if (spawningRef.current && status === 409 && readSpawnBatchConflict(result)) {
-                if (!cancelled) setSpawnPreflightStatus("idle");
+                if (isCurrent()) setSpawnPreflightStatus("idle");
                 return;
               }
-              const conflictMessage = handleSpawnBatchConflict(project, status, result);
+              const conflictMessage = isCurrent()
+                ? handleSpawnBatchConflict(project, status, result)
+                : null;
               if (conflictMessage) {
                 setSpawnError(conflictMessage);
-                if (!cancelled) setSpawnPreflightStatus("idle");
+                setSpawnPreflightStatus("idle");
                 return;
               }
               const batchChanged =
@@ -2391,14 +2425,13 @@ export function Dashboard() {
                   current && current.attemptCount > usage.attemptCount ? current : usage,
                 );
               }
-              if (cancelled) return;
+              if (!isCurrent()) return;
               setSpawnPreflightStatus(ok && !result.error ? "idle" : "error");
               if (ok && !result.error && result.branch && !spawnBranchExplicitRef.current)
                 setSpawnBranch(result.branch);
             });
         } catch {
-          if (!cancelled && owner === spawnPreflightOwnerRef.current)
-            setSpawnPreflightStatus("error");
+          if (isCurrent()) setSpawnPreflightStatus("error");
         }
       });
     }, 500);
@@ -2411,6 +2444,8 @@ export function Dashboard() {
     spawnTargetProjectId,
     spawnPrompt,
     spawnAgent,
+    spawnPreviewAccountId,
+    spawnPreviewResume,
     spawnWorkspaceMode,
     spawnDefaultBranch,
     spawnWorkspaceModeUnresolved,
@@ -2569,6 +2604,10 @@ export function Dashboard() {
     } finally {
       spawningRef.current = false;
       setSpawning(false);
+      if (spawnPreviewDeferredRef.current) {
+        spawnPreviewDeferredRef.current = false;
+        setSpawnPreviewResume((current) => current + 1);
+      }
       setSpawnForcing(false);
     }
   };
@@ -3669,7 +3708,14 @@ export function Dashboard() {
                       },
                     }
                   : {}),
-                auth: { value: spawnAuthAccountId, onChange: setSpawnAuthAccountId },
+                auth: {
+                  value: spawnAuthAccountId,
+                  onChange: (next) => {
+                    if (next === spawnAuthAccountId) return;
+                    if (spawnAgent === "claude") invalidateSpawnAccountPreview();
+                    setSpawnAuthAccountId(next);
+                  },
+                },
                 branch: {
                   value: spawnBranch,
                   onChange: (next) => {
@@ -3678,7 +3724,7 @@ export function Dashboard() {
                   },
                   onBlur: () => {
                     const normalizedBranch = normalizeBranchName(spawnBranch);
-                    spawnBranchExplicitRef.current = normalizedBranch.length > 0;
+                    spawnBranchExplicitRef.current &&= normalizedBranch.length > 0;
                     setSpawnBranch(normalizedBranch);
                   },
                 },
@@ -3816,6 +3862,8 @@ export function Dashboard() {
               }}
               onAddFiles={addSpawnFiles}
               onAgentChange={(next) => {
+                if (next === spawnAgent) return;
+                if (spawnAgent === "claude" || next === "claude") invalidateSpawnAccountPreview();
                 setSpawnAgent(next);
                 setSpawnAuthAccountId(null);
                 setSpawnModel(null);

@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -11,6 +12,12 @@ import {
   type AuthAccountsState,
 } from "./auth-accounts.js";
 import type { UsageEntry } from "./auth-quota.js";
+
+const PREFLIGHT_AUTH_ID_PREFIX = "preflight_";
+
+export function newPreflightAuthorizationId(): string {
+  return `${PREFLIGHT_AUTH_ID_PREFIX}${randomUUID().replaceAll("-", "")}`;
+}
 
 const statusSchema = z.enum(["ready", "sign-in-required", "pending", "failed"]);
 const loginStatusSchema = z.enum(["ready", "sign-in-required", "pending", "failed", "busy"]);
@@ -222,7 +229,18 @@ export class AuthProxy {
   ) {}
 
   async recover(): Promise<void> {
-    if (existsSync(join(this.dataDir, "auth-proxy-state.json"))) await this.configure();
+    if (!existsSync(join(this.dataDir, "auth-proxy-state.json"))) return;
+    await this.configure();
+    // A daemon restart ends all preview calls. Native sessions retain their bindings.
+    for (const { sessionId, provider } of (await this.getState()).sessions) {
+      if (
+        provider === "claude" &&
+        sessionId.startsWith(PREFLIGHT_AUTH_ID_PREFIX) &&
+        /^[a-f0-9]{32}$/.test(sessionId.slice(PREFLIGHT_AUTH_ID_PREFIX.length))
+      ) {
+        await this.revokeSession(sessionId);
+      }
+    }
   }
 
   dispose(): void {

@@ -34666,6 +34666,156 @@ describe("SessionService", () => {
       expect(reserveNextSessionIdMock).toHaveBeenCalledTimes(1);
     });
 
+    it.each([
+      ["host branch", "queued"],
+      ["host defer", "queued"],
+      ["managed pin", "queued"],
+      ["explicit branch", "queued"],
+      ["no preflight", "queued"],
+      ["enable preflight on recovery", "queued"],
+      ["host branch", "workspace_ready"],
+      ["host defer", "workspace_ready"],
+      ["legacy host", "workspace_ready"],
+      ["managed pin", "workspace_ready"],
+      ["explicit branch", "workspace_ready"],
+      ["no preflight", "workspace_ready"],
+    ] as const)(
+      "resumes %s from %s after the authorization pool changes",
+      async (mode, phase) => {
+        isolateSessionSlotTool();
+        mockClaudeJsonlState("waiting");
+        const config = durableConfig();
+        const enablePreflightOnRecovery = mode === "enable preflight on recovery";
+        const hasPreflight = mode !== "no preflight" && !enablePreflightOnRecovery;
+        const configWithPreflight = {
+          ...config,
+          projects: {
+            api: { ...config.projects.api, preflight: { prompt: "Choose a branch" } },
+          },
+        };
+        if (hasPreflight) {
+          loadConfigMock.mockReturnValue(configWithPreflight);
+        }
+        setRecoveryMemory(20_000_000_000);
+        const sessions = createSessionStore();
+        const { SessionService } = await loadSessionServiceModule();
+        const first = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+        const pinned = mode === "managed pin";
+        const explicitBranch = mode === "explicit branch";
+        const expectedPreflights = hasPreflight && !explicitBranch ? 1 : 0;
+        const accounts = ["accepted-pin", "new-ready"].map((id) => ({
+          id,
+          provider: "claude",
+          createdAt: "2026-03-18T09:00:00.000Z",
+        }));
+        if (pinned) {
+          authAccountsReadMock.mockReturnValue({
+            schema: 1,
+            accounts,
+            pools: {
+              claude: { defaultAccountId: "accepted-pin", defaultGeneration: 0, autoRotate: false },
+            },
+          });
+        }
+        runSpawnPreflightMock.mockResolvedValue(
+          mode === "host defer"
+            ? { noProjectBranchRequirements: true }
+            : { branch: "feature/checkpoint" },
+        );
+        let finishInterruptedWorktree: ((path: string) => void) | undefined;
+        if (phase === "queued") {
+          createWorktreeMock.mockImplementationOnce(
+            () =>
+              new Promise((resolve) => {
+                finishInterruptedWorktree = resolve;
+              }),
+          );
+        }
+        const accepted = await first.spawnInBackground({
+          project: "api",
+          prompt: "checkpoint authorization",
+          ...(pinned ? { authAccountId: "accepted-pin" } : {}),
+          ...(explicitBranch ? { branch: "feature/checkpoint" } : {}),
+        });
+        if (phase === "queued") {
+          await vi.waitFor(() => expect(finishInterruptedWorktree).toBeDefined());
+          first.dispose();
+          finishInterruptedWorktree?.(accepted.worktreePath);
+        }
+        await first.settleBackgroundSpawns();
+        const checkpoint =
+          phase === "queued"
+            ? sessions.get(accepted.id)
+            : writeSessionMock.mock.calls.find(
+                ([, record]) => record.id === accepted.id && record.spawnIntent?.phase === phase,
+              )?.[1];
+        if (checkpoint?.spawnIntent?.phase !== phase)
+          throw new Error(`Missing durable ${phase} checkpoint`);
+        expect(JSON.stringify(checkpoint)).not.toContain("fixture-routing-key");
+        expect(JSON.stringify(checkpoint)).not.toContain("http://127.0.0.1:9999");
+        expect(runSpawnPreflightMock).toHaveBeenCalledTimes(expectedPreflights);
+        first.dispose();
+        await first.settleBackgroundSpawns();
+
+        const recovered = clone(checkpoint);
+        if (mode === "legacy host") delete recovered.spawnIntent?.keepClaudePreflightAuthorization;
+        sessions.set(accepted.id, recovered);
+        loadConfigMock.mockReturnValue(enablePreflightOnRecovery ? configWithPreflight : config);
+        if (enablePreflightOnRecovery) {
+          runSpawnPreflightMock.mockImplementationOnce(async () => {
+            expect(sessions.get(accepted.id)?.spawnIntent?.keepClaudePreflightAuthorization).toBe(
+              true,
+            );
+            return { branch: "feature/checkpoint" };
+          });
+        }
+        authProxyRegisterSessionMock.mockClear();
+        createTmuxSessionMock.mockClear();
+        tmuxSessionExistsMock.mockResolvedValue(false);
+        createTmuxSessionMock.mockImplementation(async () => {
+          tmuxSessionExistsMock.mockResolvedValue(true);
+        });
+        authAccountsReadMock.mockReturnValue({
+          schema: 1,
+          accounts,
+          pools: {
+            claude: { defaultAccountId: "new-ready", defaultGeneration: 1, autoRotate: true },
+          },
+        });
+        authProxyGetStateMock.mockResolvedValue({
+          accounts: accounts.map(({ id, provider }) => ({ id, provider, status: "ready" })),
+          sessions: [],
+        });
+        const restored = new SessionService("/tmp/spur.yaml", "2026-03-18T10:06:00.000Z");
+        const worktreesBeforeRestart = createWorktreeMock.mock.calls.length;
+        try {
+          await (restored as unknown as DurableService).runMemoryShedTick();
+          await restored.settleBackgroundSpawns();
+          expect(sessions.get(accepted.id)).toMatchObject({ status: "running" });
+          expect(runSpawnPreflightMock).toHaveBeenCalledTimes(
+            enablePreflightOnRecovery ? 1 : expectedPreflights,
+          );
+          expect(createTmuxSessionMock).toHaveBeenCalledTimes(1);
+          expect(createWorktreeMock).toHaveBeenCalledTimes(
+            worktreesBeforeRestart + (phase === "queued" ? 1 : 0),
+          );
+          if (pinned || explicitBranch || mode === "no preflight") {
+            expect(authProxyRegisterSessionMock).toHaveBeenCalledTimes(1);
+            expect(authProxyRegisterSessionMock).toHaveBeenCalledWith(
+              expect.objectContaining({ accountId: pinned ? "accepted-pin" : null }),
+            );
+          } else {
+            expect(authProxyRegisterSessionMock).not.toHaveBeenCalled();
+            expect(sessions.get(accepted.id)).not.toHaveProperty("auth");
+          }
+          expect(accepted.spawnIntent).not.toHaveProperty("keepClaudePreflightAuthorization");
+        } finally {
+          restored.dispose();
+        }
+      },
+      15_000,
+    );
+
     it.each(["unavailable", "incomplete", "pane unavailable"] as const)(
       "holds %s launch evidence and progresses after a later conclusive absence probe",
       async (evidence) => {
@@ -51231,6 +51381,189 @@ describe("SessionService", () => {
     );
   });
 
+  describe.each(["foreground", "background"] as const)("%s Claude spawn preflight", (path) => {
+    function setup() {
+      isolateSessionSlotTool();
+      mockClaudeJsonlState("waiting");
+      const config = baseConfig();
+      loadConfigMock.mockReturnValue({
+        ...config,
+        projects: {
+          api: { ...config.projects.api, preflight: { prompt: "Choose a branch" } },
+        },
+      });
+      return createSessionStore();
+    }
+
+    function configurePool(status: "ready" | "sign-in-required") {
+      authAccountsReadMock.mockReturnValue({
+        schema: 1,
+        accounts: ["default-profile", "selected"].map((id) => ({
+          id,
+          provider: "claude",
+          createdAt: "2026-03-18T09:00:00.000Z",
+        })),
+        pools: {
+          claude: {
+            defaultAccountId: "default-profile",
+            defaultGeneration: 0,
+            autoRotate: true,
+          },
+        },
+      });
+      authProxyGetStateMock.mockResolvedValue({
+        accounts: ["default-profile", "selected"].map((id) => ({ id, provider: "claude", status })),
+        sessions: [],
+      });
+    }
+
+    it.each(["pinned", "auto", "host"] as const)(
+      "uses the %s authorization selected for launch",
+      async (mode) => {
+        const sessions = setup();
+        configurePool(mode === "host" ? "sign-in-required" : "ready");
+        runSpawnPreflightMock.mockResolvedValue({ branch: "feature/runtime-preflight" });
+        const { SessionService } = await loadSessionServiceModule();
+        const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+        const accountId = mode === "pinned" ? "selected" : null;
+        const request = {
+          project: "api",
+          prompt: "Choose a branch",
+          ...(accountId ? { authAccountId: accountId } : {}),
+        };
+        const accepted =
+          path === "foreground"
+            ? await service.spawn(request)
+            : await service.spawnInBackground(request);
+        await service.settleBackgroundSpawns();
+        const preflightInput = runSpawnPreflightMock.mock.calls[0]?.[0];
+        expect(runSpawnPreflightMock).toHaveBeenCalledTimes(1);
+        expect(sessions.get(accepted.id)).toMatchObject({ status: "running" });
+        if (mode === "host") {
+          expect(preflightInput).not.toHaveProperty("claudeAuthorization");
+          expect(authProxyRegisterSessionMock).not.toHaveBeenCalled();
+          return;
+        }
+        const binding = {
+          sessionId: accepted.id,
+          provider: "claude",
+          mode,
+          accountId,
+          effectiveAccountId: accountId ?? "default-profile",
+        };
+        expect(preflightInput).toMatchObject({
+          claudeAuthorization: { ...binding, token: "fixture-routing-key" },
+        });
+        expect(sessions.get(accepted.id)?.auth).toMatchObject(binding);
+        expect(createTmuxSessionMock).toHaveBeenCalledWith(
+          expect.objectContaining({
+            env: expect.objectContaining({ ANTHROPIC_AUTH_TOKEN: "fixture-routing-key" }),
+          }),
+        );
+      },
+    );
+
+    it("refuses an unavailable explicit pin before invoking Claude preflight", async () => {
+      setup();
+      configurePool("ready");
+      authProxyRegisterSessionMock.mockRejectedValue(
+        new Error("Selected authorization is unavailable"),
+      );
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+      const request = { project: "api", prompt: "Choose a branch", authAccountId: "selected" };
+      const result =
+        path === "foreground" ? service.spawn(request) : service.spawnInBackground(request);
+      await expect(result).rejects.toThrow("Selected authorization is unavailable");
+      expect(runSpawnPreflightMock).not.toHaveBeenCalled();
+      expect(createTmuxSessionMock).not.toHaveBeenCalled();
+    });
+
+    it.runIf(path === "background")(
+      "keeps host authorization across a launch retry when the managed pool becomes ready",
+      async () => {
+        const sessions = setup();
+        runSpawnPreflightMock.mockResolvedValue({ branch: "feature/runtime-preflight" });
+        createWorktreeMock.mockImplementationOnce(async () => {
+          configurePool("ready");
+          throw new Error("Temporary worktree failure");
+        });
+        const { SessionService } = await loadSessionServiceModule();
+        const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+        const accepted = await service.spawnInBackground({
+          project: "api",
+          prompt: "Choose a branch",
+        });
+        await service.settleBackgroundSpawns();
+        expect(createWorktreeMock).toHaveBeenCalledTimes(2);
+        expect(runSpawnPreflightMock).toHaveBeenCalledTimes(1);
+        expect(authProxyRegisterSessionMock).not.toHaveBeenCalled();
+        expect(sessions.get(accepted.id)).toMatchObject({ status: "running" });
+        expect(sessions.get(accepted.id)).not.toHaveProperty("auth");
+      },
+    );
+
+    it("stops after one expired-login refusal and accounts for the attempt", async () => {
+      const sessions = setup();
+      const { ClaudePreflightLoginExpiredError } = await import("../../src/preflight.js");
+      const managed = path === "background";
+      const loginExpired = Object.assign(new ClaudePreflightLoginExpiredError(managed), {
+        usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+      });
+      if (managed) {
+        configurePool("ready");
+        runSpawnPreflightMock.mockImplementationOnce(async () => {
+          requireFixtureValue(authProxyRotationHandler.current)({
+            sessionId: "api-1",
+            provider: "claude",
+            fromAccountId: "default-profile",
+            toAccountId: "selected",
+            generation: 1,
+          });
+          await vi.waitFor(() => {
+            expect(sessions.get("api-1")?.auth?.effectiveAccountId).toBe("selected");
+          });
+          throw loginExpired;
+        });
+      } else {
+        runSpawnPreflightMock.mockRejectedValueOnce(loginExpired);
+      }
+      const { SessionService, SpawnPreflightError } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+      const { preflightBatchId } = await service.createPreflightBatch("api");
+      const request = { project: "api", prompt: "Choose a branch", preflightBatchId };
+      const diagnostic = "Spawn preflight failed after 1 attempt: Claude login expired.";
+      if (path === "foreground") {
+        const error = service.spawn(request);
+        await expect(error).rejects.toBeInstanceOf(SpawnPreflightError);
+        await expect(error).rejects.toMatchObject({
+          attempts: 1,
+          message: expect.stringContaining(diagnostic),
+        });
+      } else {
+        const accepted = await service.spawnInBackground(request);
+        await service.settleBackgroundSpawns();
+        expect(sessions.get(accepted.id)).toMatchObject({
+          status: "errored",
+          error: expect.stringContaining("Sign in again to the selected account in Spur Accounts"),
+          auth: { accountId: null, effectiveAccountId: "selected" },
+          preflightTokenUsage: { status: "measured", totalTokens: 0, attemptCount: 1 },
+        });
+      }
+      expect(runSpawnPreflightMock).toHaveBeenCalledTimes(1);
+      expect(createWorktreeMock).not.toHaveBeenCalled();
+      expect(createTmuxSessionMock).not.toHaveBeenCalled();
+      expect(logSpurEventMock).toHaveBeenCalledWith(
+        TEST_DATA_DIR,
+        expect.objectContaining({
+          event: "session.preflight.failed",
+          message: expect.stringContaining(diagnostic),
+          details: expect.objectContaining({ attempts: 1 }),
+        }),
+      );
+    });
+  });
+
   describe("spawn preflight quota fallback", () => {
     const branchRule = "^feature/[a-z]+(-[a-z]+){0,3}$";
     const expectedBranch = /^feature\/session-[a-p]+$/;
@@ -51677,9 +52010,14 @@ describe("SessionService", () => {
     const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
     await expect(
-      service.spawn({ project: "api", prompt: "Fix runtime regression from PR #42" }),
+      service.spawn({
+        project: "api",
+        agent: "codex",
+        prompt: "Fix runtime regression from PR #42",
+      }),
     ).rejects.toThrow("reserve failed");
 
+    expect(runSpawnPreflightMock).toHaveBeenCalledTimes(1);
     expect(logSpurEventMock).not.toHaveBeenCalledWith(
       TEST_DATA_DIR,
       expect.objectContaining({ event: "session.preflight.failed" }),
@@ -65182,6 +65520,75 @@ describe("SessionService", () => {
   });
 
   describe("preflight()", () => {
+    it.each(["omitted", "auto", "pin", "unavailable", "non-Claude"] as const)(
+      "routes the %s preview account and releases temporary authorization",
+      async (mode) => {
+        const config = baseConfig();
+        loadConfigMock.mockReturnValue({
+          ...config,
+          projects: {
+            api: { ...config.projects.api, preflight: { prompt: "Choose a branch" } },
+          },
+        });
+        const account = { id: "selected", provider: "claude", createdAt: "2026-03-18T00:00:00Z" };
+        authAccountsReadMock.mockReturnValue({
+          schema: 1,
+          accounts: [account],
+          pools: {
+            claude: { defaultAccountId: account.id, defaultGeneration: 1, autoRotate: true },
+          },
+        });
+        authProxyGetStateMock.mockResolvedValue({
+          accounts: [{ ...account, status: "ready" }],
+          sessions: [],
+        });
+        runSpawnPreflightMock.mockResolvedValue({
+          branch: "feature/preview",
+          usage: { inputTokens: 2, outputTokens: 1, totalTokens: 3 },
+        });
+        const service = await createDisposedSessionService();
+        const project = "api";
+        const existing = await service.createPreflightBatch(project);
+        if (mode === "unavailable") {
+          const { AuthorizationError } = await import("../../src/auth-accounts.js");
+          authProxyRegisterSessionMock.mockRejectedValueOnce(
+            new AuthorizationError("Sign in again"),
+          );
+        }
+        const result = service.preflight({
+          project,
+          prompt: "Branch preview",
+          ...existing,
+          ...(mode === "omitted" ? {} : { authAccountId: mode === "auto" ? null : account.id }),
+          ...(mode === "non-Claude" ? { agent: "codex" } : {}),
+        });
+        if (mode === "unavailable") {
+          await expect(result).rejects.toMatchObject({ statusCode: 409 });
+          expect(runSpawnPreflightMock).not.toHaveBeenCalled();
+          return;
+        }
+        await expect(result).resolves.toMatchObject({
+          branch: "feature/preview",
+          ...existing,
+          preflightTokenUsageView: { totalTokens: 3, attemptCount: 1 },
+        });
+        if (mode === "omitted" || mode === "non-Claude") {
+          expect(authProxyRegisterSessionMock).not.toHaveBeenCalled();
+          expect(runSpawnPreflightMock.mock.calls[0]?.[0]).not.toHaveProperty(
+            "claudeAuthorization",
+          );
+          return;
+        }
+        const accountId = mode === "auto" ? null : account.id;
+        const sessionId = authProxyRegisterSessionMock.mock.calls[0]?.[0].sessionId;
+        expect(sessionId).toMatch(/^preflight_[a-f0-9]{32}$/);
+        expect(runSpawnPreflightMock.mock.calls[0]?.[0]).toMatchObject({
+          claudeAuthorization: { accountId, sessionId },
+        });
+        expect(authProxyRevokeSessionMock).toHaveBeenCalledExactlyOnceWith(sessionId);
+      },
+    );
+
     it("returns branch when project has preflight config and worktree enabled", async () => {
       loadConfigMock.mockReturnValue({
         ...baseConfig(),
