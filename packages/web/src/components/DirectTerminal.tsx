@@ -15,10 +15,14 @@ import { useInputHistory } from "@/hooks/useInputHistory";
 import { useVoiceInput } from "@/hooks/useVoiceInput";
 import { useScreenWakeLock } from "@/hooks/useScreenWakeLock";
 import { StopSquareIcon, VoiceConfirmModal, VoiceControls } from "@/components/VoiceInput";
+import { useShowShortcutHints } from "@/components/ShortcutHints";
 import "xterm/css/xterm.css";
 import type { FitAddon as FitAddonType } from "@xterm/addon-fit";
 import type { Terminal as TerminalType } from "xterm";
-import { SAFE_GAP_X_CLASS } from "@/design/classes";
+import { ATTENTION_BUTTON_CLASS, SAFE_GAP_X_CLASS } from "@/design/classes";
+import { ChatIcon } from "@/components/icons/ChatIcon";
+import { IconCloseButton } from "@/components/IconCloseButton";
+import { Spinner } from "@/components/icons/Spinner";
 import { getTerminalTheme } from "@/design/colors";
 import { cn } from "@/lib/cn";
 import { getAgentHotkeys } from "@/lib/agent-hotkeys";
@@ -32,6 +36,7 @@ import {
   type FileAttachment,
 } from "@/lib/file-attachments";
 import { TerminalStatusDot } from "@/components/TerminalStatusDot";
+import { PHONE_PANE_BAR_CLASS, SessionPaneBack } from "@/components/SessionContext";
 import { ToastViewport } from "@/components/Toast";
 import { useToasts } from "@/hooks/useToasts";
 import { readResponsePayload, responseErrorMessage } from "@/lib/json-payload";
@@ -58,10 +63,12 @@ interface DirectTerminalProps {
   title?: string;
   onClose?: () => void;
   closeButtonRef?: RefObject<HTMLButtonElement | null>;
-  closeButtonClassName?: string;
   /** Embedded in a dialog that already carries a title and close button. */
   hideHeader?: boolean;
   showConnectionStatusInToolbar?: boolean;
+  phone?: boolean;
+  requestAction?: { label: string; onOpen: () => void; pending?: boolean };
+  requestOpen?: boolean;
   /** Phone-only Esc, up and down keys under the terminal, for native CLI prompts; Enter is in the control row. */
   keyBar?: boolean;
   visible?: boolean;
@@ -260,24 +267,38 @@ export function DirectTerminal({
   title,
   onClose,
   closeButtonRef,
-  closeButtonClassName,
   hideHeader = false,
   showConnectionStatusInToolbar = false,
+  phone = false,
+  requestAction,
+  requestOpen = false,
   keyBar = false,
   visible = true,
   autoFocus = true,
   overlayContainer,
 }: DirectTerminalProps) {
+  const showShortcutHints = useShowShortcutHints() && !phone;
+  const agentActionsLabel = `${agent} ${showShortcutHints ? "shortcuts" : "terminal actions"}`;
   const terminalRef = useRef<HTMLDivElement>(null);
   const terminalInstanceRef = useRef<TerminalType | null>(null);
   const hotkeyMenuRef = useRef<HTMLDivElement>(null);
   const arrowMenuRef = useRef<HTMLDivElement>(null);
+  const questionButton = useRef<HTMLButtonElement>(null);
+  const arrowButton = useRef<HTMLButtonElement>(null);
+  const wasRequestOpen = useRef(false);
   const websocketRef = useRef<WebSocket | null>(null);
   const fitRef = useRef<FitAddonType | null>(null);
   const visibleRef = useRef(visible);
   const autoFocusRef = useRef(autoFocus);
   visibleRef.current = visible;
-  autoFocusRef.current = autoFocus;
+  autoFocusRef.current = autoFocus && !requestOpen;
+  useLayoutEffect(() => {
+    if (wasRequestOpen.current && !requestOpen && visible) {
+      // A final answer removes its launcher before the dialog closes.
+      (questionButton.current ?? arrowButton.current)?.focus({ preventScroll: true });
+    }
+    wasRequestOpen.current = requestOpen;
+  }, [requestOpen, visible]);
   const voiceModalOpenRef = useRef(false);
   const resizeTerminal = useCallback(() => {
     const container = terminalRef.current;
@@ -404,6 +425,7 @@ export function DirectTerminal({
 
   useScreenWakeLock(visible);
   const voice = useVoiceInput({ contextKey: `terminal:${sessionId}` });
+  const showVoiceDraft = visible && !requestOpen && voice.voiceModalOpen;
   voiceModalOpenRef.current = voice.voiceModalOpen;
   const terminalError =
     voice.voiceModalOpen && voice.voiceError === queueConflictError
@@ -412,13 +434,13 @@ export function DirectTerminal({
   const draftHistory = useInputHistory(TERMINAL_DRAFT_HISTORY_STORAGE_KEY);
 
   useLayoutEffect(() => {
-    if (!visible || !overlayContainer || !voice.voiceModalOpen) return;
+    if (!showVoiceDraft) return;
     const previousFocus = document.activeElement;
     return () => {
       if (visibleRef.current && previousFocus instanceof HTMLElement && previousFocus.isConnected)
         previousFocus.focus();
     };
-  }, [overlayContainer, visible, voice.voiceModalOpen]);
+  }, [showVoiceDraft]);
 
   useEffect(() => {
     if (visible) resizeTerminal();
@@ -999,10 +1021,24 @@ export function DirectTerminal({
     instance.options.theme = getTerminalTheme(theme);
   }, [theme]);
 
-  const terminalControlButtonClass =
-    "flex h-8 items-center justify-center border border-[var(--color-border-strong)] px-2 font-bold uppercase text-[var(--color-text-secondary)] transition hover:border-[var(--color-accent)] hover:text-[var(--color-accent)] active:bg-[var(--color-hover-overlay)] sm:px-3";
-  const terminalControlIconButtonClass =
-    "flex h-8 w-8 items-center justify-center border border-[var(--color-border-strong)] text-[var(--color-text-secondary)] transition hover:border-[var(--color-accent)] hover:text-[var(--color-accent)] active:bg-[var(--color-hover-overlay)] sm:w-10";
+  // Extend the 38px face by 3px per side beyond its 1px border.
+  const phoneControl = phone && "relative min-h-9.5 min-w-9.5 after:absolute after:-inset-1";
+  const terminalControlButtonClass = cn(
+    "flex h-8 items-center justify-center whitespace-nowrap border border-[var(--color-border-strong)] px-2 font-bold uppercase text-[var(--color-text-secondary)] transition hover:border-[var(--color-accent)] hover:text-[var(--color-accent)] active:bg-[var(--color-hover-overlay)] sm:px-3",
+    phoneControl,
+  );
+  const terminalIconButtonClass = cn(
+    "flex h-8 items-center justify-center border transition hover:border-[var(--color-accent)] hover:text-[var(--color-accent)] active:bg-[var(--color-hover-overlay)]",
+    phone ? phoneControl : "w-8 sm:w-10",
+  );
+  const terminalControlIconButtonClass = cn(
+    terminalIconButtonClass,
+    "border-[var(--color-border-strong)] text-[var(--color-text-secondary)]",
+  );
+  const floatingControls = cn(
+    "absolute right-0 z-20 flex flex-col items-end",
+    phone ? "gap-1.5" : "gap-1",
+  );
   const terminalFloatingControlIconButtonClass = cn(
     terminalControlIconButtonClass,
     "bg-[var(--color-bg-base)]",
@@ -1014,7 +1050,28 @@ export function DirectTerminal({
   const terminalActiveVoiceButtonClass =
     "border-[var(--color-status-error)] bg-[var(--color-status-error)]/12 text-[var(--color-status-error)]";
 
-  const voiceConfirmation = visible ? (
+  const questionAction = requestAction ? (
+    <button
+      aria-busy={requestAction.pending || undefined}
+      aria-haspopup="dialog"
+      className={cn(
+        ATTENTION_BUTTON_CLASS,
+        "inline-flex min-w-0 items-center gap-2 whitespace-nowrap bg-[var(--color-status-attention-bg)]",
+        phone ? "mb-1.5 min-h-11 w-full px-3" : "h-8 text-label tracking-label",
+      )}
+      disabled={requestAction.pending}
+      onClick={requestAction.onOpen}
+      ref={questionButton}
+      type="button"
+    >
+      <span className="shrink-0" aria-hidden="true">
+        {requestAction.pending ? <Spinner /> : <ChatIcon />}
+      </span>
+      <span className="truncate">{requestAction.label}</span>
+    </button>
+  ) : null;
+
+  const voiceConfirmation = showVoiceDraft ? (
     <VoiceConfirmModal
       attachments={voiceAttachments}
       historyEntries={draftHistory.entries}
@@ -1044,9 +1101,14 @@ export function DirectTerminal({
     <div className="flex h-full min-h-0 flex-col overflow-hidden border-0 border-[var(--color-border-default)] bg-[var(--color-terminal-bg)] sm:border">
       {hideHeader ? null : (
         <div
-          className="flex items-center gap-2 border-b border-[var(--color-border-subtle)] bg-[var(--color-bg-elevated)] px-3 py-2"
+          className={
+            phone
+              ? `${PHONE_PANE_BAR_CLASS} bg-[var(--color-bg-base)]`
+              : "flex items-center gap-2 border-b border-[var(--color-border-subtle)] bg-[var(--color-bg-elevated)] px-3 py-2"
+          }
           data-testid="direct-terminal-header"
         >
+          {phone && onClose ? <SessionPaneBack onBack={onClose} /> : null}
           <TerminalStatusDot activity={activity} error={error} wsStatus={status} />
           {title ? (
             <div
@@ -1057,36 +1119,19 @@ export function DirectTerminal({
               {title}
             </div>
           ) : null}
-          {/* Never truncates: the title yields space, this label just butts against it. */}
           <div
-            className="ml-auto shrink-0 whitespace-nowrap text-label leading-4 text-[var(--color-text-tertiary)]"
+            className={cn(
+              "ml-auto shrink-0 whitespace-nowrap text-label leading-4 text-[var(--color-text-tertiary)]",
+              phone && "max-w-[45%] truncate",
+            )}
+            title={phone ? model : undefined}
             data-testid="direct-terminal-header-agent"
           >
             {getAgentDisplayName(agent)}
             {model ? ` • ${model}` : null}
           </div>
-          {onClose ? (
-            <button
-              ref={closeButtonRef}
-              aria-label="Close terminal"
-              className={
-                closeButtonClassName ??
-                "inline-flex h-7 w-7 shrink-0 items-center justify-center text-[var(--color-text-secondary)] transition hover:bg-[var(--color-hover-overlay)] hover:text-[var(--color-text-primary)]"
-              }
-              onClick={onClose}
-              type="button"
-            >
-              <svg
-                aria-hidden="true"
-                className="h-4 w-4"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2"
-                viewBox="0 0 24 24"
-              >
-                <path d="M6 6l12 12M18 6L6 18" />
-              </svg>
-            </button>
+          {onClose && !phone ? (
+            <IconCloseButton ref={closeButtonRef} label="Close terminal" onClick={onClose} />
           ) : null}
         </div>
       )}
@@ -1130,16 +1175,24 @@ export function DirectTerminal({
       <div
         className={cn(
           "shrink-0 border-t border-[var(--color-border-default)] bg-[var(--color-bg-base)] py-1.5",
-          SAFE_GAP_X_CLASS,
+          phone ? "px-2" : SAFE_GAP_X_CLASS,
         )}
         data-testid="direct-terminal-controls"
       >
-        <div className="flex flex-wrap items-center gap-1 sm:flex-nowrap">
+        {phone ? questionAction : null}
+        <div
+          className={cn(
+            "flex flex-nowrap items-center",
+            phone
+              ? "gap-1.5 [&_[role=menu]_button]:min-h-11 [&_[role=menu]_button]:min-w-11"
+              : "gap-1",
+          )}
+        >
           <div className="relative" ref={hotkeyMenuRef}>
             <button
               aria-expanded={hotkeysOpen}
               aria-haspopup="menu"
-              aria-label={`Open ${agent} shortcuts`}
+              aria-label={`Open ${agentActionsLabel}`}
               className={cn(terminalControlButtonClass, "w-8 px-0 text-title sm:w-10")}
               onClick={() => setHotkeysOpen((current) => !current)}
               type="button"
@@ -1148,8 +1201,11 @@ export function DirectTerminal({
             </button>
             {hotkeysOpen ? (
               <div
-                aria-label={`${agent} shortcuts`}
-                className="absolute bottom-9 left-0 z-20 flex max-h-72 min-w-[18rem] flex-col overflow-y-auto border border-[var(--color-border-strong)] bg-[var(--color-bg-base)] p-1 shadow-overlay"
+                aria-label={agentActionsLabel}
+                className={cn(
+                  "absolute bottom-full left-0 z-20 mb-1 flex min-w-[18rem] flex-col overflow-y-auto border border-[var(--color-border-strong)] bg-[var(--color-bg-base)] p-1 shadow-overlay",
+                  phone ? "max-h-[min(18rem,50dvh)]" : "max-h-72",
+                )}
                 role="menu"
               >
                 <div className="border-b border-[var(--color-border-subtle)] px-2 py-1.5 text-label font-bold uppercase tracking-label text-[var(--color-text-tertiary)]">
@@ -1174,7 +1230,7 @@ export function DirectTerminal({
                         {hotkey.detail}
                       </span>
                     </span>
-                    {hotkey.shortcut ? (
+                    {showShortcutHints && hotkey.shortcut ? (
                       <span className="self-start font-mono text-label uppercase tracking-meta text-[var(--color-accent)]">
                         {hotkey.shortcut}
                       </span>
@@ -1273,95 +1329,107 @@ export function DirectTerminal({
               {status === "connected" ? "Terminal connected" : toolbarStatus.title}
             </span>
           ) : null}
-          <div className="relative ml-auto" ref={arrowMenuRef}>
-            <button
-              aria-expanded={arrowsOpen}
-              aria-haspopup="menu"
-              aria-label="Open arrow controls"
-              className={terminalControlIconButtonClass}
-              onClick={() => setArrowsOpen((current) => !current)}
-              type="button"
-            >
-              <FourDirectionArrowIcon />
-            </button>
-            {arrowsOpen ? (
-              <div
-                aria-label="Arrow controls"
-                className="absolute bottom-9 right-0 z-20 flex flex-col items-end gap-1"
-                role="menu"
-              >
-                {TERMINAL_ARROW_CONTROLS.map((arrow) => (
-                  <button
-                    aria-label={arrow.label}
-                    className={terminalFloatingControlIconButtonClass}
-                    key={arrow.label}
-                    onClick={() => sendTerminalInput(arrow.sequence)}
-                    role="menuitem"
-                    type="button"
-                  >
-                    <ArrowIcon path={arrow.iconPath} />
-                  </button>
-                ))}
-              </div>
-            ) : null}
-          </div>
-          <div className="relative ml-2">
-            {voice.recording && !voice.voiceModalOpen ? (
-              <div className="absolute bottom-9 right-0 z-20 flex flex-col items-end gap-1">
-                <button
-                  aria-label="Edit voice transcript"
-                  className={terminalFloatingVoiceButtonClass}
-                  onClick={voice.toggleRecording}
-                  type="button"
-                >
-                  <PencilIcon />
-                </button>
-                <button
-                  aria-label="Send voice to queue"
-                  className={terminalFloatingVoiceButtonClass}
-                  onClick={() => voice.stopAndSend(queueVoiceDraft)}
-                  type="button"
-                >
-                  <QueueIcon />
-                </button>
-                <button
-                  aria-label="Stop and send voice"
-                  aria-keyshortcuts="Meta+."
-                  className={terminalFloatingVoiceButtonClass}
-                  onClick={() => voice.stopAndSend(submitVoiceDraft)}
-                  title="Stop and send voice"
-                  type="button"
-                >
-                  <StopSquareIcon />
-                </button>
-              </div>
-            ) : null}
-            {voice.recording && !voice.voiceModalOpen ? (
+          <div
+            className={cn(
+              "ml-auto flex items-center",
+              phone ? "shrink-0 gap-1.5" : "min-w-0 gap-1",
+            )}
+          >
+            {phone ? null : questionAction}
+            <div className="relative shrink-0" ref={arrowMenuRef}>
               <button
-                aria-label="Cancel voice recording"
-                aria-keyshortcuts="Meta+."
-                className={cn(terminalControlIconButtonClass, terminalActiveVoiceButtonClass)}
-                onClick={() => {
-                  setVoiceAttachments([]);
-                  voice.cancelRecording();
-                }}
-                title="Cancel voice recording"
+                aria-expanded={arrowsOpen}
+                aria-haspopup="menu"
+                aria-label="Open arrow controls"
+                className={terminalControlIconButtonClass}
+                onClick={() => setArrowsOpen((current) => !current)}
+                ref={arrowButton}
                 type="button"
               >
-                <CancelIcon />
+                <FourDirectionArrowIcon />
               </button>
-            ) : voice.recording && voice.voiceModalOpen ? null : (
-              <VoiceControls
-                voice={voice}
-                className={cn(
-                  terminalControlIconButtonClass,
-                  voice.voiceBusy === "transcribing" && terminalActiveVoiceButtonClass,
-                )}
-                groupClassName="absolute bottom-0 right-0 z-20 flex flex-col items-end gap-1"
-                onRetrySend={submitVoiceDraft}
-                slotClassName="relative h-8 w-8 sm:w-10"
-              />
-            )}
+              {arrowsOpen ? (
+                <div
+                  aria-label="Arrow controls"
+                  className={cn(floatingControls, "bottom-full mb-1")}
+                  role="menu"
+                >
+                  {TERMINAL_ARROW_CONTROLS.map((arrow) => (
+                    <button
+                      aria-label={arrow.label}
+                      className={cn(
+                        terminalFloatingControlIconButtonClass,
+                        phone && "after:hidden",
+                      )}
+                      key={arrow.label}
+                      onClick={() => sendTerminalInput(arrow.sequence)}
+                      role="menuitem"
+                      type="button"
+                    >
+                      <ArrowIcon path={arrow.iconPath} />
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+            <div className="relative ml-2 shrink-0">
+              {voice.recording && !voice.voiceModalOpen ? (
+                <div className={cn(floatingControls, "bottom-full", phone ? "mb-1.5" : "mb-1")}>
+                  <button
+                    aria-label="Edit voice transcript"
+                    className={terminalFloatingVoiceButtonClass}
+                    onClick={voice.toggleRecording}
+                    type="button"
+                  >
+                    <PencilIcon />
+                  </button>
+                  <button
+                    aria-label="Send voice to queue"
+                    className={terminalFloatingVoiceButtonClass}
+                    onClick={() => voice.stopAndSend(queueVoiceDraft)}
+                    type="button"
+                  >
+                    <QueueIcon />
+                  </button>
+                  <button
+                    aria-label="Stop and send voice"
+                    aria-keyshortcuts={showShortcutHints ? "Meta+." : undefined}
+                    className={terminalFloatingVoiceButtonClass}
+                    onClick={() => voice.stopAndSend(submitVoiceDraft)}
+                    title="Stop and send voice"
+                    type="button"
+                  >
+                    <StopSquareIcon />
+                  </button>
+                </div>
+              ) : null}
+              {voice.recording && !voice.voiceModalOpen ? (
+                <button
+                  aria-label="Cancel voice recording"
+                  aria-keyshortcuts={showShortcutHints ? "Meta+." : undefined}
+                  className={cn(terminalControlIconButtonClass, terminalActiveVoiceButtonClass)}
+                  onClick={() => {
+                    setVoiceAttachments([]);
+                    voice.cancelRecording();
+                  }}
+                  title="Cancel voice recording"
+                  type="button"
+                >
+                  <CancelIcon />
+                </button>
+              ) : voice.recording && voice.voiceModalOpen ? null : (
+                <VoiceControls
+                  voice={voice}
+                  className={cn(
+                    terminalControlIconButtonClass,
+                    voice.voiceBusy === "transcribing" && terminalActiveVoiceButtonClass,
+                  )}
+                  groupClassName={cn(floatingControls, "bottom-0")}
+                  onRetrySend={submitVoiceDraft}
+                  slotClassName={phone ? "relative size-9.5" : "relative h-8 w-8 sm:w-10"}
+                />
+              )}
+            </div>
           </div>
         </div>
       </div>

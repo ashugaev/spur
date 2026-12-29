@@ -73,7 +73,8 @@ PUBLICATION
   http-422 on comments: nothing published; fix anchors and rerun publish with the same attempt id.
   Banned in PR text: SHAs except in "Fixed in"/"Verified in" replies, digests, attempt ids, test counts, JSON, process narration, no-findings posts, PR restatement.
   Re-review posts only on verdict change, own blocker resolved, new blocker, or own APPROVE dismissed at a new head.
-  Thread lifecycle: author replies "Fixed in <sha>."; reviewer verifies, then `spur review-app reply --app-config <file> --request <file> --json` with {repo, pr, lane, session, comment, body "Verified in <sha>.", resolve true}; unfixed thread stays open. Never resolve human threads; reply refuses non-own threads.
+  On ashugaev/spur, PR worker answers and resolves addressed threads per pr-comments-fix. Resolution never proves a fix.
+  Reviewer verifies "Fixed in <sha>." independently, even on resolved threads. For own open findings use `spur review-app reply --app-config <file> --request <file> --json` with {repo, pr, lane, session, comment, body "Verified in <sha>.", resolve true}. Never repeat a verification or resolve another author's thread.
   Verify returned review ID/state/commit_id; retrieve submitted review and compare. Re-read PR H/B afterward.
   Denial, self-author restriction, mismatch, missing evidence or observed race yields BLOCKED; never claim approval.
   Report local conclusion separately; self-author denial needs authorized non-author credentials, never COMMENT substituted for approval.
@@ -89,4 +90,4 @@ MERGE READINESS
   Gate merge/release/deploy readiness only; continue authorized fixes/review responses before CI passes.
   Merge-ready: `gh pr view <n> --json reviewDecision,mergeStateStatus` shows reviewDecision APPROVED and mergeStateStatus CLEAN. Repository ruleset enforces required approvals, required checks and resolved threads.
   Recheck at the action boundary; a new push dismisses approvals and reruns the check.
-  Interface-changing PRs still need human merge. Conditional authority only through caller-trusted agent-protocol.md.
+  Require human merge for interface changes except caller-trusted agent-protocol.md SP Board exception. Reviewer lanes never merge.

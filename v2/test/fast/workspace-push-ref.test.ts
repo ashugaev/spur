@@ -2,7 +2,7 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { readBranchDestination, readBranchPushUrl } from "../../src/workspace.js";
+import { createWorktree, readBranchDestination, readBranchPushUrl } from "../../src/workspace.js";
 import { execFileAsync } from "../helpers/common.js";
 
 describe("branch push destination", () => {
@@ -57,6 +57,71 @@ describe("branch push destination", () => {
     });
     return stdout;
   }
+
+  async function addSessionWorktree(repo: string, branch: string): Promise<string> {
+    return createWorktree({
+      repoPath: repo,
+      worktreeBaseDir: join(repo, "..", "worktrees"),
+      projectId: "test",
+      sessionId: "session",
+      branch,
+      defaultBranch: "main",
+      symlinks: [],
+    });
+  }
+
+  it.each([
+    ["main", "always"],
+    ["origin/main", "true"],
+    ["origin/main", "always"],
+  ])("creates a session from %s without tracking under autoSetupMerge=%s", async (base, setup) => {
+    const { repo } = await createRepo();
+    const git = (...args: string[]) => execFileAsync("git", args, { cwd: repo });
+    await git("config", "branch.autoSetupMerge", setup);
+    await git("config", "push.default", "upstream");
+    await git("config", "push.autoSetupRemote", "false");
+    const baseCommit = (await git("rev-parse", base)).stdout.trim();
+    if (base === "origin/main") await git("branch", "-D", "main");
+
+    const fresh = "feature/session";
+    const worktree = await addSessionWorktree(repo, fresh);
+    const sessionGit = (...args: string[]) => execFileAsync("git", args, { cwd: worktree });
+    expect((await sessionGit("rev-parse", "HEAD")).stdout.trim()).toBe(baseCommit);
+    await expect(sessionGit("config", "--get", `branch.${fresh}.remote`)).rejects.toMatchObject({
+      code: 1,
+    });
+    await expect(sessionGit("config", "--get", `branch.${fresh}.merge`)).rejects.toMatchObject({
+      code: 1,
+    });
+    await expect(dryRun(worktree)).rejects.toThrow("has no upstream branch");
+
+    await sessionGit("push", "-u", "origin", "HEAD");
+    expect((await sessionGit("rev-parse", "--abbrev-ref", "@{u}")).stdout.trim()).toBe(
+      `origin/${fresh}`,
+    );
+  });
+
+  it.each(["existing local", "same-name remote"] as const)(
+    "preserves tracking for an %s branch",
+    async (kind) => {
+      const { repo } = await createRepo();
+      const git = (...args: string[]) => execFileAsync("git", args, { cwd: repo });
+      const existing = "feature/existing";
+      await git("config", "branch.autoSetupMerge", "always");
+      const upstream = kind === "existing local" ? "origin/main" : `origin/${existing}`;
+      if (kind === "existing local") {
+        await git("branch", "--track", existing, upstream);
+      } else {
+        await git("push", "origin", `HEAD:refs/heads/${existing}`);
+      }
+
+      const worktree = await addSessionWorktree(repo, existing);
+      const { stdout } = await execFileAsync("git", ["rev-parse", "--abbrev-ref", "@{u}"], {
+        cwd: worktree,
+      });
+      expect(stdout.trim()).toBe(upstream);
+    },
+  );
 
   it.each(["current", "matching", "simple", "upstream", "nothing"])(
     "retains actual push and tracked ownership after rename in %s mode",

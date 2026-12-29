@@ -22,6 +22,7 @@ INTERFACES
   Session variables: `env | grep '^SPUR_'`.
   Agent launch identity contract: `docs/commands.md#session-tools-and-environment`.
   Session branch rename and repair: docs/commands.md#session-tools-and-environment; docs/daemon-api.md#session-routes.
+  New session branch upstreams: docs/commands.md#spawn.
   Manual-wake response fields: `docs/daemon-api.md`.
   Cold composer admission, readiness, and queue removal safeguards: `docs/daemon-api.md#session-routes`.
   Task outcomes, input blocking, completion, final-answer delivery: `docs/commands.md#todo-snapshot`; acceptance: `docs/daemon-api.md`.
@@ -67,14 +68,14 @@ DOCS
   Consent with queued sends and native prompts: docs/daemon-api.md#session-routes.
   Review feedback, partial thread outcomes, accepted reply resolution, recovery, package checks: docs/commands.md
   Routes, Shepherd reuse, session transitions/reset times, PR reviewer metadata, bounded conversation pages, pre-flight batches, lifecycle receipts, terminal restart, restore cancellation, idempotent spawn/handoff retries: docs/daemon-api.md
-  Scoped session summary pages, history revisions, unworked backlog and guarded Take: docs/daemon-api.md.
+  Session summary, read retries, history revisions, unworked backlog and guarded Take: docs/daemon-api.md#session-routes.
   Config, admission, trigger-spawn retry, reviewer App/consent, pane-child fallback, OpenCode heartbeat: docs/configuration.md; events: docs/configuration.md#events
   GitHub PR feedback attribution, ownership and custom markers: docs/configuration.md#field-reference
   Jira backlog linked-issue visibility: docs/configuration.md#field-reference
   Native PR alert ownership: docs/configuration.md#pr-alert-ownership.
   Closeout takeover and blocked-trigger notices: docs/commands.md, docs/configuration.md.
   Select models and reasoning effort per agent or session: docs/commands.md, docs/configuration.md, docs/daemon-api.md.
-  Saved accounts, pools, rotation, switching and restore constraints: docs/claude-accounts.md; `spur auth`: docs/commands.md; preflight fallback: docs/configuration.md#field-reference.
+  Saved accounts and rotation: docs/claude-accounts.md. Preview authorization: docs/daemon-api.md. Preflight fallback: docs/configuration.md#field-reference.
   Automatic updates and retry policy: docs/configuration.md#auto-update
   Full-access MCP: Pages source binding, backend controls/logs, cached attached PR status; setup: docs/mcp.md
   Interactive session snippets: docs/snippets.md; SDK and components: docs/spur-sdk.md

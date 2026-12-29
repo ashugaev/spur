@@ -24,6 +24,23 @@ async function store(): Promise<PreflightUsageStore> {
 }
 
 describe("PreflightUsageStore", () => {
+  it("checks the claim before authorization and meters only started previews", async () => {
+    const ledger = await store();
+    const id = await ledger.create("api");
+    const admit = vi.fn().mockRejectedValue(new Error("Account unavailable"));
+    const execute = vi.fn();
+    await expect(ledger.runAttempt(id, "api", "claude", execute, undefined, admit)).rejects.toThrow(
+      "Account unavailable",
+    );
+    await expect(ledger.view(id, "api")).resolves.toMatchObject({ attemptCount: 0 });
+    expect(execute).not.toHaveBeenCalled();
+    await ledger.claim(id, "api", "api-1");
+    await expect(
+      ledger.runAttempt(id, "api", "claude", execute, undefined, admit),
+    ).rejects.toBeInstanceOf(PreflightBatchClaimedError);
+    expect(admit).toHaveBeenCalledTimes(1);
+  });
+
   it("accepts a client-minted batch before the first preview and rejects cross-project reuse", async () => {
     const ledger = await store();
     const id = randomUUID();

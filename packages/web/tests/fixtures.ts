@@ -596,6 +596,10 @@ export const test = base.extend<{ unmockedApiRequests: string[] }>({
   ],
 });
 
+export async function selectSessionChat(page: Page) {
+  await page.getByRole("tab", { name: "Chat", exact: true }).click();
+}
+
 /**
  * Navigate to the given path after setting up mocks and wait until the
  * dashboard has rendered the mocked data. This prevents races where the

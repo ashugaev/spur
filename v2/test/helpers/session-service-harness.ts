@@ -39,6 +39,7 @@ import type * as authProxyModule from "../../src/auth-proxy.js";
 import type * as openCodeModule from "../../src/agents/opencode.js";
 import type * as ghModule from "../../src/gh.js";
 import type * as registryModule from "../../src/registry.js";
+import type * as preflightModule from "../../src/preflight.js";
 import type * as metadataModule from "../../src/metadata.js";
 import type * as sessionArtifactsModule from "../../src/session-artifacts.js";
 let actualMetadataModule: typeof metadataModule;
@@ -700,6 +701,8 @@ vi.mock("../../src/auth-accounts.js", async (importOriginal) => ({
 
 vi.mock("../../src/auth-proxy.js", async (importOriginal) => ({
   authSessionSchema: (await importOriginal<typeof authProxyModule>()).authSessionSchema,
+  newPreflightAuthorizationId: (await importOriginal<typeof authProxyModule>())
+    .newPreflightAuthorizationId,
   authProxyBinaryPath: () => "/fixture/auth-proxy",
   AuthProxy: class {
     constructor(
@@ -827,7 +830,9 @@ vi.mock("../../src/config.js", () => ({
       .replace(/-+$/, "") || "project",
 }));
 
-vi.mock("../../src/preflight.js", () => ({
+vi.mock("../../src/preflight.js", async (importOriginal) => ({
+  ClaudePreflightLoginExpiredError: (await importOriginal<typeof preflightModule>())
+    .ClaudePreflightLoginExpiredError,
   PreflightBranchValidationError: MockPreflightBranchValidationError,
   PreflightQuotaError: MockPreflightQuotaError,
   runSpawnPreflight: runSpawnPreflightMock,

@@ -440,8 +440,7 @@ test.describe("spawn modal capture", () => {
     await mockSessionDetail(page, session);
     await page.setViewportSize({ width: 375, height: 340 });
     await page.goto(`/sessions/${session.id}`);
-    await page.getByRole("button", { name: "More session actions" }).click();
-    await page.getByRole("menuitem", { name: "Edit & Respawn", exact: true }).click();
+    await page.getByRole("button", { name: "Edit and respawn", exact: true }).click();
     const modal = modalForHeading(page, "Edit & Respawn");
     const textarea = modal.getByPlaceholder("Initial message...");
     await textarea.evaluate((element) => {
@@ -477,15 +476,15 @@ test.describe("spawn modal capture", () => {
     await mockSessionDetail(page, session);
     await page.setViewportSize({ width: 375, height: 340 });
     await page.goto(`/sessions/${session.id}`);
-    await page.getByRole("button", { name: "More session actions" }).click();
-    await page.getByRole("menuitem", { name: "Add agent to desk", exact: true }).click();
-    const modal = modalForHeading(page, "Desk agent");
+    await page.getByRole("button", { name: "Task actions" }).click();
+    await page.getByRole("menuitem", { name: "Add agent", exact: true }).click();
+    const modal = modalForHeading(page, "Spawn agent");
     const addStep = modal.getByRole("button", { name: "+ Step" });
     for (let index = 0; index < 8; index += 1) {
       await addStep.evaluate((button: HTMLButtonElement) => button.click());
     }
 
-    await expectModalGeometry(page, "Desk agent");
+    await expectModalGeometry(page, "Spawn agent");
     await expectAuxiliaryTargetVisible(modal, "[data-spawn-modal-controls]", addStep);
     await expectFooterInViewport(page, modal, /^spawn$/i);
   });

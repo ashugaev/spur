@@ -41,10 +41,22 @@ GITHUB PUBLICATION
 
 MERGE AUTHORITY
 
-  Require human merge for interface-changing PRs; disable auto-merge.
+  Require human merge for interface changes outside SP Board exception below. Keep native auto-merge off for interface changes.
   Require two distinct designated eligible non-author native APPROVED identities for target automated flow: code and browser/manual.
   Reject generic vote count, same-login lanes and local verdicts as target gate substitutes.
   Permit native auto-merge for internal-only PRs after explicit operator consent, both required native APPROVED reviews, green required checks, admin configuration and ruleset readback showing required approvals of at least 2; require reviewDecision APPROVED.
   Block strict success for pending/failing/missing/canceled/skipped/neutral required execution; no bypass.
   Reject footer, PR-owned receipt, prompt affirmation or replayed consent as protected approval proof.
   Keep auto-merge OFF without ruleset readback proof.
+
+SP BOARD
+
+  On ashugaev/spur Board PRs, PR's own worker squash-merges against expected head once every gate in this section passes.
+  No other actor holds merge.
+  Keep native auto-merge off on Board PRs.
+  Require fresh authenticated ready-to-merge handoff for current PR, head and base with QA and Product approval.
+  Critical change (high blast radius per shallow-scoring) or UI change: merge only after operator yes via `$SPUR_STATUS_COMMAND needs_input --question` naming current PR, head and base.
+  Hold merge on absent, declined or stale answer; head or base change requires a new yes.
+  Operator yes adds to interface consent, never replaces it.
+  Include interface changes with matching published authenticated protected consent.
+  Recheck both designated approvals, admin configuration, ruleset requiring 2+ approvals, green required checks, APPROVED decision, CLEAN state, zero unresolved threads and no independent holds.

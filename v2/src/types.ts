@@ -1442,7 +1442,7 @@ export interface SessionRecord {
   prompt: string;
   originalTaskPrompt?: string;
   startupAttachmentIds?: string[];
-  spawnIntent?: DurableSpawnIntent;
+  spawnIntent?: DurableSpawnIntent & { keepClaudePreflightAuthorization?: boolean };
   spawnReceipt?: DurableSpawnReceipt;
   branch: string;
   branchSource?: BranchSource;
@@ -1843,6 +1843,7 @@ export interface PreflightRequest {
   project: string;
   prompt: string;
   agent?: AgentName;
+  authAccountId?: string | null;
   overrides?: SpawnOverrides;
   preflightBatchId?: string;
 }
