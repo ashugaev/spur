@@ -1928,7 +1928,7 @@ describe("SessionService requests", () => {
 
     async function queuedConsentFixture(coldInput = false) {
       mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 5_000 });
-      const messages = ["first queued message", "second queued message"];
+      const messages: [string, string] = ["first queued message", "second queued message"];
       const store = createSessionStore();
       allowConsent();
       const service = await createService();
