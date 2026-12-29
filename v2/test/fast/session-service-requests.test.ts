@@ -1957,6 +1957,14 @@ describe("SessionService requests", () => {
         scheduleDeliveryRunner(id: string): void;
         ensureDeliveryRunner(id: string): void;
         reconcileConsentBestEffort(id: string): Promise<void>;
+        lifecycle: SessionLifecycleRegister;
+        launchesInFlight: Set<string>;
+        coldRestoreContextAuthority(
+          provisional: SessionRecord,
+          latest: SessionRecord,
+          nativeId: string,
+          forceQuota: boolean,
+        ): string;
       };
       holdFinalAnswerDelivery(service);
       vi.spyOn(internals, "scheduleDeliveryRunner").mockImplementation(() => {});
@@ -1964,6 +1972,7 @@ describe("SessionService requests", () => {
       vi.spyOn(internals, "reconcileConsentBestEffort").mockResolvedValue(undefined);
       return {
         messages,
+        store,
         service,
         internals,
         current: () => {
@@ -2157,6 +2166,174 @@ describe("SessionService requests", () => {
         f.service.dispose();
       }
     });
+
+    it.each([
+      ["ordinary", "approved"],
+      ["cold", "rejected"],
+    ] as const)(
+      "clears queued ToDo wakes before delivering a %s consent decision (%s)",
+      async (kind, decision) => {
+        const f = await queuedConsentFixture();
+        let resumeReply = () => {};
+        let notifyReply = () => {};
+        const replyStarted = new Promise<void>((resolve) => {
+          notifyReply = resolve;
+        });
+        const replyPaused = new Promise<void>((resolve) => {
+          resumeReply = resolve;
+        });
+        let answer: Promise<void> | undefined;
+        try {
+          const first = await holdReleaseWork(f.service);
+          const second = await holdReleaseWork(f.service);
+          const failedItem = await holdReleaseWork(f.service);
+          await f.service.mutateTodo("api-1", { action: "resume", itemId: first }, operator);
+          await f.service.mutateTodo("api-1", { action: "resume", itemId: failedItem }, operator);
+          const record = f.current();
+          const binding = record.queuedMessages?.todoResumeWakes?.[0];
+          const failedBinding = record.queuedMessages?.todoResumeWakes?.[1];
+          if (!binding || !failedBinding) throw new Error("Missing fixture wakes");
+          const wake = binding.message;
+          const quote = wake.replace("Release package", "Quoted example");
+          const ordinary = [f.messages[0], quote, f.messages[1]];
+          const coldInput = { messages: ordinary, agentSessionId: "native-a" };
+          f.store.set("api-1", {
+            ...record,
+            submitFailedMessage: {
+              message: failedBinding.message,
+              at: record.updatedAt,
+              todoResumeWake: failedBinding.origin,
+            },
+            queuedMessages: {
+              ...record.queuedMessages,
+              awaitingPrompt: true,
+              messages: [wake, ...ordinary],
+              todoResumeWakes: [binding],
+              ...(kind === "cold" ? { coldInput } : {}),
+            },
+          });
+          const consent = await f.declare(f.current().taskStatusRevision);
+          if (kind === "cold") {
+            f.internals.lifecycle.begin("restore", ["api-1"]);
+            f.internals.launchesInFlight.add("api-1");
+          }
+          const provisional = structuredClone(f.current());
+          const send = f.service.send.bind(f.service);
+          vi.spyOn(f.service, "send").mockImplementationOnce(async (...args) => {
+            notifyReply();
+            await replyPaused;
+            return send(...args);
+          });
+          answer = f.service.answerRequest("api-1", {
+            kind: "consent_decision",
+            challenge: consent.challenge,
+            decision,
+          });
+          await Promise.race([replyStarted, answer]);
+          const pruned = f.current();
+          expect(readInterfaceConsentMock()).toMatchObject({ decision });
+          expect(pruned.queuedMessages?.messages).toEqual(ordinary);
+          expect(pruned.queuedMessages?.todoResumeWakes).toBeUndefined();
+          expect(pruned.taskStatus).toEqual(provisional.taskStatus);
+          if (kind === "cold") {
+            const authority = f.internals.coldRestoreContextAuthority.bind(f.internals);
+            expect(authority(provisional, pruned, "native-a", false)).toBe("withheld");
+            expect(
+              authority(
+                provisional,
+                { ...pruned, queuedMessages: { awaitingPrompt: true, messages: [] } },
+                "native-a",
+                false,
+              ),
+            ).toBe("stale");
+          }
+
+          // The declaration still owns the reply even past the former pending expiry.
+          vi.setSystemTime(new Date(consent.expiresAt));
+          await expect(f.service.resolveSubmitFailure("api-1", "retry")).rejects.toMatchObject({
+            statusCode: 409,
+            message: expect.stringContaining("interface approval reply"),
+          });
+          const resumed = await f.service.mutateTodo(
+            "api-1",
+            { action: "resume", itemId: second },
+            operator,
+          );
+          expect(resumed.items.find((item) => item.id === second)?.status).toBe("open");
+          expect(f.current()).toEqual(pruned);
+          resumeReply();
+          await answer;
+          expect(f.current().queuedMessages?.messages).toEqual([
+            ...ordinary,
+            `Answer to your interface approval request: ${decision}`,
+          ]);
+          if (kind === "cold") {
+            expect(f.current().queuedMessages?.coldInput).toEqual(coldInput);
+            expect(
+              f.internals.coldRestoreContextAuthority(provisional, f.current(), "native-a", false),
+            ).toBe("withheld");
+          }
+          expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+        } finally {
+          resumeReply();
+          await answer?.catch(() => {});
+          f.service.dispose();
+        }
+      },
+    );
+
+    it.each(["queue", "consent"] as const)(
+      "can retry consent after the %s write fails while pruning a ToDo wake",
+      async (failure) => {
+        const f = await queuedConsentFixture();
+        try {
+          const itemId = await holdReleaseWork(f.service);
+          await f.service.mutateTodo("api-1", { action: "resume", itemId }, operator);
+          const consent = await f.declare(f.current().taskStatusRevision);
+          const send = vi.spyOn(f.service, "send").mockResolvedValue({} as SessionView);
+          const before = f.current();
+          const typed = { message: "Unconfirmed", typedAt: before.updatedAt };
+          const failed = { message: "Older failure", at: before.updatedAt };
+          f.store.set("api-1", {
+            ...before,
+            queuedMessageTyped: typed,
+            submitUnconfirmedAt: typed.typedAt,
+            submitFailedMessage: failed,
+          });
+          const write = failure === "queue" ? writeSessionMock : writeInterfaceConsentMock;
+          write.mockImplementationOnce(() => {
+            throw new Error("fixture storage error");
+          });
+          const answer = {
+            kind: "consent_decision",
+            challenge: consent.challenge,
+            decision: "approved",
+          } as const;
+
+          await expect(f.service.answerRequest("api-1", answer)).rejects.toThrow(
+            "fixture storage error",
+          );
+
+          expect(readInterfaceConsentMock()).toEqual(consent);
+          expect(f.current().queuedMessages?.messages).toEqual(
+            failure === "queue" ? before.queuedMessages?.messages : f.messages,
+          );
+          expect(f.current().taskStatus).toEqual(before.taskStatus);
+          expect(send).not.toHaveBeenCalled();
+
+          await f.service.answerRequest("api-1", answer);
+          expect(f.current().queuedMessages?.messages).toEqual(f.messages);
+          expect(f.current().queuedMessages?.todoResumeWakes).toBeUndefined();
+          expect(f.current().queuedMessageTyped).toEqual(typed);
+          expect(f.current().submitUnconfirmedAt).toBe(typed.typedAt);
+          expect(f.current().submitFailedMessage).toEqual(failed);
+          expect(readInterfaceConsentMock()).toMatchObject({ decision: "approved" });
+          expect(send).toHaveBeenCalledOnce();
+        } finally {
+          f.service.dispose();
+        }
+      },
+    );
 
     it.each(["expired consent", "declared question"] as const)(
       "drains an ordinary queued message with %s",

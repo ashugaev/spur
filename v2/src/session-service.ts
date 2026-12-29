@@ -23592,6 +23592,13 @@ export class SessionService {
         });
         return this.enrich(dismissed);
       }
+      if (
+        failed.todoResumeWake &&
+        this.isDecidedInterfaceConsent(this.currentInterfaceConsent(session))
+      )
+        throw new QueueDeliveryInFlightError(
+          "Wait for the interface approval reply to enter the queue or dismiss the wake.",
+        );
       assertSendableStatus(session);
       assertFinalQuestionAnswerOwner(session, failed.message);
       const queue = withoutQueuedTodoResumeWakes(kept, failed.message);
@@ -23802,6 +23809,9 @@ export class SessionService {
           challenge: answer.challenge,
           decision: answer.decision,
         });
+        // Keep the consent pending if wake removal cannot be persisted.
+        const queue = withoutQueuedTodoResumeWakes(session);
+        if (queue !== session) this.writeQueueWithReadback(queue);
         writeInterfaceConsent(this.config.dataDir, decided);
         this.patchDashboardRequest(sessionId, undefined);
         const message = formatRequestAnswer({ kind: "consent", decision: answer.decision });
@@ -26766,7 +26776,15 @@ export class SessionService {
 
       const latest = readSession(this.config.dataDir, sessionId) ?? session;
       const humanResume = request.action === "resume" && actor.kind === "human";
-      if (humanResume && this.hasColdInputRequest(latest)) return { projection, wake: false };
+      if (humanResume) {
+        const consent = this.currentInterfaceConsent(latest);
+        if (
+          taskStatusView(latest).request ||
+          this.isPendingInterfaceConsent(consent) ||
+          this.isDecidedInterfaceConsent(consent)
+        )
+          return { projection, wake: false };
+      }
 
       const wake = humanResume && latest.status === "running" && !latest.queuedMessages?.coldInput;
       if (wake) {
@@ -30647,17 +30665,23 @@ export class SessionService {
       this.hasColdRestoreConsentReply(provisional, latest)
     )
       return "withheld";
+    const challenge = currentConsentChallenge(latest);
+    const consentQueuePruned =
+      challenge &&
+      isDeepStrictEqual(latest.taskStatus, provisional.taskStatus) &&
+      isDeepStrictEqual(
+        latest.queuedMessages,
+        withoutQueuedTodoResumeWakes(provisional).queuedMessages,
+      );
     if (
-      !matchesColdRestoreQueue(provisional, latest) ||
+      (!matchesColdRestoreQueue(provisional, latest) && !consentQueuePruned) ||
       latest.taskStatusRevision !== provisional.taskStatusRevision ||
       !isDeepStrictEqual(latest.finalQuestionAnswers, provisional.finalQuestionAnswers)
     )
       return "stale";
-    if (currentConsentChallenge(latest)) {
+    if (challenge) {
       const consent = this.currentInterfaceConsent(latest);
-      return this.isPendingInterfaceConsent(consent) ||
-        consent?.decision === "approved" ||
-        consent?.decision === "rejected"
+      return this.isPendingInterfaceConsent(consent) || this.isDecidedInterfaceConsent(consent)
         ? "withheld"
         : "stale";
     }
@@ -30677,8 +30701,16 @@ export class SessionService {
       latest.taskStatus ||
       latest.taskStatusRevision !== (provisional.taskStatusRevision ?? 0) + 1 ||
       !isDeepStrictEqual(latest.finalQuestionAnswers, provisional.finalQuestionAnswers) ||
-      queue.at(-1) !== reply.message ||
-      !matchesColdRestoreQueue(provisional, withQueuedMessages(latest, queue.slice(0, -1)))
+      queue.at(-1) !== reply.message
+    )
+      return false;
+    const beforeReply = withQueuedMessages(latest, queue.slice(0, -1));
+    if (
+      !matchesColdRestoreQueue(provisional, beforeReply) &&
+      !isDeepStrictEqual(
+        beforeReply.queuedMessages,
+        withoutQueuedTodoResumeWakes(provisional).queuedMessages,
+      )
     )
       return false;
     const consent = this.interfaceConsentForChallenge(latest, reply.consent.challenge);
@@ -35326,6 +35358,10 @@ export class SessionService {
     consent: InterfaceConsent | undefined,
   ): consent is InterfaceConsent & { decision: "pending" } {
     return consent?.decision === "pending" && Date.parse(consent.expiresAt) > Date.now();
+  }
+
+  private isDecidedInterfaceConsent(consent: InterfaceConsent | undefined): boolean {
+    return consent?.decision === "approved" || consent?.decision === "rejected";
   }
 
   private hasPendingInterfaceConsent(session: SessionRecord): boolean {
