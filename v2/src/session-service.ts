@@ -2368,6 +2368,50 @@ function sameSessionRuntimeOwner(left: SessionRuntimeOwner, right: SessionRuntim
   );
 }
 
+function hasRunningCodexStartupCheckpoint(record: SessionRecord): boolean {
+  return (
+    record.agent === "codex" &&
+    record.status === "running" &&
+    record.spawnIntent?.submission.uncertainAt !== undefined
+  );
+}
+
+function sameStartupCheckpoint(current: SessionRecord, observed: SessionRecord): boolean {
+  return (
+    current.status === observed.status &&
+    current.agentLaunchId === observed.agentLaunchId &&
+    sameSessionRuntimeOwner(current, observed) &&
+    isDeepStrictEqual(current.spawnReceipt, observed.spawnReceipt) &&
+    isDeepStrictEqual(current.spawnIntent, observed.spawnIntent)
+  );
+}
+
+const startupRecoveryDiagnostics = {
+  incompleteOwner: "Incomplete launch ownership",
+  probeUnavailable: "Launch ownership probe unavailable",
+  uncertainOwner: "Launch ownership remains uncertain",
+  uncertainGeneration: "Launch generation remains uncertain",
+  uncertainSubmission: "Startup submission remains uncertain",
+  changedGeneration: "Launch generation changed",
+} as const;
+
+function startupRecoveryMessage(
+  reason: keyof typeof startupRecoveryDiagnostics,
+  sessionId: string,
+): string {
+  return `${startupRecoveryDiagnostics[reason]} for ${sessionId}`;
+}
+
+function hasIndependentStartupError(record: SessionRecord): boolean {
+  return (
+    record.error !== undefined &&
+    (record.errorSource !== "other" ||
+      !Object.values(startupRecoveryDiagnostics).some(
+        (diagnostic) => record.error === `${diagnostic} for ${record.id}`,
+      ))
+  );
+}
+
 function finalQuestionAnswerOwnerMatches(
   session: SessionRecord,
   binding: FinalQuestionAnswerBinding,
@@ -21240,10 +21284,16 @@ export class SessionService {
     }
   }
 
-  private holdDurableSpawn(sessionId: string, reason: string): void {
+  private holdDurableSpawn(sessionId: string, reason: string, recovery?: SessionRecord): void {
     if (this.admissionStopped) return;
     const current = readSession(this.config.dataDir, sessionId);
     if (!current?.spawnIntent || isTerminalSessionStatus(current.status)) return;
+    if (
+      recovery &&
+      hasRunningCodexStartupCheckpoint(recovery) &&
+      (!sameStartupCheckpoint(current, recovery) || hasIndependentStartupError(current))
+    )
+      return;
     this.registerDurableSpawn(current);
     if (current.error === reason) return;
     writeSession(this.config.dataDir, { ...current, error: reason, errorSource: "other" });
@@ -21396,11 +21446,11 @@ export class SessionService {
   > {
     const intent = record.spawnIntent;
     if (!intent || !record.agentLaunchId || !record.launchCommand) {
-      return { state: "unknown", reason: `Incomplete launch ownership for ${record.id}` };
+      return { state: "unknown", reason: startupRecoveryMessage("incompleteOwner", record.id) };
     }
     const pane = await this.lookupPanePidQuietly(record.tmuxSession, { fresh: true });
     if (pane.status !== "ok") {
-      return { state: "unknown", reason: `Launch ownership probe unavailable for ${record.id}` };
+      return { state: "unknown", reason: startupRecoveryMessage("probeUnavailable", record.id) };
     }
     const processMatchers = sessionProcessMatchers(record);
     if (pane.panePid === null) {
@@ -21411,20 +21461,20 @@ export class SessionService {
         recovery: true,
       });
       if (capture.status !== "ok") {
-        return { state: "unknown", reason: `Launch ownership probe unavailable for ${record.id}` };
+        return { state: "unknown", reason: startupRecoveryMessage("probeUnavailable", record.id) };
       }
       if (capture.complete === true && capture.processes.length === 0) return { state: "absent" };
-      return { state: "unknown", reason: `Launch ownership remains uncertain for ${record.id}` };
+      return { state: "unknown", reason: startupRecoveryMessage("uncertainOwner", record.id) };
     }
     if (pane.paneDead) {
-      return { state: "unknown", reason: `Launch ownership remains uncertain for ${record.id}` };
+      return { state: "unknown", reason: startupRecoveryMessage("uncertainOwner", record.id) };
     }
     const starttime = await readProcessStarttime(pane.panePid);
     if (
       starttime === null ||
       (intent.pane && (intent.pane.pid !== pane.panePid || intent.pane.starttime !== starttime))
     ) {
-      return { state: "unknown", reason: `Launch generation remains uncertain for ${record.id}` };
+      return { state: "unknown", reason: startupRecoveryMessage("uncertainGeneration", record.id) };
     }
     if (
       !(await verifyPaneAgentLaunch({
@@ -21437,7 +21487,7 @@ export class SessionService {
         processMatchers,
       }))
     ) {
-      return { state: "unknown", reason: `Launch ownership remains uncertain for ${record.id}` };
+      return { state: "unknown", reason: startupRecoveryMessage("uncertainOwner", record.id) };
     }
     return {
       state: "matching",
@@ -21452,6 +21502,7 @@ export class SessionService {
   private async recoverDurableRuntime(record: SessionRecord): Promise<void> {
     const intent = record.spawnIntent;
     if (!intent) return;
+    const fenceStartupReceipt = hasRunningCodexStartupCheckpoint(record);
     if (record.agent === "opencode" && !record.agentSessionId) {
       throw new Error(`OpenCode native launch identity remains uncertain for ${record.id}`);
     }
@@ -21463,11 +21514,13 @@ export class SessionService {
       (await waitForOpenCodeLaunchMessage(record.agentSessionId, record.worktreePath, 0));
     if (evidence.state === "absent") {
       await this.withWorkspaceLifecycleLocks(record.id, async () => {
-        const current = readSession(this.config.dataDir, record.id);
+        let current = readSession(this.config.dataDir, record.id);
         if (
+          this.admissionStopped ||
           !current?.spawnIntent ||
           isTerminalSessionStatus(current.status) ||
-          current.agentLaunchId !== record.agentLaunchId
+          current.agentLaunchId !== record.agentLaunchId ||
+          (fenceStartupReceipt && !sameStartupCheckpoint(current, record))
         )
           return;
         const submission = current.spawnIntent.submission;
@@ -21484,9 +21537,17 @@ export class SessionService {
             openCodeLaunchConfirmed ||
             (binding && submission.message && (await binding.scan(submission.message)).found)
           ) {
+            if (fenceStartupReceipt) {
+              const latest = readSession(this.config.dataDir, record.id);
+              if (this.admissionStopped || !latest || !sameStartupCheckpoint(latest, current))
+                return;
+              current = latest;
+            }
             const stopped: SessionRecord = { ...current, status: "stopped", updatedAt: nowIso() };
-            delete stopped.error;
-            delete stopped.errorSource;
+            if (!fenceStartupReceipt || !hasIndependentStartupError(current)) {
+              delete stopped.error;
+              delete stopped.errorSource;
+            }
             const settled = this.retireDurableSpawn(
               this.settlePrAlertTransferLocked(stopped, "commit"),
               true,
@@ -21496,7 +21557,7 @@ export class SessionService {
             this.spawnCompletions.delete(record.id);
             return;
           }
-          throw new Error(`Startup submission remains uncertain for ${record.id}`);
+          throw new Error(startupRecoveryMessage("uncertainSubmission", record.id));
         }
         if (!current.worktree && !current.spawnIntent.request.reuseWorkspaceSessionId) {
           const request = current.spawnIntent.request;
@@ -21589,7 +21650,7 @@ export class SessionService {
             },
           );
           if (sent.outcome !== "submitted")
-            throw new Error(`Startup submission remains uncertain for ${record.id}`);
+            throw new Error(startupRecoveryMessage("uncertainSubmission", record.id));
         }
       } else {
         const binding = intent.submission.ackBaseline
@@ -21600,7 +21661,7 @@ export class SessionService {
             )
           : null;
         if (!binding || !message || !(await binding.scan(message)).found)
-          throw new Error(`Startup submission remains uncertain for ${record.id}`);
+          throw new Error(startupRecoveryMessage("uncertainSubmission", record.id));
       }
     }
     await this.withWorkspaceLifecycleLocks(record.id, async () => {
@@ -21609,7 +21670,8 @@ export class SessionService {
         this.admissionStopped ||
         !current?.spawnIntent ||
         isTerminalSessionStatus(current.status) ||
-        current.agentLaunchId !== record.agentLaunchId
+        current.agentLaunchId !== record.agentLaunchId ||
+        (fenceStartupReceipt && !sameStartupCheckpoint(current, record))
       )
         return;
       const confirmed = this.checkpointSpawn(current, "submitted", {
@@ -21617,23 +21679,31 @@ export class SessionService {
         state: "confirmed",
       });
       if (!(await verifyAgentLiveness(confirmed)))
-        throw new Error(`Launch generation changed for ${record.id}`);
+        throw new Error(startupRecoveryMessage("changedGeneration", record.id));
       const latest = readSession(this.config.dataDir, record.id);
       if (
         latest?.spawnIntent?.submission.state !== "confirmed" ||
         isTerminalSessionStatus(latest.status) ||
-        latest.agentLaunchId !== record.agentLaunchId
+        latest.agentLaunchId !== record.agentLaunchId ||
+        (fenceStartupReceipt && !sameStartupCheckpoint(latest, confirmed))
       )
         return;
       let launched: SessionRecord = { ...latest, status: "running", updatedAt: nowIso() };
-      delete launched.submitUnconfirmedAt;
-      delete launched.error;
-      delete launched.errorSource;
+      if (!fenceStartupReceipt || !launched.queuedMessageTyped) delete launched.submitUnconfirmedAt;
+      if (!fenceStartupReceipt || !hasIndependentStartupError(latest)) {
+        delete launched.error;
+        delete launched.errorSource;
+      }
       this.assertSpawnNotKilled(launched.id);
       launched = this.carrySpawnQueue(launched);
       writeSession(this.config.dataDir, launched);
       const project = this.getProject(launched.project);
       launched = await this.startAutoStartSidecars(launched, project);
+      if (fenceStartupReceipt) {
+        const current = readSession(this.config.dataDir, record.id);
+        if (this.admissionStopped || !current || !sameStartupCheckpoint(current, confirmed)) return;
+        launched = current;
+      }
       launched = this.applyRequestedStateSubscriptions(launched, intent.request.subscriptions);
       launched = this.retireDurableSpawn(launched);
       const completion = this.spawnCompletions.get(record.id);
@@ -21670,7 +21740,11 @@ export class SessionService {
         await this.recoverDurableRuntime(record);
       }
     } catch (error) {
-      this.holdDurableSpawn(sessionId, error instanceof Error ? error.message : String(error));
+      this.holdDurableSpawn(
+        sessionId,
+        error instanceof Error ? error.message : String(error),
+        record,
+      );
     } finally {
       this.durableRecoveryBusy = false;
     }

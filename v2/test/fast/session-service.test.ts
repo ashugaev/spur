@@ -34198,6 +34198,7 @@ describe("SessionService", () => {
   describe("durable spawn recovery", () => {
     type DurableService = {
       runMemoryShedTick(): Promise<void>;
+      recoverDurableSpawns(): Promise<void>;
       pendingSpawnIds: Set<string>;
       spawnsInFlight: Set<string>;
     };
@@ -34950,6 +34951,225 @@ describe("SessionService", () => {
       expect(createTmuxSessionMock).not.toHaveBeenCalled();
       expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
       expect(reserveNextSessionIdMock).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      "newer confirmation",
+      "replacement launch",
+      "replacement native thread",
+      "different message",
+      "runtime error during scan",
+      "runtime error before exact receipt",
+      "runtime error across confirmed recovery retry",
+      "restart",
+      "shutdown during absent runtime receipt",
+    ] as const)("fences Codex argv startup recovery against %s", async (overlap) => {
+      const config = durableConfig();
+      config.projects.api.path = process.cwd();
+      config.projects.api.worktree = false;
+      setRecoveryMemory(20_000_000_000);
+      const sessions = createSessionStore();
+      const baseline = { agent: "codex", offsets: {} } as const;
+      const { buildCodexPlan, scanCodexRolloutForMessage } = await vi.importActual<
+        typeof import("../../src/agents/codex.js")
+      >("../../src/agents/codex.js");
+      const { resumeAgentSubmitAckBinding } = await vi.importActual<
+        typeof import("../../src/agents/index.js")
+      >("../../src/agents/index.js");
+      scanCodexRolloutForMessageMock.mockImplementation(scanCodexRolloutForMessage);
+      buildAgentLaunchPlanMock.mockImplementationOnce((_agent: string, message: string) =>
+        buildCodexPlan(message, { startupImagePaths: ["/fixture/image.png"] }),
+      );
+      createAgentSubmitAckBindingMock.mockResolvedValue({
+        baseline,
+        scan: vi.fn().mockResolvedValue({ found: false, lastScannedFile: null }),
+      });
+      createTmuxSessionMock.mockImplementationOnce(async () => {
+        expect(sessions.get("api-1")?.spawnIntent).toMatchObject({
+          phase: "launching",
+          submission: {
+            state: "uncertain",
+            uncertainAt: expect.any(String),
+            ackBaseline: baseline,
+          },
+        });
+        expect(sessions.get("api-1")?.agentSessionId).toBeUndefined();
+      });
+      lookupTmuxPanePidMock.mockResolvedValue({
+        status: "ok",
+        panePid: process.pid,
+        paneDead: false,
+      });
+      verifyPaneAgentLaunchMock.mockResolvedValue(true);
+      const { SessionService } = await loadSessionServiceModule({ realPaneGeneration: true });
+      const first = new SessionService("/tmp/spur.yaml", "2026-03-18T14:34:52.000Z", {
+        deferBackgroundLoops: true,
+      });
+      const accepted = await first.spawnInBackground({
+        project: "api",
+        agent: "codex",
+        prompt: "synthetic task",
+        steps: ["synthetic startup step"],
+        attachments: [{ name: "fixture.png", data: Buffer.from("fixture").toString("base64") }],
+      });
+      await first.settleBackgroundSpawns();
+      const checkpoint = sessions.get(accepted.id);
+      const intent = checkpoint?.spawnIntent;
+      const message = intent?.submission.message;
+      if (!checkpoint?.agentSessionId || !checkpoint.agentLaunchId || !intent || !message)
+        throw new Error("Missing startup identity");
+      expect(checkpoint.status).toBe("running");
+      expect(intent).toMatchObject({
+        phase: "launching",
+        submission: { state: "uncertain", ackBaseline: baseline },
+        pane: { pid: process.pid },
+      });
+      expect(checkpoint.error).toBeUndefined();
+      expect(logSpurEventMock.mock.calls.map(([, event]) => event.event)).toEqual(
+        expect.arrayContaining(["session.pipeline.step_sent", "session.spawn.completed"]),
+      );
+      readAgentHookStateMock.mockReturnValue({
+        state: "working",
+        updatedAt: new Date().toISOString(),
+      });
+      const realError = { error: "Independent runtime failure", errorSource: "other" as const };
+      const preserveRuntimeError =
+        overlap === "runtime error before exact receipt" ||
+        overlap === "runtime error across confirmed recovery retry";
+      let rolloutDir: string | undefined;
+      let signalScan!: () => void;
+      const scanStarted = new Promise<void>((resolve) => {
+        signalScan = resolve;
+      });
+      let finishScan!: () => void;
+      const scanReleased = new Promise<void>((resolve) => {
+        finishScan = resolve;
+      });
+      resumeAgentSubmitAckBindingMock.mockImplementation(async (agent, context, savedBaseline) => {
+        rolloutDir = context.codexSessionsDir;
+        const binding = await resumeAgentSubmitAckBinding(agent, context, savedBaseline);
+        if (!binding) throw new Error("Missing synthetic submit binding");
+        return {
+          scan: async (text: string) => {
+            signalScan();
+            await scanReleased;
+            return binding.scan(text);
+          },
+        };
+      });
+      if (preserveRuntimeError) sessions.set(accepted.id, { ...checkpoint, ...realError });
+      let service = first;
+      if (overlap === "restart") {
+        first.dispose();
+        service = new SessionService("/tmp/spur.yaml", "2026-03-18T14:35:02.000Z", {
+          deferBackgroundLoops: true,
+        });
+      }
+      if (overlap === "shutdown during absent runtime receipt") {
+        lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: null });
+        captureAgentProcessesForLaunchMock.mockResolvedValue({
+          status: "ok",
+          complete: true,
+          processes: [],
+        });
+      }
+      const recovery = (service as unknown as DurableService).recoverDurableSpawns();
+      await scanStarted;
+      let observed = sessions.get(accepted.id);
+      try {
+        if (overlap === "newer confirmation") {
+          observed = {
+            ...checkpoint,
+            spawnIntent: {
+              ...intent,
+              phase: "submitted",
+              submission: { ...intent.submission, state: "confirmed" },
+            },
+          };
+        } else if (overlap === "replacement launch") {
+          observed = { ...checkpoint, agentLaunchId: randomUUID() };
+        } else if (overlap === "replacement native thread") {
+          observed = { ...checkpoint, agentSessionId: "replacement-native-thread" };
+        } else if (overlap === "different message") {
+          observed = {
+            ...checkpoint,
+            spawnIntent: {
+              ...intent,
+              submission: { ...intent.submission, message: "different startup text" },
+            },
+          };
+        } else if (overlap === "runtime error during scan") {
+          observed = { ...checkpoint, ...realError };
+        }
+        if (!observed || !rolloutDir) throw new Error("Missing recovery fixture");
+        sessions.set(accepted.id, observed);
+        mkdirSync(rolloutDir, { recursive: true });
+        const receivedText =
+          overlap === "different message" ||
+          overlap === "replacement native thread" ||
+          overlap === "shutdown during absent runtime receipt" ||
+          preserveRuntimeError
+            ? message
+            : "unrelated native progress";
+        const rollout = [
+          {
+            type: "session_meta",
+            payload: { id: checkpoint.agentSessionId, cwd: checkpoint.worktreePath },
+          },
+          { type: "event_msg", payload: { type: "task_started" } },
+          { type: "event_msg", payload: { type: "user_message", message: receivedText } },
+        ];
+        writeFileSync(
+          join(rolloutDir, "rollout.jsonl"),
+          rollout.map((row) => JSON.stringify(row)).join("\n") + "\n",
+        );
+        if (overlap === "runtime error across confirmed recovery retry")
+          verifyPaneAgentLaunchMock.mockResolvedValueOnce(false);
+        if (overlap === "shutdown during absent runtime receipt") service.dispose();
+      } finally {
+        finishScan();
+      }
+      await recovery;
+      if (overlap === "runtime error across confirmed recovery retry") {
+        expect(sessions.get(accepted.id)?.spawnIntent?.submission.state).toBe("confirmed");
+        await (service as unknown as DurableService).recoverDurableSpawns();
+      }
+      if (overlap === "restart") {
+        expect(sessions.get(accepted.id)).toMatchObject({
+          spawnIntent: intent,
+          error: `Startup submission remains uncertain for ${accepted.id}`,
+        });
+      } else if (preserveRuntimeError) {
+        expect(sessions.get(accepted.id)).toMatchObject(realError);
+        expect(sessions.get(accepted.id)?.spawnIntent).toBeUndefined();
+      } else {
+        expect(sessions.get(accepted.id)).toEqual(observed);
+      }
+      expect(scanCodexRolloutForMessageMock).toHaveBeenCalledTimes(1);
+      expect(scanCodexRolloutForMessageMock.mock.calls[0]?.slice(0, 3)).toEqual([
+        rolloutDir,
+        message,
+        new Map(),
+      ]);
+      if (overlap === "restart") {
+        if (!rolloutDir) throw new Error("Missing synthetic rollout directory");
+        appendFileSync(
+          join(rolloutDir, "rollout.jsonl"),
+          JSON.stringify({ type: "event_msg", payload: { type: "user_message", message } }) + "\n",
+        );
+        await (service as unknown as DurableService).recoverDurableSpawns();
+        expect(sessions.get(accepted.id)).toMatchObject({
+          status: "running",
+          agentLaunchId: checkpoint.agentLaunchId,
+          agentSessionId: checkpoint.agentSessionId,
+        });
+        expect(sessions.get(accepted.id)?.spawnIntent).toBeUndefined();
+        expect(sessions.get(accepted.id)?.error).toBeUndefined();
+      }
+      expect(createTmuxSessionMock).toHaveBeenCalledTimes(1);
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+      expect(killTmuxSessionMock).not.toHaveBeenCalled();
     });
 
     it("retries a pre-input Codex liveness failure on the same launch, after readiness, once", async () => {
