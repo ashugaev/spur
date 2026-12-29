@@ -924,6 +924,26 @@ async function hasOriginRemote(repoPath: string): Promise<boolean> {
   return (await gitExitCode(repoPath, "remote", "get-url", "origin")) === 0;
 }
 
+export interface ProjectCheckoutState {
+  /** Attached local branch, or null for a detached HEAD. */
+  branch: string | null;
+  /** Staged or unstaged edits to tracked files; untracked files are ignored. */
+  trackedChanges: boolean;
+}
+
+/** Read-only probe: no optional index lock, no fetch, no workspace lock. */
+export async function inspectProjectCheckout(path: string): Promise<ProjectCheckoutState> {
+  const [branch, status] = await Promise.all([
+    readAttachedBranch(path),
+    runGit(
+      path,
+      ["--no-optional-locks", "status", "--porcelain", "--untracked-files=no"],
+      GIT_READ_TIMEOUT_MS,
+    ),
+  ]);
+  return { branch, trackedChanges: status.length > 0 };
+}
+
 async function fetchOrigin(repoPath: string): Promise<void> {
   if (!(await hasOriginRemote(repoPath))) {
     return;
@@ -1146,6 +1166,8 @@ export interface ProjectWorkspaceCheckInput {
   path: string;
   defaultBranch: string;
   worktree: boolean;
+  /** Non-terminal --shared sessions working in `path`; named in the D4 detail. */
+  sharedSessionIds: string[];
 }
 
 // D1-D3: doctor's per-project path/git/branch validation, composed from the
@@ -1239,6 +1261,52 @@ export async function checkProjectWorkspace(
     ...(resolvable
       ? {}
       : { fix: `fix projects.${projectId}.defaultBranch or push/create the branch` }),
+  });
+  if (!resolvable) {
+    return checks;
+  }
+
+  // D4: the checkout spawn fast-forwards defaultBranch in. Off defaultBranch or
+  // dirty, spawn updates only the ref and a merged spur.yaml never reaches disk.
+  let checkout: ProjectCheckoutState;
+  try {
+    checkout = await withTimeout(
+      inspectProjectCheckout(path),
+      PROJECT_GIT_CHECK_TIMEOUT_MS,
+      `checkout inspection timed out for ${path}`,
+    );
+  } catch (error) {
+    checks.push({
+      id: `project-checkout-current:${projectId}`,
+      ok: false,
+      severity: "warn",
+      detail: `could not determine the checkout state of ${path}: ${errorMessage(error)}`,
+    });
+    return checks;
+  }
+  const onDefaultBranch = checkout.branch === defaultBranch;
+  const current = onDefaultBranch && !checkout.trackedChanges;
+  const problems = [
+    ...(onDefaultBranch
+      ? []
+      : [
+          `${path} is on ${checkout.branch ?? "detached HEAD"}, not defaultBranch "${defaultBranch}"`,
+        ]),
+    ...(checkout.trackedChanges ? ["tracked changes present"] : []),
+    ...(!current && input.sharedSessionIds.length > 0
+      ? [`shared sessions: ${input.sharedSessionIds.join(", ")}`]
+      : []),
+  ];
+  checks.push({
+    id: `project-checkout-current:${projectId}`,
+    ok: current,
+    severity: "warn",
+    detail: current ? `${path} is on defaultBranch "${defaultBranch}", clean` : problems.join("; "),
+    ...(current
+      ? {}
+      : {
+          fix: `commit work on its own branch, end shared sessions, check out ${defaultBranch} in ${path}`,
+        }),
   });
   return checks;
 }

@@ -154,6 +154,7 @@ import {
 } from "./disk-gc.js";
 import { findBuildCacheDirs } from "./build-cache-scan.js";
 import { snapshotProcesses } from "./process-tree.js";
+import { sharedCheckoutSessionIds } from "./project-checkout.js";
 import {
   readdir as readdirAsync,
   lstat as lstatAsync,
@@ -3189,6 +3190,8 @@ export function createProgram(cliEntrypoint: string): Command {
               // defines, config-conditional by construction (never fires on a
               // bare host with no project config, since this whole branch is
               // already gated on `existingProjectConfigPath`).
+              const sessions =
+                instanceConfig.status === "ok" ? listSessions(instanceConfig.config.dataDir) : [];
               for (const [projectId, project] of Object.entries(projectConfig.projects)) {
                 hostChecks.push(
                   ...(await checkProjectWorkspace({
@@ -3196,6 +3199,7 @@ export function createProgram(cliEntrypoint: string): Command {
                     path: project.path,
                     defaultBranch: project.defaultBranch,
                     worktree: project.worktree,
+                    sharedSessionIds: sharedCheckoutSessionIds(sessions, projectId, project.path),
                   })),
                 );
               }

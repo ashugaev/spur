@@ -1098,6 +1098,7 @@ describe("checkProjectWorkspace", () => {
     path: "/repo/api",
     defaultBranch: "main",
     worktree: true,
+    sharedSessionIds: [] as string[],
   };
 
   it("D1: reports a single failing check for a missing path and never touches git", async () => {
@@ -1132,15 +1133,25 @@ describe("checkProjectWorkspace", () => {
     mockGitSuccess(); // isGitWorktree: git rev-parse --git-dir
     mockGitFailure("missing local"); // branchRefsExist: refs/heads/main
     mockGitSuccess(); // branchRefsExist: refs/remotes/origin/main
+    mockGitSuccess("refs/heads/main"); // D4: readAttachedBranch
+    mockGitSuccess(); // D4: status --porcelain
 
     const checks = await checkProjectWorkspace(baseProjectInput);
 
     expect(checks.find((check) => check.id === "project-default-branch-resolves:api")).toEqual(
       expect.objectContaining({ ok: true, severity: "error" }),
     );
-    // D3 must be lock-free and read-only: exactly the 3 calls above (no
+    expect(checks.find((check) => check.id === "project-checkout-current:api")).toEqual(
+      expect.objectContaining({ ok: true, severity: "warn" }),
+    );
+    // D3/D4 must be lock-free and read-only: exactly the 5 calls above (no
     // workspace-lock resolution, no `git worktree prune`, no `worktree list`).
-    expect(mockExecFileAsync).toHaveBeenCalledTimes(3);
+    expect(mockExecFileAsync).toHaveBeenCalledTimes(5);
+    expect(mockExecFileAsync).toHaveBeenLastCalledWith(
+      "git",
+      ["--no-optional-locks", "status", "--porcelain", "--untracked-files=no"],
+      gitProbeOpts("/repo/api"),
+    );
   });
 
   it("D3: reports a default branch resolvable neither locally nor remotely as an error, without touching the workspace lock or worktree prune", async () => {
