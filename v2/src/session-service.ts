@@ -19381,7 +19381,7 @@ export class SessionService {
               : {}),
             workspaceId: failedSpawnSession.workspaceId,
             ...(placeholderState.taskId
-              ? { taskId: placeholderState.taskId, taskDataVersion: 1 as const }
+              ? { taskId: placeholderState.taskId, taskDataVersion: 1, todoLedgerVersion: 1 }
               : {}),
             agent,
             prompt,
@@ -20619,7 +20619,7 @@ export class SessionService {
             : {}),
           workspaceId: erroredWorkspaceId,
           ...(placeholderState.taskId
-            ? { taskId: placeholderState.taskId, taskDataVersion: 1 as const }
+            ? { taskId: placeholderState.taskId, taskDataVersion: 1, todoLedgerVersion: 1 }
             : {}),
           agent: agent ?? resolveSpawnAgent(request.agent, project, this.config),
           prompt,

@@ -384,7 +384,12 @@ describe("task-owned session data", { timeout: 120_000 }, () => {
     failAfterPlaceholder(f.service);
     await expect(f.service.spawn(request)).rejects.toThrow("boom");
     const [errored] = listSessions(f.dataDir);
-    expect(errored).toMatchObject({ status: "errored", taskId: "1", taskDataVersion: 1 });
+    expect(errored).toMatchObject({
+      status: "errored",
+      taskId: "1",
+      taskDataVersion: 1,
+      todoLedgerVersion: 1,
+    });
   });
 
   it("A8c a failed background spawn's failed record keeps the marker", async () => {
@@ -396,7 +401,12 @@ describe("task-owned session data", { timeout: 120_000 }, () => {
     );
     await expect(f.service.spawnFromRequest(request, "background")).rejects.toThrow("boom");
     const [failed] = listSessions(f.dataDir);
-    expect(failed).toMatchObject({ status: "errored", taskId: "1", taskDataVersion: 1 });
+    expect(failed).toMatchObject({
+      status: "errored",
+      taskId: "1",
+      taskDataVersion: 1,
+      todoLedgerVersion: 1,
+    });
   });
 
   it("A8d the task views merge a pre-task desk bound to the same task", async () => {
