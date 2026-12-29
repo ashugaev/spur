@@ -2144,7 +2144,7 @@ describe("SessionService requests", () => {
 
     it("posts the question once across automated delivery and restart", async () => {
       const first = await telegramService();
-      let recorded: SessionRecord | null = null;
+      let recorded: SessionRecord | null | undefined;
       let requestId: string | undefined;
       try {
         const { request } = await first.writeTaskStatus("api-1", declaration);
