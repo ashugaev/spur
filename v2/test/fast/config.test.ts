@@ -4407,6 +4407,9 @@ projects:
     expect(approval.send.prompt).toContain("never PR checkout");
     expect(approval.send.prompt).toContain("review H/B equal current headRefOid/baseRefOid");
     expect(approval.send.prompt).toContain("zero unresolved threads");
+    expect(approval.send.prompt).toContain(
+      "Stale H/B on a lane: no arm; send that lane's reviewer a current H/B handoff for fresh review, arm on its next approval wake"
+    );
     expect(approval.send.prompt).toContain("gh pr merge <n> --auto --squash");
     expect(approval.send.prompt).toContain("native auto-merge holds until required checks pass");
     expect(approval.send.prompt).toContain("Board PRs: follow SP BOARD");
