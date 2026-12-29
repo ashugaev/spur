@@ -1149,6 +1149,105 @@ describe("startConfiguredTriggers", () => {
     },
   );
 
+  it.each(["before delivery", "during delivery"] as const)(
+    "keeps ordinary comments when a lane verdict loses its owner %s",
+    async (moment) => {
+      const { startConfiguredTriggers } = await loadTriggersModule();
+      const { writeSession } = await import("../../src/metadata.js");
+      const { writeWorkspaceState } = await import("../../src/workspace-store.js");
+      const dataDir = mkdtempSync(join(tmpdir(), "spur-verdict-mixed-"));
+      const owner: SessionRecord = {
+        id: "api-1",
+        workspaceId: "api-1",
+        project: "api",
+        agent: "claude",
+        prompt: "owner",
+        branch: "feature/test",
+        worktree: true,
+        worktreePath: ".",
+        tmuxSession: "api-1",
+        launchCommand: "claude",
+        status: "running",
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+      writeSession(dataDir, owner);
+      const pr = { number: 42, repo: "acme/api", url: "https://github.com/acme/api/pull/42" };
+      writeWorkspaceState(dataDir, owner.id, {
+        pr,
+        prAlertOwner: { state: "owned", sessionId: owner.id },
+      });
+      const retire = () =>
+        writeWorkspaceState(dataDir, owner.id, {
+          pr,
+          prAlertOwner: {
+            state: "retired",
+            successorWorkspaceId: "api-2",
+            successorSessionId: "api-2",
+          },
+        });
+      const signals: ReviewSignal[] = [
+        { key: "comment:7", kind: "comment", text: "Human feedback here." },
+        { key: "lane-verdict:8", kind: "comment", text: "Lane verdict here." },
+      ];
+      const messages: string[] = [];
+      const deliver = vi.fn(
+        async (
+          _id: string,
+          message: string,
+          options?: {
+            allowDelivery?: () => boolean;
+            observeDelivery?: (stage: "input-started" | "accepted") => void;
+          },
+        ) => {
+          messages.push(message);
+          if (moment === "during delivery" && messages.length === 1) retire();
+          if (options?.allowDelivery?.() ?? true) options?.observeDelivery?.("accepted");
+        },
+      );
+      const bus = new EventBus();
+      const autoPing = new AutoPingService(dataDir);
+      const controller = startConfiguredTriggers({
+        config: { ...config(), dataDir } as never,
+        bus,
+        autoPing,
+        sessionService: {
+          get: vi.fn().mockResolvedValue({
+            ...owner,
+            state: "waiting",
+            workspaceExists: true,
+            lastActivityAt: staleActivity(),
+          }),
+          deliver,
+        } as never,
+      });
+      try {
+        readGitHubSourceSnapshotMock.mockReturnValue(storedSnapshot(signals));
+        const event = githubEvent();
+        bus.emit({ ...event, data: { ...event.data, signals } });
+        if (moment === "before delivery") retire();
+        await advanceSendWindow();
+        if (moment === "during delivery") await advanceSendWindow();
+        const last = messages.at(-1) ?? "";
+        expect(last).toContain("Human feedback here.");
+        expect(last).not.toContain("Lane verdict here.");
+        expect(messages).toHaveLength(moment === "during delivery" ? 2 : 1);
+        expect(
+          logSpurEventMock.mock.calls.some(
+            ([, entry]) =>
+              entry.event === "trigger.send.dropped" &&
+              entry.details?.reason === "lane_verdict_owner_changed",
+          ),
+        ).toBe(true);
+        expect(readPendingSendBatchesMock().size).toBe(0);
+      } finally {
+        await controller.stop();
+        autoPing.dispose();
+        rmSync(dataDir, { recursive: true, force: true });
+      }
+    },
+  );
+
   describe("stale teardown", () => {
     it.each(
       ["github", "service"].flatMap((source) =>

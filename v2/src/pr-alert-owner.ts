@@ -54,6 +54,15 @@ export function allowsPrAlertIdentity(
   const owner = readPrAlertOwnership(dataDir, workspaceIdOf(session));
   if (owner.state === "unclaimed") return true;
   if (owner.state !== "owned" || owner.sessionId !== session.id) return false;
+  return isCurrentPr(dataDir, session, identity);
+}
+
+// The session's current workspace PR binding is the PR the signal is about.
+function isCurrentPr(
+  dataDir: string,
+  session: SessionRecord,
+  identity: Pick<ReviewEventData, "prUrl" | "prNumber" | "repo">,
+): boolean {
   if (!identity.prUrl) return false;
   const { pr } = resolveWorkspaceState(dataDir, session);
   if (!pr || pr.number !== identity.prNumber) return false;
@@ -94,7 +103,7 @@ export function allowsLaneVerdict(
   identity: Pick<ReviewEventData, "prUrl" | "prNumber" | "repo">,
 ): boolean {
   return readPrAlertOwnership(dataDir, workspaceIdOf(session)).state === "unclaimed"
-    ? isWorkspaceFounderLine(dataDir, session)
+    ? isWorkspaceFounderLine(dataDir, session) && isCurrentPr(dataDir, session, identity)
     : allowsPrAlertIdentity(dataDir, session, identity);
 }
 

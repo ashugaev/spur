@@ -188,10 +188,15 @@ describe("explicit PR alert policy", () => {
     });
     expect(isOwnerGatedBatch("github:comment", batch([comment]))).toBe(false);
     expect(isOwnerGatedBatch("github:comment", batch([comment, verdict]))).toBe(true);
-    // Unclaimed: the founder line only.
+    // Unclaimed: the founder line only, while the workspace is still bound to that PR.
+    writeWorkspaceState(dataDir, "api-1", { pr });
     expect(allowsPrAlertBatch(dataDir, founder, batch([verdict]))).toBe(true);
     expect(allowsPrAlertBatch(dataDir, successor, batch([verdict]))).toBe(true);
     expect(allowsPrAlertBatch(dataDir, sibling, batch([verdict]))).toBe(false);
+    writeWorkspaceState(dataDir, "api-1", {
+      pr: { ...pr, number: 43, url: "https://github.com/example/repo/pull/43" },
+    });
+    expect(allowsPrAlertBatch(dataDir, founder, batch([verdict]))).toBe(false);
     // Claim moved to the sibling between queueing and delivery.
     writeWorkspaceState(dataDir, "api-1", {
       pr,

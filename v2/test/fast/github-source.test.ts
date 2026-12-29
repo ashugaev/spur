@@ -3059,6 +3059,18 @@ describe("github source", () => {
         });
       });
 
+      it("gives the verdict to nobody when the founder's workspace moved to another PR", async () => {
+        resolveWorkspaceStateMock.mockReturnValue({
+          pr: { number: 43, repo: "acme/api", url: "https://github.com/acme/api/pull/43" },
+        });
+        expect(
+          await pollSessions([founder, sibling], [laneComment(930, "BLOCKED", "1"), human]),
+        ).toEqual({
+          "api-a1b2": ["comment:931"],
+          "api-c3d4": ["comment:931"],
+        });
+      });
+
       it("gives the verdict to the founder's handoff successor", async () => {
         const successor = makeSession({ id: "api-e5f6", handoffSourceId: founder.id });
         readSessionMock.mockImplementation((_dataDir: string, id: string) =>

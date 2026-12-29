@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { autoPingRouteFingerprint, type AutoPingService } from "./auto-ping.js";
 import { writeStderr } from "./io.js";
-import { allowsPrAlertBatch, isOwnerGatedBatch } from "./pr-alert-owner.js";
+import { allowsPrAlertBatch, isOwnerGatedBatch, isPrAlertEvent } from "./pr-alert-owner.js";
+import { isLaneVerdictKey } from "./review-providers/github.js";
 import { renderSpawnPrompt } from "./prompt-template.js";
 import { logSpurEvent, logUserInputEvent, type SpurLogEntry } from "./event-log.js";
 import {
@@ -941,10 +942,9 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
     batch: PendingBatch,
     session: SessionView,
   ): boolean => {
-    const serialized = batch.batch.serialize();
     if (
-      !isOwnerGatedBatch(batch.eventName, serialized) ||
-      allowsPrAlertBatch(deps.config.dataDir, session, serialized)
+      !isPrAlertEvent(batch.eventName) ||
+      allowsPrAlertBatch(deps.config.dataDir, session, batch.batch.serialize())
     )
       return false;
     clearBatch(queueKey, batch);
@@ -999,6 +999,33 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
     );
   };
 
+  // Lane verdicts reach only their PR owner: strip them for anyone else, keep the rest.
+  // Returns whether any were stripped.
+  const stripForeignLaneVerdicts = (
+    batch: PendingBatch,
+    target: SendBatch,
+    session: Parameters<typeof allowsPrAlertBatch>[1],
+  ): boolean => {
+    const serialized = target.serialize();
+    if (
+      !isOwnerGatedBatch(batch.eventName, serialized) ||
+      isPrAlertEvent(batch.eventName) ||
+      allowsPrAlertBatch(deps.config.dataDir, session, serialized)
+    )
+      return false;
+    target.filterItems((item) => !isLaneVerdictKey(item.key));
+    logTriggerEvent(deps.config.dataDir, "trigger.send.dropped", {
+      level: "warn",
+      sessionId: session.id,
+      projectId: batch.projectId,
+      sourceId: batch.sourceId,
+      triggerId: batch.triggerId,
+      message: "Dropped lane verdict after its PR owner or PR binding changed",
+      details: { reason: "lane_verdict_owner_changed" },
+    });
+    return true;
+  };
+
   const deliverBatch = async (
     queueKey: string,
     batch: PendingBatch,
@@ -1032,6 +1059,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         persisted.retryAccounting ?? [],
       );
       filterMutedItems(batch, batch.batch);
+      stripForeignLaneVerdicts(batch, batch.batch, session);
       const beforeAttempt = batch.retryAccounting.map((entry) => ({ ...entry }));
       let accounting = new Map(batch.retryAccounting.map((entry) => [entry.itemKey, entry]));
       const submission = restoreSendBatch(structuredClone(batch.batch.serialize()));
@@ -1329,6 +1357,16 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
                   );
                   claimed = { ...latest, claim: latest.claim };
                   claimedRevision = latest.revision ?? 0;
+                  refundSubmitted();
+                  persistResult();
+                } else if (
+                  stripForeignLaneVerdicts(
+                    batch,
+                    batch.batch,
+                    readSession(deps.config.dataDir, submission.sessionId) ?? session,
+                  ) &&
+                  !batch.batch.isEmpty()
+                ) {
                   refundSubmitted();
                   persistResult();
                 } else if (
