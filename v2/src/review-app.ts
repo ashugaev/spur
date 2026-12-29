@@ -142,10 +142,17 @@ export function parseConfig(value: unknown): Config {
   if (config.code.appId === config.browser.appId) throw new ReviewAppError("duplicate-apps");
   return config;
 }
-let laneActors: Promise<Record<Attempt["lane"], string>> | undefined;
-/** Bot logins of the `SPUR_REVIEW_APP_CONFIG` lane Apps; resolved once per process, retried after a failure. */
+export const LANE_ACTORS_RETRY_MS = 10 * 60_000;
+let laneActors:
+  | { pending: Promise<Record<Attempt["lane"], string>>; failedAt?: number }
+  | undefined;
+/** Bot logins of the `SPUR_REVIEW_APP_CONFIG` lane Apps; resolved once per process, a failure retried after `LANE_ACTORS_RETRY_MS`. */
 export function reviewLaneActors(repo: string): Promise<Record<Attempt["lane"], string>> {
-  if (laneActors) return laneActors;
+  if (
+    laneActors &&
+    (laneActors.failedAt === undefined || Date.now() - laneActors.failedAt < LANE_ACTORS_RETRY_MS)
+  )
+    return laneActors.pending;
   const pending = (async () => {
     const path = process.env.SPUR_REVIEW_APP_CONFIG;
     if (!path) throw new ReviewAppError("app-config-missing");
@@ -156,9 +163,10 @@ export function reviewLaneActors(repo: string): Promise<Record<Attempt["lane"], 
     ]);
     return { code, browser };
   })();
-  laneActors = pending;
+  const entry: NonNullable<typeof laneActors> = { pending };
+  laneActors = entry;
   pending.catch(() => {
-    if (laneActors === pending) laneActors = undefined;
+    entry.failedAt = Date.now();
   });
   return pending;
 }

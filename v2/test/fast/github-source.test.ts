@@ -2955,6 +2955,21 @@ describe("github source", () => {
       });
     });
 
+    it("logs lane App unavailability once per failure streak", async () => {
+      const unavailable = () =>
+        logSpurEventMock.mock.calls.filter(
+          ([, entry]) => (entry as { event: string }).event === "source.review_lanes.unavailable",
+        ).length;
+      const failure = new Error("review-app: http-503");
+      const counts: number[] = [];
+      for (const fails of [false, true, true, false, true]) {
+        if (fails) reviewLaneActorsMock.mockRejectedValueOnce(failure);
+        await pollOnce([laneComment(918, "BLOCKED", "1")]);
+        counts.push(unavailable());
+      }
+      expect(counts).toEqual([0, 1, 1, 1, 2]);
+    });
+
     it("withholds the verdict from a desk sibling when the workspace has a PR owner", async () => {
       const owner = makeSession();
       const sibling = makeSession({ id: "api-c3d4" });

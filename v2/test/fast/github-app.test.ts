@@ -173,7 +173,7 @@ test("reads the App bot login from its configured App id", async () => {
     new GitHubApp({ appId: 2, keyPath }, "owner/repo", transport).actor(),
   ).rejects.toThrow("app-mismatch");
 });
-test("resolves review lane App logins once per process, retrying after a failure", async () => {
+test("resolves review lane App logins once per process, retrying a failure after the cooldown", async () => {
   const { dir, keyPath } = await fixture();
   const configPath = join(dir, "apps.json");
   await writeFile(
@@ -186,8 +186,10 @@ test("resolves review lane App logins once per process, retrying after a failure
     }),
   );
   let calls = 0;
+  let failing = true;
   vi.stubGlobal("fetch", async (_url: unknown, options?: RequestInit) => {
     calls++;
+    if (failing) return new Response("unavailable", { status: 503 });
     const jwt = String((options?.headers as Record<string, string>).Authorization).slice(7);
     const iss = (
       JSON.parse(Buffer.from(String(jwt.split(".")[1]), "base64url").toString()) as {
@@ -196,16 +198,25 @@ test("resolves review lane App logins once per process, retrying after a failure
     ).iss;
     return Response.json({ id: iss, slug: iss === 1 ? "code-app" : "browser-app" });
   });
-  vi.stubEnv("SPUR_REVIEW_APP_CONFIG", "");
+  vi.stubEnv("SPUR_REVIEW_APP_CONFIG", configPath);
+  const start = Date.now();
+  const now = vi.spyOn(Date, "now").mockReturnValue(start);
   try {
-    const { reviewLaneActors } = await import("../../src/review-app.js");
-    await expect(reviewLaneActors("owner/repo")).rejects.toThrow("app-config-missing");
-    vi.stubEnv("SPUR_REVIEW_APP_CONFIG", configPath);
+    const { reviewLaneActors, LANE_ACTORS_RETRY_MS } = await import("../../src/review-app.js");
+    await expect(reviewLaneActors("owner/repo")).rejects.toThrow("http-503");
+    // Promise.all rejects on the first lane; the second lane's request still lands.
+    await vi.waitFor(() => expect(calls).toBe(2));
+    failing = false;
+    now.mockReturnValue(start + LANE_ACTORS_RETRY_MS - 1);
+    await expect(reviewLaneActors("owner/repo")).rejects.toThrow("http-503");
+    expect(calls).toBe(2);
+    now.mockReturnValue(start + LANE_ACTORS_RETRY_MS);
     const expected = { code: "code-app[bot]", browser: "browser-app[bot]" };
     expect(await reviewLaneActors("owner/repo")).toEqual(expected);
     expect(await reviewLaneActors("owner/repo")).toEqual(expected);
-    expect(calls).toBe(2);
+    expect(calls).toBe(4);
   } finally {
+    now.mockRestore();
     vi.unstubAllGlobals();
     vi.unstubAllEnvs();
   }

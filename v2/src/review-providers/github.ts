@@ -713,7 +713,7 @@ function hasBotLaneState(node: Record<string, unknown>): boolean {
 }
 
 let laneActorsFailureLogged = false;
-// Fail closed: without the lane Apps every lane state is ignored.
+// Fail closed: without the lane Apps every lane state is ignored. Logs once per failure streak.
 async function resolveLaneActors(
   repo: string,
   dataDir: string,
@@ -721,7 +721,9 @@ async function resolveLaneActors(
   sourceId: string,
 ): Promise<Record<LaneState["lane"], string> | null> {
   try {
-    return await reviewLaneActors(repo);
+    const actors = await reviewLaneActors(repo);
+    laneActorsFailureLogged = false;
+    return actors;
   } catch (error) {
     if (!laneActorsFailureLogged) {
       laneActorsFailureLogged = true;
