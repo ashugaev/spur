@@ -2785,7 +2785,10 @@ describe("global Telegram default real service/store/API", () => {
       await f.tick();
       expect((await f.service().get(owner)).state).toBe("working");
       await showSameRequest();
-      expect(seen).toEqual([requestId, requestId]);
+      // A native menu is re-observed on each return; a declared consent notifies once per declaration.
+      const again = (count: number) =>
+        kind === "menu" ? Array<string>(count).fill(requestId) : [requestId];
+      expect(seen).toEqual(again(2));
       expect(payloads()).toHaveLength(firstPayloads);
 
       native.working = true;
@@ -2795,7 +2798,7 @@ describe("global Telegram default real service/store/API", () => {
       expect((await f.service().get(owner)).state).toBe("working");
       expect((await f.service().get(owner)).request).toBeUndefined();
       await showSameRequest();
-      expect(seen).toEqual([requestId, requestId, requestId]);
+      expect(seen).toEqual(again(3));
       expect(payloads()).toHaveLength(firstPayloads);
       expect(readSession(f.dataDir, owner)?.agentLaunchId).toBe(initial.agentLaunchId);
       expect(readSession(f.dataDir, owner)?.taskStatusRevision).toBe(initial.taskStatusRevision);
