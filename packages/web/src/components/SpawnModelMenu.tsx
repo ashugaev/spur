@@ -25,9 +25,11 @@ export function SpawnModelMenu({
   submitting,
   open,
   onOpenChange,
+  onReasoningAttentionChange,
 }: Pick<SpawnModalProps, "agent" | "onAgentChange" | "agentAriaLabel" | "mode" | "submitting"> & {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  onReasoningAttentionChange: (message: string | null) => void;
 }) {
   const triggerRef = useRef<HTMLButtonElement>(null);
   const modelListRef = useRef<HTMLDivElement>(null);
@@ -56,6 +58,10 @@ export function SpawnModelMenu({
     value: model.value,
   });
   const catalog = useModelSelect(modelProps, query, model.lastUsedModel);
+
+  useEffect(() => {
+    onReasoningAttentionChange(attention);
+  }, [attention, onReasoningAttentionChange]);
 
   useEffect(() => {
     if (open) return;
@@ -97,7 +103,6 @@ export function SpawnModelMenu({
           <span className="flex shrink-0 text-[var(--color-text-secondary)]"><SessionHeaderIcon><path d="m6 9 6 6 6-6" /></SessionHeaderIcon></span>
         </span>
       </button>
-      <span className="sr-only" role="status">{attention}</span>
       <SpawnPanel
         onClose={() => onOpenChange(false)}
         open={open}
@@ -181,7 +186,7 @@ export function SpawnModelMenu({
                       aria-checked={selected}
                       className={cn("flex min-w-0 items-center gap-2 py-1.5 pr-3 text-left disabled:opacity-50", FOCUS_RING_CLASS)}
                       disabled={submitting}
-                      onClick={() => model.onChange(option.id)}
+                      onClick={() => (model.onPick ?? model.onChange)(option.id)}
                       role="menuitemradio"
                       type="button"
                     >
@@ -195,7 +200,6 @@ export function SpawnModelMenu({
             </div>
             <div className="sticky bottom-0 shrink-0 border-t border-[var(--color-border-subtle)] bg-[var(--color-bg-base)] px-3 py-2">
               <ReasoningSelect {...reasoningProps} variant="strip" />
-              {attention ? <p aria-hidden="true" className="mt-1 text-meta text-[var(--color-text-secondary)]">{attention}</p> : null}
             </div>
           </>
         )}

@@ -75,10 +75,20 @@ export function useModelReasoning({
       previous.current = { agent: modelProps.agent, model: modelProps.value };
       if (selected !== undefined) reasoningCallback.current({ kind: "default-new" });
       setAttention(null);
-    } else if (!loading && current?.error === null && current.levels !== undefined) {
-      if (modelChanged) setAttention(null);
-      if (selected !== undefined && !current.levels.includes(selected)) clearUnsupported(selected);
-      if (modelChanged) previous.current = { agent: modelProps.agent, model: modelProps.value };
+    } else {
+      if (modelChanged) {
+        previous.current = { agent: modelProps.agent, model: modelProps.value };
+        setAttention(null);
+      }
+      if (
+        !loading &&
+        current?.error === null &&
+        current.levels !== undefined &&
+        selected !== undefined &&
+        !current.levels.includes(selected)
+      ) {
+        clearUnsupported(selected);
+      }
     }
   }, [
     modelProps.agent,

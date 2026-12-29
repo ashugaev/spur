@@ -61,12 +61,14 @@ function renderMenu({
   initialReasoning = { kind: "default-new" },
   variant = "spawn",
   lastUsedModel,
+  onPickModel,
 }: {
   initialAgent?: AgentName;
   initialAccount?: string | null;
   initialReasoning?: ReasoningIntent;
   variant?: "spawn" | "respawn";
   lastUsedModel?: string;
+  onPickModel?: (id: string) => void;
 } = {}) {
   function Composer() {
     const [open, setOpen] = useState(false);
@@ -74,11 +76,16 @@ function renderMenu({
     const [auth, setAuth] = useState(initialAccount);
     const [model, setModel] = useState<string | null>(null);
     const [reasoning, setReasoning] = useState<ReasoningIntent>(initialReasoning);
+    const [attention, setAttention] = useState<string | null>(null);
     const [valid, setValid] = useState(false);
     const modelField = {
       carry: variant === "respawn" ? { agent: initialAgent, model: "steady" } : null,
       lastUsedModel,
       onChange: setModel,
+      onPick: onPickModel ? (id: string) => {
+        onPickModel(id);
+        setModel(id);
+      } : undefined,
       onResolvedChange: setValid,
       onReasoningChange: setReasoning,
       reasoningIntent: reasoning,
@@ -109,9 +116,11 @@ function renderMenu({
             setAuth(null);
           }}
           onOpenChange={setOpen}
+          onReasoningAttentionChange={setAttention}
           open={open}
           submitting={false}
         />
+        {attention ? <p role="status">{attention}</p> : null}
         <button disabled={!valid} type="button">Spawn</button>
         <output aria-label="Selected account">{auth ?? "Auto"}</output>
         <output aria-label="Reasoning intent">{reasoning.kind}</output>
@@ -141,10 +150,12 @@ describe("SpawnModelMenu", () => {
   it("resolves the project’s last-used model while closed and filters a favorites-first list", async () => {
     mockCatalog();
     window.localStorage.setItem("spur:model-favorites", JSON.stringify(["claude:fast"]));
-    renderMenu({ lastUsedModel: "steady" });
+    const onPickModel = vi.fn();
+    renderMenu({ lastUsedModel: "steady", onPickModel });
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     await waitFor(() => expect(screen.getByRole("button", { name: "Spawn" })).toBeEnabled());
     expect(screen.getByRole("button", { name: "Spawn agent" })).toHaveTextContent("Steady");
+    expect(onPickModel).not.toHaveBeenCalled();
 
     const menu = openModelMenu();
     expect(menu.getAllByRole("menuitemradio")[0]).toHaveTextContent("Fast");
@@ -156,9 +167,11 @@ describe("SpawnModelMenu", () => {
     fireEvent.click(menu.getByRole("menuitemcheckbox", { name: "Add favorite Plain" }));
     expect(menu.getByRole("menuitemcheckbox", { name: "Remove favorite Plain" })).toBeChecked();
     expect(menu.getByRole("menuitemradio", { name: "Plain" })).not.toBeChecked();
+    fireEvent.click(menu.getByRole("menuitemradio", { name: "Plain" }));
+    expect(onPickModel).toHaveBeenCalledExactlyOnceWith("plain");
   });
 
-  it("keeps the menu open, quietly corrects unsupported reasoning and permits spawning", async () => {
+  it("keeps the reasoning correction visible after the menu closes and permits spawning", async () => {
     mockCatalog();
     renderMenu({ lastUsedModel: "steady" });
     const menu = openModelMenu();
@@ -166,11 +179,15 @@ describe("SpawnModelMenu", () => {
     expect(screen.getByLabelText("Reasoning intent")).toHaveTextContent("explicit");
     fireEvent.click(menu.getByRole("menuitemradio", { name: "Fast" }));
     await waitFor(() => expect(menu.getByRole("radio", { name: "Default" })).toBeChecked());
-    expect(menu.getByText("High not offered by Fast, using Default")).toBeInTheDocument();
     expect(menu.queryByRole("radio", { name: "high" })).not.toBeInTheDocument();
     await waitFor(() => expect(screen.getByRole("button", { name: "Spawn" })).toBeEnabled());
-    fireEvent.click(menu.getByRole("menuitemradio", { name: "Plain" }));
-    expect(await menu.findByText("No reasoning levels")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Spawn agent" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.getByText("High not offered by Fast, using Default")).toBeVisible();
+    const reopened = openModelMenu();
+    fireEvent.click(reopened.getByRole("menuitemradio", { name: "Plain" }));
+    expect(await reopened.findByText("No reasoning levels")).toBeInTheDocument();
+    expect(screen.queryByText("High not offered by Fast, using Default")).not.toBeInTheDocument();
   });
 
   it("shows quota left, disables signed-out accounts and distinguishes pinning from Auto", async () => {
