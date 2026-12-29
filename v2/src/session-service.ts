@@ -811,8 +811,9 @@ import {
 } from "./todo.js";
 import { TASK_DATA_VERSION, taskDataOwner, taskMemoryDir } from "./task-data.js";
 import {
-  listSnapshots,
+  listRouteSnapshots,
   listTaskSnapshotsView,
+  readRouteSnapshot,
   readSnapshot as readSnapshotVersion,
   firstAgentWorkMs,
   lastAgentWorkMs,
@@ -26626,9 +26627,9 @@ export class SessionService {
     throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
   }
 
-  readSnapshots(sessionId: string, query: SnapshotListQuery): WorkSnapshotMeta[] {
+  async readSnapshots(sessionId: string, query: SnapshotListQuery): Promise<WorkSnapshotMeta[]> {
     const { session, location } = this.readSnapshotOwner(sessionId);
-    return listSnapshots(this.config.dataDir, session, location, query, "route");
+    return listRouteSnapshots(this.config.dataDir, session, location, query);
   }
 
   // Sessions of a task that keep their data under the session (no marker): records of every desk
@@ -26698,7 +26699,7 @@ export class SessionService {
     options: { includeDone: boolean },
   ): Promise<WorkSnapshotRead> {
     const { session, location } = this.readSnapshotOwner(sessionId);
-    const snapshot = readSnapshotVersion(this.config.dataDir, session, version, location, "route");
+    const snapshot = await readRouteSnapshot(this.config.dataDir, session, version, location);
     if (!snapshot) {
       throw new SessionResourceNotFoundError(
         version === "latest"

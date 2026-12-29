@@ -64,7 +64,7 @@ Project is a configured project id, the Shepherd project, a page project or an u
 - `PUT /tasks/:project/:taskId/knowledge` — replace at `expectedRevision`, `v2/src/tasks.ts`.
 - `GET /tasks/:project/:taskId/artifacts` — artifacts tagged by desk and retained after teardown for desks with a `taskDataVersion: 1` member, `v2/src/session-service.ts`.
 - `GET /tasks/:project/:taskId/artifacts/:deskId/:path` — stream an artifact from a bound desk, `v2/src/server.ts`.
-- `GET /tasks/:project/:taskId/snapshots` — query `limit` (1..100, default 50); `{snapshots, truncated}` newest first: the task's snapshots (`source: "task"`) and, read only, those of sessions from before tasks owned data (`source: "session"`); content through the entry's session route; `400 invalid_snapshot_request`, `500 snapshot_corrupt`; `v2/src/snapshots.ts`.
+- `GET /tasks/:project/:taskId/snapshots` — query `limit` (1..100, default 50); `{snapshots, truncated}` newest first: published task snapshots (`source: "task"`) and read-only snapshots from older sessions (`source: "session"`); content through the entry's session route; `400 invalid_snapshot_request`, `500 snapshot_corrupt`; `v2/src/snapshots.ts`.
 - `GET /tasks/:project/:taskId/todo` — `{project, taskId, sources, items}`: every item of the task ledger plus those of sessions from before tasks owned data, each item with `sessionId`; a source is `{sessionId, kind: "task"|"session", revision}`, `revision: null` and no items for an unreadable older ledger; `500 todo_ledger_corrupt`; `v2/src/todo.ts`.
 
 ## Session routes
@@ -103,9 +103,9 @@ Project is a configured project id, the Shepherd project, a page project or an u
 - `POST /sessions/:id/switch-auth` — next-request managed account or Auto; `v2/src/server.ts`.
 - `GET /sessions/:id/todo` — own items; archived too; `404` without a ledger
 - `POST /sessions/:id/todo` — own items; `409 todo_ledger_empty|todo_open_work|todo_transition_conflict`. See [todo](commands.md#todo-snapshot)
-- `GET /sessions/:id/snapshots` — metadata; `order=asc|desc` (default asc), `limit` 1..100, exclusive `before`/`after` versions; a session with `taskDataVersion: 1` lists every snapshot of its task; archived too; `400 invalid_snapshot_request|404|500 snapshot_corrupt`; `v2/src/snapshots.ts`
+- `GET /sessions/:id/snapshots` — metadata; `order=asc|desc` (default asc), `limit` 1..100, exclusive `before`/`after` versions; a session with `taskDataVersion: 1` lists published snapshots of its task; archived too; `400 invalid_snapshot_request|404|500 snapshot_corrupt`; `v2/src/snapshots.ts`
 - `POST /sessions/:id/snapshots` — `{content, final?}`; caller header, when set, must equal `:id`; `400|404|409 snapshot_conflict|413 snapshot_too_large`. See [snapshot](commands.md#todo-snapshot)
-- `GET /sessions/:id/snapshots/:version` — positive integer or `latest`; adds `freshness`; `includeDone=1` adds `done`; archived too, no wake; `400|404|500 snapshot_corrupt|500 todo_ledger_corrupt`. See [snapshots](snapshots.md#read)
+- `GET /sessions/:id/snapshots/:version` — positive integer or `latest` published version; valid unfinished versions return `404`; adds `freshness`; `includeDone=1` adds `done`; archived too, no wake; `400|404|500 snapshot_corrupt|500 todo_ledger_corrupt`. See [snapshots](snapshots.md#read)
 - `GET /snapshots/latest` — repeatable `link=label[=url]` (required, AND), `includeDone=1`; per matching session incl. completed, archived; `400 invalid_snapshot_request`, `500 snapshot_corrupt`. See [snapshots](snapshots.md#read)
 - `GET /sessions/:id/closeout` — manifest + `versions`; latest, or `?version=<n>`; live, completed, archived; `404` none or unknown version, `400` bad version, `500 closeout_corrupt`; `v2/src/closeout-archive.ts`
 - `GET /sessions/:id/closeout/files/:path` — `:path` = `<root>/<path>`, attachment bytes; latest, or `?version=<n>`; `404` unsafe, unknown or expired path, `400` bad version

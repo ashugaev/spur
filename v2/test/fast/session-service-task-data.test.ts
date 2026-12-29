@@ -183,11 +183,13 @@ describe("task-owned session data", { timeout: 120_000 }, () => {
     await f.service.writeSnapshot(s2.id, snapshot("v2"));
     await f.service.writeSnapshot(s1.id, snapshot("v3"));
 
-    expect(f.service.readSnapshots(s2.id, { order: "asc" }).map((meta) => meta.version)).toEqual([
-      1, 2, 3,
-    ]);
     expect(
-      f.service.readSnapshots(s2.id, { order: "asc", before: 3 }).map((meta) => meta.sessionId),
+      (await f.service.readSnapshots(s2.id, { order: "asc" })).map((meta) => meta.version),
+    ).toEqual([1, 2, 3]);
+    expect(
+      (await f.service.readSnapshots(s2.id, { order: "asc", before: 3 })).map(
+        (meta) => meta.sessionId,
+      ),
     ).toEqual([s1.id, s2.id]);
     const latest = await f.service.readSnapshot(s2.id, "latest", { includeDone: false });
     expect(latest).toMatchObject({ version: 3, sessionId: s1.id, content: "v3" });
@@ -373,7 +375,7 @@ describe("task-owned session data", { timeout: 120_000 }, () => {
     expect(existsSync(join(f.dataDir, "sessions", old.id, "todo.jsonl"))).toBe(true);
     expect(existsSync(join(f.dataDir, "memory", "task", old.id, "k.md"))).toBe(true);
     expect(existsSync(join(f.dataDir, "tasks"))).toBe(false);
-    expect(f.service.readSnapshots(old.id, { order: "asc" })).toHaveLength(1);
+    expect(await f.service.readSnapshots(old.id, { order: "asc" })).toHaveLength(1);
     expect((await f.service.readTodo(old.id)).items).toHaveLength(1);
   });
 
@@ -424,7 +426,7 @@ describe("task-owned session data", { timeout: 120_000 }, () => {
       ["task", s1.id],
       ["session", old.id],
     ]);
-    expect(f.service.readSnapshots(s1.id, { order: "asc" })).toMatchObject([
+    expect(await f.service.readSnapshots(s1.id, { order: "asc" })).toMatchObject([
       { sessionId: s1.id, taskId: "1" },
     ]);
     expect(await f.service.listTaskSnapshots("test", "1", 1)).toMatchObject({

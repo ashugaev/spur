@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import * as snapshotFs from "node:fs/promises";
-import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { describe, expect, it, vi } from "vitest";
@@ -14,10 +14,12 @@ import {
   isSpurReminder,
   isSpurToolCommand,
   lastAgentWorkMs,
+  listRouteSnapshots,
   listSnapshots,
   listTaskSnapshotsView,
   parseSnapshotIncludeDone,
   parseSnapshotListQuery,
+  readRouteSnapshot,
   readSnapshot,
   snapshotAgeSeconds,
   snapshotRequestMessage,
@@ -48,7 +50,17 @@ import { taskSnapshotDir } from "../../src/task-data.js";
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof snapshotFs>();
-  return { ...actual, readFile: vi.fn(actual.readFile) };
+  return {
+    ...actual,
+    lstat: vi.fn(actual.lstat),
+    open: vi.fn(actual.open),
+    readFile: vi.fn(actual.readFile),
+  };
+});
+
+vi.mock("node:timers/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:timers/promises")>();
+  return { ...actual, setImmediate: vi.fn(actual.setImmediate) };
 });
 
 const session: SessionRecord = {
@@ -241,7 +253,7 @@ describe("snapshot store", () => {
       for (const content of ["old", "new"]) {
         writeSnapshot(dir, marked, { content, final: false }, context());
       }
-      const oldest = readSnapshot(dir, marked, 1, "live", "route");
+      const oldest = await readRouteSnapshot(dir, marked, 1, "live");
       if (!oldest) throw new Error("missing oldest snapshot");
       const oldestPath = join(taskSnapshotDir(dir, owner), "1.json");
       await writeFile(oldestPath, JSON.stringify({ ...oldest, at: "2000-01-01T00:00:00.000Z" }));
@@ -251,14 +263,87 @@ describe("snapshot store", () => {
       });
       await writeFile(oldestPath, "{not json");
       expect(
-        listSnapshots(dir, marked, "live", { order: "desc", limit: 1 }, "route"),
+        await listRouteSnapshots(dir, marked, "live", { order: "desc", limit: 1 }),
       ).toMatchObject([{ version: 2, taskId: owner.taskId }]);
-      expect(() =>
-        listSnapshots(dir, marked, "live", { order: "desc", before: 2, limit: 1 }, "route"),
-      ).toThrow(SnapshotCorruptError);
+      await expect(
+        listRouteSnapshots(dir, marked, "live", { order: "desc", before: 2, limit: 1 }),
+      ).rejects.toBeInstanceOf(SnapshotCorruptError);
       await expect(
         Promise.resolve().then(() => listTaskSnapshotsView(dir, owner, [], 1)),
       ).rejects.toBeInstanceOf(SnapshotCorruptError);
+    });
+
+    it("5068287168 hides interrupted writes, reserves versions and accepts archived witnesses", async () => {
+      const dir = await dataDir();
+      const owner = { project: session.project, taskId: "1" };
+      const marked = { ...session, taskId: owner.taskId, taskDataVersion: 1 } as const;
+      const final = { content: "final", final: true };
+      const live = snapshotDirAt(dir, marked, "live");
+      const canonical = taskSnapshotDir(dir, owner);
+      writeSnapshot(dir, marked, final, context());
+      // State after a crash between links, followed by an unrelated same-name file.
+      await rm(join(live, "1.json"));
+      await copyFile(join(canonical, "1.json"), join(live, "1.json"));
+      expect(await readRouteSnapshot(dir, marked, 1, "live")).toBeUndefined();
+      expect(await listTaskSnapshotsView(dir, owner, [], 1)).toEqual({
+        snapshots: [],
+        truncated: false,
+      });
+      await rm(join(live, "1.json"));
+      await symlink(join(canonical, "1.json"), join(live, "1.json"));
+      expect(await readRouteSnapshot(dir, marked, 1, "live")).toBeUndefined();
+      await rm(join(live, "1.json"));
+      expect(snapshotGateBlock(dir, marked, "rev-1", "final")).toBe(true);
+
+      expect(writeSnapshot(dir, marked, final, context()).version).toBe(2);
+      expect(snapshotGateBlock(dir, marked, "rev-1", "final")).toBe(false);
+      const archive = snapshotDirAt(dir, marked, "archived");
+      await mkdir(join(archive, ".."), { recursive: true });
+      await rename(live, archive);
+      await mkdir(live, { recursive: true });
+      expect(await readRouteSnapshot(dir, marked, "latest", "archived")).toMatchObject({
+        version: 2,
+      });
+      expect(await listTaskSnapshotsView(dir, owner, [], 1)).toMatchObject({
+        snapshots: [{ version: 2 }],
+        truncated: false,
+      });
+      await writeFile(join(canonical, "1.json"), "{invalid orphan");
+      await expect(listTaskSnapshotsView(dir, owner, [], 1)).rejects.toBeInstanceOf(
+        SnapshotCorruptError,
+      );
+    });
+
+    it("reads only through the first published page after a long incomplete run", async () => {
+      const dir = await dataDir();
+      const owner = { project: session.project, taskId: "1" };
+      const marked = { ...session, taskId: owner.taskId, taskDataVersion: 1 } as const;
+      const unpublished = 32;
+      for (let version = 1; version <= unpublished + 2; version += 1) {
+        writeSnapshot(dir, marked, { content: "body", final: false }, context());
+        if (version > 2) await rm(join(snapshotDirAt(dir, marked, "live"), `${version}.json`));
+      }
+      const open = vi.mocked(snapshotFs.open);
+      open.mockClear();
+      const timers =
+        await vi.importActual<typeof import("node:timers/promises")>("node:timers/promises");
+      const yields: number[] = [];
+      const yieldToLoop = vi.mocked(setImmediate).mockImplementation((value, options) => {
+        yields.push(open.mock.calls.length);
+        return timers.setImmediate(value, options);
+      });
+      try {
+        expect(
+          await listRouteSnapshots(dir, marked, "live", { order: "desc", limit: 1 }),
+        ).toMatchObject([{ version: 2 }]);
+        expect(yields).toEqual([16, 32]);
+        expect(open).toHaveBeenCalledTimes(unpublished + 1);
+        expect(open.mock.calls.map(([path]) => path)).not.toContain(
+          join(taskSnapshotDir(dir, owner), "1.json"),
+        );
+      } finally {
+        yieldToLoop.mockReset();
+      }
     });
 
     it("yields during cold task history scans and bounds in-flight payload reads across requests", async () => {
@@ -271,40 +356,71 @@ describe("snapshot store", () => {
         writeSnapshot(dir, marked, { content: "x".repeat(32768), final: false }, context());
       }
 
-      const realRead = (await vi.importActual<typeof snapshotFs>("node:fs/promises")).readFile;
+      const real = await vi.importActual<typeof snapshotFs>("node:fs/promises");
+      const releaseProbes = Promise.withResolvers<void>();
+      let waiting = 0;
+      const lstat = vi
+        .mocked(snapshotFs.lstat)
+        .mockClear()
+        .mockImplementation(async (...args) => {
+          if (waiting < 4) {
+            waiting += 1;
+            await releaseProbes.promise;
+          }
+          return real.lstat(...args);
+        });
       let active = 0;
       let peak = 0;
       let completed = 0;
-      const read = vi.mocked(snapshotFs.readFile).mockImplementation(async (...args) => {
-        active += 1;
-        peak = Math.max(peak, active);
-        try {
-          await setImmediate();
-          return await realRead(...args);
-        } finally {
-          active -= 1;
-        }
-      });
-
-      try {
-        const scans = Array.from({ length: requests }, async () => {
-          const page = await listTaskSnapshotsView(dir, owner, [], 1);
-          completed += 1;
-          return page;
+      const files: Awaited<ReturnType<typeof real.open>>[] = [];
+      const open = vi
+        .mocked(snapshotFs.open)
+        .mockClear()
+        .mockImplementation(async (...args) => {
+          active += 1;
+          peak = Math.max(peak, active);
+          const file = await real.open(...args);
+          vi.spyOn(file, "readFile");
+          files.push(file);
+          const close = file.close.bind(file);
+          vi.spyOn(file, "close").mockImplementation(async () => {
+            try {
+              await close();
+            } finally {
+              active -= 1;
+            }
+          });
+          return file;
         });
-        await setImmediate();
-        const completedBeforeYield = completed;
+
+      const scans = Array.from({ length: requests }, async () => {
+        const page = await listTaskSnapshotsView(dir, owner, [], 1);
+        completed += 1;
+        return page;
+      });
+      try {
+        await vi.waitFor(() => expect(waiting).toBe(4));
+        expect(open).toHaveBeenCalledTimes(4);
+        expect(lstat).toHaveBeenCalledTimes(4);
+        expect(files).toHaveLength(4);
+        for (const file of files) expect(file.readFile).toHaveBeenCalledTimes(1);
+        expect(active).toBe(4);
+        expect(completed).toBe(0);
+        releaseProbes.resolve();
         const pages = await Promise.all(scans);
-        expect(completedBeforeYield).toBe(0);
         expect(peak).toBe(4);
-        expect(read).toHaveBeenCalledTimes(versions * requests);
+        expect(open).toHaveBeenCalledTimes(versions * requests);
+        expect(active).toBe(0);
         for (const page of pages) {
           expect(page.snapshots).toHaveLength(1);
           expect(page.snapshots[0]).not.toHaveProperty("content");
           expect(page.truncated).toBe(true);
         }
       } finally {
-        read.mockReset();
+        releaseProbes.resolve();
+        await Promise.allSettled(scans);
+        lstat.mockReset();
+        open.mockReset();
       }
     });
 

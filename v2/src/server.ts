@@ -2846,7 +2846,7 @@ export async function startServer(
         sendJson(
           response,
           200,
-          service.readSnapshots(
+          await service.readSnapshots(
             decodeURIComponent(snapshotsSessionId),
             parseSnapshotListQuery(url.searchParams),
           ),

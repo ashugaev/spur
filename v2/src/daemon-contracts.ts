@@ -1568,7 +1568,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
         { pathParams: { sessionId: "example-sessionId" }, query: { order: "desc", limit: "5" } },
       ],
       response:
-        "WorkSnapshotMeta[]; content omitted; invalid query 400. A session with taskDataVersion 1 lists every snapshot of its task, any author.",
+        "WorkSnapshotMeta[]; content omitted; invalid query 400. A session with taskDataVersion 1 lists published snapshots of its task, any author.",
       source: "v2/src/snapshots.ts",
     },
   ),
@@ -1604,7 +1604,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
       query: [field("includeDone", "string", "1 adds the completed ToDo items as done.", false)],
       examples: [{ pathParams: { sessionId: "example-sessionId", version: "latest" } }],
       response:
-        "WorkSnapshotRead: WorkSnapshot with content plus freshness {ageSeconds,activitySince,commitsSince,stale}; 404 when none exists.",
+        "WorkSnapshotRead: WorkSnapshot with content plus freshness {ageSeconds,activitySince,commitsSince,stale}; 404 when no published snapshot matches.",
       source: "v2/src/snapshots.ts",
     },
   ),
@@ -1801,12 +1801,12 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "list_task_snapshots",
     "GET",
     "/tasks/{project}/{taskId}/snapshots",
-    "List the task's snapshots, newest first: its own plus read-only entries of sessions from before tasks owned data.",
+    "List published task snapshots and read-only snapshots of older sessions, newest first.",
     {
       query: [field("limit", "integer 1..100", "Entries to return.", false, 50)],
       examples: [{ pathParams: { project: "api", taskId: "12" }, query: { limit: "20" } }],
       response:
-        '{snapshots:(WorkSnapshotMeta & {source:"task"|"session"})[],truncated:boolean}; content omitted, read it through the entry\'s session; invalid query 400; unknown project or task 404.',
+        '{snapshots:(WorkSnapshotMeta & {source:"task"|"session"})[],truncated:boolean}; content omitted, read it through the entry\'s session; invalid query 400; unknown project or task 404; corrupt canonical snapshot 500.',
       source: "v2/src/snapshots.ts",
     },
   ),
