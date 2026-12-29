@@ -45,12 +45,18 @@ import { hasRecentSessionUserAction } from "../user-action-log.js";
 import {
   GitHubReviewBatchError,
   hasTerminalSignal,
+  isLaneVerdictKey,
   stageGitHubSignalsBatch,
 } from "../review-providers/github.js";
 import { reviewSignalChanged } from "../review-providers/shared.js";
 import { readPrAlertOwnership, resolveWorkspaceState } from "../workspace-store.js";
 import { workspaceIdOf } from "../session-desk.js";
-import { allowsPrAlertIdentity, isPrAlertEvent, PR_ALERT_KINDS } from "../pr-alert-owner.js";
+import {
+  allowsLaneVerdict,
+  allowsPrAlertIdentity,
+  isPrAlertEvent,
+  PR_ALERT_KINDS,
+} from "../pr-alert-owner.js";
 import { emitWorkItemBacklog } from "./work-item-backlog.js";
 
 export {
@@ -815,6 +821,10 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
           const observedRollbackId = rollbackId ?? priorSnapshot?.ownerRollbackId;
           if (!alertReady) {
             for (const kind of PR_ALERT_KINDS) next.delete(kind);
+          }
+          const verdictKeys = [...next.keys()].filter(isLaneVerdictKey);
+          if (verdictKeys.length > 0 && !allowsLaneVerdict(deps.dataDir, session, collected.data)) {
+            for (const key of verdictKeys) next.delete(key);
           }
           const firstCi = next.get("ci_failed");
           if (
