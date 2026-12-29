@@ -204,7 +204,14 @@ export function buildIsolatedProjectConfig(
     }),
   );
 
-  return stringifyYaml({ ...parsed, projects: nextProjects });
+  const { telegram: _telegram, ...isolated } = parsed;
+  return stringifyYaml({
+    ...isolated,
+    projects: nextProjects,
+    ...(options?.telegram
+      ? { telegram: { defaultSource: { projectId: options.project, sourceId: "tg-dev" } } }
+      : {}),
+  });
 }
 
 export function writeIsolatedProjectConfig(args: {

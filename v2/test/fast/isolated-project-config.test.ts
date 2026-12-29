@@ -32,6 +32,16 @@ afterEach(() => {
 });
 
 describe("isolated project config", () => {
+  it("discards an inherited Telegram default with stripped production sources", () => {
+    const root = mkdtempSync(join(tmpdir(), "spur-isolated-default-"));
+    cleanupPaths.push(root);
+    const output = buildIsolatedProjectConfig(
+      `telegram: {defaultSource: {projectId: operator, sourceId: prod}}\nprojects: {test: {path: ${root}}}`,
+      root,
+    );
+    expect(parseConfigText(join(root, "isolated.yaml"), output).telegram).toBeUndefined();
+    expect(output).not.toContain("operator");
+  });
   it("skips env resolution for unknown selection and rejects invalid declared Telegram paths", () => {
     const repoDir = createRepo("spur-isolated-project-boundary-");
     cleanupPaths.push(repoDir);

@@ -36,6 +36,37 @@ const initialSpurConfig = process.env["SPUR_CONFIG"];
 const WORKTREE_PATH_SHELL_TOKEN = "$" + "{worktreePathShell}";
 const WORKTREE_PATH_URL_TOKEN = "$" + "{worktreePathUrl}";
 
+describe("instance Telegram default reference", () => {
+  it("parses a registered-only reference before project registry loading", async () => {
+    const root = await createTempDir("spur-telegram-default-config-");
+    tempDirs.push(root);
+    const config = parseConfigText(
+      join(root, "telegram-default.yaml"),
+      "telegram: {defaultSource: {projectId: registered, sourceId: bot}}\n",
+    );
+    expect(config.telegram?.defaultSource).toEqual({ projectId: "registered", sourceId: "bot" });
+    expect(config.projects.registered).toBeUndefined();
+    const local = parseConfigText(
+      join(root, "project.yaml"),
+      `telegram: {defaultSource: {projectId: foreign, sourceId: other}}\nprojects: {local: {path: ${root}}}`,
+      config,
+    );
+    expect(local.telegram).toEqual(config.telegram);
+  });
+
+  it.each([
+    "{defaultSource: null}",
+    "{defaultSource: {projectId: registered}}",
+    "{defaultSource: {projectId: '', sourceId: bot}}",
+    "{defaultSource: {projectId: registered, sourceId: bot, chatId: -1001}}",
+    "{token: secret}",
+  ])("rejects malformed default syntax %s", (value) => {
+    expect(() => parseConfigText("/tmp/telegram-default.yaml", `telegram: ${value}`)).toThrow(
+      "telegram",
+    );
+  });
+});
+
 describe("cron source enabled state", () => {
   const read = (field: string) =>
     parseConfigText(
@@ -246,6 +277,7 @@ async function createConfigSearchMissDir(): Promise<string> {
 }
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
   process.chdir(initialCwd);
   if (initialSpurConfig === undefined) {
@@ -1853,9 +1885,8 @@ projects:
         token: token-123
         allowedUsers: "\${TG_USERS_ABSENT}"
 `);
-    expect(() => loadConfig(missing)).toThrow(
-      "projects.backend.sources.telegram.allowedUsers could not be resolved from the environment",
-    );
+    vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    expect(loadConfig(missing).projects["backend"]?.sources["telegram"]).toBeUndefined();
   });
 
   it("parses a telegram outbound chatId and requires it to be allowed", async () => {
@@ -1919,9 +1950,8 @@ projects:
         allowedUsers: [123]
         chatId: "\${TELEGRAM_CHAT_ID_ABSENT}"
 `);
-    expect(() => loadConfig(missingEnv)).toThrow(
-      "projects.backend.sources.telegram.chatId could not be resolved from the environment",
-    );
+    vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    expect(loadConfig(missingEnv).projects["backend"]?.sources["telegram"]).toBeUndefined();
 
     const emptyEnv = await writeConfig(`
 projects:
@@ -1936,9 +1966,7 @@ projects:
 `);
     await writeProjectEnv(emptyEnv, 'TELEGRAM_CHAT_ID=""\n');
     // An empty value never resolves to chat 0.
-    expect(() => loadConfig(emptyEnv)).toThrow(
-      "projects.backend.sources.telegram.chatId could not be resolved from the environment",
-    );
+    expect(loadConfig(emptyEnv).projects["backend"]?.sources["telegram"]).toBeUndefined();
 
     const hex = await writeConfig(`
 projects:
@@ -4138,6 +4166,116 @@ projects:
     );
   });
 
+  describe("telegram source with unresolved env", () => {
+    const disabledSource = (extra: string): string => `
+projects:
+  backend:
+    path: $REPO_PATH
+    sources:
+      telegram:
+        type: telegram
+        token: "\${TG_TOKEN_ABSENT}"
+${extra}
+`;
+
+    it("rejects a trigger on an undeclared source next to a disabled one", async () => {
+      vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+      const configPath = await writeConfig(
+        disabledSource(`        allowedUsers: [123]
+    triggers:
+      typo:
+        source: tg-typo
+        event: telegram:message
+        send:
+          interrupt: false`),
+      );
+
+      expect(() => loadConfig(configPath)).toThrow(
+        'projects.backend.triggers.typo.source references unknown source "tg-typo"',
+      );
+    });
+
+    it("skips allowedTriggers entries that point at skipped triggers", async () => {
+      vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+      const configPath = await writeConfig(`
+projects:
+  backend:
+    path: $REPO_PATH
+    sources:
+      telegram:
+        type: telegram
+        token: "\${TG_TOKEN_ABSENT}"
+        allowedUsers: [123]
+      pr-watch:
+        type: github
+        query: "is:open is:pr"
+    triggers:
+      tg-message:
+        source: telegram
+        event: telegram:message
+        send:
+          interrupt: false
+      review:
+        source: pr-watch
+        event: github:work_item.new
+        spawn:
+          prompt: "Review only."
+          allowedTriggers: ["tg-message"]
+`);
+
+      const project = loadConfig(configPath).projects["backend"];
+      expect(project?.triggers["tg-message"]).toBeUndefined();
+      expect(project?.triggers["review"]).toBeDefined();
+    });
+
+    it("still rejects literal telegram errors when the token is unresolved", async () => {
+      vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+      const noUsers = await writeConfig(disabledSource("        allowedChats: [123]"));
+      expect(() => loadConfig(noUsers)).toThrow(
+        "projects.backend.sources.telegram must define allowedUsers",
+      );
+
+      const badAutoSpawn = await writeConfig(
+        disabledSource(`        allowedUsers: [123]
+        autoSpawn:
+          enabled: "yes"`),
+      );
+      expect(() => loadConfig(badAutoSpawn)).toThrow("projects.backend.sources.telegram.autoSpawn");
+
+      const badRunOnStart = await writeConfig(
+        disabledSource(`        allowedUsers: [123]
+        runOnStart: "yes"`),
+      );
+      expect(() => loadConfig(badRunOnStart)).toThrow(
+        "projects.backend.sources.telegram.runOnStart",
+      );
+    });
+
+    it("never carries env values in the disable warning", async () => {
+      const write = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+      vi.stubEnv("TG_TOK", "123:secret-tok");
+      vi.stubEnv("TG_CHAT_ABSENT", undefined);
+      const configPath = await writeConfig(`
+projects:
+  backend:
+    path: $REPO_PATH
+    sources:
+      telegram:
+        type: telegram
+        token: "\${TG_TOK}"
+        allowedUsers: [123]
+        chatId: "\${TG_CHAT_ABSENT}"
+`);
+
+      expect(loadConfig(configPath).projects["backend"]?.sources["telegram"]).toBeUndefined();
+      expect(write).toHaveBeenCalledTimes(1);
+      const text = String(write.mock.calls[0]?.[0]);
+      expect(text).toContain("sources.telegram disabled");
+      expect(text).toContain(".chatId");
+      expect(text).not.toContain("secret-tok");
+    });
+  });
+
   it("rejects removed GitHub event names during config validation", async () => {
     const configPath = await writeConfig(`
 projects:
@@ -4216,11 +4354,45 @@ projects:
     });
   });
 
-  it("keeps the root sp project free of a review fleet", async () => {
+  const stubRootTelegramEnv = (): void => {
     vi.stubEnv("TELEGRAM_BOT_TOKEN", "test-token");
     vi.stubEnv("TELEGRAM_CHAT_ID", "-1001");
     vi.stubEnv("TELEGRAM_ALLOWED_USERS", "123");
     vi.stubEnv("TELEGRAM_ALLOWED_CHATS", "-1001,123");
+    vi.stubEnv("TELEGRAM_PROD_BOT_TOKEN", "test-prod-token");
+    vi.stubEnv("TELEGRAM_PROD_CHAT_ID", "-1002");
+    vi.stubEnv("TELEGRAM_PROD_ALLOWED_USERS", "123");
+    vi.stubEnv("TELEGRAM_PROD_ALLOWED_CHATS", "-1002,123");
+  };
+
+  it("loads root spur.yaml without TELEGRAM_PROD_* env", async () => {
+    vi.stubEnv("TELEGRAM_BOT_TOKEN", "test-token");
+    vi.stubEnv("TELEGRAM_CHAT_ID", "-1001");
+    vi.stubEnv("TELEGRAM_ALLOWED_USERS", "123");
+    vi.stubEnv("TELEGRAM_ALLOWED_CHATS", "-1001,123");
+    for (const name of [
+      "TELEGRAM_PROD_BOT_TOKEN",
+      "TELEGRAM_PROD_CHAT_ID",
+      "TELEGRAM_PROD_ALLOWED_USERS",
+      "TELEGRAM_PROD_ALLOWED_CHATS",
+    ]) {
+      vi.stubEnv(name, undefined);
+    }
+    vi.stubEnv("HOME", await createTempDir("spur-fast-config-home-"));
+    const write = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+
+    const project = loadConfig(join(initialCwd, "..", "spur.yaml")).projects["sp"];
+
+    expect(project?.sources["tg"]).toBeDefined();
+    expect(project?.sources["tg-prod"]).toBeUndefined();
+    expect(project?.triggers["tg-message"]).toBeDefined();
+    expect(project?.triggers["tg-prod-message"]).toBeUndefined();
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(String(write.mock.calls[0]?.[0])).toContain("projects.sp.sources.tg-prod disabled");
+  });
+
+  it("keeps the root sp project free of a review fleet", async () => {
+    stubRootTelegramEnv();
     const config = loadConfig(join(initialCwd, "..", "spur.yaml"));
 
     expect(config.projects["sp"]?.sources["gh"]?.type).toBe("github");
@@ -4234,10 +4406,7 @@ projects:
   });
 
   it("parses the root PR-merged send trigger", async () => {
-    vi.stubEnv("TELEGRAM_BOT_TOKEN", "test-token");
-    vi.stubEnv("TELEGRAM_CHAT_ID", "-1001");
-    vi.stubEnv("TELEGRAM_ALLOWED_USERS", "123");
-    vi.stubEnv("TELEGRAM_ALLOWED_CHATS", "-1001,123");
+    stubRootTelegramEnv();
     const config = loadConfig(join(initialCwd, "..", "spur.yaml"));
     const trigger = config.projects["sp"]?.triggers["gh-merged"];
     if (!trigger || !("send" in trigger)) {
@@ -4252,23 +4421,18 @@ projects:
   });
 
   it("sets launch defaults for the sp project", async () => {
-    vi.stubEnv("TELEGRAM_BOT_TOKEN", "test-token");
-    vi.stubEnv("TELEGRAM_CHAT_ID", "-1001");
-    vi.stubEnv("TELEGRAM_ALLOWED_USERS", "123");
-    vi.stubEnv("TELEGRAM_ALLOWED_CHATS", "-1001,123");
+    stubRootTelegramEnv();
     const config = loadConfig(join(initialCwd, "..", "spur.yaml"));
 
     expect(config.projects["sp"]?.reasoningEffort).toEqual({ claude: "medium", codex: "medium" });
+    expect(config.projects["sp"]?.defaultModels?.claude).toBe("opus");
     expect(config.projects["sp"]?.defaultModels?.codex).toBe("gpt-6.2-sol");
     expect(config.projects["sp"]?.defaultModels?.cursor).toBe("auto");
     expect(config.projects["sp"]?.codexArgs).toEqual(["-c", 'service_tier="default"']);
   });
 
   it("sets manager as the default mode for the sp project and drops spawn.steps", async () => {
-    vi.stubEnv("TELEGRAM_BOT_TOKEN", "test-token");
-    vi.stubEnv("TELEGRAM_CHAT_ID", "-1001");
-    vi.stubEnv("TELEGRAM_ALLOWED_USERS", "123");
-    vi.stubEnv("TELEGRAM_ALLOWED_CHATS", "-1001,123");
+    stubRootTelegramEnv();
     const config = loadConfig(join(initialCwd, "..", "spur.yaml"));
 
     expect(config.projects["sp"]?.modes?.["manager"]?.default).toBe(true);
@@ -6803,11 +6967,11 @@ projects:
   backend:
     path: $REPO_PATH
     sources:
-      telegram:
-        type: telegram
-        token: "\${SESSION_SCOPED_ABSENT_TOKEN}"
-        chatId: 1
-        allowedUsers: [1]
+      sentry-issues:
+        type: sentry
+        authToken: "\${SESSION_SCOPED_ABSENT_TOKEN}"
+        org: acme
+        project: web
     sidecars:
       ui:
         command: run-ui
