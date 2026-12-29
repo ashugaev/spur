@@ -4210,6 +4210,14 @@ projects:
           enabled: "yes"`),
       );
       expect(() => loadConfig(badAutoSpawn)).toThrow("projects.backend.sources.telegram.autoSpawn");
+
+      const badRunOnStart = await writeConfig(
+        disabledSource(`        allowedUsers: [123]
+        runOnStart: "yes"`),
+      );
+      expect(() => loadConfig(badRunOnStart)).toThrow(
+        "projects.backend.sources.telegram.runOnStart",
+      );
     });
 
     it("never carries env values in the disable warning", async () => {

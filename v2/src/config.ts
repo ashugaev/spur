@@ -1217,6 +1217,7 @@ function parseTelegramSource(
     throw new Error(`${label} must define allowedUsers`);
   }
   const autoSpawn = parseTelegramAutoSpawn(raw["autoSpawn"], label);
+  const runOnStart = asOptionalBoolean(raw["runOnStart"], `${label}.runOnStart`) ?? false;
   if (token === undefined || missing.length > 0) {
     throw new TelegramEnvUnresolvedError(
       `${label} disabled: ${missing.join(", ")} could not be resolved from the environment`,
@@ -1224,7 +1225,7 @@ function parseTelegramSource(
   }
   return {
     type: "telegram",
-    runOnStart: asOptionalBoolean(raw["runOnStart"], `${label}.runOnStart`) ?? false,
+    runOnStart,
     token,
     ...(allowedUsers !== undefined ? { allowedUsers } : {}),
     ...(allowedChats !== undefined ? { allowedChats } : {}),
