@@ -1,0 +1,188 @@
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type * as EventSources from "../../src/event-sources/index.js";
+import { startServer } from "../../src/server.js";
+import type { CronJobEditDraft, CronJobsResponse } from "../../src/types.js";
+import { cleanupTrackedTempDirs, createTempDir, findFreePort } from "../helpers/common.js";
+
+// While armed, the next sources stop() runs the real stop and then hangs until release(): the
+// cron-edit reload that owns the reload gate stays in its teardown.
+const teardownBlock = vi.hoisted(() => {
+  const state = {
+    armed: false,
+    entered: Promise.resolve(),
+    hold: Promise.resolve(),
+    markEntered: () => {},
+    release: () => {},
+  };
+  return {
+    arm(): void {
+      state.armed = true;
+      state.entered = new Promise<void>((resolve) => {
+        state.markEntered = resolve;
+      });
+      state.hold = new Promise<void>((resolve) => {
+        state.release = resolve;
+      });
+    },
+    get entered(): Promise<void> {
+      return state.entered;
+    },
+    release(): void {
+      state.armed = false;
+      state.release();
+    },
+    stop(realStop: () => void | Promise<void>): Promise<void> {
+      if (!state.armed) return Promise.resolve(realStop());
+      state.armed = false;
+      state.markEntered();
+      return Promise.resolve(realStop()).then(() => state.hold);
+    },
+  };
+});
+
+vi.mock("../../src/event-sources/index.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof EventSources>();
+  return {
+    ...actual,
+    startConfiguredSources: async (
+      ...args: Parameters<typeof actual.startConfiguredSources>
+    ): ReturnType<typeof actual.startConfiguredSources> => {
+      const controller = await actual.startConfiguredSources(...args);
+      return { ...controller, stop: () => teardownBlock.stop(controller.stop) };
+    },
+  };
+});
+
+afterEach(async () => {
+  teardownBlock.release();
+  await cleanupTrackedTempDirs();
+});
+
+function yaml(port: number, root: string, extraTrigger: boolean): string {
+  return [
+    "server:",
+    "  host: 127.0.0.1",
+    `  port: ${port}`,
+    `dataDir: ${join(root, "data")}`,
+    `worktreeDir: ${join(root, "worktrees")}`,
+    "projects:",
+    "  demo:",
+    `    path: ${join(root, "repo")}`,
+    "    sources:",
+    "      nightly: {type: cron, schedule: '0 3 * * *', runOnStart: false}",
+    "    triggers:",
+    "      audit:",
+    "        source: nightly",
+    "        event: cron:tick",
+    "        spawn:",
+    "          prompt: audit sessions",
+    ...(extraTrigger
+      ? [
+          "      extra:",
+          "        source: nightly",
+          "        event: cron:tick",
+          "        spawn:",
+          "          prompt: extra sessions",
+        ]
+      : []),
+  ].join("\n");
+}
+
+async function boot() {
+  const root = await createTempDir("spur-config-follow-");
+  await mkdir(join(root, "repo"), { recursive: true });
+  await mkdir(join(root, "data"), { recursive: true });
+  const port = await findFreePort();
+  const configPath = join(root, "spur.yaml");
+  await writeFile(configPath, yaml(port, root, false), "utf8");
+  const server = await startServer(configPath, { info: () => undefined, warn: () => undefined });
+  return { root, port, configPath, dataDir: join(root, "data"), server };
+}
+
+async function triggerIds(port: number): Promise<string[]> {
+  const response = await fetch(`http://127.0.0.1:${port}/projects/cron?project=demo`);
+  const body = (await response.json()) as CronJobsResponse;
+  return body.projects[0]!.sources[0]!.triggers.map((trigger) => trigger.triggerId).sort();
+}
+
+async function reloadMessages(dataDir: string): Promise<string[]> {
+  const text = await readFile(join(dataDir, "events.jsonl"), "utf8");
+  return text
+    .split("\n")
+    .filter((line) => line.includes('"daemon.registry.reloaded"'))
+    .map((line) => (JSON.parse(line) as { message: string }).message)
+    .filter((message) => message.includes("fast-forward"));
+}
+
+async function until(check: () => Promise<boolean>): Promise<void> {
+  const deadline = Date.now() + 10_000;
+  while (!(await check())) {
+    if (Date.now() > deadline) throw new Error("condition not met");
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
+
+describe("registered spur.yaml changed by a fast-forward", () => {
+  it("reloads the registry once and ignores an unchanged file", async () => {
+    const { root, port, configPath, dataDir, server } = await boot();
+    try {
+      expect(await triggerIds(port)).toEqual(["audit"]);
+      await writeFile(configPath, yaml(port, root, true), "utf8");
+      server.projectConfigChanges.emit({ projectId: "demo", configPath });
+      await until(async () => (await reloadMessages(dataDir)).length === 1);
+      expect(await triggerIds(port)).toEqual(["audit", "extra"]);
+      expect((await reloadMessages(dataDir))[0]).toContain(
+        `after defaultBranch fast-forward changed ${configPath}`,
+      );
+
+      server.projectConfigChanges.emit({ projectId: "demo", configPath });
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(await reloadMessages(dataDir)).toHaveLength(1);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("runs no reload after stop()", async () => {
+    const { root, port, configPath, dataDir, server } = await boot();
+    await server.stop();
+    await writeFile(configPath, yaml(port, root, true), "utf8");
+    server.projectConfigChanges.emit({ projectId: "demo", configPath });
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(await reloadMessages(dataDir)).toEqual([]);
+  });
+
+  it("drops a queued reload when shutdown begins before the gate frees", async () => {
+    const { root, port, configPath, dataDir, server } = await boot();
+    let patch: Promise<Response> | undefined;
+    let stopping: Promise<void> | undefined;
+    try {
+      const url = `http://127.0.0.1:${port}/projects/cron/edit?project=demo&source=nightly&trigger=audit`;
+      const draft = (await (await fetch(url)).json()) as CronJobEditDraft;
+      teardownBlock.arm();
+      patch = fetch(url, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          revision: draft.revision,
+          schedule: draft.schedule,
+          blocks: [{ ...draft.blocks[0], prompt: "edited prompt" }],
+        }),
+      });
+      await teardownBlock.entered;
+      await writeFile(configPath, yaml(port, root, true), "utf8");
+      server.projectConfigChanges.emit({ projectId: "demo", configPath });
+      stopping = server.stop();
+      teardownBlock.release();
+      await stopping;
+      await patch.catch(() => undefined);
+      expect(await reloadMessages(dataDir)).toEqual([]);
+    } finally {
+      teardownBlock.release();
+      await stopping?.catch(() => undefined);
+      await server.stop();
+    }
+  });
+});

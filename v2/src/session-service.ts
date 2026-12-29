@@ -350,6 +350,12 @@ import {
   type ListenerSnapshot,
 } from "./port-probe.js";
 import { readProcessCwd } from "./process-tree.js";
+import {
+  followProjectConfig,
+  observeProjectCheckouts,
+  ProjectCheckoutAlerts,
+  registryPathsInCheckout,
+} from "./project-checkout.js";
 import { sendDesktopNotification } from "./desktop-notify.js";
 import {
   claimTelegramTopicDeletion,
@@ -4863,6 +4869,10 @@ export class SessionService {
   /** Sessions whose latch a user send is releasing; automatic release skips them. */
   private readonly latchReleaseOwners = new Set<string>();
   private readonly authAlerts: AuthAlerts;
+  private readonly checkoutAlerts: ProjectCheckoutAlerts;
+  /** Registered spur.yaml paths a spawn fast-forward rewrote, drained by the checkout tick. */
+  private readonly pendingConfigChanges = new Map<string, string>();
+  private projectCheckoutTickRunning = false;
   private readonly authTerminals: AuthTerminalLogins;
   private authSnapshot: { at: number; run: Promise<AuthProxyState> } | undefined;
   private authLeaseClient: AuthLease | undefined;
@@ -4965,6 +4975,8 @@ export class SessionService {
   private readonly codexMcpDialogOverrides = new Map<string, number>();
   /** Attention and answer events; sources (Telegram today) subscribe to render requests. */
   readonly attentionEvents = new EventBus<SessionAttentionEvent>();
+  /** A registered spur.yaml changed on disk during a spawn or reopen; the server reloads the registry. */
+  readonly projectConfigChanges = new EventBus<{ projectId: string; configPath: string }>();
   /** Claude menu ids already answered this daemon run: a second click is stale. */
   private readonly answeredMenus = new Set<string>();
   private readonly codexPaneLimitObservedAt = new Map<string, number>();
@@ -5526,6 +5538,7 @@ export class SessionService {
       dataDir: this.config.dataDir,
       onOpened: (entry) => logAuthFailed(this.config.dataDir, entry),
     });
+    this.checkoutAlerts = new ProjectCheckoutAlerts({ dataDir: this.config.dataDir });
     this.authTerminals = new AuthTerminalLogins({
       dataDir: this.config.dataDir,
       homeDir: homedir(),
@@ -5582,6 +5595,7 @@ export class SessionService {
     this.fullViewCacheReady = this.trackBackgroundLoop(this.warmFullViewCache());
     this.startBootErrorRepair();
     this.startDashboardCacheLoop();
+    void this.trackBackgroundLoop(this.runProjectCheckoutTick());
     this.startReaperLoop();
     this.startSessionGcLoop();
     this.startQuotaRecheckLoop();
@@ -11359,8 +11373,40 @@ export class SessionService {
       this.compactTerminalSessionLogs();
       flushEventLogCollapse(this.config.dataDir);
       void this.runAutoUpdateTick();
+      void this.trackBackgroundLoop(this.runProjectCheckoutTick());
     }, REAP_INTERVAL_MS);
     this.reaperTimer.unref();
+  }
+
+  /**
+   * Spawn and reopen fast-forward the project checkout. A registered spur.yaml whose disk content
+   * changed is queued here and emitted by the next checkout tick, never inside the spawn span.
+   */
+  private async createProjectWorktree(
+    input: Parameters<typeof createWorktree>[0],
+  ): Promise<string> {
+    return followProjectConfig(
+      await registryPathsInCheckout(input.repoPath, this.registryPaths),
+      () => createWorktree(input),
+      (configPath) => this.pendingConfigChanges.set(configPath, input.projectId),
+    );
+  }
+
+  private async runProjectCheckoutTick(): Promise<void> {
+    if (this.projectCheckoutTickRunning || this.admissionStopped) return;
+    this.projectCheckoutTickRunning = true;
+    try {
+      for (const [configPath, projectId] of [...this.pendingConfigChanges]) {
+        this.pendingConfigChanges.delete(configPath);
+        this.projectConfigChanges.emit({ projectId, configPath });
+      }
+      await this.checkoutAlerts.evaluate(
+        await observeProjectCheckouts(this.config.projects, listSessions(this.config.dataDir)),
+        new Date(),
+      );
+    } finally {
+      this.projectCheckoutTickRunning = false;
+    }
   }
 
   // Gzips each terminal (killed/completed/stopped) session's live event-log
@@ -18456,7 +18502,7 @@ export class SessionService {
             },
           });
         } else {
-          workspacePath = await createWorktree({
+          workspacePath = await this.createProjectWorktree({
             repoPath: project.path,
             worktreeBaseDir: this.config.worktreeDir,
             projectId: request.project,
@@ -20496,7 +20542,7 @@ export class SessionService {
             },
           });
         } else {
-          workspacePath = await createWorktree({
+          workspacePath = await this.createProjectWorktree({
             repoPath: project.path,
             worktreeBaseDir: this.config.worktreeDir,
             projectId: request.project,
@@ -31384,7 +31430,7 @@ export class SessionService {
       }
       let created: string;
       try {
-        created = await createWorktree({
+        created = await this.createProjectWorktree({
           repoPath: project.path,
           worktreeBaseDir: this.config.worktreeDir,
           projectId: session.project,

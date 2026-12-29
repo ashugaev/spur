@@ -1204,7 +1204,7 @@ export async function startServer(
   const reloadAutomation = async (
     preview: ReturnType<SessionService["previewConfigConnect"]>,
     requestConfigPath: string,
-    action: "connect" | "disconnect" | "reload",
+    action: "connect" | "disconnect" | "reload" | "fast-forward",
   ): Promise<void> => {
     // SessionService emits registry warnings while building the preview, so
     // diagnostics still land when no reload is needed.
@@ -1268,7 +1268,9 @@ export async function startServer(
               ? `Connected daemon project registry from ${requestConfigPath}`
               : action === "reload"
                 ? `Reloaded daemon project registry after cron edit of ${requestConfigPath}`
-                : `Disconnected daemon project registry from ${requestConfigPath}`,
+                : action === "fast-forward"
+                  ? `Reloaded daemon project registry after defaultBranch fast-forward changed ${requestConfigPath}`
+                  : `Disconnected daemon project registry from ${requestConfigPath}`,
           details: {
             configPaths: preview.registryPaths,
             projectCount: Object.keys(preview.config.projects).length,
@@ -1298,6 +1300,27 @@ export async function startServer(
       () => undefined,
     );
     return next;
+  };
+  // Reloads after a config file changed on disk; a failed reload restores the previous config.
+  const reloadChangedConfig = async (
+    configPath: string,
+    action: "reload" | "fast-forward",
+  ): Promise<boolean> => {
+    try {
+      await reloadAutomation(service.previewConfigReload(configPath), configPath, action);
+      return true;
+    } catch (error) {
+      // sources === null: rollback failed, onRollbackFailed already logged.
+      if (sources !== null) {
+        logEvent("daemon.reload.failed", {
+          level: "error",
+          message: `${action === "reload" ? "Cron edit" : "Fast-forward"} reload failed; previous config restored: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        });
+      }
+      return false;
+    }
   };
   const handleRequest = async (
     request: IncomingMessage,
@@ -1869,25 +1892,8 @@ export async function startServer(
           // interleave between the YAML write and the reload.
           const result = await withReloadGate(async () => {
             const saved = saveCronJobDraft(editorContext(), identity, body);
-            try {
-              await reloadAutomation(
-                service.previewConfigReload(saved.ownerPath),
-                saved.ownerPath,
-                "reload",
-              );
-              return { ...saved, activation: "applied" as const };
-            } catch (error) {
-              // sources === null: rollback failed, onRollbackFailed already logged.
-              if (sources !== null) {
-                logEvent("daemon.reload.failed", {
-                  level: "error",
-                  message: `Cron edit reload failed; previous config restored: ${
-                    error instanceof Error ? error.message : String(error)
-                  }`,
-                });
-              }
-              return { ...saved, activation: "failed" as const };
-            }
+            const applied = await reloadChangedConfig(saved.ownerPath, "reload");
+            return { ...saved, activation: applied ? ("applied" as const) : ("failed" as const) };
           });
           sendJson(response, 200, result);
         } catch (error) {
@@ -4038,9 +4044,13 @@ export async function startServer(
   });
 
   let shutdownPromise: Promise<void> | null = null;
+  let unsubscribeProjectConfigChanges: (() => void) | undefined;
   const shutdown = (exitProcess: boolean): Promise<void> => {
     if (shutdownPromise) return shutdownPromise;
     shutdownPromise = (async () => {
+      // No fast-forward reload starts after shutdown begins; an already running reload still
+      // races shutdown (#1749).
+      unsubscribeProjectConfigChanges?.();
       ready = false;
       logEvent("daemon.stopping", {
         level: "info",
@@ -4172,6 +4182,14 @@ export async function startServer(
       message: `Reboot restore at boot failed: ${message}`,
     });
   }
+
+  // Fire-and-forget: the emitter is a background tick and must not wait on a reload. A queued
+  // entry that reaches the gate after shutdown began does nothing.
+  unsubscribeProjectConfigChanges = service.projectConfigChanges.subscribe(({ configPath }) => {
+    void withReloadGate(() =>
+      shutdownPromise ? Promise.resolve(false) : reloadChangedConfig(configPath, "fast-forward"),
+    );
+  });
 
   return Object.assign(service, {
     async stop(): Promise<void> {
