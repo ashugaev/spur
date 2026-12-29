@@ -1311,11 +1311,17 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       let accepted = false;
       let denied = false;
       const ownerGated = isOwnerGatedBatch(batch.eventName, submission.serialize());
-      const allowDelivery = () => {
-        const current = readSession(deps.config.dataDir, submission.sessionId) ?? session;
-        const allowed =
+      const laneVerdictBatch = ownerGated && !isPrAlertEvent(batch.eventName);
+      const recipient = () => readSession(deps.config.dataDir, submission.sessionId) ?? session;
+      const isRecipient = (target: SendBatch): boolean => {
+        const current = recipient();
+        return (
           isSendTriggerAllowed(current, batch.triggerId) &&
-          allowsPrAlertBatch(deps.config.dataDir, current, submission.serialize());
+          allowsPrAlertBatch(deps.config.dataDir, current, target.serialize())
+        );
+      };
+      const allowDelivery = () => {
+        const allowed = isRecipient(submission);
         if (!allowed) denied = true;
         return allowed;
       };
@@ -1359,12 +1365,12 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
                   claimedRevision = latest.revision ?? 0;
                   refundSubmitted();
                   persistResult();
+                } else if (laneVerdictBatch && isRecipient(batch.batch)) {
+                  // Recipient again: retry whole. No refund, so the attempt budget bounds
+                  // ownership flapping.
+                  persistResult();
                 } else if (
-                  stripForeignLaneVerdicts(
-                    batch,
-                    batch.batch,
-                    readSession(deps.config.dataDir, submission.sessionId) ?? session,
-                  ) &&
+                  stripForeignLaneVerdicts(batch, batch.batch, recipient()) &&
                   !batch.batch.isEmpty()
                 ) {
                   refundSubmitted();

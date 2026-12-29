@@ -1248,6 +1248,107 @@ describe("startConfiguredTriggers", () => {
     },
   );
 
+  it.each(["rolls back once", "keeps flapping"])(
+    "retries the whole lane verdict batch when its owner %s after a denial",
+    async (flap) => {
+      const { startConfiguredTriggers } = await loadTriggersModule();
+      const { writeSession } = await import("../../src/metadata.js");
+      const { writeWorkspaceState } = await import("../../src/workspace-store.js");
+      const { DELIVERY_MAX_ATTEMPTS } = await import("../../src/types.js");
+      const dataDir = mkdtempSync(join(tmpdir(), "spur-verdict-flap-"));
+      const owner: SessionRecord = {
+        id: "api-1",
+        workspaceId: "api-1",
+        project: "api",
+        agent: "claude",
+        prompt: "owner",
+        branch: "feature/test",
+        worktree: true,
+        worktreePath: ".",
+        tmuxSession: "api-1",
+        launchCommand: "claude",
+        status: "running",
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+      writeSession(dataDir, owner);
+      const pr = { number: 42, repo: "acme/api", url: "https://github.com/acme/api/pull/42" };
+      const own = () =>
+        writeWorkspaceState(dataDir, owner.id, {
+          pr,
+          prAlertOwner: { state: "owned", sessionId: owner.id },
+        });
+      own();
+      const signals: ReviewSignal[] = [
+        { key: "comment:7", kind: "comment", text: "Human feedback here." },
+        { key: "lane-verdict:8", kind: "comment", text: "Lane verdict here." },
+      ];
+      const messages: string[] = [];
+      const deliver = vi.fn(
+        async (
+          _id: string,
+          message: string,
+          options?: {
+            allowDelivery?: () => boolean;
+            observeDelivery?: (stage: "input-started" | "accepted") => void;
+          },
+        ) => {
+          messages.push(message);
+          if (flap === "keeps flapping" || messages.length === 1) {
+            writeWorkspaceState(dataDir, owner.id, {
+              pr,
+              prAlertOwner: {
+                state: "retired",
+                successorWorkspaceId: "api-2",
+                successorSessionId: "api-2",
+              },
+            });
+            options?.allowDelivery?.();
+            own();
+            return;
+          }
+          if (options?.allowDelivery?.() ?? true) options?.observeDelivery?.("accepted");
+        },
+      );
+      const bus = new EventBus();
+      const autoPing = new AutoPingService(dataDir);
+      const controller = startConfiguredTriggers({
+        config: { ...config(), dataDir } as never,
+        bus,
+        autoPing,
+        sessionService: {
+          get: vi.fn().mockResolvedValue({
+            ...owner,
+            state: "waiting",
+            workspaceExists: true,
+            lastActivityAt: staleActivity(),
+          }),
+          deliver,
+        } as never,
+      });
+      try {
+        readGitHubSourceSnapshotMock.mockReturnValue(storedSnapshot(signals));
+        const event = githubEvent();
+        bus.emit({ ...event, data: { ...event.data, signals } });
+        for (let window = 0; window < 100; window += 1) await advanceSendWindow();
+        expect(messages).toHaveLength(flap === "keeps flapping" ? DELIVERY_MAX_ATTEMPTS : 2);
+        for (const message of messages) {
+          expect(message).toContain("Human feedback here.");
+          expect(message).toContain("Lane verdict here.");
+        }
+        const delivered = logSpurEventMock.mock.calls.filter(
+          ([, entry]) => entry.event === "trigger.send.delivered",
+        );
+        expect(delivered).toHaveLength(flap === "keeps flapping" ? 0 : 1);
+        expect(readPendingSendBatchesMock().size).toBe(0);
+      } finally {
+        await controller.stop();
+        autoPing.dispose();
+        rmSync(dataDir, { recursive: true, force: true });
+      }
+    },
+  );
+
   describe("stale teardown", () => {
     it.each(
       ["github", "service"].flatMap((source) =>
