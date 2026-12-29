@@ -1097,6 +1097,11 @@ describe("SessionService requests", () => {
         ): Promise<SessionRecord | null>;
         completeAgentMessage(...args: unknown[]): Promise<unknown>;
         recoverTypedQueuedMessage(id: string): Promise<void>;
+        settleSubmitHold(
+          session: SessionRecord,
+          state: "waiting",
+          activityAt: Date | null,
+        ): Promise<SessionRecord>;
         paneGenerationMatches(...args: unknown[]): Promise<boolean>;
         relaunchSessionInPlace(...args: unknown[]): Promise<unknown>;
         writeRecoverySession(session: SessionRecord): SessionRecord;
@@ -1406,6 +1411,60 @@ describe("SessionService requests", () => {
         f.service.dispose();
       }
     });
+
+    it.each(["retry", "dismiss", "first wake failure"] as const)(
+      "releases an expired wake without losing an ordinary failure (%s)",
+      async (action) => {
+        const f = await fixture();
+        try {
+          await f.finish();
+          const itemId = await holdReleaseWork(f.service);
+          await f.service.mutateTodo("api-1", { action: "resume", itemId }, operator);
+          const record = f.current();
+          const wake = record.queuedMessages?.todoResumeWakes?.[0];
+          if (!wake) throw new Error("Missing fixture wake");
+          const { SUBMIT_HOLD_CEILING_MS } = await loadSessionServiceModule();
+          const typedAt = new Date(Date.now() - SUBMIT_HOLD_CEILING_MS).toISOString();
+          const ordinary = { message: bundle, at: typedAt };
+          const queue = { messages: ["Follower"], awaitingPrompt: true };
+          f.store.set("api-1", {
+            ...record,
+            queuedMessages: queue,
+            queuedMessageTyped: { message: wake.message, typedAt, todoResumeWake: wake.origin },
+            submitUnconfirmedAt: typedAt,
+            ...(action === "first wake failure" ? {} : { submitFailedMessage: ordinary }),
+          });
+
+          await f.internals.settleSubmitHold(f.current(), "waiting", null);
+
+          const expired = f.current();
+          expect(expired.submitUnconfirmedAt).toBeUndefined();
+          expect(expired.queuedMessageTyped).toBeUndefined();
+          expect(expired.queuedMessages).toEqual(queue);
+          expect(expired.finalQuestionAnswers).toEqual(record.finalQuestionAnswers);
+          if (action === "first wake failure") {
+            expect(expired.submitFailedMessage).toMatchObject({
+              message: wake.message,
+              todoResumeWake: wake.origin,
+            });
+          } else {
+            expect(expired.submitFailedMessage).toEqual(ordinary);
+            expect((await f.service.get("api-1")).submitFailedMessage).toEqual(ordinary);
+            await f.service.resolveSubmitFailure("api-1", action);
+            expect(f.current().submitFailedMessage).toBeUndefined();
+            expect(f.current().queuedMessages?.messages).toEqual(
+              action === "retry" ? [bundle, "Follower"] : ["Follower"],
+            );
+            expect(f.current().finalQuestionAnswers).toEqual(
+              action === "retry" ? record.finalQuestionAnswers : undefined,
+            );
+          }
+          expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+        } finally {
+          f.service.dispose();
+        }
+      },
+    );
 
     it("rejects a replaced request without accepting the old final answer", async () => {
       const f = await fixture();
@@ -2214,7 +2273,7 @@ describe("SessionService requests", () => {
           if (!binding || !failedBinding) throw new Error("Missing fixture wakes");
           const wake = binding.message;
           const quote = wake.replace("Release package", "Quoted example");
-          const ordinary = [f.messages[0], quote, f.messages[1]];
+          let ordinary = [f.messages[0], quote, f.messages[1]];
           const coldInput = { messages: ordinary, agentSessionId: "native-a" };
           f.store.set("api-1", {
             ...record,
@@ -2237,6 +2296,11 @@ describe("SessionService requests", () => {
             f.internals.launchesInFlight.add("api-1");
           }
           const provisional = structuredClone(f.current());
+          if (kind === "cold") {
+            // The first ordinary message follows the original, protected wake.
+            await f.service.removeQueuedMessage("api-1", f.messages[0]);
+            ordinary = ordinary.slice(1);
+          }
           const send = f.service.send.bind(f.service);
           vi.spyOn(f.service, "send").mockImplementationOnce(async (...args) => {
             notifyReply();
@@ -2257,14 +2321,25 @@ describe("SessionService requests", () => {
           if (kind === "cold") {
             const authority = f.internals.coldRestoreContextAuthority.bind(f.internals);
             expect(authority(provisional, pruned, "native-a", false)).toBe("withheld");
-            expect(
-              authority(
-                provisional,
-                { ...pruned, queuedMessages: { awaitingPrompt: true, messages: [] } },
-                "native-a",
-                false,
-              ),
-            ).toBe("stale");
+            const before = provisional.queuedMessages;
+            const after = pruned.queuedMessages;
+            if (!before || !after) throw new Error("Missing restore queues");
+            const changedOrdinaryHead = {
+              ...provisional,
+              queuedMessages: { ...before, messages: [f.messages[0], wake, quote, f.messages[1]] },
+            };
+            expect(authority(changedOrdinaryHead, pruned, "native-a", false)).toBe("stale");
+            const { coldInput: _scope, ...withoutCold } = after;
+            for (const queue of [
+              { ...after, messages: [...after.messages].reverse() },
+              { ...after, messages: [...after.messages, "New prompt"] },
+              { ...after, awaitingPrompt: !after.awaitingPrompt },
+              withoutCold,
+            ]) {
+              expect(
+                authority(provisional, { ...pruned, queuedMessages: queue }, "native-a", false),
+              ).toBe("stale");
+            }
           }
 
           // The declaration still owns the reply even past the former pending expiry.
@@ -2283,10 +2358,14 @@ describe("SessionService requests", () => {
           resumeReply();
           await answer;
           const reply = `Answer to your interface approval request: ${decision}`;
+          if (kind === "cold") {
+            await f.service.removeQueuedMessage("api-1", f.messages[1]);
+            ordinary = ordinary.filter((message) => message !== f.messages[1]);
+          }
           const decided = f.current();
           expect(decided.queuedMessages?.messages).toEqual([...ordinary, reply]);
           if (kind === "cold") {
-            expect(decided.queuedMessages?.coldInput).toEqual(coldInput);
+            expect(decided.queuedMessages?.coldInput).toEqual({ ...coldInput, messages: ordinary });
             expect(
               f.internals.coldRestoreContextAuthority(provisional, decided, "native-a", false),
             ).toBe("withheld");

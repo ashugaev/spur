@@ -3714,12 +3714,16 @@ function withoutQueuedTodoResumeWakes(session: SessionRecord, message?: string):
   );
 }
 
-function matchesColdRestoreQueue(provisional: SessionRecord, latest: SessionRecord): boolean {
+function matchesColdRestoreQueue(
+  provisional: SessionRecord,
+  latest: SessionRecord,
+  allowHeadRemoval = false,
+): boolean {
   const before = queuedMessages(provisional);
   const after = queuedMessages(latest);
   if (isDeepStrictEqual(provisional.queuedMessages, latest.queuedMessages)) return true;
   return (
-    before[0] === after[0] &&
+    (allowHeadRemoval || before[0] === after[0]) &&
     after.length < before.length &&
     isDeepStrictEqual(
       latest.queuedMessages,
@@ -3729,6 +3733,16 @@ function matchesColdRestoreQueue(provisional: SessionRecord, latest: SessionReco
       ).queuedMessages,
     )
   );
+}
+
+function matchesPrunedColdRestoreConsentQueue(
+  provisional: SessionRecord,
+  latest: SessionRecord,
+): boolean {
+  const head = queuedMessages(provisional)[0];
+  // A pruned wake was the protected head. Its ordinary followers could be removed.
+  const headPruned = head !== undefined && queuedTodoResumeWake(provisional, head) !== undefined;
+  return matchesColdRestoreQueue(withoutQueuedTodoResumeWakes(provisional), latest, headPruned);
 }
 
 function hasBoundColdRestoreAnswer(provisional: SessionRecord, latest: SessionRecord): boolean {
@@ -18106,8 +18120,8 @@ export class SessionService {
     return accepted;
   }
 
-  // Never silent: the view shows the text with Retry and Dismiss. Never types
-  // or re-queues the text; only the user's Retry puts it back.
+  // Release the pane without typing or re-queuing. Keep any ordinary failed
+  // prompt available for Retry and Dismiss when a ToDo wake expires.
   private releaseUnconfirmedSubmit(
     latest: SessionRecord,
     message: string,
@@ -18126,7 +18140,7 @@ export class SessionService {
         : {}),
       submitFailedMessage:
         typed?.todoResumeWake &&
-        base.submitFailedMessage?.message === message &&
+        base.submitFailedMessage &&
         !base.submitFailedMessage.todoResumeWake
           ? base.submitFailedMessage
           : {
@@ -30860,10 +30874,7 @@ export class SessionService {
     const consentQueuePruned =
       challenge &&
       isDeepStrictEqual(latest.taskStatus, provisional.taskStatus) &&
-      isDeepStrictEqual(
-        latest.queuedMessages,
-        withoutQueuedTodoResumeWakes(provisional).queuedMessages,
-      );
+      matchesPrunedColdRestoreConsentQueue(provisional, latest);
     if (
       (!matchesColdRestoreQueue(provisional, latest) && !consentQueuePruned) ||
       latest.taskStatusRevision !== provisional.taskStatusRevision ||
@@ -30898,10 +30909,7 @@ export class SessionService {
     const beforeReply = withQueuedMessages(latest, queue.slice(0, -1));
     if (
       !matchesColdRestoreQueue(provisional, beforeReply) &&
-      !isDeepStrictEqual(
-        beforeReply.queuedMessages,
-        withoutQueuedTodoResumeWakes(provisional).queuedMessages,
-      )
+      !matchesPrunedColdRestoreConsentQueue(provisional, beforeReply)
     )
       return false;
     const consent = this.interfaceConsentForChallenge(latest, reply.consent.challenge);
