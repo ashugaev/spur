@@ -8,7 +8,7 @@ projects:
     sessionPrefix: spur
     defaultAgent: claude
     defaultModels:
-      claude: sonnet
+      claude: opus
       codex: gpt-6.2-sol
       cursor: auto
     symlinks:
@@ -80,12 +80,24 @@ projects:
       tg:
         type: telegram
         token: ${TELEGRAM_BOT_TOKEN}
-        chatId: ${TELEGRAM_CHAT_ID}
         allowedUsers: ${TELEGRAM_ALLOWED_USERS}
         allowedChats: ${TELEGRAM_ALLOWED_CHATS}
         autoSpawn:
           agent: opencode
           model: google/gemini-3.8-flash
+      tg-prod:
+        type: telegram
+        token: ${TELEGRAM_PROD_BOT_TOKEN}
+        chatId: ${TELEGRAM_PROD_CHAT_ID}
+        allowedUsers: ${TELEGRAM_PROD_ALLOWED_USERS}
+        allowedChats: ${TELEGRAM_PROD_ALLOWED_CHATS}
+        autoSpawn:
+          enabled: true
+          project: assistant
+          agent: codex
+          model: gpt-6.3-astra
+          selfDestruct:
+            enabled: false
       itest-schedule:
         type: cron
         schedule: "0 3 */3 * *"
@@ -142,8 +154,13 @@ projects:
         event: telegram:message
         send:
           interrupt: false
+      tg-prod-message:
+        source: tg-prod
+        event: telegram:message
+        send:
+          interrupt: false
       itest-run:
         source: itest-schedule
         event: cron:tick
         spawn:
-          prompt: "/clean-install-test"
+          prompt: "$clean-install-test"
