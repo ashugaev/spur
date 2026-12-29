@@ -47,6 +47,8 @@ WORKFLOW
      Reconcile later objections with an addressed reply or exact-head verification from the reviewer who raised them.
      The opener's exact-head verification can confirm an earlier unmarked worker reply.
      Keep valid dispositions on unchanged resolved histories across revision updates. Pin the current revision for writes.
+     Keep the opener's acknowledgement of a valid prior disposition without clearing later objections.
+     Replace edited dispositions or verifications with fresh evidence.
      Discussion replies leave objections pending. Resolver identity alone supplies no ordering.
      Preserve independent App review and approvals.
 

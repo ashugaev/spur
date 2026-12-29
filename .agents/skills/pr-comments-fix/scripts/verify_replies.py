@@ -58,6 +58,7 @@ if sys.argv[1:2] == ["--append-version"]:
 
 def worker_addressed(nodes, prefixes, workers, head, base, resolved, *, historical=False):
     addressed = False
+    addressed_head = None
     worker_seen = False
     legacy = True
     pending = set()
@@ -66,8 +67,9 @@ def worker_addressed(nodes, prefixes, workers, head, base, resolved, *, historic
     last_edit = timestamp(nodes[0].get("lastEditedAt"))
     for index, (prior, reply, prefix) in enumerate(zip(nodes, nodes[1:], prefixes), 1):
         body = reply["body"]
+        edited = reply.get("lastEditedAt")
         after_edits = not last_edit or timestamp(reply.get("createdAt")) > last_edit
-        last_edit = max(last_edit, timestamp(reply.get("lastEditedAt")))
+        last_edit = max(last_edit, timestamp(edited))
         last_resolved_reply = resolved and index == len(nodes) - 1
         record = MARKER.match(body)
         if body.startswith(MARKER_PREFIX):
@@ -76,7 +78,8 @@ def worker_addressed(nodes, prefixes, workers, head, base, resolved, *, historic
             worker_seen = True
             if body.startswith(MARKER_PREFIX):
                 addressed = False
-                if (record and record["kind"] == "addressed"
+                addressed_head = None
+                if (record and not edited and record["kind"] == "addressed"
                         and (historical and resolved or record.group("head", "base") == (head, base))
                         and record["root"] == root_id and record["prior"] == str(prior["databaseId"])):
                     binding = record.group("version", "scope", "digest")
@@ -85,6 +88,7 @@ def worker_addressed(nodes, prefixes, workers, head, base, resolved, *, historic
                         and binding == ("1", "body", hashlib.sha256(prior["body"].encode("utf-8")).hexdigest())
                     )
                 if addressed:
+                    addressed_head = record["head"]
                     pending.clear()
             # Preserve an already closed, marker-free thread ending in a worker reply.
             elif legacy and after_edits and (last_resolved_reply or not pending):
@@ -93,12 +97,17 @@ def worker_addressed(nodes, prefixes, workers, head, base, resolved, *, historic
             continue
         reviewer = login(reply)
         verification = VERIFICATION.fullmatch(body)
-        if worker_seen and after_edits and reviewer and verification and head.startswith(verification[1]):
-            pending.discard(reviewer)
-            if reviewer == opener:
-                addressed = True
-        else:
-            pending.add(reviewer)
+        if worker_seen and not edited and after_edits and reviewer and verification:
+            if (historical and resolved and reviewer == opener and addressed_head
+                    and addressed_head != head and addressed_head.startswith(verification[1])):
+                # Confirm the old disposition without settling later feedback.
+                continue
+            if head.startswith(verification[1]):
+                pending.discard(reviewer)
+                if reviewer == opener:
+                    addressed = True
+                continue
+        pending.add(reviewer)
     return addressed and not pending
 
 
