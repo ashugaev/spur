@@ -1126,14 +1126,18 @@ function telegramIdToken(value: string, label: string): number {
   return parsed;
 }
 
+/** A telegram source whose env references do not resolve is disabled, not a config error. */
+class TelegramEnvUnresolvedError extends Error {}
+
 function resolveTelegramEnvValue(
   raw: string,
   label: string,
   projectEnv: Record<string, string>,
-): string {
+  missing: string[],
+): string | undefined {
   const resolved = resolveEnvVars(raw, projectEnv);
   if (resolved === undefined) {
-    throw new Error(`${label} could not be resolved from the environment`);
+    missing.push(label);
   }
   return resolved;
 }
@@ -1143,11 +1147,13 @@ function parseTelegramChatId(
   raw: unknown,
   label: string,
   projectEnv: Record<string, string>,
+  missing: string[],
 ): number | undefined {
   if (typeof raw !== "string") {
     return asOptionalInteger(raw, label);
   }
-  return telegramIdToken(resolveTelegramEnvValue(raw, label, projectEnv), label);
+  const resolved = resolveTelegramEnvValue(raw, label, projectEnv, missing);
+  return resolved === undefined ? undefined : telegramIdToken(resolved, label);
 }
 
 /**
@@ -1158,11 +1164,16 @@ function parseTelegramIdList(
   raw: unknown,
   label: string,
   projectEnv: Record<string, string>,
+  missing: string[],
 ): number[] | undefined {
   if (typeof raw !== "string") {
     return asOptionalIntegerArray(raw, label);
   }
-  const ids = resolveTelegramEnvValue(raw, label, projectEnv)
+  const resolved = resolveTelegramEnvValue(raw, label, projectEnv, missing);
+  if (resolved === undefined) {
+    return undefined;
+  }
+  const ids = resolved
     .split(",")
     .map((entry) => entry.trim())
     .filter((entry) => entry.length > 0)
@@ -1181,28 +1192,36 @@ function parseTelegramSource(
 ): TelegramSourceConfig {
   const label = `projects.${projectId}.sources.${sourceId}`;
   const tokenRaw = asString(raw["token"], `${label}.token`);
+  const missing: string[] = [];
   const token = resolveEnvVars(tokenRaw, projectEnv);
   if (token === undefined) {
-    throw new Error(`${label}.token could not be resolved from the environment`);
+    missing.push(`${label}.token`);
   }
   const allowedUsers = parseTelegramIdList(
     raw["allowedUsers"],
     `${label}.allowedUsers`,
     projectEnv,
+    missing,
   );
   const allowedChats = parseTelegramIdList(
     raw["allowedChats"],
     `${label}.allowedChats`,
     projectEnv,
+    missing,
   );
-  const chatId = parseTelegramChatId(raw["chatId"], `${label}.chatId`, projectEnv);
+  const chatId = parseTelegramChatId(raw["chatId"], `${label}.chatId`, projectEnv, missing);
   if (chatId !== undefined && allowedChats !== undefined && !allowedChats.includes(chatId)) {
     throw new Error(`${label}.chatId must be listed in ${label}.allowedChats`);
   }
-  if ((allowedUsers?.length ?? 0) === 0) {
+  if ((allowedUsers?.length ?? 0) === 0 && !missing.includes(`${label}.allowedUsers`)) {
     throw new Error(`${label} must define allowedUsers`);
   }
   const autoSpawn = parseTelegramAutoSpawn(raw["autoSpawn"], label);
+  if (token === undefined || missing.length > 0) {
+    throw new TelegramEnvUnresolvedError(
+      `${label} disabled: ${missing.join(", ")} could not be resolved from the environment`,
+    );
+  }
   return {
     type: "telegram",
     runOnStart: asOptionalBoolean(raw["runOnStart"], `${label}.runOnStart`) ?? false,
@@ -1844,7 +1863,8 @@ function parseTrigger(
   triggerId: string,
   value: unknown,
   sources: Record<string, SourceConfig>,
-): TriggerConfig {
+  disabledSourceIds: ReadonlySet<string>,
+): TriggerConfig | undefined {
   if (!VALID_ID_RE.test(triggerId)) {
     throw new Error(
       `projects.${projectId}.triggers.${triggerId} is invalid: trigger ids must match ${VALID_ID_RE.source}`,
@@ -1856,6 +1876,9 @@ function parseTrigger(
   const source = asString(raw["source"], `${label}.source`);
   const event = asString(raw["event"], `${label}.event`);
 
+  if (disabledSourceIds.has(source)) {
+    return undefined;
+  }
   const sourceConfig = sources[source];
   if (!sourceConfig) {
     throw new Error(`${label}.source references unknown source "${source}"`);
@@ -2003,8 +2026,17 @@ function parseProject(configDir: string, projectId: string, value: unknown): Pro
   const modes = parseModes(projectId, raw["modes"]);
   const sourcesRaw = raw["sources"] ? asObject(raw["sources"], `${label}.sources`) : {};
   const sources: Record<string, SourceConfig> = {};
+  const disabledSourceIds = new Set<string>();
   for (const [sourceId, sourceValue] of Object.entries(sourcesRaw)) {
-    sources[sourceId] = parseSource(projectId, sourceId, sourceValue, projectEnv, path);
+    try {
+      sources[sourceId] = parseSource(projectId, sourceId, sourceValue, projectEnv, path);
+    } catch (error) {
+      if (!(error instanceof TelegramEnvUnresolvedError)) {
+        throw error;
+      }
+      disabledSourceIds.add(sourceId);
+      process.stderr.write(`Spur: ${error.message}; triggers on this source are skipped\n`);
+    }
   }
   // Every github source polls every session of the project and filters with its own
   // selfMarker, so a signing source's marker must be the one all marker sources match.
@@ -2029,9 +2061,21 @@ function parseProject(configDir: string, projectId: string, value: unknown): Pro
   }
   const triggersRaw = raw["triggers"] ? asObject(raw["triggers"], `${label}.triggers`) : {};
   const triggers: Record<string, TriggerConfig> = {};
+  const skippedTriggerIds = new Set<string>();
   for (const [triggerId, triggerValue] of Object.entries(triggersRaw)) {
-    triggers[triggerId] = parseTrigger(projectId, triggerId, triggerValue, sources);
-    const trigger = triggers[triggerId];
+    const parsedTrigger = parseTrigger(
+      projectId,
+      triggerId,
+      triggerValue,
+      sources,
+      disabledSourceIds,
+    );
+    if (parsedTrigger === undefined) {
+      skippedTriggerIds.add(triggerId);
+      continue;
+    }
+    triggers[triggerId] = parsedTrigger;
+    const trigger = parsedTrigger;
     if ("spawn" in trigger) {
       const spawnDeskGroupWorktree = trigger.spawn.blocks[0]?.overrides?.worktree ?? worktree;
       const spawnDeskGroupDefaultBranch =
@@ -2079,7 +2123,7 @@ function parseProject(configDir: string, projectId: string, value: unknown): Pro
       continue;
     }
     for (const allowedTriggerId of allowedTriggers) {
-      if (!triggers[allowedTriggerId]) {
+      if (!triggers[allowedTriggerId] && !skippedTriggerIds.has(allowedTriggerId)) {
         throw new Error(
           `projects.${projectId}.triggers.${triggerId}.spawn.allowedTriggers references unknown trigger "${allowedTriggerId}"`,
         );
