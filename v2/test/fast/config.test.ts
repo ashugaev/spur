@@ -4402,7 +4402,9 @@ projects:
     if (!approval || !("send" in approval)) throw new Error("expected gh-approved send trigger");
     expect(approval.event).toBe("github:approved");
     expect(approval.send.prompt).toContain("$pr-comments-fix");
-    expect(approval.send.prompt).toContain("caller-trusted agent-protocol.md merge authority");
+    expect(approval.send.prompt).toContain("repo agent-protocol.md MERGE AUTHORITY");
+    expect(approval.send.prompt).toContain("gh pr merge <n> --auto --squash");
+    expect(approval.send.prompt).not.toContain("caller-trusted");
   });
 
   it("parses the root PR-merged send trigger", async () => {
