@@ -29,10 +29,9 @@ if [[ ${6:-} != --discussion ]] && jq -e '.resolveOnReply' <<< "$context" >/dev/
     bash "$dir/resolve-thread.sh" "$thread" "$new_id" "$3" "$4" "$worker" || resolve_status=$?
 fi
 if [ -n "${SPUR_PROJECT:-}" ]; then
-    if [ -n "${SPUR_SESSION_TOOL_DIR:-}" ]; then
-        "$SPUR_SESSION_TOOL_DIR/spur" comment-seen record "$new_id"
-    else
-        spur comment-seen record "$new_id"
+    spur_cli="${SPUR_SESSION_TOOL_DIR:+$SPUR_SESSION_TOOL_DIR/}spur"
+    if ! "$spur_cli" comment-seen record "$new_id" >&2; then
+        printf 'Could not mark GitHub reply %s as seen in Spur.\n' "$new_id" >&2
     fi
 fi
 exit "$resolve_status"

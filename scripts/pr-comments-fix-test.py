@@ -65,9 +65,19 @@ case "$1 $2" in
 esac
 """)
         gh.chmod(0o700)
+        spur = self.directory / "spur"
+        spur.write_text("""#!/bin/bash
+[[ "$*" == "comment-seen record 2" ]] || exit 3
+echo seen >> "$WRITES"
+if [[ "$SEEN_EXIT" != 0 ]]; then
+    echo 'unknown project spur-shepherd' >&2
+fi
+exit "$SEEN_EXIT"
+""")
+        spur.chmod(0o700)
 
     def invoke(self, pages, script="verify-replies", *args, resolved_id="T1",
-               after_reply=None, readback=True, reply_root=1):
+               after_reply=None, readback=True, reply_root=1, seen_exit=None):
         self.writes.unlink(missing_ok=True)
         replied = pages if after_reply is None else after_reply
         observed = json.loads(json.dumps(replied))
@@ -81,6 +91,9 @@ esac
                    PAGES=json.dumps(pages), MUTATION=json.dumps(result), WRITES=str(self.writes),
                    REPLY=json.dumps(reply), AFTER_REPLY=json.dumps(replied),
                    AFTER_RESOLUTION=json.dumps(observed))
+        if seen_exit is not None:
+            env.update(SPUR_PROJECT="spur-shepherd", SPUR_SESSION_TOOL_DIR=str(self.directory),
+                       SEEN_EXIT=str(seen_exit))
         return subprocess.run(["bash", SCRIPTS / f"{script}.sh", *args], env=env, text=True,
                               capture_output=True, check=False)
 
@@ -136,6 +149,22 @@ esac
                              "Question about reproduction.", "--discussion")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.writes.read_text().splitlines(), ["reply"])
+
+    def test_seen_record_failure_does_not_change_the_github_result(self):
+        args = ("reply-comment", "1", "1", HEAD, BASE, "Fixed.")
+        pages = [page(HUMAN)]
+        after = [page(HUMAN, DELEGATED)]
+        result = self.invoke(pages, *args, after_reply=after, seen_exit=1)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("resolved: T1", result.stdout)
+        self.assertIn("unknown project spur-shepherd", result.stderr)
+        self.assertEqual(self.writes.read_text().splitlines(), ["reply", "mutation", "seen"])
+
+        result = self.invoke(pages, *args, after_reply=after, readback=False, seen_exit=1)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Resolution readback failed", result.stderr)
+        self.assertIn("unknown project spur-shepherd", result.stderr)
+        self.assertEqual(self.writes.read_text().splitlines(), ["reply", "mutation", "seen"])
 
     def test_wrong_reply_receipt_never_resolves_or_retries(self):
         result = self.invoke([page(HUMAN)], "reply-comment", "1", "1", HEAD, BASE, "Fixed.",
