@@ -342,6 +342,23 @@ exit "$SEEN_EXIT"
         ambiguous_ack = [page(SPUR, addressed, objection, after_objection, **same_prefix)]
         self.assertNotEqual(self.invoke(ambiguous_ack, "verify-replies", "maintainer").returncode, 0)
 
+    def test_second_reviewer_historical_verification_does_not_clear_newer_objections(self):
+        addressed = disposition(2, "maintainer", SPUR)
+        verified = comment(3, "second-reviewer", f"Verified in {HEAD}.", True)
+        advanced = dict(resolved=True, head="c" * 40, base="d" * 40)
+        unchanged = (SPUR, addressed, verified)
+        self.assertEqual(self.invoke([page(*unchanged, resolved=True)],
+                                     "verify-replies", "maintainer").returncode, 0)
+        self.assertEqual(self.invoke([page(*unchanged, **advanced)],
+                                     "verify-replies", "maintainer").returncode, 0)
+
+        for reviewer in ("reviewer", "second-reviewer", "third-reviewer"):
+            objection = comment(4, reviewer, "A later issue.")
+            old_ack = dict(verified, databaseId=5)
+            history = [page(*unchanged, objection, old_ack, **advanced)]
+            self.assertNotEqual(self.invoke(history, "verify-replies", "maintainer").returncode, 0)
+            self.assertFalse(self.writes.exists())
+
     def test_v1_marker_must_have_covered_the_whole_prefix(self):
         digest = hashlib.sha256(HUMAN["body"].encode()).hexdigest()
         marker = (f"<!-- spur-review-disposition-v1 addressed head={HEAD} base={BASE} "
@@ -386,6 +403,29 @@ exit "$SEEN_EXIT"
         fresh_worker = disposition(3, "maintainer", SPUR, edited)
         for fresh in (fresh_review, fresh_worker):
             self.assertEqual(self.invoke([page(SPUR, edited, fresh, resolved=True)],
+                                         "verify-replies", "maintainer").returncode, 0)
+
+    def test_edited_worker_reply_cannot_fall_back_to_legacy_when_marker_is_removed(self):
+        removed = dict(disposition(2, "maintainer", SPUR), body="Can you provide a reproduction?",
+                       lastEditedAt="2026-12-29T07:05:00Z")
+        marker_free = [page(SPUR, removed, resolved=True)]
+        self.assertNotEqual(self.invoke(marker_free, "verify-replies", "maintainer").returncode, 0)
+        earlier = disposition(2, "maintainer", SPUR)
+        changed = [page(SPUR, earlier, dict(removed, databaseId=3), resolved=True)]
+        self.assertNotEqual(self.invoke(changed, "verify-replies", "maintainer").returncode, 0)
+        for resolved in (False, True):
+            result = self.invoke([page(SPUR, removed, resolved=resolved)], "resolve-thread", "T1",
+                                 version(SPUR, removed), HEAD, BASE, "maintainer")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(self.writes.exists())
+
+        second = dict(comment(3, "maintainer", "Another question."), createdAt="2026-12-29T07:05:01Z")
+        evidence_missing = [page(SPUR, removed, second, resolved=True)]
+        self.assertNotEqual(self.invoke(evidence_missing, "verify-replies", "maintainer").returncode, 0)
+        fresh_review = dict(VERIFIED, databaseId=4, createdAt="2026-12-29T07:05:02Z")
+        fresh_worker = disposition(4, "maintainer", SPUR, removed, second)
+        for fresh in (fresh_review, fresh_worker):
+            self.assertEqual(self.invoke([page(SPUR, removed, second, fresh, resolved=True)],
                                          "verify-replies", "maintainer").returncode, 0)
 
     def test_addressed_reply_resolves_automatically_and_checks_readback(self):

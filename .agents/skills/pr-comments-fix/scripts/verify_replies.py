@@ -76,10 +76,16 @@ def worker_addressed(nodes, prefixes, workers, head, base, resolved, *, historic
             legacy = False
         if is_worker(reply, workers):
             worker_seen = True
+            if edited:
+                # An edit could have removed a prior disposition marker.
+                legacy = False
+                addressed = False
+                addressed_head = None
+                continue
             if body.startswith(MARKER_PREFIX):
                 addressed = False
                 addressed_head = None
-                if (record and not edited and record["kind"] == "addressed"
+                if (record and record["kind"] == "addressed"
                         and (historical and resolved or record.group("head", "base") == (head, base))
                         and record["root"] == root_id and record["prior"] == str(prior["databaseId"])):
                     binding = record.group("version", "scope", "digest")
@@ -98,7 +104,7 @@ def worker_addressed(nodes, prefixes, workers, head, base, resolved, *, historic
         reviewer = login(reply)
         verification = VERIFICATION.fullmatch(body)
         if worker_seen and not edited and after_edits and reviewer and verification:
-            if (historical and resolved and reviewer == opener and addressed_head
+            if (historical and resolved and addressed_head
                     and addressed_head != head and addressed_head.startswith(verification[1])):
                 # Confirm the old disposition without settling later feedback.
                 continue
