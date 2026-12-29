@@ -70,7 +70,7 @@ RULES
   - Run only named test files for changed modules/direct callers, plus required named checks from AGENTS.md ALWAYS-ON RULES, locally; GitHub CI owns full suites, package/repo build, typecheck, lint and e2e. Enforce for workers, reviewers and testers.
   - Require isolated-sidecar manual/browser proof only for actual runtime/UI-flow changes, limited to affected flows/providers; use static checks for prompt/docs/tooling changes.
   - Block release without required changed-flow proof and required green CI on final revision; owner alone reads CI at authorized merge gate.
-  - Reviewers/workers never inspect, query or wait for CI; owner never polls CI. Consume completion notifications.
+  - Reviewers/workers never inspect, query or wait for CI; owner never polls CI. After push, end turn per github AFTER PUSH; Spur triggers and completion notifications bring next step.
 
 CONTEXT HANDOFF
 

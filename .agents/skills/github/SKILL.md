@@ -66,7 +66,7 @@ CLOSE-OUT GATE, mandatory after any code change
   5  Prepare immutable body and feedback handoff per PR BODY and references/pr-evidence.md.
   6  Existing PR: mark draft ready, publish per references/pr-evidence.md ITERATIONS, confirm OPEN, non-draft. Include HEAD SHA in iteration comment or separate update. No PR -> CREATE OPEN PR.
   7  Problem parked out of scope during the task -> file it per ISSUE REPORTING below.
-  8  Return the PR url, plus any issue url filed at step 7.
+  8  Return the PR url, plus any issue url filed at step 7. End turn per AFTER PUSH.
 
 PR TITLE: <type>: <description>. Types incl. style, no version bump. AO_ISSUE_ID set, prefix: <ISSUE-ID>: <type>: <description>.
 
@@ -88,6 +88,13 @@ CREATE OPEN PR
 
   Publish prepared --body-file with complete --attach manifest per references/pr-evidence.md. No visible change: no attachments.
   Arm auto-merge after creation, once references/agent-protocol.md MERGE AUTHORITY conditions hold.
+
+AFTER PUSH
+
+  End turn after push. Never wait for CI inside a turn: no `--watch`, poll loop, `sleep`, or background terminal kept alive for CI.
+  Spur triggers bring next step: `github:ci_failed`, `github:changes_requested`, `github:comment`, `github:approved`, `github:merge_conflict`, `github:out_of_date`, `github:merged`.
+  Auto-merge merges once gates pass; no one watches for green.
+  Allow one-shot status read; merge gate CI check is one read on trigger.
 
 ISSUE REPORTING, for a problem outside the current request
 

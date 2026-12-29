@@ -120,7 +120,7 @@ projects:
         source: gh
         event: github:out_of_date
         send:
-          prompt: "The active PR is behind main. Merge fresh main into the branch (no rebase, no force-push). Push. Confirm CI passes."
+          prompt: "The active PR is behind main. Merge fresh main into the branch (no rebase, no force-push). Push. End turn; Spur triggers report CI."
       gh-merged:
         source: gh
         event: github:merged
