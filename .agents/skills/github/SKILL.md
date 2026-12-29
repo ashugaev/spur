@@ -91,7 +91,7 @@ CREATE OPEN PR
 
 AFTER PUSH
 
-  After push, finish remaining local gates (manager `self-verify`), then end turn. Never wait for CI inside turn: no `--watch`, poll loop, `sleep`, or background terminal kept alive for CI.
+  Finish CLOSE-OUT GATE steps 5-8 and manager `self-verify`, then end turn. Never wait for CI inside turn: no `--watch`, poll loop, `sleep`, or background terminal kept alive for CI.
   Spur triggers bring next step: `github:ci_failed`, `github:changes_requested`, `github:comment`, `github:approved`, `github:merge_conflict`, `github:out_of_date`, `github:merged`.
   Non-Board PR: auto-merge merges once gates pass.
   Board PR: worker merges per references/agent-protocol.md SP BOARD on Board handoff; required checks pending at that read: hold merge, end turn.
