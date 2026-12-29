@@ -4403,12 +4403,14 @@ projects:
     expect(approval.event).toBe("github:approved");
     expect(approval.send.prompt).toContain("$pr-comments-fix");
     expect(approval.send.prompt).toContain("agent-protocol.md MERGE AUTHORITY from PR base");
-    expect(approval.send.prompt).toContain("git show origin/<base>:.claude/skills/github/references/agent-protocol.md");
+    expect(approval.send.prompt).toContain(
+      "git show origin/<base>:.claude/skills/github/references/agent-protocol.md",
+    );
     expect(approval.send.prompt).toContain("never PR checkout");
     expect(approval.send.prompt).toContain("review H/B equal current headRefOid/baseRefOid");
     expect(approval.send.prompt).toContain("zero unresolved threads");
     expect(approval.send.prompt).toContain(
-      "once per lane per H/B pair, `spur send <reviewer-session>` current H/B handoff"
+      "once per lane per H/B pair, `spur send <reviewer-session>` current H/B handoff",
     );
     expect(approval.send.prompt).toContain("spur subscribe <reviewer-session> --state waiting");
     expect(approval.send.prompt).toContain("on that wake re-run readback, arm if it passes");
