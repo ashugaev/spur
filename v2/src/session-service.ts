@@ -23551,7 +23551,13 @@ export class SessionService {
       );
     const duplicate = latestQueued.find((entry) => queuedEntryCarries(entry, message));
     if (duplicate !== undefined) {
-      if (!coldInput && !wakeClaim && human === true && taskStatusView(latest).state) {
+      if (
+        !coldInput &&
+        !wakeClaim &&
+        human === true &&
+        taskStatusView(latest).state &&
+        this.duplicateCanCarryAnswers(latest, duplicate, message)
+      ) {
         return this.retireOnDuplicateHumanInput(latest, duplicate, message);
       }
       this.logEvent("session.message.duplicate_ignored", {
@@ -23617,18 +23623,35 @@ export class SessionService {
     return record;
   }
 
-  // A person re-sent text an automated send already queued: the declaration still
-  // retires, and the entry carries the partial answers it would have carried.
+  // Only a bare entry that is neither the head being delivered, typed, nor a final
+  // bundle can take the answers block. Any other duplicate leaves the question
+  // pending, so the partial answers are never dropped.
+  private duplicateCanCarryAnswers(latest: SessionRecord, entry: string, message: string): boolean {
+    const delivering =
+      this.queueDeliveryInFlight.has(latest.id) && queuedMessages(latest)[0] === entry;
+    const cold = latest.queuedMessages?.coldInput;
+    // Cold-prompt ownership and its strict acknowledgement are keyed by exact text.
+    const coldBound =
+      cold?.messages.includes(entry) === true ||
+      (cold?.attempt !== undefined &&
+        (cold.attempt.queueMessage ?? cold.attempt.message) === entry);
+    return (
+      entry === message &&
+      !delivering &&
+      !coldBound &&
+      latest.queuedMessageTyped?.message !== entry &&
+      latest.finalQuestionAnswers?.some((answer) => answer.message === entry) !== true
+    );
+  }
+
+  // A person re-sent text an automated send already queued: the declaration
+  // retires and the entry carries the partial answers.
   private retireOnDuplicateHumanInput(
     latest: SessionRecord,
     entry: string,
     message: string,
   ): SessionRecord {
-    const inFlight =
-      this.queueDeliveryInFlight.has(latest.id) ||
-      latest.queuedMessageTyped?.message === entry ||
-      latest.finalQuestionAnswers?.some((answer) => answer.message === entry) === true;
-    const carried = entry === message && !inFlight ? withRetiredAnswers(latest, message) : entry;
+    const carried = withRetiredAnswers(latest, message);
     const record = withQueuedMessages(
       { ...clearTaskStatus(latest, true), updatedAt: nowIso() },
       queuedMessages(latest).map((queued) => (queued === entry ? carried : queued)),

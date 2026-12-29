@@ -1314,6 +1314,73 @@ describe("SessionService requests", () => {
       }
     });
 
+    it("a human resend behind an in-flight head keeps the partial answers", async () => {
+      createSessionStore(runningSession({ agentLaunchId: "launch-a" }));
+      const service = await createService();
+      const internals = service as unknown as { queueDeliveryInFlight: Set<string> };
+      try {
+        const { request, revision } = await service.writeTaskStatus("api-1", twoQuestions);
+        await service.answerRequest("api-1", {
+          kind: "option",
+          requestId: request?.id ?? "",
+          questionIndex: 0,
+          value: "deploy",
+        });
+        mockClaudeJsonlState("working");
+        await service.send("api-1", { message: "A", queue: true });
+        await service.send("api-1", { message: "B", queue: true });
+        internals.queueDeliveryInFlight.add("api-1");
+        // The head A is being delivered: a human resend of A cannot take the answers.
+        await service.send("api-1", { message: "A", queue: true }, { human: true });
+        expect((await service.readTaskStatus("api-1")).revision).toBe(revision);
+        expect(readSessionMock(TEST_DATA_DIR, "api-1")?.taskStatus?.request?.answers).toHaveLength(
+          1,
+        );
+        // B is not in flight: it takes the answers and the question retires.
+        await service.send("api-1", { message: "B", queue: true }, { human: true });
+        expect((await service.readTaskStatus("api-1")).revision).toBe(revision + 1);
+        expect(readSessionMock(TEST_DATA_DIR, "api-1")?.queuedMessages?.messages).toEqual([
+          "A",
+          expect.stringMatching(/^Answers to your questions:\n[\s\S]*\n\nB$/),
+        ]);
+      } finally {
+        internals.queueDeliveryInFlight.clear();
+        service.dispose();
+      }
+    });
+
+    it("a human duplicate of a cold prompt keeps its binding and the partial answers", async () => {
+      const store = createSessionStore(
+        runningSession({
+          agentLaunchId: "launch-a",
+          agentSessionId: "native-1",
+          queuedMessages: {
+            messages: ["cold text"],
+            awaitingPrompt: false,
+            coldInput: { agentSessionId: "native-1", messages: ["cold text"] },
+          },
+        }),
+      );
+      const service = await createService();
+      try {
+        const { request, revision } = await service.writeTaskStatus("api-1", twoQuestions);
+        await service.answerRequest("api-1", {
+          kind: "option",
+          requestId: request?.id ?? "",
+          questionIndex: 0,
+          value: "deploy",
+        });
+        await service.send("api-1", { message: "cold text", queue: true }, { human: true });
+        const record = store.get("api-1");
+        expect(record?.queuedMessages?.messages).toEqual(["cold text"]);
+        expect(record?.queuedMessages?.coldInput?.messages).toEqual(["cold text"]);
+        expect(record?.taskStatus?.request?.answers).toHaveLength(1);
+        expect(record?.taskStatusRevision ?? 0).toBe(revision);
+      } finally {
+        service.dispose();
+      }
+    });
+
     it("question survives a daemon restart between automated delivery and turn end", async () => {
       const f = await asking();
       mockClaudeJsonlState("working");
