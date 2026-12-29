@@ -48,7 +48,7 @@ class FakeSessions implements StoreAgentSessions {
   readonly records = new Map<string, FakeRecord>();
   readonly spawns: SpawnSessionRequest[] = [];
   readonly sends: Array<{ sessionId: string; message: string; queue: boolean | undefined }> = [];
-  readonly sendOptions: Array<{ human: true } | undefined> = [];
+  readonly sendOptions: Array<{ human: true; keepDialog?: true } | undefined> = [];
   readonly restores: string[] = [];
   readonly kills: Array<{ sessionId: string; request: KillSessionRequest | undefined }> = [];
   restoreFails = false;
@@ -75,7 +75,7 @@ class FakeSessions implements StoreAgentSessions {
   async send(
     sessionId: string,
     request: { message: string; queue?: boolean },
-    options?: { human: true },
+    options?: { human: true; keepDialog?: true },
   ) {
     const record = this.records.get(sessionId);
     if (!record || record.status === "killed" || record.status === "completed") {
@@ -428,7 +428,8 @@ describe("delivery origin", () => {
       "page gesture",
       "page auto",
     ]);
-    expect(sessions.sendOptions).toEqual([{ human: true }, undefined, { human: true }, undefined]);
+    const gesture = { human: true, keepDialog: true };
+    expect(sessions.sendOptions).toEqual([gesture, undefined, gesture, undefined]);
   });
 });
 

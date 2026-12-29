@@ -164,7 +164,7 @@ export function normalizeTaskStatus(value: unknown): TaskStatusDeclaration | und
 
 type TaskStatusRecord = Pick<
   SessionRecord,
-  "status" | "agentLaunchId" | "taskStatusRevision" | "taskStatus"
+  "status" | "agentLaunchId" | "taskStatusRevision" | "taskStatus" | "taskStatusWriteSeq"
 >;
 
 /** The declaration while it binds the running launch at the current revision. */
@@ -207,7 +207,8 @@ export function declarationKey(session: TaskStatusRecord): string | undefined {
   const declaration = currentDeclaration(session);
   if (declaration?.state !== "needs_input") return undefined;
   const subject = declaration.request?.id ?? declaration.consentChallenge ?? "bare";
-  return `${declaration.agentLaunchId}:${declaration.revision}:${declaration.updatedAt}:${subject}`;
+  const { agentLaunchId, revision, updatedAt } = declaration;
+  return `${agentLaunchId}:${revision}:${session.taskStatusWriteSeq ?? 0}:${updatedAt}:${subject}`;
 }
 
 export function clearTaskStatus(session: SessionRecord, advanceRevision = false): SessionRecord {

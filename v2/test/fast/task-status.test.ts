@@ -144,7 +144,7 @@ describe("task-status", () => {
 
   it("keys only current needs_input declarations", () => {
     const declaration = asking.taskStatus;
-    expect(declarationKey(asking)).toBe("launch-a:2:2026-11-15T00:00:00Z:bare");
+    expect(declarationKey(asking)).toBe("launch-a:2:0:2026-11-15T00:00:00Z:bare");
     expect(declarationKey({ ...asking, taskStatus: { ...declaration } })).toBe(
       declarationKey(asking),
     );
@@ -167,13 +167,14 @@ describe("task-status", () => {
           },
         },
       }),
-    ).toBe("launch-a:2:2026-11-15T00:00:00Z:req-1");
+    ).toBe("launch-a:2:0:2026-11-15T00:00:00Z:req-1");
     expect(
       declarationKey({
         ...asking,
         taskStatus: { ...declaration, consentChallenge: "chal" },
       }),
-    ).toBe("launch-a:2:2026-11-15T00:00:00Z:chal");
+    ).toBe("launch-a:2:0:2026-11-15T00:00:00Z:chal");
+    expect(declarationKey({ ...asking, taskStatusWriteSeq: 1 })).not.toBe(declarationKey(asking));
     expect(declarationKey(task)).toBeUndefined();
     expect(declarationKey({ ...asking, taskStatusRevision: 3 })).toBeUndefined();
   });

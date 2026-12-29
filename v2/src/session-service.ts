@@ -4938,6 +4938,12 @@ function telegramTopicName(session: Pick<SessionView, "id" | "agent" | "state" |
   return `${emoji} ${truncate(title, titleLimit)}${suffix}`;
 }
 
+/** A person sent the text. `keepDialog`: it retires a question but never cancels a native dialog. */
+export interface SendOrigin {
+  human: true;
+  keepDialog?: true;
+}
+
 export class SessionService {
   private readonly preflightUsageStore: PreflightUsageStore;
   private readonly authAccounts: AuthAccounts;
@@ -22961,7 +22967,7 @@ export class SessionService {
   async sendFromRequest(
     sessionId: string,
     request: SendMessageRequest,
-    options?: { human: true },
+    options?: SendOrigin,
   ): Promise<SessionView | ColdPromptReceipt> {
     const target = readSession(this.config.dataDir, sessionId);
     if (request.wakeIfStopped === true) {
@@ -23085,14 +23091,15 @@ export class SessionService {
   /**
    * `human` marks a CLI or web send with no agent caller: on a live Codex MCP
    * permission dialog it cancels the dialog and types the text directly,
-   * bypassing the queue so held automatic messages stay held.
+   * bypassing the queue so held automatic messages stay held. `keepDialog` keeps
+   * the human origin (question retirement) without that override.
    */
   async send(
     sessionId: string,
     request: SendMessageRequest,
-    options?: { human: true },
+    options?: SendOrigin,
   ): Promise<SessionView> {
-    if (options?.human && request.queue !== false) {
+    if (options?.human && !options.keepDialog && request.queue !== false) {
       const session = readSession(this.config.dataDir, sessionId);
       if (session) this.assertQueueConsent(session);
       if (
@@ -23542,7 +23549,11 @@ export class SessionService {
       throw new LaunchPromptPendingError(
         "Final question answer awaits acknowledgement or dismissal",
       );
-    if (latestQueued.some((entry) => queuedEntryCarries(entry, message))) {
+    const duplicate = latestQueued.find((entry) => queuedEntryCarries(entry, message));
+    if (duplicate !== undefined) {
+      if (!coldInput && !wakeClaim && human === true && taskStatusView(latest).state) {
+        return this.retireOnDuplicateHumanInput(latest, duplicate, message);
+      }
       this.logEvent("session.message.duplicate_ignored", {
         level: "info",
         sessionId: base.id,
@@ -23603,6 +23614,28 @@ export class SessionService {
         ...(base.status === "spawning" ? { spawning: true } : {}),
       },
     });
+    return record;
+  }
+
+  // A person re-sent text an automated send already queued: the declaration still
+  // retires, and the entry carries the partial answers it would have carried.
+  private retireOnDuplicateHumanInput(
+    latest: SessionRecord,
+    entry: string,
+    message: string,
+  ): SessionRecord {
+    const inFlight =
+      this.queueDeliveryInFlight.has(latest.id) ||
+      latest.queuedMessageTyped?.message === entry ||
+      latest.finalQuestionAnswers?.some((answer) => answer.message === entry) === true;
+    const carried = entry === message && !inFlight ? withRetiredAnswers(latest, message) : entry;
+    const record = withQueuedMessages(
+      { ...clearTaskStatus(latest, true), updatedAt: nowIso() },
+      queuedMessages(latest).map((queued) => (queued === entry ? carried : queued)),
+      latest.queuedMessages?.awaitingPrompt ?? false,
+    );
+    writeSession(this.config.dataDir, record);
+    this.patchDashboardRequest(latest.id, undefined);
     return record;
   }
 
@@ -23972,7 +24005,7 @@ export class SessionService {
       sessionId,
       requestId: settled.requestId,
     });
-    await this.send(sessionId, { message: settled.message }, { human: true });
+    await this.send(sessionId, { message: settled.message }, { human: true, keepDialog: true });
     // Publication calls GitHub: the answerer's ack never waits on it.
     if (answer.kind === "consent_decision") void this.reconcileConsentBestEffort(sessionId);
   }
@@ -26637,11 +26670,13 @@ export class SessionService {
         questions && request.interfaceManifest === undefined
           ? { id: randomUUID(), askedAt: nowIso(), questions, answers: [] }
           : undefined;
+      const written = { taskStatusWriteSeq: (session.taskStatusWriteSeq ?? 0) + 1 };
       const record =
         request.state === "clear"
-          ? clearTaskStatus(session)
+          ? { ...clearTaskStatus(session), ...written }
           : {
               ...session,
+              ...written,
               taskStatus: {
                 state: request.state,
                 revision: request.revision,
@@ -35401,11 +35436,12 @@ export class SessionService {
       toState: SessionState;
       source: StateSource;
     },
+    declaration: string | undefined,
   ): void {
     if (this.stateSubscriptionDispatchDepth > 0) {
       return;
     }
-    void this.dispatchStateSubscriptions(targetSession, transition).catch((error) => {
+    void this.dispatchStateSubscriptions(targetSession, transition, declaration).catch((error) => {
       const message = error instanceof Error ? error.message : String(error);
       this.logEvent("session.subscription.dispatch_failed", {
         level: "warn",
@@ -35428,6 +35464,8 @@ export class SessionService {
       toState: SessionState;
       source: StateSource;
     },
+    /** declarationKey of the target's declaration at the transition, never re-read at dispatch. */
+    declaration: string | undefined,
   ): Promise<void> {
     this.stateSubscriptionDispatchDepth += 1;
     try {
@@ -35437,12 +35475,6 @@ export class SessionService {
       if (!subscriberIds || subscriberIds.size === 0) {
         return;
       }
-      // One needs_input ping per declaration, however often the target re-enters the state.
-      const target =
-        transition.toState === "needs_input" && transition.source === "task_status"
-          ? readSession(this.config.dataDir, targetSession.id)
-          : null;
-      const declaration = target ? declarationKey(target) : undefined;
       for (const subscriberId of subscriberIds) {
         const currentSubscriber = readSession(this.config.dataDir, subscriberId);
         if (!currentSubscriber) {
@@ -35616,6 +35648,11 @@ export class SessionService {
     const lastEntry = history[history.length - 1];
     if (history.length === 0 || lastEntry?.state !== state) {
       const transitionAt = new Date().toISOString();
+      // One needs_input ping per declaration: the key binds to what this observation saw.
+      const declaration =
+        state === "needs_input" && stateSource === "task_status"
+          ? declarationKey(session)
+          : undefined;
       history.push({ state, at: transitionAt, source: stateSource });
       if (history.length > STATE_HISTORY_LIMIT) {
         history.splice(0, history.length - STATE_HISTORY_LIMIT);
@@ -35632,12 +35669,16 @@ export class SessionService {
           },
           historySourcePath,
         );
-        this.scheduleStateSubscriptionDispatch(session, {
-          at: transitionAt,
-          fromState: lastEntry.state,
-          toState: state,
-          source: stateSource,
-        });
+        this.scheduleStateSubscriptionDispatch(
+          session,
+          {
+            at: transitionAt,
+            fromState: lastEntry.state,
+            toState: state,
+            source: stateSource,
+          },
+          declaration,
+        );
       }
     }
     return history;
@@ -37862,6 +37903,7 @@ export class SessionService {
       taskStatus: _taskStatus,
       taskStatusRevision: _taskStatusRevision,
       notifiedDeclaration: _notifiedDeclaration,
+      taskStatusWriteSeq: _taskStatusWriteSeq,
       triggerBirthKey: _triggerBirthKey,
       triggerBirthRequest: _triggerBirthRequest,
       handoffIdempotency: _handoffIdempotency,
@@ -38546,6 +38588,7 @@ export class SessionService {
       taskStatus: _taskStatus,
       taskStatusRevision: _taskStatusRevision,
       notifiedDeclaration: _notifiedDeclaration,
+      taskStatusWriteSeq: _taskStatusWriteSeq,
       triggerBirthKey: _triggerBirthKey,
       triggerBirthRequest: _triggerBirthRequest,
       handoffIdempotency: _handoffIdempotency,

@@ -1844,6 +1844,9 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     normalizedSession.notifiedDeclaration
       ? { notifiedDeclaration: normalizedSession.notifiedDeclaration }
       : {}),
+    ...(isTaskStatusRevision(normalizedSession.taskStatusWriteSeq)
+      ? { taskStatusWriteSeq: normalizedSession.taskStatusWriteSeq }
+      : {}),
     ...(normalizedSession.cursorRestoreBoundary &&
     typeof normalizedSession.cursorRestoreBoundary.filePath === "string" &&
     Number.isSafeInteger(normalizedSession.cursorRestoreBoundary.offset) &&

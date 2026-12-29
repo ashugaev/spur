@@ -57,7 +57,11 @@ export interface AgentStatus {
 /** The slice of SessionService the store agent drives. */
 export interface StoreAgentSessions {
   get(sessionId: string): Promise<{ status: SessionRecord["status"]; state: SessionState }>;
-  send(sessionId: string, request: SendMessageRequest, options?: { human: true }): Promise<unknown>;
+  send(
+    sessionId: string,
+    request: SendMessageRequest,
+    options?: { human: true; keepDialog?: true },
+  ): Promise<unknown>;
   restore(sessionId: string): Promise<unknown>;
   spawnInBackground(request: SpawnSessionRequest): Promise<{ id: string }>;
   getConversation(
@@ -179,7 +183,7 @@ export class StoreAgent {
         await this.host.sessions.send(
           record.id,
           { message, queue: true },
-          userGesture ? { human: true } : undefined,
+          userGesture ? { human: true as const, keepDialog: true as const } : undefined,
         );
         return { sessionId: record.id };
       }
@@ -324,7 +328,7 @@ export class StoreAgent {
         if (view.state === "stopped") await charge();
         sessionId = record.id;
       }
-      const origin = userGesture ? { human: true as const } : undefined;
+      const origin = userGesture ? { human: true as const, keepDialog: true as const } : undefined;
       try {
         await sessions.send(sessionId, { message, queue: true }, origin);
       } catch (error) {

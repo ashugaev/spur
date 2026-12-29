@@ -2394,6 +2394,13 @@ describe("task-status persistence", () => {
     writeSession(dataDir, { ...base, notifiedDeclaration: 7 as unknown as string });
     expect(readSession(dataDir, base.id)?.notifiedDeclaration).toBeUndefined();
   });
+  it("round-trips taskStatusWriteSeq and drops invalid values", async () => {
+    const dataDir = await newDataDir();
+    writeSession(dataDir, { ...base, taskStatusWriteSeq: 3 });
+    expect(readSession(dataDir, base.id)?.taskStatusWriteSeq).toBe(3);
+    writeSession(dataDir, { ...base, taskStatusWriteSeq: -1 });
+    expect(readSession(dataDir, base.id)?.taskStatusWriteSeq).toBeUndefined();
+  });
   it("round-trips lastDeliveredDeclaration and drops non-strings", async () => {
     const dataDir = await newDataDir();
     const subscription = {

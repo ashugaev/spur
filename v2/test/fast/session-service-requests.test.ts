@@ -1287,6 +1287,33 @@ describe("SessionService requests", () => {
       }
     });
 
+    it("a human send of text already queued by automation still retires the question", async () => {
+      createSessionStore(runningSession({ agentLaunchId: "launch-a" }));
+      const service = await createService();
+      try {
+        const { request, revision } = await service.writeTaskStatus("api-1", twoQuestions);
+        await service.answerRequest("api-1", {
+          kind: "option",
+          requestId: request?.id ?? "",
+          questionIndex: 0,
+          value: "deploy",
+        });
+        mockClaudeJsonlState("working");
+        await service.send("api-1", { message: "same text", queue: true });
+        expect((await service.readTaskStatus("api-1")).revision).toBe(revision);
+        await service.send("api-1", { message: "same text", queue: true }, { human: true });
+        expect((await service.readTaskStatus("api-1")).revision).toBe(revision + 1);
+        const queued = readSessionMock(TEST_DATA_DIR, "api-1")?.queuedMessages?.messages;
+        expect(queued).toEqual([
+          expect.stringMatching(/^Answers to your questions:\n[\s\S]*\n\nsame text$/),
+        ]);
+        mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 10_000 });
+        expect((await service.get("api-1")).request).toBeUndefined();
+      } finally {
+        service.dispose();
+      }
+    });
+
     it("question survives a daemon restart between automated delivery and turn end", async () => {
       const f = await asking();
       mockClaudeJsonlState("working");
@@ -1455,7 +1482,6 @@ describe("SessionService requests", () => {
           revision: 0,
         });
         await poller(service).pollAttentionStates(false);
-        vi.advanceTimersByTime(1);
         await service.writeTaskStatus("api-1", { ...bare, revision: 0 });
         await poller(service).pollAttentionStates(false);
         expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(2);
@@ -2365,6 +2391,26 @@ describe("SessionService requests", () => {
         expect(sendMessageToTmuxMock.mock.calls[0]?.[1]).toMatch(/^\[Attached file: .*data\.csv\]/);
         expect(setSessionArtifactUserAddedMock).toHaveBeenCalledOnce();
         expect((await service.readTaskStatus("api-1")).revision).toBe(revision + 1);
+        expect((await service.get("api-1")).request).toBeUndefined();
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("a store gesture retires the question without cancelling the dialog", async () => {
+      createSessionStore(codexSession({ agentLaunchId: "launch-a" }));
+      const service = await createService();
+      try {
+        const { revision } = await service.writeTaskStatus("api-1", declaration);
+        captureTmuxPaneOrEmptyMock.mockResolvedValue(CODEX_DIALOG);
+        mockTimerPromisesSleepWithFakeTimers();
+        await service.send(
+          "api-1",
+          { message: "from the page", queue: true },
+          { human: true, keepDialog: true },
+        );
+        expect(sendMenuSelectionKeysMock).not.toHaveBeenCalled();
+        expect((await service.readTaskStatus("api-1")).revision).toBeGreaterThan(revision);
         expect((await service.get("api-1")).request).toBeUndefined();
       } finally {
         service.dispose();

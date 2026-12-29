@@ -8891,6 +8891,34 @@ describe("SessionService", () => {
       },
     );
 
+    it("a question replaced while the transition is logged keeps its own ping", async () => {
+      const { service } = await setup(["needs_input"]);
+      const internals = service as unknown as {
+        logStateTransition(...args: unknown[]): Promise<void>;
+      };
+      const log = internals.logStateTransition.bind(service);
+      let replaced = false;
+      vi.spyOn(internals, "logStateTransition").mockImplementation(async (...args) => {
+        const transition = args[1] as { toState: SessionState };
+        if (transition.toState === "needs_input" && !replaced) {
+          replaced = true;
+          const { revision } = await service.readTaskStatus("watched-1");
+          await service.writeTaskStatus("watched-1", {
+            ...ask,
+            revision,
+            questions: [{ question: "Replacement?", options: [], images: [] }],
+          });
+        }
+        return log(...args);
+      });
+      await reenter(service);
+      expect(replaced).toBe(true);
+      expect(needsInputPings()).toHaveLength(1);
+      await reenter(service);
+      expect(needsInputPings()).toHaveLength(2);
+      service.dispose();
+    });
+
     it("subscription declaration dedup survives restart", async () => {
       const { service } = await setup(["needs_input"]);
       await reenter(service);
