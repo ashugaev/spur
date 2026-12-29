@@ -9,6 +9,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { getBuildId } from "./build-identity.js";
 import {
@@ -214,6 +215,7 @@ import {
   codexHookHomePath,
   codexUsesCustomProvider,
   findLatestCodexSessionFile,
+  hasCodexStartupReceipt,
   hasOwnedCodexSubmitAckBaseline,
   isCodexSubmitAckOffset,
   readCodexConversationTail,
@@ -21361,6 +21363,40 @@ export class SessionService {
     };
   }
 
+  private async hasCodexImageStartupReceipt(
+    record: SessionRecord,
+    intent: DurableSpawnIntent,
+    imageIds: string[],
+  ): Promise<boolean> {
+    const { ackBaseline, message, uncertainAt } = intent.submission;
+    if (
+      !record.agentSessionId ||
+      !intent.pane ||
+      ackBaseline?.agent !== "codex" ||
+      !message ||
+      !uncertainAt
+    )
+      return false;
+    const images = [];
+    try {
+      for (const id of imageIds) {
+        const artifact = readSessionArtifact(this.config.dataDir, workspaceIdOf(record), id);
+        if (!artifact) return false;
+        images.push({ path: artifact.path, bytes: await readFile(artifact.path) });
+      }
+      return await hasCodexStartupReceipt(this.codexSessionsDir(record.id), {
+        nativeSessionId: record.agentSessionId,
+        worktreePath: realpathSync(record.worktreePath),
+        offsets: ackBaseline.offsets,
+        uncertainAt,
+        message,
+        images,
+      });
+    } catch {
+      return false;
+    }
+  }
+
   private async recoverDurableRuntime(record: SessionRecord): Promise<void> {
     const intent = record.spawnIntent;
     if (!intent) return;
@@ -21448,7 +21484,20 @@ export class SessionService {
         observed.generation.processStarttime === generation.processStarttime
       );
     };
-    if (intent.submission.state !== "confirmed" && !openCodeLaunchConfirmed) {
+    const startupImageIds =
+      record.agent === "codex" &&
+      intent.phase === "launching" &&
+      intent.submission.state === "uncertain"
+        ? intent.startupAttachments.map(({ id }) => id).filter(isImageArtifactPath)
+        : [];
+    const imageStartupReceived = startupImageIds.length
+      ? await this.hasCodexImageStartupReceipt(record, intent, startupImageIds)
+      : undefined;
+    if (
+      imageStartupReceived === undefined &&
+      intent.submission.state !== "confirmed" &&
+      !openCodeLaunchConfirmed
+    ) {
       const message = intent.submission.message;
       if (intent.submission.state === "pending" && message !== undefined) {
         if (message.trim()) {
@@ -21516,7 +21565,7 @@ export class SessionService {
       }
     }
     await this.withWorkspaceLifecycleLocks(record.id, async () => {
-      const current = readSession(this.config.dataDir, record.id);
+      let current = readSession(this.config.dataDir, record.id);
       if (
         this.admissionStopped ||
         !current?.spawnIntent ||
@@ -21524,13 +21573,40 @@ export class SessionService {
         current.agentLaunchId !== record.agentLaunchId
       )
         return;
+      const currentSubmission = current.spawnIntent.submission;
+      if (imageStartupReceived !== undefined) {
+        const ownsAttempt = (
+          candidate: SessionRecord | null | undefined,
+        ): candidate is SessionRecord & { spawnIntent: DurableSpawnIntent } =>
+          !!candidate?.spawnIntent &&
+          !this.admissionStopped &&
+          candidate.status === record.status &&
+          sameSessionRuntimeOwner(candidate, record) &&
+          candidate.agentLaunchId === record.agentLaunchId &&
+          candidate.error === record.error &&
+          candidate.errorSource === record.errorSource &&
+          candidate.submitUnconfirmedAt === record.submitUnconfirmedAt &&
+          isDeepStrictEqual(candidate.spawnIntent, intent);
+        if (!ownsAttempt(current) || !(await verifyAgentLiveness(current).catch(() => false)))
+          return;
+        const verified = readSession(this.config.dataDir, record.id);
+        if (!ownsAttempt(verified)) return;
+        if (!imageStartupReceived) {
+          this.holdDurableSpawn(record.id, `Startup submission remains uncertain for ${record.id}`);
+          return;
+        }
+        current = verified;
+      }
       const confirmed = this.checkpointSpawn(current, "submitted", {
-        ...current.spawnIntent.submission,
+        ...currentSubmission,
         state: "confirmed",
       });
-      if (!(await verifyAgentLiveness(confirmed)))
+      if (imageStartupReceived === undefined && !(await verifyAgentLiveness(confirmed)))
         throw new Error(`Launch generation changed for ${record.id}`);
-      const latest = readSession(this.config.dataDir, record.id);
+      const latest =
+        imageStartupReceived === undefined
+          ? readSession(this.config.dataDir, record.id)
+          : confirmed;
       if (
         latest?.spawnIntent?.submission.state !== "confirmed" ||
         isTerminalSessionStatus(latest.status) ||

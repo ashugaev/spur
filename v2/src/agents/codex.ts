@@ -107,13 +107,14 @@ function sessionMetaCwd(line: CodexSessionLine): string | null {
   return null;
 }
 
-function isExplicitSubagentSessionMeta(line: CodexSessionLine): boolean {
-  if (line.type !== "session_meta") {
+function isExplicitSubagentSessionMeta(line: unknown): boolean {
+  if (!isRecord(line) || line["type"] !== "session_meta") {
     return false;
   }
-  const source = line.payload?.source ?? line.source;
+  const payload = isRecord(line["payload"]) ? line["payload"] : undefined;
+  const source = payload?.["source"] ?? line["source"];
   return (
-    line.payload?.thread_source === "subagent" || (isRecord(source) && isRecord(source["subagent"]))
+    payload?.["thread_source"] === "subagent" || (isRecord(source) && isRecord(source["subagent"]))
   );
 }
 
@@ -1088,15 +1089,11 @@ function extractAssistantText(parsed: Record<string, unknown>): string | null {
   return null;
 }
 
-async function openOwnedCodexRollout(
+async function openCodexRollout(
   sessionsDir: string,
   filePath: string,
-  offset: number,
-  scope: CodexSubmitAckScope,
 ): Promise<{ handle: FileHandle; observed: Stats } | null> {
   if (
-    !scope.nativeSessionId ||
-    !isCodexSubmitAckOffset(offset) ||
     (await realpath(sessionsDir)) !== resolve(sessionsDir) ||
     (await realpath(filePath)) !== resolve(filePath)
   )
@@ -1105,10 +1102,30 @@ async function openOwnedCodexRollout(
     filePath,
     constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
   );
-  let owned = false;
+  let regular = false;
   try {
     const observed = await handle.stat();
-    if (!observed.isFile() || observed.size < offset) return null;
+    if (!observed.isFile()) return null;
+    regular = true;
+    return { handle, observed };
+  } finally {
+    if (!regular) await handle.close().catch(() => {});
+  }
+}
+
+async function openOwnedCodexRollout(
+  sessionsDir: string,
+  filePath: string,
+  offset: number,
+  scope: CodexSubmitAckScope,
+): Promise<{ handle: FileHandle; observed: Stats } | null> {
+  if (!scope.nativeSessionId || !isCodexSubmitAckOffset(offset)) return null;
+  const rollout = await openCodexRollout(sessionsDir, filePath);
+  if (!rollout) return null;
+  const { handle, observed } = rollout;
+  let owned = false;
+  try {
+    if (observed.size < offset) return null;
     const boundary = Buffer.alloc(1);
     await handle.read(boundary, 0, 1, offset - 1);
     if (boundary[0] !== 10) return null;
@@ -1124,7 +1141,7 @@ async function openOwnedCodexRollout(
     )
       return null;
     owned = true;
-    return { handle, observed };
+    return rollout;
   } finally {
     if (!owned) await handle.close().catch(() => {});
   }
@@ -1137,14 +1154,178 @@ async function codexRolloutUnchanged(
 ): Promise<boolean> {
   const current = await lstat(filePath);
   const held = await handle.stat();
-  return [current, held].every(
-    (entry) =>
-      entry.dev === observed.dev &&
-      entry.ino === observed.ino &&
-      entry.size === observed.size &&
-      entry.mtimeMs === observed.mtimeMs &&
-      entry.ctimeMs === observed.ctimeMs,
+  return sameCodexRolloutStat(current, observed) && sameCodexRolloutStat(held, observed);
+}
+
+function sameCodexRolloutStat(current: Stats, observed: Stats): boolean {
+  return (
+    current.dev === observed.dev &&
+    current.ino === observed.ino &&
+    current.size === observed.size &&
+    current.mtimeMs === observed.mtimeMs &&
+    current.ctimeMs === observed.ctimeMs
   );
+}
+
+interface CodexStartupReceipt extends CodexSubmitAckScope {
+  offsets: Record<string, number>;
+  uncertainAt: string;
+  message: string;
+  images: readonly { path: string; bytes: Buffer }[];
+}
+
+function parseStartupRolloutLine(line: string): Record<string, unknown> {
+  const parsed: unknown = JSON.parse(line);
+  if (!isRecord(parsed)) throw new Error("Malformed startup rollout record");
+  return parsed;
+}
+
+function rolloutTimestamp(value: unknown): number {
+  return typeof value === "string" ? Date.parse(value) : NaN;
+}
+
+function isCodexStartupPrelude(content: unknown[], cwd: string): boolean {
+  if (content.length !== 1 && content.length !== 2) return false;
+  const context = content.at(-1);
+  if (!isRecord(context) || context["type"] !== "input_text" || typeof context["text"] !== "string")
+    return false;
+  const lines = context["text"].trimEnd().split("\n");
+  const fields = lines.slice(1, -1).map((line) => line.trim());
+  if (
+    lines[0] !== "<environment_context>" ||
+    lines.at(-1) !== "</environment_context>" ||
+    fields.some((line) => line === "<environment_context>" || line === "</environment_context>") ||
+    fields.filter((line) => line.startsWith("<cwd>")).join("\n") !== `<cwd>${cwd}</cwd>`
+  )
+    return false;
+  if (content.length === 1) return true;
+  const instructions = content[0];
+  return (
+    isRecord(instructions) &&
+    instructions["type"] === "input_text" &&
+    typeof instructions["text"] === "string" &&
+    instructions["text"].startsWith(`# AGENTS.md instructions for ${cwd}\n\n`)
+  );
+}
+
+function matchesCodexStartupInput(content: unknown[], receipt: CodexStartupReceipt): boolean {
+  const prompt = content.at(-1);
+  if (!isRecord(prompt) || prompt["type"] !== "input_text" || prompt["text"] !== receipt.message)
+    return false;
+  if (content.length !== receipt.images.length * 3 + 1) return false;
+  return receipt.images.every(({ path, bytes }, index) => {
+    const [opening, image, closing] = content.slice(index * 3, index * 3 + 3);
+    if (
+      !isRecord(opening) ||
+      opening["type"] !== "input_text" ||
+      opening["text"] !== `<image name=[Image #${index + 1}] path="${path}">` ||
+      !isRecord(image) ||
+      image["type"] !== "input_image" ||
+      typeof image["image_url"] !== "string" ||
+      !isRecord(closing) ||
+      closing["type"] !== "input_text" ||
+      closing["text"] !== "</image>"
+    )
+      return false;
+    const data = /^data:image\/[a-z0-9.+-]+;base64,([a-zA-Z0-9+/=]+)$/.exec(image["image_url"]);
+    return data?.[1] === bytes.toString("base64");
+  });
+}
+
+async function firstCodexTurnReceivedStartup(
+  lines: AsyncIterator<string>,
+  header: Record<string, unknown>,
+  receipt: CodexStartupReceipt,
+): Promise<boolean> {
+  const attemptAt = rolloutTimestamp(receipt.uncertainAt);
+  const metadataAt = rolloutTimestamp(header["timestamp"]);
+  const metadata = header["payload"];
+  const createdAt = rolloutTimestamp(isRecord(metadata) ? metadata["timestamp"] : undefined);
+  if (!(attemptAt <= createdAt && createdAt <= metadataAt)) return false;
+  let turn: { id: string; start: number } | undefined;
+  let preludeSeen = false;
+  let inputAt: number | undefined;
+  for (let next = await lines.next(); !next.done; next = await lines.next()) {
+    const record = parseStartupRolloutLine(next.value);
+    const payload = record["payload"];
+    if (!isRecord(payload) || record["type"] === "session_meta") return false;
+    const timestamp = rolloutTimestamp(record["timestamp"]);
+    if (record["type"] === "event_msg") {
+      const event = payload["type"];
+      if (event === "turn_aborted" || event === "user_message") return false;
+      if (event === "task_started" || event === "task_complete") {
+        const id = readRolloutString(payload["turn_id"] ?? payload["turnId"]);
+        if (!id || (payload["turnId"] !== undefined && payload["turnId"] !== id)) return false;
+        if (event === "task_complete")
+          return turn?.id === id && inputAt !== undefined && timestamp >= inputAt;
+        if (turn || !(timestamp >= metadataAt)) return false;
+        turn = { id, start: timestamp };
+      }
+    }
+    if (record["type"] === "response_item" && payload["role"] === "user") {
+      const content: unknown = payload["content"];
+      if (inputAt !== undefined || payload["type"] !== "message" || !Array.isArray(content))
+        return false;
+      if (!preludeSeen && isCodexStartupPrelude(content, receipt.worktreePath)) {
+        if (!(timestamp >= (turn?.start ?? metadataAt))) return false;
+        preludeSeen = true;
+        continue;
+      }
+      if (!turn || !(timestamp >= turn.start) || !matchesCodexStartupInput(content, receipt))
+        return false;
+      inputAt = timestamp;
+    }
+  }
+  return false;
+}
+
+export async function hasCodexStartupReceipt(
+  sessionsDir: string,
+  receipt: CodexStartupReceipt,
+): Promise<boolean> {
+  if (!receipt.images.length) return false;
+  let match: { path: string; handle: FileHandle; observed: Stats } | undefined;
+  try {
+    const snapshots = new Map<string, Stats>();
+    for (const filePath of await collectJsonlFiles(sessionsDir, 0, true)) {
+      const rollout = await openCodexRollout(sessionsDir, filePath);
+      if (!rollout) return false;
+      const { handle, observed } = rollout;
+      snapshots.set(filePath, observed);
+      const lines = readRolloutLines(filePath, 0, { handle, end: observed.size });
+      try {
+        const first = await lines.next();
+        if (first.done) return false;
+        const header = parseStartupRolloutLine(first.value);
+        if (isExplicitSubagentSessionMeta(header)) continue;
+        const meta = strictSessionMeta(header);
+        if (!meta) return false;
+        if (meta.threadId !== receipt.nativeSessionId) continue;
+        if (match || meta.cwd !== receipt.worktreePath || Object.hasOwn(receipt.offsets, filePath))
+          return false;
+        if (!(await firstCodexTurnReceivedStartup(lines, header, receipt))) return false;
+        match = { path: filePath, ...rollout };
+      } finally {
+        await lines.return(undefined);
+        if (match?.handle !== handle) await handle.close().catch(() => {});
+      }
+    }
+    if (!match) return false;
+    const currentFiles = await collectJsonlFiles(sessionsDir, 0, true);
+    if (currentFiles.length !== snapshots.size) return false;
+    for (const file of currentFiles) {
+      const observed = snapshots.get(file);
+      if (!observed || !sameCodexRolloutStat(await lstat(file), observed)) return false;
+    }
+    return (
+      (await realpath(match.path)) === resolve(match.path) &&
+      (await codexRolloutUnchanged(match.path, match.handle, match.observed))
+    );
+  } catch {
+    return false;
+  } finally {
+    await match?.handle.close().catch(() => {});
+  }
 }
 
 export async function hasOwnedCodexSubmitAckBaseline(

@@ -34949,6 +34949,158 @@ describe("SessionService", () => {
       expect(reserveNextSessionIdMock).toHaveBeenCalledTimes(1);
     });
 
+    it.each(["reconcile", "stale positive", "stale negative", "changed pane"])(
+      "fences a Codex startup image receipt without replaying input: %s",
+      async (outcome) => {
+        const config = durableConfig();
+        config.projects.api.path = process.cwd();
+        config.projects.api.worktree = false;
+        setRecoveryMemory(20_000_000_000);
+        const { readProcessStarttime } = await import("../../src/sidecars/reap.js");
+        const starttime = await readProcessStarttime(process.pid);
+        if (starttime === null) throw new Error("Missing test process generation");
+        const id = "api-1";
+        const cwd = process.cwd();
+        const nativeId = "owned-startup";
+        const attachmentId = "startup.jpg";
+        const root = join(TEST_DATA_DIR, "session-tools", id, "codex-home", "sessions");
+        const image = join(TEST_DATA_DIR, attachmentId);
+        const bytes = Buffer.from("test JPEG");
+        const at = (second: number) => `2026-03-18T10:00:0${second}.000Z`;
+        const checkpoint = sessionRecord({
+          id,
+          status: "spawning",
+          agent: "codex",
+          tmuxSession: id,
+          worktreePath: cwd,
+          agentLaunchId: "startup-launch",
+          launchCommand: "codex",
+          agentSessionId: nativeId,
+          error: "Original startup hold",
+          errorSource: "other",
+          spawnIntent: {
+            version: 1,
+            phase: "launching",
+            request: { project: "api", prompt: "Startup image task" },
+            defaultBranch: "main",
+            preflightBatchId: "startup-preflight",
+            launchSelection: {},
+            startupAttachments: [{ id: attachmentId, name: attachmentId }],
+            pane: { pid: process.pid, starttime },
+            submission: {
+              state: "uncertain",
+              uncertainAt: at(0),
+              message: "Startup image task",
+              ackBaseline: { agent: "codex", offsets: {} },
+            },
+          },
+        });
+        const sessions = createSessionStore(checkpoint);
+        mkdirSync(root, { recursive: true });
+        writeFileSync(image, bytes);
+        readSessionArtifactMock.mockReturnValue({ path: image });
+        lookupTmuxPanePidMock.mockResolvedValue({
+          status: "ok",
+          panePid: process.pid,
+          paneDead: false,
+        });
+        verifyPaneAgentLaunchMock.mockResolvedValue(true);
+        // The generic receipt misses this input because it joins the image framing text with the prompt.
+        const genericScan = vi.fn().mockResolvedValue({ found: false, lastScannedFile: null });
+        resumeAgentSubmitAckBindingMock.mockResolvedValue({ scan: genericScan });
+        const { SessionService } = await loadSessionServiceModule({ realPaneGeneration: true });
+        const service = new SessionService("/tmp/spur.yaml", at(0), { deferBackgroundLoops: true });
+        const internals = service as unknown as DurableService;
+        try {
+          if (outcome === "reconcile") {
+            await internals.runMemoryShedTick();
+            expect(sessions.get(id)?.error).toBe(`Startup submission remains uncertain for ${id}`);
+            expect(sessions.get(id)?.spawnIntent?.submission.state).toBe("uncertain");
+          }
+          if (outcome !== "stale negative") {
+            const records = [
+              {
+                timestamp: at(2),
+                type: "session_meta",
+                payload: { id: nativeId, cwd, timestamp: at(1) },
+              },
+              {
+                timestamp: at(3),
+                type: "event_msg",
+                payload: { type: "task_started", turn_id: "first" },
+              },
+              {
+                timestamp: at(4),
+                type: "response_item",
+                payload: {
+                  type: "message",
+                  role: "user",
+                  content: [
+                    { type: "input_text", text: `<image name=[Image #1] path="${image}">` },
+                    {
+                      type: "input_image",
+                      image_url: `data:image/jpeg;base64,${bytes.toString("base64")}`,
+                    },
+                    { type: "input_text", text: "</image>" },
+                    { type: "input_text", text: "Startup image task" },
+                  ],
+                },
+              },
+              {
+                timestamp: at(5),
+                type: "event_msg",
+                payload: { type: "task_complete", turn_id: "first" },
+              },
+            ];
+            writeFileSync(
+              join(root, "startup.jsonl"),
+              records.map((record) => JSON.stringify(record)).join("\n") + "\n",
+            );
+          }
+          const successor = { ...checkpoint, agentSessionId: "successor", error: "Newer hold" };
+          if (outcome === "stale positive" || outcome === "stale negative") {
+            verifyPaneAgentLaunchMock
+              .mockResolvedValueOnce(true)
+              .mockImplementationOnce(async () => {
+                sessions.set(id, successor);
+                return true;
+              });
+          } else if (outcome === "changed pane") {
+            verifyPaneAgentLaunchMock.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+          }
+          writeSessionMock.mockClear();
+          await internals.runMemoryShedTick();
+          if (outcome === "reconcile") {
+            await internals.runMemoryShedTick();
+            expect(sessions.get(id)).toMatchObject({
+              status: "running",
+              agentLaunchId: checkpoint.agentLaunchId,
+              agentSessionId: nativeId,
+              tmuxSession: id,
+            });
+            expect(sessions.get(id)).not.toHaveProperty("spawnIntent");
+            expect(sessions.get(id)).not.toHaveProperty("error");
+            expect(
+              writeSessionMock.mock.calls.filter(
+                ([, value]) =>
+                  value.status === "spawning" && value.spawnIntent?.phase === "submitted",
+              ),
+            ).toHaveLength(1);
+          } else {
+            expect(sessions.get(id)).toEqual(outcome === "changed pane" ? checkpoint : successor);
+            expect(writeSessionMock).not.toHaveBeenCalled();
+          }
+          expect(genericScan).not.toHaveBeenCalled();
+          expect(createTmuxSessionMock).not.toHaveBeenCalled();
+          expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+        } finally {
+          service.dispose();
+          rmSync(root, { recursive: true, force: true });
+          rmSync(image, { force: true });
+        }
+      },
+    );
+
     it("retries a pre-input Codex liveness failure on the same launch, after readiness, once", async () => {
       const config = durableConfig();
       config.projects.api.path = process.cwd();

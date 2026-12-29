@@ -1720,6 +1720,116 @@ describe("scanCodexRolloutForMessage", () => {
     },
   );
 
+  it("proves only an exact image startup in the first completed turn of its fresh rollout", async () => {
+    const realFs = await vi.importActual<typeof Fs>("node:fs");
+    const realOs = await vi.importActual<typeof Os>("node:os");
+    const realPromises = await vi.importActual<typeof FsPromises>("node:fs/promises");
+    const realReadline = await vi.importActual<typeof Readline>("node:readline");
+    const previousFs = { ...(await import("node:fs")) };
+    const previousPromises = { ...(await import("node:fs/promises")) };
+    const previousReadline = { ...(await import("node:readline")) };
+    const root = await realPromises.mkdtemp(join(realOs.tmpdir(), "spur-codex-startup-"));
+    const file = join(root, "startup.jsonl");
+    const image = { path: join(root, "evidence.jpg"), bytes: Buffer.from("startup image") };
+    const at = (second: number) => `2026-03-18T10:00:0${second}.000Z`;
+    const record = (type: string, payload: object, second: number) =>
+      JSON.stringify({ timestamp: at(second), type, payload });
+    const text = (text: string) => ({ type: "input_text", text });
+    const user = (content: unknown, second: number) =>
+      record("response_item", { type: "message", role: "user", content }, second);
+    const event = (type: string, second: number, turn_id = "first") =>
+      record("event_msg", { type, turn_id }, second);
+    const meta = record("session_meta", { id: "native", cwd: "/worktree", timestamp: at(1) }, 2);
+    const receipt = {
+      nativeSessionId: "native",
+      worktreePath: "/worktree",
+      offsets: {},
+      uncertainAt: at(0),
+      message: " exact prompt\n",
+      images: [image],
+    };
+    const input = (bytes: Buffer, second: number) =>
+      user(
+        [
+          text(`<image name=[Image #1] path="${image.path}">`),
+          { type: "input_image", image_url: `data:image/jpeg;base64,${bytes.toString("base64")}` },
+          text("</image>"),
+          text(receipt.message),
+        ],
+        second,
+      );
+    const prelude = user(
+      [
+        text("# AGENTS.md instructions for /worktree\n\nRepository instructions"),
+        text("<environment_context>\n  <cwd>/worktree</cwd>\n</environment_context>"),
+      ],
+      4,
+    );
+    const start = event("task_started", 3);
+    const prompt = input(image.bytes, 5);
+    const complete = event("task_complete", 6);
+    const rollout = [meta, start, prelude, prompt, complete];
+    const writeRollout = (records: string[], path = file) =>
+      realPromises.writeFile(path, records.join("\n") + "\n");
+
+    vi.doMock("node:fs", () => realFs);
+    vi.doMock("node:fs/promises", () => realPromises);
+    vi.doMock("node:readline", () => realReadline);
+    vi.resetModules();
+    try {
+      const actual = await vi.importActual<typeof CodexModule>("../../src/agents/codex.js");
+      await writeRollout(rollout);
+      expect(
+        (await actual.scanCodexRolloutForMessage(root, receipt.message, new Map())).found,
+      ).toBe(false);
+      await expect(actual.hasCodexStartupReceipt(root, receipt)).resolves.toBe(true);
+      for (const [label, scope] of [
+        ["wrong native ID", { nativeSessionId: "foreign" }],
+        ["wrong CWD", { worktreePath: "/foreign" }],
+        ["recorded zero offset", { offsets: { [file]: 0 } }],
+        ["pre-attempt metadata", { uncertainAt: at(2) }],
+        ["invalid attempt", { uncertainAt: "invalid" }],
+      ] as const) {
+        await expect(
+          actual.hasCodexStartupReceipt(root, { ...receipt, ...scope }),
+          label,
+        ).resolves.toBe(false);
+      }
+      for (const [label, records] of [
+        [
+          "wrong image bytes",
+          [meta, start, prelude, input(Buffer.from("other image"), 5), complete],
+        ],
+        ["malformed user content", [meta, start, user("invalid", 4), prompt, complete]],
+        ["missing completion", [meta, start, prelude, prompt]],
+        ["wrong completion", [meta, start, prelude, prompt, event("task_complete", 6, "foreign")]],
+        [
+          "later matching turn",
+          [
+            meta,
+            start,
+            user([text("other input")], 4),
+            event("task_complete", 5),
+            event("task_started", 6, "second"),
+            input(image.bytes, 7),
+            event("task_complete", 8, "second"),
+          ],
+        ],
+      ] as const) {
+        await writeRollout([...records]);
+        await expect(actual.hasCodexStartupReceipt(root, receipt), label).resolves.toBe(false);
+      }
+      await writeRollout(rollout);
+      await writeRollout(rollout, join(root, "duplicate.jsonl"));
+      await expect(actual.hasCodexStartupReceipt(root, receipt)).resolves.toBe(false);
+    } finally {
+      vi.doMock("node:fs", () => previousFs);
+      vi.doMock("node:fs/promises", () => previousPromises);
+      vi.doMock("node:readline", () => previousReadline);
+      await realPromises.rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("finds response_item/message user text with exact trimmed match", async () => {
     const line = JSON.stringify({
       type: "response_item",
