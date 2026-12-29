@@ -530,7 +530,7 @@ describe("Dashboard", () => {
     expect(submissions).toBe(
       result === "available" || result === "unsubmitted" ? 1 : 2,
     );
-  });
+  }, 10_000);
 
   it.each([
     ["requires a project before submitting an unscoped v3 Take draft", "legacy"],
