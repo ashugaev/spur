@@ -890,6 +890,22 @@ const REQUEST_SCOPED_KEYS = [
   "workspaceAccess",
 ] as const;
 type RequestScopedKey = (typeof REQUEST_SCOPED_KEYS)[number];
+function requestScopedAuthorizationFields(
+  session: Pick<SessionRecord, "agent" | "claudeAccountId">,
+  effectiveAuth: SessionRecord["auth"],
+  authError: string | undefined,
+): Pick<SessionListItemView, "auth" | "authError" | "activeClaudeAccountId"> {
+  return {
+    ...(effectiveAuth ? { auth: effectiveAuth } : {}),
+    ...(authError ? { authError } : {}),
+    ...(session.agent === "claude" && effectiveAuth
+      ? { activeClaudeAccountId: effectiveAuth.effectiveAccountId }
+      : session.claudeAccountId
+        ? { activeClaudeAccountId: session.claudeAccountId }
+        : {}),
+  };
+}
+
 function omitRequestScoped(
   view: Omit<SessionListItemView, "lifecycle">,
 ): Omit<SessionListItemView, "lifecycle" | RequestScopedKey> {
@@ -923,15 +939,23 @@ const LEGACY_RUNTIME_DIAGNOSTICS = [
   "tmux process failed:",
 ];
 
+function isUnnamedListWindowsAbort(
+  error: string | undefined,
+  source: SessionRecord["errorSource"],
+) {
+  return (
+    error === STATUS_DETECTION_ERROR_PREFIX + LIST_WINDOWS_ABORT &&
+    (source === "runtime_probe" || source === undefined)
+  );
+}
+
 function stoppedListWindowsAbort(
   session: Pick<SessionRecord, "status" | "error" | "errorSource">,
   error = session.error,
   source = session.errorSource,
 ): { resource?: string } | undefined {
   if (session.status !== "stopped" || !error) return undefined;
-  if (error === STATUS_DETECTION_ERROR_PREFIX + LIST_WINDOWS_ABORT) {
-    return source === "runtime_probe" || source === undefined ? {} : undefined;
-  }
+  if (isUnnamedListWindowsAbort(error, source)) return {};
   const suffix = ": " + LIST_WINDOWS_ABORT;
   if (
     source === "other" &&
@@ -2120,6 +2144,46 @@ interface SessionStateResult {
 
 interface ClassifiedSessionObservation extends SessionStateResult {
   heldFailures?: HeldObservationFailure[];
+  supersededAbortOrigin?: SessionRecord;
+}
+
+// A restore can clear the retained abort while the status stays running.
+function runningListWindowsAbortChanged(session: SessionRecord, current: SessionRecord | null) {
+  return (
+    current?.status === "running" &&
+    session.status === "running" &&
+    isUnnamedListWindowsAbort(session.error, session.errorSource) &&
+    !session.serverErrorAt &&
+    (current.error !== session.error ||
+      current.errorSource !== session.errorSource ||
+      Boolean(current.serverErrorAt) ||
+      current.agentLaunchId !== session.agentLaunchId ||
+      !sameSessionRuntimeOwner(current, session))
+  );
+}
+
+function supersededRunningListWindowsAbort(
+  {
+    session,
+    state,
+    source,
+    workspaceDiagnostic,
+    serverError,
+    serverErrorEvidence,
+    runtime,
+    supersededAbortOrigin,
+  }: ClassifiedSessionObservation,
+  current: SessionRecord | null,
+): boolean {
+  return (
+    state === "error" &&
+    source === "status" &&
+    !workspaceDiagnostic &&
+    !serverError &&
+    serverErrorEvidence === undefined &&
+    (runtime.diagnostic === undefined || runtime.diagnostic === LIST_WINDOWS_ABORT) &&
+    runningListWindowsAbortChanged(supersededAbortOrigin ?? session, current)
+  );
 }
 
 interface SidecarEndpointEntry {
@@ -10749,6 +10813,7 @@ export class SessionService {
             claudeAccounts,
             allSessions,
             undefined,
+            true,
             attentionRuntimeMode,
           );
           const observedEpoch = this.statusEpochs.get(record.id);
@@ -15789,7 +15854,7 @@ export class SessionService {
         try {
           const assembled = await this.fullListGate.run(() => {
             signal.throwIfAborted();
-            return this.assembleDashboard(this.latestIfStatusMoved(record, snapshotEpoch));
+            return this.assembleDashboard(this.latestIfStatusMoved(record, snapshotEpoch), true);
           });
           return assembled && { ...assembled, receipt, identity: false };
         } catch (error) {
@@ -15807,7 +15872,7 @@ export class SessionService {
     );
     const views = await this.finalizeLifecycleRows(
       rows.filter((row) => row !== undefined),
-      (record) => this.assembleDashboard(record),
+      (record) => this.assembleDashboard(record, true),
       { includePending: false, onExhausted: "lastBuild", signal, verifySlots: filterByLink },
     );
     if (this.transitionsBinding !== binding) throw new Error("Session store changed during list");
@@ -15861,7 +15926,9 @@ export class SessionService {
     view?: "full" | "dashboard";
     links?: readonly { label: string; url?: string }[];
     signal?: AbortSignal | undefined;
+    refuseSupersededRecovery?: true;
   }): Promise<SessionListView[]> {
+    const refuseSupersededRecovery = options?.refuseSupersededRecovery === true;
     // Before the listing snapshot: a record written during the warm must not hit.
     if (options?.view !== "dashboard" && this.fullViewCacheReady) await this.fullViewCacheReady;
     const allSessions = listSessions(this.config.dataDir);
@@ -15899,7 +15966,7 @@ export class SessionService {
         if (!record) continue;
         let assembled: Awaited<ReturnType<typeof this.assembleDashboard>>;
         try {
-          assembled = await this.assembleDashboard(record);
+          assembled = await this.assembleDashboard(record, refuseSupersededRecovery);
         } catch (error) {
           if (
             error instanceof SessionResourceNotFoundError &&
@@ -15916,7 +15983,7 @@ export class SessionService {
       }
       const views = await this.finalizeLifecycleRows(
         rows,
-        (record) => this.assembleDashboard(record),
+        (record) => this.assembleDashboard(record, refuseSupersededRecovery),
         { includePending: true, onExhausted: "lastBuild", signal: options.signal },
       );
       for (const view of views) this.guardSidecarViews(view.id, view.sidecars);
@@ -15939,7 +16006,13 @@ export class SessionService {
             const hit = this.fullViewHit(current);
             return hit
               ? await this.reuseFullView(current, hit, claudeAccounts, allSessions)
-              : await this.enrichFullView(current, claudeAccounts, allSessions);
+              : await this.enrichFullView(
+                  current,
+                  claudeAccounts,
+                  allSessions,
+                  undefined,
+                  refuseSupersededRecovery,
+                );
           } catch (error) {
             if (
               error instanceof SessionResourceNotFoundError &&
@@ -15962,7 +16035,13 @@ export class SessionService {
       (record, listing) =>
         this.fullListGate.run(() => {
           options?.signal?.throwIfAborted();
-          return this.enrichWithClassified(record, undefined, listing);
+          return this.enrichWithClassified(
+            record,
+            undefined,
+            listing,
+            undefined,
+            refuseSupersededRecovery,
+          );
         }),
       { includePending: true, onExhausted: "lastBuild", signal: options?.signal },
     );
@@ -16052,6 +16131,7 @@ export class SessionService {
     claudeAccounts: { id: string; label?: string; authenticated: boolean }[] | undefined,
     listing: SessionRecord[],
     stillCurrent?: () => boolean,
+    refuseSupersededRecovery = false,
     attentionRuntimeMode?: AttentionRuntimeMode,
   ): Promise<
     Awaited<ReturnType<SessionService["enrichWithClassified"]>> & {
@@ -16066,6 +16146,7 @@ export class SessionService {
       claudeAccounts,
       listing,
       stillCurrent,
+      refuseSupersededRecovery,
       false,
       attentionRuntimeMode,
     );
@@ -16181,14 +16262,17 @@ export class SessionService {
     return { id, agent };
   }
 
-  async get(sessionId: string): Promise<SessionView> {
+  async get(
+    sessionId: string,
+    options?: { refuseSupersededRecovery?: true },
+  ): Promise<SessionView> {
     await this.taskBinder.ready();
     const found = readSession(this.config.dataDir, sessionId);
     if (!found) {
       throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
     }
     const [session = found] = this.taskBinder.bindRecords([found]);
-    return this.enrich(session);
+    return this.enrich(session, options?.refuseSupersededRecovery === true);
   }
 
   listAvailableBacklog(project?: string): AvailableBacklogItem[] {
@@ -19223,31 +19307,35 @@ export class SessionService {
         continue;
       }
       const classified = await this.classifySessionRecord(member, { scanPane: false });
-      const state = stoppedListWindowsAbort(classified.session)
+      const latest = readSession(this.config.dataDir, member.id);
+      const recovered =
+        latest && supersededRunningListWindowsAbort(classified, latest) ? latest : undefined;
+      const record = recovered ?? classified.session;
+      const state = stoppedListWindowsAbort(record)
         ? projectReportingState(
-            classified.session,
+            record,
             classified,
-            this.heldObservationFailure(
-              readSession(this.config.dataDir, member.id) ?? classified.session,
-              classified.heldFailures ?? [],
-            ),
+            this.heldObservationFailure(latest ?? record, classified.heldFailures ?? []),
           )
         : classified.state;
-      const prior = this.priorPsDeadlineView(classified.session, classified);
+      // Project the recovered row without stabilizing the obsolete sample.
+      const prior = recovered
+        ? this.supersededRecoveryView(recovered)
+        : this.priorPsDeadlineView(record, classified);
       members.push({
-        id: classified.session.id,
-        agent: classified.session.agent,
-        status: classified.session.status,
+        id: record.id,
+        agent: record.agent,
+        status: record.status,
         state:
           prior?.state ??
           projectTaskStatus(
-            classified.session,
+            record,
             state,
-            this.stabilizeState(classified.session, state),
+            this.stabilizeState(record, state),
             classified.runtime.runtimeAlive,
             classified.workspacePresent,
           ),
-        runtimeAlive: classified.runtime.runtimeAlive,
+        runtimeAlive: recovered === undefined && classified.runtime.runtimeAlive,
       });
     }
     return members;
@@ -34946,6 +35034,28 @@ export class SessionService {
     return nextState;
   }
 
+  private supersededRecoveryView(session: SessionRecord): {
+    state: SessionState;
+    source: StateSource;
+  } {
+    if (session.serverErrorAt || hasRetainedSessionError(session))
+      return { state: "error", source: "status" };
+    const cached = this.stateCache.get(session.id);
+    const credibleState =
+      cached &&
+      cached.state !== "error" &&
+      cached.owner.status === session.status &&
+      cached.owner.agentLaunchId === session.agentLaunchId &&
+      sameSessionRuntimeOwner(cached.owner, session)
+        ? cached.state
+        : undefined;
+    const raw =
+      credibleState ?? (session.rateLimitedAt ? "rate_limited" : statusFallbackState(session));
+    const ready = credibleState === "waiting" && workspaceExists(session.worktreePath);
+    const state = projectTaskStatus(session, raw, raw, ready, ready);
+    return { state, source: state === raw ? "status" : "task_status" };
+  }
+
   // Display the last credible state without making it a fresh readiness observation.
   private priorPsDeadlineView(
     session: SessionRecord,
@@ -36327,6 +36437,25 @@ export class SessionService {
         { heldFailures, psDeadline: psDeadline && !workspace.diagnostic },
       );
       if (
+        runtime.probeUnresponsive &&
+        runtimeDiagnostic === LIST_WINDOWS_ABORT &&
+        !workspace.diagnostic &&
+        runningListWindowsAbortChanged(session, effectiveSession)
+      ) {
+        // Retention rejected the obsolete sample. Reconciliation must not
+        // attach it to the replacement record that retention returned.
+        return {
+          session: effectiveSession,
+          runtime,
+          state: "error",
+          source: "status",
+          workspacePresent: workspace.exists,
+          serverError: false,
+          agentActivityAt: null,
+          supersededAbortOrigin: session,
+        };
+      }
+      if (
         workspace.diagnostic &&
         runtime.diagnostic === LIST_WINDOWS_ABORT &&
         stoppedListWindowsAbort(effectiveSession)
@@ -37283,15 +37412,16 @@ export class SessionService {
   private async enrichDashboard(
     session: SessionRecord,
   ): Promise<Omit<DashboardSessionView, "lifecycle"> | undefined> {
-    const row = await this.assembleDashboard(session);
+    // A failed refresh keeps the prior cache entry and remains due.
+    const row = await this.assembleDashboard(session, true);
     if (row?.psDeadline) this.psDeadlineDashboardViews.add(row.view);
     return row?.view;
   }
 
   private async assembleDashboard(
     session: SessionRecord,
-    // Set on the one reclassification after a status move; a second move skips
-    // the state publish.
+    refuseSupersededRecovery: boolean,
+    // Bound reclassification when an observation is superseded.
     retried = false,
   ): Promise<
     | {
@@ -37314,30 +37444,107 @@ export class SessionService {
     const persisted = this.persistClassifiedTokenUsage(classified.session, classified, "read");
     if (persisted.status === "missing") return undefined;
     session = persisted.session;
-    const workspacePresent = classified.workspacePresent;
-    const lastActivityAt = buildLastActivityAt(session, classified);
-    const workspaceState = resolveWorkspaceState(this.config.dataDir, session);
-    const displaySlots = this.displaySlotsForSession(session, workspaceState);
+    let workspacePresent = classified.workspacePresent;
+    let lastActivityAt = buildLastActivityAt(session, classified);
+    let workspaceState = resolveWorkspaceState(this.config.dataDir, session);
+    let displaySlots = this.displaySlotsForSession(session, workspaceState);
     const heldFailures = classified.heldFailures ?? [];
     const sidecars = await this.sidecarViews(
       session,
       this.resolveProjectForSession(session),
       heldFailures,
     );
-    const runningSidecarNames = sidecars.filter((view) => view.alive).map((view) => view.name);
-
     const hasServiceIssues = await this.hasServiceIssues(session, heldFailures);
     const latest = readSession(this.config.dataDir, session.id);
     const epochChanged = (this.statusEpochs.get(session.id) ?? 0) !== statusEpoch;
+    const abortSuperseded = supersededRunningListWindowsAbort(classified, latest);
+    if (abortSuperseded && retried && refuseSupersededRecovery)
+      throw this.lifecycleSnapshotChanged(this.lifecycle.snapshot(session.id));
     if (
       (this.rateLimitClearRevisions.get(session.id) ?? 0) !== clearRevision ||
-      (epochChanged && !retried)
+      ((epochChanged || abortSuperseded) && !retried)
     ) {
-      return latest ? this.assembleDashboard(latest, true) : undefined;
+      return latest ? this.assembleDashboard(latest, refuseSupersededRecovery, true) : undefined;
     }
+    if (abortSuperseded && latest) session = latest;
     const reported = this.withReportingError(session);
     const reportingConsistent = isDeepStrictEqual(reported, session);
     session = reported;
+    const dashboardRecord = session;
+    const prior = abortSuperseded
+      ? this.supersededRecoveryView(session)
+      : this.priorPsDeadlineView(session, classified);
+    let heldFailure = abortSuperseded
+      ? undefined
+      : this.heldObservationFailure(session, heldFailures);
+    const initialProjection = this.reportingTaskState(
+      session,
+      classified,
+      heldFailure,
+      prior?.state,
+    );
+    let { state } = initialProjection;
+    let stateSource =
+      prior?.source ??
+      (state !== initialProjection.raw && (state === "completed" || state === "needs_input")
+        ? "task_status"
+        : classified.source);
+    // Moved again during the retry: the write hook and background ticks publish.
+    if (!epochChanged && prior === undefined)
+      await this.updateStateHistory(
+        session,
+        state,
+        stateSource,
+        classified.historySourcePath ?? null,
+        classified.serverError,
+        classified.serverErrorEvidence,
+        classified.rateLimitResetAt,
+        "read",
+      );
+    const marked = readSession(this.config.dataDir, session.id);
+    if (!marked) return undefined;
+    const markedRecord = this.withReportingError(marked);
+    let source =
+      (prior === undefined || abortSuperseded) &&
+      reportingConsistent &&
+      isDeepStrictEqual(markedRecord, marked)
+        ? markedRecord
+        : null;
+    const lateAbortSuperseded =
+      (!abortSuperseded || !isDeepStrictEqual(session, markedRecord)) &&
+      supersededRunningListWindowsAbort(classified, markedRecord);
+    const runtimeOwnerChanged =
+      lateAbortSuperseded &&
+      (markedRecord.agentLaunchId !== dashboardRecord.agentLaunchId ||
+        !sameSessionRuntimeOwner(markedRecord, dashboardRecord));
+    if (lateAbortSuperseded && retried && refuseSupersededRecovery)
+      throw this.lifecycleSnapshotChanged(this.lifecycle.snapshot(session.id));
+    if ((this.rateLimitClearRevisions.get(session.id) ?? 0) !== clearRevision) {
+      const current = readSession(this.config.dataDir, session.id);
+      return current ? this.assembleDashboard(current, refuseSupersededRecovery) : undefined;
+    }
+    if (lateAbortSuperseded) {
+      if (!retried) return this.assembleDashboard(markedRecord, refuseSupersededRecovery, true);
+      session = markedRecord;
+      ({ state, source: stateSource } = this.supersededRecoveryView(session));
+      workspacePresent = workspaceExists(session.worktreePath);
+      lastActivityAt = buildLastActivityAt(session, classified);
+      workspaceState = resolveWorkspaceState(this.config.dataDir, session);
+      displaySlots = this.displaySlotsForSession(session, workspaceState);
+      heldFailure = undefined;
+      source = session;
+    } else if (
+      heldFailure !== undefined &&
+      this.heldObservationFailure(markedRecord, heldFailures) !== heldFailure
+    ) {
+      if (!retried) return this.assembleDashboard(markedRecord, refuseSupersededRecovery, true);
+      heldFailure = undefined;
+      source = null;
+      state = this.reportingTaskState(session, classified, undefined).state;
+      stateSource = "status";
+    } else {
+      session = markedRecord;
+    }
     const {
       queuedMessages: _queuedMessages,
       finalQuestionAnswers: _finalQuestionAnswers,
@@ -37375,63 +37582,23 @@ export class SessionService {
       rateLimitedAt: _oldLimit,
       rateLimitResetAt: _oldReset,
       ...dashboardSession
-    } = session;
-    const prior = this.priorPsDeadlineView(session, classified);
-    let heldFailure = this.heldObservationFailure(session, heldFailures);
-    const initialProjection = this.reportingTaskState(
+    } = lateAbortSuperseded ? session : dashboardRecord;
+    const currentSidecars = runtimeOwnerChanged ? [] : sidecars;
+    const runningSidecarNames = currentSidecars
+      .filter((view) => view.alive)
+      .map((view) => view.name);
+    this.guardSidecarViews(session.id, currentSidecars);
+    const request = this.sessionRequestView(
       session,
-      classified,
-      heldFailure,
-      prior?.state,
+      state,
+      stateSource,
+      lateAbortSuperseded ? undefined : classified.pendingMenu,
     );
-    let { state } = initialProjection;
-    let stateSource =
-      prior?.source ??
-      (state !== initialProjection.raw && (state === "completed" || state === "needs_input")
-        ? "task_status"
-        : classified.source);
-    // Moved again during the retry: the write hook and background ticks publish.
-    if (!epochChanged && prior === undefined)
-      await this.updateStateHistory(
-        session,
-        state,
-        stateSource,
-        classified.historySourcePath ?? null,
-        classified.serverError,
-        classified.serverErrorEvidence,
-        classified.rateLimitResetAt,
-        "read",
-      );
-    const marked = readSession(this.config.dataDir, session.id);
-    if (!marked) return undefined;
-    const markedRecord = this.withReportingError(marked);
-    let source =
-      prior === undefined && reportingConsistent && isDeepStrictEqual(markedRecord, marked)
-        ? markedRecord
-        : null;
-    if ((this.rateLimitClearRevisions.get(session.id) ?? 0) !== clearRevision) {
-      const current = readSession(this.config.dataDir, session.id);
-      return current ? this.assembleDashboard(current) : undefined;
-    }
-    if (
-      heldFailure !== undefined &&
-      this.heldObservationFailure(markedRecord, heldFailures) !== heldFailure
-    ) {
-      if (!retried) return this.assembleDashboard(markedRecord, true);
-      heldFailure = undefined;
-      source = null;
-      state = this.reportingTaskState(session, classified, undefined).state;
-      stateSource = "status";
-    } else {
-      session = markedRecord;
-    }
-    this.guardSidecarViews(session.id, sidecars);
-    const request = this.sessionRequestView(session, state, stateSource, classified.pendingMenu);
     const nativePrompt = this.nativePromptOf(session, state, stateSource);
     const error = projectReportingError(session, heldFailure);
     return {
       source,
-      ...(prior ? { psDeadline: true } : {}),
+      ...(prior && !abortSuperseded && !lateAbortSuperseded ? { psDeadline: true } : {}),
       view: {
         ...dashboardSession,
         ...(session.authChangePing
@@ -37451,7 +37618,7 @@ export class SessionService {
         restrictWrites: resolveRestrictWrites(dashboardSession),
         ...(workspaceState.pr ? { pr: workspaceState.pr } : {}),
         ...(displaySlots ? { slots: displaySlots } : {}),
-        runtimeAlive: classified.runtime.runtimeAlive,
+        runtimeAlive: !lateAbortSuperseded && classified.runtime.runtimeAlive,
         workspaceExists: workspacePresent,
         state,
         stateSource,
@@ -37459,10 +37626,10 @@ export class SessionService {
         ...(nativePrompt ? { nativePrompt } : {}),
         hasUnseenAttention: hasUnseenAttention(session, state, lastActivityAt),
         lastActivityAt,
-        ...(hasServiceIssues ? { hasServiceIssues: true } : {}),
+        ...(hasServiceIssues && !runtimeOwnerChanged ? { hasServiceIssues: true } : {}),
         ...(runningSidecarNames.length > 0 ? { runningSidecarNames } : {}),
-        sidecars,
-        ...(classified.liveModel ? { model: classified.liveModel } : {}),
+        sidecars: currentSidecars,
+        ...(classified.liveModel && !runtimeOwnerChanged ? { model: classified.liveModel } : {}),
         tokenUsageView: this.deriveTokenUsageView(session),
         preflightTokenUsageView: this.derivePreflightTokenUsageView(session),
         tokenBudgetView: this.deriveTokenBudgetView(session),
@@ -37718,19 +37885,26 @@ export class SessionService {
   // 30 existing `enrich()` callers keep getting a full SessionView.
   private async enrich(
     session: SessionRecord,
-    claudeAccounts?: { id: string; label?: string; authenticated: boolean }[],
-    sessionBatch?: SessionRecord[],
+    refuseSupersededRecovery = false,
   ): Promise<SessionView> {
     const receipt = this.lifecycle.snapshot(session.id);
     const { view, classified, source } = await this.enrichWithClassified(
       session,
-      claudeAccounts,
-      sessionBatch,
+      undefined,
+      undefined,
+      undefined,
+      refuseSupersededRecovery,
     );
     const rows = await this.finalizeLifecycleRows(
       [{ view: this.withSessionDetail(view, classified.session), source, receipt }],
       async (record) => {
-        const rebuilt = await this.enrichWithClassified(record);
+        const rebuilt = await this.enrichWithClassified(
+          record,
+          undefined,
+          undefined,
+          undefined,
+          refuseSupersededRecovery,
+        );
         return {
           view: this.withSessionDetail(rebuilt.view, rebuilt.classified.session),
           source: rebuilt.source,
@@ -37788,8 +37962,8 @@ export class SessionService {
     // A background repair passes the check that its observation is still the
     // current one; it runs where the record is re-read, before any state publish.
     stillCurrent?: () => boolean,
-    // Set on the one reclassification after a status move; a second move skips
-    // the state publish.
+    refuseSupersededRecovery = false,
+    // Bound reclassification when an observation is superseded.
     retried = false,
     attentionRuntimeMode?: AttentionRuntimeMode,
   ): Promise<{
@@ -37809,6 +37983,7 @@ export class SessionService {
       journalPolicy: "read",
       attentionRuntimeMode,
     });
+    const observedAbort = classified.state === "error" ? { ...classified } : undefined;
     const persisted = this.persistClassifiedTokenUsage(classified.session, classified, "read");
     if (persisted.status === "missing") {
       throw new SessionResourceNotFoundError(`Session not found: ${session.id}`);
@@ -37820,7 +37995,7 @@ export class SessionService {
       Boolean(classified.serverError) ||
       classified.serverErrorEvidence === "error";
     const workspacePresent = classified.workspacePresent;
-    const lastActivityAt = buildLastActivityAt(session, classified);
+    let lastActivityAt = buildLastActivityAt(session, classified);
 
     const heldFailures = classified.heldFailures ?? [];
     const services: ServiceInstanceView[] = [];
@@ -37829,16 +38004,19 @@ export class SessionService {
     }
 
     const project = this.resolveProjectForSession(session);
-    const tokenUsageView = this.deriveTokenUsageView(session);
+    let tokenUsageView = this.deriveTokenUsageView(session);
     const sidecars = await this.sidecarViews(session, project, heldFailures);
     if (stillCurrent && !stillCurrent()) throw new Error("Observation superseded");
-    // A record whose status moved while this classification ran gets one
-    // reclassification; the state is never published for a stale status.
+    // Recheck before publishing the classification, including recovery that
+    // changed the retained diagnostic without moving the status.
     const latest = readSession(this.config.dataDir, session.id);
     const epochChanged = (this.statusEpochs.get(session.id) ?? 0) !== statusEpoch;
+    const abortSuperseded = supersededRunningListWindowsAbort(classified, latest);
+    if (abortSuperseded && retried && refuseSupersededRecovery)
+      throw this.lifecycleSnapshotChanged(this.lifecycle.snapshot(session.id));
     if (
       (this.rateLimitClearRevisions.get(session.id) ?? 0) !== clearRevision ||
-      (epochChanged && !retried)
+      ((epochChanged || abortSuperseded) && !retried)
     ) {
       if (!latest) throw new SessionResourceNotFoundError(`Session not found: ${session.id}`);
       return this.enrichWithClassified(
@@ -37846,16 +38024,22 @@ export class SessionService {
         claudeAccounts,
         sessionBatch,
         stillCurrent,
+        refuseSupersededRecovery,
         true,
         attentionRuntimeMode,
       );
     }
+    if (abortSuperseded && latest) session = latest;
     const reported = this.withReportingError(session);
     const reportingConsistent = isDeepStrictEqual(reported, session);
     session = reported;
-    const prior = this.priorPsDeadlineView(session, classified);
+    const prior = abortSuperseded
+      ? this.supersededRecoveryView(session)
+      : this.priorPsDeadlineView(session, classified);
     classified.session = session;
-    let heldFailure = this.heldObservationFailure(session, heldFailures);
+    let heldFailure = abortSuperseded
+      ? undefined
+      : this.heldObservationFailure(session, heldFailures);
     const initialProjection = this.reportingTaskState(
       session,
       classified,
@@ -37888,7 +38072,9 @@ export class SessionService {
     if (!marked) throw new SessionResourceNotFoundError(`Session not found: ${session.id}`);
     const markedRecord = this.withReportingError(marked);
     let source =
-      prior === undefined && reportingConsistent && isDeepStrictEqual(markedRecord, marked)
+      (prior === undefined || abortSuperseded) &&
+      reportingConsistent &&
+      isDeepStrictEqual(markedRecord, marked)
         ? markedRecord
         : null;
     const dropHeldFailure = () => {
@@ -37910,6 +38096,7 @@ export class SessionService {
           claudeAccounts,
           sessionBatch,
           stillCurrent,
+          refuseSupersededRecovery,
           true,
           attentionRuntimeMode,
         );
@@ -37926,19 +38113,84 @@ export class SessionService {
         claudeAccounts,
         sessionBatch,
         undefined,
+        refuseSupersededRecovery,
         false,
         attentionRuntimeMode,
       );
     }
-    const queuedMessagesView = displayQueuedMessages(session);
-    const requestScoped = await this.requestScopedFields(
+    const scopedRecord = session;
+    let requestScoped = await this.requestScopedFields(
       session,
       { state, runtimeAlive: classified.runtime.runtimeAlive },
       claudeAccounts,
       sessionBatch,
     );
-    if (heldFailure !== undefined) {
-      const finalRecord = this.withReportingError(session);
+    const finalRecord =
+      observedAbort || heldFailure !== undefined || (prior && !abortSuperseded)
+        ? this.withReportingError(session)
+        : undefined;
+    const lateAbortSuperseded =
+      observedAbort !== undefined &&
+      finalRecord !== undefined &&
+      (!abortSuperseded || !isDeepStrictEqual(session, finalRecord)) &&
+      supersededRunningListWindowsAbort(observedAbort, finalRecord);
+    const runtimeOwnerChanged =
+      lateAbortSuperseded &&
+      (finalRecord.agentLaunchId !== scopedRecord.agentLaunchId ||
+        !sameSessionRuntimeOwner(finalRecord, scopedRecord));
+    if (lateAbortSuperseded) {
+      if (stillCurrent && !stillCurrent()) throw new Error("Observation superseded");
+      if (retried && refuseSupersededRecovery)
+        throw this.lifecycleSnapshotChanged(this.lifecycle.snapshot(session.id));
+      if (!retried)
+        return this.enrichWithClassified(
+          finalRecord,
+          claudeAccounts,
+          sessionBatch,
+          stillCurrent,
+          refuseSupersededRecovery,
+          true,
+          attentionRuntimeMode,
+        );
+      session = finalRecord;
+      classified.session = session;
+      const projection = this.supersededRecoveryView(session);
+      state = projection.state;
+      stateSource = projection.source;
+      heldFailure = undefined;
+      lastActivityAt = buildLastActivityAt(session, classified);
+      tokenUsageView = this.deriveTokenUsageView(session);
+      const sameAuthorization =
+        session.agent === scopedRecord.agent && isDeepStrictEqual(session.auth, scopedRecord.auth);
+      const deskGroupMembers =
+        session.project === scopedRecord.project &&
+        workspaceIdOf(session) === workspaceIdOf(scopedRecord)
+          ? requestScoped.deskGroupMembers?.map((member) =>
+              member.id === session.id
+                ? {
+                    ...member,
+                    agent: session.agent,
+                    status: session.status,
+                    state,
+                    runtimeAlive: false,
+                  }
+                : member,
+            )
+          : undefined;
+      requestScoped = {
+        ...this.requestScopedWorkspaceFields(session),
+        ...requestScopedAuthorizationFields(
+          session,
+          sameAuthorization ? requestScoped.auth : session.auth,
+          sameAuthorization ? requestScoped.authError : undefined,
+        ),
+        ...(session.agent === "claude" && requestScoped.claudeAccounts
+          ? { claudeAccounts: requestScoped.claudeAccounts }
+          : {}),
+        ...(deskGroupMembers ? { deskGroupMembers } : {}),
+      };
+      source = session;
+    } else if (heldFailure !== undefined && finalRecord) {
       if (this.heldObservationFailure(finalRecord, heldFailures) !== heldFailure) {
         if (!retried)
           return this.enrichWithClassified(
@@ -37946,6 +38198,7 @@ export class SessionService {
             claudeAccounts,
             sessionBatch,
             stillCurrent,
+            refuseSupersededRecovery,
             true,
             attentionRuntimeMode,
           );
@@ -37955,9 +38208,8 @@ export class SessionService {
         );
         if (currentMember) currentMember.state = state;
       }
-    } else if (prior) {
-      const current = readSession(this.config.dataDir, session.id);
-      if (!current) throw new SessionResourceNotFoundError(`Session not found: ${session.id}`);
+    } else if (prior && !abortSuperseded && finalRecord) {
+      const current = finalRecord;
       const latestProjection = this.priorPsDeadlineView(current, classified);
       if (
         !sameSessionRuntimeOwner(current, session) ||
@@ -37972,6 +38224,7 @@ export class SessionService {
             claudeAccounts,
             sessionBatch,
             stillCurrent,
+            refuseSupersededRecovery,
             true,
             attentionRuntimeMode,
           );
@@ -37985,6 +38238,7 @@ export class SessionService {
         }
       }
     }
+    const queuedMessagesView = displayQueuedMessages(session);
     const {
       launchCommand: _launchCommand,
       prompt: _prompt,
@@ -38019,9 +38273,15 @@ export class SessionService {
       ...sessionWithoutDetailFields
     } = session;
 
-    const request = this.sessionRequestView(session, state, stateSource, classified.pendingMenu);
+    const request = this.sessionRequestView(
+      session,
+      state,
+      stateSource,
+      lateAbortSuperseded ? undefined : classified.pendingMenu,
+    );
     const nativePrompt = this.nativePromptOf(session, state, stateSource);
     const error = projectReportingError(session, heldFailure);
+    const currentSidecars = runtimeOwnerChanged ? [] : sidecars;
     const view: Omit<SessionListItemView, "lifecycle"> = {
       ...sessionWithoutDetailFields,
       ...(error !== undefined ? { error } : {}),
@@ -38036,8 +38296,9 @@ export class SessionService {
       deskId: workspaceIdOf(session),
       planMode: resolvePlanMode(session),
       restrictWrites: resolveRestrictWrites(session),
-      runtimeAlive: classified.runtime.runtimeAlive,
-      ...(!classified.runtime.processAlive &&
+      runtimeAlive: !lateAbortSuperseded && classified.runtime.runtimeAlive,
+      ...(!lateAbortSuperseded &&
+      !classified.runtime.processAlive &&
       !classified.runtime.probeUnresponsive &&
       !stoppedListWindowsAbort(session) &&
       workspacePresent &&
@@ -38050,11 +38311,11 @@ export class SessionService {
       ...(nativePrompt ? { nativePrompt } : {}),
       hasUnseenAttention: hasUnseenAttention(session, state, lastActivityAt),
       lastActivityAt,
-      services,
-      sidecars,
+      services: runtimeOwnerChanged ? [] : services,
+      sidecars: currentSidecars,
       ...(queuedMessagesView ? { queuedMessages: queuedMessagesView } : {}),
       ...requestScoped,
-      ...(classified.liveModel ? { model: classified.liveModel } : {}),
+      ...(classified.liveModel && !runtimeOwnerChanged ? { model: classified.liveModel } : {}),
       tokenUsageView,
       preflightTokenUsageView: this.derivePreflightTokenUsageView(session),
       tokenBudgetView: this.deriveTokenBudgetView(session),
@@ -38065,19 +38326,13 @@ export class SessionService {
       !inputHasIndependentError &&
       !preReportHasIndependentError &&
       !hasIndependentError(session);
-    this.guardSidecarViews(session.id, sidecars);
+    this.guardSidecarViews(session.id, currentSidecars);
     return { view, classified, source, detectionOnlyError };
   }
 
-  // View fields that depend on more than the session record: the workspace
-  // file, the desk siblings, accounts and managed authorization. A cached
-  // full-view row recomputes them on every hit.
-  private async requestScopedFields(
+  private requestScopedWorkspaceFields(
     session: SessionRecord,
-    current: { state: SessionState; runtimeAlive: boolean },
-    claudeAccounts: { id: string; label?: string; authenticated: boolean }[] | undefined,
-    sessionBatch: SessionRecord[] | undefined,
-  ): Promise<Pick<Omit<SessionListItemView, "lifecycle">, RequestScopedKey>> {
+  ): Pick<SessionListItemView, "pr" | "slots" | "workspaceExists" | "workspaceAccess"> {
     const workspaceExists = probeWorkspace(session.worktreePath).exists;
     const workspaceAccess = buildWorkspaceAccess(
       session,
@@ -38089,6 +38344,22 @@ export class SessionService {
       this.deskAnchorRecord(session),
     );
     const displaySlots = this.displaySlotsForSession(session, workspaceState);
+    return {
+      ...(workspaceState.pr ? { pr: workspaceState.pr } : {}),
+      ...(displaySlots ? { slots: displaySlots } : {}),
+      workspaceExists,
+      ...(workspaceAccess ? { workspaceAccess } : {}),
+    };
+  }
+
+  // A cached full-view row recomputes workspace, desk and account fields.
+  private async requestScopedFields(
+    session: SessionRecord,
+    current: { state: SessionState; runtimeAlive: boolean },
+    claudeAccounts: { id: string; label?: string; authenticated: boolean }[] | undefined,
+    sessionBatch: SessionRecord[] | undefined,
+  ): Promise<Pick<Omit<SessionListItemView, "lifecycle">, RequestScopedKey>> {
+    const workspace = this.requestScopedWorkspaceFields(session);
     const deskGroupMembers = await this.buildDeskGroupMembers(session, current, sessionBatch);
     const resolvedClaudeAccounts =
       session.agent === "claude"
@@ -38108,19 +38379,10 @@ export class SessionService {
       }
     }
     return {
-      ...(effectiveAuth ? { auth: effectiveAuth } : {}),
-      ...(authError ? { authError } : {}),
-      ...(workspaceState.pr ? { pr: workspaceState.pr } : {}),
-      ...(displaySlots ? { slots: displaySlots } : {}),
-      workspaceExists,
-      ...(workspaceAccess ? { workspaceAccess } : {}),
+      ...requestScopedAuthorizationFields(session, effectiveAuth, authError),
+      ...workspace,
       ...(deskGroupMembers.length > 1 ? { deskGroupMembers } : {}),
       ...(resolvedClaudeAccounts.length > 0 ? { claudeAccounts: resolvedClaudeAccounts } : {}),
-      ...(session.agent === "claude" && effectiveAuth
-        ? { activeClaudeAccountId: effectiveAuth.effectiveAccountId }
-        : session.claudeAccountId
-          ? { activeClaudeAccountId: session.claudeAccountId }
-          : {}),
     };
   }
 
