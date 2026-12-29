@@ -13693,7 +13693,10 @@ describe("SessionService", () => {
       expect(readTelegramReplyTargetMock()).not.toHaveProperty("pendingTopicName");
     });
 
-    it("renames the topic of every workspace member when the shared title changes", async () => {
+    it.each([
+      { request: { title: "Shared title" }, title: "Shared title" },
+      { request: { clearTitle: true }, title: null },
+    ])("retries interrupted desk title $title", async ({ request, title }) => {
       const targets: Record<string, Record<string, unknown>> = {
         "api-1": replyTargetFor({ topicName: "old 1" }),
         "api-2": replyTargetFor({ sessionId: "api-2", messageThreadId: 23, topicName: "old 2" }),
@@ -13710,20 +13713,37 @@ describe("SessionService", () => {
           ]),
         ),
       );
-      applyNormalizedSlotsUpdateMock.mockReturnValueOnce({
-        slots: { title: "Shared title", titleSource: "agent", links: [] },
-        result: { titleResult: "updated" },
-      });
-      const { service, sessions } = await serviceWithTelegramSession();
+      const { service, sessions } = await serviceWithTelegramSession("Old title");
       const anchor = sessions.get("api-1");
       if (!anchor) throw new Error("missing anchor");
       sessions.set("api-2", { ...anchor, id: "api-2", tmuxSession: "api-2", workspaceId: "api-1" });
+      const { readWorkspaceState } = await loadWorkspaceStoreModule();
+      writeSessionMock.mockImplementationOnce(() => {
+        throw new Error("legacy mirror write failed");
+      });
 
-      await service.updateSlots("api-1", { title: "Shared title" });
+      await expect(service.updateSlots("api-1", request)).rejects.toThrow(
+        "legacy mirror write failed",
+      );
+      expect(readWorkspaceState(TEST_DATA_DIR, "api-1")?.telegramTopicTitle).toBe(title);
+      expect(sessions.get("api-1")?.slots?.title).toBe("Old title");
+      expect(writeTelegramReplyTargetMock).not.toHaveBeenCalled();
+      expect(editTelegramTopicMock).not.toHaveBeenCalled();
+      service.dispose();
 
+      const restarted = await createDisposedSessionService();
+      await restarted.updateSlots("api-2", {
+        links: [{ label: "ticket", url: "https://example.com" }],
+      });
+      expect(readWorkspaceState(TEST_DATA_DIR, "api-1")?.telegramTopicTitle).toBe(title);
+      expect(editTelegramTopicMock).not.toHaveBeenCalled();
+      await restarted.updateSlots("api-2", request);
+      await restarted.updateSlots("api-2", request);
+
+      const prefix = title ? `${title} — ` : "";
       expect(editTelegramTopicMock.mock.calls.map((call) => call.slice(2))).toEqual([
-        [22, "Shared title — api-1 claude"],
-        [23, "Shared title — api-2 claude"],
+        [22, `${prefix}api-1 claude`],
+        [23, `${prefix}api-2 claude`],
       ]);
     });
 
@@ -13762,26 +13782,24 @@ describe("SessionService", () => {
       );
     });
 
-    it("leaves a legacy topic name alone on a redundant title write or link update", async () => {
-      readTelegramReplyTargetMock.mockReturnValue(
-        replyTargetFor({ topicName: "🟡 Same title — api-1 claude" }),
-      );
-      applyNormalizedSlotsUpdateMock
-        .mockReturnValueOnce({
-          slots: { title: "Same title", links: [] },
-          result: { titleResult: "updated" },
-        })
-        .mockReturnValueOnce({
-          slots: { title: "Same title", links: [{ label: "ticket", url: "https://example.com" }] },
-          result: { titleResult: "unchanged" },
-        });
-      const { service } = await serviceWithTelegramSession("Same title");
+    it.each([
+      {
+        request: { title: "Same title" },
+        title: "Same title",
+        name: "🟡 Same title — api-1 claude",
+      },
+      { request: { clearTitle: true }, title: undefined, name: "🟡 api-1 claude" },
+    ])("keeps legacy name $name on redundant updates", async ({ request, title, name }) => {
+      readTelegramReplyTargetMock.mockReturnValue(replyTargetFor({ topicName: name }));
+      const { service } = await serviceWithTelegramSession(title);
 
-      await service.updateSlots("api-1", { title: "Same title" });
+      await service.updateSlots("api-1", request);
       await service.updateSlots("api-1", {
         links: [{ label: "ticket", url: "https://example.com" }],
       });
 
+      const { readWorkspaceState } = await loadWorkspaceStoreModule();
+      expect(readWorkspaceState(TEST_DATA_DIR, "api-1")).not.toHaveProperty("telegramTopicTitle");
       expect(editTelegramTopicMock).not.toHaveBeenCalled();
     });
 
@@ -69602,7 +69620,7 @@ describe("SessionService", () => {
           worktreePath: "/tmp/spur-worktrees/api/api-1",
           launchCommand: "codex",
           slots: {
-            title: "Handoff task",
+            title: "Original task",
             links: [],
             tags: ["feature", "unknown-tag"],
           },
@@ -69633,6 +69651,7 @@ describe("SessionService", () => {
         tags: ["feature", "unknown-tag"],
       });
       expect(readWorkspaceState(TEST_DATA_DIR, "api-1")?.slots?.titleSource).toBe("agent");
+      expect(readWorkspaceState(TEST_DATA_DIR, "api-1")?.telegramTopicTitle).toBe("Handoff task");
       expect(result.id).toBe("api-2");
     });
 

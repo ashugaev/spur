@@ -13107,7 +13107,7 @@ export class SessionService {
     }
   }
 
-  private async syncTelegramTopicName(sessionId: string, titleChanged: boolean): Promise<void> {
+  private async syncTelegramTopicName(sessionId: string): Promise<void> {
     try {
       if (
         !this.telegramTopicCreatesInFlight.has(sessionId) &&
@@ -13121,11 +13121,13 @@ export class SessionService {
         if (!session || !resolved) return;
         const { target, source } = resolved;
         if (target.chatId >= 0 || target.messageThreadId === undefined) return;
-        const name = telegramTopicName(
-          session,
-          sessionTitle(resolveWorkspaceState(this.config.dataDir, session)),
-        );
-        if (target.pendingTopicName === undefined && (!titleChanged || target.topicName === name))
+        const workspace = resolveWorkspaceState(this.config.dataDir, session);
+        const title = sessionTitle(workspace);
+        const name = telegramTopicName(session, title);
+        if (
+          target.pendingTopicName === undefined &&
+          (workspace.telegramTopicTitle !== (title ?? null) || target.topicName === name)
+        )
           return;
         this.patchTelegramReplyTarget(sessionId, { pendingTopicName: name });
         if (!(await editTelegramTopic(source, target.chatId, target.messageThreadId, name))) return;
@@ -27810,10 +27812,16 @@ export class SessionService {
           result: { titleResult: "unchanged" },
         };
     const slots = applied.slots;
+    const titleEdited =
+      applied.result.titleResult === "updated" || applied.result.titleResult === "cleared";
+    const title = sessionTitle(applied);
+    const telegramTopicTitle =
+      titleEdited && sessionTitle(current) !== title ? (title ?? null) : current.telegramTopicTitle;
     const nextPr = nativePr ? nativePr : unlinksPr && !hasGenericPrSlot ? undefined : current.pr;
     const nextState: WorkspaceState = {
       ...(current.prAlertOwner ? { prAlertOwner: current.prAlertOwner } : {}),
       ...(slots ? { slots } : {}),
+      ...(telegramTopicTitle !== undefined ? { telegramTopicTitle } : {}),
       ...(nextPr ? { pr: nextPr } : {}),
     };
     const owner = this.writeWorkspaceStateWithLegacyMirror(session, nextState);
@@ -27849,10 +27857,9 @@ export class SessionService {
         ? owner
         : (readSession(this.config.dataDir, sessionId) ?? currentSession);
     const callerView = await this.enrich(callerRecord);
-    if (applied.result.titleResult === "updated" || applied.result.titleResult === "cleared") {
-      const titleChanged = sessionTitle(current) !== sessionTitle(nextState);
+    if (titleEdited) {
       for (const member of this.listDeskSessions(session)) {
-        await this.syncTelegramTopicName(member.id, titleChanged);
+        await this.syncTelegramTopicName(member.id);
       }
     }
     return { ...callerView, slotUpdate: applied.result };
@@ -33088,11 +33095,8 @@ export class SessionService {
                 const workspaceState = resolveWorkspaceState(this.config.dataDir, successor);
                 const slots = applySlotsUpdate(workspaceState.slots, { tags: prepared.carryTags });
                 this.writeWorkspaceStateWithLegacyMirror(successor, {
-                  ...(workspaceState.prAlertOwner
-                    ? { prAlertOwner: workspaceState.prAlertOwner }
-                    : {}),
+                  ...workspaceState,
                   ...(slots ? { slots } : {}),
-                  ...(workspaceState.pr ? { pr: workspaceState.pr } : {}),
                 });
               }
               const successorAfterTags = readSession(this.config.dataDir, spawned.id);
