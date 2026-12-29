@@ -7168,7 +7168,7 @@ describe("SessionService", () => {
     workspaceExistsMock.mockReturnValue(true);
     const predecessor = structuredClone(sessions.get("api-1"));
 
-    const { SessionService } = await loadSessionServiceModule();
+    const { SessionService } = await loadSessionServiceModule({ disableTodoNudgeScheduling: true });
     const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
     // Attachment validation precedes the durable accepted record.
@@ -32923,7 +32923,7 @@ describe("SessionService", () => {
       rateLimit: null,
     });
 
-    const { SessionService } = await loadSessionServiceModule();
+    const { SessionService } = await loadSessionServiceModule({ disableTodoNudgeScheduling: true });
     const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
     try {
@@ -38808,7 +38808,9 @@ describe("SessionService", () => {
       sessions.set("api-1", runningSession({}));
       readHostMemoryMock.mockReturnValue(denyingMemory());
 
-      const { SessionService } = await loadSessionServiceModule();
+      const { SessionService } = await loadSessionServiceModule({
+        disableTodoNudgeScheduling: true,
+      });
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
       await advanceSeconds(1);
@@ -38839,7 +38841,9 @@ describe("SessionService", () => {
       sessions.set("api-1", runningSession({}));
       readHostMemoryMock.mockReturnValue(denyingMemory());
 
-      const { SessionService } = await loadSessionServiceModule();
+      const { SessionService } = await loadSessionServiceModule({
+        disableTodoNudgeScheduling: true,
+      });
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
       await advanceSeconds(1);
@@ -38919,7 +38923,9 @@ describe("SessionService", () => {
       sessions.set("api-1", runningSession({}));
       readHostMemoryMock.mockReturnValue(denyingMemory());
 
-      const { SessionService } = await loadSessionServiceModule();
+      const { SessionService } = await loadSessionServiceModule({
+        disableTodoNudgeScheduling: true,
+      });
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
       await advanceSeconds(1);
@@ -74428,7 +74434,9 @@ describe("SessionService", () => {
       });
       mockClaudeJsonlState("waiting");
       sendMessageToTmuxMock.mockRejectedValueOnce(new Error("tmux gone"));
-      const { SessionService } = await loadSessionServiceModule();
+      const { SessionService } = await loadSessionServiceModule({
+        disableTodoNudgeScheduling: true,
+      });
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
       await service.scheduleWake("shp-1", {
@@ -74488,7 +74496,9 @@ describe("SessionService", () => {
         updatedAt: "2026-03-18T10:00:00.000Z",
       });
       mockClaudeJsonlState("waiting");
-      const { SessionService } = await loadSessionServiceModule();
+      const { SessionService } = await loadSessionServiceModule({
+        disableTodoNudgeScheduling: true,
+      });
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
       const scheduled = await service.scheduleWake("shp-1", {
@@ -74587,7 +74597,9 @@ describe("SessionService", () => {
             resolveSend = resolve;
           }),
       );
-      const { SessionService } = await loadSessionServiceModule();
+      const { SessionService } = await loadSessionServiceModule({
+        disableTodoNudgeScheduling: true,
+      });
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
       // First tick fires; send stays pending across the following ticks.
@@ -74615,7 +74627,9 @@ describe("SessionService", () => {
         },
       });
       mockClaudeJsonlState("waiting");
-      const { SessionService } = await loadSessionServiceModule();
+      const { SessionService } = await loadSessionServiceModule({
+        disableTodoNudgeScheduling: true,
+      });
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
       // Wake is ~13 intervals overdue; a single tick fires once and skips the
@@ -76526,7 +76540,9 @@ describe("SessionService", () => {
       });
       mockClaudeJsonlState("waiting");
       sendMessageToTmuxMock.mockRejectedValueOnce(new Error("tmux gone"));
-      const { SessionService } = await loadSessionServiceModule();
+      const { SessionService } = await loadSessionServiceModule({
+        disableTodoNudgeScheduling: true,
+      });
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
       await service.scheduleWake("shp-1", {
@@ -76836,7 +76852,9 @@ describe("SessionService", () => {
         },
       });
       mockClaudeJsonlState("waiting");
-      const { SessionService } = await loadSessionServiceModule();
+      const { SessionService } = await loadSessionServiceModule({
+        disableTodoNudgeScheduling: true,
+      });
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
       await advanceSeconds(5);
@@ -76941,7 +76959,9 @@ describe("SessionService", () => {
         },
       });
       mockClaudeJsonlState("waiting");
-      const { SessionService } = await loadSessionServiceModule();
+      const { SessionService } = await loadSessionServiceModule({
+        disableTodoNudgeScheduling: true,
+      });
       const serviceDay1 = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
       // Day 1: claims the due occurrence and bumps nextDueAt 24h out.
@@ -77462,7 +77482,9 @@ describe("SessionService", () => {
       workspaceExistsMock.mockReturnValue(false);
       mockClaudeJsonlState("waiting");
 
-      const { SessionService } = await loadSessionServiceModule();
+      const { SessionService } = await loadSessionServiceModule({
+        disableTodoNudgeScheduling: true,
+      });
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
       await advanceSeconds(1);
@@ -81409,7 +81431,9 @@ describe("SessionService", () => {
         runningSession({ id: "api-3", worktree: false, status: "killed", retainInList: true }),
       );
 
-      const { SessionService } = await loadSessionServiceModule();
+      const { SessionService } = await loadSessionServiceModule({
+        disableTodoNudgeScheduling: true,
+      });
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
       const internals = service as unknown as SessionScopedStateInternals;
       await drainBaselineTicks(internals);
@@ -86246,7 +86270,9 @@ describe("SessionService", () => {
           }),
         );
         tmuxSessionExistsMock.mockImplementation(async (name: string) => name === "occupier");
-        const { SessionService } = await loadSessionServiceModule();
+        const { SessionService } = await loadSessionServiceModule({
+          disableTodoNudgeScheduling: true,
+        });
         const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
         const internals = staleInternals(service);
         let releaseOwner!: () => void;
@@ -86302,7 +86328,9 @@ describe("SessionService", () => {
             await scheduledBarrier;
           }
         });
-        const { SessionService } = await loadSessionServiceModule();
+        const { SessionService } = await loadSessionServiceModule({
+          disableTodoNudgeScheduling: true,
+        });
         const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
         await vi.advanceTimersByTimeAsync(1_000);

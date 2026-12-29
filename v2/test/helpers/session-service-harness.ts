@@ -1400,10 +1400,18 @@ function baseConfig() {
 
 async function loadSessionServiceModule(options?: {
   realPaneGeneration?: boolean;
+  disableTodoNudgeScheduling?: boolean;
 }): Promise<typeof sessionServiceModule> {
   vi.resetModules();
   const module = await import("../../src/session-service.js");
   const BaseSessionService = module.SessionService;
+  if (options?.disableTodoNudgeScheduling) {
+    const lifecycle = BaseSessionService.prototype as unknown as Pick<
+      SessionServiceInternals,
+      "scheduleTodoNudge"
+    >;
+    vi.spyOn(lifecycle, "scheduleTodoNudge").mockImplementation(() => {});
+  }
   class TrackedSessionService extends BaseSessionService {
     constructor(...args: ConstructorParameters<typeof BaseSessionService>) {
       super(...args);
