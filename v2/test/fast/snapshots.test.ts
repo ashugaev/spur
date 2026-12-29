@@ -358,7 +358,10 @@ describe("snapshot store", () => {
       }
 
       const real = await vi.importActual<typeof snapshotFs>("node:fs/promises");
-      const releaseProbes = Promise.withResolvers<undefined>();
+      let releaseProbes!: () => void;
+      const probesReleased = new Promise<void>((resolve) => {
+        releaseProbes = resolve;
+      });
       let waiting = 0;
       const lstat = vi
         .mocked(snapshotFs.lstat)
@@ -366,7 +369,7 @@ describe("snapshot store", () => {
         .mockImplementation(async (...args) => {
           if (waiting < 4) {
             waiting += 1;
-            await releaseProbes.promise;
+            await probesReleased;
           }
           return real.lstat(...args);
         });
@@ -407,7 +410,7 @@ describe("snapshot store", () => {
         for (const file of files) expect(file.readFile).toHaveBeenCalledTimes(1);
         expect(active).toBe(4);
         expect(completed).toBe(0);
-        releaseProbes.resolve(undefined);
+        releaseProbes();
         const pages = await Promise.all(scans);
         expect(peak).toBe(4);
         expect(open).toHaveBeenCalledTimes(versions * requests);
@@ -418,7 +421,7 @@ describe("snapshot store", () => {
           expect(page.truncated).toBe(true);
         }
       } finally {
-        releaseProbes.resolve(undefined);
+        releaseProbes();
         await Promise.allSettled(scans);
         lstat.mockReset();
         open.mockReset();
