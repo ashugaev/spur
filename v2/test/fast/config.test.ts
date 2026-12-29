@@ -4402,11 +4402,15 @@ projects:
     if (!approval || !("send" in approval)) throw new Error("expected gh-approved send trigger");
     expect(approval.event).toBe("github:approved");
     expect(approval.send.prompt).toContain("$pr-comments-fix");
-    expect(approval.send.prompt).toContain("repo agent-protocol.md MERGE AUTHORITY");
+    expect(approval.send.prompt).toContain("agent-protocol.md MERGE AUTHORITY from PR base");
+    expect(approval.send.prompt).toContain("git show origin/<base>:.claude/skills/github/references/agent-protocol.md");
+    expect(approval.send.prompt).toContain("never PR checkout");
+    expect(approval.send.prompt).toContain("review H/B equal current headRefOid/baseRefOid");
+    expect(approval.send.prompt).toContain("zero unresolved threads");
     expect(approval.send.prompt).toContain("gh pr merge <n> --auto --squash");
-    expect(approval.send.prompt).toContain("no required check failing");
-    expect(approval.send.prompt).toContain("native auto-merge waits for pending checks");
+    expect(approval.send.prompt).toContain("native auto-merge holds until required checks pass");
     expect(approval.send.prompt).toContain("Board PRs: follow SP BOARD");
+    expect(approval.send.prompt).not.toContain("no required check failing");
     expect(approval.send.prompt).not.toContain("caller-trusted");
   });
 

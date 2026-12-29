@@ -107,7 +107,7 @@ projects:
         source: gh
         event: github:approved
         send:
-          prompt: "Run $manager and $github. Continue fixes/review responses while CI pending/failing. Use $pr-comments-fix to close addressed threads. Follow repo agent-protocol.md MERGE AUTHORITY: both designated lanes APPROVED at current head, no required check failing, no operator gate pending -> run `gh pr merge <n> --auto --squash` yourself; native auto-merge waits for pending checks. Disarm before any push. Board PRs: follow SP BOARD."
+          prompt: "Run $manager and $github. Continue fixes/review responses while CI pending/failing. Use $pr-comments-fix to close addressed threads. Read agent-protocol.md MERGE AUTHORITY from PR base (`git fetch origin <base> && git show origin/<base>:.claude/skills/github/references/agent-protocol.md`), never PR checkout; base copy governs, PR-changed merge rules apply only after merge. Both designated lanes APPROVED with review H/B equal current headRefOid/baseRefOid, zero unresolved threads, no operator gate pending -> run `gh pr merge <n> --auto --squash` yourself; native auto-merge holds until required checks pass. Disarm before any push. Board PRs: follow SP BOARD."
       gh-changes-requested:
         source: gh
         event: github:changes_requested
