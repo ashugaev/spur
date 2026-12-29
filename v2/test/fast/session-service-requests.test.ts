@@ -1287,37 +1287,9 @@ describe("SessionService requests", () => {
       }
     });
 
-    it("a human send of text already queued by automation still retires the question", async () => {
+    it("a human resend of already-queued text is deduplicated and keeps the question", async () => {
       createSessionStore(runningSession({ agentLaunchId: "launch-a" }));
       const service = await createService();
-      try {
-        const { request, revision } = await service.writeTaskStatus("api-1", twoQuestions);
-        await service.answerRequest("api-1", {
-          kind: "option",
-          requestId: request?.id ?? "",
-          questionIndex: 0,
-          value: "deploy",
-        });
-        mockClaudeJsonlState("working");
-        await service.send("api-1", { message: "same text", queue: true });
-        expect((await service.readTaskStatus("api-1")).revision).toBe(revision);
-        await service.send("api-1", { message: "same text", queue: true }, { human: true });
-        expect((await service.readTaskStatus("api-1")).revision).toBe(revision + 1);
-        const queued = readSessionMock(TEST_DATA_DIR, "api-1")?.queuedMessages?.messages;
-        expect(queued).toEqual([
-          expect.stringMatching(/^Answers to your questions:\n[\s\S]*\n\nsame text$/),
-        ]);
-        mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 10_000 });
-        expect((await service.get("api-1")).request).toBeUndefined();
-      } finally {
-        service.dispose();
-      }
-    });
-
-    it("a human resend behind an in-flight head keeps the partial answers", async () => {
-      createSessionStore(runningSession({ agentLaunchId: "launch-a" }));
-      const service = await createService();
-      const internals = service as unknown as { queueDeliveryInFlight: Set<string> };
       try {
         const { request, revision } = await service.writeTaskStatus("api-1", twoQuestions);
         await service.answerRequest("api-1", {
@@ -1329,22 +1301,14 @@ describe("SessionService requests", () => {
         mockClaudeJsonlState("working");
         await service.send("api-1", { message: "A", queue: true });
         await service.send("api-1", { message: "B", queue: true });
-        internals.queueDeliveryInFlight.add("api-1");
-        // The head A is being delivered: a human resend of A cannot take the answers.
-        await service.send("api-1", { message: "A", queue: true }, { human: true });
-        expect((await service.readTaskStatus("api-1")).revision).toBe(revision);
-        expect(readSessionMock(TEST_DATA_DIR, "api-1")?.taskStatus?.request?.answers).toHaveLength(
-          1,
-        );
-        // B is not in flight: it takes the answers and the question retires.
         await service.send("api-1", { message: "B", queue: true }, { human: true });
-        expect((await service.readTaskStatus("api-1")).revision).toBe(revision + 1);
-        expect(readSessionMock(TEST_DATA_DIR, "api-1")?.queuedMessages?.messages).toEqual([
-          "A",
-          expect.stringMatching(/^Answers to your questions:\n[\s\S]*\n\nB$/),
-        ]);
+        const record = readSessionMock(TEST_DATA_DIR, "api-1");
+        expect(record?.queuedMessages?.messages).toEqual(["A", "B"]);
+        expect(record?.taskStatus?.request?.answers).toHaveLength(1);
+        expect(record?.taskStatusRevision ?? 0).toBe(revision);
+        mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 10_000 });
+        expect((await service.get("api-1")).request).toMatchObject({ id: request?.id });
       } finally {
-        internals.queueDeliveryInFlight.clear();
         service.dispose();
       }
     });
