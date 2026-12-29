@@ -1369,7 +1369,9 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
                 const latest = readPendingSendBatch(deps.config.dataDir, batch.workId);
                 if (latest?.claim?.claimId !== claimId) return { status: "suppressed" };
                 if (conflictClaims.length > 0) autoPing.refundMergeConflict(batch.routeFingerprint);
-                if (latest.revision !== claimedRevision) {
+                const moved = latest.revision !== claimedRevision;
+                if (moved) {
+                  // Items merged under this claim: continue on the merged batch.
                   const latestBatch = restoreSendBatch(latest.batch);
                   if (!latestBatch) return { status: "suppressed" };
                   batch.batch = latestBatch;
@@ -1379,8 +1381,20 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
                   );
                   claimed = { ...latest, claim: latest.claim };
                   claimedRevision = latest.revision ?? 0;
-                  refundSubmitted();
-                  persistResult();
+                }
+                if (!laneVerdictBatch) {
+                  if (moved) {
+                    refundSubmitted();
+                    persistResult();
+                  } else if (
+                    deletePendingSendBatchConditional(deps.config.dataDir, {
+                      workId: batch.workId,
+                      claimId,
+                      revision: claimedRevision,
+                    })
+                  ) {
+                    clearBatch(queueKey, batch, { deletePersisted: false });
+                  }
                   return { status: "suppressed" };
                 }
                 const current = recipient();
@@ -1402,17 +1416,14 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
                   current,
                   wholeRetryLeft,
                 );
+                // One path, merged or not: the verdict stays charged, the rest was never
+                // sent. Recipient again retries whole; a stripped verdict leaves the rest
+                // ungated.
                 if (
-                  !stripped &&
-                  laneVerdictBatch &&
-                  isSendTriggerAllowed(current, batch.triggerId)
+                  !batch.batch.isEmpty() &&
+                  (stripped || isSendTriggerAllowed(current, batch.triggerId))
                 ) {
-                  // Recipient again: retry whole; only the verdict stays charged.
                   refundAttemptsExcept(verdicts);
-                  persistResult();
-                } else if (stripped && !batch.batch.isEmpty()) {
-                  // Rest goes on ungated, refunded.
-                  refundSubmitted();
                   persistResult();
                 } else if (
                   deletePendingSendBatchConditional(deps.config.dataDir, {

@@ -1248,129 +1248,151 @@ describe("startConfiguredTriggers", () => {
     },
   );
 
-  it.each(["rolls back once", "keeps flapping", "rolls back after 7 comment failures"])(
-    "retries the whole lane verdict batch when its owner %s after a denial",
-    async (flap) => {
-      const failures = flap === "rolls back after 7 comment failures";
-      let busy = false;
-      const { startConfiguredTriggers } = await loadTriggersModule();
-      const { writeSession } = await import("../../src/metadata.js");
-      const { writeWorkspaceState } = await import("../../src/workspace-store.js");
-      const dataDir = mkdtempSync(join(tmpdir(), "spur-verdict-flap-"));
-      const owner: SessionRecord = {
-        id: "api-1",
-        workspaceId: "api-1",
-        project: "api",
-        agent: "claude",
-        prompt: "owner",
-        branch: "feature/test",
-        worktree: true,
-        worktreePath: ".",
-        tmuxSession: "api-1",
-        launchCommand: "claude",
-        status: "running",
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      };
-      writeSession(dataDir, owner);
-      const pr = { number: 42, repo: "acme/api", url: "https://github.com/acme/api/pull/42" };
-      const own = () =>
-        writeWorkspaceState(dataDir, owner.id, {
-          pr,
-          prAlertOwner: { state: "owned", sessionId: owner.id },
-        });
-      own();
-      const signals: ReviewSignal[] = [
-        { key: "comment:7", kind: "comment", text: "Human feedback here." },
-        { key: "lane-verdict:8", kind: "comment", text: "Lane verdict here." },
-      ];
-      const messages: string[] = [];
-      const deliver = vi.fn(
-        async (
-          _id: string,
-          message: string,
-          options?: {
-            allowDelivery?: () => boolean;
-            observeDelivery?: (stage: "input-started" | "accepted") => void;
-          },
-        ) => {
-          messages.push(message);
-          if (failures && messages.length <= 7) throw new Error("transport failed");
-          if (flap === "keeps flapping" || messages.length === (failures ? 8 : 1)) {
-            writeWorkspaceState(dataDir, owner.id, {
-              pr,
-              prAlertOwner: {
-                state: "retired",
-                successorWorkspaceId: "api-2",
-                successorSessionId: "api-2",
-              },
-            });
-            options?.allowDelivery?.();
-            own();
-            return;
-          }
-          if (options?.allowDelivery?.() ?? true) options?.observeDelivery?.("accepted");
-        },
-      );
-      const bus = new EventBus();
-      const event = githubEvent();
-      const autoPing = new AutoPingService(dataDir);
-      const controller = startConfiguredTriggers({
-        config: { ...config(), dataDir } as never,
-        bus,
-        autoPing,
-        sessionService: {
-          get: vi.fn().mockImplementation(async () => ({
-            ...owner,
-            state: busy ? "working" : "waiting",
-            workspaceExists: true,
-            lastActivityAt: busy ? recentActivity() : staleActivity(),
-          })),
-          deliver,
-        } as never,
+  it.each([
+    "rolls back once",
+    "keeps flapping",
+    "keeps flapping as comments merge",
+    "rolls back after 7 comment failures",
+  ])("retries the whole lane verdict batch when its owner %s after a denial", async (flap) => {
+    const failures = flap === "rolls back after 7 comment failures";
+    const flapping = flap.startsWith("keeps flapping");
+    const merging = flap === "keeps flapping as comments merge";
+    let busy = false;
+    const { startConfiguredTriggers } = await loadTriggersModule();
+    const { writeSession } = await import("../../src/metadata.js");
+    const { writeWorkspaceState } = await import("../../src/workspace-store.js");
+    const dataDir = mkdtempSync(join(tmpdir(), "spur-verdict-flap-"));
+    const owner: SessionRecord = {
+      id: "api-1",
+      workspaceId: "api-1",
+      project: "api",
+      agent: "claude",
+      prompt: "owner",
+      branch: "feature/test",
+      worktree: true,
+      worktreePath: ".",
+      tmuxSession: "api-1",
+      launchCommand: "claude",
+      status: "running",
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    writeSession(dataDir, owner);
+    const pr = { number: 42, repo: "acme/api", url: "https://github.com/acme/api/pull/42" };
+    const own = () =>
+      writeWorkspaceState(dataDir, owner.id, {
+        pr,
+        prAlertOwner: { state: "owned", sessionId: owner.id },
       });
-      try {
-        readGitHubSourceSnapshotMock.mockReturnValue(storedSnapshot(signals));
-        bus.emit({
-          ...event,
-          data: { ...event.data, signals: failures ? signals.slice(0, 1) : signals },
-        });
-        if (failures) {
-          while (messages.length < 7) await vi.advanceTimersByTimeAsync(1_000);
-          // Busy agent holds the comment's 8th attempt until the verdict joins it.
-          busy = true;
-          await vi.advanceTimersByTimeAsync(620_000);
-          bus.emit({ ...event, data: { ...event.data, signals } });
-          await vi.advanceTimersByTimeAsync(60_000);
-          busy = false;
+    own();
+    const signals: ReviewSignal[] = [
+      { key: "comment:7", kind: "comment", text: "Human feedback here." },
+      { key: "lane-verdict:8", kind: "comment", text: "Lane verdict here." },
+    ];
+    const late: ReviewSignal[] = [];
+    const messages: string[] = [];
+    const accepted: string[] = [];
+    const deliver = vi.fn(
+      async (
+        _id: string,
+        message: string,
+        options?: {
+          allowDelivery?: () => boolean;
+          observeDelivery?: (stage: "input-started" | "accepted") => void;
+        },
+      ) => {
+        messages.push(message);
+        if (failures && messages.length <= 7) throw new Error("transport failed");
+        if (
+          (flapping && message.includes("Lane verdict here.")) ||
+          messages.length === (failures ? 8 : 1)
+        ) {
+          // Comment arrives mid-delivery: merges under the claim, revision moves.
+          if (merging) {
+            const arrival: ReviewSignal = {
+              key: `comment:${100 + late.length}`,
+              kind: "comment",
+              text: `Late comment ${late.length}.`,
+            };
+            late.push(arrival);
+            bus.emit({ ...event, data: { ...event.data, signals: [arrival] } });
+          }
+          writeWorkspaceState(dataDir, owner.id, {
+            pr,
+            prAlertOwner: {
+              state: "retired",
+              successorWorkspaceId: "api-2",
+              successorSessionId: "api-2",
+            },
+          });
+          options?.allowDelivery?.();
+          own();
+          return;
         }
-        for (let window = 0; window < 100; window += 1) await advanceSendWindow();
-        const flapping = flap === "keeps flapping";
-        // Comment: 7 real failures; the pre-input denial must not spend its 8th.
-        const sent = failures ? messages.slice(7) : messages;
-        expect(sent).toHaveLength(flapping ? 3 : 2);
-        for (const [index, message] of sent.entries()) {
-          expect(message).toContain("Human feedback here.");
-          if (index < 2) expect(message).toContain("Lane verdict here.");
-          else expect(message).not.toContain("Lane verdict here.");
+        if (options?.allowDelivery?.() ?? true) {
+          options?.observeDelivery?.("accepted");
+          accepted.push(message);
         }
-        const delivered = logSpurEventMock.mock.calls.filter(
-          ([, entry]) => entry.event === "trigger.send.delivered",
-        );
-        expect(delivered).toHaveLength(1);
-        expect(
-          logSpurEventMock.mock.calls.filter(
-            ([, entry]) => entry.details?.reason === "lane_verdict_retry_exhausted",
-          ),
-        ).toHaveLength(flapping ? 1 : 0);
-        expect(readPendingSendBatchesMock().size).toBe(0);
-      } finally {
-        await controller.stop();
-        autoPing.dispose();
-        rmSync(dataDir, { recursive: true, force: true });
+      },
+    );
+    const bus = new EventBus();
+    const event = githubEvent();
+    const autoPing = new AutoPingService(dataDir);
+    const controller = startConfiguredTriggers({
+      config: { ...config(), dataDir } as never,
+      bus,
+      autoPing,
+      sessionService: {
+        get: vi.fn().mockImplementation(async () => ({
+          ...owner,
+          state: busy ? "working" : "waiting",
+          workspaceExists: true,
+          lastActivityAt: busy ? recentActivity() : staleActivity(),
+        })),
+        deliver,
+      } as never,
+    });
+    try {
+      readGitHubSourceSnapshotMock.mockImplementation(() => storedSnapshot([...signals, ...late]));
+      bus.emit({
+        ...event,
+        data: { ...event.data, signals: failures ? signals.slice(0, 1) : signals },
+      });
+      if (failures) {
+        while (messages.length < 7) await vi.advanceTimersByTimeAsync(1_000);
+        // Busy agent holds the comment's 8th attempt until the verdict joins it.
+        busy = true;
+        await vi.advanceTimersByTimeAsync(620_000);
+        bus.emit({ ...event, data: { ...event.data, signals } });
+        await vi.advanceTimersByTimeAsync(60_000);
+        busy = false;
       }
-    },
-  );
+      for (let window = 0; window < 100; window += 1) await advanceSendWindow();
+      const count = (list: string[], text: string) =>
+        list.filter((message) => message.includes(text)).length;
+      // Verdict cap: one whole retry, merged arrivals or not.
+      expect(count(messages, "Lane verdict here.")).toBe(2);
+      expect(count(accepted, "Lane verdict here.")).toBe(flapping ? 0 : 1);
+      // Comments: delivered once each; 7 real failures do not cost the 8th.
+      for (const text of ["Human feedback here.", ...late.map((signal) => signal.text)])
+        expect(count(accepted, text)).toBe(1);
+      if (merging) expect(late).toHaveLength(2);
+      if (flap === "rolls back once") expect(accepted).toEqual([messages[1]]);
+      expect(
+        logSpurEventMock.mock.calls.filter(([, entry]) => entry.event === "trigger.send.delivered"),
+      ).toHaveLength(accepted.length);
+      expect(
+        logSpurEventMock.mock.calls.filter(
+          ([, entry]) => entry.details?.reason === "lane_verdict_retry_exhausted",
+        ),
+      ).toHaveLength(flapping ? 1 : 0);
+      expect(readPendingSendBatchesMock().size).toBe(0);
+    } finally {
+      await controller.stop();
+      autoPing.dispose();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
 
   describe("stale teardown", () => {
     it.each(
