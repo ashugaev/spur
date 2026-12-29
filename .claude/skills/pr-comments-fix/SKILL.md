@@ -10,8 +10,8 @@ SCRIPTS, auto-detect repo and PR from current branch
   scripts/pr-info.sh                             PR number, title, URL, branch, state
   scripts/fetch-comments.sh                      review threads: thread_id, resolved status, diff hunks
   scripts/fetch-issue-comments.sh                issue-level, non-inline comments
-  scripts/reply-comment.sh ROOT LAST HEAD BASE BODY [--discussion]
-  scripts/resolve-thread.sh THREAD LAST HEAD BASE [WORKER]
+  scripts/reply-comment.sh ROOT LAST_VERSION HEAD BASE BODY [--discussion]
+  scripts/resolve-thread.sh THREAD LAST_VERSION HEAD BASE [WORKER]
 
 WORKFLOW
 
@@ -30,14 +30,15 @@ WORKFLOW
   3  Apply fixes. Minimal change, verify no regressions.
 
   4  Re-read thread and current head. Verify disposition against code and latest objections.
-     bash .claude/skills/pr-comments-fix/scripts/reply-comment.sh ROOT LAST HEAD BASE "ANSWER_WITH_FOOTER"
+     Use the inspected latest_comment ID:SHA256 from fetch-comments as LAST_VERSION. It binds the entire visible thread.
+     bash .claude/skills/pr-comments-fix/scripts/reply-comment.sh ROOT LAST_VERSION HEAD BASE "ANSWER_WITH_FOOTER"
      Reply, resolve and verify in one command on addressed findings. On ashugaev/spur include human and Spur threads.
-     The helper binds disposition to head, base and the prior comment version on the GitHub reply.
+     The helper binds disposition to head, base and the inspected thread on the GitHub reply.
      Use --discussion for open questions, unresolved findings or merged PR follow-ups, including on resolved threads.
      Use an addressed reply to reconcile new feedback on a resolved thread in an open PR.
      Elsewhere only non-Spur bot threads auto-close.
      Reuse existing replies and handle "Verified in" updates without another reply:
-     bash .claude/skills/pr-comments-fix/scripts/resolve-thread.sh THREAD LAST HEAD BASE
+     bash .claude/skills/pr-comments-fix/scripts/resolve-thread.sh THREAD LAST_VERSION HEAD BASE
      Use WORKER from an authenticated reply receipt for delegated replies.
      Reconcile unknown results from live threads before another write.
 

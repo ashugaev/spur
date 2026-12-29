@@ -36,11 +36,20 @@ VERIFIED = comment(3, "reviewer", f"Verified in {HEAD[:7]}.", True)
 DELEGATED = comment(2, "maintainer", f"Fixed in {HEAD}.")
 
 
-def disposition(number, actor, prior, kind="addressed", head=HEAD, base=BASE, root=1):
-    digest = hashlib.sha256(prior["body"].encode("utf-8")).hexdigest()
+def version(*nodes):
+    prefix = hashlib.sha256(b"").digest()
+    for node in nodes:
+        fields = (str(node["databaseId"]), node["author"]["login"], node["body"], node.get("lastEditedAt"))
+        encoded = json.dumps(fields, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        prefix = hashlib.sha256(prefix + encoded).digest()
+    return f"{nodes[-1]['databaseId']}:{prefix.hex()}"
+
+
+def disposition(number, actor, *prior, kind="addressed", head=HEAD, base=BASE):
+    last_id, digest = version(*prior).split(":")
     marker = (
-        f"<!-- spur-review-disposition-v1 {kind} head={head} base={base} "
-        f"root={root} prior={prior['databaseId']} prior-body={digest} -->"
+        f"<!-- spur-review-disposition-v2 {kind} head={head} base={base} "
+        f"root={prior[0]['databaseId']} prior={last_id} prior-thread={digest} -->"
     )
     return comment(number, actor, f"{marker}\n\nWorker response.")
 
@@ -136,10 +145,10 @@ exit "$SEEN_EXIT"
     def test_reconcile_verified_without_another_reply_or_resolution(self):
         pages = [page(SPUR, FIX, VERIFIED)]
         self.assertIn("3 @reviewer: Verified", self.invoke(pages, "fetch-comments").stdout)
-        self.assertEqual(self.invoke(pages, "resolve-thread", "T1", "3", HEAD, BASE).returncode, 0)
+        self.assertEqual(self.invoke(pages, "resolve-thread", "T1", version(SPUR, FIX, VERIFIED), HEAD, BASE).returncode, 0)
         self.assertEqual(self.writes.read_text().splitlines(), ["mutation"])
         closed = [page(SPUR, FIX, VERIFIED, resolved=True)]
-        self.assertEqual(self.invoke(closed, "resolve-thread", "T1", "3", HEAD, BASE).returncode, 0)
+        self.assertEqual(self.invoke(closed, "resolve-thread", "T1", version(SPUR, FIX, VERIFIED), HEAD, BASE).returncode, 0)
         self.assertFalse(self.writes.exists())
 
     def test_closed_thread_has_worker_reply_even_when_other_comment_is_latest(self):
@@ -148,9 +157,10 @@ exit "$SEEN_EXIT"
         self.assertEqual(self.invoke(legacy, "verify-replies", "maintainer").returncode, 0)
         verified = [page(SPUR, DELEGATED, VERIFIED, resolved=True, resolved_by="maintainer")]
         self.assertEqual(self.invoke(verified, "verify-replies", "maintainer").returncode, 0)
-        open_thread = [page(SPUR, DELEGATED, comment(9, "reviewer", "Thanks, fixed.", True))]
+        acknowledgment = comment(9, "reviewer", "Thanks, fixed.", True)
+        open_thread = [page(SPUR, DELEGATED, acknowledgment)]
         self.assertNotEqual(self.invoke(
-            open_thread, "resolve-thread", "T1", "9", HEAD, BASE, "maintainer",
+            open_thread, "resolve-thread", "T1", version(SPUR, DELEGATED, acknowledgment), HEAD, BASE, "maintainer",
         ).returncode, 0)
         self.assertFalse(self.writes.exists())
 
@@ -162,15 +172,15 @@ exit "$SEEN_EXIT"
         self.assertNotEqual(late.returncode, 0)
         self.assertIn("RECONCILE LATER COMMENT", late.stderr)
         self.assertFalse(self.writes.exists())
-        followup = self.invoke([page(*comments, **resolved)], "reply-comment", "1", "4", HEAD,
+        followup = self.invoke([page(*comments, **resolved)], "reply-comment", "1", version(*comments), HEAD,
                                BASE, "Can you share repro steps?", "--discussion", reply_id=5)
         self.assertEqual(followup.returncode, 0, followup.stderr)
-        self.assertIn("spur-review-disposition-v1 discussion", self.posted.read_text())
+        self.assertIn("spur-review-disposition-v2 discussion", self.posted.read_text())
         self.assertEqual(self.writes.read_text().splitlines(), ["reply"])
         inquiry = comment(5, "maintainer", self.posted.read_text())
         pending = [page(*comments, inquiry, **resolved)]
         self.assertNotEqual(self.invoke(pending, "verify-replies", "maintainer").returncode, 0)
-        self.assertNotEqual(self.invoke(pending, "resolve-thread", "T1", "5", HEAD, BASE,
+        self.assertNotEqual(self.invoke(pending, "resolve-thread", "T1", version(*comments, inquiry), HEAD, BASE,
                                         "maintainer").returncode, 0)
         self.assertFalse(self.writes.exists())
 
@@ -191,10 +201,10 @@ exit "$SEEN_EXIT"
         self.assertEqual(self.invoke(all_verified, "verify-replies", "maintainer").returncode, 0)
 
         after = [page(*comments, inquiry, comment(6, "maintainer", ""), **resolved)]
-        addressed = self.invoke(pending, "reply-comment", "1", "5", HEAD, BASE,
+        addressed = self.invoke(pending, "reply-comment", "1", version(*comments, inquiry), HEAD, BASE,
                                 "Fixed the reported reload case.", after_reply=after, reply_id=6)
         self.assertEqual(addressed.returncode, 0, addressed.stderr)
-        self.assertIn("spur-review-disposition-v1 addressed", self.posted.read_text())
+        self.assertIn("spur-review-disposition-v2 addressed", self.posted.read_text())
         self.assertEqual(self.writes.read_text().splitlines(), ["reply"])
         receipt = comment(6, "maintainer", self.posted.read_text())
         final = [page(*comments, inquiry, receipt, **resolved)]
@@ -202,7 +212,7 @@ exit "$SEEN_EXIT"
 
     def test_addressed_marker_does_not_cover_other_revision_thread_or_comment_version(self):
         prior = comment(4, "reviewer", "Still broken.", True)
-        worker = disposition(5, "maintainer", prior)
+        worker = disposition(5, "maintainer", SPUR, DELEGATED, prior)
         self.assertEqual(self.invoke([page(SPUR, DELEGATED, prior, worker, resolved=True)],
                                      "verify-replies", "maintainer").returncode, 0)
         for changed in (
@@ -215,8 +225,90 @@ exit "$SEEN_EXIT"
         ):
             self.assertNotEqual(self.invoke([changed], "verify-replies", "maintainer").returncode, 0)
 
+    def test_discussion_after_addressed_reply_requires_new_disposition_or_verification(self):
+        answered = disposition(2, "maintainer", SPUR)
+        question = disposition(3, "maintainer", SPUR, answered, kind="discussion")
+        waiting = [page(SPUR, answered, question, resolved=True)]
+        self.assertNotEqual(self.invoke(waiting, "verify-replies", "maintainer").returncode, 0)
+        addressed = disposition(4, "maintainer", SPUR, answered, question)
+        verified = comment(4, "reviewer", f"Verified in {HEAD}.", True)
+        for response in (addressed, verified):
+            ready = [page(SPUR, answered, question, response, resolved=True)]
+            self.assertEqual(self.invoke(ready, "verify-replies", "maintainer").returncode, 0)
+
+    def test_reply_preflight_requires_the_inspected_comment_version(self):
+        edited = comment(1, "human", "Edited concern")
+        result = self.invoke([page(edited)], "reply-comment", "1", "1", HEAD, BASE, "Fixed.",
+                             after_reply=[page(edited, DELEGATED)])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.writes.exists())
+        self.assertIn(f"latest_comment: {version(edited)}", self.invoke([page(edited)], "fetch-comments").stdout)
+        stale = self.invoke([page(edited)], "reply-comment", "1", version(HUMAN), HEAD, BASE, "Fixed.")
+        self.assertNotEqual(stale.returncode, 0)
+        self.assertFalse(self.writes.exists())
+        fresh = self.invoke([page(edited)], "reply-comment", "1", version(edited), HEAD, BASE, "Fixed.",
+                            after_reply=[page(edited, DELEGATED)])
+        self.assertEqual(fresh.returncode, 0, fresh.stderr)
+        self.assertEqual(self.writes.read_text().splitlines(), ["reply", "mutation"])
+
+    def test_earlier_comment_edit_invalidates_preflight_readback_and_durable_record(self):
+        original = comment(4, "human", "Keyboard issue.")
+        edited = dict(original, body="Keyboard issue remains after reload.")
+        latest = comment(5, "human", "It also happens on mobile.")
+        reply = comment(6, "maintainer", "")
+        args = ("reply-comment", "1", version(HUMAN, original, latest), HEAD, BASE, "Fixed both.")
+        changed = [page(HUMAN, edited, latest)]
+        after = [page(HUMAN, original, latest, reply)]
+        changed_after = [page(HUMAN, edited, latest, reply)]
+        start = [page(HUMAN, original, latest)]
+        self.assertNotEqual(self.invoke(changed, *args, reply_id=6).returncode, 0)
+        self.assertFalse(self.writes.exists())
+        self.assertNotEqual(self.invoke(start, *args, after_reply=changed_after, reply_id=6).returncode, 0)
+        self.assertEqual(self.writes.read_text().splitlines(), ["reply"])
+        readback = self.invoke(start, *args, after_reply=after, after_resolution=changed_after, reply_id=6)
+        self.assertNotEqual(readback.returncode, 0)
+        self.assertIn("Resolution readback failed", readback.stderr)
+        self.assertEqual(self.writes.read_text().splitlines(), ["reply", "mutation"])
+        durable = comment(6, "maintainer", self.posted.read_text())
+        self.assertNotEqual(self.invoke([page(HUMAN, edited, latest, durable, resolved=True)],
+                                        "verify-replies", "maintainer").returncode, 0)
+
+    def test_legacy_closed_history_accepts_final_worker_without_a_disposition_marker(self):
+        objection = comment(4, "reviewer", "Still broken.", True)
+        final = comment(5, "maintainer", "Fixed that case too.")
+        legacy = [page(SPUR, DELEGATED, objection, final, resolved=True)]
+        self.assertEqual(self.invoke(legacy, "verify-replies", "maintainer").returncode, 0)
+        self.assertNotEqual(self.invoke([page(SPUR, DELEGATED, objection, final)],
+                                        "verify-replies", "maintainer").returncode, 0)
+        question = disposition(6, "maintainer", SPUR, DELEGATED, objection, kind="discussion")
+        marked = [page(SPUR, DELEGATED, objection, question, final, resolved=True)]
+        self.assertNotEqual(self.invoke(marked, "verify-replies", "maintainer").returncode, 0)
+
+    def test_v1_marker_must_have_covered_the_whole_prefix(self):
+        digest = hashlib.sha256(HUMAN["body"].encode()).hexdigest()
+        marker = (f"<!-- spur-review-disposition-v1 addressed head={HEAD} base={BASE} "
+                  f"root=1 prior=1 prior-body={digest} -->\n\nAddressed.")
+        direct = comment(2, "maintainer", marker)
+        self.assertEqual(self.invoke([page(HUMAN, direct, resolved=True)],
+                                     "verify-replies", "maintainer").returncode, 0)
+        prior = comment(4, "human", "An additional concern.")
+        digest = hashlib.sha256(prior["body"].encode()).hexdigest()
+        incomplete = comment(5, "maintainer", marker.replace("prior=1", "prior=4").replace(
+            hashlib.sha256(HUMAN["body"].encode()).hexdigest(), digest,
+        ))
+        self.assertNotEqual(self.invoke([page(HUMAN, DELEGATED, prior, incomplete, resolved=True)],
+                                        "verify-replies", "maintainer").returncode, 0)
+
+    def test_exact_head_verification_must_postdate_an_earlier_comment_edit(self):
+        objection = dict(comment(4, "reviewer", "Edited objection.", True),
+                         lastEditedAt="2026-12-29T07:05:00.100Z")
+        old = dict(VERIFIED, databaseId=5, createdAt="2026-12-29T07:05:00Z")
+        new = dict(old, createdAt="2026-12-29T07:05:01Z")
+        self.assertNotEqual(self.invoke([page(SPUR, FIX, objection, old, resolved=True)]).returncode, 0)
+        self.assertEqual(self.invoke([page(SPUR, FIX, objection, new, resolved=True)]).returncode, 0)
+
     def test_addressed_reply_resolves_automatically_and_checks_readback(self):
-        args = ("reply-comment", "1", "1", HEAD, BASE, "Fixed.")
+        args = ("reply-comment", "1", version(HUMAN), HEAD, BASE, "Fixed.")
         pages = [page(HUMAN)]
         after = [page(HUMAN, DELEGATED)]
         result = self.invoke(pages, *args, after_reply=after)
@@ -230,13 +322,13 @@ exit "$SEEN_EXIT"
         self.assertEqual(self.writes.read_text().splitlines(), ["reply", "mutation"])
 
     def test_discussion_reply_stays_open(self):
-        result = self.invoke([page(HUMAN)], "reply-comment", "1", "1", HEAD, BASE,
+        result = self.invoke([page(HUMAN)], "reply-comment", "1", version(HUMAN), HEAD, BASE,
                              "Question about reproduction.", "--discussion")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.writes.read_text().splitlines(), ["reply"])
 
     def test_merged_pr_accepts_only_a_revision_checked_discussion_reply(self):
-        args = ("reply-comment", "1", "1", HEAD, BASE, "Follow-up issue filed.")
+        args = ("reply-comment", "1", version(HUMAN), HEAD, BASE, "Follow-up issue filed.")
         merged = [page(HUMAN, state="MERGED")]
         self.assertNotEqual(self.invoke(merged, *args).returncode, 0)
         self.assertFalse(self.writes.exists())
@@ -252,12 +344,13 @@ exit "$SEEN_EXIT"
             self.assertFalse(self.writes.exists())
 
     def test_resolution_readback_rejects_intervening_objection_on_closed_thread(self):
+        objection = comment(4, "human", "Still broken.")
         closed_with_objection = [page(
-            HUMAN, DELEGATED, comment(4, "human", "Still broken."),
+            HUMAN, DELEGATED, objection,
             resolved=True, resolved_by="maintainer",
         )]
         result = self.invoke(
-            [page(HUMAN)], "reply-comment", "1", "1", HEAD, BASE, "Fixed.",
+            [page(HUMAN)], "reply-comment", "1", version(HUMAN), HEAD, BASE, "Fixed.",
             after_reply=[page(HUMAN, DELEGATED)],
             after_resolution=closed_with_objection,
         )
@@ -269,13 +362,13 @@ exit "$SEEN_EXIT"
         readiness = self.invoke(closed_with_objection, "verify-replies", "maintainer")
         self.assertNotEqual(readiness.returncode, 0)
         self.assertIn("RECONCILE LATER COMMENT", readiness.stderr)
-        resolve = self.invoke(closed_with_objection, "resolve-thread", "T1", "4", HEAD, BASE,
+        resolve = self.invoke(closed_with_objection, "resolve-thread", "T1", version(HUMAN, DELEGATED, objection), HEAD, BASE,
                               "maintainer")
         self.assertNotEqual(resolve.returncode, 0)
         self.assertFalse(self.writes.exists())
 
     def test_discussion_reply_to_resolved_thread_keeps_resolution(self):
-        args = ("reply-comment", "1", "2", HEAD, BASE, "Follow-up issue filed.")
+        args = ("reply-comment", "1", version(HUMAN, FIX), HEAD, BASE, "Follow-up issue filed.")
         for state in ("OPEN", "MERGED"):
             resolved = [page(HUMAN, FIX, resolved=True, state=state, resolved_by="owner")]
             self.assertEqual(self.invoke(resolved, *args, "--discussion").returncode, 0)
@@ -285,7 +378,7 @@ exit "$SEEN_EXIT"
             self.assertFalse(self.writes.exists())
 
     def test_seen_record_failure_does_not_change_the_github_result(self):
-        args = ("reply-comment", "1", "1", HEAD, BASE, "Fixed.")
+        args = ("reply-comment", "1", version(HUMAN), HEAD, BASE, "Fixed.")
         pages = [page(HUMAN)]
         after = [page(HUMAN, DELEGATED)]
         result = self.invoke(pages, *args, after_reply=after, seen_exit=1)
@@ -301,14 +394,14 @@ exit "$SEEN_EXIT"
         self.assertEqual(self.writes.read_text().splitlines(), ["reply", "mutation", "seen"])
 
     def test_wrong_reply_receipt_never_resolves_or_retries(self):
-        result = self.invoke([page(HUMAN)], "reply-comment", "1", "1", HEAD, BASE, "Fixed.",
+        result = self.invoke([page(HUMAN)], "reply-comment", "1", version(HUMAN), HEAD, BASE, "Fixed.",
                              after_reply=[page(HUMAN, DELEGATED)], reply_root=11)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.writes.read_text().splitlines(), ["reply"])
 
     def test_revision_drift_blocks_initial_write_and_resolution_after_reply(self):
-        resolve = ("resolve-thread", "T1", "2", HEAD, BASE)
-        reply = ("reply-comment", "1", "1", HEAD, BASE, "Fixed.")
+        resolve = ("resolve-thread", "T1", version(HUMAN, FIX), HEAD, BASE)
+        reply = ("reply-comment", "1", version(HUMAN), HEAD, BASE, "Fixed.")
         for drift in (dict(head="c" * 40), dict(base="d" * 40), dict(state="CLOSED")):
             self.assertNotEqual(self.invoke([page(HUMAN, FIX, **drift)], *resolve).returncode, 0)
             self.assertFalse(self.writes.exists())
@@ -319,29 +412,31 @@ exit "$SEEN_EXIT"
             self.assertEqual(self.writes.read_text().splitlines(), ["reply"])
 
     def test_authenticated_reply_cannot_close_after_a_new_objection(self):
-        result = self.invoke([page(HUMAN)], "reply-comment", "1", "1", HEAD, BASE, "Fixed.",
+        result = self.invoke([page(HUMAN)], "reply-comment", "1", version(HUMAN), HEAD, BASE, "Fixed.",
                              after_reply=[page(HUMAN, DELEGATED, comment(4, "human", "Still broken."))])
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.writes.read_text().splitlines(), ["reply"])
 
     def test_addressed_reply_cannot_cover_objection_arriving_before_its_post(self):
         result = self.invoke(
-            [page(HUMAN)], "reply-comment", "1", "1", HEAD, BASE, "Fixed.",
+            [page(HUMAN)], "reply-comment", "1", version(HUMAN), HEAD, BASE, "Fixed.",
             after_reply=[page(HUMAN, comment(4, "human", "Still broken."), comment(5, "maintainer", ""))],
             reply_id=5,
         )
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("addressed worker reply", result.stderr)
+        self.assertIn("latest comment changed", result.stderr)
         self.assertEqual(self.writes.read_text().splitlines(), ["reply"])
 
     def test_stale_missing_or_unanswered_never_mutates(self):
         objection = comment(4, "human", "This still fails.")
         for data in (page(SPUR, FIX, objection), page(HUMAN), page(SPUR, VERIFIED), page(HUMAN, FIX, thread="T2")):
-            self.assertNotEqual(self.invoke([data], "resolve-thread", "T1", "2", HEAD, BASE).returncode, 0)
+            self.assertNotEqual(self.invoke([data], "resolve-thread", "T1", version(HUMAN, FIX), HEAD, BASE).returncode, 0)
         disputed = [page(SPUR, FIX, objection)]
-        self.assertNotEqual(self.invoke(disputed, "resolve-thread", "T1", "4", HEAD, BASE).returncode, 0)
+        self.assertNotEqual(self.invoke(disputed, "resolve-thread", "T1", version(SPUR, FIX, objection),
+                                        HEAD, BASE).returncode, 0)
         self.assertNotEqual(self.invoke(
-            [page(SPUR, FIX, objection, VERIFIED)], "resolve-thread", "T1", "3", HEAD, BASE,
+            [page(SPUR, FIX, objection, VERIFIED)], "resolve-thread", "T1",
+            version(SPUR, FIX, objection, VERIFIED), HEAD, BASE,
         ).returncode, 0)
         self.assertFalse(self.writes.exists())
 
@@ -351,11 +446,12 @@ exit "$SEEN_EXIT"
         self.assertFalse(self.writes.exists())
         reply = comment("5067563276", "owner", "Fixed.")
         self.assertEqual(self.invoke(
-            [page(HUMAN, reply)], "resolve-thread", "T1", "5067563276", HEAD, BASE,
+            [page(HUMAN, reply)], "resolve-thread", "T1", version(HUMAN, reply), HEAD, BASE,
         ).returncode, 0)
 
     def test_wrong_receipt_fails_without_replay(self):
-        result = self.invoke([page(HUMAN, FIX)], "resolve-thread", "T1", "2", HEAD, BASE, resolved_id="T2")
+        result = self.invoke([page(HUMAN, FIX)], "resolve-thread", "T1", version(HUMAN, FIX), HEAD, BASE,
+                             resolved_id="T2")
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.writes.read_text().splitlines(), ["mutation"])
 

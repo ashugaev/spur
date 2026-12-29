@@ -31,6 +31,8 @@ query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
             nodes {
               databaseId: fullDatabaseId
               author { __typename login }
+              createdAt
+              lastEditedAt
               path
               line
               body

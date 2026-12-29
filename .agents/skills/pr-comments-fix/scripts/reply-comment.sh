@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if [[ $# -lt 5 || $# -gt 6 || (${6:-} != "" && ${6:-} != --discussion) ]]; then
-    echo "Usage: reply-comment.sh ROOT LAST HEAD BASE BODY [--discussion]" >&2
+    echo "Usage: reply-comment.sh ROOT LAST_VERSION HEAD BASE BODY [--discussion]" >&2
     exit 2
 fi
 dir=$(dirname "$0")
@@ -35,7 +35,12 @@ printf 'reply_id: %s\nworker: %s\n' "$new_id" "$worker"
 
 resolve_status=0
 if jq -e '.resolveOnReply' <<< "$context" >/dev/null; then
-    bash "$dir/resolve-thread.sh" "$thread" "$new_id" "$3" "$4" "$worker" || resolve_status=$?
+    if version=$(printf '%s' "$body" | python3 -I "$dir/verify_replies.py" --append-version "$2" "$new_id" "$worker"); then
+        bash "$dir/resolve-thread.sh" "$thread" "$version" "$3" "$4" "$worker" || resolve_status=$?
+    else
+        echo "Could not pin reply version for resolution. Read the thread before another write." >&2
+        resolve_status=1
+    fi
 fi
 if [ -n "${SPUR_PROJECT:-}" ]; then
     spur_cli="${SPUR_SESSION_TOOL_DIR:+$SPUR_SESSION_TOOL_DIR/}spur"
