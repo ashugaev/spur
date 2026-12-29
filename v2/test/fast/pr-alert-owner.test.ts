@@ -4,12 +4,18 @@ import {
   assertPrAlertRoutes,
   allowsPrAlertBatch,
   allowsPrAlertIdentity,
+  isOwnerGatedBatch,
   isPrAlertEvent,
   PrAlertOwnerRequestError,
 } from "../../src/pr-alert-owner.js";
 import { writeSession } from "../../src/metadata.js";
 import { writeWorkspaceState } from "../../src/workspace-store.js";
-import type { PersistedSendBatch, ProjectConfig, SessionRecord } from "../../src/types.js";
+import type {
+  PersistedSendBatch,
+  ProjectConfig,
+  ReviewSignal,
+  SessionRecord,
+} from "../../src/types.js";
 import { createTempDir } from "../helpers/common.js";
 
 const directories: string[] = [];
@@ -154,5 +160,44 @@ describe("explicit PR alert policy", () => {
     });
     expect(allowsPrAlertIdentity(dataDir, owner, batch)).toBe(false);
     expect(allowsPrAlertBatch(dataDir, owner, batch)).toBe(false);
+  });
+
+  it("gates lane verdict batches on the owner at delivery, ordinary comments not at all", async () => {
+    const dataDir = await createTempDir("spur-lane-verdict-owner-");
+    directories.push(dataDir);
+    const founder = session("api-1");
+    const sibling = session("api-2");
+    const successor = { ...session("api-3"), handoffSourceId: founder.id };
+    writeSession(dataDir, founder);
+    writeSession(dataDir, sibling);
+    writeSession(dataDir, successor);
+    const pr = { number: 42, repo: "example/repo", url: "https://github.com/example/repo/pull/42" };
+    const comment = { key: "comment:7", kind: "comment" as const, text: "human" };
+    const verdict = { key: "lane-verdict:8", kind: "comment" as const, text: "blocked" };
+    const batch = (signals: ReviewSignal[]): PersistedSendBatch => ({
+      kind: "review",
+      providerId: "github",
+      projectId: "api",
+      sourceId: "checks",
+      sessionId: founder.id,
+      prNumber: 42,
+      repo: pr.repo,
+      prUrl: pr.url,
+      prTitle: "PR",
+      signals,
+    });
+    expect(isOwnerGatedBatch("github:comment", batch([comment]))).toBe(false);
+    expect(isOwnerGatedBatch("github:comment", batch([comment, verdict]))).toBe(true);
+    // Unclaimed: the founder line only.
+    expect(allowsPrAlertBatch(dataDir, founder, batch([verdict]))).toBe(true);
+    expect(allowsPrAlertBatch(dataDir, successor, batch([verdict]))).toBe(true);
+    expect(allowsPrAlertBatch(dataDir, sibling, batch([verdict]))).toBe(false);
+    // Claim moved to the sibling between queueing and delivery.
+    writeWorkspaceState(dataDir, "api-1", {
+      pr,
+      prAlertOwner: { state: "owned", sessionId: sibling.id },
+    });
+    expect(allowsPrAlertBatch(dataDir, founder, batch([verdict]))).toBe(false);
+    expect(allowsPrAlertBatch(dataDir, sibling, batch([verdict]))).toBe(true);
   });
 });

@@ -1060,6 +1060,95 @@ describe("startConfiguredTriggers", () => {
     },
   );
 
+  it.each([
+    { signalKey: "lane-verdict:8", gated: true },
+    { signalKey: "comment:7", gated: false },
+  ])(
+    "rechecks the PR owner at delivery for $signalKey (gated=$gated)",
+    async ({ signalKey, gated }) => {
+      const { startConfiguredTriggers } = await loadTriggersModule();
+      const { writeSession } = await import("../../src/metadata.js");
+      const { writeWorkspaceState } = await import("../../src/workspace-store.js");
+      const dataDir = mkdtempSync(join(tmpdir(), "spur-verdict-delivery-"));
+      const owner: SessionRecord = {
+        id: "api-1",
+        workspaceId: "api-1",
+        project: "api",
+        agent: "claude",
+        prompt: "owner",
+        branch: "feature/test",
+        worktree: true,
+        worktreePath: ".",
+        tmuxSession: "api-1",
+        launchCommand: "claude",
+        status: "running",
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+      writeSession(dataDir, owner);
+      const pr = { number: 42, repo: "acme/api", url: "https://github.com/acme/api/pull/42" };
+      writeWorkspaceState(dataDir, owner.id, {
+        pr,
+        prAlertOwner: { state: "owned", sessionId: owner.id },
+      });
+      let allowed: boolean | undefined;
+      const deliver = vi.fn(
+        async (
+          _id: string,
+          _message: string,
+          options?: {
+            allowDelivery?: () => boolean;
+            observeDelivery?: (stage: "input-started" | "accepted") => void;
+          },
+        ) => {
+          // The claim moves to another session between queueing and delivery.
+          writeWorkspaceState(dataDir, owner.id, {
+            pr,
+            prAlertOwner: {
+              state: "retired",
+              successorWorkspaceId: "api-2",
+              successorSessionId: "api-2",
+            },
+          });
+          allowed = options?.allowDelivery?.();
+          if (allowed) options?.observeDelivery?.("accepted");
+        },
+      );
+      const bus = new EventBus();
+      // An explicit AutoPingService keeps delivery options (allowDelivery) unwrapped.
+      const autoPing = new AutoPingService(dataDir);
+      const controller = startConfiguredTriggers({
+        config: { ...config(), dataDir } as never,
+        bus,
+        autoPing,
+        sessionService: {
+          get: vi.fn().mockResolvedValue({
+            ...owner,
+            state: "waiting",
+            workspaceExists: true,
+            lastActivityAt: staleActivity(),
+          }),
+          deliver,
+        } as never,
+      });
+      try {
+        readGitHubSourceSnapshotMock.mockReturnValue(commentSnapshot(signalKey));
+        bus.emit(githubEvent(signalKey));
+        await advanceSendWindow();
+        expect(deliver).toHaveBeenCalledTimes(1);
+        expect(
+          logSpurEventMock.mock.calls.some(([, entry]) => entry.event === "trigger.send.delivered"),
+        ).toBe(!gated);
+        expect(readPendingSendBatchesMock().size).toBe(0);
+        expect(allowed).toBe(gated ? false : undefined);
+      } finally {
+        await controller.stop();
+        autoPing.dispose();
+        rmSync(dataDir, { recursive: true, force: true });
+      }
+    },
+  );
+
   describe("stale teardown", () => {
     it.each(
       ["github", "service"].flatMap((source) =>

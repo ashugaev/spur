@@ -35,7 +35,8 @@ const readBranchPushUrlMock = vi.fn().mockResolvedValue("git@github.com:acme/api
 const hasRecentSessionUserActionMock = vi.fn();
 const resolveWorkspaceStateMock = vi.fn();
 const readPrAlertOwnershipMock = vi.fn();
-const reviewLaneActorsMock = vi.fn();
+const reviewLaneActorMock = vi.fn();
+const readSessionMock = vi.fn();
 
 vi.mock("../../src/workspace-store.js", () => ({
   resolveWorkspaceState: resolveWorkspaceStateMock,
@@ -49,7 +50,8 @@ vi.mock("../../src/event-log.js", () => ({
   logSpurEvent: logSpurEventMock,
 }));
 vi.mock("../../src/review-app.js", () => ({
-  reviewLaneActors: reviewLaneActorsMock,
+  REVIEW_APP_HOST: "github.com",
+  reviewLaneActor: reviewLaneActorMock,
 }));
 vi.mock("../../src/metadata.js", () => ({
   clearGitHubMergeConflictRestoreReplay: clearGitHubMergeConflictRestoreReplayMock,
@@ -67,6 +69,7 @@ vi.mock("../../src/metadata.js", () => ({
   readGitHubReviewPagination: readGitHubReviewPaginationMock,
   readLifecycleBaselinedSessions: readLifecycleBaselinedSessionsMock,
   readReviewSourceSnapshots: readReviewSourceSnapshotsMock,
+  readSession: readSessionMock,
   readWorkItemRegistry: readWorkItemRegistryMock,
   recordCommentSeen: recordCommentSeenMock,
   recordGitHubPollDisabledSession: recordGitHubPollDisabledSessionMock,
@@ -281,10 +284,10 @@ describe("github source", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     _resetGhUsageForTests();
-    reviewLaneActorsMock.mockResolvedValue({
-      code: "spur-code-review[bot]",
-      browser: "spur-ui-tester[bot]",
-    });
+    reviewLaneActorMock.mockImplementation((lane: string) =>
+      Promise.resolve(lane === "code" ? "spur-code-review[bot]" : "spur-ui-tester[bot]"),
+    );
+    readSessionMock.mockReturnValue(null);
     ghTransportMock.mockImplementation(legacyGhAdapter);
     readGitHubMergeConflictRestoreReplayMock.mockReturnValue(undefined);
     readWorkItemRegistryMock.mockReturnValue(new Set());
@@ -2887,6 +2890,26 @@ describe("github source", () => {
       return keys;
     };
     const currentPrView = (head = H) => prView({ headRefOid: head });
+    const pollSessions = async (
+      sessions: SessionRecord[],
+      comments: unknown[],
+      view = currentPrView(),
+    ) => {
+      readReviewSourceSnapshotsMock.mockReturnValue(
+        new Map(sessions.map((session) => [session.id, storedSnapshot([])])),
+      );
+      listSessionsMock.mockReturnValue(sessions);
+      ghMock
+        .mockResolvedValueOnce(view)
+        .mockResolvedValueOnce("[]")
+        .mockResolvedValueOnce("[]")
+        .mockResolvedValueOnce(JSON.stringify(comments))
+        .mockResolvedValueOnce("[]");
+      const emit = vi.fn();
+      const handle = await startLifecycle(emit);
+      handle.stop();
+      return commentKeysBySession(emit);
+    };
     const pollOnce = async (comments: unknown[], head = H) => {
       readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", storedSnapshot([])]]));
       listSessionsMock.mockReturnValue([makeSession()]);
@@ -2934,7 +2957,7 @@ describe("github source", () => {
         handle.stop();
         delivered.push(commentKeysBySession(emit)["api-a1b2"] ?? []);
       }
-      expect(delivered).toEqual([[], ["comment:901"], [], [], [], ["comment:904"]]);
+      expect(delivered).toEqual([[], ["lane-verdict:901"], [], [], [], ["lane-verdict:904"]]);
     });
 
     it("accepts a valid state body only from the designated lane App", async () => {
@@ -2943,16 +2966,48 @@ describe("github source", () => {
       const wrongLane = laneComment(914, "BLOCKED", "1", "x", { login: "spur-code-review" });
       expect(await pollOnce([foreign, wrongLane])).toEqual({});
       expect(await pollOnce([laneComment(915, "BLOCKED", "1")])).toEqual({
-        "api-a1b2": ["comment:915"],
+        "api-a1b2": ["lane-verdict:915"],
       });
+      expect(reviewLaneActorMock).toHaveBeenCalledWith("browser", "acme/api");
     });
 
     it("ignores lane states when the lane Apps are unavailable, keeping human comments", async () => {
-      reviewLaneActorsMock.mockRejectedValue(new Error("review-app: app-config-missing"));
+      reviewLaneActorMock.mockRejectedValue(new Error("review-app: app-config-missing"));
       const human = { id: 916, body: "please check", user: { login: "alice", type: "User" } };
       expect(await pollOnce([laneComment(917, "BLOCKED", "1"), human])).toEqual({
         "api-a1b2": ["comment:916"],
       });
+    });
+
+    it("delivers a lane verdict when only the other lane's App fails", async () => {
+      reviewLaneActorMock.mockImplementation((lane: string) =>
+        lane === "code"
+          ? Promise.reject(new Error("review-app: http-503"))
+          : Promise.resolve("spur-ui-tester[bot]"),
+      );
+      expect(await pollOnce([laneComment(919, "BLOCKED", "1")])).toEqual({
+        "api-a1b2": ["lane-verdict:919"],
+      });
+    });
+
+    it("ignores lane states from a repo outside the App config", async () => {
+      reviewLaneActorMock.mockResolvedValue(null);
+      expect(await pollOnce([laneComment(922, "BLOCKED", "1")])).toEqual({});
+    });
+
+    it("ignores lane states on a host other than the App's", async () => {
+      const ghe = makeSession({
+        pr: { number: 42, repo: "acme/api", url: "https://ghe.example/acme/api/pull/42" },
+      });
+      readBranchPushUrlMock.mockResolvedValue("git@ghe.example:acme/api.git");
+      expect(
+        await pollSessions(
+          [ghe],
+          [laneComment(923, "BLOCKED", "1")],
+          prView({ headRefOid: H, url: "https://ghe.example/acme/api/pull/42" }),
+        ),
+      ).toEqual({});
+      expect(reviewLaneActorMock).not.toHaveBeenCalled();
     });
 
     it("logs lane App unavailability once per failure streak", async () => {
@@ -2963,41 +3018,58 @@ describe("github source", () => {
       const failure = new Error("review-app: http-503");
       const counts: number[] = [];
       for (const fails of [false, true, true, false, true]) {
-        if (fails) reviewLaneActorsMock.mockRejectedValueOnce(failure);
+        if (fails) reviewLaneActorMock.mockRejectedValueOnce(failure);
         await pollOnce([laneComment(918, "BLOCKED", "1")]);
         counts.push(unavailable());
       }
       expect(counts).toEqual([0, 1, 1, 1, 2]);
     });
 
-    it("withholds the verdict from a desk sibling when the workspace has a PR owner", async () => {
-      const owner = makeSession();
+    describe("desk workspace recipient", () => {
+      const human = { id: 931, body: "please check", user: { login: "alice", type: "User" } };
+      const founder = makeSession();
       const sibling = makeSession({ id: "api-c3d4" });
-      readPrAlertOwnershipMock.mockReturnValue({ state: "owned", sessionId: owner.id });
-      listSessionsMock.mockReturnValue([owner, sibling]);
-      readReviewSourceSnapshotsMock.mockReturnValue(
-        new Map([
-          ["api-a1b2", storedSnapshot([])],
-          ["api-c3d4", storedSnapshot([])],
-        ]),
-      );
-      ghMock
-        .mockResolvedValueOnce(currentPrView())
-        .mockResolvedValueOnce("[]")
-        .mockResolvedValueOnce("[]")
-        .mockResolvedValueOnce(
-          JSON.stringify([
-            laneComment(930, "BLOCKED", "1"),
-            { id: 931, body: "please check", user: { login: "alice", type: "User" } },
-          ]),
-        )
-        .mockResolvedValueOnce("[]");
-      const emit = vi.fn();
-      const handle = await startLifecycle(emit);
-      handle.stop();
-      expect(commentKeysBySession(emit)).toEqual({
-        "api-a1b2": ["comment:931", "comment:930"],
-        "api-c3d4": ["comment:931"],
+
+      it("gives the verdict to the claimed PR alert owner only", async () => {
+        readPrAlertOwnershipMock.mockReturnValue({ state: "owned", sessionId: sibling.id });
+        expect(
+          await pollSessions([founder, sibling], [laneComment(930, "BLOCKED", "1"), human]),
+        ).toEqual({
+          "api-a1b2": ["comment:931"],
+          "api-c3d4": ["comment:931", "lane-verdict:930"],
+        });
+      });
+
+      it("gives the verdict to the workspace founder when no owner is claimed", async () => {
+        expect(
+          await pollSessions([founder, sibling], [laneComment(930, "BLOCKED", "1"), human]),
+        ).toEqual({
+          "api-a1b2": ["comment:931", "lane-verdict:930"],
+          "api-c3d4": ["comment:931"],
+        });
+      });
+
+      it("gives the verdict to nobody when the founder is not on the head branch", async () => {
+        const offHead = makeSession({ branch: "feature/other" });
+        expect(
+          await pollSessions([offHead, sibling], [laneComment(930, "BLOCKED", "1"), human]),
+        ).toEqual({
+          "api-a1b2": ["comment:931"],
+          "api-c3d4": ["comment:931"],
+        });
+      });
+
+      it("gives the verdict to the founder's handoff successor", async () => {
+        const successor = makeSession({ id: "api-e5f6", handoffSourceId: founder.id });
+        readSessionMock.mockImplementation((_dataDir: string, id: string) =>
+          id === founder.id ? { ...founder, status: "completed" } : null,
+        );
+        expect(
+          await pollSessions([successor, sibling], [laneComment(930, "BLOCKED", "1"), human]),
+        ).toEqual({
+          "api-e5f6": ["comment:931", "lane-verdict:930"],
+          "api-c3d4": ["comment:931"],
+        });
       });
     });
 
@@ -3011,7 +3083,9 @@ describe("github source", () => {
       const stale = laneComment(912, "BLOCKED", "1");
       expect(await pollOnce([stale], moved)).toEqual({});
       const current = laneComment(913, "BLOCKED", "2", "x", { head: moved });
-      expect(await pollOnce([stale, current], moved)).toEqual({ "api-a1b2": ["comment:913"] });
+      expect(await pollOnce([stale, current], moved)).toEqual({
+        "api-a1b2": ["lane-verdict:913"],
+      });
     });
 
     it("routes the verdict to the PR owner only; human comments reach every bound session", async () => {
@@ -3043,7 +3117,7 @@ describe("github source", () => {
       const handle = await startLifecycle(emit, "[AI-generated, session: {session}]");
       handle.stop();
       expect(commentKeysBySession(emit)).toEqual({
-        "api-a1b2": ["comment:921", "comment:920"],
+        "api-a1b2": ["comment:921", "lane-verdict:920"],
         "review-1": ["comment:921"],
         other: ["comment:921"],
       });

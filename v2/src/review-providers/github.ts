@@ -24,7 +24,7 @@ import {
 } from "../pr-lookup.js";
 import { PR_LOOKUP_LIVE_CAP_MS, type PrRepoSlug } from "../pr-lookup-cache.js";
 import { logSpurEvent } from "../event-log.js";
-import { reviewLaneActors } from "../review-app.js";
+import { REVIEW_APP_HOST, reviewLaneActor } from "../review-app.js";
 import { isStateBody, readStateBody, type LaneState } from "../review-state.js";
 import { readBranchPushUrl, readCurrentBranch } from "../workspace.js";
 import type {
@@ -310,8 +310,6 @@ type ReviewEntry = {
 export type GitHubCollectedSignals = {
   data: ReviewEventData;
   snapshot: Map<string, ReviewSignal>;
-  /** Snapshot keys of review lane BLOCKED verdicts: PR-owner-only, like PR alerts. */
-  laneVerdictKeys: string[];
   ciActive: boolean;
   ciCheckFetchFailed: boolean;
   /** Mergeability still UNKNOWN after the recheck: absence of a conflict is not proof. */
@@ -712,31 +710,48 @@ function hasBotLaneState(node: Record<string, unknown>): boolean {
   );
 }
 
+type LaneActors = Partial<Record<LaneState["lane"], string>>;
+const REVIEW_LANES: readonly LaneState["lane"][] = ["code", "browser"];
 let laneActorsFailureLogged = false;
-// Fail closed: without the lane Apps every lane state is ignored. Logs once per failure streak.
+// Fail closed per lane: a lane without its App, another host, or a repo outside the App
+// config ignores that lane's states. Logs once per failure streak.
 async function resolveLaneActors(
+  host: string,
   repo: string,
   dataDir: string,
   projectId: string,
   sourceId: string,
-): Promise<Record<LaneState["lane"], string> | null> {
-  try {
-    const actors = await reviewLaneActors(repo);
-    laneActorsFailureLogged = false;
-    return actors;
-  } catch (error) {
-    if (!laneActorsFailureLogged) {
-      laneActorsFailureLogged = true;
-      logSpurEvent(dataDir, {
-        event: "source.review_lanes.unavailable",
-        level: "warn",
-        projectId,
-        sourceId,
-        message: `Review lane Apps unavailable; lane BLOCKED verdicts ignored: ${error instanceof Error ? error.message : String(error)}`,
-      });
-    }
-    return null;
+): Promise<LaneActors> {
+  if (host.toLowerCase() !== REVIEW_APP_HOST) return {};
+  const actors: LaneActors = {};
+  const failures: string[] = [];
+  const settled = await Promise.allSettled(REVIEW_LANES.map((lane) => reviewLaneActor(lane, repo)));
+  settled.forEach((result, index) => {
+    const lane = REVIEW_LANES[index];
+    if (!lane) return;
+    if (result.status === "rejected") {
+      const reason: unknown = result.reason;
+      failures.push(`${lane}: ${reason instanceof Error ? reason.message : String(reason)}`);
+    } else if (result.value) actors[lane] = result.value;
+  });
+  if (failures.length === 0) laneActorsFailureLogged = false;
+  else if (!laneActorsFailureLogged) {
+    laneActorsFailureLogged = true;
+    logSpurEvent(dataDir, {
+      event: "source.review_lanes.unavailable",
+      level: "warn",
+      projectId,
+      sourceId,
+      message: `Review lane Apps unavailable; their lane BLOCKED verdicts ignored: ${failures.join("; ")}`,
+    });
   }
+  return actors;
+}
+
+const LANE_VERDICT_PREFIX = "lane-verdict:";
+/** Snapshot/batch key of a review lane BLOCKED verdict; delivered to the PR owner only. */
+export function isLaneVerdictKey(key: string): boolean {
+  return key.startsWith(LANE_VERDICT_PREFIX);
 }
 
 function issueCommentsFromPrNode(
@@ -1040,11 +1055,15 @@ function issueCommentSignalsFromComments(
   // snapshot, so the trigger's retry prune() discarded it whenever the worker was busy
   // at first delivery — silently losing the comment. Mirror the inline-comment path.
   return comments
-    .filter((comment) => !isOwnFeedback(`comment:${String(comment.id)}`, comment.body))
-    .map((comment) => {
+    .map((comment) => ({
+      comment,
+      key: `${comment.laneState ? LANE_VERDICT_PREFIX : "comment:"}${String(comment.id)}`,
+    }))
+    .filter(({ comment, key }) => !isOwnFeedback(key, comment.body))
+    .map(({ comment, key }) => {
       const author = comment.user?.login ?? "unknown";
       return {
-        key: `comment:${String(comment.id)}`,
+        key,
         kind: "comment",
         text: `New PR comment from ${author}: "${shortText(comment.body)}"`,
       };
@@ -1059,7 +1078,8 @@ function parseSignalId(signal: ReviewSignal, prefix: string): string | null {
 
 function refreshableCommentSignal(signal: ReviewSignal): RefreshableCommentSignal | null {
   if (signal.kind !== "comment") return null;
-  const issueCommentId = parseSignalId(signal, "comment:");
+  const issueCommentId =
+    parseSignalId(signal, "comment:") ?? parseSignalId(signal, LANE_VERDICT_PREFIX);
   if (issueCommentId) return { kind: "issue-comment", id: issueCommentId, signal };
   const reviewCommentId = parseSignalId(signal, "review-comment:");
   if (reviewCommentId) return { kind: "review-comment", id: reviewCommentId, signal };
@@ -1240,7 +1260,7 @@ function collectSignalsFromNode(
   sourceId: string,
   staged: GitHubStagedState,
   viewerLogin: string | null,
-  laneActors: Record<LaneState["lane"], string> | null,
+  laneActors: LaneActors,
   selfMarker?: string,
   ignoreChecks?: readonly string[],
 ): GitHubCollectedSignals {
@@ -1298,7 +1318,7 @@ function collectSignalsFromNode(
     if (!ownsPr || state.session === session.id || state.H !== pr.headRefOid) return false;
     if (state.repo.toLowerCase() !== pr.repo.toLowerCase() || state.pr !== pr.number) return false;
     // GraphQL reports an App author as its bare slug.
-    return author !== null && laneActors?.[state.lane] === `${author}[bot]`;
+    return author !== null && laneActors[state.lane] === `${author}[bot]`;
   });
   const commentSignals = issueCommentSignalsFromComments(issueComments, isOwnFeedback);
   const approvalSignals =
@@ -1419,9 +1439,6 @@ function collectSignalsFromNode(
       signals: [],
     },
     snapshot,
-    laneVerdictKeys: issueComments.flatMap((comment) =>
-      comment.laneState ? [`comment:${String(comment.id)}`] : [],
-    ),
     ciActive: hasActiveChecks(checks),
     ciCheckFetchFailed: false,
     mergeableUnknown: isMergeabilityUnknown(pr) && !hasMergeConflict(pr),
@@ -2271,8 +2288,8 @@ async function runReviewRepoBatch(
       ? { ...selected.summary, ...(await recheckUnknownMergeable(recheckCwd, selected.summary)) }
       : selected.summary;
     const laneActors = hasBotLaneState(selected.node)
-      ? await resolveLaneActors(summary.repo, dataDir, projectId, sourceId)
-      : null;
+      ? await resolveLaneActors(target.slug.host, summary.repo, dataDir, projectId, sourceId)
+      : {};
     for (const matching of matchingTargets) {
       const session = matching.session;
       let expectedHead: PrRepoSlug | null = null;

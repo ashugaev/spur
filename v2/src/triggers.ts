@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { autoPingRouteFingerprint, type AutoPingService } from "./auto-ping.js";
 import { writeStderr } from "./io.js";
-import { allowsPrAlertBatch, isPrAlertEvent } from "./pr-alert-owner.js";
+import { allowsPrAlertBatch, isOwnerGatedBatch } from "./pr-alert-owner.js";
 import { renderSpawnPrompt } from "./prompt-template.js";
 import { logSpurEvent, logUserInputEvent, type SpurLogEntry } from "./event-log.js";
 import {
@@ -941,9 +941,10 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
     batch: PendingBatch,
     session: SessionView,
   ): boolean => {
+    const serialized = batch.batch.serialize();
     if (
-      !isPrAlertEvent(batch.eventName) ||
-      allowsPrAlertBatch(deps.config.dataDir, session, batch.batch.serialize())
+      !isOwnerGatedBatch(batch.eventName, serialized) ||
+      allowsPrAlertBatch(deps.config.dataDir, session, serialized)
     )
       return false;
     clearBatch(queueKey, batch);
@@ -1281,6 +1282,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       submission.attachHandle(handle);
       let accepted = false;
       let denied = false;
+      const ownerGated = isOwnerGatedBatch(batch.eventName, submission.serialize());
       const allowDelivery = () => {
         const current = readSession(deps.config.dataDir, submission.sessionId) ?? session;
         const allowed =
@@ -1295,7 +1297,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         ...(batch.batch.interactive && dismissesNativePrompt(session)
           ? { dismissNativePrompt: true as const }
           : {}),
-        ...(isPrAlertEvent(batch.eventName)
+        ...(ownerGated
           ? {
               allowDelivery,
               observeDelivery: (stage: "input-started" | "accepted") => {
@@ -1310,9 +1312,9 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
             try {
               await delivery;
             } catch (error) {
-              if (!isPrAlertEvent(batch.eventName) || !denied) throw error;
+              if (!ownerGated || !denied) throw error;
             }
-            if (isPrAlertEvent(batch.eventName) && !accepted && (!allowDelivery() || denied)) {
+            if (ownerGated && !accepted && (!allowDelivery() || denied)) {
               return await autoPing.withRouteLock(batch.routeFingerprint, async () => {
                 const latest = readPendingSendBatch(deps.config.dataDir, batch.workId);
                 if (latest?.claim?.claimId !== claimId) return { status: "suppressed" };

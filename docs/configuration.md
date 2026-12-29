@@ -204,7 +204,7 @@ Event names by source:
 
 - `cron`: `cron:tick`.
 - `github`: `github:changes_requested`, `ci_failed`, `comment`, `merge_conflict`, `out_of_date`, `review_requested`, `ready_for_review`, `approved`, `merged`, `closed`, `work_item.new` (with `query`). PR URLs seed the native `session.pr` binding; other review URLs go to `slots.links`. `work_item.new` spawn-prompt template: `{{url}} {{number}} {{title}} {{repo}} {{externalId}}`.
-- `github:comment`: skips PR issue comments authored by a GitHub App or Actions bot, except a review lane BLOCKED state comment for the current head posted by that lane's `SPUR_REVIEW_APP_CONFIG` App, delivered to the head-branch session holding PR alerts only; App unavailable: ignored, logs `source.review_lanes.unavailable` once — `v2/src/review-providers/github.ts`.
+- `github:comment`: skips PR issue comments authored by a GitHub App or Actions bot, except a review lane BLOCKED state comment for the current head posted by that lane's `SPUR_REVIEW_APP_CONFIG` App (github.com, repo in `repositories`), delivered as `lane-verdict:<id>` to one head-branch session: the [PR alert owner](#pr-alert-ownership), else the workspace founder or its handoff successor; recipient rechecked at delivery; lane App unavailable: that lane ignored, retried after 10 min, logs `source.review_lanes.unavailable` once per failure streak — `v2/src/review-providers/github.ts`, `v2/src/pr-alert-owner.ts`.
 - `github:out_of_date`: session-owned open PR, `mergeStateStatus` `BEHIND`, mergeability known; `merge_conflict` wins — `v2/src/review-providers/github.ts`.
 - `github:approved`: per-login signals; initial lifecycle suppression — `v2/src/review-providers/github.ts`, `v2/src/event-sources/github.ts`.
 - `github-ci`: `github-ci:run.completed`.
