@@ -1305,6 +1305,22 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
             : entry,
         );
       };
+      // Pre-input owner denial: only `charged` keeps its attempt; the rest were never
+      // sent and retry with it after the first backoff step.
+      const refundAttemptsExcept = (charged: ReadonlySet<string>): void => {
+        const original = new Map(beforeAttempt.map((entry) => [entry.itemKey, entry]));
+        batch.retryAccounting = batch.retryAccounting.map((entry) =>
+          !charged.has(entry.itemKey) &&
+          submitted.get(entry.itemKey)?.fingerprint === entry.fingerprint
+            ? {
+                ...entry,
+                deliveryAttempts:
+                  original.get(entry.itemKey)?.deliveryAttempts ?? entry.deliveryAttempts,
+                nextAttemptAt: now + DELIVERY_RETRY_BASE_MS,
+              }
+            : entry,
+        );
+      };
       const { handle } = autoPing.createGrant({
         routeFingerprint: batch.routeFingerprint,
         destination: batch.destination,
@@ -1391,7 +1407,8 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
                   laneVerdictBatch &&
                   isSendTriggerAllowed(current, batch.triggerId)
                 ) {
-                  // Recipient again: retry whole, charged.
+                  // Recipient again: retry whole; only the verdict stays charged.
+                  refundAttemptsExcept(verdicts);
                   persistResult();
                 } else if (stripped && !batch.batch.isEmpty()) {
                   // Rest goes on ungated, refunded.

@@ -1248,9 +1248,11 @@ describe("startConfiguredTriggers", () => {
     },
   );
 
-  it.each(["rolls back once", "keeps flapping"])(
+  it.each(["rolls back once", "keeps flapping", "rolls back after 7 comment failures"])(
     "retries the whole lane verdict batch when its owner %s after a denial",
     async (flap) => {
+      const failures = flap === "rolls back after 7 comment failures";
+      let busy = false;
       const { startConfiguredTriggers } = await loadTriggersModule();
       const { writeSession } = await import("../../src/metadata.js");
       const { writeWorkspaceState } = await import("../../src/workspace-store.js");
@@ -1293,7 +1295,8 @@ describe("startConfiguredTriggers", () => {
           },
         ) => {
           messages.push(message);
-          if (flap === "keeps flapping" || messages.length === 1) {
+          if (failures && messages.length <= 7) throw new Error("transport failed");
+          if (flap === "keeps flapping" || messages.length === (failures ? 8 : 1)) {
             writeWorkspaceState(dataDir, owner.id, {
               pr,
               prAlertOwner: {
@@ -1310,29 +1313,43 @@ describe("startConfiguredTriggers", () => {
         },
       );
       const bus = new EventBus();
+      const event = githubEvent();
       const autoPing = new AutoPingService(dataDir);
       const controller = startConfiguredTriggers({
         config: { ...config(), dataDir } as never,
         bus,
         autoPing,
         sessionService: {
-          get: vi.fn().mockResolvedValue({
+          get: vi.fn().mockImplementation(async () => ({
             ...owner,
-            state: "waiting",
+            state: busy ? "working" : "waiting",
             workspaceExists: true,
-            lastActivityAt: staleActivity(),
-          }),
+            lastActivityAt: busy ? recentActivity() : staleActivity(),
+          })),
           deliver,
         } as never,
       });
       try {
         readGitHubSourceSnapshotMock.mockReturnValue(storedSnapshot(signals));
-        const event = githubEvent();
-        bus.emit({ ...event, data: { ...event.data, signals } });
+        bus.emit({
+          ...event,
+          data: { ...event.data, signals: failures ? signals.slice(0, 1) : signals },
+        });
+        if (failures) {
+          while (messages.length < 7) await vi.advanceTimersByTimeAsync(1_000);
+          // Busy agent holds the comment's 8th attempt until the verdict joins it.
+          busy = true;
+          await vi.advanceTimersByTimeAsync(620_000);
+          bus.emit({ ...event, data: { ...event.data, signals } });
+          await vi.advanceTimersByTimeAsync(60_000);
+          busy = false;
+        }
         for (let window = 0; window < 100; window += 1) await advanceSendWindow();
         const flapping = flap === "keeps flapping";
-        expect(messages).toHaveLength(flapping ? 3 : 2);
-        for (const [index, message] of messages.entries()) {
+        // Comment: 7 real failures; the pre-input denial must not spend its 8th.
+        const sent = failures ? messages.slice(7) : messages;
+        expect(sent).toHaveLength(flapping ? 3 : 2);
+        for (const [index, message] of sent.entries()) {
           expect(message).toContain("Human feedback here.");
           if (index < 2) expect(message).toContain("Lane verdict here.");
           else expect(message).not.toContain("Lane verdict here.");
