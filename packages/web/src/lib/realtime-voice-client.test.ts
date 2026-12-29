@@ -95,6 +95,7 @@ describe("startRealtimeTranscription", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
   });
 
@@ -191,5 +192,96 @@ describe("startRealtimeTranscription", () => {
     expect(MockPeerConnection.last.channel.closed).toBe(true);
     expect(MockPeerConnection.last.closed).toBe(true);
     expect(stopSpy).toHaveBeenCalled();
+  });
+
+  function emit(channel: MockDataChannel, event: object) {
+    channel.fire("message", { data: JSON.stringify(event) });
+  }
+
+  async function requestFinalBufferCommit(channel: MockDataChannel) {
+    await vi.advanceTimersByTimeAsync(500);
+    expect(JSON.parse(channel.sent.at(-1)!)).toEqual({
+      type: "session.update",
+      session: { type: "transcription", audio: { input: { turn_detection: null } } },
+    });
+    emit(channel, {
+      type: "session.updated",
+      session: { audio: { input: { turn_detection: null } } },
+    });
+    expect(JSON.parse(channel.sent.at(-1)!)).toMatchObject({ type: "input_audio_buffer.commit" });
+  }
+
+  it("drains the final buffer and preserves committed audio order when completions arrive out of order", async () => {
+    vi.useFakeTimers();
+    const onFinal = vi.fn();
+    const session = await startRealtimeTranscription({
+      token: "ek_token", model: "gpt-realtime-whisper", language: "en", drainOnStop: true,
+      onPartial: vi.fn(), onFinal, onError: vi.fn(),
+    });
+    const { channel } = MockPeerConnection.last;
+    channel.fire("open", {});
+    emit(channel, { type: "input_audio_buffer.committed", item_id: "early" });
+    const settled = vi.fn();
+    const finish = session.finish?.().then(settled);
+    await requestFinalBufferCommit(channel);
+    emit(channel, { type: "input_audio_buffer.committed", item_id: "last" });
+    emit(channel, {
+      type: "conversation.item.input_audio_transcription.completed", item_id: "last", transcript: "last words",
+    });
+    expect(onFinal).not.toHaveBeenCalled();
+    expect(settled).not.toHaveBeenCalled();
+    expect(channel.closed).toBe(false);
+
+    emit(channel, {
+      type: "conversation.item.input_audio_transcription.completed", item_id: "early", transcript: "first words",
+    });
+    await finish;
+    await session.stop();
+
+    expect(onFinal.mock.calls).toEqual([["first words"], ["last words"]]);
+    expect(settled).toHaveBeenCalledOnce();
+    expect(channel.closed).toBe(true);
+  });
+
+  it("waits for an outstanding VAD segment when the final buffer is empty", async () => {
+    vi.useFakeTimers();
+    const onFinal = vi.fn();
+    const onError = vi.fn();
+    const session = await startRealtimeTranscription({
+      token: "ek_token", model: "gpt-realtime-whisper", language: "en", drainOnStop: true,
+      onPartial: vi.fn(), onFinal, onError,
+    });
+    const { channel } = MockPeerConnection.last;
+    channel.fire("open", {});
+    emit(channel, { type: "input_audio_buffer.committed", item_id: "vad" });
+    const finish = session.finish?.();
+    await requestFinalBufferCommit(channel);
+    const { event_id } = JSON.parse(channel.sent.at(-1)!);
+    emit(channel, { type: "error", error: { event_id, code: "input_audio_buffer_commit_empty" } });
+    emit(channel, { type: "conversation.item.input_audio_transcription.completed", item_id: "vad", transcript: "last" });
+    await finish;
+
+    expect(onFinal).toHaveBeenCalledExactlyOnceWith("last");
+    expect(onError).not.toHaveBeenCalled();
+    await session.stop();
+  });
+
+  it("fails finalization when the provider never returns the committed transcript", async () => {
+    vi.useFakeTimers();
+    const onError = vi.fn();
+    const session = await startRealtimeTranscription({
+      token: "ek_token", model: "gpt-realtime-whisper", language: "en", drainOnStop: true,
+      onPartial: vi.fn(), onFinal: vi.fn(), onError,
+    });
+    const { channel } = MockPeerConnection.last;
+    channel.fire("open", {});
+    const finished = expect(session.finish?.()).rejects.toThrow("Realtime transcription timed out");
+    await requestFinalBufferCommit(channel);
+    emit(channel, { type: "input_audio_buffer.committed", item_id: "last" });
+    await vi.advanceTimersByTimeAsync(15_000);
+    await finished;
+
+    expect(onError).toHaveBeenCalledOnce();
+    await session.stop();
   });
 });

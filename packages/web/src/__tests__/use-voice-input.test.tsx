@@ -1,10 +1,11 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { useVoiceInput } from "@/hooks/useVoiceInput";
-import { startRealtimeTranscription } from "@/lib/realtime-voice-client";
+import { createRealtimeReplay, startRealtimeTranscription } from "@/lib/realtime-voice-client";
 import { holdScreenWakeLock } from "@/lib/screen-wake-lock";
 
 vi.mock("@/lib/realtime-voice-client", () => ({
+  createRealtimeReplay: vi.fn(),
   startRealtimeTranscription: vi.fn(),
 }));
 
@@ -298,16 +299,18 @@ function buildRealtimeFetch() {
 function installRealtimeSession(): {
   handlers: () => RealtimeHandlers;
   stop: Mock<() => Promise<void>>;
+  finish: Mock<() => Promise<void>>;
 } {
   let captured: RealtimeHandlers | null = null;
   const stop = vi.fn().mockResolvedValue(undefined);
+  const finish = vi.fn().mockResolvedValue(undefined);
   mockStartRealtime.mockImplementation(async (opts) => {
     captured = {
       onPartial: opts.onPartial,
       onFinal: opts.onFinal,
       onError: opts.onError,
     };
-    return { stop };
+    return { stop, finish };
   });
   return {
     handlers: () => {
@@ -315,6 +318,7 @@ function installRealtimeSession(): {
       return captured;
     },
     stop,
+    finish,
   };
 }
 
@@ -324,6 +328,190 @@ describe("useVoiceInput", () => {
     stubIndexedDb();
     mockStartRealtime.mockReset();
     mockHoldWakeLock.mockReset();
+  });
+
+  describe("inline Spawn dictation", () => {
+    async function startVoice(toggle: () => void) {
+      await act(async () => toggle());
+    }
+
+    it("joins Stop and submit until the ordinary take is inserted once", async () => {
+      let resolveTranscription!: (response: Response) => void;
+      const fetchRecording = buildFetch([]);
+      const defaultResponse = fetchRecording.getMockImplementation()!;
+      fetchRecording.mockImplementation((input, init) =>
+        input === "/api/runtime/voice/transcribe"
+          ? new Promise((resolve) => { resolveTranscription = resolve; })
+          : defaultResponse(input, init),
+      );
+      const onTranscribed = vi.fn();
+      const { result } = renderHook(() => useVoiceInput({ contextKey: "spawn", inline: true, onTranscribed }));
+      await waitFor(() => expect(result.current.canUseVoice).toBe(true));
+      await startVoice(result.current.toggleRecording);
+      let submit: Promise<boolean> | undefined;
+      await act(async () => {
+        result.current.toggleRecording();
+        submit = result.current.finishRecording?.();
+      });
+      expect(result.current.voiceBusy).toBe("transcribing");
+      expect(onTranscribed).not.toHaveBeenCalled();
+      await act(async () => {
+        resolveTranscription(new Response(JSON.stringify({ text: "full prompt" })));
+        await expect(submit).resolves.toBe(true);
+      });
+      expect(onTranscribed).toHaveBeenCalledExactlyOnceWith("full prompt");
+      expect(fetchRecording.mock.calls.filter(([url]) => url === "/api/runtime/voice/transcribe")).toHaveLength(1);
+    });
+
+    it("retains a failed ordinary take and retries without submitting", async () => {
+      buildFetch([{ error: "Transcription unavailable" }, { text: "retried dictation" }]);
+      const onTranscribed = vi.fn();
+      const { result } = renderHook(() => useVoiceInput({ contextKey: "spawn", inline: true, onTranscribed }));
+      await waitFor(() => expect(result.current.canUseVoice).toBe(true));
+      await startVoice(result.current.toggleRecording);
+      await act(async () => {
+        await expect(result.current.finishRecording?.()).resolves.toBe(false);
+      });
+      expect(onTranscribed).not.toHaveBeenCalled();
+      expect(result.current.voiceError).toBe("Transcription unavailable");
+      expect(result.current.hasRetainedTake).toBe(true);
+      await expect(result.current.finishRecording?.()).resolves.toBe(false);
+
+      await act(async () => result.current.retryRetainedTake());
+
+      expect(onTranscribed).toHaveBeenCalledExactlyOnceWith("retried dictation");
+      expect(result.current.hasRetainedTake).toBe(false);
+      expect(result.current.voiceError).toBeNull();
+    });
+
+    it("discards the current realtime take and ignores its late final", async () => {
+      buildRealtimeFetch();
+      vi.stubGlobal("RTCPeerConnection", class {});
+      const session = installRealtimeSession();
+      const onTranscribed = vi.fn();
+      const { result } = renderHook(() => useVoiceInput({ contextKey: "spawn-option:free-text", inline: true, onTranscribed }));
+      await waitFor(() => expect(result.current.canUseVoice).toBe(true));
+      await startVoice(result.current.toggleRecording);
+      act(() => session.handlers().onFinal("preview only"));
+      expect(result.current.liveText).toBe("preview only");
+
+      act(() => {
+        result.current.cancelRecording();
+        session.handlers().onFinal("too late");
+      });
+
+      expect(result.current.liveText).toBe("");
+      expect(result.current.partialText).toBe("");
+      expect(onTranscribed).not.toHaveBeenCalled();
+      expect(session.stop).toHaveBeenCalledOnce();
+    });
+
+    it("inserts the full realtime transcript only after the delayed final", async () => {
+      buildRealtimeFetch();
+      vi.stubGlobal("RTCPeerConnection", class {});
+      const session = installRealtimeSession();
+      let finish!: () => void;
+      session.finish.mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
+      const onTranscribed = vi.fn();
+      const { result } = renderHook(() => useVoiceInput({ contextKey: "respawn:one", inline: true, onTranscribed }));
+      await waitFor(() => expect(result.current.canUseVoice).toBe(true));
+      await startVoice(result.current.toggleRecording);
+      act(() => {
+        session.handlers().onFinal("Profile first paint");
+        session.handlers().onPartial("then open");
+      });
+      expect(result.current.liveText).toBe("Profile first paint");
+      expect(result.current.partialText).toBe("then open");
+      let submit: Promise<boolean> | undefined;
+      await act(async () => {
+        submit = result.current.finishRecording?.();
+        expect(result.current.finishRecording?.()).toBe(submit);
+      });
+      expect(onTranscribed).not.toHaveBeenCalled();
+      expect(result.current.partialText).toBe("then open");
+      await act(async () => {
+        session.handlers().onFinal("then open a draft PR");
+        finish();
+        await expect(submit).resolves.toBe(true);
+      });
+      expect(onTranscribed).toHaveBeenCalledExactlyOnceWith("Profile first paint then open a draft PR");
+      expect(session.stop).toHaveBeenCalledOnce();
+      expect(result.current.liveText).toBe("");
+    });
+
+    it("replays a failed realtime take through a fresh realtime session", async () => {
+      const requests = buildRealtimeFetch();
+      vi.stubGlobal("RTCPeerConnection", class {});
+      const first = installRealtimeSession();
+      first.finish.mockRejectedValue(new Error("Final transcript timed out"));
+      const onTranscribed = vi.fn();
+      const { result } = renderHook(() => useVoiceInput({ contextKey: "spawn", inline: true, onTranscribed }));
+      await waitFor(() => expect(result.current.canUseVoice).toBe(true));
+      await startVoice(result.current.toggleRecording);
+      await act(async () => {
+        await expect(result.current.finishRecording?.()).resolves.toBe(false);
+      });
+      expect(result.current.hasRetainedTake).toBe(true);
+      expect(result.current.voiceError).toBe("Final transcript timed out");
+      expect(onTranscribed).not.toHaveBeenCalled();
+
+      const retry = installRealtimeSession();
+      const replay = {
+        stream: { getTracks: () => [] } as unknown as MediaStream,
+        play: vi.fn(async () => retry.handlers().onFinal("retried through realtime")),
+        close: vi.fn(),
+      };
+      vi.mocked(createRealtimeReplay).mockReturnValueOnce(replay);
+      await act(async () => result.current.retryRetainedTake());
+
+      expect(requests.mock.calls.filter(([url]) => url === "/api/runtime/voice/realtime-token")).toHaveLength(2);
+      expect(requests.mock.calls.some(([url]) => url === "/api/runtime/voice/transcribe")).toBe(false);
+      expect(retry.finish).toHaveBeenCalledOnce();
+      expect(replay.play).toHaveBeenCalledOnce();
+      expect(replay.close).toHaveBeenCalledOnce();
+      expect(onTranscribed).toHaveBeenCalledExactlyOnceWith("retried through realtime");
+      expect(result.current.hasRetainedTake).toBe(false);
+    });
+
+    it("rejects a late transcript after switching to another Spawn context", async () => {
+      buildRealtimeFetch();
+      vi.stubGlobal("RTCPeerConnection", class {});
+      const session = installRealtimeSession();
+      let finish!: () => void;
+      session.finish.mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
+      const onTranscribed = vi.fn();
+      const { result, rerender } = renderHook(({ id }) =>
+        useVoiceInput({ contextKey: `desk-spawn:${id}`, inline: true, onTranscribed }),
+      { initialProps: { id: "one" } });
+      await waitFor(() => expect(result.current.canUseVoice).toBe(true));
+      await startVoice(result.current.toggleRecording);
+      let submit: Promise<boolean> | undefined;
+      await act(async () => { submit = result.current.finishRecording?.(); });
+
+      rerender({ id: "two" });
+      await act(async () => {
+        session.handlers().onFinal("words from the first Desk");
+        finish();
+        await expect(submit).resolves.toBe(false);
+      });
+
+      expect(onTranscribed).not.toHaveBeenCalled();
+      expect(result.current.liveText).toBe("");
+      expect(result.current.hasRetainedTake).toBe(false);
+    });
+
+    it("disables recording and explains an insecure browser context", async () => {
+      buildFetch([]);
+      vi.stubGlobal("isSecureContext", false);
+      const { result } = renderHook(() => useVoiceInput({ contextKey: "spawn", inline: true }));
+      await waitFor(() => expect(result.current.voiceBlocked).toBe(true));
+      expect(result.current.canUseVoice).toBe(true);
+      expect(result.current.voiceError).toContain("requires HTTPS");
+
+      act(() => result.current.toggleRecording());
+
+      expect(navigator.mediaDevices.getUserMedia).not.toHaveBeenCalled();
+    });
   });
 
   afterEach(() => {
