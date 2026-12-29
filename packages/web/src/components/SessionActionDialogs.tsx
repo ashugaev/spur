@@ -477,23 +477,27 @@ export function useSessionActionDialogs({
           return;
         }
         const message = responseErrorMessage(failure, "Failed to respawn session");
-        if (message.startsWith("Kill confirmation required") && !overrides.forceKillSource) {
-          setRespawnFailure({
-            message: "Uncommitted or unpushed changes",
-            detail: "Respawn deletes the old worktree with them.",
-            retry: { label: "Respawn anyway", overrides: { ...overrides, forceKillSource: true } },
-          });
+        if (message.startsWith("Kill confirmation required")) {
+          setRespawnFailure(
+            overrides.forceKillSource
+              ? { message }
+              : {
+                  message: "Uncommitted or unpushed changes",
+                  detail: "Respawn deletes the old worktree with them.",
+                  retry: { label: "Respawn anyway", overrides: { ...overrides, forceKillSource: true } },
+                },
+          );
           return;
         }
-        setRespawnFailure({ message });
-        return;
+        throw new Error(message);
       }
       const data = (await response.json()) as SpurSessionView;
       respawnHistory.saveEntry(nextPrompt);
       closeRespawn();
       onCreated(data);
     } catch (respawnError) {
-      setRespawnFailure({ message: errorMessage(respawnError, "Failed to respawn session") });
+      setRespawnFailure(null);
+      showErrorToast(errorMessage(respawnError, "Failed to respawn session"));
     } finally {
       respawningRef.current = false;
       setBusy(null);
@@ -592,10 +596,9 @@ export function useSessionActionDialogs({
         const failure = await readResponsePayload(response);
         if (isQuotaBlockedPayload(failure) && failure.code === "account_cooldown") {
           setDeskFailure(quotaFailure(failure, "Spawn anyway", overrides));
-        } else {
-          setDeskFailure({ message: responseErrorMessage(failure, spawnFailure) });
+          return;
         }
-        return;
+        throw new Error(responseErrorMessage(failure, spawnFailure));
       }
       const created = (await response.json()) as SpurSessionView;
       deskSpawnHistory.saveEntry(nextPrompt);
@@ -603,7 +606,8 @@ export function useSessionActionDialogs({
       closeDeskSpawn();
       onCreated(created);
     } catch (deskError) {
-      setDeskFailure({ message: errorMessage(deskError, spawnFailure) });
+      setDeskFailure(null);
+      showErrorToast(errorMessage(deskError, spawnFailure));
     } finally {
       deskSpawningRef.current = false;
       setDeskSpawning(false);

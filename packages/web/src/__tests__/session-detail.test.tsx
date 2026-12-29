@@ -1124,6 +1124,22 @@ describe("SessionDetail desktop dialog return focus", () => {
     },
   );
 
+  it("toasts an ordinary Desk refusal and leaves the draft open", async () => {
+    spawnResponse = async () => Response.json({ error: "Desk launch refused" }, { status: 502 });
+    render(<SessionDetail sessionId="api-a1" />);
+    const { dialog } = await openSpawn();
+    const desk = within(dialog);
+    const prompt = desk.getByRole("textbox", { name: "Desk agent prompt" });
+    fireEvent.change(prompt, { target: { value: "Retain the Desk draft" } });
+    fireEvent.click(desk.getByRole("button", { name: "Spawn" }));
+
+    const alert = (await screen.findByText("Desk launch refused")).closest('[role="alert"]');
+    expect(alert).toContainElement(screen.getByRole("button", { name: "Dismiss toast" }));
+    expect(desk.queryByRole("alert")).toBeNull();
+    expect(prompt).toHaveValue("Retain the Desk draft");
+    expect(desk.getByRole("button", { name: "Spawn" })).toBeEnabled();
+  });
+
   it.each(["Cancel", "Cancel title edit", "backdrop", "Escape"])(
     "returns desktop title-origin focus after refused save and %s",
     async (dismissal) => {
@@ -2276,6 +2292,45 @@ describe("SessionDetail voice input", () => {
       expect(pushMock).toHaveBeenCalledWith("/sessions/api-b2");
     });
     expect(respawnPosts).toBe(1);
+  });
+
+  it("toasts a failed Respawn retry and clears its consumed quota confirmation", async () => {
+    vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url === "/api/sessions/api-a1")
+        return Response.json(sessionFixture({ status: "completed", runtimeAlive: false }));
+      if (url.startsWith("/api/models"))
+        return Response.json({ models: [{ id: "sonnet", label: "Sonnet" }] });
+      if (url.startsWith("/api/projects/api/spawn-defaults"))
+        return Response.json({ model: null, worktree: true });
+      if (url === "/api/runtime/voice")
+        return Response.json({ available: false, modelPath: "" });
+      if (url === "/api/sessions/api-a1/respawn" && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as { forceQuota?: boolean };
+        if (body.forceQuota) throw new Error("Respawn connection lost");
+        return Response.json(
+          { code: "account_cooldown", error: "Fixture cooldown", cooldownUntil: null },
+          { status: 409 },
+        );
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    render(<SessionDetail sessionId="api-a1" />);
+    await clickSessionAction("Edit & Respawn");
+    const dialog = within(screen.getByRole("dialog", { name: "Respawn" }));
+    const prompt = dialog.getByRole("textbox", { name: "Respawn prompt" });
+    fireEvent.change(prompt, { target: { value: "Retain the Respawn draft" } });
+    const submit = dialog.getByRole("button", { name: "Respawn" });
+    await waitFor(() => expect(submit).toBeEnabled());
+    fireEvent.click(submit);
+    fireEvent.click(await dialog.findByRole("button", { name: "Respawn anyway" }));
+
+    const alert = (await screen.findByText("Respawn connection lost")).closest('[role="alert"]');
+    expect(alert).toContainElement(screen.getByRole("button", { name: "Dismiss toast" }));
+    expect(dialog.queryByRole("alert")).toBeNull();
+    expect(prompt).toHaveValue("Retain the Respawn draft");
+    expect(submit).toBeEnabled();
   });
 
   it.each(["button", "shortcut"])("finalizes a recording-only Respawn from the %s", async (trigger) => {
