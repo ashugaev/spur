@@ -57,7 +57,7 @@ export interface AgentStatus {
 /** The slice of SessionService the store agent drives. */
 export interface StoreAgentSessions {
   get(sessionId: string): Promise<{ status: SessionRecord["status"]; state: SessionState }>;
-  send(sessionId: string, request: SendMessageRequest): Promise<unknown>;
+  send(sessionId: string, request: SendMessageRequest, options?: { human: true }): Promise<unknown>;
   restore(sessionId: string): Promise<unknown>;
   spawnInBackground(request: SpawnSessionRequest): Promise<{ id: string }>;
   getConversation(
@@ -176,7 +176,11 @@ export class StoreAgent {
         if (TERMINAL.has(record.status)) throw new StoreClosedError(storeId);
         await this.chargeDelivery(storeId, userGesture);
         await onAccepted?.();
-        await this.host.sessions.send(record.id, { message, queue: true });
+        await this.host.sessions.send(
+          record.id,
+          { message, queue: true },
+          userGesture ? { human: true } : undefined,
+        );
         return { sessionId: record.id };
       }
       return this.deliverToPage(ref.pageId, storeId, message, userGesture, onAccepted);
@@ -320,13 +324,14 @@ export class StoreAgent {
         if (view.state === "stopped") await charge();
         sessionId = record.id;
       }
+      const origin = userGesture ? { human: true as const } : undefined;
       try {
-        await sessions.send(sessionId, { message, queue: true });
+        await sessions.send(sessionId, { message, queue: true }, origin);
       } catch (error) {
         if (!(error instanceof SessionEndedError)) throw error;
         record = null;
         sessionId = await spawnFresh();
-        await sessions.send(sessionId, { message, queue: true });
+        await sessions.send(sessionId, { message, queue: true }, origin);
       }
       return { sessionId };
     } finally {

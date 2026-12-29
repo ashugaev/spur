@@ -48,6 +48,7 @@ class FakeSessions implements StoreAgentSessions {
   readonly records = new Map<string, FakeRecord>();
   readonly spawns: SpawnSessionRequest[] = [];
   readonly sends: Array<{ sessionId: string; message: string; queue: boolean | undefined }> = [];
+  readonly sendOptions: Array<{ human: true } | undefined> = [];
   readonly restores: string[] = [];
   readonly kills: Array<{ sessionId: string; request: KillSessionRequest | undefined }> = [];
   restoreFails = false;
@@ -71,12 +72,17 @@ class FakeSessions implements StoreAgentSessions {
     return { status: record.status, state: record.state };
   }
 
-  async send(sessionId: string, request: { message: string; queue?: boolean }) {
+  async send(
+    sessionId: string,
+    request: { message: string; queue?: boolean },
+    options?: { human: true },
+  ) {
     const record = this.records.get(sessionId);
     if (!record || record.status === "killed" || record.status === "completed") {
       throw new SessionEndedError(`Session ${sessionId} ended`);
     }
     this.sends.push({ sessionId, message: request.message, queue: request.queue });
+    this.sendOptions.push(options);
     this.onSend(record);
     return {};
   }
@@ -405,6 +411,24 @@ describe("session store owner", () => {
     expect(await outcome(agent.ensureAndDeliver("session:nope", "x", true))).toBe(404);
     expect(sessions.spawns).toHaveLength(0);
     expect(await agent.status("session:demo-1")).toEqual({ state: "error", sessionId: "demo-1" });
+  });
+});
+
+describe("delivery origin", () => {
+  it("passes human only for a user gesture", async () => {
+    const { agent, sessions } = await setup();
+    sessions.add({ id: "demo-1", project: "demo" });
+    await agent.ensureAndDeliver("session:demo-1", "gesture", true);
+    await agent.ensureAndDeliver("session:demo-1", "auto", false);
+    await agent.ensureAndDeliver("page:films", "page gesture", true);
+    await agent.ensureAndDeliver("page:films", "page auto", false);
+    expect(sessions.sends.map((send) => send.message)).toEqual([
+      "gesture",
+      "auto",
+      "page gesture",
+      "page auto",
+    ]);
+    expect(sessions.sendOptions).toEqual([{ human: true }, undefined, { human: true }, undefined]);
   });
 });
 
