@@ -90,4 +90,4 @@ MERGE READINESS
   Gate merge/release/deploy readiness only; continue authorized fixes/review responses before CI passes.
   Merge-ready: `gh pr view <n> --json reviewDecision,mergeStateStatus` shows reviewDecision APPROVED and mergeStateStatus CLEAN. Repository ruleset enforces required approvals, required checks and resolved threads.
   Recheck at the action boundary; a new push dismisses approvals and reruns the check.
-  Require human merge for interface changes except caller-trusted agent-protocol.md SP Board exception. Reviewer lanes never merge.
+  Require human merge for interface changes except caller-trusted agent-protocol.md SP MERGE exception. Reviewer lanes never merge.
