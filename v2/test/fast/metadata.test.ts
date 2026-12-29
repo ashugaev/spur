@@ -167,9 +167,12 @@ it("migrates legacy Telegram reply history without deleting a colliding binding 
   expect(listUnboundManagedTelegramTopics(dataDir)).toEqual([
     { projectId: "api", sourceId: "tg", sessionId: "api-1", chatId: -123, messageThreadId: 22 },
   ]);
-  writeTelegramReplyTarget(dataDir, { ...target, topicName: "Updated" });
+  writeTelegramReplyTarget(dataDir, { ...target, topicName: "Updated", pendingTopicName: "Next" });
   expect(existsSync(path)).toBe(false);
-  expect(readTelegramReplyTarget(dataDir, target.sessionId)?.topicName).toBe("Updated");
+  expect(readTelegramReplyTarget(dataDir, target.sessionId)).toMatchObject({
+    topicName: "Updated",
+    pendingTopicName: "Next",
+  });
   writeFileSync(path, JSON.stringify(target));
   deleteTelegramReplyTarget(dataDir, target.sessionId);
   expect(readTelegramReplyTarget(dataDir, target.sessionId)).toBeNull();

@@ -70,7 +70,7 @@ Routine agent status changes send no Telegram notice. A declared request posts i
 Queued Telegram sends suppress ToDo nudges — `v2/src/session-service.ts`.
 Assigned-topic typing: delivered, unanswered messages while session works; 10 min cap — `v2/src/session-service.ts`.
 Agent Markdown: bold, strike, inline/fenced code, HTTP(S) links and headings render as HTML; Telegram parse rejection retries plain text — `v2/src/telegram-markdown.ts`, `v2/src/telegram-source-state.ts`.
-Forum topic names: task title, session id, agent; names capped at 128 UTF-16 units with identity preserved when it fits; existing names update only when the task title changes — `v2/src/session-service.ts`.
+Forum topic names: task title, session id, agent; names capped at 128 UTF-16 units with identity preserved when it fits; explicit title edits rename topics or retry unsettled renames — `v2/src/session-service.ts`.
 Generated Telegram launch instructions require source `chatId<0` and a permitted matching `telegram:message` send trigger — `v2/src/session-service.ts`.
 
 ## Event log retention

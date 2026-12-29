@@ -4918,6 +4918,7 @@ interface TelegramReplyTargetChanges {
   sentStatusMessageId?: number;
   /** Topic name applied to the existing assignment. */
   topicName?: string;
+  pendingTopicName?: string | null;
   lastReplyAt?: string;
   lastPostedQuestion?: string;
   attemptedNotices?: TelegramNoticeAttempt[];
@@ -13105,7 +13106,7 @@ export class SessionService {
     }
   }
 
-  private async syncTelegramTopicName(sessionId: string): Promise<void> {
+  private async syncTelegramTopicName(sessionId: string, titleChanged: boolean): Promise<void> {
     try {
       // Join any in-flight topic creation before checking the published target.
       await this.withWorkspaceLifecycleLocks(sessionId, async () => {
@@ -13118,10 +13119,15 @@ export class SessionService {
           session,
           sessionTitle(resolveWorkspaceState(this.config.dataDir, session)),
         );
-        if (target.topicName === name) return;
-        if (await editTelegramTopic(source, target.chatId, target.messageThreadId, name)) {
-          this.patchTelegramReplyTarget(sessionId, { topicName: name });
-        }
+        if (target.pendingTopicName === undefined && (!titleChanged || target.topicName === name))
+          return;
+        this.patchTelegramReplyTarget(sessionId, { pendingTopicName: name });
+        if (!(await editTelegramTopic(source, target.chatId, target.messageThreadId, name))) return;
+        if (
+          this.telegramAssignmentMatches(sessionId, target) &&
+          readTelegramReplyTarget(this.config.dataDir, sessionId)?.pendingTopicName === name
+        )
+          this.patchTelegramReplyTarget(sessionId, { topicName: name, pendingTopicName: null });
       });
     } catch (error) {
       this.logTelegramNoticeFailure(sessionId, "topic rename", error);
@@ -13139,13 +13145,16 @@ export class SessionService {
   ): TelegramReplyTarget | null {
     const current = readTelegramReplyTarget(this.config.dataDir, sessionId);
     if (!current) return null;
-    const { updatedAt: _updatedAt, statusMessageId, ...rest } = current;
+    const { updatedAt: _updatedAt, statusMessageId, pendingTopicName, ...rest } = current;
     const keptStatus =
       statusMessageId !== changes.sentStatusMessageId ? statusMessageId : undefined;
+    const pendingName =
+      changes.pendingTopicName === undefined ? pendingTopicName : changes.pendingTopicName;
     const merged = {
       ...rest,
       ...(keptStatus !== undefined ? { statusMessageId: keptStatus } : {}),
       ...(changes.topicName !== undefined ? { topicName: changes.topicName } : {}),
+      ...(pendingName != null ? { pendingTopicName: pendingName } : {}),
       ...(changes.lastReplyAt !== undefined ? { lastReplyAt: changes.lastReplyAt } : {}),
       ...(changes.lastPostedQuestion !== undefined
         ? { lastPostedQuestion: changes.lastPostedQuestion }
@@ -23032,7 +23041,7 @@ export class SessionService {
     ).get(telegramBindingKey(target.chatId, target.messageThreadId));
     if (binding?.sessionId !== session.id)
       throw new InvalidSourceReplyInputError("Telegram topic ownership changed");
-    writeTelegramReplyTarget(this.config.dataDir, target);
+    if (!publishedMatches) writeTelegramReplyTarget(this.config.dataDir, target);
     retireTelegramLegacyState(
       this.config.dataDir,
       target.projectId,
@@ -27831,9 +27840,10 @@ export class SessionService {
         ? owner
         : (readSession(this.config.dataDir, sessionId) ?? currentSession);
     const callerView = await this.enrich(callerRecord);
-    if (sessionTitle(current) !== sessionTitle(nextState)) {
+    if (applied.result.titleResult === "updated" || applied.result.titleResult === "cleared") {
+      const titleChanged = sessionTitle(current) !== sessionTitle(nextState);
       for (const member of this.listDeskSessions(session)) {
-        await this.syncTelegramTopicName(member.id);
+        await this.syncTelegramTopicName(member.id, titleChanged);
       }
     }
     return { ...callerView, slotUpdate: applied.result };

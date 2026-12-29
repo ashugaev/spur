@@ -13583,25 +13583,114 @@ describe("SessionService", () => {
       expect(deleteTelegramTopicMock).not.toHaveBeenCalled();
     });
 
-    it("keeps the applied name when an explicit rename fails and leaves it alone on replies", async () => {
-      let stored: Record<string, unknown> = replyTargetFor({ topicName: "stale name" });
+    it.each([
+      { request: { title: "Fix login" }, name: "Fix login — api-1 claude" },
+      { request: { clearTitle: true }, name: "api-1 claude" },
+    ])("retries unsettled $name on an explicit title edit", async ({ request, name }) => {
+      const previousName = "🟡 Old title — api-1 claude";
+      let stored: Record<string, unknown> = replyTargetFor({ topicName: previousName });
       readTelegramReplyTargetMock.mockImplementation(() => stored);
       writeTelegramReplyTargetMock.mockImplementation((_dir: string, target: object) => {
         stored = { ...target, updatedAt: "2026-03-18T10:06:00.000Z" };
       });
-      editTelegramTopicMock.mockResolvedValueOnce(false);
-      applyNormalizedSlotsUpdateMock.mockReturnValueOnce({
-        slots: { title: "Fix login", titleSource: "agent", links: [] },
-        result: { titleResult: "updated" },
+      editTelegramTopicMock.mockImplementationOnce(async () => {
+        expect(stored).toMatchObject({ topicName: previousName, pendingTopicName: name });
+        return false;
+      });
+      const { service } = await serviceWithTelegramSession("Old title");
+
+      await service.updateSlots("api-1", request);
+      expect(stored).toMatchObject({ topicName: previousName, pendingTopicName: name });
+      await service.replyToSource("api-1", { message: "answer" });
+      await service.updateSlots("api-1", {
+        links: [{ label: "ticket", url: "https://example.com" }],
+      });
+      await service.updateSlots("api-1", { title: "Ignored", setTitleIfAbsent: true });
+      expect(editTelegramTopicMock).toHaveBeenCalledTimes(1);
+      expect(stored).toMatchObject({ topicName: previousName, pendingTopicName: name });
+
+      editTelegramTopicMock.mockImplementationOnce(async () => {
+        stored = { ...stored, statusMessageId: 77 };
+        return true;
+      });
+      await service.updateSlots("api-1", request);
+
+      expect(stored).toMatchObject({ topicName: name, statusMessageId: 77 });
+      expect(stored).not.toHaveProperty("pendingTopicName");
+      await service.updateSlots("api-1", request);
+      expect(editTelegramTopicMock.mock.calls.map((call) => call[3])).toEqual([name, name]);
+    });
+
+    it("reasserts a confirmed name after an ambiguous rename when explicitly reverting", async () => {
+      const oldName = "Old title — api-1 claude";
+      readTelegramReplyTargetMock.mockReturnValue(replyTargetFor({ topicName: oldName }));
+      editTelegramTopicMock.mockRejectedValueOnce(new Error("response lost"));
+      const { service, telegramSource } = await serviceWithTelegramSession("Old title");
+
+      await service.updateSlots("api-1", { title: "New title", source: "manual" });
+      expect(readTelegramReplyTargetMock()).toMatchObject({
+        topicName: oldName,
+        pendingTopicName: "New title — api-1 claude",
+      });
+      const blocked = await service.updateSlots("api-1", { title: "New title" });
+      expect(blocked.slotUpdate.titleResult).toBe("blocked");
+      expect(editTelegramTopicMock).toHaveBeenCalledTimes(1);
+
+      await service.updateSlots("api-1", { title: "Old title", source: "manual" });
+      expect(editTelegramTopicMock).toHaveBeenLastCalledWith(telegramSource, -1001, 22, oldName);
+      expect(readTelegramReplyTargetMock()).not.toHaveProperty("pendingTopicName");
+    });
+
+    it("does not settle an old rename on a replacement topic", async () => {
+      readTelegramReplyTargetMock.mockReturnValue(replyTargetFor({ topicName: "Old topic" }));
+      const replacement = replyTargetFor({
+        messageThreadId: 23,
+        topicName: "Replacement name",
+        pendingTopicName: "New title — api-1 claude",
+      });
+      editTelegramTopicMock.mockImplementationOnce(async () => {
+        readTelegramReplyTargetMock.mockReturnValue(replacement);
+        return true;
       });
       const { service } = await serviceWithTelegramSession();
 
-      await service.updateSlots("api-1", { title: "Fix login" });
-      expect(stored["topicName"]).toBe("stale name");
-      await service.replyToSource("api-1", { message: "answer" });
+      await service.updateSlots("api-1", { title: "New title" });
 
       expect(editTelegramTopicMock).toHaveBeenCalledTimes(1);
-      expect(stored["topicName"]).toBe("stale name");
+      expect(writeTelegramReplyTargetMock).toHaveBeenCalledTimes(1);
+      expect(readTelegramReplyTargetMock()).toEqual(replacement);
+    });
+
+    it("preserves an unsettled title when recovering the journal of a published topic", async () => {
+      const { service, telegramSource } = await serviceWithTelegramSession("Old title");
+      const metadata = sessionMetadataModule();
+      const writeTarget = writeTelegramReplyTargetMock.getMockImplementation();
+      let allocation: ReturnType<typeof metadata.readTelegramAllocation> = null;
+      writeTelegramReplyTargetMock.mockImplementationOnce((dir, target) => {
+        allocation = metadata.readTelegramAllocation(dir, target.sessionId);
+        writeTarget?.(dir, target);
+      });
+      await service.ensureTelegramTopic("api-1");
+      metadata.writeTelegramAllocation(TEST_DATA_DIR, requireFixtureValue(allocation));
+      editTelegramTopicMock.mockResolvedValueOnce(false);
+
+      await service.updateSlots("api-1", { title: "New title" });
+      await service.replyToSource("api-1", { message: "answer" });
+      expect(metadata.readTelegramAllocation(TEST_DATA_DIR, "api-1")).toBeNull();
+      expect(readTelegramReplyTargetMock()).toMatchObject({
+        topicName: "Old title — api-1 claude",
+        pendingTopicName: "New title — api-1 claude",
+      });
+      expect(editTelegramTopicMock).toHaveBeenCalledTimes(1);
+
+      await service.updateSlots("api-1", { title: "New title" });
+      expect(editTelegramTopicMock).toHaveBeenLastCalledWith(
+        telegramSource,
+        -1001,
+        55,
+        "New title — api-1 claude",
+      );
+      expect(readTelegramReplyTargetMock()).not.toHaveProperty("pendingTopicName");
     });
 
     it("renames the topic of every workspace member when the shared title changes", async () => {
@@ -41743,6 +41832,7 @@ describe("SessionService", () => {
       chatId: -1001,
       messageThreadId: 22,
       topicName: "🟢 Task — api-1 codex",
+      pendingTopicName: "Task — api-1 codex",
       lastInboundAt: "2026-03-18T10:04:00.000Z",
       updatedAt: "2026-03-18T10:04:00.000Z",
     });
@@ -41784,6 +41874,7 @@ describe("SessionService", () => {
       expect.objectContaining({
         sessionId: "api-1",
         topicName: "🟢 Task — api-1 codex",
+        pendingTopicName: "Task — api-1 codex",
         lastReplyAt: expect.any(String),
       }),
     );

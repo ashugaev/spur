@@ -4024,6 +4024,9 @@ describe("telegramSourceModule", () => {
     if (!bot) throw new Error("missing bot");
 
     await bot.emitText(telegramContext({ text: "/watch api-1" }));
+    const target = readTelegramReplyTarget(dataDir, "api-1");
+    if (!target) throw new Error("missing reply target");
+    writeTelegramReplyTarget(dataDir, { ...target, pendingTopicName: "Title edit pending" });
     const textCtx = telegramContext();
     textCtx.reply.mockResolvedValueOnce({ message_id: 77 });
 
@@ -4039,7 +4042,10 @@ describe("telegramSourceModule", () => {
       "telegram:message",
       expect.objectContaining({ text: "hello agent" }),
     );
-    expect(readTelegramReplyTarget(dataDir, "api-1")?.statusMessageId).toBe(77);
+    expect(readTelegramReplyTarget(dataDir, "api-1")).toMatchObject({
+      statusMessageId: 77,
+      pendingTopicName: "Title edit pending",
+    });
     expect(findTelegramMessageSession(dataDir, "api", "telegram", -1001, 77)).toBe("api-1");
   });
 
