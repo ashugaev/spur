@@ -34971,11 +34971,11 @@ describe("SessionService", () => {
       const sessions = createSessionStore();
       const baseline = { agent: "codex", offsets: {} } as const;
       const { buildCodexPlan, scanCodexRolloutForMessage } = await vi.importActual<
-        typeof import("../../src/agents/codex.js")
+        typeof codexModule
       >("../../src/agents/codex.js");
-      const { resumeAgentSubmitAckBinding } = await vi.importActual<
-        typeof import("../../src/agents/index.js")
-      >("../../src/agents/index.js");
+      const { resumeAgentSubmitAckBinding } = await vi.importActual<typeof agentIndexModule>(
+        "../../src/agents/index.js",
+      );
       scanCodexRolloutForMessageMock.mockImplementation(scanCodexRolloutForMessage);
       buildAgentLaunchPlanMock.mockImplementationOnce((_agent: string, message: string) =>
         buildCodexPlan(message, { startupImagePaths: ["/fixture/image.png"] }),

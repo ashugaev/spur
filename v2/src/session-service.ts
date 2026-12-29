@@ -21499,6 +21499,12 @@ export class SessionService {
     };
   }
 
+  private readCurrentStartupCheckpoint(observed: SessionRecord): SessionRecord | null {
+    if (this.admissionStopped) return null;
+    const current = readSession(this.config.dataDir, observed.id);
+    return current && sameStartupCheckpoint(current, observed) ? current : null;
+  }
+
   private async recoverDurableRuntime(record: SessionRecord): Promise<void> {
     const intent = record.spawnIntent;
     if (!intent) return;
@@ -21538,9 +21544,8 @@ export class SessionService {
             (binding && submission.message && (await binding.scan(submission.message)).found)
           ) {
             if (fenceStartupReceipt) {
-              const latest = readSession(this.config.dataDir, record.id);
-              if (this.admissionStopped || !latest || !sameStartupCheckpoint(latest, current))
-                return;
+              const latest = this.readCurrentStartupCheckpoint(current);
+              if (!latest) return;
               current = latest;
             }
             const stopped: SessionRecord = { ...current, status: "stopped", updatedAt: nowIso() };
@@ -21700,8 +21705,8 @@ export class SessionService {
       const project = this.getProject(launched.project);
       launched = await this.startAutoStartSidecars(launched, project);
       if (fenceStartupReceipt) {
-        const current = readSession(this.config.dataDir, record.id);
-        if (this.admissionStopped || !current || !sameStartupCheckpoint(current, confirmed)) return;
+        const current = this.readCurrentStartupCheckpoint(confirmed);
+        if (!current) return;
         launched = current;
       }
       launched = this.applyRequestedStateSubscriptions(launched, intent.request.subscriptions);
