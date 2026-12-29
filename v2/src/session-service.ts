@@ -15688,20 +15688,20 @@ export class SessionService {
   // caller asked to skip (see startSidecarWithDependencies): the dependent
   // is skipped too rather than started against a dependency the operator
   // just stopped.
-  private sidecarDependencyChainSkipped(
+  private sidecarDependencyChainContainsAny(
     sidecarName: string,
     project: ProjectConfig,
-    skipNames: ReadonlySet<string> | undefined,
+    names: ReadonlySet<string> | undefined,
     visited: Set<string> = new Set(),
   ): boolean {
-    if (!skipNames || skipNames.size === 0) return false;
-    if (skipNames.has(sidecarName)) return true;
+    if (!names || names.size === 0) return false;
+    if (names.has(sidecarName)) return true;
     if (visited.has(sidecarName)) return false;
     visited.add(sidecarName);
     const sidecar = project.sidecars[sidecarName];
     if (!sidecar) return false;
     return (sidecar.dependsOn ?? []).some((dependency) =>
-      this.sidecarDependencyChainSkipped(dependency, project, skipNames, visited),
+      this.sidecarDependencyChainContainsAny(dependency, project, names, visited),
     );
   }
 
@@ -15717,7 +15717,7 @@ export class SessionService {
     operation?: RestoreOperationContext;
   }): Promise<SessionRecord> {
     args.operation?.assertActive();
-    if (this.sidecarDependencyChainSkipped(args.sidecarName, args.project, args.skipNames)) {
+    if (this.sidecarDependencyChainContainsAny(args.sidecarName, args.project, args.skipNames)) {
       return args.session;
     }
     let currentSession = args.session;
@@ -16944,6 +16944,18 @@ export class SessionService {
     }
     operation?.assertActive();
     return updatedRecord;
+  }
+
+  private isSidecarInAutoStartGraph(
+    session: SessionRecord,
+    project: ProjectConfig,
+    sidecarName: string,
+  ): boolean {
+    const names = new Set([sidecarName]);
+    return Object.entries(resolveSessionSidecars(session, project)).some(
+      ([name, sidecar]) =>
+        sidecar.autoStart && this.sidecarDependencyChainContainsAny(name, project, names),
+    );
   }
 
   // Called by reconcileStaleErroredSession right after it promotes a record
@@ -21758,17 +21770,33 @@ export class SessionService {
       writeSession(this.config.dataDir, launched);
       const project = this.getProject(launched.project);
       const recoverySidecar = fenceStartupReceipt ? startupSidecarHold(latest) : undefined;
+      const requiredSidecar =
+        recoverySidecar !== undefined &&
+        this.isSidecarInAutoStartGraph(launched, project, recoverySidecar)
+          ? recoverySidecar
+          : undefined;
       const readySidecars = new Set<string>();
+      const retryIncomplete = () =>
+        requiredSidecar !== undefined && !readySidecars.has(requiredSidecar);
       try {
         launched = await this.startAutoStartSidecars(
           launched,
           project,
           undefined,
           undefined,
-          recoverySidecar === undefined ? undefined : (name) => readySidecars.add(name),
+          requiredSidecar === undefined ? undefined : (name) => readySidecars.add(name),
         );
       } catch (error) {
         if (!fenceStartupReceipt || !(error instanceof SidecarLaunchIncompleteError)) throw error;
+        if (retryIncomplete()) {
+          this.logEvent("session.sidecar.autostart.failed", {
+            level: "warn",
+            sessionId: record.id,
+            projectId: record.project,
+            message: error.message,
+          });
+          return;
+        }
         this.holdDurableSpawn(
           record.id,
           startupSidecarRecoveryPrefix(record.id) + error.message,
@@ -21776,7 +21804,7 @@ export class SessionService {
         );
         return;
       }
-      if (recoverySidecar !== undefined && !readySidecars.has(recoverySidecar)) return;
+      if (retryIncomplete()) return;
       if (fenceStartupReceipt) {
         const current = this.readCurrentStartupCheckpoint(confirmed);
         if (!current) return;
