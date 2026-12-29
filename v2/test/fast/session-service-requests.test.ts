@@ -22,6 +22,7 @@ import {
   readCurrentBranchMock,
   readInterfaceConsentMock,
   readSessionArtifactMock,
+  readSessionMock,
   readTelegramReplyTargetMock,
   resetSessionServiceHarness,
   resumeAgentSubmitAckBindingMock,
@@ -1375,6 +1376,128 @@ describe("SessionService requests", () => {
     });
   });
 
+  describe("declaration notification", () => {
+    type Poller = {
+      pollAttentionStates(baseline: boolean): Promise<void>;
+      withWorkspaceLifecycleLocks<T>(sessionId: string, task: () => Promise<T>): Promise<T>;
+    };
+    const bare = { state: "needs_input" as const, agentLaunchId: "launch-a" };
+
+    function poller(service: Awaited<ReturnType<typeof createService>>): Poller {
+      return service as unknown as Poller;
+    }
+
+    it("notifies once across a working gap and restart", async () => {
+      const store = createSessionStore(runningSession({ agentLaunchId: "launch-a" }));
+      const service = await createService();
+      const attention: SessionAttentionEvent[] = [];
+      service.attentionEvents.subscribe((event) => attention.push(event));
+      const { request } = await service.writeTaskStatus("api-1", declaration);
+      await poller(service).pollAttentionStates(false);
+      expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(1);
+      expect(attention.filter((event) => event.kind === "attention")).toHaveLength(1);
+      mockClaudeJsonlState("working");
+      await poller(service).pollAttentionStates(false);
+      mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 10_000 });
+      await poller(service).pollAttentionStates(false);
+      expect((await service.get("api-1")).state).toBe("needs_input");
+      expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(1);
+      service.dispose();
+
+      expect(store.get("api-1")?.notifiedDeclaration).toBeDefined();
+      const restarted = await createService();
+      try {
+        await poller(restarted).pollAttentionStates(true);
+        await poller(restarted).pollAttentionStates(false);
+        mockClaudeJsonlState("working");
+        await poller(restarted).pollAttentionStates(false);
+        mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 10_000 });
+        await poller(restarted).pollAttentionStates(false);
+        expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(1);
+        expect((await restarted.get("api-1")).request).toMatchObject({ id: request?.id });
+      } finally {
+        restarted.dispose();
+      }
+    });
+
+    it("declared mid-turn before a restart notifies once", async () => {
+      createSessionStore(runningSession({ agentLaunchId: "launch-a" }));
+      mockClaudeJsonlState("working");
+      const first = await createService();
+      await first.writeTaskStatus("api-1", declaration);
+      first.dispose();
+      const restarted = await createService();
+      try {
+        await poller(restarted).pollAttentionStates(true);
+        expect(sendDesktopNotificationMock).not.toHaveBeenCalled();
+        vi.setSystemTime(Date.now() + 30_000);
+        mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 20_000 });
+        await poller(restarted).pollAttentionStates(false);
+        await poller(restarted).pollAttentionStates(false);
+        expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(1);
+      } finally {
+        restarted.dispose();
+      }
+    });
+
+    it("a bare ask after clear at the same revision notifies again", async () => {
+      createSessionStore(runningSession({ agentLaunchId: "launch-a" }));
+      const service = await createService();
+      const attention: SessionAttentionEvent[] = [];
+      service.attentionEvents.subscribe((event) => attention.push(event));
+      try {
+        await service.writeTaskStatus("api-1", { ...bare, revision: 0 });
+        await poller(service).pollAttentionStates(false);
+        expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(1);
+        await service.writeTaskStatus("api-1", {
+          state: "clear",
+          agentLaunchId: "launch-a",
+          revision: 0,
+        });
+        await poller(service).pollAttentionStates(false);
+        vi.advanceTimersByTime(1);
+        await service.writeTaskStatus("api-1", { ...bare, revision: 0 });
+        await poller(service).pollAttentionStates(false);
+        expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(2);
+        expect(attention.filter((event) => event.kind === "attention")).toHaveLength(2);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("records the notified declaration after the attention gate", async () => {
+      const store = createSessionStore(
+        runningSession({ agentLaunchId: "launch-a" }),
+        runningSession({
+          id: "api-2",
+          agentLaunchId: "launch-b",
+          tmuxSession: "api-2",
+          worktreePath: "/tmp/worktree-2",
+        }),
+      );
+      const service = await createService();
+      try {
+        await service.writeTaskStatus("api-1", declaration);
+        await service.writeTaskStatus("api-2", { ...declaration, agentLaunchId: "launch-b" });
+        let release: () => void = () => {};
+        const held = poller(service).withWorkspaceLifecycleLocks(
+          "api-1",
+          () => new Promise<void>((resolve) => (release = resolve)),
+        );
+        const polling = poller(service).pollAttentionStates(false);
+        await vi.waitFor(() => expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(2));
+        expect(store.get("api-1")?.notifiedDeclaration).toBeUndefined();
+        release();
+        await held;
+        await polling;
+        expect(store.get("api-1")?.notifiedDeclaration).toBeDefined();
+        expect(store.get("api-2")?.notifiedDeclaration).toBeDefined();
+      } finally {
+        service.dispose();
+      }
+    });
+  });
+
   describe("Claude menu", () => {
     it("rejects a stale menu id with 409 and presses no key", async () => {
       createSessionStore(runningSession());
@@ -2014,6 +2137,44 @@ describe("SessionService requests", () => {
 
         await advanceTicks(3);
         expect(sendTelegramReplyMock).toHaveBeenCalledTimes(2);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("posts the question once across automated delivery and restart", async () => {
+      const first = await telegramService();
+      let recorded: SessionRecord | null = null;
+      let requestId: string | undefined;
+      try {
+        const { request } = await first.writeTaskStatus("api-1", declaration);
+        requestId = request?.id;
+        await advanceTicks(1);
+        await vi.waitFor(() => expect(sendTelegramReplyMock).toHaveBeenCalledTimes(1));
+        readTelegramReplyTargetMock.mockReturnValue({
+          ...readTelegramReplyTargetMock(),
+          lastPostedQuestion: `${requestId}:0`,
+        });
+        await first.send("api-1", { message: "review lane notice", queue: false });
+        expect((await first.get("api-1")).request).toMatchObject({ id: requestId });
+        mockClaudeJsonlState("working");
+        await advanceTicks(1);
+        recorded = readSessionMock(TEST_DATA_DIR, "api-1");
+      } finally {
+        first.dispose();
+      }
+      const service = await telegramService();
+      try {
+        createSessionStore({ ...(recorded as SessionRecord) });
+        readTelegramReplyTargetMock.mockReturnValue({
+          ...readTelegramReplyTargetMock(),
+          lastPostedQuestion: `${requestId}:0`,
+        });
+        mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 30_000 });
+        await advanceTicks(3);
+        expect((await service.get("api-1")).request).toMatchObject({ id: requestId });
+        expect(sendTelegramReplyMock).toHaveBeenCalledTimes(1);
+        expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(1);
       } finally {
         service.dispose();
       }

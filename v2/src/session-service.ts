@@ -10839,7 +10839,14 @@ export class SessionService {
                 ? BARE_DECLARATION_EDGE
                 : DETECTED_INPUT_EDGE
               : `${attention}:${view.request?.id ?? ""}`;
-        const dispatch = async (): Promise<void> => {
+        // A declared question notifies once per declaration, across working gaps and restarts.
+        const declaration =
+          attention === "needs_input" &&
+          launchHoldAt === undefined &&
+          view.stateSource === "task_status"
+            ? declarationKey(classified.session)
+            : undefined;
+        const dispatch = async (): Promise<boolean> => {
           batch.attention.set(view.id, edge);
           if (edge === DETECTED_INPUT_EDGE) batch.detectedInputs.set(view.id, null);
           else if (view.request?.kind === "menu" && launchHoldAt === undefined) {
@@ -10848,12 +10855,20 @@ export class SessionService {
           const holdAlreadyAlerted =
             launchHoldAt !== undefined && this.launchHoldAlerted.get(view.id) === launchHoldAt;
           if (launchHoldAt !== undefined) this.launchHoldAlerted.set(view.id, launchHoldAt);
-          if (!baseline && this.attentionStates.get(view.id) !== edge && !holdAlreadyAlerted) {
+          if (
+            !baseline &&
+            this.attentionStates.get(view.id) !== edge &&
+            !holdAlreadyAlerted &&
+            (declaration === undefined || session.notifiedDeclaration !== declaration)
+          ) {
             await this.notifyAttention(view, attention);
-          } else if (view.request?.kind === "question") {
+            return declaration !== undefined;
+          }
+          if (view.request?.kind === "question") {
             // A question missed during restart posts once through its marker.
             await this.postTelegramQuestion(view.id, view);
           }
+          return false;
         };
         if (view.request?.kind === "menu") {
           // The workspace still owns an observation slot, but transcript I/O
@@ -10868,7 +10883,11 @@ export class SessionService {
             await dispatch();
           };
         }
-        await dispatch();
+        const notified = await dispatch();
+        // The write takes the lifecycle lock, so it runs after the shared gate.
+        return notified && declaration !== undefined
+          ? () => this.recordNotifiedDeclaration(view.id, declaration)
+          : undefined;
       };
       const pollSession = async (
         record: SessionRecord,
@@ -12231,6 +12250,24 @@ export class SessionService {
     return request
       ? question?.id === request.id && question.answers.length === request.current
       : question === undefined && isDeepStrictEqual(current.taskStatus, observed.taskStatus);
+  }
+
+  /** Persists that a declaration's attention went out, only while that declaration is still current. */
+  private async recordNotifiedDeclaration(sessionId: string, key: string): Promise<void> {
+    try {
+      await this.withWorkspaceLifecycleLocks(sessionId, async () => {
+        const latest = readSession(this.config.dataDir, sessionId);
+        if (!latest || declarationKey(latest) !== key) return;
+        writeSession(this.config.dataDir, { ...latest, notifiedDeclaration: key });
+      });
+    } catch (error) {
+      // The notification already went out: worst case it repeats after a later working gap.
+      this.logEvent("session.attention.declaration_record_failed", {
+        level: "warn",
+        sessionId,
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
 
   private async notifyAttention(
@@ -37816,6 +37853,7 @@ export class SessionService {
       claudeStatusOwner: _claudeStatusOwner,
       taskStatus: _taskStatus,
       taskStatusRevision: _taskStatusRevision,
+      notifiedDeclaration: _notifiedDeclaration,
       triggerBirthKey: _triggerBirthKey,
       triggerBirthRequest: _triggerBirthRequest,
       handoffIdempotency: _handoffIdempotency,
@@ -38499,6 +38537,7 @@ export class SessionService {
       claudeStatusOwner: _claudeStatusOwner,
       taskStatus: _taskStatus,
       taskStatusRevision: _taskStatusRevision,
+      notifiedDeclaration: _notifiedDeclaration,
       triggerBirthKey: _triggerBirthKey,
       triggerBirthRequest: _triggerBirthRequest,
       handoffIdempotency: _handoffIdempotency,

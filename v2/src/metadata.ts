@@ -1184,6 +1184,10 @@ function normalizeStateSubscriptions(
       ...(subscription.lastDeliveredTransitionId
         ? { lastDeliveredTransitionId: subscription.lastDeliveredTransitionId }
         : {}),
+      ...(typeof subscription.lastDeliveredDeclaration === "string" &&
+      subscription.lastDeliveredDeclaration
+        ? { lastDeliveredDeclaration: subscription.lastDeliveredDeclaration }
+        : {}),
       ...(subscription.lastDeliveredAt ? { lastDeliveredAt: subscription.lastDeliveredAt } : {}),
     }))
     .filter((subscription) => subscription.states.length > 0);
@@ -1836,6 +1840,10 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
       ? { taskStatusRevision: normalizedSession.taskStatusRevision }
       : {}),
     ...(taskStatus ? { taskStatus } : {}),
+    ...(typeof normalizedSession.notifiedDeclaration === "string" &&
+    normalizedSession.notifiedDeclaration
+      ? { notifiedDeclaration: normalizedSession.notifiedDeclaration }
+      : {}),
     ...(normalizedSession.cursorRestoreBoundary &&
     typeof normalizedSession.cursorRestoreBoundary.filePath === "string" &&
     Number.isSafeInteger(normalizedSession.cursorRestoreBoundary.offset) &&
