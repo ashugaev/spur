@@ -265,6 +265,15 @@ describe("SpawnModal", () => {
     expect(screen.queryByLabelText("Respawn model")).not.toBeInTheDocument();
   });
 
+  it("uses the phone agent labels and fullscreen shell for task-based spawning", () => {
+    renderModal({ ...deskMode, phone: true }, { title: "Spawn agent" });
+    const dialog = screen.getByRole("dialog", { name: "Spawn agent" });
+    expect(screen.getByLabelText("Agent model")).toBeInTheDocument();
+    expect(screen.getByLabelText("Agent reasoning")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Desk spawn model")).not.toBeInTheDocument();
+    expect(dialog.firstElementChild).not.toHaveClass("sm:max-w-lg");
+  });
+
   it("does not submit via primary hotkey when submitDisabled", () => {
     const { onSubmit } = renderModal(respawnMode, {
       promptAriaLabel: "Prompt input",

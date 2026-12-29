@@ -1034,7 +1034,18 @@ export async function createWorktree(input: CreateWorktreeInput): Promise<string
           `defaultBranch "${input.defaultBranch}" does not exist in ${input.repoPath} (project ${input.projectId}): spawn with --worktree <branch>, or fix projects.${input.projectId}.defaultBranch (an isolated stand regenerates it on restart)`,
         );
       }
-      await git(input.repoPath, "worktree", "add", "-b", input.branch, worktreePath, baseRef);
+      const tracking =
+        baseIsDefaultBranch && input.branch !== input.defaultBranch ? ["--no-track"] : [];
+      await git(
+        input.repoPath,
+        "worktree",
+        "add",
+        ...tracking,
+        "-b",
+        input.branch,
+        worktreePath,
+        baseRef,
+      );
     }
   });
 

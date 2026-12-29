@@ -1007,14 +1007,19 @@ function parseSpawnStateSubscriptions(raw: unknown): SubscribeSessionStatesReque
   return entries;
 }
 
-function mergeSpawnStateSubscriptions(body: SpawnSessionRequest): SpawnSessionRequest {
-  const account = z.string().trim().min(1).nullable().optional().safeParse(body.authAccountId);
+function parseRequestedAuthAccount(value: unknown): string | null | undefined {
+  const account = z.string().trim().min(1).nullable().optional().safeParse(value);
   if (!account.success)
     throw new AuthorizationError("authAccountId must be a nonblank string or null", 400);
+  return account.data;
+}
+
+function mergeSpawnStateSubscriptions(body: SpawnSessionRequest): SpawnSessionRequest {
+  const accountId = parseRequestedAuthAccount(body.authAccountId);
   const subscriptions = parseSpawnStateSubscriptions(body.subscriptions);
   return {
     ...body,
-    ...(account.data !== undefined ? { authAccountId: account.data } : {}),
+    ...(accountId !== undefined ? { authAccountId: accountId } : {}),
     ...(subscriptions ? { subscriptions } : {}),
   };
 }
@@ -1848,7 +1853,13 @@ export async function startServer(
         try {
           sessions = summary
             ? await service.listSummary(summary, links, abort.signal)
-            : await service.list({ includeCompleted, view, links, signal: abort.signal });
+            : await service.list({
+                includeCompleted,
+                view,
+                links,
+                signal: abort.signal,
+                refuseSupersededRecovery: true,
+              });
         } catch (error) {
           if (abort.signal.aborted) return;
           throw error;
@@ -2107,7 +2118,16 @@ export async function startServer(
       const preflightProjectId = path.match(/^\/projects\/([^/]+)\/preflight$/)?.[1];
       if (method === "POST" && preflightProjectId) {
         const body = await readJsonBody<PreflightRequest>(request);
-        sendJson(response, 200, await service.preflight({ ...body, project: preflightProjectId }));
+        const accountId = parseRequestedAuthAccount(body.authAccountId);
+        sendJson(
+          response,
+          200,
+          await service.preflight({
+            ...body,
+            project: preflightProjectId,
+            ...(accountId !== undefined ? { authAccountId: accountId } : {}),
+          }),
+        );
         return;
       }
 
@@ -2147,7 +2167,7 @@ export async function startServer(
 
       const sessionId = path.match(/^\/sessions\/([^/]+)$/)?.[1];
       if (method === "GET" && sessionId) {
-        sendJson(response, 200, await service.get(sessionId));
+        sendJson(response, 200, await service.get(sessionId, { refuseSupersededRecovery: true }));
         return;
       }
 

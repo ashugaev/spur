@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CronJobsModal } from "@/components/CronJobsModal";
+import { ShortcutHints } from "@/components/ShortcutHints";
 import { formatAbsoluteTime, formatShortTimestamp } from "@/lib/format";
 import type {
   CronJobEditDraft,
@@ -294,6 +295,37 @@ async function openEditor() {
 }
 
 describe("CronJob editor", () => {
+  it("hides both Escape hints on phones without bypassing the discard guard or losing focus", async () => {
+    stubEditor();
+    const onClose = vi.fn();
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    const modal = (phone: boolean) => (
+      <ShortcutHints phone={phone}>
+        <CronJobsModal initialProjectId="api" projects={PROJECTS} onClose={onClose} />
+      </ShortcutHints>
+    );
+    const { rerender } = render(modal(false));
+    const close = screen.getByRole("button", { name: "Close cron" });
+    expect(close).toHaveAttribute("title", "Close cron (Esc)");
+    close.focus();
+    rerender(modal(true));
+    expect(close).toHaveFocus();
+    expect(close).toHaveAttribute("title", "Close cron");
+    expect(close).toHaveClass("after:size-11");
+    expect(close.querySelector("svg")).toBeTruthy();
+    await openEditor();
+    const back = screen.getByRole("button", { name: "Close cron editor" });
+    expect(back).toHaveAttribute("title", "Close cron editor");
+    expect(back.querySelector("svg")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("Block 1 prompt"), { target: { value: "Unsaved" } });
+    fireEvent.click(back);
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(onClose).not.toHaveBeenCalled();
+    rerender(modal(false));
+    expect(back).toHaveAttribute("title", "Close cron editor (Esc)");
+    expect(screen.getByLabelText("Block 1 prompt")).toHaveValue("Unsaved");
+  });
+
   it("reads disk values during drift and saves every block with raw/default values intact", async () => {
     const patch = vi.fn((body: CronJobEditUpdate) =>
       jsonResponse({ ...DRAFT, ...body, saved: true, activation: "applied" }),

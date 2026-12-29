@@ -30,6 +30,7 @@ import { createInterface as createPromptInterface } from "node:readline/promises
 import { setTimeout as sleep } from "node:timers/promises";
 import type { AuthLogin } from "./auth-proxy.js";
 import {
+  AuthorizationCooldownError,
   authProviderSchema,
   type AuthAccountSummary,
   type AuthPool,
@@ -3885,6 +3886,7 @@ export function createProgram(cliEntrypoint: string): Command {
       await ensureCliSpawnSubscriptionTargetsExist(cliEntrypoint, configPath, subscriptions);
 
       let branch: string | undefined = options.branch;
+      const forceQuota = Boolean(options.force || options.forceQuota);
 
       // Interactive branch confirmation: TTY, no --json, no explicit --branch
       // A model-generated branch would differ between retries of one idempotency key.
@@ -3899,9 +3901,17 @@ export function createProgram(cliEntrypoint: string): Command {
           postPreflight(
             cliEntrypoint,
             project,
-            { prompt, agent: options.agent, ...(overrides !== undefined ? { overrides } : {}) },
+            {
+              prompt,
+              agent: options.agent,
+              authAccountId: (options.authAccount as string | undefined) ?? null,
+              ...(overrides !== undefined ? { overrides } : {}),
+            },
             configPath,
-          ),
+          ).catch((error: unknown) => {
+            if (forceQuota && error instanceof AuthorizationCooldownError) return { branch: null };
+            throw error;
+          }),
         );
         if (preflight.branch) {
           const confirmed = await text({
@@ -3938,7 +3948,7 @@ export function createProgram(cliEntrypoint: string): Command {
         ...(links.length > 0 ? { slots: { links } } : {}),
         ...(options.task !== undefined ? { taskId: options.task as string } : {}),
         ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
-        ...(options.force || options.forceQuota ? { forceQuota: true } : {}),
+        ...(forceQuota ? { forceQuota: true } : {}),
       };
       await outputResult({
         json: Boolean(options.json),

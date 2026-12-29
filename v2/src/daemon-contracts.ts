@@ -298,6 +298,11 @@ const requestBodies = {
     field("project", "string", "Ignored: project comes from path."),
     field("prompt", "string", "Task prompt.", true),
     agent,
+    field(
+      "authAccountId",
+      "string|null",
+      "Claude preview: omit for host, null for Auto, ID to pin.",
+    ),
     overrides,
     field("preflightBatchId", "string", "Existing preflight batch ID."),
   ]),

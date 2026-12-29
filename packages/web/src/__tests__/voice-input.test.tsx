@@ -7,6 +7,7 @@ import {
   VoiceStatusHint,
 } from "@/components/VoiceInput";
 import type { UseVoiceInput } from "@/hooks/useVoiceInput";
+import { ShortcutHints } from "@/components/ShortcutHints";
 
 function createVoice(overrides?: Partial<UseVoiceInput>): UseVoiceInput {
   const voice = {
@@ -74,6 +75,30 @@ describe("VoiceInput", () => {
     expect(onInsert).toHaveBeenCalledWith("terminal hotkey insert");
   });
 
+  it("hides mobile voice shortcuts in dialog text, tooltip, placeholder and metadata", () => {
+    const voice = createVoice();
+    const onInsert = vi.fn();
+    render(
+      <ShortcutHints phone>
+        <VoiceButton voice={voice} />
+        <VoiceStatusHint voice={createVoice({ recording: true })} />
+        <VoiceConfirmModal onInsert={onInsert} voice={voice} />
+      </ShortcutHints>,
+    );
+    const dialog = screen.getByRole("dialog", { name: "Confirm voice input" });
+    const mic = screen.getAllByRole("button", { name: "Start voice recording" })[0];
+    expect(mic).toHaveAttribute("title", "Start voice recording");
+    expect(mic).not.toHaveAttribute("aria-keyshortcuts");
+    expect(screen.getByText("Recording")).toBeVisible();
+    expect(within(dialog).getByRole("textbox")).toHaveAttribute(
+      "placeholder",
+      "Edit transcription...",
+    );
+    expect(dialog).not.toHaveTextContent("⌘");
+    fireEvent.keyDown(dialog, { key: "Enter", metaKey: true });
+    expect(onInsert).toHaveBeenCalledWith("terminal hotkey insert");
+  });
+
   it("shows a spinner and disables Insert/Queue/Cancel while a send is in flight", () => {
     const voice = createVoice({ voiceBusy: "sending" });
 
@@ -91,6 +116,17 @@ describe("VoiceInput", () => {
     expect(queueButton.querySelector(".voice-spinner")).not.toBeNull();
     expect(queueButton).toBeDisabled();
     expect(cancelButton).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Close voice draft" })).toBeDisabled();
+  });
+
+  it("dismisses the voice draft from its header", () => {
+    const voice = createVoice();
+    const onDismiss = vi.fn();
+    render(<VoiceConfirmModal onDismiss={onDismiss} onInsert={vi.fn()} voice={voice} />);
+    fireEvent.click(screen.getByRole("button", { name: "Close voice draft" }));
+    expect(onDismiss).toHaveBeenCalledOnce();
+    expect(voice.dismissModal).toHaveBeenCalledOnce();
+    expect(voice.cancelRecording).not.toHaveBeenCalled();
   });
 
   it("keeps Tab and Shift+Tab inside the voice confirmation", () => {

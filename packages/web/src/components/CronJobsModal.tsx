@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { CenteredLoader } from "@/components/CenteredLoader";
 import { CronJobEditor } from "@/components/CronJobEditor";
+import { IconCloseButton } from "@/components/IconCloseButton";
 import {
   buildCronRows,
   fetchCronJobs,
@@ -473,14 +474,7 @@ export function CronJobsModal({
               ))}
             </select>
             <span className="flex-1" />
-            <button
-              aria-label="Close cron"
-              className={`uppercase ${SECONDARY_TEXT} outline-none transition underline-offset-2 hover:text-[var(--color-text-primary)] focus-visible:text-[var(--color-accent)] focus-visible:underline`}
-              onClick={onClose}
-              type="button"
-            >
-              esc
-            </button>
+            <IconCloseButton label="Close cron" onClick={onClose} escapeHint />
           </div>
 
           <div className="flex-1 overflow-y-auto">

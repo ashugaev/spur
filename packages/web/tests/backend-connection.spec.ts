@@ -210,7 +210,9 @@ test.describe("D6e: Backend-connection gate", () => {
     );
     await expect.poll(() => terminalSocketCount(page), { timeout: 10_000 }).toBeGreaterThan(1);
     expect(reloaded).toBe(false);
-    await page.getByRole("button", { name: "Close terminal" }).click();
+    const terminal = page.getByRole("dialog", { name: "Terminal recovery-session" });
+    await terminal.getByRole("button", { name: "Back", exact: true }).click();
+    await expect(terminal).toHaveCount(0);
     await expect(filter).toHaveValue("Recovery state");
     await expect(page.getByRole("link", { name: "Recovery state refreshed" })).toBeVisible({
       timeout: 6_000,

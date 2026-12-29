@@ -9,6 +9,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { type ReactElement, type ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Dashboard } from "@/components/Dashboard";
+import { MOBILE_BREAKPOINT, PHONE_QUERY } from "@/hooks/useMediaQuery";
 import { dashboardReadResponse } from "./fixtures/dashboard-responses";
 
 function render(ui: ReactElement, options?: RenderOptions) {
@@ -113,6 +114,26 @@ describe("Filters modal", () => {
 
     openFilters();
     expect(screen.getByRole("dialog", { name: "Filters" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Close filters" })).toHaveAttribute(
+      "title",
+      "Close filters (Esc)",
+    );
+  });
+
+  it("uses a close icon on phones and still accepts Escape", async () => {
+    const media = window.matchMedia.bind(window);
+    vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+      ...media(query),
+      matches: query === PHONE_QUERY || query === `(max-width: ${MOBILE_BREAKPOINT}px)`,
+    }));
+    render(<Dashboard />);
+    fireEvent.click(await screen.findByRole("button", { name: "Filters" }));
+    const close = screen.getByRole("button", { name: "Close filters" });
+    expect(close).toHaveAttribute("title", "Close filters");
+    expect(close).toHaveClass("after:size-11");
+    expect(close.querySelector("svg")).toBeTruthy();
+    fireEvent.keyDown(close, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "Filters" })).toBeNull();
   });
 
   it("shows no badge with no active filters and counts each dimension once selected", async () => {
