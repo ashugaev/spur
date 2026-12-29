@@ -33,6 +33,23 @@ def is_worker(comment, workers):
     return (login(comment) or "").lower() in workers
 
 
+def closed_replies_reconciled(thread, nodes, workers, head):
+    if worker_answered_open(nodes, workers, head):
+        return True
+    # A reviewer can acknowledge their own follow-up by resolving the thread.
+    # A worker resolution cannot establish what a later reviewer comment meant.
+    opener = login(nodes[0])
+    resolver = (thread.get("resolvedBy") or {}).get("login")
+    if not opener or opener != resolver:
+        return False
+    for reply in reversed(nodes[1:]):
+        if is_worker(reply, workers):
+            return True
+        if login(reply) != opener:
+            return False
+    return False
+
+
 pages = json.load(sys.stdin)
 if not pages or any(page.get("errors") for page in pages):
     fail("incomplete GitHub response")
@@ -104,8 +121,10 @@ for thread_id, thread in threads.items():
     if mode in ("--reply", "--discussion"):
         if str(first["databaseId"]) != args[1]:
             continue
-        if resolved or str(nodes[-1]["databaseId"]) != args[2]:
-            fail("thread resolved or latest comment changed")
+        if str(nodes[-1]["databaseId"]) != args[2]:
+            fail("latest comment changed")
+        if resolved and mode == "--reply":
+            fail("thread already resolved")
         print(json.dumps({
             "repository": repo, "pr": pr["number"], "thread": thread_id,
             "resolveOnReply": mode == "--reply" and must_resolve,
@@ -118,6 +137,8 @@ for thread_id, thread in threads.items():
         if str(nodes[-1]["databaseId"]) != args[2]:
             fail("latest comment changed")
         if resolved:
+            if spur and not closed_replies_reconciled(thread, nodes, workers, revision[0]):
+                fail("resolved thread requires an addressed worker reply and reconciled follow-up")
             print("resolved")
             sys.exit(0)
         if not must_resolve or (spur and not worker_answered_open(nodes, workers, revision[0])):
@@ -128,9 +149,15 @@ for thread_id, thread in threads.items():
         sys.exit(0)
 
     replied = any(is_worker(reply, workers) for reply in nodes[1:]) if spur else len(nodes) > 1
-    if not replied or (must_resolve and not resolved):
-        reason = "NO REPLY" if not replied else "NOT RESOLVED"
-        issues.append(f"[{reason}] comment_id={first['databaseId']} thread={thread_id}")
+    if not replied:
+        reason = "NO REPLY"
+    elif must_resolve and not resolved:
+        reason = "NOT RESOLVED"
+    elif spur and not closed_replies_reconciled(thread, nodes, workers, revision[0]):
+        reason = "RECONCILE LATER COMMENT"
+    else:
+        continue
+    issues.append(f"[{reason}] comment_id={first['databaseId']} thread={thread_id}")
 
 if mode in ("--reply", "--discussion", "--resolve"):
     fail("thread absent from current PR")

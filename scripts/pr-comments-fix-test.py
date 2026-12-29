@@ -18,8 +18,10 @@ def comment(number, login, body, bot=False):
                 path="file", line=1, body=body, diffHunk="")
 
 
-def page(*comments, resolved=False, repo=SP, thread="T1", head=HEAD, base=BASE, state="OPEN"):
-    node = dict(id=thread, isResolved=resolved, comments=dict(totalCount=len(comments), nodes=comments))
+def page(*comments, resolved=False, repo=SP, thread="T1", head=HEAD, base=BASE, state="OPEN",
+         resolved_by=None):
+    node = dict(id=thread, isResolved=resolved, resolvedBy=dict(login=resolved_by) if resolved_by else None,
+                comments=dict(totalCount=len(comments), nodes=comments))
     connection = dict(totalCount=1, nodes=[node], pageInfo=dict(hasNextPage=False))
     pr = dict(number=7, state=state, headRefOid=head, baseRefOid=base,
               author=dict(login="owner"), reviewThreads=connection)
@@ -121,9 +123,18 @@ exit "$SEEN_EXIT"
 
     def test_closed_thread_has_worker_reply_even_when_other_comment_is_latest(self):
         thanks = comment(9, "reviewer", "Thanks, fixed.", True)
-        closed = [page(SPUR, DELEGATED, thanks, resolved=True)]
+        closed = [page(SPUR, DELEGATED, thanks, resolved=True, resolved_by="reviewer")]
         self.assertNotEqual(self.invoke(closed).returncode, 0)
         self.assertEqual(self.invoke(closed, "verify-replies", "maintainer").returncode, 0)
+        third_party = [page(
+            SPUR, DELEGATED, comment(6, "second-reviewer", "Still broken."), thanks,
+            resolved=True, resolved_by="reviewer",
+        )]
+        self.assertNotEqual(self.invoke(third_party, "verify-replies", "maintainer").returncode, 0)
+        worker_closed = [page(SPUR, DELEGATED, thanks, resolved=True, resolved_by="maintainer")]
+        self.assertNotEqual(self.invoke(worker_closed, "verify-replies", "maintainer").returncode, 0)
+        verified = [page(SPUR, DELEGATED, VERIFIED, resolved=True, resolved_by="maintainer")]
+        self.assertEqual(self.invoke(verified, "verify-replies", "maintainer").returncode, 0)
         open_thread = [page(SPUR, DELEGATED, thanks)]
         self.assertNotEqual(self.invoke(
             open_thread, "resolve-thread", "T1", "9", HEAD, BASE, "maintainer",
@@ -167,16 +178,39 @@ exit "$SEEN_EXIT"
             self.assertFalse(self.writes.exists())
 
     def test_resolution_readback_rejects_intervening_objection_on_closed_thread(self):
+        closed_with_objection = [page(
+            HUMAN, DELEGATED, comment(4, "human", "Still broken."),
+            resolved=True, resolved_by="maintainer",
+        )]
         result = self.invoke(
             [page(HUMAN)], "reply-comment", "1", "1", HEAD, BASE, "Fixed.",
             after_reply=[page(HUMAN, DELEGATED)],
-            after_resolution=[page(HUMAN, DELEGATED, comment(4, "human", "Still broken."))],
+            after_resolution=closed_with_objection,
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("latest comment changed", result.stderr)
         self.assertIn("Resolution readback failed", result.stderr)
         self.assertNotIn("resolved: T1", result.stdout)
         self.assertEqual(self.writes.read_text().splitlines(), ["reply", "mutation"])
+        readiness = self.invoke(closed_with_objection, "verify-replies", "maintainer")
+        self.assertNotEqual(readiness.returncode, 0)
+        self.assertIn("RECONCILE LATER COMMENT", readiness.stderr)
+        resolve = self.invoke(closed_with_objection, "resolve-thread", "T1", "4", HEAD, BASE,
+                              "maintainer")
+        self.assertNotEqual(resolve.returncode, 0)
+        self.assertFalse(self.writes.exists())
+
+    def test_discussion_reply_to_resolved_thread_keeps_resolution(self):
+        args = ("reply-comment", "1", "2", HEAD, BASE, "Follow-up issue filed.")
+        for state in ("OPEN", "MERGED"):
+            resolved = [page(HUMAN, FIX, resolved=True, state=state, resolved_by="owner")]
+            self.assertNotEqual(self.invoke(resolved, *args).returncode, 0)
+            self.assertFalse(self.writes.exists())
+            self.assertEqual(self.invoke(resolved, *args, "--discussion").returncode, 0)
+            self.assertEqual(self.writes.read_text().splitlines(), ["reply"])
+            changed = [page(HUMAN, FIX, VERIFIED, resolved=True, state=state, resolved_by="owner")]
+            self.assertNotEqual(self.invoke(changed, *args, "--discussion").returncode, 0)
+            self.assertFalse(self.writes.exists())
 
     def test_seen_record_failure_does_not_change_the_github_result(self):
         args = ("reply-comment", "1", "1", HEAD, BASE, "Fixed.")
