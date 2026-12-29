@@ -1,0 +1,63 @@
+.viewport {
+  top: var(--spawn-viewport-top, 0px);
+  height: var(--spawn-viewport-height, 100dvh);
+}
+
+.surface {
+  width: 640px;
+  max-width: calc(100vw - 48px);
+  max-height: calc(var(--spawn-viewport-height, 100dvh) - 32px);
+}
+
+.panel {
+  max-width: calc(100vw - 16px);
+}
+
+.sheet {
+  bottom: max(
+    0px,
+    calc(100dvh - var(--spawn-viewport-height, 100dvh) - var(--spawn-viewport-top, 0px))
+  );
+  max-height: calc(var(--spawn-viewport-height, 100dvh) * 0.78);
+  padding-bottom: max(24px, var(--safe-bottom));
+  padding-left: var(--safe-left);
+  padding-right: var(--safe-right);
+}
+
+.keyboardPanel {
+  width: 240px;
+}
+
+.headerControl {
+  position: relative;
+  min-height: 26px;
+}
+
+@media (hover: none) and (pointer: coarse) {
+  .headerControl::after {
+    position: absolute;
+    inset: -7px 0;
+    content: "";
+  }
+}
+
+@media (width < 40rem) {
+  .surface {
+    width: 100%;
+    max-width: none;
+    height: 100%;
+    max-height: none;
+    padding: max(16px, var(--safe-top)) max(12px, var(--safe-right)) max(16px, var(--safe-bottom))
+      max(12px, var(--safe-left));
+  }
+
+  .headerControl {
+    min-height: 32px;
+  }
+
+  .headerControl::after {
+    position: absolute;
+    inset: -6px 0;
+    content: "";
+  }
+}
