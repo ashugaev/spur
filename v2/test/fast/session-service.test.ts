@@ -34961,12 +34961,21 @@ describe("SessionService", () => {
       "runtime error during scan",
       "runtime error before exact receipt",
       "runtime error across confirmed recovery retry",
+      "runtime error during sidecar startup",
+      "incomplete sidecar launch",
+      "legacy incomplete sidecar launch",
       "restart",
       "shutdown during absent runtime receipt",
     ] as const)("fences Codex argv startup recovery against %s", async (overlap) => {
+      const incompleteSidecarLaunch =
+        overlap === "incomplete sidecar launch" || overlap === "legacy incomplete sidecar launch";
       const config = durableConfig();
       config.projects.api.path = process.cwd();
       config.projects.api.worktree = false;
+      if (incompleteSidecarLaunch || overlap === "runtime error during sidecar startup") {
+        config.projects.api.sidecars = { dev: { command: "fixture-sidecar", autoStart: true } };
+        getSidecarTmuxPresenceMock.mockResolvedValue({ present: true, unresponsive: false });
+      }
       setRecoveryMemory(20_000_000_000);
       const sessions = createSessionStore();
       const baseline = { agent: "codex", offsets: {} } as const;
@@ -35035,7 +35044,8 @@ describe("SessionService", () => {
       const realError = { error: "Independent runtime failure", errorSource: "other" as const };
       const preserveRuntimeError =
         overlap === "runtime error before exact receipt" ||
-        overlap === "runtime error across confirmed recovery retry";
+        overlap === "runtime error across confirmed recovery retry" ||
+        overlap === "runtime error during sidecar startup";
       let rolloutDir: string | undefined;
       let signalScan!: () => void;
       const scanStarted = new Promise<void>((resolve) => {
@@ -35057,7 +35067,8 @@ describe("SessionService", () => {
           },
         };
       });
-      if (preserveRuntimeError) sessions.set(accepted.id, { ...checkpoint, ...realError });
+      if (preserveRuntimeError && overlap !== "runtime error during sidecar startup")
+        sessions.set(accepted.id, { ...checkpoint, ...realError });
       let service = first;
       if (overlap === "restart") {
         first.dispose();
@@ -35100,6 +35111,8 @@ describe("SessionService", () => {
           };
         } else if (overlap === "runtime error during scan") {
           observed = { ...checkpoint, ...realError };
+        } else if (incompleteSidecarLaunch) {
+          observed = { ...checkpoint, sidecarLaunches: { dev: "incomplete-sidecar-launch" } };
         }
         if (!observed || !rolloutDir) throw new Error("Missing recovery fixture");
         sessions.set(accepted.id, observed);
@@ -35108,6 +35121,7 @@ describe("SessionService", () => {
           overlap === "different message" ||
           overlap === "replacement native thread" ||
           overlap === "shutdown during absent runtime receipt" ||
+          incompleteSidecarLaunch ||
           preserveRuntimeError
             ? message
             : "unrelated native progress";
@@ -35125,6 +35139,14 @@ describe("SessionService", () => {
         );
         if (overlap === "runtime error across confirmed recovery retry")
           verifyPaneAgentLaunchMock.mockResolvedValueOnce(false);
+        if (overlap === "runtime error during sidecar startup") {
+          getSidecarTmuxPresenceMock.mockResolvedValue({ present: false, unresponsive: false });
+          createTmuxSidecarSessionMock.mockImplementationOnce(async () => {
+            const pending = sessions.get(accepted.id);
+            if (!pending) throw new Error("Missing sidecar startup checkpoint");
+            sessions.set(accepted.id, { ...pending, ...realError });
+          });
+        }
         if (overlap === "shutdown during absent runtime receipt") service.dispose();
       } finally {
         finishScan();
@@ -35139,9 +35161,28 @@ describe("SessionService", () => {
           spawnIntent: intent,
           error: `Startup submission remains uncertain for ${accepted.id}`,
         });
+      } else if (incompleteSidecarLaunch) {
+        expect(sessions.get(accepted.id)?.spawnIntent?.submission.state).toBe("confirmed");
+        await (service as unknown as DurableService).recoverDurableSpawns();
+        const failed = sessions.get(accepted.id);
+        expect(failed?.error).toContain("has an incomplete launch");
+        if (!failed) throw new Error("Missing incomplete recovery checkpoint");
+        const { sidecarLaunches: _incomplete, ...ready } = failed;
+        if (overlap === "legacy incomplete sidecar launch")
+          ready.error = 'Sidecar "dev" has an incomplete launch; stop the sidecar before retrying';
+        sessions.set(accepted.id, ready);
+        service.dispose();
+        service = new SessionService("/tmp/spur.yaml", "2026-03-18T14:35:02.000Z", {
+          deferBackgroundLoops: true,
+        });
+        await (service as unknown as DurableService).recoverDurableSpawns();
+        expect(sessions.get(accepted.id)?.spawnIntent).toBeUndefined();
+        expect(sessions.get(accepted.id)?.error).toBeUndefined();
       } else if (preserveRuntimeError) {
         expect(sessions.get(accepted.id)).toMatchObject(realError);
         expect(sessions.get(accepted.id)?.spawnIntent).toBeUndefined();
+        if (overlap === "runtime error during sidecar startup")
+          expect(createTmuxSidecarSessionMock).toHaveBeenCalledTimes(1);
       } else {
         expect(sessions.get(accepted.id)).toEqual(observed);
       }

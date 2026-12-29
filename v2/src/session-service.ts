@@ -2395,6 +2395,10 @@ const startupRecoveryDiagnostics = {
   changedGeneration: "Launch generation changed",
 } as const;
 
+function startupSidecarRecoveryPrefix(sessionId: string): string {
+  return `Auto-start sidecar recovery incomplete for ${sessionId}: `;
+}
+
 function startupRecoveryMessage(
   reason: keyof typeof startupRecoveryDiagnostics,
   sessionId: string,
@@ -2402,12 +2406,29 @@ function startupRecoveryMessage(
   return `${startupRecoveryDiagnostics[reason]} for ${sessionId}`;
 }
 
-function hasIndependentStartupError(record: SessionRecord): boolean {
+function hasStartupSidecarHold(record: SessionRecord): boolean {
+  const { error, errorSource, id } = record;
+  if (errorSource !== "other" || error === undefined) return false;
+  if (error.startsWith(startupSidecarRecoveryPrefix(id))) return true;
+  // Older confirmed checkpoints persisted the raw incomplete-launch exception.
   return (
-    record.error !== undefined &&
-    (record.errorSource !== "other" ||
+    record.spawnIntent?.submission.state === "confirmed" &&
+    (/^Sidecar "[^\r\n]+" (?:has an incomplete launch; stop the sidecar before retrying|launch ownership changed; retry after the current launch finishes)$/.test(
+      error,
+    ) ||
+      /^Sidecar [^\r\n]+ (?:pane|tmux) state is unreadable \(tmux did not answer\); retry shortly$/.test(
+        error,
+      ))
+  );
+}
+
+function hasIndependentStartupError(record: SessionRecord): boolean {
+  const { error, errorSource, id } = record;
+  return (
+    error !== undefined &&
+    (errorSource !== "other" ||
       !Object.values(startupRecoveryDiagnostics).some(
-        (diagnostic) => record.error === `${diagnostic} for ${record.id}`,
+        (diagnostic) => error === `${diagnostic} for ${id}`,
       ))
   );
 }
@@ -3551,6 +3572,26 @@ function retainColdQueue(target: SessionRecord, current: SessionRecord | null): 
   return {
     ...base,
     ...(current.queuedMessages ? { queuedMessages: current.queuedMessages } : {}),
+  };
+}
+
+function retainSidecarOwnerState(
+  target: SessionRecord,
+  current: SessionRecord | null,
+): SessionRecord {
+  const queued = retainColdQueue(target, current);
+  if (
+    !current ||
+    !target.agentLaunchId ||
+    current.agentLaunchId !== target.agentLaunchId ||
+    !sameSessionRuntimeOwner(current, target)
+  )
+    return queued;
+  const { error: _error, errorSource: _source, ...base } = queued;
+  return {
+    ...base,
+    ...(current.error === undefined ? {} : { error: current.error }),
+    ...(current.errorSource === undefined ? {} : { errorSource: current.errorSource }),
   };
 }
 
@@ -14478,7 +14519,7 @@ export class SessionService {
       return session;
     }
 
-    const updated = retainColdQueue(
+    const updated = retainSidecarOwnerState(
       {
         ...session,
         sidecarPorts: {
@@ -14951,7 +14992,7 @@ export class SessionService {
         ? { ...sidecarProcsWithoutStale, [args.sidecarName]: identity }
         : sidecarProcsWithoutStale;
       const latest = readSession(this.config.dataDir, reservedSession.id);
-      const updated = retainColdQueue(
+      const updated = retainSidecarOwnerState(
         {
           ...reservedSession,
           updatedAt: nowIso(),
@@ -21288,12 +21329,15 @@ export class SessionService {
     if (this.admissionStopped) return;
     const current = readSession(this.config.dataDir, sessionId);
     if (!current?.spawnIntent || isTerminalSessionStatus(current.status)) return;
-    if (
-      recovery &&
-      hasRunningCodexStartupCheckpoint(recovery) &&
-      (!sameStartupCheckpoint(current, recovery) || hasIndependentStartupError(current))
-    )
-      return;
+    if (recovery && hasRunningCodexStartupCheckpoint(recovery)) {
+      if (!sameStartupCheckpoint(current, recovery)) return;
+      if (
+        hasIndependentStartupError(current) &&
+        (!hasStartupSidecarHold(current) ||
+          !reason.startsWith(startupSidecarRecoveryPrefix(sessionId)))
+      )
+        return;
+    }
     this.registerDurableSpawn(current);
     if (current.error === reason) return;
     writeSession(this.config.dataDir, { ...current, error: reason, errorSource: "other" });
@@ -21695,7 +21739,7 @@ export class SessionService {
         return;
       let launched: SessionRecord = { ...latest, status: "running", updatedAt: nowIso() };
       if (!fenceStartupReceipt || !launched.queuedMessageTyped) delete launched.submitUnconfirmedAt;
-      if (!fenceStartupReceipt || !hasIndependentStartupError(latest)) {
+      if (!fenceStartupReceipt) {
         delete launched.error;
         delete launched.errorSource;
       }
@@ -21703,13 +21747,30 @@ export class SessionService {
       launched = this.carrySpawnQueue(launched);
       writeSession(this.config.dataDir, launched);
       const project = this.getProject(launched.project);
-      launched = await this.startAutoStartSidecars(launched, project);
+      try {
+        launched = await this.startAutoStartSidecars(launched, project);
+      } catch (error) {
+        if (!fenceStartupReceipt || !(error instanceof SidecarLaunchIncompleteError)) throw error;
+        this.holdDurableSpawn(
+          record.id,
+          startupSidecarRecoveryPrefix(record.id) + error.message,
+          confirmed,
+        );
+        return;
+      }
       if (fenceStartupReceipt) {
         const current = this.readCurrentStartupCheckpoint(confirmed);
         if (!current) return;
         launched = current;
       }
       launched = this.applyRequestedStateSubscriptions(launched, intent.request.subscriptions);
+      if (
+        fenceStartupReceipt &&
+        (!hasIndependentStartupError(launched) || hasStartupSidecarHold(launched))
+      ) {
+        const { error: _error, errorSource: _source, ...settled } = launched;
+        launched = settled;
+      }
       launched = this.retireDurableSpawn(launched);
       const completion = this.spawnCompletions.get(record.id);
       if (completion) completion.resolve(await this.enrich(launched));
