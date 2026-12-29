@@ -90,4 +90,4 @@ MERGE READINESS
   Gate merge/release/deploy readiness only; continue authorized fixes/review responses before CI passes.
   Merge-ready: `gh pr view <n> --json reviewDecision,mergeStateStatus` shows reviewDecision APPROVED and mergeStateStatus CLEAN. Repository ruleset enforces required approvals, required checks and resolved threads.
   Recheck at the action boundary; a new push dismisses approvals and reruns the check.
-  Merge authority: repo agent-protocol.md MERGE AUTHORITY and SP BOARD. Reviewer lanes never merge.
+  Merge authority: base-branch agent-protocol.md MERGE AUTHORITY and SP BOARD. Reviewer lanes never merge.
