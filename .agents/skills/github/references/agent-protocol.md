@@ -43,7 +43,7 @@ MERGE AUTHORITY
 
   On ashugaev/spur, PR worker enables native auto-merge on own PR right after creating it: `gh pr merge <n> --auto --squash`. Repository ruleset enforces required checks and reviews. Board PRs: no creation-time auto-merge; follow SP BOARD.
   Interface change (INTERFACE above) or critical change (high blast radius per shallow-scoring): skip auto-merge at creation; ask operator approval via `$SPUR_STATUS_COMMAND needs_input --question`; enable auto-merge after approval.
-  Scope turns interface or critical after creation: `gh pr merge <n> --disable-auto`, then ask approval.
+  Interface or critical scope added after creation: before pushing it, `gh pr merge <n> --disable-auto` and confirm `autoMergeRequest` null in `gh pr view <n> --json autoMergeRequest`; then push and ask approval.
   Require two distinct designated eligible non-author native APPROVED identities for target automated flow: code and browser/manual.
   Reject generic vote count, same-login lanes and local verdicts as target gate substitutes.
   Block strict success for pending/failing/missing/canceled/skipped/neutral required execution; no bypass.
