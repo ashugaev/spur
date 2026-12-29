@@ -647,13 +647,32 @@ describe("SessionService requests", () => {
         await service.resolveSubmitFailure("api-1", "retry");
 
         const retried = sessions.get("api-1");
-        expect(retried?.queuedMessages?.messages).toEqual(
-          copy ? ["Follower", wake.message] : [wake.message, "Follower"],
-        );
+        expect(retried?.queuedMessages?.messages).toEqual(["Follower", wake.message]);
         expect(retried?.queuedMessages?.todoResumeWakes).toEqual(copy ? undefined : [wake]);
         expect(retried?.submitFailedMessage).toBeUndefined();
       },
     );
+
+    it("retries an ordinary failed submit at the head with a fresh budget", async () => {
+      const session = runningSession({
+        queuedMessages: { awaitingPrompt: true, messages: ["Follower"] },
+        submitFailedMessage: { message: "Ordinary", at: new Date().toISOString() },
+        submitRequeuedMessage: "Ordinary",
+      });
+      const sessions = createSessionStore(session);
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+
+      await service.resolveSubmitFailure("api-1", "retry");
+
+      const retried = sessions.get("api-1");
+      expect(retried?.queuedMessages).toEqual({
+        awaitingPrompt: false,
+        messages: ["Ordinary", "Follower"],
+      });
+      expect(retried?.submitRequeuedMessage).toBeUndefined();
+      expect(retried?.submitFailedMessage).toBeUndefined();
+    });
 
     it("settles a submitted release wake when the agent asks a question before ack", async () => {
       const sessions = createSessionStore(runningSession({ agentLaunchId: "launch-a" }));
@@ -2263,17 +2282,73 @@ describe("SessionService requests", () => {
           expect(f.current()).toEqual(pruned);
           resumeReply();
           await answer;
-          expect(f.current().queuedMessages?.messages).toEqual([
-            ...ordinary,
-            `Answer to your interface approval request: ${decision}`,
-          ]);
+          const reply = `Answer to your interface approval request: ${decision}`;
+          const decided = f.current();
+          expect(decided.queuedMessages?.messages).toEqual([...ordinary, reply]);
           if (kind === "cold") {
-            expect(f.current().queuedMessages?.coldInput).toEqual(coldInput);
+            expect(decided.queuedMessages?.coldInput).toEqual(coldInput);
             expect(
-              f.internals.coldRestoreContextAuthority(provisional, f.current(), "native-a", false),
+              f.internals.coldRestoreContextAuthority(provisional, decided, "native-a", false),
             ).toBe("withheld");
+            await expect(f.service.resolveSubmitFailure("api-1", "retry")).rejects.toMatchObject({
+              statusCode: 409,
+              message: expect.stringContaining("session restore"),
+            });
+            expect(f.current()).toEqual(decided);
+            // The lifecycle keeps authority even when the current queue has no cold scope.
+            const { coldInput: _scope, ...unscoped } = decided.queuedMessages ?? {
+              messages: [],
+              awaitingPrompt: false,
+            };
+            const restoring = { ...decided, queuedMessages: unscoped };
+            f.store.set("api-1", restoring);
+            await expect(f.service.resolveSubmitFailure("api-1", "retry")).rejects.toMatchObject({
+              statusCode: 409,
+              message: expect.stringContaining("session restore"),
+            });
+            expect(f.current()).toEqual(restoring);
+            f.store.set("api-1", decided);
+            const owner = f.internals.lifecycle.snapshot("api-1");
+            f.internals.lifecycle.settle(
+              owner,
+              true,
+              () => "succeeded",
+              () => true,
+            );
+            f.internals.launchesInFlight.delete("api-1");
+          }
+
+          await f.service.resolveSubmitFailure("api-1", "retry");
+          const expected = [...ordinary, reply, failedBinding.message];
+          const retried = f.current();
+          expect(retried.queuedMessages?.messages).toEqual(expected);
+          expect(retried.queuedMessages?.awaitingPrompt).toBe(
+            decided.queuedMessages?.awaitingPrompt,
+          );
+          expect(retried.queuedMessages?.coldInput).toEqual(decided.queuedMessages?.coldInput);
+          expect(retried.queuedMessages?.todoResumeWakes).toEqual([failedBinding]);
+          expect(retried.submitFailedMessage).toBeUndefined();
+          if (kind === "ordinary") {
+            await expect(
+              f.service.flushQueuedMessage("api-1", failedBinding.message),
+            ).rejects.toThrow("changed before message delivery");
+            expect(f.current()).toEqual(retried);
           }
           expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+
+          const baseline = { agent: "claude", file: join(TEST_DATA_DIR, "turn.jsonl"), size: 0 };
+          createAgentSubmitAckBindingMock.mockResolvedValue({
+            baseline,
+            scan: vi.fn().mockResolvedValue({ found: true, lastScannedFile: baseline.file }),
+          });
+          for (const message of expected) {
+            vi.setSystemTime(Date.now() + 5_000);
+            mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 2_000 });
+            expect(f.current().queuedMessages?.messages[0]).toBe(message);
+            expect(await f.drain()).toBe(true);
+          }
+          expect(sendMessageToTmuxMock.mock.calls.map(([, message]) => message)).toEqual(expected);
+          expect(f.current().queuedMessages?.messages).toEqual([]);
         } finally {
           resumeReply();
           await answer?.catch(() => {});

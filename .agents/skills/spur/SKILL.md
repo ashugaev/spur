@@ -24,7 +24,7 @@ INTERFACES
   Session branch rename and repair: docs/commands.md#session-tools-and-environment; docs/daemon-api.md#session-routes.
   New session branch upstreams: docs/commands.md#spawn.
   Manual-wake response fields: `docs/daemon-api.md`.
-  Cold composer admission, readiness, and queue removal safeguards: `docs/daemon-api.md#session-routes`.
+  Cold composer readiness and admission, queue removal, failed-submit retry: `docs/daemon-api.md#session-routes`.
   Task outcomes, input blocking, completion, final-answer delivery: `docs/commands.md#todo-snapshot`; acceptance: `docs/daemon-api.md`.
   Ask a human: `"$SPUR_STATUS_COMMAND" needs_input --revision <rev> --question "<text>"`. Name the blocker and exact input in each `--question`. Batch all open questions in one request. Never use native question tools such as Claude AskUserQuestion or Codex request_user_input. Options, images, interface consent and answer routes: `docs/commands.md#todo-snapshot`.
   Closeout archive (`complete` only, never `kill`; one version per complete), `spur closeout show|get|list --link`: `docs/commands.md#todo-snapshot`.

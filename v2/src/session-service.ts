@@ -23553,8 +23553,8 @@ export class SessionService {
     }
   }
 
-  // A submit that failed twice (settleSubmitHold): Retry puts the text back at
-  // the queue head with a fresh re-queue budget; Dismiss drops the notice.
+  // Retry puts ordinary prompts at the head with a fresh re-queue budget.
+  // ToDo resume wakes follow the existing queue. Dismiss drops the notice.
   async resolveSubmitFailure(sessionId: string, action: "retry" | "dismiss"): Promise<SessionView> {
     return this.withWorkspaceLifecycleLocks(sessionId, async () => {
       const session = readSession(this.config.dataDir, sessionId);
@@ -23592,21 +23592,24 @@ export class SessionService {
         });
         return this.enrich(dismissed);
       }
-      if (
-        failed.todoResumeWake &&
-        this.isDecidedInterfaceConsent(this.currentInterfaceConsent(session))
-      )
-        throw new QueueDeliveryInFlightError(
-          "Wait for the interface approval reply to enter the queue or dismiss the wake.",
-        );
+      if (failed.todoResumeWake) {
+        if (this.isDecidedInterfaceConsent(this.currentInterfaceConsent(session)))
+          throw new QueueDeliveryInFlightError(
+            "Wait for the interface approval reply to enter the queue or dismiss the wake.",
+          );
+        const operation = this.lifecycle.snapshot(sessionId).operation;
+        if (operation?.action === "restore" && operation.phase === "pending")
+          throw new QueueDeliveryInFlightError("Wait for the session restore to finish.");
+      }
       assertSendableStatus(session);
       assertFinalQuestionAnswerOwner(session, failed.message);
       const queue = withoutQueuedTodoResumeWakes(kept, failed.message);
+      const remaining = removeFirstOccurrence(queuedMessages(queue), failed.message);
       const bindings = queue.queuedMessages?.todoResumeWakes ?? [];
       const record = withQueuedMessages(
         { ...queue, updatedAt: nowIso() },
-        [failed.message, ...removeFirstOccurrence(queuedMessages(queue), failed.message)],
-        false,
+        failed.todoResumeWake ? [...remaining, failed.message] : [failed.message, ...remaining],
+        failed.todoResumeWake !== undefined && queue.queuedMessages?.awaitingPrompt === true,
         failed.todoResumeWake
           ? [...bindings, { message: failed.message, origin: failed.todoResumeWake }]
           : bindings,
