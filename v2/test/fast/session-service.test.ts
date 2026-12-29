@@ -7942,13 +7942,14 @@ describe("SessionService", () => {
         findAgentSessionIdMock.mockResolvedValue("session-uuid");
         mockExitedThenRestoredProcess();
         const service = await newService();
-        // A marked placeholder writes no ledger at spawn; fail the next step after the take.
-        vi.spyOn(
-          service as unknown as { prepareSessionTools(): string; logUserInput(): void },
-          path === "spawn" ? "prepareSessionTools" : "logUserInput",
-        ).mockImplementationOnce(() => {
-          throw new Error("ledger boom");
-        });
+        // Both spawn paths log the prompt after committing the new closeout owner.
+        const logPrompt = vi
+          .spyOn(service as unknown as { logUserInput(sessionId: string): void }, "logUserInput")
+          .mockImplementationOnce((sessionId) => {
+            expect(sessionId).toBe("api-3");
+            expect(ownerIds(sessions)).toEqual(["api-3"]);
+            throw new Error("prompt log failed");
+          });
         const request = {
           project: "api",
           prompt: "continue the task",
@@ -7957,7 +7958,8 @@ describe("SessionService", () => {
 
         await expect(
           path === "spawn" ? service.spawn(request) : service.spawnInBackground(request),
-        ).rejects.toThrow("ledger boom");
+        ).rejects.toThrow("prompt log failed");
+        expect(logPrompt).toHaveBeenCalledTimes(1);
         await expect(service.restore("api-1")).resolves.toBeDefined();
 
         expect(lastLaunchEnv()?.SPUR_CLOSEOUT_OWNER).toBe("1");
