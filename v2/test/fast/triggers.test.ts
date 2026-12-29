@@ -1252,11 +1252,13 @@ describe("startConfiguredTriggers", () => {
     "rolls back once",
     "keeps flapping",
     "keeps flapping as comments merge",
+    "keeps flapping as a second verdict merges",
     "rolls back after 7 comment failures",
   ])("retries the whole lane verdict batch when its owner %s after a denial", async (flap) => {
     const failures = flap === "rolls back after 7 comment failures";
     const flapping = flap.startsWith("keeps flapping");
     const merging = flap === "keeps flapping as comments merge";
+    const secondVerdict = flap === "keeps flapping as a second verdict merges";
     let busy = false;
     const { startConfiguredTriggers } = await loadTriggersModule();
     const { writeSession } = await import("../../src/metadata.js");
@@ -1313,6 +1315,16 @@ describe("startConfiguredTriggers", () => {
               key: `comment:${100 + late.length}`,
               kind: "comment",
               text: `Late comment ${late.length}.`,
+            };
+            late.push(arrival);
+            bus.emit({ ...event, data: { ...event.data, signals: [arrival] } });
+          }
+          // Fresh verdict merges while the first one hits its cap: it gets its own retry.
+          if (secondVerdict && messages.length === 2) {
+            const arrival: ReviewSignal = {
+              key: "lane-verdict:9",
+              kind: "comment",
+              text: "Second verdict here.",
             };
             late.push(arrival);
             bus.emit({ ...event, data: { ...event.data, signals: [arrival] } });
@@ -1377,6 +1389,7 @@ describe("startConfiguredTriggers", () => {
       for (const text of ["Human feedback here.", ...late.map((signal) => signal.text)])
         expect(count(accepted, text)).toBe(1);
       if (merging) expect(late).toHaveLength(2);
+      if (secondVerdict) expect(count(messages, "Second verdict here.")).toBe(1);
       if (flap === "rolls back once") expect(accepted).toEqual([messages[1]]);
       expect(
         logSpurEventMock.mock.calls.filter(([, entry]) => entry.event === "trigger.send.delivered"),

@@ -1008,14 +1008,17 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
     batch: PendingBatch,
     target: SendBatch,
     session: Parameters<typeof allowsPrAlertBatch>[1],
-    retryLeft = true,
+    exhausted: ReadonlySet<string> = new Set(),
   ): boolean => {
     const serialized = target.serialize();
     if (!isOwnerGatedBatch(batch.eventName, serialized) || isPrAlertEvent(batch.eventName))
       return false;
+    // Owner gone: every verdict goes. Owner back: only verdicts past their own cap.
     const owned = allowsPrAlertBatch(deps.config.dataDir, session, serialized);
-    if (owned && retryLeft) return false;
-    target.filterItems((item) => !isLaneVerdictKey(item.key));
+    const drops = (item: SendBatchItem): boolean =>
+      isLaneVerdictKey(item.key) && (!owned || exhausted.has(item.itemKey));
+    if (!target.retryItems().some(drops)) return false;
+    target.filterItems((item) => !drops(item));
     logTriggerEvent(deps.config.dataDir, "trigger.send.dropped", {
       level: "warn",
       sessionId: session.id,
@@ -1398,23 +1401,28 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
                   return { status: "suppressed" };
                 }
                 const current = recipient();
-                // Persisted verdict attempts bound whole-batch retries across restarts.
+                // Each verdict's persisted attempts bound its own whole retries,
+                // across restarts.
                 const verdicts = new Set(
                   batch.batch
                     .retryItems()
                     .filter((item) => isLaneVerdictKey(item.key))
                     .map((item) => item.itemKey),
                 );
-                const wholeRetryLeft = batch.retryAccounting.every(
-                  (entry) =>
-                    !verdicts.has(entry.itemKey) ||
-                    entry.deliveryAttempts <= LANE_VERDICT_WHOLE_RETRIES,
+                const exhaustedVerdicts = new Set(
+                  batch.retryAccounting
+                    .filter(
+                      (entry) =>
+                        verdicts.has(entry.itemKey) &&
+                        entry.deliveryAttempts > LANE_VERDICT_WHOLE_RETRIES,
+                    )
+                    .map((entry) => entry.itemKey),
                 );
                 const stripped = stripForeignLaneVerdicts(
                   batch,
                   batch.batch,
                   current,
-                  wholeRetryLeft,
+                  exhaustedVerdicts,
                 );
                 // One path, merged or not: the verdict stays charged, the rest was never
                 // sent. Recipient again retries whole; a stripped verdict leaves the rest
