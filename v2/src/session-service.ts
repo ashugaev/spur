@@ -34114,25 +34114,6 @@ export class SessionService {
 
         if (session.queuedMessages?.awaitingPrompt) {
           const waitOutcome = await this.waitForQueuedMessage(sessionId);
-          if (waitOutcome === "ready") {
-            const latest = readSession(this.config.dataDir, sessionId);
-            if (!latest?.queuedMessages?.awaitingPrompt) {
-              continue;
-            }
-            writeSession(
-              this.config.dataDir,
-              withQueuedMessages(
-                {
-                  ...latest,
-                  updatedAt: nowIso(),
-                },
-                queuedMessages(latest),
-                false,
-              ),
-            );
-            continue;
-          }
-
           if (waitOutcome === "stopped") {
             // deliveryStopped means daemon shutdown, not drift: stay silent so
             // dispose() never produces a diagnostic event, matching the
@@ -34174,6 +34155,12 @@ export class SessionService {
             return;
           }
 
+          const operation = this.lifecycle.snapshot(sessionId).operation;
+          if (operation?.action === "restore" && operation.phase === "pending") {
+            // Restore owns readiness until its lifecycle operation settles.
+            await sleep(PIPELINE_POLL_INTERVAL_MS);
+            continue;
+          }
           const latest = readSession(this.config.dataDir, sessionId);
           if (latest?.queuedMessages?.awaitingPrompt) {
             writeSession(

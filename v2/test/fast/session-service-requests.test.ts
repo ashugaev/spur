@@ -2034,6 +2034,8 @@ describe("SessionService requests", () => {
         withPaneWriteLock<T>(pane: string, task: () => Promise<T>): Promise<T>;
         scheduleDeliveryRunner(id: string): void;
         ensureDeliveryRunner(id: string): void;
+        runDeliveryLoop(id: string): Promise<void>;
+        waitForQueuedMessage(id: string): Promise<"ready" | "exited">;
         reconcileConsentBestEffort(id: string): Promise<void>;
         lifecycle: SessionLifecycleRegister;
         launchesInFlight: Set<string>;
@@ -2244,6 +2246,59 @@ describe("SessionService requests", () => {
         f.service.dispose();
       }
     });
+
+    it.each([
+      ["ready", true, true],
+      ["ready", true, false],
+      ["ready", false, false],
+      ["exited", false, true],
+    ] as const)(
+      "keeps prompt readiness during restore after %s (cold %s to %s)",
+      async (outcome, coldBefore, coldAfter) => {
+        const f = await queuedConsentFixture();
+        mockTimerPromisesSleepWithFakeTimers();
+        const queue = (cold: boolean) => ({
+          messages: f.messages,
+          awaitingPrompt: true,
+          ...(cold ? { coldInput: { agentSessionId: "native-a", messages: f.messages } } : {}),
+        });
+        f.store.set("api-1", { ...f.current(), queuedMessages: queue(coldBefore) });
+        let restore: ReturnType<SessionLifecycleRegister["begin"]> | undefined;
+        vi.spyOn(f.internals, "waitForQueuedMessage")
+          .mockResolvedValue("ready")
+          .mockImplementationOnce(async () => {
+            restore = f.internals.lifecycle.begin("restore", ["api-1"]);
+            f.store.set("api-1", { ...f.current(), queuedMessages: queue(coldAfter) });
+            return outcome;
+          });
+        const deliver = vi.spyOn(f.internals, "tryDeliverQueuedMessage").mockResolvedValue(false);
+        const runner = f.internals.runDeliveryLoop("api-1");
+        try {
+          await vi.advanceTimersByTimeAsync(0);
+          expect(f.current().queuedMessages).toEqual(queue(coldAfter));
+          expect(deliver).not.toHaveBeenCalled();
+          if (!restore) throw new Error("Missing fixture restore");
+          f.internals.lifecycle.settle(
+            restore,
+            true,
+            () => "succeeded",
+            () => true,
+          );
+
+          await vi.advanceTimersByTimeAsync(1_000);
+
+          expect(f.current().queuedMessages).toEqual({
+            ...queue(coldAfter),
+            awaitingPrompt: false,
+          });
+          expect(deliver).toHaveBeenCalled();
+        } finally {
+          f.service.dispose();
+          await vi.advanceTimersByTimeAsync(1_000);
+          await runner;
+        }
+      },
+    );
 
     it.each([
       ["ordinary", "approved"],
