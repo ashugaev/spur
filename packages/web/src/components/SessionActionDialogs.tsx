@@ -831,7 +831,7 @@ export function useSessionActionDialogs({
                       ? "Images from the last run"
                       : "Attachments from the last run"
                   }
-                  className="flex flex-wrap items-center gap-2"
+                  className="flex flex-wrap items-center gap-1.5 px-3 pb-2"
                   role="group"
                 >
                   {startupArtifacts.map((artifact) => (
@@ -839,7 +839,7 @@ export function useSessionActionDialogs({
                       key={artifact.id}
                       aria-label={artifact.name}
                       aria-pressed={respawnStartupAttachmentIds.includes(artifact.id)}
-                      className={`${ICON_BUTTON_CLASS} size-11 text-[var(--color-text-tertiary)] aria-pressed:border-[var(--color-accent)] aria-pressed:text-[var(--color-accent)] sm:size-7 sm:pointer-coarse:size-10`}
+                      className={`${ICON_BUTTON_CLASS} size-11 bg-[var(--color-bg-surface)] text-[var(--color-text-tertiary)] aria-pressed:border-[var(--color-accent)] aria-pressed:text-[var(--color-text-primary)] aria-[pressed=false]:border-[var(--color-border-default)] aria-[pressed=false]:opacity-50 sm:size-9 sm:pointer-coarse:size-10`}
                       disabled={busy === "respawn"}
                       onClick={() =>
                         setRespawnStartupAttachmentIds((current) =>
