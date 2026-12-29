@@ -1756,6 +1756,24 @@ describe("durable spawn metadata", () => {
     },
   );
 
+  it.each([true, false])(
+    "round-trips a queued preflight authorization policy of %s",
+    async (keep) => {
+      const dataDir = await newDataDir();
+      const session = acceptedSession();
+      delete session.claudeAccountId;
+      delete session.spawnIntent.request.claudeAccountId;
+      delete session.spawnIntent.request.branch;
+      delete session.spawnIntent.request.reuseWorkspaceSessionId;
+      session.spawnIntent.keepClaudePreflightAuthorization = keep;
+
+      writeSession(dataDir, session);
+      expect(readSession(dataDir, session.id)).toMatchObject(session);
+      expect(listSessions(dataDir)[0]?.spawnIntent).toEqual(session.spawnIntent);
+      expect(readSession(dataDir, session.id)).not.toHaveProperty("auth");
+    },
+  );
+
   it("round-trips the guarded backlog URL on a queued spawn", async () => {
     const dataDir = await newDataDir();
     const session = acceptedSession();
@@ -1885,6 +1903,11 @@ describe("durable spawn metadata", () => {
   it.each([
     { label: "version", patch: { version: 2 } },
     { label: "phase", patch: { phase: "unknown" } },
+    {
+      label: "preflight authorization marker",
+      patch: { keepClaudePreflightAuthorization: "host" },
+    },
+    { label: "preflight authorization scope", patch: { keepClaudePreflightAuthorization: true } },
     {
       label: "attachment traversal",
       patch: { startupAttachments: [{ id: "../other/file", name: "file" }] },

@@ -1393,6 +1393,7 @@ function validateDurableSpawnFields(session: SessionRecord): void {
     [
       "version",
       "phase",
+      "keepClaudePreflightAuthorization",
       "request",
       "mode",
       "defaultBranch",
@@ -1473,6 +1474,15 @@ function validateDurableSpawnFields(session: SessionRecord): void {
     request["reuseWorkspaceSessionId"] === undefined ||
       typeof request["reuseWorkspaceSessionId"] === "string",
     "request reuseWorkspaceSessionId",
+  );
+  durableCheck(
+    intent["keepClaudePreflightAuthorization"] === undefined ||
+      (typeof intent["keepClaudePreflightAuthorization"] === "boolean" &&
+        session.agent === "claude" &&
+        session.worktree &&
+        request["branch"] === undefined &&
+        request["reuseWorkspaceSessionId"] === undefined),
+    "intent Claude preflight authorization",
   );
   for (const key of ["prompt", "originalTaskPrompt"]) {
     durableCheck(request[key] === undefined || typeof request[key] === "string", `request ${key}`);

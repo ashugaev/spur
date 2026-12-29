@@ -93,6 +93,7 @@ import {
 import {
   AuthProxy,
   authProxyBinaryPath,
+  newPreflightAuthorizationId,
   type AuthRegistration,
   type AuthSession,
   type AuthLogin,
@@ -414,7 +415,12 @@ import {
   observeSessionWrites,
   listArchivedSessions,
 } from "./metadata.js";
-import { PreflightQuotaError, runSpawnPreflight, type SpawnPreflightResult } from "./preflight.js";
+import {
+  ClaudePreflightLoginExpiredError,
+  PreflightQuotaError,
+  runSpawnPreflight,
+  type SpawnPreflightResult,
+} from "./preflight.js";
 import { parseSpawnOverrides } from "./spawn-overrides.js";
 import { PIPELINE_STEP_TIMEOUT_MS, formatPipelineStepMessage } from "./pipeline.js";
 import {
@@ -1982,9 +1988,12 @@ export class SpawnPreflightError extends Error {
     readonly attempts: number,
     readonly lastError: Error,
   ) {
-    super(`Spawn preflight failed after ${attempts} attempts: ${lastError.message}`, {
-      cause: lastError,
-    });
+    super(
+      `Spawn preflight failed after ${attempts} attempt${attempts === 1 ? "" : "s"}: ${lastError.message}`,
+      {
+        cause: lastError,
+      },
+    );
     this.name = "SpawnPreflightError";
   }
 }
@@ -4334,6 +4343,7 @@ interface PreparedSpawn {
   placeholder: SessionRecord;
   startupAttachments: StoredImageAttachment[];
   preflightBatchId: string;
+  claudeAuthorization?: AuthRegistration;
 }
 
 class SpawnAdmissionCancelledError extends Error {
@@ -4631,6 +4641,7 @@ async function runSpawnPreflightForSpawn(args: {
   baseBranch: string;
   worktree: boolean;
   prompt: string;
+  claudeAuthorization?: AuthRegistration;
   runAttempt?: (execute: () => Promise<SpawnPreflightResult>) => Promise<SpawnPreflightResult>;
   assertActive?: () => void;
 }): Promise<SpawnPreflightSelection> {
@@ -4654,11 +4665,15 @@ async function runSpawnPreflightForSpawn(args: {
           baseBranch: args.baseBranch,
           worktree: args.worktree,
           prompt: args.prompt,
+          ...(args.claudeAuthorization ? { claudeAuthorization: args.claudeAuthorization } : {}),
           ...(feedback ? { feedback } : {}),
         });
       preflight = args.runAttempt ? await args.runAttempt(execute) : await execute();
     } catch (error) {
       args.assertActive?.();
+      if (error instanceof ClaudePreflightLoginExpiredError) {
+        throw new SpawnPreflightError(attempt, error);
+      }
       if (error instanceof PreflightQuotaError) {
         return { outcome: "quota-fallback", attempts: attempt };
       }
@@ -4712,8 +4727,14 @@ function publicAuthChangePing(
   return visible;
 }
 
-function publicSpawnIntent(intent: DurableSpawnIntent): NonNullable<SessionView["spawnIntent"]> {
-  const { closeoutTakenFrom: _closeoutTakenFrom, ...view } = intent;
+function publicSpawnIntent(
+  intent: NonNullable<SessionRecord["spawnIntent"]>,
+): NonNullable<SessionView["spawnIntent"]> {
+  const {
+    closeoutTakenFrom: _closeoutTakenFrom,
+    keepClaudePreflightAuthorization: _keepClaudePreflightAuthorization,
+    ...view
+  } = intent;
   return view;
 }
 
@@ -8969,14 +8990,14 @@ export class SessionService {
     forceQuota: boolean,
   ): Promise<AuthRegistration | undefined> {
     const selection = await this.selectSessionAuthorization(
-      sessionId,
       agent,
       project,
       accountId,
       managedBinding,
+      sessionId,
     );
     return selection
-      ? this.registerAuthorization(selection, managedBinding, forceQuota)
+      ? this.registerAuthorization({ ...selection, sessionId }, managedBinding, forceQuota)
       : undefined;
   }
 
@@ -9006,12 +9027,12 @@ export class SessionService {
   }
 
   private async selectSessionAuthorization(
-    sessionId: string,
     agent: AgentName,
     project: ProjectConfig,
     accountId: string | null | undefined,
     managedBinding: boolean,
-  ): Promise<AuthorizationSelection | undefined> {
+    sessionId?: string,
+  ): Promise<Pick<AuthorizationSelection, "provider" | "accountId"> | undefined> {
     if (agent !== "claude" && agent !== "codex") {
       if (accountId !== undefined && accountId !== null) {
         throw new AuthorizationError(`Saved authorization is not supported for ${agent}`, 400);
@@ -9053,7 +9074,6 @@ export class SessionService {
       return undefined;
     }
     return {
-      sessionId,
       provider: agent,
       accountId: accountId ?? null,
     };
@@ -9072,11 +9092,11 @@ export class SessionService {
           ? undefined
           : await wait(
               this.selectSessionAuthorization(
-                current.id,
                 current.agent,
                 project,
                 current.auth ? current.auth.accountId : current.claudeAccountId,
                 current.auth !== undefined,
+                current.id,
               ),
             );
       operation?.assertActive();
@@ -9111,7 +9131,10 @@ export class SessionService {
           }
         }
       }
-      return { selection, checkedCodexResumeId };
+      return {
+        selection: selection ? { ...selection, sessionId: current.id } : undefined,
+        checkedCodexResumeId,
+      };
     } catch (error) {
       this.logRestoreAuthorizationFailure(current, error);
       throw error;
@@ -9302,7 +9325,7 @@ export class SessionService {
   }
 
   private async hasReadyAuthorizationAccount(
-    sessionId: string,
+    sessionId: string | undefined,
     provider: AuthProvider,
   ): Promise<boolean> {
     if (!this.authAccounts.read().accounts.some((account) => account.provider === provider)) {
@@ -9315,7 +9338,7 @@ export class SessionService {
     } catch (error) {
       this.logEvent("session.auth.direct", {
         level: "warn",
-        sessionId,
+        ...(sessionId ? { sessionId } : {}),
         message: `Managed ${provider} authorization unavailable; launching with host authorization`,
         details: { error: error instanceof Error ? error.message : String(error) },
       });
@@ -17265,6 +17288,26 @@ export class SessionService {
         ),
       };
     }
+    let authorization: AuthRegistration | undefined;
+    let previewBindingId: string | undefined;
+    const accountId = request.authAccountId;
+    const prepareAuthorization =
+      agent === "claude" && accountId !== undefined
+        ? async () => {
+            const selection = await this.selectSessionAuthorization(
+              agent,
+              project,
+              accountId,
+              false,
+            );
+            if (!selection) return;
+            previewBindingId = newPreflightAuthorizationId();
+            authorization = await this.registerWithQuotaGate(
+              { ...selection, sessionId: previewBindingId },
+              false,
+            );
+          }
+        : undefined;
     try {
       let result: SpawnPreflightResult;
       try {
@@ -17280,7 +17323,10 @@ export class SessionService {
               baseBranch: defaultBranch,
               worktree,
               prompt: request.prompt,
+              ...(authorization ? { claudeAuthorization: authorization } : {}),
             }),
+          undefined,
+          prepareAuthorization,
         );
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -17310,11 +17356,22 @@ export class SessionService {
     } catch (error) {
       if (error instanceof PreflightBatchClaimedError)
         throw this.spawnBatchConflict(error.claimedBy);
+      if (error instanceof AuthorizationError) throw error;
       throw new PreflightPreviewError(
         error,
         preflightBatchId,
         await this.preflightUsageStore.view(preflightBatchId, request.project),
       );
+    } finally {
+      if (previewBindingId) {
+        await this.authProxy.revokeSession(previewBindingId).catch(() => {
+          this.logEvent("auth.preview.revoke_failed", {
+            level: "warn",
+            projectId: request.project,
+            message: "Could not revoke temporary Claude branch preview authorization",
+          });
+        });
+      }
     }
   }
 
@@ -18042,7 +18099,24 @@ export class SessionService {
       let effectiveBranch = request.branch;
       let effectiveBranchSource: Extract<BranchSource, "explicit" | "preflight"> | undefined =
         request.branch ? "explicit" : undefined;
+      const reserveSessionId = (project: ProjectConfig) =>
+        reserveNextSessionId(this.config.dataDir, request.project, project.sessionPrefix);
       if (!reuseCtx && !effectiveBranch && worktree && project.preflight && prompt) {
+        if (agent === "claude") {
+          const selection = await this.selectSessionAuthorization(
+            agent,
+            project,
+            requestedAuthAccount(request, agent),
+            false,
+          );
+          if (selection) {
+            sessionId = await reserveSessionId(project);
+            authRegistration = await this.registerWithQuotaGate(
+              { ...selection, sessionId },
+              request.forceQuota === true,
+            );
+          }
+        }
         stage = "preflight";
         if (!preflightBatchId) throw new Error("missing pre-flight batch");
         const activePreflightBatchId = preflightBatchId;
@@ -18053,6 +18127,7 @@ export class SessionService {
           baseBranch: defaultBranch,
           worktree,
           prompt,
+          ...(authRegistration ? { claudeAuthorization: authRegistration } : {}),
           runAttempt: (execute) =>
             this.preflightUsageStore.runAttempt(
               activePreflightBatchId,
@@ -18074,19 +18149,25 @@ export class SessionService {
       // downstream failure here is not mislabeled as a preflight failure.
       // Mirror: background runBackgroundSpawnAttempt() ~4032.
       stage = "validating";
-      sessionId = await reserveNextSessionId(
-        this.config.dataDir,
-        request.project,
-        project.sessionPrefix,
-      );
-      authRegistration = await this.prepareSessionAuthorization(
-        sessionId,
-        agent,
-        project,
-        requestedAuthAccount(request, agent),
-        false,
-        request.forceQuota === true,
-      );
+      if (sessionId === undefined) {
+        sessionId = await reserveSessionId(project);
+        if (agent !== "claude" || preflightOutcome === undefined) {
+          authRegistration = await this.prepareSessionAuthorization(
+            sessionId,
+            agent,
+            project,
+            requestedAuthAccount(request, agent),
+            false,
+            request.forceQuota === true,
+          );
+        }
+      } else if (authRegistration) {
+        // Preflight can exhaust the binding. Recheck admission before launch.
+        authRegistration = await this.registerWithQuotaGate(
+          { sessionId, provider: "claude", accountId: authRegistration.accountId },
+          request.forceQuota === true,
+        );
+      }
       preflightTokenUsage = preflightBatchId
         ? await this.preflightUsageStore.claim(preflightBatchId, request.project, sessionId)
         : aggregatePreflightAttempts([]);
@@ -19778,6 +19859,10 @@ export class SessionService {
           ? { transferredOwner: options.closeoutOwnerTransfer }
           : {}),
       });
+      const keepClaudePreflightAuthorization =
+        agent === "claude" && !reuseCtx && !request.branch && worktree
+          ? project.preflight !== undefined && prompt.length > 0
+          : undefined;
       const preflightTokenUsage = await this.claimSpawnPreflightBatch(
         preflightBatchId,
         request.project,
@@ -19868,6 +19953,10 @@ export class SessionService {
           placeholder.spawnIntent = {
             version: 1,
             phase: "queued",
+            // The record's auth binding (or its absence) selects the preflight route.
+            ...(keepClaudePreflightAuthorization !== undefined
+              ? { keepClaudePreflightAuthorization }
+              : {}),
             request: {
               ...storedRequest,
               prompt,
@@ -19969,6 +20058,9 @@ export class SessionService {
         placeholder,
         startupAttachments,
         preflightBatchId,
+        ...(agent === "claude" && authRegistration
+          ? { claudeAuthorization: authRegistration }
+          : {}),
       };
     } catch (error) {
       if (sessionId) {
@@ -20087,6 +20179,16 @@ export class SessionService {
       sessionId,
     } = prepared;
     let stage = attempt > 1 ? `retry.${attempt}.preflight` : "preflight";
+    const registerSavedClaudeAuthorization = () =>
+      this.withWorkspaceLifecycleLocks(sessionId, async () => {
+        this.assertSpawnNotKilled(sessionId);
+        const saved = readSession(this.config.dataDir, sessionId)?.auth;
+        if (!saved) throw new AuthorizationError("Saved Claude authorization is unavailable");
+        return this.registerWithQuotaGate(
+          { sessionId, provider: "claude", accountId: saved.accountId },
+          request.forceQuota === true,
+        );
+      });
     const freshInPlace = !prepared.worktree && !request.reuseWorkspaceSessionId;
     let workspacePath = prepared.worktree
       ? ""
@@ -20116,6 +20218,24 @@ export class SessionService {
         );
       }
       const sessionToolDir = this.prepareSessionTools(sessionId, agent, request.project);
+      const runsPreflight =
+        prepared.resolvedBranch === undefined &&
+        !request.branch &&
+        prepared.worktree &&
+        project.preflight !== undefined &&
+        prompt.length > 0;
+      const keepsAcceptedClaudeAuthorization =
+        agent === "claude" &&
+        !request.branch &&
+        !request.reuseWorkspaceSessionId &&
+        prepared.worktree &&
+        (runsPreflight ||
+          (prepared.placeholder.spawnIntent?.keepClaudePreflightAuthorization ??
+            prepared.reuseWorkspacePath !== undefined));
+      const usesSavedClaudeAuthorization =
+        keepsAcceptedClaudeAuthorization &&
+        (prepared.placeholder.auth !== undefined ||
+          typeof requestedAuthAccount(request, agent) === "string");
       let resolvedBranch = prepared.resolvedBranch;
       let preflightOutcome: SpawnPreflightSelection["outcome"] | undefined;
       let preflightBranch: string | undefined;
@@ -20124,7 +20244,26 @@ export class SessionService {
         let effectiveBranch = request.branch;
         let effectiveBranchSource: Extract<BranchSource, "explicit" | "preflight"> | undefined =
           request.branch ? "explicit" : undefined;
-        if (!effectiveBranch && prepared.worktree && project.preflight && prompt) {
+        if (runsPreflight) {
+          if (
+            keepsAcceptedClaudeAuthorization &&
+            prepared.placeholder.spawnIntent?.keepClaudePreflightAuthorization !== true
+          ) {
+            await this.withWorkspaceLifecycleLocks(sessionId, async () => {
+              this.assertSpawnNotKilled(sessionId);
+              const current = readSession(this.config.dataDir, sessionId);
+              if (!current?.spawnIntent) throw new SpawnAdmissionCancelledError("killed");
+              prepared.placeholder = {
+                ...current,
+                spawnIntent: { ...current.spawnIntent, keepClaudePreflightAuthorization: true },
+              };
+              writeSession(this.config.dataDir, prepared.placeholder);
+            });
+          }
+          // Recovered intents retain the binding, but never its credential.
+          const claudeAuthorization = usesSavedClaudeAuthorization
+            ? (prepared.claudeAuthorization ?? (await registerSavedClaudeAuthorization()))
+            : undefined;
           const preflight = await runSpawnPreflightForSpawn({
             agent,
             projectId: request.project,
@@ -20132,6 +20271,7 @@ export class SessionService {
             baseBranch: prepared.defaultBranch,
             worktree: prepared.worktree,
             prompt,
+            ...(claudeAuthorization ? { claudeAuthorization } : {}),
             assertActive: () => this.assertSpawnNotKilled(sessionId),
             runAttempt: async (execute) => {
               let result: SpawnPreflightResult | undefined;
@@ -20152,9 +20292,13 @@ export class SessionService {
                 request.project,
                 sessionId,
               );
-              this.assertSpawnNotKilled(sessionId);
-              prepared.placeholder = { ...prepared.placeholder, preflightTokenUsage: usage };
-              writeSession(this.config.dataDir, prepared.placeholder);
+              await this.withWorkspaceLifecycleLocks(sessionId, async () => {
+                this.assertSpawnNotKilled(sessionId);
+                const current = readSession(this.config.dataDir, sessionId);
+                if (!current) throw new SpawnAdmissionCancelledError("killed");
+                prepared.placeholder = { ...current, preflightTokenUsage: usage };
+                writeSession(this.config.dataDir, prepared.placeholder);
+              });
               if (executionError) {
                 throw executionError instanceof Error
                   ? executionError
@@ -20349,16 +20493,23 @@ export class SessionService {
         { ...spawnPlaceholder, worktreePath: workspacePath },
         project,
       );
-      const authRegistration = await this.prepareSessionAuthorization(
-        sessionId,
-        agent,
-        project,
-        prepared.placeholder.auth
-          ? prepared.placeholder.auth.accountId
-          : requestedAuthAccount(request, agent),
-        prepared.placeholder.auth !== undefined,
-        request.forceQuota === true,
-      );
+      const saved = prepared.placeholder.auth;
+      let authRegistration: AuthRegistration | undefined;
+      if (keepsAcceptedClaudeAuthorization) {
+        // Keep the accepted host or managed route across attempts.
+        if (usesSavedClaudeAuthorization) {
+          authRegistration = await registerSavedClaudeAuthorization();
+        }
+      } else {
+        authRegistration = await this.prepareSessionAuthorization(
+          sessionId,
+          agent,
+          project,
+          saved ? saved.accountId : requestedAuthAccount(request, agent),
+          saved !== undefined,
+          request.forceQuota === true,
+        );
+      }
       const managedLaunch = await managedAuthLaunch(
         authRegistration,
         sessionToolDir,

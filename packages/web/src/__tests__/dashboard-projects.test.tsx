@@ -970,6 +970,121 @@ describe("Dashboard project create/delete", () => {
     });
   });
 
+  it("fences stale account previews while keeping typed branches and billed usage", async () => {
+    let finishSpawn: ((response: Response) => void) | undefined;
+    const previews: {
+      payload: { authAccountId?: string | null; preflightBatchId: string };
+      resolve: (response: Response) => void;
+    }[] = [];
+    vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url.endsWith("/preflight-batches"))
+        return Response.json({ preflightBatchId: "account-batch" });
+      if (url === "/api/runtime/resources" || url === "/api/runtime/voice")
+        return Response.json({ available: false });
+      if (url === "/api/sessions")
+        return Response.json({
+          projects: [
+            { id: "api", name: "API", configured: true, prefix: "api", path: "/repo/api" },
+          ],
+          lifecycleInstanceId: "test-instance",
+          sessions: [],
+        });
+      if (url.startsWith("/api/models"))
+        return Response.json({ models: [{ id: "sonnet", label: "Sonnet" }] });
+      if (url.startsWith("/api/projects/api/spawn-defaults"))
+        return Response.json({ model: "sonnet", worktree: true });
+      if (url === "/api/auth-accounts")
+        return Response.json({
+          accounts: [
+            {
+              id: "saved",
+              provider: "claude",
+              authenticated: true,
+              identity: {},
+              displayName: "Work",
+            },
+          ],
+          pools: {},
+        });
+      if (url === "/api/preflight")
+        return new Promise((resolve) => {
+          previews.push({ payload: JSON.parse(String(init?.body)), resolve });
+        });
+      if (url === "/api/spawn")
+        return new Promise((resolve) => {
+          finishSpawn = resolve;
+        });
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    const response = (branch: string, attemptCount: number) =>
+      Response.json({
+        branch,
+        preflightBatchId: "account-batch",
+        preflightTokenUsageView: {
+          status: "measured",
+          totalTokens: attemptCount * 4,
+          attemptCount,
+          unknownAttemptCount: 0,
+        },
+      });
+
+    render(<Dashboard />);
+    fireEvent.click((await screen.findAllByRole("button", { name: "Spawn Session" }))[0]!);
+    const dialog = within(screen.getByRole("dialog"));
+    const branch = dialog.getByPlaceholderText("Branch name");
+    const account = await dialog.findByLabelText("Spawn account");
+    fireEvent.change(dialog.getByLabelText("Prompt..."), { target: { value: "Branch preview" } });
+    await waitFor(() => expect(previews).toHaveLength(1));
+    expect(previews[0]?.payload).toMatchObject({
+      authAccountId: null,
+      preflightBatchId: "account-batch",
+    });
+    previews[0]?.resolve(response("feature/from-auto", 1));
+    await waitFor(() => expect(branch).toHaveValue("feature/from-auto"));
+
+    fireEvent.blur(branch);
+    fireEvent.change(account, { target: { value: "saved" } });
+    expect(branch).toHaveValue("");
+    expect(dialog.getByText("Pre-flight tokens: 4")).toBeInTheDocument();
+    await waitFor(() => expect(previews).toHaveLength(2));
+    expect(previews[1]?.payload).toMatchObject({
+      authAccountId: "saved",
+      preflightBatchId: "account-batch",
+    });
+
+    fireEvent.change(account, { target: { value: "" } });
+    previews[1]?.resolve(response("feature/stale-pin", 2));
+    await dialog.findByText("Pre-flight tokens: 8");
+    expect(branch).toHaveValue("");
+    await waitFor(() => expect(previews).toHaveLength(3));
+    expect(previews[2]?.payload).toMatchObject({
+      authAccountId: null,
+      preflightBatchId: "account-batch",
+    });
+    fireEvent.change(branch, { target: { value: "feature/typed" } });
+    previews[2]?.resolve(response("feature/new-auto", 3));
+    await dialog.findByText("Pre-flight tokens: 12");
+    expect(branch).toHaveValue("feature/typed");
+
+    fireEvent.click(dialog.getByRole("button", { name: "Spawn", exact: true }));
+    await waitFor(() => expect(finishSpawn).toBeDefined());
+    fireEvent.change(account, { target: { value: "saved" } });
+    expect(dialog.getByText("Checking branch preview…")).toBeInTheDocument();
+    await waitFor(() => expect(dialog.queryByText("Checking branch preview…")).toBeNull());
+    expect(previews).toHaveLength(3);
+    finishSpawn?.(Response.json({ error: "Synthetic refusal" }, { status: 422 }));
+
+    await waitFor(() => expect(previews).toHaveLength(4));
+    expect(previews[3]?.payload).toMatchObject({
+      authAccountId: "saved",
+      preflightBatchId: "account-batch",
+    });
+    previews[3]?.resolve(response("feature/new-pin", 4));
+    await dialog.findByText("Pre-flight tokens: 16");
+    expect(branch).toHaveValue("feature/typed");
+  });
+
   it("shows preview loading and failure beside recorded token usage", async () => {
     let resolvePreview: ((response: Response) => void) | undefined;
     let previewRequested = false;

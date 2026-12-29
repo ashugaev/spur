@@ -45,7 +45,7 @@
 - `GET /projects/:id/spawn-defaults?agent=<name>` — `{model, reasoningEffort, worktree}`; unset effort is `null`.
 - `GET /projects/:id/branches/exists?name=<branch>`
 - `POST /projects/:id/preflight-batches`
-- `POST /projects/:id/preflight` — same `409` as `POST /sessions/background` when `preflightBatchId` is already claimed.
+- `POST /projects/:id/preflight` — Claude `authAccountId` omitted uses host, `null` uses Auto, ID pins without fallback. Claimed batches return the same `409` as `POST /sessions/background`.
 
 ## Task routes
 
