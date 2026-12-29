@@ -2866,9 +2866,10 @@ describe("github source", () => {
     });
     const pending = laneComment(900, "PENDING", "1");
     const blocked = laneComment(901, "BLOCKED", "2");
-    // Rerun republishes the same verdict under a new attempt.
-    const rerun = laneComment(902, "BLOCKED", "3");
-    const changed = laneComment(903, "BLOCKED", "4", "evidence missing");
+    // Rerun announces PENDING, then republishes the same verdict under a new attempt.
+    const pending2 = laneComment(902, "PENDING", "3");
+    const rerun = laneComment(903, "BLOCKED", "3");
+    const changed = laneComment(904, "BLOCKED", "4", "evidence missing");
     listSessionsMock.mockReturnValue([makeSession()]);
     const emit = vi.fn();
     let previous = storedSnapshot([]);
@@ -2877,8 +2878,9 @@ describe("github source", () => {
       [pending],
       [pending, blocked],
       [pending, blocked],
-      [pending, blocked, rerun],
-      [pending, blocked, rerun, changed],
+      [pending, blocked, pending2],
+      [pending, blocked, pending2, rerun],
+      [pending, blocked, pending2, rerun, changed],
     ]) {
       emit.mockClear();
       readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", previous]]));
@@ -2898,7 +2900,7 @@ describe("github source", () => {
           .map((signal) => signal.key),
       );
     }
-    expect(delivered).toEqual([[], ["comment:901"], [], [], ["comment:903"]]);
+    expect(delivered).toEqual([[], ["comment:901"], [], [], [], ["comment:904"]]);
   });
 
   it("passes the source marker to a shared PR batch and isolates corrupt ignored state", async () => {

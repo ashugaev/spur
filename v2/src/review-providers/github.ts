@@ -718,7 +718,8 @@ function issueCommentsFromPrNode(value: Record<string, unknown>): IssueComment[]
     // review lane BLOCKED verdict has no native review and must reach the owner.
     if (isRecord(raw.author) && raw.author.__typename === "Bot") {
       const state = botLaneState(body);
-      if (!state) continue;
+      // PENDING opens every rerun; only final verdicts form runs.
+      if (!state || state.status === "PENDING") continue;
       const verdict = JSON.stringify([state.H, state.B, state.status, state.feedback ?? null]);
       if (laneRuns.get(state.lane)?.verdict !== verdict)
         laneRuns.set(state.lane, { verdict, state, comment });
