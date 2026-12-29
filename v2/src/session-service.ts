@@ -35437,6 +35437,12 @@ export class SessionService {
       if (!subscriberIds || subscriberIds.size === 0) {
         return;
       }
+      // One needs_input ping per declaration, however often the target re-enters the state.
+      const target =
+        transition.toState === "needs_input" && transition.source === "task_status"
+          ? readSession(this.config.dataDir, targetSession.id)
+          : null;
+      const declaration = target ? declarationKey(target) : undefined;
       for (const subscriberId of subscriberIds) {
         const currentSubscriber = readSession(this.config.dataDir, subscriberId);
         if (!currentSubscriber) {
@@ -35447,7 +35453,8 @@ export class SessionService {
           (subscription) =>
             subscription.targetSessionId === targetSession.id &&
             subscription.states.includes(transition.toState) &&
-            subscription.lastDeliveredTransitionId !== transitionId,
+            subscription.lastDeliveredTransitionId !== transitionId &&
+            (declaration === undefined || subscription.lastDeliveredDeclaration !== declaration),
         );
         for (const subscription of deliverable) {
           try {
@@ -35469,6 +35476,7 @@ export class SessionService {
                 ? {
                     ...entry,
                     lastDeliveredTransitionId: transitionId,
+                    ...(declaration !== undefined ? { lastDeliveredDeclaration: declaration } : {}),
                     lastDeliveredAt: deliveredAt,
                   }
                 : entry,
