@@ -234,6 +234,7 @@ import {
   PINNED_CLAUDE_SESSION_ID,
   baseConfig,
   loadSessionServiceModule,
+  sessionMetadataModule,
   clone,
   createSessionStore,
   serviceKey,
@@ -241,7 +242,6 @@ import {
   findLatestClaudeSessionFileMock,
   mockClaudeSessionStatus,
   runningSession,
-  sessionMetadataModule,
   sessionServiceInternals,
   SUBMITTED,
   SUBMIT_UNCONFIRMED,
@@ -6669,6 +6669,9 @@ describe("SessionService", () => {
 
     it("writes the reply target before the launch prompt can reach the agent", async () => {
       mockClaudeJsonlState("waiting");
+      const { config, telegramSource } = telegramProjectConfig();
+      telegramSource.chatId = telegramOrigin.chatId;
+      loadConfigMock.mockReturnValue(config);
       const { SessionService } = await loadSessionServiceModule();
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
@@ -6685,6 +6688,7 @@ describe("SessionService", () => {
       expect(written).toBeLessThan(
         sendMessageToTmuxMock.mock.invocationCallOrder[0] ?? Number.NEGATIVE_INFINITY,
       );
+      expect(createTelegramTopicMock).not.toHaveBeenCalled();
       service.dispose();
     });
 
@@ -9872,7 +9876,7 @@ describe("SessionService", () => {
           { project: "api", prompt: "task" },
           { telegramOrigin: { projectId: "api", sourceId: "agentChat", chatId: 123 } },
         ),
-      ).rejects.toThrow(stage === "topic" ? "topic denied" : "native failed");
+      ).rejects.toThrow(stage === "topic" ? "allocation outcome unknown" : "native failed");
       expect(sessions.get("api-1")?.status).toBe("errored");
       if (stage === "topic") {
         expect(createTmuxSessionMock).not.toHaveBeenCalled();
@@ -10009,7 +10013,13 @@ describe("SessionService", () => {
         chatId: -1001,
       }),
     );
-    readTelegramReplyTargetMock.mockReturnValue({ lastInboundAt: "2026-03-18T10:00:00.000Z" });
+    readTelegramReplyTargetMock.mockReturnValue({
+      sessionId: "api-1",
+      projectId: "api",
+      sourceId: "chat",
+      chatId: -1001,
+      lastInboundAt: "2026-03-18T10:00:00.000Z",
+    });
     const service = await createDisposedSessionService();
     await service.spawnInBackground({ project: "api", prompt: "hello" });
     await vi.waitFor(() => expect(buildAgentLaunchPlanMock).toHaveBeenCalled());
@@ -10102,7 +10112,17 @@ describe("SessionService", () => {
         worktreePath: "/tmp/spur-worktrees/api/api-1",
       }),
     );
-    readTelegramReplyTargetMock.mockReturnValue({ lastInboundAt: "2026-03-18T10:00:00.000Z" });
+    readTelegramReplyTargetMock.mockImplementation((_dir: string, id: string) =>
+      id === "api-1"
+        ? {
+            sessionId: "api-1",
+            projectId: "api",
+            sourceId: "chat",
+            chatId: -1001,
+            lastInboundAt: "2026-03-18T10:00:00.000Z",
+          }
+        : null,
+    );
     tmuxSessionExistsMock.mockResolvedValue(false);
     reserveNextSessionIdMock.mockResolvedValue("api-2");
     const service = await createDisposedSessionService();
@@ -13002,7 +13022,7 @@ describe("SessionService", () => {
             message: "hello",
             buttons: [{ text: "X", value: "x" }],
           }),
-        ).rejects.toThrow("unavailable");
+        ).rejects.toThrow("Telegram source is not a configured forum");
         const internals = service as unknown as {
           pushTelegramNotice(
             id: string,
@@ -13104,7 +13124,9 @@ describe("SessionService", () => {
             reject = fail;
           }),
         );
-        const pending = expect(service.ensureTelegramTopic("api-1")).rejects.toThrow("denied");
+        const pending = expect(service.ensureTelegramTopic("api-1")).rejects.toThrow(
+          "allocation outcome unknown",
+        );
         await vi.waitFor(() => expect(createTelegramTopicMock).toHaveBeenCalledTimes(1));
         const terminal = service[action]("api-1", { skipPrCheck: true });
         reject?.(new Error("denied"));
@@ -13350,7 +13372,7 @@ describe("SessionService", () => {
       },
     );
 
-    it("Telegram topic publication failure retires acknowledged creation before rejecting its reply", async () => {
+    it("Telegram topic publication failure resumes the acknowledged allocation without another create", async () => {
       const { service } = await serviceWithTelegramSession(undefined, -1009);
       readTelegramReplyTargetMock.mockReturnValue(null);
       writeTelegramReplyTargetMock.mockImplementationOnce(() => {
@@ -13359,12 +13381,21 @@ describe("SessionService", () => {
       await expect(service.replyToSource("api-1", { message: "first" })).rejects.toThrow(
         "metadata unavailable",
       );
-      expect(deleteTelegramTopicMock).toHaveBeenCalledExactlyOnceWith(
-        expect.any(Object),
-        -1009,
-        55,
-      );
       expect(sendTelegramReplyMock).not.toHaveBeenCalled();
+      expect(deleteTelegramTopicMock).not.toHaveBeenCalled();
+      expect(sessionMetadataModule().readTelegramAllocation(TEST_DATA_DIR, "api-1")).toMatchObject({
+        phase: "allocated",
+        messageThreadId: 55,
+      });
+      await service.replyToSource("api-1", { message: "second" });
+      expect(createTelegramTopicMock).toHaveBeenCalledTimes(1);
+      expect(sendTelegramReplyMock).toHaveBeenCalledExactlyOnceWith(
+        expect.any(Object),
+        expect.objectContaining({ chatId: -1009, messageThreadId: 55 }),
+        "second",
+        expect.anything(),
+      );
+      expect(sessionMetadataModule().readTelegramAllocation(TEST_DATA_DIR, "api-1")).toBeNull();
     });
 
     it("prefixes a source reply with the session label and records sent message ids", async () => {
@@ -13574,13 +13605,15 @@ describe("SessionService", () => {
       const { service } = await serviceWithTelegramSession(undefined, -1009);
 
       await expect(service.replyToSource("api-1", { message: "hello" })).rejects.toThrow(
-        "changed during creation",
+        "Telegram conversation changed; settle retained allocation before retry",
       );
 
       expect(writeTelegramReplyTargetMock).not.toHaveBeenCalledWith(
         TEST_DATA_DIR,
         expect.objectContaining({ messageThreadId: 55 }),
       );
+      expect(sendTelegramReplyMock).not.toHaveBeenCalled();
+      expect(deleteTelegramTopicMock).not.toHaveBeenCalled();
     });
 
     it("retries a failed topic rename on the next send and records only a successful one", async () => {
@@ -13679,15 +13712,18 @@ describe("SessionService", () => {
       expect(editTelegramTopicMock).not.toHaveBeenCalled();
     });
 
-    it("makes no rename call for a private chat", async () => {
+    it("makes no rename or send call for a private target on a configured forum", async () => {
       readTelegramReplyTargetMock.mockReturnValue(
         replyTargetFor({ chatId: 123, messageThreadId: 5 }),
       );
       const { service } = await serviceWithTelegramSession("Fix login");
 
-      await service.replyToSource("api-1", { message: "hello" });
+      await expect(service.replyToSource("api-1", { message: "hello" })).rejects.toThrow(
+        "Telegram binding unavailable: chat-mismatch",
+      );
 
       expect(editTelegramTopicMock).not.toHaveBeenCalled();
+      expect(sendTelegramReplyMock).not.toHaveBeenCalled();
     });
 
     it("claims the placeholder before the send starts, so a concurrent inbound cannot overwrite the answer", async () => {
@@ -34203,6 +34239,7 @@ describe("SessionService", () => {
   describe("durable spawn recovery", () => {
     type DurableService = {
       runMemoryShedTick(): Promise<void>;
+      recoverDurableSpawns(): Promise<void>;
       pendingSpawnIds: Set<string>;
       spawnsInFlight: Set<string>;
     };
@@ -34955,6 +34992,330 @@ describe("SessionService", () => {
       expect(createTmuxSessionMock).not.toHaveBeenCalled();
       expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
       expect(reserveNextSessionIdMock).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      "newer confirmation",
+      "replacement launch",
+      "replacement native thread",
+      "different message",
+      "runtime error during scan",
+      "runtime error before exact receipt",
+      "runtime error across confirmed recovery retry",
+      "runtime error during sidecar startup",
+      "incomplete sidecar launch",
+      "legacy incomplete sidecar launch",
+      "stopped with an incomplete sidecar",
+      "failed retry of an incomplete sidecar",
+      "failed retry of an incomplete sidecar dependency",
+      "removed sidecar hold",
+      "failure of a second sidecar while retrying",
+      "restart",
+      "shutdown during absent runtime receipt",
+    ] as const)("fences Codex argv startup recovery against %s", async (overlap) => {
+      const dependencyRetry = overlap === "failed retry of an incomplete sidecar dependency";
+      const secondSidecarFailure = overlap === "failure of a second sidecar while retrying";
+      const failedSidecarRetry =
+        overlap === "failed retry of an incomplete sidecar" ||
+        dependencyRetry ||
+        secondSidecarFailure;
+      const incompleteSidecarLaunch =
+        overlap === "incomplete sidecar launch" ||
+        overlap === "legacy incomplete sidecar launch" ||
+        overlap === "stopped with an incomplete sidecar" ||
+        overlap === "removed sidecar hold" ||
+        failedSidecarRetry;
+      const config = durableConfig();
+      config.projects.api.path = process.cwd();
+      config.projects.api.worktree = false;
+      if (incompleteSidecarLaunch || overlap === "runtime error during sidecar startup") {
+        config.projects.api.sidecars = {
+          dev: { command: "fixture-sidecar", autoStart: !dependencyRetry },
+          ...(dependencyRetry
+            ? { app: { command: "fixture-app", autoStart: true, dependsOn: ["dev"] } }
+            : {}),
+          ...(secondSidecarFailure ? { aux: { command: "fixture-aux", autoStart: true } } : {}),
+        };
+        getSidecarTmuxPresenceMock.mockResolvedValue({ present: true, unresponsive: false });
+      }
+      setRecoveryMemory(20_000_000_000);
+      const sessions = createSessionStore();
+      const baseline = { agent: "codex", offsets: {} } as const;
+      const { buildCodexPlan, scanCodexRolloutForMessage } = await vi.importActual<
+        typeof codexModule
+      >("../../src/agents/codex.js");
+      const { resumeAgentSubmitAckBinding } = await vi.importActual<typeof agentIndexModule>(
+        "../../src/agents/index.js",
+      );
+      scanCodexRolloutForMessageMock.mockImplementation(scanCodexRolloutForMessage);
+      buildAgentLaunchPlanMock.mockImplementationOnce((_agent: string, message: string) =>
+        buildCodexPlan(message, { startupImagePaths: ["/fixture/image.png"] }),
+      );
+      createAgentSubmitAckBindingMock.mockResolvedValue({
+        baseline,
+        scan: vi.fn().mockResolvedValue({ found: false, lastScannedFile: null }),
+      });
+      createTmuxSessionMock.mockImplementationOnce(async () => {
+        expect(sessions.get("api-1")?.spawnIntent).toMatchObject({
+          phase: "launching",
+          submission: {
+            state: "uncertain",
+            uncertainAt: expect.any(String),
+            ackBaseline: baseline,
+          },
+        });
+        expect(sessions.get("api-1")?.agentSessionId).toBeUndefined();
+      });
+      lookupTmuxPanePidMock.mockResolvedValue({
+        status: "ok",
+        panePid: process.pid,
+        paneDead: false,
+      });
+      verifyPaneAgentLaunchMock.mockResolvedValue(true);
+      const { SessionService } = await loadSessionServiceModule({ realPaneGeneration: true });
+      const first = new SessionService("/tmp/spur.yaml", "2026-03-18T14:34:52.000Z", {
+        deferBackgroundLoops: true,
+      });
+      const accepted = await first.spawnInBackground({
+        project: "api",
+        agent: "codex",
+        prompt: "synthetic task",
+        steps: ["synthetic startup step"],
+        attachments: [{ name: "fixture.png", data: Buffer.from("fixture").toString("base64") }],
+      });
+      await first.settleBackgroundSpawns();
+      const checkpoint = sessions.get(accepted.id);
+      const intent = checkpoint?.spawnIntent;
+      const message = intent?.submission.message;
+      if (!checkpoint?.agentSessionId || !checkpoint.agentLaunchId || !intent || !message)
+        throw new Error("Missing startup identity");
+      expect(checkpoint.status).toBe("running");
+      expect(intent).toMatchObject({
+        phase: "launching",
+        submission: { state: "uncertain", ackBaseline: baseline },
+        pane: { pid: process.pid },
+      });
+      expect(checkpoint.error).toBeUndefined();
+      expect(logSpurEventMock.mock.calls.map(([, event]) => event.event)).toEqual(
+        expect.arrayContaining(["session.pipeline.step_sent", "session.spawn.completed"]),
+      );
+      readAgentHookStateMock.mockReturnValue({
+        state: "working",
+        updatedAt: new Date().toISOString(),
+      });
+      const realError = { error: "Independent runtime failure", errorSource: "other" as const };
+      const preserveRuntimeError =
+        overlap === "runtime error before exact receipt" ||
+        overlap === "runtime error across confirmed recovery retry" ||
+        overlap === "runtime error during sidecar startup";
+      let rolloutDir: string | undefined;
+      let signalScan!: () => void;
+      const scanStarted = new Promise<void>((resolve) => {
+        signalScan = resolve;
+      });
+      let finishScan!: () => void;
+      const scanReleased = new Promise<void>((resolve) => {
+        finishScan = resolve;
+      });
+      resumeAgentSubmitAckBindingMock.mockImplementation(async (agent, context, savedBaseline) => {
+        rolloutDir = context.codexSessionsDir;
+        const binding = await resumeAgentSubmitAckBinding(agent, context, savedBaseline);
+        if (!binding) throw new Error("Missing synthetic submit binding");
+        return {
+          scan: async (text: string) => {
+            signalScan();
+            await scanReleased;
+            return binding.scan(text);
+          },
+        };
+      });
+      if (preserveRuntimeError && overlap !== "runtime error during sidecar startup")
+        sessions.set(accepted.id, { ...checkpoint, ...realError });
+      let service = first;
+      if (overlap === "restart") {
+        first.dispose();
+        service = new SessionService("/tmp/spur.yaml", "2026-03-18T14:35:02.000Z", {
+          deferBackgroundLoops: true,
+        });
+      }
+      if (overlap === "shutdown during absent runtime receipt") {
+        lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: null });
+        captureAgentProcessesForLaunchMock.mockResolvedValue({
+          status: "ok",
+          complete: true,
+          processes: [],
+        });
+      }
+      const recovery = (service as unknown as DurableService).recoverDurableSpawns();
+      await scanStarted;
+      let observed = sessions.get(accepted.id);
+      try {
+        if (overlap === "newer confirmation") {
+          observed = {
+            ...checkpoint,
+            spawnIntent: {
+              ...intent,
+              phase: "submitted",
+              submission: { ...intent.submission, state: "confirmed" },
+            },
+          };
+        } else if (overlap === "replacement launch") {
+          observed = { ...checkpoint, agentLaunchId: randomUUID() };
+        } else if (overlap === "replacement native thread") {
+          observed = { ...checkpoint, agentSessionId: "replacement-native-thread" };
+        } else if (overlap === "different message") {
+          observed = {
+            ...checkpoint,
+            spawnIntent: {
+              ...intent,
+              submission: { ...intent.submission, message: "different startup text" },
+            },
+          };
+        } else if (overlap === "runtime error during scan") {
+          observed = { ...checkpoint, ...realError };
+        } else if (incompleteSidecarLaunch) {
+          observed = { ...checkpoint, sidecarLaunches: { dev: "incomplete-sidecar-launch" } };
+        }
+        if (!observed || !rolloutDir) throw new Error("Missing recovery fixture");
+        sessions.set(accepted.id, observed);
+        mkdirSync(rolloutDir, { recursive: true });
+        const receivedText =
+          overlap === "different message" ||
+          overlap === "replacement native thread" ||
+          overlap === "shutdown during absent runtime receipt" ||
+          incompleteSidecarLaunch ||
+          preserveRuntimeError
+            ? message
+            : "unrelated native progress";
+        const rollout = [
+          {
+            type: "session_meta",
+            payload: { id: checkpoint.agentSessionId, cwd: checkpoint.worktreePath },
+          },
+          { type: "event_msg", payload: { type: "task_started" } },
+          { type: "event_msg", payload: { type: "user_message", message: receivedText } },
+        ];
+        writeFileSync(
+          join(rolloutDir, "rollout.jsonl"),
+          rollout.map((row) => JSON.stringify(row)).join("\n") + "\n",
+        );
+        if (overlap === "runtime error across confirmed recovery retry")
+          verifyPaneAgentLaunchMock.mockResolvedValueOnce(false);
+        if (overlap === "runtime error during sidecar startup") {
+          getSidecarTmuxPresenceMock.mockResolvedValue({ present: false, unresponsive: false });
+          createTmuxSidecarSessionMock.mockImplementationOnce(async () => {
+            const pending = sessions.get(accepted.id);
+            if (!pending) throw new Error("Missing sidecar startup checkpoint");
+            sessions.set(accepted.id, { ...pending, ...realError });
+          });
+        }
+        if (overlap === "shutdown during absent runtime receipt") service.dispose();
+      } finally {
+        finishScan();
+      }
+      await recovery;
+      if (overlap === "runtime error across confirmed recovery retry") {
+        expect(sessions.get(accepted.id)?.spawnIntent?.submission.state).toBe("confirmed");
+        await (service as unknown as DurableService).recoverDurableSpawns();
+      }
+      if (overlap === "restart") {
+        expect(sessions.get(accepted.id)).toMatchObject({
+          spawnIntent: intent,
+          error: `Startup submission remains uncertain for ${accepted.id}`,
+        });
+      } else if (incompleteSidecarLaunch) {
+        expect(sessions.get(accepted.id)?.spawnIntent?.submission.state).toBe("confirmed");
+        await (service as unknown as DurableService).recoverDurableSpawns();
+        const failed = sessions.get(accepted.id);
+        expect(failed?.error).toContain("has an incomplete launch");
+        if (!failed) throw new Error("Missing incomplete recovery checkpoint");
+        const { sidecarLaunches: _incomplete, ...ready } = failed;
+        if (overlap === "legacy incomplete sidecar launch")
+          ready.error = 'Sidecar "dev" has an incomplete launch; stop the sidecar before retrying';
+        sessions.set(
+          accepted.id,
+          secondSidecarFailure
+            ? { ...ready, sidecarLaunches: { aux: "incomplete-second-sidecar-launch" } }
+            : ready,
+        );
+        if (overlap === "stopped with an incomplete sidecar") {
+          lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: null });
+          captureAgentProcessesForLaunchMock.mockResolvedValue({
+            status: "ok",
+            complete: true,
+            processes: [],
+          });
+        } else if (overlap === "removed sidecar hold") {
+          config.projects.api.sidecars = {};
+        } else if (failedSidecarRetry) {
+          getSidecarTmuxPresenceMock.mockImplementation(async (_sessionId, sidecarName) => ({
+            present: secondSidecarFailure && sidecarName === "aux",
+            unresponsive: false,
+          }));
+          createTmuxSidecarSessionMock.mockRejectedValueOnce(new Error("synthetic sidecar exit"));
+        }
+        service.dispose();
+        service = new SessionService("/tmp/spur.yaml", "2026-03-18T14:35:02.000Z", {
+          deferBackgroundLoops: true,
+        });
+        await (service as unknown as DurableService).recoverDurableSpawns();
+        if (overlap === "stopped with an incomplete sidecar") {
+          expect(sessions.get(accepted.id)?.status).toBe("stopped");
+        } else if (failedSidecarRetry) {
+          expect(sessions.get(accepted.id)?.spawnIntent?.submission.state).toBe("confirmed");
+          expect(sessions.get(accepted.id)?.error).toEqual(ready.error);
+          expect(createTmuxSidecarSessionMock).toHaveBeenCalledTimes(1);
+          if (secondSidecarFailure) {
+            expect(logSpurEventMock).toHaveBeenCalledWith(
+              TEST_DATA_DIR,
+              expect.objectContaining({
+                event: "session.sidecar.autostart.failed",
+                message: expect.stringContaining('Sidecar "aux" has an incomplete launch'),
+              }),
+            );
+            const pending = sessions.get(accepted.id);
+            if (!pending) throw new Error("Missing sidecar retry checkpoint");
+            const { sidecarLaunches: _secondIncomplete, ...repaired } = pending;
+            sessions.set(accepted.id, repaired);
+          }
+          getSidecarTmuxPresenceMock.mockResolvedValue({ present: true, unresponsive: false });
+          await (service as unknown as DurableService).recoverDurableSpawns();
+        }
+        expect(sessions.get(accepted.id)?.spawnIntent).toBeUndefined();
+        expect(sessions.get(accepted.id)?.error).toBeUndefined();
+      } else if (preserveRuntimeError) {
+        expect(sessions.get(accepted.id)).toMatchObject(realError);
+        expect(sessions.get(accepted.id)?.spawnIntent).toBeUndefined();
+        if (overlap === "runtime error during sidecar startup")
+          expect(createTmuxSidecarSessionMock).toHaveBeenCalledTimes(1);
+      } else {
+        expect(sessions.get(accepted.id)).toEqual(observed);
+      }
+      expect(scanCodexRolloutForMessageMock).toHaveBeenCalledTimes(1);
+      expect(scanCodexRolloutForMessageMock.mock.calls[0]?.slice(0, 3)).toEqual([
+        rolloutDir,
+        message,
+        new Map(),
+      ]);
+      if (overlap === "restart") {
+        if (!rolloutDir) throw new Error("Missing synthetic rollout directory");
+        appendFileSync(
+          join(rolloutDir, "rollout.jsonl"),
+          JSON.stringify({ type: "event_msg", payload: { type: "user_message", message } }) + "\n",
+        );
+        await (service as unknown as DurableService).recoverDurableSpawns();
+        expect(sessions.get(accepted.id)).toMatchObject({
+          status: "running",
+          agentLaunchId: checkpoint.agentLaunchId,
+          agentSessionId: checkpoint.agentSessionId,
+        });
+        expect(sessions.get(accepted.id)?.spawnIntent).toBeUndefined();
+        expect(sessions.get(accepted.id)?.error).toBeUndefined();
+      }
+      expect(createTmuxSessionMock).toHaveBeenCalledTimes(1);
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+      expect(killTmuxSessionMock).not.toHaveBeenCalled();
     });
 
     it("retries a pre-input Codex liveness failure on the same launch, after readiness, once", async () => {
@@ -66816,13 +67177,7 @@ describe("SessionService", () => {
         const { service, sessions, targets, bindings } = await setupReportingHandoff();
         createTelegramTopicMock.mockImplementation(async () => {
           expect(bindings.get("-1001:22")?.sessionId).toBe("shp-1");
-          expect(targets.get("shp-2")).toMatchObject({
-            sessionId: "shp-2",
-            projectId: "api",
-            sourceId: "reporting",
-            chatId: -1001,
-          });
-          expect(targets.get("shp-2")).not.toHaveProperty("messageThreadId");
+          expect(targets.get("shp-2")).toBeUndefined();
           return 66;
         });
         try {
@@ -66884,6 +67239,10 @@ describe("SessionService", () => {
               "Telegram handoff unavailable:",
             );
           }
+          service.config.telegram = { defaultSource: { projectId: "api", sourceId: "reporting" } };
+          await expect(
+            service.ensureTelegramTopic(id, { ...origin, messageThreadId: 22 }),
+          ).rejects.toThrow("Telegram handoff unavailable:");
           bindings.delete("-1001:66");
           await expect(service.ensureTelegramTopic(id, origin)).rejects.toThrow(
             "Telegram handoff unavailable:",
@@ -66894,13 +67253,14 @@ describe("SessionService", () => {
         }
       });
 
-      it("keeps an unbound predecessor unbound despite unrelated configured forums", async () => {
+      it("refuses an unbound predecessor without explicit default among unrelated forums", async () => {
         const { service, targets, bindings } = await setupReportingHandoff();
         targets.clear();
         bindings.clear();
         try {
-          const result = await service.handoff("shp-1", { agent: "cursor" });
-          expect(service.sourceInfo(result.id)).toEqual({ sessionId: "shp-2", source: null });
+          await expect(service.handoff("shp-1", { agent: "cursor" })).rejects.toThrow(
+            "telegram.defaultSource",
+          );
           expect(createTelegramTopicMock).not.toHaveBeenCalled();
           expect(writeTelegramReplyTargetMock).not.toHaveBeenCalled();
         } finally {
@@ -66973,7 +67333,7 @@ describe("SessionService", () => {
               source.chatId = -3003;
               release(66);
               await expect(handoff).rejects.toThrow(
-                "Telegram conversation changed during creation",
+                "Telegram conversation changed; settle retained allocation before retry",
               );
               expect(sessions.get("shp-1")?.status).not.toBe("completed");
               expect(targets.get("shp-1")?.messageThreadId).toBe(22);
@@ -66993,7 +67353,7 @@ describe("SessionService", () => {
         createTelegramTopicMock.mockRejectedValueOnce(new Error("Topic creation outcome unknown"));
         try {
           await expect(service.handoff("shp-1", { agent: "cursor" })).rejects.toThrow(
-            "Topic creation outcome unknown",
+            "allocation outcome unknown",
           );
           expect(createTelegramTopicMock).toHaveBeenCalledTimes(1);
           expect(buildAgentLaunchPlanMock).not.toHaveBeenCalled();

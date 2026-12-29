@@ -6572,7 +6572,9 @@ export function createProgram(cliEntrypoint: string): Command {
       );
     });
 
-  const source = program.command("source").description("Work with source-bound session messages.");
+  const source = program
+    .command("source")
+    .description("Read source routing and send through configured Telegram.");
 
   source
     .command("info")
@@ -6617,7 +6619,7 @@ export function createProgram(cliEntrypoint: string): Command {
 
   source
     .command("reply")
-    .description("Reply to the latest source message for a session.")
+    .description("Send in the session-owned Telegram topic using its binding or instance default.")
     .argument("<message...>", "Message to send")
     .option("--session <id>", "Session id; defaults to SPUR_SESSION")
     .option(
