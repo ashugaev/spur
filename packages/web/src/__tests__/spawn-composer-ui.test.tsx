@@ -215,6 +215,23 @@ describe("SpawnComposer", () => {
     expect(screen.queryByRole("dialog", { name: "History" })).toBeNull();
   });
 
+  it("keeps Tab and Shift+Tab inside the empty desktop History panel", () => {
+    render(
+      <>
+        <button>Dashboard filter</button>
+        <Harness history={{ entries: [], onSelect: vi.fn() }} />
+      </>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "History" }));
+    const historyPanel = screen.getByRole("dialog", { name: "History" });
+    expect(within(historyPanel).getByText("No history.")).toBeVisible();
+    expect(historyPanel).toHaveFocus();
+
+    expect(fireEvent.keyDown(historyPanel, { key: "Tab" })).toBe(false);
+    expect(fireEvent.keyDown(historyPanel, { key: "Tab", shiftKey: true })).toBe(false);
+    expect(historyPanel).toHaveFocus();
+  });
+
   it("previews temporary dictation without writing it into the prompt", () => {
     const { rerender } = render(<Harness
       initial="Existing task"

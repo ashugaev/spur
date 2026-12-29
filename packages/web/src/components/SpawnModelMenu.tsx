@@ -38,7 +38,7 @@ export function SpawnModelMenu({
   const [accountsExpanded, setAccountsExpanded] = useState(false);
   const { model } = mode;
   const auth = mode.kind === "spawn" ? mode.auth : undefined;
-  const accounts = useSpawnAuthAccounts(agent, open, auth);
+  const accounts = useSpawnAuthAccounts(agent, open, Boolean(auth));
   const reasoningLabel = mode.kind === "respawn"
     ? "Respawn reasoning"
     : mode.kind === "desk"

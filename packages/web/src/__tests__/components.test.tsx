@@ -532,6 +532,64 @@ describe("Dashboard", () => {
     );
   }, 10_000);
 
+  it("keeps the committed Take receipt visible when its branch is checked out", async () => {
+    writeSpawnDraft({
+      prompt: "Work on WEB-17",
+      agent: "claude",
+      model: null,
+      branch: "feature/take",
+      branchIsExplicit: true,
+      workspaceMode: "worktree",
+      workspaceModeConfirmedFor: "api",
+      defaultBranch: "",
+      planMode: false,
+      selfDestruct: false,
+      selfDestructConditions: "",
+      steps: [],
+      trackerUrl: "https://jira.example.com/browse/WEB-17",
+      trackerProjectId: "api",
+      takeSessionId: "api-backlog-1",
+      sessionMode: null,
+    });
+    let finishBranchCheck!: (reply: Response) => void;
+    const branchCheck = new Promise<Response>((resolve) => {
+      finishBranchCheck = resolve;
+    });
+    const branchRequested = vi.fn();
+    const request = vi.spyOn(global, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url.includes("/branches/exists?name=feature%2Ftake")) {
+        branchRequested();
+        return branchCheck;
+      }
+      if (url.startsWith("/api/models")) return Response.json({ models: [] });
+      if (url.includes("/spawn-defaults")) return Response.json({ model: null, worktree: true });
+      return dashboardReadResponse(url, sessionsPayload()) ?? Response.json({ available: false });
+    });
+
+    render(<Dashboard />);
+    await screen.findByRole("link", { name: "Fix auth" });
+    fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
+    const receiptLink = screen.getByRole("link", { name: "Open session" });
+    expect(receiptLink).toHaveAttribute("href", "/sessions/api-backlog-1?project=api");
+    await waitFor(() => expect(branchRequested).toHaveBeenCalled());
+    await act(async () => {
+      finishBranchCheck(Response.json({
+        exists: true,
+        remote: false,
+        checkedOutAt: "/worktrees/api-backlog-1",
+      }));
+    });
+
+    expect(receiptLink).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Rename" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss spawn error" }));
+    expect(screen.queryByRole("button", { name: "Rename" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Spawn" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Leave Take" })).toBeEnabled();
+    expect(request).not.toHaveBeenCalledWith("/api/spawn", expect.anything());
+  });
+
   it.each([
     ["requires a project before submitting an unscoped v3 Take draft", "legacy"],
     ["leaves an unscoped v4 Take draft only after explicit Clear", "clear"],
@@ -2837,6 +2895,71 @@ describe("Dashboard", () => {
     expect(screen.getByLabelText("Step 1")).toHaveValue("Run tests");
   });
 
+  it("clears restored launch settings and storage while prompt clear preserves the settings", async () => {
+    writeSpawnDraft({
+      prompt: "Keep this draft",
+      agent: "claude",
+      model: null,
+      branch: "feature/keep-draft",
+      branchIsExplicit: true,
+      workspaceMode: "shared",
+      workspaceModeConfirmedFor: "api",
+      defaultBranch: "release",
+      planMode: true,
+      selfDestruct: true,
+      selfDestructConditions: "After review",
+      steps: ["Run tests"],
+      trackerUrl: null,
+      sessionMode: null,
+      preflightBatchId: "saved-batch",
+      preflightBatchProjectId: "api",
+    });
+    vi.spyOn(global, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url.startsWith("/api/models")) return Response.json({ models: [] });
+      if (url.includes("/spawn-defaults")) return Response.json({ model: null, worktree: true });
+      return dashboardReadResponse(url, sessionsPayload()) ?? Response.json({ available: false });
+    });
+
+    render(<Dashboard />);
+    await screen.findByRole("link", { name: "Fix auth" });
+    fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Spawn" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Clear spawn prompt" }));
+    expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveValue("");
+    spawnOptions();
+    expect(screen.getByLabelText("branch name")).toHaveValue("feature/keep-draft");
+    expect(workspaceRadio("Shared")).toBeChecked();
+
+    fireEvent.click(screen.getByRole("button", { name: "Clear draft" }));
+    expect(window.localStorage.getItem(SPAWN_DRAFT_STORAGE_KEY)).toBeNull();
+    expect(screen.queryByText("Draft restored")).toBeNull();
+    expect(spawnProject()).toHaveTextContent("API");
+    await waitFor(() => expect(screen.getByRole("button", { name: "Spawn" })).toBeEnabled());
+    spawnOptions();
+    expect(screen.getByLabelText("branch name")).toHaveValue("");
+    expect(workspaceRadio("Worktree")).toBeChecked();
+    expect(screen.getByPlaceholderText("Base branch")).toHaveValue("");
+    expect(screen.getByRole("checkbox", { name: "Plan" })).not.toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Auto-close session" })).not.toBeChecked();
+    expect(screen.queryByLabelText("Step 1")).toBeNull();
+    expect(spawnAgentTrigger()).toHaveTextContent(/Claude/i);
+
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(readSpawnDraft()).toMatchObject({
+      prompt: "",
+      agent: "claude",
+      branch: "",
+      workspaceModeConfirmedFor: null,
+      defaultBranch: "",
+      planMode: false,
+      selfDestruct: false,
+      selfDestructConditions: "",
+      steps: [],
+      preflightBatchId: null,
+    });
+  });
+
   it("debounces spawn draft writes and flushes pending edits on every close path", async () => {
     vi.spyOn(global, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input.url;
@@ -3444,7 +3567,10 @@ describe("Dashboard", () => {
         expect(init?.method).toBe("POST");
         return new Response(JSON.stringify(spawned), { status: 201 });
       }
-      if (holdSessionRead && url.startsWith("/api/sessions?")) {
+      if (url === "/api/sessions?limit=100&project=api&scope=all") {
+        return Response.json({ error: "History unavailable" }, { status: 503 });
+      }
+      if (holdSessionRead && url === "/api/sessions?limit=100&project=api") {
         if (init?.signal) heldReads.push(init.signal);
         return new Promise<Response>(() => {});
       }

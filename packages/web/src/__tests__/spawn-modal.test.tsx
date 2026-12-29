@@ -384,6 +384,33 @@ describe("SpawnModal", () => {
     expect(screen.queryByRole("button", { name: "Dismiss voice error" })).toBeNull();
   });
 
+  it("keeps Clear draft disabled until a retained option recording is resolved", () => {
+    const onClearDraft = vi.fn();
+    const { update } = renderModal({ mode: { ...spawnMode, onClearDraft } });
+    const discardRetainedTake = vi.fn(() => {
+      vi.mocked(useVoiceInput).mockReturnValue(makeVoiceInput());
+      update({});
+    });
+    vi.mocked(useVoiceInput).mockReturnValue(makeVoiceInput({
+      hasRetainedTake: true,
+      voiceError: "Option dictation failed",
+      discardRetainedTake,
+    }));
+    update({});
+
+    const clearDraft = screen.getByRole("button", { name: "Clear draft" });
+    expect(clearDraft).toBeDisabled();
+    fireEvent.click(clearDraft);
+    expect(onClearDraft).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeEnabled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Discard take" }));
+    expect(discardRetainedTake).toHaveBeenCalledOnce();
+    expect(clearDraft).toBeEnabled();
+    fireEvent.click(clearDraft);
+    expect(onClearDraft).toHaveBeenCalledOnce();
+  });
+
   it("keeps quota and cleanup actions available when microphone access is blocked", () => {
     const onClick = vi.fn();
     const { update } = renderModal({

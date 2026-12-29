@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useId, useRef, type KeyboardEvent } from "react";
+import { useId, useRef, type KeyboardEvent } from "react";
 import { CheckIcon } from "@/components/icons/CheckIcon";
 import { DeskAgentMark, SessionHeaderIcon } from "@/components/icons/SessionHeaderIcons";
 import { Spinner } from "@/components/icons/Spinner";
@@ -9,11 +9,6 @@ import { AGENT_OPTIONS, type AgentName } from "@/lib/agents";
 import { autoAccount, isAuthProvider, quotaText, useAuthAccounts } from "@/lib/auth-accounts";
 import { cn } from "@/lib/cn";
 import type { AuthAccountSummary, AuthAccountsResponse } from "@/lib/types";
-
-interface AccountControl {
-  value: string | null;
-  onChange: (next: string | null) => void;
-}
 
 const ROW = `flex min-h-11 w-full min-w-0 items-center gap-2 px-3 py-1.5 text-left enabled:hover:bg-[var(--color-hover-overlay)] disabled:opacity-50 sm:min-h-7 sm:pointer-coarse:min-h-10 ${FOCUS_RING_CLASS}`;
 const SELECTED = "bg-[var(--color-hover-overlay)] text-[var(--color-text-primary)]";
@@ -41,17 +36,12 @@ export function focusNextModelMenuItem(event: KeyboardEvent<HTMLElement>) {
   items[next]?.focus();
 }
 
-export function useSpawnAuthAccounts(agent: AgentName, open: boolean, auth?: AccountControl) {
-  const query = useAuthAccounts(Boolean(auth) && (isAuthProvider(agent) || open));
-  const authChange = useRef(auth?.onChange);
-  authChange.current = auth?.onChange;
-  useEffect(() => {
-    if (query.isError && auth?.value) authChange.current?.(null);
-  }, [query.isError, auth?.value]);
+export function useSpawnAuthAccounts(agent: AgentName, open: boolean, allowAccountSelection: boolean) {
+  const query = useAuthAccounts(allowAccountSelection && (isAuthProvider(agent) || open));
   return {
-    accounts: auth && !query.isError ? query.data : undefined,
-    loading: Boolean(auth) && query.isPending,
-    unavailable: Boolean(auth) && query.isError,
+    accounts: allowAccountSelection ? query.data : undefined,
+    loading: allowAccountSelection && query.isPending,
+    unavailable: allowAccountSelection && query.isError,
   };
 }
 
@@ -98,9 +88,14 @@ export function AuthAccountSelect({
   const headerRef = useRef<HTMLButtonElement>(null);
   const listId = useId();
   const selectionId = useId();
-  const { identified, automatic } = accountChoices(accounts, agent);
+  const availableAccounts = unavailable ? undefined : accounts;
+  const { identified, automatic } = accountChoices(availableAccounts, agent);
   const selected = accountId === null ? automatic : identified.find((account) => account.id === accountId);
   const managed = isAuthProvider(agent);
+  const unavailablePin = managed && unavailable && accountId !== null;
+  const pinnedLabel = unavailablePin
+    ? accounts?.accounts.find((account) => account.id === accountId && account.provider === agent)?.displayName ?? "Pinned account"
+    : undefined;
   const select = (nextAgent: AgentName, nextAccountId: string | null) => {
     onSelect(nextAgent, nextAccountId);
     headerRef.current?.focus();
@@ -124,8 +119,10 @@ export function AuthAccountSelect({
         ) : (
           <>
             <DeskAgentMark agent={agent} />
-            <span className="min-w-0 flex-1 truncate font-bold" id={selectionId} title={selected?.displayName}>
-              {managed && unavailable ? "Accounts unavailable" : (selected?.displayName ?? AGENT_LABELS[agent])}
+            <span className="min-w-0 flex-1 truncate font-bold" id={selectionId} title={pinnedLabel ?? selected?.displayName}>
+              {unavailablePin ? <><span>{pinnedLabel}</span><span className={cn(META, "ml-2 font-normal")}>Accounts unavailable</span></> : (
+                managed && unavailable ? "Accounts unavailable" : (selected?.displayName ?? AGENT_LABELS[agent])
+              )}
             </span>
             {managed && loading ? (
               <span aria-label="Loading accounts" role="status">
@@ -149,7 +146,9 @@ export function AuthAccountSelect({
           role="menu"
         >
           {unavailable ? (
-            <div className={cn(META, "px-3 py-1.5")} role="status">Accounts unavailable</div>
+            <div className={cn(META, "px-3 py-1.5")} role="status">
+              Accounts unavailable{unavailablePin ? ". Your account stays pinned." : null}
+            </div>
           ) : null}
           {loading ? (
             <div aria-label="Loading accounts" className="px-3 py-1.5" role="status">
@@ -158,7 +157,7 @@ export function AuthAccountSelect({
           ) : null}
           {AGENT_OPTIONS.map((option) => {
             const label = AGENT_LABELS[option];
-            const { identified, automatic } = accountChoices(accounts, option);
+            const { identified, automatic } = accountChoices(availableAccounts, option);
             const isSelected = option === agent && accountId === null;
             if (!isAuthProvider(option)) {
               return (

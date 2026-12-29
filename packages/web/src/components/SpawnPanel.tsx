@@ -34,7 +34,11 @@ export function trapSpawnTab(event: KeyboardEvent, container: HTMLElement) {
   const first = focusable[0];
   const last = focusable.at(-1);
   const active = document.activeElement;
-  if (!first || !last) return;
+  if (!first || !last) {
+    event.preventDefault();
+    if (active !== container) container.focus({ preventScroll: true });
+    return;
+  }
   const boundary = event.shiftKey ? first : last;
   if (active === boundary || !container.contains(active)) {
     event.preventDefault();

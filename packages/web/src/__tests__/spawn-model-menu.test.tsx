@@ -1,10 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SpawnModalMode } from "@/components/SpawnModal";
 import { SpawnModelMenu } from "@/components/SpawnModelMenu";
 import type { AgentName } from "@/lib/agents";
+import { AUTH_ACCOUNTS_QUERY_KEY } from "@/lib/auth-accounts";
 import type { ReasoningIntent } from "@/lib/reasoning-effort";
 import type { AgentModelsResponse, AuthAccountSummary, AuthAccountsResponse } from "@/lib/types";
 
@@ -129,6 +130,7 @@ function renderMenu({
   }
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(<QueryClientProvider client={client}><Composer /></QueryClientProvider>);
+  return client;
 }
 
 function openModelMenu() {
@@ -224,7 +226,7 @@ describe("SpawnModelMenu", () => {
     expect(screen.getByLabelText("Selected account")).toHaveTextContent("Auto");
   });
 
-  it("clears an account pin after account discovery fails and leaves model validity independent", async () => {
+  it("preserves a pin when discovery has no cached account list and leaves model validity independent", async () => {
     let fail: ((result: Response) => void) | undefined;
     const accounts = new Promise<Response>((resolve) => { fail = resolve; });
     mockCatalog({ accounts });
@@ -233,8 +235,35 @@ describe("SpawnModelMenu", () => {
     expect(menu.getByRole("status", { name: "Loading accounts" })).toBeInTheDocument();
     fail?.(Response.json({ error: "down" }, { status: 502 }));
     expect(await menu.findByText("Accounts unavailable")).toBeInTheDocument();
-    expect(screen.getByLabelText("Selected account")).toHaveTextContent("Auto");
+    expect(menu.getByText("Pinned account")).toBeInTheDocument();
+    expect(screen.getByLabelText("Selected account")).toHaveTextContent("work");
     expect(screen.getByRole("button", { name: "Spawn" })).toBeEnabled();
+  });
+
+  it("keeps an explicitly chosen account through a failed refresh until the user selects Default", async () => {
+    const fetch = mockCatalog();
+    const client = renderMenu();
+    const menu = openModelMenu();
+    expect(await menu.findByText("home@example.test")).toBeInTheDocument();
+    expandAccounts(menu);
+    fireEvent.click(menu.getByRole("menuitemradio", { name: /work@example.test/ }));
+    expect(screen.getByLabelText("Selected account")).toHaveTextContent("work");
+
+    fetch.mockImplementationOnce(async () => Response.json({ error: "down" }, { status: 502 }));
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: AUTH_ACCOUNTS_QUERY_KEY });
+    });
+    expect(await menu.findByText("Accounts unavailable")).toBeVisible();
+    expect(menu.getByText("work@example.test")).toBeVisible();
+    expect(screen.getByLabelText("Selected account")).toHaveTextContent("work");
+    expect(screen.getByRole("button", { name: "Spawn" })).toBeEnabled();
+
+    expandAccounts(menu);
+    const automatic = menu.getByRole("menuitemradio", { name: "Claude Default" });
+    expect(automatic).not.toBeChecked();
+    expect(menu.queryByRole("menuitemradio", { name: /home@example.test/ })).not.toBeInTheDocument();
+    fireEvent.click(automatic);
+    expect(screen.getByLabelText("Selected account")).toHaveTextContent("Auto");
   });
 
   it("keeps a valid carried Respawn model without offering account pins", async () => {

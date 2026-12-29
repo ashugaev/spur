@@ -51,10 +51,12 @@ import { errorMessage, readResponsePayload, responseErrorMessage } from "@/lib/j
 import { JiraIcon, isReviewLinkLabel, usePrReadyUrls } from "@/lib/link-icons";
 import { matchesSessionSearch } from "@/lib/session-search";
 import {
+  findLastUsedModel,
   mergeDashboardRows,
   readDashboardResource,
   readDashboardSession,
   readDashboardSessions,
+  readLastUsedModel,
 } from "@/lib/dashboard-sessions";
 import { nextPollDelayMs } from "@/lib/poller";
 import { buildSessionPath, getTerminalQuerySessionId, withTerminalQuery } from "@/lib/project-routes";
@@ -2020,21 +2022,45 @@ export function Dashboard() {
     spawnTrackerUrl !== null && (!projectsKnown || !isValidSpawnProject(spawnProjectId));
   const spawnTakeProjectBound = spawnTrackerUrl !== null && spawnProjectId.trim().length > 0;
   const spawnTargetProjectId = spawnTakeNeedsProject ? "" : spawnProjectId.trim();
-  const lastUsedSpawnModel = useMemo(() => {
-    if (!spawnOpen) return undefined;
-    let latest: DashboardSession | undefined;
-    for (const session of allSessions) {
-      if (
-        session.projectId === spawnTargetProjectId &&
-        session.agent === spawnAgent &&
-        session.model &&
-        (!latest || session.createdAt > latest.createdAt)
-      ) {
-        latest = session;
-      }
-    }
-    return latest?.model;
-  }, [allSessions, spawnOpen, spawnTargetProjectId, spawnAgent]);
+  const completeSpawnModelHistory =
+    spawnOpen &&
+    !isPlaceholderData &&
+    !searchForRead &&
+    (!projectId || projectId === spawnTargetProjectId) &&
+    data?.completeHistory
+      ? data.sessions
+      : null;
+  const spawnModelHistoryProject = spawnOpen && completeSpawnModelHistory === null
+    ? spawnTargetProjectId
+    : "";
+  const spawnModelHistory = useQuery({
+    queryKey: ["spawn-last-used-model", spawnModelHistoryProject, spawnAgent],
+    enabled: Boolean(spawnModelHistoryProject),
+    queryFn: ({ signal }) => readLastUsedModel(
+      spawnModelHistoryProject,
+      spawnAgent,
+      AbortSignal.any([signal, AbortSignal.timeout(8_000)]),
+    ),
+    gcTime: 0,
+    networkMode: "always",
+    refetchOnReconnect: false,
+    refetchOnWindowFocus: false,
+    retry: false,
+    staleTime: 0,
+  });
+  const boardLastUsedSpawnModel = useMemo(
+    () => completeSpawnModelHistory
+      ? findLastUsedModel(completeSpawnModelHistory, spawnTargetProjectId, spawnAgent)
+      : undefined,
+    [completeSpawnModelHistory, spawnTargetProjectId, spawnAgent],
+  );
+  const lastUsedSpawnModel = completeSpawnModelHistory
+    ? boardLastUsedSpawnModel
+    : spawnModelHistory.isSuccess && !spawnModelHistory.isFetching
+      ? (spawnModelHistory.data ?? undefined)
+      : undefined;
+  const spawnModelHistoryPending =
+    !spawnModelExplicit && Boolean(spawnModelHistoryProject) && spawnModelHistory.isFetching;
   const spawnProjectPlaceholder = spawnTakeNeedsProject
     ? spawnTakeProjectBound
       ? `${spawnProjectId} (${projectsKnown ? "unavailable" : "checking"})`
@@ -2087,15 +2113,19 @@ export function Dashboard() {
     setSpawnPrompt(draft?.prompt ?? "");
     setSpawnAgent(agent);
     setSpawnAuthAccountId(null);
-    const automaticModelProjectId = draft?.automaticModelProjectId;
-    const draftModel =
-      automaticModelProjectId && automaticModelProjectId !== nextProjectId
-        ? null
-        : (draft?.model ?? null);
+    const draftModel = draft?.automaticModelProjectId ? null : (draft?.model ?? null);
     setSpawnModel(draftModel);
-    setSpawnModelExplicit(Boolean(draftModel && !automaticModelProjectId));
-    updateSpawnModelResolution(false, null);
+    setSpawnModelExplicit(draftModel !== null);
+    if (
+      !spawnOpen ||
+      nextProjectId !== spawnProjectId ||
+      agent !== spawnAgent ||
+      draftModel !== spawnModel
+    ) {
+      updateSpawnModelResolution(false, null);
+    }
     setDismissedSpawnModelError(null);
+    setDismissedSpawnDefaultsError(null);
     setSpawnReasoningIntent(draft?.reasoningIntent ?? initialReasoningIntent(false));
     setSpawnSessionMode(draft?.sessionMode ?? null);
     setSpawnBranch(agent === "claude" && !draft?.branchIsExplicit ? "" : (draft?.branch ?? ""));
@@ -2127,6 +2157,7 @@ export function Dashboard() {
     setSpawnPreflightStatus("idle");
     resetSpawnBranchStatus();
     resetSpawnAttachments();
+    setSpawnQuotaError(null);
   };
 
   useEffect(() => {
@@ -2189,7 +2220,15 @@ export function Dashboard() {
   function clearSpawnPrompt() {
     if (spawningRef.current) return;
     setSpawnPrompt("");
-    setSpawnDraftRestored(false);
+  }
+
+  function clearRestoredSpawnDraft() {
+    if (spawningRef.current) return;
+    const project =
+      spawnPinnedProjectId ??
+      (isValidSpawnProject(spawnProjectId) ? spawnProjectId : resolvePreferredSpawnProjectId());
+    applySpawnDraft(project, null);
+    clearSpawnDraft();
   }
 
   function clearSpawnQuotaRefusal() {
@@ -2285,10 +2324,7 @@ export function Dashboard() {
     return {
       prompt: spawnPrompt,
       agent: spawnAgent,
-      model: spawnModel,
-      ...(!spawnModelExplicit && spawnModel && spawnProjectId
-        ? { automaticModelProjectId: spawnProjectId }
-        : {}),
+      model: spawnModelExplicit ? spawnModel : null,
       reasoningIntent:
         spawnReasoningIntent.kind === "explicit" ? spawnReasoningIntent : { kind: "default-new" },
       branch: spawnBranch,
@@ -2589,22 +2625,22 @@ export function Dashboard() {
     check?.projectId === spawnTargetProjectId && check.branch === normalizedBranchPreview
       ? check.status
       : null;
-  const hasBranchConflict = (status: BranchExistsResponse | null) => {
-    const checkedOutAt = status?.checkedOutAt?.replace(/\/+$/, "");
-    if (!checkedOutAt) return false;
-    const projectPath = selectedSpawnProject?.path.replace(/\/+$/, "");
-    if (spawnWorkspaceMode === "worktree") return true;
-    return Boolean(
-      projectPath &&
-      projectPath !== checkedOutAt &&
-      !projectPath.startsWith(`${checkedOutAt}/`),
-    );
-  };
+  const hasBranchConflict = (status: BranchExistsResponse | null) =>
+    spawnWorkspaceMode === "worktree" && Boolean(status?.checkedOutAt);
   const branchExists = currentBranchStatus(spawnBranchStatus);
   const spawnBranchConflict = hasBranchConflict(branchExists);
+  // Git can report a canonical checkout path when the configured project path is a symlink.
+  const branchCheckoutPath = branchExists?.checkedOutAt?.replace(/\/+$/, "");
+  const spawnProjectPath = selectedSpawnProject?.path.replace(/\/+$/, "");
+  const showSharedCheckoutAdvisory =
+    spawnWorkspaceMode === "shared" &&
+    branchCheckoutPath !== undefined &&
+    spawnProjectPath !== branchCheckoutPath &&
+    !spawnProjectPath?.startsWith(`${branchCheckoutPath}/`);
   const spawnBlocked =
     !spawnTargetProjectId ||
     !spawnModelResolved ||
+    spawnModelHistoryPending ||
     spawnWorkspaceModeUnresolved ||
     spawnBranchConflict ||
     Boolean(spawnTakeSessionId);
@@ -3852,8 +3888,8 @@ export function Dashboard() {
               }}
               mode={{
                 kind: "spawn",
-                draftRestored: spawnDraftRestored,
-                branchConflict: spawnBranchConflict,
+                onClearDraft: spawnDraftRestored ? clearRestoredSpawnDraft : undefined,
+                branchConflict: !spawnTakeSessionId && spawnBranchConflict,
                 trackerUrl: spawnTrackerUrl,
                 trackerLabel: spawnTrackerLabel,
                 onLeaveTake: spawnTrackerUrl ? clearRestoredTake : undefined,
@@ -3882,7 +3918,9 @@ export function Dashboard() {
                     setSpawnModelExplicit(true);
                     setSpawnModel(next);
                   },
-                  spawnDefaults,
+                  spawnDefaults: spawnModelHistoryPending && !spawnDefaults.loading
+                    ? { ...spawnDefaults, loading: true }
+                    : spawnDefaults,
                   carry: null,
                   lastUsedModel: lastUsedSpawnModel,
                   onResolvedChange: updateSpawnModelResolution,
@@ -3970,6 +4008,12 @@ export function Dashboard() {
                     {normalizedBranchPreview && normalizedBranchPreview !== spawnBranch ? (
                       <p className="text-[var(--color-text-tertiary)]">
                         will create {normalizedBranchPreview}
+                      </p>
+                    ) : null}
+                    {showSharedCheckoutAdvisory ? (
+                      <p className="text-[var(--color-status-attention)]">
+                        This branch is already checked out. Shared can only use the project’s current
+                        branch.
                       </p>
                     ) : null}
                     {branchExists && branchExists.exists && !branchExists.checkedOutAt ? (

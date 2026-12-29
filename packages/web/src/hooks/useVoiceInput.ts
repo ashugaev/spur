@@ -49,6 +49,7 @@ interface InlineTake {
   capture?: ReturnType<typeof captureInlineAudio>;
   session?: RealtimeSession;
   completion?: Promise<boolean>;
+  startupTimer?: number;
   realtime: boolean;
 }
 
@@ -70,6 +71,7 @@ const MICROPHONE_NOT_FOUND_ERROR = "No microphone was found. Connect a microphon
 const MICROPHONE_UNSUPPORTED_ERROR = "Voice recording is not supported in this browser";
 const RETAINED_TAKE_ERROR = "Voice recording needs attention. Retry or discard the recording.";
 const NO_SPEECH_ERROR = "No speech detected. Retry or discard the recording.";
+const REALTIME_STARTUP_TIMEOUT_MS = 15_000;
 const TRANSCRIBE_MAX_ATTEMPTS = 3;
 const TRANSCRIBE_REQUEST_TIMEOUT_MS = 45_000;
 const TRANSCRIBE_RETRYABLE_STATUS_CODES = new Set([408, 425, 429, 500, 502, 503, 504]);
@@ -314,6 +316,7 @@ function captureInlineAudio(stream: MediaStream, onError: (error: Error) => void
 
 function stopInlineTake(take: InlineTake | null) {
   if (!take) return;
+  window.clearTimeout(take.startupTimer);
   take.controller.abort();
   void take.capture?.stop();
   if (take.capture) take.capture.close();
@@ -756,6 +759,14 @@ export function useVoiceInput(options: {
     clearInlinePreview();
     setVoiceError(null);
     setVoiceBusy("starting");
+    const failStartup = (message: string) => {
+      if (inlineTakeRef.current !== take) return;
+      inlineTakeRef.current = null;
+      stopInlineTake(take);
+      clearInlinePreview();
+      setVoiceError(message);
+      setVoiceBusy(null);
+    };
     const handleError = (error: Error) => void settleInlineTake(take, error);
     void (async () => {
       try {
@@ -767,6 +778,10 @@ export function useVoiceInput(options: {
         take.stream = stream;
         take.capture = captureInlineAudio(stream, handleError);
         if (take.realtime) {
+          take.startupTimer = window.setTimeout(
+            () => failStartup("Realtime recording took too long to start. Try again."),
+            REALTIME_STARTUP_TIMEOUT_MS,
+          );
           const token = await fetchRealtimeToken(signal);
           signal.throwIfAborted();
           const session = await startRealtimeTranscription({
@@ -793,6 +808,8 @@ export function useVoiceInput(options: {
           }
           take.session = session;
           await session.ready;
+          window.clearTimeout(take.startupTimer);
+          take.startupTimer = undefined;
         }
         if (!signal.aborted && !take.completion) {
           setRecording(true);
@@ -804,10 +821,7 @@ export function useVoiceInput(options: {
         if (take.capture) {
           await settleInlineTake(take, new Error(message));
         } else {
-          inlineTakeRef.current = null;
-          stopInlineTake(take);
-          setVoiceError(message);
-          setVoiceBusy(null);
+          failStartup(message);
         }
       }
     })();

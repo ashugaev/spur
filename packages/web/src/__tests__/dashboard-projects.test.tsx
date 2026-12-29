@@ -741,6 +741,80 @@ describe("Dashboard project create/delete", () => {
     expect(picker.getAllByText("1 running")).toHaveLength(2);
   });
 
+  it("waits for unfiltered project history and replaces an automatic model from a blank draft", async () => {
+    writeSpawnDraft({
+      prompt: "",
+      agent: "claude",
+      model: "older-model",
+      automaticModelProjectId: "api",
+      branch: "",
+      branchIsExplicit: false,
+      workspaceMode: "worktree",
+      workspaceModeConfirmedFor: null,
+      defaultBranch: "",
+      planMode: false,
+      selfDestruct: false,
+      selfDestructConditions: "",
+      steps: [],
+      trackerUrl: null,
+      sessionMode: null,
+    });
+    let resolveHistory!: (value: Response) => void;
+    const history = new Promise<Response>((resolve) => { resolveHistory = resolve; });
+    const older = { ...ghostSession(), project: "api", prompt: "Older task", model: "older-model" };
+    const recent = {
+      ...older,
+      id: "recent",
+      model: "recent-model",
+      status: "completed",
+      state: "stopped",
+      createdAt: "2026-04-03T10:00:00.000Z",
+    };
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(typeof input === "string" ? input : input.url, window.location.href);
+      if (url.pathname === "/api/sessions") {
+        if (url.searchParams.get("scope") === "all") return history;
+        return Response.json({
+          lifecycleInstanceId: "test-instance",
+          projects: [{ id: "api", name: "API", configured: true, prefix: "api", path: "/repo/api" }],
+          sessions: [older],
+        });
+      }
+      if (url.pathname === "/api/models") {
+        return Response.json({ models: [
+          { id: "project-default", label: "Project default" },
+          { id: "older-model", label: "Older model" },
+          { id: "recent-model", label: "Recent model" },
+        ] });
+      }
+      if (url.pathname === "/api/projects/api/spawn-defaults") {
+        return Response.json({ model: "project-default", worktree: false });
+      }
+      return Response.json({ available: false });
+    });
+
+    render(<Dashboard />);
+    await screen.findByRole("button", { name: "Open web terminal for ghost-1" });
+    fireEvent.change(screen.getByLabelText("Filter sessions"), { target: { value: "Older task" } });
+    await waitFor(() => expect(fetch).toHaveBeenCalledWith(
+      "/api/sessions?search=older+task", expect.anything(),
+    ));
+    fireEvent.click(screen.getAllByRole("button", { name: "Spawn Session" })[0]);
+    await waitFor(() => expect(fetch).toHaveBeenCalledWith(
+      "/api/sessions?limit=100&project=api&scope=all", expect.anything(),
+    ));
+    expect(spawnSubmit()).toBeDisabled();
+    expect(spawnAgentTrigger()).toHaveTextContent("Loading models");
+
+    resolveHistory(Response.json({
+      lifecycleInstanceId: "test-instance", sessions: [recent, older], nextCursor: null,
+    }));
+    await waitFor(() => {
+      expect(spawnAgentTrigger()).toHaveTextContent("Recent model");
+      expect(spawnSubmit()).toBeEnabled();
+    });
+  });
+
   it("does not fetch spawn-defaults while the Spawn modal stays closed", async () => {
     let spawnDefaultsRequests = 0;
     vi.spyOn(global, "fetch").mockImplementation(async (input) => {

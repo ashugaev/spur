@@ -124,7 +124,7 @@ export type SpawnModalMode =
       trackerLabel?: string;
       takeCanLeave?: boolean;
       onLeaveTake?: () => void;
-      draftRestored?: boolean;
+      onClearDraft?: () => void;
       branchConflict?: boolean;
       branchNotesSlot?: ReactNode;
       branchStatusSlot?: ReactNode;
@@ -642,7 +642,14 @@ export function SpawnModal(props: SpawnModalProps) {
       ? options.steps.items.filter((step) => step.value.trim()).length
       : 0;
   const optionCount = chipCount + followUpCount;
-  const clearRestored = onPromptClear ?? (() => onPromptChange(""));
+  function clearRestoredDraft() {
+    if (submitLocked() || optionVoice.hasRetainedTake) return;
+    voice.cancelRecording();
+    optionVoice.cancelRecording();
+    setPanel(null);
+    spawn?.onClearDraft?.();
+    (promptRef.current ?? closeRef.current)?.focus({ preventScroll: true });
+  }
   const retainedVoice = optionVoice.hasRetainedTake
     ? optionVoice
     : voice.hasRetainedTake
@@ -774,9 +781,7 @@ export function SpawnModal(props: SpawnModalProps) {
                 <TakeChip
                   disabled={locked}
                   label={spawn.trackerLabel}
-                  onLeave={
-                    spawn.takeCanLeave || spawn.draftRestored ? spawn.onLeaveTake : undefined
-                  }
+                  onLeave={spawn.takeCanLeave ? spawn.onLeaveTake : undefined}
                   url={spawn.trackerUrl}
                 />
               ) : undefined
@@ -1050,10 +1055,15 @@ export function SpawnModal(props: SpawnModalProps) {
           </div>
         ) : null}
         {spawn?.branchStatusSlot}
-        {spawn?.draftRestored ? (
+        {spawn?.onClearDraft ? (
           <div className="flex shrink-0 items-center gap-1.5 px-0.5 text-meta text-[var(--color-text-secondary)]">
             Draft restored{" "}
-            <button className={GHOST_CLASS} disabled={locked} onClick={clearRestored} type="button">
+            <button
+              className={GHOST_CLASS}
+              disabled={locked || optionVoice.hasRetainedTake}
+              onClick={clearRestoredDraft}
+              type="button"
+            >
               Clear draft
             </button>
           </div>
