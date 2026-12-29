@@ -1,0 +1,79 @@
+.prompt {
+  field-sizing: content;
+  min-height: min(clamp(120px, 30vh, 360px), 40vh);
+  max-height: 40vh;
+  padding: 10px 12px;
+  line-height: 1.6;
+}
+
+.clearance {
+  padding-right: 36px;
+}
+
+.variantPrompt {
+  min-height: min(72px, 40vh);
+}
+
+.toolbar {
+  gap: 2px;
+  padding: 4px 4px 4px 6px;
+}
+
+.optionChips {
+  display: flex;
+  min-width: 0;
+  gap: 4px;
+  overflow-x: auto;
+}
+
+.history {
+  width: 420px;
+}
+
+.slashWrapper {
+  position: absolute;
+  z-index: 5;
+  inset-inline: 0;
+  top: calc(100% + 6px);
+}
+
+[data-slash-above] > .slashWrapper {
+  top: auto;
+  bottom: calc(100% + 6px);
+}
+
+.slashMenu {
+  max-height: min(320px, var(--spawn-slash-room, 320px));
+}
+
+@media (width < 40rem) {
+  .prompt,
+  .variantPrompt {
+    height: 100%;
+    min-height: 0;
+    max-height: 100%;
+  }
+
+  .clearance {
+    padding-right: 48px;
+  }
+
+  .optionChips {
+    flex: none;
+    gap: 6px;
+    padding: 0 10px 4px;
+  }
+
+  .slashWrapper {
+    position: static;
+    display: flex;
+    max-height: 40%;
+    margin-bottom: 6px;
+  }
+
+  .slashMenu {
+    width: 100%;
+    max-height: 176px;
+    box-shadow: none;
+  }
+}

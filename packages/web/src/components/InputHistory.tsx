@@ -1,11 +1,12 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { FOCUS_RING_CLASS } from "@/design/classes";
 import { useAnchoredMenu } from "@/hooks/useAnchoredMenu";
 import type { InputHistoryEntry } from "@/hooks/useInputHistory";
 import { cn } from "@/lib/cn";
 
-function HistoryIcon() {
+export function HistoryIcon() {
   return (
     <svg
       aria-hidden="true"
@@ -32,6 +33,47 @@ export function formatInputHistoryTimestamp(value: string): string {
   const hours = String(date.getUTCHours()).padStart(2, "0");
   const minutes = String(date.getUTCMinutes()).padStart(2, "0");
   return `${year}-${month}-${day} ${hours}:${minutes} UTC`;
+}
+
+export function InputHistoryEntries({
+  entries,
+  onSelect,
+  compact = false,
+}: {
+  entries: InputHistoryEntry[];
+  onSelect: (value: string) => void;
+  compact?: boolean;
+}) {
+  if (entries.length === 0) {
+    return <div className="px-3 py-3 text-[var(--color-text-secondary)]">No history.</div>;
+  }
+
+  return (
+    <div className={cn("overflow-y-auto", compact ? "max-h-[260px]" : "max-h-80")}>
+      {entries.map((entry) => (
+        <button
+          className={cn(
+            FOCUS_RING_CLASS,
+            "block w-full border-b border-[var(--color-border-subtle)] px-3 py-2 text-left transition hover:bg-[var(--color-hover-overlay)] last:border-b-0",
+            compact && "max-sm:min-h-11",
+          )}
+          key={`${entry.savedAt}:${entry.value}`}
+          onClick={() => onSelect(entry.value)}
+          type="button"
+        >
+          <div className="text-label uppercase tracking-label text-[var(--color-text-tertiary)]">
+            {formatInputHistoryTimestamp(entry.savedAt)}
+          </div>
+          <div className={cn(
+            "break-words text-[var(--color-text-primary)]",
+            compact ? "mt-0.5 line-clamp-2" : "mt-1 whitespace-pre-wrap",
+          )}>
+            {entry.value}
+          </div>
+        </button>
+      ))}
+    </div>
+  );
 }
 
 interface InputHistoryButtonProps {
@@ -107,30 +149,13 @@ export function InputHistoryButton({
           <div className="border-b border-[var(--color-border-default)] px-3 py-2 font-bold uppercase text-[var(--color-text-primary)]">
             History
           </div>
-          {entries.length > 0 ? (
-            <div className="max-h-80 overflow-y-auto">
-              {entries.map((entry) => (
-                <button
-                  className="block w-full border-b border-[var(--color-border-subtle)] px-3 py-2 text-left transition hover:bg-[var(--color-hover-overlay)] last:border-b-0"
-                  key={`${entry.savedAt}:${entry.value}`}
-                  onClick={() => {
-                    onSelect(entry.value);
-                    setOpen(false);
-                  }}
-                  type="button"
-                >
-                  <div className="text-label uppercase tracking-label text-[var(--color-text-tertiary)]">
-                    {formatInputHistoryTimestamp(entry.savedAt)}
-                  </div>
-                  <div className="mt-1 whitespace-pre-wrap break-words text-[var(--color-text-primary)]">
-                    {entry.value}
-                  </div>
-                </button>
-              ))}
-            </div>
-          ) : (
-            <div className="px-3 py-3 text-[var(--color-text-secondary)]">No history.</div>
-          )}
+          <InputHistoryEntries
+            entries={entries}
+            onSelect={(value) => {
+              onSelect(value);
+              setOpen(false);
+            }}
+          />
         </div>
       ) : null}
     </div>

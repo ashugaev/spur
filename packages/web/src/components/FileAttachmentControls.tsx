@@ -1,8 +1,19 @@
 "use client";
 
-import { useRef } from "react";
+import { useRef, type ClipboardEvent, type ReactNode } from "react";
 import { CloseIcon } from "@/components/icons/CloseIcon";
-import { type FileAttachment } from "@/lib/file-attachments";
+import { ICON_BUTTON_CLASS } from "@/design/classes";
+import { filesFromDataTransfer, type FileAttachment } from "@/lib/file-attachments";
+
+export function addPastedFiles(
+  event: ClipboardEvent<HTMLTextAreaElement>,
+  onAddFiles: (files: File[]) => void,
+) {
+  const files = filesFromDataTransfer(event.clipboardData);
+  if (files.length === 0) return;
+  event.preventDefault();
+  onAddFiles(files);
+}
 
 function FolderIcon() {
   return (
@@ -21,11 +32,11 @@ function FolderIcon() {
   );
 }
 
-function FileIcon() {
+export function FileIcon({ className = "size-4" }: { className?: string }) {
   return (
     <svg
       aria-hidden="true"
-      className="h-4 w-4"
+      className={className}
       fill="none"
       stroke="currentColor"
       strokeLinecap="round"
@@ -35,6 +46,23 @@ function FileIcon() {
     >
       <path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z" />
       <path d="M14 3v6h6" />
+    </svg>
+  );
+}
+
+export function PaperclipIcon() {
+  return (
+    <svg
+      aria-hidden="true"
+      className="size-3.5"
+      fill="none"
+      stroke="currentColor"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      strokeWidth="1.5"
+      viewBox="0 0 24 24"
+    >
+      <path d="m16 6-8.414 8.586a2 2 0 0 0 2.829 2.829l8.414-8.586a4 4 0 1 0-5.657-5.657l-8.379 8.551a6 6 0 1 0 8.485 8.485L21 12" />
     </svg>
   );
 }
@@ -116,20 +144,63 @@ export function FileAttachmentPreviewStrip({
   );
 }
 
+export function FileAttachmentChips({
+  attachments,
+  onRemoveAttachment,
+  disabled,
+}: {
+  attachments: FileAttachment[];
+  onRemoveAttachment: (index: number) => void;
+  disabled: boolean;
+}) {
+  return attachments.map(({ file }, index) => (
+    <div
+      className="inline-flex max-w-full items-center gap-2 border border-[var(--color-border-default)] bg-[var(--color-bg-surface)] py-1 pl-2 pr-1 text-meta text-[var(--color-text-secondary)]"
+      key={`${file.name}-${index}`}
+    >
+      <FileIcon className="size-3 shrink-0" />
+      <span className="truncate" title={file.name}>{file.name}</span>
+      <span className="shrink-0 text-[var(--color-text-tertiary)]">{formatFileSize(file.size)}</span>
+      <button
+        aria-label={`Remove ${file.name}`}
+        className={`${ICON_BUTTON_CLASS} relative size-4 border-transparent pointer-coarse:after:absolute pointer-coarse:after:-inset-1 sm:pointer-coarse:size-8 max-sm:size-9 max-sm:after:absolute max-sm:after:-inset-1`}
+        disabled={disabled}
+        onClick={() => onRemoveAttachment(index)}
+        type="button"
+      >
+        <CloseIcon />
+      </button>
+    </div>
+  ));
+}
+
 export function FilePickerButton({
   className = COMPOSER_TOOL_BUTTON_CLASS,
   onAddFiles,
+  label = "Attach file",
+  children = <FolderIcon />,
+  accept,
+  capture,
+  disabled,
 }: {
   className?: string;
   onAddFiles: (files: FileList | File[] | null) => void;
+  label?: string;
+  children?: ReactNode;
+  accept?: string;
+  capture?: "environment";
+  disabled?: boolean;
 }) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   return (
     <>
       <input
+        accept={accept}
+        capture={capture}
         className="hidden"
-        multiple
+        disabled={disabled}
+        multiple={!capture}
         onChange={(event) => {
           onAddFiles(event.target.files);
           event.target.value = "";
@@ -138,12 +209,13 @@ export function FilePickerButton({
         type="file"
       />
       <button
-        aria-label="Attach file"
+        aria-label={label}
         className={className}
+        disabled={disabled}
         onClick={() => fileInputRef.current?.click()}
         type="button"
       >
-        <FolderIcon />
+        {children}
       </button>
     </>
   );
