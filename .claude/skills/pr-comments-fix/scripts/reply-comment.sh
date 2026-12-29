@@ -7,7 +7,11 @@ if [[ $# -lt 5 || $# -gt 6 || (${6:-} != "" && ${6:-} != --discussion) ]]; then
 fi
 dir=$(dirname "$0")
 root="$1"
-context=$(bash "$dir/fetch-comments.sh" --reply "$root" "$2" "$3" "$4")
+mode=--reply
+if [[ ${6:-} == --discussion ]]; then
+    mode=--discussion
+fi
+context=$(bash "$dir/fetch-comments.sh" "$mode" "$root" "$2" "$3" "$4")
 endpoint=$(jq -er '"repos/\(.repository)/pulls/\(.pr)/comments"' <<< "$context")
 thread=$(jq -er '.thread' <<< "$context")
 if ! receipt=$(gh api "$endpoint/$root/replies" -f body="$5"); then
@@ -25,7 +29,7 @@ IFS=$'\t' read -r new_id worker <<< "$reply"
 printf 'reply_id: %s\nworker: %s\n' "$new_id" "$worker"
 
 resolve_status=0
-if [[ ${6:-} != --discussion ]] && jq -e '.resolveOnReply' <<< "$context" >/dev/null; then
+if jq -e '.resolveOnReply' <<< "$context" >/dev/null; then
     bash "$dir/resolve-thread.sh" "$thread" "$new_id" "$3" "$4" "$worker" || resolve_status=$?
 fi
 if [ -n "${SPUR_PROJECT:-}" ]; then

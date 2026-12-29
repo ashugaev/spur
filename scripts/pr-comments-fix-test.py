@@ -77,10 +77,10 @@ exit "$SEEN_EXIT"
         spur.chmod(0o700)
 
     def invoke(self, pages, script="verify-replies", *args, resolved_id="T1",
-               after_reply=None, readback=True, reply_root=1, seen_exit=None):
+               after_reply=None, after_resolution=None, readback=True, reply_root=1, seen_exit=None):
         self.writes.unlink(missing_ok=True)
         replied = pages if after_reply is None else after_reply
-        observed = json.loads(json.dumps(replied))
+        observed = json.loads(json.dumps(replied if after_resolution is None else after_resolution))
         for item in observed:
             for thread in item["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"]:
                 if thread["id"] == resolved_id and readback:
@@ -149,6 +149,34 @@ exit "$SEEN_EXIT"
                              "Question about reproduction.", "--discussion")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.writes.read_text().splitlines(), ["reply"])
+
+    def test_merged_pr_accepts_only_a_revision_checked_discussion_reply(self):
+        args = ("reply-comment", "1", "1", HEAD, BASE, "Follow-up issue filed.")
+        merged = [page(HUMAN, state="MERGED")]
+        self.assertNotEqual(self.invoke(merged, *args).returncode, 0)
+        self.assertFalse(self.writes.exists())
+        result = self.invoke(merged, *args, "--discussion")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.writes.read_text().splitlines(), ["reply"])
+        for changed in (
+            page(HUMAN, state="MERGED", head="c" * 40),
+            page(HUMAN, state="MERGED", base="d" * 40),
+            page(HUMAN, FIX, state="MERGED"),
+        ):
+            self.assertNotEqual(self.invoke([changed], *args, "--discussion").returncode, 0)
+            self.assertFalse(self.writes.exists())
+
+    def test_resolution_readback_rejects_intervening_objection_on_closed_thread(self):
+        result = self.invoke(
+            [page(HUMAN)], "reply-comment", "1", "1", HEAD, BASE, "Fixed.",
+            after_reply=[page(HUMAN, DELEGATED)],
+            after_resolution=[page(HUMAN, DELEGATED, comment(4, "human", "Still broken."))],
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("latest comment changed", result.stderr)
+        self.assertIn("Resolution readback failed", result.stderr)
+        self.assertNotIn("resolved: T1", result.stdout)
+        self.assertEqual(self.writes.read_text().splitlines(), ["reply", "mutation"])
 
     def test_seen_record_failure_does_not_change_the_github_result(self):
         args = ("reply-comment", "1", "1", HEAD, BASE, "Fixed.")

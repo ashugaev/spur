@@ -69,13 +69,16 @@ mode = args[0] if args else "--list"
 if (
     (mode == "--list" and args)
     or (mode == "--verify" and len(args) not in (1, 2))
-    or (mode == "--reply" and len(args) != 5)
+    or (mode in ("--reply", "--discussion") and len(args) != 5)
     or (mode == "--resolve" and len(args) not in (5, 6))
-    or mode not in ("--list", "--verify", "--reply", "--resolve")
+    or mode not in ("--list", "--verify", "--reply", "--discussion", "--resolve")
 ):
-    fail("expected --verify [WORKER] or --reply ROOT LAST HEAD BASE or --resolve THREAD LAST HEAD BASE [WORKER]")
-if mode in ("--reply", "--resolve") and (*args[3:5], "OPEN") != revision:
-    fail("PR head, base or open state changed")
+    fail("expected --verify [WORKER], --reply/--discussion ROOT LAST HEAD BASE "
+         "or --resolve THREAD LAST HEAD BASE [WORKER]")
+if mode in ("--reply", "--discussion", "--resolve") and tuple(args[3:5]) != revision[:2]:
+    fail("PR head or base changed")
+if mode in ("--reply", "--resolve") and revision[2] != "OPEN":
+    fail("PR is no longer open")
 
 worker = args[-1] if (mode == "--verify" and len(args) == 2) or len(args) == 6 else None
 workers = {actor.lower() for actor in (login(pr), worker) if actor}
@@ -98,25 +101,25 @@ for thread_id, thread in threads.items():
 
     bot = (first.get("author") or {}).get("__typename") == "Bot"
     must_resolve = spur or (bot and "Written by Spur ·" not in first["body"])
-    if mode == "--reply":
+    if mode in ("--reply", "--discussion"):
         if str(first["databaseId"]) != args[1]:
             continue
         if resolved or str(nodes[-1]["databaseId"]) != args[2]:
             fail("thread resolved or latest comment changed")
         print(json.dumps({
             "repository": repo, "pr": pr["number"], "thread": thread_id,
-            "resolveOnReply": must_resolve,
+            "resolveOnReply": mode == "--reply" and must_resolve,
         }))
         sys.exit(0)
 
     if mode == "--resolve":
         if thread_id != args[1]:
             continue
+        if str(nodes[-1]["databaseId"]) != args[2]:
+            fail("latest comment changed")
         if resolved:
             print("resolved")
             sys.exit(0)
-        if str(nodes[-1]["databaseId"]) != args[2]:
-            fail("latest comment changed")
         if not must_resolve or (spur and not worker_answered_open(nodes, workers, revision[0])):
             fail("thread requires an addressed worker reply")
         if len(nodes) < 2:
@@ -129,7 +132,7 @@ for thread_id, thread in threads.items():
         reason = "NO REPLY" if not replied else "NOT RESOLVED"
         issues.append(f"[{reason}] comment_id={first['databaseId']} thread={thread_id}")
 
-if mode in ("--reply", "--resolve"):
+if mode in ("--reply", "--discussion", "--resolve"):
     fail("thread absent from current PR")
 
 if mode == "--verify":

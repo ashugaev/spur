@@ -32,7 +32,8 @@ WORKFLOW
   4  Re-read thread and current head. Verify disposition against code and latest objections.
      bash .claude/skills/pr-comments-fix/scripts/reply-comment.sh ROOT LAST HEAD BASE "ANSWER_WITH_FOOTER"
      Reply, resolve and verify in one command on addressed findings. On ashugaev/spur include human and Spur threads.
-     Use --discussion for open questions or unresolved findings. Elsewhere only non-Spur bot threads auto-close.
+     Use --discussion for open questions, unresolved findings or merged PR follow-ups.
+     Elsewhere only non-Spur bot threads auto-close.
      Reuse existing replies and handle "Verified in" updates without another reply:
      bash .claude/skills/pr-comments-fix/scripts/resolve-thread.sh THREAD LAST HEAD BASE
      Use WORKER from an authenticated reply receipt for delegated replies.
