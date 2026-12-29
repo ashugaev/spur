@@ -131,6 +131,9 @@ const DEFAULT_TRIGGER_LOGGER: TriggerLogger = {
 // busy pane, queue behind another send's withPaneWriteLock (session-service.ts),
 // so worst case elapsed time is unbounded, not just the backoff sum.
 const DELIVERY_RETRY_BASE_MS = 10_000;
+// Verdict attempts after which an owner-denied lane verdict is dropped even when
+// the owner is back, so the rest of its batch goes on ungated.
+const LANE_VERDICT_WHOLE_RETRIES = 1;
 // A person is waiting on an interactive batch (Telegram): it waits for the
 // agent to be idle this long, not the 30s review window. Two seconds still
 // merges a message split into several by the client.
@@ -1005,14 +1008,13 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
     batch: PendingBatch,
     target: SendBatch,
     session: Parameters<typeof allowsPrAlertBatch>[1],
+    retryLeft = true,
   ): boolean => {
     const serialized = target.serialize();
-    if (
-      !isOwnerGatedBatch(batch.eventName, serialized) ||
-      isPrAlertEvent(batch.eventName) ||
-      allowsPrAlertBatch(deps.config.dataDir, session, serialized)
-    )
+    if (!isOwnerGatedBatch(batch.eventName, serialized) || isPrAlertEvent(batch.eventName))
       return false;
+    const owned = allowsPrAlertBatch(deps.config.dataDir, session, serialized);
+    if (owned && retryLeft) return false;
     target.filterItems((item) => !isLaneVerdictKey(item.key));
     logTriggerEvent(deps.config.dataDir, "trigger.send.dropped", {
       level: "warn",
@@ -1020,8 +1022,10 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       projectId: batch.projectId,
       sourceId: batch.sourceId,
       triggerId: batch.triggerId,
-      message: "Dropped lane verdict after its PR owner or PR binding changed",
-      details: { reason: "lane_verdict_owner_changed" },
+      message: owned
+        ? "Dropped lane verdict after its PR owner changed again during delivery"
+        : "Dropped lane verdict after its PR owner or PR binding changed",
+      details: { reason: owned ? "lane_verdict_retry_exhausted" : "lane_verdict_owner_changed" },
     });
     return true;
   };
@@ -1313,15 +1317,11 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       const ownerGated = isOwnerGatedBatch(batch.eventName, submission.serialize());
       const laneVerdictBatch = ownerGated && !isPrAlertEvent(batch.eventName);
       const recipient = () => readSession(deps.config.dataDir, submission.sessionId) ?? session;
-      const isRecipient = (target: SendBatch): boolean => {
-        const current = recipient();
-        return (
-          isSendTriggerAllowed(current, batch.triggerId) &&
-          allowsPrAlertBatch(deps.config.dataDir, current, target.serialize())
-        );
-      };
       const allowDelivery = () => {
-        const allowed = isRecipient(submission);
+        const current = recipient();
+        const allowed =
+          isSendTriggerAllowed(current, batch.triggerId) &&
+          allowsPrAlertBatch(deps.config.dataDir, current, submission.serialize());
         if (!allowed) denied = true;
         return allowed;
       };
@@ -1365,14 +1365,36 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
                   claimedRevision = latest.revision ?? 0;
                   refundSubmitted();
                   persistResult();
-                } else if (laneVerdictBatch && isRecipient(batch.batch)) {
-                  // Recipient again: retry whole. No refund, so the attempt budget bounds
-                  // ownership flapping.
-                  persistResult();
-                } else if (
-                  stripForeignLaneVerdicts(batch, batch.batch, recipient()) &&
-                  !batch.batch.isEmpty()
+                  return { status: "suppressed" };
+                }
+                const current = recipient();
+                // Persisted verdict attempts bound whole-batch retries across restarts.
+                const verdicts = new Set(
+                  batch.batch
+                    .retryItems()
+                    .filter((item) => isLaneVerdictKey(item.key))
+                    .map((item) => item.itemKey),
+                );
+                const wholeRetryLeft = batch.retryAccounting.every(
+                  (entry) =>
+                    !verdicts.has(entry.itemKey) ||
+                    entry.deliveryAttempts <= LANE_VERDICT_WHOLE_RETRIES,
+                );
+                const stripped = stripForeignLaneVerdicts(
+                  batch,
+                  batch.batch,
+                  current,
+                  wholeRetryLeft,
+                );
+                if (
+                  !stripped &&
+                  laneVerdictBatch &&
+                  isSendTriggerAllowed(current, batch.triggerId)
                 ) {
+                  // Recipient again: retry whole, charged.
+                  persistResult();
+                } else if (stripped && !batch.batch.isEmpty()) {
+                  // Rest goes on ungated, refunded.
                   refundSubmitted();
                   persistResult();
                 } else if (

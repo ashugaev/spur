@@ -1254,7 +1254,6 @@ describe("startConfiguredTriggers", () => {
       const { startConfiguredTriggers } = await loadTriggersModule();
       const { writeSession } = await import("../../src/metadata.js");
       const { writeWorkspaceState } = await import("../../src/workspace-store.js");
-      const { DELIVERY_MAX_ATTEMPTS } = await import("../../src/types.js");
       const dataDir = mkdtempSync(join(tmpdir(), "spur-verdict-flap-"));
       const owner: SessionRecord = {
         id: "api-1",
@@ -1331,15 +1330,22 @@ describe("startConfiguredTriggers", () => {
         const event = githubEvent();
         bus.emit({ ...event, data: { ...event.data, signals } });
         for (let window = 0; window < 100; window += 1) await advanceSendWindow();
-        expect(messages).toHaveLength(flap === "keeps flapping" ? DELIVERY_MAX_ATTEMPTS : 2);
-        for (const message of messages) {
+        const flapping = flap === "keeps flapping";
+        expect(messages).toHaveLength(flapping ? 3 : 2);
+        for (const [index, message] of messages.entries()) {
           expect(message).toContain("Human feedback here.");
-          expect(message).toContain("Lane verdict here.");
+          if (index < 2) expect(message).toContain("Lane verdict here.");
+          else expect(message).not.toContain("Lane verdict here.");
         }
         const delivered = logSpurEventMock.mock.calls.filter(
           ([, entry]) => entry.event === "trigger.send.delivered",
         );
-        expect(delivered).toHaveLength(flap === "keeps flapping" ? 0 : 1);
+        expect(delivered).toHaveLength(1);
+        expect(
+          logSpurEventMock.mock.calls.filter(
+            ([, entry]) => entry.details?.reason === "lane_verdict_retry_exhausted",
+          ),
+        ).toHaveLength(flapping ? 1 : 0);
         expect(readPendingSendBatchesMock().size).toBe(0);
       } finally {
         await controller.stop();
