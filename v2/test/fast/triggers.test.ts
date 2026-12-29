@@ -1319,7 +1319,7 @@ describe("startConfiguredTriggers", () => {
             late.push(arrival);
             bus.emit({ ...event, data: { ...event.data, signals: [arrival] } });
           }
-          // Fresh verdict merges while the first one hits its cap: it gets its own retry.
+          // Fresh verdict merges during a denial: it keeps its own budget.
           if (secondVerdict && messages.length === 2) {
             const arrival: ReviewSignal = {
               key: "lane-verdict:9",
@@ -1382,14 +1382,14 @@ describe("startConfiguredTriggers", () => {
       for (let window = 0; window < 100; window += 1) await advanceSendWindow();
       const count = (list: string[], text: string) =>
         list.filter((message) => message.includes(text)).length;
-      // Verdict cap: one whole retry, merged arrivals or not.
-      expect(count(messages, "Lane verdict here.")).toBe(2);
+      // Verdict spends its own budget, merged arrivals or not, then drops alone.
+      expect(count(messages, "Lane verdict here.")).toBe(flapping ? DELIVERY_MAX_ATTEMPTS : 2);
       expect(count(accepted, "Lane verdict here.")).toBe(flapping ? 0 : 1);
       // Comments: delivered once each; 7 real failures do not cost the 8th.
       for (const text of ["Human feedback here.", ...late.map((signal) => signal.text)])
         expect(count(accepted, text)).toBe(1);
-      if (merging) expect(late).toHaveLength(2);
-      if (secondVerdict) expect(count(messages, "Second verdict here.")).toBe(1);
+      if (merging) expect(late).toHaveLength(DELIVERY_MAX_ATTEMPTS);
+      if (secondVerdict) expect(late).toHaveLength(1);
       if (flap === "rolls back once") expect(accepted).toEqual([messages[1]]);
       expect(
         logSpurEventMock.mock.calls.filter(([, entry]) => entry.event === "trigger.send.delivered"),

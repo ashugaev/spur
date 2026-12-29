@@ -131,9 +131,6 @@ const DEFAULT_TRIGGER_LOGGER: TriggerLogger = {
 // busy pane, queue behind another send's withPaneWriteLock (session-service.ts),
 // so worst case elapsed time is unbounded, not just the backoff sum.
 const DELIVERY_RETRY_BASE_MS = 10_000;
-// Verdict attempts after which an owner-denied lane verdict is dropped even when
-// the owner is back, so the rest of its batch goes on ungated.
-const LANE_VERDICT_WHOLE_RETRIES = 1;
 // A person is waiting on an interactive batch (Telegram): it waits for the
 // agent to be idle this long, not the 30s review window. Two seconds still
 // merges a message split into several by the client.
@@ -1026,7 +1023,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       sourceId: batch.sourceId,
       triggerId: batch.triggerId,
       message: owned
-        ? "Dropped lane verdict after its PR owner changed again during delivery"
+        ? "Dropped lane verdict after its PR owner changed during every delivery attempt"
         : "Dropped lane verdict after its PR owner or PR binding changed",
       details: { reason: owned ? "lane_verdict_retry_exhausted" : "lane_verdict_owner_changed" },
     });
@@ -1401,8 +1398,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
                   return { status: "suppressed" };
                 }
                 const current = recipient();
-                // Each verdict's persisted attempts bound its own whole retries,
-                // across restarts.
+                // Each verdict spends its own persisted budget; the rest is refunded.
                 const verdicts = new Set(
                   batch.batch
                     .retryItems()
@@ -1411,11 +1407,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
                 );
                 const exhaustedVerdicts = new Set(
                   batch.retryAccounting
-                    .filter(
-                      (entry) =>
-                        verdicts.has(entry.itemKey) &&
-                        entry.deliveryAttempts > LANE_VERDICT_WHOLE_RETRIES,
-                    )
+                    .filter((entry) => verdicts.has(entry.itemKey) && exhausted(entry))
                     .map((entry) => entry.itemKey),
                 );
                 const stripped = stripForeignLaneVerdicts(
@@ -1424,9 +1416,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
                   current,
                   exhaustedVerdicts,
                 );
-                // One path, merged or not: the verdict stays charged, the rest was never
-                // sent. Recipient again retries whole; a stripped verdict leaves the rest
-                // ungated.
+                // One path, merged or not: verdicts stay charged, the rest was never sent.
                 if (
                   !batch.batch.isEmpty() &&
                   (stripped || isSendTriggerAllowed(current, batch.triggerId))
