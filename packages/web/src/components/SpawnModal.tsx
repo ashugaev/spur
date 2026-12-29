@@ -193,7 +193,7 @@ type ComposerPanel = "slash" | "history" | "attachments";
 type Panel = ComposerPanel | "project" | "model" | "options" | "shortcuts";
 type SubmitIntent = { kind: "submit" } | { kind: "override"; message: string; label: string };
 
-const GHOST_CLASS = `inline-flex min-h-7 min-w-0 items-center gap-1.5 px-1.5 text-[var(--color-text-secondary)] transition-colors hover:bg-[var(--color-hover-overlay)] hover:text-[var(--color-text-primary)] aria-expanded:bg-[var(--color-hover-overlay)] disabled:cursor-not-allowed disabled:opacity-50 max-sm:min-h-11 touch:min-h-10 ${FOCUS_RING_CLASS}`;
+const GHOST_CLASS = `inline-flex min-h-7 min-w-0 items-center gap-1.5 px-1.5 text-[var(--color-text-secondary)] transition-colors hover:bg-[var(--color-hover-overlay)] hover:text-[var(--color-text-primary)] aria-expanded:bg-[var(--color-hover-overlay)] disabled:cursor-not-allowed disabled:opacity-50 max-sm:min-h-11 sm:touch:min-h-10 ${FOCUS_RING_CLASS}`;
 const KBD_CLASS = "border border-[var(--color-border-strong)] px-1 text-label leading-4";
 
 function ProjectIcon() {
@@ -254,7 +254,7 @@ function ProjectPicker({
           <input
             aria-label="Search projects"
             autoComplete="off"
-            className={`${INPUT_CLASS} w-full max-sm:min-h-11 touch:min-h-10`}
+            className={`${INPUT_CLASS} w-full max-sm:min-h-11 sm:touch:min-h-10`}
             data-spawn-autofocus
             placeholder="Search projects…"
             onChange={(event) => setQuery(event.target.value)}
@@ -310,7 +310,7 @@ function OptionChip({
   return (
     <button
       aria-label={`Remove ${label}`}
-      className={`${FOCUS_RING_CLASS} inline-flex min-h-6 shrink-0 items-center disabled:opacity-50 max-sm:min-h-11 max-sm:min-w-11 touch:min-h-10 touch:min-w-10`}
+      className={`${FOCUS_RING_CLASS} inline-flex min-h-6 shrink-0 items-center disabled:opacity-50 max-sm:min-h-11 max-sm:min-w-11 sm:touch:min-h-10 sm:touch:min-w-10`}
       disabled={disabled}
       onClick={onRemove}
       type="button"
@@ -339,7 +339,7 @@ function TakeChip({
     <div className="flex px-3 pb-2">
       <span className="inline-flex items-center border border-[var(--color-border-strong)] text-label font-bold uppercase tracking-label">
         <a
-          className={`${FOCUS_RING_CLASS} inline-flex min-h-6 items-center gap-1.5 px-2 hover:bg-[var(--color-hover-overlay)] max-sm:min-h-11 touch:min-h-10`}
+          className={`${FOCUS_RING_CLASS} inline-flex min-h-6 items-center gap-1.5 px-2 hover:bg-[var(--color-hover-overlay)] max-sm:min-h-11 sm:touch:min-h-10`}
           href={url}
           rel="noreferrer"
           target="_blank"
@@ -350,7 +350,7 @@ function TakeChip({
         {onLeave ? (
           <IconCloseButton
             label="Leave Take"
-            sizeClass="size-6 border-transparent max-sm:size-11 touch:size-10"
+            sizeClass="size-6 border-transparent max-sm:size-11 sm:touch:size-10"
             disabled={disabled}
             onClick={onLeave}
           />
@@ -386,7 +386,7 @@ function SpawnAlert({
         <button
           aria-busy={action.busy || undefined}
           aria-label={action.busy ? action.label : undefined}
-          className={`${DANGER_BUTTON_CLASS} shrink-0 max-sm:min-h-11 touch:min-h-10`}
+          className={`${DANGER_BUTTON_CLASS} shrink-0 max-sm:min-h-11 sm:touch:min-h-10`}
           disabled={disabled || action.disabled || action.busy}
           onClick={() =>
             onAction({ kind: "override", message: error.message, label: action.label })
@@ -908,7 +908,7 @@ export function SpawnModal(props: SpawnModalProps) {
             <WarningOutlineIcon className="size-3.5 shrink-0" />
             <span className="min-w-0 flex-1">Branch already checked out in another worktree.</span>
             <button
-              className={`${DANGER_BUTTON_CLASS} shrink-0 max-sm:min-h-11 touch:min-h-10`}
+              className={`${DANGER_BUTTON_CLASS} shrink-0 max-sm:min-h-11 sm:touch:min-h-10`}
               disabled={locked}
               onClick={() => openOptions(true)}
               type="button"
@@ -1004,7 +1004,7 @@ export function SpawnModal(props: SpawnModalProps) {
                   aria-expanded={panel === "shortcuts"}
                   aria-haspopup="dialog"
                   aria-label="Keyboard shortcuts"
-                  className={`${ICON_BUTTON_CLASS} ml-auto size-7 border-transparent text-[var(--color-text-secondary)] touch:size-10`}
+                  className={`${ICON_BUTTON_CLASS} ml-auto size-7 border-transparent text-[var(--color-text-secondary)] sm:touch:size-10`}
                   onClick={() => setPanel(panel === "shortcuts" ? null : "shortcuts")}
                   ref={shortcutsRef}
                   type="button"

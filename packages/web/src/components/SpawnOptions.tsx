@@ -12,7 +12,7 @@ import type { UseVoiceInput } from "@/hooks/useVoiceInput";
 
 export type SpawnVoiceField = "conditions" | number;
 
-export const SPAWN_ROW_CLASS = `flex min-h-7 w-full items-center gap-2.5 px-3 py-1.5 text-left text-[var(--color-text-secondary)] hover:bg-[var(--color-hover-overlay)] hover:text-[var(--color-text-primary)] max-sm:min-h-11 max-sm:px-4 touch:min-h-10 ${FOCUS_RING_CLASS}`;
+export const SPAWN_ROW_CLASS = `flex min-h-7 w-full items-center gap-2.5 px-3 py-1.5 text-left text-[var(--color-text-secondary)] hover:bg-[var(--color-hover-overlay)] hover:text-[var(--color-text-primary)] max-sm:min-h-11 max-sm:px-4 sm:touch:min-h-10 ${FOCUS_RING_CLASS}`;
 
 const SECTION_LABEL_CLASS =
   "px-3 pb-1 pt-2 text-label font-bold uppercase tracking-label text-[var(--color-text-secondary)] max-sm:px-4";
@@ -100,7 +100,7 @@ function TextField({
       <input
         aria-invalid={conflict || undefined}
         aria-label={ariaLabel}
-        className={`${INPUT_CLASS} min-w-0 normal-case tracking-normal max-sm:min-h-11 touch:min-h-10 ${conflict ? "[--color-input-border:var(--color-status-error)]" : ""}`}
+        className={`${INPUT_CLASS} min-w-0 normal-case tracking-normal max-sm:min-h-11 sm:touch:min-h-10 ${conflict ? "[--color-input-border:var(--color-status-error)]" : ""}`}
         data-spawn-autofocus={branchFocus || undefined}
         data-spawn-branch={label === "Branch" ? "" : undefined}
         disabled={disabled}
@@ -383,7 +383,7 @@ export function SpawnOptions({
           ))}
         </div>
         <button
-          className={`${FOCUS_RING_CLASS} mt-1 inline-flex min-h-7 items-center gap-1.5 text-[var(--color-text-secondary)] enabled:hover:text-[var(--color-text-primary)] disabled:opacity-50 max-sm:min-h-11 touch:min-h-10`}
+          className={`${FOCUS_RING_CLASS} mt-1 inline-flex min-h-7 items-center gap-1.5 text-[var(--color-text-secondary)] enabled:hover:text-[var(--color-text-primary)] disabled:opacity-50 max-sm:min-h-11 sm:touch:min-h-10`}
           disabled={disabled || !isTypedOptions}
           onClick={mode.steps.onAdd}
           type="button"
