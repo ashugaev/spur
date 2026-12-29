@@ -2368,6 +2368,73 @@ function sameSessionRuntimeOwner(left: SessionRuntimeOwner, right: SessionRuntim
   );
 }
 
+function hasRunningCodexStartupCheckpoint(record: SessionRecord): boolean {
+  return (
+    record.agent === "codex" &&
+    record.status === "running" &&
+    record.spawnIntent?.submission.uncertainAt !== undefined
+  );
+}
+
+function sameStartupCheckpoint(current: SessionRecord, observed: SessionRecord): boolean {
+  return (
+    current.status === observed.status &&
+    current.agentLaunchId === observed.agentLaunchId &&
+    sameSessionRuntimeOwner(current, observed) &&
+    isDeepStrictEqual(current.spawnReceipt, observed.spawnReceipt) &&
+    isDeepStrictEqual(current.spawnIntent, observed.spawnIntent)
+  );
+}
+
+const startupRecoveryDiagnostics = {
+  incompleteOwner: "Incomplete launch ownership",
+  probeUnavailable: "Launch ownership probe unavailable",
+  uncertainOwner: "Launch ownership remains uncertain",
+  uncertainGeneration: "Launch generation remains uncertain",
+  uncertainSubmission: "Startup submission remains uncertain",
+  changedGeneration: "Launch generation changed",
+} as const;
+
+function startupSidecarRecoveryPrefix(sessionId: string): string {
+  return `Auto-start sidecar recovery incomplete for ${sessionId}: `;
+}
+
+function startupRecoveryMessage(
+  reason: keyof typeof startupRecoveryDiagnostics,
+  sessionId: string,
+): string {
+  return `${startupRecoveryDiagnostics[reason]} for ${sessionId}`;
+}
+
+function startupSidecarHold(record: SessionRecord): string | undefined {
+  const { error, errorSource, id } = record;
+  if (errorSource !== "other" || error === undefined) return undefined;
+  const prefix = startupSidecarRecoveryPrefix(id);
+  const tagged = error.startsWith(prefix);
+  // Older confirmed checkpoints persisted the raw incomplete-launch exception.
+  if (!tagged && record.spawnIntent?.submission.state !== "confirmed") return undefined;
+  const message = tagged ? error.slice(prefix.length) : error;
+  return (
+    /^Sidecar "([^\r\n]+)" (?:has an incomplete launch; stop the sidecar before retrying|launch ownership changed; retry after the current launch finishes)$/.exec(
+      message,
+    )?.[1] ??
+    /^Sidecar ([^\r\n]+) (?:pane|tmux) state is unreadable \(tmux did not answer\); retry shortly$/.exec(
+      message,
+    )?.[1]
+  );
+}
+
+function hasIndependentStartupError(record: SessionRecord): boolean {
+  const { error, errorSource, id } = record;
+  return (
+    error !== undefined &&
+    (errorSource !== "other" ||
+      !Object.values(startupRecoveryDiagnostics).some(
+        (diagnostic) => error === `${diagnostic} for ${id}`,
+      ))
+  );
+}
+
 function finalQuestionAnswerOwnerMatches(
   session: SessionRecord,
   binding: FinalQuestionAnswerBinding,
@@ -3507,6 +3574,26 @@ function retainColdQueue(target: SessionRecord, current: SessionRecord | null): 
   return {
     ...base,
     ...(current.queuedMessages ? { queuedMessages: current.queuedMessages } : {}),
+  };
+}
+
+function retainSidecarOwnerState(
+  target: SessionRecord,
+  current: SessionRecord | null,
+): SessionRecord {
+  const queued = retainColdQueue(target, current);
+  if (
+    !current ||
+    !target.agentLaunchId ||
+    current.agentLaunchId !== target.agentLaunchId ||
+    !sameSessionRuntimeOwner(current, target)
+  )
+    return queued;
+  const { error: _error, errorSource: _source, ...base } = queued;
+  return {
+    ...base,
+    ...(current.error === undefined ? {} : { error: current.error }),
+    ...(current.errorSource === undefined ? {} : { errorSource: current.errorSource }),
   };
 }
 
@@ -14434,7 +14521,7 @@ export class SessionService {
       return session;
     }
 
-    const updated = retainColdQueue(
+    const updated = retainSidecarOwnerState(
       {
         ...session,
         sidecarPorts: {
@@ -14907,7 +14994,7 @@ export class SessionService {
         ? { ...sidecarProcsWithoutStale, [args.sidecarName]: identity }
         : sidecarProcsWithoutStale;
       const latest = readSession(this.config.dataDir, reservedSession.id);
-      const updated = retainColdQueue(
+      const updated = retainSidecarOwnerState(
         {
           ...reservedSession,
           updatedAt: nowIso(),
@@ -15601,20 +15688,20 @@ export class SessionService {
   // caller asked to skip (see startSidecarWithDependencies): the dependent
   // is skipped too rather than started against a dependency the operator
   // just stopped.
-  private sidecarDependencyChainSkipped(
+  private sidecarDependencyChainContainsAny(
     sidecarName: string,
     project: ProjectConfig,
-    skipNames: ReadonlySet<string> | undefined,
+    names: ReadonlySet<string> | undefined,
     visited: Set<string> = new Set(),
   ): boolean {
-    if (!skipNames || skipNames.size === 0) return false;
-    if (skipNames.has(sidecarName)) return true;
+    if (!names || names.size === 0) return false;
+    if (names.has(sidecarName)) return true;
     if (visited.has(sidecarName)) return false;
     visited.add(sidecarName);
     const sidecar = project.sidecars[sidecarName];
     if (!sidecar) return false;
     return (sidecar.dependsOn ?? []).some((dependency) =>
-      this.sidecarDependencyChainSkipped(dependency, project, skipNames, visited),
+      this.sidecarDependencyChainContainsAny(dependency, project, names, visited),
     );
   }
 
@@ -15626,10 +15713,11 @@ export class SessionService {
     clearPort?: number;
     skipNames?: ReadonlySet<string>;
     onStarted: (name: string, sidecar: ProjectConfig["sidecars"][string]) => void;
+    onReady?: (name: string) => void;
     operation?: RestoreOperationContext;
   }): Promise<SessionRecord> {
     args.operation?.assertActive();
-    if (this.sidecarDependencyChainSkipped(args.sidecarName, args.project, args.skipNames)) {
+    if (this.sidecarDependencyChainContainsAny(args.sidecarName, args.project, args.skipNames)) {
       return args.session;
     }
     let currentSession = args.session;
@@ -15675,6 +15763,7 @@ export class SessionService {
         ...(clearPort !== undefined ? { clearPort } : {}),
         onStarted: () => args.onStarted(sidecarName, sidecar),
       });
+      args.onReady?.(sidecarName);
       if (owner.id === currentSession.id) {
         currentSession = updated;
       }
@@ -16805,6 +16894,7 @@ export class SessionService {
     project: ProjectConfig,
     skipNames?: ReadonlySet<string>,
     operation?: RestoreOperationContext,
+    onReady?: (name: string) => void,
   ): Promise<SessionRecord> {
     let updatedRecord = session;
     for (const [name, sidecar] of Object.entries(resolveSessionSidecars(session, project))) {
@@ -16819,6 +16909,7 @@ export class SessionService {
           sidecarDepth,
           ...(operation ? { operation } : {}),
           ...(skipNames ? { skipNames } : {}),
+          ...(onReady ? { onReady } : {}),
           onStarted: (startedName, startedSidecar) => {
             this.logEvent("session.sidecar.started", {
               level: "info",
@@ -16853,6 +16944,18 @@ export class SessionService {
     }
     operation?.assertActive();
     return updatedRecord;
+  }
+
+  private isSidecarInAutoStartGraph(
+    session: SessionRecord,
+    project: ProjectConfig,
+    sidecarName: string,
+  ): boolean {
+    const names = new Set([sidecarName]);
+    return Object.entries(resolveSessionSidecars(session, project)).some(
+      ([name, sidecar]) =>
+        sidecar.autoStart && this.sidecarDependencyChainContainsAny(name, project, names),
+    );
   }
 
   // Called by reconcileStaleErroredSession right after it promotes a record
@@ -21240,10 +21343,19 @@ export class SessionService {
     }
   }
 
-  private holdDurableSpawn(sessionId: string, reason: string): void {
+  private holdDurableSpawn(sessionId: string, reason: string, recovery?: SessionRecord): void {
     if (this.admissionStopped) return;
     const current = readSession(this.config.dataDir, sessionId);
     if (!current?.spawnIntent || isTerminalSessionStatus(current.status)) return;
+    if (recovery && hasRunningCodexStartupCheckpoint(recovery)) {
+      if (!sameStartupCheckpoint(current, recovery)) return;
+      if (
+        hasIndependentStartupError(current) &&
+        (startupSidecarHold(current) === undefined ||
+          !reason.startsWith(startupSidecarRecoveryPrefix(sessionId)))
+      )
+        return;
+    }
     this.registerDurableSpawn(current);
     if (current.error === reason) return;
     writeSession(this.config.dataDir, { ...current, error: reason, errorSource: "other" });
@@ -21396,11 +21508,11 @@ export class SessionService {
   > {
     const intent = record.spawnIntent;
     if (!intent || !record.agentLaunchId || !record.launchCommand) {
-      return { state: "unknown", reason: `Incomplete launch ownership for ${record.id}` };
+      return { state: "unknown", reason: startupRecoveryMessage("incompleteOwner", record.id) };
     }
     const pane = await this.lookupPanePidQuietly(record.tmuxSession, { fresh: true });
     if (pane.status !== "ok") {
-      return { state: "unknown", reason: `Launch ownership probe unavailable for ${record.id}` };
+      return { state: "unknown", reason: startupRecoveryMessage("probeUnavailable", record.id) };
     }
     const processMatchers = sessionProcessMatchers(record);
     if (pane.panePid === null) {
@@ -21411,20 +21523,20 @@ export class SessionService {
         recovery: true,
       });
       if (capture.status !== "ok") {
-        return { state: "unknown", reason: `Launch ownership probe unavailable for ${record.id}` };
+        return { state: "unknown", reason: startupRecoveryMessage("probeUnavailable", record.id) };
       }
       if (capture.complete === true && capture.processes.length === 0) return { state: "absent" };
-      return { state: "unknown", reason: `Launch ownership remains uncertain for ${record.id}` };
+      return { state: "unknown", reason: startupRecoveryMessage("uncertainOwner", record.id) };
     }
     if (pane.paneDead) {
-      return { state: "unknown", reason: `Launch ownership remains uncertain for ${record.id}` };
+      return { state: "unknown", reason: startupRecoveryMessage("uncertainOwner", record.id) };
     }
     const starttime = await readProcessStarttime(pane.panePid);
     if (
       starttime === null ||
       (intent.pane && (intent.pane.pid !== pane.panePid || intent.pane.starttime !== starttime))
     ) {
-      return { state: "unknown", reason: `Launch generation remains uncertain for ${record.id}` };
+      return { state: "unknown", reason: startupRecoveryMessage("uncertainGeneration", record.id) };
     }
     if (
       !(await verifyPaneAgentLaunch({
@@ -21437,7 +21549,7 @@ export class SessionService {
         processMatchers,
       }))
     ) {
-      return { state: "unknown", reason: `Launch ownership remains uncertain for ${record.id}` };
+      return { state: "unknown", reason: startupRecoveryMessage("uncertainOwner", record.id) };
     }
     return {
       state: "matching",
@@ -21449,9 +21561,16 @@ export class SessionService {
     };
   }
 
+  private readCurrentStartupCheckpoint(observed: SessionRecord): SessionRecord | null {
+    if (this.admissionStopped) return null;
+    const current = readSession(this.config.dataDir, observed.id);
+    return current && sameStartupCheckpoint(current, observed) ? current : null;
+  }
+
   private async recoverDurableRuntime(record: SessionRecord): Promise<void> {
     const intent = record.spawnIntent;
     if (!intent) return;
+    const fenceStartupReceipt = hasRunningCodexStartupCheckpoint(record);
     if (record.agent === "opencode" && !record.agentSessionId) {
       throw new Error(`OpenCode native launch identity remains uncertain for ${record.id}`);
     }
@@ -21463,11 +21582,13 @@ export class SessionService {
       (await waitForOpenCodeLaunchMessage(record.agentSessionId, record.worktreePath, 0));
     if (evidence.state === "absent") {
       await this.withWorkspaceLifecycleLocks(record.id, async () => {
-        const current = readSession(this.config.dataDir, record.id);
+        let current = readSession(this.config.dataDir, record.id);
         if (
+          this.admissionStopped ||
           !current?.spawnIntent ||
           isTerminalSessionStatus(current.status) ||
-          current.agentLaunchId !== record.agentLaunchId
+          current.agentLaunchId !== record.agentLaunchId ||
+          (fenceStartupReceipt && !sameStartupCheckpoint(current, record))
         )
           return;
         const submission = current.spawnIntent.submission;
@@ -21484,9 +21605,20 @@ export class SessionService {
             openCodeLaunchConfirmed ||
             (binding && submission.message && (await binding.scan(submission.message)).found)
           ) {
+            if (fenceStartupReceipt) {
+              const latest = this.readCurrentStartupCheckpoint(current);
+              if (!latest) return;
+              current = latest;
+            }
             const stopped: SessionRecord = { ...current, status: "stopped", updatedAt: nowIso() };
-            delete stopped.error;
-            delete stopped.errorSource;
+            if (
+              !fenceStartupReceipt ||
+              !hasIndependentStartupError(current) ||
+              startupSidecarHold(current) !== undefined
+            ) {
+              delete stopped.error;
+              delete stopped.errorSource;
+            }
             const settled = this.retireDurableSpawn(
               this.settlePrAlertTransferLocked(stopped, "commit"),
               true,
@@ -21496,7 +21628,7 @@ export class SessionService {
             this.spawnCompletions.delete(record.id);
             return;
           }
-          throw new Error(`Startup submission remains uncertain for ${record.id}`);
+          throw new Error(startupRecoveryMessage("uncertainSubmission", record.id));
         }
         if (!current.worktree && !current.spawnIntent.request.reuseWorkspaceSessionId) {
           const request = current.spawnIntent.request;
@@ -21589,7 +21721,7 @@ export class SessionService {
             },
           );
           if (sent.outcome !== "submitted")
-            throw new Error(`Startup submission remains uncertain for ${record.id}`);
+            throw new Error(startupRecoveryMessage("uncertainSubmission", record.id));
         }
       } else {
         const binding = intent.submission.ackBaseline
@@ -21600,7 +21732,7 @@ export class SessionService {
             )
           : null;
         if (!binding || !message || !(await binding.scan(message)).found)
-          throw new Error(`Startup submission remains uncertain for ${record.id}`);
+          throw new Error(startupRecoveryMessage("uncertainSubmission", record.id));
       }
     }
     await this.withWorkspaceLifecycleLocks(record.id, async () => {
@@ -21609,7 +21741,8 @@ export class SessionService {
         this.admissionStopped ||
         !current?.spawnIntent ||
         isTerminalSessionStatus(current.status) ||
-        current.agentLaunchId !== record.agentLaunchId
+        current.agentLaunchId !== record.agentLaunchId ||
+        (fenceStartupReceipt && !sameStartupCheckpoint(current, record))
       )
         return;
       const confirmed = this.checkpointSpawn(current, "submitted", {
@@ -21617,24 +21750,75 @@ export class SessionService {
         state: "confirmed",
       });
       if (!(await verifyAgentLiveness(confirmed)))
-        throw new Error(`Launch generation changed for ${record.id}`);
+        throw new Error(startupRecoveryMessage("changedGeneration", record.id));
       const latest = readSession(this.config.dataDir, record.id);
       if (
         latest?.spawnIntent?.submission.state !== "confirmed" ||
         isTerminalSessionStatus(latest.status) ||
-        latest.agentLaunchId !== record.agentLaunchId
+        latest.agentLaunchId !== record.agentLaunchId ||
+        (fenceStartupReceipt && !sameStartupCheckpoint(latest, confirmed))
       )
         return;
       let launched: SessionRecord = { ...latest, status: "running", updatedAt: nowIso() };
-      delete launched.submitUnconfirmedAt;
-      delete launched.error;
-      delete launched.errorSource;
+      if (!fenceStartupReceipt || !launched.queuedMessageTyped) delete launched.submitUnconfirmedAt;
+      if (!fenceStartupReceipt) {
+        delete launched.error;
+        delete launched.errorSource;
+      }
       this.assertSpawnNotKilled(launched.id);
       launched = this.carrySpawnQueue(launched);
       writeSession(this.config.dataDir, launched);
       const project = this.getProject(launched.project);
-      launched = await this.startAutoStartSidecars(launched, project);
+      const recoverySidecar = fenceStartupReceipt ? startupSidecarHold(latest) : undefined;
+      const requiredSidecar =
+        recoverySidecar !== undefined &&
+        this.isSidecarInAutoStartGraph(launched, project, recoverySidecar)
+          ? recoverySidecar
+          : undefined;
+      const readySidecars = new Set<string>();
+      const retryIncomplete = () =>
+        requiredSidecar !== undefined && !readySidecars.has(requiredSidecar);
+      try {
+        launched = await this.startAutoStartSidecars(
+          launched,
+          project,
+          undefined,
+          undefined,
+          requiredSidecar === undefined ? undefined : (name) => readySidecars.add(name),
+        );
+      } catch (error) {
+        if (!fenceStartupReceipt || !(error instanceof SidecarLaunchIncompleteError)) throw error;
+        if (retryIncomplete()) {
+          this.logEvent("session.sidecar.autostart.failed", {
+            level: "warn",
+            sessionId: record.id,
+            projectId: record.project,
+            message: error.message,
+          });
+          return;
+        }
+        this.holdDurableSpawn(
+          record.id,
+          startupSidecarRecoveryPrefix(record.id) + error.message,
+          confirmed,
+        );
+        return;
+      }
+      if (retryIncomplete()) return;
+      if (fenceStartupReceipt) {
+        const current = this.readCurrentStartupCheckpoint(confirmed);
+        if (!current) return;
+        launched = current;
+      }
       launched = this.applyRequestedStateSubscriptions(launched, intent.request.subscriptions);
+      if (
+        fenceStartupReceipt &&
+        (!hasIndependentStartupError(launched) ||
+          (recoverySidecar !== undefined && startupSidecarHold(launched) === recoverySidecar))
+      ) {
+        const { error: _error, errorSource: _source, ...settled } = launched;
+        launched = settled;
+      }
       launched = this.retireDurableSpawn(launched);
       const completion = this.spawnCompletions.get(record.id);
       if (completion) completion.resolve(await this.enrich(launched));
@@ -21670,7 +21854,11 @@ export class SessionService {
         await this.recoverDurableRuntime(record);
       }
     } catch (error) {
-      this.holdDurableSpawn(sessionId, error instanceof Error ? error.message : String(error));
+      this.holdDurableSpawn(
+        sessionId,
+        error instanceof Error ? error.message : String(error),
+        record,
+      );
     } finally {
       this.durableRecoveryBusy = false;
     }
