@@ -22667,8 +22667,8 @@ export class SessionService {
       const route = this.handoffTelegramRoute(predecessor);
       if (
         route?.projectId !== origin.projectId ||
-        route?.sourceId !== origin.sourceId ||
-        route?.chatId !== origin.chatId
+        route.sourceId !== origin.sourceId ||
+        route.chatId !== origin.chatId
       ) {
         throw new InvalidSourceReplyInputError("Telegram handoff unavailable: source changed");
       }
