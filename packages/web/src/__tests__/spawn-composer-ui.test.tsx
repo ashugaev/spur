@@ -87,6 +87,16 @@ describe("SpawnComposer", () => {
     vi.restoreAllMocks();
   });
 
+  it("shows the clear action only when there is prompt text to clear", () => {
+    const onPromptClear = vi.fn();
+    render(<Harness onPromptClear={onPromptClear} />);
+    expect(screen.queryByRole("button", { name: "Clear task" })).toBeNull();
+
+    fireEvent.change(task(), { target: { value: "A task" } });
+    fireEvent.click(screen.getByRole("button", { name: "Clear task" }));
+    expect(onPromptClear).toHaveBeenCalledOnce();
+  });
+
   it("filters typed slash commands, wraps keyboard selection, and replaces only the token", async () => {
     render(<Harness />);
     const textarea = task();

@@ -196,6 +196,7 @@ export function SpawnComposer({
   };
 
   const voiceActive = voice.recording || !!voice.voiceBusy;
+  const showClear = !voiceActive && prompt.length > 0;
   const dictation = [voice.liveText, voice.partialText].filter(Boolean).join(" ");
   const displayPrompt = dictation
     ? `${prompt}${prompt.trim() ? "\n" : ""}${dictation}`
@@ -230,7 +231,7 @@ export function SpawnComposer({
               styles.prompt,
               "block w-full resize-none overflow-y-auto bg-transparent text-[var(--color-text-primary)] outline-none placeholder:text-[var(--color-text-tertiary)]",
               variant && styles.variantPrompt,
-              !voiceActive && (prompt.length > 0 || onPromptClear) && styles.clearance,
+              showClear && styles.clearance,
             )}
             disabled={disabled}
             onBlur={() => {
@@ -250,7 +251,7 @@ export function SpawnComposer({
             ref={promptRef}
             value={displayPrompt}
           />
-          {!voiceActive && (prompt.length > 0 || onPromptClear) ? (
+          {showClear ? (
             <button
               aria-label={clearLabel}
               className={`${TOOL_BUTTON_CLASS} absolute right-1 top-1`}
