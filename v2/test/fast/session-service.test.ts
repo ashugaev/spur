@@ -242,7 +242,6 @@ import {
   findLatestClaudeSessionFileMock,
   mockClaudeSessionStatus,
   runningSession,
-  sessionMetadataModule,
   sessionServiceInternals,
   SUBMITTED,
   SUBMIT_UNCONFIRMED,
