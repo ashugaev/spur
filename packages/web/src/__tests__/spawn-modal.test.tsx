@@ -388,7 +388,8 @@ describe("SpawnModal", () => {
     const onClick = vi.fn();
     const { update } = renderModal({
       voice: makeVoiceInput({
-        voiceBlocked: "Microphone unavailable",
+        canUseVoice: true,
+        voiceBlocked: true,
         voiceError: "Microphone unavailable",
       }),
       error: {
@@ -411,6 +412,9 @@ describe("SpawnModal", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Respawn anyway" }));
     expect(respawnAnyway).toHaveBeenCalledOnce();
+    update({ error: undefined });
+    expect(screen.getByRole("alert")).toHaveTextContent("Microphone unavailable");
+    expect(screen.queryByRole("button", { name: "Dismiss voice error" })).toBeNull();
   });
 
   it("keeps a named submit spinner and disables dismiss and error actions during submission", () => {
