@@ -785,6 +785,7 @@ async function loadTriggersModule() {
         deps.sessionService.deliver(sessionId, message, {
           ...(options?.interrupt !== undefined ? { interrupt: options.interrupt } : {}),
           ...(options?.dismissNativePrompt ? { dismissNativePrompt: true } : {}),
+          ...(options?.human ? { human: true } : {}),
         });
       const controller = module.startConfiguredTriggers({
         ...deps,
@@ -2491,6 +2492,39 @@ describe("startConfiguredTriggers", () => {
       expect(deliver).toHaveBeenCalledTimes(5);
     } finally {
       await controller.stop();
+    }
+  });
+
+  it("review batch delivers without human", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "spur-trigger-review-human-"));
+    const getMock = vi.fn().mockResolvedValue({
+      id: "api-1",
+      status: "running",
+      state: "waiting",
+      lastActivityAt: staleActivity(),
+      workspaceExists: true,
+    });
+    const deliverMock = vi.fn().mockResolvedValue(undefined);
+    readGitHubSourceSnapshotMock.mockReturnValue(commentSnapshot());
+    const autoPing = new AutoPingService(dataDir);
+    const { startConfiguredTriggers } = await loadTriggersModule();
+    const bus = new EventBus();
+    const controller = startConfiguredTriggers({
+      config: { ...config(), dataDir } as never,
+      bus,
+      sessionService: { get: getMock, deliver: deliverMock } as never,
+      autoPing,
+      logger: { warn: vi.fn() },
+    });
+    try {
+      bus.emit(githubEvent());
+      await advanceSendWindow();
+      expect(deliverMock).toHaveBeenCalled();
+      for (const call of deliverMock.mock.calls) expect(call[2]).not.toHaveProperty("human");
+    } finally {
+      await controller.stop();
+      autoPing.dispose();
+      rmSync(dataDir, { recursive: true, force: true });
     }
   });
 
@@ -8013,6 +8047,7 @@ describe("startConfiguredTriggers", () => {
         expect(deliverMock).toHaveBeenCalledTimes(1);
         expect(deliverMock).toHaveBeenCalledWith("api-1", expect.stringContaining("hello there"), {
           interrupt: false,
+          human: true,
         });
       } finally {
         await controller.stop();
@@ -8023,12 +8058,12 @@ describe("startConfiguredTriggers", () => {
       {
         name: "cancels a codex MCP dialog before delivering",
         session: { stateSource: "pane", nativePrompt: "codex_mcp_permission" },
-        options: { interrupt: false, dismissNativePrompt: true },
+        options: { interrupt: false, dismissNativePrompt: true, human: true },
       },
       {
         name: "delivers on a declared needs_input without dismissing",
         session: { stateSource: "task_status" },
-        options: { interrupt: false },
+        options: { interrupt: false, human: true },
       },
       { name: "holds on a detected claude needs_input", session: { stateSource: "jsonl" } },
     ])("telegram on needs_input: $name", async ({ session, options }) => {
@@ -8146,7 +8181,7 @@ describe("startConfiguredTriggers", () => {
         expect(deliverMock).toHaveBeenCalledWith(
           "api-1",
           expect.stringContaining("restored hello"),
-          { interrupt: false },
+          { interrupt: false, human: true },
         );
       } finally {
         await controller.stop();

@@ -7,6 +7,7 @@ import {
   captureTmuxPaneOrEmptyMock,
   consentPolicyMock,
   consentRepositoryMock,
+  agentInterruptKeysMock,
   createSessionStore,
   createAgentSubmitAckBindingMock,
   disposeSessionServiceHarness,
@@ -29,7 +30,9 @@ import {
   sendDesktopNotificationMock,
   sendMenuSelectionKeysMock,
   sendMessageToTmuxMock,
+  sendSensitiveMessageToTmuxMock,
   sendSubmitKeyToTmuxMock,
+  setSessionArtifactUserAddedMock,
   sendTelegramReplyMock,
   timerPromisesSleepMock,
   writeInterfaceConsentMock,
@@ -710,7 +713,7 @@ describe("SessionService requests", () => {
           questionIndex: 0,
           text: "new partial",
         });
-        await f.service.send("api-1", { message: "unrelated" });
+        await f.service.send("api-1", { message: "unrelated" }, { human: true });
         expect(f.current().finalQuestionAnswers).toEqual(accepted);
         expect(f.current().queuedMessages?.messages).toEqual([
           bundle,
@@ -955,7 +958,11 @@ describe("SessionService requests", () => {
     it("S12/S12c: a direct send carries the answers block ahead of its text", async () => {
       const service = await answeredFirst();
       try {
-        await service.send("api-1", { message: "CI failed on main", queue: false });
+        await service.send(
+          "api-1",
+          { message: "CI failed on main", queue: false },
+          { human: true },
+        );
         expect(sendMessageToTmuxMock.mock.calls.map((call) => call[1])).toEqual([
           [
             "Answers to your questions:",
@@ -997,7 +1004,7 @@ describe("SessionService requests", () => {
     ].join("\n");
 
     it.each(["flush", "drain"] as const)(
-      "a %sed queued message carries the answers it retires ahead of its text",
+      "a %sed queued message keeps the question and its answers",
       async (intent) => {
         store = createSessionStore(
           runningSession({
@@ -1014,6 +1021,7 @@ describe("SessionService requests", () => {
             questionIndex: 0,
             value: "deploy",
           });
+          const declaredRevision = store.get("api-1")?.taskStatusRevision;
           if (intent === "flush") await service.flushQueuedMessage("api-1", "deliver me");
           else {
             const session = store.get("api-1");
@@ -1024,11 +1032,10 @@ describe("SessionService requests", () => {
               }
             ).deliverQueuedMessage(session, "deliver me");
           }
-          expect(sendMessageToTmuxMock.mock.calls.map((call) => call[1])).toEqual([
-            `${answeredBefore}\ndeliver me`,
-          ]);
+          expect(sendMessageToTmuxMock.mock.calls.map((call) => call[1])).toEqual(["deliver me"]);
           expect(store.get("api-1")?.queuedMessages?.messages).toEqual(["held"]);
-          expect(store.get("api-1")?.taskStatus).toBeUndefined();
+          expect(store.get("api-1")?.taskStatus?.request?.id).toBe(request?.id);
+          expect(store.get("api-1")?.taskStatusRevision).toBe(declaredRevision);
           expect(store.get("api-1")?.queuedMessageTyped).toBeUndefined();
           // A restart finds no typed marker to recover: nothing is typed again.
           const restarted = await createService();
@@ -1079,7 +1086,7 @@ describe("SessionService requests", () => {
         );
         expect(store.get("api-1")).toMatchObject({
           submitUnconfirmedAt: expect.any(String),
-          queuedMessageTyped: { message: `${answeredBefore}\ndeliver me` },
+          queuedMessageTyped: { message: "deliver me" },
           queuedMessages: { messages: ["held"] },
         });
       } finally {
@@ -1123,7 +1130,7 @@ describe("SessionService requests", () => {
         await internals.deliverQueuedMessage(session, "deliver me");
         expect(store.get("api-1")).toMatchObject({
           submitUnconfirmedAt: expect.any(String),
-          queuedMessageTyped: { message: `${answeredBefore}\ndeliver me` },
+          queuedMessageTyped: { message: "deliver me" },
           queuedMessages: { messages: ["held"] },
         });
       } finally {
@@ -1135,8 +1142,8 @@ describe("SessionService requests", () => {
       const service = await answeredFirst();
       try {
         mockClaudeJsonlState("working");
-        await service.send("api-1", { message: "CI failed on main", queue: true });
-        await service.send("api-1", { message: "CI failed on main", queue: true });
+        await service.send("api-1", { message: "CI failed on main", queue: true }, { human: true });
+        await service.send("api-1", { message: "CI failed on main", queue: true }, { human: true });
         expect(store.get("api-1")?.queuedMessages?.messages).toEqual([
           `${answeredBefore}\nCI failed on main`,
         ]);
@@ -1149,7 +1156,7 @@ describe("SessionService requests", () => {
       const service = await answeredFirst();
       try {
         mockClaudeJsonlState("working");
-        await service.send("api-1", { message: "CI failed on main", queue: true });
+        await service.send("api-1", { message: "CI failed on main", queue: true }, { human: true });
         expect(store.get("api-1")?.queuedMessages?.messages).toEqual([
           expect.stringMatching(
             /^Answers to your questions:\n[\s\S]*\(unanswered\)\n\nCI failed on main$/,
@@ -1158,6 +1165,212 @@ describe("SessionService requests", () => {
         expect(store.get("api-1")?.taskStatus).toBeUndefined();
       } finally {
         service.dispose();
+      }
+    });
+  });
+
+  describe("pending question survives automated input", () => {
+    type Service = Awaited<ReturnType<typeof createService>>;
+    type Internals = {
+      queueDeliveryInFlight: Set<string>;
+      dispatchScheduledWakeNow(session: SessionRecord): Promise<void>;
+      deliverQueuedMessage(session: SessionRecord, message: string): Promise<unknown>;
+    };
+
+    async function asking(overrides: Partial<SessionRecord> = {}) {
+      const store = createSessionStore(runningSession({ agentLaunchId: "launch-a", ...overrides }));
+      const service = await createService();
+      const { request, revision } = await service.writeTaskStatus("api-1", declaration);
+      const current = () => store.get("api-1") as SessionRecord;
+      return { store, service, current, requestId: request?.id, revision };
+    }
+
+    async function expectKept(
+      f: { service: Service; requestId: string | undefined; revision: number },
+      current: () => SessionRecord,
+    ) {
+      expect(current().taskStatus?.request?.id).toBe(f.requestId);
+      expect(current().taskStatusRevision ?? 0).toBe(f.revision);
+    }
+
+    it("automated direct send delivers the text and keeps the question", async () => {
+      const f = await asking();
+      try {
+        await f.service.send("api-1", { message: "review lane notice", queue: false });
+        expect(sendMessageToTmuxMock.mock.calls.map((call) => call[1])).toEqual([
+          "review lane notice",
+        ]);
+        await expectKept(f, f.current);
+        expect((await f.service.get("api-1")).request).toMatchObject({ id: f.requestId });
+      } finally {
+        f.service.dispose();
+      }
+    });
+
+    it("automated queued send keeps the question through enqueue and drain", async () => {
+      const f = await asking();
+      try {
+        mockClaudeJsonlState("working");
+        await f.service.send("api-1", { message: "review lane notice", queue: true });
+        expect(f.current().queuedMessages?.messages).toEqual(["review lane notice"]);
+        await expectKept(f, f.current);
+        mockClaudeJsonlState("waiting");
+        await (f.service as unknown as Internals).deliverQueuedMessage(
+          f.current(),
+          "review lane notice",
+        );
+        expect(sendMessageToTmuxMock.mock.calls.map((call) => call[1])).toEqual([
+          "review lane notice",
+        ]);
+        await expectKept(f, f.current);
+      } finally {
+        f.service.dispose();
+      }
+    });
+
+    it("trigger deliver without human keeps the question; with human retires it", async () => {
+      const f = await asking();
+      try {
+        await f.service.deliver("api-1", "ci alert", { sensitive: true });
+        expect(sendSensitiveMessageToTmuxMock.mock.calls.map((call) => call[1])).toEqual([
+          "ci alert",
+        ]);
+        await expectKept(f, f.current);
+        await f.service.deliver("api-1", "from telegram", { sensitive: true, human: true });
+        expect(f.current().taskStatus).toBeUndefined();
+        expect(f.current().taskStatusRevision).toBe(f.revision + 1);
+      } finally {
+        f.service.dispose();
+      }
+    });
+
+    it.each([
+      ["queue:false", { queue: false }],
+      ["queue:true", { queue: true }],
+    ] as const)("an agent-caller sendFromRequest (%s) keeps the question", async (_name, extra) => {
+      const f = await asking();
+      try {
+        await f.service.sendFromRequest("api-1", { message: "from agent", ...extra });
+        await expectKept(f, f.current);
+        await f.service.sendFromRequest(
+          "api-1",
+          { message: "from human", ...extra },
+          { human: true },
+        );
+        expect(f.current().taskStatus).toBeUndefined();
+        expect(f.current().taskStatusRevision).toBe(f.revision + 1);
+      } finally {
+        f.service.dispose();
+      }
+    });
+
+    it("human send retires the question and carries partial answers", async () => {
+      createSessionStore(runningSession({ agentLaunchId: "launch-a" }));
+      const service = await createService();
+      try {
+        const { request, revision } = await service.writeTaskStatus("api-1", twoQuestions);
+        await service.answerRequest("api-1", {
+          kind: "option",
+          requestId: request?.id ?? "",
+          questionIndex: 0,
+          value: "deploy",
+        });
+        await service.send("api-1", { message: "stop", queue: false }, { human: true });
+        expect(sendMessageToTmuxMock.mock.calls[0]?.[1]).toMatch(
+          /^Answers to your questions:\n[\s\S]*\n\nstop$/,
+        );
+        expect((await service.readTaskStatus("api-1")).revision).toBe(revision + 1);
+        expect((await service.get("api-1")).request).toBeUndefined();
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("question survives a daemon restart between automated delivery and turn end", async () => {
+      const f = await asking();
+      mockClaudeJsonlState("working");
+      await f.service.send("api-1", { message: "review lane notice", queue: true });
+      f.service.dispose();
+      const restarted = await createService();
+      try {
+        mockClaudeJsonlState("waiting");
+        await (restarted as unknown as Internals).deliverQueuedMessage(
+          f.current(),
+          "review lane notice",
+        );
+        mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 10_000 });
+        const view = await restarted.get("api-1");
+        expect(view.state).toBe("needs_input");
+        expect(view.request).toMatchObject({ id: f.requestId });
+        expect(f.current().taskStatusRevision ?? 0).toBe(f.revision);
+      } finally {
+        restarted.dispose();
+      }
+    });
+
+    it("busy no-key agent queues an automated send ahead and keeps the question", async () => {
+      const f = await asking();
+      try {
+        agentInterruptKeysMock.mockReturnValue([]);
+        mockClaudeJsonlState("working");
+        const view = await f.service.send("api-1", { message: "notice", queue: false });
+        expect(view.queuedAheadReason).toBe("no_interrupt");
+        expect(f.current().queuedMessages?.messages).toEqual(["notice"]);
+        await expectKept(f, f.current);
+        const human = await f.service.send(
+          "api-1",
+          { message: "person", queue: false },
+          { human: true },
+        );
+        expect(human.queuedAheadReason).toBe("no_interrupt");
+        expect(f.current().taskStatus).toBeUndefined();
+        expect(f.current().taskStatusRevision).toBe(f.revision + 1);
+      } finally {
+        f.service.dispose();
+      }
+    });
+
+    it("send behind an in-flight queued write keeps the question", async () => {
+      const f = await asking();
+      try {
+        (f.service as unknown as Internals).queueDeliveryInFlight.add("api-1");
+        await f.service.send("api-1", { message: "notice", queue: true });
+        expect(f.current().queuedMessages?.messages).toEqual(["notice"]);
+        await expectKept(f, f.current);
+        await f.service.send("api-1", { message: "person", queue: true }, { human: true });
+        expect(f.current().taskStatus).toBeUndefined();
+        expect(f.current().taskStatusRevision).toBe(f.revision + 1);
+      } finally {
+        (f.service as unknown as Internals).queueDeliveryInFlight.clear();
+        f.service.dispose();
+      }
+    });
+
+    it("guarded interrupt queues an automated send and keeps the question", async () => {
+      const f = await asking();
+      try {
+        mockClaudeJsonlState("working");
+        const immediate = { queue: false, interrupt: true } as const;
+        await f.service.send("api-1", { message: "first", ...immediate });
+        const second = await f.service.send("api-1", { message: "second", ...immediate });
+        expect(second.sendOutcome).toEqual({ kind: "queued", reason: "interrupt_guard" });
+        expect(f.current().queuedMessages?.messages).toEqual(["second"]);
+        await expectKept(f, f.current);
+      } finally {
+        f.service.dispose();
+      }
+    });
+
+    it("automated wake send queue:false keeps the question", async () => {
+      const f = await asking({
+        scheduledWake: { dueAt: "2026-03-18T10:04:00.000Z", message: "wake up" },
+      });
+      try {
+        await (f.service as unknown as Internals).dispatchScheduledWakeNow(f.current());
+        expect(sendMessageToTmuxMock.mock.calls.map((call) => call[1])).toEqual(["wake up"]);
+        await expectKept(f, f.current);
+      } finally {
+        f.service.dispose();
       }
     });
   });
@@ -1563,6 +1776,8 @@ describe("SessionService requests", () => {
 
         const answer = { kind: "consent_decision", challenge, decision } as const;
         await f.service.answerRequest("api-1", answer);
+        expect(f.current().taskStatus).toBeUndefined();
+        expect(f.current().taskStatusRevision).toBe((pending.taskStatusRevision ?? 0) + 1);
         const reply = `Answer to your interface approval request: ${decision}`;
         expect(readInterfaceConsentMock()).toMatchObject({ challenge, generation, decision });
         expect(f.current().queuedMessages?.messages).toEqual([...f.messages, reply]);
@@ -1596,15 +1811,17 @@ describe("SessionService requests", () => {
           } else {
             await f.service.writeTaskStatus("api-1", { ...declaration, revision: 23 });
           }
+          const declaredRevision = f.current().taskStatusRevision;
           expect(await f.drain()).toBe(true);
           expect(sendMessageToTmuxMock.mock.calls.map(([, message]) => message)).toEqual([
             f.messages[0],
           ]);
           expect(f.current()).toMatchObject({
-            taskStatusRevision: 24,
+            taskStatusRevision: declaredRevision,
             queuedMessages: { messages: f.messages.slice(1) },
           });
-          expect(f.current().taskStatus).toBeUndefined();
+          if (control === "declared question") expect(declaredRevision).toBe(23);
+          expect(f.current().taskStatus).toBeDefined();
         } finally {
           f.service.dispose();
         }
@@ -1653,7 +1870,7 @@ describe("SessionService requests", () => {
         await vi.waitFor(() => expect(sendTelegramReplyMock).toHaveBeenCalledTimes(1));
         expect(sendTelegramReplyMock.mock.calls[0]?.[2]).toContain("Surfaces:");
 
-        await service.send("api-1", { message: "keep going", queue: false });
+        await service.send("api-1", { message: "keep going", queue: false }, { human: true });
         await advanceTicks(1);
         const { revision } = await service.readTaskStatus("api-1");
         await service.writeTaskStatus("api-1", { ...declaration, revision });
@@ -1914,8 +2131,8 @@ describe("SessionService requests", () => {
   });
 
   describe("human send on a Codex MCP permission dialog", () => {
-    function codexSession() {
-      return runningSession({ agent: "codex", launchCommand: "codex" });
+    function codexSession(overrides: Partial<SessionRecord> = {}) {
+      return runningSession({ agent: "codex", launchCommand: "codex", ...overrides });
     }
 
     it("cancels the dialog with option 4, then types the text directly", async () => {
@@ -1964,6 +2181,30 @@ describe("SessionService requests", () => {
         await service.send("api-1", { message: "carry on", queue: false }, { human: true });
         expect(sendMenuSelectionKeysMock).not.toHaveBeenCalled();
         expect(sendMessageToTmuxMock.mock.calls.map((call) => call[1])).toEqual(["carry on"]);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("human dialog override retires the question and persists its attachment", async () => {
+      createSessionStore(codexSession({ agentLaunchId: "launch-a" }));
+      const service = await createService();
+      try {
+        const { revision } = await service.writeTaskStatus("api-1", declaration);
+        captureTmuxPaneOrEmptyMock.mockResolvedValue(CODEX_DIALOG);
+        sendMenuSelectionKeysMock.mockImplementationOnce(async () => {
+          captureTmuxPaneOrEmptyMock.mockResolvedValue("");
+        });
+        mockTimerPromisesSleepWithFakeTimers();
+        await service.send(
+          "api-1",
+          { message: "see file", attachments: [{ name: "data.csv", data: "eA==" }] },
+          { human: true },
+        );
+        expect(sendMessageToTmuxMock.mock.calls[0]?.[1]).toMatch(/^\[Attached file: .*data\.csv\]/);
+        expect(setSessionArtifactUserAddedMock).toHaveBeenCalledOnce();
+        expect((await service.readTaskStatus("api-1")).revision).toBe(revision + 1);
+        expect((await service.get("api-1")).request).toBeUndefined();
       } finally {
         service.dispose();
       }
