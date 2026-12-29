@@ -2522,32 +2522,10 @@ describe("global Telegram default real service/store/API", () => {
   it("default automatically delivers native menu and local consent fixture without creating protected proof", async () => {
     const f = await fixture();
     f.seed("dst-1", "recipient", { agent: "claude" });
-    for (const id of ["shp-1", "dst-1"]) {
-      const actor = {
-        kind: "agent",
-        agent: required(readSession(f.dataDir, id)).agent,
-        sessionId: id,
-      } as const;
-      const todo = await f.service().mutateTodo(
-        id,
-        {
-          action: "add",
-          text: "Prepare menu fixture",
-          reason: "Settle unrelated waiting-session reminders",
-        },
-        actor,
-      );
-      await f.service().mutateTodo(
-        id,
-        {
-          action: "complete",
-          itemId: required(todo.items[0]).id,
-          reason: "Menu fixture prepared",
-        },
-        actor,
-      );
-    }
-    await f.service().writeSnapshot("shp-1", { content: "Menu fixture prepared", final: false });
+    const lifecycle = f.service() as unknown as {
+      scheduleTodoNudge(session: SessionRecord, agentActivityAt: Date | null): void;
+    };
+    vi.spyOn(lifecycle, "scheduleTodoNudge").mockImplementation(() => {});
     native.menu = true;
     await f.tick();
     await vi.waitFor(() =>
