@@ -87,7 +87,7 @@ describe("FileAttachmentTextarea", () => {
     expect(clear.firstElementChild).toHaveClass("size-3");
     expect(screen.getByRole("button", { name: "Attach file" })).toBeVisible();
     const tools = screen.getByRole("button", { name: "Attach file" }).parentElement;
-    expect(tools).toHaveClass("flex-1", "justify-between");
+    expect(tools).toHaveClass("flex", "justify-between");
     expect(tools).toContainElement(screen.getByRole("button", { name: "Start voice recording" }));
     fireEvent.click(screen.getByRole("button", { name: "Start voice recording" }));
     expect(voice.toggleRecording).toHaveBeenCalledOnce();
@@ -97,7 +97,7 @@ describe("FileAttachmentTextarea", () => {
   it.each([
     { recording: true, label: "Stop voice recording" },
     { recording: false, label: "Play failed voice recording" },
-  ])("keeps $label in the toolbar flow", ({ recording, label }) => {
+  ])("positions $label over the compact toolbar", ({ recording, label }) => {
     render(
       <FileAttachmentTextarea
         attachments={[]}
@@ -112,9 +112,9 @@ describe("FileAttachmentTextarea", () => {
     );
     const control = screen.getByRole("button", { name: label });
     expect(control).toHaveClass("h-8", "w-8", "border", "after:-inset-[7px]");
-    const stack = recording ? control.parentElement?.parentElement : control.parentElement;
-    expect(stack).toHaveClass("flex-col", "gap-3");
-    expect(stack).not.toHaveClass("absolute");
+    const overlay = control.parentElement;
+    expect(overlay).toHaveClass("absolute");
+    expect(overlay?.parentElement).toHaveClass("relative", "size-11");
   });
 
   beforeEach(() => {

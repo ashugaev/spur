@@ -100,14 +100,14 @@ export function FileAttachmentTextarea({
       <div
         className={
           toolbar
-            ? "flex flex-wrap items-center justify-between border-t border-[var(--color-border-subtle)] p-0.5"
+            ? "grid grid-cols-[1fr_auto] items-center border-t border-[var(--color-border-subtle)] p-0.5"
             : "pointer-events-none absolute inset-x-2 bottom-2 flex items-end justify-between gap-2"
         }
       >
         <div
           className={
             toolbar
-              ? "flex min-w-0 basis-full gap-1.5 overflow-x-auto empty:hidden"
+              ? "col-span-2 flex min-w-0 gap-1.5 overflow-x-auto empty:hidden"
               : "pointer-events-auto flex min-w-0 max-w-[calc(100%-6rem)] gap-1.5 overflow-x-auto"
           }
         >
@@ -120,7 +120,7 @@ export function FileAttachmentTextarea({
         <div
           className={
             toolbar
-              ? "flex flex-1 items-end justify-between"
+              ? "flex items-center justify-between"
               : "pointer-events-auto flex items-center gap-1.5"
           }
         >
@@ -136,23 +136,23 @@ export function FileAttachmentTextarea({
             <VoiceControls
               className={
                 toolbar
-                  ? `${COMPOSER_TOOL_BUTTON_CLASS} relative after:absolute after:-inset-[7px]`
+                  ? `${COMPOSER_TOOL_BUTTON_CLASS} ${FOCUS_RING_CLASS} relative after:absolute after:-inset-[7px]`
                   : COMPOSER_TOOL_BUTTON_CLASS
               }
               groupClassName={
                 toolbar
-                  ? "flex flex-col gap-3"
+                  ? "absolute bottom-1.5 right-1.5 z-10 flex flex-col items-center gap-3.5 bg-[var(--color-bg-base)]"
                   : "absolute bottom-0 right-0 z-10 flex flex-col items-center gap-1.5"
               }
               recordingActionGroupClassName={
                 toolbar
-                  ? "flex"
+                  ? "absolute bottom-full right-1.5 z-10 mb-2 flex items-center bg-[var(--color-bg-base)]"
                   : "absolute bottom-9 right-0 z-10 flex flex-col items-center gap-1.5"
               }
               showRecordingCancel
               slotClassName={
                 toolbar
-                  ? "inline-flex flex-col gap-3 p-1.5"
+                  ? "relative inline-flex size-11 shrink-0 items-center justify-center"
                   : "relative inline-flex h-8 w-8 items-end justify-end"
               }
               voice={voice}
