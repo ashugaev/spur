@@ -95,6 +95,7 @@ describe("session header", () => {
     const value: TagsContextValue = {
       catalog: [{ name: "bug", description: "Bug", color: "#ff0000" }],
       isPending: () => false,
+      isToggleBlocked: () => false,
       applyTags: vi.fn(),
     };
     const view = (tags: string[], context = value) => (
