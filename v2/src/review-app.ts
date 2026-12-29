@@ -142,6 +142,26 @@ export function parseConfig(value: unknown): Config {
   if (config.code.appId === config.browser.appId) throw new ReviewAppError("duplicate-apps");
   return config;
 }
+let laneActors: Promise<Record<Attempt["lane"], string>> | undefined;
+/** Bot logins of the `SPUR_REVIEW_APP_CONFIG` lane Apps; resolved once per process, retried after a failure. */
+export function reviewLaneActors(repo: string): Promise<Record<Attempt["lane"], string>> {
+  if (laneActors) return laneActors;
+  const pending = (async () => {
+    const path = process.env.SPUR_REVIEW_APP_CONFIG;
+    if (!path) throw new ReviewAppError("app-config-missing");
+    const config = parseConfig(await readJson(path));
+    const [code, browser] = await Promise.all([
+      new GitHubApp(config.code, repo).actor(),
+      new GitHubApp(config.browser, repo).actor(),
+    ]);
+    return { code, browser };
+  })();
+  laneActors = pending;
+  pending.catch(() => {
+    if (laneActors === pending) laneActors = undefined;
+  });
+  return pending;
+}
 function parseComments(value: unknown): InlineComment[] {
   if (!Array.isArray(value)) throw new ReviewAppError("invalid-comments");
   return value.map((item: unknown): InlineComment => {

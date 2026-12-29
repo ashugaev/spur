@@ -2,7 +2,7 @@ import { generateKeyPairSync, verify } from "node:crypto";
 import { mkdtemp, writeFile, rm, chmod } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import { GitHubApp, effectiveNativeReview } from "../../src/github-app.js";
 
 const dirs: string[] = [];
@@ -157,4 +157,56 @@ test("refreshes rejected token once and paginates complete review history", asyn
   expect(rows).toHaveLength(101);
   expect(tokens).toBe(2);
   expect(queries).toBe(3);
+});
+test("reads the App bot login from its configured App id", async () => {
+  const { keyPath } = await fixture();
+  const requests: string[] = [];
+  const transport: typeof fetch = async (url) => {
+    requests.push(new URL(String(url)).pathname);
+    return Response.json({ id: 1, slug: "code" });
+  };
+  expect(await new GitHubApp({ appId: 1, keyPath }, "owner/repo", transport).actor()).toBe(
+    "code[bot]",
+  );
+  expect(requests).toEqual(["/app"]);
+  await expect(
+    new GitHubApp({ appId: 2, keyPath }, "owner/repo", transport).actor(),
+  ).rejects.toThrow("app-mismatch");
+});
+test("resolves review lane App logins once per process, retrying after a failure", async () => {
+  const { dir, keyPath } = await fixture();
+  const configPath = join(dir, "apps.json");
+  await writeFile(
+    configPath,
+    JSON.stringify({
+      repositories: ["owner/repo"],
+      receiptRoot: dir,
+      code: { appId: 1, keyPath },
+      browser: { appId: 2, keyPath },
+    }),
+  );
+  let calls = 0;
+  vi.stubGlobal("fetch", async (_url: unknown, options?: RequestInit) => {
+    calls++;
+    const jwt = String((options?.headers as Record<string, string>).Authorization).slice(7);
+    const iss = (
+      JSON.parse(Buffer.from(String(jwt.split(".")[1]), "base64url").toString()) as {
+        iss: number;
+      }
+    ).iss;
+    return Response.json({ id: iss, slug: iss === 1 ? "code-app" : "browser-app" });
+  });
+  vi.stubEnv("SPUR_REVIEW_APP_CONFIG", "");
+  try {
+    const { reviewLaneActors } = await import("../../src/review-app.js");
+    await expect(reviewLaneActors("owner/repo")).rejects.toThrow("app-config-missing");
+    vi.stubEnv("SPUR_REVIEW_APP_CONFIG", configPath);
+    const expected = { code: "code-app[bot]", browser: "browser-app[bot]" };
+    expect(await reviewLaneActors("owner/repo")).toEqual(expected);
+    expect(await reviewLaneActors("owner/repo")).toEqual(expected);
+    expect(calls).toBe(2);
+  } finally {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
 });

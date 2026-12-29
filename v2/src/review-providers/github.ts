@@ -12,7 +12,6 @@ import {
   recordIgnoredGitHubFeedback,
   readCommentSeenRegistry,
   readGitHubReviewPagination,
-  readSession,
   writeGitHubReviewPagination,
 } from "../metadata.js";
 import {
@@ -24,6 +23,8 @@ import {
   type PrLookupOutcome,
 } from "../pr-lookup.js";
 import { PR_LOOKUP_LIVE_CAP_MS, type PrRepoSlug } from "../pr-lookup-cache.js";
+import { logSpurEvent } from "../event-log.js";
+import { reviewLaneActors } from "../review-app.js";
 import { isStateBody, readStateBody, type LaneState } from "../review-state.js";
 import { readBranchPushUrl, readCurrentBranch } from "../workspace.js";
 import type {
@@ -309,6 +310,8 @@ type ReviewEntry = {
 export type GitHubCollectedSignals = {
   data: ReviewEventData;
   snapshot: Map<string, ReviewSignal>;
+  /** Snapshot keys of review lane BLOCKED verdicts: PR-owner-only, like PR alerts. */
+  laneVerdictKeys: string[];
   ciActive: boolean;
   ciCheckFetchFailed: boolean;
   /** Mergeability still UNKNOWN after the recheck: absence of a conflict is not proof. */
@@ -698,9 +701,45 @@ function botLaneState(body: string): LaneState | null {
   }
 }
 
+function hasBotLaneState(node: Record<string, unknown>): boolean {
+  return connectionNodes(node.comments).some(
+    (raw) =>
+      isRecord(raw) &&
+      isRecord(raw.author) &&
+      raw.author.__typename === "Bot" &&
+      typeof raw.body === "string" &&
+      isStateBody(raw.body),
+  );
+}
+
+let laneActorsFailureLogged = false;
+// Fail closed: without the lane Apps every lane state is ignored.
+async function resolveLaneActors(
+  repo: string,
+  dataDir: string,
+  projectId: string,
+  sourceId: string,
+): Promise<Record<LaneState["lane"], string> | null> {
+  try {
+    return await reviewLaneActors(repo);
+  } catch (error) {
+    if (!laneActorsFailureLogged) {
+      laneActorsFailureLogged = true;
+      logSpurEvent(dataDir, {
+        event: "source.review_lanes.unavailable",
+        level: "warn",
+        projectId,
+        sourceId,
+        message: `Review lane Apps unavailable; lane BLOCKED verdicts ignored: ${error instanceof Error ? error.message : String(error)}`,
+      });
+    }
+    return null;
+  }
+}
+
 function issueCommentsFromPrNode(
   value: Record<string, unknown>,
-  acceptsLaneState: (state: LaneState) => boolean,
+  acceptsLaneState: (state: LaneState, author: string | null) => boolean,
 ): IssueComment[] {
   const comments: IssueComment[] = [];
   // Per lane: first comment of the trailing run of equal verdicts. A rerun that
@@ -721,7 +760,7 @@ function issueCommentsFromPrNode(
     if (isRecord(raw.author) && raw.author.__typename === "Bot") {
       const state = botLaneState(body);
       // PENDING opens every rerun; only final verdicts form runs.
-      if (!state || state.status === "PENDING" || !acceptsLaneState(state)) continue;
+      if (!state || state.status === "PENDING" || !acceptsLaneState(state, author)) continue;
       const verdict = JSON.stringify([state.H, state.B, state.status, state.feedback ?? null]);
       if (laneRuns.get(state.lane)?.verdict !== verdict)
         laneRuns.set(state.lane, { verdict, comment: { ...comment, laneState: state } });
@@ -1199,6 +1238,7 @@ function collectSignalsFromNode(
   sourceId: string,
   staged: GitHubStagedState,
   viewerLogin: string | null,
+  laneActors: Record<LaneState["lane"], string> | null,
   selfMarker?: string,
   ignoreChecks?: readonly string[],
 ): GitHubCollectedSignals {
@@ -1249,14 +1289,14 @@ function collectSignalsFromNode(
     headParts[0]?.toLowerCase() === expectedHead.owner.toLowerCase() &&
     headParts[1]?.toLowerCase() === expectedHead.name.toLowerCase();
   const ownsPr = !session.pr || matchingHead;
-  // A lane verdict wakes only the PR owner, only at the current head, and only
-  // when its publishing reviewer is another Spur session bound to this PR. B is
-  // not matched: the polled base is the live base tip, which moves with main.
-  const issueComments = issueCommentsFromPrNode(node, (state) => {
+  // A lane verdict counts only from its designated lane App, for this PR at the
+  // current head, on the head-branch session. B is not matched: the polled base
+  // is the live base tip, which moves with main.
+  const issueComments = issueCommentsFromPrNode(node, (state, author) => {
     if (!ownsPr || state.session === session.id || state.H !== pr.headRefOid) return false;
     if (state.repo.toLowerCase() !== pr.repo.toLowerCase() || state.pr !== pr.number) return false;
-    const reviewer = readSession(dataDir, state.session)?.pr;
-    return reviewer?.number === pr.number && reviewer.repo.toLowerCase() === pr.repo.toLowerCase();
+    // GraphQL reports an App author as its bare slug.
+    return author !== null && laneActors?.[state.lane] === `${author}[bot]`;
   });
   const commentSignals = issueCommentSignalsFromComments(issueComments, isOwnFeedback);
   const approvalSignals =
@@ -1377,6 +1417,9 @@ function collectSignalsFromNode(
       signals: [],
     },
     snapshot,
+    laneVerdictKeys: issueComments.flatMap((comment) =>
+      comment.laneState ? [`comment:${String(comment.id)}`] : [],
+    ),
     ciActive: hasActiveChecks(checks),
     ciCheckFetchFailed: false,
     mergeableUnknown: isMergeabilityUnknown(pr) && !hasMergeConflict(pr),
@@ -2225,6 +2268,9 @@ async function runReviewRepoBatch(
     const summary: GitHubPrStatusSummary = recheckCwd
       ? { ...selected.summary, ...(await recheckUnknownMergeable(recheckCwd, selected.summary)) }
       : selected.summary;
+    const laneActors = hasBotLaneState(selected.node)
+      ? await resolveLaneActors(summary.repo, dataDir, projectId, sourceId)
+      : null;
     for (const matching of matchingTargets) {
       const session = matching.session;
       let expectedHead: PrRepoSlug | null = null;
@@ -2253,6 +2299,7 @@ async function runReviewRepoBatch(
             sourceId,
             staged,
             viewerLogin,
+            laneActors,
             selfMarker,
             ignoreChecks,
           ),

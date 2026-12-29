@@ -35,7 +35,7 @@ const readBranchPushUrlMock = vi.fn().mockResolvedValue("git@github.com:acme/api
 const hasRecentSessionUserActionMock = vi.fn();
 const resolveWorkspaceStateMock = vi.fn();
 const readPrAlertOwnershipMock = vi.fn();
-const readSessionMock = vi.fn();
+const reviewLaneActorsMock = vi.fn();
 
 vi.mock("../../src/workspace-store.js", () => ({
   resolveWorkspaceState: resolveWorkspaceStateMock,
@@ -47,6 +47,9 @@ vi.mock("../../src/gh.js", async (importOriginal) => ({
 }));
 vi.mock("../../src/event-log.js", () => ({
   logSpurEvent: logSpurEventMock,
+}));
+vi.mock("../../src/review-app.js", () => ({
+  reviewLaneActors: reviewLaneActorsMock,
 }));
 vi.mock("../../src/metadata.js", () => ({
   clearGitHubMergeConflictRestoreReplay: clearGitHubMergeConflictRestoreReplayMock,
@@ -64,7 +67,6 @@ vi.mock("../../src/metadata.js", () => ({
   readGitHubReviewPagination: readGitHubReviewPaginationMock,
   readLifecycleBaselinedSessions: readLifecycleBaselinedSessionsMock,
   readReviewSourceSnapshots: readReviewSourceSnapshotsMock,
-  readSession: readSessionMock,
   readWorkItemRegistry: readWorkItemRegistryMock,
   recordCommentSeen: recordCommentSeenMock,
   recordGitHubPollDisabledSession: recordGitHubPollDisabledSessionMock,
@@ -279,7 +281,10 @@ describe("github source", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     _resetGhUsageForTests();
-    readSessionMock.mockReturnValue(null);
+    reviewLaneActorsMock.mockResolvedValue({
+      code: "spur-code-review[bot]",
+      browser: "spur-ui-tester[bot]",
+    });
     ghTransportMock.mockImplementation(legacyGhAdapter);
     readGitHubMergeConflictRestoreReplayMock.mockReturnValue(undefined);
     readWorkItemRegistryMock.mockReturnValue(new Set());
@@ -2847,7 +2852,7 @@ describe("github source", () => {
       status: "PENDING" | "BLOCKED",
       attempt: string,
       reason = "consent mismatch",
-      { session = "review-1", pr = 42, head = H } = {},
+      { session = "review-1", pr = 42, head = H, login = "spur-ui-tester" } = {},
     ) => ({
       id,
       body: stateBody({
@@ -2866,14 +2871,8 @@ describe("github source", () => {
         feedback:
           status === "PENDING" ? { ...feedback(reason), kind: "plan" as const } : feedback(reason),
       }),
-      user: { login: "spur-ui-tester[bot]", type: "Bot" },
-    });
-    // review-1 is the Spur reviewer session bound to PR 42 on its own branch.
-    const reviewer = makeSession({ id: "review-1", workspaceId: "review-1", branch: "review-x" });
-    beforeEach(() => {
-      readSessionMock.mockImplementation((_dataDir: string, id: string) =>
-        id === reviewer.id ? reviewer : null,
-      );
+      // GraphQL reports an App author as its bare slug.
+      user: { login, type: "Bot" },
     });
     const commentKeysBySession = (emit: ReturnType<typeof vi.fn>) => {
       const keys: Record<string, string[]> = {};
@@ -2889,9 +2888,7 @@ describe("github source", () => {
     };
     const currentPrView = (head = H) => prView({ headRefOid: head });
     const pollOnce = async (comments: unknown[], head = H) => {
-      readReviewSourceSnapshotsMock.mockReturnValue(
-        new Map([["api-a1b2", storedSnapshot([])]]),
-      );
+      readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", storedSnapshot([])]]));
       listSessionsMock.mockReturnValue([makeSession()]);
       ghMock
         .mockResolvedValueOnce(currentPrView(head))
@@ -2940,9 +2937,53 @@ describe("github source", () => {
       expect(delivered).toEqual([[], ["comment:901"], [], [], [], ["comment:904"]]);
     });
 
-    it("ignores a valid state body that names no Spur reviewer session", async () => {
-      const foreign = laneComment(910, "BLOCKED", "1", "x", { session: "someone-else" });
-      expect(await pollOnce([foreign])).toEqual({});
+    it("accepts a valid state body only from the designated lane App", async () => {
+      const foreign = laneComment(910, "BLOCKED", "1", "x", { login: "other-app" });
+      // The code lane App posting a browser lane state is not the browser lane App.
+      const wrongLane = laneComment(914, "BLOCKED", "1", "x", { login: "spur-code-review" });
+      expect(await pollOnce([foreign, wrongLane])).toEqual({});
+      expect(await pollOnce([laneComment(915, "BLOCKED", "1")])).toEqual({
+        "api-a1b2": ["comment:915"],
+      });
+    });
+
+    it("ignores lane states when the lane Apps are unavailable, keeping human comments", async () => {
+      reviewLaneActorsMock.mockRejectedValue(new Error("review-app: app-config-missing"));
+      const human = { id: 916, body: "please check", user: { login: "alice", type: "User" } };
+      expect(await pollOnce([laneComment(917, "BLOCKED", "1"), human])).toEqual({
+        "api-a1b2": ["comment:916"],
+      });
+    });
+
+    it("withholds the verdict from a desk sibling when the workspace has a PR owner", async () => {
+      const owner = makeSession();
+      const sibling = makeSession({ id: "api-c3d4" });
+      readPrAlertOwnershipMock.mockReturnValue({ state: "owned", sessionId: owner.id });
+      listSessionsMock.mockReturnValue([owner, sibling]);
+      readReviewSourceSnapshotsMock.mockReturnValue(
+        new Map([
+          ["api-a1b2", storedSnapshot([])],
+          ["api-c3d4", storedSnapshot([])],
+        ]),
+      );
+      ghMock
+        .mockResolvedValueOnce(currentPrView())
+        .mockResolvedValueOnce("[]")
+        .mockResolvedValueOnce("[]")
+        .mockResolvedValueOnce(
+          JSON.stringify([
+            laneComment(930, "BLOCKED", "1"),
+            { id: 931, body: "please check", user: { login: "alice", type: "User" } },
+          ]),
+        )
+        .mockResolvedValueOnce("[]");
+      const emit = vi.fn();
+      const handle = await startLifecycle(emit);
+      handle.stop();
+      expect(commentKeysBySession(emit)).toEqual({
+        "api-a1b2": ["comment:931", "comment:930"],
+        "api-c3d4": ["comment:931"],
+      });
     });
 
     it("ignores a lane state published for another PR", async () => {
@@ -2963,9 +3004,6 @@ describe("github source", () => {
       // The reviewer shares the head branch here, so only the author check keeps it out.
       const author = makeSession({ id: "review-1", workspaceId: "review-1" });
       const bystander = makeSession({ id: "other", workspaceId: "other", branch: "review-y" });
-      readSessionMock.mockImplementation((_dataDir: string, id: string) =>
-        id === author.id ? author : null,
-      );
       listSessionsMock.mockReturnValue([owner, author, bystander]);
       readReviewSourceSnapshotsMock.mockReturnValue(
         new Map([

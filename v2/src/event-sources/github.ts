@@ -815,6 +815,7 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
           const observedRollbackId = rollbackId ?? priorSnapshot?.ownerRollbackId;
           if (!alertReady) {
             for (const kind of PR_ALERT_KINDS) next.delete(kind);
+            for (const key of collected.laneVerdictKeys) next.delete(key);
           }
           const firstCi = next.get("ci_failed");
           if (
