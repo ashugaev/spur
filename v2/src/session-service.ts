@@ -1015,8 +1015,19 @@ const TODO_RESUME_WAKE_PREFIX = "Spur ToDo hold released for ";
 const TODO_RESUME_WAKE_SUFFIX =
   'Continue work and update the task status using the revision from `"$SPUR_STATUS_COMMAND" --json`.';
 
-function isTodoResumeWake(message: string): boolean {
-  return message.startsWith(TODO_RESUME_WAKE_PREFIX) && message.endsWith(TODO_RESUME_WAKE_SUFFIX);
+function isTodoResumeWake(session: SessionRecord, message: string): boolean {
+  return (
+    message.startsWith(TODO_RESUME_WAKE_PREFIX) &&
+    message.endsWith(TODO_RESUME_WAKE_SUFFIX) &&
+    !session.finalQuestionAnswers?.some((entry) => entry.message === message)
+  );
+}
+
+function todoResumeWakeMessage(item: TodoItemProjection): string | undefined {
+  const event = item.history.at(-1);
+  if (item.status !== "open" || event?.type !== "item_resumed" || event.actor.kind !== "human")
+    return undefined;
+  return `${TODO_RESUME_WAKE_PREFIX}${JSON.stringify(item.text)} (${item.id}). Resume event ${event.eventId}. ${TODO_RESUME_WAKE_SUFFIX}`;
 }
 /** Continue ping after an automatic usage-limit release; claim keys carry QUOTA_CLAIM_PREFIX. */
 const QUOTA_RELEASE_PING_MESSAGE = "Usage limit reset. Continue.";
@@ -17747,6 +17758,7 @@ export class SessionService {
     const holdAt = session.submitUnconfirmedAt;
     const ackOnly = mode === "ack-only";
     const typed = session.queuedMessageTyped;
+    const todoResumeWake = typed !== undefined && isTodoResumeWake(session, typed.message);
     const finalAnswer = session.finalQuestionAnswers?.find(
       (entry) => entry.message === typed?.message,
     );
@@ -17755,7 +17767,8 @@ export class SessionService {
       (finalAnswer && !finalQuestionAnswerMatches(session, finalAnswer))
     )
       return session;
-    if (typed && !finalAnswer && session.queuedMessages?.coldInput) return session;
+    if (typed && !finalAnswer && !todoResumeWake && session.queuedMessages?.coldInput)
+      return session;
     const strictCodex = session.agent === "codex" && typed?.ackBaseline?.agent === "codex";
     const qualifiedObservation = ackOnly || strictCodex;
     if (!holdAt) return session;
@@ -17771,12 +17784,16 @@ export class SessionService {
     }
     if (!typed?.ackBaseline) {
       if (ackOnly) return session;
-      if (finalAnswer && !ceilingReached) return session;
+      if ((finalAnswer || todoResumeWake) && !ceilingReached) return session;
       const latest = readSession(this.config.dataDir, session.id);
-      if (!latest || latest.submitUnconfirmedAt !== holdAt) {
+      if (
+        !latest ||
+        latest.submitUnconfirmedAt !== holdAt ||
+        (todoResumeWake && !isDeepStrictEqual(latest.queuedMessageTyped, typed))
+      ) {
         return latest ?? session;
       }
-      if (ceilingReached && (finalAnswer || !activityAfterHold)) {
+      if (ceilingReached && (finalAnswer || todoResumeWake || !activityAfterHold)) {
         return this.releaseUnconfirmedSubmit(latest, typed.message, "ceiling");
       }
       return this.confirmSubmitHold(latest, "activity");
@@ -17872,7 +17889,7 @@ export class SessionService {
       !latest ||
       latest.submitUnconfirmedAt !== holdAt ||
       latest.queuedMessageTyped?.typedAt !== typed.typedAt ||
-      ((qualifiedObservation || finalAnswer) && !matchesObservation(latest)) ||
+      ((qualifiedObservation || finalAnswer || todoResumeWake) && !matchesObservation(latest)) ||
       (finalAnswer && !finalQuestionAnswerMatches(latest, finalAnswer))
     ) {
       return latest ?? session;
@@ -17882,7 +17899,7 @@ export class SessionService {
     }
     // Past the ceiling the text is never typed again, whatever else holds.
     if (ceilingReached) return this.releaseUnconfirmedSubmit(latest, typed.message, "ceiling");
-    if (finalAnswer) return latest;
+    if (finalAnswer || todoResumeWake) return latest;
     if (
       ackOnly ||
       (strictCodex && !qualifiedNoMatch) ||
@@ -23470,7 +23487,11 @@ export class SessionService {
         requeued !== undefined && requeued !== failed.message
           ? { ...base, submitRequeuedMessage: requeued }
           : base;
-      if (action === "dismiss") {
+      if (
+        action === "dismiss" ||
+        (isTodoResumeWake(session, failed.message) &&
+          !this.currentTodoResumeWake(session.id, failed.message))
+      ) {
         const dismissed = withoutFinalQuestionAnswer(kept, failed.message);
         writeSession(this.config.dataDir, dismissed);
         this.logEvent("session.submit.failure_dismissed", {
@@ -23542,6 +23563,14 @@ export class SessionService {
           ) {
             throw new Error(`Session ${sessionId} changed before pending prompt submission`);
           }
+          if (
+            current.queuedMessageTyped &&
+            isTodoResumeWake(current, current.queuedMessageTyped.message)
+          )
+            throw new LaunchPromptPendingError(
+              "The ToDo resume wake awaits acknowledgement. Inspect the queue before retrying.",
+              current.submitUnconfirmedAt,
+            );
           const writeStartedAt = Date.now();
           await sendSubmitKeyToTmux(current.tmuxSession);
           this.recordPaneWrite(current, writeStartedAt);
@@ -24052,6 +24081,15 @@ export class SessionService {
       }
       return null;
     }
+    if (intent.kind !== "direct" && isTodoResumeWake(current, intent.message)) {
+      if (!this.keepQueuedTodoResumeWake(current, intent.message)) return null;
+      if (current.status !== "running" || this.hasColdInputRequest(current)) return null;
+      if (
+        intent.kind === "queued-flush" &&
+        this.queuedDeliveryState(await this.classifySessionRecord(current)) !== "waiting"
+      )
+        return null;
+    }
     if (intent.kind === "queued-drain" && this.hasPendingInterfaceConsent(current)) return null;
     this.assertTokenBudgetAllowsActivation(current);
     const cold = current.queuedMessages?.coldInput;
@@ -24210,6 +24248,21 @@ export class SessionService {
         typed !== null &&
         persistedTyped?.message === typedMessage &&
         persistedTyped.typedAt === typed.typedAt;
+      if (prepared.intent.kind !== "direct" && isTodoResumeWake(prepared.session, message)) {
+        if (
+          !acknowledged ||
+          !generationMatches ||
+          !lifecycleMatches ||
+          !ownsTyped ||
+          latest.submitUnconfirmedAt !== typed?.typedAt
+        )
+          return null;
+        const { submitUnconfirmedAt: _confirmed, ...confirmed } = withoutTyped;
+        const settled = withoutFailedSubmit(confirmed, typedMessage);
+        writeSession(this.config.dataDir, settled);
+        this.stateCache.delete(latest.id);
+        return settled;
+      }
       if (finalAnswer && typed && !ownsTyped) return null;
       if (prepared.intent.kind === "queued-drain" && !finalAnswer && !acknowledged && cold && typed)
         return retainAfterInvalidation(latest);
@@ -24266,6 +24319,26 @@ export class SessionService {
     return removeFirstOccurrence(queue, message);
   }
 
+  private currentTodoResumeWake(sessionId: string, message: string): boolean {
+    return (
+      readTodoIfPresent(this.config.dataDir, sessionId)?.items.some(
+        (item) => todoResumeWakeMessage(item) === message,
+      ) ?? false
+    );
+  }
+
+  // Check under the lifecycle lock. Unbound wakes from earlier versions
+  // cannot prove which resume generated them.
+  private keepQueuedTodoResumeWake(session: SessionRecord, message: string): boolean {
+    if (!queuedMessages(session).includes(message)) return false;
+    if (this.currentTodoResumeWake(session.id, message)) return true;
+    writeSession(
+      this.config.dataDir,
+      withQueuedMessages(session, this.queueWithoutFlushed(session, message)),
+    );
+    return false;
+  }
+
   private async runDeliveryTransaction(
     sessionId: string,
     message: string,
@@ -24291,10 +24364,10 @@ export class SessionService {
     if (options?.sensitive && (options.interactive || intent.kind !== "direct")) {
       throw new Error("Sensitive messages are delivered directly, never queued");
     }
-    const todoResumeWake = intent.kind === "queued-drain" && isTodoResumeWake(message);
     const forceQuota = intent.kind === "direct" && intent.forceQuota === true;
     const hint = readSession(this.config.dataDir, sessionId);
     if (!hint) throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
+    const todoResumeWake = intent.kind !== "direct" && isTodoResumeWake(hint, message);
     const finalAnswer = assertFinalQuestionAnswerOwner(hint, message);
     const deliveryRevision = this.lifecycle.snapshot(sessionId).revision;
     if (finalAnswer && this.lifecycle.snapshot(sessionId).operation?.phase === "pending")
@@ -24389,6 +24462,7 @@ export class SessionService {
 
       if (
         options?.interactive &&
+        !todoResumeWake &&
         intent.kind !== "queued-drain" &&
         hint.status === "running" &&
         agentInterruptKeys(prepared.session.agent).length === 0
@@ -24493,7 +24567,7 @@ export class SessionService {
         }
       }
 
-      let interrupt = options?.interrupt === true;
+      let interrupt = !todoResumeWake && options?.interrupt === true;
       if (interrupt) {
         interrupt =
           (await this.withSessionLifecycleLocks(prepared.lifecycleIds, async () => {
@@ -24584,9 +24658,10 @@ export class SessionService {
         });
       // The delivered text carries the answers of the request it retires: read
       // here, checked unchanged under the lock at retire.
-      const answersAtPrepare = finalAnswer
-        ? undefined
-        : retiredAnswersBlock(taskStatusView(prepared.session).request);
+      const answersAtPrepare =
+        finalAnswer || todoResumeWake
+          ? undefined
+          : retiredAnswersBlock(taskStatusView(prepared.session).request);
       const typedMessage = answersAtPrepare ? `${answersAtPrepare}\n\n${message}` : message;
       const queuedHead = intent.kind === "queued-drain" && !finalAnswer;
       let taskRevisionRetired = false;
@@ -24674,6 +24749,7 @@ export class SessionService {
         });
       let recovered: SubmitAckTimeoutError | null = null;
       let interrupted = false;
+      let wakeDiscarded = false;
       try {
         const submission = await this.beginAgentMessage(prepared.session, typedMessage, {
           interrupt,
@@ -24688,7 +24764,7 @@ export class SessionService {
           interactive: options?.interactive === true,
           ...(coldQueue ? { strictSubmitAck: true as const } : {}),
           ...(options?.sensitive ? { sensitive: true as const } : {}),
-          ...(queuedHead
+          ...(queuedHead || todoResumeWake
             ? {
                 beforePaneWrite: (ackBaseline: SubmitAckBaseline | null, pastedAt: number) => {
                   const current = readSession(this.config.dataDir, sessionId);
@@ -24711,6 +24787,24 @@ export class SessionService {
                     ...(ackBaseline ? { ackBaseline } : {}),
                     typedAt: new Date(pastedAt).toISOString(),
                   };
+                  if (todoResumeWake) {
+                    // Consume before native input so a crash leaves an ACK hold, not a replay.
+                    const held = withQueuedMessages(
+                      {
+                        ...clearTaskStatus(current, true),
+                        updatedAt: attempt.typedAt,
+                        queuedMessageTyped: attempt,
+                        submitUnconfirmedAt: attempt.typedAt,
+                      },
+                      this.queueWithoutFlushed(current, message),
+                      true,
+                    );
+                    this.writeQueueWithReadback(held);
+                    pane.typed = attempt;
+                    this.queuedDeliveryTyped.add(sessionId);
+                    this.patchDashboardRequest(sessionId, undefined);
+                    return;
+                  }
                   if (!cold) {
                     this.ordinaryQueueWrites.set(sessionId, {
                       owner: current,
@@ -24750,6 +24844,10 @@ export class SessionService {
           onPaneWritten: (ackBaseline, pastedAt) => {
             options?.observeDelivery?.("accepted");
             pane.written = true;
+            if (todoResumeWake) {
+              this.notifyQueuedPaneWrite(sessionId);
+              return;
+            }
             if (options?.sensitive || (coldQueue && queuedHead)) return;
             if (promoted()) {
               pane.retainedAfterWrite = true;
@@ -24824,11 +24922,19 @@ export class SessionService {
               if (options?.allowDelivery?.() === false) return false;
               const latest = readSession(this.config.dataDir, sessionId);
               if (!latest || !this.lifecycleStateMatches(latest, prepared.stamp)) return false;
-              if (
-                todoResumeWake &&
-                (latest.status !== "running" || this.hasColdInputRequest(latest))
-              )
-                return false;
+              if (todoResumeWake) {
+                if (!this.keepQueuedTodoResumeWake(latest, message)) {
+                  wakeDiscarded = true;
+                  return false;
+                }
+                if (
+                  latest.status !== "running" ||
+                  this.hasColdInputRequest(latest) ||
+                  submitPending(latest) ||
+                  queuedMessages(latest)[0] !== message
+                )
+                  return false;
+              }
               if (intent.kind === "queued-drain") this.assertQueueConsent(latest);
               if (
                 latest.queuedMessages?.coldInput &&
@@ -24841,7 +24947,13 @@ export class SessionService {
               if (latest.queuedMessages?.coldInput && intent.kind !== "queued-drain") return false;
               if (Boolean(latest.queuedMessages?.coldInput) !== coldQueue) return false;
               if (scoped !== coldPrompt) return false;
-              if (!coldPrompt && !options?.beforeInput && !retireTaskRevision(latest)) return false;
+              if (
+                !todoResumeWake &&
+                !coldPrompt &&
+                !options?.beforeInput &&
+                !retireTaskRevision(latest)
+              )
+                return false;
               options?.observeDelivery?.("input-started");
               await send();
               return true;
@@ -24858,14 +24970,19 @@ export class SessionService {
           if ((coldQueue && queuedHead) || promoted()) return { record: null, recovered: null };
           throw new Error(`Session ${sessionId} changed during message delivery`);
         }
-        pane.acknowledged = submission.kind === "pending" && outcome === "submitted";
+        pane.acknowledged =
+          outcome === "submitted" &&
+          (submission.kind === "pending" || (todoResumeWake && pane.written));
         if (intent.kind === "queued-drain" && !coldQueue && (!finalAnswer || pane.acknowledged))
           this.queuedDeliveryAckedAt.set(sessionId, Date.now());
       } catch (error) {
+        if (wakeDiscarded || (todoResumeWake && pane.typed && isRecoveredSubmitAckTimeout(error)))
+          return { record: null, recovered: null };
         if (intent.kind === "queued-drain" && error instanceof PendingQueueConsentError) {
           return { record: null, recovered: null };
         }
         if (intent.kind === "queued-drain") this.queuedDeliveryAckedAt.delete(sessionId);
+        if (todoResumeWake) throw error;
         if (promoted()) throw error;
         if (intent.kind === "queued-drain" && !finalAnswer && pane.typed) {
           const typed = pane.typed;
@@ -25030,6 +25147,7 @@ export class SessionService {
     const queue = session.queuedMessages;
     const cold = queue?.coldInput;
     if (
+      isTodoResumeWake(session, typed.message) ||
       !queue ||
       !cold ||
       isTerminalSessionStatus(session.status) ||
@@ -26523,8 +26641,8 @@ export class SessionService {
       const wake = humanResume && latest.status === "running" && !latest.queuedMessages?.coldInput;
       if (wake) {
         const item = projection.items.find((candidate) => candidate.id === request.itemId);
-        const label = item ? `${JSON.stringify(item.text)} (${item.id})` : request.itemId;
-        const message = `${TODO_RESUME_WAKE_PREFIX}${label}. ${TODO_RESUME_WAKE_SUFFIX}`;
+        const message = item && todoResumeWakeMessage(item);
+        if (!message) throw new Error("Committed human resume is missing from the ToDo ledger");
         try {
           this.appendQueuedMessage(latest, message, true);
         } catch (error) {
@@ -33190,7 +33308,7 @@ export class SessionService {
     const head = queuedMessages(session)[0];
     if (
       head &&
-      isTodoResumeWake(head) &&
+      isTodoResumeWake(session, head) &&
       (session.status !== "running" || this.hasColdInputRequest(session))
     )
       return false;
@@ -33306,7 +33424,7 @@ export class SessionService {
         nextMessage = queuedMessages(latest)[0];
         if (
           !nextMessage ||
-          (isTodoResumeWake(nextMessage) &&
+          (isTodoResumeWake(latest, nextMessage) &&
             (latest.status !== "running" || this.hasColdInputRequest(latest)))
         ) {
           return false;
@@ -33469,12 +33587,14 @@ export class SessionService {
     await this.withWorkspaceLifecycleLocks(sessionId, async () => {
       const session = readSession(this.config.dataDir, sessionId);
       const typed = session?.queuedMessageTyped;
+      const todoResumeWake =
+        session !== null && typed !== undefined && isTodoResumeWake(session, typed.message);
       // A marker under a hold is settleSubmitHold's: it waits for the turn to
       // end, and its re-queue budget survives the restart.
       if (
         !session ||
         !typed ||
-        (submitPending(session) && !session.queuedMessages?.coldInput) ||
+        (submitPending(session) && !session.queuedMessages?.coldInput && !todoResumeWake) ||
         this.queuedDeliveryTyped.has(sessionId) ||
         this.queueDeliveryInFlight.has(sessionId)
       ) {
@@ -33492,7 +33612,20 @@ export class SessionService {
       if (finalAnswer && this.lifecycle.snapshot(sessionId).operation?.phase === "pending") return;
       if (isTerminalSessionStatus(session.status)) {
         const { queuedMessageTyped: _typed, ...cleared } = session;
+        if (todoResumeWake && cleared.submitUnconfirmedAt === typed.typedAt)
+          delete cleared.submitUnconfirmedAt;
         writeSession(this.config.dataDir, cleared);
+        return;
+      }
+      if (todoResumeWake) {
+        if (session.submitUnconfirmedAt === typed.typedAt && session.queuedMessages?.awaitingPrompt)
+          return;
+        const held = withQueuedMessages(
+          session,
+          this.queueWithoutFlushed(session, typed.message),
+          true,
+        );
+        writeSession(this.config.dataDir, this.withSubmitUnconfirmed(held, typed));
         return;
       }
       if (!finalAnswer && session.queuedMessages?.coldInput) {

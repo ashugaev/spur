@@ -311,6 +311,180 @@ describe("SessionService requests", () => {
       expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
     });
 
+    it("drops a wake re-held during preparation and sends only the newer resume", async () => {
+      const sessions = createSessionStore(runningSession());
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      const itemId = await holdReleaseWork(service);
+      const resume = { action: "resume", itemId } as const;
+      await service.mutateTodo("api-1", resume, operator);
+      const obsolete = sessions.get("api-1")?.queuedMessages?.messages[0];
+      createAgentSubmitAckBindingMock.mockImplementationOnce(async () => {
+        await service.mutateTodo(
+          "api-1",
+          { action: "hold", itemId, blocker: "external", reason: "CI restarted" },
+          todoOwner,
+        );
+        await service.mutateTodo("api-1", resume, operator);
+        return null;
+      });
+      const internals = service as unknown as {
+        tryDeliverQueuedMessage(sessionId: string): Promise<boolean>;
+      };
+      mockTimerPromisesSleepWithFakeTimers();
+
+      const obsoleteDrain = internals.tryDeliverQueuedMessage("api-1");
+      await vi.advanceTimersByTimeAsync(5_000);
+      await obsoleteDrain;
+
+      const queued = sessions.get("api-1")?.queuedMessages?.messages;
+      expect(queued).toHaveLength(1);
+      expect(queued?.[0]).not.toBe(obsolete);
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+
+      await service.mutateTodo(
+        "api-1",
+        { action: "add", text: "Unrelated work", reason: "Independent release" },
+        todoOwner,
+      );
+      const currentDrain = internals.tryDeliverQueuedMessage("api-1");
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(await currentDrain).toBe(true);
+      expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+      expect(sendMessageToTmuxMock.mock.calls[0]?.[1]).toBe(queued?.[0]);
+      expect(sessions.get("api-1")?.submitUnconfirmedAt).toBeUndefined();
+    });
+
+    it("discards a stale manual flush without touching the next queued message", async () => {
+      const sessions = createSessionStore(runningSession());
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      const itemId = await holdReleaseWork(service);
+      await service.mutateTodo("api-1", { action: "resume", itemId }, operator);
+      const current = sessions.get("api-1");
+      const wake = current?.queuedMessages?.messages[0];
+      if (!current || !wake) throw new Error("Missing fixture wake");
+      sessions.set("api-1", {
+        ...current,
+        queuedMessages: { awaitingPrompt: true, messages: [wake, "Follower"] },
+      });
+      await service.mutateTodo(
+        "api-1",
+        { action: "hold", itemId, blocker: "external", reason: "CI restarted" },
+        todoOwner,
+      );
+
+      await service.flushQueuedMessage("api-1", wake);
+
+      expect(sessions.get("api-1")?.queuedMessages?.messages).toEqual(["Follower"]);
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+    });
+
+    it("holds a wake before native input and reconciles it after restart with a cold follower", async () => {
+      const sessions = createSessionStore(runningSession({ agentSessionId: "native-a" }));
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      const itemId = await holdReleaseWork(service);
+      await service.mutateTodo("api-1", { action: "resume", itemId }, operator);
+      const wake = sessions.get("api-1")?.queuedMessages?.messages[0];
+      const baseline = { agent: "claude", file: join(TEST_DATA_DIR, "wake.jsonl"), size: 0 };
+      createAgentSubmitAckBindingMock.mockResolvedValue({ baseline, scan: vi.fn() });
+      let observedBeforeInput: SessionRecord | undefined;
+      sendMessageToTmuxMock.mockImplementationOnce(async () => {
+        observedBeforeInput = sessions.get("api-1");
+        throw new Error("fixture lost writer before acknowledgment");
+      });
+      const internals = service as unknown as {
+        tryDeliverQueuedMessage(sessionId: string): Promise<boolean>;
+      };
+      mockTimerPromisesSleepWithFakeTimers();
+
+      const drain = internals.tryDeliverQueuedMessage("api-1");
+      await vi.advanceTimersByTimeAsync(5_000);
+      await drain;
+
+      expect(observedBeforeInput?.queuedMessages).toEqual({ messages: [], awaitingPrompt: true });
+      expect(observedBeforeInput?.queuedMessageTyped).toMatchObject({
+        message: wake,
+        ackBaseline: baseline,
+      });
+      expect(observedBeforeInput?.submitUnconfirmedAt).toBe(
+        observedBeforeInput?.queuedMessageTyped?.typedAt,
+      );
+      const current = sessions.get("api-1");
+      if (!current?.queuedMessageTyped) throw new Error("Missing persisted fixture wake");
+      const follower = {
+        awaitingPrompt: true,
+        messages: ["Cold follower"],
+        coldInput: { agentSessionId: "native-a", messages: ["Cold follower"] },
+      };
+      const restarted = await createService();
+      const recovery = restarted as unknown as {
+        ensureDeliveryRunner(sessionId: string): void;
+        recoverTypedQueuedMessage(sessionId: string): Promise<void>;
+        settleSubmitHold(
+          session: SessionRecord,
+          state: "waiting",
+          activityAt: Date,
+        ): Promise<SessionRecord>;
+      };
+      vi.spyOn(recovery, "ensureDeliveryRunner").mockImplementation(() => {});
+      sessions.set("api-1", { ...current, queuedMessages: follower });
+
+      await recovery.recoverTypedQueuedMessage("api-1");
+      await expect(restarted.submitPendingLaunch("api-1")).rejects.toThrow(
+        "The ToDo resume wake awaits acknowledgement",
+      );
+      const scan = vi
+        .fn()
+        .mockResolvedValueOnce({ found: false, lastScannedFile: baseline.file })
+        .mockResolvedValueOnce({ found: true, lastScannedFile: baseline.file });
+      resumeAgentSubmitAckBindingMock.mockResolvedValue({ baseline, scan });
+      const activityAt = new Date(Date.now() - 4_000);
+      const held = await recovery.settleSubmitHold(current, "waiting", activityAt);
+      expect(held.queuedMessageTyped?.message).toBe(wake);
+      expect(held.queuedMessages).toEqual(follower);
+
+      const settled = await recovery.settleSubmitHold(held, "waiting", activityAt);
+      expect(settled.submitUnconfirmedAt).toBeUndefined();
+      expect(settled.queuedMessageTyped).toBeUndefined();
+      expect(settled.queuedMessages).toEqual(follower);
+      expect(scan).toHaveBeenNthCalledWith(2, wake);
+      expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+      expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+    });
+
+    it("keeps a legacy unacknowledged wake out of the queue without native ACK support", async () => {
+      const sessions = createSessionStore();
+      const restarted = await createService();
+      const recovery = restarted as unknown as {
+        ensureDeliveryRunner(sessionId: string): void;
+        recoverTypedQueuedMessage(sessionId: string): Promise<void>;
+        settleSubmitHold(
+          session: SessionRecord,
+          state: "waiting",
+          activityAt: Date,
+        ): Promise<SessionRecord>;
+      };
+      vi.spyOn(recovery, "ensureDeliveryRunner").mockImplementation(() => {});
+      const typed = {
+        typedAt: new Date().toISOString(),
+        message:
+          'Spur ToDo hold released for "Release package" (id). Continue work and update the task status using the revision from `"$SPUR_STATUS_COMMAND" --json`.',
+      };
+      sessions.set("api-1", runningSession({ queuedMessageTyped: typed }));
+
+      await recovery.recoverTypedQueuedMessage("api-1");
+
+      const held = sessions.get("api-1");
+      if (!held) throw new Error("Missing restarted fixture");
+      const observed = await recovery.settleSubmitHold(held, "waiting", new Date());
+      expect(observed.submitUnconfirmedAt).toBe(typed.typedAt);
+      expect(observed.queuedMessageTyped).toEqual(typed);
+      expect(observed.queuedMessages).toEqual({ awaitingPrompt: true, messages: [] });
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+    });
+
     it("settles a submitted release wake when the agent asks a question before ack", async () => {
       const sessions = createSessionStore(runningSession({ agentLaunchId: "launch-a" }));
       const service = await createService();
