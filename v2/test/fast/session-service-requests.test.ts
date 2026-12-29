@@ -366,7 +366,11 @@ describe("SessionService requests", () => {
       if (!current || !wake) throw new Error("Missing fixture wake");
       sessions.set("api-1", {
         ...current,
-        queuedMessages: { awaitingPrompt: true, messages: [wake, "Follower"] },
+        queuedMessages: {
+          ...current.queuedMessages,
+          awaitingPrompt: true,
+          messages: [wake, "Follower"],
+        },
       });
       await service.mutateTodo(
         "api-1",
@@ -407,12 +411,17 @@ describe("SessionService requests", () => {
       expect(observedBeforeInput?.queuedMessageTyped).toMatchObject({
         message: wake,
         ackBaseline: baseline,
+        todoResumeWake: { itemId },
       });
       expect(observedBeforeInput?.submitUnconfirmedAt).toBe(
         observedBeforeInput?.queuedMessageTyped?.typedAt,
       );
       const current = sessions.get("api-1");
       if (!current?.queuedMessageTyped) throw new Error("Missing persisted fixture wake");
+      const ordinaryFailure = {
+        message: current.queuedMessageTyped.message,
+        at: current.updatedAt,
+      };
       const follower = {
         awaitingPrompt: true,
         messages: ["Cold follower"],
@@ -422,6 +431,7 @@ describe("SessionService requests", () => {
       const recovery = restarted as unknown as {
         ensureDeliveryRunner(sessionId: string): void;
         recoverTypedQueuedMessage(sessionId: string): Promise<void>;
+        refreshDashboardCacheEntry(session: SessionRecord): Promise<void>;
         settleSubmitHold(
           session: SessionRecord,
           state: "waiting",
@@ -429,32 +439,46 @@ describe("SessionService requests", () => {
         ): Promise<SessionRecord>;
       };
       vi.spyOn(recovery, "ensureDeliveryRunner").mockImplementation(() => {});
-      sessions.set("api-1", { ...current, queuedMessages: follower });
+      sessions.set("api-1", {
+        ...current,
+        queuedMessages: follower,
+        submitFailedMessage: ordinaryFailure,
+      });
 
       await recovery.recoverTypedQueuedMessage("api-1");
       await expect(restarted.submitPendingLaunch("api-1")).rejects.toThrow(
         "The ToDo resume wake awaits acknowledgement",
       );
-      const scan = vi
-        .fn()
-        .mockResolvedValueOnce({ found: false, lastScannedFile: baseline.file })
-        .mockResolvedValueOnce({ found: true, lastScannedFile: baseline.file });
+      const scan = vi.fn().mockResolvedValue({ found: false, lastScannedFile: baseline.file });
       resumeAgentSubmitAckBindingMock.mockResolvedValue({ baseline, scan });
       const activityAt = new Date(Date.now() - 4_000);
       const held = await recovery.settleSubmitHold(current, "waiting", activityAt);
       expect(held.queuedMessageTyped?.message).toBe(wake);
       expect(held.queuedMessages).toEqual(follower);
+      const publicTyped = {
+        message: wake,
+        typedAt: current.queuedMessageTyped.typedAt,
+        ackBaseline: baseline,
+      };
+      expect((await restarted.get("api-1")).queuedMessageTyped).toEqual(publicTyped);
+      await recovery.refreshDashboardCacheEntry(held);
+      const dashboard = (await restarted.list({ view: "dashboard" })).find(
+        (entry) => entry.id === "api-1",
+      );
+      expect(dashboard?.queuedMessageTyped).toEqual(publicTyped);
 
+      scan.mockResolvedValue({ found: true, lastScannedFile: baseline.file });
       const settled = await recovery.settleSubmitHold(held, "waiting", activityAt);
       expect(settled.submitUnconfirmedAt).toBeUndefined();
       expect(settled.queuedMessageTyped).toBeUndefined();
       expect(settled.queuedMessages).toEqual(follower);
-      expect(scan).toHaveBeenNthCalledWith(2, wake);
+      expect(settled.submitFailedMessage).toEqual(ordinaryFailure);
+      expect(scan).toHaveBeenLastCalledWith(wake);
       expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
       expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
     });
 
-    it("keeps a legacy unacknowledged wake out of the queue without native ACK support", async () => {
+    it("keeps an unacknowledged marked wake out of the queue without native ACK support", async () => {
       const sessions = createSessionStore();
       const restarted = await createService();
       const recovery = restarted as unknown as {
@@ -471,6 +495,7 @@ describe("SessionService requests", () => {
         typedAt: new Date().toISOString(),
         message:
           'Spur ToDo hold released for "Release package" (id). Continue work and update the task status using the revision from `"$SPUR_STATUS_COMMAND" --json`.',
+        todoResumeWake: { itemId: "item", eventId: "resume" },
       };
       sessions.set("api-1", runningSession({ queuedMessageTyped: typed }));
 
@@ -484,6 +509,151 @@ describe("SessionService requests", () => {
       expect(observed.queuedMessages).toEqual({ awaitingPrompt: true, messages: [] });
       expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
     });
+
+    it("keeps an ordinary exact copy that replaces a wake during pane authorization", async () => {
+      const sessions = createSessionStore(runningSession());
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      const itemId = await holdReleaseWork(service);
+      await service.mutateTodo("api-1", { action: "resume", itemId }, operator);
+      const wake = sessions.get("api-1")?.queuedMessages?.messages[0];
+      if (!wake) throw new Error("Missing fixture wake");
+      const baseline = { agent: "claude", file: join(TEST_DATA_DIR, "copy.jsonl"), size: 0 };
+      createAgentSubmitAckBindingMock.mockResolvedValueOnce({
+        baseline,
+        scan: vi.fn(),
+        markWriteStart: async () => {
+          await service.send("api-1", { message: "Ordinary follower" });
+          await service.send("api-1", { message: wake });
+        },
+      });
+      const internals = service as unknown as {
+        tryDeliverQueuedMessage(sessionId: string): Promise<boolean>;
+      };
+      mockTimerPromisesSleepWithFakeTimers();
+
+      const drain = internals.tryDeliverQueuedMessage("api-1");
+      await vi.advanceTimersByTimeAsync(5_000);
+      await drain;
+
+      expect(sessions.get("api-1")?.queuedMessages).toEqual({
+        awaitingPrompt: true,
+        messages: ["Ordinary follower", wake],
+      });
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+
+      await service.mutateTodo(
+        "api-1",
+        { action: "hold", itemId, blocker: "external", reason: "CI restarted" },
+        todoOwner,
+      );
+      const flushed = service.flushQueuedMessage("api-1", wake);
+      await vi.advanceTimersByTimeAsync(5_000);
+      await flushed;
+
+      expect(sendMessageToTmuxMock.mock.calls.map((call) => call[1])).toEqual([wake]);
+      expect(sessions.get("api-1")?.queuedMessages?.messages).toEqual(["Ordinary follower"]);
+    });
+
+    it.each([false, true])(
+      "prunes queued wakes while preserving final-answer FIFO (cold=%s)",
+      async (cold) => {
+        const sessions = createSessionStore(
+          runningSession({ agentLaunchId: "launch-a", agentSessionId: "native-a" }),
+        );
+        const service = await createService();
+        spyOnReleaseDelivery(service);
+        holdFinalAnswerDelivery(service);
+        const itemId = await holdReleaseWork(service);
+        await service.mutateTodo("api-1", { action: "resume", itemId }, operator);
+        const current = sessions.get("api-1");
+        const wake = current?.queuedMessages?.messages[0];
+        if (!current || !wake || !current.queuedMessages) throw new Error("Missing fixture wake");
+        const ordinary = wake.replace("Release package", "Quoted example");
+        const coldInput = { agentSessionId: "native-a", messages: [ordinary, "Follower"] };
+        sessions.set("api-1", {
+          ...current,
+          queuedMessages: {
+            ...current.queuedMessages,
+            messages: [wake, ordinary, "Follower"],
+            ...(cold ? { coldInput } : {}),
+          },
+        });
+        const { revision } = await service.readTaskStatus("api-1");
+        const { request } = await service.writeTaskStatus("api-1", { ...declaration, revision });
+        if (!request) throw new Error("Missing fixture question");
+        const provisional = sessions.get("api-1");
+
+        await service.answerRequest("api-1", {
+          kind: "option",
+          requestId: request.id,
+          questionIndex: 0,
+          value: "deploy",
+        });
+
+        const persisted = sessions.get("api-1");
+        const answer = persisted?.finalQuestionAnswers?.[0]?.message;
+        expect(answer).toContain("Deploy now?");
+        expect(persisted?.queuedMessages?.messages).toEqual([ordinary, "Follower", answer]);
+        expect(persisted?.queuedMessages?.todoResumeWakes).toBeUndefined();
+        expect(persisted?.queuedMessages?.coldInput).toEqual(cold ? coldInput : undefined);
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+        if (cold) {
+          if (!provisional || !persisted) throw new Error("Missing restore records");
+          const internals = service as unknown as {
+            coldRestoreContextAuthority(
+              provisional: SessionRecord,
+              latest: SessionRecord,
+              nativeId: string,
+              forceQuota: boolean,
+            ): string;
+          };
+          expect(
+            internals.coldRestoreContextAuthority(provisional, persisted, "native-a", false),
+          ).toBe("withheld");
+        }
+      },
+    );
+
+    it.each([false, true])(
+      "retries a failed synthetic wake without replacing an ordinary copy (copy=%s)",
+      async (copy) => {
+        const sessions = createSessionStore(runningSession());
+        const service = await createService();
+        spyOnReleaseDelivery(service);
+        const itemId = await holdReleaseWork(service);
+        await service.mutateTodo("api-1", { action: "resume", itemId }, operator);
+        const session = sessions.get("api-1");
+        const wake = session?.queuedMessages?.todoResumeWakes?.[0];
+        if (!session || !wake) throw new Error("Missing generated origin");
+        const failed = {
+          message: wake.message,
+          at: session.updatedAt,
+          todoResumeWake: wake.origin,
+        };
+        sessions.set("api-1", {
+          ...session,
+          submitFailedMessage: failed,
+          queuedMessages: {
+            awaitingPrompt: false,
+            messages: copy ? ["Follower", wake.message] : ["Follower"],
+          },
+        });
+        expect((await service.get("api-1")).submitFailedMessage).toEqual({
+          message: wake.message,
+          at: session.updatedAt,
+        });
+
+        await service.resolveSubmitFailure("api-1", "retry");
+
+        const retried = sessions.get("api-1");
+        expect(retried?.queuedMessages?.messages).toEqual(
+          copy ? ["Follower", wake.message] : [wake.message, "Follower"],
+        );
+        expect(retried?.queuedMessages?.todoResumeWakes).toEqual(copy ? undefined : [wake]);
+        expect(retried?.submitFailedMessage).toBeUndefined();
+      },
+    );
 
     it("settles a submitted release wake when the agent asks a question before ack", async () => {
       const sessions = createSessionStore(runningSession({ agentLaunchId: "launch-a" }));

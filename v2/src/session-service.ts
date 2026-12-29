@@ -772,6 +772,7 @@ import {
   type CloseoutReport,
   type CompleteSessionResult,
   type TodoItemProjection,
+  type TodoResumeWakeOrigin,
   type WorkSnapshot,
   type WorkSnapshotFreshness,
   type WorkSnapshotMeta,
@@ -1015,19 +1016,8 @@ const TODO_RESUME_WAKE_PREFIX = "Spur ToDo hold released for ";
 const TODO_RESUME_WAKE_SUFFIX =
   'Continue work and update the task status using the revision from `"$SPUR_STATUS_COMMAND" --json`.';
 
-function isTodoResumeWake(session: SessionRecord, message: string): boolean {
-  return (
-    message.startsWith(TODO_RESUME_WAKE_PREFIX) &&
-    message.endsWith(TODO_RESUME_WAKE_SUFFIX) &&
-    !session.finalQuestionAnswers?.some((entry) => entry.message === message)
-  );
-}
-
-function todoResumeWakeMessage(item: TodoItemProjection): string | undefined {
-  const event = item.history.at(-1);
-  if (item.status !== "open" || event?.type !== "item_resumed" || event.actor.kind !== "human")
-    return undefined;
-  return `${TODO_RESUME_WAKE_PREFIX}${JSON.stringify(item.text)} (${item.id}). Resume event ${event.eventId}. ${TODO_RESUME_WAKE_SUFFIX}`;
+function todoResumeWakeMessage(item: TodoItemProjection, origin: TodoResumeWakeOrigin): string {
+  return `${TODO_RESUME_WAKE_PREFIX}${JSON.stringify(item.text)} (${item.id}). Resume event ${origin.eventId}. ${TODO_RESUME_WAKE_SUFFIX}`;
 }
 /** Continue ping after an automatic usage-limit release; claim keys carry QUOTA_CLAIM_PREFIX. */
 const QUOTA_RELEASE_PING_MESSAGE = "Usage limit reset. Continue.";
@@ -2252,8 +2242,16 @@ function unconfirmedSubmitHolds(message: string): boolean {
 }
 
 // The agent acked the text a failed-prompt notice names: the notice is stale.
-function withoutFailedSubmit(record: SessionRecord, ackedMessage: string | null): SessionRecord {
-  if (ackedMessage === null || record.submitFailedMessage?.message !== ackedMessage) {
+function withoutFailedSubmit(
+  record: SessionRecord,
+  ackedMessage: string | null,
+  wake?: TodoResumeWakeOrigin,
+): SessionRecord {
+  if (
+    ackedMessage === null ||
+    record.submitFailedMessage?.message !== ackedMessage ||
+    !isDeepStrictEqual(record.submitFailedMessage.todoResumeWake, wake)
+  ) {
     return record;
   }
   const { submitFailedMessage: _acked, ...rest } = record;
@@ -2509,6 +2507,7 @@ function retainFinalQuestionSubmit(target: SessionRecord, previous: SessionRecor
     kept,
     [...missing, ...queue],
     missing.length > 0 || previous.queuedMessages?.awaitingPrompt === true,
+    previous.queuedMessages?.todoResumeWakes ?? [],
   );
 }
 
@@ -3575,6 +3574,7 @@ function withQueuedMessages(
   session: SessionRecord,
   messages: string[],
   awaitingPrompt = session.queuedMessages?.awaitingPrompt ?? false,
+  wakeBindings = session.queuedMessages?.todoResumeWakes,
 ): SessionRecord {
   if (messages.length === 0 && !awaitingPrompt) {
     const next = { ...session };
@@ -3583,11 +3583,13 @@ function withQueuedMessages(
   }
   const cold = session.queuedMessages?.coldInput;
   const coldMessages = cold?.messages.filter((message) => messages.includes(message));
+  const todoResumeWakes = wakeBindings?.filter((binding) => messages.includes(binding.message));
   return {
     ...session,
     queuedMessages: {
       messages,
       awaitingPrompt,
+      ...(todoResumeWakes?.length ? { todoResumeWakes } : {}),
       ...(cold && coldMessages?.length
         ? {
             coldInput: {
@@ -3603,6 +3605,26 @@ function withQueuedMessages(
         : {}),
     },
   };
+}
+
+function queuedTodoResumeWake(
+  session: SessionRecord,
+  message: string,
+): TodoResumeWakeOrigin | undefined {
+  return session.queuedMessages?.todoResumeWakes?.find((entry) => entry.message === message)
+    ?.origin;
+}
+
+function withoutQueuedTodoResumeWakes(session: SessionRecord, message?: string): SessionRecord {
+  const wakes = session.queuedMessages?.todoResumeWakes?.filter(
+    (entry) => message === undefined || entry.message === message,
+  );
+  if (!wakes?.length) return session;
+  const messages = new Set(wakes.map((entry) => entry.message));
+  return withQueuedMessages(
+    session,
+    queuedMessages(session).filter((entry) => !messages.has(entry)),
+  );
 }
 
 function matchesColdRestoreQueue(provisional: SessionRecord, latest: SessionRecord): boolean {
@@ -3637,7 +3659,7 @@ function hasBoundColdRestoreAnswer(provisional: SessionRecord, latest: SessionRe
     isDeepStrictEqual(bindings.slice(0, -1), provisional.finalQuestionAnswers ?? []) &&
     queuedMessages(latest).at(-1) === answer.message &&
     matchesColdRestoreQueue(
-      provisional,
+      withoutQueuedTodoResumeWakes(provisional),
       withQueuedMessages(latest, queuedMessages(latest).slice(0, -1)),
     ),
   );
@@ -4829,6 +4851,22 @@ function publicSpawnIntent(
 
 function publicPipeline(pipeline: SessionPipelineState): NonNullable<SessionView["pipeline"]> {
   const { stepNotLanded: _stepNotLanded, ...view } = pipeline;
+  return view;
+}
+
+function publicSubmitState(
+  typed: SessionRecord["queuedMessageTyped"],
+  failed: SessionRecord["submitFailedMessage"],
+): Pick<SessionView, "queuedMessageTyped" | "submitFailedMessage"> {
+  const view: Pick<SessionView, "queuedMessageTyped" | "submitFailedMessage"> = {};
+  if (typed) {
+    const { todoResumeWake: _origin, ...queuedMessageTyped } = typed;
+    view.queuedMessageTyped = queuedMessageTyped;
+  }
+  if (failed) {
+    const { todoResumeWake: _origin, ...submitFailedMessage } = failed;
+    view.submitFailedMessage = submitFailedMessage;
+  }
   return view;
 }
 
@@ -17654,7 +17692,12 @@ export class SessionService {
     if (!persisted) return record;
     const retained = retainFinalQuestionSubmit(record, persisted);
     return hasQueuedMessages(persisted)
-      ? withQueuedMessages(retained, queuedMessages(persisted), true)
+      ? withQueuedMessages(
+          retained,
+          queuedMessages(persisted),
+          true,
+          persisted.queuedMessages?.todoResumeWakes ?? [],
+        )
       : retained;
   }
 
@@ -17758,7 +17801,7 @@ export class SessionService {
     const holdAt = session.submitUnconfirmedAt;
     const ackOnly = mode === "ack-only";
     const typed = session.queuedMessageTyped;
-    const todoResumeWake = typed !== undefined && isTodoResumeWake(session, typed.message);
+    const todoResumeWake = typed?.todoResumeWake;
     const finalAnswer = session.finalQuestionAnswers?.find(
       (entry) => entry.message === typed?.message,
     );
@@ -17789,6 +17832,7 @@ export class SessionService {
       if (
         !latest ||
         latest.submitUnconfirmedAt !== holdAt ||
+        !isDeepStrictEqual(latest.queuedMessageTyped?.todoResumeWake, todoResumeWake) ||
         (todoResumeWake && !isDeepStrictEqual(latest.queuedMessageTyped, typed))
       ) {
         return latest ?? session;
@@ -17818,6 +17862,7 @@ export class SessionService {
         latest.submitUnconfirmedAt === holdAt &&
         latest.queuedMessageTyped?.typedAt === originalTyped.typedAt &&
         latest.queuedMessageTyped.message === originalTyped.message &&
+        isDeepStrictEqual(latest.queuedMessageTyped.todoResumeWake, originalTyped.todoResumeWake) &&
         isDeepStrictEqual(latest.queuedMessageTyped.ackBaseline, originalTyped.ackBaseline) &&
         currentLifecycle.instanceId === lifecycle.instanceId &&
         currentLifecycle.revision === lifecycle.revision &&
@@ -17889,6 +17934,7 @@ export class SessionService {
       !latest ||
       latest.submitUnconfirmedAt !== holdAt ||
       latest.queuedMessageTyped?.typedAt !== typed.typedAt ||
+      !isDeepStrictEqual(latest.queuedMessageTyped.todoResumeWake, typed.todoResumeWake) ||
       ((qualifiedObservation || finalAnswer || todoResumeWake) && !matchesObservation(latest)) ||
       (finalAnswer && !finalQuestionAnswerMatches(latest, finalAnswer))
     ) {
@@ -17932,11 +17978,13 @@ export class SessionService {
       {
         ...base,
         ...(evidence === "activity" && typed ? { queuedMessageTyped: typed } : {}),
-        ...(requeued !== undefined && requeued !== typed?.message
+        ...(requeued !== undefined &&
+        (typed?.todoResumeWake !== undefined || requeued !== typed?.message)
           ? { submitRequeuedMessage: requeued }
           : {}),
       },
       evidence === "ack" && typed ? typed.message : null,
+      typed?.todoResumeWake,
     );
     const accepted = finalAnswer
       ? withoutFinalQuestionAnswer(confirmed, finalAnswer.message)
@@ -17964,16 +18012,25 @@ export class SessionService {
   ): SessionRecord {
     const {
       submitUnconfirmedAt: _held,
-      queuedMessageTyped: _typed,
+      queuedMessageTyped: typed,
       submitRequeuedMessage: requeued,
       ...base
     } = latest;
     const failed: SessionRecord = {
       ...base,
-      ...(requeued !== undefined && requeued !== message
+      ...(requeued !== undefined && (typed?.todoResumeWake !== undefined || requeued !== message)
         ? { submitRequeuedMessage: requeued }
         : {}),
-      submitFailedMessage: { message, at: nowIso() },
+      submitFailedMessage:
+        typed?.todoResumeWake &&
+        base.submitFailedMessage?.message === message &&
+        !base.submitFailedMessage.todoResumeWake
+          ? base.submitFailedMessage
+          : {
+              message,
+              at: nowIso(),
+              ...(typed?.todoResumeWake ? { todoResumeWake: typed.todoResumeWake } : {}),
+            },
     };
     writeSession(this.config.dataDir, failed);
     this.logEvent("session.submit.released", {
@@ -18004,9 +18061,10 @@ export class SessionService {
     if (requeued === message) {
       return this.releaseUnconfirmedSubmit(latest, message, "requeue_exhausted");
     }
+    const ordinary = withoutQueuedTodoResumeWakes(base, message);
     const record = withQueuedMessages(
-      { ...base, submitRequeuedMessage: message, updatedAt: nowIso() },
-      [message, ...removeFirstOccurrence(queuedMessages(latest), message)],
+      { ...ordinary, submitRequeuedMessage: message, updatedAt: nowIso() },
+      [message, ...removeFirstOccurrence(queuedMessages(ordinary), message)],
       false,
     );
     writeSession(this.config.dataDir, record);
@@ -18744,6 +18802,7 @@ export class SessionService {
             retainFinalQuestionSubmit(runningRecord, current),
             queuedMessages(current),
             true,
+            current.queuedMessages?.todoResumeWakes ?? [],
           );
         }
         launchedRecord = runningRecord;
@@ -18880,6 +18939,7 @@ export class SessionService {
           retainFinalQuestionSubmit(runningRecord, latestForeground),
           queuedMessages(latestForeground),
           true,
+          latestForeground.queuedMessages?.todoResumeWakes ?? [],
         );
       }
       let updatedRecord = await this.captureAgentSessionId(
@@ -20816,6 +20876,7 @@ export class SessionService {
             retainFinalQuestionSubmit(runningRecord, current),
             queuedMessages(current),
             true,
+            current.queuedMessages?.todoResumeWakes ?? [],
           );
         }
         launchedRecord = runningRecord;
@@ -20953,6 +21014,7 @@ export class SessionService {
           retainFinalQuestionSubmit(runningRecord, latestBackground),
           queuedMessages(latestBackground),
           true,
+          latestBackground.queuedMessages?.todoResumeWakes ?? [],
         );
       }
       runningRecord = { ...runningRecord, status: "running" };
@@ -20968,6 +21030,7 @@ export class SessionService {
           retainFinalQuestionSubmit(updatedRecord, latestAttempt),
           queuedMessages(latestAttempt),
           true,
+          latestAttempt.queuedMessages?.todoResumeWakes ?? [],
         );
       }
       updatedRecord = this.writeSpawnRecord(updatedRecord);
@@ -22852,11 +22915,15 @@ export class SessionService {
     this.assertNoHeldCloseoutTake(sessionId);
     const queue = current.queuedMessages ?? { messages: [], awaitingPrompt: false };
     const cold = queue.coldInput ?? { agentSessionId: current.agentSessionId, messages: [] };
-    const entry = queue.messages.find((queued) => queuedEntryCarries(queued, message)) ?? message;
+    const entry =
+      queue.messages.find(
+        (queued) => !queuedTodoResumeWake(current, queued) && queuedEntryCarries(queued, message),
+      ) ?? message;
     if (cold.agentSessionId !== current.agentSessionId)
       throw new SessionEndedError("Original conversation changed. Inspect the session queue.");
     if (
       queue.messages[0] === entry &&
+      !queuedTodoResumeWake(current, entry) &&
       !cold.messages.includes(entry) &&
       this.queueDeliveryInFlight.has(sessionId)
     ) {
@@ -23294,7 +23361,13 @@ export class SessionService {
   // use the fresh record; completed questions also retire that fresh record.
   private appendQueuedMessage(
     base: SessionRecord,
-    input: string | { message: string; persistAttachments?: PersistStagedAttachments },
+    input:
+      | string
+      | {
+          message: string;
+          persistAttachments?: PersistStagedAttachments;
+          todoResumeWake?: TodoResumeWakeOrigin;
+        },
     awaitingPrompt: boolean,
     wakeClaim?: ScheduledWakeClaim,
     completedQuestion?: QuestionRequest,
@@ -23306,9 +23379,16 @@ export class SessionService {
       throw new WakeDispatchConflictError(`Wake target "scheduled" changed for ${base.id}`);
     }
     const message = typeof input === "string" ? input : input.message;
+    const todoResumeWake = typeof input === "string" ? undefined : input.todoResumeWake;
     const { scheduledWake: _wake, ...withoutWake } = base;
     const acceptedBase = wakeClaim ? withoutWake : base;
-    const latestQueued = queuedMessages(latest);
+    const queue = coldInput ? acceptedBase : latest;
+    const nextQueue = completedQuestion
+      ? withoutQueuedTodoResumeWakes(queue)
+      : todoResumeWake
+        ? queue
+        : withoutQueuedTodoResumeWakes(queue, message);
+    const latestQueued = queuedMessages(nextQueue);
     let completedBinding: FinalQuestionAnswerBinding | undefined;
     if (completedQuestion) {
       if (
@@ -23375,6 +23455,9 @@ export class SessionService {
       wakeClaim.stage = "accepted";
       return record;
     }
+    const queuedMessage =
+      completedBinding || todoResumeWake ? message : withRetiredAnswers(latest, message);
+    const wakeBindings = nextQueue.queuedMessages?.todoResumeWakes;
     let record = withQueuedMessages(
       {
         ...clearTaskStatus(
@@ -23389,11 +23472,11 @@ export class SessionService {
           : {}),
         updatedAt: nowIso(),
       },
-      [
-        ...(coldInput ? queuedMessages(acceptedBase) : latestQueued),
-        completedBinding ? message : withRetiredAnswers(latest, message),
-      ],
+      [...latestQueued, queuedMessage],
       awaitingPrompt,
+      todoResumeWake
+        ? [...(wakeBindings ?? []), { message, origin: todoResumeWake }]
+        : (wakeBindings ?? []),
     );
     const rollback = typeof input === "string" ? undefined : input.persistAttachments?.();
     if (rollback || coldInput) {
@@ -23484,15 +23567,22 @@ export class SessionService {
       }
       const { submitFailedMessage: _resolved, submitRequeuedMessage: requeued, ...base } = session;
       const kept: SessionRecord =
-        requeued !== undefined && requeued !== failed.message
+        requeued !== undefined &&
+        (failed.todoResumeWake !== undefined || requeued !== failed.message)
           ? { ...base, submitRequeuedMessage: requeued }
           : base;
       if (
         action === "dismiss" ||
-        (isTodoResumeWake(session, failed.message) &&
-          !this.currentTodoResumeWake(session.id, failed.message))
+        (failed.todoResumeWake &&
+          (!this.currentTodoResumeWake(session.id, failed.todoResumeWake) ||
+            queuedMessages(session).some(
+              (entry) =>
+                queuedEntryCarries(entry, failed.message) && !queuedTodoResumeWake(session, entry),
+            )))
       ) {
-        const dismissed = withoutFinalQuestionAnswer(kept, failed.message);
+        const dismissed = failed.todoResumeWake
+          ? kept
+          : withoutFinalQuestionAnswer(kept, failed.message);
         writeSession(this.config.dataDir, dismissed);
         this.logEvent("session.submit.failure_dismissed", {
           level: "info",
@@ -23504,10 +23594,15 @@ export class SessionService {
       }
       assertSendableStatus(session);
       assertFinalQuestionAnswerOwner(session, failed.message);
+      const queue = withoutQueuedTodoResumeWakes(kept, failed.message);
+      const bindings = queue.queuedMessages?.todoResumeWakes ?? [];
       const record = withQueuedMessages(
-        { ...kept, updatedAt: nowIso() },
-        [failed.message, ...removeFirstOccurrence(queuedMessages(session), failed.message)],
+        { ...queue, updatedAt: nowIso() },
+        [failed.message, ...removeFirstOccurrence(queuedMessages(queue), failed.message)],
         false,
+        failed.todoResumeWake
+          ? [...bindings, { message: failed.message, origin: failed.todoResumeWake }]
+          : bindings,
       );
       writeSession(this.config.dataDir, record);
       this.logEvent("session.message.requeued", {
@@ -23563,10 +23658,7 @@ export class SessionService {
           ) {
             throw new Error(`Session ${sessionId} changed before pending prompt submission`);
           }
-          if (
-            current.queuedMessageTyped &&
-            isTodoResumeWake(current, current.queuedMessageTyped.message)
-          )
+          if (current.queuedMessageTyped?.todoResumeWake)
             throw new LaunchPromptPendingError(
               "The ToDo resume wake awaits acknowledgement. Inspect the queue before retrying.",
               current.submitUnconfirmedAt,
@@ -24067,6 +24159,7 @@ export class SessionService {
     intent: DeliveryIntent,
     wakeClaim?: ScheduledWakeClaim,
     finalAnswerMessage?: string,
+    todoResumeWake?: TodoResumeWakeOrigin,
   ): Promise<PreparedDelivery | null> {
     const current = readSession(this.config.dataDir, sessionId);
     if (!current) {
@@ -24081,8 +24174,13 @@ export class SessionService {
       }
       return null;
     }
-    if (intent.kind !== "direct" && isTodoResumeWake(current, intent.message)) {
-      if (!this.keepQueuedTodoResumeWake(current, intent.message)) return null;
+    if (
+      intent.kind !== "direct" &&
+      !isDeepStrictEqual(queuedTodoResumeWake(current, intent.message), todoResumeWake)
+    )
+      return null;
+    if (intent.kind !== "direct" && todoResumeWake) {
+      if (!this.keepQueuedTodoResumeWake(current, intent.message, todoResumeWake)) return null;
       if (current.status !== "running" || this.hasColdInputRequest(current)) return null;
       if (
         intent.kind === "queued-flush" &&
@@ -24247,8 +24345,9 @@ export class SessionService {
       const ownsTyped =
         typed !== null &&
         persistedTyped?.message === typedMessage &&
-        persistedTyped.typedAt === typed.typedAt;
-      if (prepared.intent.kind !== "direct" && isTodoResumeWake(prepared.session, message)) {
+        persistedTyped.typedAt === typed.typedAt &&
+        isDeepStrictEqual(persistedTyped.todoResumeWake, typed.todoResumeWake);
+      if (typed?.todoResumeWake) {
         if (
           !acknowledged ||
           !generationMatches ||
@@ -24258,7 +24357,7 @@ export class SessionService {
         )
           return null;
         const { submitUnconfirmedAt: _confirmed, ...confirmed } = withoutTyped;
-        const settled = withoutFailedSubmit(confirmed, typedMessage);
+        const settled = withoutFailedSubmit(confirmed, typedMessage, typed.todoResumeWake);
         writeSession(this.config.dataDir, settled);
         this.stateCache.delete(latest.id);
         return settled;
@@ -24319,19 +24418,27 @@ export class SessionService {
     return removeFirstOccurrence(queue, message);
   }
 
-  private currentTodoResumeWake(sessionId: string, message: string): boolean {
+  private currentTodoResumeWake(sessionId: string, origin: TodoResumeWakeOrigin): boolean {
+    const item = readTodoIfPresent(this.config.dataDir, sessionId)?.items.find(
+      (entry) => entry.id === origin.itemId,
+    );
+    const event = item?.history.at(-1);
     return (
-      readTodoIfPresent(this.config.dataDir, sessionId)?.items.some(
-        (item) => todoResumeWakeMessage(item) === message,
-      ) ?? false
+      item?.status === "open" &&
+      event?.type === "item_resumed" &&
+      event.actor.kind === "human" &&
+      event.eventId === origin.eventId
     );
   }
 
-  // Check under the lifecycle lock. Unbound wakes from earlier versions
-  // cannot prove which resume generated them.
-  private keepQueuedTodoResumeWake(session: SessionRecord, message: string): boolean {
-    if (!queuedMessages(session).includes(message)) return false;
-    if (this.currentTodoResumeWake(session.id, message)) return true;
+  // Check under the lifecycle lock. An ordinary copy can replace this entry.
+  private keepQueuedTodoResumeWake(
+    session: SessionRecord,
+    message: string,
+    origin: TodoResumeWakeOrigin,
+  ): boolean {
+    if (!isDeepStrictEqual(queuedTodoResumeWake(session, message), origin)) return false;
+    if (this.currentTodoResumeWake(session.id, origin)) return true;
     writeSession(
       this.config.dataDir,
       withQueuedMessages(session, this.queueWithoutFlushed(session, message)),
@@ -24367,7 +24474,8 @@ export class SessionService {
     const forceQuota = intent.kind === "direct" && intent.forceQuota === true;
     const hint = readSession(this.config.dataDir, sessionId);
     if (!hint) throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
-    const todoResumeWake = intent.kind !== "direct" && isTodoResumeWake(hint, message);
+    const todoResumeWake =
+      intent.kind === "direct" ? undefined : queuedTodoResumeWake(hint, message);
     const finalAnswer = assertFinalQuestionAnswerOwner(hint, message);
     const deliveryRevision = this.lifecycle.snapshot(sessionId).revision;
     if (finalAnswer && this.lifecycle.snapshot(sessionId).operation?.phase === "pending")
@@ -24418,6 +24526,7 @@ export class SessionService {
                 intent,
                 options?.wakeClaim,
                 finalAnswer?.message,
+                todoResumeWake,
               ),
         );
       } catch (error) {
@@ -24567,7 +24676,7 @@ export class SessionService {
         }
       }
 
-      let interrupt = !todoResumeWake && options?.interrupt === true;
+      let interrupt = todoResumeWake === undefined && options?.interrupt === true;
       if (interrupt) {
         interrupt =
           (await this.withSessionLifecycleLocks(prepared.lifecycleIds, async () => {
@@ -24772,6 +24881,13 @@ export class SessionService {
                   const queue = current?.queuedMessages;
                   const cold = queue?.coldInput;
                   if (
+                    current &&
+                    !isDeepStrictEqual(queuedTodoResumeWake(current, message), todoResumeWake)
+                  ) {
+                    pane.wakeDiscarded = true;
+                    throw new Error(`Session ${sessionId} queue entry changed before delivery`);
+                  }
+                  if (
                     !current ||
                     queue?.messages[0] !== message ||
                     Boolean(cold) !== coldQueue ||
@@ -24786,6 +24902,7 @@ export class SessionService {
                     message: typedMessage,
                     ...(typedMessage !== message ? { queueMessage: message } : {}),
                     ...(ackBaseline ? { ackBaseline } : {}),
+                    ...(todoResumeWake ? { todoResumeWake } : {}),
                     typedAt: new Date(pastedAt).toISOString(),
                   };
                   if (todoResumeWake) {
@@ -24923,8 +25040,15 @@ export class SessionService {
               if (options?.allowDelivery?.() === false) return false;
               const latest = readSession(this.config.dataDir, sessionId);
               if (!latest || !this.lifecycleStateMatches(latest, prepared.stamp)) return false;
+              if (
+                intent.kind !== "direct" &&
+                !isDeepStrictEqual(queuedTodoResumeWake(latest, message), todoResumeWake)
+              ) {
+                pane.wakeDiscarded = true;
+                return false;
+              }
               if (todoResumeWake) {
-                if (!this.keepQueuedTodoResumeWake(latest, message)) {
+                if (!this.keepQueuedTodoResumeWake(latest, message, todoResumeWake)) {
                   pane.wakeDiscarded = true;
                   return false;
                 }
@@ -24973,7 +25097,7 @@ export class SessionService {
         }
         pane.acknowledged =
           outcome === "submitted" &&
-          (submission.kind === "pending" || (todoResumeWake && pane.written));
+          (submission.kind === "pending" || (todoResumeWake !== undefined && pane.written));
         if (intent.kind === "queued-drain" && !coldQueue && (!finalAnswer || pane.acknowledged))
           this.queuedDeliveryAckedAt.set(sessionId, Date.now());
       } catch (error) {
@@ -25131,6 +25255,7 @@ export class SessionService {
     return {
       ...base,
       queuedMessages: {
+        ...queue,
         messages: [message, ...removeFirstOccurrence(queue.messages, message)],
         awaitingPrompt: true,
         coldInput: {
@@ -25151,7 +25276,7 @@ export class SessionService {
     const queue = session.queuedMessages;
     const cold = queue?.coldInput;
     if (
-      isTodoResumeWake(session, typed.message) ||
+      typed.todoResumeWake ||
       !queue ||
       !cold ||
       isTerminalSessionStatus(session.status) ||
@@ -25179,15 +25304,16 @@ export class SessionService {
   ): Promise<SessionView> {
     const latest = readSession(this.config.dataDir, readySession.id) ?? readySession;
     const finalAnswer = assertFinalQuestionAnswerOwner(latest, message);
+    const queue = withoutQueuedTodoResumeWakes(latest, message);
     const record = withQueuedMessages(
       {
-        ...(finalAnswer ? latest : clearTaskStatus(latest, true)),
+        ...(finalAnswer ? queue : clearTaskStatus(queue, true)),
         status: "running",
         updatedAt: nowIso(),
       },
       [
         finalAnswer ? message : withRetiredAnswers(latest, message),
-        ...removeFirstOccurrence(queuedMessages(latest), message),
+        ...removeFirstOccurrence(queuedMessages(queue), message),
       ],
       true,
     );
@@ -26645,10 +26771,11 @@ export class SessionService {
       const wake = humanResume && latest.status === "running" && !latest.queuedMessages?.coldInput;
       if (wake) {
         const item = projection.items.find((candidate) => candidate.id === request.itemId);
-        const message = item && todoResumeWakeMessage(item);
-        if (!message) throw new Error("Committed human resume is missing from the ToDo ledger");
+        if (!item) throw new Error("Committed human resume is missing from the ToDo ledger");
+        const todoResumeWake = { itemId: item.id, eventId: projection.revision };
+        const message = todoResumeWakeMessage(item, todoResumeWake);
         try {
-          this.appendQueuedMessage(latest, message, true);
+          this.appendQueuedMessage(latest, { message, todoResumeWake }, true);
         } catch (error) {
           const persisted = readSession(this.config.dataDir, sessionId);
           if (
@@ -29518,6 +29645,7 @@ export class SessionService {
         },
         queuedMessages(latest),
         latest.queuedMessages?.awaitingPrompt === true,
+        latest.queuedMessages?.todoResumeWakes ?? [],
       );
     }
     if (wakeClaim) {
@@ -29529,6 +29657,7 @@ export class SessionService {
         { ...base, ...(latest.scheduledWake ? { scheduledWake: latest.scheduledWake } : {}) },
         queuedMessages(latest),
         latest.queuedMessages?.awaitingPrompt === true,
+        latest.queuedMessages?.todoResumeWakes ?? [],
       );
     }
     const latestAnswers = readSession(this.config.dataDir, record.id);
@@ -33312,7 +33441,7 @@ export class SessionService {
     const head = queuedMessages(session)[0];
     if (
       head &&
-      isTodoResumeWake(session, head) &&
+      queuedTodoResumeWake(session, head) &&
       (session.status !== "running" || this.hasColdInputRequest(session))
     )
       return false;
@@ -33428,7 +33557,7 @@ export class SessionService {
         nextMessage = queuedMessages(latest)[0];
         if (
           !nextMessage ||
-          (isTodoResumeWake(latest, nextMessage) &&
+          (queuedTodoResumeWake(latest, nextMessage) &&
             (latest.status !== "running" || this.hasColdInputRequest(latest)))
         ) {
           return false;
@@ -33570,11 +33699,12 @@ export class SessionService {
     )
       return;
     const { queuedMessageTyped: _typed, ...base } = latest;
+    const ordinary = withoutQueuedTodoResumeWakes(base, message);
     writeSession(
       this.config.dataDir,
       withQueuedMessages(
-        { ...base, updatedAt: nowIso() },
-        [message, ...removeFirstOccurrence(queuedMessages(latest), message)],
+        { ...ordinary, updatedAt: nowIso() },
+        [message, ...removeFirstOccurrence(queuedMessages(ordinary), message)],
         false,
       ),
     );
@@ -33591,8 +33721,7 @@ export class SessionService {
     await this.withWorkspaceLifecycleLocks(sessionId, async () => {
       const session = readSession(this.config.dataDir, sessionId);
       const typed = session?.queuedMessageTyped;
-      const todoResumeWake =
-        session !== null && typed !== undefined && isTodoResumeWake(session, typed.message);
+      const todoResumeWake = typed?.todoResumeWake;
       // A marker under a hold is settleSubmitHold's: it waits for the turn to
       // end, and its re-queue budget survives the restart.
       if (
@@ -33624,11 +33753,13 @@ export class SessionService {
       if (todoResumeWake) {
         if (session.submitUnconfirmedAt === typed.typedAt && session.queuedMessages?.awaitingPrompt)
           return;
-        const held = withQueuedMessages(
-          session,
-          this.queueWithoutFlushed(session, typed.message),
-          true,
-        );
+        const remaining = isDeepStrictEqual(
+          queuedTodoResumeWake(session, typed.message),
+          todoResumeWake,
+        )
+          ? this.queueWithoutFlushed(session, typed.message)
+          : queuedMessages(session);
+        const held = withQueuedMessages(session, remaining, true);
         writeSession(this.config.dataDir, this.withSubmitUnconfirmed(held, typed));
         return;
       }
@@ -37787,6 +37918,8 @@ export class SessionService {
     }
     const {
       queuedMessages: _queuedMessages,
+      queuedMessageTyped,
+      submitFailedMessage,
       finalQuestionAnswers: _finalQuestionAnswers,
       pipeline: _pipeline,
       sidecarNames: _sidecarNames,
@@ -37842,6 +37975,7 @@ export class SessionService {
       ...(prior && !abortSuperseded && !lateAbortSuperseded ? { psDeadline: true } : {}),
       view: {
         ...dashboardSession,
+        ...publicSubmitState(queuedMessageTyped, submitFailedMessage),
         ...(session.authChangePing
           ? { authChangePing: publicAuthChangePing(session.authChangePing) }
           : {}),
@@ -38502,6 +38636,8 @@ export class SessionService {
       restoredAt: _restoredAt,
       // The record's queue state is internal; the view carries queuedMessagesView.
       queuedMessages: _queuedMessages,
+      queuedMessageTyped,
+      submitFailedMessage,
       finalQuestionAnswers: _finalQuestionAnswers,
       error: canonicalError,
       errorSource: _errorSource,
@@ -38526,6 +38662,7 @@ export class SessionService {
     const currentSidecars = runtimeOwnerChanged ? [] : sidecars;
     const view: Omit<SessionListItemView, "lifecycle"> = {
       ...sessionWithoutDetailFields,
+      ...publicSubmitState(queuedMessageTyped, submitFailedMessage),
       ...(error !== undefined ? { error } : {}),
       ...(session.authChangePing
         ? { authChangePing: publicAuthChangePing(session.authChangePing) }

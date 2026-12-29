@@ -3496,6 +3496,49 @@ describe("session metadata PR migration", () => {
     expect(readSession(dataDir, "api-1")?.queuedMessageTyped).toBeUndefined();
   });
 
+  it("persists ToDo wake origin throughout the queued, typed and failed records", async () => {
+    const dataDir = await newDataDir();
+    const message = "Continue after Resume";
+    const origin = { itemId: "work", eventId: "release" };
+    const at = "2026-03-18T10:00:30.000Z";
+    const queued: SessionRecord = {
+      id: "api-1",
+      project: "api",
+      agent: "codex",
+      prompt: "ship it",
+      branch: "api-1",
+      worktree: true,
+      worktreePath: "/tmp/spur-worktrees/api/api-1",
+      tmuxSession: "api-1",
+      launchCommand: "codex",
+      status: "running",
+      createdAt: at,
+      updatedAt: at,
+      queuedMessages: {
+        messages: [message],
+        awaitingPrompt: true,
+        todoResumeWakes: [
+          { message, origin },
+          { message: "Removed wake", origin },
+        ],
+      },
+    };
+    writeSession(dataDir, queued);
+    const stored = readSession(dataDir, queued.id);
+    expect(stored?.queuedMessages?.todoResumeWakes).toEqual([{ message, origin }]);
+    if (!stored) throw new Error("Missing persisted fixture");
+    const { queuedMessages: _queue, ...base } = stored;
+
+    const typed = { message, typedAt: at, todoResumeWake: origin };
+    writeSession(dataDir, { ...base, queuedMessageTyped: typed, submitUnconfirmedAt: at });
+    expect(readSession(dataDir, queued.id)?.queuedMessageTyped).toEqual(typed);
+
+    const failed = { message, at, todoResumeWake: origin };
+    writeSession(dataDir, { ...base, submitFailedMessage: failed });
+    expect(readSession(dataDir, queued.id)?.submitFailedMessage).toEqual(failed);
+    expect(listSessions(dataDir)[0]?.submitFailedMessage).toEqual(failed);
+  });
+
   it.each([undefined, "expanded-command"] as const)(
     "round trips the cold acknowledgement fence and ignores the obsolete ACK mode (%s)",
     async (mode) => {
