@@ -93,7 +93,8 @@ AFTER PUSH
 
   End turn after push. Never wait for CI inside turn: no `--watch`, poll loop, `sleep`, or background terminal kept alive for CI.
   Spur triggers bring next step: `github:ci_failed`, `github:changes_requested`, `github:comment`, `github:approved`, `github:merge_conflict`, `github:out_of_date`, `github:merged`.
-  Auto-merge merges once gates pass.
+  Non-Board PR: auto-merge merges once gates pass.
+  Board PR: worker merges per references/agent-protocol.md SP BOARD on Board handoff; required checks pending at that read: hold merge, end turn.
   Allow one-shot status read; merge gate CI check is one read on trigger.
 
 ISSUE REPORTING, for a problem outside the current request
