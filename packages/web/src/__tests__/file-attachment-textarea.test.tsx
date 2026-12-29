@@ -97,7 +97,7 @@ describe("FileAttachmentTextarea", () => {
   it.each([
     { recording: true, label: "Stop voice recording" },
     { recording: false, label: "Play failed voice recording" },
-  ])("positions $label over the compact toolbar", ({ recording, label }) => {
+  ])("positions $label inside the compact textarea row", ({ recording, label }) => {
     render(
       <FileAttachmentTextarea
         attachments={[]}
@@ -113,8 +113,10 @@ describe("FileAttachmentTextarea", () => {
     const control = screen.getByRole("button", { name: label });
     expect(control).toHaveClass("h-8", "w-8", "border", "after:-inset-[7px]");
     const overlay = control.parentElement;
-    expect(overlay).toHaveClass("absolute");
-    expect(overlay?.parentElement).toHaveClass("relative", "size-11");
+    expect(overlay).toHaveClass("absolute", "top-0", recording ? "right-0" : "right-11");
+    expect(overlay?.parentElement).toHaveClass("size-11");
+    expect(overlay?.parentElement).not.toHaveClass("relative");
+    expect(screen.getByRole("textbox")).toHaveClass(recording ? "pr-12" : "pr-44");
   });
 
   beforeEach(() => {

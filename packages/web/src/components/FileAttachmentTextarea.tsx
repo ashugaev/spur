@@ -47,6 +47,9 @@ export function FileAttachmentTextarea({
 }) {
   const hasVoice = Boolean(voice?.canUseVoice);
   const effectiveClearLabel = clearLabel ?? (ariaLabel ? `Clear ${ariaLabel}` : "Clear text");
+  // In the compact composer the three failed-take actions sit beside Clear,
+  // inside the textarea row even when attachment previews are present.
+  const compactTextPadding = voice?.hasRetainedTake && !voice.recording ? "pr-44" : "pr-12";
 
   return (
     <div
@@ -56,7 +59,7 @@ export function FileAttachmentTextarea({
         aria-label={ariaLabel}
         className={
           toolbar
-            ? "block h-14 min-h-11 w-full resize-y bg-transparent py-2 pl-3 pr-12 outline-none"
+            ? `block h-14 min-h-11 w-full resize-y bg-transparent py-2 pl-3 ${compactTextPadding} outline-none`
             : `w-full ${adaptiveHeight ? "h-full min-h-[calc(6em+4rem+2px)] resize-none overflow-y-auto leading-[1.5]" : `resize-y ${minHeightClass}`} ${INPUT_CLASS} pb-14 ${hasVoice ? "pr-[6rem]" : "pr-[3.25rem]"}`
         }
         onChange={(event) => onChange(event.target.value)}
@@ -141,18 +144,18 @@ export function FileAttachmentTextarea({
               }
               groupClassName={
                 toolbar
-                  ? "absolute bottom-1.5 right-1.5 z-10 flex flex-col items-center gap-3.5 bg-[var(--color-bg-base)]"
+                  ? "absolute right-11 top-0 z-10 flex h-11 items-center gap-3 px-1.5"
                   : "absolute bottom-0 right-0 z-10 flex flex-col items-center gap-1.5"
               }
               recordingActionGroupClassName={
                 toolbar
-                  ? "absolute bottom-full right-1.5 z-10 mb-2 flex items-center bg-[var(--color-bg-base)]"
+                  ? "absolute right-0 top-0 z-10 grid size-11 place-items-center"
                   : "absolute bottom-9 right-0 z-10 flex flex-col items-center gap-1.5"
               }
               showRecordingCancel
               slotClassName={
                 toolbar
-                  ? "relative inline-flex size-11 shrink-0 items-center justify-center"
+                  ? "inline-flex size-11 shrink-0 items-center justify-center"
                   : "relative inline-flex h-8 w-8 items-end justify-end"
               }
               voice={voice}
