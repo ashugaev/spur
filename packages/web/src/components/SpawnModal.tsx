@@ -841,7 +841,7 @@ export function SpawnModal(props: SpawnModalProps) {
               <button
                 aria-busy={locked || undefined}
                 aria-label={locked ? submitBusyAriaLabel : submitLabel}
-                className={`${PRIMARY_BUTTON_CLASS} inline-flex h-7 shrink-0 items-center justify-center px-2.5 max-sm:h-8 touch:relative after:absolute touch:after:inset-y-[-6px] touch:after:inset-x-0`}
+                className={`${PRIMARY_BUTTON_CLASS} inline-flex h-7 shrink-0 items-center justify-center px-2.5 max-sm:h-8 touch:relative after:absolute touch:after:inset-y-[-7px] touch:after:inset-x-0`}
                 disabled={locked || !canSubmit({ kind: "submit" })}
                 onClick={() => void requestSubmit({ kind: "submit" })}
                 type="button"
