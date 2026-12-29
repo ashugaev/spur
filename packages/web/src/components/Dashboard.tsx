@@ -2110,6 +2110,7 @@ export function Dashboard() {
     const restoresPreflight = draft?.preflightBatchProjectId === nextProjectId;
     const restoredBatchId = restoresPreflight ? (draft.preflightBatchId ?? null) : null;
     if (
+      !draft ||
       spawnPreflightOwnerRef.current.project !== nextProjectId ||
       restoredBatchId !== spawnPreflightBatchIdRef.current
     ) {
