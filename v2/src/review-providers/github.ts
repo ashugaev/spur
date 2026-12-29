@@ -23,6 +23,7 @@ import {
   type PrLookupOutcome,
 } from "../pr-lookup.js";
 import { PR_LOOKUP_LIVE_CAP_MS, type PrRepoSlug } from "../pr-lookup-cache.js";
+import { isStateBody, readStateBody, type LaneState } from "../review-state.js";
 import { readBranchPushUrl, readCurrentBranch } from "../workspace.js";
 import type {
   GitHubCheck,
@@ -686,18 +687,49 @@ function reviewsFromPrNode(value: Record<string, unknown>): ReviewEntry[] {
   });
 }
 
+function botLaneState(body: string): LaneState | null {
+  if (!isStateBody(body)) return null;
+  try {
+    return readStateBody(body);
+  } catch {
+    return null;
+  }
+}
+
 function issueCommentsFromPrNode(value: Record<string, unknown>): IssueComment[] {
-  return connectionNodes(value.comments).flatMap((raw): IssueComment[] => {
-    if (!isRecord(raw)) return [];
+  const comments: IssueComment[] = [];
+  // Per lane: first comment of the trailing run of equal verdicts. A rerun that
+  // republishes the same verdict keeps that comment, so it never re-wakes.
+  const laneRuns = new Map<
+    LaneState["lane"],
+    { verdict: string; state: LaneState; comment: IssueComment }
+  >();
+  const nodes = connectionNodes(value.comments)
+    .filter(isRecord)
+    .sort((a, b) => (readNumber(a.databaseId) ?? 0) - (readNumber(b.databaseId) ?? 0));
+  for (const raw of nodes) {
     const id = readNumber(raw.databaseId);
     const body = readString(raw.body);
-    if (id === null || body === null) return [];
-    // GitHub App and Actions posts (`__typename: "Bot"`) are status chatter, not
-    // PR feedback; dropping them here keeps them from waking the bound session.
-    if (isRecord(raw.author) && raw.author.__typename === "Bot") return [];
+    if (id === null || body === null) continue;
     const author = isRecord(raw.author) ? readString(raw.author.login) : null;
-    return [{ id, body, user: { login: author } }];
-  });
+    const comment = { id, body, user: { login: author } };
+    // GitHub App and Actions posts (`__typename: "Bot"`) are status chatter, not
+    // PR feedback; dropping them keeps them from waking the bound session. Only a
+    // review lane BLOCKED verdict has no native review and must reach the owner.
+    if (isRecord(raw.author) && raw.author.__typename === "Bot") {
+      const state = botLaneState(body);
+      if (!state) continue;
+      const verdict = JSON.stringify([state.H, state.B, state.status, state.feedback ?? null]);
+      if (laneRuns.get(state.lane)?.verdict !== verdict)
+        laneRuns.set(state.lane, { verdict, state, comment });
+      continue;
+    }
+    comments.push(comment);
+  }
+  for (const run of laneRuns.values()) {
+    if (run.state.status === "BLOCKED") comments.push(run.comment);
+  }
+  return comments;
 }
 
 // Logins with a PENDING review request on the PR, lowercased for comparison.

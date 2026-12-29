@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as ghModule from "../../src/gh.js";
+import { stateBody } from "../../src/review-state.js";
 import type { ReviewSignal, ReviewSnapshot, SessionRecord } from "../../src/types.js";
 
 const ghMock = vi.fn();
@@ -2821,6 +2822,83 @@ describe("github source", () => {
       .flatMap(([, payload]) => (payload as { signals: ReviewSignal[] }).signals);
     expect(comments.map((signal) => signal.key)).toEqual(["comment:641"]);
     handle.stop();
+  });
+
+  it("wakes the owner once per review lane BLOCKED verdict across restarts", async () => {
+    const H = "a".repeat(40);
+    const B = "b".repeat(40);
+    const feedback = (reason: string) => ({
+      kind: "capability" as const,
+      reason,
+      check: "check",
+      observed: "observed",
+      expected: "expected",
+      evidence: "evidence",
+      action: "action",
+      actor: "Browser lane reviewer",
+      constraint: "evidence" as const,
+      unproven: "unproven",
+    });
+    const laneComment = (
+      id: number,
+      status: "PENDING" | "BLOCKED",
+      attempt: string,
+      reason = "consent mismatch",
+    ) => ({
+      id,
+      body: stateBody({
+        version: 1,
+        lane: "browser",
+        repo: "acme/api",
+        pr: 42,
+        session: "review-1",
+        attempt,
+        H,
+        B,
+        status,
+        evidenceDigest: attempt.padEnd(64, "0"),
+        reviewId: null,
+        assessment: null,
+        feedback:
+          status === "PENDING" ? { ...feedback(reason), kind: "plan" as const } : feedback(reason),
+      }),
+      user: { login: "spur-ui-tester[bot]", type: "Bot" },
+    });
+    const pending = laneComment(900, "PENDING", "1");
+    const blocked = laneComment(901, "BLOCKED", "2");
+    // Rerun republishes the same verdict under a new attempt.
+    const rerun = laneComment(902, "BLOCKED", "3");
+    const changed = laneComment(903, "BLOCKED", "4", "evidence missing");
+    listSessionsMock.mockReturnValue([makeSession()]);
+    const emit = vi.fn();
+    let previous = storedSnapshot([]);
+    const delivered: string[][] = [];
+    for (const comments of [
+      [pending],
+      [pending, blocked],
+      [pending, blocked],
+      [pending, blocked, rerun],
+      [pending, blocked, rerun, changed],
+    ]) {
+      emit.mockClear();
+      readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", previous]]));
+      ghMock
+        .mockResolvedValueOnce(prView())
+        .mockResolvedValueOnce("[]")
+        .mockResolvedValueOnce("[]")
+        .mockResolvedValueOnce(JSON.stringify(comments))
+        .mockResolvedValueOnce("[]");
+      const handle = await startLifecycle(emit);
+      previous = writeReviewSourceSnapshotMock.mock.calls.at(-1)?.[5] as ReviewSnapshot;
+      handle.stop();
+      delivered.push(
+        emit.mock.calls
+          .filter(([name]) => name === "github:comment")
+          .flatMap(([, payload]) => (payload as { signals: ReviewSignal[] }).signals)
+          .map((signal) => signal.key),
+      );
+    }
+    expect(delivered).toEqual([[], ["comment:901"], [], [], ["comment:903"]]);
   });
 
   it("passes the source marker to a shared PR batch and isolates corrupt ignored state", async () => {
