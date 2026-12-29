@@ -1,6 +1,13 @@
 "use client";
 
-import { useMemo, useRef, useState, type KeyboardEvent } from "react";
+import {
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type RefObject,
+} from "react";
 import { SessionSheet } from "@/components/SessionContext";
 import { Skeleton } from "@/components/Skeleton";
 import { useTags, type TagsContextValue } from "@/components/TagsContext";
@@ -64,6 +71,7 @@ function MobileTagEditor({
   sheet,
 }: EditorControls & { blocked: boolean; sheet: TagSheetControls }) {
   const { opener, onOpen, onClose } = sheet;
+  const bodyRef = useRef<HTMLDivElement>(null);
   const byName = new Map(catalog.map((tag) => [tag.name, tag]));
   const swatchColor = (name: string) => byName.get(name)?.color ?? "var(--color-text-tertiary)";
   return (
@@ -90,7 +98,7 @@ function MobileTagEditor({
         </button>
       ) : null}
       {opener ? (
-        <SessionSheet title="Tags" opener={opener} onClose={onClose}>
+        <SessionSheet title="Tags" opener={opener} onClose={onClose} bodyRef={bodyRef}>
           <MobileTagOptions
             applied={applied}
             catalogStatus={catalogStatus}
@@ -99,6 +107,7 @@ function MobileTagEditor({
             toggle={toggle}
             byName={byName}
             swatchColor={swatchColor}
+            bodyRef={bodyRef}
           />
         </SessionSheet>
       ) : null}
@@ -114,13 +123,19 @@ function MobileTagOptions({
   toggle,
   byName,
   swatchColor,
+  bodyRef,
 }: Omit<EditorControls, "catalog"> & {
   byName: Map<string, SpurTagDefinition>;
   swatchColor: (name: string) => string;
+  bodyRef: RefObject<HTMLDivElement | null>;
 }) {
   const [filter, setFilter] = useState("");
   const [initiallyApplied] = useState(applied);
   const listRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const chipAreaRef = useRef<HTMLDivElement>(null);
+  const chipsRef = useRef<HTMLDivElement>(null);
+  const previousChipHeight = useRef<number>(undefined);
   const needle = filter.trim().toLowerCase();
   const visible = [...new Set([...initiallyApplied, ...byName.keys(), ...applied])]
     .flatMap((name) => {
@@ -131,6 +146,29 @@ function MobileTagOptions({
     .filter((tag) =>
       [tag.name, tag.description].some((value) => value.toLowerCase().includes(needle)),
     );
+
+  useLayoutEffect(() => {
+    const body = bodyRef.current;
+    const content = contentRef.current;
+    const chipArea = chipAreaRef.current;
+    const chips = chipsRef.current;
+    if (!content || !chipArea || !chips) return;
+    const height = chips.offsetHeight;
+    const before = previousChipHeight.current ?? height;
+    const adjusted = (body?.scrollTop ?? 0) + height - before;
+    // Keep the options under the same touch coordinates when the chips wrap.
+    // If the viewport cannot scroll further up, retain only the needed space.
+    const minimum = height + Math.max(0, -adjusted);
+    chipArea.style.minHeight = `${minimum}px`;
+    previousChipHeight.current = minimum;
+    if (!body) return;
+    const scrollTop = Math.max(0, adjusted);
+    if (scrollTop === 0) content.style.minHeight = "";
+    if (scrollTop > body.scrollHeight - body.clientHeight) {
+      content.style.minHeight = `${body.clientHeight + scrollTop}px`;
+    }
+    body.scrollTop = scrollTop;
+  }, [applied, bodyRef]);
 
   function onFilterKey(event: KeyboardEvent) {
     if (disabled) return;
@@ -153,25 +191,32 @@ function MobileTagOptions({
   }
 
   return (
-    <>
-      {applied.length > 0 ? (
-        <div
-          aria-label="Selected tags"
-          className="mb-2 flex min-w-0 flex-wrap items-center gap-1"
-          role="group"
-        >
-          {applied.map((name) => (
-            <span
-              className={cn(CHIP_CLASS, "min-w-0 max-w-28 shrink")}
-              key={name}
-              style={{ ...tagChipStyle(swatchColor(name)), color: "var(--color-text-primary)" }}
-              title={name}
-            >
-              <span className="truncate">{name}</span>
-            </span>
-          ))}
+    <div ref={contentRef}>
+      <div ref={chipAreaRef}>
+        <div className="flow-root" ref={chipsRef}>
+          <div
+            aria-label={applied.length > 0 ? "Selected tags" : undefined}
+            className="mb-2 flex min-w-0 flex-wrap items-center gap-1"
+            role={applied.length > 0 ? "group" : undefined}
+          >
+            {applied.length === 0 ? (
+              <span aria-hidden="true" className={cn(CHIP_CLASS, "invisible")}>
+                {"\u00a0"}
+              </span>
+            ) : null}
+            {applied.map((name) => (
+              <span
+                className={cn(CHIP_CLASS, "min-w-0 max-w-28 shrink")}
+                key={name}
+                style={{ ...tagChipStyle(swatchColor(name)), color: "var(--color-text-primary)" }}
+                title={name}
+              >
+                <span className="truncate">{name}</span>
+              </span>
+            ))}
+          </div>
         </div>
-      ) : null}
+      </div>
       <label className={styles.tagFilter}>
         <span aria-hidden="true" className="shrink-0 text-[var(--color-text-secondary)]">
           <SessionHeaderIcon>
@@ -251,7 +296,7 @@ function MobileTagOptions({
           </p>
         ) : null}
       </div>
-    </>
+    </div>
   );
 }
 

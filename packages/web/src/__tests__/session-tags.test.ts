@@ -271,6 +271,8 @@ describe("shared session tags", () => {
     const controller = sessionTags(new QueryClient());
     const old = view("desk-first");
     controller.observe("first", [old], controller.beginRead());
+    const report = vi.fn();
+    controller.subscribeToErrors(report);
     const post = Promise.withResolvers<Response>();
     const fetch = vi
       .spyOn(globalThis, "fetch")
@@ -279,6 +281,7 @@ describe("shared session tags", () => {
     const editing = controller.apply(toDashboardSession(old), { add: ["old"] });
     await controller.apply(toDashboardSession(old), { toggle: "queued" });
     expect(controller.project(toDashboardSession(old)).tags).toEqual(["old", "queued"]);
+    await controller.apply(toDashboardSession(old), { toggle: "old" });
     const restarted = view(old.id, ["new"], "second");
     controller.observe("second", [restarted], controller.beginRead());
     await controller.apply(toDashboardSession(restarted), { add: ["accepted"] });
@@ -287,6 +290,41 @@ describe("shared session tags", () => {
     controller.observe("first", [old], controller.beginRead(), true);
     expect(controller.project(toDashboardSession(restarted)).tags).toEqual(["new", "accepted"]);
     expect(fetch).toHaveBeenCalledTimes(2);
+    expect(report).toHaveBeenCalledExactlyOnceWith(
+      "Spur restarted while saving tags. Unsent changes: add “queued”, remove “old”. Check the tags and apply these changes again.",
+    );
+  });
+
+  it("sends a queued inverse edit when the closed caller's receipt returns frozen tags", async () => {
+    const controller = sessionTags(new QueryClient());
+    const closed = { ...view("desk-first"), status: "completed" as const };
+    const target = toDashboardSession(closed);
+    controller.observe("first", [closed, view("desk-sibling")], controller.beginRead());
+    const first = Promise.withResolvers<Response>();
+    let workspaceTags: string[] = [];
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      const { add = [], remove = [] } = JSON.parse(String(init?.body)) as {
+        add?: string[];
+        remove?: string[];
+      };
+      workspaceTags = [...new Set([...workspaceTags, ...add])].filter(
+        (tag) => !remove.includes(tag),
+      );
+      return add.length ? first.promise : Response.json(closed);
+    });
+
+    const editing = controller.apply(target, { toggle: "bug" });
+    await controller.apply(target, { toggle: "bug" });
+    expect(workspaceTags).toEqual(["bug"]);
+    first.resolve(Response.json(closed));
+    await editing;
+
+    expect(fetch.mock.calls.map(([, init]) => init?.body)).toEqual([
+      '{"add":["bug"]}',
+      '{"remove":["bug"]}',
+    ]);
+    expect(workspaceTags).toEqual([]);
+    expect(controller.project(target).tags).toEqual([]);
   });
 
   it.each(["detail", "receipt", "workspace move", "stale detail", "stale summary"])(

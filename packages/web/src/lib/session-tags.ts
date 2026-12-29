@@ -151,15 +151,26 @@ export class SessionTags {
     if (this.retired.has(instanceId)) return false;
     if (instanceId !== this.instanceId) {
       if (read < this.instanceRead) return false;
+      this.queuedErrors = [];
       if (this.instanceId) {
         this.retired.add(this.instanceId);
-        for (const edit of this.pendingByDesk.values()) edit.tags = edit.confirmed;
+        for (const edit of this.pendingByDesk.values()) {
+          edit.tags = edit.confirmed;
+          const unsent = edit.queued.flatMap(({ add, remove }) => [
+            ...(add ?? []).map((tag) => `add “${tag}”`),
+            ...(remove ?? []).map((tag) => `remove “${tag}”`),
+          ]);
+          if (unsent.length > 0) {
+            this.reportError(
+              `Spur restarted while saving tags. Unsent changes: ${unsent.join(", ")}. Check the tags and apply these changes again.`,
+            );
+          }
+        }
         if (this.pendingByDesk.size) this.patchCaches();
       }
       this.instanceId = instanceId;
       this.edits.clear();
       this.pendingByDesk.clear();
-      this.queuedErrors = [];
       this.publish();
     }
     this.instanceRead = Math.max(read, this.instanceRead);
@@ -369,7 +380,10 @@ export class SessionTags {
         this.reportError(`${outcome.message}. Check the tag and try again.`);
       }
       let next = queued.shift();
-      while (next && reflectsChange(edit.confirmed, next)) next = queued.shift();
+      // A closed caller returns frozen tags while the write updates its workspace.
+      while (next && !isTerminalSession(row) && reflectsChange(edit.confirmed, next)) {
+        next = queued.shift();
+      }
       if (!next) {
         this.reconcile(edit, edit.confirmed);
         this.invalidate();
