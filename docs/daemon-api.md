@@ -106,7 +106,7 @@ Project is a configured project id, the Shepherd project, a page project or an u
 - `POST /sessions/:id/auto-ping-suppressions/mute` — `{handle, mode: until_change|for|forever, durationMs?, reason?}`; `400|403|404`. See [auto-ping](commands.md#auto-ping)
 - `POST /sessions/:id/auto-ping-suppressions/resume` — exactly one of `{handle}` or `{suppressionId}`; `400|403|404`. See [auto-ping](commands.md#auto-ping)
 - `GET /sessions/:id/task-status` — task revision and declaration; `v2/src/server.ts`.
-- `POST /sessions/:id/task-status` — agent declaration, optional `questions[]` (`question`, `options`, `images`, `multiSelect`), `interfaceManifest` (response `request`), `403` caller / `409 stale_task_status` or ToDo conflict; `v2/src/server.ts`, `v2/src/task-status.ts`.
+- `POST /sessions/:id/task-status` — agent declaration, `questions[]` (`question`, `options`, `images`, `multiSelect`) required for `needs_input`, optional `interfaceManifest` (response `request`), `400 invalid_task_status` / `403` caller / `409 stale_task_status` or ToDo conflict; `v2/src/server.ts`, `v2/src/task-status.ts`.
 - `POST /sessions/:id/queue/remove` — `{"message": "<exact queued text>"}`. Remove an unconfirmed cold head, including slash commands. Remaining messages retain cold input checks. OpenCode waits for composer focus. Use Restore to resume a stopped session. See [send, queue](commands.md#send-queue).
 - `POST /sessions/:id/queue/flush`
 - `POST /sessions/:id/wake`

@@ -403,7 +403,7 @@ const requestBodies = {
     field(
       "questions",
       "{question:string,options?:{text:string,value:string,description?:string}[],images?:string[],multiSelect?:true}[]",
-      "needs_input only; 1..10 questions answered in order, delivered together after the last. question trimmed 1..500; options at most 8, unique text 1..64, value 1..200, description 1..120; multiSelect needs 2+ options; images at most 10 artifact-relative PNG/JPEG/WebP ids and 10000000 bytes across the request. An identical re-declare keeps the request id and answers.",
+      "Required for needs_input; forbidden for other outcomes. 1..10 questions answered in order, delivered together after the last. question trimmed 1..500; options at most 8, unique text 1..64, value 1..200, description 1..120; multiSelect needs 2+ options; images at most 10 artifact-relative PNG/JPEG/WebP ids and 10000000 bytes across the request. An identical re-declare keeps the request id and answers.",
     ),
     field(
       "interfaceManifest",
@@ -1814,7 +1814,14 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
       source: "v2/src/task-status.ts",
       examples: [
         { body: { state: "completed", revision: 0, agentLaunchId: "current-launch-id" } },
-        { body: { state: "needs_input", revision: 0, agentLaunchId: "current-launch-id" } },
+        {
+          body: {
+            state: "needs_input",
+            revision: 0,
+            agentLaunchId: "current-launch-id",
+            questions: [{ question: "Deployment needs your approval. Deploy to production now?" }],
+          },
+        },
         { body: { state: "clear", revision: 0, agentLaunchId: "current-launch-id" } },
       ],
     },
