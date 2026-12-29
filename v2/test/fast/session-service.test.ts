@@ -8866,7 +8866,7 @@ describe("SessionService", () => {
       return { sessions, service };
     }
 
-    it.each([[["needs_input"]], [["needs_input", "working"]]] as const)(
+    it.each<[SessionState[]]>([[["needs_input"]], [["needs_input", "working"]]])(
       "pings a needs_input subscriber once per declaration across automated messages (%s)",
       async (states) => {
         const { service } = await setup([...states]);

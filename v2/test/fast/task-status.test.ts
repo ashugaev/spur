@@ -138,7 +138,8 @@ describe("task-status", () => {
     expect(inputRetiresTaskStatus({ ...asking, taskStatusRevision: 3 }, false)).toBe(true);
     expect(inputRetiresTaskStatus({ ...asking, agentLaunchId: "launch-b" }, false)).toBe(true);
     expect(inputRetiresTaskStatus({ ...asking, status: "completed" }, false)).toBe(true);
-    expect(inputRetiresTaskStatus({ ...task, taskStatus: undefined }, false)).toBe(true);
+    const { taskStatus: _declaration, ...undeclared } = task;
+    expect(inputRetiresTaskStatus(undeclared, false)).toBe(true);
   });
 
   it("keys only current needs_input declarations", () => {
