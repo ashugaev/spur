@@ -35,6 +35,7 @@ const readBranchPushUrlMock = vi.fn().mockResolvedValue("git@github.com:acme/api
 const hasRecentSessionUserActionMock = vi.fn();
 const resolveWorkspaceStateMock = vi.fn();
 const readPrAlertOwnershipMock = vi.fn();
+const readSessionMock = vi.fn();
 
 vi.mock("../../src/workspace-store.js", () => ({
   resolveWorkspaceState: resolveWorkspaceStateMock,
@@ -63,6 +64,7 @@ vi.mock("../../src/metadata.js", () => ({
   readGitHubReviewPagination: readGitHubReviewPaginationMock,
   readLifecycleBaselinedSessions: readLifecycleBaselinedSessionsMock,
   readReviewSourceSnapshots: readReviewSourceSnapshotsMock,
+  readSession: readSessionMock,
   readWorkItemRegistry: readWorkItemRegistryMock,
   recordCommentSeen: recordCommentSeenMock,
   recordGitHubPollDisabledSession: recordGitHubPollDisabledSessionMock,
@@ -277,6 +279,7 @@ describe("github source", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     _resetGhUsageForTests();
+    readSessionMock.mockReturnValue(null);
     ghTransportMock.mockImplementation(legacyGhAdapter);
     readGitHubMergeConflictRestoreReplayMock.mockReturnValue(undefined);
     readWorkItemRegistryMock.mockReturnValue(new Set());
@@ -2824,7 +2827,7 @@ describe("github source", () => {
     handle.stop();
   });
 
-  it("wakes the owner once per review lane BLOCKED verdict across restarts", async () => {
+  describe("review lane BLOCKED verdict", () => {
     const H = "a".repeat(40);
     const B = "b".repeat(40);
     const feedback = (reason: string) => ({
@@ -2844,14 +2847,15 @@ describe("github source", () => {
       status: "PENDING" | "BLOCKED",
       attempt: string,
       reason = "consent mismatch",
+      { session = "review-1", pr = 42 } = {},
     ) => ({
       id,
       body: stateBody({
         version: 1,
         lane: "browser",
         repo: "acme/api",
-        pr: 42,
-        session: "review-1",
+        pr,
+        session,
         attempt,
         H,
         B,
@@ -2864,43 +2868,124 @@ describe("github source", () => {
       }),
       user: { login: "spur-ui-tester[bot]", type: "Bot" },
     });
-    const pending = laneComment(900, "PENDING", "1");
-    const blocked = laneComment(901, "BLOCKED", "2");
-    // Rerun announces PENDING, then republishes the same verdict under a new attempt.
-    const pending2 = laneComment(902, "PENDING", "3");
-    const rerun = laneComment(903, "BLOCKED", "3");
-    const changed = laneComment(904, "BLOCKED", "4", "evidence missing");
-    listSessionsMock.mockReturnValue([makeSession()]);
-    const emit = vi.fn();
-    let previous = storedSnapshot([]);
-    const delivered: string[][] = [];
-    for (const comments of [
-      [pending],
-      [pending, blocked],
-      [pending, blocked],
-      [pending, blocked, pending2],
-      [pending, blocked, pending2, rerun],
-      [pending, blocked, pending2, rerun, changed],
-    ]) {
-      emit.mockClear();
-      readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", previous]]));
+    // review-1 is the Spur reviewer session bound to PR 42 on its own branch.
+    const reviewer = makeSession({ id: "review-1", workspaceId: "review-1", branch: "review-x" });
+    beforeEach(() => {
+      readSessionMock.mockImplementation((_dataDir: string, id: string) =>
+        id === reviewer.id ? reviewer : null,
+      );
+    });
+    const commentKeysBySession = (emit: ReturnType<typeof vi.fn>) => {
+      const keys: Record<string, string[]> = {};
+      for (const [name, payload] of emit.mock.calls) {
+        if (name !== "github:comment") continue;
+        const data = payload as { sessionId: string; signals: ReviewSignal[] };
+        keys[data.sessionId] = [
+          ...(keys[data.sessionId] ?? []),
+          ...data.signals.map((signal) => signal.key),
+        ];
+      }
+      return keys;
+    };
+    const pollOnce = async (comments: unknown[]) => {
+      readReviewSourceSnapshotsMock.mockReturnValue(
+        new Map([["api-a1b2", storedSnapshot([])]]),
+      );
+      listSessionsMock.mockReturnValue([makeSession()]);
       ghMock
         .mockResolvedValueOnce(prView())
         .mockResolvedValueOnce("[]")
         .mockResolvedValueOnce("[]")
         .mockResolvedValueOnce(JSON.stringify(comments))
         .mockResolvedValueOnce("[]");
+      const emit = vi.fn();
       const handle = await startLifecycle(emit);
-      previous = writeReviewSourceSnapshotMock.mock.calls.at(-1)?.[5] as ReviewSnapshot;
       handle.stop();
-      delivered.push(
-        emit.mock.calls
-          .filter(([name]) => name === "github:comment")
-          .flatMap(([, payload]) => (payload as { signals: ReviewSignal[] }).signals)
-          .map((signal) => signal.key),
+      return commentKeysBySession(emit);
+    };
+
+    it("wakes the owner once per verdict across restarts", async () => {
+      const pending = laneComment(900, "PENDING", "1");
+      const blocked = laneComment(901, "BLOCKED", "2");
+      // Rerun announces PENDING, then republishes the same verdict under a new attempt.
+      const pending2 = laneComment(902, "PENDING", "3");
+      const rerun = laneComment(903, "BLOCKED", "3");
+      const changed = laneComment(904, "BLOCKED", "4", "evidence missing");
+      listSessionsMock.mockReturnValue([makeSession()]);
+      const emit = vi.fn();
+      let previous = storedSnapshot([]);
+      const delivered: string[][] = [];
+      for (const comments of [
+        [pending],
+        [pending, blocked],
+        [pending, blocked],
+        [pending, blocked, pending2],
+        [pending, blocked, pending2, rerun],
+        [pending, blocked, pending2, rerun, changed],
+      ]) {
+        emit.mockClear();
+        readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", previous]]));
+        ghMock
+          .mockResolvedValueOnce(prView())
+          .mockResolvedValueOnce("[]")
+          .mockResolvedValueOnce("[]")
+          .mockResolvedValueOnce(JSON.stringify(comments))
+          .mockResolvedValueOnce("[]");
+        const handle = await startLifecycle(emit);
+        previous = writeReviewSourceSnapshotMock.mock.calls.at(-1)?.[5] as ReviewSnapshot;
+        handle.stop();
+        delivered.push(commentKeysBySession(emit)["api-a1b2"] ?? []);
+      }
+      expect(delivered).toEqual([[], ["comment:901"], [], [], [], ["comment:904"]]);
+    });
+
+    it("ignores a valid state body that names no Spur reviewer session", async () => {
+      const foreign = laneComment(910, "BLOCKED", "1", "x", { session: "someone-else" });
+      expect(await pollOnce([foreign])).toEqual({});
+    });
+
+    it("ignores a lane state published for another PR", async () => {
+      const other = laneComment(911, "BLOCKED", "1", "x", { pr: 43 });
+      expect(await pollOnce([other])).toEqual({});
+    });
+
+    it("routes the verdict to the PR owner only; human comments reach every bound session", async () => {
+      const owner = makeSession();
+      // The reviewer shares the head branch here, so only the author check keeps it out.
+      const author = makeSession({ id: "review-1", workspaceId: "review-1" });
+      const bystander = makeSession({ id: "other", workspaceId: "other", branch: "review-y" });
+      readSessionMock.mockImplementation((_dataDir: string, id: string) =>
+        id === author.id ? author : null,
       );
-    }
-    expect(delivered).toEqual([[], ["comment:901"], [], [], [], ["comment:904"]]);
+      listSessionsMock.mockReturnValue([owner, author, bystander]);
+      readReviewSourceSnapshotsMock.mockReturnValue(
+        new Map([
+          ["api-a1b2", storedSnapshot([])],
+          ["review-1", storedSnapshot([])],
+          ["other", storedSnapshot([])],
+        ]),
+      );
+      ghMock
+        .mockResolvedValueOnce(prView())
+        .mockResolvedValueOnce("[]")
+        .mockResolvedValueOnce("[]")
+        .mockResolvedValueOnce(
+          JSON.stringify([
+            laneComment(920, "BLOCKED", "1"),
+            { id: 921, body: "please check", user: { login: "alice", type: "User" } },
+          ]),
+        )
+        .mockResolvedValueOnce("[]");
+      const emit = vi.fn();
+      // A selfMarker replaces footer attribution, so the author check stands alone.
+      const handle = await startLifecycle(emit, "[AI-generated, session: {session}]");
+      handle.stop();
+      expect(commentKeysBySession(emit)).toEqual({
+        "api-a1b2": ["comment:921", "comment:920"],
+        "review-1": ["comment:921"],
+        other: ["comment:921"],
+      });
+    });
   });
 
   it("passes the source marker to a shared PR batch and isolates corrupt ignored state", async () => {

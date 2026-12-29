@@ -12,6 +12,7 @@ import {
   recordIgnoredGitHubFeedback,
   readCommentSeenRegistry,
   readGitHubReviewPagination,
+  readSession,
   writeGitHubReviewPagination,
 } from "../metadata.js";
 import {
@@ -266,6 +267,7 @@ type IssueComment = {
   id: number;
   body: string;
   user?: { login?: string | null } | null;
+  laneState?: LaneState;
 };
 
 type PullRequestReviewComment = {
@@ -696,14 +698,14 @@ function botLaneState(body: string): LaneState | null {
   }
 }
 
-function issueCommentsFromPrNode(value: Record<string, unknown>): IssueComment[] {
+function issueCommentsFromPrNode(
+  value: Record<string, unknown>,
+  acceptsLaneState: (state: LaneState) => boolean,
+): IssueComment[] {
   const comments: IssueComment[] = [];
   // Per lane: first comment of the trailing run of equal verdicts. A rerun that
   // republishes the same verdict keeps that comment, so it never re-wakes.
-  const laneRuns = new Map<
-    LaneState["lane"],
-    { verdict: string; state: LaneState; comment: IssueComment }
-  >();
+  const laneRuns = new Map<LaneState["lane"], { verdict: string; comment: IssueComment }>();
   const nodes = connectionNodes(value.comments)
     .filter(isRecord)
     .sort((a, b) => (readNumber(a.databaseId) ?? 0) - (readNumber(b.databaseId) ?? 0));
@@ -719,16 +721,16 @@ function issueCommentsFromPrNode(value: Record<string, unknown>): IssueComment[]
     if (isRecord(raw.author) && raw.author.__typename === "Bot") {
       const state = botLaneState(body);
       // PENDING opens every rerun; only final verdicts form runs.
-      if (!state || state.status === "PENDING") continue;
+      if (!state || state.status === "PENDING" || !acceptsLaneState(state)) continue;
       const verdict = JSON.stringify([state.H, state.B, state.status, state.feedback ?? null]);
       if (laneRuns.get(state.lane)?.verdict !== verdict)
-        laneRuns.set(state.lane, { verdict, state, comment });
+        laneRuns.set(state.lane, { verdict, comment: { ...comment, laneState: state } });
       continue;
     }
     comments.push(comment);
   }
   for (const run of laneRuns.values()) {
-    if (run.state.status === "BLOCKED") comments.push(run.comment);
+    if (run.comment.laneState?.status === "BLOCKED") comments.push(run.comment);
   }
   return comments;
 }
@@ -1235,18 +1237,6 @@ function collectSignalsFromNode(
     sourceId,
     isOwnFeedback,
   );
-  const commentSignals = issueCommentSignalsFromComments(
-    issueCommentsFromPrNode(node),
-    isOwnFeedback,
-  );
-  const approvalSignals =
-    pr.state === "MERGED" || pr.state === "CLOSED"
-      ? []
-      : reviewSummarySignalsFromReviews(reviews, isOwnFeedback);
-  const ciText =
-    normalizeReviewState(pr.statusCheckRollupState) === "SUCCESS"
-      ? null
-      : summarizeFailingCi(checks, ignoreChecks);
   const headRepository = isRecord(node.headRepository)
     ? readString(node.headRepository.nameWithOwner)
     : null;
@@ -1259,6 +1249,23 @@ function collectSignalsFromNode(
     headParts[0]?.toLowerCase() === expectedHead.owner.toLowerCase() &&
     headParts[1]?.toLowerCase() === expectedHead.name.toLowerCase();
   const ownsPr = !session.pr || matchingHead;
+  // A lane verdict wakes only the PR owner, and only when its publishing
+  // reviewer is another Spur session bound to this PR.
+  const issueComments = issueCommentsFromPrNode(node, (state) => {
+    if (!ownsPr || state.session === session.id) return false;
+    if (state.repo.toLowerCase() !== pr.repo.toLowerCase() || state.pr !== pr.number) return false;
+    const reviewer = readSession(dataDir, state.session)?.pr;
+    return reviewer?.number === pr.number && reviewer.repo.toLowerCase() === pr.repo.toLowerCase();
+  });
+  const commentSignals = issueCommentSignalsFromComments(issueComments, isOwnFeedback);
+  const approvalSignals =
+    pr.state === "MERGED" || pr.state === "CLOSED"
+      ? []
+      : reviewSummarySignalsFromReviews(reviews, isOwnFeedback);
+  const ciText =
+    normalizeReviewState(pr.statusCheckRollupState) === "SUCCESS"
+      ? null
+      : summarizeFailingCi(checks, ignoreChecks);
   const currentChangeRequests = currentReviews
     .filter((review) => normalizeReviewState(review.state) === "CHANGES_REQUESTED")
     .map((review) =>
@@ -1350,7 +1357,14 @@ function collectSignalsFromNode(
   for (const signal of [...reviewSignals, ...commentSignals, ...approvalSignals]) {
     snapshot.set(signal.key, signal);
   }
-  annotateChangeKeys(snapshot, pr, node, failingCiChecks(checks, ignoreChecks), reviews);
+  annotateChangeKeys(
+    snapshot,
+    pr,
+    node,
+    failingCiChecks(checks, ignoreChecks),
+    reviews,
+    issueComments,
+  );
 
   return {
     data: {
@@ -1390,11 +1404,12 @@ function annotateChangeKeys(
   node: Record<string, unknown>,
   failing: GitHubRunCheck[],
   reviews: ReviewEntry[],
+  issueComments: IssueComment[],
 ): void {
   const head = pr.headRefOid;
   const base = pr.baseRefOid;
   const threadKeys = reviewThreadChangeKeys(node);
-  const issueCommentIds = issueCommentsFromPrNode(node).map((comment) => comment.id);
+  const issueCommentIds = issueComments.map((comment) => comment.id);
   const reviewIds = reviews.flatMap((review) => (typeof review.id === "number" ? [review.id] : []));
   // Issue comment and review ids are separate id spaces: track each maximum.
   const latestCommentKey =
