@@ -66910,6 +66910,10 @@ describe("SessionService", () => {
               "Telegram handoff unavailable:",
             );
           }
+          service.config.telegram = { defaultSource: { projectId: "api", sourceId: "reporting" } };
+          await expect(
+            service.ensureTelegramTopic(id, { ...origin, messageThreadId: 22 }),
+          ).rejects.toThrow("Telegram handoff unavailable:");
           bindings.delete("-1001:66");
           await expect(service.ensureTelegramTopic(id, origin)).rejects.toThrow(
             "Telegram handoff unavailable:",
