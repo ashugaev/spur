@@ -355,6 +355,7 @@ describe("Dashboard", () => {
         const detached =
           (submissions === 2 && (result === "removed" || result === "project")) ||
           (submissions === 2 && result === "retry");
+        const submissionProject = detached && (result === "project" || result === "retry") ? "web" : "api";
         let expectedPrompt = originalPrompt;
         if (result === "available" || (detached && result !== "project")) {
           expectedPrompt = replacementPrompt;
@@ -362,7 +363,7 @@ describe("Dashboard", () => {
           expectedPrompt = submissions === 1 ? takePrompt : correctedTakePrompt;
         }
         expect(JSON.parse(String(init?.body))).toEqual({
-          projectId: detached && result === "project" ? "web" : "api",
+          projectId: submissionProject,
           prompt: expectedPrompt,
           agent: "claude",
           model: "opus",
@@ -387,7 +388,7 @@ describe("Dashboard", () => {
           return Response.json(committed, { status: 409 });
         }
         return new Response(
-          JSON.stringify({ ...sessionsPayload().sessions[0], id: "api-backlog-1" }),
+          JSON.stringify({ ...sessionsPayload().sessions[0], id: "api-backlog-1", project: submissionProject }),
           { status: 201 },
         );
       }

@@ -1978,17 +1978,22 @@ export function Dashboard() {
   const spawnProjectOptions = useMemo(() => {
     if (!spawnOpen) return [];
     const hasSessionList = data && !isPlaceholderData && !data.nextCursor && !searchForRead;
-    const runningCounts = new Map<string, number>();
+    const projectActivity = new Map<string, { running: number; recentAt: string }>();
     if (hasSessionList) {
       for (const session of allSessions) {
-        if (session.runtimeAlive) {
-          const count = runningCounts.get(session.projectId) ?? 0;
-          runningCounts.set(session.projectId, count + 1);
-        }
+        if (projectId && projectId !== session.projectId) continue;
+        const activity = projectActivity.get(session.projectId) ?? { running: 0, recentAt: "" };
+        if (session.runtimeAlive) activity.running++;
+        if (session.createdAt > activity.recentAt) activity.recentAt = session.createdAt;
+        projectActivity.set(session.projectId, activity);
       }
     }
-    return configuredProjectOptions.map((project) => {
-      const runningCount = runningCounts.get(project.id) ?? 0;
+    return [...configuredProjectOptions].sort((left, right) =>
+      (projectActivity.get(right.id)?.recentAt ?? "").localeCompare(
+        projectActivity.get(left.id)?.recentAt ?? "",
+      ),
+    ).map((project) => {
+      const runningCount = projectActivity.get(project.id)?.running ?? 0;
       return {
         id: project.id,
         label: projectOptionLabel(project),

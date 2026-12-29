@@ -710,6 +710,37 @@ describe("Dashboard project create/delete", () => {
     expect(spawnDefaultsRequests).toBe(1);
   });
 
+  it("shows recent projects first without changing the default selection", async () => {
+    vi.spyOn(global, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url === "/api/sessions") {
+        return Response.json({
+          lifecycleInstanceId: "test-instance",
+          projects: [
+            { id: "api", name: "API", configured: true, prefix: "api", path: "/repo/api" },
+            { id: "web", name: "Web", configured: true, prefix: "web", path: "/repo/web" },
+          ],
+          sessions: [
+            { ...ghostSession(), id: "api-1", project: "api" },
+            { ...ghostSession(), id: "web-1", project: "web", createdAt: "2026-04-03T10:00:00.000Z" },
+          ],
+        });
+      }
+      return Response.json({ available: false });
+    });
+
+    render(<Dashboard />);
+    await screen.findByRole("button", { name: "Open web terminal for api-1" });
+    fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
+    expect(spawnProject()).toHaveTextContent("API");
+    fireEvent.click(spawnProject());
+    const picker = within(screen.getByRole("dialog", { name: "Projects" }));
+    expect(picker.getByRole("button", { name: "Web" }).compareDocumentPosition(
+      picker.getByRole("button", { name: "API", current: true }),
+    ) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(picker.getAllByText("1 running")).toHaveLength(2);
+  });
+
   it("does not fetch spawn-defaults while the Spawn modal stays closed", async () => {
     let spawnDefaultsRequests = 0;
     vi.spyOn(global, "fetch").mockImplementation(async (input) => {
