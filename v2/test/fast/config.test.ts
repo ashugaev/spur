@@ -4216,11 +4216,19 @@ projects:
     });
   });
 
-  it("keeps the root sp project free of a review fleet", async () => {
+  const stubRootTelegramEnv = (): void => {
     vi.stubEnv("TELEGRAM_BOT_TOKEN", "test-token");
     vi.stubEnv("TELEGRAM_CHAT_ID", "-1001");
     vi.stubEnv("TELEGRAM_ALLOWED_USERS", "123");
     vi.stubEnv("TELEGRAM_ALLOWED_CHATS", "-1001,123");
+    vi.stubEnv("TELEGRAM_PROD_BOT_TOKEN", "test-prod-token");
+    vi.stubEnv("TELEGRAM_PROD_CHAT_ID", "-1002");
+    vi.stubEnv("TELEGRAM_PROD_ALLOWED_USERS", "123");
+    vi.stubEnv("TELEGRAM_PROD_ALLOWED_CHATS", "-1002,123");
+  };
+
+  it("keeps the root sp project free of a review fleet", async () => {
+    stubRootTelegramEnv();
     const config = loadConfig(join(initialCwd, "..", "spur.yaml"));
 
     expect(config.projects["sp"]?.sources["gh"]?.type).toBe("github");
@@ -4234,10 +4242,7 @@ projects:
   });
 
   it("parses the root PR-merged send trigger", async () => {
-    vi.stubEnv("TELEGRAM_BOT_TOKEN", "test-token");
-    vi.stubEnv("TELEGRAM_CHAT_ID", "-1001");
-    vi.stubEnv("TELEGRAM_ALLOWED_USERS", "123");
-    vi.stubEnv("TELEGRAM_ALLOWED_CHATS", "-1001,123");
+    stubRootTelegramEnv();
     const config = loadConfig(join(initialCwd, "..", "spur.yaml"));
     const trigger = config.projects["sp"]?.triggers["gh-merged"];
     if (!trigger || !("send" in trigger)) {
@@ -4252,23 +4257,18 @@ projects:
   });
 
   it("sets launch defaults for the sp project", async () => {
-    vi.stubEnv("TELEGRAM_BOT_TOKEN", "test-token");
-    vi.stubEnv("TELEGRAM_CHAT_ID", "-1001");
-    vi.stubEnv("TELEGRAM_ALLOWED_USERS", "123");
-    vi.stubEnv("TELEGRAM_ALLOWED_CHATS", "-1001,123");
+    stubRootTelegramEnv();
     const config = loadConfig(join(initialCwd, "..", "spur.yaml"));
 
     expect(config.projects["sp"]?.reasoningEffort).toEqual({ claude: "medium", codex: "medium" });
+    expect(config.projects["sp"]?.defaultModels?.claude).toBe("opus");
     expect(config.projects["sp"]?.defaultModels?.codex).toBe("gpt-6.2-sol");
     expect(config.projects["sp"]?.defaultModels?.cursor).toBe("auto");
     expect(config.projects["sp"]?.codexArgs).toEqual(["-c", 'service_tier="default"']);
   });
 
   it("sets manager as the default mode for the sp project and drops spawn.steps", async () => {
-    vi.stubEnv("TELEGRAM_BOT_TOKEN", "test-token");
-    vi.stubEnv("TELEGRAM_CHAT_ID", "-1001");
-    vi.stubEnv("TELEGRAM_ALLOWED_USERS", "123");
-    vi.stubEnv("TELEGRAM_ALLOWED_CHATS", "-1001,123");
+    stubRootTelegramEnv();
     const config = loadConfig(join(initialCwd, "..", "spur.yaml"));
 
     expect(config.projects["sp"]?.modes?.["manager"]?.default).toBe(true);
