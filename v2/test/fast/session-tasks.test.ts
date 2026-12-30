@@ -674,6 +674,26 @@ it("ON DONE: a killed run session moves nothing", async () => {
   expect(await onDoneEntries()).toEqual([]);
 });
 
+it("ON DONE: a status moved mid-run stays put and logs task.run.on_done_skipped", async () => {
+  const { finish, project, status, service, task, session, dataDir } = await runSetup();
+  await service.changeStatus("demo", task.id, { expectedRevision: 2, status: "todo" });
+  finish("completed");
+  await project();
+  expect(await status()).toBe("todo");
+  const skipped = readFileSync(eventLogPath(dataDir), "utf8")
+    .split("\n")
+    .filter((line) => line.includes('"event":"task.run.on_done_skipped"'))
+    .map((line) => (JSON.parse(line) as { details: unknown }).details);
+  expect(skipped).toEqual([
+    expect.objectContaining({
+      taskId: task.id,
+      agentId: "dev",
+      sessionId: session.id,
+      reason: "status_changed",
+    }),
+  ]);
+});
+
 it("ON DONE: a busy store leaves the edge pending and the next drain applies it once", async () => {
   const { finish, project, status, onDoneEntries, holdLock, binder } = await runSetup();
   finish("completed");

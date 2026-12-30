@@ -33,8 +33,8 @@ import {
   type SpawnSessionResponse,
 } from "./types.js";
 
-export const MAX_AGENT_DEFINITIONS = 100;
-export const AGENT_PROMPT_PLACEHOLDERS = [
+const MAX_AGENT_DEFINITIONS = 100;
+const AGENT_PROMPT_PLACEHOLDERS = [
   "project",
   "taskId",
   "taskTitle",
@@ -159,7 +159,7 @@ function readAnySession(dataDir: string, sessionId: string): SessionRecord | nul
 }
 
 /** First session of a handoff chain: follows handoffSourceId through live and archived records. */
-export function runRootOf(
+function runRootOf(
   dataDir: string,
   record: SessionRecord,
 ): { id: string; birthKey: string | undefined } {
