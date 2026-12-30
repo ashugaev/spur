@@ -20183,9 +20183,18 @@ export class SessionService {
       checkout,
       resolve: async () => {
         if (reuseCtx) {
-          // A reuse keeps the anchor's branch and source unconditionally; only
-          // the checkout identity (cwd, root) is re-read for the refresh check.
+          // A reuse keeps the anchor's branch and source. On a checkout-synced
+          // root, a named branch that differs from the anchor's means sync (or
+          // an operator) moved it: reject. Detached keeps the anchor's branch.
           const read = await readInPlaceCheckout(reuseCtx.workspacePath);
+          if (
+            read.root !== null &&
+            read.branch &&
+            read.branch !== "HEAD" &&
+            read.branch !== reuseCtx.resolvedBranch.branch &&
+            this.checkoutSyncEnabledFor(read.root)
+          )
+            throw new Error("reuseWorkspaceSessionId: workspace binding changed before spawn");
           const kept = { ...reuseCtx.resolvedBranch, checkout: { cwd: read.cwd, root: read.root } };
           adopt(kept);
           return kept;

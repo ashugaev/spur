@@ -7112,51 +7112,67 @@ describe("SessionService", () => {
       }
     });
 
-    it("reuse of an in-place workspace keeps the anchor branch whatever the checkout shows", async () => {
-      const service = await serviceWithCheckoutSync();
+    it.each([
+      {
+        name: "synced root, attached drift: rejected",
+        enabled: true,
+        current: "main",
+        keeps: false,
+      },
+      { name: "synced root, detached: keeps anchor", enabled: true, current: "HEAD", keeps: true },
+      {
+        name: "synced root, same branch: keeps anchor",
+        enabled: true,
+        current: "feature/anchor",
+        keeps: true,
+      },
+      {
+        name: "unsynced root, attached drift: keeps anchor",
+        enabled: false,
+        current: "main",
+        keeps: true,
+      },
+    ])("reuse of an in-place workspace, $name", async ({ enabled, current, keeps }) => {
+      const service = await serviceWithCheckoutSync(enabled);
       try {
         const internals = service as unknown as {
           inPlaceAdmission(
             resolved: { branch: string },
-            reuseCtx: { workspacePath: string; resolvedBranch: { branch: string } },
+            reuseCtx: {
+              workspacePath: string;
+              resolvedBranch: { branch: string; branchSource: string };
+            },
             worktree: boolean,
             branchInput: unknown,
             adopt: (resolved: unknown) => void,
-          ): Promise<
-            | {
-                resolve: () => Promise<{
-                  branch: string;
-                  branchSource?: string;
-                  checkout?: { cwd: string; root: string | null };
-                }>;
-              }
-            | undefined
-          >;
+          ): Promise<{ resolve: () => Promise<unknown> } | undefined>;
         };
-        const reuse = {
-          workspacePath: "/tmp/spur-root",
-          resolvedBranch: { branch: "feature/anchor", branchSource: "shared_workspace" },
-        };
-        const input = { repoPath: "/tmp/spur-root", worktree: false, fallbackBranch: "api-9" };
-        for (const current of ["HEAD", "feature/other"]) {
-          readInPlaceCheckoutMock.mockResolvedValue({
-            cwd: "/tmp/spur-root",
-            root: "/tmp/spur-root",
-            branch: current,
-          });
-          const inPlace = await internals.inPlaceAdmission(
-            { branch: "feature/anchor" },
-            reuse,
-            false,
-            input,
-            () => {},
-          );
-          expect(await inPlace?.resolve()).toEqual({
+        readInPlaceCheckoutMock.mockResolvedValue({
+          cwd: "/repo/api",
+          root: "/repo/api",
+          branch: current,
+        });
+        const inPlace = await internals.inPlaceAdmission(
+          { branch: "feature/anchor" },
+          {
+            workspacePath: "/repo/api",
+            resolvedBranch: { branch: "feature/anchor", branchSource: "shared_workspace" },
+          },
+          false,
+          { repoPath: "/repo/api", worktree: false, fallbackBranch: "api-9" },
+          () => {},
+        );
+        const resolved = inPlace?.resolve();
+        if (keeps)
+          await expect(resolved).resolves.toEqual({
             branch: "feature/anchor",
             branchSource: "shared_workspace",
-            checkout: { cwd: "/tmp/spur-root", root: "/tmp/spur-root" },
+            checkout: { cwd: "/repo/api", root: "/repo/api" },
           });
-        }
+        else
+          await expect(resolved).rejects.toThrow(
+            "reuseWorkspaceSessionId: workspace binding changed before spawn",
+          );
       } finally {
         service.dispose();
       }
