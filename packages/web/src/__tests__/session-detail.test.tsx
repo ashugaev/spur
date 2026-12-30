@@ -10606,11 +10606,10 @@ describe("SessionDetail links", () => {
     expect(screen.getByRole("dialog", { name: "Recover Session" })).toBeInTheDocument();
     expect(screen.getByText("Session api-a1 is not restorable")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Force Kill" })).toBeInTheDocument();
-    // Respawn renders regardless of availableActions (canForceKill gates Force Kill instead).
     expect(screen.getByRole("button", { name: "Respawn" })).toBeInTheDocument();
   });
 
-  it("opens the recover dialog when restore returns a 409 not-restorable conflict", async () => {
+  it("shows only Force Kill for an abandoned handoff Restore conflict", async () => {
     vi.spyOn(global, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input.url;
       if (url === "/api/sessions/api-a1") {
@@ -10632,8 +10631,8 @@ describe("SessionDetail links", () => {
           JSON.stringify({
             code: "session_not_restorable",
             sessionId: "api-a1",
-            reason: "Session api-a1 is not restorable",
-            availableActions: ["respawn"],
+            reason: "Restore or retry handoff from predecessor api-a0.",
+            availableActions: ["force_kill"],
           }),
           { status: 409 },
         );
@@ -10648,12 +10647,11 @@ describe("SessionDetail links", () => {
     await waitFor(() => {
       expect(screen.getByRole("dialog", { name: "Recover Session" })).toBeInTheDocument();
     });
-    expect(screen.getByText("Session api-a1 is not restorable")).toBeInTheDocument();
-    // The daemon narrowed availableActions to ["respawn"] for this status, but the
-    // dialog's buttons follow web's own handlers (canForceKill), not the wire payload:
-    // the session under test is "stopped" (non-terminal), so Force Kill still renders.
+    expect(
+      screen.getByText("Restore or retry handoff from predecessor api-a0."),
+    ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Force Kill" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Respawn" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Respawn" })).not.toBeInTheDocument();
   });
 
   it("pins the canForceKill wiring: hides Force Kill in an already-open recover dialog once the polled session turns terminal", async () => {
@@ -10709,7 +10707,7 @@ describe("SessionDetail links", () => {
       });
       expect(screen.getByRole("dialog", { name: "Recover Session" })).toBeInTheDocument();
       expect(screen.getByRole("button", { name: "Force Kill" })).toBeInTheDocument();
-      expect(screen.getByRole("button", { name: "Respawn" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Respawn" })).toBeEnabled();
 
       status = "killed";
       // Matches SessionDetail's internal POLL_INTERVAL_MS for the session refetch.
@@ -10719,7 +10717,8 @@ describe("SessionDetail links", () => {
 
       expect(screen.getByRole("dialog", { name: "Recover Session" })).toBeInTheDocument();
       expect(screen.queryByRole("button", { name: "Force Kill" })).not.toBeInTheDocument();
-      expect(screen.getByRole("button", { name: "Respawn" })).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Respawn" }));
+      expect(screen.getByPlaceholderText("Initial message...")).toBeInTheDocument();
     } finally {
       vi.useRealTimers();
     }

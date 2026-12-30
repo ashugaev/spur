@@ -1345,7 +1345,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     {
       body: send,
       response:
-        "SessionView; explicit queue:false + interrupt:true adds sendOutcome: sent with interrupted:boolean, or queued with reason interrupt_guard (tail) / no_interrupt (head). Older queued messages follow a direct send; submitUnconfirmedAt means receipt is unconfirmed. Queued sends return 409 before cancelling a native dialog or storing attachments while interface consent awaits a decision. A human send (origin cli or ui, no caller header) on a Codex MCP permission dialog cancels the dialog and types directly; 409 code native_prompt_active when it stays up. Human wakeIfStopped:true returns {sessionId,queued:true} upon durable admission before native resume. Retry a 409 for an in-flight queue head without a native acknowledgement baseline after that delivery ends.",
+        "SessionView; explicit queue:false + interrupt:true adds sendOutcome: sent with interrupted:boolean, or queued with reason interrupt_guard (tail) / no_interrupt (head). Older queued messages follow a direct send; submitUnconfirmedAt means receipt is unconfirmed. Queued sends return 409 before cancelling a native dialog or storing attachments while interface consent awaits a decision. A human send (origin cli or ui, no caller header) on a Codex MCP permission dialog cancels the dialog and types directly; 409 code native_prompt_active when it stays up. Human wakeIfStopped:true returns {sessionId,queued:true} upon durable admission before native resume. An unresolved handoff successor blocks predecessor relaunch and keeps cold input queued. Retry a 409 for an in-flight queue head without a native acknowledgement baseline after that delivery ends.",
       examples: [
         { body: { message: "Continue", queue: true } },
         {
@@ -2133,18 +2133,21 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "restore_session",
     "POST",
     "/sessions/{sessionId}/restore",
-    "Restore stopped session runtime. An interrupted handoff successor must be recovered through its predecessor.",
+    "Restore stopped session runtime. An unresolved successor blocks predecessor activation. Recover an abandoned handoff through its predecessor.",
     { body: restore, examples: [{ body: { force: false, overrideTokenBudget: false } }] },
   ),
-  operation("reopen_session", "POST", "/sessions/{sessionId}/reopen", "Reopen completed session.", {
-    body: restore,
-    examples: [{ body: { force: false } }],
-  }),
+  operation(
+    "reopen_session",
+    "POST",
+    "/sessions/{sessionId}/reopen",
+    "Reopen a completed session. Recover an abandoned handoff through its predecessor.",
+    { body: restore, examples: [{ body: { force: false } }] },
+  ),
   operation(
     "handoff_session",
     "POST",
     "/sessions/{sessionId}/handoff",
-    "Hand task to another provider with its own Telegram topic via retained source/default. An unresolved allocation or unconfirmed startup timeout blocks retry. A confirmed Codex provider refusal qualifies as stalled.",
+    "Hand task to another provider with its own Telegram topic via retained source/default. An unresolved allocation or successor blocks retry. A Codex refusal in a native turn error qualifies as stalled.",
     {
       body: requestBodies.handoff,
       examples: [{ body: { agent: "codex", notes: "Continue task" } }],
@@ -2156,7 +2159,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "respawn_session",
     "POST",
     "/sessions/{sessionId}/respawn",
-    "Create replacement session with provider and attachment options.",
+    "Create replacement session with provider and attachment options. Recover an abandoned handoff through its predecessor.",
     {
       body: requestBodies.respawn,
       examples: [{ body: { prompt: "Continue", agent: "codex", forceKillSource: false } }],

@@ -247,6 +247,42 @@ describe("POST /sessions/:id/restore and /reopen forward the force override", ()
     });
   });
 
+  it("returns predecessor recovery actions for an abandoned handoff across recovery routes", async () => {
+    await withServer(async (port, server) => {
+      const now = new Date().toISOString();
+      const successor: SessionRecord = {
+        id: "demo-2",
+        project: "demo",
+        agent: "claude",
+        prompt: "handoff",
+        branch: "demo-1",
+        worktree: false,
+        worktreePath: server.config.worktreeDir,
+        tmuxSession: "demo-2",
+        launchCommand: "",
+        status: "errored",
+        handoffSourceId: "demo-1",
+        createdAt: now,
+        updatedAt: now,
+      };
+      writeSession(server.config.dataDir, successor);
+      for (const action of ["restore", "respawn", "reopen"] as const) {
+        const response = await fetch(`http://127.0.0.1:${port}/sessions/demo-2/${action}`, {
+          method: "POST",
+          body: "{}",
+        });
+        expect(response.status).toBe(409);
+        expect(await response.json()).toMatchObject({
+          code: "session_not_restorable",
+          sessionId: "demo-2",
+          reason:
+            "Handoff successor demo-2 did not launch. Restore or retry handoff from predecessor demo-1.",
+          availableActions: ["force_kill"],
+        });
+      }
+    });
+  });
+
   async function withServer(
     run: (port: number, server: StartedServer) => Promise<void>,
     onListening?: (port: number) => void,

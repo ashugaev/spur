@@ -72,6 +72,26 @@ export function buildLocalRecoverPayload(session: DashboardSession): SessionNotR
   };
 }
 
+interface RecoveryRequest {
+  payload: SessionNotRestorablePayload;
+  fromRestore: boolean;
+}
+
+function recoveryActions(session: DashboardSession, request: RecoveryRequest) {
+  const terminal = isTerminalSession(session);
+  const canForceKill =
+    !terminal && (!request.fromRestore || request.payload.availableActions.includes("force_kill"));
+  const canRespawn = !request.fromRestore || request.payload.availableActions.includes("respawn");
+  const needsKill =
+    !request.fromRestore || (!terminal && (session.status !== "errored" || session.runtimeAlive));
+  return {
+    canForceKill,
+    canRespawn,
+    needsKill,
+    respawnDisabled: request.fromRestore && needsKill && !canForceKill,
+  };
+}
+
 export type SessionDialogBusy = "handoff" | "respawn" | null;
 
 interface SessionActionDialogsOptions {
@@ -131,7 +151,14 @@ export function useSessionActionDialogs({
     onBusyChange?.(next);
   };
 
-  const [recoverPayload, setRecoverPayload] = useState<SessionNotRestorablePayload | null>(null);
+  const [recovery, setRecoveryState] = useState<RecoveryRequest | null>(null);
+  const recoveryRef = useRef<RecoveryRequest | null>(null);
+  const recoveryInFlight = useRef(false);
+  const setRecovery = (next: RecoveryRequest | null) => {
+    recoveryRef.current = next;
+    setRecoveryState(next);
+  };
+  const recoveryBusy = pageBusy || busy !== null || Boolean(session?.lifecyclePending);
 
   const [switchAuthOpen, setSwitchAuthOpen] = useState(false);
   const [switchAuthPending, setSwitchAuthPending] = useState(false);
@@ -352,25 +379,40 @@ export function useSessionActionDialogs({
     setSwitchAuthOpen(true);
   };
 
-  const openRecover = (target: DashboardSession, payload = buildLocalRecoverPayload(target)) => {
+  const openRecover = (target: DashboardSession, payload?: SessionNotRestorablePayload) => {
+    if (payload && payload.sessionId !== target.id) return;
     setTarget(target);
-    setRecoverPayload(payload);
+    setRecovery({ payload: payload ?? buildLocalRecoverPayload(target), fromRestore: !!payload });
   };
 
   // The page's kill handler already toasted a failure.
   const forceKill = (target: DashboardSession) => onForceKill(target).catch(() => false);
 
-  const handleRecoverForceKill = async () => {
-    if (!session) return;
-    if (await forceKill(session)) setRecoverPayload(null);
-  };
-
-  const handleRecoverRespawn = async () => {
-    if (!session) return;
-    const target = session;
-    if (!(await forceKill(target))) return;
-    setRecoverPayload(null);
-    await openRespawn(target);
+  const handleRecoveryAction = async (action: "force_kill" | "respawn") => {
+    if (
+      !session ||
+      !recovery ||
+      recoveryRef.current !== recovery ||
+      recoveryBusy ||
+      recoveryInFlight.current
+    )
+      return;
+    const target = resolve(session.id) ?? session;
+    if (target.lifecyclePending) return;
+    const { canForceKill, canRespawn, needsKill, respawnDisabled } = recoveryActions(
+      target,
+      recovery,
+    );
+    if (action === "force_kill" ? !canForceKill : !canRespawn || respawnDisabled) return;
+    recoveryInFlight.current = true;
+    try {
+      if ((action === "force_kill" || needsKill) && !(await forceKill(target))) return;
+      if (recoveryRef.current && recoveryRef.current !== recovery) return;
+      setRecovery(null);
+      if (action === "respawn") await openRespawn(target);
+    } finally {
+      recoveryInFlight.current = false;
+    }
   };
 
   const handleRespawn = async (forceQuota = false) => {
@@ -557,16 +599,19 @@ export function useSessionActionDialogs({
     );
   };
 
+  const recoveryEligibility = recovery && session ? recoveryActions(session, recovery) : null;
   const dialogs: ReactNode = session ? (
     <>
-      {recoverPayload ? (
+      {recovery && recoveryEligibility ? (
         <RecoverActionDialog
-          busy={pageBusy || busy !== null || Boolean(session.lifecyclePending)}
-          canForceKill={!isTerminalSession(session)}
-          onCancel={() => setRecoverPayload(null)}
-          onForceKill={() => void handleRecoverForceKill()}
-          onRespawn={() => void handleRecoverRespawn()}
-          payload={recoverPayload}
+          busy={recoveryBusy}
+          canForceKill={recoveryEligibility.canForceKill}
+          canRespawn={recoveryEligibility.canRespawn}
+          respawnDisabled={recoveryEligibility.respawnDisabled}
+          onCancel={() => setRecovery(null)}
+          onForceKill={() => void handleRecoveryAction("force_kill")}
+          onRespawn={() => void handleRecoveryAction("respawn")}
+          payload={recovery.payload}
         />
       ) : null}
       {switchAuthOpen && session.auth ? (
@@ -915,7 +960,7 @@ export function useSessionActionDialogs({
     openDeskSpawn,
     openSwitchAuth,
     openRecover,
-    closeRecover: () => setRecoverPayload(null),
+    closeRecover: () => setRecovery(null),
     dialogs,
   };
 }

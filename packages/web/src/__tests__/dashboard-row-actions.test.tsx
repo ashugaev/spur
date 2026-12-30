@@ -351,7 +351,7 @@ describe("Dashboard row actions", () => {
     ]);
   });
 
-  it("opens Recover for a not-restorable restore and force-kills from it", async () => {
+  it("opens Restore recovery with only Force Kill for an abandoned handoff", async () => {
     let rows: SpurSessionView[] = [
       { ...running, status: "stopped", state: "stopped", runtimeAlive: false },
     ];
@@ -364,8 +364,8 @@ describe("Dashboard row actions", () => {
           {
             code: "session_not_restorable",
             sessionId: running.id,
-            reason: "Workspace is gone",
-            availableActions: ["force_kill", "respawn"],
+            reason: "Restore or retry handoff from predecessor api-a0.",
+            availableActions: ["force_kill"],
           },
           409,
         );
@@ -379,7 +379,9 @@ describe("Dashboard row actions", () => {
     });
     await choose("Restore");
     const dialog = await screen.findByRole("dialog");
-    expect(dialog).toHaveTextContent("Workspace is gone");
+    expect(dialog).toHaveTextContent("predecessor api-a0");
+    expect(within(dialog).queryByRole("button", { name: "Respawn" })).not.toBeInTheDocument();
+    expect(calls).toEqual(["restore"]);
     fireEvent.click(within(dialog).getByRole("button", { name: /force kill/i }));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     expect(calls).toEqual(["restore", "kill"]);
