@@ -1,5 +1,15 @@
 import { EventEmitter } from "node:events";
-import { access, mkdir, mkdtemp, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  access,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import type * as fsPromises from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -7,10 +17,13 @@ import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { spawnMock } = vi.hoisted(() => ({ spawnMock: vi.fn() }));
-vi.mock("node:child_process", () => ({ spawn: spawnMock }));
+vi.mock(import("node:child_process"), async (importOriginal) => ({
+  ...(await importOriginal()),
+  spawn: spawnMock,
+}));
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof fsPromises>();
-  return { ...actual, realpath: vi.fn(actual.realpath) };
+  return { ...actual, readFile: vi.fn(actual.readFile), realpath: vi.fn(actual.realpath) };
 });
 import {
   discoverClaudeModelCapabilities,
@@ -183,6 +196,65 @@ describe("Claude initialize model capabilities", () => {
     await expect(access(options.cwd)).rejects.toThrow();
   }, 8_000);
 
+  it("enforces the persisted catalog on the first effort resolution after restart", async () => {
+    const dataDir = join(fixtureDir, "data");
+    const child = nativeChild();
+    spawnMock.mockReturnValueOnce(child);
+    const initial = discoverClaudeModelCapabilities({ dataDir });
+    await vi.waitFor(() => expect(spawnMock).toHaveBeenCalledTimes(1));
+    sendCapabilities(child);
+    await initial;
+
+    vi.resetModules();
+    const { resolveAgentReasoningEffort } = await import("../../src/agents/models.js");
+    await expect(
+      resolveAgentReasoningEffort("claude", "sonnet", "ultra", { dataDir }),
+    ).rejects.toThrow('claude reasoningEffort "ultra" is not available for model "sonnet"');
+    expect(spawnMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("bounds identity and disk hydration together without waiting for the child", async () => {
+    const dataDir = join(fixtureDir, "data");
+    const target = await realpath(executable);
+    const child = nativeChild();
+    spawnMock.mockReturnValueOnce(child);
+    let notifyRead: (() => void) | undefined;
+    const diskReadStarted = new Promise<void>((resolve) => {
+      notifyRead = resolve;
+    });
+    vi.useFakeTimers();
+    vi.mocked(realpath).mockImplementationOnce(
+      () => new Promise((resolve) => setTimeout(() => resolve(target), 60)),
+    );
+    vi.mocked(readFile).mockImplementationOnce(() => {
+      notifyRead?.();
+      return new Promise((_, reject) => {
+        setTimeout(() => reject(new Error("cache unavailable")), 50);
+      });
+    });
+
+    const launch = discoverClaudeModelCapabilities({ dataDir, waitForProbe: false });
+    const settled = vi.fn();
+    void launch.then(settled);
+    await vi.advanceTimersByTimeAsync(60);
+    await diskReadStarted;
+    await vi.advanceTimersByTimeAsync(39);
+    expect(settled).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(launch).resolves.toBeUndefined();
+    expect(spawnMock).not.toHaveBeenCalled();
+
+    const catalog = discoverClaudeModelCapabilities({ dataDir });
+    const rejected = expect(catalog).rejects.toThrow("capabilities unavailable");
+    await vi.advanceTimersByTimeAsync(10);
+    await vi.waitFor(() => expect(spawnMock).toHaveBeenCalledTimes(1));
+    await expect(
+      discoverClaudeModelCapabilities({ dataDir, waitForProbe: false }),
+    ).resolves.toBeUndefined();
+    child.emit("close", 1);
+    await rejected;
+  });
+
   it("serves persisted stale capabilities during and after a failed refresh", async () => {
     const dataDir = await mkdtemp(join(tmpdir(), "spur-claude-cache-test-"));
     try {
@@ -201,7 +273,7 @@ describe("Claude initialize model capabilities", () => {
       const refresh = nativeChild();
       spawnMock.mockReturnValueOnce(refresh);
       const stale = { ...lastGood, fresh: false };
-      await expect(discoverAfterRestart({ dataDir, waitForProbe: false })).resolves.toBeUndefined();
+      await expect(discoverAfterRestart({ dataDir, waitForProbe: false })).resolves.toEqual(stale);
       await expect(discoverAfterRestart({ dataDir })).resolves.toEqual(stale);
       await expect(discoverAfterRestart({ dataDir, waitForProbe: false })).resolves.toEqual(stale);
       await vi.waitFor(() => expect(spawnMock).toHaveBeenCalledTimes(2));

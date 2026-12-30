@@ -59,7 +59,7 @@ export interface ClaudeModelCapability {
 
 const CLAUDE_CAPABILITY_TTL_MS = 5 * 60 * 1000;
 const CLAUDE_CAPABILITY_TIMEOUT_MS = 20_000;
-const CLAUDE_EXECUTABLE_LOOKUP_TIMEOUT_MS = 100;
+const CLAUDE_CAPABILITY_LOOKUP_TIMEOUT_MS = 100;
 
 interface ClaudeCapabilityCacheEntry {
   models: ClaudeModelCapability[];
@@ -79,10 +79,7 @@ interface ClaudeCapabilitySnapshot {
 
 interface ClaudeCapabilityCache {
   current?: ClaudeCapabilitySnapshot;
-  verification?: {
-    executable: Promise<ClaudeExecutable | undefined>;
-    snapshot: Promise<ClaudeCapabilitySnapshot>;
-  };
+  verification?: Promise<ClaudeCapabilitySnapshot>;
 }
 
 const capabilityCaches = new Map<string, ClaudeCapabilityCache>();
@@ -359,26 +356,24 @@ export async function discoverClaudeModelCapabilities(options?: {
   }
   const state = cache;
   if (!state.verification) {
-    const executable = identifyClaudeExecutable(command, executablePath);
-    const snapshot = executable
+    state.verification = identifyClaudeExecutable(command, executablePath)
       .then((binary) => verifyClaudeCapabilityCache(state, command, executablePath, dir, binary))
       .finally(() => delete state.verification);
-    state.verification = { executable, snapshot };
-    void snapshot.catch(() => {});
+    void state.verification.catch(() => {});
   }
   if (options?.waitForProbe === false) {
-    const cached = state.current;
-    if (!cached?.cached) return undefined;
-    const executable = await withTimeout(
-      state.verification.executable,
-      CLAUDE_EXECUTABLE_LOOKUP_TIMEOUT_MS,
-      "Claude executable lookup timed out",
+    if (!dir && !state.current?.cached) return undefined;
+    // Verification hydrates disk cache and starts refresh without waiting for the child.
+    const snapshot = await withTimeout(
+      state.verification,
+      CLAUDE_CAPABILITY_LOOKUP_TIMEOUT_MS,
+      "Claude capability cache lookup timed out",
     ).catch(() => undefined);
-    if (executable?.identity !== cached.executable.identity || cached !== state.current)
-      return undefined;
-    return { ...cached.cached, fresh: cached.cached.expiresAt > Date.now() };
+    const cached = snapshot?.cached;
+    if (!cached || snapshot !== state.current) return undefined;
+    return { ...cached, fresh: cached.expiresAt > Date.now() };
   }
-  const { cached, refresh } = await state.verification.snapshot;
+  const { cached, refresh } = await state.verification;
   if (cached) return { ...cached, fresh: cached.expiresAt > Date.now() };
   return refresh ? { ...(await refresh), fresh: true } : undefined;
 }
