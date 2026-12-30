@@ -1563,6 +1563,31 @@ describe("SessionService requests", () => {
       expect(sessions.get("api-1")?.todoHoldWakes).toBeUndefined();
     });
 
+    it("restores a holder whose readiness keeps changing it at most once per retry window", async () => {
+      const sessions = createSessionStore(
+        runningSession({ status: "stopped", stopReason: "manual_pause" }),
+        runningSession({ id: "api-9" }),
+      );
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      await holdFor(service, sessionWait("api-9"));
+      sessions.set("api-9", runningSession({ id: "api-9", status: "completed" }));
+      let calls = 0;
+      const restore = vi
+        .spyOn(internals(service), "ensureReadyForQueuedSend")
+        .mockImplementation(async () => {
+          calls += 1;
+          const holder = sessions.get("api-1");
+          if (holder) sessions.set("api-1", { ...holder, tmuxSession: `api-1-${calls}` });
+        });
+      for (let minute = 0; minute < 9; minute += 1) await sweep(service);
+      expect(restore).toHaveBeenCalledTimes(1);
+      expect(queued(sessions)).toHaveLength(0);
+      await sweep(service, 2 * 60_000);
+      expect(restore).toHaveBeenCalledTimes(2);
+      expect(waitEvents("wait_wake_failed")).toHaveLength(0);
+    });
+
     it("a completed live successor does not hide a running archived branch", async () => {
       const sessions = createSessionStore(runningSession(), runningSession({ id: "api-9" }));
       const service = await createService();

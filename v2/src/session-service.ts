@@ -7922,7 +7922,8 @@ export class SessionService {
       } else {
         // The attempt did not reach the holder: uncharge it.
         await rollback();
-        if (outcome !== "stale") this.skipTodoWait(session, plan.item, holdKey, outcome, nowMs);
+        if (outcome === "stale") this.todoWaitSkipUntil.set(holdKey, nowMs + TODO_WAIT_RETRY_MS);
+        else this.skipTodoWait(session, plan.item, holdKey, outcome, nowMs);
       }
     } catch (error) {
       const reason = this.todoWaitSkipReason(error);
