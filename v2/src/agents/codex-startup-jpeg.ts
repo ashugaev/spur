@@ -156,7 +156,7 @@ export async function matchesCodexStartupJpeg(
   let close: Promise<number> | undefined;
   let reply: ((result: unknown) => void) | undefined;
   const status = { closed: false };
-  let matched = false;
+  let matched: boolean;
   const stop = () => {
     status.closed = true;
     reply?.(null);
