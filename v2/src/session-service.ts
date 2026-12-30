@@ -13315,12 +13315,8 @@ export class SessionService {
         return journal.route;
       });
       if (!route) return;
-      const source = this.config.projects[route.projectId]?.sources[route.sourceId];
-      if (
-        source?.type !== "telegram" ||
-        source.chatId !== route.chatId ||
-        createHash("sha256").update(source.token).digest("hex") !== route.credentialHash
-      )
+      const source = this.telegramFallbackSource(route);
+      if (!source)
         throw new InvalidSourceReplyInputError("Telegram fallback unavailable: source changed");
       const label = telegramSessionLabel(await this.get(sessionId));
       const footer = `Topic unavailable: Telegram did not confirm topic creation. Answer in Spur web UI or spur answer --session ${sessionId}. If no stray topic exists: spur source settle --session ${sessionId}.`;
@@ -13330,6 +13326,7 @@ export class SessionService {
         text.length > room
           ? `${text.slice(0, Math.max(0, room - 1)).replace(/[\uD800-\uDBFF]$/u, "")}…`
           : text;
+      const moved = { source: false };
       const result = await sendTelegramReply(
         source,
         { chatId: route.chatId },
@@ -13338,19 +13335,29 @@ export class SessionService {
           sessionLabel: label,
           plainText: true,
           startRequest: (start) =>
-            this.withWorkspaceLifecycleLocks(sessionId, async () =>
-              (await isCurrent()) &&
-              claimed() &&
-              this.telegramFallbackRouteCurrent(sessionId, route)
-                ? { request: start() }
-                : null,
-            ),
+            this.withWorkspaceLifecycleLocks(sessionId, async () => {
+              if (!(await isCurrent()) || !claimed()) return null;
+              // A reload can swap the chat or token under the same ids while waiting for the lock.
+              if (
+                !this.telegramFallbackRouteCurrent(sessionId, route) ||
+                !this.telegramFallbackSource(route)
+              ) {
+                moved.source = true;
+                return null;
+              }
+              return { request: start() };
+            }),
         },
       ).catch((error: unknown) => {
         throw new Error(
           `${telegramErrorDetail(error, source.token)}; ${telegramSettleHint(sessionId)}`,
         );
       });
+      // A retired start resolves without ids; a moved source is reported, never silent.
+      if (moved.source)
+        throw new Error(
+          `Telegram fallback unavailable: source changed; ${telegramSettleHint(sessionId)}`,
+        );
       recordTelegramMessages(
         dataDir,
         route.projectId,
@@ -13365,6 +13372,16 @@ export class SessionService {
     } catch (error) {
       this.logTelegramNoticeFailure(sessionId, "notice", error);
     }
+  }
+
+  /** The configured Telegram source the journal route was taken from, unchanged in chat and credential. */
+  private telegramFallbackSource(route: TelegramRouteSnapshot): TelegramSourceConfig | null {
+    const source = this.config.projects[route.projectId]?.sources[route.sourceId];
+    return source?.type === "telegram" &&
+      source.chatId === route.chatId &&
+      createHash("sha256").update(source.token).digest("hex") === route.credentialHash
+      ? source
+      : null;
   }
 
   /** The journal's forum is still where this session's notices go: current default, or the stored target. */

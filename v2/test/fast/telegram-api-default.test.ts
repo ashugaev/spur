@@ -3318,6 +3318,42 @@ describe("global Telegram default real service/store/API", () => {
     );
   });
 
+  it.each(["chat", "token"] as const)(
+    "a reload swapping the %s between claim and send posts nothing to the former forum",
+    async (field) => {
+      const f = await fixture();
+      f.setCreate(async () => {
+        throw new TypeError("fetch failed", {
+          cause: Object.assign(new Error("read ECONNRESET"), {
+            code: "ECONNRESET",
+            syscall: "read",
+          }),
+        });
+      });
+      expect((await f.api("shp-1", "source-reply", { message: "lost" })).status).toBe(400);
+      const send = TelegramTransport.sendTelegramReply;
+      vi.spyOn(TelegramTransport, "sendTelegramReply").mockImplementation(async (...args) => {
+        const source = required(f.service().config.projects.source?.sources.bot);
+        if (source.type !== "telegram") throw new Error("Unexpected fixture source");
+        if (field === "chat") source.chatId = -3003;
+        else source.token = "rotated-token";
+        return send(...args);
+      });
+      const declaration = {
+        state: "needs_input",
+        revision: 0,
+        agentLaunchId: "synthetic-shp-1",
+        questions: [{ question: "Swapped", options: [{ text: "Continue", value: "go" }] }],
+      };
+      await f.api("shp-1", "task-status", declaration, { "x-spur-caller-session": "shp-1" });
+      await f.tick();
+      expect(f.calls.filter((call) => call.method === "sendMessage")).toHaveLength(0);
+      const failures = notifyFailures(f);
+      expect(failures.messages.at(-1)).toContain("source changed");
+      expect(failures.messages.at(-1)).toContain("spur source settle --session shp-1");
+    },
+  );
+
   it("fallback send failure logs the settle hint and is never resent after restart", async () => {
     const f = await fixture();
     f.setSend(async () => {

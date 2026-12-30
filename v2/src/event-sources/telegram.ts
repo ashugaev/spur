@@ -48,6 +48,7 @@ import {
   telegramErrorDetail,
   telegramTopicIsDeleting,
 } from "../telegram-source-state.js";
+import { PROJECT_ID_PATTERN } from "../config.js";
 import { telegramStatusEmoji } from "../telegram-status-emoji.js";
 import { ConsentRejectedError, type ConsentRejectReason } from "../review-interface-consent.js";
 import {
@@ -2230,6 +2231,25 @@ async function routeTelegramPrompt(
   const deps = runtime.deps;
   const key = telegramBindingKey(message.chat.id, message.message_thread_id);
 
+  const replyOwner = telegramReplyOwner(deps, ctx.me?.id, message);
+  const routeToReplyOwner = async (owner: NonNullable<typeof replyOwner>): Promise<void> => {
+    if (owner.foreign) {
+      await ctx.reply("Message not delivered.");
+      return;
+    }
+    const session = await findSession(deps, owner.id);
+    if (!session) {
+      await ctx.reply(`Spur session ${owner.id} is gone. Message not delivered.`);
+      return;
+    }
+    await deliverRoutedPrompt(runtime, ctx, message, session, text, undefined, attachments);
+  };
+  // A reply to a General fallback post never touches a pending /spawn.
+  if (replyOwner?.viaFooter) {
+    await routeToReplyOwner(replyOwner);
+    return;
+  }
+
   const peekedSpawn = peekPendingSpawn(
     runtime,
     message.chat.id,
@@ -2259,19 +2279,8 @@ async function routeTelegramPrompt(
 
   // Private/group-main bot-message replies reach their sender without
   // changing bindings or auto-spawning.
-  const replyOwner = telegramReplyOwner(deps, ctx.me?.id, message);
   if (replyOwner !== null) {
-    const ownerId = replyOwner.id;
-    if (replyOwner.foreign) {
-      await ctx.reply("Message not delivered.");
-      return;
-    }
-    const owner = await findSession(deps, ownerId);
-    if (!owner) {
-      await ctx.reply(`Spur session ${ownerId} is gone. Message not delivered.`);
-      return;
-    }
-    await deliverRoutedPrompt(runtime, ctx, message, owner, text, undefined, attachments);
+    await routeToReplyOwner(replyOwner);
     return;
   }
 
@@ -2391,7 +2400,7 @@ function telegramReplyOwner(
   deps: SourceStartDeps<TelegramSourceConfig>,
   botId: number | undefined,
   message: TelegramTextMessage,
-): { id: string; foreign: boolean } | null {
+): { id: string; foreign: boolean; viaFooter: boolean } | null {
   const replied = message.reply_to_message;
   if (!replied || (message.chat.id < 0 && message.message_thread_id !== undefined)) return null;
   const recorded = findTelegramMessageSession(
@@ -2401,10 +2410,18 @@ function telegramReplyOwner(
     message.chat.id,
     replied.message_id,
   );
-  if (recorded !== null) return { id: recorded, foreign: false };
+  if (recorded !== null) return { id: recorded, foreign: false, viaFooter: false };
   const named = telegramFallbackPostSession(botId, replied);
-  return named === null ? null : { id: named, foreign: !fallbackSessionInScope(deps, named) };
+  return named === null
+    ? null
+    : { id: named, foreign: !fallbackSessionInScope(deps, named), viaFooter: true };
 }
+
+// Session ids are "<prefix>-<n>" with config's own id grammar, so a prefix may start with `_` or `-`.
+const FALLBACK_FOOTER_RE = new RegExp(
+  `If no stray topic exists: spur source settle --session (${PROJECT_ID_PATTERN.source.replace(/^\^|\$$/gu, "")})\\.\\s*$`,
+  "u",
+);
 
 /**
  * A General fallback post ends with its session's settle hint. Recognised from
@@ -2416,11 +2433,7 @@ function telegramFallbackPostSession(
   replied: NonNullable<TelegramTextMessage["reply_to_message"]>,
 ): string | null {
   if (botId === undefined || replied.from?.id !== botId) return null;
-  return (
-    replied.text?.match(
-      /If no stray topic exists: spur source settle --session ([A-Za-z0-9][A-Za-z0-9_-]*)\.\s*$/u,
-    )?.[1] ?? null
-  );
+  return replied.text?.match(FALLBACK_FOOTER_RE)?.[1] ?? null;
 }
 
 /** A named session that exists must belong to this source: its target or unresolved route, else its project. */
@@ -3024,7 +3037,14 @@ async function captureMediaIntake(
   )?.sessionId;
   const owned = telegramReplyOwner(deps, ctx.me?.id, message);
   const replyOwner = owned && !owned.foreign ? owned.id : null;
-  const pending = peekPendingSpawn(runtime, message.chat.id, message.message_thread_id, from.id);
+  // A reply to a General fallback post never touches a pending /spawn.
+  if (owned?.viaFooter && owned.foreign) {
+    await ctx.reply("Message not delivered.");
+    return null;
+  }
+  const pending = owned?.viaFooter
+    ? null
+    : peekPendingSpawn(runtime, message.chat.id, message.message_thread_id, from.id);
   if (pending === "expired") {
     clearPendingSpawn(runtime, message.chat.id, message.message_thread_id, from.id);
     await ctx.reply(SPAWN_EXPIRED_TEXT);
