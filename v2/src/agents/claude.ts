@@ -1,8 +1,20 @@
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { readdir, stat, mkdir, readFile, writeFile, mkdtemp, rename, rm } from "node:fs/promises";
+import { constants } from "node:fs";
+import {
+  access,
+  readdir,
+  stat,
+  mkdir,
+  readFile,
+  realpath,
+  writeFile,
+  mkdtemp,
+  rename,
+  rm,
+} from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, isAbsolute, join } from "node:path";
 import { shellEscape } from "./shell-escape.js";
 import { SNAPSHOT_HOOK_TOOL_NAME, SNAPSHOT_HOOK_TURN_FILE } from "../snapshots.js";
 import { resolveWorktreePathCandidates } from "./worktree-path.js";
@@ -10,7 +22,8 @@ import type { AgentLaunchPlan, AgentResumePlan, ClaudeLaunchRegistration } from 
 import { detectClaudeUsageLimitMenu } from "../rate-limit-detect.js";
 import type { AgentModel } from "./models.js";
 import type { ProviderReasoningEffort } from "../types.js";
-import { agentExecutableCommand } from "./executable.js";
+import { withTimeout } from "../promise-timeout.js";
+import { agentExecutableCommand, executablePathCandidates } from "./executable.js";
 
 export function claudeCommand(): string {
   return agentExecutableCommand("claude");
@@ -46,15 +59,30 @@ export interface ClaudeModelCapability {
 
 const CLAUDE_CAPABILITY_TTL_MS = 5 * 60 * 1000;
 const CLAUDE_CAPABILITY_TIMEOUT_MS = 20_000;
+const CLAUDE_EXECUTABLE_LOOKUP_TIMEOUT_MS = 100;
 
 interface ClaudeCapabilityCacheEntry {
   models: ClaudeModelCapability[];
   expiresAt: number;
 }
 
-interface ClaudeCapabilityCache {
-  cached: Promise<ClaudeCapabilityCacheEntry | undefined>;
+interface ClaudeExecutable {
+  path: string;
+  identity: string;
+}
+
+interface ClaudeCapabilitySnapshot {
+  executable: ClaudeExecutable;
+  cached?: ClaudeCapabilityCacheEntry;
   refresh?: Promise<ClaudeCapabilityCacheEntry>;
+}
+
+interface ClaudeCapabilityCache {
+  current?: ClaudeCapabilitySnapshot;
+  verification?: {
+    executable: Promise<ClaudeExecutable | undefined>;
+    snapshot: Promise<ClaudeCapabilitySnapshot>;
+  };
 }
 
 const capabilityCaches = new Map<string, ClaudeCapabilityCache>();
@@ -208,10 +236,11 @@ async function probeClaudeModelCapabilities(command: string): Promise<ClaudeMode
 
 async function readClaudeCapabilityCache(
   path: string,
+  identity: string,
 ): Promise<ClaudeCapabilityCacheEntry | undefined> {
   try {
     const value: unknown = JSON.parse(await readFile(path, "utf-8"));
-    if (!isObject(value)) return undefined;
+    if (!isObject(value) || value["identity"] !== identity) return undefined;
     const expiresAt = value["expiresAt"];
     if (typeof expiresAt !== "number" || !Number.isSafeInteger(expiresAt) || expiresAt <= 0)
       return undefined;
@@ -224,7 +253,7 @@ async function readClaudeCapabilityCache(
 async function writeClaudeCapabilityCache(
   dir: string,
   path: string,
-  entry: ClaudeCapabilityCacheEntry,
+  entry: ClaudeCapabilityCacheEntry & { identity: string },
 ): Promise<void> {
   const temporary = `${path}.tmp.${randomUUID()}`;
   try {
@@ -236,37 +265,122 @@ async function writeClaudeCapabilityCache(
   }
 }
 
+async function identifyClaudeExecutable(
+  command: string,
+  path: string,
+): Promise<ClaudeExecutable | undefined> {
+  // The probe runs in a new temporary directory, so relative commands and
+  // PATH directories cannot establish which executable it would run.
+  const candidates = isAbsolute(command)
+    ? [command]
+    : basename(command) === command
+      ? executablePathCandidates(command, path)
+      : [];
+  for (const candidate of candidates) {
+    if (!candidate || !isAbsolute(candidate)) return undefined;
+    try {
+      const target = await realpath(candidate);
+      const [file] = await Promise.all([
+        stat(target, { bigint: true }),
+        access(candidate, constants.X_OK),
+      ]);
+      if (!file.isFile()) continue;
+      return {
+        path: candidate,
+        identity: JSON.stringify([
+          candidate,
+          target,
+          ...[file.dev, file.ino, file.size, file.mtimeNs, file.ctimeNs].map(String),
+        ]),
+      };
+    } catch (error) {
+      if (
+        !isObject(error) ||
+        (error["code"] !== "ENOENT" && error["code"] !== "ENOTDIR" && error["code"] !== "EACCES")
+      )
+        return undefined;
+    }
+  }
+  return undefined;
+}
+
+async function verifyClaudeCapabilityCache(
+  cache: ClaudeCapabilityCache,
+  command: string,
+  executablePath: string,
+  dir: string | undefined,
+  executable: ClaudeExecutable | undefined,
+): Promise<ClaudeCapabilitySnapshot> {
+  if (cache.current?.executable.identity !== executable?.identity) delete cache.current;
+  if (!executable) throw new Error("Claude executable unavailable for model discovery");
+
+  const path =
+    dir && join(dir, `${createHash("sha256").update(executable.identity).digest("hex")}.json`);
+  const snapshot = cache.current ?? { executable };
+  if (!cache.current) {
+    const cached = path ? await readClaudeCapabilityCache(path, executable.identity) : undefined;
+    if (cached) snapshot.cached = cached;
+    cache.current = snapshot;
+  }
+
+  if ((!snapshot.cached || snapshot.cached.expiresAt <= Date.now()) && !snapshot.refresh) {
+    snapshot.refresh = probeClaudeModelCapabilities(executable.path)
+      .then(async (models) => {
+        const current = await identifyClaudeExecutable(command, executablePath);
+        if (cache.current !== snapshot || current?.identity !== executable.identity) {
+          if (cache.current === snapshot) delete cache.current;
+          throw new Error("Claude executable changed during model discovery");
+        }
+        const entry = { models, expiresAt: Date.now() + CLAUDE_CAPABILITY_TTL_MS };
+        snapshot.cached = entry;
+        if (dir && path) {
+          await writeClaudeCapabilityCache(dir, path, { ...entry, identity: executable.identity });
+        }
+        return entry;
+      })
+      .finally(() => delete snapshot.refresh);
+    void snapshot.refresh.catch(() => {});
+  }
+  return snapshot;
+}
+
 export async function discoverClaudeModelCapabilities(options?: {
   dataDir?: string;
   waitForProbe?: boolean;
 }): Promise<(ClaudeCapabilityCacheEntry & { fresh: boolean }) | undefined> {
   const command = claudeCommand();
-  const key = JSON.stringify([options?.dataDir, command]);
+  const executablePath = process.env["PATH"] ?? "/usr/bin:/bin";
+  const key = JSON.stringify([options?.dataDir, command, executablePath]);
   const dir = options?.dataDir ? join(options.dataDir, "claude-model-capabilities") : undefined;
-  const path = dir && join(dir, `${createHash("sha256").update(command).digest("hex")}.json`);
   let cache = capabilityCaches.get(key);
   if (!cache) {
-    cache = { cached: path ? readClaudeCapabilityCache(path) : Promise.resolve(undefined) };
+    cache = {};
     capabilityCaches.set(key, cache);
   }
   const state = cache;
-  const cached = await state.cached;
-  if (cached && cached.expiresAt > Date.now()) return { ...cached, fresh: true };
-
-  if (!state.refresh) {
-    state.refresh = probeClaudeModelCapabilities(command)
-      .then(async (models) => {
-        const entry = { models, expiresAt: Date.now() + CLAUDE_CAPABILITY_TTL_MS };
-        state.cached = Promise.resolve(entry);
-        if (dir && path) await writeClaudeCapabilityCache(dir, path, entry);
-        return entry;
-      })
-      .finally(() => delete state.refresh);
-    void state.refresh.catch(() => {});
+  if (!state.verification) {
+    const executable = identifyClaudeExecutable(command, executablePath);
+    const snapshot = executable
+      .then((binary) => verifyClaudeCapabilityCache(state, command, executablePath, dir, binary))
+      .finally(() => delete state.verification);
+    state.verification = { executable, snapshot };
+    void snapshot.catch(() => {});
   }
-  if (!cached && options?.waitForProbe !== false) return { ...(await state.refresh), fresh: true };
-
-  return cached ? { ...cached, fresh: false } : undefined;
+  if (options?.waitForProbe === false) {
+    const cached = state.current;
+    if (!cached?.cached) return undefined;
+    const executable = await withTimeout(
+      state.verification.executable,
+      CLAUDE_EXECUTABLE_LOOKUP_TIMEOUT_MS,
+      "Claude executable lookup timed out",
+    ).catch(() => undefined);
+    if (executable?.identity !== cached.executable.identity || cached !== state.current)
+      return undefined;
+    return { ...cached.cached, fresh: cached.cached.expiresAt > Date.now() };
+  }
+  const { cached, refresh } = await state.verification.snapshot;
+  if (cached) return { ...cached, fresh: cached.expiresAt > Date.now() };
+  return refresh ? { ...(await refresh), fresh: true } : undefined;
 }
 
 const RESTRICT_WRITES_DENY_COMMAND =

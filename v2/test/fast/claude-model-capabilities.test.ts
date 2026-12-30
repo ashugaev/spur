@@ -1,12 +1,17 @@
 import { EventEmitter } from "node:events";
-import { access, mkdtemp, rm } from "node:fs/promises";
+import { access, mkdir, mkdtemp, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import type * as fsPromises from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { spawnMock } = vi.hoisted(() => ({ spawnMock: vi.fn() }));
 vi.mock("node:child_process", () => ({ spawn: spawnMock }));
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof fsPromises>();
+  return { ...actual, realpath: vi.fn(actual.realpath) };
+});
 import {
   discoverClaudeModelCapabilities,
   parseClaudeModelCapabilities,
@@ -25,25 +30,39 @@ function nativeChild() {
   return child;
 }
 
-const rows = [
-  {
-    value: "sonnet",
-    resolvedModel: "resolved-sonnet",
-    displayName: "Sonnet",
-    supportsEffort: true,
-    supportedEffortLevels: ["high", "max"],
-  },
-  { value: "haiku", displayName: "Haiku" },
-];
+const supportedModel = {
+  value: "sonnet",
+  resolvedModel: "resolved-sonnet",
+  displayName: "Sonnet",
+  supportsEffort: true,
+  supportedEffortLevels: ["high", "max"],
+};
+const rows = [supportedModel, { value: "haiku", displayName: "Haiku" }];
 
-beforeEach(() => {
+function sendCapabilities(child: ReturnType<typeof nativeChild>, models: typeof rows = rows) {
+  child.stdout.write(
+    JSON.stringify({
+      type: "control_response",
+      response: { subtype: "success", request_id: "spur-model-caps", response: { models } },
+    }) + "\n",
+  );
+}
+
+let fixtureDir: string;
+let executable: string;
+
+beforeEach(async () => {
   spawnMock.mockReset();
-  process.env["SPUR_CLAUDE_BIN"] = `claude-capabilities-${Math.random()}`;
+  fixtureDir = await mkdtemp(join(tmpdir(), "spur-claude-binary-test-"));
+  executable = join(fixtureDir, "claude");
+  await writeFile(executable, "#!/bin/sh\n", { mode: 0o700 });
+  vi.stubEnv("SPUR_CLAUDE_BIN", executable);
 });
-afterEach(() => {
-  delete process.env["SPUR_CLAUDE_BIN"];
+afterEach(async () => {
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
   vi.useRealTimers();
+  await rm(fixtureDir, { recursive: true, force: true });
 });
 
 describe("Claude initialize model capabilities", () => {
@@ -171,16 +190,7 @@ describe("Claude initialize model capabilities", () => {
       spawnMock.mockReturnValue(firstChild);
       const initial = discoverClaudeModelCapabilities({ dataDir });
       await vi.waitFor(() => expect(spawnMock).toHaveBeenCalledTimes(1));
-      firstChild.stdout.write(
-        JSON.stringify({
-          type: "control_response",
-          response: {
-            subtype: "success",
-            request_id: "spur-model-caps",
-            response: { models: rows },
-          },
-        }) + "\n",
-      );
+      sendCapabilities(firstChild);
       const lastGood = await initial;
       expect(lastGood).toMatchObject({ fresh: true, models: [rows[0], expect.anything()] });
 
@@ -191,8 +201,9 @@ describe("Claude initialize model capabilities", () => {
       const refresh = nativeChild();
       spawnMock.mockReturnValueOnce(refresh);
       const stale = { ...lastGood, fresh: false };
-      await expect(discoverAfterRestart({ dataDir, waitForProbe: false })).resolves.toEqual(stale);
+      await expect(discoverAfterRestart({ dataDir, waitForProbe: false })).resolves.toBeUndefined();
       await expect(discoverAfterRestart({ dataDir })).resolves.toEqual(stale);
+      await expect(discoverAfterRestart({ dataDir, waitForProbe: false })).resolves.toEqual(stale);
       await vi.waitFor(() => expect(spawnMock).toHaveBeenCalledTimes(2));
       const [, , options] = spawnMock.mock.calls[1] as [string, string[], { cwd: string }];
       refresh.stdout.write("{broken}\n");
@@ -210,6 +221,127 @@ describe("Claude initialize model capabilities", () => {
     } finally {
       await rm(dataDir, { recursive: true, force: true });
     }
+  });
+
+  it.each(["warm", "restart"])(
+    "rejects old capabilities after same-path %s replacement",
+    async (mode) => {
+      const dataDir = join(fixtureDir, "data");
+      const firstChild = nativeChild();
+      spawnMock.mockReturnValueOnce(firstChild);
+      const initial = discoverClaudeModelCapabilities({ dataDir });
+      await vi.waitFor(() => expect(spawnMock).toHaveBeenCalledTimes(1));
+      sendCapabilities(firstChild);
+      await expect(initial).resolves.toMatchObject({
+        fresh: true,
+        models: [rows[0], expect.anything()],
+      });
+
+      const replacement = join(fixtureDir, "replacement");
+      await writeFile(replacement, "#!/bin/sh\n", { mode: 0o700 });
+      await rename(replacement, executable);
+      let discover = discoverClaudeModelCapabilities;
+      if (mode === "restart") {
+        vi.resetModules();
+        ({ discoverClaudeModelCapabilities: discover } =
+          await import("../../src/agents/claude.js"));
+      }
+      const secondChild = nativeChild();
+      spawnMock.mockReturnValueOnce(secondChild);
+      await expect(discover({ dataDir, waitForProbe: false })).resolves.toBeUndefined();
+      const newCatalog = discover({ dataDir });
+      await vi.waitFor(() => expect(spawnMock).toHaveBeenCalledTimes(2));
+      expect(spawnMock.mock.calls[1]?.[0]).toBe(executable);
+      const replacementModel = { ...supportedModel, supportedEffortLevels: ["low"] };
+      sendCapabilities(secondChild, [replacementModel]);
+      await expect(newCatalog).resolves.toMatchObject({ fresh: true, models: [replacementModel] });
+    },
+  );
+
+  it("bounds warm identity lookup without awaiting a probe", async () => {
+    const child = nativeChild();
+    spawnMock.mockReturnValueOnce(child);
+    const initial = discoverClaudeModelCapabilities();
+    await vi.waitFor(() => expect(spawnMock).toHaveBeenCalledTimes(1));
+    sendCapabilities(child);
+    const lastGood = await initial;
+    const target = await realpath(executable);
+
+    vi.useFakeTimers();
+    vi.mocked(realpath).mockImplementationOnce(
+      () => new Promise((resolve) => setTimeout(() => resolve(target), 101)),
+    );
+    const launch = discoverClaudeModelCapabilities({ waitForProbe: false });
+    await vi.advanceTimersByTimeAsync(100);
+    await expect(launch).resolves.toBeUndefined();
+    expect(spawnMock).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(discoverClaudeModelCapabilities()).resolves.toEqual(lastGood);
+    expect(spawnMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("invalidates an in-flight result when a higher priority executable appears", async () => {
+    const dataDir = join(fixtureDir, "data");
+    const firstPriority = join(fixtureDir, "first");
+    await mkdir(firstPriority);
+    vi.stubEnv("SPUR_CLAUDE_BIN", "claude");
+    vi.stubEnv("PATH", [firstPriority, fixtureDir].join(delimiter));
+    const child = nativeChild();
+    spawnMock.mockReturnValueOnce(child);
+    const initial = discoverClaudeModelCapabilities({ dataDir });
+    const rejection = expect(initial).rejects.toThrow("executable changed");
+    await vi.waitFor(() => expect(spawnMock).toHaveBeenCalledTimes(1));
+    expect(spawnMock.mock.calls[0]?.[0]).toBe(executable);
+    const preferred = join(firstPriority, "claude");
+    await writeFile(preferred, "#!/bin/sh\n", { mode: 0o700 });
+    sendCapabilities(child);
+    await rejection;
+
+    const preferredChild = nativeChild();
+    spawnMock.mockReturnValueOnce(preferredChild);
+    const newCatalog = discoverClaudeModelCapabilities({ dataDir });
+    await vi.waitFor(() => expect(spawnMock).toHaveBeenCalledTimes(2));
+    expect(spawnMock.mock.calls[1]?.[0]).toBe(preferred);
+    sendCapabilities(preferredChild);
+    await expect(newCatalog).resolves.toMatchObject({ fresh: true });
+  });
+
+  it.each(["", "./bin"])("declines an ambiguous PATH directory %j", async (first) => {
+    vi.stubEnv("SPUR_CLAUDE_BIN", "claude");
+    vi.stubEnv("PATH", [first, fixtureDir].join(delimiter));
+    await expect(discoverClaudeModelCapabilities({ waitForProbe: false })).resolves.toBeUndefined();
+    await expect(discoverClaudeModelCapabilities()).rejects.toThrow("executable unavailable");
+    expect(spawnMock).not.toHaveBeenCalled();
+  });
+
+  it("declines a later PATH candidate when an earlier lookup has an I/O failure", async () => {
+    const firstPriority = join(fixtureDir, "first");
+    vi.stubEnv("SPUR_CLAUDE_BIN", "claude");
+    vi.stubEnv("PATH", [firstPriority, fixtureDir].join(delimiter));
+    vi.mocked(realpath).mockRejectedValueOnce(
+      Object.assign(new Error("I/O error"), { code: "EIO" }),
+    );
+    await expect(discoverClaudeModelCapabilities()).rejects.toThrow("executable unavailable");
+    expect(spawnMock).not.toHaveBeenCalled();
+  });
+
+  it("preserves filesystem traversal for a PATH directory containing a symlink", async () => {
+    const actual = join(fixtureDir, "actual");
+    const subdirectory = join(actual, "subdirectory");
+    await mkdir(subdirectory, { recursive: true });
+    await writeFile(join(actual, "claude"), "#!/bin/sh\n", { mode: 0o700 });
+    const link = join(fixtureDir, "link");
+    await symlink(subdirectory, link);
+    vi.stubEnv("SPUR_CLAUDE_BIN", "claude");
+    vi.stubEnv("PATH", `${link}/..`);
+
+    const child = nativeChild();
+    spawnMock.mockReturnValueOnce(child);
+    const discovery = discoverClaudeModelCapabilities();
+    await vi.waitFor(() => expect(spawnMock).toHaveBeenCalledTimes(1));
+    expect(spawnMock.mock.calls[0]?.[0]).toBe(`${link}/../claude`);
+    sendCapabilities(child);
+    await expect(discovery).resolves.toMatchObject({ fresh: true });
   });
 
   it.each([
