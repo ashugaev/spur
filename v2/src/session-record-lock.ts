@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, realpathSync, type Stats } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
+import type * as sqlite from "node:sqlite";
 
 const require = createRequire(import.meta.url);
 const SQLITE_BUSY = 5;
@@ -49,7 +50,7 @@ export function withSessionRecordLock<T>(
     throw new Error("Invalid session record lock identity");
   }
   const deadline = performance.now() + waitMs;
-  const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
+  const { DatabaseSync } = require("node:sqlite") as typeof sqlite;
   mkdirSync(dataDir, { recursive: true });
   const root = realpathSync(dataDir);
   const dir = join(root, ".session-record-locks");

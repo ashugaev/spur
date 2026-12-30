@@ -2690,7 +2690,7 @@ export function archiveSessions(
         }
         const snapshot = resolveSlots(input);
         if (!snapshot) continue;
-        const captured = { ...input, terminalSlotsCaptured: true };
+        const captured: SessionRecord = { ...input, terminalSlotsCaptured: true };
         if (snapshot.slots) captured.slots = snapshot.slots;
         else delete captured.slots;
         captures.set(record.id, captured);
