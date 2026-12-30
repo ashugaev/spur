@@ -337,6 +337,16 @@ class CheckoutSync {
     }
   }
 
+  // Fresh read at the write boundary: a session may have started since the tick began.
+  private isLive(): boolean {
+    return this.deps.listLiveWorktreePaths().includes(this.key);
+  }
+
+  private async mutationSkipped(reason: CheckoutSkipReason | "live_session"): Promise<void> {
+    if (reason === "live_session") this.info(reason);
+    else await this.skipped(reason);
+  }
+
   private async skipped(reason: CheckoutSkipReason): Promise<void> {
     if (SILENT_SKIPS.has(reason)) {
       this.info(reason);
@@ -356,7 +366,13 @@ class CheckoutSync {
   }
 
   private async align(state: CheckoutState): Promise<void> {
-    const result = await this.deps.git.align(this.project.path, this.project.defaultBranch, state);
+    const result = await this.deps.git.align(
+      this.project.path,
+      this.project.defaultBranch,
+      state,
+      () => this.isLive(),
+    );
+    if (result.kind === "skip") return this.mutationSkipped(result.reason);
     if (result.kind === "failed") {
       this.failed("align", result.message);
       return;
@@ -490,7 +506,8 @@ class CheckoutSync {
 
   private async reset(state: CheckoutState, tree: string, rkey: string): Promise<void> {
     const { path, defaultBranch, id } = this.project;
-    const result = await this.deps.git.reset(path, defaultBranch, state, tree);
+    const result = await this.deps.git.reset(path, defaultBranch, state, tree, () => this.isLive());
+    if (result.kind === "skip") return this.mutationSkipped(result.reason);
     const record = this.entry.pushed.find((pushed) => pushed.key === rkey);
     if (result.kind === "failed") {
       this.failed("reset", result.message);

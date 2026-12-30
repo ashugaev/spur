@@ -18,6 +18,7 @@ import { withWorkspaceGitLock } from "../../src/workspace.js";
 import { createTempDir } from "../helpers/common.js";
 
 const STAMP = "20260101T000000Z";
+const notLive = (): boolean => false;
 
 function git(cwd: string, ...args: string[]): string {
   // Test setup must not run the host's global hooks; the code under test disables them itself.
@@ -112,7 +113,7 @@ describe("checkout sync git", () => {
     const probe = await sync.probe(repos.work, "main");
     expect(probe.kind).toBe("align");
     if (probe.kind !== "align") return;
-    expect(await sync.align(repos.work, "main", probe.state)).toEqual({
+    expect(await sync.align(repos.work, "main", probe.state, notLive)).toEqual({
       kind: "done",
       outsideRoot: [],
     });
@@ -124,7 +125,7 @@ describe("checkout sync git", () => {
     const detached = await sync.probe(repos.work, "main");
     expect(detached.kind).toBe("align");
     if (detached.kind !== "align") return;
-    await sync.align(repos.work, "main", detached.state);
+    await sync.align(repos.work, "main", detached.state, notLive);
     expect(git(repos.work, "rev-parse", "HEAD")).toBe(tip2);
     expect(git(repos.work, "symbolic-ref", "--short", "HEAD")).toBe("main");
   });
@@ -160,7 +161,10 @@ describe("checkout sync git", () => {
     expect(await sync.push(work, commit, `rescue/p/${STAMP}`)).toEqual({ ok: true });
     expect(git(repos.origin, "rev-parse", `refs/heads/rescue/p/${STAMP}`)).toBe(commit);
 
-    expect(await sync.reset(work, "main", state, tree)).toEqual({ kind: "done", outsideRoot: [] });
+    expect(await sync.reset(work, "main", state, tree, notLive)).toEqual({
+      kind: "done",
+      outsideRoot: [],
+    });
     expect(git(work, "rev-parse", "HEAD")).toBe(tip);
     expect(git(work, "symbolic-ref", "--short", "HEAD")).toBe("main");
     expect(git(work, "status", "--porcelain")).toBe("?? nested/");
@@ -181,7 +185,7 @@ describe("checkout sync git", () => {
     const { tree, commit } = await rescueCommit(sync, work, state);
     expect(git(work, "ls-tree", "-r", "--name-only", tree)).not.toContain("local-only.txt");
     expect(await sync.push(work, commit, `rescue/p/${STAMP}`)).toEqual({ ok: true });
-    expect((await sync.reset(work, "main", state, tree)).kind).toBe("done");
+    expect((await sync.reset(work, "main", state, tree, notLive)).kind).toBe("done");
     expect(readFileSync(join(work, "local-only.txt"), "utf8")).toBe("mine\n");
   });
 
@@ -201,9 +205,118 @@ describe("checkout sync git", () => {
     const state = await probeRescue(sync, work);
     const { tree, commit } = await rescueCommit(sync, work, state);
     expect(await sync.push(work, commit, `rescue/p/${STAMP}`)).toEqual({ ok: true });
-    const result = await sync.reset(work, "main", state, tree);
+    const result = await sync.reset(work, "main", state, tree, notLive);
     expect(result).toEqual({ kind: "done", outsideRoot: ["dir/x"] });
     expect(readFileSync(join(outside, "x"), "utf8")).toBe("outside\n");
+  });
+
+  it("preserves staged content in the rescue", async () => {
+    const repos = await setupRepos();
+    const { work } = repos;
+    writeFileSync(join(work, "a.txt"), "staged\n");
+    git(work, "add", "a.txt");
+    writeFileSync(join(work, "a.txt"), "worktree\n");
+    advanceOrigin(repos);
+    const state = await probeRescue(sync, work);
+    const snapshot = await sync.snapshotTree(work);
+    expect(snapshot).toContain(":");
+    const commit = await sync.createRescueCommit(work, "main", state, snapshot, {
+      projectId: "p",
+      stamp: STAMP,
+    });
+    expect(git(work, "show", `${commit}:a.txt`)).toBe("worktree");
+    const parents = git(work, "rev-list", "--parents", "-n", "1", commit).split(" ").slice(1);
+    expect(git(work, "show", `${parents[1]}:a.txt`)).toBe("staged");
+    expect(await sync.push(work, commit, `rescue/p/${STAMP}`)).toEqual({ ok: true });
+    git(work, "rm", "-q", "-f", "--cached", "a.txt");
+    expect(await sync.reset(work, "main", state, snapshot, notLive)).toEqual({ kind: "changed" });
+    expect(readFileSync(join(work, "a.txt"), "utf8")).toBe("worktree\n");
+  });
+
+  it("never unlinks through a symlink that stays inside the repo", async () => {
+    const repos = await setupRepos();
+    const { work, other } = repos;
+    commitFile(work, "target/x", "tracked\n");
+    git(work, "push", "-q", "origin", "main");
+    mkdirSync(join(work, "d"));
+    writeFileSync(join(work, "d", "x"), "captured\n");
+    git(other, "pull", "-q", "origin", "main");
+    symlinkSync("target", join(other, "d"));
+    git(other, "add", "d");
+    git(other, "commit", "-q", "-m", "d links to target");
+    git(other, "push", "-q", "origin", "main");
+    const state = await probeRescue(sync, work);
+    const { tree, commit } = await rescueCommit(sync, work, state);
+    expect(await sync.push(work, commit, `rescue/p/${STAMP}`)).toEqual({ ok: true });
+    const result = await sync.reset(work, "main", state, tree, notLive);
+    expect(result).toEqual({ kind: "done", outsideRoot: ["d/x"] });
+    expect(readFileSync(join(work, "target", "x"), "utf8")).toBe("tracked\n");
+  });
+
+  it("rechecks ignored collisions and live sessions under the lock", async () => {
+    const repos = await setupRepos();
+    const { work } = repos;
+    advanceOrigin(repos);
+    const aligning = await sync.probe(work, "main");
+    if (aligning.kind !== "align") throw new Error("expected align");
+    writeFileSync(join(work, ".git", "info", "exclude"), "upstream.txt\n");
+    writeFileSync(join(work, "upstream.txt"), "ignored later\n");
+    expect(await sync.align(work, "main", aligning.state, notLive)).toEqual({
+      kind: "skip",
+      reason: "ignored_overwrite",
+    });
+    expect(readFileSync(join(work, "upstream.txt"), "utf8")).toBe("ignored later\n");
+    expect(await sync.align(work, "main", aligning.state, () => true)).toEqual({
+      kind: "skip",
+      reason: "live_session",
+    });
+  });
+
+  it("rechecks ignored collisions and live sessions before reset", async () => {
+    const repos = await setupRepos();
+    const { work } = repos;
+    writeFileSync(join(work, "stray.txt"), "s\n");
+    advanceOrigin(repos);
+    const state = await probeRescue(sync, work);
+    const { tree, commit } = await rescueCommit(sync, work, state);
+    expect(await sync.push(work, commit, `rescue/p/${STAMP}`)).toEqual({ ok: true });
+    expect(await sync.reset(work, "main", state, tree, () => true)).toEqual({
+      kind: "skip",
+      reason: "live_session",
+    });
+    writeFileSync(join(work, ".git", "info", "exclude"), "upstream.txt\n");
+    writeFileSync(join(work, "upstream.txt"), "ignored later\n");
+    expect(await sync.reset(work, "main", state, tree, notLive)).toEqual({
+      kind: "skip",
+      reason: "ignored_overwrite",
+    });
+    expect(readFileSync(join(work, "stray.txt"), "utf8")).toBe("s\n");
+    expect(readFileSync(join(work, "upstream.txt"), "utf8")).toBe("ignored later\n");
+  });
+
+  it("leaves untracked embedded repositories out of the sync", async () => {
+    const repos = await setupRepos();
+    const { work } = repos;
+    const nested = join(work, "nested");
+    mkdirSync(nested);
+    git(nested, "init", "-q", "-b", "main");
+    git(nested, "config", "user.name", "Test");
+    git(nested, "config", "user.email", "test@example.com");
+    commitFile(nested, "n.txt", "n\n");
+    expect(await sync.probe(work, "main")).toEqual({ kind: "clean_equal" });
+
+    writeFileSync(join(work, "stray.txt"), "s\n");
+    const state = await probeRescue(sync, work);
+    const snapshot = await sync.snapshotTree(work);
+    expect(git(work, "ls-tree", "-r", "--name-only", snapshot)).not.toContain("nested");
+    const commit = await sync.createRescueCommit(work, "main", state, snapshot, {
+      projectId: "p",
+      stamp: STAMP,
+    });
+    expect(await sync.push(work, commit, `rescue/p/${STAMP}`)).toEqual({ ok: true });
+    expect((await sync.reset(work, "main", state, snapshot, notLive)).kind).toBe("done");
+    expect(await sync.probe(work, "main")).toEqual({ kind: "clean_equal" });
+    expect(existsSync(join(nested, "n.txt"))).toBe(true);
   });
 
   it("aborts reset when tree changed", async () => {
@@ -215,7 +328,7 @@ describe("checkout sync git", () => {
     const { tree, commit } = await rescueCommit(sync, work, state);
     expect(await sync.push(work, commit, `rescue/p/${STAMP}`)).toEqual({ ok: true });
     writeFileSync(join(work, "a.txt"), "changed after probe\n");
-    expect(await sync.reset(work, "main", state, tree)).toEqual({ kind: "changed" });
+    expect(await sync.reset(work, "main", state, tree, notLive)).toEqual({ kind: "changed" });
     expect(readFileSync(join(work, "a.txt"), "utf8")).toBe("changed after probe\n");
     expect(git(work, "rev-parse", "HEAD")).toBe(state.headSha);
   });
@@ -369,7 +482,7 @@ describe("checkout sync git", () => {
     const state = await probeRescue(sync, work);
     const { tree, commit } = await rescueCommit(sync, work, state);
     expect(await sync.push(work, commit, `rescue/p/${STAMP}`)).toEqual({ ok: true });
-    expect((await sync.reset(work, "main", state, tree)).kind).toBe("done");
+    expect((await sync.reset(work, "main", state, tree, notLive)).kind).toBe("done");
     expect(existsSync(join(work, "stray.txt"))).toBe(false);
   });
 

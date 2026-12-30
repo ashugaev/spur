@@ -59,6 +59,7 @@ export type PushResult = { ok: true } | { ok: false; message: string };
 export type MutationResult =
   | { kind: "done"; outsideRoot: string[] }
   | { kind: "changed" }
+  | { kind: "skip"; reason: CheckoutSkipReason | "live_session" }
   | { kind: "failed"; message: string };
 
 export interface CheckoutSyncGit {
@@ -75,12 +76,19 @@ export interface CheckoutSyncGit {
   createRescueRef(path: string, ref: string, commit: string): Promise<void>;
   scan(path: string, defaultBranch: string, commit: string): Promise<ScanResult>;
   push(path: string, commit: string, branch: string): Promise<PushResult>;
-  align(path: string, defaultBranch: string, state: CheckoutState): Promise<MutationResult>;
+  // `isLive` is asked under the workspace lock right before the checkout.
+  align(
+    path: string,
+    defaultBranch: string,
+    state: CheckoutState,
+    isLive: () => boolean,
+  ): Promise<MutationResult>;
   reset(
     path: string,
     defaultBranch: string,
     state: CheckoutState,
-    tree: string,
+    snapshot: string,
+    isLive: () => boolean,
   ): Promise<MutationResult>;
 }
 
@@ -194,6 +202,8 @@ function parseStatus(output: string): StatusEntry[] {
     if (token.length === 0) continue;
     const kind = token[0];
     if (kind === "?") {
+      // An untracked embedded repository shows as "dir/"; never captured, never touched.
+      if (token.endsWith("/")) continue;
       entries.push({ path: token.slice(2), unmerged: false, submoduleDirty: false });
     } else if (kind === "1" || kind === "2") {
       const fields = token.split(" ");
@@ -316,13 +326,39 @@ async function withScratch<T>(run: (dir: string) => Promise<T>): Promise<T> {
   }
 }
 
+// Opaque snapshot id: "<worktree tree>", plus ":<index tree>" when the staged
+// state differs from both HEAD and the worktree (staged content would be lost).
 async function snapshotTree(path: string): Promise<string> {
-  return withScratch(async (dir) => {
+  const worktree = await withScratch(async (dir) => {
     const env = { GIT_INDEX_FILE: join(dir, "index") };
     await gitOk(path, ["read-tree", "HEAD"], { env });
     await gitOk(path, ["add", "-A"], { env });
+    // Untracked embedded repos would enter the tree as gitlinks; keep them out.
+    const added = new Set(
+      nulList(
+        await gitOk(path, ["diff", "--cached", "--name-only", "-z", "--diff-filter=A"], { env }),
+      ),
+    );
+    const gitlinks = nulList(await gitOk(path, ["ls-files", "-s", "-z"], { env }))
+      .filter((line) => line.startsWith("160000 "))
+      .map((line) => line.slice(line.indexOf("\t") + 1))
+      .filter((entry) => added.has(entry));
+    if (gitlinks.length > 0) {
+      await gitOk(path, ["update-index", "--force-remove", "-z", "--stdin"], {
+        env,
+        input: `${gitlinks.join("\0")}\0`,
+      });
+    }
     return (await gitOk(path, ["write-tree"], { env })).trim();
   });
+  const index = (await gitOk(path, ["write-tree"])).trim();
+  const head = (await gitOk(path, ["rev-parse", "HEAD^{tree}"], { readOnly: true })).trim();
+  return index === head || index === worktree ? worktree : `${worktree}:${index}`;
+}
+
+function splitSnapshot(snapshot: string): { worktree: string; index: string | null } {
+  const [worktree = "", index] = snapshot.split(":");
+  return { worktree, index: index ?? null };
 }
 
 async function probe(path: string, defaultBranch: string): Promise<ProbeResult> {
@@ -409,10 +445,36 @@ async function createRescueCommit(
   path: string,
   defaultBranch: string,
   state: CheckoutState,
-  tree: string,
+  snapshot: string,
   message: { projectId: string; stamp: string },
 ): Promise<string> {
+  const { worktree: tree, index } = splitSnapshot(snapshot);
+  const identity = "Spur";
+  const email = "spur-checkout-sync@localhost";
+  const commitEnv = {
+    GIT_AUTHOR_NAME: identity,
+    GIT_COMMITTER_NAME: identity,
+    GIT_AUTHOR_EMAIL: email,
+    GIT_COMMITTER_EMAIL: email,
+  };
   const parents = ["-p", state.headSha];
+  if (index !== null) {
+    const staged = (
+      await gitOk(
+        path,
+        [
+          "commit-tree",
+          index,
+          "-p",
+          state.headSha,
+          "-m",
+          `Spur checkout sync staged ${message.stamp}`,
+        ],
+        { env: commitEnv },
+      )
+    ).trim();
+    parents.push("-p", staged);
+  }
   if (
     state.localSha !== null &&
     state.localSha !== state.headSha &&
@@ -426,8 +488,6 @@ async function createRescueCommit(
     `${defaultBranch} ${state.localSha ?? "none"}`,
     `origin/${defaultBranch} ${state.originSha}`,
   ].join("\n");
-  const identity = "Spur";
-  const email = "spur-checkout-sync@localhost";
   return (
     await gitOk(
       path,
@@ -441,12 +501,7 @@ async function createRescueCommit(
         body,
       ],
       {
-        env: {
-          GIT_AUTHOR_NAME: identity,
-          GIT_COMMITTER_NAME: identity,
-          GIT_AUTHOR_EMAIL: email,
-          GIT_COMMITTER_EMAIL: email,
-        },
+        env: commitEnv,
       },
     )
   ).trim();
@@ -627,11 +682,16 @@ async function align(
   path: string,
   defaultBranch: string,
   state: CheckoutState,
+  isLive: () => boolean,
 ): Promise<MutationResult> {
   try {
     return await withWorkspaceGitLock(path, async (): Promise<MutationResult> => {
       const current = await stateUnchanged(path, defaultBranch, state);
       if (!current.same || current.entries.length > 0) return { kind: "changed" };
+      if (isLive()) return { kind: "skip", reason: "live_session" };
+      if (await addedPathsHitIgnored(path, defaultBranch)) {
+        return { kind: "skip", reason: "ignored_overwrite" };
+      }
       await gitOk(path, ["checkout", "-B", defaultBranch, originRef(defaultBranch)]);
       return { kind: "done", outsideRoot: [] };
     });
@@ -644,19 +704,37 @@ function insideRoot(root: string, candidate: string): boolean {
   return candidate === root || candidate.startsWith(root + sep);
 }
 
+// True when every component of `dir` below `root` is a real directory, never a
+// symlink: unlink/rmdir must not follow a link, even one that stays in the repo.
+async function isPlainDirChain(root: string, dir: string): Promise<boolean> {
+  let current = root;
+  for (const part of dir
+    .slice(root.length)
+    .split(sep)
+    .filter((item) => item.length > 0)) {
+    current = join(current, part);
+    try {
+      if (!(await lstat(current)).isDirectory()) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
 async function removeCaptured(root: string, paths: string[]): Promise<string[]> {
-  const outside: string[] = [];
+  const skipped: string[] = [];
   const parents = new Set<string>();
   for (const entry of paths) {
     const full = join(root, entry);
-    let parentReal: string;
-    try {
-      parentReal = await realpath(dirname(full));
-    } catch {
-      continue;
-    }
-    if (!insideRoot(root, parentReal)) {
-      outside.push(entry);
+    if (!(await isPlainDirChain(root, dirname(full)))) {
+      // Missing parent: nothing to remove. Link or file in the way: leave alone.
+      try {
+        await lstat(dirname(full));
+        skipped.push(entry);
+      } catch {
+        // already gone
+      }
       continue;
     }
     try {
@@ -671,13 +749,7 @@ async function removeCaptured(root: string, paths: string[]): Promise<string[]> 
   for (const start of ordered) {
     let dir = start;
     while (dir !== root && insideRoot(root, dir)) {
-      let real: string;
-      try {
-        real = await realpath(dir);
-      } catch {
-        break;
-      }
-      if (real !== dir || !insideRoot(root, real) || (await readdir(dir)).length > 0) break;
+      if (!(await isPlainDirChain(root, dir)) || (await readdir(dir)).length > 0) break;
       try {
         await rmdir(dir);
       } catch {
@@ -686,20 +758,26 @@ async function removeCaptured(root: string, paths: string[]): Promise<string[]> 
       dir = dirname(dir);
     }
   }
-  return outside;
+  return skipped;
 }
 
 async function reset(
   path: string,
   defaultBranch: string,
   state: CheckoutState,
-  tree: string,
+  snapshot: string,
+  isLive: () => boolean,
 ): Promise<MutationResult> {
+  const { worktree: tree } = splitSnapshot(snapshot);
   try {
     return await withWorkspaceGitLock(path, async (): Promise<MutationResult> => {
       const current = await stateUnchanged(path, defaultBranch, state);
       if (!current.same) return { kind: "changed" };
-      if ((await snapshotTree(path)) !== tree) return { kind: "changed" };
+      if ((await snapshotTree(path)) !== snapshot) return { kind: "changed" };
+      if (isLive()) return { kind: "skip", reason: "live_session" };
+      if (await addedPathsHitIgnored(path, defaultBranch)) {
+        return { kind: "skip", reason: "ignored_overwrite" };
+      }
       const captured = nulList(
         await gitOk(
           path,

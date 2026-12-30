@@ -110,8 +110,9 @@ async function harness(statePath?: string): Promise<Harness> {
       h.calls.push("align");
       return { kind: "done", outsideRoot: [] };
     },
-    reset: async () => {
+    reset: async (_path, _branch, _state, _tree, isLive) => {
       h.calls.push("reset");
+      if (isLive()) return { kind: "skip", reason: "live_session" };
       return h.reset;
     },
   };
@@ -164,6 +165,21 @@ describe("checkout sync tick", () => {
     expect(h.calls).toEqual([]);
     expect(h.events).toEqual(["project.checkout_sync.skipped"]);
     expect(h.notices).toEqual([]);
+  });
+
+  it("rechecks live sessions at the write boundary", async () => {
+    const h = await harness();
+    const probe = h.git.probe;
+    h.git.probe = async (path, branch) => {
+      const result = await probe(path, branch);
+      h.live = ["/repo"];
+      return result;
+    };
+    await h.tick();
+    expect(count(h, "reset")).toBe(1);
+    expect(h.notices).toEqual([]);
+    expect(h.events).toEqual(["project.checkout_sync.skipped"]);
+    expect(h.readState().checkouts["/repo"]?.changedAborts).toBe(0);
   });
 
   it("syncs a shared path once", async () => {
