@@ -583,8 +583,8 @@ export type TelegramTopicAllocation = {
   handoffSourceId?: string;
   route: TelegramRouteSnapshot;
 } & (
-  | { phase: "creating" }
-  | { phase: "unknown" }
+  | { phase: "creating"; fallbackNotices?: string[] }
+  | { phase: "unknown"; fallbackNotices?: string[] }
   | { phase: "allocated"; messageThreadId: number; topicName: string }
   | { phase: "cleanup_pending"; messageThreadId: number; topicName: string }
 );
