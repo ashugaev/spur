@@ -17311,7 +17311,7 @@ export class SessionService {
   }
 
   private createTaskRetention(dataDir: string): TaskRetention {
-    const retention = new TaskRetention(dataDir, {
+    const retention: TaskRetention = new TaskRetention(dataDir, {
       inspectDesk: (desk, inspect) => this.inspectTaskRetentionDesk(desk, inspect),
       isActive: () => !this.isDeliveryStopped() && this.taskRetention === retention,
       logSweep: (result) =>
