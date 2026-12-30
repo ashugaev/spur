@@ -872,10 +872,6 @@ function parseReviewSource<TProvider extends ReviewProviderId>(
   if (selfMarker !== undefined && !selfMarker.includes("{session}")) {
     throw new Error(`${label}.selfMarker must contain {session}`);
   }
-  const reviewRequestLabel =
-    provider === "github"
-      ? asOptionalString(raw["reviewRequestLabel"], `${label}.reviewRequestLabel`)
-      : undefined;
   const signPosts =
     provider === "github" ? asOptionalBoolean(raw["signPosts"], `${label}.signPosts`) : undefined;
   if (signPosts === true) {
@@ -904,7 +900,6 @@ function parseReviewSource<TProvider extends ReviewProviderId>(
     ...(pollDisabledRecheckMs !== undefined ? { pollDisabledRecheckMs } : {}),
     ...(ignoreChecks !== undefined ? { ignoreChecks } : {}),
     ...(selfMarker !== undefined ? { selfMarker } : {}),
-    ...(reviewRequestLabel !== undefined ? { reviewRequestLabel } : {}),
     ...(signPosts === true ? { signPosts } : {}),
   } as Extract<GitHubSourceConfig | GitLabSourceConfig, { type: TProvider }>;
 }

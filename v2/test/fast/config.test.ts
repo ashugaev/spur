@@ -2910,37 +2910,6 @@ projects:
     }
   });
 
-  it("parses github reviewRequestLabel", async () => {
-    const configured = loadConfig(
-      await writeConfig(`
-projects:
-  backend:
-    path: $REPO_PATH
-    sources:
-      pr-watch:
-        type: github
-        reviewRequestLabel: review:requested
-`),
-    );
-    expect(configured.projects.backend?.sources["pr-watch"]).toMatchObject({
-      type: "github",
-      reviewRequestLabel: "review:requested",
-    });
-  });
-
-  it("rejects empty reviewRequestLabel", async () => {
-    const path = await writeConfig(`
-projects:
-  backend:
-    path: $REPO_PATH
-    sources:
-      pr-watch:
-        type: github
-        reviewRequestLabel: ""
-`);
-    expect(() => loadConfig(path)).toThrow(/\.reviewRequestLabel/);
-  });
-
   describe("signPosts", () => {
     const marker = "[AI-generated, session: {session}]";
     const otherMarker = "[bot {session}]";

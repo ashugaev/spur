@@ -1282,7 +1282,6 @@ describe("GitHub review batching", () => {
       const query = ghMock.mock.calls[0]?.join(" ");
       expect(query).toMatch(/latestOpinionatedReviews[^{}]*\{nodes\{[^}]*\bdatabaseId\b/);
       expect(query).toMatch(/latestOpinionatedReviews[^{}]*\{nodes\{[^}]*\bbody\b/);
-      expect(query).toContain("labels(first:100){nodes{name}}");
       ghMock.mockResolvedValueOnce(envelope("operator edited body"));
       const second = await collectGitHubSignalsBatch(
         [session],
