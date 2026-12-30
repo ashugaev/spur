@@ -11517,6 +11517,11 @@ describe("SessionService", () => {
             model,
             reasoningEffort: "high",
           });
+          expect(probe).toHaveBeenLastCalledWith({
+            dataDir: config.dataDir,
+            waitForProbe: false,
+            workspacePath: requireFixtureValue(held).worktreePath,
+          });
           expect(metadata.readSession(TEST_DATA_DIR, accepted.id)?.claudeEffort).toEqual({
             state: "applied",
             effort: "high",
@@ -12575,6 +12580,7 @@ describe("SessionService", () => {
           expect.any(String),
           expect.objectContaining({ event: warning }),
         );
+        probe.mockClear();
         await expect(
           service.spawn({
             project: "api",
@@ -12592,7 +12598,15 @@ describe("SessionService", () => {
           state: "native_default",
           effort: requestedEffort ?? "high",
         });
-        expect(probe).toHaveBeenCalledWith({ dataDir: config.dataDir, waitForProbe: false });
+        expect(probe).toHaveBeenNthCalledWith(1, {
+          dataDir: config.dataDir,
+          waitForProbe: false,
+        });
+        expect(probe).toHaveBeenLastCalledWith({
+          dataDir: config.dataDir,
+          waitForProbe: false,
+          workspacePath: requireFixtureValue(sessions.get("api-1")).worktreePath,
+        });
         expect(logSpurEventMock).toHaveBeenCalledWith(
           config.dataDir,
           expect.objectContaining({ event: warning, level: "warn", projectId: "api" }),
@@ -12784,6 +12798,40 @@ describe("SessionService", () => {
     expect(createWorktreeMock).not.toHaveBeenCalled();
     expect(buildAgentLaunchPlanMock).not.toHaveBeenCalled();
   });
+
+  it.each(["spawn", "spawnInBackground"] as const)(
+    "validates Claude effort in the known workspace before %s admission",
+    async (spawnMethod) => {
+      const config = baseConfig();
+      const anchor = runningSession({ worktreePath: "/tmp/spur-existing-claude-workspace" });
+      createSessionStore(anchor);
+      const reuse = spawnMethod === "spawn";
+      const workspacePath = reuse ? anchor.worktreePath : config.projects.api.path;
+      workspaceExistsMock.mockReturnValue(true);
+      resolveAgentReasoningEffortMock.mockRejectedValueOnce(new Error("unsupported reasoning"));
+      const service = await createDisposedSessionService();
+      await expect(
+        service[spawnMethod]({
+          project: "api",
+          agent: "claude",
+          prompt: "hello",
+          reasoningEffort: "high",
+          ...(reuse ? { reuseWorkspaceSessionId: anchor.id } : { overrides: { worktree: false } }),
+        }),
+      ).rejects.toThrow("unsupported reasoning");
+      expect(resolveAgentReasoningEffortMock).toHaveBeenCalledWith(
+        "claude",
+        expect.any(String),
+        "high",
+        {
+          codexHomePath: config.models.codexHome,
+          dataDir: config.dataDir,
+          workspacePath,
+        },
+      );
+      expect(reserveNextSessionIdMock).not.toHaveBeenCalled();
+    },
+  );
 
   it.each(["respawn", "handoff"] as const)(
     "revalidates inherited reasoning before %s tears down its source",
@@ -35141,6 +35189,11 @@ describe("SessionService", () => {
             await restored.settleBackgroundSpawns();
             const record = metadata.readSession(TEST_DATA_DIR, accepted.id);
             expect(record?.status).toBe("running");
+            expect(probe).toHaveBeenLastCalledWith({
+              dataDir: config.dataDir,
+              waitForProbe: false,
+              workspacePath: requireFixtureValue(record).worktreePath,
+            });
             expect(record?.spawnIntent).toBeUndefined();
             expect(record?.reasoningEffort).toBe(requestedEffort);
             expect(record?.claudeEffort).toEqual({

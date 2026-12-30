@@ -8225,8 +8225,9 @@ export class SessionService {
     request: SpawnSessionRequest,
     project: ProjectConfig,
     agent: AgentName,
-    preserveModel = false,
+    options?: { preserveModel?: true; workspacePath?: string | undefined },
   ): Promise<AgentLaunchSelection> {
+    const { preserveModel, workspacePath } = options ?? {};
     const codexHomePath = this.config.models.codexHome;
     const explicitModel = preserveModel ? undefined : request.model;
     if (agent === "codex" && explicitModel !== undefined) {
@@ -8243,6 +8244,7 @@ export class SessionService {
       const selection = await resolveAgentReasoningEffort(agent, model, effort, {
         codexHomePath,
         ...(agent === "claude" ? { dataDir: this.config.dataDir } : {}),
+        ...(agent === "claude" && workspacePath !== undefined ? { workspacePath } : {}),
       });
       return {
         ...(selection.model !== undefined ? { model: selection.model } : {}),
@@ -8261,12 +8263,14 @@ export class SessionService {
 
   private async activateLaunchEffort(
     { deferredClaudeEffort, ...selection }: AgentLaunchSelection,
+    workspacePath: string,
     effort = deferredClaudeEffort,
   ): Promise<AgentLaunchEffortActivation> {
     if (effort === undefined) return { selection };
     const { reasoningEffort: _previousEffort, ...base } = selection;
     const result = await resolveAgentReasoningEffort("claude", selection.model, effort, {
       dataDir: this.config.dataDir,
+      workspacePath,
       allowDeferredClaudeEffortFallback: true,
     });
     if (result.reasoningEffort !== undefined) {
@@ -8286,10 +8290,10 @@ export class SessionService {
     session: SessionRecord,
     project: ProjectConfig,
   ): Promise<AgentLaunchEffortActivation> {
-    const { model, reasoningEffort, claudeEffort } = session;
+    const { model, reasoningEffort, claudeEffort, worktreePath: workspacePath } = session;
     const selection = model !== undefined ? { model } : {};
     if (claudeEffort?.state === "deferred") {
-      return this.activateLaunchEffort(selection, claudeEffort.effort);
+      return this.activateLaunchEffort(selection, workspacePath, claudeEffort.effort);
     }
     if (claudeEffort?.state === "native_default") {
       return { selection };
@@ -8303,8 +8307,9 @@ export class SessionService {
         },
         project,
         session.agent,
-        true,
+        { preserveModel: true, workspacePath },
       ),
+      workspacePath,
     );
   }
 
@@ -18928,7 +18933,9 @@ export class SessionService {
       agent = resolveSpawnAgent(request.agent, project, this.config);
       launchSelection =
         options?.validatedLaunchSelection ??
-        (await this.resolveSpawnRequestLaunchSelection(request, project, agent));
+        (await this.resolveSpawnRequestLaunchSelection(request, project, agent, {
+          workspacePath: reuseCtx?.workspacePath ?? (worktree ? undefined : project.path),
+        }));
       resolvedModel = launchSelection.model;
       if (request.branch && !reuseCtx) {
         await resolveSpawnBranch({
@@ -19344,7 +19351,7 @@ export class SessionService {
         { ...placeholder, worktreePath: workspacePath },
         project,
       );
-      const effortActivation = await this.activateLaunchEffort(launchSelection);
+      const effortActivation = await this.activateLaunchEffort(launchSelection, workspacePath);
       launchSelection = effortActivation.selection;
       const hookSetup = await setupSessionAgentHooks({
         agent,
@@ -20735,7 +20742,9 @@ export class SessionService {
       agent = resolveSpawnAgent(request.agent, project, this.config);
       launchSelection =
         options.validatedLaunchSelection ??
-        (await this.resolveSpawnRequestLaunchSelection(request, project, agent));
+        (await this.resolveSpawnRequestLaunchSelection(request, project, agent, {
+          workspacePath: reuseCtx?.workspacePath ?? (worktree ? undefined : project.path),
+        }));
       resolvedModel = launchSelection.model;
       if (worktree && request.branch && !reuseCtx) {
         await resolveSpawnBranch({
@@ -21469,6 +21478,7 @@ export class SessionService {
       );
       const effortActivation = await this.activateLaunchEffort(
         prepared.launchSelection,
+        workspacePath,
         // Recovery reaches activation again only when no prior runtime was launched.
         prepared.placeholder.claudeEffort?.effort,
       );
@@ -33751,10 +33761,12 @@ export class SessionService {
         ? { reasoningEffort: request.reasoningEffort }
         : {}),
     });
+    const respawnProject = this.resolveSpawnTarget(respawnRequest, "carried").project;
     const launchSelection = await this.resolveSpawnRequestLaunchSelection(
       respawnRequest,
-      this.resolveSpawnTarget(respawnRequest, "carried").project,
+      respawnProject,
       respawnRequest.agent ?? session.agent,
+      { workspacePath: session.worktree ? undefined : respawnProject.path },
     );
     if (session.status !== "completed") {
       await this.ensureKillDirtyWorktreeAllowed(session, forceKillSource);
@@ -33934,6 +33946,7 @@ export class SessionService {
           }),
           this.getProject(session.project),
           agent,
+          { workspacePath: session.worktreePath },
         );
         if (this.handoffsInFlight.get(sessionId)?.token !== token) {
           throw new SpawnAdmissionCancelledError("handoff");

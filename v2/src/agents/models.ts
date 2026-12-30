@@ -520,7 +520,7 @@ export async function resolveAgentReasoningEffort(
   agent: AgentName,
   model: string | undefined,
   reasoningEffort: ProviderReasoningEffort,
-  opts?: AgentModelOptions & { allowDeferredClaudeEffortFallback?: true },
+  opts?: AgentModelOptions & { allowDeferredClaudeEffortFallback?: true; workspacePath?: string },
 ): Promise<{
   model?: string;
   reasoningEffort?: ProviderReasoningEffort;
@@ -537,8 +537,10 @@ export async function resolveAgentReasoningEffort(
   switch (agent) {
     case "claude": {
       const dataDir = opts?.dataDir;
+      const workspacePath = opts?.workspacePath;
       const capabilities = await discoverClaudeModelCapabilities({
         ...(dataDir === undefined ? {} : { dataDir }),
+        ...(workspacePath === undefined ? {} : { workspacePath }),
         waitForProbe: false,
       });
       const selected = projectClaudeModelCapabilities(capabilities?.models ?? [], true).find(

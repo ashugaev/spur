@@ -145,7 +145,7 @@ const reviewedFingerprints = {
   "session-memory.ts": "3531d0a7f8d5255fa91fe7be56f3e5a7200a557d445166b960d5bcc0ef0b0ef9",
   "shared-memory.ts": "f4d4757a50e5510dd0c4da868e85d19229f559e9872bb7f871da1cf9f2d231e6",
   "wake-schedule.ts": "003b784810cde4eb8867082a93515a70a205c368832777c66c32fea27d302581",
-  "agents/models.ts": "0857c8b373d07965fc5c7970f1e6e93e1b1f7ce5549710e8ae39d6f618d3e7ce",
+  "agents/models.ts": "165fd34f8b538de667a5137c561eff13826b8e3b54deb5521efcb9953753898d",
   "todo.ts": "d61b61906a33384958c3ed21c808452338d98fd351aa96a134190cd9224adb25",
   "auto-ping.ts": "24bd4084c218dc084addc8a3f171433e18b9139d61f9dcc38e0dd9b0fcb9c202",
   "review-interface.ts": "bd1fbc16cd1c59898374a7f95c3d9f9d9816c5df06739f9795bbfc9922d33127",

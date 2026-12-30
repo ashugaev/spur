@@ -81,6 +81,15 @@ describe("resolveAgentReasoningEffort", () => {
     });
   });
 
+  it("passes the actual workspace to Claude effort discovery", async () => {
+    const opts = { dataDir: "/spur-data", workspacePath: "/worktrees/spur-1" };
+    await expect(resolveAgentReasoningEffort("claude", "sonnet", "high", opts)).resolves.toEqual({
+      model: "sonnet",
+      reasoningEffort: "high",
+    });
+    expect(claudeCapabilitiesMock).toHaveBeenCalledWith({ ...opts, waitForProbe: false });
+  });
+
   it("matches Claude custom IDs and resolved IDs without model-version tables", async () => {
     const models = [
       {
