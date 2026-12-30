@@ -9,6 +9,7 @@ import {
   migrateTaskDb,
   TaskStore,
   TaskStoreBusyError,
+  type AgentDefinitionInput,
   type Task,
   type TaskInput,
   type TaskTransaction,
@@ -546,19 +547,13 @@ const agentInput = {
   readOnly: false,
   maxCopies: 2,
   onDone: [{ from: "in_progress", to: "review" }],
-} as const;
+} satisfies AgentDefinitionInput;
 
 it("stores agent definitions under revision CAS, scoped per project", async () => {
   const store = openStore(await createTempDir("spur-task-store-"));
   store.transaction((tx) => {
     expect(tx.listAgents("A")).toEqual([]);
-    const created = tx.putAgent(
-      "A",
-      "dev",
-      0,
-      { ...agentInput, onDone: [...agentInput.onDone] },
-      NOW,
-    );
+    const created = tx.putAgent("A", "dev", 0, agentInput, NOW);
     expect(created).toEqual({
       status: "ok",
       agent: {
