@@ -3834,7 +3834,6 @@ export function retainTelegramGeneralQuestionRoutes(
   const { projectId, sourceId, chatId } = route;
   const path = telegramMessageFilePath(dataDir, projectId, sourceId);
   const ledger = readTelegramMessageLedger(path, true);
-  let changed = false;
   const messages = ledger.messages.map((owner) => {
     if (
       !isTelegramMessageOwner(owner) ||
@@ -3845,10 +3844,10 @@ export function retainTelegramGeneralQuestionRoutes(
       !keys.has(`q:${owner.question}`)
     )
       return owner;
-    changed = true;
     return { ...owner, generalRoute: route };
   });
-  if (changed) writeJsonFile(path, { ...ledger, messages });
+  if (messages.some((message, index) => message !== ledger.messages[index]))
+    writeJsonFile(path, { ...ledger, messages });
 }
 
 /** Records bot messages a session sent, upserting by chat and message id. Empty ids write nothing. */
