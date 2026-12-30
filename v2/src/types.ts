@@ -1323,6 +1323,12 @@ export interface SessionQueuedMessagesState {
   messages: string[];
   awaitingPrompt: boolean;
   coldInput?: ColdQueuedInput;
+  todoResumeWakes?: Array<{ message: string; origin: TodoResumeWakeOrigin }>;
+}
+
+export interface TodoResumeWakeOrigin {
+  itemId: string;
+  eventId: string;
 }
 
 export interface ColdQueuedInput {
@@ -1541,12 +1547,16 @@ export interface SessionRecord {
   /**
    * A message already typed into the pane (and so off the queue) whose
    * submit ack is still pending, or never came (with `submitUnconfirmedAt`).
-   * `ackBaseline` is the ack scan's pre-send transcript position, absent when
-   * the send had no ack scan. A daemon restart with this set, no hold, and no
-   * ack past that position (or no position at all) puts the message back at
-   * the head.
+   * `ackBaseline` is the ack scan's pre-send transcript position. Restart can
+   * requeue an ordinary message without a hold or positive ack. A ToDo resume
+   * wake holds for reconciliation and never requeues automatically.
    */
-  queuedMessageTyped?: { message: string; typedAt: string; ackBaseline?: SubmitAckBaseline };
+  queuedMessageTyped?: {
+    message: string;
+    typedAt: string;
+    ackBaseline?: SubmitAckBaseline;
+    todoResumeWake?: TodoResumeWakeOrigin;
+  };
   /**
    * Text an unconfirmed send already put back at the queue head once. Its
    * next unconfirmed submit releases the hold instead of re-queuing it again.
@@ -1556,7 +1566,7 @@ export interface SessionRecord {
    * A send the agent never acked, after its one re-queue or past the hold
    * ceiling: the hold is released, the text shown with Retry and Dismiss until the user acts.
    */
-  submitFailedMessage?: { message: string; at: string };
+  submitFailedMessage?: { message: string; at: string; todoResumeWake?: TodoResumeWakeOrigin };
   scheduledWake?: SessionScheduledWakeState;
   intervalWake?: SessionIntervalWakeState;
   dailyWake?: SessionDailyWakeState;
@@ -1587,6 +1597,14 @@ export interface SessionRecord {
   serverErrorReactivationAttempts?: number;
   todoNudge?: { fingerprint: string; attempts: number };
   snapshotNudge?: { fingerprint: string; attempts: number };
+  /** Daemon Waiting automation for one task revision. */
+  taskReminder?: {
+    revision: number;
+    attempts: number;
+    attemptedAt: string;
+    clarified?: true;
+    escalated?: true;
+  };
   stateSubscriptions?: SessionStateSubscription[];
   error?: string;
   /** Internal provenance for a retained session error; absent on legacy records. */
@@ -1705,6 +1723,8 @@ export interface SessionSidecarView {
 export interface SessionView extends Omit<
   SessionRecord,
   | "queuedMessages"
+  | "queuedMessageTyped"
+  | "submitFailedMessage"
   | "finalQuestionAnswers"
   | "prAlertTransfer"
   | "agentLaunchId"
@@ -1729,9 +1749,12 @@ export interface SessionView extends Omit<
   | "errorSource"
   | "terminalSlotsCaptured"
   | "snapshotNudge"
+  | "taskReminder"
   | "authChangePing"
   | "pipeline"
 > {
+  queuedMessageTyped?: Omit<NonNullable<SessionRecord["queuedMessageTyped"]>, "todoResumeWake">;
+  submitFailedMessage?: Omit<NonNullable<SessionRecord["submitFailedMessage"]>, "todoResumeWake">;
   authChangePing?: Omit<NonNullable<SessionRecord["authChangePing"]>, "clearPending">;
   spawnIntent?: Omit<DurableSpawnIntent, "closeoutTakenFrom" | "telegramRoute">;
   /** The stored pipeline without its retry bookkeeping (`stepNotLanded`). */
@@ -1783,6 +1806,8 @@ export interface SessionView extends Omit<
  */
 export type DashboardOmittedField =
   | "queuedMessages"
+  | "queuedMessageTyped"
+  | "submitFailedMessage"
   | "finalQuestionAnswers"
   | "prAlertTransfer"
   | "cursorRestoreBoundary"
@@ -1815,9 +1840,12 @@ export type DashboardOmittedField =
   | "errorSource"
   | "terminalSlotsCaptured"
   | "snapshotNudge"
+  | "taskReminder"
   | "authChangePing";
 
 export interface DashboardSessionView extends Omit<SessionRecord, DashboardOmittedField> {
+  queuedMessageTyped?: SessionView["queuedMessageTyped"];
+  submitFailedMessage?: SessionView["submitFailedMessage"];
   authChangePing?: SessionView["authChangePing"];
   spawnIntent?: SessionView["spawnIntent"];
   lifecycle: SessionLifecycleSnapshot;

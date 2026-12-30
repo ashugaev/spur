@@ -19,6 +19,7 @@ import {
   mockClaudeJsonlState,
   mockTimerPromisesSleepWithFakeTimers,
   readClaudeJsonlStateMock,
+  readCursorJsonlStateMock,
   readCurrentBranchMock,
   readInterfaceConsentMock,
   readSessionArtifactMock,
@@ -37,6 +38,7 @@ import {
   sendTelegramReplyMock,
   timerPromisesSleepMock,
   writeInterfaceConsentMock,
+  writeSessionMock,
   writeTelegramOfferMock,
 } from "../helpers/session-service-harness.js";
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -94,6 +96,36 @@ const declaration = {
   agentLaunchId: "launch-a",
   questions: [deployQuestion],
 };
+
+const operator = { kind: "human", origin: "cli" } as const;
+const todoOwner = { kind: "agent", agent: "claude", sessionId: "api-1" } as const;
+
+async function holdReleaseWork(
+  service: Awaited<ReturnType<typeof createService>>,
+): Promise<string> {
+  const added = await service.mutateTodo(
+    "api-1",
+    { action: "add", text: "Release package", reason: "Package is ready" },
+    todoOwner,
+  );
+  const item = added.items.at(-1);
+  if (!item) throw new Error("Missing fixture ToDo");
+  await service.mutateTodo(
+    "api-1",
+    { action: "hold", itemId: item.id, blocker: "external", reason: "Waiting for CI" },
+    todoOwner,
+  );
+  return item.id;
+}
+
+function spyOnReleaseDelivery(service: Awaited<ReturnType<typeof createService>>) {
+  return vi
+    .spyOn(
+      service as unknown as { scheduleDeliveryRunner(sessionId: string): void },
+      "scheduleDeliveryRunner",
+    )
+    .mockImplementation(() => {});
+}
 
 // Two questions: a single choice, then a multi-select.
 const twoQuestions = {
@@ -179,6 +211,575 @@ describe("SessionService requests", () => {
   });
   afterEach(async () => {
     await disposeSessionServiceHarness();
+  });
+
+  describe("ToDo hold release", () => {
+    it("queues one wake on a human resume even with an exhausted reminder", async () => {
+      const sessions = createSessionStore(
+        runningSession({
+          taskReminder: {
+            revision: 0,
+            attempts: 3,
+            attemptedAt: new Date().toISOString(),
+            clarified: true,
+          },
+        }),
+      );
+      const service = await createService();
+      const runner = spyOnReleaseDelivery(service);
+      const itemId = await holdReleaseWork(service);
+      const request = { action: "resume", itemId } as const;
+
+      const projection = await service.mutateTodo("api-1", request, operator);
+
+      expect(projection.items).toMatchObject([{ id: itemId, status: "open" }]);
+      expect(sessions.get("api-1")).toMatchObject({
+        status: "running",
+        taskStatusRevision: 1,
+        queuedMessages: {
+          awaitingPrompt: true,
+          messages: [
+            expect.stringContaining(`Spur ToDo hold released for "Release package" (${itemId})`),
+          ],
+        },
+      });
+      expect(runner).toHaveBeenCalledExactlyOnceWith("api-1");
+      await expect(service.mutateTodo("api-1", request, operator)).rejects.toThrow(
+        "Only held items can resume",
+      );
+      expect(runner).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      { status: "running", actor: todoOwner },
+      { status: "stopped", actor: operator },
+      { status: "errored", actor: operator },
+    ] as const)(
+      "keeps a $status session quiet on resume by $actor.kind",
+      async ({ status, actor }) => {
+        const sessions = createSessionStore(runningSession({ status }));
+        const service = await createService();
+        const runner = spyOnReleaseDelivery(service);
+        const itemId = await holdReleaseWork(service);
+
+        const projection = await service.mutateTodo("api-1", { action: "resume", itemId }, actor);
+
+        expect(projection.items).toMatchObject([{ id: itemId, status: "open" }]);
+        expect(sessions.get("api-1")?.status).toBe(status);
+        expect(sessions.get("api-1")?.queuedMessages).toBeUndefined();
+        expect(runner).not.toHaveBeenCalled();
+      },
+    );
+
+    it("preserves an existing question on human resume", async () => {
+      const sessions = createSessionStore(runningSession({ agentLaunchId: "launch-a" }));
+      const service = await createService();
+      const runner = spyOnReleaseDelivery(service);
+      const itemId = await holdReleaseWork(service);
+      const question = await service.writeTaskStatus("api-1", declaration);
+
+      await service.mutateTodo("api-1", { action: "resume", itemId }, operator);
+
+      expect(await service.readTaskStatus("api-1")).toEqual(question);
+      expect((await service.get("api-1")).request).toMatchObject({
+        kind: "question",
+        id: question.request?.id,
+      });
+      expect(sessions.get("api-1")?.queuedMessages).toBeUndefined();
+      expect(runner).not.toHaveBeenCalled();
+    });
+
+    it("holds the release wake when a question arrives before the pane write", async () => {
+      const sessions = createSessionStore(runningSession({ agentLaunchId: "launch-a" }));
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      const itemId = await holdReleaseWork(service);
+      await service.mutateTodo("api-1", { action: "resume", itemId }, operator);
+      const queued = sessions.get("api-1")?.queuedMessages;
+      let question: Awaited<ReturnType<typeof service.writeTaskStatus>> | undefined;
+      createAgentSubmitAckBindingMock.mockImplementationOnce(async () => {
+        question = await service.writeTaskStatus("api-1", { ...declaration, revision: 1 });
+        return null;
+      });
+      const internals = service as unknown as {
+        tryDeliverQueuedMessage(sessionId: string): Promise<boolean>;
+      };
+      mockTimerPromisesSleepWithFakeTimers();
+
+      const drain = internals.tryDeliverQueuedMessage("api-1");
+      await vi.advanceTimersByTimeAsync(5_000);
+      await drain;
+
+      expect(question?.request).toBeDefined();
+      expect(await service.readTaskStatus("api-1")).toEqual(question);
+      expect(sessions.get("api-1")?.queuedMessages).toEqual(queued);
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+    });
+
+    it("drops a wake re-held during preparation and sends only the newer resume", async () => {
+      const sessions = createSessionStore(runningSession());
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      const itemId = await holdReleaseWork(service);
+      const resume = { action: "resume", itemId } as const;
+      await service.mutateTodo("api-1", resume, operator);
+      const obsolete = sessions.get("api-1")?.queuedMessages?.messages[0];
+      createAgentSubmitAckBindingMock.mockImplementationOnce(async () => {
+        await service.mutateTodo(
+          "api-1",
+          { action: "hold", itemId, blocker: "external", reason: "CI restarted" },
+          todoOwner,
+        );
+        await service.mutateTodo("api-1", resume, operator);
+        return null;
+      });
+      const internals = service as unknown as {
+        tryDeliverQueuedMessage(sessionId: string): Promise<boolean>;
+      };
+      mockTimerPromisesSleepWithFakeTimers();
+
+      const obsoleteDrain = internals.tryDeliverQueuedMessage("api-1");
+      await vi.advanceTimersByTimeAsync(5_000);
+      await obsoleteDrain;
+
+      const queued = sessions.get("api-1")?.queuedMessages?.messages;
+      expect(queued).toHaveLength(1);
+      expect(queued?.[0]).not.toBe(obsolete);
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+
+      await service.mutateTodo(
+        "api-1",
+        { action: "add", text: "Unrelated work", reason: "Independent release" },
+        todoOwner,
+      );
+      const currentDrain = internals.tryDeliverQueuedMessage("api-1");
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(await currentDrain).toBe(true);
+      expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+      expect(sendMessageToTmuxMock.mock.calls[0]?.[1]).toBe(queued?.[0]);
+      expect(sessions.get("api-1")?.submitUnconfirmedAt).toBeUndefined();
+    });
+
+    it("discards a stale manual flush without touching the next queued message", async () => {
+      const sessions = createSessionStore(runningSession());
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      const itemId = await holdReleaseWork(service);
+      await service.mutateTodo("api-1", { action: "resume", itemId }, operator);
+      const current = sessions.get("api-1");
+      const wake = current?.queuedMessages?.messages[0];
+      if (!current || !wake) throw new Error("Missing fixture wake");
+      sessions.set("api-1", {
+        ...current,
+        queuedMessages: {
+          ...current.queuedMessages,
+          awaitingPrompt: true,
+          messages: [wake, "Follower"],
+        },
+      });
+      await service.mutateTodo(
+        "api-1",
+        { action: "hold", itemId, blocker: "external", reason: "CI restarted" },
+        todoOwner,
+      );
+
+      await service.flushQueuedMessage("api-1", wake);
+
+      expect(sessions.get("api-1")?.queuedMessages?.messages).toEqual(["Follower"]);
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+    });
+
+    it("holds a wake before native input and reconciles it after restart with a cold follower", async () => {
+      const sessions = createSessionStore(runningSession({ agentSessionId: "native-a" }));
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      const itemId = await holdReleaseWork(service);
+      await service.mutateTodo("api-1", { action: "resume", itemId }, operator);
+      const wake = sessions.get("api-1")?.queuedMessages?.messages[0];
+      const baseline = { agent: "claude", file: join(TEST_DATA_DIR, "wake.jsonl"), size: 0 };
+      createAgentSubmitAckBindingMock.mockResolvedValue({ baseline, scan: vi.fn() });
+      let observedBeforeInput: SessionRecord | undefined;
+      sendMessageToTmuxMock.mockImplementationOnce(async () => {
+        observedBeforeInput = sessions.get("api-1");
+        throw new Error("fixture lost writer before acknowledgment");
+      });
+      const internals = service as unknown as {
+        tryDeliverQueuedMessage(sessionId: string): Promise<boolean>;
+      };
+      mockTimerPromisesSleepWithFakeTimers();
+
+      const drain = internals.tryDeliverQueuedMessage("api-1");
+      await vi.advanceTimersByTimeAsync(5_000);
+      await drain;
+
+      expect(observedBeforeInput?.queuedMessages).toEqual({ messages: [], awaitingPrompt: true });
+      expect(observedBeforeInput?.queuedMessageTyped).toMatchObject({
+        message: wake,
+        ackBaseline: baseline,
+        todoResumeWake: { itemId },
+      });
+      expect(observedBeforeInput?.submitUnconfirmedAt).toBe(
+        observedBeforeInput?.queuedMessageTyped?.typedAt,
+      );
+      const current = sessions.get("api-1");
+      if (!current?.queuedMessageTyped) throw new Error("Missing persisted fixture wake");
+      const ordinaryFailure = {
+        message: current.queuedMessageTyped.message,
+        at: current.updatedAt,
+      };
+      const follower = {
+        awaitingPrompt: true,
+        messages: ["Cold follower"],
+        coldInput: { agentSessionId: "native-a", messages: ["Cold follower"] },
+      };
+      const restarted = await createService();
+      const recovery = restarted as unknown as {
+        ensureDeliveryRunner(sessionId: string): void;
+        recoverTypedQueuedMessage(sessionId: string): Promise<void>;
+        refreshDashboardCacheEntry(session: SessionRecord): Promise<void>;
+        settleSubmitHold(
+          session: SessionRecord,
+          state: "waiting",
+          activityAt: Date,
+        ): Promise<SessionRecord>;
+      };
+      vi.spyOn(recovery, "ensureDeliveryRunner").mockImplementation(() => {});
+      sessions.set("api-1", {
+        ...current,
+        queuedMessages: follower,
+        submitFailedMessage: ordinaryFailure,
+      });
+
+      await recovery.recoverTypedQueuedMessage("api-1");
+      await expect(restarted.submitPendingLaunch("api-1")).rejects.toThrow(
+        "The ToDo resume wake awaits acknowledgement",
+      );
+      const scan = vi.fn().mockResolvedValue({ found: false, lastScannedFile: baseline.file });
+      resumeAgentSubmitAckBindingMock.mockResolvedValue({ baseline, scan });
+      const activityAt = new Date(Date.now() - 4_000);
+      const held = await recovery.settleSubmitHold(current, "waiting", activityAt);
+      expect(held.queuedMessageTyped?.message).toBe(wake);
+      expect(held.queuedMessages).toEqual(follower);
+      const publicTyped = {
+        message: wake,
+        typedAt: current.queuedMessageTyped.typedAt,
+        ackBaseline: baseline,
+      };
+      expect((await restarted.get("api-1")).queuedMessageTyped).toEqual(publicTyped);
+      await recovery.refreshDashboardCacheEntry(held);
+      const dashboard = (await restarted.list({ view: "dashboard" })).find(
+        (entry) => entry.id === "api-1",
+      );
+      expect(dashboard?.queuedMessageTyped).toEqual(publicTyped);
+
+      scan.mockResolvedValue({ found: true, lastScannedFile: baseline.file });
+      const settled = await recovery.settleSubmitHold(held, "waiting", activityAt);
+      expect(settled.submitUnconfirmedAt).toBeUndefined();
+      expect(settled.queuedMessageTyped).toBeUndefined();
+      expect(settled.queuedMessages).toEqual(follower);
+      expect(settled.submitFailedMessage).toEqual(ordinaryFailure);
+      expect(scan).toHaveBeenLastCalledWith(wake);
+      expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+      expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+    });
+
+    it("keeps an unacknowledged marked wake out of the queue without native ACK support", async () => {
+      const sessions = createSessionStore();
+      const restarted = await createService();
+      const recovery = restarted as unknown as {
+        ensureDeliveryRunner(sessionId: string): void;
+        recoverTypedQueuedMessage(sessionId: string): Promise<void>;
+        settleSubmitHold(
+          session: SessionRecord,
+          state: "waiting",
+          activityAt: Date,
+        ): Promise<SessionRecord>;
+      };
+      vi.spyOn(recovery, "ensureDeliveryRunner").mockImplementation(() => {});
+      const typed = {
+        typedAt: new Date().toISOString(),
+        message:
+          'Spur ToDo hold released for "Release package" (id). Continue work and update the task status using the revision from `"$SPUR_STATUS_COMMAND" --json`.',
+        todoResumeWake: { itemId: "item", eventId: "resume" },
+      };
+      sessions.set("api-1", runningSession({ queuedMessageTyped: typed }));
+
+      await recovery.recoverTypedQueuedMessage("api-1");
+
+      const held = sessions.get("api-1");
+      if (!held) throw new Error("Missing restarted fixture");
+      const observed = await recovery.settleSubmitHold(held, "waiting", new Date());
+      expect(observed.submitUnconfirmedAt).toBe(typed.typedAt);
+      expect(observed.queuedMessageTyped).toEqual(typed);
+      expect(observed.queuedMessages).toEqual({ awaitingPrompt: true, messages: [] });
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+    });
+
+    it("keeps an ordinary exact copy that replaces a wake during pane authorization", async () => {
+      const sessions = createSessionStore(runningSession());
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      const itemId = await holdReleaseWork(service);
+      await service.mutateTodo("api-1", { action: "resume", itemId }, operator);
+      const wake = sessions.get("api-1")?.queuedMessages?.messages[0];
+      if (!wake) throw new Error("Missing fixture wake");
+      const baseline = { agent: "claude", file: join(TEST_DATA_DIR, "copy.jsonl"), size: 0 };
+      createAgentSubmitAckBindingMock.mockResolvedValueOnce({
+        baseline,
+        scan: vi.fn(),
+        markWriteStart: async () => {
+          await service.send("api-1", { message: "Ordinary follower" });
+          await service.send("api-1", { message: wake });
+        },
+      });
+      const internals = service as unknown as {
+        tryDeliverQueuedMessage(sessionId: string): Promise<boolean>;
+      };
+      mockTimerPromisesSleepWithFakeTimers();
+
+      const drain = internals.tryDeliverQueuedMessage("api-1");
+      await vi.advanceTimersByTimeAsync(5_000);
+      await drain;
+
+      expect(sessions.get("api-1")?.queuedMessages).toEqual({
+        awaitingPrompt: true,
+        messages: ["Ordinary follower", wake],
+      });
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+
+      await service.mutateTodo(
+        "api-1",
+        { action: "hold", itemId, blocker: "external", reason: "CI restarted" },
+        todoOwner,
+      );
+      const flushed = service.flushQueuedMessage("api-1", wake);
+      await vi.advanceTimersByTimeAsync(5_000);
+      await flushed;
+
+      expect(sendMessageToTmuxMock.mock.calls.map((call) => call[1])).toEqual([wake]);
+      expect(sessions.get("api-1")?.queuedMessages?.messages).toEqual(["Ordinary follower"]);
+    });
+
+    it.each([false, true])(
+      "prunes queued wakes while preserving final-answer FIFO (cold=%s)",
+      async (cold) => {
+        const sessions = createSessionStore(
+          runningSession({ agentLaunchId: "launch-a", agentSessionId: "native-a" }),
+        );
+        const service = await createService();
+        spyOnReleaseDelivery(service);
+        holdFinalAnswerDelivery(service);
+        const itemId = await holdReleaseWork(service);
+        await service.mutateTodo("api-1", { action: "resume", itemId }, operator);
+        const current = sessions.get("api-1");
+        const wake = current?.queuedMessages?.messages[0];
+        if (!current || !wake || !current.queuedMessages) throw new Error("Missing fixture wake");
+        const ordinary = wake.replace("Release package", "Quoted example");
+        const coldInput = { agentSessionId: "native-a", messages: [ordinary, "Follower"] };
+        sessions.set("api-1", {
+          ...current,
+          queuedMessages: {
+            ...current.queuedMessages,
+            messages: [wake, ordinary, "Follower"],
+            ...(cold ? { coldInput } : {}),
+          },
+        });
+        const provisional = sessions.get("api-1");
+        const { revision } = await service.readTaskStatus("api-1");
+        const { request } = await service.writeTaskStatus("api-1", { ...declaration, revision });
+        if (!request) throw new Error("Missing fixture question");
+        if (cold) await service.removeQueuedMessage("api-1", ordinary);
+
+        await service.answerRequest("api-1", {
+          kind: "option",
+          requestId: request.id,
+          questionIndex: 0,
+          value: "deploy",
+        });
+
+        const persisted = sessions.get("api-1");
+        const answer = persisted?.finalQuestionAnswers?.[0]?.message;
+        expect(answer).toContain("Deploy now?");
+        expect(persisted?.queuedMessages?.messages).toEqual(
+          cold ? ["Follower", answer] : [ordinary, "Follower", answer],
+        );
+        expect(persisted?.queuedMessages?.todoResumeWakes).toBeUndefined();
+        expect(persisted?.queuedMessages?.coldInput).toEqual(
+          cold ? { ...coldInput, messages: ["Follower"] } : undefined,
+        );
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+        if (cold) {
+          if (!provisional?.queuedMessages || !persisted)
+            throw new Error("Missing restore records");
+          const internals = service as unknown as {
+            coldRestoreContextAuthority(
+              provisional: SessionRecord,
+              latest: SessionRecord,
+              nativeId: string,
+              forceQuota: boolean,
+            ): string;
+          };
+          expect(
+            internals.coldRestoreContextAuthority(provisional, persisted, "native-a", false),
+          ).toBe("withheld");
+          const ordinaryHead = {
+            ...provisional,
+            queuedMessages: {
+              ...provisional.queuedMessages,
+              messages: [ordinary, wake, "Follower"],
+            },
+          };
+          expect(
+            internals.coldRestoreContextAuthority(ordinaryHead, persisted, "native-a", false),
+          ).toBe("stale");
+          expect(
+            internals.coldRestoreContextAuthority(
+              provisional,
+              { ...persisted, agentLaunchId: "foreign" },
+              "native-a",
+              false,
+            ),
+          ).toBe("stale");
+        }
+      },
+    );
+
+    it.each([false, true])(
+      "retries a failed synthetic wake without replacing an ordinary copy (copy=%s)",
+      async (copy) => {
+        const sessions = createSessionStore(runningSession());
+        const service = await createService();
+        spyOnReleaseDelivery(service);
+        const itemId = await holdReleaseWork(service);
+        await service.mutateTodo("api-1", { action: "resume", itemId }, operator);
+        const session = sessions.get("api-1");
+        const wake = session?.queuedMessages?.todoResumeWakes?.[0];
+        if (!session || !wake) throw new Error("Missing generated origin");
+        const failed = {
+          message: wake.message,
+          at: session.updatedAt,
+          todoResumeWake: wake.origin,
+        };
+        sessions.set("api-1", {
+          ...session,
+          submitFailedMessage: failed,
+          queuedMessages: {
+            awaitingPrompt: false,
+            messages: copy ? ["Follower", wake.message] : ["Follower"],
+          },
+        });
+        expect((await service.get("api-1")).submitFailedMessage).toEqual({
+          message: wake.message,
+          at: session.updatedAt,
+        });
+
+        await service.resolveSubmitFailure("api-1", "retry");
+
+        const retried = sessions.get("api-1");
+        expect(retried?.queuedMessages?.messages).toEqual(["Follower", wake.message]);
+        expect(retried?.queuedMessages?.todoResumeWakes).toEqual(copy ? undefined : [wake]);
+        expect(retried?.submitFailedMessage).toBeUndefined();
+      },
+    );
+
+    it("retries an ordinary failed submit at the head with a fresh budget", async () => {
+      const session = runningSession({
+        queuedMessages: { awaitingPrompt: true, messages: ["Follower"] },
+        submitFailedMessage: { message: "Ordinary", at: new Date().toISOString() },
+        submitRequeuedMessage: "Ordinary",
+      });
+      const sessions = createSessionStore(session);
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+
+      await service.resolveSubmitFailure("api-1", "retry");
+
+      const retried = sessions.get("api-1");
+      expect(retried?.queuedMessages).toEqual({
+        awaitingPrompt: false,
+        messages: ["Ordinary", "Follower"],
+      });
+      expect(retried?.submitRequeuedMessage).toBeUndefined();
+      expect(retried?.submitFailedMessage).toBeUndefined();
+    });
+
+    it("settles a submitted release wake when the agent asks a question before ack", async () => {
+      const sessions = createSessionStore(runningSession({ agentLaunchId: "launch-a" }));
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      const itemId = await holdReleaseWork(service);
+      await service.mutateTodo("api-1", { action: "resume", itemId }, operator);
+      const baseline = { agent: "claude", file: join(TEST_DATA_DIR, "turn.jsonl"), size: 0 };
+      let question: Awaited<ReturnType<typeof service.writeTaskStatus>> | undefined;
+      createAgentSubmitAckBindingMock.mockResolvedValue({
+        baseline,
+        scan: vi.fn().mockImplementationOnce(async () => {
+          const { revision } = await service.readTaskStatus("api-1");
+          question = await service.writeTaskStatus("api-1", { ...declaration, revision });
+          return { found: true, lastScannedFile: baseline.file };
+        }),
+      });
+      const internals = service as unknown as {
+        tryDeliverQueuedMessage(sessionId: string): Promise<boolean>;
+      };
+      mockTimerPromisesSleepWithFakeTimers();
+
+      const drain = internals.tryDeliverQueuedMessage("api-1");
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(await drain).toBe(true);
+
+      expect(question?.request).toBeDefined();
+      expect(await service.readTaskStatus("api-1")).toEqual(question);
+      expect(sessions.get("api-1")?.queuedMessages?.messages ?? []).toEqual([]);
+      expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+      expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+    });
+
+    it("reports a failed wake without rejecting the committed resume", async () => {
+      const sessions = createSessionStore(runningSession());
+      const service = await createService();
+      const runner = spyOnReleaseDelivery(service);
+      const itemId = await holdReleaseWork(service);
+      writeSessionMock.mockImplementationOnce(() => {
+        throw new Error("fixture queue write failed");
+      });
+
+      const projection = await service.mutateTodo("api-1", { action: "resume", itemId }, operator);
+
+      expect(projection.items).toMatchObject([{ id: itemId, status: "open" }]);
+      expect(sessions.get("api-1")?.queuedMessages).toBeUndefined();
+      expect(runner).not.toHaveBeenCalled();
+      expect(logSpurEventMock).toHaveBeenCalledWith(
+        TEST_DATA_DIR,
+        expect.objectContaining({
+          event: "session.todo.resume_wake_failed",
+          level: "warn",
+          message: expect.stringContaining("spur send api-1"),
+        }),
+      );
+    });
+
+    it("schedules a durable wake when the queue write reports a post-commit error", async () => {
+      const sessions = createSessionStore(runningSession());
+      const service = await createService();
+      const runner = spyOnReleaseDelivery(service);
+      const itemId = await holdReleaseWork(service);
+      const write = writeSessionMock.getMockImplementation();
+      writeSessionMock.mockImplementationOnce((...args) => {
+        write?.(...args);
+        throw new Error("fixture queue observer failed");
+      });
+
+      const projection = await service.mutateTodo("api-1", { action: "resume", itemId }, operator);
+
+      expect(projection.items).toMatchObject([{ id: itemId, status: "open" }]);
+      expect(sessions.get("api-1")?.queuedMessages?.messages).toHaveLength(1);
+      expect(runner).toHaveBeenCalledExactlyOnceWith("api-1");
+      expect(logSpurEventMock).not.toHaveBeenCalledWith(
+        TEST_DATA_DIR,
+        expect.objectContaining({ event: "session.todo.resume_wake_failed" }),
+      );
+    });
   });
 
   describe("declared question", () => {
@@ -525,6 +1126,11 @@ describe("SessionService requests", () => {
         ): Promise<SessionRecord | null>;
         completeAgentMessage(...args: unknown[]): Promise<unknown>;
         recoverTypedQueuedMessage(id: string): Promise<void>;
+        settleSubmitHold(
+          session: SessionRecord,
+          state: "waiting",
+          activityAt: Date | null,
+        ): Promise<SessionRecord>;
         paneGenerationMatches(...args: unknown[]): Promise<boolean>;
         relaunchSessionInPlace(...args: unknown[]): Promise<unknown>;
         writeRecoverySession(session: SessionRecord): SessionRecord;
@@ -834,6 +1440,60 @@ describe("SessionService requests", () => {
         f.service.dispose();
       }
     });
+
+    it.each(["retry", "dismiss", "first wake failure"] as const)(
+      "releases an expired wake without losing an ordinary failure (%s)",
+      async (action) => {
+        const f = await fixture();
+        try {
+          await f.finish();
+          const itemId = await holdReleaseWork(f.service);
+          await f.service.mutateTodo("api-1", { action: "resume", itemId }, operator);
+          const record = f.current();
+          const wake = record.queuedMessages?.todoResumeWakes?.[0];
+          if (!wake) throw new Error("Missing fixture wake");
+          const { SUBMIT_HOLD_CEILING_MS } = await loadSessionServiceModule();
+          const typedAt = new Date(Date.now() - SUBMIT_HOLD_CEILING_MS).toISOString();
+          const ordinary = { message: bundle, at: typedAt };
+          const queue = { messages: ["Follower"], awaitingPrompt: true };
+          f.store.set("api-1", {
+            ...record,
+            queuedMessages: queue,
+            queuedMessageTyped: { message: wake.message, typedAt, todoResumeWake: wake.origin },
+            submitUnconfirmedAt: typedAt,
+            ...(action === "first wake failure" ? {} : { submitFailedMessage: ordinary }),
+          });
+
+          await f.internals.settleSubmitHold(f.current(), "waiting", null);
+
+          const expired = f.current();
+          expect(expired.submitUnconfirmedAt).toBeUndefined();
+          expect(expired.queuedMessageTyped).toBeUndefined();
+          expect(expired.queuedMessages).toEqual(queue);
+          expect(expired.finalQuestionAnswers).toEqual(record.finalQuestionAnswers);
+          if (action === "first wake failure") {
+            expect(expired.submitFailedMessage).toMatchObject({
+              message: wake.message,
+              todoResumeWake: wake.origin,
+            });
+          } else {
+            expect(expired.submitFailedMessage).toEqual(ordinary);
+            expect((await f.service.get("api-1")).submitFailedMessage).toEqual(ordinary);
+            await f.service.resolveSubmitFailure("api-1", action);
+            expect(f.current().submitFailedMessage).toBeUndefined();
+            expect(f.current().queuedMessages?.messages).toEqual(
+              action === "retry" ? [bundle, "Follower"] : ["Follower"],
+            );
+            expect(f.current().finalQuestionAnswers).toEqual(
+              action === "retry" ? record.finalQuestionAnswers : undefined,
+            );
+          }
+          expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+        } finally {
+          f.service.dispose();
+        }
+      },
+    );
 
     it("rejects a replaced request without accepting the old final answer", async () => {
       const f = await fixture();
@@ -1420,6 +2080,31 @@ describe("SessionService requests", () => {
       }
     });
 
+    it("agent Spur ToDo add and resume after a wake keep the question", async () => {
+      const f = await asking();
+      const agent = { kind: "agent", sessionId: "api-1", agent: "claude" } as const;
+      try {
+        await f.service.deliver("api-1", "ci alert", { sensitive: true });
+        const added = await f.service.mutateTodo(
+          "api-1",
+          { action: "add", text: "Fix CI", reason: "CI ping" },
+          agent,
+        );
+        await expectKept(f, f.current);
+        const itemId = added.items[0]?.id ?? "";
+        await f.service.mutateTodo(
+          "api-1",
+          { action: "hold", itemId, reason: "wait", blocker: "external" },
+          agent,
+        );
+        await f.service.mutateTodo("api-1", { action: "resume", itemId }, agent);
+        await expectKept(f, f.current);
+        expect((await f.service.get("api-1")).request).toMatchObject({ id: f.requestId });
+      } finally {
+        f.service.dispose();
+      }
+    });
+
     it("automated wake send queue:false keeps the question", async () => {
       const f = await asking({
         scheduledWake: { dueAt: "2026-03-18T10:04:00.000Z", message: "wake up" },
@@ -1633,6 +2318,23 @@ describe("SessionService requests", () => {
       readCurrentBranchMock.mockResolvedValue(runningSession().branch);
     }
 
+    it("preserves pending approval on human ToDo resume", async () => {
+      const sessions = createSessionStore(runningSession({ agentLaunchId: "launch-a" }));
+      allowConsent();
+      const service = await createService();
+      const runner = spyOnReleaseDelivery(service);
+      const itemId = await holdReleaseWork(service);
+      await service.writeTaskStatus("api-1", consentDeclaration);
+      const before = (await service.get("api-1")).request;
+      expect(before?.kind).toBe("consent");
+
+      await service.mutateTodo("api-1", { action: "resume", itemId }, operator);
+
+      expect((await service.get("api-1")).request).toEqual(before);
+      expect(sessions.get("api-1")?.queuedMessages).toBeUndefined();
+      expect(runner).not.toHaveBeenCalled();
+    });
+
     async function staleConsentFixture() {
       const store = createSessionStore(
         runningSession({
@@ -1747,7 +2449,7 @@ describe("SessionService requests", () => {
 
     async function queuedConsentFixture(coldInput = false) {
       mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 5_000 });
-      const messages = ["first queued message", "second queued message"];
+      const messages: [string, string] = ["first queued message", "second queued message"];
       const store = createSessionStore();
       allowConsent();
       const service = await createService();
@@ -1775,7 +2477,17 @@ describe("SessionService requests", () => {
         withPaneWriteLock<T>(pane: string, task: () => Promise<T>): Promise<T>;
         scheduleDeliveryRunner(id: string): void;
         ensureDeliveryRunner(id: string): void;
+        runDeliveryLoop(id: string): Promise<void>;
+        waitForQueuedMessage(id: string): Promise<"ready" | "exited">;
         reconcileConsentBestEffort(id: string): Promise<void>;
+        lifecycle: SessionLifecycleRegister;
+        launchesInFlight: Set<string>;
+        coldRestoreContextAuthority(
+          provisional: SessionRecord,
+          latest: SessionRecord,
+          nativeId: string,
+          forceQuota: boolean,
+        ): string;
       };
       holdFinalAnswerDelivery(service);
       vi.spyOn(internals, "scheduleDeliveryRunner").mockImplementation(() => {});
@@ -1783,6 +2495,7 @@ describe("SessionService requests", () => {
       vi.spyOn(internals, "reconcileConsentBestEffort").mockResolvedValue(undefined);
       return {
         messages,
+        store,
         service,
         internals,
         current: () => {
@@ -1978,6 +2691,388 @@ describe("SessionService requests", () => {
         f.service.dispose();
       }
     });
+
+    it.each([
+      ["ready", true, true],
+      ["ready", true, false],
+      ["ready", false, false],
+      ["exited", false, true],
+    ] as const)(
+      "keeps prompt readiness during restore after %s (cold %s to %s)",
+      async (outcome, coldBefore, coldAfter) => {
+        const f = await queuedConsentFixture();
+        mockTimerPromisesSleepWithFakeTimers();
+        const queue = (cold: boolean) => ({
+          messages: f.messages,
+          awaitingPrompt: true,
+          ...(cold ? { coldInput: { agentSessionId: "native-a", messages: f.messages } } : {}),
+        });
+        f.store.set("api-1", { ...f.current(), queuedMessages: queue(coldBefore) });
+        let restore: ReturnType<SessionLifecycleRegister["begin"]> | undefined;
+        vi.spyOn(f.internals, "waitForQueuedMessage")
+          .mockResolvedValue("ready")
+          .mockImplementationOnce(async () => {
+            restore = f.internals.lifecycle.begin("restore", ["api-1"]);
+            f.store.set("api-1", { ...f.current(), queuedMessages: queue(coldAfter) });
+            return outcome;
+          });
+        const deliver = vi.spyOn(f.internals, "tryDeliverQueuedMessage").mockResolvedValue(false);
+        const runner = f.internals.runDeliveryLoop("api-1");
+        try {
+          await vi.advanceTimersByTimeAsync(0);
+          expect(f.current().queuedMessages).toEqual(queue(coldAfter));
+          expect(deliver).not.toHaveBeenCalled();
+          if (!restore) throw new Error("Missing fixture restore");
+          f.internals.lifecycle.settle(
+            restore,
+            true,
+            () => "succeeded",
+            () => true,
+          );
+
+          await vi.advanceTimersByTimeAsync(1_000);
+
+          expect(f.current().queuedMessages).toEqual({
+            ...queue(coldAfter),
+            awaitingPrompt: false,
+          });
+          expect(deliver).toHaveBeenCalled();
+        } finally {
+          f.service.dispose();
+          await vi.advanceTimersByTimeAsync(1_000);
+          await runner;
+        }
+      },
+    );
+
+    it.each([
+      ["ordinary", "approved"],
+      ["cold", "rejected"],
+    ] as const)(
+      "clears queued ToDo wakes before delivering a %s consent decision (%s)",
+      async (kind, decision) => {
+        const f = await queuedConsentFixture();
+        let resumeReply = () => {};
+        let notifyReply = () => {};
+        const replyStarted = new Promise<void>((resolve) => {
+          notifyReply = resolve;
+        });
+        const replyPaused = new Promise<void>((resolve) => {
+          resumeReply = resolve;
+        });
+        let answer: Promise<void> | undefined;
+        try {
+          const first = await holdReleaseWork(f.service);
+          const second = await holdReleaseWork(f.service);
+          const failedItem = await holdReleaseWork(f.service);
+          await f.service.mutateTodo("api-1", { action: "resume", itemId: first }, operator);
+          await f.service.mutateTodo("api-1", { action: "resume", itemId: failedItem }, operator);
+          const record = f.current();
+          const binding = record.queuedMessages?.todoResumeWakes?.[0];
+          const failedBinding = record.queuedMessages?.todoResumeWakes?.[1];
+          if (!binding || !failedBinding) throw new Error("Missing fixture wakes");
+          const wake = binding.message;
+          const quote = wake.replace("Release package", "Quoted example");
+          let ordinary = [f.messages[0], quote, f.messages[1]];
+          const coldInput = { messages: ordinary, agentSessionId: "native-a" };
+          f.store.set("api-1", {
+            ...record,
+            submitFailedMessage: {
+              message: failedBinding.message,
+              at: record.updatedAt,
+              todoResumeWake: failedBinding.origin,
+            },
+            queuedMessages: {
+              ...record.queuedMessages,
+              awaitingPrompt: true,
+              messages: [wake, ...ordinary],
+              todoResumeWakes: [binding],
+              ...(kind === "cold" ? { coldInput } : {}),
+            },
+          });
+          if (kind === "cold") {
+            f.internals.lifecycle.begin("restore", ["api-1"]);
+            f.internals.launchesInFlight.add("api-1");
+          }
+          const provisional = structuredClone(f.current());
+          const consent = await f.declare(provisional.taskStatusRevision);
+          const declaration = f.current().taskStatus;
+          if (kind === "cold") {
+            // The first ordinary message follows the original, protected wake.
+            await f.service.removeQueuedMessage("api-1", f.messages[0]);
+            ordinary = ordinary.slice(1);
+          }
+          const send = f.service.send.bind(f.service);
+          vi.spyOn(f.service, "send").mockImplementationOnce(async (...args) => {
+            notifyReply();
+            await replyPaused;
+            return send(...args);
+          });
+          answer = f.service.answerRequest("api-1", {
+            kind: "consent_decision",
+            challenge: consent.challenge,
+            decision,
+          });
+          await Promise.race([replyStarted, answer]);
+          const pruned = f.current();
+          expect(readInterfaceConsentMock()).toMatchObject({ decision });
+          expect(pruned.queuedMessages?.messages).toEqual(ordinary);
+          expect(pruned.queuedMessages?.todoResumeWakes).toBeUndefined();
+          expect(pruned.taskStatus).toEqual(declaration);
+          if (kind === "cold") {
+            const authority = f.internals.coldRestoreContextAuthority.bind(f.internals);
+            expect(authority(provisional, pruned, "native-a", false)).toBe("withheld");
+            const before = provisional.queuedMessages;
+            const after = pruned.queuedMessages;
+            if (!before || !after) throw new Error("Missing restore queues");
+            const changedOrdinaryHead = {
+              ...provisional,
+              queuedMessages: { ...before, messages: [f.messages[0], wake, quote, f.messages[1]] },
+            };
+            expect(authority(changedOrdinaryHead, pruned, "native-a", false)).toBe("stale");
+            const { coldInput: _scope, ...withoutCold } = after;
+            for (const queue of [
+              { ...after, messages: [...after.messages].reverse() },
+              { ...after, messages: [...after.messages, "New prompt"] },
+              { ...after, awaitingPrompt: !after.awaitingPrompt },
+              withoutCold,
+            ]) {
+              expect(
+                authority(provisional, { ...pruned, queuedMessages: queue }, "native-a", false),
+              ).toBe("stale");
+            }
+          }
+
+          // The declaration still owns the reply even past the former pending expiry.
+          vi.setSystemTime(new Date(consent.expiresAt));
+          await expect(f.service.resolveSubmitFailure("api-1", "retry")).rejects.toMatchObject({
+            statusCode: 409,
+            message: expect.stringContaining("interface approval reply"),
+          });
+          const resumed = await f.service.mutateTodo(
+            "api-1",
+            { action: "resume", itemId: second },
+            operator,
+          );
+          expect(resumed.items.find((item) => item.id === second)?.status).toBe("open");
+          expect(f.current()).toEqual(pruned);
+          resumeReply();
+          await answer;
+          const reply = `Answer to your interface approval request: ${decision}`;
+          if (kind === "cold") {
+            await f.service.removeQueuedMessage("api-1", f.messages[1]);
+            ordinary = ordinary.filter((message) => message !== f.messages[1]);
+          }
+          const decided = f.current();
+          expect(decided.queuedMessages?.messages).toEqual([...ordinary, reply]);
+          if (kind === "cold") {
+            expect(decided.queuedMessages?.coldInput).toEqual({ ...coldInput, messages: ordinary });
+            expect(
+              f.internals.coldRestoreContextAuthority(provisional, decided, "native-a", false),
+            ).toBe("withheld");
+            await expect(f.service.resolveSubmitFailure("api-1", "retry")).rejects.toMatchObject({
+              statusCode: 409,
+              message: expect.stringContaining("session restore"),
+            });
+            expect(f.current()).toEqual(decided);
+            // The lifecycle keeps authority even when the current queue has no cold scope.
+            const { coldInput: _scope, ...unscoped } = decided.queuedMessages ?? {
+              messages: [],
+              awaitingPrompt: false,
+            };
+            const restoring = { ...decided, queuedMessages: unscoped };
+            f.store.set("api-1", restoring);
+            await expect(f.service.resolveSubmitFailure("api-1", "retry")).rejects.toMatchObject({
+              statusCode: 409,
+              message: expect.stringContaining("session restore"),
+            });
+            expect(f.current()).toEqual(restoring);
+            f.store.set("api-1", decided);
+            const owner = f.internals.lifecycle.snapshot("api-1");
+            f.internals.lifecycle.settle(
+              owner,
+              true,
+              () => "succeeded",
+              () => true,
+            );
+            f.internals.launchesInFlight.delete("api-1");
+          }
+
+          await f.service.resolveSubmitFailure("api-1", "retry");
+          const expected = [...ordinary, reply, failedBinding.message];
+          const retried = f.current();
+          expect(retried.queuedMessages?.messages).toEqual(expected);
+          expect(retried.queuedMessages?.awaitingPrompt).toBe(
+            decided.queuedMessages?.awaitingPrompt,
+          );
+          expect(retried.queuedMessages?.coldInput).toEqual(decided.queuedMessages?.coldInput);
+          expect(retried.queuedMessages?.todoResumeWakes).toEqual([failedBinding]);
+          expect(retried.submitFailedMessage).toBeUndefined();
+          if (kind === "ordinary") {
+            await expect(
+              f.service.flushQueuedMessage("api-1", failedBinding.message),
+            ).rejects.toThrow("changed before message delivery");
+            expect(f.current()).toEqual(retried);
+          }
+          expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+
+          const baseline = { agent: "claude", file: join(TEST_DATA_DIR, "turn.jsonl"), size: 0 };
+          createAgentSubmitAckBindingMock.mockResolvedValue({
+            baseline,
+            scan: vi.fn().mockResolvedValue({ found: true, lastScannedFile: baseline.file }),
+          });
+          for (const message of expected) {
+            vi.setSystemTime(Date.now() + 5_000);
+            mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 2_000 });
+            expect(f.current().queuedMessages?.messages[0]).toBe(message);
+            expect(await f.drain()).toBe(true);
+          }
+          expect(sendMessageToTmuxMock.mock.calls.map(([, message]) => message)).toEqual(expected);
+          expect(f.current().queuedMessages?.messages).toEqual([]);
+        } finally {
+          resumeReply();
+          await answer?.catch(() => {});
+          f.service.dispose();
+        }
+      },
+    );
+
+    it.each(["claude", "cursor"])("withholds %s consent after cold removal", async (agent) => {
+      const f = await queuedConsentFixture();
+      try {
+        if (agent === "cursor") {
+          f.store.set("api-1", { ...f.current(), agent, launchCommand: "cursor-agent" });
+          readCursorJsonlStateMock.mockResolvedValue({
+            state: "working",
+            reader: {
+              filePath: join(TEST_DATA_DIR, "cursor.jsonl"),
+              lastOffset: 0,
+              lastMtimeMs: Date.now(),
+              tailRecords: [],
+            },
+          });
+        }
+        const itemId = await holdReleaseWork(f.service);
+        await f.service.mutateTodo("api-1", { action: "resume", itemId }, operator);
+        const record = f.current();
+        const wake = record.queuedMessages?.todoResumeWakes?.[0];
+        if (!wake) throw new Error("Missing fixture wake");
+        f.store.set("api-1", {
+          ...record,
+          queuedMessages: {
+            messages: [wake.message, ...f.messages],
+            awaitingPrompt: false,
+            todoResumeWakes: [wake],
+            coldInput: { agentSessionId: "native-a", messages: f.messages },
+          },
+        });
+        f.internals.lifecycle.begin("restore", ["api-1"]);
+        f.internals.launchesInFlight.add("api-1");
+        const provisional = structuredClone(f.current());
+        const consent = await f.declare(provisional.taskStatusRevision);
+        for (const message of f.messages) await f.service.removeQueuedMessage("api-1", message);
+        expect(f.current().queuedMessages).toEqual({
+          messages: [wake.message],
+          awaitingPrompt: false,
+          todoResumeWakes: [wake],
+        });
+        const authority = f.internals.coldRestoreContextAuthority.bind(f.internals);
+        const answer = {
+          kind: "consent_decision",
+          challenge: consent.challenge,
+          decision: "rejected",
+        } as const;
+        writeInterfaceConsentMock.mockImplementationOnce(() => {
+          throw new Error("fixture consent write failed");
+        });
+        await expect(f.service.answerRequest("api-1", answer)).rejects.toThrow(
+          "fixture consent write failed",
+        );
+        const pruned = f.current();
+        expect(pruned.queuedMessages).toBeUndefined();
+        expect(readInterfaceConsentMock()).toEqual(consent);
+        expect(authority(provisional, pruned, "native-a", false)).toBe("withheld");
+        readInterfaceConsentMock.mockReturnValueOnce({ ...consent, challenge: "foreign" });
+        expect(authority(provisional, pruned, "native-a", false)).toBe("stale");
+
+        await f.service.answerRequest("api-1", answer);
+
+        const decided = f.current();
+        expect(decided.queuedMessages).toEqual({
+          messages: ["Answer to your interface approval request: rejected"],
+          awaitingPrompt: agent === "cursor",
+        });
+        expect(authority(provisional, decided, "native-a", false)).toBe("withheld");
+        expect(authority(provisional, decided, "foreign-native", false)).toBe("stale");
+        if (!provisional.queuedMessages || !decided.queuedMessages)
+          throw new Error("Missing restore queues");
+        const awaiting = {
+          ...provisional,
+          queuedMessages: { ...provisional.queuedMessages, awaitingPrompt: true },
+        };
+        const premature = {
+          ...decided,
+          queuedMessages: { ...decided.queuedMessages, awaitingPrompt: false },
+        };
+        expect(authority(awaiting, premature, "native-a", false)).toBe("stale");
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      } finally {
+        f.service.dispose();
+      }
+    });
+
+    it.each(["queue", "consent"] as const)(
+      "can retry consent after the %s write fails while pruning a ToDo wake",
+      async (failure) => {
+        const f = await queuedConsentFixture();
+        try {
+          const itemId = await holdReleaseWork(f.service);
+          await f.service.mutateTodo("api-1", { action: "resume", itemId }, operator);
+          const consent = await f.declare(f.current().taskStatusRevision);
+          const send = vi.spyOn(f.service, "send").mockResolvedValue({} as SessionView);
+          const before = f.current();
+          const typed = { message: "Unconfirmed", typedAt: before.updatedAt };
+          const failed = { message: "Older failure", at: before.updatedAt };
+          f.store.set("api-1", {
+            ...before,
+            queuedMessageTyped: typed,
+            submitUnconfirmedAt: typed.typedAt,
+            submitFailedMessage: failed,
+          });
+          const write = failure === "queue" ? writeSessionMock : writeInterfaceConsentMock;
+          write.mockImplementationOnce(() => {
+            throw new Error("fixture storage error");
+          });
+          const answer = {
+            kind: "consent_decision",
+            challenge: consent.challenge,
+            decision: "approved",
+          } as const;
+
+          await expect(f.service.answerRequest("api-1", answer)).rejects.toThrow(
+            "fixture storage error",
+          );
+
+          expect(readInterfaceConsentMock()).toEqual(consent);
+          expect(f.current().queuedMessages?.messages).toEqual(
+            failure === "queue" ? before.queuedMessages?.messages : f.messages,
+          );
+          expect(f.current().taskStatus).toEqual(before.taskStatus);
+          expect(send).not.toHaveBeenCalled();
+
+          await f.service.answerRequest("api-1", answer);
+          expect(f.current().queuedMessages?.messages).toEqual(f.messages);
+          expect(f.current().queuedMessages?.todoResumeWakes).toBeUndefined();
+          expect(f.current().queuedMessageTyped).toEqual(typed);
+          expect(f.current().submitUnconfirmedAt).toBe(typed.typedAt);
+          expect(f.current().submitFailedMessage).toEqual(failed);
+          expect(readInterfaceConsentMock()).toMatchObject({ decision: "approved" });
+          expect(send).toHaveBeenCalledOnce();
+        } finally {
+          f.service.dispose();
+        }
+      },
+    );
 
     it.each(["expired consent", "declared question"] as const)(
       "drains an ordinary queued message with %s",

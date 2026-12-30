@@ -11,7 +11,7 @@ Session-state subscriptions accept `completed` for retained task completion; lif
 `mcp.port` (instance-only, `1..65535`, loopback, default first port from `4311` distinct from daemon/UI): `v2/src/config.ts`, `v2/src/ports.ts`; [MCP](mcp.md).
 `SPUR_MCP_TUNNEL_PROFILE`, `CONTROL_PLANE_API_KEY`, `SPUR_MCP_TUNNEL_ENV_FILE`: `v2/src/mcp-tunnel.ts`; [tunnel setup](mcp.md#connect-openai-products).
 Reviewer App JSON `repositories`, `receiptRoot`, `code|browser.{appId,keyPath}`: caller-owned `--app-config` file; `v2/src/review-app.ts`.
-`SPUR_REVIEW_APP_CONFIG`: daemon-side reviewer App JSON; `repositories` allowlist required for interface requests/answers; full App config required for publication — `v2/src/review-interface-consent.ts`.
+`SPUR_REVIEW_APP_CONFIG`: daemon-side reviewer App JSON; `repositories` allowlist required for interface requests/answers; full App config required for publication and for [lane BLOCKED wakes](#events) — `v2/src/review-interface-consent.ts`, `v2/src/review-app.ts`.
 Admission variables `SPUR_CODE_REVIEW_ACTOR`, `SPUR_BROWSER_REVIEW_ACTOR`: distinct bot actor IDs; `.github/workflows/ci-ready-admission.yml`.
 
 ## Config registry
@@ -186,9 +186,12 @@ The same pass also runs a detect-only step over one shared process-table snapsho
 
 ## Automatic reminders
 
-Claude server-error continuation: 3 attempts, 30+ minutes apart. ToDo nudges: 3 attempts for unchanged open work/blockers/empty ledger — see [todo](commands.md#todo-snapshot). Pending automatic GitHub/Jira sends: 8 attempts per unchanged item. `ci_failed` pings once per head commit and failing check name, a re-run of the same check on that commit does not ping again, a new head commit does; no reminder loop. `merge_conflict` pings at most once per head+base pair. `out_of_date` pings once per head commit while the PR is behind its base without a conflict; a base move alone does not re-ping. Failing CI, a conflict, or an out-of-date branch present at a PR's first observation pings once; legacy/unclaimed persisted snapshots do not replay it. Explicit owner-return recheck: `v2/src/event-sources/github.ts`.
+Waiting automation: ToDo and pane snapshot reminders share 3 attempts per task revision, 60 s or more apart. Reserve 1 attempt for a status clarification. When no reminder remains eligible and Waiting lacks an outcome, log `session.todo.nudge_exhausted` and notify the desktop once, except during external-only holds — `v2/src/session-service.ts`.
+Claude server-error continuation: 3 attempts, 30+ minutes apart. Pending automatic GitHub/Jira sends: 8 attempts per unchanged item. `ci_failed` pings once per head commit and failing check name, a re-run of the same check on that commit does not ping again, a new head commit does; no reminder loop. `merge_conflict` pings at most once per head+base pair. `out_of_date` pings once per head commit while the PR is behind its base without a conflict; a base move alone does not re-ping. Failing CI, a conflict, or an out-of-date branch present at a PR's first observation pings once; legacy/unclaimed persisted snapshots do not replay it. Explicit owner-return recheck: `v2/src/event-sources/github.ts`.
 
 Snapshot requests: [snapshots](snapshots.md).
+
+`session.todo.resume_wake_failed`: wake failed after a human resumed a held ToDo item; the item stays open. `v2/src/session-service.ts`.
 
 A closeout owner whose `allowedTriggers` drops a send trigger gets one notice per trigger: `trigger.send.blocked_notice` event, Telegram if its topic exists — `v2/src/triggers.ts`, `v2/src/session-service.ts`.
 
@@ -206,7 +209,7 @@ Event names by source:
 
 - `cron`: `cron:tick`.
 - `github`: `github:changes_requested`, `ci_failed`, `comment`, `merge_conflict`, `out_of_date`, `review_requested`, `ready_for_review`, `approved`, `merged`, `closed`, `work_item.new` (with `query`). PR URLs seed the native `session.pr` binding; other review URLs go to `slots.links`. `work_item.new` spawn-prompt template: `{{url}} {{number}} {{title}} {{repo}} {{externalId}}`.
-- `github:comment`: skips PR issue comments authored by a GitHub App or Actions bot.
+- `github:comment`: skips PR issue comments authored by a GitHub App or Actions bot, except a review lane BLOCKED state comment for the current head posted by that lane's `SPUR_REVIEW_APP_CONFIG` App (github.com, repo in `repositories`), delivered as `lane-verdict:<id>` to one head-branch session: the [PR alert owner](#pr-alert-ownership), else the workspace founder or its handoff successor, while its workspace stays bound to that PR; rechecked at delivery, where a lost recipient drops only the verdict (`trigger.send.dropped` reason `lane_verdict_owner_changed`; a recipient lost during delivery and back retries the verdict on its own attempt budget, other items uncharged; budget spent drops the verdict alone with reason `lane_verdict_retry_exhausted`); lane App unavailable: that lane ignored, retried after 10 min, logs `source.review_lanes.unavailable` once per failure streak — `v2/src/review-providers/github.ts`, `v2/src/pr-alert-owner.ts`.
 - `github:out_of_date`: session-owned open PR, `mergeStateStatus` `BEHIND`, mergeability known; `merge_conflict` wins — `v2/src/review-providers/github.ts`.
 - `github:approved`: per-login signals; initial lifecycle suppression — `v2/src/review-providers/github.ts`, `v2/src/event-sources/github.ts`.
 - `github-ci`: `github-ci:run.completed`.

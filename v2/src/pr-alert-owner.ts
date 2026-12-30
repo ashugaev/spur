@@ -1,4 +1,5 @@
-import { githubFeedbackIdentity } from "./review-providers/github.js";
+import { readSession } from "./metadata.js";
+import { githubFeedbackIdentity, isLaneVerdictKey } from "./review-providers/github.js";
 import { workspaceIdOf } from "./session-desk.js";
 import { readPrAlertOwnership, resolveWorkspaceState } from "./workspace-store.js";
 import type { PersistedSendBatch, ProjectConfig, ReviewEventData, SessionRecord } from "./types.js";
@@ -53,6 +54,15 @@ export function allowsPrAlertIdentity(
   const owner = readPrAlertOwnership(dataDir, workspaceIdOf(session));
   if (owner.state === "unclaimed") return true;
   if (owner.state !== "owned" || owner.sessionId !== session.id) return false;
+  return isCurrentPr(dataDir, session, identity);
+}
+
+// The session's current workspace PR binding is the PR the signal is about.
+function isCurrentPr(
+  dataDir: string,
+  session: SessionRecord,
+  identity: Pick<ReviewEventData, "prUrl" | "prNumber" | "repo">,
+): boolean {
   if (!identity.prUrl) return false;
   const { pr } = resolveWorkspaceState(dataDir, session);
   if (!pr || pr.number !== identity.prNumber) return false;
@@ -68,12 +78,56 @@ export function allowsPrAlertIdentity(
   }
 }
 
+// The workspace founder, or a session handed off from it, directly or along a handoff chain.
+function isWorkspaceFounderLine(dataDir: string, session: SessionRecord): boolean {
+  const workspaceId = workspaceIdOf(session);
+  const visited = new Set<string>();
+  let current: SessionRecord | null = session;
+  while (current && !visited.has(current.id)) {
+    if (current.id === workspaceId) return true;
+    if (!current.handoffSourceId || workspaceIdOf(current) !== workspaceId) return false;
+    visited.add(current.id);
+    try {
+      current = readSession(dataDir, current.handoffSourceId);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+/** Review lane BLOCKED verdict recipient: the claimed PR alert owner, else the workspace founder line. */
+export function allowsLaneVerdict(
+  dataDir: string,
+  session: SessionRecord,
+  identity: Pick<ReviewEventData, "prUrl" | "prNumber" | "repo">,
+): boolean {
+  return readPrAlertOwnership(dataDir, workspaceIdOf(session)).state === "unclaimed"
+    ? isWorkspaceFounderLine(dataDir, session) && isCurrentPr(dataDir, session, identity)
+    : allowsPrAlertIdentity(dataDir, session, identity);
+}
+
+function hasLaneVerdict(batch: PersistedSendBatch): boolean {
+  return (
+    batch.kind === "review" &&
+    batch.providerId === "github" &&
+    batch.signals.some((signal) => isLaneVerdictKey(signal.key))
+  );
+}
+
+/** Batches whose recipient is re-checked at delivery: PR alerts and lane verdicts. */
+export function isOwnerGatedBatch(eventName: string, batch: PersistedSendBatch): boolean {
+  return isPrAlertEvent(eventName) || hasLaneVerdict(batch);
+}
+
 export function allowsPrAlertBatch(
   dataDir: string,
   session: SessionRecord,
   batch: PersistedSendBatch,
 ): boolean {
   if (batch.kind === "review" && batch.providerId === "github")
-    return allowsPrAlertIdentity(dataDir, session, batch);
+    return hasLaneVerdict(batch)
+      ? allowsLaneVerdict(dataDir, session, batch)
+      : allowsPrAlertIdentity(dataDir, session, batch);
   return readPrAlertOwnership(dataDir, workspaceIdOf(session)).state === "unclaimed";
 }
