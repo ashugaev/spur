@@ -132,14 +132,14 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-async function retentionFixture() {
+async function retentionFixture(markedTaskData = true) {
   const f = fixture();
   const tasks = new TaskService({ getDataDir: () => f.dataDir, hasProject: () => true });
   const task = (await tasks.create({ project: "test", title: "Retain" })).task;
   await tasks.changeStatus("test", task.id, { expectedRevision: 1, status: "done" });
   const marked = f.legacy("test-retained", {
     taskId: task.id,
-    taskDataVersion: 1,
+    ...(markedTaskData ? { taskDataVersion: 1 as const } : {}),
     status: "completed",
   });
   const ahead = runTaskTransaction(taskStore, f.dataDir, (tx) => {
@@ -216,6 +216,69 @@ describe("task-owned session data", { timeout: 120_000 }, () => {
       skipped: [],
     });
     expect(existsSync(f.path)).toBe(false);
+  });
+
+  it("cleans an archived legacy desk with a matching canonical binding", async () => {
+    const f = await retentionFixture(false);
+    expect(archiveSessions(f.dataDir, [f.marked]).archivedIds).toEqual([f.marked.id]);
+    const archived = readArchivedSession(f.dataDir, f.marked.id);
+    expect(archived?.taskId).toBe(f.task.id);
+    expect(archived?.taskDataVersion).toBeUndefined();
+
+    const preview = await f.preview();
+    expect(preview.candidates).toEqual([{ deskId: f.marked.id, artifactId: f.id, bytes: 7 }]);
+    expect(await f.service.cleanupTaskArtifacts("test", f.task.id, preview.token)).toMatchObject({
+      removedBytes: 7,
+      skipped: [],
+    });
+    expect(existsSync(f.path)).toBe(false);
+  });
+
+  it.each([false, true])(
+    "keeps history when a legacy peer names a different task (archived=%s)",
+    async (archived) => {
+      const f = await retentionFixture();
+      const conflicting = f.legacy("test-conflicting", {
+        workspaceId: f.marked.id,
+        status: "completed",
+        taskId: "2",
+      });
+      writeSession(f.dataDir, conflicting);
+      if (archived) {
+        expect(archiveSessions(f.dataDir, [conflicting]).archivedIds).toEqual([conflicting.id]);
+      }
+      const preview = await f.preview();
+      expect(preview).toMatchObject({ candidates: [], skipped: [{ deskId: f.marked.id }] });
+      await f.retention.sweep(Date.now() + TASK_RETENTION_DAY_MS);
+      expect(existsSync(f.path)).toBe(true);
+    },
+  );
+
+  it("keeps history when a task-data member has no recorded task ID", async () => {
+    const f = await retentionFixture();
+    const incomplete = f.legacy("test-incomplete", {
+      workspaceId: f.marked.id,
+      status: "completed",
+      taskDataVersion: 1,
+    });
+    writeSession(f.dataDir, incomplete);
+    expect(await f.preview()).toMatchObject({
+      candidates: [],
+      skipped: [{ deskId: f.marked.id }],
+    });
+    expect(existsSync(f.path)).toBe(true);
+  });
+
+  it("keeps history when no legacy member records the canonical task", async () => {
+    const f = await retentionFixture(false);
+    const unrecorded = { ...f.marked };
+    delete unrecorded.taskId;
+    writeSession(f.dataDir, unrecorded);
+    expect(await f.preview()).toMatchObject({
+      candidates: [],
+      skipped: [{ deskId: f.marked.id }],
+    });
+    expect(existsSync(f.path)).toBe(true);
   });
 
   it("rechecks archive state after a held runtime probe before removing bytes", async () => {

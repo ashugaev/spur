@@ -123,7 +123,7 @@ it("does not accept an old token after a same-id replacement", async () => {
   expect(readFileSync(file, "utf8")).toBe("new bytes");
 });
 
-it("caps the preview and leaves a desk with a truncated listing untouched", async () => {
+it("caps the preview without treating a truncated nested artifact walk as a truncated root", async () => {
   const f = await fixture();
   await f.bind("desk-a");
   await f.bind("desk-b");
@@ -133,20 +133,40 @@ it("caps the preview and leaves a desk with a truncated listing untouched", asyn
   for (let index = 0; index <= artifactFiles.MAX_NESTED_ARTIFACT_ROWS; index++) {
     writeFileSync(join(nested, `file-${index}.txt`), "");
   }
-  const truncatedFile = f.artifact("desk-a");
+  const rootHistory = f.artifact("desk-a");
+  const nestedHistory = f.artifact("desk-a", `nested/${history}`);
+  expect(artifactFiles.listSessionArtifacts(f.dataDir, "desk-a").truncated).toBe(true);
   for (let index = 0; index < 101; index++) {
     f.artifact("desk-b", history.replace("session", `session-${String(index).padStart(3, "0")}`));
   }
   const plan = await f.preview();
   expect(plan.more).toBe(true);
   expect(plan.candidates).toHaveLength(100);
-  expect(plan.skipped).toEqual([{ deskId: "desk-a", reason: "Artifact listing was truncated" }]);
+  expect(plan.candidates[0]).toMatchObject({ deskId: "desk-a", artifactId: history });
+  expect(plan.skipped).toEqual([]);
   expect(await f.retention.cleanup(target, plan.token)).toMatchObject({
     removedBytes: 300,
     more: true,
   });
-  expect((await f.preview()).candidates).toHaveLength(1);
-  expect(existsSync(truncatedFile)).toBe(true);
+  expect((await f.preview()).candidates).toHaveLength(2);
+  expect(existsSync(rootHistory)).toBe(false);
+  expect(existsSync(nestedHistory)).toBe(true);
+});
+
+it("fails closed when the top-level inventory exceeds its budget", async () => {
+  const f = await fixture(1);
+  await f.bind("desk-a");
+  const root = ensureSessionArtifactsDir(f.dataDir, "desk-a");
+  const historyFile = f.artifact("desk-a");
+  for (let index = 0; index < artifactFiles.MAX_TASK_CLEANUP_ROOT_ENTRIES; index++) {
+    writeFileSync(join(root, `file-${index}.txt`), "");
+  }
+  const plan = await f.preview();
+  const skipped = [{ deskId: "desk-a", reason: "Artifact listing was truncated" }];
+  expect(plan).toMatchObject({ candidates: [], skipped });
+  expect(await f.retention.cleanup(target, plan.token)).toMatchObject({ removed: [], skipped });
+  await f.retention.sweep(NOW);
+  expect(existsSync(historyFile)).toBe(true);
 });
 
 it("reports partial file errors and continues with a new preview", async () => {

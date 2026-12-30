@@ -6,7 +6,7 @@ import { isEvictableArtifact } from "./artifact-retention.js";
 import {
   deleteSessionArtifactById,
   isPlainDeskArtifactRoot,
-  listSessionArtifacts,
+  listTaskCleanupRootArtifacts,
   readSessionArtifact,
   sessionArtifactsDir,
 } from "./session-artifacts.js";
@@ -150,16 +150,11 @@ function selectFiles(
 ): DeskResult<Candidate[]> {
   if (!isPlainDeskArtifactRoot(dataDir, deskId))
     return { reason: "Missing or unsafe artifact root" };
-  const { artifacts, truncated } = listSessionArtifacts(dataDir, deskId);
+  const { artifacts, truncated } = listTaskCleanupRootArtifacts(dataDir, deskId);
   if (truncated) return { reason: "Artifact listing was truncated" };
   const selected: Candidate[] = [];
   for (const artifact of artifacts.sort((a, b) => a.id.localeCompare(b.id))) {
-    if (
-      !isEvictableArtifact(artifact) ||
-      artifact.id.includes("/") ||
-      !artifact.id.endsWith(".jsonl") ||
-      startupIds.has(artifact.id)
-    ) {
+    if (!isEvictableArtifact(artifact) || startupIds.has(artifact.id)) {
       continue;
     }
     const file = historyFileStats(dataDir, deskId, artifact.id);

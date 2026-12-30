@@ -33,6 +33,7 @@ export const SESSION_WORK_DIR = ".spur-work";
 export const MAX_NESTED_ARTIFACT_WALK_ENTRIES = 2000;
 // Emitted SessionArtifact objects at depth >= 2. Depth-1 rows never consume this.
 export const MAX_NESTED_ARTIFACT_ROWS = 200;
+export const MAX_TASK_CLEANUP_ROOT_ENTRIES = 2000;
 
 const MIME_BY_EXT: Record<string, string> = {
   ".gif": "image/gif",
@@ -58,6 +59,8 @@ const MIME_BY_EXT: Record<string, string> = {
 export interface SessionArtifactFile extends SessionArtifact {
   path: string;
 }
+
+export type ArtifactProvenance = Pick<SessionArtifact, "id" | "origin" | "addedByUser">;
 
 interface ArtifactMetadataRecord {
   origin?: SessionArtifactOrigin;
@@ -227,6 +230,36 @@ export function isPlainDeskArtifactRoot(dataDir: string, deskId: string): boolea
   }
   const metadata = lstatSync(join(dir, ARTIFACT_METADATA_FILE), { throwIfNoEntry: false });
   return !metadata || (metadata.isFile() && metadata.nlink === 1);
+}
+
+/** Bounded root-only inventory for cleanup of captured history. */
+export function listTaskCleanupRootArtifacts(
+  dataDir: string,
+  deskId: string,
+): { artifacts: ArtifactProvenance[]; truncated: boolean } {
+  const path = sessionArtifactsDir(dataDir, deskId);
+  const root = opendirSync(path);
+  const ids: string[] = [];
+  try {
+    let count = 0;
+    for (let entry = root.readSync(); entry; entry = root.readSync()) {
+      if (count === MAX_TASK_CLEANUP_ROOT_ENTRIES) return { artifacts: [], truncated: true };
+      count++;
+      const id = entry.name;
+      if (id.endsWith(".jsonl") && parseArtifactRelativePath(id) === id) ids.push(id);
+    }
+  } finally {
+    root.closeSync();
+  }
+  const metadata = readArtifactMetadata(path);
+  return {
+    artifacts: ids.map((id) => ({
+      id,
+      origin: artifactOrigin(metadata, id),
+      addedByUser: artifactAddedByUser(metadata, id),
+    })),
+    truncated: false,
+  };
 }
 
 export function ensureSessionArtifactsDir(dataDir: string, sessionId: string): string {

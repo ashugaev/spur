@@ -17340,9 +17340,19 @@ export class SessionService {
     ];
     const readEvidence = () => {
       const members = readMembers();
-      if (members.some((member) => member.project !== desk.project)) return null;
-      const owners = members.map(taskDataOwner).filter((owner) => owner !== null);
-      if (!owners.length || owners.some((owner) => owner.taskId !== desk.taskId)) return null;
+      // The store transaction proves the canonical binding. Even an unmarked
+      // member can veto it with a conflicting recorded task or project.
+      if (
+        !members.some((member) => member.taskId === desk.taskId) ||
+        members.some(
+          (member) =>
+            member.project !== desk.project ||
+            (member.taskId !== undefined && member.taskId !== desk.taskId) ||
+            (member.taskDataVersion === TASK_DATA_VERSION && member.taskId === undefined),
+        )
+      ) {
+        return null;
+      }
       const ids = new Set([desk.deskId, ...members.map((member) => member.id)]);
       if (
         members.some(
@@ -17372,6 +17382,8 @@ export class SessionService {
           .map((member) =>
             JSON.stringify([
               member.id,
+              member.taskId,
+              member.taskDataVersion,
               member.status,
               member.updatedAt,
               member.tmuxSession,
