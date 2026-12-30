@@ -2077,6 +2077,12 @@ export interface SourceReplyResponse {
   images?: number;
 }
 
+export interface SourceSettleResponse {
+  ok: true;
+  sessionId: string;
+  settled: boolean;
+}
+
 export interface SourcePollEnableResponse {
   ok: true;
   sessionId: string;

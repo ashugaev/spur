@@ -299,6 +299,21 @@ describe("spur help", () => {
     expect(help).toContain("defaults to SPUR_SESSION");
   });
 
+  it("documents source settle", () => {
+    const program = buildProgram();
+    const source = program.commands.find((command) => command.name() === "source");
+    const settle = source?.commands.find((command) => command.name() === "settle");
+
+    if (!settle) {
+      throw new Error("Expected source settle command to be registered");
+    }
+
+    const help = settle.helpInformation();
+    expect(help).toContain("--session <id>");
+    expect(help).not.toContain("SPUR_SESSION");
+    expect(help).toContain("Human only");
+  });
+
   it("documents exact session-memory commands without aliases", () => {
     const program = buildProgram();
     const sessionMemory = program.commands.find((command) => command.name() === "session-memory");
