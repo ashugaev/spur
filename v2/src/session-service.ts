@@ -19961,20 +19961,17 @@ export class SessionService {
     } else {
       this.resetSpawnAttemptArtifacts(prepared.sessionId);
     }
-    if (
-      prepared.worktree &&
-      workspacePath &&
-      !prepared.reuseWorkspacePath &&
-      !this.hasActiveWorktreePathPeers(
-        { id: prepared.sessionId, worktreePath: workspacePath },
-        { canonical: true },
-      ) &&
-      (await this.removeUnpeeredWorktree(prepared.project.path, {
-        id: prepared.sessionId,
-        worktreePath: workspacePath,
-      }))
-    ) {
-      this.unregisterWorktreeConfig(workspacePath);
+    if (prepared.worktree && workspacePath && !prepared.reuseWorkspacePath) {
+      const peer = { id: prepared.sessionId, worktreePath: workspacePath };
+      if (
+        !this.hasActiveWorktreePathPeers(peer, { canonical: true }) &&
+        (await this.removeUnpeeredWorktree(prepared.project.path, peer))
+      ) {
+        this.unregisterWorktreeConfig(workspacePath);
+      } else {
+        // A joiner kept the checkout: the next attempt reuses it instead of adding it again.
+        prepared.reuseWorkspacePath = workspacePath;
+      }
     }
   }
 

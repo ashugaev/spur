@@ -1,6 +1,8 @@
 // First import: registers the harness's vi.mock()s before any src module loads.
 import {
+  captureAgentProcessesForLaunchMock,
   createSessionStore,
+  lookupTmuxPanePidMock,
   createTmuxSessionMock,
   createWorktreeMock,
   disposeSessionServiceHarness,
@@ -634,6 +636,41 @@ describe("home spawn in flight", () => {
     expect(removeWorktreeMock).toHaveBeenCalledTimes(1);
     expect(sessions.get("api-1")?.status).toBe("errored");
     expect(worktreeRows().length).toBeLessThanOrEqual(1);
+    service.dispose();
+  });
+
+  it("retries a background home spawn on the checkout a joiner kept", async () => {
+    const { sessions, service, spawn } = await setup();
+    tmuxSessionExistsMock.mockResolvedValue(false);
+    lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: null });
+    captureAgentProcessesForLaunchMock.mockResolvedValue({
+      status: "ok",
+      processes: [],
+      complete: true,
+    });
+    const homePath = join(worktreeRoot, "api-1");
+    createTmuxSessionMock
+      .mockImplementationOnce(async () => {
+        sessions.set(
+          "api-9",
+          runningSession({
+            id: "api-9",
+            worktreePath: homePath,
+            worktree: true,
+            restrictWrites: true,
+          }),
+        );
+        throw new Error("tmux boom");
+      })
+      .mockImplementationOnce(async () => {
+        tmuxSessionExistsMock.mockResolvedValue(true);
+      });
+    await spawn({}, "background");
+    await vi.waitFor(() => expect(createTmuxSessionMock).toHaveBeenCalledTimes(2), {
+      timeout: 15_000,
+    });
+    expect(createWorktreeMock).toHaveBeenCalledTimes(1);
+    expect(sessions.get("api-1")?.worktreePath).toBe(homePath);
     service.dispose();
   });
 

@@ -270,6 +270,50 @@ describe("session gc against a real git worktree", () => {
     expect(existsSync(fixture.worktreePath)).toBe(false);
   });
 
+  it("keeps the workspace lock through the direct-removal fallback", async () => {
+    const fixture = await createFixture();
+    // Not a registered worktree: `git worktree remove` fails and the fallback deletes it.
+    const plain = join(fixture.repoPath, "..", "plain-checkout");
+    await mkdir(plain, { recursive: true });
+    let calls = 0;
+    let fallbackEntered = (): void => {};
+    const entered = new Promise<void>((resolve) => (fallbackEntered = resolve));
+    let releaseFallback = (): void => {};
+    const held = new Promise<void>((resolve) => (releaseFallback = resolve));
+    const removal = removeWorktree(fixture.repoPath, plain, async () => {
+      calls += 1;
+      if (calls === 2) {
+        fallbackEntered();
+        await held;
+      }
+    });
+    await entered;
+
+    let binding: "waiting" | "ran" = "waiting";
+    let checkoutSeenByJoin: boolean | null = null;
+    const joined = withWorkspaceGitLock(fixture.repoPath, async () => {
+      binding = "ran";
+      checkoutSeenByJoin = workspaceExists(plain);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(binding).toBe("waiting");
+
+    releaseFallback();
+    await removal;
+    await joined;
+    expect(checkoutSeenByJoin).toBe(false);
+  });
+
+  it("refuses to delete when the workspace lock cannot be taken", async () => {
+    const fixture = await createFixture();
+    const notARepo = join(fixture.repoPath, "..", "not-a-repo");
+    await mkdir(notARepo, { recursive: true });
+    const checkout = join(notARepo, "checkout");
+    await mkdir(checkout, { recursive: true });
+    await expect(removeWorktree(notARepo, checkout)).rejects.toThrow();
+    expect(existsSync(checkout)).toBe(true);
+  });
+
   it("removes the worktree through git, prunes the repo, archives the record, and reports freed bytes", async () => {
     const fixture = await createFixture();
     const plan = planFor(fixture.config);
