@@ -3906,9 +3906,11 @@ export function createProgram(cliEntrypoint: string): Command {
 
       // Interactive branch confirmation: TTY, no --json, no explicit --branch
       // A model-generated branch would differ between retries of one idempotency key.
+      // --task spawns keep the task worktree's branch: a confirmed suggestion would be refused.
       const interactive =
         !options.json &&
         !branch &&
+        options.task === undefined &&
         idempotencyKey === undefined &&
         process.stdin.isTTY &&
         process.stdout.isTTY;
