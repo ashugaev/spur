@@ -11,6 +11,7 @@ import {
   probeWorkspaceMock,
   readArchivedSessionMock,
   readGitWorkspaceRootMock,
+  withWorkspaceGitLockMock,
   removeWorktreeMock,
   reserveNextSessionIdMock,
   resetSessionServiceHarness,
@@ -272,19 +273,47 @@ describe("explicit task spawn owns one worktree", () => {
     const { sessions, service, setTaskStatus, spawn } = await setup();
     await spawn();
     setTaskStatus("done");
-    let joinError: unknown;
-    removeWorktreeMock.mockImplementation(async (_repo: string, _path: string, guard) => {
-      await guard?.();
-      joinError = await spawn({ restrictWrites: true }).catch((error: unknown) => error);
-    });
+    const homePath = sessions.get("api-1")?.worktreePath ?? "";
+    // One in-test queue stands in for the workspace Git lock removal and the join bind share.
+    let tail: Promise<unknown> = Promise.resolve();
+    const gitLock = <T>(run: () => Promise<T>): Promise<T> => {
+      const next = tail.then(run);
+      tail = next.catch(() => undefined);
+      return next;
+    };
+    withWorkspaceGitLockMock.mockImplementation((_repo: string, run: () => Promise<unknown>) =>
+      gitLock(run),
+    );
+    let gitRemoveStarted = (): void => {};
+    const started = new Promise<void>((resolve) => (gitRemoveStarted = resolve));
+    let finishGitRemove = (): void => {};
+    const gate = new Promise<void>((resolve) => (finishGitRemove = resolve));
+    removeWorktreeMock.mockImplementation((_repo: string, path: string, guard) =>
+      gitLock(async () => {
+        await guard?.();
+        gitRemoveStarted();
+        await gate;
+        rmSync(path, { recursive: true });
+      }),
+    );
     tmuxSessionExistsMock.mockResolvedValue(false);
-    await service.complete("api-1");
-    expect(joinError).toEqual(conflictError());
-    expect([...sessions.keys()]).toEqual(["api-1"]);
+    const completing = service.complete("api-1");
+    await started;
 
-    // The mark is cleared once removal settles.
-    removeWorktreeMock.mockReset().mockResolvedValue(undefined);
-    await expect(spawn({ restrictWrites: true })).resolves.toMatchObject({ project: "api" });
+    let settled = false;
+    const join = spawn({ restrictWrites: true })
+      .catch((error: unknown) => error)
+      .finally(() => {
+        settled = true;
+      });
+    for (let i = 0; i < 200; i++) await Promise.resolve();
+    expect(settled).toBe(false);
+    expect(existsSync(homePath)).toBe(true);
+
+    finishGitRemove();
+    await completing;
+    expect(await join).toEqual(conflictError());
+    expect([...sessions.keys()]).toEqual(["api-1"]);
     service.dispose();
   });
 

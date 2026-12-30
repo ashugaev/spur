@@ -12,7 +12,7 @@ import {
   type SessionGcExecutorDeps,
 } from "../../src/session-gc.js";
 import { SessionTaskBinder } from "../../src/session-tasks.js";
-import { workspaceExists } from "../../src/workspace.js";
+import { removeWorktree, withWorkspaceGitLock, workspaceExists } from "../../src/workspace.js";
 import type { AppConfig, SessionRecord } from "../../src/types.js";
 import { createTempDir, execFileAsync } from "../helpers/common.js";
 
@@ -239,6 +239,35 @@ describe("session gc against a real git worktree", () => {
     expect(report.totals.worktreesRemoved).toBe(0);
     expect(existsSync(fixture.worktreePath)).toBe(true);
     expect(listSessions(fixture.config.dataDir)).toHaveLength(1);
+  });
+
+  it("holds the workspace lock a task join binds under until Git has removed the checkout", async () => {
+    const fixture = await createFixture();
+    let releaseGuard = (): void => {};
+    const guardHeld = new Promise<void>((resolve) => (releaseGuard = resolve));
+    let guardEntered = (): void => {};
+    const entered = new Promise<void>((resolve) => (guardEntered = resolve));
+    const removal = removeWorktree(fixture.repoPath, fixture.worktreePath, async () => {
+      guardEntered();
+      await guardHeld;
+    });
+    await entered;
+
+    // The join bind: takes the same lock, then rechecks the checkout.
+    let binding: "waiting" | "ran" = "waiting";
+    let checkoutSeenByJoin: boolean | null = null;
+    const join = withWorkspaceGitLock(fixture.repoPath, async () => {
+      binding = "ran";
+      checkoutSeenByJoin = workspaceExists(fixture.worktreePath);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(binding).toBe("waiting");
+
+    releaseGuard();
+    await removal;
+    await join;
+    expect(checkoutSeenByJoin).toBe(false);
+    expect(existsSync(fixture.worktreePath)).toBe(false);
   });
 
   it("removes the worktree through git, prunes the repo, archives the record, and reports freed bytes", async () => {

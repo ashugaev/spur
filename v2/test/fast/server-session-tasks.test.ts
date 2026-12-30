@@ -6,7 +6,7 @@ import { sessionFilePath, writeSession } from "../../src/metadata.js";
 import { startServer } from "../../src/server.js";
 import { SessionService } from "../../src/session-service.js";
 import type { SessionRecord } from "../../src/types.js";
-import { createTempDir, findFreePort } from "../helpers/common.js";
+import { createTempDir, execFileAsync, findFreePort } from "../helpers/common.js";
 
 const roots: string[] = [];
 const stops: (() => Promise<void>)[] = [];
@@ -249,6 +249,8 @@ it("H8 a second unrestricted task spawn is 409 task_writer_busy with the holder 
   const setup = await prepare();
   const home = join(setup.dataDir, "home-checkout");
   await mkdir(home, { recursive: true });
+  // A task join binds under the project's workspace Git lock, which needs a Git repository.
+  await execFileAsync("git", ["init", join(setup.dataDir, "..", "repo")]);
   const { call } = await boot(setup);
   const created = await call("POST", "/tasks", { project: "demo", title: "t" });
   const taskId =

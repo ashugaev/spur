@@ -225,7 +225,7 @@ async function resolveWorkspaceLockPath(repoPath: string): Promise<string> {
   return join(realpathSync(gitCommonDir), WORKSPACE_LOCK_FILE);
 }
 
-async function withWorkspaceGitLock<T>(repoPath: string, run: () => Promise<T>): Promise<T> {
+export async function withWorkspaceGitLock<T>(repoPath: string, run: () => Promise<T>): Promise<T> {
   const queueKey = realpathSync(repoPath);
   const previous = workspaceGitLockTails.get(queueKey) ?? Promise.resolve();
   let release: () => void = () => {};
