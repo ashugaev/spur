@@ -700,6 +700,7 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
           deps.config.maxReviewBatchTargets,
           deps.config.selfMarker,
           deps.config.ignoreChecks,
+          deps.config.reviewRequestLabel,
         );
       // The code below is synchronous, so this is its only abort point. An abandoned
       // poll must neither emit nor persist: a replacement generation may already hold a

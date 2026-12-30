@@ -77,7 +77,7 @@ const GITHUB_BOUND_PR_NODE_BUDGET =
   1 +
   GITHUB_CONNECTION_PAGE_SIZE +
   GITHUB_REVIEW_THREAD_COUNT * (1 + GITHUB_CONNECTION_PAGE_SIZE) +
-  GITHUB_CONNECTION_PAGE_SIZE * 3 +
+  GITHUB_CONNECTION_PAGE_SIZE * 4 +
   GITHUB_REVIEW_REQUEST_COUNT;
 const GITHUB_UNBOUND_PR_CANDIDATES = 5;
 const GITHUB_UNBOUND_TARGET_NODE_BUDGET =
@@ -551,6 +551,7 @@ const GITHUB_REVIEW_BATCH_PR_FIELDS = `id number title url headRefName headRefOi
   reviews(last:100){nodes{databaseId state body author{login}} pageInfo{hasPreviousPage startCursor}}
   latestOpinionatedReviews(last:100){nodes{databaseId state body author{login}} pageInfo{hasPreviousPage}}
   comments(last:100){nodes{databaseId body author{__typename login}} pageInfo{hasPreviousPage startCursor}}
+  labels(first:100){nodes{name}}
   reviewRequests(last:${GITHUB_REVIEW_REQUEST_COUNT}){nodes{requestedReviewer{... on User{login}}}}`;
 
 function reviewBatchTargetLimit(bound: boolean): number {
@@ -712,6 +713,17 @@ function requestedReviewerLoginsFromPrNode(value: Record<string, unknown>): Set<
     if (login) logins.add(login.toLowerCase());
   }
   return logins;
+}
+
+// PR label names, lowercased: GitHub label names are case-insensitive.
+function prLabelNamesFromNode(value: Record<string, unknown>): Set<string> {
+  const names = new Set<string>();
+  for (const raw of connectionNodes(value.labels)) {
+    if (!isRecord(raw)) continue;
+    const name = readString(raw.name);
+    if (name) names.add(name.toLowerCase());
+  }
+  return names;
 }
 
 function summaryAndNode(
@@ -1166,6 +1178,7 @@ function collectSignalsFromNode(
   viewerLogin: string | null,
   selfMarker?: string,
   ignoreChecks?: readonly string[],
+  reviewRequestLabel?: string,
 ): GitHubCollectedSignals {
   const ignored = readIgnoredGitHubFeedback(dataDir, projectId, sourceId, session.id, pr.number);
   const newlyIgnored: string[] = [];
@@ -1251,6 +1264,19 @@ function collectSignalsFromNode(
       key: "review_requested",
       kind: "review_requested",
       text: `Review requested from ${viewerLogin} on this PR.`,
+    });
+  }
+  // Separate key from the viewer request so neither cause rewrites the other's text.
+  if (
+    reviewRequestLabel !== undefined &&
+    !ownsPr &&
+    pr.state === "OPEN" &&
+    prLabelNamesFromNode(node).has(reviewRequestLabel.toLowerCase())
+  ) {
+    snapshot.set("review_label", {
+      key: "review_label",
+      kind: "review_requested",
+      text: `Review re-requested by label ${reviewRequestLabel}.`,
     });
   }
   if (
@@ -1944,6 +1970,7 @@ async function runReviewRepoBatch(
   staged: GitHubStagedState,
   selfMarker?: string,
   ignoreChecks?: readonly string[],
+  reviewRequestLabel?: string,
 ): Promise<Map<string, GitHubSignalBatchResult>> {
   const results = new Map<string, GitHubSignalBatchResult>();
   const slug = targets[0]?.slug;
@@ -2206,6 +2233,7 @@ async function runReviewRepoBatch(
             viewerLogin,
             selfMarker,
             ignoreChecks,
+            reviewRequestLabel,
           ),
         });
       } catch (error) {
@@ -2228,6 +2256,7 @@ export async function stageGitHubSignalsBatch(
   maxTargets?: number,
   selfMarker?: string,
   ignoreChecks?: readonly string[],
+  reviewRequestLabel?: string,
 ): Promise<GitHubStagedBatch> {
   const staged: GitHubStagedState = { pagination: null, ignoredFeedback: [] };
   const results = new Map<string, GitHubSignalBatchResult>();
@@ -2330,6 +2359,7 @@ export async function stageGitHubSignalsBatch(
             staged,
             selfMarker,
             ignoreChecks,
+            reviewRequestLabel,
           ),
         );
         if (admission.status === "blocked") {
