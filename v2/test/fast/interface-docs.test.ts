@@ -306,4 +306,35 @@ describe("published interface contracts", () => {
     expect(claudeSkill).toContain("$SPUR_TASK");
     expect(claudeSkill).toBe(agentSkill);
   });
+  it("documents task-owned session data", async () => {
+    const [commands, configuration, daemonApi, snapshots, agentSkill, claudeSkill] =
+      await Promise.all([
+        readRepoFile("docs/commands.md"),
+        readRepoFile("docs/configuration.md"),
+        readRepoFile("docs/daemon-api.md"),
+        readRepoFile("docs/snapshots.md"),
+        readRepoFile(".agents/skills/spur/SKILL.md"),
+        readRepoFile(".claude/skills/spur/SKILL.md"),
+      ]);
+    for (const route of [
+      "GET /tasks/:project/:taskId/snapshots",
+      "GET /tasks/:project/:taskId/todo",
+      "GET /tasks/:project/:taskId/journal",
+      "POST /tasks/:project/:taskId/journal",
+      "GET /tasks/:project/:taskId/knowledge",
+      "PUT /tasks/:project/:taskId/knowledge",
+      "GET /tasks/:project/:taskId/artifacts",
+      "GET /tasks/:project/:taskId/artifacts/:deskId/:path",
+    ])
+      expect(daemonApi).toContain(`\`${route}\``);
+    for (const text of ["taskDataVersion", 'source: "task"', "truncated"])
+      expect(daemonApi).toContain(text);
+    expect(commands).toContain("taskDataVersion: 1");
+    expect(snapshots).toContain("taskDataVersion: 1");
+    expect(configuration).toContain("task.todo.torn_tail_truncated");
+    expect(configuration).toContain("task.journal.append_failed");
+    expect(commands).toContain("spur task note");
+    expect(commands).toContain("knowledge set --file");
+    expect(agentSkill).toBe(claudeSkill);
+  });
 });

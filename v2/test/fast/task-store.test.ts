@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, it, onTestFinished } from "vitest";
 import {
+  appendSessionJournalEdge,
   migrateTaskDb,
   TaskStore,
   TaskStoreBusyError,
@@ -196,6 +197,13 @@ it("rejects a stale revision from a second TaskStore connection", async () => {
 
 const holdUpdate =
   "UPDATE tasks SET title = ?, revision = revision + 1 WHERE project_id = ? AND id = ? AND revision = ?";
+const departed = {
+  uuid: "09eaf509-c0f3-4678-8463-82e914936612",
+  project: "A",
+  taskId: "1",
+  event: { kind: "session_left", sessionId: "A-1", details: { status: "completed" } },
+  at: NOW,
+} as const;
 
 it("reports SQLITE_BUSY while a lock owner writes, then rejects a stale retry", async () => {
   const directory = await createTempDir("spur-task-store-");
@@ -220,7 +228,7 @@ const crashWriter = `
 import assert from "node:assert/strict";
 import { writeSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { TaskStore } from "./task-store.mts";
+import { appendSessionJournalEdge, TaskStore } from "./task-store.mts";
 
 const phase = process.argv[1];
 if (phase === "before") {
@@ -229,6 +237,9 @@ if (phase === "before") {
   writer.exec("PRAGMA synchronous = FULL; BEGIN IMMEDIATE");
   const write = writer.prepare(${JSON.stringify(holdUpdate)});
   assert.equal(write.run("Uncommitted", "A", "1", 1).changes, 1);
+} else if (phase === "journal") {
+  const writer = new TaskStore(".");
+  assert.equal(writer.transaction((tx) => appendSessionJournalEdge(tx, ${JSON.stringify(departed)})), 1);
 } else {
   assert.equal(phase, "after");
   const writer = new TaskStore(".");
@@ -242,7 +253,7 @@ writeSync(1, phase);
 process.kill(process.pid, "SIGKILL");
 `;
 
-function crash(directory: string, phase: "before" | "after"): void {
+function crash(directory: string, phase: "before" | "after" | "journal"): void {
   // Type stripping runs .mts files only: copy the store and its import-free leaf under that name.
   const store = readFileSync(new URL("../../src/task-store.ts", import.meta.url), "utf8");
   expect(store).toContain('"./task-id.js"');
@@ -267,6 +278,33 @@ function crash(directory: string, phase: "before" | "after"): void {
   expect(result.signal, result.stderr).toBe("SIGKILL");
   expect(result.stdout).toBe(phase);
 }
+
+it("deduplicates a journal edge after the projector dies after commit", async () => {
+  const directory = await createTempDir("spur-task-store-");
+  seedAndClose(directory);
+  crash(directory, "journal");
+  const store = openStore(directory);
+  store.transaction((tx) => {
+    expect(appendSessionJournalEdge(tx, departed)).toBe(1);
+    const reopened = {
+      uuid: "1fce629d-bddf-4bb7-8df6-fcc17a3a86c7",
+      project: "A",
+      taskId: "1",
+      event: {
+        kind: "session_joined",
+        sessionId: "A-1",
+        details: { workspaceId: "A-1", reason: "reopened" },
+      },
+      at: LATER,
+    } as const;
+    expect(appendSessionJournalEdge(tx, reopened)).toBe(2);
+    expect(appendSessionJournalEdge(tx, reopened)).toBe(2);
+    expect(tx.listJournal("A", "1", { after: 0, limit: 10 })).toEqual([
+      { seq: 1, at: NOW, ...departed.event },
+      { seq: 2, at: LATER, ...reopened.event },
+    ]);
+  });
+});
 
 it("keeps the previous row after the writer dies before commit", async () => {
   const directory = await createTempDir("spur-task-store-");
@@ -319,7 +357,7 @@ it("migrates a v0 file: rows get defaults, backlog status and the current user_v
 
   const raw = new DatabaseSync(join(directory, dbFile));
   onTestFinished(() => raw.close());
-  expect(userVersion(raw)).toBe(2);
+  expect(userVersion(raw)).toBe(3);
   const reopened = openStore(directory);
   expect(read(reopened, "A", "1")).toEqual(task);
 });
@@ -378,20 +416,22 @@ it("refuses a schema newer than this Spur", async () => {
   const directory = await createTempDir("spur-task-store-");
   seedAndClose(directory);
   const raw = new DatabaseSync(join(directory, dbFile));
-  raw.exec("PRAGMA user_version = 3");
+  raw.exec("PRAGMA user_version = 4");
   raw.close();
-  expect(() => new TaskStore(directory)).toThrow("Task store schema 3 is newer than this Spur");
+  expect(() => new TaskStore(directory)).toThrow("Task store schema 4 is newer than this Spur");
 });
 
-it("migrates a user_version 1 file to 2 with task_bindings keyed per project", async () => {
+it("migrates a user_version 1 file to 3 with task_bindings keyed per project", async () => {
   const directory = await createTempDir("spur-task-store-");
   seedAndClose(directory);
   const raw = new DatabaseSync(join(directory, dbFile));
   onTestFinished(() => raw.close());
-  raw.exec("DROP TABLE task_bindings; PRAGMA user_version = 1");
+  raw.exec(
+    "DROP TABLE task_journal; DROP INDEX task_bindings_task; DROP TABLE task_bindings; PRAGMA user_version = 1",
+  );
 
   const store = openStore(directory);
-  expect(userVersion(raw)).toBe(2);
+  expect(userVersion(raw)).toBe(3);
   const insert =
     "INSERT INTO task_bindings (project_id, binding_key, task_id, created_at) VALUES (?, ?, ?, ?)";
   store.transaction((tx) => {
@@ -404,7 +444,37 @@ it("migrates a user_version 1 file to 2 with task_bindings keyed per project", a
   expect(
     reopened.transaction((tx) => tx.db.prepare("SELECT COUNT(*) AS n FROM task_bindings").get()?.n),
   ).toBe(2);
-  expect(userVersion(raw)).toBe(2);
+  expect(userVersion(raw)).toBe(3);
+});
+
+it("migrates a user_version 2 file to 3 with an append-only task_journal and a task index", async () => {
+  const directory = await createTempDir("spur-task-store-");
+  seedAndClose(directory);
+  const raw = new DatabaseSync(join(directory, dbFile));
+  onTestFinished(() => raw.close());
+  raw.exec("DROP TABLE task_journal; DROP INDEX task_bindings_task; PRAGMA user_version = 2");
+
+  const store = openStore(directory);
+  expect(userVersion(raw)).toBe(3);
+  const insert =
+    "INSERT INTO task_journal (project_id, task_id, seq, at, kind, session_id, details) VALUES (?, ?, ?, ?, ?, ?, ?)";
+  store.transaction((tx) => {
+    tx.db.prepare(insert).run("A", "1", 1, NOW, "note", null, "{}");
+    expect(() => tx.db.prepare(insert).run("A", "1", 1, NOW, "note", null, "{}")).toThrow(
+      /UNIQUE|PRIMARY/,
+    );
+    expect(() => tx.db.prepare("UPDATE task_journal SET kind = 'x'").run()).toThrow(
+      "task_journal is append-only",
+    );
+    expect(() => tx.db.prepare("DELETE FROM task_journal").run()).toThrow(
+      "task_journal is append-only",
+    );
+    expect(tx.db.prepare("SELECT COUNT(*) AS n FROM task_journal").get()?.n).toBe(1);
+  });
+  expect(
+    raw.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'task_bindings_task'").get()
+      ?.n,
+  ).toBe(1);
 });
 
 it("lets a second migrator re-read user_version after the lock and skip", async () => {
@@ -434,7 +504,7 @@ it("lets a second migrator re-read user_version after the lock and skip", async 
   expect(userVersion(second)).toBe(0);
   expect(() => migrateTaskDb(racing)).not.toThrow();
   expect(interleaved).toBe(true);
-  expect(userVersion(second)).toBe(2);
+  expect(userVersion(second)).toBe(3);
   expect(second.prepare("SELECT COUNT(*) AS n FROM pragma_table_info('tasks')").get()?.n).toBe(14);
   expect(
     second.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'task_bindings'").get()?.n,

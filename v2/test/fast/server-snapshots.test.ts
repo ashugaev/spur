@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { mkdir, readdir, writeFile } from "node:fs/promises";
+import { mkdir, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { appendEventLog, readEventLog, resetEventLogCollapse } from "../../src/event-log.js";
@@ -8,6 +8,7 @@ import { archiveSessions, readSession, sessionFilePath, writeSession } from "../
 import { startServer, type StartedServer } from "../../src/server.js";
 import { SessionService } from "../../src/session-service.js";
 import type { SessionTransitions } from "../../src/session-transitions.js";
+import { snapshotDirAt } from "../../src/snapshots.js";
 import type { SessionRecord, WorkSnapshot } from "../../src/types.js";
 import { createTempDir, findFreePort } from "../helpers/common.js";
 
@@ -17,7 +18,10 @@ afterEach(async () => {
   await Promise.all(servers.splice(0).map((server) => server.stop()));
 });
 
-async function fixture(extraProjectYaml: string[] = []) {
+async function fixture(
+  extraProjectYaml: string[] = [],
+  taskData?: Pick<SessionRecord, "taskId" | "taskDataVersion">,
+) {
   resetEventLogCollapse();
   const root = await createTempDir("spur-server-snapshots-");
   const dataDir = join(root, "data");
@@ -57,6 +61,7 @@ async function fixture(extraProjectYaml: string[] = []) {
     createdAt: "2026-11-01T00:00:00.000Z",
     updatedAt: "2026-11-01T00:00:00.000Z",
     slots: { links: [{ label: "PR", url: "https://example.test/pr/1" }] },
+    ...taskData,
   };
   writeSession(dataDir, session);
   writeSession(dataDir, { ...session, id: "snap-other", tmuxSession: "snap-other" });
@@ -92,6 +97,26 @@ async function fixtureWithControlledJournal() {
 const agentHeaders = (id: string) => ({ "x-spur-origin": "cli", "x-spur-caller-session": id });
 
 describe("snapshot routes", () => {
+  it("omits interrupted marked snapshots from latest and limited lists", async () => {
+    const { dataDir, session, post, url } = await fixture([], { taskId: "1", taskDataVersion: 1 });
+    const snapshots = `${url}/${session.id}/snapshots`;
+    const headers = agentHeaders(session.id);
+    expect((await post(session.id, { content: "published" }, headers)).status).toBe(200);
+    expect((await post(session.id, { content: "interrupted", final: true }, headers)).status).toBe(
+      200,
+    );
+    await rm(join(snapshotDirAt(dataDir, session, "live"), "2.json"));
+
+    expect((await fetch(`${snapshots}/2`)).status).toBe(404);
+    expect(await fetch(`${snapshots}/latest`).then((r) => r.json())).toMatchObject({
+      version: 1,
+      content: "published",
+    });
+    expect(await fetch(`${snapshots}?order=desc&limit=1`).then((r) => r.json())).toMatchObject([
+      { version: 1 },
+    ]);
+  });
+
   it("fills metadata for a session-owned write", async () => {
     const { post, url } = await fixture();
     const response = await post(

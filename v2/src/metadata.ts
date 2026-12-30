@@ -5,6 +5,7 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -12,7 +13,7 @@ import {
 } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { authSessionSchema } from "./auth-proxy.js";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { isCursorDeliveryId } from "./agents/cursor-submit-ack.js";
 import { appendEventLog } from "./event-log.js";
@@ -52,6 +53,13 @@ import {
 } from "./types.js";
 import { normalizeSessionPrBinding, parseSessionPrBinding } from "./session-pr.js";
 import { normalizeWorkspaceReuse, workspaceIdOf } from "./session-desk.js";
+import { sessionJournalEdge, writeSessionWithJournalEdge } from "./session-journal-edges.js";
+import {
+  lstatPresent,
+  SESSION_RECORD_WRITE_WAIT_MS,
+  SessionRecordBusyError,
+  withSessionRecordLock,
+} from "./session-record-lock.js";
 import { aggregateTokenUsage } from "./token-usage.js";
 import { normalizePreflightTotals } from "./preflight-usage-store.js";
 import { parseArtifactRelativePath } from "./session-artifacts.js";
@@ -631,9 +639,15 @@ function pruneInvalidSessionLogEntries(rootDir: string, visited: Set<string>): v
   }
 }
 
-function tryReadSessionFile(dataDir: string, path: string): SessionRecord | null {
+function tryReadSessionFile(
+  dataDir: string,
+  path: string,
+  rewriteLegacy = true,
+): SessionRecord | null {
   try {
-    const record = readSessionFileCached(path);
+    const record = rewriteLegacy
+      ? readSessionFileCached(dataDir, path)
+      : normalizeSessionRecord(readRawSessionFile(path));
     loggedInvalidSessionFiles.delete(path);
     return record;
   } catch (error) {
@@ -648,7 +662,7 @@ function tryReadSessionFile(dataDir: string, path: string): SessionRecord | null
   }
 }
 
-function readSessionFile(path: string): SessionRecord {
+function readRawSessionFile(path: string): SessionRecord {
   let text: string;
   try {
     text = readFileSync(path, "utf-8");
@@ -670,11 +684,26 @@ function readSessionFile(path: string): SessionRecord {
   if (!isSessionRecord(rawSession)) {
     throw new InvalidSessionMetadataError(`Invalid session metadata shape at ${path}`);
   }
-  const normalizedSession = normalizeSessionRecord(rawSession);
-  if ((!rawSession.pr && normalizedSession.pr) || hasLegacyPrSlotAlias(rawSession)) {
-    writeJsonFile(path, normalizedSession);
-  }
-  return normalizedSession;
+  return rawSession;
+}
+
+function needsLegacyPrRewrite(raw: SessionRecord, normalized: SessionRecord): boolean {
+  return (!raw.pr && Boolean(normalized.pr)) || hasLegacyPrSlotAlias(raw);
+}
+
+function readSessionFile(dataDir: string, path: string): SessionRecord {
+  const raw = readRawSessionFile(path);
+  const normalized = normalizeSessionRecord(raw);
+  if (!needsLegacyPrRewrite(raw, normalized)) return normalized;
+
+  // Derive the lock from the actual live/archive path, not possibly stale JSON.
+  const key = { project: basename(dirname(path)), id: basename(path, ".json") };
+  return withSessionRecordLock(dataDir, key, SESSION_RECORD_WRITE_WAIT_MS, () => {
+    const current = readRawSessionFile(path);
+    const fresh = normalizeSessionRecord(current);
+    if (needsLegacyPrRewrite(current, fresh)) writeJsonFile(path, fresh);
+    return fresh;
+  });
 }
 
 // Uncached, listSessions() and readSession() re-parse session files on every
@@ -730,12 +759,12 @@ function sameFingerprint(a: FileFingerprint, b: FileFingerprint): boolean {
   return a.ino === b.ino && a.mtimeMs === b.mtimeMs && a.size === b.size;
 }
 
-function readSessionFileCached(path: string): SessionRecord {
+function readSessionFileCached(dataDir: string, path: string): SessionRecord {
   // File vanished (or was never there) between readdir and this stat. Fall
   // through to the raw read so the caller sees today's exact error.
   const preStat = statFingerprint(path);
   if (!preStat) {
-    return readSessionFile(path);
+    return readSessionFile(dataDir, path);
   }
 
   const cached = sessionFileCache.get(path);
@@ -743,7 +772,7 @@ function readSessionFileCached(path: string): SessionRecord {
     return cached.record;
   }
 
-  const record = readSessionFile(path);
+  const record = readSessionFile(dataDir, path);
 
   // Cache keyed on the PRE-read fingerprint. writeJsonFile (the only writer
   // of session JSON) always writes to a tmp path and renameSync's it into
@@ -2195,6 +2224,7 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     ...(typeof normalizedSession.taskId === "string" && normalizedSession.taskId !== ""
       ? { taskId: normalizedSession.taskId }
       : {}),
+    ...(normalizedSession.taskDataVersion === 1 ? { taskDataVersion: 1 } : {}),
     ...(normalizedSession.startupAttachmentIds
       ? { startupAttachmentIds: normalizedSession.startupAttachmentIds }
       : {}),
@@ -2354,7 +2384,7 @@ function normalizeServiceInstanceRecord(service: ServiceInstanceRecord): Service
   };
 }
 
-type SessionWriteObserver = (session: SessionRecord) => void;
+type SessionWriteObserver = (session: SessionRecord, journalEdge?: true) => void;
 const sessionWriteObservers = new Map<string, Set<SessionWriteObserver>>();
 
 export function observeSessionWrites(dataDir: string, observer: SessionWriteObserver): () => void {
@@ -2372,8 +2402,41 @@ export function writeSession(dataDir: string, session: SessionRecord): void {
   const path = sessionFilePath(dataDir, session.project, session.id);
   const observers = sessionWriteObservers.get(resolve(dataDir));
   const normalized = normalizeSessionRecord(session);
-  writeJsonFile(path, normalized);
-  for (const observer of observers ?? []) observer(normalized);
+  const queuedEdge = withSessionRecordLock(
+    dataDir,
+    normalized,
+    SESSION_RECORD_WRITE_WAIT_MS,
+    () => {
+      let previous: SessionRecord | null = null;
+      const live = lstatPresent(path);
+      if (live) {
+        if (!live.isFile() || live.nlink !== 1) {
+          throw new Error(`Invalid live session record: ${normalized.id}`);
+        }
+        try {
+          previous = readRawSessionFile(path);
+        } catch (error) {
+          if (!(error instanceof InvalidSessionMetadataError)) throw error;
+        }
+      } else {
+        const archived = archivedSessionFilePath(dataDir, normalized.project, normalized.id);
+        if (lstatPresent(archived))
+          throw new Error(`Session record has been archived: ${normalized.id}`);
+      }
+      const edge = sessionJournalEdge(previous, normalized);
+      if (edge && normalized.taskId) {
+        const canonical = sessionFilePath(realpathSync(dataDir), normalized.project, normalized.id);
+        writeSessionWithJournalEdge(canonical, { ...normalized, taskId: normalized.taskId }, edge);
+        return true;
+      }
+      writeJsonFile(path, normalized);
+      return false;
+    },
+  );
+  for (const observer of observers ?? []) {
+    if (queuedEdge) observer(normalized, true);
+    else observer(normalized);
+  }
   writeSessionIndexEntry(dataDir, session.id, path);
 }
 
@@ -2458,6 +2521,14 @@ function listSessionDirJsonNames(dir: string): readonly string[] {
 }
 
 export function listSessions(dataDir: string, projects: readonly string[] = []): SessionRecord[] {
+  return collectSessions(dataDir, projects, (path) => tryReadSessionFile(dataDir, path));
+}
+
+function collectSessions(
+  dataDir: string,
+  projects: readonly string[],
+  read: (path: string) => SessionRecord | null,
+): SessionRecord[] {
   const rootDir = join(dataDir, "sessions");
   if (!existsSync(rootDir)) {
     pruneStaleSessionFileCacheEntries(rootDir, new Set());
@@ -2476,7 +2547,7 @@ export function listSessions(dataDir: string, projects: readonly string[] = []):
     for (const fileName of listSessionDirJsonNames(projectDir)) {
       const filePath = join(projectDir, fileName);
       visited.add(filePath);
-      const session = tryReadSessionFile(dataDir, filePath);
+      const session = read(filePath);
       if (session) {
         sessions.push(session);
       }
@@ -2495,20 +2566,29 @@ export function listSessions(dataDir: string, projects: readonly string[] = []):
 
 export function readSession(dataDir: string, sessionId: string): SessionRecord | null {
   const path = findSessionFilePath(dataDir, sessionId);
-  return path ? readSessionFileCached(path) : null;
+  return path ? readSessionFileCached(dataDir, path) : null;
+}
+
+function findArchivedSessionFilePath(dataDir: string, sessionId: string): string | null {
+  const root = join(dataDir, "sessions-archive");
+  if (!existsSync(root)) return null;
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const path = archivedSessionFilePath(dataDir, entry.name, sessionId);
+    if (existsSync(path)) return path;
+  }
+  return null;
+}
+
+export function archivedSessionRecordExists(dataDir: string, sessionId: string): boolean {
+  return findArchivedSessionFilePath(dataDir, sessionId) !== null;
 }
 
 // Archived record lookup for the Telegram topic GC. Throws on an unreadable
 // or invalid file (unknown, never "missing").
 export function readArchivedSession(dataDir: string, sessionId: string): SessionRecord | null {
-  const root = join(dataDir, "sessions-archive");
-  if (!existsSync(root)) return null;
-  for (const entry of readdirSync(root, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue;
-    const path = join(root, entry.name, `${sessionId}.json`);
-    if (existsSync(path)) return readSessionFile(path);
-  }
-  return null;
+  const path = findArchivedSessionFilePath(dataDir, sessionId);
+  return path ? readSessionFile(dataDir, path) : null;
 }
 
 // Scope projects before listing directories and apply the predicate before reading records.
@@ -2532,7 +2612,7 @@ export function listArchivedSessions(
       visited.add(filePath);
       if (!include(projectEntry.name, fileName.slice(0, -".json".length))) continue;
       try {
-        sessions.push(readSessionFileCached(filePath));
+        sessions.push(readSessionFileCached(dataDir, filePath));
       } catch (error) {
         if (!(error instanceof InvalidSessionMetadataError) && !isEnoentCause(error)) throw error;
       }
@@ -2543,7 +2623,7 @@ export function listArchivedSessions(
   return sessions;
 }
 
-// Group-atomic archival for session GC: moves every member's record (and its
+// Group archival for session GC: moves eligible members' records (and their
 // per-session log shard dir, if any) out of dataDir/sessions/ into the
 // sibling dataDir/sessions-archive/ tree, then rewrites the index once. Files
 // move first, the index second — a crash in between leaves stale index
@@ -2560,15 +2640,31 @@ export function archiveSessions(
   dataDir: string,
   members: readonly Pick<SessionRecord, "id" | "project">[],
   resolveSlots?: (record: SessionRecord) => Pick<SessionRecord, "slots"> | null,
+  canArchive?: (record: SessionRecord) => boolean,
 ): { archivedIds: string[]; retainedAnchorIds: string[]; archiveDir: string } {
   const archiveDir = join(dataDir, "sessions-archive");
-  const archivedIds: string[] = [];
   const retainedAnchorIds: string[] = [];
   const memberProjects = new Map(members.map(({ id, project }) => [id, project]));
-  const current = listSessions(dataDir);
+  const observed = new Map<string, FileFingerprint>();
+  const current = collectSessions(dataDir, [], (path) => {
+    const expected = statFingerprint(path);
+    const record = tryReadSessionFile(dataDir, path, false);
+    if (expected && record) observed.set(path, expected);
+    return record;
+  });
   const heldAnchorIds = new Set(
     current.filter((record) => !memberProjects.has(record.id)).map(workspaceIdOf),
   );
+  const dependents = new Map<string, string[]>();
+  for (const record of current) {
+    const anchor = workspaceIdOf(record);
+    if (anchor === record.id || !memberProjects.has(record.id)) continue;
+    const ids = dependents.get(anchor) ?? [];
+    ids.push(record.id);
+    dependents.set(anchor, ids);
+  }
+  const captures = new Map<string, SessionRecord>();
+  const deferred = new Set<string>();
   if (resolveSlots) {
     // Resolve before renaming so siblings can still read legacy anchors.
     for (const record of current) {
@@ -2579,41 +2675,91 @@ export function archiveSessions(
         !record.launchCommand.trim()
       )
         continue;
-      const snapshot = resolveSlots(record);
-      if (!snapshot) continue;
-      const captured = { ...record, terminalSlotsCaptured: true };
-      if (snapshot.slots) captured.slots = snapshot.slots;
-      else delete captured.slots;
-      writeJsonFile(sessionFilePath(dataDir, record.project, record.id), captured);
+      const path = sessionFilePath(dataDir, record.project, record.id);
+      try {
+        const input = withSessionRecordLock(dataDir, record, 0, () => {
+          const expected = lstatPresent(path);
+          const initial = observed.get(path);
+          if (!expected?.isFile() || !initial || !sameFingerprint(initial, expected)) return null;
+          const fresh = normalizeSessionRecord(readRawSessionFile(path));
+          return fresh.status === "stopped" && fresh.launchCommand.trim() ? fresh : null;
+        });
+        if (!input) {
+          deferred.add(record.id);
+          continue;
+        }
+        const snapshot = resolveSlots(input);
+        if (!snapshot) continue;
+        const captured: SessionRecord = { ...input, terminalSlotsCaptured: true };
+        if (snapshot.slots) captured.slots = snapshot.slots;
+        else delete captured.slots;
+        captures.set(record.id, captured);
+      } catch (error) {
+        if (
+          !(error instanceof SessionRecordBusyError) &&
+          !(error instanceof InvalidSessionMetadataError) &&
+          !isEnoentCause(error)
+        ) {
+          throw error;
+        }
+        deferred.add(record.id);
+      }
     }
   }
-  for (const member of members) {
-    if (heldAnchorIds.has(member.id)) {
+  const archivedSet = new Set<string>();
+  // A member that defers on its lock or fingerprint still needs its anchor.
+  const ordered = [...members].sort(
+    (left, right) => Number(dependents.has(left.id)) - Number(dependents.has(right.id)),
+  );
+  for (const member of ordered) {
+    if (
+      heldAnchorIds.has(member.id) ||
+      dependents.get(member.id)?.some((id) => !archivedSet.has(id))
+    ) {
       retainedAnchorIds.push(member.id);
       continue;
     }
+    if (deferred.has(member.id)) continue;
     const sourcePath = sessionFilePath(dataDir, member.project, member.id);
-    if (!existsSync(sourcePath)) {
-      continue;
-    }
     const targetPath = archivedSessionFilePath(dataDir, member.project, member.id);
-    mkdirSync(dirname(targetPath), { recursive: true });
-    renameSync(sourcePath, targetPath);
+    try {
+      withSessionRecordLock(dataDir, member, 0, () => {
+        const source = lstatPresent(sourcePath);
+        if (!source) return;
+        const initial = observed.get(sourcePath);
+        if (initial && !sameFingerprint(initial, source)) return;
+        try {
+          const record = readRawSessionFile(sourcePath);
+          if (!initial || record.id !== member.id || record.project !== member.project) return;
+          if (canArchive && !canArchive(normalizeSessionRecord(record))) return;
+        } catch (error) {
+          if (!(error instanceof InvalidSessionMetadataError)) throw error;
+          // Preserve the old archive behavior for files already invalid at discovery.
+          if (initial || canArchive) return;
+        }
+        const capture = captures.get(member.id);
+        if (capture) writeJsonFile(sourcePath, capture);
+        mkdirSync(dirname(targetPath), { recursive: true });
+        renameSync(sourcePath, targetPath);
 
-    const shardDir = sessionShardDir(dataDir, member.id);
-    if (existsSync(shardDir)) {
-      const targetShardDir = archivedSessionShardDir(dataDir, member.project, member.id);
-      mkdirSync(dirname(targetShardDir), { recursive: true });
-      renameSync(shardDir, targetShardDir);
+        const shardDir = sessionShardDir(dataDir, member.id);
+        if (lstatPresent(shardDir)) {
+          const targetShardDir = archivedSessionShardDir(dataDir, member.project, member.id);
+          mkdirSync(dirname(targetShardDir), { recursive: true });
+          renameSync(shardDir, targetShardDir);
+        }
+        archivedSet.add(member.id);
+      });
+    } catch (error) {
+      if (!(error instanceof SessionRecordBusyError)) throw error;
     }
-    archivedIds.push(member.id);
   }
 
+  const archivedIds = [...memberProjects.keys()].filter((id) => archivedSet.has(id));
   if (archivedIds.length > 0) {
-    const archivedIdSet = new Set(archivedIds);
     const index = readSessionIndex(dataDir);
     const nextIndex = Object.fromEntries(
-      Object.entries(index).filter(([id]) => !archivedIdSet.has(id)),
+      Object.entries(index).filter(([id]) => !archivedSet.has(id)),
     );
     writeSessionIndexFile(dataDir, nextIndex);
   }

@@ -2,12 +2,19 @@ import { Buffer } from "node:buffer";
 import { z } from "zod";
 import { PROJECT_ID_PATTERN } from "./config.js";
 import { logSpurEvent } from "./event-log.js";
+import {
+  MAX_TASK_KNOWLEDGE_BYTES,
+  readKnowledge,
+  writeKnowledge,
+  type TaskKnowledge,
+} from "./task-data.js";
 import { TASK_ID_PATTERN } from "./task-id.js";
 import type * as TaskStoreModule from "./task-store.js";
 import type {
   StoredStatusSet,
   Task,
   TaskInput,
+  TaskJournalEntry,
   TaskLink,
   TaskPriority,
   TaskSource,
@@ -20,6 +27,13 @@ export type TaskErrorPayload =
   | { code: "project_not_found"; project: string; error: string }
   | { code: "missing_project"; error: string }
   | { code: "task_not_found"; project: string; taskId: string; error: string }
+  | {
+      code: "knowledge_not_found";
+      project: string;
+      taskId: string;
+      revision: number;
+      error: string;
+    }
   | { code: "invalid_task" | "no_changes_requested"; error: string }
   | { code: "invalid_status"; status: string; allowed: string[]; error: string }
   | { code: "invalid_statuses"; reason: string; error: string }
@@ -38,7 +52,9 @@ export class TaskError extends Error {
     this.name = "TaskError";
     this.payload = payload;
     this.statusCode =
-      payload.code === "project_not_found" || payload.code === "task_not_found"
+      payload.code === "project_not_found" ||
+      payload.code === "task_not_found" ||
+      payload.code === "knowledge_not_found"
         ? 404
         : payload.code === "revision_conflict"
           ? 409
@@ -147,6 +163,32 @@ const updateSchema = z
   .strict();
 const statusChangeSchema = z
   .object({ expectedRevision: revisionSchema.min(1), status: z.string().min(1) })
+  .strict();
+const authorSchema = z
+  .string()
+  .regex(/^[A-Za-z0-9_-]+$/)
+  .optional();
+const noteSchema = z
+  .object({
+    text: z
+      .string()
+      .min(1)
+      .max(4000)
+      .refine((text) => text.trim().length > 0),
+    sessionId: authorSchema,
+  })
+  .strict();
+const knowledgeWriteSchema = z
+  .object({
+    expectedRevision: revisionSchema.min(0),
+    content: z
+      .string()
+      .refine(
+        (content) => Buffer.byteLength(content, "utf8") <= MAX_TASK_KNOWLEDGE_BYTES,
+        `Knowledge must be at most ${MAX_TASK_KNOWLEDGE_BYTES} UTF-8 bytes`,
+      ),
+    sessionId: authorSchema,
+  })
   .strict();
 const statusSetSchema = z
   .object({
@@ -312,6 +354,30 @@ export function decodeTaskSegment(raw: string): string {
   } catch {
     return raw;
   }
+}
+
+function integerQuery(
+  params: URLSearchParams,
+  key: string,
+  min: number,
+  max = Number.MAX_SAFE_INTEGER,
+): number | undefined {
+  const [raw, ...rest] = params.getAll(key);
+  if (raw === undefined) return undefined;
+  const value = Number(raw);
+  if (
+    rest.length ||
+    !/^(0|[1-9][0-9]*)$/.test(raw) ||
+    !Number.isSafeInteger(value) ||
+    value < min ||
+    value > max
+  ) {
+    throw new TaskError({
+      code: "invalid_task",
+      error: `${key} must be an integer from ${min} to ${max}`,
+    });
+  }
+  return value;
 }
 
 export interface TaskServiceDeps {
@@ -504,21 +570,92 @@ export class TaskService {
       if (current.status === request.status) return { result: { task: taskView(current, set) } };
       const written = tx.update(project, taskId, current.revision, { status: request.status }, now);
       if (written.status === "conflict") throw this.conflict(tx, project, taskId);
+      const details = {
+        revision: written.task.revision,
+        from: current.status,
+        to: request.status,
+        final: set.finalStatuses.includes(request.status),
+      };
+      tx.appendJournal(project, taskId, { kind: "status_changed", sessionId: null, details }, now);
       return {
         result: { task: taskView(written.task, set) },
         event: {
           event: "task.status_changed",
-          details: {
-            taskId,
-            revision: written.task.revision,
-            from: current.status,
-            to: request.status,
-            final: set.finalStatuses.includes(request.status),
-          },
+          details: { taskId, ...details },
         },
       };
     });
     return this.finish(project, outcome);
+  }
+
+  async listJournal(
+    project: string,
+    taskId: string,
+    params: URLSearchParams,
+  ): Promise<{ entries: TaskJournalEntry[]; nextAfter?: number }> {
+    this.assertProject(project);
+    const after = integerQuery(params, "after", 0) ?? 0;
+    const limit = integerQuery(params, "limit", 1, 200) ?? 100;
+    const rows = await this.read<TaskJournalEntry[] | null>(null, (tx) => {
+      this.requireTask(tx, project, taskId);
+      return tx.listJournal(project, taskId, { after, limit: limit + 1 });
+    });
+    if (!rows) throw taskNotFoundError(project, taskId);
+    const entries = rows.slice(0, limit);
+    const last = entries.at(-1);
+    return rows.length > limit && last ? { entries, nextAfter: last.seq } : { entries };
+  }
+
+  async appendNote(
+    project: string,
+    taskId: string,
+    body: unknown,
+  ): Promise<{ entry: TaskJournalEntry }> {
+    this.assertProject(project);
+    const { text, sessionId } = parseBody(noteSchema, body, "invalid_task");
+    return this.write((tx) => {
+      this.requireTask(tx, project, taskId);
+      return {
+        entry: tx.appendJournal(
+          project,
+          taskId,
+          {
+            kind: "note",
+            sessionId: sessionId ?? null,
+            details: { text },
+          },
+          new Date().toISOString(),
+        ),
+      };
+    });
+  }
+
+  async getKnowledge(
+    project: string,
+    taskId: string,
+    params: URLSearchParams,
+  ): Promise<TaskKnowledge> {
+    await this.get(project, taskId);
+    const revision = integerQuery(params, "revision", 0);
+    const knowledge = readKnowledge(this.deps.getDataDir(), { project, taskId }, revision);
+    if (knowledge) return knowledge;
+    if (revision === undefined) throw new Error("Current task knowledge is missing");
+    throw new TaskError({
+      code: "knowledge_not_found",
+      project,
+      taskId,
+      revision,
+      error: `Knowledge revision ${revision} does not exist`,
+    });
+  }
+
+  async putKnowledge(project: string, taskId: string, body: unknown): Promise<TaskKnowledge> {
+    await this.get(project, taskId);
+    const request = parseBody(knowledgeWriteSchema, body, "invalid_task");
+    const result = writeKnowledge(this.deps.getDataDir(), { project, taskId }, request);
+    if ("conflict" in result)
+      throw this.revisionConflict(result.conflict, `Knowledge is at revision ${result.conflict}`);
+    return result.knowledge;
   }
 
   async getStatuses(project: string): Promise<StatusSetView> {

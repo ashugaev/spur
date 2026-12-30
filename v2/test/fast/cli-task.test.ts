@@ -1,8 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import type * as RuntimeTmuxModule from "../../src/runtime-tmux.js";
+import { createTempDir } from "../helpers/common.js";
 
 const getJsonMock = vi.fn();
 const postJsonMock = vi.fn();
+const putJsonMock = vi.fn();
 const patchJsonMock = vi.fn();
 const writeStdoutMock = vi.fn();
 
@@ -14,6 +18,7 @@ vi.mock("../../src/client.js", () => ({
   patchJson: patchJsonMock,
   postJson: postJsonMock,
   postPreflight: vi.fn(),
+  putJson: putJsonMock,
   restartDaemonIfRunning: vi.fn(),
   stopDaemonIfRunning: vi.fn(),
 }));
@@ -65,13 +70,71 @@ describe("task CLI", { timeout: 30_000 }, () => {
   const savedProject = process.env["SPUR_PROJECT"];
   beforeEach(() => {
     vi.resetModules();
-    for (const mock of [getJsonMock, postJsonMock, patchJsonMock, writeStdoutMock])
+    for (const mock of [getJsonMock, postJsonMock, patchJsonMock, putJsonMock, writeStdoutMock])
       mock.mockReset();
     delete process.env["SPUR_PROJECT"];
   });
   afterEach(() => {
+    vi.unstubAllEnvs();
     if (savedProject === undefined) delete process.env["SPUR_PROJECT"];
     else process.env["SPUR_PROJECT"] = savedProject;
+  });
+
+  it("uses task and author defaults for journal notes and queries", async () => {
+    vi.stubEnv("SPUR_TASK", "7");
+    vi.stubEnv("SPUR_SESSION", "api-author");
+    postJsonMock.mockResolvedValue({ entry: { seq: 1 } });
+    await run(["task", "note", "Record", "this", "--project", "api"]);
+    expect(postJsonMock).toHaveBeenCalledWith(
+      ENTRY,
+      "/tasks/api/7/journal",
+      { text: "Record this", sessionId: "api-author" },
+      CONFIG,
+    );
+    expect(output()).toContain("api/7 journal #1");
+    getJsonMock.mockResolvedValue({ entries: [], nextAfter: 2 });
+    await run(["task", "journal", "--project", "api", "--after", "1", "--limit", "2"]);
+    expect(getJsonMock).toHaveBeenCalledWith(ENTRY, "/tasks/api/7/journal?after=1&limit=2", CONFIG);
+  });
+
+  it("writes knowledge at the revision read when --revision is omitted", async () => {
+    vi.stubEnv("SPUR_SESSION", undefined);
+    const file = join(await createTempDir("spur-cli-knowledge-"), "knowledge.md");
+    await writeFile(file, "content\n");
+    getJsonMock.mockResolvedValue({ revision: 2 });
+    putJsonMock.mockResolvedValue({ project: "api", taskId: "7", revision: 3 });
+    await run(["task", "knowledge", "set", "--project", "api", "--task", "7", "--file", file]);
+    expect(getJsonMock).toHaveBeenCalledWith(ENTRY, "/tasks/api/7/knowledge", CONFIG);
+    expect(putJsonMock).toHaveBeenCalledWith(
+      ENTRY,
+      "/tasks/api/7/knowledge",
+      { expectedRevision: 2, content: "content\n" },
+      CONFIG,
+    );
+    expect(output()).toContain("api/7 knowledge rev 3");
+  });
+
+  it("requires task selection and resolves done through the configured final statuses", async () => {
+    vi.stubEnv("SPUR_TASK", undefined);
+    await expect(run(["task", "done", "--project", "api"])).rejects.toThrow("Pass --task");
+    vi.stubEnv("SPUR_TASK", "7");
+    getJsonMock.mockResolvedValueOnce({ finalStatuses: ["closed", "done"] });
+    await expect(run(["task", "done", "--project", "api"])).rejects.toThrow(
+      "Several final statuses",
+    );
+    getJsonMock.mockResolvedValueOnce({ finalStatuses: ["closed", "done"] });
+    await expect(run(["task", "done", "--project", "api", "--to", "review"])).rejects.toThrow(
+      "Status review is not final",
+    );
+    getJsonMock.mockResolvedValueOnce({ finalStatuses: ["done"] }).mockResolvedValueOnce(task());
+    postJsonMock.mockResolvedValue(task({ status: "done", revision: 4 }));
+    await run(["task", "done", "--project", "api"]);
+    expect(postJsonMock).toHaveBeenCalledExactlyOnceWith(
+      ENTRY,
+      "/tasks/api/7/status",
+      { expectedRevision: 3, status: "done" },
+      CONFIG,
+    );
   });
 
   it("creates with parsed links, repeatable flags and the SPUR_PROJECT fallback", async () => {
