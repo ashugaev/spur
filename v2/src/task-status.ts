@@ -48,6 +48,13 @@ export function parseTaskStatusRequest(value: unknown): TaskStatusRequest {
   const request = parseRequestDeclaration(value, (message) => {
     throw new TaskStatusError(message, 400, "invalid_task_status");
   });
+  if (value.state === "needs_input" && !request) {
+    throw new TaskStatusError(
+      "needs_input requires a question. Pass --question (API: questions) with the blocker and the specific human input needed.",
+      400,
+      "invalid_task_status",
+    );
+  }
   return {
     state: value.state,
     revision: value.revision,
@@ -152,6 +159,7 @@ export function normalizeTaskStatus(value: unknown): TaskStatusDeclaration | und
     value.consentChallenge
       ? value.consentChallenge
       : undefined;
+  if (value.state === "needs_input" && !request && !consentChallenge) return undefined;
   return {
     state: value.state,
     revision: value.revision,
@@ -164,7 +172,7 @@ export function normalizeTaskStatus(value: unknown): TaskStatusDeclaration | und
 
 type TaskStatusRecord = Pick<
   SessionRecord,
-  "status" | "agentLaunchId" | "taskStatusRevision" | "taskStatus"
+  "status" | "agentLaunchId" | "taskStatusRevision" | "taskStatus" | "taskStatusWriteSeq"
 >;
 
 /** The declaration while it binds the running launch at the current revision. */
@@ -195,6 +203,20 @@ export function readTaskStatus(session: TaskStatusRecord): TaskStatusView {
 export function currentConsentChallenge(session: TaskStatusRecord): string | undefined {
   const declaration = currentDeclaration(session);
   return declaration?.state === "needs_input" ? declaration.consentChallenge : undefined;
+}
+
+/** Automated input never retires a pending needs_input declaration; human input and every other declaration state does. */
+export function inputRetiresTaskStatus(session: TaskStatusRecord, human: boolean): boolean {
+  return human || currentDeclaration(session)?.state !== "needs_input";
+}
+
+/** Identity of the current needs_input declaration, stable across no-op re-declares and partial answers. */
+export function declarationKey(session: TaskStatusRecord): string | undefined {
+  const declaration = currentDeclaration(session);
+  if (declaration?.state !== "needs_input") return undefined;
+  const subject = declaration.request?.id ?? declaration.consentChallenge ?? "bare";
+  const { agentLaunchId, revision, updatedAt } = declaration;
+  return `${agentLaunchId}:${revision}:${session.taskStatusWriteSeq ?? 0}:${updatedAt}:${subject}`;
 }
 
 export function clearTaskStatus(session: SessionRecord, advanceRevision = false): SessionRecord {

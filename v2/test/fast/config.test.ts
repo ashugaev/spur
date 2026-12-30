@@ -1627,6 +1627,106 @@ projects:
     });
   });
 
+  it("accepts labels on github:label_added send trigger", async () => {
+    const configPath = await writeConfig(`
+projects:
+  backend:
+    path: $REPO_PATH
+    sources:
+      pr-watch:
+        type: github
+    triggers:
+      added:
+        source: pr-watch
+        event: github:label_added
+        labels: [review:requested]
+        send: {}
+      removed:
+        source: pr-watch
+        event: github:label_removed
+        labels: [review:done, other]
+        send: {}
+      any:
+        source: pr-watch
+        event: github:label_added
+        send: {}
+`);
+
+    const triggers = loadConfig(configPath).projects["backend"]?.triggers;
+    expect(triggers?.["added"]).toMatchObject({
+      event: "github:label_added",
+      labels: ["review:requested"],
+    });
+    expect(triggers?.["removed"]).toMatchObject({ labels: ["review:done", "other"] });
+    expect(triggers?.["any"]).not.toHaveProperty("labels");
+  });
+
+  it("rejects labels on other events", async () => {
+    const configPath = await writeConfig(`
+projects:
+  backend:
+    path: $REPO_PATH
+    sources:
+      pr-watch:
+        type: github
+    triggers:
+      notify:
+        source: pr-watch
+        event: github:comment
+        labels: [review:requested]
+        send: {}
+`);
+
+    expect(() => loadConfig(configPath)).toThrow(
+      "projects.backend.triggers.notify.labels is only supported on github:label_added or github:label_removed",
+    );
+  });
+
+  it("rejects labels on spawn triggers", async () => {
+    const configPath = await writeConfig(`
+projects:
+  backend:
+    path: $REPO_PATH
+    sources:
+      pr-watch:
+        type: github
+    triggers:
+      spawner:
+        source: pr-watch
+        event: github:label_added
+        labels: [review:requested]
+        spawn:
+          prompt: go
+`);
+
+    expect(() => loadConfig(configPath)).toThrow(
+      "projects.backend.triggers.spawner.labels is only supported on send triggers",
+    );
+  });
+
+  it("rejects empty label", async () => {
+    for (const labels of ['[""]', "[]"]) {
+      const configPath = await writeConfig(`
+projects:
+  backend:
+    path: $REPO_PATH
+    sources:
+      pr-watch:
+        type: github
+    triggers:
+      added:
+        source: pr-watch
+        event: github:label_added
+        labels: ${labels}
+        send: {}
+`);
+
+      expect(() => loadConfig(configPath), labels).toThrow(
+        /projects\.backend\.triggers\.added\.labels/,
+      );
+    }
+  });
+
   it("accepts github PR lifecycle events during config validation", async () => {
     const configPath = await writeConfig(`
 projects:
@@ -4402,7 +4502,41 @@ projects:
     if (!approval || !("send" in approval)) throw new Error("expected gh-approved send trigger");
     expect(approval.event).toBe("github:approved");
     expect(approval.send.prompt).toContain("$pr-comments-fix");
-    expect(approval.send.prompt).toContain("caller-trusted agent-protocol.md merge authority");
+    expect(approval.send.prompt).toContain("agent-protocol.md MERGE AUTHORITY from PR base");
+    expect(approval.send.prompt).toContain(
+      "git show origin/<base>:.claude/skills/github/references/agent-protocol.md",
+    );
+    expect(approval.send.prompt).toContain("never PR checkout");
+    expect(approval.send.prompt).toContain("review H/B equal current headRefOid/baseRefOid");
+    expect(approval.send.prompt).toContain(
+      "each lane's newest Spur review state comment (PENDING included) and receipt (<lane>.json in the PR receipt directory named by any lane's owner notification for this PR) APPROVED with matching H/B and reviewId",
+    );
+    expect(approval.send.prompt).toContain("zero unresolved threads");
+    expect(approval.send.prompt).toContain(
+      "No receipt path received or receipt unreadable: no arm, report to operator via `$SPUR_STATUS_COMMAND needs_input --question`",
+    );
+    expect(approval.send.prompt).toContain(
+      "Lane readback fails while its native review is APPROVED (stale H/B, base moved, state comment PENDING/missing/mismatched, or receipt PENDING/mismatched): no arm",
+    );
+    expect(approval.send.prompt).toContain(
+      "Handoff spent for the pair and readback still fails: needs_input to operator",
+    );
+    expect(approval.send.prompt).not.toContain("receiptRoot");
+    expect(approval.send.prompt).toContain(
+      "once per lane per H/B pair, `spur subscribe <reviewer-session> --state waiting --state completed",
+    );
+    expect(approval.send.prompt).toContain(
+      "then `spur send <reviewer-session>` current H/B handoff, then run readback once; rerun on each wake, arm when it passes",
+    );
+    expect(approval.send.prompt).toContain(
+      "CHANGES_REQUESTED/BLOCKED at current H/B: fix flow, no handoff; at other H/B behind a current native APPROVED: mismatched, recover as above",
+    );
+    expect(approval.send.prompt).not.toContain("next approval wake");
+    expect(approval.send.prompt).toContain("gh pr merge <n> --auto --squash");
+    expect(approval.send.prompt).toContain("native auto-merge holds until required checks pass");
+    expect(approval.send.prompt).toContain("Board PRs: follow SP BOARD");
+    expect(approval.send.prompt).not.toContain("no required check failing");
+    expect(approval.send.prompt).not.toContain("caller-trusted");
   });
 
   it("parses the root PR-merged send trigger", async () => {

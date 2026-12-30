@@ -2,7 +2,7 @@ import { generateKeyPairSync, verify } from "node:crypto";
 import { mkdtemp, writeFile, rm, chmod } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import { GitHubApp, effectiveNativeReview } from "../../src/github-app.js";
 
 const dirs: string[] = [];
@@ -157,4 +157,68 @@ test("refreshes rejected token once and paginates complete review history", asyn
   expect(rows).toHaveLength(101);
   expect(tokens).toBe(2);
   expect(queries).toBe(3);
+});
+test("reads the App bot login from its configured App id", async () => {
+  const { keyPath } = await fixture();
+  const requests: string[] = [];
+  const transport: typeof fetch = async (url) => {
+    requests.push(new URL(String(url)).pathname);
+    return Response.json({ id: 1, slug: "code" });
+  };
+  expect(await new GitHubApp({ appId: 1, keyPath }, "owner/repo", transport).actor()).toBe(
+    "code[bot]",
+  );
+  expect(requests).toEqual(["/app"]);
+  await expect(
+    new GitHubApp({ appId: 2, keyPath }, "owner/repo", transport).actor(),
+  ).rejects.toThrow("app-mismatch");
+});
+test("resolves each review lane App login alone, once per process, retrying a failure after the cooldown", async () => {
+  const { dir, keyPath } = await fixture();
+  const configPath = join(dir, "apps.json");
+  await writeFile(
+    configPath,
+    JSON.stringify({
+      repositories: ["owner/repo"],
+      receiptRoot: dir,
+      code: { appId: 1, keyPath },
+      browser: { appId: 2, keyPath },
+    }),
+  );
+  const calls = { code: 0, browser: 0 };
+  let codeFailing = true;
+  vi.stubGlobal("fetch", async (_url: unknown, options?: RequestInit) => {
+    const jwt = String((options?.headers as Record<string, string>).Authorization).slice(7);
+    const iss = (
+      JSON.parse(Buffer.from(String(jwt.split(".")[1]), "base64url").toString()) as {
+        iss: number;
+      }
+    ).iss;
+    calls[iss === 1 ? "code" : "browser"]++;
+    if (iss === 1 && codeFailing) return new Response("unavailable", { status: 503 });
+    return Response.json({ id: iss, slug: iss === 1 ? "code-app" : "browser-app" });
+  });
+  vi.stubEnv("SPUR_REVIEW_APP_CONFIG", configPath);
+  const start = Date.now();
+  const now = vi.spyOn(Date, "now").mockReturnValue(start);
+  try {
+    const { reviewLaneActor, LANE_ACTORS_RETRY_MS } = await import("../../src/review-app.js");
+    await expect(reviewLaneActor("code", "owner/repo")).rejects.toThrow("http-503");
+    expect(await reviewLaneActor("browser", "Owner/Repo")).toBe("browser-app[bot]");
+    expect(await reviewLaneActor("browser", "owner/other")).toBeNull();
+    expect(calls).toEqual({ code: 1, browser: 1 });
+    codeFailing = false;
+    now.mockReturnValue(start + LANE_ACTORS_RETRY_MS - 1);
+    await expect(reviewLaneActor("code", "owner/repo")).rejects.toThrow("http-503");
+    expect(calls).toEqual({ code: 1, browser: 1 });
+    now.mockReturnValue(start + LANE_ACTORS_RETRY_MS);
+    expect(await reviewLaneActor("code", "owner/repo")).toBe("code-app[bot]");
+    expect(await reviewLaneActor("code", "owner/repo")).toBe("code-app[bot]");
+    expect(await reviewLaneActor("browser", "owner/repo")).toBe("browser-app[bot]");
+    expect(calls).toEqual({ code: 2, browser: 1 });
+  } finally {
+    now.mockRestore();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
 });

@@ -46,7 +46,7 @@ function inlineKeyboard(buttons: TelegramInlineButton[]): TelegramInlineKeyboard
   };
 }
 
-const TELEGRAM_MESSAGE_LIMIT = 4096;
+export const TELEGRAM_MESSAGE_LIMIT = 4096;
 const TELEGRAM_RETRY_DELAYS_MS = [250, 1_000] as const;
 const topicDeletions = new Set<string>();
 
@@ -116,6 +116,57 @@ class TelegramApiError extends Error {
 
 export function telegramCreateWasRejected(error: unknown): boolean {
   return telegramMutationWasRejected(error);
+}
+
+const CONNECT_SYSCALL_CODES: ReadonlySet<string> = new Set([
+  "ECONNREFUSED",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+]);
+const RESOLVE_SYSCALL_CODES: ReadonlySet<string> = new Set([
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EAI_NONAME",
+]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function provenPreSendCause(cause: unknown): boolean {
+  if (!isRecord(cause)) return false;
+  const { code, syscall } = cause;
+  return (
+    (typeof code === "string" && syscall === "connect" && CONNECT_SYSCALL_CODES.has(code)) ||
+    (typeof code === "string" && syscall === "getaddrinfo" && RESOLVE_SYSCALL_CODES.has(code))
+  );
+}
+
+/** True only when the fetch failed in the resolve or connect phase, before any request byte was sent. */
+export function telegramCreateNeverSent(error: unknown): boolean {
+  if (!(error instanceof TypeError)) return false;
+  const cause: unknown = error.cause;
+  if (cause instanceof AggregateError) {
+    return cause.errors.length > 0 && cause.errors.every(provenPreSendCause);
+  }
+  return provenPreSendCause(cause);
+}
+
+/** Log form: message, underlying code or message, and API status, token redacted. */
+export function telegramErrorDetail(error: unknown, token: string): string {
+  const message = error instanceof Error ? error.message : String(error);
+  const inner = isRecord(error) ? (error.cause ?? error.error) : undefined;
+  const code = isRecord(inner) ? inner.code : undefined;
+  const cause =
+    typeof code === "string" ? code : inner instanceof Error ? inner.message : undefined;
+  const parts = [
+    ...(cause ? [`cause ${cause}`] : []),
+    ...(error instanceof TelegramApiError && error.status !== undefined
+      ? [`status ${error.status}`]
+      : []),
+  ];
+  const text = parts.length > 0 ? `${message} (${parts.join(", ")})` : message;
+  return token ? text.split(token).join("<telegram-token>") : text;
 }
 
 function telegramMutationWasRejected(error: unknown): boolean {
@@ -295,17 +346,24 @@ export async function editTelegramTopic(
   messageThreadId: number,
   name: string,
 ): Promise<boolean> {
-  try {
-    await callTelegram(config, "editForumTopic", {
-      chat_id: chatId,
-      message_thread_id: messageThreadId,
-      name,
-    });
-    return true;
-  } catch (error) {
-    // The topic already carries this name: as good as applied.
-    return error instanceof TelegramApiError && error.description.includes("TOPIC_NOT_MODIFIED");
-  }
+  return lifecycleTransport(async (transport) => {
+    try {
+      await callTelegram(
+        config,
+        "editForumTopic",
+        {
+          chat_id: chatId,
+          message_thread_id: messageThreadId,
+          name,
+        },
+        { transport },
+      );
+      return true;
+    } catch (error) {
+      // The topic already carries this name: as good as applied.
+      return error instanceof TelegramApiError && error.description.includes("TOPIC_NOT_MODIFIED");
+    }
+  });
 }
 
 export async function deleteTelegramTopic(
@@ -580,6 +638,8 @@ interface TelegramReplyOptions {
   lifecycle?: boolean;
   images?: TelegramPhoto[];
   startRequest?: TelegramRequestStart;
+  /** Send the body as escaped text: no Markdown rendering of the content. */
+  plainText?: true;
 }
 
 export async function sendTelegramReply(
@@ -619,9 +679,12 @@ async function sendTelegramReplyWithTransport(
   const rawChunks = splitTelegramText(prefix + body, prefix.length);
   const labelLength = (offset: number, plain: string): number =>
     Math.max(0, Math.min(label.length - offset, plain.length));
-  const htmlChunks = renderTelegramHtml(
-    rawChunks.map(({ text: plain, offset }) => plain.slice(labelLength(offset, plain))),
+  const bodies = rawChunks.map(({ text: plain, offset }) =>
+    plain.slice(labelLength(offset, plain)),
   );
+  const htmlChunks = options.plainText
+    ? bodies.map(escapeTelegramHtml)
+    : renderTelegramHtml(bodies);
   const chunks: OutgoingChunk[] = rawChunks.map(({ text: plain, offset }, index) => {
     const length = labelLength(offset, plain);
     const signature = length ? `<b>${escapeTelegramHtml(plain.slice(0, length))}</b>` : "";

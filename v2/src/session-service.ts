@@ -354,7 +354,10 @@ import { readProcessCwd } from "./process-tree.js";
 import { sendDesktopNotification } from "./desktop-notify.js";
 import {
   claimTelegramTopicDeletion,
+  TELEGRAM_MESSAGE_LIMIT,
+  telegramCreateNeverSent,
   telegramCreateWasRejected,
+  telegramErrorDetail,
   createTelegramTopic,
   deleteTelegramTopic,
   editTelegramTopic,
@@ -365,7 +368,6 @@ import {
   telegramTopicIsDeleting,
   type TelegramReplySendResult,
 } from "./telegram-source-state.js";
-import { telegramStatusEmoji } from "./telegram-status-emoji.js";
 import {
   projectSourceInfoDiagnostics,
   sourceInfoBindingRejection,
@@ -382,6 +384,7 @@ import {
   deleteTelegramReplyTarget,
   finishTelegramAllocation,
   readTelegramAllocation,
+  deleteTelegramAllocation,
   readTelegramHandoffAllocation,
   readTelegramHandoffForSuccessor,
   reconcileTelegramHandoffAllocation,
@@ -400,6 +403,7 @@ import {
   readArchivedSession,
   listTelegramTopicSessionIds,
   listUnboundManagedTelegramTopics,
+  listManagedTelegramTopics,
   recordManagedTelegramTopic,
   forgetManagedTelegramTopic,
   readTelegramTopicGcClock,
@@ -409,6 +413,7 @@ import {
   retireTelegramLegacyState,
   readServiceInstance,
   readSession,
+  sessionRecordExists,
   readInterfaceConsent,
   writeInterfaceConsent,
   recordTelegramMessages,
@@ -567,6 +572,8 @@ import {
   listSharedMemoryKeys,
   removeSharedMemory as removeSharedMemoryEntry,
   setSharedMemory as setSharedMemoryEntry,
+  sharedMemoryDir,
+  type SharedMemoryTarget,
   validateSharedMemoryKey,
   withSharedMemoryInstructions,
 } from "./shared-memory.js";
@@ -701,6 +708,7 @@ import {
   type SidecarPortConflictPayload,
   type SidecarProcessIdentity,
   type SourcePollEnableResponse,
+  type SourceSettleResponse,
   type SourceInfoResponse,
   type SourceInfoDiagnostics,
   type SourceInfoBindingRejection,
@@ -776,6 +784,8 @@ import {
   AUTH_CHANGE_PING_MAX_ATTEMPTS,
   AUTOMATIC_REMINDER_MAX_ATTEMPTS,
   type TodoMutationRequest,
+  type TaskTodoSource,
+  type TaskTodoView,
   type TodoProjection,
   type LatestSnapshotEntry,
   type SessionLink,
@@ -785,6 +795,7 @@ import {
   type CloseoutReport,
   type CompleteSessionResult,
   type TodoItemProjection,
+  type TodoResumeWakeOrigin,
   type WorkSnapshot,
   type WorkSnapshotFreshness,
   type WorkSnapshotMeta,
@@ -795,6 +806,8 @@ import {
 import {
   clearTaskStatus,
   currentConsentChallenge,
+  declarationKey,
+  inputRetiresTaskStatus,
   projectTaskStatus,
   readTaskStatus as taskStatusView,
   TaskStatusError,
@@ -805,8 +818,10 @@ import {
   inheritTodo,
   planHandoffReconcile,
   planHandoffTodo,
+  readTaskLedgerSources,
   readTodoIfPresent,
   type HandoffTodoItem,
+  type TodoOwner,
   mutateTodo as applyTodoMutation,
   TodoEmptyLedgerError,
   TodoLedgerCorruptError,
@@ -815,8 +830,11 @@ import {
   todoLedgerBlock,
   unfinishedTodo,
 } from "./todo.js";
+import { TASK_DATA_VERSION, taskDataOwner, taskMemoryDir } from "./task-data.js";
 import {
-  listSnapshots,
+  listRouteSnapshots,
+  listTaskSnapshotsView,
+  readRouteSnapshot,
   readSnapshot as readSnapshotVersion,
   firstAgentWorkMs,
   lastAgentWorkMs,
@@ -832,6 +850,7 @@ import {
   WorkSnapshotRequiredError,
   type SnapshotListQuery,
   type SnapshotLocation,
+  type TaskSnapshotMeta,
 } from "./snapshots.js";
 import { cursorShowsReadyPrompt } from "./cursor-state.js";
 import { readCursorTokenUsage } from "./cursor-token-usage.js";
@@ -1024,6 +1043,13 @@ const CLAUDE_SERVER_ERROR_REACTIVATION_MS = 30 * 60 * 1000;
 const PIPELINE_POLL_INTERVAL_MS = 1_000;
 const SCHEDULED_WAKE_POLL_INTERVAL_MS = 1_000;
 const AUTH_CHANGE_PING_MESSAGE = "Account changed. Continue.";
+const TODO_RESUME_WAKE_PREFIX = "Spur ToDo hold released for ";
+const TODO_RESUME_WAKE_SUFFIX =
+  'Continue work and update the task status using the revision from `"$SPUR_STATUS_COMMAND" --json`.';
+
+function todoResumeWakeMessage(item: TodoItemProjection, origin: TodoResumeWakeOrigin): string {
+  return `${TODO_RESUME_WAKE_PREFIX}${JSON.stringify(item.text)} (${item.id}). Resume event ${origin.eventId}. ${TODO_RESUME_WAKE_SUFFIX}`;
+}
 /** Continue ping after an automatic usage-limit release; claim keys carry QUOTA_CLAIM_PREFIX. */
 const QUOTA_RELEASE_PING_MESSAGE = "Usage limit reset. Continue.";
 const QUOTA_CLAIM_PREFIX = "quota:";
@@ -1168,6 +1194,7 @@ const ATTENTION_RUNTIME_RETRY_LIMIT_MS = 26_000;
 const ATTENTION_RUNTIME_READ_LIMIT = 2 * ATTENTION_OBSERVATION_CONCURRENCY;
 const TODO_NUDGE_BACKOFF_BASE_MS = 2 * 60 * 1000;
 const TODO_NUDGE_BACKOFF_MAX_MS = 30 * 60 * 1000;
+const TODO_NUDGE_SUPERSEDED = new Error("Waiting reminder was superseded");
 // Shared derivation, one path for every collapseWindowMs-scaled backoff
 // (todo nudge, sidecar start-conflict refusal): a tiny configured
 // collapseWindowMs must never shrink a backoff below its fixed floor, and
@@ -1436,6 +1463,24 @@ export class InvalidSessionMemoryInputError extends Error {
 
 export class InvalidSourceReplyInputError extends Error {
   readonly statusCode = 400;
+}
+
+/** A session allocation whose create outcome is unknown. `origin`: failed in this call, or read from the journal. */
+class TelegramAllocationUnresolvedError extends InvalidSourceReplyInputError {
+  constructor(
+    message: string,
+    readonly journal: TelegramTopicAllocation,
+    readonly origin: "create" | "journal",
+  ) {
+    super(message);
+  }
+}
+
+const TELEGRAM_FALLBACK_NOTICE_LIMIT = 50;
+const TELEGRAM_FALLBACK_LABEL_MAX = 200;
+
+function telegramSettleHint(sessionId: string): string {
+  return `run \`spur source settle --session ${sessionId}\` after checking the forum for a stray topic`;
 }
 
 export class InvalidSessionSubscriptionInputError extends Error {
@@ -1927,12 +1972,18 @@ type PreparedTodoNudge = {
   lifecycleIds: string[];
   generation: PaneGeneration;
   stamp: SessionLifecycleStamp;
-  slot: "todoNudge" | "snapshotNudge";
-  fingerprint: string;
   attempts: number;
-  session: AgentMessageTarget;
+  taskRevision: number;
+  session: SessionRecord;
   message: string;
-};
+} & (
+  | { slot: "snapshotNudge"; snapshotNudge: NonNullable<SessionRecord["snapshotNudge"]> }
+  | {
+      slot: "todoNudge";
+      ledgerRevision: string;
+      clarifies: boolean;
+    }
+);
 
 type DeliveryIntent =
   | { kind: "direct"; forceQuota?: true }
@@ -1994,7 +2045,7 @@ type PreparedHandoff = {
   token: symbol;
   lifecycleIds: string[];
   sourceStamp: HandoffSourceStamp;
-  sourceProject: string;
+  sourceOwner: TodoOwner;
   sourcePr: SessionRecord["pr"];
   originalTask: string;
   carryTags: string[];
@@ -2240,8 +2291,16 @@ function unconfirmedSubmitHolds(message: string): boolean {
 }
 
 // The agent acked the text a failed-prompt notice names: the notice is stale.
-function withoutFailedSubmit(record: SessionRecord, ackedMessage: string | null): SessionRecord {
-  if (ackedMessage === null || record.submitFailedMessage?.message !== ackedMessage) {
+function withoutFailedSubmit(
+  record: SessionRecord,
+  ackedMessage: string | null,
+  wake?: TodoResumeWakeOrigin,
+): SessionRecord {
+  if (
+    ackedMessage === null ||
+    record.submitFailedMessage?.message !== ackedMessage ||
+    !isDeepStrictEqual(record.submitFailedMessage.todoResumeWake, wake)
+  ) {
     return record;
   }
   const { submitFailedMessage: _acked, ...rest } = record;
@@ -2564,6 +2623,7 @@ function retainFinalQuestionSubmit(target: SessionRecord, previous: SessionRecor
     kept,
     [...missing, ...queue],
     missing.length > 0 || previous.queuedMessages?.awaitingPrompt === true,
+    previous.queuedMessages?.todoResumeWakes ?? [],
   );
 }
 
@@ -3644,6 +3704,7 @@ function withQueuedMessages(
   session: SessionRecord,
   messages: string[],
   awaitingPrompt = session.queuedMessages?.awaitingPrompt ?? false,
+  wakeBindings = session.queuedMessages?.todoResumeWakes,
 ): SessionRecord {
   if (messages.length === 0 && !awaitingPrompt) {
     const next = { ...session };
@@ -3652,11 +3713,13 @@ function withQueuedMessages(
   }
   const cold = session.queuedMessages?.coldInput;
   const coldMessages = cold?.messages.filter((message) => messages.includes(message));
+  const todoResumeWakes = wakeBindings?.filter((binding) => messages.includes(binding.message));
   return {
     ...session,
     queuedMessages: {
       messages,
       awaitingPrompt,
+      ...(todoResumeWakes?.length ? { todoResumeWakes } : {}),
       ...(cold && coldMessages?.length
         ? {
             coldInput: {
@@ -3674,12 +3737,36 @@ function withQueuedMessages(
   };
 }
 
-function matchesColdRestoreQueue(provisional: SessionRecord, latest: SessionRecord): boolean {
+function queuedTodoResumeWake(
+  session: SessionRecord,
+  message: string,
+): TodoResumeWakeOrigin | undefined {
+  return session.queuedMessages?.todoResumeWakes?.find((entry) => entry.message === message)
+    ?.origin;
+}
+
+function withoutQueuedTodoResumeWakes(session: SessionRecord, message?: string): SessionRecord {
+  const wakes = session.queuedMessages?.todoResumeWakes?.filter(
+    (entry) => message === undefined || entry.message === message,
+  );
+  if (!wakes?.length) return session;
+  const messages = new Set(wakes.map((entry) => entry.message));
+  return withQueuedMessages(
+    session,
+    queuedMessages(session).filter((entry) => !messages.has(entry)),
+  );
+}
+
+function matchesColdRestoreQueue(
+  provisional: SessionRecord,
+  latest: SessionRecord,
+  allowHeadRemoval = false,
+): boolean {
   const before = queuedMessages(provisional);
   const after = queuedMessages(latest);
   if (isDeepStrictEqual(provisional.queuedMessages, latest.queuedMessages)) return true;
   return (
-    before[0] === after[0] &&
+    (allowHeadRemoval || before[0] === after[0]) &&
     after.length < before.length &&
     isDeepStrictEqual(
       latest.queuedMessages,
@@ -3689,6 +3776,13 @@ function matchesColdRestoreQueue(provisional: SessionRecord, latest: SessionReco
       ).queuedMessages,
     )
   );
+}
+
+function matchesPrunedColdRestoreQueue(provisional: SessionRecord, latest: SessionRecord): boolean {
+  const head = queuedMessages(provisional)[0];
+  // A pruned wake was the protected head. Its ordinary followers could be removed.
+  const headPruned = head !== undefined && queuedTodoResumeWake(provisional, head) !== undefined;
+  return matchesColdRestoreQueue(withoutQueuedTodoResumeWakes(provisional), latest, headPruned);
 }
 
 function hasBoundColdRestoreAnswer(provisional: SessionRecord, latest: SessionRecord): boolean {
@@ -3705,7 +3799,7 @@ function hasBoundColdRestoreAnswer(provisional: SessionRecord, latest: SessionRe
     finalQuestionAnswerOwnerMatches(latest, answer) &&
     isDeepStrictEqual(bindings.slice(0, -1), provisional.finalQuestionAnswers ?? []) &&
     queuedMessages(latest).at(-1) === answer.message &&
-    matchesColdRestoreQueue(
+    matchesPrunedColdRestoreQueue(
       provisional,
       withQueuedMessages(latest, queuedMessages(latest).slice(0, -1)),
     ),
@@ -4904,6 +4998,22 @@ function publicPipeline(pipeline: SessionPipelineState): NonNullable<SessionView
   return view;
 }
 
+function publicSubmitState(
+  typed: SessionRecord["queuedMessageTyped"],
+  failed: SessionRecord["submitFailedMessage"],
+): Pick<SessionView, "queuedMessageTyped" | "submitFailedMessage"> {
+  const view: Pick<SessionView, "queuedMessageTyped" | "submitFailedMessage"> = {};
+  if (typed) {
+    const { todoResumeWake: _origin, ...queuedMessageTyped } = typed;
+    view.queuedMessageTyped = queuedMessageTyped;
+  }
+  if (failed) {
+    const { todoResumeWake: _origin, ...submitFailedMessage } = failed;
+    view.submitFailedMessage = submitFailedMessage;
+  }
+  return view;
+}
+
 function sessionTitle(session: Pick<SessionView, "slots">): string | undefined {
   const title = session.slots?.title?.trim();
   return title ? title : undefined;
@@ -4919,6 +5029,7 @@ interface TelegramReplyTargetChanges {
   sentStatusMessageId?: number;
   /** Topic name applied to the existing assignment. */
   topicName?: string;
+  pendingTopicName?: string | null;
   lastReplyAt?: string;
   lastPostedQuestion?: string;
   attemptedNotices?: TelegramNoticeAttempt[];
@@ -4929,10 +5040,11 @@ interface ResolvedTelegramNotice {
   source: TelegramSourceConfig;
 }
 
-function telegramTopicName(session: Pick<SessionView, "id" | "agent" | "state" | "slots">): string {
-  const emoji = telegramStatusEmoji(session.state);
+function telegramTopicName(
+  session: Pick<SessionView, "id" | "agent">,
+  title: string | undefined,
+): string {
   const identity = `${session.id} ${session.agent}`;
-  const title = sessionTitle(session);
   const truncate = (value: string, limit: number): string =>
     value.length > limit
       ? value
@@ -4940,11 +5052,17 @@ function telegramTopicName(session: Pick<SessionView, "id" | "agent" | "state" |
           .replace(/[\uD800-\uDBFF]$/u, "")
           .trimEnd() + "…"
       : value;
-  if (!title) return truncate(`${emoji} ${identity}`, TELEGRAM_TOPIC_NAME_MAX);
+  if (!title) return truncate(identity, TELEGRAM_TOPIC_NAME_MAX);
   const suffix = ` — ${identity}`;
-  const titleLimit = TELEGRAM_TOPIC_NAME_MAX - emoji.length - 1 - suffix.length;
-  if (titleLimit < 1) return truncate(`${emoji} ${title}${suffix}`, TELEGRAM_TOPIC_NAME_MAX);
-  return `${emoji} ${truncate(title, titleLimit)}${suffix}`;
+  const titleLimit = TELEGRAM_TOPIC_NAME_MAX - suffix.length;
+  if (titleLimit < 1) return truncate(`${title}${suffix}`, TELEGRAM_TOPIC_NAME_MAX);
+  return `${truncate(title, titleLimit)}${suffix}`;
+}
+
+/** A person sent the text. `keepDialog`: it retires a question but never cancels a native dialog. */
+export interface SendOrigin {
+  human: true;
+  keepDialog?: true;
 }
 
 export class SessionService {
@@ -5221,6 +5339,7 @@ export class SessionService {
   private detachedOrphanScanUnavailable = false;
   // "<sessionId>:<kind>" owner failures already logged by the periodic sweep.
   private readonly detachedOrphanLogged = new Set<string>();
+  private readonly telegramTopicCreatesInFlight = new Set<string>();
   private telegramTopicGcRunning = false;
   private telegramTopicGcClaimAt: number | null = null;
   private backgroundLoopsStarted = false;
@@ -5441,9 +5560,6 @@ export class SessionService {
   private sidecarObservation: { value: SidecarObservation; completedAt: number } | undefined;
   private sidecarObservationRun: Promise<SidecarObservation> | undefined;
   private sidecarObservationRevision = 0;
-  // sessionId -> the ToDo projection revision whose human-held items were last
-  // nudged, so a static human-blocked ledger is nudged once, not once a sweep.
-  private readonly lastHumanHeldNudgeRevisions = new Map<string, string>();
   // Serializes sendAgentMessage per tmux pane so two trigger batches on one
   // session queue instead of racing two pastes into the same composer.
   private readonly paneWriteLocks = new Map<string, Promise<void>>();
@@ -5773,6 +5889,7 @@ export class SessionService {
     this.transitionsBinding?.unregister();
     this.transitionsBinding = undefined;
     this.admissionStopped = true;
+    void this.trackBackgroundLoop(this.taskBinder.closeSessionJournalScan());
     for (const waiter of this.spawnAdmissionWaiters) {
       this.cancelSpawnAdmission(waiter, "disposed");
     }
@@ -7894,6 +8011,9 @@ export class SessionService {
     mkdirSync(this.config.worktreeDir, { recursive: true });
     const dataDir = resolvePath(this.config.dataDir);
     if (this.transitionsBinding?.dataDir !== dataDir) {
+      if (this.transitionsBinding) {
+        void this.trackBackgroundLoop(this.taskBinder.closeSessionJournalScan());
+      }
       this.transitionsBinding?.unregister();
       this.transitionsBinding = undefined;
       this.stateCache.clear();
@@ -7948,13 +8068,23 @@ export class SessionService {
         if (keepObserved) return undefined;
         return observationOnly ? stoppedObservationState(record) : statusDerivedState(record);
       };
-      binding.unregister = observeSessionWrites(dataDir, (record) => {
+      binding.unregister = observeSessionWrites(dataDir, (record, journalEdge) => {
         if (this.transitionsBinding !== binding) return;
         // A new status bumps the session's epoch (see statusEpochs). Compared with
         // the last record seen here, not the journal, which a failed append lags.
-        if (this.lastWrittenStatuses.get(record.id) !== record.status) {
+        const previousStatus = this.lastWrittenStatuses.get(record.id);
+        if (previousStatus !== record.status) {
           this.statusEpochs.set(record.id, (this.statusEpochs.get(record.id) ?? 0) + 1);
           this.lastWrittenStatuses.set(record.id, record.status);
+        }
+        if (journalEdge) {
+          void this.trackBackgroundLoop(
+            this.taskBinder.projectSessionJournalEdge(
+              record,
+              dataDir,
+              () => this.transitionsBinding === binding && !this.isDeliveryStopped(),
+            ),
+          );
         }
         const derived = writeDerivedState(record);
         try {
@@ -10163,6 +10293,11 @@ export class SessionService {
 
   private async runAttentionMonitor(baseline: boolean): Promise<void> {
     const startedAt = Date.now();
+    if (!baseline) {
+      void this.trackBackgroundLoop(
+        this.taskBinder.drainSessionJournalEdges(() => !this.isDeliveryStopped()),
+      );
+    }
     try {
       await runGhPollCycle({ kind: "attention" }, () => this.pollAttentionStates(baseline));
     } catch (error) {
@@ -10786,7 +10921,7 @@ export class SessionService {
         const prevRunState = this.lastObservedRunStates.get(view.id);
         if (view.request?.kind !== "menu") batch.runStates.set(view.id, view.state);
         if (!baseline && prevRunState === "working" && view.state === "waiting") {
-          await this.maybeNudgeForgottenReply(view);
+          await this.settleTelegramTyping(view.id);
         }
         if (view.state === "working") this.maybeSendTelegramTyping(view.id);
         // Routine record writes also update view.lastActivityAt. Only genuine
@@ -10849,7 +10984,14 @@ export class SessionService {
                 ? BARE_DECLARATION_EDGE
                 : DETECTED_INPUT_EDGE
               : `${attention}:${view.request?.id ?? ""}`;
-        const dispatch = async (): Promise<void> => {
+        // A declared question notifies once per declaration, across working gaps and restarts.
+        const declaration =
+          attention === "needs_input" &&
+          launchHoldAt === undefined &&
+          view.stateSource === "task_status"
+            ? declarationKey(classified.session)
+            : undefined;
+        const dispatch = async (): Promise<boolean> => {
           batch.attention.set(view.id, edge);
           if (edge === DETECTED_INPUT_EDGE) batch.detectedInputs.set(view.id, null);
           else if (view.request?.kind === "menu" && launchHoldAt === undefined) {
@@ -10858,12 +11000,20 @@ export class SessionService {
           const holdAlreadyAlerted =
             launchHoldAt !== undefined && this.launchHoldAlerted.get(view.id) === launchHoldAt;
           if (launchHoldAt !== undefined) this.launchHoldAlerted.set(view.id, launchHoldAt);
-          if (!baseline && this.attentionStates.get(view.id) !== edge && !holdAlreadyAlerted) {
+          if (
+            !baseline &&
+            this.attentionStates.get(view.id) !== edge &&
+            !holdAlreadyAlerted &&
+            (declaration === undefined || session.notifiedDeclaration !== declaration)
+          ) {
             await this.notifyAttention(view, attention);
-          } else if (view.request?.kind === "question") {
-            // A question missed during restart posts once through its marker.
-            await this.postTelegramQuestion(view.id, view);
+            return declaration !== undefined;
           }
+          if (view.request?.kind === "question") {
+            // A question missed during restart posts once through its marker.
+            await this.postTelegramQuestion(view.id);
+          }
+          return false;
         };
         if (view.request?.kind === "menu") {
           // The workspace still owns an observation slot, but transcript I/O
@@ -10878,7 +11028,11 @@ export class SessionService {
             await dispatch();
           };
         }
-        await dispatch();
+        const notified = await dispatch();
+        // The write takes the lifecycle lock, so it runs after the shared gate.
+        return notified && declaration !== undefined
+          ? () => this.recordNotifiedDeclaration(view.id, declaration)
+          : undefined;
       };
       const pollSession = async (
         record: SessionRecord,
@@ -11229,11 +11383,6 @@ export class SessionService {
     for (const sessionId of this.queuedMessageDeliveryLastFailure.keys()) {
       if (!liveIds.has(sessionId)) {
         this.queuedMessageDeliveryLastFailure.delete(sessionId);
-      }
-    }
-    for (const sessionId of this.lastHumanHeldNudgeRevisions.keys()) {
-      if (!liveIds.has(sessionId)) {
-        this.lastHumanHeldNudgeRevisions.delete(sessionId);
       }
     }
     for (const sessionId of this.triggerBatchYieldSince.keys()) {
@@ -12243,6 +12392,24 @@ export class SessionService {
       : question === undefined && isDeepStrictEqual(current.taskStatus, observed.taskStatus);
   }
 
+  /** Persists that a declaration's attention went out, only while that declaration is still current. */
+  private async recordNotifiedDeclaration(sessionId: string, key: string): Promise<void> {
+    try {
+      await this.withWorkspaceLifecycleLocks(sessionId, async () => {
+        const latest = readSession(this.config.dataDir, sessionId);
+        if (!latest || declarationKey(latest) !== key) return;
+        writeSession(this.config.dataDir, { ...latest, notifiedDeclaration: key });
+      });
+    } catch (error) {
+      // The notification already went out: worst case it repeats after a later working gap.
+      this.logEvent("session.attention.declaration_record_failed", {
+        level: "warn",
+        sessionId,
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
   private async notifyAttention(
     session: Pick<
       SessionView,
@@ -12294,9 +12461,8 @@ export class SessionService {
   }
 
   /**
-   * Telegram adapter of the attention bus. Status shows only in the topic
-   * title; a pending request (question, Claude menu, interface consent) is
-   * content and posts one message with its buttons and photos.
+   * Telegram adapter of the attention bus. Pending requests post with their
+   * buttons and photos.
    */
   private async telegramAttention(event: SessionAttentionEvent): Promise<void> {
     if (event.kind === "request_answered" || event.kind === "request_progress") {
@@ -12313,13 +12479,10 @@ export class SessionService {
       if (event.kind === "request_progress") await this.postTelegramQuestion(event.sessionId);
       return;
     }
-    const { request, view } = event;
-    if (!request) {
-      await this.syncTelegramTopicName(event.sessionId, view);
-      return;
-    }
+    const { request } = event;
+    if (!request) return;
     if (request.kind === "question") {
-      await this.postTelegramQuestion(event.sessionId, view);
+      await this.postTelegramQuestion(event.sessionId);
       return;
     }
     const buttons: TelegramRequestButton[] =
@@ -12339,10 +12502,12 @@ export class SessionService {
         ? presentConsentRequest(request.summary, request.surfaces, request.manifestArtifact)
         : request.question;
     const imageIds = request.kind === "menu" ? [] : request.images;
-    await this.pushTelegramNotice(event.sessionId, view, body, {
-      updateTopicName: true,
+    await this.pushTelegramNotice(event.sessionId, body, {
       noticeAttempt: { kind: request.kind, id: request.id },
       buttons,
+      ...(request.kind === "menu"
+        ? { fallbackText: [body, ...optionLines(request.options)].join("\n") }
+        : {}),
       images: this.telegramRequestImages(event.sessionId, imageIds),
     });
   }
@@ -12352,10 +12517,7 @@ export class SessionService {
    * "<requestId>:<index>" marker on the reply target is claimed before the
    * send, so ticks, restarts and repeated events never post it twice.
    */
-  private async postTelegramQuestion(
-    sessionId: string,
-    view?: Pick<SessionView, "id" | "agent" | "state" | "slots">,
-  ): Promise<void> {
+  private async postTelegramQuestion(sessionId: string): Promise<void> {
     const session = readSession(this.config.dataDir, sessionId);
     const request = session ? taskStatusView(session).request : undefined;
     const question = request ? currentQuestion(request) : undefined;
@@ -12370,9 +12532,7 @@ export class SessionService {
       question.question,
       ...optionLines(question.options),
     ].join("\n");
-    const topicSession = view ?? { id: sessionId, agent: session.agent, state: "needs_input" };
-    await this.pushTelegramNotice(sessionId, topicSession, body, {
-      updateTopicName: view !== undefined,
+    await this.pushTelegramNotice(sessionId, body, {
       question: { id: request.id, index: questionIndex },
       buttons: question.multiSelect
         ? []
@@ -12996,7 +13156,6 @@ export class SessionService {
       const view = await this.get(sessionId);
       await this.pushTelegramNotice(
         sessionId,
-        view,
         `${telegramSessionLabel(view)} owns closeout; allowedTriggers blocks ${triggerId}, alert dropped. Fix: spur pause ${sessionId}, then spawn with reuseWorkspaceSessionId and allowedTriggers omitted.`,
       );
     } catch (error) {
@@ -13006,10 +13165,8 @@ export class SessionService {
 
   private async pushTelegramNotice(
     sessionId: string,
-    topicSession: Pick<SessionView, "id" | "agent" | "state" | "slots">,
     text: string,
     options: {
-      updateTopicName?: boolean;
       /** Request-bound buttons; their choices are persisted before the send. */
       buttons?: TelegramRequestButton[];
       images?: TelegramPhoto[];
@@ -13017,32 +13174,34 @@ export class SessionService {
       question?: { id: string; index: number };
       /** Persist same-request custody before menu/consent transport, including UNKNOWN outcomes. */
       noticeAttempt?: TelegramNoticeAttempt;
+      /** General-topic text when the topic is unavailable: buttons are dropped, so options go in as lines. */
+      fallbackText?: string;
     } = {},
   ): Promise<void> {
+    const question = options.question;
+    const attempt = options.noticeAttempt;
+    const questionMarker = question && `${question.id}:${question.index}`;
+    const requestIsCurrent = async (): Promise<boolean> => {
+      const session = readSession(this.config.dataDir, sessionId);
+      if (!session || isTerminalSessionStatus(session.status)) return false;
+      if (question || attempt?.kind === "consent") {
+        const request = this.sessionRequestView(session, "needs_input", "task_status", undefined);
+        return question
+          ? request?.kind === "question" &&
+              request.id === question.id &&
+              request.current === question.index
+          : request?.kind === "consent" && request.id === attempt?.id;
+      }
+      if (attempt?.kind === "menu") {
+        const request = (await this.enrichWithClassified(session, [])).view.request;
+        return request?.kind === "menu" && request.id === attempt.id;
+      }
+      return true;
+    };
+    const menuAnswered = () => attempt?.kind === "menu" && this.answeredMenus.has(attempt.id);
     try {
       const assignment = await this.ensureTelegramTopic(sessionId);
       if (assignment.kind === "disabled") return;
-      const question = options.question;
-      const attempt = options.noticeAttempt;
-      const questionMarker = question && `${question.id}:${question.index}`;
-      const requestIsCurrent = async (): Promise<boolean> => {
-        const session = readSession(this.config.dataDir, sessionId);
-        if (!session || isTerminalSessionStatus(session.status)) return false;
-        if (question || attempt?.kind === "consent") {
-          const request = this.sessionRequestView(session, "needs_input", "task_status", undefined);
-          return question
-            ? request?.kind === "question" &&
-                request.id === question.id &&
-                request.current === question.index
-            : request?.kind === "consent" && request.id === attempt?.id;
-        }
-        if (attempt?.kind === "menu") {
-          const request = (await this.enrichWithClassified(session, [])).view.request;
-          return request?.kind === "menu" && request.id === attempt.id;
-        }
-        return true;
-      };
-      const menuAnswered = () => attempt?.kind === "menu" && this.answeredMenus.has(attempt.id);
       const resolved = await this.withWorkspaceLifecycleLocks(sessionId, async () => {
         if (!(await requestIsCurrent()) || menuAnswered()) return null;
         const current = this.resolveTelegramNotice(sessionId);
@@ -13113,34 +13272,197 @@ export class SessionService {
             });
         });
       }
-      if (options.updateTopicName) {
-        await this.syncTelegramTopicName(sessionId, topicSession);
-      }
     } catch (error) {
+      const noticeKey = question
+        ? `q:${questionMarker}`
+        : attempt
+          ? `${attempt.kind}:${attempt.id}`
+          : undefined;
+      if (error instanceof TelegramAllocationUnresolvedError) {
+        // Logged once, by the call that saw the create fail; journal re-reads stay silent.
+        if (error.origin === "create") this.logTelegramNoticeFailure(sessionId, "notice", error);
+        if (noticeKey !== undefined && !error.journal.handoffSourceId)
+          await this.pushTelegramFallbackNotice(
+            sessionId,
+            options.fallbackText ?? text,
+            noticeKey,
+            error.journal,
+            async () => (await requestIsCurrent()) && !menuAnswered(),
+            questionMarker,
+          );
+        return;
+      }
       this.logTelegramNoticeFailure(sessionId, "notice", error);
     }
   }
 
   /**
-   * Renames the agent's forum topic when its computed name (status emoji, title,
-   * id, agent) differs from the last name applied. The one place that calls
-   * editTelegramTopic; group topics only.
+   * One General-topic post per notice key while the topic create outcome is
+   * unknown. The key is persisted on the journal before the send, so ticks and
+   * restarts never repeat it, and a failed send is never retried. Text only.
    */
-  private async syncTelegramTopicName(
+  private async pushTelegramFallbackNotice(
     sessionId: string,
-    view: Pick<SessionView, "id" | "agent" | "state" | "slots">,
+    text: string,
+    key: string,
+    unresolved: TelegramTopicAllocation,
+    isCurrent: () => Promise<boolean>,
+    questionMarker: string | undefined,
   ): Promise<void> {
+    const dataDir = this.config.dataDir;
+    const claimed = (): TelegramTopicAllocation | null => {
+      const journal = readTelegramAllocation(dataDir, sessionId);
+      return journal &&
+        journal.attemptId === unresolved.attemptId &&
+        !journal.handoffSourceId &&
+        (journal.phase === "creating" || journal.phase === "unknown") &&
+        journal.fallbackNotices?.includes(key)
+        ? journal
+        : null;
+    };
     try {
-      const resolved = this.resolveTelegramNotice(sessionId);
-      if (!resolved) return;
-      const { target, source } = resolved;
-      if (target.chatId >= 0 || target.messageThreadId === undefined) return;
-      const name = telegramTopicName(view);
-      if (target.topicName === name) return;
-      // Recorded only when Telegram accepted it, so a failed rename retries.
-      if (await editTelegramTopic(source, target.chatId, target.messageThreadId, name)) {
-        this.patchTelegramReplyTarget(sessionId, { topicName: name });
-      }
+      const route = await this.withWorkspaceLifecycleLocks(sessionId, async () => {
+        if (!(await isCurrent())) return null;
+        const journal = readTelegramAllocation(dataDir, sessionId);
+        if (
+          !journal ||
+          journal.attemptId !== unresolved.attemptId ||
+          journal.handoffSourceId ||
+          (journal.phase !== "creating" && journal.phase !== "unknown") ||
+          journal.fallbackNotices?.includes(key)
+        )
+          return null;
+        writeTelegramAllocation(dataDir, {
+          ...journal,
+          fallbackNotices: [...(journal.fallbackNotices ?? []), key].slice(
+            -TELEGRAM_FALLBACK_NOTICE_LIMIT,
+          ),
+        });
+        // Claimed first, so a moved route logs once and never posts to the stale forum.
+        if (!this.telegramFallbackRouteCurrent(sessionId, journal.route))
+          throw new InvalidSourceReplyInputError(
+            `Telegram fallback unavailable: route changed; ${telegramSettleHint(sessionId)}`,
+          );
+        return journal.route;
+      });
+      if (!route) return;
+      const source = this.telegramFallbackSource(route);
+      if (!source)
+        throw new InvalidSourceReplyInputError("Telegram fallback unavailable: source changed");
+      const fullLabel = telegramSessionLabel(await this.get(sessionId));
+      // A long title is cut so label, text and footer always fit one message.
+      const label =
+        fullLabel.length > TELEGRAM_FALLBACK_LABEL_MAX
+          ? `${fullLabel.slice(0, TELEGRAM_FALLBACK_LABEL_MAX - 1).replace(/[\uD800-\uDBFF]$/u, "")}…`
+          : fullLabel;
+      const footer = `Topic unavailable: Telegram did not confirm topic creation. Answer in Spur web UI or spur answer --session ${sessionId}. If no stray topic exists: spur source settle --session ${sessionId}.`;
+      // One message only: a partial multi-chunk delivery would leave unrecorded visible ids.
+      const room = TELEGRAM_MESSAGE_LIMIT - label.length - footer.length - 4;
+      const clipped =
+        text.length > room
+          ? `${text.slice(0, Math.max(0, room - 1)).replace(/[\uD800-\uDBFF]$/u, "")}…`
+          : text;
+      const moved = { source: false };
+      const result = await sendTelegramReply(
+        source,
+        { chatId: route.chatId },
+        `${clipped}\n\n${footer}`,
+        {
+          sessionLabel: label,
+          plainText: true,
+          startRequest: (start) =>
+            this.withWorkspaceLifecycleLocks(sessionId, async () => {
+              if (!(await isCurrent()) || !claimed()) return null;
+              // A reload can swap the chat or token under the same ids while waiting for the lock.
+              if (
+                !this.telegramFallbackRouteCurrent(sessionId, route) ||
+                !this.telegramFallbackSource(route)
+              ) {
+                moved.source = true;
+                return null;
+              }
+              return { request: start() };
+            }),
+        },
+      ).catch((error: unknown) => {
+        throw new Error(
+          `${telegramErrorDetail(error, source.token)}; ${telegramSettleHint(sessionId)}`,
+        );
+      });
+      // A retired start resolves without ids; a moved source is reported, never silent.
+      if (moved.source)
+        throw new Error(
+          `Telegram fallback unavailable: source changed; ${telegramSettleHint(sessionId)}`,
+        );
+      recordTelegramMessages(
+        dataDir,
+        route.projectId,
+        route.sourceId,
+        {
+          sessionId,
+          chatId: route.chatId,
+          ...(questionMarker !== undefined ? { question: questionMarker } : {}),
+        },
+        result.messageIds,
+      );
+    } catch (error) {
+      this.logTelegramNoticeFailure(sessionId, "notice", error);
+    }
+  }
+
+  /** The configured Telegram source the journal route was taken from, unchanged in chat and credential. */
+  private telegramFallbackSource(route: TelegramRouteSnapshot): TelegramSourceConfig | null {
+    const source = this.config.projects[route.projectId]?.sources[route.sourceId];
+    return source?.type === "telegram" &&
+      source.chatId === route.chatId &&
+      createHash("sha256").update(source.token).digest("hex") === route.credentialHash
+      ? source
+      : null;
+  }
+
+  /** The journal's forum is still where this session's notices go: current default, or the stored target. */
+  private telegramFallbackRouteCurrent(sessionId: string, route: TelegramRouteSnapshot): boolean {
+    const stored = readTelegramReplyTarget(this.config.dataDir, sessionId);
+    if (stored) return stored.projectId === route.projectId && stored.sourceId === route.sourceId;
+    if (route.provenance !== "default") return true;
+    const selection = inspectTelegramDefault(this.config);
+    return (
+      selection.kind === "selected" &&
+      selection.destination.projectId === route.projectId &&
+      selection.destination.sourceId === route.sourceId
+    );
+  }
+
+  private async syncTelegramTopicName(sessionId: string): Promise<void> {
+    try {
+      if (
+        !this.telegramTopicCreatesInFlight.has(sessionId) &&
+        !this.resolveTelegramNotice(sessionId)
+      )
+        return;
+      // Join any in-flight topic creation before checking the published target.
+      await this.withWorkspaceLifecycleLocks(sessionId, async () => {
+        const session = readSession(this.config.dataDir, sessionId);
+        const resolved = this.resolveTelegramNotice(sessionId);
+        if (!session || !resolved) return;
+        const { target, source } = resolved;
+        if (target.chatId >= 0 || target.messageThreadId === undefined) return;
+        const workspace = resolveWorkspaceState(this.config.dataDir, session);
+        const title = sessionTitle(workspace);
+        const name = telegramTopicName(session, title);
+        if (
+          target.pendingTopicName === undefined &&
+          (workspace.telegramTopicTitle !== (title ?? null) || target.topicName === name)
+        )
+          return;
+        this.patchTelegramReplyTarget(sessionId, { pendingTopicName: name });
+        if (!(await editTelegramTopic(source, target.chatId, target.messageThreadId, name))) return;
+        if (
+          this.telegramAssignmentMatches(sessionId, target) &&
+          readTelegramReplyTarget(this.config.dataDir, sessionId)?.pendingTopicName === name
+        )
+          this.patchTelegramReplyTarget(sessionId, { topicName: name, pendingTopicName: null });
+      });
     } catch (error) {
       this.logTelegramNoticeFailure(sessionId, "topic rename", error);
     }
@@ -13157,13 +13479,16 @@ export class SessionService {
   ): TelegramReplyTarget | null {
     const current = readTelegramReplyTarget(this.config.dataDir, sessionId);
     if (!current) return null;
-    const { updatedAt: _updatedAt, statusMessageId, ...rest } = current;
+    const { updatedAt: _updatedAt, statusMessageId, pendingTopicName, ...rest } = current;
     const keptStatus =
       statusMessageId !== changes.sentStatusMessageId ? statusMessageId : undefined;
+    const pendingName =
+      changes.pendingTopicName === undefined ? pendingTopicName : changes.pendingTopicName;
     const merged = {
       ...rest,
       ...(keptStatus !== undefined ? { statusMessageId: keptStatus } : {}),
       ...(changes.topicName !== undefined ? { topicName: changes.topicName } : {}),
+      ...(typeof pendingName === "string" ? { pendingTopicName: pendingName } : {}),
       ...(changes.lastReplyAt !== undefined ? { lastReplyAt: changes.lastReplyAt } : {}),
       ...(changes.lastPostedQuestion !== undefined
         ? { lastPostedQuestion: changes.lastPostedQuestion }
@@ -13247,28 +13572,22 @@ export class SessionService {
       });
   }
 
-  private async maybeNudgeForgottenReply(
-    view: Pick<SessionView, "id" | "agent" | "state" | "slots">,
-  ): Promise<void> {
+  private async settleTelegramTyping(sessionId: string): Promise<void> {
     try {
-      // The user's message has not reached the agent yet: "waiting" would be a
-      // lie. No stamp either, so the first edge after delivery still nudges.
-      if (hasPendingTelegramSend(this.config.dataDir, view.id, { unclaimedOnly: true })) return;
-      // Status shows in the topic title only; the stamp ends the typing indicator.
-      const unanswered = await this.withWorkspaceLifecycleLocks(view.id, async () => {
-        const target = this.resolveTelegramNotice(view.id)?.target;
+      // Let typing continue once a queued inbound message reaches the agent.
+      if (hasPendingTelegramSend(this.config.dataDir, sessionId, { unclaimedOnly: true })) return;
+      await this.withWorkspaceLifecycleLocks(sessionId, async () => {
+        const target = this.resolveTelegramNotice(sessionId)?.target;
         if (
           !target ||
           (target.lastReplyAt !== undefined &&
             (target.lastInboundAt === undefined || target.lastReplyAt >= target.lastInboundAt))
         )
-          return false;
-        this.patchTelegramReplyTarget(view.id, { lastReplyAt: nowIso() });
-        return true;
+          return;
+        this.patchTelegramReplyTarget(sessionId, { lastReplyAt: nowIso() });
       });
-      if (unanswered) await this.syncTelegramTopicName(view.id, view);
     } catch (error) {
-      this.logTelegramNoticeFailure(view.id, "forgotten-reply nudge", error);
+      this.logTelegramNoticeFailure(sessionId, "typing settlement", error);
     }
   }
 
@@ -13300,7 +13619,7 @@ export class SessionService {
   // Detached from the attention sweep and skipped while the session is busy:
   // a reminder never queues behind (or ahead of) a user send, and one pane's
   // ack wait never stalls the sweep for every other session. A skipped tick
-  // is retried by the next sweep; attempts stay bounded by todoNudge.
+  // is retried by the next sweep; attempts stay bounded by the task revision.
   private scheduleTodoNudge(session: SessionRecord, agentActivityAt: Date | null): void {
     if (
       this.todoNudgesInFlight.has(session.id) ||
@@ -13355,35 +13674,51 @@ export class SessionService {
           interactive: true,
           authorizeInput: (send) =>
             this.withSessionLifecycleLocks(prepared.lifecycleIds, async () => {
-              if (!(await this.todoNudgeMatches(prepared))) return false;
+              const current = await this.currentTodoNudgeOwner(prepared);
+              const reminder = current?.taskReminder;
+              const active = reminder?.revision === prepared.taskRevision ? reminder : undefined;
+              if (!current || (active?.attempts ?? 0) !== prepared.attempts)
+                throw TODO_NUDGE_SUPERSEDED;
+              writeSession(this.config.dataDir, {
+                ...current,
+                taskReminder: {
+                  revision: prepared.taskRevision,
+                  attempts: prepared.attempts + 1,
+                  attemptedAt: nowIso(),
+                  ...(active?.clarified || (prepared.slot === "todoNudge" && prepared.clarifies)
+                    ? { clarified: true }
+                    : {}),
+                  ...(active?.escalated ? { escalated: true } : {}),
+                },
+                ...(prepared.slot === "snapshotNudge"
+                  ? { snapshotNudge: prepared.snapshotNudge }
+                  : {}),
+              });
               await send();
               return true;
             }),
         });
 
         const outcome = await this.completeAgentMessage(submission, {
-          authorizeResend: (send) =>
+          skipResends: true,
+          recoveryGenerationMatches: () =>
             this.withSessionLifecycleLocks(prepared.lifecycleIds, async () => {
-              if (!(await this.todoNudgeMatches(prepared))) return false;
-              await send();
+              if (!(await this.currentTodoNudgeOwner(prepared))) throw TODO_NUDGE_SUPERSEDED;
               return true;
             }),
-          recoveryGenerationMatches: () =>
-            this.withSessionLifecycleLocks(prepared.lifecycleIds, () =>
-              this.todoNudgeMatches(prepared),
-            ),
         }).catch((error: unknown) => {
           if (!isRecoveredSubmitAckTimeout(error)) throw error;
           return "submitted" as const;
         });
         if (outcome === "stale") return;
         await this.withSessionLifecycleLocks(prepared.lifecycleIds, async () => {
-          if (!(await this.todoNudgeMatches(prepared))) return;
+          if (!(await this.currentTodoNudgeOwner(prepared))) return;
           this.lastSuccessfulTodoNudgeAt.set(prepared.sessionId, Date.now());
           this.todoNudgeBackoff.delete(prepared.sessionId);
         });
       });
     } catch (error) {
+      if (error === TODO_NUDGE_SUPERSEDED) return;
       if (
         (error instanceof TodoLedgerCorruptError && !error.transient) ||
         this.isMissingTmuxTarget(error)
@@ -13448,14 +13783,42 @@ export class SessionService {
       Date.now() - (this.lastSuccessfulTodoNudgeAt.get(session.id) ?? 0) < 60_000
     )
       return null;
+    const taskStatus = taskStatusView(current);
+    if (
+      current.agentLaunchId !== session.agentLaunchId ||
+      taskStatus.revision !== (session.taskStatusRevision ?? 0) ||
+      taskStatus.state !== undefined
+    )
+      return null;
     session = current;
-    const snapshotRequest = this.prepareSnapshotRequest(session, workAt);
+    let reminder =
+      current.taskReminder?.revision === taskStatus.revision ? current.taskReminder : undefined;
+    if (!current.taskReminder) {
+      const todoAttempts = current.todoNudge?.attempts ?? 0;
+      const attempts = Math.min(
+        todoAttempts + (current.snapshotNudge?.attempts ?? 0),
+        AUTOMATIC_REMINDER_MAX_ATTEMPTS,
+      );
+      if (attempts > 0) {
+        reminder = {
+          revision: taskStatus.revision,
+          attempts,
+          attemptedAt: nowIso(),
+          ...(todoAttempts > 0 ? { clarified: true } : {}),
+        };
+        session = { ...current, taskReminder: reminder };
+        writeSession(this.config.dataDir, session);
+      }
+    }
+    if (reminder && Date.now() - Date.parse(reminder.attemptedAt) < 60_000) return null;
+    const attempts = reminder?.attempts ?? 0;
+    const snapshotLimit = AUTOMATIC_REMINDER_MAX_ATTEMPTS - (reminder?.clarified ? 0 : 1);
+    const snapshotRequest =
+      attempts < snapshotLimit ? this.prepareSnapshotRequest(session, workAt) : null;
     // Rewrites the tools first: an older session may lack the wrapper, and a failed write
     // must not burn one of the request attempts. Failure skips the request, not the ToDo nudge.
     const command = snapshotRequest ? this.snapshotRequestCommand(session) : null;
     if (snapshotRequest && command !== null) {
-      session = { ...session, snapshotNudge: snapshotRequest };
-      writeSession(this.config.dataDir, session);
       return {
         sessionId: session.id,
         workspaceId: workspaceIdOf(session),
@@ -13463,7 +13826,9 @@ export class SessionService {
         generation: await this.capturePaneGeneration(session),
         stamp: this.lifecycleStamp(session),
         slot: "snapshotNudge",
-        ...snapshotRequest,
+        snapshotNudge: snapshotRequest,
+        taskRevision: taskStatus.revision,
+        attempts,
         session,
         message: snapshotRequestMessage(command),
       };
@@ -13475,91 +13840,88 @@ export class SessionService {
     const open = projection.items
       .filter((item) => item.status === "open")
       .sort((a, b) => a.id.localeCompare(b.id));
-    const humanHeld = projection.items
-      .filter((item) => item.status === "held" && item.latestTransition?.blocker?.kind === "human")
-      .sort((a, b) => a.id.localeCompare(b.id));
-    let message: string | null = null;
+    const held = projection.items
+      .filter((item) => item.status === "held")
+      .sort((a, b) => a.id.localeCompare(b.id))
+      .map((item) => {
+        const reason = item.latestTransition?.reason;
+        return {
+          text: `- ${item.id}: ${item.text}${reason ? ` — ${reason}` : ""}`,
+          blocker: item.latestTransition?.blocker,
+        };
+      });
+    const humanHeld = held.flatMap(({ text, blocker }) =>
+      blocker?.kind === "human" ? [`${text}. Required input: ${blocker.requiredAction}`] : [],
+    );
+    const clarifies = !reminder?.clarified;
+    if (
+      attempts >= AUTOMATIC_REMINDER_MAX_ATTEMPTS ||
+      (!clarifies && open.length === 0 && projection.counts.total > 0)
+    ) {
+      const externalOnly = open.length === 0 && held.length > 0 && humanHeld.length === 0;
+      this.todoNudgeBackoff.delete(session.id);
+      if (reminder && !reminder.escalated && !externalOnly)
+        this.escalateTodoNudge(session, reminder);
+      return null;
+    }
+    let message: string;
     if (open.length > 0) {
       message = `Spur ToDo still has open work:\n${open
         .map((item) => `- ${item.id}: ${item.text}`)
         .join(
           "\n",
         )}\nResolve it with \`"$SPUR_TODO_COMMAND" complete|cancel|hold <itemId> --reason <reason>\`.`;
-    } else if (
-      humanHeld.length > 0 &&
-      this.lastHumanHeldNudgeRevisions.get(session.id) !== projection.revision
-    ) {
-      // A human blocker cannot be advanced by the agent, so repeating this
-      // nudge every sweep manufactures work. One per ledger revision: any
-      // append (resume, add, re-hold) re-arms it, a frozen ledger does not.
-      this.lastHumanHeldNudgeRevisions.set(session.id, projection.revision);
-      message = `Spur ToDo needs human input:\n${humanHeld
-        .map((item) => {
-          const blocker = item.latestTransition?.blocker;
-          return `- ${item.id}: ${blocker?.kind === "human" ? blocker.requiredAction : item.text}`;
-        })
-        .join("\n")}\nRequest the required input before continuing.`;
+    } else if (humanHeld.length > 0) {
+      message = `Spur ToDo needs human input:\n${humanHeld.join("\n")}`;
+    } else if (held.length > 0) {
+      message = `Spur ToDo is waiting on external work:\n${held.map((item) => item.text).join("\n")}`;
     } else if (projection.counts.total === 0) {
       message = `Spur ToDo is empty. Record the step you are on before continuing: "$SPUR_TODO_COMMAND" add --text <step> --reason <why>.`;
+    } else {
+      message = "Spur ToDo is resolved. Check whether the task is done.";
     }
-    if (!message) {
-      // A clean observation with nothing to send: #836's "cleared on a
-      // clean observation". Not moved above the ensureTodoLedger read —
-      // that read succeeds on every send-failure cycle, so clearing there
-      // would zero `failures` forever and flatten the backoff to the base.
-      this.todoNudgeBackoff.delete(session.id);
-      if (session.todoNudge) {
-        const { todoNudge: _todoNudge, ...base } = session;
-        writeSession(this.config.dataDir, base);
-      }
-      return null;
-    }
-    const fingerprint = createHash("sha256")
-      .update(
-        JSON.stringify(
-          open.length
-            ? ["open", open.map((item) => [item.id, item.text])]
-            : humanHeld.length
-              ? [
-                  "human",
-                  humanHeld.map((item) => [
-                    item.id,
-                    item.latestTransition?.blocker?.kind === "human"
-                      ? item.latestTransition.blocker.requiredAction
-                      : item.text,
-                  ]),
-                ]
-              : ["empty"],
-        ),
-      )
-      .digest("hex");
-    const priorAttempts =
-      session.todoNudge?.fingerprint === fingerprint ? session.todoNudge.attempts : 0;
-    if (priorAttempts >= AUTOMATIC_REMINDER_MAX_ATTEMPTS) return null;
-    const attempts = priorAttempts + 1;
-    session = { ...session, todoNudge: { fingerprint, attempts } };
-    writeSession(this.config.dataDir, session);
-    if (attempts === AUTOMATIC_REMINDER_MAX_ATTEMPTS) {
-      this.logEvent("session.todo.nudge_exhausted", {
-        level: "info",
-        sessionId: session.id,
-        projectId: session.project,
-        message: `Spur ToDo reminder budget exhausted for ${session.id}`,
-      });
-    }
-    const generation = await this.capturePaneGeneration(session);
     return {
       sessionId: session.id,
       workspaceId: workspaceIdOf(session),
       lifecycleIds,
-      generation,
+      generation: await this.capturePaneGeneration(session),
       stamp: this.lifecycleStamp(session),
       slot: "todoNudge",
-      fingerprint,
+      taskRevision: taskStatus.revision,
+      ledgerRevision: projection.revision,
+      clarifies,
       attempts,
       session,
-      message,
+      message: clarifies
+        ? [
+            message,
+            'Continue actionable work. When the task and Spur ToDo are resolved, run `"$SPUR_STATUS_COMMAND" completed --revision <retained-revision>`.',
+            'If a human reply blocks progress, run `"$SPUR_STATUS_COMMAND" needs_input --revision <retained-revision> --question "<question>"`. Name the blocker and exact input in the question.',
+            "Keep Waiting for a real external dependency such as CI or another agent. Record what is pending in the ToDo hold reason.",
+          ].join("\n")
+        : message,
     };
+  }
+
+  private escalateTodoNudge(
+    session: SessionRecord,
+    reminder: NonNullable<SessionRecord["taskReminder"]>,
+  ): void {
+    const message = "Agent is still Waiting without a task outcome. Check the session.";
+    writeSession(this.config.dataDir, {
+      ...session,
+      taskReminder: { ...reminder, escalated: true },
+    });
+    this.logEvent("session.todo.nudge_exhausted", {
+      level: "warn",
+      sessionId: session.id,
+      projectId: session.project,
+      message,
+      details: { revision: reminder.revision, attempts: reminder.attempts },
+    });
+    void sendDesktopNotification({ title: `Spur Waiting [${session.id}]`, message }).catch(
+      () => {},
+    );
   }
 
   private snapshotRequestCommand(session: SessionRecord): string | null {
@@ -13695,10 +14057,10 @@ export class SessionService {
     return { fingerprint, attempts: priorAttempts + 1 };
   }
 
-  private async todoNudgeMatches(prepared: PreparedTodoNudge): Promise<boolean> {
+  private async currentTodoNudgeOwner(prepared: PreparedTodoNudge): Promise<SessionRecord | null> {
+    if (!(await this.paneGenerationMatches(prepared.session, prepared.generation))) return null;
     const current = readSession(this.config.dataDir, prepared.sessionId);
-    return (
-      current !== null &&
+    return current !== null &&
       current.status === "running" &&
       current.tmuxSession === prepared.generation.tmuxSession &&
       workspaceIdOf(current) === prepared.workspaceId &&
@@ -13707,11 +14069,14 @@ export class SessionService {
       current.pipeline?.status !== "running" &&
       !submitPending(current) &&
       !hasPendingTelegramSend(this.config.dataDir, current.id) &&
-      current[prepared.slot]?.fingerprint === prepared.fingerprint &&
-      current[prepared.slot]?.attempts === prepared.attempts &&
       this.lifecycleStampMatches(current, prepared.stamp) &&
-      (await this.paneGenerationMatches(current, prepared.generation))
-    );
+      current.agentLaunchId === prepared.session.agentLaunchId &&
+      (current.taskStatusRevision ?? 0) === prepared.taskRevision &&
+      taskStatusView(current).state === undefined &&
+      (prepared.slot === "snapshotNudge" ||
+        ensureTodoLedger(this.config.dataDir, current).revision === prepared.ledgerRevision)
+      ? current
+      : null;
   }
 
   /** Same resolution as spawn: configured, Shepherd, page and bootstrap projects; task routes share it. */
@@ -16783,18 +17148,42 @@ export class SessionService {
     return { record };
   }
 
-  listSharedMemory(sessionId: string, scope: string): SharedMemoryListResponse {
+  // A marked session's task scope lives on the task: it writes under the task and also reads the
+  // task's older desk cells. Every other session and scope keeps the scope's own directory
+  // (undefined target). Waits for the task store because the bound desks come from it.
+  private async sharedMemoryTarget(
+    session: SessionRecord,
+    scope: SharedMemoryScope,
+  ): Promise<SharedMemoryTarget | undefined> {
+    const owner = scope === "task" ? taskDataOwner(session) : null;
+    if (!owner) return undefined;
+    await this.taskBinder.ready();
+    const write = taskMemoryDir(this.config.dataDir, owner);
+    const desks = this.taskBinder.taskDesks(owner.project, owner.taskId);
+    return {
+      write,
+      read: [write, ...desks.map((desk) => sharedMemoryDir(this.config.dataDir, "task", desk))],
+    };
+  }
+
+  async listSharedMemory(sessionId: string, scope: string): Promise<SharedMemoryListResponse> {
     assertValidSharedMemoryRequest(scope);
     const session = this.requireSession(sessionId);
     const storeId = resolveSharedMemoryStoreId(session, scope);
-    return { scope, keys: listSharedMemoryKeys(this.config.dataDir, scope, storeId) };
+    const target = await this.sharedMemoryTarget(session, scope);
+    return { scope, keys: listSharedMemoryKeys(this.config.dataDir, scope, storeId, target) };
   }
 
-  getSharedMemory(sessionId: string, scope: string, key: string): SharedMemoryEntryResponse {
+  async getSharedMemory(
+    sessionId: string,
+    scope: string,
+    key: string,
+  ): Promise<SharedMemoryEntryResponse> {
     assertValidSharedMemoryRequest(scope, key);
     const session = this.requireSession(sessionId);
     const storeId = resolveSharedMemoryStoreId(session, scope);
-    const entry = getSharedMemoryEntry(this.config.dataDir, scope, storeId, key);
+    const target = await this.sharedMemoryTarget(session, scope);
+    const entry = getSharedMemoryEntry(this.config.dataDir, scope, storeId, key, target);
     if (!entry) {
       throw new SessionResourceNotFoundError(
         `Shared memory key not found: ${scope}/${storeId}/${key}`,
@@ -16803,12 +17192,12 @@ export class SessionService {
     return { scope, entry };
   }
 
-  setSharedMemory(
+  async setSharedMemory(
     sessionId: string,
     scope: string,
     key: string,
     request: unknown,
-  ): SharedMemoryEntryResponse {
+  ): Promise<SharedMemoryEntryResponse> {
     assertValidSharedMemoryRequest(scope, key);
     if (!isRecord(request)) {
       throw new InvalidSessionMemoryInputError("request body must be a JSON object");
@@ -16819,15 +17208,21 @@ export class SessionService {
     }
     const session = this.requireSession(sessionId);
     const storeId = resolveSharedMemoryStoreId(session, scope);
-    const entry = setSharedMemoryEntry(this.config.dataDir, scope, storeId, key, body);
+    const target = await this.sharedMemoryTarget(session, scope);
+    const entry = setSharedMemoryEntry(this.config.dataDir, scope, storeId, key, body, target);
     return { scope, entry };
   }
 
-  removeSharedMemory(sessionId: string, scope: string, key: string): SharedMemoryRemoveResponse {
+  async removeSharedMemory(
+    sessionId: string,
+    scope: string,
+    key: string,
+  ): Promise<SharedMemoryRemoveResponse> {
     assertValidSharedMemoryRequest(scope, key);
     const session = this.requireSession(sessionId);
     const storeId = resolveSharedMemoryStoreId(session, scope);
-    const removed = removeSharedMemoryEntry(this.config.dataDir, scope, storeId, key);
+    const target = await this.sharedMemoryTarget(session, scope);
+    const removed = removeSharedMemoryEntry(this.config.dataDir, scope, storeId, key, target);
     if (!removed) {
       throw new SessionResourceNotFoundError(
         `Shared memory key not found: ${scope}/${storeId}/${key}`,
@@ -16870,6 +17265,44 @@ export class SessionService {
     if (!artifact) {
       throw new SessionResourceNotFoundError(`Artifact not found: ${sessionId}/${artifactId}`);
     }
+    return artifact;
+  }
+
+  async listTaskArtifacts(
+    project: string,
+    taskId: string,
+  ): Promise<{
+    artifacts: Array<
+      ReturnType<typeof listSessionArtifacts>["artifacts"][number] & { deskId: string }
+    >;
+    truncated: boolean;
+  }> {
+    await this.taskBinder.ready();
+    const desks = this.taskBinder.taskDesks(project, taskId);
+    const results = desks.map((deskId) => ({
+      deskId,
+      ...listSessionArtifacts(this.config.dataDir, deskId),
+    }));
+    return {
+      artifacts: results.flatMap(({ deskId, artifacts }) =>
+        artifacts.map((artifact) => ({ ...artifact, deskId })),
+      ),
+      truncated: results.some((result) => result.truncated),
+    };
+  }
+
+  async getTaskArtifact(
+    project: string,
+    taskId: string,
+    deskId: string,
+    artifactId: string,
+  ): Promise<SessionArtifactFile> {
+    await this.taskBinder.ready();
+    const artifact = this.taskBinder.taskDesks(project, taskId).includes(deskId)
+      ? readSessionArtifact(this.config.dataDir, deskId, artifactId)
+      : null;
+    if (!artifact)
+      throw new SessionResourceNotFoundError(`Artifact not found: ${deskId}/${artifactId}`);
     return artifact;
   }
 
@@ -17840,7 +18273,12 @@ export class SessionService {
     if (!persisted) return record;
     const retained = retainFinalQuestionSubmit(record, persisted);
     return hasQueuedMessages(persisted)
-      ? withQueuedMessages(retained, queuedMessages(persisted), true)
+      ? withQueuedMessages(
+          retained,
+          queuedMessages(persisted),
+          true,
+          persisted.queuedMessages?.todoResumeWakes ?? [],
+        )
       : retained;
   }
 
@@ -17944,6 +18382,7 @@ export class SessionService {
     const holdAt = session.submitUnconfirmedAt;
     const ackOnly = mode === "ack-only";
     const typed = session.queuedMessageTyped;
+    const todoResumeWake = typed?.todoResumeWake;
     const finalAnswer = session.finalQuestionAnswers?.find(
       (entry) => entry.message === typed?.message,
     );
@@ -17952,7 +18391,8 @@ export class SessionService {
       (finalAnswer && !finalQuestionAnswerMatches(session, finalAnswer))
     )
       return session;
-    if (typed && !finalAnswer && session.queuedMessages?.coldInput) return session;
+    if (typed && !finalAnswer && !todoResumeWake && session.queuedMessages?.coldInput)
+      return session;
     const strictCodex = session.agent === "codex" && typed?.ackBaseline?.agent === "codex";
     const qualifiedObservation = ackOnly || strictCodex;
     if (!holdAt) return session;
@@ -17968,12 +18408,17 @@ export class SessionService {
     }
     if (!typed?.ackBaseline) {
       if (ackOnly) return session;
-      if (finalAnswer && !ceilingReached) return session;
+      if ((finalAnswer || todoResumeWake) && !ceilingReached) return session;
       const latest = readSession(this.config.dataDir, session.id);
-      if (!latest || latest.submitUnconfirmedAt !== holdAt) {
+      if (
+        !latest ||
+        latest.submitUnconfirmedAt !== holdAt ||
+        !isDeepStrictEqual(latest.queuedMessageTyped?.todoResumeWake, todoResumeWake) ||
+        (todoResumeWake && !isDeepStrictEqual(latest.queuedMessageTyped, typed))
+      ) {
         return latest ?? session;
       }
-      if (ceilingReached && (finalAnswer || !activityAfterHold)) {
+      if (ceilingReached && (finalAnswer || todoResumeWake || !activityAfterHold)) {
         return this.releaseUnconfirmedSubmit(latest, typed.message, "ceiling");
       }
       return this.confirmSubmitHold(latest, "activity");
@@ -17998,6 +18443,7 @@ export class SessionService {
         latest.submitUnconfirmedAt === holdAt &&
         latest.queuedMessageTyped?.typedAt === originalTyped.typedAt &&
         latest.queuedMessageTyped.message === originalTyped.message &&
+        isDeepStrictEqual(latest.queuedMessageTyped.todoResumeWake, originalTyped.todoResumeWake) &&
         isDeepStrictEqual(latest.queuedMessageTyped.ackBaseline, originalTyped.ackBaseline) &&
         currentLifecycle.instanceId === lifecycle.instanceId &&
         currentLifecycle.revision === lifecycle.revision &&
@@ -18069,7 +18515,8 @@ export class SessionService {
       !latest ||
       latest.submitUnconfirmedAt !== holdAt ||
       latest.queuedMessageTyped?.typedAt !== typed.typedAt ||
-      ((qualifiedObservation || finalAnswer) && !matchesObservation(latest)) ||
+      !isDeepStrictEqual(latest.queuedMessageTyped.todoResumeWake, typed.todoResumeWake) ||
+      ((qualifiedObservation || finalAnswer || todoResumeWake) && !matchesObservation(latest)) ||
       (finalAnswer && !finalQuestionAnswerMatches(latest, finalAnswer))
     ) {
       return latest ?? session;
@@ -18079,7 +18526,7 @@ export class SessionService {
     }
     // Past the ceiling the text is never typed again, whatever else holds.
     if (ceilingReached) return this.releaseUnconfirmedSubmit(latest, typed.message, "ceiling");
-    if (finalAnswer) return latest;
+    if (finalAnswer || todoResumeWake) return latest;
     if (
       ackOnly ||
       (strictCodex && !qualifiedNoMatch) ||
@@ -18112,11 +18559,13 @@ export class SessionService {
       {
         ...base,
         ...(evidence === "activity" && typed ? { queuedMessageTyped: typed } : {}),
-        ...(requeued !== undefined && requeued !== typed?.message
+        ...(requeued !== undefined &&
+        (typed?.todoResumeWake !== undefined || requeued !== typed?.message)
           ? { submitRequeuedMessage: requeued }
           : {}),
       },
       evidence === "ack" && typed ? typed.message : null,
+      typed?.todoResumeWake,
     );
     const accepted = finalAnswer
       ? withoutFinalQuestionAnswer(confirmed, finalAnswer.message)
@@ -18135,8 +18584,8 @@ export class SessionService {
     return accepted;
   }
 
-  // Never silent: the view shows the text with Retry and Dismiss. Never types
-  // or re-queues the text; only the user's Retry puts it back.
+  // Release the pane without typing or re-queuing. Keep any ordinary failed
+  // prompt available for Retry and Dismiss when a ToDo wake expires.
   private releaseUnconfirmedSubmit(
     latest: SessionRecord,
     message: string,
@@ -18144,16 +18593,25 @@ export class SessionService {
   ): SessionRecord {
     const {
       submitUnconfirmedAt: _held,
-      queuedMessageTyped: _typed,
+      queuedMessageTyped: typed,
       submitRequeuedMessage: requeued,
       ...base
     } = latest;
     const failed: SessionRecord = {
       ...base,
-      ...(requeued !== undefined && requeued !== message
+      ...(requeued !== undefined && (typed?.todoResumeWake !== undefined || requeued !== message)
         ? { submitRequeuedMessage: requeued }
         : {}),
-      submitFailedMessage: { message, at: nowIso() },
+      submitFailedMessage:
+        typed?.todoResumeWake &&
+        base.submitFailedMessage &&
+        !base.submitFailedMessage.todoResumeWake
+          ? base.submitFailedMessage
+          : {
+              message,
+              at: nowIso(),
+              ...(typed?.todoResumeWake ? { todoResumeWake: typed.todoResumeWake } : {}),
+            },
     };
     writeSession(this.config.dataDir, failed);
     this.logEvent("session.submit.released", {
@@ -18184,9 +18642,10 @@ export class SessionService {
     if (requeued === message) {
       return this.releaseUnconfirmedSubmit(latest, message, "requeue_exhausted");
     }
+    const ordinary = withoutQueuedTodoResumeWakes(base, message);
     const record = withQueuedMessages(
-      { ...base, submitRequeuedMessage: message, updatedAt: nowIso() },
-      [message, ...removeFirstOccurrence(queuedMessages(latest), message)],
+      { ...ordinary, submitRequeuedMessage: message, updatedAt: nowIso() },
+      [message, ...removeFirstOccurrence(queuedMessages(ordinary), message)],
       false,
     );
     writeSession(this.config.dataDir, record);
@@ -18664,7 +19123,8 @@ export class SessionService {
           ...(reuseCtx ? { reuseWorkspaceSessionId: request.reuseWorkspaceSessionId ?? null } : {}),
         },
       });
-      ensureTodoLedger(this.config.dataDir, placeholder);
+      // A marked placeholder is born at ledger version 1 and never replays the shared ledger.
+      if (!taskDataOwner(placeholder)) ensureTodoLedger(this.config.dataDir, placeholder);
       placeholder.todoLedgerVersion = 1;
       if (options?.inheritedTodo?.length) {
         inheritedWritten = true;
@@ -18935,6 +19395,7 @@ export class SessionService {
             retainFinalQuestionSubmit(runningRecord, current),
             queuedMessages(current),
             true,
+            current.queuedMessages?.todoResumeWakes ?? [],
           );
         }
         launchedRecord = runningRecord;
@@ -19071,6 +19532,7 @@ export class SessionService {
           retainFinalQuestionSubmit(runningRecord, latestForeground),
           queuedMessages(latestForeground),
           true,
+          latestForeground.queuedMessages?.todoResumeWakes ?? [],
         );
       }
       let updatedRecord = await this.captureAgentSessionId(
@@ -19144,7 +19606,16 @@ export class SessionService {
       const rollbackInherited = (failedId: string, failedProject: string): void => {
         if (!inheritedWritten || rolledBack || !inheritedItems) return;
         rolledBack = true;
-        this.rollbackInheritedTodoLocked({ id: failedId, project: failedProject }, inheritedItems);
+        this.rollbackInheritedTodoLocked(
+          {
+            id: failedId,
+            project: failedProject,
+            ...(placeholderState.taskId
+              ? { taskId: placeholderState.taskId, taskDataVersion: 1 as const }
+              : {}),
+          },
+          inheritedItems,
+        );
       };
       const rollbackInheritedLocking = async (): Promise<void> => {
         if (!inheritedWritten || !sessionId) return;
@@ -19265,7 +19736,9 @@ export class SessionService {
               ? { triggerBirthKey: options.triggerBirthKey, triggerBirthRequest }
               : {}),
             workspaceId: failedSpawnSession.workspaceId,
-            ...(placeholderState.taskId ? { taskId: placeholderState.taskId } : {}),
+            ...(placeholderState.taskId
+              ? { taskId: placeholderState.taskId, taskDataVersion: 1, todoLedgerVersion: 1 }
+              : {}),
             agent,
             prompt,
             branch: resolvedBranch?.branch ?? sessionId,
@@ -19704,6 +20177,7 @@ export class SessionService {
     },
   ): Promise<void> {
     const launchRecord = record;
+    const taskBirth: { unpublished?: SessionRecord } = {};
     const checkoutRoot = inPlace?.checkout.root ?? null;
     const lockIds = this.lifecycleIdsFor(record);
     if (checkoutRoot !== null) lockIds.push(checkoutLifecycleId(checkoutRoot));
@@ -19736,68 +20210,98 @@ export class SessionService {
       // Validate both bindings before the first durable write.
       validate?.();
       record.taskId = this.taskBinder.bindPlaceholder(record, { taskId: requestTaskId });
+      taskBirth.unpublished = record;
+      // Born on the task: snapshots, ToDo events and task memory live under the task, and the
+      // ledger starts at version 1 with no events of its own.
+      record.taskDataVersion = TASK_DATA_VERSION;
+      record.todoLedgerVersion = 1;
       prepare?.();
     };
     const writePlaceholder = (): void => {
       this.applyCloseoutTake(record, reuseCtx, takeAllowed, (takenFrom) => {
+        delete taskBirth.unpublished;
         if (record.closeoutOwner !== undefined) launchRecord.closeoutOwner = record.closeoutOwner;
         if (record.spawnIntent) launchRecord.spawnIntent = record.spawnIntent;
         onWritten(takenFrom);
       });
     };
-    if (!alertsRequested && !record.prAlertTransfer) {
-      const persist = async (): Promise<void> => {
+    try {
+      if (!alertsRequested && !record.prAlertTransfer) {
+        const persist = async (): Promise<void> => {
+          if (inPlace) await refreshBranch();
+          preparePlaceholder();
+          writePlaceholder();
+        };
+        if (reuseCtx || checkoutRoot !== null)
+          await this.withSessionLifecycleLocks(lockIds, persist);
+        else await persist();
+        return;
+      }
+      await this.withSessionLifecycleLocks(lockIds, async () => {
         if (inPlace) await refreshBranch();
         preparePlaceholder();
-        writePlaceholder();
-      };
-      if (reuseCtx || checkoutRoot !== null) await this.withSessionLifecycleLocks(lockIds, persist);
-      else await persist();
-      return;
-    }
-    await this.withSessionLifecycleLocks(lockIds, async () => {
-      if (inPlace) await refreshBranch();
-      preparePlaceholder();
-      record = normalizeSessionPrBinding(record);
-      const workspaceId = workspaceIdOf(record);
-      const owner = readPrAlertOwnership(this.config.dataDir, workspaceId);
-      const transfer = record.prAlertTransfer;
-      if (transfer?.kind === "owner" && transfer.predecessorWorkspaceId === workspaceId) {
-        if (owner.state !== "owned" || owner.sessionId !== transfer.predecessorSessionId)
-          throw new PrAlertOwnerRequestError(
-            "conflict",
-            "PR alert predecessor changed before placeholder",
-          );
-      } else {
-        if (owner.state !== "unclaimed")
-          throw new PrAlertOwnerRequestError("conflict", "PR alert target already has authority");
-        if (transfer?.kind === "suppressed") {
-          this.claimPrAlertsLocked(record, "birth");
-        } else if (transfer) {
-          const predecessor = readSession(this.config.dataDir, transfer.predecessorSessionId);
-          const prior = readPrAlertOwnership(this.config.dataDir, transfer.predecessorWorkspaceId);
-          if (
-            !predecessor ||
-            workspaceIdOf(predecessor) !== transfer.predecessorWorkspaceId ||
-            prior.state !== "owned" ||
-            prior.sessionId !== predecessor.id
-          )
+        record = normalizeSessionPrBinding(record);
+        const workspaceId = workspaceIdOf(record);
+        const owner = readPrAlertOwnership(this.config.dataDir, workspaceId);
+        const transfer = record.prAlertTransfer;
+        if (transfer?.kind === "owner" && transfer.predecessorWorkspaceId === workspaceId) {
+          if (owner.state !== "owned" || owner.sessionId !== transfer.predecessorSessionId)
             throw new PrAlertOwnerRequestError(
               "conflict",
               "PR alert predecessor changed before placeholder",
             );
-          this.writePrAlertRoleLocked(record, {
-            state: "retired",
-            successorWorkspaceId: transfer.predecessorWorkspaceId,
-            successorSessionId: predecessor.id,
-          });
         } else {
-          this.writePrAlertRoleLocked(record, { state: "owned", sessionId: record.id });
+          if (owner.state !== "unclaimed")
+            throw new PrAlertOwnerRequestError("conflict", "PR alert target already has authority");
+          if (transfer?.kind === "suppressed") {
+            this.claimPrAlertsLocked(record, "birth");
+          } else if (transfer) {
+            const predecessor = readSession(this.config.dataDir, transfer.predecessorSessionId);
+            const prior = readPrAlertOwnership(
+              this.config.dataDir,
+              transfer.predecessorWorkspaceId,
+            );
+            if (
+              !predecessor ||
+              workspaceIdOf(predecessor) !== transfer.predecessorWorkspaceId ||
+              prior.state !== "owned" ||
+              prior.sessionId !== predecessor.id
+            )
+              throw new PrAlertOwnerRequestError(
+                "conflict",
+                "PR alert predecessor changed before placeholder",
+              );
+            this.writePrAlertRoleLocked(record, {
+              state: "retired",
+              successorWorkspaceId: transfer.predecessorWorkspaceId,
+              successorSessionId: predecessor.id,
+            });
+          } else {
+            this.writePrAlertRoleLocked(record, { state: "owned", sessionId: record.id });
+          }
         }
+        writePlaceholder();
+        if (transfer?.kind !== "suppressed") this.claimPrAlertsLocked(record, "birth");
+      });
+    } catch (error) {
+      if (
+        taskBirth.unpublished &&
+        !sessionRecordExists(
+          this.config.dataDir,
+          taskBirth.unpublished.project,
+          taskBirth.unpublished.id,
+        )
+      ) {
+        void this.trackBackgroundLoop(
+          this.taskBinder.appendSessionEntry(taskBirth.unpublished, {
+            kind: "session_left",
+            sessionId: taskBirth.unpublished.id,
+            details: { status: "spawn_failed" },
+          }),
+        );
       }
-      writePlaceholder();
-      if (transfer?.kind !== "suppressed") this.claimPrAlertsLocked(record, "birth");
-    });
+      throw error;
+    }
   }
 
   private prAlertBirthUnlaunched(session: SessionRecord): boolean {
@@ -20331,7 +20835,7 @@ export class SessionService {
           if (startupAttachments.length > 0) {
             placeholder.startupAttachmentIds = startupAttachments.map(({ id }) => id);
           }
-          ensureTodoLedger(this.config.dataDir, placeholder);
+          if (!taskDataOwner(placeholder)) ensureTodoLedger(this.config.dataDir, placeholder);
           placeholder.todoLedgerVersion = 1;
           this.pendingSpawnIds.add(placeholder.id);
           this.spawnsInFlight.add(placeholder.id);
@@ -20470,7 +20974,9 @@ export class SessionService {
             ? { triggerBirthKey: options.triggerBirthKey, triggerBirthRequest }
             : {}),
           workspaceId: erroredWorkspaceId,
-          ...(placeholderState.taskId ? { taskId: placeholderState.taskId } : {}),
+          ...(placeholderState.taskId
+            ? { taskId: placeholderState.taskId, taskDataVersion: 1, todoLedgerVersion: 1 }
+            : {}),
           agent: agent ?? resolveSpawnAgent(request.agent, project, this.config),
           prompt,
           branch: resolvedBranch?.branch ?? request.branch ?? sessionId,
@@ -20751,7 +21257,7 @@ export class SessionService {
         updatedAt: nowIso(),
       };
       this.writeSpawnRecord(spawnPlaceholder);
-      ensureTodoLedger(this.config.dataDir, spawnPlaceholder);
+      if (!taskDataOwner(spawnPlaceholder)) ensureTodoLedger(this.config.dataDir, spawnPlaceholder);
       prepared.placeholder = spawnPlaceholder;
 
       stage = attempt > 1 ? `retry.${attempt}.worktree.create` : "worktree.create";
@@ -21021,6 +21527,7 @@ export class SessionService {
             retainFinalQuestionSubmit(runningRecord, current),
             queuedMessages(current),
             true,
+            current.queuedMessages?.todoResumeWakes ?? [],
           );
         }
         launchedRecord = runningRecord;
@@ -21158,6 +21665,7 @@ export class SessionService {
           retainFinalQuestionSubmit(runningRecord, latestBackground),
           queuedMessages(latestBackground),
           true,
+          latestBackground.queuedMessages?.todoResumeWakes ?? [],
         );
       }
       runningRecord = { ...runningRecord, status: "running" };
@@ -21173,6 +21681,7 @@ export class SessionService {
           retainFinalQuestionSubmit(updatedRecord, latestAttempt),
           queuedMessages(latestAttempt),
           true,
+          latestAttempt.queuedMessages?.todoResumeWakes ?? [],
         );
       }
       updatedRecord = this.writeSpawnRecord(updatedRecord);
@@ -22920,12 +23429,10 @@ export class SessionService {
       throw new InvalidSourceReplyInputError(
         `Telegram binding unavailable: ${this.telegramReplyTargetRejection(session, stored)}`,
       );
-    const name = telegramTopicName({
-      id: session.id,
-      agent: session.agent,
-      state: session.status === "errored" ? "error" : "working",
-      ...(session.slots ? { slots: session.slots } : {}),
-    });
+    const name = telegramTopicName(
+      session,
+      sessionTitle(resolveWorkspaceState(this.config.dataDir, session)),
+    );
     const chatId = source.chatId;
     const creationSource = { token: source.token };
     const allocation: TelegramTopicAllocation = {
@@ -22940,6 +23447,7 @@ export class SessionService {
     if (allocation.handoffSourceId)
       writeTelegramHandoffAllocation(this.config.dataDir, allocation.handoffSourceId, allocation);
     let topicId: number;
+    this.telegramTopicCreatesInFlight.add(sessionId);
     try {
       topicId = await createTelegramTopic(creationSource, chatId, name);
     } catch (error) {
@@ -22949,10 +23457,22 @@ export class SessionService {
           "Telegram topic creation rejected; check bot token and forum permissions",
         );
       }
-      writeTelegramAllocation(this.config.dataDir, { ...allocation, phase: "unknown" });
-      throw new InvalidSourceReplyInputError(
-        "Telegram allocation outcome unknown; reconcile retained attempt before retry",
+      const detail = telegramErrorDetail(error, creationSource.token);
+      if (telegramCreateNeverSent(error)) {
+        finishTelegramAllocation(this.config.dataDir, allocation, "rejected");
+        throw new InvalidSourceReplyInputError(
+          `Telegram topic creation not sent (${detail}); next notice retries`,
+        );
+      }
+      const unknown: TelegramTopicAllocation = { ...allocation, phase: "unknown" };
+      writeTelegramAllocation(this.config.dataDir, unknown);
+      throw new TelegramAllocationUnresolvedError(
+        `Telegram allocation outcome unknown (${detail}); reconcile retained attempt before retry; ${telegramSettleHint(sessionId)}`,
+        unknown,
+        "create",
       );
+    } finally {
+      this.telegramTopicCreatesInFlight.delete(sessionId);
     }
     const allocated: TelegramTopicAllocation = {
       ...allocation,
@@ -22982,8 +23502,10 @@ export class SessionService {
     creationSource?: Pick<TelegramSourceConfig, "token">,
   ): Promise<TelegramConversation> {
     if (allocation.phase === "creating" || allocation.phase === "unknown")
-      throw new InvalidSourceReplyInputError(
+      throw new TelegramAllocationUnresolvedError(
         "Telegram allocation outcome unknown; reconcile retained attempt before retry",
+        allocation,
+        "journal",
       );
     const target: TelegramReplyTarget = {
       sessionId: session.id,
@@ -23058,7 +23580,7 @@ export class SessionService {
     ).get(telegramBindingKey(target.chatId, target.messageThreadId));
     if (binding?.sessionId !== session.id)
       throw new InvalidSourceReplyInputError("Telegram topic ownership changed");
-    writeTelegramReplyTarget(this.config.dataDir, target);
+    if (!publishedMatches) writeTelegramReplyTarget(this.config.dataDir, target);
     retireTelegramLegacyState(
       this.config.dataDir,
       target.projectId,
@@ -23279,8 +23801,6 @@ export class SessionService {
       return this.recordTelegramSend(sessionId, target, result, { lastReplyAt: nowIso() });
     });
     const replyTarget = settledTarget ?? target;
-    // Covers a freshly created forum topic too: its key cannot already be taken.
-    if (settledTarget) await this.syncTelegramTopicName(sessionId, view);
     this.logEvent("source.reply.sent", {
       level: "info",
       sessionId,
@@ -23321,6 +23841,42 @@ export class SessionService {
   // pendingPollDisabledOverrides entry a failed disk write would otherwise leave
   // gating the session indefinitely. Reports a source as cleared if either layer had
   // something to clear, even when the disk side alone is a no-op.
+  /**
+   * Operator clear of an unresolved (creating or unknown) session topic
+   * allocation. Refuses when a managed-topic receipt already names the session
+   * in the journal's chat, and every non-session allocation.
+   */
+  async settleUnknownTelegramAllocation(sessionId: string): Promise<SourceSettleResponse> {
+    const dataDir = this.config.dataDir;
+    return this.withWorkspaceLifecycleLocks(sessionId, async () => {
+      const journal = readTelegramAllocation(dataDir, sessionId);
+      if (!journal) {
+        if (!readSession(dataDir, sessionId))
+          throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
+        return { ok: true, sessionId, settled: false };
+      }
+      if (journal.handoffSourceId || (journal.phase !== "creating" && journal.phase !== "unknown"))
+        throw new InvalidSourceReplyInputError(
+          `Telegram allocation ${journal.phase} is not an unresolved session allocation`,
+        );
+      const receipt = listManagedTelegramTopics(dataDir).find(
+        (topic) => topic.sessionId === sessionId && topic.chatId === journal.route.chatId,
+      );
+      if (receipt)
+        throw new InvalidSourceReplyInputError(
+          `Telegram topic ${receipt.messageThreadId} is recorded for ${sessionId}; settle refused`,
+        );
+      deleteTelegramAllocation(dataDir, sessionId);
+      this.logEvent("source.telegram.allocation_settled", {
+        level: "info",
+        sessionId,
+        message: `Telegram ${journal.phase} topic allocation settled for ${sessionId}`,
+        details: { attemptId: journal.attemptId, phase: journal.phase },
+      });
+      return { ok: true, sessionId, settled: true };
+    });
+  }
+
   async enableSourcePoll(sessionId: string): Promise<SourcePollEnableResponse> {
     const session = readSession(this.config.dataDir, sessionId);
     if (!session) {
@@ -23405,7 +23961,7 @@ export class SessionService {
   async sendFromRequest(
     sessionId: string,
     request: SendMessageRequest,
-    options?: { human: true },
+    options?: SendOrigin,
   ): Promise<SessionView | ColdPromptReceipt> {
     const target = readSession(this.config.dataDir, sessionId);
     if (request.wakeIfStopped === true) {
@@ -23454,11 +24010,15 @@ export class SessionService {
     this.assertNoHeldCloseoutTake(sessionId);
     const queue = current.queuedMessages ?? { messages: [], awaitingPrompt: false };
     const cold = queue.coldInput ?? { agentSessionId: current.agentSessionId, messages: [] };
-    const entry = queue.messages.find((queued) => queuedEntryCarries(queued, message)) ?? message;
+    const entry =
+      queue.messages.find(
+        (queued) => !queuedTodoResumeWake(current, queued) && queuedEntryCarries(queued, message),
+      ) ?? message;
     if (cold.agentSessionId !== current.agentSessionId)
       throw new SessionEndedError("Original conversation changed. Inspect the session queue.");
     if (
       queue.messages[0] === entry &&
+      !queuedTodoResumeWake(current, entry) &&
       !cold.messages.includes(entry) &&
       this.queueDeliveryInFlight.has(sessionId)
     ) {
@@ -23519,6 +24079,7 @@ export class SessionService {
       undefined,
       undefined,
       true,
+      true,
     );
     if (writing) writing.promoted = true;
     this.ensureDeliveryRunner(sessionId);
@@ -23528,14 +24089,15 @@ export class SessionService {
   /**
    * `human` marks a CLI or web send with no agent caller: on a live Codex MCP
    * permission dialog it cancels the dialog and types the text directly,
-   * bypassing the queue so held automatic messages stay held.
+   * bypassing the queue so held automatic messages stay held. `keepDialog` keeps
+   * the human origin (question retirement) without that override.
    */
   async send(
     sessionId: string,
     request: SendMessageRequest,
-    options?: { human: true },
+    options?: SendOrigin,
   ): Promise<SessionView> {
-    if (options?.human && request.queue !== false) {
+    if (options?.human && !options.keepDialog && request.queue !== false) {
       const session = readSession(this.config.dataDir, sessionId);
       if (session) this.assertQueueConsent(session);
       if (
@@ -23549,16 +24111,19 @@ export class SessionService {
             { ...request, queue: false, interrupt: false },
             undefined,
             true,
+            true,
           )
         ).view;
       }
     }
     const appended =
-      request.queue !== false ? this.appendBehindTypingDelivery(sessionId, request) : null;
+      request.queue !== false
+        ? this.appendBehindTypingDelivery(sessionId, request, options?.human)
+        : null;
     if (appended) {
       return this.enrich(appended);
     }
-    const sent = await this.sendWithAttempt(sessionId, request);
+    const sent = await this.sendWithAttempt(sessionId, request, undefined, false, options?.human);
     // The typed marker also covers an attempt that wrote before registration.
     const { view, paneWrite } = {
       view: sent.view,
@@ -23580,6 +24145,7 @@ export class SessionService {
   private appendBehindTypingDelivery(
     sessionId: string,
     request: SendMessageRequest,
+    human?: true,
   ): SessionRecord | null {
     if (!this.queueDeliveryInFlight.has(sessionId) && !this.queuedDeliveryTyped.has(sessionId)) {
       return null;
@@ -23594,7 +24160,15 @@ export class SessionService {
     ) {
       return null;
     }
-    return this.appendQueuedMessage(session, this.stageQueuedMessage(session, request), true);
+    return this.appendQueuedMessage(
+      session,
+      this.stageQueuedMessage(session, request),
+      true,
+      undefined,
+      undefined,
+      false,
+      human,
+    );
   }
 
   // `attempt` is the queued message's own detached delivery attempt, null
@@ -23604,6 +24178,7 @@ export class SessionService {
     request: SendMessageRequest,
     wakeClaim?: ScheduledWakeClaim,
     queuedNativeOverride = false,
+    human?: true,
   ): Promise<{ view: SessionView; attempt: Promise<boolean> | null }> {
     const interruptRequestedAt =
       request.queue === false && request.interrupt === true ? Date.now() : undefined;
@@ -23627,6 +24202,7 @@ export class SessionService {
         ...(request.forceQuota === true ? { forceQuota: true } : {}),
         entryPoint: "send",
         hasAttachments: (request.attachments?.length ?? 0) > 0,
+        ...(human ? { human } : {}),
         ...(queuedNativeOverride
           ? {
               allowDelivery: () => {
@@ -23663,9 +24239,17 @@ export class SessionService {
         ? await this.withWorkspaceLifecycleLocks(sessionId, async () => {
             const current = readSession(this.config.dataDir, sessionId);
             if (!current) throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
-            return this.appendQueuedMessage(current, staged, true, wakeClaim);
+            return this.appendQueuedMessage(
+              current,
+              staged,
+              true,
+              wakeClaim,
+              undefined,
+              false,
+              human,
+            );
           })
-        : this.appendQueuedMessage(session, staged, true);
+        : this.appendQueuedMessage(session, staged, true, undefined, undefined, false, human);
       return { view: await this.enrich(queued), attempt: null };
     }
     if (session.queuedMessages?.coldInput) {
@@ -23676,6 +24260,9 @@ export class SessionService {
         this.stageQueuedMessage(session, request),
         session.queuedMessages.awaitingPrompt,
         wakeClaim,
+        undefined,
+        false,
+        human,
       );
       this.ensureDeliveryRunner(sessionId);
       return { view: await this.enrich(queued), attempt: null };
@@ -23714,6 +24301,9 @@ export class SessionService {
           sendState !== "waiting" ||
           submitPending(latest),
         wakeClaim,
+        undefined,
+        false,
+        human,
       );
     });
     const attempt =
@@ -23896,11 +24486,18 @@ export class SessionService {
   // use the fresh record; completed questions also retire that fresh record.
   private appendQueuedMessage(
     base: SessionRecord,
-    input: string | { message: string; persistAttachments?: PersistStagedAttachments },
+    input:
+      | string
+      | {
+          message: string;
+          persistAttachments?: PersistStagedAttachments;
+          todoResumeWake?: TodoResumeWakeOrigin;
+        },
     awaitingPrompt: boolean,
     wakeClaim?: ScheduledWakeClaim,
     completedQuestion?: QuestionRequest,
     coldInput = false,
+    human?: true,
   ): SessionRecord {
     const latest = readSession(this.config.dataDir, base.id) ?? base;
     this.assertQueueConsent(latest);
@@ -23908,9 +24505,16 @@ export class SessionService {
       throw new WakeDispatchConflictError(`Wake target "scheduled" changed for ${base.id}`);
     }
     const message = typeof input === "string" ? input : input.message;
+    const todoResumeWake = typeof input === "string" ? undefined : input.todoResumeWake;
     const { scheduledWake: _wake, ...withoutWake } = base;
     const acceptedBase = wakeClaim ? withoutWake : base;
-    const latestQueued = queuedMessages(latest);
+    const queue = coldInput ? acceptedBase : latest;
+    const nextQueue = completedQuestion
+      ? withoutQueuedTodoResumeWakes(queue)
+      : todoResumeWake
+        ? queue
+        : withoutQueuedTodoResumeWakes(queue, message);
+    const latestQueued = queuedMessages(nextQueue);
     let completedBinding: FinalQuestionAnswerBinding | undefined;
     if (completedQuestion) {
       if (
@@ -23977,25 +24581,32 @@ export class SessionService {
       wakeClaim.stage = "accepted";
       return record;
     }
+    const retires =
+      completedBinding !== undefined || inputRetiresTaskStatus(latest, human === true);
+    const retained = {
+      ...retainFinalQuestionSubmit(completedBinding ? latest : acceptedBase, latest),
+      taskStatusRevision: latest.taskStatusRevision ?? 0,
+    };
+    const queuedMessage =
+      completedBinding || todoResumeWake || !retires
+        ? message
+        : withRetiredAnswers(latest, message);
+    const wakeBindings = nextQueue.queuedMessages?.todoResumeWakes;
     let record = withQueuedMessages(
       {
-        ...clearTaskStatus(
-          {
-            ...retainFinalQuestionSubmit(completedBinding ? latest : acceptedBase, latest),
-            taskStatusRevision: latest.taskStatusRevision ?? 0,
-          },
-          true,
-        ),
+        ...(retires
+          ? clearTaskStatus(retained, true)
+          : { ...retained, ...(latest.taskStatus ? { taskStatus: latest.taskStatus } : {}) }),
         ...(completedBinding
           ? { finalQuestionAnswers: [...(latest.finalQuestionAnswers ?? []), completedBinding] }
           : {}),
         updatedAt: nowIso(),
       },
-      [
-        ...(coldInput ? queuedMessages(acceptedBase) : latestQueued),
-        completedBinding ? message : withRetiredAnswers(latest, message),
-      ],
+      [...latestQueued, queuedMessage],
       awaitingPrompt,
+      todoResumeWake
+        ? [...(wakeBindings ?? []), { message, origin: todoResumeWake }]
+        : (wakeBindings ?? []),
     );
     const rollback = typeof input === "string" ? undefined : input.persistAttachments?.();
     if (rollback || coldInput) {
@@ -24072,8 +24683,8 @@ export class SessionService {
     }
   }
 
-  // A submit that failed twice (settleSubmitHold): Retry puts the text back at
-  // the queue head with a fresh re-queue budget; Dismiss drops the notice.
+  // Retry puts ordinary prompts at the head with a fresh re-queue budget.
+  // ToDo resume wakes follow the existing queue. Dismiss drops the notice.
   async resolveSubmitFailure(sessionId: string, action: "retry" | "dismiss"): Promise<SessionView> {
     return this.withWorkspaceLifecycleLocks(sessionId, async () => {
       const session = readSession(this.config.dataDir, sessionId);
@@ -24086,11 +24697,22 @@ export class SessionService {
       }
       const { submitFailedMessage: _resolved, submitRequeuedMessage: requeued, ...base } = session;
       const kept: SessionRecord =
-        requeued !== undefined && requeued !== failed.message
+        requeued !== undefined &&
+        (failed.todoResumeWake !== undefined || requeued !== failed.message)
           ? { ...base, submitRequeuedMessage: requeued }
           : base;
-      if (action === "dismiss") {
-        const dismissed = withoutFinalQuestionAnswer(kept, failed.message);
+      if (
+        action === "dismiss" ||
+        (failed.todoResumeWake &&
+          (!this.currentTodoResumeWake(session, failed.todoResumeWake) ||
+            queuedMessages(session).some(
+              (entry) =>
+                queuedEntryCarries(entry, failed.message) && !queuedTodoResumeWake(session, entry),
+            )))
+      ) {
+        const dismissed = failed.todoResumeWake
+          ? kept
+          : withoutFinalQuestionAnswer(kept, failed.message);
         writeSession(this.config.dataDir, dismissed);
         this.logEvent("session.submit.failure_dismissed", {
           level: "info",
@@ -24100,12 +24722,27 @@ export class SessionService {
         });
         return this.enrich(dismissed);
       }
+      if (failed.todoResumeWake) {
+        if (this.isDecidedInterfaceConsent(this.currentInterfaceConsent(session)))
+          throw new QueueDeliveryInFlightError(
+            "Wait for the interface approval reply to enter the queue or dismiss the wake.",
+          );
+        const operation = this.lifecycle.snapshot(sessionId).operation;
+        if (operation?.action === "restore" && operation.phase === "pending")
+          throw new QueueDeliveryInFlightError("Wait for the session restore to finish.");
+      }
       assertSendableStatus(session);
       assertFinalQuestionAnswerOwner(session, failed.message);
+      const queue = withoutQueuedTodoResumeWakes(kept, failed.message);
+      const remaining = removeFirstOccurrence(queuedMessages(queue), failed.message);
+      const bindings = queue.queuedMessages?.todoResumeWakes ?? [];
       const record = withQueuedMessages(
-        { ...kept, updatedAt: nowIso() },
-        [failed.message, ...removeFirstOccurrence(queuedMessages(session), failed.message)],
-        false,
+        { ...queue, updatedAt: nowIso() },
+        failed.todoResumeWake ? [...remaining, failed.message] : [failed.message, ...remaining],
+        failed.todoResumeWake !== undefined && queue.queuedMessages?.awaitingPrompt === true,
+        failed.todoResumeWake
+          ? [...bindings, { message: failed.message, origin: failed.todoResumeWake }]
+          : bindings,
       );
       writeSession(this.config.dataDir, record);
       this.logEvent("session.message.requeued", {
@@ -24161,6 +24798,11 @@ export class SessionService {
           ) {
             throw new Error(`Session ${sessionId} changed before pending prompt submission`);
           }
+          if (current.queuedMessageTyped?.todoResumeWake)
+            throw new LaunchPromptPendingError(
+              "The ToDo resume wake awaits acknowledgement. Inspect the queue before retrying.",
+              current.submitUnconfirmedAt,
+            );
           const writeStartedAt = Date.now();
           await sendSubmitKeyToTmux(current.tmuxSession);
           this.recordPaneWrite(current, writeStartedAt);
@@ -24300,12 +24942,14 @@ export class SessionService {
           challenge: answer.challenge,
           decision: answer.decision,
         });
+        // Keep the consent pending if wake removal cannot be persisted.
+        const queue = withoutQueuedTodoResumeWakes(session);
+        if (queue !== session) this.writeQueueWithReadback(queue);
         writeInterfaceConsent(this.config.dataDir, decided);
         this.patchDashboardRequest(sessionId, undefined);
         const message = formatRequestAnswer({ kind: "consent", decision: answer.decision });
         const operation = this.lifecycle.snapshot(sessionId).operation;
         if (
-          session.queuedMessages?.coldInput &&
           session.agentLaunchId &&
           operation?.action === "restore" &&
           operation.phase === "pending" &&
@@ -24384,7 +25028,7 @@ export class SessionService {
       sessionId,
       requestId: settled.requestId,
     });
-    await this.send(sessionId, { message: settled.message });
+    await this.send(sessionId, { message: settled.message }, { human: true, keepDialog: true });
     // Publication calls GitHub: the answerer's ack never waits on it.
     if (answer.kind === "consent_decision") void this.reconcileConsentBestEffort(sessionId);
   }
@@ -24462,6 +25106,8 @@ export class SessionService {
       allowDelivery?: () => boolean;
       observeDelivery?: (stage: "input-started" | "accepted") => void;
       dismissNativePrompt?: true;
+      /** A person sent this text: it retires a pending question. Absent means automated. */
+      human?: true;
     },
   ): Promise<SessionView> {
     const session = readSession(this.config.dataDir, sessionId);
@@ -24481,6 +25127,7 @@ export class SessionService {
       ...(options?.sensitive ? { sensitive: true as const } : {}),
       ...(options?.allowDelivery ? { allowDelivery: options.allowDelivery } : {}),
       ...(options?.observeDelivery ? { observeDelivery: options.observeDelivery } : {}),
+      ...(options?.human ? { human: true as const } : {}),
       entryPoint: "deliver",
     });
   }
@@ -24657,6 +25304,7 @@ export class SessionService {
     intent: DeliveryIntent,
     wakeClaim?: ScheduledWakeClaim,
     finalAnswerMessage?: string,
+    todoResumeWake?: TodoResumeWakeOrigin,
   ): Promise<PreparedDelivery | null> {
     const current = readSession(this.config.dataDir, sessionId);
     if (!current) {
@@ -24670,6 +25318,20 @@ export class SessionService {
         throw new Error(`Session ${sessionId} changed before message delivery`);
       }
       return null;
+    }
+    if (
+      intent.kind !== "direct" &&
+      !isDeepStrictEqual(queuedTodoResumeWake(current, intent.message), todoResumeWake)
+    )
+      return null;
+    if (intent.kind !== "direct" && todoResumeWake) {
+      if (!this.keepQueuedTodoResumeWake(current, intent.message, todoResumeWake)) return null;
+      if (current.status !== "running" || this.hasColdInputRequest(current)) return null;
+      if (
+        intent.kind === "queued-flush" &&
+        this.queuedDeliveryState(await this.classifySessionRecord(current)) !== "waiting"
+      )
+        return null;
     }
     if (intent.kind === "queued-drain" && this.hasPendingInterfaceConsent(current)) return null;
     this.assertTokenBudgetAllowsActivation(current);
@@ -24828,7 +25490,23 @@ export class SessionService {
       const ownsTyped =
         typed !== null &&
         persistedTyped?.message === typedMessage &&
-        persistedTyped.typedAt === typed.typedAt;
+        persistedTyped.typedAt === typed.typedAt &&
+        isDeepStrictEqual(persistedTyped.todoResumeWake, typed.todoResumeWake);
+      if (typed?.todoResumeWake) {
+        if (
+          !acknowledged ||
+          !generationMatches ||
+          !lifecycleMatches ||
+          !ownsTyped ||
+          latest.submitUnconfirmedAt !== typed.typedAt
+        )
+          return null;
+        const { submitUnconfirmedAt: _confirmed, ...confirmed } = withoutTyped;
+        const settled = withoutFailedSubmit(confirmed, typedMessage, typed.todoResumeWake);
+        writeSession(this.config.dataDir, settled);
+        this.stateCache.delete(latest.id);
+        return settled;
+      }
       if (finalAnswer && typed && !ownsTyped) return null;
       if (prepared.intent.kind === "queued-drain" && !finalAnswer && !acknowledged && cold && typed)
         return retainAfterInvalidation(latest);
@@ -24885,6 +25563,34 @@ export class SessionService {
     return removeFirstOccurrence(queue, message);
   }
 
+  private currentTodoResumeWake(session: SessionRecord, origin: TodoResumeWakeOrigin): boolean {
+    const item = readTodoIfPresent(this.config.dataDir, session)?.items.find(
+      (entry) => entry.id === origin.itemId,
+    );
+    const event = item?.history.at(-1);
+    return (
+      item?.status === "open" &&
+      event?.type === "item_resumed" &&
+      event.actor.kind === "human" &&
+      event.eventId === origin.eventId
+    );
+  }
+
+  // Check under the lifecycle lock. An ordinary copy can replace this entry.
+  private keepQueuedTodoResumeWake(
+    session: SessionRecord,
+    message: string,
+    origin: TodoResumeWakeOrigin,
+  ): boolean {
+    if (!isDeepStrictEqual(queuedTodoResumeWake(session, message), origin)) return false;
+    if (this.currentTodoResumeWake(session, origin)) return true;
+    writeSession(
+      this.config.dataDir,
+      withQueuedMessages(session, this.queueWithoutFlushed(session, message)),
+    );
+    return false;
+  }
+
   private async runDeliveryTransaction(
     sessionId: string,
     message: string,
@@ -24900,6 +25606,7 @@ export class SessionService {
       beforeInput?: () => (() => void) | undefined;
       observeDelivery?: (stage: "input-started" | "accepted") => void;
       wakeClaim?: ScheduledWakeClaim;
+      human?: true;
     },
   ): Promise<{
     record: SessionRecord | null;
@@ -24913,6 +25620,8 @@ export class SessionService {
     const forceQuota = intent.kind === "direct" && intent.forceQuota === true;
     const hint = readSession(this.config.dataDir, sessionId);
     if (!hint) throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
+    const todoResumeWake =
+      intent.kind === "direct" ? undefined : queuedTodoResumeWake(hint, message);
     const finalAnswer = assertFinalQuestionAnswerOwner(hint, message);
     const deliveryRevision = this.lifecycle.snapshot(sessionId).revision;
     if (finalAnswer && this.lifecycle.snapshot(sessionId).operation?.phase === "pending")
@@ -24941,7 +25650,15 @@ export class SessionService {
           if (options?.allowDelivery?.() === false) {
             throw new Error(`Session ${sessionId} changed during message delivery`);
           }
-          const queued = this.appendQueuedMessage(current, message, true, options?.wakeClaim);
+          const queued = this.appendQueuedMessage(
+            current,
+            message,
+            true,
+            options?.wakeClaim,
+            undefined,
+            false,
+            options?.human,
+          );
           options?.observeDelivery?.("accepted");
           this.scheduleDeliveryRunner(sessionId);
           return queued;
@@ -24963,6 +25680,7 @@ export class SessionService {
                 intent,
                 options?.wakeClaim,
                 finalAnswer?.message,
+                todoResumeWake,
               ),
         );
       } catch (error) {
@@ -25007,6 +25725,7 @@ export class SessionService {
 
       if (
         options?.interactive &&
+        !todoResumeWake &&
         intent.kind !== "queued-drain" &&
         hint.status === "running" &&
         agentInterruptKeys(prepared.session.agent).length === 0
@@ -25018,7 +25737,13 @@ export class SessionService {
           const state = this.queuedDeliveryState(await this.classifySessionRecord(current));
           if (options.allowDelivery?.() === false) return false;
           if (state === "waiting") return false;
-          await this.queueAheadOfBusyTurn(current, message, state, options.observeDelivery);
+          await this.queueAheadOfBusyTurn(
+            current,
+            message,
+            state,
+            options.observeDelivery,
+            options.human,
+          );
           return true;
         });
         if (queuedAhead)
@@ -25111,7 +25836,7 @@ export class SessionService {
         }
       }
 
-      let interrupt = options?.interrupt === true;
+      let interrupt = todoResumeWake === undefined && options?.interrupt === true;
       if (interrupt) {
         interrupt =
           (await this.withSessionLifecycleLocks(prepared.lifecycleIds, async () => {
@@ -25202,9 +25927,11 @@ export class SessionService {
         });
       // The delivered text carries the answers of the request it retires: read
       // here, checked unchanged under the lock at retire.
-      const answersAtPrepare = finalAnswer
-        ? undefined
-        : retiredAnswersBlock(taskStatusView(prepared.session).request);
+      const human = options?.human === true;
+      const answersAtPrepare =
+        finalAnswer || todoResumeWake || !inputRetiresTaskStatus(prepared.session, human)
+          ? undefined
+          : retiredAnswersBlock(taskStatusView(prepared.session).request);
       const typedMessage = answersAtPrepare ? `${answersAtPrepare}\n\n${message}` : message;
       const queuedHead = intent.kind === "queued-drain" && !finalAnswer;
       let taskRevisionRetired = false;
@@ -25224,6 +25951,12 @@ export class SessionService {
           return true;
         }
         if (taskRevisionRetired) return true;
+        if (!inputRetiresTaskStatus(current, human)) {
+          // The question stays; the input was already counted when it was queued.
+          beforeRetire?.();
+          taskRevisionRetired = true;
+          return true;
+        }
         if (retiredAnswersBlock(taskStatusView(current).request) !== answersAtPrepare) return false;
         const retired = clearTaskStatus(current, true);
         const rollback = beforeRetire?.();
@@ -25258,12 +25991,14 @@ export class SessionService {
         written: boolean;
         acknowledged: boolean;
         retainedAfterWrite: boolean;
+        wakeDiscarded: boolean;
         attempt?: ColdQueuedInput["attempt"];
       } = {
         typed: null,
         written: false,
         acknowledged: false,
         retainedAfterWrite: false,
+        wakeDiscarded: false,
       };
       const promoted = () => this.ordinaryQueueWrites.get(sessionId)?.promoted === true;
       const allowAck = () => !promoted() && options?.allowDelivery?.() !== false;
@@ -25306,12 +26041,19 @@ export class SessionService {
           interactive: options?.interactive === true,
           ...(coldQueue ? { strictSubmitAck: true as const } : {}),
           ...(options?.sensitive ? { sensitive: true as const } : {}),
-          ...(queuedHead
+          ...(queuedHead || todoResumeWake
             ? {
                 beforePaneWrite: (ackBaseline: SubmitAckBaseline | null, pastedAt: number) => {
                   const current = readSession(this.config.dataDir, sessionId);
                   const queue = current?.queuedMessages;
                   const cold = queue?.coldInput;
+                  if (
+                    current &&
+                    !isDeepStrictEqual(queuedTodoResumeWake(current, message), todoResumeWake)
+                  ) {
+                    pane.wakeDiscarded = true;
+                    throw new Error(`Session ${sessionId} queue entry changed before delivery`);
+                  }
                   if (
                     !current ||
                     queue?.messages[0] !== message ||
@@ -25327,8 +26069,27 @@ export class SessionService {
                     message: typedMessage,
                     ...(typedMessage !== message ? { queueMessage: message } : {}),
                     ...(ackBaseline ? { ackBaseline } : {}),
+                    ...(todoResumeWake ? { todoResumeWake } : {}),
                     typedAt: new Date(pastedAt).toISOString(),
                   };
+                  if (todoResumeWake) {
+                    // Consume before native input so a crash leaves an ACK hold, not a replay.
+                    const held = withQueuedMessages(
+                      {
+                        ...clearTaskStatus(current, true),
+                        updatedAt: attempt.typedAt,
+                        queuedMessageTyped: attempt,
+                        submitUnconfirmedAt: attempt.typedAt,
+                      },
+                      this.queueWithoutFlushed(current, message),
+                      true,
+                    );
+                    this.writeQueueWithReadback(held);
+                    pane.typed = attempt;
+                    this.queuedDeliveryTyped.add(sessionId);
+                    this.patchDashboardRequest(sessionId, undefined);
+                    return;
+                  }
                   if (!cold) {
                     this.ordinaryQueueWrites.set(sessionId, {
                       owner: current,
@@ -25368,6 +26129,10 @@ export class SessionService {
           onPaneWritten: (ackBaseline, pastedAt) => {
             options?.observeDelivery?.("accepted");
             pane.written = true;
+            if (todoResumeWake) {
+              this.notifyQueuedPaneWrite(sessionId);
+              return;
+            }
             if (options?.sensitive || (coldQueue && queuedHead)) return;
             if (promoted()) {
               pane.retainedAfterWrite = true;
@@ -25442,6 +26207,26 @@ export class SessionService {
               if (options?.allowDelivery?.() === false) return false;
               const latest = readSession(this.config.dataDir, sessionId);
               if (!latest || !this.lifecycleStateMatches(latest, prepared.stamp)) return false;
+              if (
+                intent.kind !== "direct" &&
+                !isDeepStrictEqual(queuedTodoResumeWake(latest, message), todoResumeWake)
+              ) {
+                pane.wakeDiscarded = true;
+                return false;
+              }
+              if (todoResumeWake) {
+                if (!this.keepQueuedTodoResumeWake(latest, message, todoResumeWake)) {
+                  pane.wakeDiscarded = true;
+                  return false;
+                }
+                if (
+                  latest.status !== "running" ||
+                  this.hasColdInputRequest(latest) ||
+                  submitPending(latest) ||
+                  queuedMessages(latest)[0] !== message
+                )
+                  return false;
+              }
               if (intent.kind === "queued-drain") this.assertQueueConsent(latest);
               if (
                 latest.queuedMessages?.coldInput &&
@@ -25454,7 +26239,13 @@ export class SessionService {
               if (latest.queuedMessages?.coldInput && intent.kind !== "queued-drain") return false;
               if (Boolean(latest.queuedMessages?.coldInput) !== coldQueue) return false;
               if (scoped !== coldPrompt) return false;
-              if (!coldPrompt && !options?.beforeInput && !retireTaskRevision(latest)) return false;
+              if (
+                !todoResumeWake &&
+                !coldPrompt &&
+                !options?.beforeInput &&
+                !retireTaskRevision(latest)
+              )
+                return false;
               options?.observeDelivery?.("input-started");
               await send();
               return true;
@@ -25464,21 +26255,29 @@ export class SessionService {
         const outcome = await this.completeAgentMessage(submission, {
           authorizeResend: authorizeGenerationResend,
           recoveryGenerationMatches: generationStillMatches,
-          ...(coldQueue ? { skipResends: true as const } : {}),
+          ...(coldQueue || todoResumeWake ? { skipResends: true as const } : {}),
           allowDelivery: allowAck,
         });
         if (outcome === "stale") {
           if ((coldQueue && queuedHead) || promoted()) return { record: null, recovered: null };
           throw new Error(`Session ${sessionId} changed during message delivery`);
         }
-        pane.acknowledged = submission.kind === "pending" && outcome === "submitted";
+        pane.acknowledged =
+          outcome === "submitted" &&
+          (submission.kind === "pending" || (todoResumeWake !== undefined && pane.written));
         if (intent.kind === "queued-drain" && !coldQueue && (!finalAnswer || pane.acknowledged))
           this.queuedDeliveryAckedAt.set(sessionId, Date.now());
       } catch (error) {
+        if (
+          pane.wakeDiscarded ||
+          (todoResumeWake && pane.typed && isRecoveredSubmitAckTimeout(error))
+        )
+          return { record: null, recovered: null };
         if (intent.kind === "queued-drain" && error instanceof PendingQueueConsentError) {
           return { record: null, recovered: null };
         }
         if (intent.kind === "queued-drain") this.queuedDeliveryAckedAt.delete(sessionId);
+        if (todoResumeWake) throw error;
         if (promoted()) throw error;
         if (intent.kind === "queued-drain" && !finalAnswer && pane.typed) {
           const typed = pane.typed;
@@ -25623,6 +26422,7 @@ export class SessionService {
     return {
       ...base,
       queuedMessages: {
+        ...queue,
         messages: [message, ...removeFirstOccurrence(queue.messages, message)],
         awaitingPrompt: true,
         coldInput: {
@@ -25643,6 +26443,7 @@ export class SessionService {
     const queue = session.queuedMessages;
     const cold = queue?.coldInput;
     if (
+      typed.todoResumeWake ||
       !queue ||
       !cold ||
       isTerminalSessionStatus(session.status) ||
@@ -25667,18 +26468,21 @@ export class SessionService {
     message: string,
     state: SessionState,
     observeDelivery?: (stage: "input-started" | "accepted") => void,
+    human?: true,
   ): Promise<SessionView> {
     const latest = readSession(this.config.dataDir, readySession.id) ?? readySession;
     const finalAnswer = assertFinalQuestionAnswerOwner(latest, message);
+    const queue = withoutQueuedTodoResumeWakes(latest, message);
+    const retires = !finalAnswer && inputRetiresTaskStatus(latest, human === true);
     const record = withQueuedMessages(
       {
-        ...(finalAnswer ? latest : clearTaskStatus(latest, true)),
+        ...(retires ? clearTaskStatus(queue, true) : queue),
         status: "running",
         updatedAt: nowIso(),
       },
       [
-        finalAnswer ? message : withRetiredAnswers(latest, message),
-        ...removeFirstOccurrence(queuedMessages(latest), message),
+        finalAnswer || !retires ? message : withRetiredAnswers(latest, message),
+        ...removeFirstOccurrence(queuedMessages(queue), message),
       ],
       true,
     );
@@ -25714,6 +26518,7 @@ export class SessionService {
       observeDelivery?: (stage: "input-started" | "accepted") => void;
       wakeClaim?: ScheduledWakeClaim;
       forceQuota?: boolean;
+      human?: true;
     },
   ): Promise<SessionView> {
     // send and flush are user-driven: short ack pacing. deliver() (triggers)
@@ -25760,6 +26565,7 @@ export class SessionService {
           ...(options.beforeInput ? { beforeInput: options.beforeInput } : {}),
           ...(options.observeDelivery ? { observeDelivery: options.observeDelivery } : {}),
           ...(options.wakeClaim ? { wakeClaim: options.wakeClaim } : {}),
+          ...(options.human ? { human: true as const } : {}),
         },
       );
       const persisted = result.record ?? readSession(this.config.dataDir, sessionId);
@@ -26706,11 +27512,11 @@ export class SessionService {
   }
 
   async readTodo(sessionId: string): Promise<TodoProjection> {
-    if (
-      !readSession(this.config.dataDir, sessionId) &&
-      readArchivedSession(this.config.dataDir, sessionId)
-    ) {
-      const archived = readTodoIfPresent(this.config.dataDir, sessionId);
+    const archivedRecord = readSession(this.config.dataDir, sessionId)
+      ? undefined
+      : readArchivedSession(this.config.dataDir, sessionId);
+    if (archivedRecord) {
+      const archived = readTodoIfPresent(this.config.dataDir, archivedRecord);
       if (!archived) {
         throw new SessionResourceNotFoundError(`Session ${sessionId} has no ToDo ledger`);
       }
@@ -27019,11 +27825,13 @@ export class SessionService {
         questions && request.interfaceManifest === undefined
           ? { id: randomUUID(), askedAt: nowIso(), questions, answers: [] }
           : undefined;
+      const written = { taskStatusWriteSeq: (session.taskStatusWriteSeq ?? 0) + 1 };
       const record =
         request.state === "clear"
-          ? clearTaskStatus(session)
+          ? { ...clearTaskStatus(session), ...written }
           : {
               ...session,
+              ...written,
               taskStatus: {
                 state: request.state,
                 revision: request.revision,
@@ -27115,7 +27923,7 @@ export class SessionService {
     request: TodoMutationRequest,
     actor: TodoActor,
   ): Promise<TodoProjection> {
-    return this.withWorkspaceLifecycleLocks(sessionId, async () => {
+    const { projection, wake } = await this.withWorkspaceLifecycleLocks(sessionId, async () => {
       const session = readSession(this.config.dataDir, sessionId);
       if (!session) throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
       if (this.handoffsInFlight.has(sessionId)) {
@@ -27126,13 +27934,49 @@ export class SessionService {
         );
       }
       const projection = applyTodoMutation(this.config.dataDir, session, request, actor);
-      if (request.action === "add" || request.action === "resume") {
-        const latest = readSession(this.config.dataDir, sessionId) ?? session;
+      if (request.action !== "add" && request.action !== "resume")
+        return { projection, wake: false };
+
+      const latest = readSession(this.config.dataDir, sessionId) ?? session;
+      // Reopened work never retires a current request or queues a wake ahead of it.
+      if (!inputRetiresTaskStatus(latest, false)) return { projection, wake: false };
+      const humanResume = request.action === "resume" && actor.kind === "human";
+
+      const wake = humanResume && latest.status === "running" && !latest.queuedMessages?.coldInput;
+      if (wake) {
+        const item = projection.items.find((candidate) => candidate.id === request.itemId);
+        if (!item) throw new Error("Committed human resume is missing from the ToDo ledger");
+        const todoResumeWake = { itemId: item.id, eventId: projection.revision };
+        const message = todoResumeWakeMessage(item, todoResumeWake);
+        try {
+          this.appendQueuedMessage(latest, { message, todoResumeWake }, true);
+        } catch (error) {
+          const persisted = readSession(this.config.dataDir, sessionId);
+          if (
+            !persisted ||
+            !queuedMessages(persisted).some((entry) => queuedEntryCarries(entry, message))
+          ) {
+            this.logEvent("session.todo.resume_wake_failed", {
+              level: "warn",
+              sessionId,
+              projectId: latest.project,
+              message: `ToDo hold released but the wake could not be queued. Run spur send ${sessionId} <message> to continue.`,
+              details: {
+                itemId: request.itemId,
+                error: error instanceof Error ? error.message : String(error),
+              },
+            });
+            return { projection, wake: false };
+          }
+        }
+      } else {
         this.writeTaskStatusRecord(latest, clearTaskStatus(latest));
-        this.patchDashboardRequest(sessionId, undefined);
       }
-      return projection;
+      this.patchDashboardRequest(sessionId, undefined);
+      return { projection, wake };
     });
+    if (wake) this.scheduleDeliveryRunner(sessionId);
+    return projection;
   }
 
   // Snapshot reads take no lock and never touch the pane or the record: versions are write-once,
@@ -27148,9 +27992,70 @@ export class SessionService {
     throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
   }
 
-  readSnapshots(sessionId: string, query: SnapshotListQuery): WorkSnapshotMeta[] {
+  async readSnapshots(sessionId: string, query: SnapshotListQuery): Promise<WorkSnapshotMeta[]> {
     const { session, location } = this.readSnapshotOwner(sessionId);
-    return listSnapshots(this.config.dataDir, session, location, query);
+    return listRouteSnapshots(this.config.dataDir, session, location, query);
+  }
+
+  // Sessions of a task that keep their data under the session (no marker): records of every desk
+  // bound to the task, live and archived. Read only; the task views merge them in.
+  private async preTaskMembers(
+    project: string,
+    taskId: string,
+  ): Promise<Array<{ session: SessionRecord; location: SnapshotLocation }>> {
+    await this.taskBinder.ready();
+    const desks = new Set(this.taskBinder.taskDesks(project, taskId));
+    const inDesks = (session: SessionRecord): boolean =>
+      session.taskDataVersion === undefined && desks.has(workspaceIdOf(session));
+    return [
+      ...listSessions(this.config.dataDir, [project])
+        .filter(inDesks)
+        .map((session) => ({ session, location: "live" as const })),
+      ...listArchivedSessions(this.config.dataDir, () => true, new Set([project]))
+        .filter(inDesks)
+        .map((session) => ({ session, location: "archived" as const })),
+    ];
+  }
+
+  /** Task snapshots plus pre-task members' own, newest first. The caller checked the task exists. */
+  async listTaskSnapshots(
+    project: string,
+    taskId: string,
+    limit: number,
+  ): Promise<{ snapshots: TaskSnapshotMeta[]; truncated: boolean }> {
+    const members = await this.preTaskMembers(project, taskId);
+    return listTaskSnapshotsView(this.config.dataDir, { project, taskId }, members, limit);
+  }
+
+  /** Every ToDo item of the task: the shared ledger and pre-task members' ledgers (read only). */
+  async readTaskTodo(project: string, taskId: string): Promise<TaskTodoView> {
+    const members = await this.preTaskMembers(project, taskId);
+    const sources: TaskTodoSource[] = [];
+    const items: TaskTodoView["items"] = [];
+    const collect = (
+      sessionId: string,
+      kind: TaskTodoSource["kind"],
+      projection: TodoProjection | null,
+    ): void => {
+      sources.push({ sessionId, kind, revision: projection?.revision ?? null });
+      for (const item of projection?.items ?? []) items.push({ ...item, sessionId });
+    };
+    for (const { sessionId, projection } of readTaskLedgerSources(this.config.dataDir, {
+      project,
+      taskId,
+    })) {
+      collect(sessionId, "task", projection);
+    }
+    for (const { session } of members) {
+      try {
+        const projection = readTodoIfPresent(this.config.dataDir, session);
+        if (projection) collect(session.id, "session", projection);
+      } catch (error) {
+        if (!(error instanceof TodoLedgerCorruptError)) throw error;
+        collect(session.id, "session", null);
+      }
+    }
+    return { project, taskId, sources, items };
   }
 
   async readSnapshot(
@@ -27159,7 +28064,7 @@ export class SessionService {
     options: { includeDone: boolean },
   ): Promise<WorkSnapshotRead> {
     const { session, location } = this.readSnapshotOwner(sessionId);
-    const snapshot = readSnapshotVersion(this.config.dataDir, session, version, location);
+    const snapshot = await readRouteSnapshot(this.config.dataDir, session, version, location);
     if (!snapshot) {
       throw new SessionResourceNotFoundError(
         version === "latest"
@@ -27168,7 +28073,7 @@ export class SessionService {
       );
     }
     const read = await this.withFreshness(session, location, snapshot);
-    return options.includeDone ? { ...read, done: this.doneItems(session.id) } : read;
+    return options.includeDone ? { ...read, done: this.doneItems(session) } : read;
   }
 
   /** One entry per session matching every link, its latest snapshot, newest first. */
@@ -27201,7 +28106,7 @@ export class SessionService {
               status: session.status,
               state: this.transitionsBinding?.store.observedState(session.id) ?? null,
               snapshot: options.includeDone
-                ? { ...read, done: this.tolerantDoneItems(session.id) }
+                ? { ...read, done: this.tolerantDoneItems(session) }
                 : read,
             };
           }),
@@ -27212,15 +28117,15 @@ export class SessionService {
       .sort((a, b) => Date.parse(b.snapshot.at) - Date.parse(a.snapshot.at));
   }
 
-  private doneItems(sessionId: string): TodoItemProjection[] {
-    const projection = readTodoIfPresent(this.config.dataDir, sessionId);
+  private doneItems(session: TodoOwner): TodoItemProjection[] {
+    const projection = readTodoIfPresent(this.config.dataDir, session);
     return projection?.items.filter((item) => item.status === "completed") ?? [];
   }
 
   // A damaged ledger costs its own entry the done list, not the whole response.
-  private tolerantDoneItems(sessionId: string): TodoItemProjection[] | null {
+  private tolerantDoneItems(session: TodoOwner): TodoItemProjection[] | null {
     try {
-      return this.doneItems(sessionId);
+      return this.doneItems(session);
     } catch (error) {
       if (error instanceof TodoLedgerCorruptError) return null;
       throw error;
@@ -27820,10 +28725,16 @@ export class SessionService {
           result: { titleResult: "unchanged" },
         };
     const slots = applied.slots;
+    const titleEdited =
+      applied.result.titleResult === "updated" || applied.result.titleResult === "cleared";
+    const title = sessionTitle(applied);
+    const telegramTopicTitle =
+      titleEdited && sessionTitle(current) !== title ? (title ?? null) : current.telegramTopicTitle;
     const nextPr = nativePr ? nativePr : unlinksPr && !hasGenericPrSlot ? undefined : current.pr;
     const nextState: WorkspaceState = {
       ...(current.prAlertOwner ? { prAlertOwner: current.prAlertOwner } : {}),
       ...(slots ? { slots } : {}),
+      ...(telegramTopicTitle !== undefined ? { telegramTopicTitle } : {}),
       ...(nextPr ? { pr: nextPr } : {}),
     };
     const owner = this.writeWorkspaceStateWithLegacyMirror(session, nextState);
@@ -27859,15 +28770,9 @@ export class SessionService {
         ? owner
         : (readSession(this.config.dataDir, sessionId) ?? currentSession);
     const callerView = await this.enrich(callerRecord);
-    // The title is workspace-shared: every member's topic carries it.
-    for (const member of this.listDeskSessions(session)) {
-      if (member.id === sessionId) {
-        await this.syncTelegramTopicName(sessionId, callerView);
-        continue;
-      }
-      const topic = this.resolveTelegramNotice(member.id)?.target;
-      if (topic && topic.chatId < 0 && topic.messageThreadId !== undefined) {
-        await this.syncTelegramTopicName(member.id, await this.enrich(member));
+    if (titleEdited) {
+      for (const member of this.listDeskSessions(session)) {
+        await this.syncTelegramTopicName(member.id);
       }
     }
     return { ...callerView, slotUpdate: applied.result };
@@ -28605,7 +29510,7 @@ export class SessionService {
       "id" | "project" | "workspaceId" | "deskId" | "startupAttachmentIds"
     >,
     options?: { preserveStartup?: boolean; preserveAgentHistory?: boolean },
-  ): { ranCleanup: boolean } {
+  ): { ranCleanup: boolean; artifactsKept: boolean } {
     const sessionId = session.id;
     // Per-session cleanup: unconditional, regardless of desk membership.
     deleteAgentHookState(this.config.dataDir, sessionId);
@@ -28641,7 +29546,7 @@ export class SessionService {
       (s) => s.id !== sessionId && s.project === session.project && workspaceIdOf(s) === anchorId,
     );
     if (deskMembers.some((s) => !isTerminalSessionStatus(s.status))) {
-      return { ranCleanup: false };
+      return { ranCleanup: false, artifactsKept: true };
     }
     // Startup attachments of EVERY member live in this one shared dir, and
     // respawn re-clones them, so a member's keep-list is not enough: deleting
@@ -28654,10 +29559,22 @@ export class SessionService {
         preservedStartupIds.add(id);
       }
     }
-    if (preservedStartupIds.size > 0) {
-      deleteSessionArtifactsExcept(this.config.dataDir, anchorId, [...preservedStartupIds]);
-    } else {
-      deleteSessionArtifactsDir(this.config.dataDir, anchorId);
+    const stored =
+      readSession(this.config.dataDir, sessionId) ??
+      readArchivedSession(this.config.dataDir, sessionId);
+    const artifactsKept =
+      stored?.taskDataVersion === TASK_DATA_VERSION ||
+      deskMembers.some((member) => member.taskDataVersion === TASK_DATA_VERSION) ||
+      listArchivedSessions(this.config.dataDir, () => true, new Set([session.project])).some(
+        (member) =>
+          workspaceIdOf(member) === anchorId && member.taskDataVersion === TASK_DATA_VERSION,
+      );
+    if (!artifactsKept) {
+      if (preservedStartupIds.size > 0) {
+        deleteSessionArtifactsExcept(this.config.dataDir, anchorId, [...preservedStartupIds]);
+      } else {
+        deleteSessionArtifactsDir(this.config.dataDir, anchorId);
+      }
     }
     // A completed anchor can be reopened, so its codex-home outlives whichever
     // member tears the desk down last.
@@ -28673,7 +29590,7 @@ export class SessionService {
     if (readPrAlertOwnership(this.config.dataDir, anchorId).state === "unclaimed") {
       deleteWorkspaceState(this.config.dataDir, anchorId);
     }
-    return { ranCleanup: true };
+    return { ranCleanup: true, artifactsKept };
   }
 
   // The single path for killing an agent pane. relaunchSessionInPlace,
@@ -29515,7 +30432,7 @@ export class SessionService {
           options?.closeoutHeadSha,
         );
         if (options?.closeoutReport) options.closeoutReport.unverified += unverified;
-        const { ranCleanup } = this.removeSessionArtifacts(session, {
+        const { ranCleanup, artifactsKept } = this.removeSessionArtifacts(session, {
           preserveAgentHistory: true,
         });
         // A live desk member keeps the anchor's shared tool dir whole.
@@ -29527,8 +30444,8 @@ export class SessionService {
         // (files gone), this record's startupAttachmentIds now name deleted
         // files and must be cleared, or a later respawn/handoff reports them
         // missing forever. A skipped cleanup (a still-live desk sibling)
-        // means the files are untouched, so the ids stay.
-        startupAttachmentsCleaned = ranCleanup;
+        // or a retained task desk leaves the files untouched.
+        startupAttachmentsCleaned = ranCleanup && !artifactsKept;
       }
     } catch (error) {
       this.logManualStatusFailure(eventAction, targetStatus, sessionId, session.project, error);
@@ -29983,6 +30900,7 @@ export class SessionService {
         },
         queuedMessages(latest),
         latest.queuedMessages?.awaitingPrompt === true,
+        latest.queuedMessages?.todoResumeWakes ?? [],
       );
     }
     if (wakeClaim) {
@@ -29994,6 +30912,7 @@ export class SessionService {
         { ...base, ...(latest.scheduledWake ? { scheduledWake: latest.scheduledWake } : {}) },
         queuedMessages(latest),
         latest.queuedMessages?.awaitingPrompt === true,
+        latest.queuedMessages?.todoResumeWakes ?? [],
       );
     }
     const latestAnswers = readSession(this.config.dataDir, record.id);
@@ -30983,17 +31902,17 @@ export class SessionService {
       this.hasColdRestoreConsentReply(provisional, latest)
     )
       return "withheld";
+    const challenge = currentConsentChallenge(latest);
+    const consentQueuePruned = challenge && matchesPrunedColdRestoreQueue(provisional, latest);
     if (
-      !matchesColdRestoreQueue(provisional, latest) ||
+      (!matchesColdRestoreQueue(provisional, latest) && !consentQueuePruned) ||
       latest.taskStatusRevision !== provisional.taskStatusRevision ||
       !isDeepStrictEqual(latest.finalQuestionAnswers, provisional.finalQuestionAnswers)
     )
       return "stale";
-    if (currentConsentChallenge(latest)) {
+    if (challenge) {
       const consent = this.currentInterfaceConsent(latest);
-      return this.isPendingInterfaceConsent(consent) ||
-        consent?.decision === "approved" ||
-        consent?.decision === "rejected"
+      return this.isPendingInterfaceConsent(consent) || this.isDecidedInterfaceConsent(consent)
         ? "withheld"
         : "stale";
     }
@@ -31013,15 +31932,27 @@ export class SessionService {
       latest.taskStatus ||
       latest.taskStatusRevision !== (provisional.taskStatusRevision ?? 0) + 1 ||
       !isDeepStrictEqual(latest.finalQuestionAnswers, provisional.finalQuestionAnswers) ||
-      queue.at(-1) !== reply.message ||
-      !matchesColdRestoreQueue(provisional, withQueuedMessages(latest, queue.slice(0, -1)))
+      queue.at(-1) !== reply.message
     )
       return false;
     const consent = this.interfaceConsentForChallenge(latest, reply.consent.challenge);
+    if (
+      consent?.decision !== reply.consent.decision ||
+      consent.generation !== reply.consent.generation ||
+      consent.decidedAt !== reply.consent.decidedAt
+    )
+      return false;
+    const beforeReply = queue.slice(0, -1);
+    const matchesBeforeReply = (candidate: SessionRecord) =>
+      matchesColdRestoreQueue(provisional, candidate) ||
+      matchesPrunedColdRestoreQueue(provisional, candidate);
+    if (matchesBeforeReply(withQueuedMessages(latest, beforeReply))) return true;
     return (
-      consent?.decision === reply.consent.decision &&
-      consent.generation === reply.consent.generation &&
-      consent.decidedAt === reply.consent.decidedAt
+      latest.queuedMessages?.awaitingPrompt === true &&
+      !latest.queuedMessages.coldInput &&
+      agentBusyQueuedSendAwaitsPrompt(latest.agent) &&
+      // Warm reply admission can hold for a prompt after cold scope is gone.
+      matchesBeforeReply(withQueuedMessages(latest, beforeReply, false))
     );
   }
 
@@ -33023,10 +33954,8 @@ export class SessionService {
         return;
       }
       rolledBack = true;
-      this.rollbackInheritedTodoLocked(
-        { id: successorId, project: prepared.sourceProject },
-        prepared.inheritedTodo,
-      );
+      const successor = readSession(this.config.dataDir, successorId);
+      if (successor) this.rollbackInheritedTodoLocked(successor, prepared.inheritedTodo);
     };
     try {
       await this.withWorkspaceLifecycleLocks(sessionId, async () => {
@@ -33103,11 +34032,8 @@ export class SessionService {
                 const workspaceState = resolveWorkspaceState(this.config.dataDir, successor);
                 const slots = applySlotsUpdate(workspaceState.slots, { tags: prepared.carryTags });
                 this.writeWorkspaceStateWithLegacyMirror(successor, {
-                  ...(workspaceState.prAlertOwner
-                    ? { prAlertOwner: workspaceState.prAlertOwner }
-                    : {}),
+                  ...workspaceState,
                   ...(slots ? { slots } : {}),
-                  ...(workspaceState.pr ? { pr: workspaceState.pr } : {}),
                 });
               }
               const successorAfterTags = readSession(this.config.dataDir, spawned.id);
@@ -33124,7 +34050,7 @@ export class SessionService {
                 sourceCommitted = true;
                 closeTodoItems(
                   this.config.dataDir,
-                  { id: sessionId, project: prepared.sourceProject },
+                  prepared.sourceOwner,
                   prepared.inheritedTodo.map((item) => ({
                     itemId: item.from.itemId,
                     handoffTo: { sessionId: spawned.id, itemId: item.itemId },
@@ -33287,7 +34213,7 @@ export class SessionService {
     sameWorkspace: () => readonly SessionRecord[],
   ): void {
     if (this.handoffsInFlight.has(source.id)) return;
-    const projection = readTodoIfPresent(this.config.dataDir, source.id);
+    const projection = readTodoIfPresent(this.config.dataDir, source);
     if (!projection || projection.counts.open + projection.counts.held === 0) return;
     const ledgers: Array<{ sessionId: string; projection: TodoProjection; live: boolean }> = [];
     for (const candidate of sameWorkspace()) {
@@ -33297,7 +34223,7 @@ export class SessionService {
         !isTerminalSessionStatus(candidate.status) &&
         !(candidate.status === "spawning" && !candidate.agentLaunchId);
       try {
-        const candidateProjection = readTodoIfPresent(this.config.dataDir, candidate.id);
+        const candidateProjection = readTodoIfPresent(this.config.dataDir, candidate);
         if (candidateProjection) {
           ledgers.push({ sessionId: candidate.id, projection: candidateProjection, live });
         }
@@ -33337,7 +34263,7 @@ export class SessionService {
   // copies belong to no agent: cancel them as the failure rollback does, leaving the source items
   // open for the next handoff.
   private neutralizeUnlaunchedHandoffCopies(successor: SessionRecord): void {
-    const projection = readTodoIfPresent(this.config.dataDir, successor.id);
+    const projection = readTodoIfPresent(this.config.dataDir, successor);
     if (!projection) return;
     const bySource = new Map<string, string[]>();
     for (const item of projection.items) {
@@ -33397,7 +34323,7 @@ export class SessionService {
       if (members) members.push(candidate);
       else byWorkspace.set(key, [candidate]);
       try {
-        for (const item of readTodoIfPresent(this.config.dataDir, candidate.id)?.items ?? []) {
+        for (const item of readTodoIfPresent(this.config.dataDir, candidate)?.items ?? []) {
           if (item.handoffFrom) referenced.add(item.handoffFrom.sessionId);
         }
       } catch (error) {
@@ -33433,7 +34359,7 @@ export class SessionService {
   }
 
   private rollbackInheritedTodoLocked(
-    successor: Pick<SessionRecord, "id" | "project">,
+    successor: TodoOwner,
     items: readonly HandoffTodoItem[],
   ): void {
     // Callers pass a non-empty plan from one source ledger.
@@ -33700,7 +34626,7 @@ export class SessionService {
         token,
         lifecycleIds,
         sourceStamp,
-        sourceProject: session.project,
+        sourceOwner: session,
         sourcePr: session.pr,
         originalTask,
         carryTags,
@@ -33895,6 +34821,13 @@ export class SessionService {
     if (!this.shouldRunDelivery(session) || !hasQueuedMessages(session)) {
       return false;
     }
+    const head = queuedMessages(session)[0];
+    if (
+      head &&
+      queuedTodoResumeWake(session, head) &&
+      (session.status !== "running" || this.hasColdInputRequest(session))
+    )
+      return false;
     const probeRevision = this.lifecycle.snapshot(sessionId).revision;
     const cold = session.queuedMessages?.coldInput;
     if (
@@ -34005,7 +34938,11 @@ export class SessionService {
         }
 
         nextMessage = queuedMessages(latest)[0];
-        if (!nextMessage) {
+        if (
+          !nextMessage ||
+          (queuedTodoResumeWake(latest, nextMessage) &&
+            (latest.status !== "running" || this.hasColdInputRequest(latest)))
+        ) {
           return false;
         }
 
@@ -34145,11 +35082,12 @@ export class SessionService {
     )
       return;
     const { queuedMessageTyped: _typed, ...base } = latest;
+    const ordinary = withoutQueuedTodoResumeWakes(base, message);
     writeSession(
       this.config.dataDir,
       withQueuedMessages(
-        { ...base, updatedAt: nowIso() },
-        [message, ...removeFirstOccurrence(queuedMessages(latest), message)],
+        { ...ordinary, updatedAt: nowIso() },
+        [message, ...removeFirstOccurrence(queuedMessages(ordinary), message)],
         false,
       ),
     );
@@ -34166,12 +35104,13 @@ export class SessionService {
     await this.withWorkspaceLifecycleLocks(sessionId, async () => {
       const session = readSession(this.config.dataDir, sessionId);
       const typed = session?.queuedMessageTyped;
+      const todoResumeWake = typed?.todoResumeWake;
       // A marker under a hold is settleSubmitHold's: it waits for the turn to
       // end, and its re-queue budget survives the restart.
       if (
         !session ||
         !typed ||
-        (submitPending(session) && !session.queuedMessages?.coldInput) ||
+        (submitPending(session) && !session.queuedMessages?.coldInput && !todoResumeWake) ||
         this.queuedDeliveryTyped.has(sessionId) ||
         this.queueDeliveryInFlight.has(sessionId)
       ) {
@@ -34189,7 +35128,22 @@ export class SessionService {
       if (finalAnswer && this.lifecycle.snapshot(sessionId).operation?.phase === "pending") return;
       if (isTerminalSessionStatus(session.status)) {
         const { queuedMessageTyped: _typed, ...cleared } = session;
+        if (todoResumeWake && cleared.submitUnconfirmedAt === typed.typedAt)
+          delete cleared.submitUnconfirmedAt;
         writeSession(this.config.dataDir, cleared);
+        return;
+      }
+      if (todoResumeWake) {
+        if (session.submitUnconfirmedAt === typed.typedAt && session.queuedMessages?.awaitingPrompt)
+          return;
+        const remaining = isDeepStrictEqual(
+          queuedTodoResumeWake(session, typed.message),
+          todoResumeWake,
+        )
+          ? this.queueWithoutFlushed(session, typed.message)
+          : queuedMessages(session);
+        const held = withQueuedMessages(session, remaining, true);
+        writeSession(this.config.dataDir, this.withSubmitUnconfirmed(held, typed));
         return;
       }
       if (!finalAnswer && session.queuedMessages?.coldInput) {
@@ -34312,25 +35266,6 @@ export class SessionService {
 
         if (session.queuedMessages?.awaitingPrompt) {
           const waitOutcome = await this.waitForQueuedMessage(sessionId);
-          if (waitOutcome === "ready") {
-            const latest = readSession(this.config.dataDir, sessionId);
-            if (!latest?.queuedMessages?.awaitingPrompt) {
-              continue;
-            }
-            writeSession(
-              this.config.dataDir,
-              withQueuedMessages(
-                {
-                  ...latest,
-                  updatedAt: nowIso(),
-                },
-                queuedMessages(latest),
-                false,
-              ),
-            );
-            continue;
-          }
-
           if (waitOutcome === "stopped") {
             // deliveryStopped means daemon shutdown, not drift: stay silent so
             // dispose() never produces a diagnostic event, matching the
@@ -34372,6 +35307,12 @@ export class SessionService {
             return;
           }
 
+          const operation = this.lifecycle.snapshot(sessionId).operation;
+          if (operation?.action === "restore" && operation.phase === "pending") {
+            // Restore owns readiness until its lifecycle operation settles.
+            await sleep(PIPELINE_POLL_INTERVAL_MS);
+            continue;
+          }
           const latest = readSession(this.config.dataDir, sessionId);
           if (latest?.queuedMessages?.awaitingPrompt) {
             writeSession(
@@ -35757,6 +36698,10 @@ export class SessionService {
     return consent?.decision === "pending" && Date.parse(consent.expiresAt) > Date.now();
   }
 
+  private isDecidedInterfaceConsent(consent: InterfaceConsent | undefined): boolean {
+    return consent?.decision === "approved" || consent?.decision === "rejected";
+  }
+
   private hasPendingInterfaceConsent(session: SessionRecord): boolean {
     return this.isPendingInterfaceConsent(this.currentInterfaceConsent(session));
   }
@@ -35912,11 +36857,12 @@ export class SessionService {
       toState: SessionState;
       source: StateSource;
     },
+    declaration: string | undefined,
   ): void {
     if (this.stateSubscriptionDispatchDepth > 0) {
       return;
     }
-    void this.dispatchStateSubscriptions(targetSession, transition).catch((error) => {
+    void this.dispatchStateSubscriptions(targetSession, transition, declaration).catch((error) => {
       const message = error instanceof Error ? error.message : String(error);
       this.logEvent("session.subscription.dispatch_failed", {
         level: "warn",
@@ -35939,6 +36885,8 @@ export class SessionService {
       toState: SessionState;
       source: StateSource;
     },
+    /** declarationKey of the target's declaration at the transition, never re-read at dispatch. */
+    declaration: string | undefined,
   ): Promise<void> {
     this.stateSubscriptionDispatchDepth += 1;
     try {
@@ -35958,7 +36906,8 @@ export class SessionService {
           (subscription) =>
             subscription.targetSessionId === targetSession.id &&
             subscription.states.includes(transition.toState) &&
-            subscription.lastDeliveredTransitionId !== transitionId,
+            subscription.lastDeliveredTransitionId !== transitionId &&
+            (declaration === undefined || subscription.lastDeliveredDeclaration !== declaration),
         );
         for (const subscription of deliverable) {
           try {
@@ -35980,6 +36929,7 @@ export class SessionService {
                 ? {
                     ...entry,
                     lastDeliveredTransitionId: transitionId,
+                    ...(declaration !== undefined ? { lastDeliveredDeclaration: declaration } : {}),
                     lastDeliveredAt: deliveredAt,
                   }
                 : entry,
@@ -36119,6 +37069,11 @@ export class SessionService {
     const lastEntry = history[history.length - 1];
     if (history.length === 0 || lastEntry?.state !== state) {
       const transitionAt = new Date().toISOString();
+      // One needs_input ping per declaration: the key binds to what this observation saw.
+      const declaration =
+        state === "needs_input" && stateSource === "task_status"
+          ? declarationKey(session)
+          : undefined;
       history.push({ state, at: transitionAt, source: stateSource });
       if (history.length > STATE_HISTORY_LIMIT) {
         history.splice(0, history.length - STATE_HISTORY_LIMIT);
@@ -36135,12 +37090,16 @@ export class SessionService {
           },
           historySourcePath,
         );
-        this.scheduleStateSubscriptionDispatch(session, {
-          at: transitionAt,
-          fromState: lastEntry.state,
-          toState: state,
-          source: stateSource,
-        });
+        this.scheduleStateSubscriptionDispatch(
+          session,
+          {
+            at: transitionAt,
+            fromState: lastEntry.state,
+            toState: state,
+            source: stateSource,
+          },
+          declaration,
+        );
       }
     }
     return history;
@@ -38347,6 +39306,8 @@ export class SessionService {
     }
     const {
       queuedMessages: _queuedMessages,
+      queuedMessageTyped,
+      submitFailedMessage,
       finalQuestionAnswers: _finalQuestionAnswers,
       pipeline: _pipeline,
       sidecarNames: _sidecarNames,
@@ -38364,6 +39325,8 @@ export class SessionService {
       claudeStatusOwner: _claudeStatusOwner,
       taskStatus: _taskStatus,
       taskStatusRevision: _taskStatusRevision,
+      notifiedDeclaration: _notifiedDeclaration,
+      taskStatusWriteSeq: _taskStatusWriteSeq,
       triggerBirthKey: _triggerBirthKey,
       triggerBirthRequest: _triggerBirthRequest,
       handoffIdempotency: _handoffIdempotency,
@@ -38379,6 +39342,7 @@ export class SessionService {
       prAlertTransfer: _prAlertTransfer,
       terminalSlotsCaptured: _terminalSlotsCaptured,
       snapshotNudge: _snapshotNudge,
+      taskReminder: _taskReminder,
       authChangePing: _authChangePing,
       rateLimitedAt: _oldLimit,
       rateLimitResetAt: _oldReset,
@@ -38402,6 +39366,7 @@ export class SessionService {
       ...(prior && !abortSuperseded && !lateAbortSuperseded ? { psDeadline: true } : {}),
       view: {
         ...dashboardSession,
+        ...publicSubmitState(queuedMessageTyped, submitFailedMessage),
         ...(session.authChangePing
           ? { authChangePing: publicAuthChangePing(session.authChangePing) }
           : {}),
@@ -39048,6 +40013,8 @@ export class SessionService {
       claudeStatusOwner: _claudeStatusOwner,
       taskStatus: _taskStatus,
       taskStatusRevision: _taskStatusRevision,
+      notifiedDeclaration: _notifiedDeclaration,
+      taskStatusWriteSeq: _taskStatusWriteSeq,
       triggerBirthKey: _triggerBirthKey,
       triggerBirthRequest: _triggerBirthRequest,
       handoffIdempotency: _handoffIdempotency,
@@ -39063,6 +40030,8 @@ export class SessionService {
       restoredAt: _restoredAt,
       // The record's queue state is internal; the view carries queuedMessagesView.
       queuedMessages: _queuedMessages,
+      queuedMessageTyped,
+      submitFailedMessage,
       finalQuestionAnswers: _finalQuestionAnswers,
       error: canonicalError,
       errorSource: _errorSource,
@@ -39070,6 +40039,7 @@ export class SessionService {
       prAlertTransfer: _prAlertTransfer,
       terminalSlotsCaptured: _terminalSlotsCaptured,
       snapshotNudge: _snapshotNudge,
+      taskReminder: _taskReminder,
       authChangePing: _authChangePing,
       pipeline: _pipeline,
       ...sessionWithoutDetailFields
@@ -39086,6 +40056,7 @@ export class SessionService {
     const currentSidecars = runtimeOwnerChanged ? [] : sidecars;
     const view: Omit<SessionListItemView, "lifecycle"> = {
       ...sessionWithoutDetailFields,
+      ...publicSubmitState(queuedMessageTyped, submitFailedMessage),
       ...(error !== undefined ? { error } : {}),
       ...(session.authChangePing
         ? { authChangePing: publicAuthChangePing(session.authChangePing) }

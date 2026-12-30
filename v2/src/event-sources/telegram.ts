@@ -43,7 +43,12 @@ import type {
   SourceSessionListItem,
   SourceStartDeps,
 } from "./types.js";
-import { formatTelegramSessionLabel, telegramTopicIsDeleting } from "../telegram-source-state.js";
+import {
+  formatTelegramSessionLabel,
+  telegramErrorDetail,
+  telegramTopicIsDeleting,
+} from "../telegram-source-state.js";
+import { SESSION_ID_PATTERN } from "../session-memory.js";
 import { telegramStatusEmoji } from "../telegram-status-emoji.js";
 import { ConsentRejectedError, type ConsentRejectReason } from "../review-interface-consent.js";
 import {
@@ -119,12 +124,14 @@ interface TelegramTextMessage {
   };
   reply_to_message?: {
     message_id: number;
+    text?: string;
+    from?: { id: number };
   };
   voice?: TelegramFile & { duration: number };
 }
 
 interface TelegramTextContext {
-  me?: { username?: string };
+  me?: { id?: number; username?: string };
   update?: {
     update_id?: number;
   };
@@ -822,7 +829,10 @@ function recordTelegramReplyTarget(
 ): void {
   const previous = readTelegramReplyTarget(deps.dataDir, target.sessionId);
   const sameTarget =
-    previous !== null && isSameTelegramTarget(previous, target.chatId, target.messageThreadId);
+    previous !== null &&
+    previous.projectId === deps.projectId &&
+    previous.sourceId === deps.sourceId &&
+    isSameTelegramTarget(previous, target.chatId, target.messageThreadId);
   const carriedStatus = sameTarget ? previous.statusMessageId : undefined;
   const lastInboundAt = new Date().toISOString();
   const keepsNewStatus =
@@ -837,6 +847,9 @@ function recordTelegramReplyTarget(
     ...(target.messageThreadId !== undefined ? { messageThreadId: target.messageThreadId } : {}),
     ...(statusMessageId !== undefined ? { statusMessageId } : {}),
     ...(sameTarget && previous.topicName !== undefined ? { topicName: previous.topicName } : {}),
+    ...(sameTarget && previous.pendingTopicName !== undefined
+      ? { pendingTopicName: previous.pendingTopicName }
+      : {}),
     ...(sameTarget && previous.lastPostedQuestion !== undefined
       ? { lastPostedQuestion: previous.lastPostedQuestion }
       : {}),
@@ -2209,7 +2222,7 @@ async function handleTelegramText(
  */
 async function routeTelegramPrompt(
   runtime: TelegramRuntime,
-  ctx: Pick<TelegramTextContext, "reply" | "api">,
+  ctx: Pick<TelegramTextContext, "reply" | "api" | "me">,
   message: TelegramTextMessage,
   from: { id: number; username?: string },
   text: string,
@@ -2217,6 +2230,25 @@ async function routeTelegramPrompt(
 ): Promise<void> {
   const deps = runtime.deps;
   const key = telegramBindingKey(message.chat.id, message.message_thread_id);
+
+  const replyOwner = telegramReplyOwner(deps, ctx.me?.id, message);
+  const routeToReplyOwner = async (owner: NonNullable<typeof replyOwner>): Promise<void> => {
+    if (owner.foreign) {
+      await ctx.reply("Message not delivered.");
+      return;
+    }
+    const session = await findSession(deps, owner.id);
+    if (!session) {
+      await ctx.reply(`Spur session ${owner.id} is gone. Message not delivered.`);
+      return;
+    }
+    await deliverRoutedPrompt(runtime, ctx, message, session, text, undefined, attachments);
+  };
+  // A reply to a General fallback post never touches a pending /spawn.
+  if (replyOwner?.viaFooter) {
+    await routeToReplyOwner(replyOwner);
+    return;
+  }
 
   const peekedSpawn = peekPendingSpawn(
     runtime,
@@ -2247,14 +2279,8 @@ async function routeTelegramPrompt(
 
   // Private/group-main bot-message replies reach their sender without
   // changing bindings or auto-spawning.
-  const ownerId = telegramReplyOwner(deps, message);
-  if (ownerId !== null) {
-    const owner = await findSession(deps, ownerId);
-    if (!owner) {
-      await ctx.reply(`Spur session ${ownerId} is gone. Message not delivered.`);
-      return;
-    }
-    await deliverRoutedPrompt(runtime, ctx, message, owner, text, undefined, attachments);
+  if (replyOwner !== null) {
+    await routeToReplyOwner(replyOwner);
     return;
   }
 
@@ -2372,18 +2398,57 @@ async function postDeliveryAck(
 
 function telegramReplyOwner(
   deps: SourceStartDeps<TelegramSourceConfig>,
+  botId: number | undefined,
   message: TelegramTextMessage,
-): string | null {
-  const repliedTo = message.reply_to_message?.message_id;
-  return repliedTo === undefined || (message.chat.id < 0 && message.message_thread_id !== undefined)
+): { id: string; foreign: boolean; viaFooter: boolean } | null {
+  const replied = message.reply_to_message;
+  if (!replied || (message.chat.id < 0 && message.message_thread_id !== undefined)) return null;
+  const recorded = findTelegramMessageSession(
+    deps.dataDir,
+    deps.projectId,
+    deps.sourceId,
+    message.chat.id,
+    replied.message_id,
+  );
+  // Fallback posts are identified by their footer whether or not ownership was recorded.
+  const named = telegramFallbackPostSession(botId, replied);
+  if (recorded !== null) return { id: recorded, foreign: false, viaFooter: named !== null };
+  return named === null
     ? null
-    : findTelegramMessageSession(
-        deps.dataDir,
-        deps.projectId,
-        deps.sourceId,
-        message.chat.id,
-        repliedTo,
-      );
+    : { id: named, foreign: !fallbackSessionInScope(deps, named), viaFooter: true };
+}
+
+// Session ids keep config's id grammar, so a prefix may start with `_` or `-`.
+const FALLBACK_FOOTER_RE = new RegExp(
+  `If no stray topic exists: spur source settle --session (${SESSION_ID_PATTERN.source.replace(/^\^|\$$/gu, "")})\\.\\s*$`,
+  "u",
+);
+
+/**
+ * A General fallback post ends with its session's settle hint. Recognised from
+ * this bot's own text by that trailing footer, so a reply never auto-spawns when
+ * the send ack was lost before the message ids were recorded.
+ */
+function telegramFallbackPostSession(
+  botId: number | undefined,
+  replied: NonNullable<TelegramTextMessage["reply_to_message"]>,
+): string | null {
+  if (botId === undefined || replied.from?.id !== botId) return null;
+  return replied.text?.match(FALLBACK_FOOTER_RE)?.[1] ?? null;
+}
+
+/** A named session that exists must belong to this source: its target or unresolved route, else its project. */
+function fallbackSessionInScope(
+  deps: SourceStartDeps<TelegramSourceConfig>,
+  sessionId: string,
+): boolean {
+  const session = readSession(deps.dataDir, sessionId);
+  if (!session) return true;
+  const target = readTelegramReplyTarget(deps.dataDir, sessionId);
+  const route = readTelegramAllocation(deps.dataDir, sessionId)?.route;
+  const same = (entry?: { projectId: string; sourceId: string }): boolean =>
+    entry?.projectId === deps.projectId && entry.sourceId === deps.sourceId;
+  return same(target ?? undefined) || same(route) || session.project === deps.projectId;
 }
 
 /**
@@ -2667,14 +2732,7 @@ function redactedErrorText(deps: SourceStartDeps<TelegramSourceConfig>, error: u
  * "Network request for 'getFile' failed!" (`error`).
  */
 function loggedErrorText(deps: SourceStartDeps<TelegramSourceConfig>, error: unknown): string {
-  const inner = isRecord(error) ? (error.cause ?? error.error) : undefined;
-  const code = isRecord(inner) ? inner.code : undefined;
-  const detail =
-    typeof code === "string" ? code : inner instanceof Error ? inner.message : undefined;
-  return redactTelegramToken(
-    deps,
-    detail ? `${errorText(error)} (cause ${detail})` : errorText(error),
-  );
+  return telegramErrorDetail(error, deps.config.token);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -2978,14 +3036,26 @@ async function captureMediaIntake(
   const binding = readTelegramBindings(deps.dataDir, deps.projectId, deps.sourceId).get(
     telegramBindingKey(message.chat.id, message.message_thread_id),
   )?.sessionId;
-  const replyOwner = telegramReplyOwner(deps, message);
-  const pending = peekPendingSpawn(runtime, message.chat.id, message.message_thread_id, from.id);
+  const owned = telegramReplyOwner(deps, ctx.me?.id, message);
+  const replyOwner = owned && !owned.foreign ? owned.id : null;
+  // A reply to a General fallback post never touches a pending /spawn.
+  if (owned?.viaFooter && owned.foreign) {
+    await ctx.reply("Message not delivered.");
+    return null;
+  }
+  const pending = owned?.viaFooter
+    ? null
+    : peekPendingSpawn(runtime, message.chat.id, message.message_thread_id, from.id);
   if (pending === "expired") {
     clearPendingSpawn(runtime, message.chat.id, message.message_thread_id, from.id);
     await ctx.reply(SPAWN_EXPIRED_TEXT);
     return null;
   }
   if (pending?.project !== undefined) return { kind: "spawn", binding, pending };
+  if (owned?.foreign) {
+    await ctx.reply("Message not delivered.");
+    return null;
+  }
   if (replyOwner !== null || binding !== undefined) {
     const sessionId = replyOwner ?? binding;
     if (sessionId === undefined) return null;

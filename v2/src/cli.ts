@@ -40,9 +40,11 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { cancel, isCancel, log, text } from "@clack/prompts";
 import { Command, Option, type Help } from "commander";
 import { registerReviewApp } from "./review-app.js";
+import type { TaskKnowledge } from "./task-data.js";
 import { TASK_ID_PATTERN } from "./task-id.js";
 import { parseTaskStatusRequest } from "./task-status.js";
-import type { TaskLink, TaskStatusDef } from "./task-store.js";
+import type { AgentDefinitionView, TaskRunResult } from "./task-agents.js";
+import type { OnDoneRule, TaskJournalEntry, TaskLink, TaskStatusDef } from "./task-store.js";
 import type { StatusSetView, TaskView } from "./tasks.js";
 import { currentQuestion, type RequestQuestion } from "./session-request.js";
 import { parseSourceInfoDiagnostics } from "./source-info-diagnostics.js";
@@ -57,6 +59,7 @@ import {
   patchJson,
   postJson,
   postPreflight,
+  putJson,
   restartDaemonIfRunning,
   stopDaemonIfRunning,
   type RestartDaemonResult,
@@ -203,6 +206,7 @@ import {
   type SharedMemoryRemoveResponse,
   type SharedMemoryScope,
   type SourcePollEnableResponse,
+  type SourceSettleResponse,
   type SourceInfoResponse,
   type SourceReplyButton,
   type SourceReplyRequest,
@@ -226,6 +230,7 @@ import {
   type WorkSnapshotRead,
   type WriteSnapshotRequest,
   type TaskStatusView,
+  AGENT_NAMES,
 } from "./types.js";
 import { getVersion } from "./version.js";
 import {
@@ -658,6 +663,12 @@ function renderSourcePollEnableResponse(response: SourcePollEnableResponse): str
   return response.cleared
     .map((entry) => `${entry.sourceId}: re-enabled polling for PR #${entry.prNumber}`)
     .join("\n");
+}
+
+function renderSourceSettleResponse(response: SourceSettleResponse): string {
+  return response.settled
+    ? `Settled Telegram topic allocation for ${response.sessionId}`
+    : `No unresolved Telegram topic allocation for ${response.sessionId}`;
 }
 
 function renderStateSubscription(record: SessionStateSubscription): string {
@@ -1952,6 +1963,15 @@ function parseStatusFlag(value: string, position: number): TaskStatusDef {
   const color = rest.match(/,(#[0-9a-fA-F]{6})$/)?.[1];
   const name = color ? rest.slice(0, -(color.length + 1)) : rest;
   return { id, name, ...(color ? { color } : {}), order: position + 1 };
+}
+
+/** `<from>=<to>` ON DONE rule. */
+function parseOnDoneFlag(value: string): OnDoneRule {
+  const index = value.indexOf("=");
+  const from = value.slice(0, index);
+  const to = value.slice(index + 1);
+  if (index < 1 || !to) throw new Error(`--on-done must be <from>=<to>, got "${value}"`);
+  return { from, to };
 }
 
 function parseSlotLink(value: string): SessionLink {
@@ -4408,7 +4428,7 @@ export function createProgram(cliEntrypoint: string): Command {
     .option("--revision <integer>", "Revision retained at task start")
     .option(
       "--question <text>",
-      "needs_input only: question a human answers; repeat to ask several in one request",
+      "Required for needs_input: explain the blocker and ask for specific input; repeat to batch questions",
       questionFlag.question,
     )
     .option(
@@ -4696,6 +4716,158 @@ export function createProgram(cliEntrypoint: string): Command {
   const projectOption = "--project <id>";
   const projectDescription = "Project id; default $SPUR_PROJECT";
   const revisionDescription = "Expected revision; default the current revision";
+  const taskDataPath = (options: { project?: string; task?: string }, suffix = ""): string => {
+    const taskId = options.task?.trim() || process.env["SPUR_TASK"]?.trim();
+    if (!taskId)
+      throw new Error("Pass --task <id> or run inside a task-bound Spur session ($SPUR_TASK)");
+    return taskPath(taskProject(options), taskId, suffix);
+  };
+  const taskDataOptions = (command: Command): Command =>
+    command
+      .option(projectOption, projectDescription)
+      .option("--task <id>", "Task id; default $SPUR_TASK")
+      .option("--json", "Print raw JSON");
+  const journalAuthor = (): { sessionId?: string } => {
+    const sessionId = process.env["SPUR_SESSION"]?.trim();
+    return sessionId ? { sessionId } : {};
+  };
+
+  taskDataOptions(taskCommand.command("note"))
+    .argument("<text...>", "Note for the task journal")
+    .description("Append a note to the task journal.")
+    .action(async (words: string[], options, command) => {
+      const path = taskDataPath(options, "/journal");
+      const configPath = taskConfigPath(command);
+      await runTask(
+        options,
+        "adding task note",
+        () =>
+          postJson<{ entry: TaskJournalEntry }>(
+            cliEntrypoint,
+            path,
+            {
+              text: words.join(" "),
+              ...journalAuthor(),
+            },
+            configPath,
+          ),
+        ({ entry }) => `${taskDataPath(options).slice("/tasks/".length)} journal #${entry.seq}`,
+      );
+    });
+
+  taskDataOptions(taskCommand.command("journal"))
+    .option("--after <seq>", "Exclusive lower sequence bound")
+    .option("--limit <n>", "Page size 1..200; default 100")
+    .description("Read the task journal, oldest first.")
+    .action(async (options, command) => {
+      const path = taskDataPath(options, "/journal");
+      const configPath = taskConfigPath(command);
+      const query = new URLSearchParams();
+      if (options.after !== undefined) query.set("after", options.after as string);
+      if (options.limit !== undefined) query.set("limit", options.limit as string);
+      await runTask(
+        options,
+        "reading task journal",
+        () =>
+          getJson<{ entries: TaskJournalEntry[]; nextAfter?: number }>(
+            cliEntrypoint,
+            query.size ? `${path}?${query}` : path,
+            configPath,
+          ),
+        ({ entries, nextAfter }) =>
+          [
+            ...entries.map(
+              (entry) =>
+                `${entry.seq} ${entry.at} ${entry.kind} ${entry.sessionId ?? "-"} ${JSON.stringify(entry.details)}`,
+            ),
+            ...(nextAfter === undefined ? [] : [`next: ${nextAfter}`]),
+          ].join("\n"),
+      );
+    });
+
+  const taskKnowledge = taskCommand
+    .command("knowledge")
+    .description("Read or replace a task's revisioned knowledge.");
+  taskDataOptions(taskKnowledge.command("get"))
+    .option("--revision <n>", "Read this revision; default latest")
+    .action(async (options, command) => {
+      const path = taskDataPath(options, "/knowledge");
+      const revision = parseTaskRevision(options.revision as string | undefined);
+      const result = await getJson<TaskKnowledge>(
+        cliEntrypoint,
+        revision === undefined ? path : `${path}?revision=${revision}`,
+        taskConfigPath(command),
+      );
+      if (options.json) printJson(result);
+      else {
+        process.stdout.write(result.content);
+        writeStderr(`rev ${result.revision}`);
+      }
+    });
+  taskDataOptions(taskKnowledge.command("set"))
+    .requiredOption("--file <path|->", "Knowledge content file or - for stdin")
+    .option("--revision <n>", revisionDescription)
+    .action(async (options, command) => {
+      const path = taskDataPath(options, "/knowledge");
+      const configPath = taskConfigPath(command);
+      const revision = parseTaskRevision(options.revision as string | undefined);
+      const file = options.file as string;
+      const content = readFileSync(file === "-" ? 0 : file, "utf8");
+      await runTask(
+        options,
+        "writing task knowledge",
+        async () => {
+          const expectedRevision =
+            revision ?? (await getJson<TaskKnowledge>(cliEntrypoint, path, configPath)).revision;
+          return putJson<TaskKnowledge>(
+            cliEntrypoint,
+            path,
+            { expectedRevision, content, ...journalAuthor() },
+            configPath,
+          );
+        },
+        (result) => `${result.project}/${result.taskId} knowledge rev ${result.revision}`,
+      );
+    });
+
+  taskDataOptions(taskCommand.command("done"))
+    .option("--to <status>", "Final status id")
+    .option("--revision <n>", revisionDescription)
+    .description("Move a task to a final status.")
+    .action(async (options, command) => {
+      const path = taskDataPath(options);
+      const project = taskProject(options);
+      const configPath = taskConfigPath(command);
+      const revision = parseTaskRevision(options.revision as string | undefined);
+      await runTask(
+        options,
+        "finishing task",
+        async () => {
+          const { finalStatuses } = await getJson<StatusSetView>(
+            cliEntrypoint,
+            statusesPath(project),
+            configPath,
+          );
+          const status = (options.to as string | undefined) ?? finalStatuses[0];
+          if (options.to === undefined && finalStatuses.length !== 1) {
+            throw new Error(`Several final statuses: ${finalStatuses.join(", ")}; pass --to`);
+          }
+          if (status === undefined || !finalStatuses.includes(status)) {
+            throw new Error(`Status ${status} is not final; final: ${finalStatuses.join(", ")}`);
+          }
+          const expectedRevision =
+            revision ??
+            (await getJson<{ task: TaskView }>(cliEntrypoint, path, configPath)).task.revision;
+          return postJson<{ task: TaskView }>(
+            cliEntrypoint,
+            `${path}/status`,
+            { expectedRevision, status },
+            configPath,
+          );
+        },
+        renderTaskLine,
+      );
+    });
 
   taskCommand
     .command("create")
@@ -4946,6 +5118,208 @@ export function createProgram(cliEntrypoint: string): Command {
             configPath,
           ),
         renderStatusSet,
+      );
+    });
+
+  const agentsPath = (project: string, agentId?: string): string =>
+    `/tasks/${encodeURIComponent(project)}/agents${
+      agentId === undefined ? "" : `/${encodeURIComponent(agentId)}`
+    }`;
+  const renderAgent = (agent: AgentDefinitionView): string =>
+    [
+      `${agent.project}/${agent.id} rev ${agent.revision} ${agent.name}`,
+      `runtime ${agent.runtime}${agent.model ? ` model ${agent.model}` : ""}${
+        agent.mode ? ` mode ${agent.mode}` : ""
+      }`,
+      `copies ${agent.maxCopies}${agent.readOnly ? " read-only" : ""}`,
+      ...agent.onDone.map((rule) => `on done ${rule.from} -> ${rule.to}`),
+      "",
+      agent.prompt,
+    ].join("\n");
+  const taskAgentsCommand = taskCommand
+    .command("agents")
+    .description("Manage a project's agent definitions for task runs.");
+  taskAgentsCommand
+    .command("list")
+    .option(projectOption, projectDescription)
+    .option("--json", "Print raw JSON")
+    .description("List agent definitions by id.")
+    .action(async (options, command) => {
+      const configPath = taskConfigPath(command);
+      const project = taskProject(options);
+      await runTask(
+        options,
+        "loading agents",
+        () =>
+          getJson<{ project: string; agents: AgentDefinitionView[] }>(
+            cliEntrypoint,
+            agentsPath(project),
+            configPath,
+          ),
+        ({ agents }) =>
+          agents
+            .map(
+              (agent) =>
+                `${agent.id}  ${agent.runtime}  copies ${agent.maxCopies}${agent.readOnly ? "  read-only" : ""}  ${agent.name}`,
+            )
+            .join("\n") || "No agents.",
+      );
+    });
+  taskAgentsCommand
+    .command("show")
+    .argument("<agentId>", "Agent definition id")
+    .option(projectOption, projectDescription)
+    .option("--json", "Print raw JSON")
+    .description("Show one agent definition.")
+    .action(async (agentId: string, options, command) => {
+      const configPath = taskConfigPath(command);
+      const project = taskProject(options);
+      await runTask(
+        options,
+        "loading agent",
+        () =>
+          getJson<{ agent: AgentDefinitionView }>(
+            cliEntrypoint,
+            agentsPath(project, agentId),
+            configPath,
+          ),
+        ({ agent }) => renderAgent(agent),
+      );
+    });
+  const currentAgentRevision = async (
+    project: string,
+    agentId: string,
+    configPath: string,
+  ): Promise<number> =>
+    (
+      await getJson<{ agents: AgentDefinitionView[] }>(
+        cliEntrypoint,
+        agentsPath(project),
+        configPath,
+      )
+    ).agents.find((agent) => agent.id === agentId)?.revision ?? 0;
+  taskAgentsCommand
+    .command("set")
+    .argument("<agentId>", "Agent definition id, ^[a-zA-Z0-9_-]{1,64}$")
+    .addOption(
+      new Option("--runtime <runtime>", "Session agent runtime")
+        .choices(AGENT_NAMES)
+        .makeOptionMandatory(),
+    )
+    .option("--prompt <text>", "Session prompt; placeholders in docs/commands.md")
+    .option("--prompt-file <path|->", "Prompt file or - for stdin")
+    .option("--name <text>", "Display name; default the agent id")
+    .option("--model <id>", "Model id")
+    .option("--mode <name>", "Session mode")
+    .option("--read-only", "Spawn sessions with write restriction")
+    .option("--max-copies <n>", "Live copies across the project, 1..50; default 1")
+    .option("--on-done <from=to>", "ON DONE rule; repeatable", collectOptionValue)
+    .option(projectOption, projectDescription)
+    .option("--revision <n>", "Expected revision; default the current revision (0 when absent)")
+    .option("--json", "Print raw JSON")
+    .description("Create or replace an agent definition; replaces every field.")
+    .action(async (agentId: string, options, command) => {
+      const configPath = taskConfigPath(command);
+      const project = taskProject(options);
+      const promptFile = options.promptFile as string | undefined;
+      if ((options.prompt === undefined) === (promptFile === undefined)) {
+        throw new Error("Pass exactly one of --prompt or --prompt-file");
+      }
+      const prompt =
+        promptFile === undefined
+          ? (options.prompt as string)
+          : readFileSync(promptFile === "-" ? 0 : promptFile, "utf8");
+      const maxCopies = options.maxCopies as string | undefined;
+      if (maxCopies !== undefined && !/^\d+$/.test(maxCopies)) {
+        throw new Error("--max-copies must be a positive integer");
+      }
+      const revision = parseTaskRevision(options.revision as string | undefined);
+      const definition = {
+        name: (options.name as string | undefined) ?? agentId,
+        runtime: options.runtime as string,
+        ...(options.model !== undefined ? { model: options.model as string } : {}),
+        ...(options.mode !== undefined ? { mode: options.mode as string } : {}),
+        prompt,
+        readOnly: options.readOnly === true,
+        ...(maxCopies !== undefined ? { maxCopies: Number(maxCopies) } : {}),
+        onDone: ((options.onDone as string[] | undefined) ?? []).map(parseOnDoneFlag),
+      };
+      await runTask(
+        options,
+        "saving agent",
+        async () =>
+          putJson<{ agent: AgentDefinitionView }>(
+            cliEntrypoint,
+            agentsPath(project, agentId),
+            {
+              expectedRevision:
+                revision ?? (await currentAgentRevision(project, agentId, configPath)),
+              ...definition,
+            },
+            configPath,
+          ),
+        ({ agent }) => `${agent.project}/${agent.id} rev ${agent.revision}`,
+      );
+    });
+  taskAgentsCommand
+    .command("delete")
+    .argument("<agentId>", "Agent definition id")
+    .option(projectOption, projectDescription)
+    .option("--revision <n>", revisionDescription)
+    .option("--json", "Print raw JSON")
+    .description("Delete an agent definition; started runs keep their snapshot.")
+    .action(async (agentId: string, options, command) => {
+      const configPath = taskConfigPath(command);
+      const project = taskProject(options);
+      const revision = parseTaskRevision(options.revision as string | undefined);
+      await runTask(
+        options,
+        "deleting agent",
+        async () => {
+          const expectedRevision =
+            revision ??
+            (
+              await getJson<{ agent: AgentDefinitionView }>(
+                cliEntrypoint,
+                agentsPath(project, agentId),
+                configPath,
+              )
+            ).agent.revision;
+          return deleteJson<{ project: string; id: string; deleted: true }>(
+            cliEntrypoint,
+            `${agentsPath(project, agentId)}?expectedRevision=${expectedRevision}`,
+            configPath,
+          );
+        },
+        (result) => `${result.project}/${result.id} deleted`,
+      );
+    });
+  taskCommand
+    .command("run")
+    .argument("<taskId>", "Task id")
+    .requiredOption("--agent <id>", "Agent definition id")
+    .option("--idempotency-key <key>", "Replay key: a repeat returns the same run and session")
+    .option(projectOption, projectDescription)
+    .option("--json", "Print raw JSON")
+    .description("Start a background session for the task from an agent definition.")
+    .action(async (taskId: string, options, command) => {
+      const configPath = taskConfigPath(command);
+      const project = taskProject(options);
+      const key = options.idempotencyKey as string | undefined;
+      await runTask(
+        options,
+        "starting task run",
+        () =>
+          postJson<TaskRunResult>(
+            cliEntrypoint,
+            taskPath(project, taskId, "/runs"),
+            {
+              agent: options.agent as string,
+              ...(key !== undefined ? { idempotencyKey: key } : {}),
+            },
+            configPath,
+          ),
+        ({ run, session }) => `${run.project}/${run.taskId} run ${run.runId} session ${session.id}`,
       );
     });
 
@@ -6548,6 +6922,33 @@ export function createProgram(cliEntrypoint: string): Command {
             configPath,
           ),
         render: renderSourcePollEnableResponse,
+      });
+    });
+
+  source
+    .command("settle")
+    .description(
+      "Human only: clear an unknown Telegram topic create so the next notice creates one topic.",
+    )
+    .requiredOption("--session <id>", "Session id")
+    .option("--json", "Print raw JSON")
+    .action(async (options: { session: string; json?: boolean }, command: Command) => {
+      const configPath = prepareInstanceConfig(
+        (command.parent as Command).parent as Command,
+      ).configPath;
+      const sessionId = options.session.trim();
+      if (!sessionId) throw new Error("source settle requires --session");
+      await outputResult({
+        json: Boolean(options.json),
+        label: "settling Telegram topic allocation",
+        action: () =>
+          postJson<SourceSettleResponse>(
+            cliEntrypoint,
+            `/sessions/${encodeURIComponent(sessionId)}/source-settle`,
+            {},
+            configPath,
+          ),
+        render: renderSourceSettleResponse,
       });
     });
 

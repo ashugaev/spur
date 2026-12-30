@@ -1,11 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { autoPingRouteFingerprint, type AutoPingService } from "./auto-ping.js";
 import { writeStderr } from "./io.js";
-import { allowsPrAlertBatch, isPrAlertEvent } from "./pr-alert-owner.js";
+import { allowsPrAlertBatch, isOwnerGatedBatch, isPrAlertEvent } from "./pr-alert-owner.js";
+import { isLaneVerdictKey } from "./review-providers/github.js";
+import { resolveWorkspaceState } from "./workspace-store.js";
 import { renderSpawnPrompt } from "./prompt-template.js";
 import { logSpurEvent, logUserInputEvent, type SpurLogEntry } from "./event-log.js";
 import {
   createSendBatchParser,
+  isGitHubEventData,
   restoreSendBatch,
   type SendBatch,
   type SendBatchItem,
@@ -998,6 +1001,37 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
     );
   };
 
+  // Lane verdicts reach only their PR owner: strip them for anyone else, keep the rest.
+  // Returns whether any were stripped.
+  const stripForeignLaneVerdicts = (
+    batch: PendingBatch,
+    target: SendBatch,
+    session: Parameters<typeof allowsPrAlertBatch>[1],
+    exhausted: ReadonlySet<string> = new Set(),
+  ): boolean => {
+    const serialized = target.serialize();
+    if (!isOwnerGatedBatch(batch.eventName, serialized) || isPrAlertEvent(batch.eventName))
+      return false;
+    // Owner gone: every verdict goes. Owner back: only verdicts past their own cap.
+    const owned = allowsPrAlertBatch(deps.config.dataDir, session, serialized);
+    const drops = (item: SendBatchItem): boolean =>
+      isLaneVerdictKey(item.key) && (!owned || exhausted.has(item.itemKey));
+    if (!target.retryItems().some(drops)) return false;
+    target.filterItems((item) => !drops(item));
+    logTriggerEvent(deps.config.dataDir, "trigger.send.dropped", {
+      level: "warn",
+      sessionId: session.id,
+      projectId: batch.projectId,
+      sourceId: batch.sourceId,
+      triggerId: batch.triggerId,
+      message: owned
+        ? "Dropped lane verdict after its PR owner changed during every delivery attempt"
+        : "Dropped lane verdict after its PR owner or PR binding changed",
+      details: { reason: owned ? "lane_verdict_retry_exhausted" : "lane_verdict_owner_changed" },
+    });
+    return true;
+  };
+
   const deliverBatch = async (
     queueKey: string,
     batch: PendingBatch,
@@ -1022,7 +1056,10 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         return { outcome: { status: "suppressed" } as DeliveryOutcome };
       }
       batch.admissionCapRetryAt = undefined;
-      batch.batch.prune(deps.config.dataDir);
+      batch.batch.prune(
+        deps.config.dataDir,
+        resolveWorkspaceState(deps.config.dataDir, session).pr,
+      );
       const snapshotPruned = batch.batch.isEmpty();
       let livePruned = false;
       batch.revision = persisted.revision ?? 0;
@@ -1031,6 +1068,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         persisted.retryAccounting ?? [],
       );
       filterMutedItems(batch, batch.batch);
+      stripForeignLaneVerdicts(batch, batch.batch, session);
       const beforeAttempt = batch.retryAccounting.map((entry) => ({ ...entry }));
       let accounting = new Map(batch.retryAccounting.map((entry) => [entry.itemKey, entry]));
       const submission = restoreSendBatch(structuredClone(batch.batch.serialize()));
@@ -1272,6 +1310,22 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
             : entry,
         );
       };
+      // Pre-input owner denial: only `charged` keeps its attempt; the rest were never
+      // sent and retry with it after the first backoff step.
+      const refundAttemptsExcept = (charged: ReadonlySet<string>): void => {
+        const original = new Map(beforeAttempt.map((entry) => [entry.itemKey, entry]));
+        batch.retryAccounting = batch.retryAccounting.map((entry) =>
+          !charged.has(entry.itemKey) &&
+          submitted.get(entry.itemKey)?.fingerprint === entry.fingerprint
+            ? {
+                ...entry,
+                deliveryAttempts:
+                  original.get(entry.itemKey)?.deliveryAttempts ?? entry.deliveryAttempts,
+                nextAttemptAt: now + DELIVERY_RETRY_BASE_MS,
+              }
+            : entry,
+        );
+      };
       const { handle } = autoPing.createGrant({
         routeFingerprint: batch.routeFingerprint,
         destination: batch.destination,
@@ -1281,21 +1335,33 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       submission.attachHandle(handle);
       let accepted = false;
       let denied = false;
+      const ownerGated = isOwnerGatedBatch(batch.eventName, submission.serialize());
+      const laneVerdictBatch = ownerGated && !isPrAlertEvent(batch.eventName);
+      const recipient = () => readSession(deps.config.dataDir, submission.sessionId) ?? session;
+      // A label wake is bound to the PR it was queued on: recheck the session's binding at submission.
+      const labelWake = submission.holdsLabelWake?.() === true;
+      const guarded = ownerGated || labelWake;
       const allowDelivery = () => {
-        const current = readSession(deps.config.dataDir, submission.sessionId) ?? session;
+        const current = recipient();
         const allowed =
           isSendTriggerAllowed(current, batch.triggerId) &&
-          allowsPrAlertBatch(deps.config.dataDir, current, submission.serialize());
+          (!ownerGated ||
+            allowsPrAlertBatch(deps.config.dataDir, current, submission.serialize())) &&
+          (!labelWake ||
+            submission.matchesPrBinding?.(
+              resolveWorkspaceState(deps.config.dataDir, current).pr,
+            ) === true);
         if (!allowed) denied = true;
         return allowed;
       };
       const delivery = deps.sessionService.deliver(submission.sessionId, submission.format(), {
         interrupt,
         sensitive: true,
+        ...(batch.batch.interactive ? { human: true as const } : {}),
         ...(batch.batch.interactive && dismissesNativePrompt(session)
           ? { dismissNativePrompt: true as const }
           : {}),
-        ...(isPrAlertEvent(batch.eventName)
+        ...(guarded
           ? {
               allowDelivery,
               observeDelivery: (stage: "input-started" | "accepted") => {
@@ -1310,14 +1376,16 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
             try {
               await delivery;
             } catch (error) {
-              if (!isPrAlertEvent(batch.eventName) || !denied) throw error;
+              if (!guarded || !denied) throw error;
             }
-            if (isPrAlertEvent(batch.eventName) && !accepted && (!allowDelivery() || denied)) {
+            if (guarded && !accepted && (!allowDelivery() || denied)) {
               return await autoPing.withRouteLock(batch.routeFingerprint, async () => {
                 const latest = readPendingSendBatch(deps.config.dataDir, batch.workId);
                 if (latest?.claim?.claimId !== claimId) return { status: "suppressed" };
                 if (conflictClaims.length > 0) autoPing.refundMergeConflict(batch.routeFingerprint);
-                if (latest.revision !== claimedRevision) {
+                const moved = latest.revision !== claimedRevision;
+                if (moved) {
+                  // Items merged under this claim: continue on the merged batch.
                   const latestBatch = restoreSendBatch(latest.batch);
                   if (!latestBatch) return { status: "suppressed" };
                   batch.batch = latestBatch;
@@ -1327,7 +1395,47 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
                   );
                   claimed = { ...latest, claim: latest.claim };
                   claimedRevision = latest.revision ?? 0;
-                  refundSubmitted();
+                }
+                if (!laneVerdictBatch) {
+                  if (moved) {
+                    refundSubmitted();
+                    persistResult();
+                  } else if (
+                    deletePendingSendBatchConditional(deps.config.dataDir, {
+                      workId: batch.workId,
+                      claimId,
+                      revision: claimedRevision,
+                    })
+                  ) {
+                    clearBatch(queueKey, batch, { deletePersisted: false });
+                  }
+                  return { status: "suppressed" };
+                }
+                const current = recipient();
+                // Each verdict spends its own persisted budget; the rest is refunded.
+                const verdicts = new Set(
+                  batch.batch
+                    .retryItems()
+                    .filter((item) => isLaneVerdictKey(item.key))
+                    .map((item) => item.itemKey),
+                );
+                const exhaustedVerdicts = new Set(
+                  batch.retryAccounting
+                    .filter((entry) => verdicts.has(entry.itemKey) && exhausted(entry))
+                    .map((entry) => entry.itemKey),
+                );
+                const stripped = stripForeignLaneVerdicts(
+                  batch,
+                  batch.batch,
+                  current,
+                  exhaustedVerdicts,
+                );
+                // One path, merged or not: verdicts stay charged, the rest was never sent.
+                if (
+                  !batch.batch.isEmpty() &&
+                  (stripped || isSendTriggerAllowed(current, batch.triggerId))
+                ) {
+                  refundAttemptsExcept(verdicts);
                   persistResult();
                 } else if (
                   deletePendingSendBatchConditional(deps.config.dataDir, {
@@ -2062,7 +2170,19 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       const trigger = project?.triggers[record.triggerId];
       const sendTrigger =
         trigger && isSendTrigger(trigger) && trigger.source === record.sourceId ? trigger : null;
-      const batch = sendTrigger ? restoreSendBatch(record.batch) : null;
+      const stored = sendTrigger ? restoreSendBatch(record.batch) : null;
+      // The current trigger's label filter applies to queued items too: a config narrowed
+      // since they were queued must not deliver an excluded label.
+      const batch =
+        sendTrigger && stored ? restoreSendBatch(record.batch, sendTrigger.labels) : null;
+      if (sendTrigger && stored && !batch) {
+        deletePendingSendBatch(deps.config.dataDir, record.queueKey);
+        continue;
+      }
+      const narrowed =
+        batch !== null &&
+        stored !== null &&
+        batch.retryItems().length !== stored.retryItems().length;
 
       if (!sendTrigger || !batch) {
         const reason = sendTrigger ? "invalid_payload" : "trigger_missing_or_changed";
@@ -2114,10 +2234,13 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         autoPing?: unknown;
       };
       const needsMigration =
-        record.workId === undefined || record.revision === undefined || "autoPing" in record;
+        record.workId === undefined ||
+        record.revision === undefined ||
+        "autoPing" in record ||
+        narrowed;
       const workId = record.workId ?? randomUUID();
       const revision =
-        record.workId === undefined || record.revision === undefined
+        record.workId === undefined || record.revision === undefined || narrowed
           ? (record.revision ?? 0) + 1
           : record.revision;
       if (needsMigration) {
@@ -2189,6 +2312,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         projectId,
         trigger.source,
         "send" in trigger ? trigger.send.prompt : undefined,
+        "send" in trigger ? trigger.labels : undefined,
       );
       const unsubscribe = deps.bus.subscribe((event) => {
         if (stopped) return;
@@ -2201,6 +2325,8 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
           // formatting, and stale pruning live beside the source payload.
           const sendBatch = parseSendBatch(event.data);
           if (!sendBatch) {
+            // Compatible payload, no listed label: filtered out, not malformed.
+            if (trigger.labels !== undefined && isGitHubEventData(event.data)) return;
             logTriggerEvent(deps.config.dataDir, "trigger.send.ignored", {
               level: "warn",
               projectId,

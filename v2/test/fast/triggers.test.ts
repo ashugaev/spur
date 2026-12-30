@@ -104,7 +104,12 @@ vi.mock("../../src/review-providers/github.js", async (importOriginal) => {
   };
 });
 
-function config(options?: { event?: string; interrupt?: boolean; prompt?: string }) {
+function config(options?: {
+  event?: string;
+  interrupt?: boolean;
+  prompt?: string;
+  labels?: string[];
+}) {
   const event = options?.event ?? "github:comment";
   const interrupt = options?.interrupt ?? false;
   const prompt = options?.prompt;
@@ -121,6 +126,7 @@ function config(options?: { event?: string; interrupt?: boolean; prompt?: string
           send: {
             source: "pr-watch",
             event,
+            ...(options?.labels !== undefined ? { labels: options.labels } : {}),
             send: {
               interrupt,
               ...(prompt !== undefined ? { prompt } : {}),
@@ -785,6 +791,7 @@ async function loadTriggersModule() {
         deps.sessionService.deliver(sessionId, message, {
           ...(options?.interrupt !== undefined ? { interrupt: options.interrupt } : {}),
           ...(options?.dismissNativePrompt ? { dismissNativePrompt: true } : {}),
+          ...(options?.human ? { human: true } : {}),
         });
       const controller = module.startConfiguredTriggers({
         ...deps,
@@ -1059,6 +1066,353 @@ describe("startConfiguredTriggers", () => {
       }
     },
   );
+
+  it.each([
+    { signalKey: "lane-verdict:8", gated: true },
+    { signalKey: "comment:7", gated: false },
+  ])(
+    "rechecks the PR owner at delivery for $signalKey (gated=$gated)",
+    async ({ signalKey, gated }) => {
+      const { startConfiguredTriggers } = await loadTriggersModule();
+      const { writeSession } = await import("../../src/metadata.js");
+      const { writeWorkspaceState } = await import("../../src/workspace-store.js");
+      const dataDir = mkdtempSync(join(tmpdir(), "spur-verdict-delivery-"));
+      const owner: SessionRecord = {
+        id: "api-1",
+        workspaceId: "api-1",
+        project: "api",
+        agent: "claude",
+        prompt: "owner",
+        branch: "feature/test",
+        worktree: true,
+        worktreePath: ".",
+        tmuxSession: "api-1",
+        launchCommand: "claude",
+        status: "running",
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+      writeSession(dataDir, owner);
+      const pr = { number: 42, repo: "acme/api", url: "https://github.com/acme/api/pull/42" };
+      writeWorkspaceState(dataDir, owner.id, {
+        pr,
+        prAlertOwner: { state: "owned", sessionId: owner.id },
+      });
+      let allowed: boolean | undefined;
+      const deliver = vi.fn(
+        async (
+          _id: string,
+          _message: string,
+          options?: {
+            allowDelivery?: () => boolean;
+            observeDelivery?: (stage: "input-started" | "accepted") => void;
+          },
+        ) => {
+          // The claim moves to another session between queueing and delivery.
+          writeWorkspaceState(dataDir, owner.id, {
+            pr,
+            prAlertOwner: {
+              state: "retired",
+              successorWorkspaceId: "api-2",
+              successorSessionId: "api-2",
+            },
+          });
+          allowed = options?.allowDelivery?.();
+          if (allowed) options?.observeDelivery?.("accepted");
+        },
+      );
+      const bus = new EventBus();
+      // An explicit AutoPingService keeps delivery options (allowDelivery) unwrapped.
+      const autoPing = new AutoPingService(dataDir);
+      const controller = startConfiguredTriggers({
+        config: { ...config(), dataDir } as never,
+        bus,
+        autoPing,
+        sessionService: {
+          get: vi.fn().mockResolvedValue({
+            ...owner,
+            state: "waiting",
+            workspaceExists: true,
+            lastActivityAt: staleActivity(),
+          }),
+          deliver,
+        } as never,
+      });
+      try {
+        readGitHubSourceSnapshotMock.mockReturnValue(commentSnapshot(signalKey));
+        bus.emit(githubEvent(signalKey));
+        await advanceSendWindow();
+        expect(deliver).toHaveBeenCalledTimes(1);
+        expect(
+          logSpurEventMock.mock.calls.some(([, entry]) => entry.event === "trigger.send.delivered"),
+        ).toBe(!gated);
+        expect(readPendingSendBatchesMock().size).toBe(0);
+        expect(allowed).toBe(gated ? false : undefined);
+      } finally {
+        await controller.stop();
+        autoPing.dispose();
+        rmSync(dataDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.each(["before delivery", "during delivery"] as const)(
+    "keeps ordinary comments when a lane verdict loses its owner %s",
+    async (moment) => {
+      const { startConfiguredTriggers } = await loadTriggersModule();
+      const { writeSession } = await import("../../src/metadata.js");
+      const { writeWorkspaceState } = await import("../../src/workspace-store.js");
+      const dataDir = mkdtempSync(join(tmpdir(), "spur-verdict-mixed-"));
+      const owner: SessionRecord = {
+        id: "api-1",
+        workspaceId: "api-1",
+        project: "api",
+        agent: "claude",
+        prompt: "owner",
+        branch: "feature/test",
+        worktree: true,
+        worktreePath: ".",
+        tmuxSession: "api-1",
+        launchCommand: "claude",
+        status: "running",
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+      writeSession(dataDir, owner);
+      const pr = { number: 42, repo: "acme/api", url: "https://github.com/acme/api/pull/42" };
+      writeWorkspaceState(dataDir, owner.id, {
+        pr,
+        prAlertOwner: { state: "owned", sessionId: owner.id },
+      });
+      const retire = () =>
+        writeWorkspaceState(dataDir, owner.id, {
+          pr,
+          prAlertOwner: {
+            state: "retired",
+            successorWorkspaceId: "api-2",
+            successorSessionId: "api-2",
+          },
+        });
+      const signals: ReviewSignal[] = [
+        { key: "comment:7", kind: "comment", text: "Human feedback here." },
+        { key: "lane-verdict:8", kind: "comment", text: "Lane verdict here." },
+      ];
+      const messages: string[] = [];
+      const deliver = vi.fn(
+        async (
+          _id: string,
+          message: string,
+          options?: {
+            allowDelivery?: () => boolean;
+            observeDelivery?: (stage: "input-started" | "accepted") => void;
+          },
+        ) => {
+          messages.push(message);
+          if (moment === "during delivery" && messages.length === 1) retire();
+          if (options?.allowDelivery?.() ?? true) options?.observeDelivery?.("accepted");
+        },
+      );
+      const bus = new EventBus();
+      const autoPing = new AutoPingService(dataDir);
+      const controller = startConfiguredTriggers({
+        config: { ...config(), dataDir } as never,
+        bus,
+        autoPing,
+        sessionService: {
+          get: vi.fn().mockResolvedValue({
+            ...owner,
+            state: "waiting",
+            workspaceExists: true,
+            lastActivityAt: staleActivity(),
+          }),
+          deliver,
+        } as never,
+      });
+      try {
+        readGitHubSourceSnapshotMock.mockReturnValue(storedSnapshot(signals));
+        const event = githubEvent();
+        bus.emit({ ...event, data: { ...event.data, signals } });
+        if (moment === "before delivery") retire();
+        await advanceSendWindow();
+        if (moment === "during delivery") await advanceSendWindow();
+        const last = messages.at(-1) ?? "";
+        expect(last).toContain("Human feedback here.");
+        expect(last).not.toContain("Lane verdict here.");
+        expect(messages).toHaveLength(moment === "during delivery" ? 2 : 1);
+        expect(
+          logSpurEventMock.mock.calls.some(
+            ([, entry]) =>
+              entry.event === "trigger.send.dropped" &&
+              entry.details?.reason === "lane_verdict_owner_changed",
+          ),
+        ).toBe(true);
+        expect(readPendingSendBatchesMock().size).toBe(0);
+      } finally {
+        await controller.stop();
+        autoPing.dispose();
+        rmSync(dataDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.each([
+    "rolls back once",
+    "keeps flapping",
+    "keeps flapping as comments merge",
+    "keeps flapping as a second verdict merges",
+    "rolls back after 7 comment failures",
+  ])("retries the whole lane verdict batch when its owner %s after a denial", async (flap) => {
+    const failures = flap === "rolls back after 7 comment failures";
+    const flapping = flap.startsWith("keeps flapping");
+    const merging = flap === "keeps flapping as comments merge";
+    const secondVerdict = flap === "keeps flapping as a second verdict merges";
+    let busy = false;
+    const { startConfiguredTriggers } = await loadTriggersModule();
+    const { writeSession } = await import("../../src/metadata.js");
+    const { writeWorkspaceState } = await import("../../src/workspace-store.js");
+    const dataDir = mkdtempSync(join(tmpdir(), "spur-verdict-flap-"));
+    const owner: SessionRecord = {
+      id: "api-1",
+      workspaceId: "api-1",
+      project: "api",
+      agent: "claude",
+      prompt: "owner",
+      branch: "feature/test",
+      worktree: true,
+      worktreePath: ".",
+      tmuxSession: "api-1",
+      launchCommand: "claude",
+      status: "running",
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    writeSession(dataDir, owner);
+    const pr = { number: 42, repo: "acme/api", url: "https://github.com/acme/api/pull/42" };
+    const own = () =>
+      writeWorkspaceState(dataDir, owner.id, {
+        pr,
+        prAlertOwner: { state: "owned", sessionId: owner.id },
+      });
+    own();
+    const signals: ReviewSignal[] = [
+      { key: "comment:7", kind: "comment", text: "Human feedback here." },
+      { key: "lane-verdict:8", kind: "comment", text: "Lane verdict here." },
+    ];
+    const late: ReviewSignal[] = [];
+    const messages: string[] = [];
+    const accepted: string[] = [];
+    const deliver = vi.fn(
+      async (
+        _id: string,
+        message: string,
+        options?: {
+          allowDelivery?: () => boolean;
+          observeDelivery?: (stage: "input-started" | "accepted") => void;
+        },
+      ) => {
+        messages.push(message);
+        if (failures && messages.length <= 7) throw new Error("transport failed");
+        if (
+          (flapping && message.includes("Lane verdict here.")) ||
+          messages.length === (failures ? 8 : 1)
+        ) {
+          // Comment arrives mid-delivery: merges under the claim, revision moves.
+          if (merging) {
+            const arrival: ReviewSignal = {
+              key: `comment:${100 + late.length}`,
+              kind: "comment",
+              text: `Late comment ${late.length}.`,
+            };
+            late.push(arrival);
+            bus.emit({ ...event, data: { ...event.data, signals: [arrival] } });
+          }
+          // Fresh verdict merges during a denial: it keeps its own budget.
+          if (secondVerdict && messages.length === 2) {
+            const arrival: ReviewSignal = {
+              key: "lane-verdict:9",
+              kind: "comment",
+              text: "Second verdict here.",
+            };
+            late.push(arrival);
+            bus.emit({ ...event, data: { ...event.data, signals: [arrival] } });
+          }
+          writeWorkspaceState(dataDir, owner.id, {
+            pr,
+            prAlertOwner: {
+              state: "retired",
+              successorWorkspaceId: "api-2",
+              successorSessionId: "api-2",
+            },
+          });
+          options?.allowDelivery?.();
+          own();
+          return;
+        }
+        if (options?.allowDelivery?.() ?? true) {
+          options?.observeDelivery?.("accepted");
+          accepted.push(message);
+        }
+      },
+    );
+    const bus = new EventBus();
+    const event = githubEvent();
+    const autoPing = new AutoPingService(dataDir);
+    const controller = startConfiguredTriggers({
+      config: { ...config(), dataDir } as never,
+      bus,
+      autoPing,
+      sessionService: {
+        get: vi.fn().mockImplementation(async () => ({
+          ...owner,
+          state: busy ? "working" : "waiting",
+          workspaceExists: true,
+          lastActivityAt: busy ? recentActivity() : staleActivity(),
+        })),
+        deliver,
+      } as never,
+    });
+    try {
+      readGitHubSourceSnapshotMock.mockImplementation(() => storedSnapshot([...signals, ...late]));
+      bus.emit({
+        ...event,
+        data: { ...event.data, signals: failures ? signals.slice(0, 1) : signals },
+      });
+      if (failures) {
+        while (messages.length < 7) await vi.advanceTimersByTimeAsync(1_000);
+        // Busy agent holds the comment's 8th attempt until the verdict joins it.
+        busy = true;
+        await vi.advanceTimersByTimeAsync(620_000);
+        bus.emit({ ...event, data: { ...event.data, signals } });
+        await vi.advanceTimersByTimeAsync(60_000);
+        busy = false;
+      }
+      for (let window = 0; window < 100; window += 1) await advanceSendWindow();
+      const count = (list: string[], text: string) =>
+        list.filter((message) => message.includes(text)).length;
+      // Verdict spends its own budget, merged arrivals or not, then drops alone.
+      expect(count(messages, "Lane verdict here.")).toBe(flapping ? DELIVERY_MAX_ATTEMPTS : 2);
+      expect(count(accepted, "Lane verdict here.")).toBe(flapping ? 0 : 1);
+      // Comments: delivered once each; 7 real failures do not cost the 8th.
+      for (const text of ["Human feedback here.", ...late.map((signal) => signal.text)])
+        expect(count(accepted, text)).toBe(1);
+      if (merging) expect(late).toHaveLength(DELIVERY_MAX_ATTEMPTS);
+      if (secondVerdict) expect(late).toHaveLength(1);
+      if (flap === "rolls back once") expect(accepted).toEqual([messages[1]]);
+      expect(
+        logSpurEventMock.mock.calls.filter(([, entry]) => entry.event === "trigger.send.delivered"),
+      ).toHaveLength(accepted.length);
+      expect(
+        logSpurEventMock.mock.calls.filter(
+          ([, entry]) => entry.details?.reason === "lane_verdict_retry_exhausted",
+        ),
+      ).toHaveLength(flapping ? 1 : 0);
+      expect(readPendingSendBatchesMock().size).toBe(0);
+    } finally {
+      await controller.stop();
+      autoPing.dispose();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
 
   describe("stale teardown", () => {
     it.each(
@@ -2494,6 +2848,39 @@ describe("startConfiguredTriggers", () => {
     }
   });
 
+  it("review batch delivers without human", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "spur-trigger-review-human-"));
+    const getMock = vi.fn().mockResolvedValue({
+      id: "api-1",
+      status: "running",
+      state: "waiting",
+      lastActivityAt: staleActivity(),
+      workspaceExists: true,
+    });
+    const deliverMock = vi.fn().mockResolvedValue(undefined);
+    readGitHubSourceSnapshotMock.mockReturnValue(commentSnapshot());
+    const autoPing = new AutoPingService(dataDir);
+    const { startConfiguredTriggers } = await loadTriggersModule();
+    const bus = new EventBus();
+    const controller = startConfiguredTriggers({
+      config: { ...config(), dataDir } as never,
+      bus,
+      sessionService: { get: getMock, deliver: deliverMock } as never,
+      autoPing,
+      logger: { warn: vi.fn() },
+    });
+    try {
+      bus.emit(githubEvent());
+      await advanceSendWindow();
+      expect(deliverMock).toHaveBeenCalled();
+      for (const call of deliverMock.mock.calls) expect(call[2]).not.toHaveProperty("human");
+    } finally {
+      await controller.stop();
+      autoPing.dispose();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
   it("suppresses a repeated occurrence after its recipient mutes it, logging one line", async () => {
     const dataDir = mkdtempSync(join(tmpdir(), "spur-trigger-auto-ping-"));
     const getMock = vi.fn().mockResolvedValue({
@@ -3088,6 +3475,202 @@ describe("startConfiguredTriggers", () => {
       await replacement?.stop();
       autoPing.dispose();
       rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  // The workspace file owns the binding; a member's own `pr` mirror can be stale or absent.
+  it.each([
+    { name: "unchanged", mirror: true, pr: 42, delivered: true },
+    { name: "workspace rebound, stale member mirror", mirror: true, pr: 43, delivered: false },
+    { name: "member without mirror, workspace bound", mirror: false, pr: 42, delivered: true },
+  ])(
+    "resolves the workspace PR binding at submission for a label wake ($name)",
+    async ({ mirror, pr, delivered }) => {
+      const rebound = !delivered;
+      const { startConfiguredTriggers } = await loadTriggersModule();
+      const { writeSession } = await import("../../src/metadata.js");
+      const { writeWorkspaceState } = await import("../../src/workspace-store.js");
+      const dataDir = mkdtempSync(join(tmpdir(), "spur-label-binding-"));
+      const binding = (number: number) => ({
+        number,
+        repo: "acme/api",
+        url: `https://github.com/acme/api/pull/${number}`,
+      });
+      const record: SessionRecord = {
+        id: "api-1",
+        workspaceId: "api-1",
+        project: "api",
+        agent: "claude",
+        prompt: "lane",
+        branch: "review-aaaa",
+        worktree: true,
+        worktreePath: ".",
+        tmuxSession: "api-1",
+        launchCommand: "claude",
+        status: "running",
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        ...(mirror ? { pr: binding(42) } : {}),
+      };
+      writeSession(dataDir, record);
+      writeWorkspaceState(dataDir, "api-1", { pr: binding(42) });
+      let allowed: boolean | undefined;
+      const deliver = vi.fn(
+        async (
+          _id: string,
+          _message: string,
+          options?: {
+            allowDelivery?: () => boolean;
+            observeDelivery?: (stage: "input-started" | "accepted") => void;
+          },
+        ) => {
+          // The workspace rebinds while the send waits for the pane write.
+          writeWorkspaceState(dataDir, "api-1", { pr: binding(pr) });
+          allowed = options?.allowDelivery?.();
+          if (allowed) options?.observeDelivery?.("accepted");
+        },
+      );
+      const bus = new EventBus();
+      const autoPing = new AutoPingService(dataDir);
+      const controller = startConfiguredTriggers({
+        config: {
+          ...config({ event: "github:label_added", labels: ["review:requested"] }),
+          dataDir,
+        } as never,
+        bus,
+        autoPing,
+        sessionService: {
+          get: vi.fn().mockResolvedValue({
+            ...record,
+            state: "waiting",
+            workspaceExists: true,
+            lastActivityAt: staleActivity(),
+          }),
+          deliver,
+        } as never,
+      });
+      try {
+        const signal = {
+          key: "label_added:LE_1",
+          kind: "label_added" as const,
+          label: "review:requested",
+          text: "Label review:requested added.",
+          changeKey: "LE_1",
+          revision: "LE_1",
+        };
+        readGitHubSourceSnapshotMock.mockReturnValue({
+          ...storedSnapshot([signal]),
+          labelEventsBaselined: "github.com/acme/api#42",
+        });
+        bus.emit({
+          name: "github:label_added",
+          occurrenceId: "github-LE_1",
+          projectId: "api",
+          sourceId: "pr-watch",
+          data: {
+            sessionId: "api-1",
+            repo: "acme/api",
+            prUrl: "https://github.com/acme/api/pull/42",
+            prNumber: 42,
+            prTitle: "Tighten coverage",
+            signals: [signal],
+          },
+        });
+        await advanceSendWindow();
+        expect(deliver).toHaveBeenCalledTimes(1);
+        expect(allowed).toBe(!rebound);
+        expect(
+          logSpurEventMock.mock.calls.some(([, entry]) => entry.event === "trigger.send.delivered"),
+        ).toBe(!rebound);
+        expect(readPendingSendBatchesMock().size).toBe(0);
+      } finally {
+        await controller.stop();
+        autoPing.dispose();
+        rmSync(dataDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("label-filtered trigger delivers review:requested only", async () => {
+    const labelEvent = (id: string, label: string) => ({
+      name: "github:label_added",
+      occurrenceId: `github-${id}`,
+      projectId: "api",
+      sourceId: "pr-watch",
+      data: {
+        sessionId: "api-1",
+        repo: "acme/api",
+        prNumber: 42,
+        prTitle: "Tighten coverage",
+        signals: [
+          {
+            key: `label_added:${id}`,
+            kind: "label_added" as const,
+            label,
+            text: `Label ${label} added.`,
+            changeKey: id,
+            revision: id,
+          },
+        ],
+      },
+    });
+    readGitHubSourceSnapshotMock.mockReturnValue(
+      storedSnapshot([
+        {
+          key: "label_added:LE_1",
+          kind: "label_added",
+          label: "review:requested",
+          text: "Label review:requested added.",
+        },
+        {
+          key: "label_added:LE_2",
+          kind: "label_added",
+          label: "review:done",
+          text: "Label review:done added.",
+        },
+      ]),
+    );
+    const getMock = vi.fn().mockResolvedValue({
+      id: "api-1",
+      status: "stopped",
+      stopReason: "stale_timeout",
+      state: "stale",
+      lastActivityAt: recentActivity(),
+      workspaceExists: true,
+      pr: { number: 42, repo: "acme/api", url: "https://github.com/acme/api/pull/42" },
+    });
+    const deliverMock = vi.fn().mockResolvedValue(undefined);
+    const warn = vi.fn();
+    logSpurEventMock.mockReset();
+    const { startConfiguredTriggers } = await loadTriggersModule();
+    const bus = new EventBus();
+    const controller = startConfiguredTriggers({
+      config: config({ event: "github:label_added", labels: ["review:requested"] }) as never,
+      bus,
+      sessionService: { get: getMock, deliver: deliverMock } as never,
+      logger: { warn },
+    });
+
+    try {
+      bus.emit(labelEvent("LE_2", "review:done"));
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(deliverMock).not.toHaveBeenCalled();
+      expect(warn).not.toHaveBeenCalled();
+      expect(
+        logSpurEventMock.mock.calls.some(([, entry]) => entry.event === "trigger.send.ignored"),
+      ).toBe(false);
+
+      bus.emit(labelEvent("LE_1", "review:requested"));
+      await vi.waitFor(() => {
+        expect(deliverMock).toHaveBeenCalledWith(
+          "api-1",
+          expect.stringContaining("label review:requested was added."),
+          { interrupt: false },
+        );
+      });
+      expect(deliverMock).toHaveBeenCalledTimes(1);
+    } finally {
+      await controller.stop();
     }
   });
 
@@ -7284,6 +7867,114 @@ describe("startConfiguredTriggers", () => {
     }
   });
 
+  describe("restored label sends", () => {
+    const labelSignal = (id: string, label: string): ReviewSignal => ({
+      key: `label_added:${id}`,
+      kind: "label_added",
+      label,
+      text: `Label ${label} added.`,
+      changeKey: id,
+      revision: id,
+    });
+    const persistedLabels = (...signals: ReviewSignal[]): PersistedPendingBatch => ({
+      queueKey: "api:send:api-1",
+      projectId: "api",
+      triggerId: "send",
+      sourceId: "pr-watch",
+      batch: {
+        kind: "review",
+        providerId: "github",
+        projectId: "api",
+        sourceId: "pr-watch",
+        sessionId: "api-1",
+        prUrl: "https://github.com/acme/api/pull/42",
+        prNumber: 42,
+        prTitle: "Tighten coverage",
+        signals,
+      },
+    });
+    const start = async (
+      persisted: PersistedPendingBatch,
+      deliverMock: ReturnType<typeof vi.fn>,
+    ) => {
+      readPendingSendBatchesMock.mockReturnValue(new Map([[persisted.queueKey, persisted]]));
+      readGitHubSourceSnapshotMock.mockReturnValue(
+        storedSnapshot(persisted.batch.kind === "review" ? persisted.batch.signals : []),
+      );
+      const { startConfiguredTriggers } = await loadTriggersModule();
+      return startConfiguredTriggers({
+        config: config({ event: "github:label_added", labels: ["review:requested"] }) as never,
+        bus: new EventBus(),
+        sessionService: {
+          get: vi.fn().mockResolvedValue({
+            id: "api-1",
+            status: "running",
+            state: "waiting",
+            lastActivityAt: staleActivity(),
+            workspaceExists: true,
+            pr: { number: 42, repo: "acme/api", url: "https://github.com/acme/api/pull/42" },
+          }),
+          deliver: deliverMock,
+        } as never,
+        logger: { warn: vi.fn() },
+      });
+    };
+
+    it("drops a restored batch whose label the narrowed trigger excludes, silently", async () => {
+      const deliverMock = vi.fn().mockResolvedValue(undefined);
+      const persisted = persistedLabels(labelSignal("LE_1", "review:done"));
+      const controller = await start(persisted, deliverMock);
+      try {
+        await advanceSendWindow();
+        expect(deliverMock).not.toHaveBeenCalled();
+        expect(deletePendingSendBatchMock).toHaveBeenCalledWith(DATA_DIR, persisted.queueKey);
+        const events = logSpurEventMock.mock.calls.map(([, entry]) => entry.event);
+        expect(events).not.toContain("trigger.send.restore_skipped");
+        expect(events).not.toContain("trigger.send.restored");
+      } finally {
+        await controller.stop();
+      }
+    });
+
+    it("skips a persisted label send with a non-string label without aborting startup", async () => {
+      const deliverMock = vi.fn().mockResolvedValue(undefined);
+      const bad = labelSignal("LE_1", "review:requested");
+      const persisted = persistedLabels({ ...bad, label: null } as unknown as ReviewSignal);
+      const controller = await start(persisted, deliverMock);
+      try {
+        expect(deletePendingSendBatchMock).toHaveBeenCalledWith(DATA_DIR, persisted.queueKey);
+        const skipped = logSpurEventMock.mock.calls.find(
+          ([, entry]) => entry.event === "trigger.send.restore_skipped",
+        );
+        expect(skipped?.[1].details).toEqual(
+          expect.objectContaining({ reason: "invalid_payload" }),
+        );
+        await advanceSendWindow();
+        expect(deliverMock).not.toHaveBeenCalled();
+      } finally {
+        await controller.stop();
+      }
+    });
+
+    it("delivers only the still-listed label of a restored mixed batch", async () => {
+      const deliverMock = vi.fn().mockResolvedValue(undefined);
+      const persisted = persistedLabels(
+        labelSignal("LE_1", "review:done"),
+        labelSignal("LE_2", "review:requested"),
+      );
+      const controller = await start(persisted, deliverMock);
+      try {
+        await advanceSendWindow();
+        expect(deliverMock).toHaveBeenCalledTimes(1);
+        const body = String(deliverMock.mock.calls[0]?.[1]);
+        expect(body).toContain("label review:requested was added.");
+        expect(body).not.toContain("review:done");
+      } finally {
+        await controller.stop();
+      }
+    });
+  });
+
   it("drops queued send triggers when the session allowlist excludes them", async () => {
     const persisted: PersistedPendingBatch = {
       queueKey: "api:send:api-1",
@@ -8013,6 +8704,7 @@ describe("startConfiguredTriggers", () => {
         expect(deliverMock).toHaveBeenCalledTimes(1);
         expect(deliverMock).toHaveBeenCalledWith("api-1", expect.stringContaining("hello there"), {
           interrupt: false,
+          human: true,
         });
       } finally {
         await controller.stop();
@@ -8023,12 +8715,12 @@ describe("startConfiguredTriggers", () => {
       {
         name: "cancels a codex MCP dialog before delivering",
         session: { stateSource: "pane", nativePrompt: "codex_mcp_permission" },
-        options: { interrupt: false, dismissNativePrompt: true },
+        options: { interrupt: false, dismissNativePrompt: true, human: true },
       },
       {
         name: "delivers on a declared needs_input without dismissing",
         session: { stateSource: "task_status" },
-        options: { interrupt: false },
+        options: { interrupt: false, human: true },
       },
       { name: "holds on a detected claude needs_input", session: { stateSource: "jsonl" } },
     ])("telegram on needs_input: $name", async ({ session, options }) => {
@@ -8146,7 +8838,7 @@ describe("startConfiguredTriggers", () => {
         expect(deliverMock).toHaveBeenCalledWith(
           "api-1",
           expect.stringContaining("restored hello"),
-          { interrupt: false },
+          { interrupt: false, human: true },
         );
       } finally {
         await controller.stop();

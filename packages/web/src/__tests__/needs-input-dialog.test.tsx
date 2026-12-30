@@ -491,7 +491,7 @@ describe("NeedsInputDialog questions", () => {
 
   it("number key picks, posts the question index, shows the spinner row and advances", async () => {
     const { bodies, release } = mockAnswers([200], true);
-    const { dialog, onAnswered } = renderDialog();
+    const { dialog, onAnswered, onClose } = renderDialog();
 
     fireEvent.keyDown(window, { key: "2" });
     const picked = within(dialog).getByRole("button", { name: /Tabs in header/ });
@@ -502,6 +502,7 @@ describe("NeedsInputDialog questions", () => {
     release();
     expect(await within(dialog).findByText("3 of 3")).toBeInTheDocument();
     expect(onAnswered).toHaveBeenCalledOnce();
+    expect(onClose).not.toHaveBeenCalled();
     // findBy resolves on the commit; the focus effect can run after it.
     await waitFor(() =>
       expect(within(dialog).getByRole("checkbox", { name: /Task/ })).toHaveFocus(),
@@ -588,9 +589,9 @@ describe("NeedsInputDialog questions", () => {
     );
   });
 
-  it("multi-select toggles, sends values on explicit confirm and shows Answers sent", async () => {
+  it("multi-select sends values on explicit confirm and closes after the last answer", async () => {
     const { bodies } = mockAnswers([]);
-    const { dialog, onSent } = renderDialog({
+    const { dialog, onSent, onClose } = renderDialog({
       ...request,
       answers: [...request.answers, { kind: "option", value: "pane" }],
       current: 2,
@@ -607,19 +608,24 @@ describe("NeedsInputDialog questions", () => {
     expect(bodies).toEqual([]);
 
     fireEvent.click(within(dialog).getByRole("button", { name: /Send \(2\)/ }));
-    expect(await within(dialog).findByText("Answers sent")).toBeInTheDocument();
+    await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
     expect(bodies).toEqual([{ requestId: "q-1", questionIndex: 2, values: ["task", "outputs"] }]);
     expect(onSent).toHaveBeenCalledWith(3);
+    expect(within(dialog).queryByRole("list", { name: "Answers" })).not.toBeInTheDocument();
+  });
 
-    const answers = within(dialog).getByRole("list", { name: "Answers" });
-    expect(answers).toHaveTextContent("One PR");
-    expect(answers).toHaveTextContent("Tabs in pane bar");
-    expect(answers).toHaveTextContent("Task, Outputs");
-    expect(within(answers).getAllByText("Answered earlier")).toHaveLength(2);
-    await waitFor(() =>
-      expect(within(dialog).getByRole("button", { name: "Close" })).toHaveFocus(),
-    );
-    expect(within(dialog).getByRole("button", { name: "Close dialog" })).toHaveClass("size-8");
+  it("does not close again when the last answer succeeds after Escape", async () => {
+    const { release } = mockAnswers([200], true);
+    const view = renderDialog({ ...request, questions: request.questions.slice(0, 2) });
+    fireEvent.click(within(view.dialog).getByRole("button", { name: /No tabs/ }));
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(view.onClose).toHaveBeenCalledOnce();
+    view.unmount();
+    renderDialog({ ...request, id: "next-request" });
+
+    release();
+    await waitFor(() => expect(view.onSent).toHaveBeenCalledWith(2));
+    expect(view.onClose).toHaveBeenCalledOnce();
   });
 
   it("binds a draft to its question: a 409 text stays unsent when another source answers", async () => {
@@ -800,10 +806,10 @@ describe("NeedsInputDialog questions", () => {
       />,
     );
     expect(within(view.dialog).queryByText(/Answered elsewhere/)).not.toBeInTheDocument();
+    expect(view.onClose).not.toHaveBeenCalled();
 
     release();
-    expect(await within(view.dialog).findByText("Answers sent")).toBeInTheDocument();
-    expect(within(view.dialog).queryByText(/Answered elsewhere/)).not.toBeInTheDocument();
+    await waitFor(() => expect(view.onClose).toHaveBeenCalledOnce());
   });
 
   it("notices the request retired in the live session without a click and keeps the draft unsent", async () => {
@@ -861,7 +867,7 @@ describe("NeedsInputDialog questions", () => {
 
   it("multi-select refusal retains original Retry and explicitly sends the corrected selection", async () => {
     const { bodies } = mockAnswers([400, 400, 200]);
-    const { dialog } = renderDialog({
+    const { dialog, onClose } = renderDialog({
       ...request,
       id: "q-corrected-multi-selection",
       answers: [...request.answers, { kind: "option", value: "pane" }],
@@ -887,8 +893,9 @@ describe("NeedsInputDialog questions", () => {
       "aria-checked",
       "true",
     );
+    expect(onClose).not.toHaveBeenCalled();
     fireEvent.click(within(dialog).getByRole("button", { name: /Send \(2\)/ }));
-    expect(await within(dialog).findByText("Answers sent")).toBeInTheDocument();
+    await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
     expect(bodies).toEqual([
       { requestId: "q-corrected-multi-selection", questionIndex: 2, values: ["task", "outputs"] },
       { requestId: "q-corrected-multi-selection", questionIndex: 2, values: ["task", "outputs"] },
