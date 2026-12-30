@@ -24,7 +24,7 @@ import { isVoiceToggleHotkey } from "@/lib/submit-hotkeys";
 export const AGENT_DEFINITION_TOUCH = "max-[1199px]:min-h-10 max-sm:min-h-11";
 const ACTION_HIT_AREA =
   "max-[1199px]:after:absolute max-[1199px]:after:left-1/2 max-[1199px]:after:top-1/2 max-[1199px]:after:size-10 max-[1199px]:after:-translate-x-1/2 max-[1199px]:after:-translate-y-1/2 max-sm:after:size-11";
-const ACTION_BOX = `relative inline-flex items-center justify-center ${ACTION_HIT_AREA}`;
+const ACTION_BOX = `relative inline-flex items-center justify-center gap-1.5 ${ACTION_HIT_AREA}`;
 export const AGENT_DEFINITION_ACTION = `${ACTION_BOX} min-h-7`;
 const FIELD_CLASS = `${INPUT_CLASS} ${AGENT_DEFINITION_TOUCH} min-h-[34px] w-full min-w-0 py-1.5 disabled:cursor-not-allowed disabled:opacity-50`;
 const LABEL_CLASS =
@@ -311,7 +311,7 @@ export function AgentDefinitionEditor({
           onClick={onBack}
           disabled={pending}
         >
-          <span aria-hidden="true">← </span>Definitions
+          <span aria-hidden="true">←</span>Definitions
         </button>
       </div>
       <form aria-busy={pending} noValidate onSubmit={onSave}>
@@ -474,7 +474,7 @@ export function AgentDefinitionEditor({
               disabled={statusState !== "ready" || values.onDone.length >= 50}
               onClick={() => update("onDone", [...values.onDone, { from: "", to: "" }])}
             >
-              <span aria-hidden="true">+ </span>Add rule
+              <span aria-hidden="true">+</span>Add rule
             </button>
           ) : null}
         </fieldset>

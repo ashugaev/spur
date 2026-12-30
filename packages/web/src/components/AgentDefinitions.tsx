@@ -38,6 +38,8 @@ import { buildDashboardPath } from "@/lib/project-routes";
 import type { ProjectInfo } from "@/lib/types";
 
 const FORM_BUTTON = `${SECONDARY_BUTTON_CLASS} ${AGENT_DEFINITION_ACTION}`;
+const NOTICE_BOX =
+  "mx-2.5 mt-2 flex flex-wrap items-center gap-2 border p-2 [overflow-wrap:anywhere] sm:mx-4";
 
 interface Draft {
   key: string;
@@ -253,65 +255,63 @@ export function AgentDefinitions({ projectId }: { projectId?: string }) {
   const recoveryNotice = recovery ? (
     <div
       role={recovery.reason === "conflict" ? "alert" : "status"}
-      className="space-y-2 border-b border-[var(--color-border-subtle)] px-2.5 py-2.5 sm:px-4"
+      className={`${NOTICE_BOX} border-[var(--color-status-attention)]`}
     >
       <p className="text-[var(--color-status-attention)]">
         {recovery.reason === "conflict"
           ? "This definition changed. Review the latest version before saving."
           : `${recovery.kind === "save" ? "Save" : "Delete"} outcome unconfirmed.`}
       </p>
-      <div className="flex flex-wrap items-center gap-2">
-        {reviewing ? (
-          <>
-            {!latest ? <p>The definition is absent from the latest project list.</p> : null}
+      {reviewing ? (
+        <>
+          {!latest ? <p>The definition is absent from the latest project list.</p> : null}
+          <button
+            type="button"
+            className={FORM_BUTTON}
+            onClick={() => {
+              if (!writes.finishReview(recovery.token)) return;
+              const keepCreation = !latest && draft?.revision === 0;
+              if (latest) openDraft(latest);
+              else if (!keepCreation) closeDraft();
+              setReviewToken(undefined);
+            }}
+          >
+            {latest
+              ? "Use latest"
+              : draft?.revision === 0
+                ? "Return to draft"
+                : "Return to definitions"}
+          </button>
+          {latest && draft?.revision === 0 ? (
             <button
               type="button"
               className={FORM_BUTTON}
               onClick={() => {
                 if (!writes.finishReview(recovery.token)) return;
-                const keepCreation = !latest && draft?.revision === 0;
-                if (latest) openDraft(latest);
-                else if (!keepCreation) closeDraft();
+                setDraft({ ...draft, values: { ...draft.values, id: "" } });
                 setReviewToken(undefined);
               }}
             >
-              {latest
-                ? "Use latest"
-                : draft?.revision === 0
-                  ? "Return to draft"
-                  : "Return to definitions"}
+              Choose a different ID
             </button>
-            {latest && draft?.revision === 0 ? (
-              <button
-                type="button"
-                className={FORM_BUTTON}
-                onClick={() => {
-                  if (!writes.finishReview(recovery.token)) return;
-                  setDraft({ ...draft, values: { ...draft.values, id: "" } });
-                  setReviewToken(undefined);
-                }}
-              >
-                Choose a different ID
-              </button>
-            ) : null}
-          </>
-        ) : (
-          <button
-            type="button"
-            className={FORM_BUTTON}
-            aria-label={recovery.checking ? "Checking definition status" : undefined}
-            disabled={recovery.checking}
-            onClick={async () => {
-              if (recoveryFresh || (await writes.refresh())) setReviewToken(recovery.token);
-            }}
-          >
-            <BusyContent busy={recovery.checking}>
-              {recoveryFresh || recovery.reason === "conflict" ? "Review latest" : "Refresh status"}
-            </BusyContent>
-          </button>
-        )}
-        {recovery.readFailed ? <p>Could not refresh definitions. Try again.</p> : null}
-      </div>
+          ) : null}
+        </>
+      ) : (
+        <button
+          type="button"
+          className={FORM_BUTTON}
+          aria-label={recovery.checking ? "Checking definition status" : undefined}
+          disabled={recovery.checking}
+          onClick={async () => {
+            if (recoveryFresh || (await writes.refresh())) setReviewToken(recovery.token);
+          }}
+        >
+          <BusyContent busy={recovery.checking}>
+            {recoveryFresh || recovery.reason === "conflict" ? "Review latest" : "Refresh status"}
+          </BusyContent>
+        </button>
+      )}
+      {recovery.readFailed ? <p>Could not refresh definitions. Try again.</p> : null}
     </div>
   ) : null;
 
@@ -327,7 +327,7 @@ export function AgentDefinitions({ projectId }: { projectId?: string }) {
             <BrandGlyph />
             <Link
               href={dashboardPath}
-              className={`${FORM_BUTTON} gap-1.5 text-[var(--color-text-secondary)]! hover:text-[var(--color-text-primary)]! hover:no-underline!`}
+              className={`${FORM_BUTTON} text-[var(--color-text-secondary)]! hover:text-[var(--color-text-primary)]! hover:no-underline!`}
               onClick={(event) => {
                 if (!dirty) return;
                 event.preventDefault();
@@ -402,7 +402,7 @@ export function AgentDefinitions({ projectId }: { projectId?: string }) {
                     disabled={!definitions.data || Boolean(write)}
                     onClick={() => leaveDraft(() => openDraft())}
                   >
-                    <span aria-hidden="true">+ </span>New definition
+                    <span aria-hidden="true">+</span>New definition
                   </button>
                   {!showEditor && recoveryNotice}
                   {!showEditor && write?.phase === "writing" ? (
@@ -436,9 +436,11 @@ export function AgentDefinitions({ projectId }: { projectId?: string }) {
                       </div>
                     ) : null}
                     {definitions.data?.length === 0 ? (
-                      <p className="px-2 py-2 text-[var(--color-text-secondary)]">
-                        No agent definitions yet.
-                      </p>
+                      <DataRow>
+                        <p className="text-[var(--color-text-secondary)]">
+                          No agent definitions yet.
+                        </p>
+                      </DataRow>
                     ) : null}
                     {definitions.data?.map((agent) => (
                       <button
@@ -489,7 +491,7 @@ export function AgentDefinitions({ projectId }: { projectId?: string }) {
                   (writeError ? (
                     <p
                       role="alert"
-                      className="border-b border-[var(--color-border-subtle)] px-2.5 py-2 text-[var(--color-status-error)] sm:px-4"
+                      className={`${NOTICE_BOX} border-[var(--color-status-error)] text-[var(--color-status-error)]`}
                     >
                       {writeError}
                     </p>
