@@ -7541,8 +7541,10 @@ export class SessionService {
     if (!binding) return null;
     if ((this.todoWaitPrNotFound.get(holdKey) ?? 0) >= TODO_WAIT_PR_NOT_FOUND_LIMIT) return null;
     const cached = this.todoWaitPrChecks.get(url);
-    // Only a merge is final; a closed PR can reopen.
+    // A merge is final. A close can be undone: it answers only holds that began before it was
+    // observed, every other hold rechecks after the window.
     if (cached?.outcome === "merged") return cached.outcome;
+    if (cached?.outcome === "closed" && Date.parse(item.heldAt) < cached.atMs) return "closed";
     if (cached && nowMs - cached.atMs < TODO_WAIT_PR_RECHECK_MS) return null;
     const cwd = session.worktreePath;
     if (!cwd || !workspaceExists(cwd)) {
@@ -7669,7 +7671,38 @@ export class SessionService {
     });
   }
 
-  // Running holder: queue, wait-bound origin and delivered mark land in one record write.
+  // The one delivery write. Under the lock the hold is re-checked; then queue, wait-bound origin
+  // and delivered mark land in one record write.
+  private commitHoldWake(
+    sessionId: string,
+    plan: TodoHoldWakePlan,
+    entry: TodoHoldWakeState | undefined,
+  ): Promise<"sent" | "stale" | "cold_input" | "needs_input"> {
+    const message = todoHoldWakeMessage(plan);
+    const todoResumeWake: TodoResumeWakeOrigin = {
+      itemId: plan.item.itemId,
+      eventId: plan.item.holdEventId,
+      kind: "wait",
+    };
+    return this.withWorkspaceLifecycleLocks(sessionId, async () => {
+      const current = this.claimHeldItem(sessionId, plan, entry, true);
+      if (!current) return "stale" as const;
+      if (current.queuedMessages?.coldInput) return "cold_input" as const;
+      if (!inputRetiresTaskStatus(current, false)) return "needs_input" as const;
+      const marked = withTodoHoldWake(current.todoHoldWakes ?? [], plan, nowIso(), "delivered");
+      this.appendQueuedMessage(
+        { ...current, todoHoldWakes: marked },
+        { message, todoResumeWake },
+        true,
+      );
+      const written = readSession(this.config.dataDir, sessionId);
+      if (written && !isDeepStrictEqual(written.todoHoldWakes, marked))
+        writeSession(this.config.dataDir, { ...written, todoHoldWakes: marked });
+      return "sent" as const;
+    });
+  }
+
+  // Running holder.
   private async deliverRunningHoldWake(
     session: SessionRecord,
     plan: TodoHoldWakePlan,
@@ -7677,29 +7710,8 @@ export class SessionService {
     holdKey: string,
     nowMs: number,
   ): Promise<void> {
-    const message = todoHoldWakeMessage(plan);
-    const todoResumeWake: TodoResumeWakeOrigin = {
-      itemId: plan.item.itemId,
-      eventId: plan.item.holdEventId,
-      kind: "wait",
-    };
     try {
-      const outcome = await this.withWorkspaceLifecycleLocks(session.id, async () => {
-        const current = this.claimHeldItem(session.id, plan, entry, true);
-        if (!current) return "stale" as const;
-        if (current.queuedMessages?.coldInput) return "cold_input" as const;
-        if (!inputRetiresTaskStatus(current, false)) return "needs_input" as const;
-        const marked = withTodoHoldWake(current.todoHoldWakes ?? [], plan, nowIso(), "delivered");
-        this.appendQueuedMessage(
-          { ...current, todoHoldWakes: marked },
-          { message, todoResumeWake },
-          true,
-        );
-        const written = readSession(this.config.dataDir, session.id);
-        if (written && !isDeepStrictEqual(written.todoHoldWakes, marked))
-          writeSession(this.config.dataDir, { ...written, todoHoldWakes: marked });
-        return "sent" as const;
-      });
+      const outcome = await this.commitHoldWake(session.id, plan, entry);
       if (outcome === "sent") {
         this.todoWaitSkipUntil.delete(holdKey);
         this.scheduleDeliveryRunner(session.id);
@@ -7738,15 +7750,8 @@ export class SessionService {
     this.logTodoWaitFailed(session, plan, error);
   }
 
-  private todoWaitCopyQueued(session: SessionRecord, message: string): boolean {
-    return (
-      queuedMessages(session).some((queued) => queuedEntryCarries(queued, message)) ||
-      session.queuedMessageTyped?.message === message ||
-      session.submitFailedMessage?.message === message
-    );
-  }
-
-  // Parked holder: the attempt persists before send(), which restores the session.
+  // Parked holder: the attempt persists, the session restores, then the running-path commit
+  // re-checks the hold and writes queue, binding and mark together.
   private async deliverParkedHoldWake(
     session: SessionRecord,
     plan: TodoHoldWakePlan,
@@ -7754,37 +7759,18 @@ export class SessionService {
     holdKey: string,
     nowMs: number,
   ): Promise<void> {
-    const message = todoHoldWakeMessage(plan);
+    if (plan.kind !== "wake") return;
     const claim = await this.withWorkspaceLifecycleLocks(session.id, async () => {
       const current = this.claimHeldItem(session.id, plan, entry, false);
       if (!current) return null;
       const before = current.todoHoldWakes ?? [];
-      if (plan.kind === "wake" && plan.attempts > 0 && this.todoWaitCopyQueued(current, message)) {
-        writeSession(this.config.dataDir, {
-          ...current,
-          todoHoldWakes: withTodoHoldWake(before, plan, nowIso(), "delivered"),
-        });
-        return { sent: true as const };
-      }
       const attempted = withTodoHoldWake(before, plan, nowIso(), "attempt");
       writeSession(this.config.dataDir, { ...current, todoHoldWakes: attempted });
-      return { sent: false as const, before, attempted };
+      return { before, attempted };
     });
     if (!claim) return;
-    if (claim.sent) {
-      this.logTodoWaitSent(session, plan);
-      return;
-    }
-    try {
-      await this.send(session.id, { message });
-    } catch (error) {
-      const reason = this.todoWaitSkipReason(error);
-      if (!reason) {
-        this.todoWaitSkipUntil.set(holdKey, nowMs + TODO_WAIT_RETRY_MS);
-        this.logTodoWaitFailed(session, plan, error);
-        return;
-      }
-      await this.withWorkspaceLifecycleLocks(session.id, async () => {
+    const rollback = () =>
+      this.withWorkspaceLifecycleLocks(session.id, async () => {
         const current = readSession(this.config.dataDir, session.id);
         if (!current || !isDeepStrictEqual(current.todoHoldWakes, claim.attempted)) return;
         const { todoHoldWakes: _attempted, ...rest } = current;
@@ -7793,19 +7779,29 @@ export class SessionService {
           claim.before.length > 0 ? { ...rest, todoHoldWakes: claim.before } : rest,
         );
       });
+    const attemptedPlan = { ...plan, attempts: plan.attempts + 1 };
+    const attemptedEntry = claim.attempted.find((known) => known.itemId === plan.item.itemId);
+    try {
+      await this.ensureReadyForQueuedSend(session.id, this.lifecycleStamp(session));
+      const outcome = await this.commitHoldWake(session.id, attemptedPlan, attemptedEntry);
+      if (outcome === "sent") {
+        this.todoWaitSkipUntil.delete(holdKey);
+        this.scheduleDeliveryRunner(session.id);
+        this.logTodoWaitSent(session, plan);
+      } else if (outcome !== "stale") {
+        await rollback();
+        this.skipTodoWait(session, plan.item, holdKey, outcome, nowMs);
+      }
+    } catch (error) {
+      const reason = this.todoWaitSkipReason(error);
+      if (!reason) {
+        this.todoWaitSkipUntil.set(holdKey, nowMs + TODO_WAIT_RETRY_MS);
+        this.logTodoWaitFailed(session, plan, error);
+        return;
+      }
+      await rollback();
       this.skipTodoWait(session, plan.item, holdKey, reason, nowMs);
-      return;
     }
-    await this.withWorkspaceLifecycleLocks(session.id, async () => {
-      const current = readSession(this.config.dataDir, session.id);
-      if (!current) return;
-      writeSession(this.config.dataDir, {
-        ...current,
-        todoHoldWakes: withTodoHoldWake(current.todoHoldWakes ?? [], plan, nowIso(), "delivered"),
-      });
-    });
-    this.todoWaitSkipUntil.delete(holdKey);
-    this.logTodoWaitSent(session, plan);
   }
 
   private resolveWakeDueAt(request: ScheduleSessionWakeRequest): Date {

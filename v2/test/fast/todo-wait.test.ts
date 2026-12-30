@@ -81,7 +81,41 @@ describe("follows the handoff chain", () => {
     const running = lookup([source, { id: "b", status: "running", handoffSourceId: "a" }]);
     expect(resolveSessionWait("a", running)).toEqual({ resolved: false });
     const done = lookup([source, { id: "b", status: "completed", handoffSourceId: "a" }]);
-    expect(resolveSessionWait("a", done)).toEqual({ resolved: true, outcome: "stopped" });
+    expect(resolveSessionWait("a", done)).toEqual({ resolved: true, outcome: "completed" });
+  });
+
+  it("traverses a completed intermediate: A->B(completed)->C(running) is unresolved", () => {
+    const records: Rec[] = [
+      { id: "a", status: "stopped", stopReason: "manual_pause" },
+      { id: "b", status: "completed", handoffSourceId: "a" },
+      { id: "c", status: "running", handoffSourceId: "b" },
+    ];
+    expect(resolveSessionWait("a", lookup(records))).toEqual({ resolved: false });
+    records[2] = { id: "c", status: "completed", handoffSourceId: "b" };
+    expect(resolveSessionWait("a", lookup(records))).toEqual({
+      resolved: true,
+      outcome: "completed",
+    });
+  });
+
+  it("a rolled-back successor is ignored while another one runs", () => {
+    const records: Rec[] = [
+      { id: "a", status: "stopped", stopReason: "manual_pause" },
+      { id: "b", status: "killed", handoffSourceId: "a" },
+      { id: "b2", status: "running", handoffSourceId: "a" },
+    ];
+    expect(resolveSessionWait("a", lookup(records))).toEqual({ resolved: false });
+  });
+
+  it("a completed successor with no successor of its own resolves", () => {
+    const records: Rec[] = [
+      { id: "a", status: "stopped", stopReason: "manual_pause" },
+      { id: "b", status: "completed", handoffSourceId: "a" },
+    ];
+    expect(resolveSessionWait("a", lookup(records))).toEqual({
+      resolved: true,
+      outcome: "completed",
+    });
   });
 
   it("follows a chain of successors", () => {

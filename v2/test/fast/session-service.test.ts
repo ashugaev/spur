@@ -87237,15 +87237,18 @@ describe("SessionService", () => {
           (service as unknown as { processTodoHoldWakes(): Promise<void> }).processTodoHoldWakes();
 
         await sweep();
-        await vi.advanceTimersByTimeAsync(5_000);
+        await vi.advanceTimersByTimeAsync(60_000);
         await sweep();
+        await vi.advanceTimersByTimeAsync(60_000);
 
         expect(createTmuxSessionMock).toHaveBeenCalledTimes(1);
-        expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
-        expect(sendMessageToTmuxMock.mock.calls[0]?.[1]).toContain("Spur ToDo wait resolved");
         expect(sessions.get("api-1")).toMatchObject({
           status: "running",
           todoHoldWakes: [{ itemId, wake: { delivered: true } }],
+          queuedMessages: {
+            messages: [expect.stringContaining("Spur ToDo wait resolved")],
+            todoResumeWakes: [{ origin: { itemId, kind: "wait" } }],
+          },
         });
         expect(sessions.get("api-1")).not.toHaveProperty("stopReason");
       });
