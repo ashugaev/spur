@@ -1728,15 +1728,22 @@ describe("scanCodexRolloutForMessage", () => {
     const previousFs = { ...(await import("node:fs")) };
     const previousPromises = { ...(await import("node:fs/promises")) };
     const previousReadline = { ...(await import("node:readline")) };
-    const root = await realPromises.mkdtemp(join(realOs.tmpdir(), "spur-codex-startup-"));
+    const base = await realPromises.mkdtemp(join(realOs.tmpdir(), "spur-codex-startup-"));
+    const root = join(base, `codex's "home" & hooks`, "sessions");
+    await realPromises.mkdir(root, { recursive: true });
     const file = join(root, "startup.jsonl");
     const image = { path: join(root, "evidence.jpg"), bytes: Buffer.from("startup image") };
     const at = (second: number) => `2026-03-18T10:00:0${second}.000Z`;
-    const record = (type: string, payload: object, second: number) =>
-      JSON.stringify({ timestamp: at(second), type, payload });
+    const record = (type: string, payload: object, second: number, meta: object = {}) =>
+      JSON.stringify({ timestamp: at(second), type, payload, ...meta });
     const text = (text: string) => ({ type: "input_text", text });
-    const user = (content: unknown, second: number) =>
-      record("response_item", { type: "message", role: "user", content }, second);
+    const user = (content: unknown, second: number, outer: object = {}, payload: object = {}) =>
+      record(
+        "response_item",
+        { type: "message", role: "user", content, ...payload },
+        second,
+        outer,
+      );
     const event = (type: string, second: number, turn_id = "first") =>
       record("event_msg", { type, turn_id }, second);
     const meta = record("session_meta", { id: "native", cwd: "/worktree", timestamp: at(1) }, 2);
@@ -1748,16 +1755,16 @@ describe("scanCodexRolloutForMessage", () => {
       message: " exact prompt\n",
       images: [image],
     };
+    const imageParts = (url: string, path = image.path, index = 1) => [
+      text(`<image name=[Image #${index}] path="${path}">`),
+      { type: "input_image", image_url: url },
+      text("</image>"),
+    ];
+    const url = (bytes: Buffer, format = "jpeg") =>
+      `data:image/${format};base64,${bytes.toString("base64")}`;
+    const promptParts = [...imageParts(url(image.bytes)), text(receipt.message)];
     const input = (bytes: Buffer, second: number) =>
-      user(
-        [
-          text(`<image name=[Image #1] path="${image.path}">`),
-          { type: "input_image", image_url: `data:image/jpeg;base64,${bytes.toString("base64")}` },
-          text("</image>"),
-          text(receipt.message),
-        ],
-        second,
-      );
+      user([...imageParts(url(bytes)), text(receipt.message)], second);
     const prelude = user(
       [
         text("# AGENTS.md instructions for /worktree\n\nRepository instructions"),
@@ -1769,7 +1776,7 @@ describe("scanCodexRolloutForMessage", () => {
     const prompt = input(image.bytes, 5);
     const complete = event("task_complete", 6);
     const rollout = [meta, start, prelude, prompt, complete];
-    const writeRollout = (records: string[], path = file) =>
+    const writeRollout = (records: readonly string[], path = file) =>
       realPromises.writeFile(path, records.join("\n") + "\n");
 
     vi.doMock("node:fs", () => realFs);
@@ -1778,6 +1785,15 @@ describe("scanCodexRolloutForMessage", () => {
     vi.resetModules();
     try {
       const actual = await vi.importActual<typeof CodexModule>("../../src/agents/codex.js");
+      const check = async (
+        label: string,
+        rows: readonly string[],
+        expected: boolean,
+        scope = receipt,
+      ) => {
+        await writeRollout(rows);
+        await expect(actual.hasCodexStartupReceipt(root, scope), label).resolves.toBe(expected);
+      };
       await writeRollout(rollout);
       expect(
         (await actual.scanCodexRolloutForMessage(root, receipt.message, new Map())).found,
@@ -1816,9 +1832,256 @@ describe("scanCodexRolloutForMessage", () => {
           ],
         ],
       ] as const) {
-        await writeRollout([...records]);
-        await expect(actual.hasCodexStartupReceipt(root, receipt), label).resolves.toBe(false);
+        await check(label, records, false);
       }
+
+      const fromBase64 = (encoded: string) => Buffer.from(encoded, "base64");
+      const gif = fromBase64(
+        "R0lGODlhAwACAPAAABahygAAACH5BAAAAAAAIf8LSW1hZ2VNYWdpY2sOZ2FtbWE9MC40NTQ1NDUALAAAAAADAAIAAAIChF8AOw==",
+      );
+      const png = fromBase64(
+        "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAACddGYaAAAAJUlEQVR4AQEaAOX/ABahyv8Wocr/FqHK/wAWocr/FqHK/xahyv+6bg8BBbklHQAAAABJRU5ErkJggg==",
+      );
+      const wrongPixels = fromBase64(
+        "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAACddGYaAAAAEklEQVR4nGOYu/DUfxhmQOYAAOhPEitfe2F+AAAAAElFTkSuQmCC",
+      );
+      const transparentGif = fromBase64(
+        "R0lGODlhAwACAIEAAAAAABahygAAAAAAACH5BAEAAAAALAAAAAADAAIAAAgIAAMAEBggQEAAOw==",
+      );
+      const transparentPng = fromBase64(
+        "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAACddGYaAAAAHElEQVR4nGMQW3jqPwMDA4PYwlP/GWEMBgYGBgBtkQeCGN9UdQAAAABJRU5ErkJggg==",
+      );
+      const wrongAlpha = fromBase64(
+        "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAACddGYaAAAAHUlEQVR4nGMQW3jqPwMDw3+xhaf+MzIwMDBABRgAf38IgX804DUAAAAASUVORK5CYII=",
+      );
+      const apng = fromBase64(
+        "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAACddGYaAAAACGFjVEwAAAACAAAAAPONk3AAAAAaZmNUTAAAAAAAAAADAAAAAgAAAAAAAAAAAAEACgAAP7ZcWAAAABxJREFUeJxjEFt46j8DAwOD2MJT/xlhDAYGBgYAbZEHghjfVHUAAAAaZmNUTAAAAAEAAAABAAAAAQAAAAEAAAAAAAEACgAAAIIFxAAAABFmZEFUAAAAAnicY2BgYPgPAAEEAQBM6W0yAAAAAElFTkSuQmCC",
+      );
+      const animatedGif = fromBase64(
+        "R0lGODlhAwACAIEAAAAAABahygAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQBCgAAACwAAAAAAwACAAAICAADABAYIEBAACH5BAEKAAAALAAAAAACAAIAgQAAABahygAAAAAAAAgGAAEIBBAQADs=",
+      );
+      const oversized = fromBase64(
+        "iVBORw0KGgoAAAANSUhEUgAACAEAAAABCAYAAACl1iXMAAAAJUlEQVR4nO3DAQkAAAgDMFPY3zovpTmEDVY9WVVVVVVVVVX1/wNaggOt23JzQgAAAABJRU5ErkJggg==",
+      );
+      const wrongChecksum = Buffer.concat([png.subarray(0, -1), Buffer.from([0])]);
+      const corruptEmptyIdat = fromBase64("AAAAAElEQVQAAAAA");
+      for (const [label, original, rendered, expected] of [
+        ["exact PNG bytes", png, url(png, "png"), true],
+        ["Codex re-encoded GIF", gif, url(png, "png"), true],
+        ["same dimensions, different pixels", gif, url(wrongPixels, "png"), false],
+        ["equal transparent pixels", transparentGif, url(transparentPng, "png"), true],
+        ["different alpha", transparentGif, url(wrongAlpha, "png"), false],
+        ["animated GIF", animatedGif, url(transparentPng, "png"), false],
+        ["APNG", transparentGif, url(apng, "png"), false],
+        ["malformed PNG", gif, url(png.subarray(0, -1), "png"), false],
+        ["IEND checksum", gif, url(wrongChecksum, "png"), false],
+        [
+          "empty IDAT checksum",
+          gif,
+          url(Buffer.concat([png.subarray(0, -12), corruptEmptyIdat, png.subarray(-12)]), "png"),
+          false,
+        ],
+        ["malformed GIF", gif.subarray(0, -1), url(png, "png"), false],
+        [
+          "unknown GIF block before trailer",
+          Buffer.concat([gif.subarray(0, -1), Buffer.from([0, 0x3b])]),
+          url(png, "png"),
+          false,
+        ],
+        ["concatenated GIF streams", Buffer.concat([gif, gif]), url(png, "png"), false],
+        ["noncanonical base64", gif, url(png, "png").replace(/=+$/, ""), false],
+        ["incorrect prepared MIME", gif, url(png, "gif"), false],
+        ["oversize image dimensions", gif, url(oversized, "png"), false],
+      ] as const) {
+        await check(
+          label,
+          [meta, start, user([...imageParts(rendered), text(receipt.message)], 5), complete],
+          expected,
+          { ...receipt, images: [{ ...image, bytes: original }] },
+        );
+      }
+      const wrongPath = `${image.path}-foreign`;
+      await check(
+        "wrong framed path",
+        [
+          meta,
+          start,
+          user([...imageParts(url(image.bytes), wrongPath), text(receipt.message)], 5),
+          complete,
+        ],
+        false,
+      );
+      const secondImage = { path: wrongPath, bytes: Buffer.from("another image") };
+      const parts = imageParts(url(secondImage.bytes), secondImage.path, 2);
+      await check(
+        "wrong image count",
+        [
+          meta,
+          start,
+          user([...promptParts.slice(0, -1), ...parts, text(receipt.message)], 5),
+          complete,
+        ],
+        false,
+      );
+      await check(
+        "wrong ordered images",
+        [
+          meta,
+          start,
+          user(
+            [
+              ...imageParts(url(secondImage.bytes), secondImage.path),
+              ...imageParts(url(image.bytes), image.path, 2),
+              text(receipt.message),
+            ],
+            5,
+          ),
+          complete,
+        ],
+        false,
+        { ...receipt, images: [image, secondImage] },
+      );
+
+      const legacy = (payload: object = {}, outer: object = {}, second = 6) =>
+        record(
+          "event_msg",
+          {
+            type: "user_message",
+            message: receipt.message,
+            local_images: [image.path],
+            ...payload,
+          },
+          second,
+          outer,
+        );
+      const typedInputs = (path = image.path, message = receipt.message) => [
+        { type: "local_image", path },
+        { type: "text", text: message, text_elements: [] },
+      ];
+      const typed = (payload: object = {}) =>
+        record(
+          "event_msg",
+          {
+            type: "item_completed",
+            thread_id: "native",
+            turn_id: "first",
+            item: { type: "UserMessage", content: typedInputs() },
+            ...payload,
+          },
+          6,
+        );
+      const hookPath = join(base, "codex's &quot;home&quot; &amp; hooks", "hooks.json");
+      const stop = (textBody = "Continue &amp; verify &lt;done&gt;", path = hookPath) =>
+        `<hook_prompt hook_run_id="stop:0:${path}">${textBody}</hook_prompt>`;
+      const hook = (fragment = stop(), outer: object = {}, payload: object = {}, second = 7) =>
+        user([text(fragment)], second, outer, payload);
+      const done = event("task_complete", 9);
+      for (const [label, rows, expected] of [
+        ["exact legacy companion", [prompt, legacy(), done], true],
+        [
+          "legacy companion without paths",
+          [prompt, legacy({ local_images: undefined, audio: [] }), done],
+          true,
+        ],
+        ["legacy companion before raw input", [legacy({}, {}, 4), prompt, done], false],
+        ["legacy companion alone", [legacy(), done], false],
+        ["legacy wrong text", [prompt, legacy({ message: "other" }), done], false],
+        ["legacy wrong paths", [prompt, legacy({ local_images: [wrongPath] }), done], false],
+        ["legacy contradictory inline image", [prompt, legacy({ images: ["extra"] }), done], false],
+        [
+          "legacy contradictory local audio",
+          [prompt, legacy({ local_audio: ["extra"] }), done],
+          false,
+        ],
+        ["duplicate legacy companion", [prompt, legacy(), legacy(), done], false],
+        ["exact typed companion", [prompt, typed(), done], true],
+        ["typed wrong thread", [prompt, typed({ thread_id: "foreign" }), done], false],
+        [
+          "typed wrong paths",
+          [prompt, typed({ item: { type: "UserMessage", content: typedInputs(wrongPath) } }), done],
+          false,
+        ],
+        [
+          "typed wrong text",
+          [
+            prompt,
+            typed({ item: { type: "UserMessage", content: typedInputs(image.path, "other") } }),
+            done,
+          ],
+          false,
+        ],
+        ["second typed companion", [prompt, legacy(), typed(), done], false],
+        [
+          "native Stop continuation",
+          [prompt, user([text(stop()), text(stop("More work"))], 7), hook(stop(), {}, {}, 8), done],
+          true,
+        ],
+        ["native quotes in Stop body", [prompt, hook(stop(`Don't skip "review".`)), done], true],
+        ["legacy companion and Stop", [prompt, legacy(), hook(), done], true],
+        ["typed companion and Stop", [prompt, typed(), hook(), done], true],
+        ["legacy companion after Stop", [prompt, hook(), legacy({}, {}, 8), done], false],
+        ["typed companion after Stop", [prompt, hook(stop(), {}, {}, 6), typed(), done], false],
+        ["wrong Stop source", [prompt, hook(stop("Continue", wrongPath)), done], false],
+        ["malformed entity", [prompt, hook(stop("Continue &bad;")), done], false],
+        ["nested Stop", [prompt, hook(stop("<extra>work</extra>")), done], false],
+        [
+          "additional Stop attribute",
+          [prompt, hook(stop().replace('">', '" extra="true">')), done],
+          false,
+        ],
+        ["truncated Stop", [prompt, hook(stop().slice(0, -1)), done], false],
+        ["concatenated Stop wrappers", [prompt, hook(stop() + stop()), done], false],
+        ["mixed Stop content", [prompt, user([text(stop()), text("other")], 7), done], false],
+        ["second genuine raw input", [prompt, input(image.bytes, 7), done], false],
+        ["premature completion", [event("task_complete", 4), prompt, done], false],
+        ["first turn aborted", [prompt, event("turn_aborted", 7), done], false],
+        [
+          "matching turn aliases",
+          [
+            user(promptParts, 5, { turnId: "first" }, { turn_id: "first" }),
+            legacy({ turnId: "first" }),
+            hook(stop(), { turn_id: "first" }),
+            done,
+          ],
+          true,
+        ],
+        ["wrong outer raw turn", [user(promptParts, 5, { turnId: "foreign" }), done], false],
+        ["wrong payload raw turn", [user(promptParts, 5, {}, { turn_id: "foreign" }), done], false],
+        [
+          "conflicting raw aliases",
+          [user(promptParts, 5, { turnId: "first" }, { turn_id: "foreign" }), done],
+          false,
+        ],
+        ["null raw turn", [user(promptParts, 5, { turnId: null }), done], false],
+        ["wrong outer companion turn", [prompt, legacy({}, { turnId: "foreign" }), done], false],
+        ["wrong payload companion turn", [prompt, legacy({ turn_id: "foreign" }), done], false],
+        ["wrong outer Stop turn", [prompt, hook(stop(), { turn_id: "foreign" }), done], false],
+        ["wrong payload Stop turn", [prompt, hook(stop(), {}, { turnId: "foreign" }), done], false],
+        [
+          "conflicting completion aliases",
+          [
+            prompt,
+            record("event_msg", { type: "task_complete", turn_id: "first" }, 9, {
+              turnId: "foreign",
+            }),
+          ],
+          false,
+        ],
+        ["Stop time before companion", [prompt, legacy(), hook(stop(), {}, {}, 5), done], false],
+      ] as const) {
+        await check(label, [meta, start, ...rows], expected);
+      }
+      const context = [text("<environment_context>\n<cwd>/worktree</cwd>\n</environment_context>")];
+      await check(
+        "explicit prelude without live turn",
+        [meta, user(context, 2, { turnId: "first" }), start, prompt, done],
+        false,
+      );
+      await check(
+        "unbound prelude before turn start",
+        [meta, user(context, 2), start, prompt, done],
+        true,
+      );
       await writeRollout(rollout);
       await writeRollout(rollout, join(root, "duplicate.jsonl"));
       await expect(actual.hasCodexStartupReceipt(root, receipt)).resolves.toBe(false);
@@ -1826,7 +2089,7 @@ describe("scanCodexRolloutForMessage", () => {
       vi.doMock("node:fs", () => previousFs);
       vi.doMock("node:fs/promises", () => previousPromises);
       vi.doMock("node:readline", () => previousReadline);
-      await realPromises.rm(root, { recursive: true, force: true });
+      await realPromises.rm(base, { recursive: true, force: true });
     }
   });
 

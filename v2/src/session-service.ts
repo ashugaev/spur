@@ -2417,8 +2417,11 @@ function codexStartupImageIds(record: SessionRecord): string[] {
 }
 
 function hasRunningCodexStartupCheckpoint(record: SessionRecord): boolean {
-  return record.agent === "codex" && record.status === "running" &&
-    record.spawnIntent?.submission.uncertainAt !== undefined;
+  return (
+    record.agent === "codex" &&
+    record.status === "running" &&
+    record.spawnIntent?.submission.uncertainAt !== undefined
+  );
 }
 
 function hasFencedCodexStartupCheckpoint(record: SessionRecord): boolean {

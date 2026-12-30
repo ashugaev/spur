@@ -35775,7 +35775,8 @@ describe("SessionService", () => {
       const absentRuntime = overlap === "shutdown during absent runtime receipt";
       const confirmedRetry = overlap === "runtime error across confirmed recovery retry";
       const spawningAdoption = overlap === "spawning through sidecar startup";
-      const sidecarRuntimeError = spawningAdoption || overlap === "runtime error during sidecar startup";
+      const sidecarRuntimeError =
+        spawningAdoption || overlap === "runtime error during sidecar startup";
       const dependencyRetry = overlap === "failed retry of an incomplete sidecar dependency";
       const secondSidecarFailure = overlap === "failure of a second sidecar while retrying";
       const failedSidecarRetry =
@@ -35804,9 +35805,8 @@ describe("SessionService", () => {
       setRecoveryMemory(20_000_000_000);
       const sessions = createSessionStore();
       const baseline = { agent: "codex", offsets: {} } as const;
-      const { buildCodexPlan, hasCodexStartupReceipt, scanCodexRolloutForMessage } = await vi.importActual<
-        typeof codexModule
-      >("../../src/agents/codex.js");
+      const { buildCodexPlan, hasCodexStartupReceipt, scanCodexRolloutForMessage } =
+        await vi.importActual<typeof codexModule>("../../src/agents/codex.js");
       const { resumeAgentSubmitAckBinding } = await vi.importActual<typeof agentIndexModule>(
         "../../src/agents/index.js",
       );
@@ -35852,7 +35852,14 @@ describe("SessionService", () => {
       const message = intent?.submission.message;
       const uncertainAt = intent?.submission.uncertainAt;
       const imageId = intent?.startupAttachments[0]?.id;
-      if (!running?.agentSessionId || !running.agentLaunchId || !intent || !message || !uncertainAt || !imageId)
+      if (
+        !running?.agentSessionId ||
+        !running.agentLaunchId ||
+        !intent ||
+        !message ||
+        !uncertainAt ||
+        !imageId
+      )
         throw new Error("Missing startup identity");
       expect(running.status).toBe("running");
       const imagePath = join(artifactDirForSession(accepted.id), imageId);
@@ -35902,7 +35909,8 @@ describe("SessionService", () => {
           },
         };
       });
-      const imageScan = vi.spyOn(await import("../../src/agents/codex.js"), "hasCodexStartupReceipt")
+      const imageScan = vi
+        .spyOn(await import("../../src/agents/codex.js"), "hasCodexStartupReceipt")
         .mockImplementation(async (dir, scopedReceipt) => {
           rolloutDir = dir;
           signalScan();
@@ -35946,28 +35954,43 @@ describe("SessionService", () => {
         const header = {
           timestamp: at(2),
           type: "session_meta",
-          payload: { id: checkpoint.agentSessionId, cwd: checkpoint.worktreePath, timestamp: at(1) },
+          payload: {
+            id: checkpoint.agentSessionId,
+            cwd: checkpoint.worktreePath,
+            timestamp: at(1),
+          },
         };
-        const frame = (type: string, payload: object, offset: number) => ({ timestamp: at(offset), type, payload });
+        const frame = (type: string, payload: object, offset: number) => ({
+          timestamp: at(offset),
+          type,
+          payload,
+        });
         const rollout = absentRuntime
           ? [header, frame("event_msg", { type: "user_message", message: text }, 3)]
           : [
               header,
               frame("event_msg", { type: "task_started", turn_id: "startup" }, 3),
-              frame("response_item", {
-                type: "message",
-                role: "user",
-                content: [
-                  { type: "input_text", text: `<image name=[Image #1] path="${imagePath}">` },
-                  { type: "input_image", image_url: `data:image/png;base64,${imageBase64}` },
-                  { type: "input_text", text: "</image>" },
-                  { type: "input_text", text },
-                ],
-              }, 4),
+              frame(
+                "response_item",
+                {
+                  type: "message",
+                  role: "user",
+                  content: [
+                    { type: "input_text", text: `<image name=[Image #1] path="${imagePath}">` },
+                    { type: "input_image", image_url: `data:image/png;base64,${imageBase64}` },
+                    { type: "input_text", text: "</image>" },
+                    { type: "input_text", text },
+                  ],
+                },
+                4,
+              ),
               frame("event_msg", { type: "task_complete", turn_id: "startup" }, 5),
             ];
         mkdirSync(dir, { recursive: true });
-        writeFileSync(join(dir, "rollout.jsonl"), rollout.map((row) => JSON.stringify(row)).join("\n") + "\n");
+        writeFileSync(
+          join(dir, "rollout.jsonl"),
+          rollout.map((row) => JSON.stringify(row)).join("\n") + "\n",
+        );
       };
       try {
         if (overlap === "newer confirmation") {
@@ -35991,7 +36014,10 @@ describe("SessionService", () => {
               submission: { ...intent.submission, message: "different startup text" },
             },
           };
-        } else if (overlap === "runtime error during scan" || overlap === "runtime error during matching scan") {
+        } else if (
+          overlap === "runtime error during scan" ||
+          overlap === "runtime error during matching scan"
+        ) {
           observed = { ...checkpoint, ...realError };
         } else if (incompleteSidecarLaunch) {
           observed = { ...checkpoint, sidecarLaunches: { dev: "incomplete-sidecar-launch" } };
@@ -35999,8 +36025,12 @@ describe("SessionService", () => {
         if (!confirmedRetry) {
           if (!observed || !rolloutDir) throw new Error("Missing recovery fixture");
           sessions.set(accepted.id, observed);
-          const exact = overlap === "different message" || overlap === "replacement native thread" ||
-            absentRuntime || incompleteSidecarLaunch || preserveRuntimeError;
+          const exact =
+            overlap === "different message" ||
+            overlap === "replacement native thread" ||
+            absentRuntime ||
+            incompleteSidecarLaunch ||
+            preserveRuntimeError;
           writeRollout(rolloutDir, exact ? message : "unrelated native progress");
         }
         if (sidecarRuntimeError) {
@@ -36089,8 +36119,7 @@ describe("SessionService", () => {
         expect(sessions.get(accepted.id)).toMatchObject(realError);
         expect(sessions.get(accepted.id)?.spawnIntent).toBeUndefined();
         expect(sessions.get(accepted.id)?.status).toBe("running");
-        if (sidecarRuntimeError)
-          expect(createTmuxSidecarSessionMock).toHaveBeenCalledTimes(1);
+        if (sidecarRuntimeError) expect(createTmuxSidecarSessionMock).toHaveBeenCalledTimes(1);
       } else {
         expect(sessions.get(accepted.id)).toEqual(observed);
       }

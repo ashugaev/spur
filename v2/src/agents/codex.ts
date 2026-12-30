@@ -15,12 +15,18 @@ import {
   type FileHandle,
 } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { createInterface } from "node:readline";
+import { crc32 } from "node:zlib";
 import { shellEscape } from "./shell-escape.js";
 import { resolveWorktreePathCandidates } from "./worktree-path.js";
 import type { AgentLaunchPlan, AgentResumePlan } from "./types.js";
-import type { ProviderReasoningEffort, TranscriptEntry, SidecarMcpBinding } from "../types.js";
+import {
+  MAX_ATTACHMENT_BYTES,
+  type ProviderReasoningEffort,
+  type TranscriptEntry,
+  type SidecarMcpBinding,
+} from "../types.js";
 import { MAX_RETAINED_CONVERSATION_ENTRIES } from "../claude-jsonl-state.js";
 import { createConcurrencyGate } from "../concurrency-gate.js";
 import { SCAN_CHUNK_BYTES, scanJsonlLines } from "../jsonl-scan.js";
@@ -1208,12 +1214,118 @@ function isCodexStartupPrelude(content: unknown[], cwd: string): boolean {
   );
 }
 
-function matchesCodexStartupInput(content: unknown[], receipt: CodexStartupReceipt): boolean {
+const CODEX_STARTUP_PNG_SIGNATURE = Buffer.from("89504e470d0a1a0a", "hex");
+const CODEX_STARTUP_IMAGE_EDGE = 2048;
+
+function isCompleteStillGif(gif: Buffer): boolean {
+  if (gif.length < 14) return false;
+  // Walk container framing, leaving LZW validation to the strict decoder.
+  const paletteBytes = (flags: number) => (flags & 0x80 ? 3 * 2 ** ((flags & 7) + 1) : 0);
+  let offset = 13 + paletteBytes(gif[10]!);
+  let image = false;
+  while (offset < gif.length) {
+    const block = gif[offset++];
+    if (block === 0x3b) return image && offset === gif.length;
+    if (block === 0x2c) {
+      if (image || offset + 9 >= gif.length) return false;
+      image = true;
+      offset += 10 + paletteBytes(gif[offset + 8]!);
+    } else if (block === 0x21) {
+      offset++; // Extension label precedes the sub-blocks.
+    } else {
+      return false;
+    }
+    while (offset < gif.length) {
+      const length = gif[offset++]!;
+      if (length === 0) break;
+      offset += length;
+    }
+  }
+  return false;
+}
+
+function codexStartupPngSize(png: Buffer): { width: number; height: number } | null {
+  if (
+    png.length < 45 ||
+    !png.subarray(0, 8).equals(CODEX_STARTUP_PNG_SIGNATURE) ||
+    png.readUInt32BE(8) !== 13 ||
+    png.toString("latin1", 12, 16) !== "IHDR" ||
+    crc32(png.subarray(12, 29)) !== png.readUInt32BE(29) ||
+    !png.subarray(24, 29).equals(Buffer.from([8, 6, 0, 0, 0]))
+  )
+    return null;
+  const width = png.readUInt32BE(16);
+  const height = png.readUInt32BE(20);
+  if (!width || !height || width > CODEX_STARTUP_IMAGE_EDGE || height > CODEX_STARTUP_IMAGE_EDGE)
+    return null;
+
+  // Codex's RGBA encoder emits only IHDR, consecutive IDATs, and IEND.
+  // Reject APNG and color metadata before asking the decoder for a raster.
+  let dataBytes = 0;
+  for (let offset = 33; offset + 12 <= png.length; ) {
+    const length = png.readUInt32BE(offset);
+    const chunk = offset + 4;
+    const type = png.toString("latin1", chunk, chunk + 4);
+    const checksum = chunk + 4 + length;
+    offset = checksum + 4;
+    if (offset > png.length || crc32(png.subarray(chunk, checksum)) !== png.readUInt32BE(checksum))
+      return null;
+    if (type === "IEND" && length === 0 && offset === png.length && dataBytes > 0)
+      return { width, height };
+    if (type !== "IDAT") return null;
+    dataBytes += length;
+  }
+  return null;
+}
+
+async function matchesCodexStartupImage(bytes: Buffer, imageUrl: string): Promise<boolean> {
+  const data = /^data:(image\/[a-z0-9.+-]+);base64,([a-zA-Z0-9+/=]+)$/.exec(imageUrl);
+  if (!data || data[0] !== imageUrl) return false;
+  const [, mime, encoded] = data;
+  if (encoded === bytes.toString("base64")) return true;
+  const signature = bytes.toString("latin1", 0, 6);
+  if (
+    mime !== "image/png" ||
+    (signature !== "GIF87a" && signature !== "GIF89a") ||
+    bytes.length > MAX_ATTACHMENT_BYTES ||
+    encoded.length > Math.ceil(MAX_ATTACHMENT_BYTES / 3) * 4 ||
+    !isCompleteStillGif(bytes)
+  )
+    return false;
+  const png = Buffer.from(encoded, "base64");
+  if (png.length > MAX_ATTACHMENT_BYTES || png.toString("base64") !== encoded) return false;
+  const size = codexStartupPngSize(png);
+  if (!size) return false;
+
+  // The provider may change the encoding of a still GIF. Compare every RGBA byte.
+  const { default: sharp } = await import("sharp");
+  const options = { failOn: "warning", limitInputPixels: CODEX_STARTUP_IMAGE_EDGE ** 2 } as const;
+  const original = sharp(bytes, options);
+  const prepared = sharp(png, options);
+  const gifMeta = await original.metadata();
+  if (
+    gifMeta.format !== "gif" ||
+    gifMeta.pages !== 1 ||
+    gifMeta.hasProfile ||
+    gifMeta.width !== size.width ||
+    gifMeta.height !== size.height ||
+    gifMeta.depth !== "uchar"
+  )
+    return false;
+  const originalRgba = await original.ensureAlpha().raw({ depth: "uchar" }).toBuffer();
+  const preparedRgba = await prepared.raw({ depth: "uchar" }).toBuffer();
+  return originalRgba.length === size.width * size.height * 4 && originalRgba.equals(preparedRgba);
+}
+
+async function matchesCodexStartupInput(
+  content: unknown[],
+  receipt: CodexStartupReceipt,
+): Promise<boolean> {
   const prompt = content.at(-1);
   if (!isRecord(prompt) || prompt["type"] !== "input_text" || prompt["text"] !== receipt.message)
     return false;
   if (content.length !== receipt.images.length * 3 + 1) return false;
-  return receipt.images.every(({ path, bytes }, index) => {
+  for (const [index, { path, bytes }] of receipt.images.entries()) {
     const [opening, image, closing] = content.slice(index * 3, index * 3 + 3);
     if (
       !isRecord(opening) ||
@@ -1227,53 +1339,152 @@ function matchesCodexStartupInput(content: unknown[], receipt: CodexStartupRecei
       closing["text"] !== "</image>"
     )
       return false;
-    const data = /^data:image\/[a-z0-9.+-]+;base64,([a-zA-Z0-9+/=]+)$/.exec(image["image_url"]);
-    return data?.[1] === bytes.toString("base64");
-  });
+    if (!(await matchesCodexStartupImage(bytes, image["image_url"]))) return false;
+  }
+  return true;
+}
+
+function codexStartupTurnId(
+  record: Record<string, unknown>,
+  payload: Record<string, unknown>,
+): string | null | undefined {
+  let id: string | undefined;
+  for (const source of [record, payload]) {
+    for (const key of ["turn_id", "turnId"]) {
+      if (!Object.hasOwn(source, key)) continue;
+      const value = source[key];
+      if (typeof value !== "string" || !value.trim() || (id !== undefined && id !== value))
+        return null;
+      id = value;
+    }
+  }
+  return id;
+}
+
+function matchesCodexStartupCompanion(
+  payload: Record<string, unknown>,
+  receipt: CodexStartupReceipt,
+  turnId: string,
+): boolean {
+  const paths = receipt.images.map(({ path }) => path);
+  const matchesPaths = (values: unknown) =>
+    Array.isArray(values) &&
+    values.length === paths.length &&
+    paths.every((path, index) => values[index] === path);
+  if (payload["type"] === "user_message") {
+    return (
+      payload["message"] === receipt.message &&
+      (payload["local_images"] === undefined || matchesPaths(payload["local_images"])) &&
+      [
+        "images",
+        "image_details",
+        "file_ids",
+        "file_id_details",
+        "image_order",
+        "audio",
+        "audio_references",
+        "audio_order",
+        "local_audio",
+      ].every((key) => {
+        const extra = payload[key];
+        return extra === undefined || (Array.isArray(extra) && extra.length === 0);
+      })
+    );
+  }
+  const item = payload["item"];
+  if (
+    payload["thread_id"] !== receipt.nativeSessionId ||
+    payload["turn_id"] !== turnId ||
+    !isRecord(item) ||
+    !Array.isArray(item["content"]) ||
+    item["content"].length !== paths.length + 1
+  )
+    return false;
+  const attachments: unknown[] = [];
+  let matchedText = false;
+  for (const input of item["content"]) {
+    if (!isRecord(input)) return false;
+    if (input["type"] === "local_image") {
+      attachments.push(input["path"]);
+    } else if (!matchedText && input["type"] === "text" && input["text"] === receipt.message) {
+      matchedText = true;
+    } else {
+      return false;
+    }
+  }
+  return matchedText && matchesPaths(attachments);
+}
+
+function isCodexStartupStopContinuation(content: unknown[], escapedHookPath: string): boolean {
+  return (
+    content.length > 0 &&
+    content.every((entry) => {
+      if (!isRecord(entry) || entry["type"] !== "input_text" || typeof entry["text"] !== "string")
+        return false;
+      const fragment =
+        /^<hook_prompt hook_run_id="stop:[0-9]+:([^"<>]+)">(?:[^<>&]|&(?:amp|lt|gt);)+<\/hook_prompt>$/.exec(
+          entry["text"],
+        );
+      return fragment?.[0] === entry["text"] && fragment[1] === escapedHookPath;
+    })
+  );
 }
 
 async function firstCodexTurnReceivedStartup(
   lines: AsyncIterator<string>,
   header: Record<string, unknown>,
   receipt: CodexStartupReceipt,
+  escapedHookPath: string,
 ): Promise<boolean> {
   const attemptAt = rolloutTimestamp(receipt.uncertainAt);
   const metadataAt = rolloutTimestamp(header["timestamp"]);
   const metadata = header["payload"];
   const createdAt = rolloutTimestamp(isRecord(metadata) ? metadata["timestamp"] : undefined);
   if (!(attemptAt <= createdAt && createdAt <= metadataAt)) return false;
-  let turn: { id: string; start: number } | undefined;
+  let turnId: string | undefined;
   let preludeSeen = false;
-  let inputAt: number | undefined;
+  let stage: "awaitingInput" | "input" | "companion" | "stop" = "awaitingInput";
+  let observedAt = metadataAt;
   for (let next = await lines.next(); !next.done; next = await lines.next()) {
     const record = parseStartupRolloutLine(next.value);
     const payload = record["payload"];
     if (!isRecord(payload) || record["type"] === "session_meta") return false;
     const timestamp = rolloutTimestamp(record["timestamp"]);
-    if (record["type"] === "event_msg") {
-      const event = payload["type"];
-      if (event === "turn_aborted" || event === "user_message") return false;
-      if (event === "task_started" || event === "task_complete") {
-        const id = readRolloutString(payload["turn_id"] ?? payload["turnId"]);
-        if (!id || (payload["turnId"] !== undefined && payload["turnId"] !== id)) return false;
-        if (event === "task_complete")
-          return turn?.id === id && inputAt !== undefined && timestamp >= inputAt;
-        if (turn || !(timestamp >= metadataAt)) return false;
-        turn = { id, start: timestamp };
-      }
+    const event = record["type"] === "event_msg" ? payload["type"] : undefined;
+    const item = payload["item"];
+    if (event === "turn_aborted" || (event === "item_completed" && !isRecord(item))) return false;
+    const companion =
+      event === "user_message" ||
+      (event === "item_completed" && isRecord(item) && item["type"] === "UserMessage");
+    const user = record["type"] === "response_item" && payload["role"] === "user";
+    if (!user && !companion && event !== "task_started" && event !== "task_complete") continue;
+    if (!(timestamp >= observedAt)) return false;
+    observedAt = timestamp;
+    const id = codexStartupTurnId(record, payload);
+    if (id === null) return false;
+    if (event === "task_started") {
+      if (turnId || !id) return false;
+      turnId = id;
+      continue;
     }
-    if (record["type"] === "response_item" && payload["role"] === "user") {
-      const content: unknown = payload["content"];
-      if (inputAt !== undefined || payload["type"] !== "message" || !Array.isArray(content))
+    if (id !== undefined && id !== turnId) return false;
+    if (event === "task_complete") return id !== undefined && stage !== "awaitingInput";
+    if (companion) {
+      if (stage !== "input" || !turnId || !matchesCodexStartupCompanion(payload, receipt, turnId))
         return false;
-      if (!preludeSeen && isCodexStartupPrelude(content, receipt.worktreePath)) {
-        if (!(timestamp >= (turn?.start ?? metadataAt))) return false;
-        preludeSeen = true;
-        continue;
-      }
-      if (!turn || !(timestamp >= turn.start) || !matchesCodexStartupInput(content, receipt))
-        return false;
-      inputAt = timestamp;
+      stage = "companion";
+      continue;
+    }
+    const content: unknown = payload["content"];
+    if (payload["type"] !== "message" || !Array.isArray(content)) return false;
+    if (stage !== "awaitingInput") {
+      if (!isCodexStartupStopContinuation(content, escapedHookPath)) return false;
+      stage = "stop";
+    } else if (!preludeSeen && isCodexStartupPrelude(content, receipt.worktreePath)) {
+      preludeSeen = true;
+    } else {
+      if (!turnId || !(await matchesCodexStartupInput(content, receipt))) return false;
+      stage = "input";
     }
   }
   return false;
@@ -1284,6 +1495,16 @@ export async function hasCodexStartupReceipt(
   receipt: CodexStartupReceipt,
 ): Promise<boolean> {
   if (!receipt.images.length) return false;
+  const xmlEntities: Record<string, string> = {
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+  };
+  const escapedHookPath = join(dirname(sessionsDir), CODEX_HOOKS_FILE).replace(
+    /[&<>"]/g,
+    (character) => xmlEntities[character] ?? character,
+  );
   let match: { path: string; handle: FileHandle; observed: Stats } | undefined;
   try {
     const snapshots = new Map<string, Stats>();
@@ -1303,7 +1524,8 @@ export async function hasCodexStartupReceipt(
         if (meta.threadId !== receipt.nativeSessionId) continue;
         if (match || meta.cwd !== receipt.worktreePath || Object.hasOwn(receipt.offsets, filePath))
           return false;
-        if (!(await firstCodexTurnReceivedStartup(lines, header, receipt))) return false;
+        if (!(await firstCodexTurnReceivedStartup(lines, header, receipt, escapedHookPath)))
+          return false;
         match = { path: filePath, ...rollout };
       } finally {
         await lines.return(undefined);
