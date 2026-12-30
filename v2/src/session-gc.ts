@@ -451,7 +451,9 @@ function classifyGroup(
     return archiveKeepingWorktrees();
   }
 
-  const rel = relative(worktreeDir, worktreePath);
+  // Canonical on both sides: the representative may be recorded under the real path of a
+  // symlinked worktreeDir.
+  const rel = relative(tryRealpath(worktreeDir), tryRealpath(worktreePath));
   if (rel.startsWith("..") || isAbsolute(rel)) {
     return whole("blocked", ["path_outside_worktree_dir"]);
   }
