@@ -1420,6 +1420,31 @@ describe("SessionService requests", () => {
       }
     });
 
+    it("agent Spur ToDo add and resume after a wake keep the question", async () => {
+      const f = await asking();
+      const agent = { kind: "agent", sessionId: "api-1", agent: "claude" } as const;
+      try {
+        await f.service.deliver("api-1", "ci alert", { sensitive: true });
+        const added = await f.service.mutateTodo(
+          "api-1",
+          { action: "add", text: "Fix CI", reason: "CI ping" },
+          agent,
+        );
+        await expectKept(f, f.current);
+        const itemId = added.items[0]?.id ?? "";
+        await f.service.mutateTodo(
+          "api-1",
+          { action: "hold", itemId, reason: "wait", blocker: "external" },
+          agent,
+        );
+        await f.service.mutateTodo("api-1", { action: "resume", itemId }, agent);
+        await expectKept(f, f.current);
+        expect((await f.service.get("api-1")).request).toMatchObject({ id: f.requestId });
+      } finally {
+        f.service.dispose();
+      }
+    });
+
     it("automated wake send queue:false keeps the question", async () => {
       const f = await asking({
         scheduledWake: { dueAt: "2026-03-18T10:04:00.000Z", message: "wake up" },
