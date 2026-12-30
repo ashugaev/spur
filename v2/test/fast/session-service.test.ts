@@ -4105,13 +4105,30 @@ describe("SessionService", () => {
 
       describe("handoff idempotency key", () => {
         const human = { todoActor: { kind: "human", origin: "cli" } } as const;
+        const wakes = {
+          scheduledWake: { dueAt: "2026-03-19T10:05:00.000Z", message: "One-shot wake" },
+          intervalWake: {
+            nextDueAt: "2026-03-19T10:00:00.000Z",
+            intervalMs: 60_000,
+            message: "Interval wake",
+            stopCondition: "Task done",
+            dispatchClaimId: "previous-claim",
+          },
+          dailyWake: {
+            dailyAt: ["10:00"],
+            nextDueAt: "2026-03-19T10:00:00.000Z",
+            message: "Daily wake",
+            stopCondition: "Task done",
+          },
+        } satisfies Partial<SessionRecord>;
 
-        async function keyedHandoffService() {
+        async function keyedHandoffService(overrides?: Partial<SessionRecord>) {
           mockClaudeJsonlState("waiting");
           const source = sessionRecord({
             id: "api-1",
             status: "running",
             worktreePath: "/tmp/spur-worktrees/api/api-1",
+            ...overrides,
           });
           const { sessions, service } = await gatedService(false, source);
           workspaceExistsMock.mockReturnValue(true);
@@ -4119,6 +4136,156 @@ describe("SessionService", () => {
           await resolveOneItem(service);
           return { sessions, service };
         }
+
+        it.each(["intervalWake", "dailyWake"] as const)(
+          "cancels predecessor wakes only when handoff commits (%s)",
+          async (recurring) => {
+            const schedules = { scheduledWake: wakes.scheduledWake, [recurring]: wakes[recurring] };
+            const { sessions, service } = await keyedHandoffService({
+              status: "stopped",
+              stopReason: "runtime_lost",
+              ...schedules,
+            });
+            reserveNextSessionIdMock.mockResolvedValueOnce("api-2").mockResolvedValueOnce("api-3");
+            createTmuxSessionMock.mockRejectedValueOnce(new Error("precommit launch failure"));
+            const request = { agent: "cursor", idempotencyKey: "wake-handoff" } as const;
+            try {
+              await expect(service.handoff("api-1", request, human)).rejects.toThrow(
+                "precommit launch failure",
+              );
+              expect(sessions.get("api-1")).toMatchObject({ status: "stopped", ...schedules });
+              expect(sessions.get("api-1")).not.toHaveProperty("handoffIdempotency");
+              expect(await service.handoff("api-1", request, human)).toMatchObject({ id: "api-3" });
+              const completed = writeSessionMock.mock.calls
+                .map(([, record]) => record as SessionRecord)
+                .find(({ id, status }) => id === "api-1" && status === "completed");
+              expect(completed?.handoffIdempotency).toMatchObject({
+                key: "wake-handoff",
+                successorId: "api-3",
+              });
+              for (const key of Object.keys(wakes)) {
+                expect(completed).not.toHaveProperty(key);
+                expect(sessions.get("api-3")).not.toHaveProperty(key);
+              }
+              service.dispose();
+              const restarted = await createDisposedSessionService();
+              try {
+                expect(await restarted.handoff("api-1", request, human)).toMatchObject({
+                  id: "api-3",
+                  replayed: true,
+                });
+                expect(reserveNextSessionIdMock).toHaveBeenCalledTimes(2);
+                for (const key of Object.keys(wakes))
+                  expect(sessions.get("api-1")).not.toHaveProperty(key);
+              } finally {
+                restarted.dispose();
+              }
+            } finally {
+              service.dispose();
+            }
+          },
+        );
+
+        it("leaves future wakes armed after ordinary completion", async () => {
+          const schedules = {
+            scheduledWake: wakes.scheduledWake,
+            intervalWake: wakes.intervalWake,
+          };
+          const { sessions, service } = await keyedHandoffService(schedules);
+          try {
+            await service.complete(
+              "api-1",
+              { skipPrCheck: true, skipRuntimeTeardown: true },
+              human,
+            );
+            expect(sessions.get("api-1")).toMatchObject({ status: "completed", ...schedules });
+          } finally {
+            service.dispose();
+          }
+        });
+
+        it("does not launch a predecessor for an interval tick claimed before handoff", async () => {
+          const intervalWake = {
+            ...wakes.intervalWake,
+            nextDueAt: new Date(Date.now() - 1).toISOString(),
+          };
+          const source = sessionRecord({
+            id: "api-1",
+            status: "stopped",
+            stopReason: "runtime_lost",
+            intervalWake,
+          });
+          const sessions = createSessionStore(source);
+          const service = await createDisposedSessionService();
+          reserveNextSessionIdMock.mockResolvedValue("api-2");
+          tmuxSessionExistsMock.mockImplementation(async (id) => id !== source.id);
+          const internals = sessionServiceInternals(service);
+          const wakeMonitor = service as unknown as {
+            processScheduledWakes(): Promise<void>;
+          };
+          let enter!: () => void;
+          let release!: () => void;
+          const entered = new Promise<void>((resolve) => {
+            enter = resolve;
+          });
+          const held = new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          const readRuntime = internals.readRuntimeSnapshot.bind(internals);
+          let paused = false;
+          vi.spyOn(internals, "readRuntimeSnapshot").mockImplementation(async (record, options) => {
+            const current = sessions.get(source.id);
+            if (
+              !paused &&
+              record.id === source.id &&
+              current?.status === "stopped" &&
+              current.intervalWake?.nextDueAt !== intervalWake.nextDueAt
+            ) {
+              paused = true;
+              enter();
+              await held;
+              return {
+                runtimeAlive: false,
+                paneUsable: false,
+                processAlive: false,
+                probeUnresponsive: false,
+              };
+            }
+            return readRuntime(record, options);
+          });
+          const tick = wakeMonitor.processScheduledWakes();
+          try {
+            const reached = await Promise.race([
+              entered.then(() => "probe"),
+              tick.then(() => "tick"),
+            ]);
+            expect(reached).toBe("probe");
+            expect(sessions.get("api-1")?.intervalWake?.nextDueAt).toBe(
+              new Date(Date.parse(intervalWake.nextDueAt) + intervalWake.intervalMs).toISOString(),
+            );
+            expect(
+              await service.handoff("api-1", { agent: "cursor", idempotencyKey: "claim" }, human),
+            ).toMatchObject({ id: "api-2" });
+            const completed = sessions.get("api-1");
+            expect(completed).toMatchObject({ status: "completed" });
+            expect(completed).not.toHaveProperty("intervalWake");
+            writeSessionMock.mockClear();
+            release();
+            await tick;
+            expect(sessions.get("api-1")).toEqual(completed);
+            expect(writeSessionMock.mock.calls.some(([, record]) => record.id === source.id)).toBe(
+              false,
+            );
+            expect(createTmuxSessionMock.mock.calls.map(([launch]) => launch.sessionName)).toEqual([
+              "api-2",
+            ]);
+            expect(sendMessageToTmuxMock.mock.calls.some(([id]) => id === "api-1")).toBe(false);
+          } finally {
+            release();
+            await tick;
+            service.dispose();
+          }
+        });
 
         it("retry after success returns the same successor with replayed", async () => {
           const { sessions, service } = await keyedHandoffService();
@@ -4231,10 +4398,11 @@ describe("SessionService", () => {
           service.dispose();
         });
 
-        it("lands the receipt in the first write that completes a spawnIntent source", async () => {
+        it("clears predecessor wakes in the first durable handoff completion write", async () => {
           const source = sessionRecord({
             id: "api-1",
             status: "spawning",
+            ...wakes,
             spawnIntent: {
               version: 1,
               phase: "queued",
@@ -4272,6 +4440,7 @@ describe("SessionService", () => {
           expect(completedWrites.length).toBeGreaterThan(0);
           expect(completedWrites[0]).not.toHaveProperty("spawnIntent");
           expect(completedWrites[0]?.handoffIdempotency).toEqual(receipt);
+          for (const key of Object.keys(wakes)) expect(completedWrites[0]).not.toHaveProperty(key);
           service.dispose();
         });
 

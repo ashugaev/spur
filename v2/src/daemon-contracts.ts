@@ -2147,7 +2147,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "handoff_session",
     "POST",
     "/sessions/{sessionId}/handoff",
-    "Hand task to another provider with its own Telegram topic via retained source/default. An unresolved allocation or successor blocks retry. A Codex refusal in a native turn error qualifies as stalled.",
+    "Hand task to another provider with its own Telegram topic via retained source/default. Successful handoff cancels existing predecessor wakes. An unresolved allocation or successor blocks retry. A Codex refusal in a native turn error qualifies as stalled.",
     {
       body: requestBodies.handoff,
       examples: [{ body: { agent: "codex", notes: "Continue task" } }],

@@ -30458,6 +30458,20 @@ export class SessionService {
     }
     const eventAction: ManualStatusAction =
       options?.eventAction ?? (targetStatus === "stopped" ? "pause" : "complete");
+    const commitRecord = (source: SessionRecord): SessionRecord => {
+      const record: SessionRecord = {
+        ...source,
+        status: targetStatus,
+        updatedAt: nowIso(),
+        ...handoffCompletion,
+      };
+      if (targetStatus === "completed" && eventAction === "handoff") {
+        delete record.scheduledWake;
+        delete record.intervalWake;
+        delete record.dailyWake;
+      }
+      return record;
+    };
     let startupAttachmentsCleaned = false;
     let terminalSlots: SessionSlots | undefined;
     // Own tool dir is safe to trim to the Codex rollouts once teardown ends clean.
@@ -30489,19 +30503,8 @@ export class SessionService {
         writeSession(this.config.dataDir, session);
       }
       if (session.spawnIntent) {
-        session = this.retireDurableSpawn(
-          withQueuedMessages(
-            {
-              ...session,
-              status: targetStatus,
-              updatedAt: nowIso(),
-              // This write marks the source completed first; the receipt must land with it.
-              ...handoffCompletion,
-            },
-            [],
-            false,
-          ),
-        );
+        // Retiring the intent can be the first durable completion of the source.
+        session = this.retireDurableSpawn(withQueuedMessages(commitRecord(session), [], false));
         for (const waiter of this.spawnAdmissionWaiters) {
           if (waiter.sessionId === sessionId) this.cancelSpawnAdmission(waiter, "killed");
         }
@@ -30551,14 +30554,11 @@ export class SessionService {
 
     this.stateCache.delete(sessionId);
     const cleanedSession = readSession(this.config.dataDir, sessionId) ?? session;
-    const record: SessionRecord = {
+    const record = commitRecord({
       ...this.sessionWithReleasedSidecarPorts(cleanedSession),
-      status: targetStatus,
       ...(targetStatus === "stopped" ? { stopReason: pauseReason } : {}),
-      updatedAt: nowIso(),
       ...(options?.retainInList ? { retainInList: true } : {}),
-      ...handoffCompletion,
-    };
+    });
     if (targetStatus === "completed") {
       record.terminalSlotsCaptured = true;
       if (terminalSlots) record.slots = terminalSlots;
