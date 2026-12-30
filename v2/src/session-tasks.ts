@@ -11,6 +11,7 @@ import {
   selectSessionJournalEdge,
 } from "./session-journal-edges.js";
 import { SessionRecordBusyError, type SessionRecordKey } from "./session-record-lock.js";
+import { applyRunCompletion, describeRunCompletion, logRunCompletion } from "./task-agents.js";
 import type * as TaskStoreModule from "./task-store.js";
 import type { Task, TaskInput, TaskSessionJournalEvent, TaskTransaction } from "./task-store.js";
 import {
@@ -392,11 +393,19 @@ export class SessionTaskBinder {
       if (!isCurrent()) return;
       const store = this.store();
       const edge = pending.descriptor;
-      runTaskTransaction(store, dataDir, (tx) => {
+      const completion =
+        edge.event.kind === "session_left" && edge.event.details.status === "completed"
+          ? describeRunCompletion(dataDir, edge.project, edge.event.sessionId)
+          : undefined;
+      const outcome = runTaskTransaction(store, dataDir, (tx) => {
         if (!tx.get(edge.project, edge.taskId)) throw taskNotFoundError(edge.project, edge.taskId);
-        store.appendSessionJournalEdge(tx, edge);
+        const { appended } = store.appendSessionJournalEdge(tx, edge);
+        return appended && completion
+          ? applyRunCompletion(tx, edge.project, edge.taskId, completion, new Date().toISOString())
+          : undefined;
       });
       acknowledgeSessionJournalEdge(dataDir, pending);
+      if (outcome) logRunCompletion(dataDir, edge.project, outcome);
     } catch (error) {
       this.warnJournalRecovery(error, key);
     }

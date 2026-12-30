@@ -9,11 +9,22 @@ import {
   TASK_BACKFILL_BATCH_DESKS,
   type BinderLogEvent,
 } from "../../src/session-tasks.js";
+import { acknowledgeSessionJournalEdge } from "../../src/session-journal-edges.js";
+import { TaskAgentService } from "../../src/task-agents.js";
 import * as taskStore from "../../src/task-store.js";
-import { runTaskTransaction, TaskError } from "../../src/tasks.js";
-import type { SessionRecord } from "../../src/types.js";
+import { runTaskTransaction, TaskError, TaskService } from "../../src/tasks.js";
+import type { SessionRecord, SpawnSessionRequest, SpawnSessionResponse } from "../../src/types.js";
 import type * as MetadataModule from "../../src/metadata.js";
+import type * as JournalEdgesModule from "../../src/session-journal-edges.js";
 import { createTempDir } from "../helpers/common.js";
+
+vi.mock("../../src/session-journal-edges.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof JournalEdgesModule>();
+  return {
+    ...actual,
+    acknowledgeSessionJournalEdge: vi.fn(actual.acknowledgeSessionJournalEdge),
+  };
+});
 
 // ESM spies cannot replace these exports; the mock passes through unless a test overrides it.
 vi.mock("../../src/metadata.js", async (importOriginal) => {
@@ -577,4 +588,139 @@ it("B8d seed derivation and post-commit write errors propagate; the committed ro
   const bound = restarted.bindRecords(listSessions(dataDir));
   expect(bound.map((record) => record.taskId)).toEqual(["1", "1"]);
   expect(tasks()).toHaveLength(1);
+});
+
+async function runSetup() {
+  const base = await setup();
+  const { dataDir, binder } = base;
+  const deps = {
+    hasProject: (project: string) => project === "demo",
+    getDataDir: () => dataDir,
+    spawn: async (request: SpawnSessionRequest): Promise<SpawnSessionResponse> => {
+      const record = rec(`demo-run-${request.idempotencyKey?.slice(-4)}`, {
+        status: "running",
+        ...(request.taskId !== undefined ? { taskId: request.taskId } : {}),
+        triggerBirthKey: `api:${request.idempotencyKey}`,
+        triggerBirthRequest: { project: "demo", prompt: "fingerprint" },
+      });
+      writeSession(dataDir, record);
+      return { id: record.id } as unknown as SpawnSessionResponse;
+    },
+    findSpawn: () => undefined,
+    getSession: () => Promise.reject(new Error("unused")),
+  };
+  const service = new TaskService(deps);
+  const agents = new TaskAgentService(deps);
+  await agents.put("demo", "dev", {
+    expectedRevision: 0,
+    name: "Dev",
+    runtime: "claude",
+    prompt: "Work on {{taskId}}",
+    onDone: [{ from: "in_progress", to: "review" }],
+  });
+  const { task } = await service.create({ project: "demo", title: "Run" });
+  await service.changeStatus("demo", task.id, { expectedRevision: 1, status: "in_progress" });
+  const { session } = await agents.run("demo", task.id, { agent: "dev" });
+  const finish = (status: "completed" | "killed") => {
+    const current = readSession(dataDir, session.id);
+    if (!current) throw new Error("missing run session");
+    writeSession(dataDir, { ...current, status });
+  };
+  const project = () =>
+    binder.projectSessionJournalEdge({ project: "demo", id: session.id }, dataDir, () => true);
+  const status = async () => (await service.get("demo", task.id)).task.status;
+  const onDoneEntries = async () =>
+    (await service.listJournal("demo", task.id, new URLSearchParams())).entries.filter(
+      (entry) => entry.kind === "status_changed" && "cause" in entry.details,
+    );
+  return { ...base, service, task, session, finish, project, status, onDoneEntries };
+}
+
+it("ON DONE: a completion edge moves the task once and journals the run session", async () => {
+  const { finish, project, status, onDoneEntries, session } = await runSetup();
+  finish("completed");
+  await project();
+  expect(await status()).toBe("review");
+  expect(await onDoneEntries()).toEqual([
+    expect.objectContaining({
+      kind: "status_changed",
+      sessionId: session.id,
+      details: expect.objectContaining({ from: "in_progress", to: "review", cause: "on_done" }),
+    }),
+  ]);
+  await project();
+  expect(await onDoneEntries()).toHaveLength(1);
+});
+
+it("ON DONE: an edge replayed after a lost acknowledgement moves nothing", async () => {
+  const { finish, project, status, service, task, onDoneEntries } = await runSetup();
+  finish("completed");
+  vi.mocked(acknowledgeSessionJournalEdge).mockImplementationOnce(() => {
+    throw new Error("projector died before acknowledging");
+  });
+  await project();
+  expect(await status()).toBe("review");
+  await service.changeStatus("demo", task.id, { expectedRevision: 3, status: "in_progress" });
+  await project();
+  expect(await status()).toBe("in_progress");
+  expect(await onDoneEntries()).toHaveLength(1);
+});
+
+it("ON DONE: a reopened run session completing again never moves the task twice", async () => {
+  const { finish, project, status, service, task, session, dataDir, onDoneEntries } =
+    await runSetup();
+  finish("completed");
+  await project();
+  expect(await status()).toBe("review");
+  await service.changeStatus("demo", task.id, { expectedRevision: 3, status: "in_progress" });
+  const completed = readSession(dataDir, session.id);
+  if (!completed) throw new Error("missing run session");
+  writeSession(dataDir, { ...completed, status: "running" });
+  await project();
+  finish("completed");
+  await project();
+  expect(await status()).toBe("in_progress");
+  expect(await onDoneEntries()).toHaveLength(1);
+});
+
+it("ON DONE: a killed run session moves nothing", async () => {
+  const { finish, project, status, onDoneEntries } = await runSetup();
+  finish("killed");
+  await project();
+  expect(await status()).toBe("in_progress");
+  expect(await onDoneEntries()).toEqual([]);
+});
+
+it("ON DONE: a status moved mid-run stays put and logs task.run.on_done_skipped", async () => {
+  const { finish, project, status, service, task, session, dataDir } = await runSetup();
+  await service.changeStatus("demo", task.id, { expectedRevision: 2, status: "todo" });
+  finish("completed");
+  await project();
+  expect(await status()).toBe("todo");
+  const skipped = readFileSync(eventLogPath(dataDir), "utf8")
+    .split("\n")
+    .filter((line) => line.includes('"event":"task.run.on_done_skipped"'))
+    .map((line) => (JSON.parse(line) as { details: unknown }).details);
+  expect(skipped).toEqual([
+    expect.objectContaining({
+      taskId: task.id,
+      agentId: "dev",
+      sessionId: session.id,
+      reason: "status_changed",
+    }),
+  ]);
+});
+
+it("ON DONE: a busy store leaves the edge pending and the next drain applies it once", async () => {
+  const { finish, project, status, onDoneEntries, holdLock, binder } = await runSetup();
+  finish("completed");
+  const release = holdLock();
+  await project();
+  release();
+  expect(await status()).toBe("in_progress");
+  await binder.drainSessionJournalEdges(() => true);
+  expect(await status()).toBe("review");
+  await binder.closeSessionJournalScan();
+  await binder.drainSessionJournalEdges(() => true);
+  expect(await onDoneEntries()).toHaveLength(1);
 });
