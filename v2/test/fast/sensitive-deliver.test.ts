@@ -64,6 +64,36 @@ describe("SessionService sensitive deliver", () => {
     service.dispose();
   });
 
+  it.each(["claude", "cursor"] as const)(
+    "requires an ACK binding before a no-replay %s paste",
+    async (agent) => {
+      const { service } = await setup(agent);
+      const observeDelivery = vi.fn();
+      mockClaudeSessionStatus("working", "working");
+      mockClaudeJsonlState("working");
+      createAgentSubmitAckBindingMock.mockResolvedValue(null);
+
+      await expect(
+        service.deliver("api-1", MESSAGE, {
+          interrupt: true,
+          sensitive: true,
+          noReplay: true,
+          observeDelivery,
+        }),
+      ).rejects.toThrow(`Submit acknowledgement unavailable for ${agent} session api-1`);
+
+      expect(createAgentSubmitAckBindingMock).toHaveBeenCalledWith(agent, expect.any(Object));
+      expect(sendInterruptKeysToTmuxMock).not.toHaveBeenCalled();
+      expect(sendSensitiveMessageToTmuxMock).not.toHaveBeenCalled();
+      expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+      expect(observeDelivery).not.toHaveBeenCalled();
+
+      await expect(service.deliver("api-1", MESSAGE, { sensitive: true })).resolves.toBeDefined();
+      expect(sendSensitiveMessageToTmuxMock).toHaveBeenCalledTimes(1);
+      service.dispose();
+    },
+  );
+
   it.each([false, true])(
     "accepts no-replay Cursor input only with a transcript ACK (matched=%s)",
     async (found) => {
@@ -107,6 +137,10 @@ describe("SessionService sensitive deliver", () => {
     const { AgentExitedBeforeSendError } = await import("../../src/session-service.js");
     mockClaudeSessionStatus("working", "working");
     mockClaudeJsonlState("working");
+    createAgentSubmitAckBindingMock.mockResolvedValue({
+      baseline: { agent: "claude", file: "/x.jsonl", size: 0 },
+      scan: vi.fn(),
+    });
     const observeDelivery = vi.fn();
     sendInterruptKeysToTmuxMock.mockImplementationOnce(async () => {
       isProcessRunningInTmuxMock.mockResolvedValue(false);

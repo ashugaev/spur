@@ -1947,6 +1947,7 @@ type StartedAgentMessage =
 type AgentMessageOptions = AgentMessageWriteOptions & {
   operation?: RestoreOperationContext;
   skipSubmitAck?: boolean;
+  requireSubmitAck?: true;
   strictSubmitAck?: true;
   /** Text carries a credential: stdin-loaded, scrubbed buffer, never in argv. */
   sensitive?: true;
@@ -26048,6 +26049,7 @@ export class SessionService {
           ...(options?.sensitive ? { sensitive: true as const } : {}),
           ...(options?.noReplay
             ? {
+                requireSubmitAck: true as const,
                 beforePaste: () => {
                   if (options.allowDelivery?.() === false) {
                     throw new Error(`Session ${sessionId} changed before message delivery`);
@@ -27132,6 +27134,11 @@ export class SessionService {
         "codex",
         { ...this.submitAckContext(session), codexAckScope: "current-native-baseline" },
         initialBinding.baseline,
+      );
+    }
+    if (options?.requireSubmitAck && shouldWaitForSubmitAck && !binding) {
+      throw new Error(
+        `Submit acknowledgement unavailable for ${session.agent} session ${session.id}. Message not sent.`,
       );
     }
     options?.operation?.assertActive();

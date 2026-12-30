@@ -1,14 +1,18 @@
 import {
   baseConfig,
+  createAgentSubmitAckBindingMock,
   createSessionStore,
   disposeSessionServiceHarness,
   ghMock,
   loadConfigMock,
   loadSessionServiceModule,
   logSpurEventUncollapsedMock,
+  mockClaudeJsonlState,
+  mockClaudeSessionStatus,
   readSessionMock,
   resetSessionServiceHarness,
   reserveNextSessionIdMock,
+  sendSensitiveMessageToTmuxMock,
   workspaceExistsMock,
 } from "../helpers/session-service-harness.js";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -228,9 +232,11 @@ it.each([
   "manual-replay",
   "working",
   "behind-cross-route",
+  "ack-binding-retry",
 ] as const)("restarts durable PR alert work for %s owner", async (scenario) => {
   const config = baseConfig();
   const crossRoute = scenario === "behind-cross-route";
+  const ackRetry = scenario === "ack-binding-retry";
   const eventName = crossRoute ? "github:out_of_date" : "github:merge_conflict";
   config.projects.api.sources = {
     checks: { type: "github", runOnStart: false },
@@ -265,7 +271,12 @@ it.each([
     worktreePath: config.dataDir,
     tmuxSession: "api-1",
     launchCommand: "claude",
-    status: scenario === "working" ? "running" : scenario === "errored" ? "errored" : "stopped",
+    status:
+      scenario === "working" || ackRetry
+        ? "running"
+        : scenario === "errored"
+          ? "errored"
+          : "stopped",
     ...(scenario === "stale" ? { stopReason: "stale_timeout" } : {}),
     pr,
     createdAt: "2026-03-18T10:00:00.000Z",
@@ -278,8 +289,12 @@ it.each([
     listSessions: () => [...sessions.values()],
   }));
   vi.resetModules();
-  const { SessionService, SessionNotRestorableError, SessionResourceNotFoundError } =
-    await loadSessionServiceModule();
+  const {
+    SessionService,
+    SessionNotRestorableError,
+    SessionResourceNotFoundError,
+    getIdleWaitBeforeFlushMs,
+  } = await loadSessionServiceModule();
   const { writeWorkspaceState } = await import("../../src/workspace-store.js");
   const {
     writeReviewSourceSnapshot,
@@ -334,16 +349,28 @@ it.each([
     sessions.set(id, { ...sessions.get(id)!, status: "running" });
     return view();
   });
-  const deliver = vi.spyOn(service, "deliver").mockImplementation(async (id, _, options) => {
-    expect(id).toBe(owner.id);
-    expect(options?.allowDelivery?.()).toBe(true);
-    expect(options?.noReplay).toBe(true);
-    expect(options?.interrupt).toBe(scenario === "working");
-    options?.observeDelivery?.("input-started");
-    if (scenario === "unknown") throw new Error("native input outcome unknown");
-    options?.observeDelivery?.("accepted");
-    return view();
-  });
+  const deliver = vi.spyOn(service, "deliver");
+  if (ackRetry) {
+    mockClaudeSessionStatus("waiting", "idle");
+    mockClaudeJsonlState("waiting");
+    createAgentSubmitAckBindingMock.mockResolvedValue(null);
+    sendSensitiveMessageToTmuxMock.mockImplementation(
+      async (_, __, options: { beforePaste?: () => void }) => {
+        options.beforePaste?.();
+      },
+    );
+  } else {
+    deliver.mockImplementation(async (id, _, options) => {
+      expect(id).toBe(owner.id);
+      expect(options?.allowDelivery?.()).toBe(true);
+      expect(options?.noReplay).toBe(true);
+      expect(options?.interrupt).toBe(scenario === "working");
+      options?.observeDelivery?.("input-started");
+      if (scenario === "unknown") throw new Error("native input outcome unknown");
+      options?.observeDelivery?.("accepted");
+      return view();
+    });
+  }
   const spawn = vi.spyOn(service, "spawn").mockImplementation(async () => ({
     ...view(owner),
     id: "api-fallback",
@@ -463,6 +490,33 @@ it.each([
     }
     runtime.nudgeSession(owner.id);
     if (scenario === "exhausted") await vi.advanceTimersByTimeAsync(2_000_000);
+    if (ackRetry) {
+      await vi.advanceTimersByTimeAsync(getIdleWaitBeforeFlushMs() + 5_000);
+      const pending = [...readPendingSendBatches(config.dataDir).values()];
+      expect(pending).toHaveLength(1);
+      expect(pending[0]?.claim).toBeUndefined();
+      expect(pending[0]?.prAlert?.inputStarted).toBeUndefined();
+      expect(pending[0]?.retryAccounting).toEqual([
+        expect.objectContaining({ deliveryAttempts: 1, nextAttemptAt: expect.any(Number) }),
+      ]);
+      expect(deliver).toHaveBeenCalledTimes(1);
+      expect(sendSensitiveMessageToTmuxMock).not.toHaveBeenCalled();
+      const scan = vi.fn().mockResolvedValue({ found: true, lastScannedFile: null });
+      createAgentSubmitAckBindingMock.mockResolvedValue({
+        baseline: { agent: "claude", file: "/x.jsonl", size: 0 },
+        scan,
+      });
+      await runtime.stop();
+      runtime = start();
+      await vi.advanceTimersByTimeAsync(getIdleWaitBeforeFlushMs() + 15_000);
+      expect(scan).toHaveBeenCalledTimes(1);
+      expect(sendSensitiveMessageToTmuxMock).toHaveBeenCalledTimes(1);
+      expect(
+        logSpurEventUncollapsedMock.mock.calls.some(
+          ([, entry]) => entry.event === "trigger.send.unknown",
+        ),
+      ).toBe(false);
+    }
     await vi.waitFor(() => {
       expect(readPendingSendBatches(config.dataDir).size).toBe(0);
       if (orphan) expect(spawn).toHaveBeenCalledTimes(1);
@@ -474,9 +528,15 @@ it.each([
     expect(readPendingSendBatches(config.dataDir).size).toBe(0);
     expect(readPendingSpawnWork(config.dataDir).size).toBe(0);
     expect(restore).toHaveBeenCalledTimes(
-      discarded || missingOwner || scenario === "working" ? 0 : scenario === "exhausted" ? 8 : 1,
+      discarded || missingOwner || scenario === "working" || ackRetry
+        ? 0
+        : scenario === "exhausted"
+          ? 8
+          : 1,
     );
-    expect(deliver).toHaveBeenCalledTimes(orphan || discarded || missingOwner ? 0 : 1);
+    expect(deliver).toHaveBeenCalledTimes(
+      orphan || discarded || missingOwner ? 0 : ackRetry ? 2 : 1,
+    );
     if (crossRoute) expect(deliver.mock.calls[0]?.[1]).toContain("Current behind episode");
     expect(spawn).toHaveBeenCalledTimes(orphan ? 1 : 0);
     if (scenario === "orphan" || scenario === "missing-owner") {
