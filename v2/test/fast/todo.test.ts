@@ -513,6 +513,99 @@ describe("Spur ToDo ledger", () => {
     expect(() => replayTodo(dataDir, session)).toThrow(TodoLedgerCorruptError);
   });
 
+  it("hold with waitFor round-trips", async () => {
+    const { dataDir, session } = await fixture();
+    const added = mutateTodo(dataDir, session, { action: "add", text: "T", reason: "r" }, actor);
+    const item = added.items[0];
+    if (!item) throw new Error("missing item");
+    const waitFor = [
+      { kind: "pr", url: "https://github.com/o/r/pull/5" },
+      { kind: "session", sessionId: "s-9" },
+    ] as const;
+    const held = mutateTodo(
+      dataDir,
+      session,
+      { action: "hold", itemId: item.id, reason: "w", blocker: "external", waitFor: [...waitFor] },
+      actor,
+    );
+    expect(held.items[0]?.latestTransition?.blocker).toEqual({
+      kind: "external",
+      waitFor: [...waitFor],
+    });
+    expect(replayTodo(dataDir, session).items[0]?.latestTransition?.blocker).toEqual({
+      kind: "external",
+      waitFor: [...waitFor],
+    });
+  });
+
+  it("rejects malformed waitFor in ledger", async () => {
+    const bad: unknown[] = [
+      [],
+      [{ kind: "pr", url: " " }],
+      [{ kind: "session", sessionId: "a", extra: 1 }],
+      [
+        { kind: "session", sessionId: "a" },
+        { kind: "session", sessionId: "b" },
+      ],
+      [{ kind: "x" }],
+    ];
+    for (const waitFor of bad) {
+      const { dataDir, session } = await fixture();
+      const path = join(dataDir, "sessions", session.id, "todo.jsonl");
+      mkdirSync(join(dataDir, "sessions", session.id), { recursive: true });
+      const base = { version: 1, sessionId: session.id, at: "2026-08-20T00:00:00.000Z", actor };
+      writeFileSync(
+        path,
+        `${JSON.stringify({ ...base, eventId: "e1", type: "item_added", itemId: "i1", text: "T", reason: "R" })}\n${JSON.stringify(
+          {
+            ...base,
+            eventId: "e2",
+            type: "item_held",
+            itemId: "i1",
+            reason: "R",
+            blocker: { kind: "external", waitFor },
+          },
+        )}\n`,
+      );
+      expect(() => replayTodo(dataDir, session)).toThrow(TodoLedgerCorruptError);
+    }
+    const { dataDir, session } = await fixture();
+    mkdirSync(join(dataDir, "sessions", session.id), { recursive: true });
+    const base = { version: 1, sessionId: session.id, at: "2026-08-20T00:00:00.000Z", actor };
+    writeFileSync(
+      join(dataDir, "sessions", session.id, "todo.jsonl"),
+      `${JSON.stringify({ ...base, eventId: "e1", type: "item_added", itemId: "i1", text: "T", reason: "R" })}\n${JSON.stringify(
+        {
+          ...base,
+          eventId: "e2",
+          type: "item_held",
+          itemId: "i1",
+          reason: "R",
+          blocker: { kind: "human", requiredAction: "A", waitFor: [{ kind: "session", sessionId: "a" }] },
+        },
+      )}\n`,
+    );
+    expect(() => replayTodo(dataDir, session)).toThrow(TodoLedgerCorruptError);
+  });
+
+  it("handoff carries waitFor to the successor hold", async () => {
+    const { dataDir, session } = await fixture();
+    const item = mutateTodo(dataDir, session, { action: "add", text: "T", reason: "r" }, actor)
+      .items[0];
+    if (!item) throw new Error("missing item");
+    const waitFor = [{ kind: "session", sessionId: "s-9" } as const];
+    mutateTodo(
+      dataDir,
+      session,
+      { action: "hold", itemId: item.id, reason: "w", blocker: "external", waitFor },
+      actor,
+    );
+    const plan = planHandoffTodo(replayTodo(dataDir, session), session.id);
+    inheritTodo(dataDir, { id: "s-2", project: session.project }, plan);
+    const inherited = replayTodo(dataDir, { id: "s-2", project: session.project });
+    expect(inherited.items[0]?.latestTransition?.blocker).toEqual({ kind: "external", waitFor });
+  });
+
   it("closeTodoItems skips terminal items and returns closed ids", async () => {
     const { dataDir, session } = await fixture();
     mutateTodo(dataDir, session, { action: "add", text: "A", reason: "r" }, actor);
