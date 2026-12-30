@@ -547,6 +547,8 @@ export interface TelegramMessageOwner {
   sessionId: string;
   /** "<requestId>:<questionIndex>" when the message posted a declared question. */
   question?: string;
+  /** Original route of a question posted in General before its topic was settled. */
+  generalRoute?: TelegramRouteSnapshot;
 }
 
 export interface TelegramNoticeAttempt {

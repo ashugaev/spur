@@ -832,7 +832,8 @@ function isTelegramMessageOwner(value: unknown): value is TelegramMessageOwner {
     Number.isInteger(owner.messageId) &&
     typeof owner.sessionId === "string" &&
     owner.sessionId.length > 0 &&
-    (owner.question === undefined || typeof owner.question === "string")
+    (owner.question === undefined || typeof owner.question === "string") &&
+    (owner.generalRoute === undefined || isTelegramRouteSnapshot(owner.generalRoute))
   );
 }
 
@@ -3820,7 +3821,7 @@ export function recordTelegramMessages(
   dataDir: string,
   projectId: string,
   sourceId: string,
-  owner: { sessionId: string; chatId: number; question?: string },
+  owner: Omit<TelegramMessageOwner, "messageId">,
   messageIds: number[],
 ): void {
   if (messageIds.length === 0) return;
@@ -3829,10 +3830,8 @@ export function recordTelegramMessages(
     (message) => message.chatId !== owner.chatId || !recorded.has(message.messageId),
   );
   const added = [...recorded].map((messageId) => ({
-    chatId: owner.chatId,
+    ...owner,
     messageId,
-    sessionId: owner.sessionId,
-    ...(owner.question !== undefined ? { question: owner.question } : {}),
   }));
   writeJsonFile(telegramMessageFilePath(dataDir, projectId, sourceId), {
     messages: [...kept, ...added].slice(-MAX_TELEGRAM_MESSAGES),
@@ -3874,9 +3873,15 @@ export function findTelegramQuestionMessages(
   sourceId: string,
   chatId: number,
   question: string,
+  matchesOwner?: (owner: TelegramMessageOwner) => boolean,
 ): number[] {
   return readTelegramMessages(dataDir, projectId, sourceId)
-    .filter((message) => message.chatId === chatId && message.question === question)
+    .filter(
+      (message) =>
+        message.chatId === chatId &&
+        message.question === question &&
+        (matchesOwner === undefined || matchesOwner(message)),
+    )
     .map((message) => message.messageId);
 }
 

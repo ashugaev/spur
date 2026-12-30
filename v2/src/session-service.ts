@@ -12567,30 +12567,58 @@ export class SessionService {
     const { dataDir } = this.config;
     const notice = this.resolveTelegramNotice(sessionId);
     const journal = notice ? null : readTelegramAllocation(dataDir, sessionId);
-    const fallback =
+    const legacyFallback =
       journal &&
       !journal.handoffSourceId &&
       (journal.phase === "creating" || journal.phase === "unknown") &&
       journal.fallbackNotices?.includes(`q:${marker}`) &&
-      this.telegramFallbackRouteCurrent(sessionId, journal.route)
+      this.telegramFallbackRouteCurrent(sessionId, journal.route) &&
+      this.telegramFallbackSource(journal.route)
         ? journal.route
         : null;
-    const target = notice?.target ?? fallback;
-    const source = notice?.source ?? (fallback ? this.telegramFallbackSource(fallback) : null);
-    if (!target || !source) return;
-    const { projectId, sourceId, chatId } = target;
-    const ids = findTelegramQuestionMessages(dataDir, projectId, sourceId, chatId, marker);
-    await Promise.all(
-      ids.map((id) =>
-        deleteTelegramMessage(source, chatId, id).catch((error: unknown) => {
-          this.logTelegramNoticeFailure(
-            sessionId,
-            "question deletion",
-            telegramErrorDetail(error, source.token),
+    const legacyRoute = notice?.target ?? legacyFallback;
+    const deletions: Promise<void>[] = [];
+    for (const [projectId, project] of Object.entries(this.config.projects)) {
+      for (const [sourceId, source] of Object.entries(project.sources)) {
+        if (source.type !== "telegram" || source.chatId === undefined || source.chatId >= 0)
+          continue;
+        const { chatId } = source;
+        const legacyMatch =
+          legacyRoute?.projectId === projectId &&
+          legacyRoute.sourceId === sourceId &&
+          legacyRoute.chatId === chatId;
+        const ids = findTelegramQuestionMessages(
+          dataDir,
+          projectId,
+          sourceId,
+          chatId,
+          marker,
+          (owner) => {
+            if (owner.sessionId !== sessionId) return false;
+            const route = owner.generalRoute;
+            if (!route) return legacyMatch;
+            return (
+              route.projectId === projectId &&
+              route.sourceId === sourceId &&
+              route.chatId === chatId &&
+              this.telegramFallbackSource(route) !== null
+            );
+          },
+        );
+        for (const id of ids) {
+          deletions.push(
+            deleteTelegramMessage(source, chatId, id).catch((error: unknown) => {
+              this.logTelegramNoticeFailure(
+                sessionId,
+                "question deletion",
+                telegramErrorDetail(error, source.token),
+              );
+            }),
           );
-        }),
-      ),
-    );
+        }
+      }
+    }
+    await Promise.all(deletions);
   }
 
   /** Request photos, or none when any image is gone or invalid (logged). */
@@ -13452,7 +13480,9 @@ export class SessionService {
         {
           sessionId,
           chatId: route.chatId,
-          ...(questionMarker !== undefined ? { question: questionMarker } : {}),
+          ...(questionMarker !== undefined
+            ? { question: questionMarker, generalRoute: route }
+            : {}),
         },
         result.messageIds,
       );
@@ -13474,7 +13504,12 @@ export class SessionService {
   /** The journal's forum is still where this session's notices go: current default, or the stored target. */
   private telegramFallbackRouteCurrent(sessionId: string, route: TelegramRouteSnapshot): boolean {
     const stored = readTelegramReplyTarget(this.config.dataDir, sessionId);
-    if (stored) return stored.projectId === route.projectId && stored.sourceId === route.sourceId;
+    if (stored)
+      return (
+        stored.sessionId === sessionId &&
+        stored.projectId === route.projectId &&
+        stored.sourceId === route.sourceId
+      );
     if (route.provenance !== "default") return true;
     const selection = inspectTelegramDefault(this.config);
     return (
