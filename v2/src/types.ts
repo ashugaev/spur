@@ -553,8 +553,10 @@ export interface TelegramReplyTarget extends TelegramBinding {
   projectId: string;
   sourceId: string;
   statusMessageId?: number;
-  /** Last forum-topic name applied for this session; a rename happens only when the computed name differs. */
+  /** Last confirmed forum-topic name. */
   topicName?: string;
+  /** Requested forum-topic name awaiting confirmation. Retried only by explicit title edits. */
+  pendingTopicName?: string;
   /** "<requestId>:<questionIndex>" of the last declared question posted; claimed before the send. */
   lastPostedQuestion?: string;
   /** Automatic request identities claimed before transport; retained after uncertain sends. */
