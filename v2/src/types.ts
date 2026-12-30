@@ -836,8 +836,9 @@ export interface ReviewSnapshot {
   mergeConflictClearId?: string;
   ownerRollbackId?: string;
   /**
-   * Lowercased PR URL (host, owner/repo, number) whose label history the snapshot covers; set on
-   * every written snapshot. Absent or for another PR, the next diff stays silent for label kinds.
+   * Canonical PR identity (`reviewPrIdentity`: host, owner/repo, number) whose label history the
+   * snapshot covers; set on every written snapshot. Absent or for another PR, the next diff stays
+   * silent for label kinds.
    */
   labelEventsBaselined?: string;
 }

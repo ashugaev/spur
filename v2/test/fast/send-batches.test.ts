@@ -515,7 +515,7 @@ describe("GitHub batch", () => {
     const BINDING = { number: 42, repo: "acme/api", url: PR_URL };
     const labelSnapshot = (
       signals: GitHubSignal[],
-      identity = PR_URL,
+      identity = "github.com/acme/api#42",
       prNumber = 42,
     ): ReviewSnapshot => ({ ...storedSnapshot(signals, prNumber), labelEventsBaselined: identity });
     const filtered = (labels: string[], signals: unknown[]) =>
@@ -615,6 +615,37 @@ describe("GitHub batch", () => {
       }
     });
 
+    it("pending label item survives a binding url with a path suffix or fragment", async () => {
+      const { readGitHubSourceSnapshot } = await import("../../src/metadata.js");
+      vi.mocked(readGitHubSourceSnapshot).mockReturnValue(
+        labelSnapshot([labelSignal("LE_1", "review:requested")]),
+      );
+      for (const suffix of ["/", "/files", "#discussion_r1", "/files?w=1#diff"]) {
+        const batch = requireBatch(
+          filtered(["review:requested"], [labelSignal("LE_1", "review:requested")]),
+          "expected label batch",
+        );
+        batch.prune("/data", { ...BINDING, url: `${PR_URL}${suffix}` });
+        expect(
+          batch.retryItems().map((item) => item.key),
+          suffix,
+        ).toEqual(["label_added:LE_1"]);
+      }
+    });
+
+    it("pending label item is dropped for another host with the same repo and number", async () => {
+      const { readGitHubSourceSnapshot } = await import("../../src/metadata.js");
+      vi.mocked(readGitHubSourceSnapshot).mockReturnValue(
+        labelSnapshot([labelSignal("LE_1", "review:requested")]),
+      );
+      const batch = requireBatch(
+        filtered(["review:requested"], [labelSignal("LE_1", "review:requested")]),
+        "expected label batch",
+      );
+      batch.prune("/data", { ...BINDING, url: "https://git.example.com/acme/api/pull/42" });
+      expect(batch.isEmpty()).toBe(true);
+    });
+
     it("rejects a persisted signal whose label is not a string", () => {
       const stored = requireBatch(
         filtered(["review:requested"], [labelSignal("LE_1", "review:requested")]),
@@ -641,8 +672,8 @@ describe("GitHub batch", () => {
       const terminal = { key: "merged:42", kind: "merged", text: "merged" } as const;
       for (const snapshot of [
         labelSnapshot([terminal]),
-        labelSnapshot([], PR_URL.replace("/42", "/43"), 43),
-        labelSnapshot([], "https://github.com/other/api/pull/42"),
+        labelSnapshot([], "github.com/acme/api#43", 43),
+        labelSnapshot([], "github.com/other/api#42"),
         storedSnapshot([]),
         null,
       ]) {

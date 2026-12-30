@@ -2229,7 +2229,7 @@ describe("github source", () => {
       id,
       name,
     ];
-    const PR_IDENTITY = "https://github.com/acme/api/pull/42";
+    const PR_IDENTITY = "github.com/acme/api#42";
     const baselined = (
       signals: ReviewSignal[] = [],
       identity: string = PR_IDENTITY,
@@ -2376,7 +2376,7 @@ describe("github source", () => {
 
     it("same PR number in another repository is silent", async () => {
       readReviewSourceSnapshotsMock.mockReturnValue(
-        new Map([["review-lane-1", baselined([], "https://github.com/other/api/pull/42")]]),
+        new Map([["review-lane-1", baselined([], "github.com/other/api#42")]]),
       );
       listSessionsMock.mockReturnValue([lane()]);
       mockLifecyclePoll(prView(timeline(added("LE_1"))));
