@@ -2262,7 +2262,11 @@ async function routeTelegramPrompt(
   const replyOwner = telegramReplyOwner(deps, runtime.botIdentity?.id, message);
   if (replyOwner !== null) {
     const ownerId = replyOwner.id;
-    const owner = replyOwner.foreign ? null : await findSession(deps, ownerId);
+    if (replyOwner.foreign) {
+      await ctx.reply("Message not delivered.");
+      return;
+    }
+    const owner = await findSession(deps, ownerId);
     if (!owner) {
       await ctx.reply(`Spur session ${ownerId} is gone. Message not delivered.`);
       return;
@@ -2414,7 +2418,7 @@ function telegramFallbackPostSession(
   if (botId === undefined || replied.from?.id !== botId) return null;
   return (
     replied.text?.match(
-      /If no stray topic exists: spur source settle --session ([A-Za-z0-9][A-Za-z0-9_-]*)\.`?\s*$/u,
+      /If no stray topic exists: spur source settle --session ([A-Za-z0-9][A-Za-z0-9_-]*)\.\s*$/u,
     )?.[1] ?? null
   );
 }
@@ -3028,7 +3032,7 @@ async function captureMediaIntake(
   }
   if (pending?.project !== undefined) return { kind: "spawn", binding, pending };
   if (owned?.foreign) {
-    await ctx.reply("Agent is not active. Message not delivered.");
+    await ctx.reply("Message not delivered.");
     return null;
   }
   if (replyOwner !== null || binding !== undefined) {

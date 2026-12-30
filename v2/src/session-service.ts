@@ -13323,23 +13323,20 @@ export class SessionService {
       )
         throw new InvalidSourceReplyInputError("Telegram fallback unavailable: source changed");
       const label = telegramSessionLabel(await this.get(sessionId));
-      const footer = `Topic unavailable: Telegram did not confirm topic creation. Answer in Spur web UI or \`spur answer --session ${sessionId}\`. If no stray topic exists: \`spur source settle --session ${sessionId}\`.`;
+      const footer = `Topic unavailable: Telegram did not confirm topic creation. Answer in Spur web UI or spur answer --session ${sessionId}. If no stray topic exists: spur source settle --session ${sessionId}.`;
       // One message only: a partial multi-chunk delivery would leave unrecorded visible ids.
-      // 4 for separators, 4 for a fence closed below.
-      const room = TELEGRAM_MESSAGE_LIMIT - label.length - footer.length - 8;
+      const room = TELEGRAM_MESSAGE_LIMIT - label.length - footer.length - 4;
       const clipped =
         text.length > room
           ? `${text.slice(0, Math.max(0, room - 1)).replace(/[\uD800-\uDBFF]$/u, "")}…`
           : text;
-      // An open code fence would swallow the footer.
-      const fenced =
-        (clipped.match(/```/gu)?.length ?? 0) % 2 === 1 ? `${clipped}\n\`\`\`` : clipped;
       const result = await sendTelegramReply(
         source,
         { chatId: route.chatId },
-        `${fenced}\n\n${footer}`,
+        `${clipped}\n\n${footer}`,
         {
           sessionLabel: label,
+          plainText: true,
           startRequest: (start) =>
             this.withWorkspaceLifecycleLocks(sessionId, async () =>
               (await isCurrent()) &&

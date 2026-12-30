@@ -3297,20 +3297,25 @@ describe("global Telegram default real service/store/API", () => {
     ).toBe("shp-1");
   });
 
-  it("a clip inside a code fence is closed so the footer stays plain text", async () => {
+  it("agent Markdown never renders in the General fallback and the footer stays plain", async () => {
     const f = await fixture();
     f.setCreate(async () => {
       throw new TypeError("fetch failed", {
         cause: Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET", syscall: "read" }),
       });
     });
-    await pendingNoticeConsent(f, "```\nopen fence", 600);
+    await pendingNoticeConsent(f, "inline ``` x ```ts\nopen <b>*bold*</b>", 600);
     await f.tick();
     const messages = f.calls.filter((call) => call.method === "sendMessage");
     expect(messages).toHaveLength(1);
     const html = String(required(messages[0]).body.text);
-    expect(html.indexOf("</pre>")).toBeGreaterThan(-1);
-    expect(html.indexOf("</pre>")).toBeLessThan(html.indexOf("Topic unavailable"));
+    expect(html).not.toMatch(/<(pre|code|i|a)[ >]/u);
+    expect(html).toContain("```ts");
+    expect(html).toContain("&lt;b&gt;*bold*&lt;/b&gt;");
+    expect(html.match(/<b>/gu)).toHaveLength(1);
+    expect(html.endsWith("If no stray topic exists: spur source settle --session shp-1.")).toBe(
+      true,
+    );
   });
 
   it("fallback send failure logs the settle hint and is never resent after restart", async () => {

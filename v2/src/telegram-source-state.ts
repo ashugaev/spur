@@ -638,6 +638,8 @@ interface TelegramReplyOptions {
   lifecycle?: boolean;
   images?: TelegramPhoto[];
   startRequest?: TelegramRequestStart;
+  /** Send the body as escaped text: no Markdown rendering of the content. */
+  plainText?: true;
 }
 
 export async function sendTelegramReply(
@@ -677,9 +679,12 @@ async function sendTelegramReplyWithTransport(
   const rawChunks = splitTelegramText(prefix + body, prefix.length);
   const labelLength = (offset: number, plain: string): number =>
     Math.max(0, Math.min(label.length - offset, plain.length));
-  const htmlChunks = renderTelegramHtml(
-    rawChunks.map(({ text: plain, offset }) => plain.slice(labelLength(offset, plain))),
+  const bodies = rawChunks.map(({ text: plain, offset }) =>
+    plain.slice(labelLength(offset, plain)),
   );
+  const htmlChunks = options.plainText
+    ? bodies.map(escapeTelegramHtml)
+    : renderTelegramHtml(bodies);
   const chunks: OutgoingChunk[] = rawChunks.map(({ text: plain, offset }, index) => {
     const length = labelLength(offset, plain);
     const signature = length ? `<b>${escapeTelegramHtml(plain.slice(0, length))}</b>` : "";

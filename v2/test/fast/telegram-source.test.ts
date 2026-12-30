@@ -4647,8 +4647,8 @@ describe("telegramSourceModule", () => {
       });
     session("api-2", "api");
     session("web-1", "web");
-    const footer = (id: string, tail = ".") =>
-      `Topic unavailable: Telegram did not confirm topic creation. If no stray topic exists: spur source settle --session ${id}${tail}`;
+    const footer = (id: string) =>
+      `Topic unavailable: Telegram did not confirm topic creation. If no stray topic exists: spur source settle --session ${id}.`;
     const reply = (text: string, fromId: number) =>
       telegramContext({
         chat: { id: -1001 },
@@ -4665,10 +4665,6 @@ describe("telegramSourceModule", () => {
     expect(own.reply).toHaveBeenCalledWith("Spur session api-9 is gone. Message not delivered.");
     expect(spawnSession).not.toHaveBeenCalled();
     expect(emit).not.toHaveBeenCalled();
-    // A closing backtick after the final dot is tolerated.
-    const ticked = reply(footer("api-9", ".`"), 44);
-    await bot.emitText(ticked);
-    expect(ticked.reply).toHaveBeenCalledWith("Spur session api-9 is gone. Message not delivered.");
     // A live session of this project is routed to.
     const live = reply(footer("api-2"), 44);
     await bot.emitText(live);
@@ -4681,9 +4677,7 @@ describe("telegramSourceModule", () => {
     // A session of another project is never routed to and nothing spawns.
     const foreign = reply(footer("web-1"), 44);
     await bot.emitText(foreign);
-    expect(foreign.reply).toHaveBeenCalledWith(
-      "Spur session web-1 is gone. Message not delivered.",
-    );
+    expect(foreign.reply).toHaveBeenCalledWith("Message not delivered.");
     expect(emit).not.toHaveBeenCalled();
     expect(spawnSession).not.toHaveBeenCalled();
     // A marker without the trailing footer is not recognised: normal unbound auto-spawn.
