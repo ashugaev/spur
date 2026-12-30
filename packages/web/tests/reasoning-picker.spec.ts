@@ -9,6 +9,12 @@ import {
 import type { AgentName } from "../src/lib/agents.js";
 import { SESSION_PHONE_QUERY } from "../src/hooks/useMediaQuery.js";
 import type { ProviderReasoningEffort } from "../src/lib/types.js";
+import {
+  chooseSpawnAgent,
+  chooseSpawnProject,
+  closeSpawnPanel,
+  openSpawnModelMenu,
+} from "./fixtures/spawn-controls.js";
 
 type Surface = "Spawn" | "Respawn" | "Desk spawn" | "Handoff";
 const surfaces: Surface[] = ["Spawn", "Respawn", "Desk spawn", "Handoff"];
@@ -54,6 +60,156 @@ async function catalog(page: Page, available: ProviderReasoningEffort[] = levels
       },
     });
   });
+}
+
+function surfaceControls(page: Page, surface: Surface, phone: boolean) {
+  const agent =
+    surface === "Spawn"
+      ? "Spawn agent"
+      : surface === "Desk spawn" && phone
+        ? "Agent"
+        : `${surface} agent`;
+  const title =
+    surface === "Spawn"
+      ? "Spawn Session"
+      : surface === "Desk spawn"
+        ? phone
+          ? "Spawn agent"
+          : "Desk agent"
+        : surface;
+  const dialog = page.getByRole("dialog", { name: title, exact: true });
+  const busyLabel =
+    surface === "Handoff"
+      ? "Handing off session"
+      : surface === "Respawn"
+        ? "Respawning session"
+        : surface === "Desk spawn"
+          ? phone
+            ? "Spawning agent"
+            : "Spawning desk agent"
+          : "Spawning session";
+  return {
+    agent,
+    dialog,
+    trigger: dialog.getByRole("button", { name: agent, exact: true }),
+    submit: dialog.getByRole("button", {
+      name: surface === "Desk spawn" ? "Spawn" : surface,
+      exact: true,
+    }),
+    busy: dialog.getByRole("button", { name: busyLabel, exact: true }),
+  };
+}
+
+async function openReasoning(page: Page, surface: Surface) {
+  const phone = await page.evaluate((query) => matchMedia(query).matches, SESSION_PHONE_QUERY);
+  const controls = surfaceControls(page, surface, phone);
+  const name = phone && surface === "Desk spawn" ? "Agent reasoning" : `${surface} reasoning`;
+  if (surface === "Handoff") {
+    return {
+      ...controls,
+      panel: null,
+      field: controls.dialog.getByRole("combobox", { name, exact: true }),
+    };
+  }
+  const panel = await openSpawnModelMenu(page, controls.agent);
+  return { ...controls, panel, field: panel.getByRole("radiogroup", { name, exact: true }) };
+}
+
+type Picker = Awaited<ReturnType<typeof openReasoning>>;
+
+const effortLabel = { default: "Default", low: "low", medium: "Med", high: "high" } as const;
+type TestedEffort = keyof typeof effortLabel;
+
+async function chooseEffort(picker: Picker, effort: TestedEffort) {
+  if (picker.panel) {
+    await picker.field.getByText(effortLabel[effort], { exact: true }).click();
+  } else {
+    await picker.field.selectOption(effort);
+  }
+}
+
+async function expectEffort(picker: Picker, effort: TestedEffort) {
+  if (picker.panel) {
+    await expect(
+      picker.field.getByRole("radio", { name: effortLabel[effort], exact: true }),
+    ).toBeChecked();
+  } else {
+    await expect(picker.field).toHaveValue(effort);
+  }
+}
+
+async function expectChoices(picker: Picker, visible: TestedEffort[]) {
+  if (picker.panel) {
+    const radios = picker.field.getByRole("radio");
+    await expect(radios).toHaveCount(visible.length);
+    for (const [index, effort] of visible.entries()) {
+      await expect(radios.nth(index)).toHaveAccessibleName(effortLabel[effort]);
+    }
+  } else {
+    const labels = { default: /Reasoning · Default/, low: "Low", medium: "Medium", high: "High" };
+    await expect(picker.field.locator("option")).toHaveText(
+      visible.map((effort) =>
+        effort === "default" ? labels.default : `Reasoning · ${labels[effort]}`,
+      ),
+    );
+  }
+}
+
+async function expectProjectEffort(picker: Picker, effort: "high" | "low") {
+  const project = new RegExp(`project: ${effort}`, "i");
+  if (picker.panel) {
+    await expect(picker.field.getByText("Default", { exact: true })).toHaveAttribute(
+      "title",
+      project,
+    );
+  } else {
+    await expect(picker.field.locator("option").first()).toHaveText(project);
+  }
+}
+
+async function expectUnavailable(picker: Picker, reason: "unavailable" | "unsupported" | "model") {
+  if (picker.panel) {
+    const messages = {
+      unavailable: "Capabilities unavailable",
+      unsupported: "No reasoning levels",
+      model: "Pick a model first",
+    };
+    await expect(picker.panel.getByText(messages[reason], { exact: true })).toBeVisible();
+    await expect(picker.field).toHaveCount(0);
+  } else {
+    const messages = {
+      unavailable: "Reasoning · Unavailable",
+      unsupported: "Reasoning · Not supported",
+      model: "Reasoning · Pick a model",
+    };
+    await expect(picker.field).toBeDisabled();
+    await expect(picker.field.locator("option")).toHaveText(messages[reason]);
+  }
+}
+
+async function pickModel(page: Page, picker: Picker, name: RegExp) {
+  if (picker.panel) {
+    const model = picker.panel
+      .getByRole("menu", { name: "Model", exact: true })
+      .getByRole("menuitemradio", { name });
+    await model.click();
+    await expect(model).toBeChecked();
+  } else {
+    await picker.dialog.getByRole("button", { name: "Handoff model", exact: true }).click();
+    await page.getByRole("menuitem", { name }).click();
+  }
+}
+
+function endpointFor(surface: Surface) {
+  if (surface === "Respawn") return "/api/sessions/reasoning-source/respawn";
+  if (surface === "Handoff") return "/api/sessions/reasoning-source/handoff";
+  return "/api/spawn";
+}
+
+async function clickSubmit(page: Page, picker: Picker) {
+  if (picker.panel && (await picker.panel.isVisible())) await closeSpawnPanel(page, picker.panel);
+  await expect(picker.submit).toBeEnabled();
+  await picker.submit.click();
 }
 
 async function open(
@@ -117,32 +273,24 @@ async function open(
     await page.getByRole("button", { name: opener }).click();
   }
   if (surface === "Spawn") {
-    await page.getByRole("combobox", { name: "Spawn project" }).selectOption("reasoning-project");
-    await page.getByRole("combobox", { name: "Spawn agent" }).selectOption(agent);
+    await chooseSpawnProject(page, "Reasoning project");
+    const panel = await chooseSpawnAgent(page, agent);
+    await closeSpawnPanel(page, panel);
     await page.getByRole("textbox", { name: "Prompt...", exact: true }).fill("Verify reasoning");
   } else if (surface === "Desk spawn") {
-    await page
-      .getByRole("combobox", { name: phone ? "Agent" : "Desk spawn agent", exact: true })
-      .selectOption(agent);
+    const panel = await chooseSpawnAgent(page, agent, phone ? "Agent" : "Desk spawn agent");
+    await closeSpawnPanel(page, panel);
     await page
       .getByRole("textbox", { name: phone ? "Agent prompt" : "Desk agent prompt" })
       .fill("Verify reasoning");
   } else if (surface === "Handoff" && chooseHandoffTarget) {
     await page.getByRole("combobox", { name: "Handoff agent" }).selectOption(agent);
   }
-  const name = phone && surface === "Desk spawn" ? "Agent reasoning" : `${surface} reasoning`;
-  const select = page.getByRole("combobox", { name });
-  await expect(select).toBeVisible();
-  return select;
+  return openReasoning(page, surface);
 }
 
-async function submit(page: Page, surface: Surface) {
-  const endpoint =
-    surface === "Respawn"
-      ? "/api/sessions/reasoning-source/respawn"
-      : surface === "Handoff"
-        ? "/api/sessions/reasoning-source/handoff"
-        : "/api/spawn";
+async function submit(page: Page, surface: Surface, picker: Picker) {
+  const endpoint = endpointFor(surface);
   // Keep the form visible on a controlled failure; this test inspects browser
   // intent only. Proxy and native execution are verified by separate gates.
   await page.route(`**${endpoint}`, (route) =>
@@ -151,11 +299,7 @@ async function submit(page: Page, surface: Surface) {
   const request = page.waitForRequest(
     (candidate) => new URL(candidate.url()).pathname === endpoint && candidate.method() === "POST",
   );
-  const name =
-    surface === "Respawn" ? /^respawn$/i : surface === "Handoff" ? /^handoff$/i : /^spawn$/i;
-  const button = page.getByRole("dialog").getByRole("button", { name });
-  await expect(button).toBeEnabled();
-  await button.click();
+  await clickSubmit(page, picker);
   return (await request).postDataJSON() as Record<string, unknown>;
 }
 
@@ -163,21 +307,17 @@ test.describe("Reasoning selector browser intent", () => {
   test("Handoff: initial different-agent target inherits Default without source carry", async ({
     page,
   }) => {
-    const select = await open(page, "Handoff", "claude", "medium", false, false);
+    const picker = await open(page, "Handoff", "claude", "medium", false, false);
     await expect(page.getByRole("combobox", { name: "Handoff agent" })).toHaveValue("codex");
-    await expect(select).toHaveValue("default");
-    expect(await submit(page, "Handoff")).not.toHaveProperty("reasoningEffort");
+    await expectEffort(picker, "default");
+    expect(await submit(page, "Handoff", picker)).not.toHaveProperty("reasoningEffort");
   });
   for (const surface of surfaces) {
     test(`${surface}: success freezes reasoning until composer closes`, async ({ page }) => {
-      const select = await open(page, surface);
-      await select.selectOption("high");
-      const endpoint =
-        surface === "Respawn"
-          ? "/api/sessions/reasoning-source/respawn"
-          : surface === "Handoff"
-            ? "/api/sessions/reasoning-source/handoff"
-            : "/api/spawn";
+      const picker = await open(page, surface);
+      await chooseEffort(picker, "high");
+      await expectEffort(picker, "high");
+      const endpoint = endpointFor(surface);
       let release!: () => void;
       const held = new Promise<void>((resolve) => {
         release = resolve;
@@ -198,34 +338,27 @@ test.describe("Reasoning selector browser intent", () => {
       const requested = page.waitForRequest(
         (request) => new URL(request.url()).pathname === endpoint && request.method() === "POST",
       );
-      await page
-        .getByRole("dialog")
-        .getByRole("button", {
-          name:
-            surface === "Respawn"
-              ? /^respawn$/i
-              : surface === "Handoff"
-                ? /^handoff$/i
-                : /^spawn$/i,
-        })
-        .click();
+      await clickSubmit(page, picker);
       expect((await requested).postDataJSON().reasoningEffort).toBe("high");
-      await expect(select).toBeDisabled();
-      await expect(select).toHaveValue("high");
+      await expect(picker.busy).toBeDisabled();
+      await expect(picker.busy).toHaveAttribute("aria-busy", "true");
+      if (picker.panel) {
+        await expect(picker.trigger).toBeDisabled();
+        await expect(picker.trigger).toContainText("· high");
+      } else {
+        await expect(picker.field).toBeDisabled();
+        await expectEffort(picker, "high");
+      }
       release();
-      await expect(select).not.toBeVisible();
+      await expect(picker.dialog).toBeHidden();
     });
     test(`${surface}: pending submission freezes reasoning and failure restores it`, async ({
       page,
     }) => {
-      const select = await open(page, surface);
-      await select.selectOption("high");
-      const endpoint =
-        surface === "Respawn"
-          ? "/api/sessions/reasoning-source/respawn"
-          : surface === "Handoff"
-            ? "/api/sessions/reasoning-source/handoff"
-            : "/api/spawn";
+      const picker = await open(page, surface);
+      await chooseEffort(picker, "high");
+      await expectEffort(picker, "high");
+      const endpoint = endpointFor(surface);
       let release!: () => void;
       const held = new Promise<void>((resolve) => {
         release = resolve;
@@ -237,37 +370,34 @@ test.describe("Reasoning selector browser intent", () => {
       const requested = page.waitForRequest(
         (request) => new URL(request.url()).pathname === endpoint && request.method() === "POST",
       );
-      await page
-        .getByRole("dialog")
-        .getByRole("button", {
-          name:
-            surface === "Respawn"
-              ? /^respawn$/i
-              : surface === "Handoff"
-                ? /^handoff$/i
-                : /^spawn$/i,
-        })
-        .click();
+      await clickSubmit(page, picker);
       expect((await requested).postDataJSON().reasoningEffort).toBe("high");
-      await expect(select).toBeDisabled();
-      await expect(select).toHaveValue("high");
+      await expect(picker.busy).toBeDisabled();
+      await expect(picker.busy).toHaveAttribute("aria-busy", "true");
+      if (picker.panel) {
+        await expect(picker.trigger).toBeDisabled();
+        await expect(picker.trigger).toContainText("· high");
+      } else {
+        await expect(picker.field).toBeDisabled();
+        await expectEffort(picker, "high");
+      }
       release();
-      await expect(select).toBeEnabled();
-      await expect(select).toHaveValue("high");
+      if (picker.panel) {
+        await expect(picker.trigger).toBeEnabled();
+        await expectEffort(await openReasoning(page, surface), "high");
+      } else {
+        await expect(picker.field).toBeEnabled();
+        await expectEffort(picker, "high");
+      }
     });
   }
   for (const surface of surfaces) {
     for (const agent of agents) {
       test(`${surface} ${agent}: advertised levels and explicit request`, async ({ page }) => {
-        const select = await open(page, surface, agent);
-        await expect(select.locator("option")).toHaveText([
-          /Reasoning · Default/,
-          "Reasoning · Low",
-          "Reasoning · Medium",
-          "Reasoning · High",
-        ]);
-        await select.selectOption("medium");
-        const payload = await submit(page, surface);
+        const picker = await open(page, surface, agent);
+        await expectChoices(picker, ["default", "low", "medium", "high"]);
+        await chooseEffort(picker, "medium");
+        const payload = await submit(page, surface, picker);
         expect(payload).toMatchObject({
           model: modelId(agent),
           reasoningEffort: "medium",
@@ -279,10 +409,10 @@ test.describe("Reasoning selector browser intent", () => {
     test(`${surface}: ${surface === "Handoff" ? "source-agent Default clears override" : "live project Default stays omitted"}`, async ({
       page,
     }) => {
-      const select = await open(page, surface);
-      await expect(select).toHaveValue("default");
-      await expect(select.locator("option").first()).toHaveText(/project: high/i);
-      const body = await submit(page, surface);
+      const picker = await open(page, surface);
+      await expectEffort(picker, "default");
+      await expectProjectEffort(picker, "high");
+      const body = await submit(page, surface, picker);
       if (surface === "Handoff") expect(body.reasoningEffort).toBeNull();
       else expect(body).not.toHaveProperty("reasoningEffort");
     });
@@ -292,73 +422,75 @@ test.describe("Reasoning selector browser intent", () => {
     test(`${surface}: ${surface === "Handoff" ? "source agent selection clears former override" : "untouched current is omitted"}`, async ({
       page,
     }) => {
-      const select = await open(page, surface, "claude", "medium");
+      const picker = await open(page, surface, "claude", "medium");
       if (surface === "Handoff") {
-        await expect(select).toHaveValue("default");
-        await expect(select.locator("option").filter({ hasText: /current/ })).toHaveCount(0);
-        expect(await submit(page, surface)).toHaveProperty("reasoningEffort", null);
+        await expectEffort(picker, "default");
+        await expect(picker.field.locator("option").filter({ hasText: /current/ })).toHaveCount(0);
+        expect(await submit(page, surface, picker)).toHaveProperty("reasoningEffort", null);
       } else {
-        await expect(select).toHaveValue("medium");
-        await expect(select.locator("option:checked")).toHaveText("Reasoning · Medium · current");
-        expect(await submit(page, surface)).not.toHaveProperty("reasoningEffort");
+        await expectEffort(picker, "medium");
+        expect(await submit(page, surface, picker)).not.toHaveProperty("reasoningEffort");
       }
     });
     test(`${surface}: Default deliberately clears current`, async ({ page }) => {
-      const select = await open(page, surface, "claude", "medium");
-      await select.selectOption("default");
-      expect(await submit(page, surface)).toHaveProperty("reasoningEffort", null);
+      const picker = await open(page, surface, "claude", "medium");
+      await chooseEffort(picker, "default");
+      expect(await submit(page, surface, picker)).toHaveProperty("reasoningEffort", null);
     });
     test(`${surface}: cross-agent drops carry`, async ({ page }) => {
-      const select = await open(page, surface, "claude", "medium");
-      await page.getByRole("combobox", { name: `${surface} agent` }).selectOption("codex");
-      await expect(select).toHaveValue("default");
-      await expect(select.locator("option").filter({ hasText: /current/ })).toHaveCount(0);
-      expect(await submit(page, surface)).not.toHaveProperty("reasoningEffort");
+      const picker = await open(page, surface, "claude", "medium");
+      if (picker.panel) {
+        await chooseSpawnAgent(page, "codex", picker.agent);
+        await expect(
+          picker.field.getByRole("radio", { name: "Med", exact: true }),
+        ).not.toBeChecked();
+      } else {
+        await page.getByRole("combobox", { name: "Handoff agent" }).selectOption("codex");
+        await expect(picker.field.locator("option").filter({ hasText: /current/ })).toHaveCount(0);
+      }
+      await expectEffort(picker, "default");
+      expect(await submit(page, surface, picker)).not.toHaveProperty("reasoningEffort");
     });
     test(`${surface}: ${surface === "Handoff" ? "source agent Default remains usable on capability error" : "unchanged current survives unavailable capabilities"}`, async ({
       page,
     }) => {
-      const select = await open(page, surface, "claude", "medium", true);
-      await expect(select).toBeDisabled();
-      await expect(select.locator("option")).toHaveText("Reasoning · Unavailable");
-      const body = await submit(page, surface);
+      const picker = await open(page, surface, "claude", "medium", true);
+      await expectUnavailable(picker, "unavailable");
+      const body = await submit(page, surface, picker);
       if (surface === "Handoff") expect(body.reasoningEffort).toBeNull();
       else expect(body).not.toHaveProperty("reasoningEffort");
     });
     test(`${surface}: ${surface === "Handoff" ? "cleared Default permits changed model on capability error" : "changed current model blocks unavailable capabilities"}`, async ({
       page,
     }) => {
-      await open(page, surface, "claude", "medium", true);
-      await page.getByRole("button", { name: `${surface} model` }).click();
-      await page.getByRole("menuitem", { name: /Other model/ }).click();
-      const submitButton = page
-        .getByRole("dialog")
-        .getByRole("button", { name: new RegExp(`^${surface}$`, "i") });
-      if (surface === "Handoff") await expect(submitButton).toBeEnabled();
-      else await expect(submitButton).toBeDisabled();
+      const picker = await open(page, surface, "claude", "medium", true);
+      await pickModel(page, picker, /Other model/);
+      if (picker.panel) await closeSpawnPanel(page, picker.panel);
+      if (surface === "Handoff") await expect(picker.submit).toBeEnabled();
+      else await expect(picker.submit).toBeDisabled();
     });
   }
 
   test("project change refreshes Default without freezing effort", async ({ page }) => {
-    const select = await open(page, "Spawn");
-    await page.getByRole("combobox", { name: "Spawn project" }).selectOption("other-project");
-    await expect(select.locator("option").first()).toHaveText(/project: low/i);
-    expect(await submit(page, "Spawn")).not.toHaveProperty("reasoningEffort");
+    const picker = await open(page, "Spawn");
+    if (picker.panel) await closeSpawnPanel(page, picker.panel);
+    await chooseSpawnProject(page, "Other project");
+    const updated = await openReasoning(page, "Spawn");
+    await expectProjectEffort(updated, "low");
+    expect(await submit(page, "Spawn", updated)).not.toHaveProperty("reasoningEffort");
   });
 
   for (const surface of surfaces) {
     test(`${surface}: incompatible model resets surface intent`, async ({ page }) => {
-      const select = await open(page, surface);
-      await select.selectOption("high");
-      const name = surface === "Desk spawn" ? /^(Desk spawn|Agent) model$/ : `${surface} model`;
-      await page.getByRole("button", { name, exact: true }).click();
-      await page.getByRole("menuitem", { name: /Unsupported model/ }).click();
-      await expect(select).toBeDisabled();
-      await expect(select.locator("option")).toHaveText("Reasoning · Not supported");
+      const picker = await open(page, surface);
+      await chooseEffort(picker, "high");
+      await pickModel(page, picker, /Unsupported model/);
+      await expectUnavailable(picker, "unsupported");
+      if (picker.panel) await closeSpawnPanel(page, picker.panel);
       await expect(
         page.getByText(/High not offered by Unsupported model, using Default/i),
       ).toBeVisible();
-      const body = await submit(page, surface);
+      const body = await submit(page, surface, picker);
       if (surface === "Respawn" || surface === "Handoff")
         expect(body).toHaveProperty("reasoningEffort", null);
       else expect(body).not.toHaveProperty("reasoningEffort");
@@ -366,7 +498,7 @@ test.describe("Reasoning selector browser intent", () => {
   }
 
   test("capability failure disables reasoning without invented options", async ({ page }) => {
-    await open(page, "Spawn");
+    const picker = await open(page, "Spawn");
     await page.route(/\/api\/models(\?.*)?$/, (route) =>
       route.fulfill({
         json: {
@@ -377,15 +509,12 @@ test.describe("Reasoning selector browser intent", () => {
         },
       }),
     );
-    await page.getByRole("combobox", { name: "Spawn agent" }).selectOption("codex");
-    const select = page.getByRole("combobox", { name: "Spawn reasoning" });
-    await expect(select).toBeDisabled();
-    await expect(select.locator("option")).toHaveText("Reasoning · Unavailable");
-    await expect(page.getByText("Capabilities unavailable").first()).toBeVisible();
+    await chooseSpawnAgent(page, "codex");
+    await expectUnavailable(picker, "unavailable");
   });
 
   test("OpenCode without a named model offers Pick a model", async ({ page }) => {
-    await open(page, "Spawn");
+    const picker = await open(page, "Spawn");
     await page.route(/\/api\/models(\?.*)?$/, (route) =>
       route.fulfill({
         json: {
@@ -404,36 +533,34 @@ test.describe("Reasoning selector browser intent", () => {
         },
       }),
     );
-    await page.getByRole("combobox", { name: "Spawn agent" }).selectOption("opencode");
-    const select = page.getByRole("combobox", { name: "Spawn reasoning" });
-    await expect(select).toBeDisabled();
-    await expect(select.locator("option")).toHaveText("Reasoning · Pick a model");
-    await expect(page.getByText("OpenCode needs a model for reasoning levels")).toBeVisible();
+    await chooseSpawnAgent(page, "opencode");
+    await expectUnavailable(picker, "model");
   });
 
   for (const surface of ["Respawn"] as const) {
     test(`${surface}: unsupported current resets clear`, async ({ page }) => {
-      const select = await open(page, surface, "claude", "max");
-      await expect(select).toHaveValue("default");
+      const picker = await open(page, surface, "claude", "max");
+      await expectEffort(picker, "default");
+      if (picker.panel) await closeSpawnPanel(page, picker.panel);
       await expect(
         page.getByText(/^Max not offered by (?:Reasoning model|this model), using Default$/i),
       ).toBeVisible();
-      expect(await submit(page, surface)).toHaveProperty("reasoningEffort", null);
+      expect(await submit(page, surface, picker)).toHaveProperty("reasoningEffort", null);
     });
   }
 
   test("Handoff: source-agent Default clears even an unsupported old override", async ({
     page,
   }) => {
-    const select = await open(page, "Handoff", "claude", "max");
-    await expect(select).toHaveValue("default");
-    await expect(select.locator("option").filter({ hasText: /current/ })).toHaveCount(0);
-    expect(await submit(page, "Handoff")).toHaveProperty("reasoningEffort", null);
+    const picker = await open(page, "Handoff", "claude", "max");
+    await expectEffort(picker, "default");
+    await expect(picker.field.locator("option").filter({ hasText: /current/ })).toHaveCount(0);
+    expect(await submit(page, "Handoff", picker)).toHaveProperty("reasoningEffort", null);
   });
 
   test("loading and stale previous-agent response cannot overwrite options", async ({ page }) => {
-    await open(page, "Spawn");
-    let release: (() => void) | undefined;
+    const picker = await open(page, "Spawn");
+    let release!: () => void;
     const pending = new Promise<void>((resolve) => {
       release = resolve;
     });
@@ -455,27 +582,38 @@ test.describe("Reasoning selector browser intent", () => {
         },
       });
     });
-    await page.getByRole("combobox", { name: "Spawn agent" }).selectOption("codex");
-    await expect(page.getByLabel("Resolving reasoning")).toBeVisible();
-    await page.getByRole("combobox", { name: "Spawn agent" }).selectOption("cursor");
-    const select = page.getByRole("combobox", { name: "Spawn reasoning" });
-    await expect(select.locator("option")).toHaveText([/Default/, "Reasoning · Low"]);
-    release?.();
-    await expect(select.locator("option[value=max]")).toHaveCount(0);
-    await select.selectOption("low");
-    expect(await submit(page, "Spawn")).toMatchObject({ agent: "cursor", reasoningEffort: "low" });
+    await chooseSpawnAgent(page, "codex");
+    await expect(page.getByRole("status", { name: "Resolving reasoning" })).toBeVisible();
+    await chooseSpawnAgent(page, "cursor");
+    await expectChoices(picker, ["default", "low"]);
+    const staleReply = page.waitForResponse((response) => {
+      const url = new URL(response.url());
+      return url.pathname === "/api/models" && url.searchParams.get("agent") === "codex";
+    });
+    release();
+    expect(await (await staleReply).json()).toMatchObject({
+      agent: "codex",
+      models: [{ reasoningEfforts: ["max"] }],
+    });
+    await expectChoices(picker, ["default", "low"]);
+    await chooseEffort(picker, "low");
+    expect(await submit(page, "Spawn", picker)).toMatchObject({
+      agent: "cursor",
+      reasoningEffort: "low",
+    });
   });
 
   test("fresh draft preserves explicit choice across reload", async ({ page }) => {
-    const select = await open(page, "Spawn");
-    await select.selectOption("medium");
+    const picker = await open(page, "Spawn");
+    await chooseEffort(picker, "medium");
     await expect
       .poll(async () => page.evaluate(() => localStorage.getItem("spur:spawn-draft")))
       .toContain("medium");
     await page.reload();
     await page.getByRole("button", { name: /^spawn session$/i }).click();
-    await expect(page.getByRole("combobox", { name: "Spawn reasoning" })).toHaveValue("medium");
-    expect(await submit(page, "Spawn")).toHaveProperty("reasoningEffort", "medium");
+    const restored = await openReasoning(page, "Spawn");
+    await expectEffort(restored, "medium");
+    expect(await submit(page, "Spawn", restored)).toHaveProperty("reasoningEffort", "medium");
   });
 
   for (const colorScheme of ["dark", "light"] as const) {
@@ -483,12 +621,14 @@ test.describe("Reasoning selector browser intent", () => {
       await page.setViewportSize({ width: 375, height: 900 });
       await page.emulateMedia({ colorScheme });
       await page.addInitScript((theme) => localStorage.setItem("spur:theme", theme), colorScheme);
-      const select = await open(page, "Spawn");
-      const model = page.getByRole("button", { name: "Spawn model" });
-      await model.focus();
-      await page.keyboard.press("Tab");
-      await expect(select).toBeFocused();
-      const metrics = await select.evaluate((element) => ({
+      const picker = await open(page, "Spawn");
+      const defaultChoice = picker.field.getByRole("radio", { name: "Default", exact: true });
+      await defaultChoice.focus();
+      await page.keyboard.press("ArrowRight");
+      const low = picker.field.getByRole("radio", { name: effortLabel.low, exact: true });
+      await expect(low).toBeFocused();
+      await expect(low).toBeChecked();
+      const metrics = await picker.field.evaluate((element) => ({
         radius: getComputedStyle(element).borderRadius,
         width: element.getBoundingClientRect().width,
         top: element.getBoundingClientRect().top,
@@ -497,7 +637,9 @@ test.describe("Reasoning selector browser intent", () => {
       expect(metrics.radius).toBe("0px");
       expect(metrics.overflow).toBe(false);
       expect(metrics.width).toBeGreaterThan(250);
-      const modelBounds = await model.boundingBox();
+      const modelBounds = await page
+        .getByRole("searchbox", { name: "Search models" })
+        .boundingBox();
       expect(modelBounds).not.toBeNull();
       if (modelBounds) expect(metrics.top).toBeGreaterThan(modelBounds.y);
     });
