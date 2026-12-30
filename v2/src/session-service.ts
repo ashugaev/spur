@@ -5389,9 +5389,11 @@ export class SessionService {
   private readonly todoWaitLogged = new Set<string>();
   // Per hold: reasons already logged. Dropped with the hold.
   private readonly todoWaitHoldLogged = new Map<string, Set<string>>();
+  // Latest read per PR URL. closedObservedAt keeps the last close observation apart from later
+  // reads: a reopen or a new hold's OPEN read must not hide a close from older holds.
   private readonly todoWaitPrChecks = new Map<
     string,
-    { atMs: number; outcome: "merged" | "closed" | null }
+    { atMs: number; outcome: "merged" | "closed" | null; closedObservedAt?: number }
   >();
   private readonly todoWaitPrNotFound = new Map<string, number>();
   private readonly scheduledWakeClaims = new Map<string, ScheduledWakeClaim>();
@@ -7299,9 +7301,34 @@ export class SessionService {
 
   private sessionWaitLookup(records: readonly SessionRecord[]): SessionWaitLookup {
     const live = new Map(records.map((record) => [record.id, record]));
+    // GC may archive an ended intermediate of a handoff chain; its successors stay live. Indexed
+    // lazily, once per lookup, and only for a link that has itself ended.
+    let archivedBySource: Map<string, SessionRecord[]> | undefined;
+    const archivedSuccessors = (id: string): SessionRecord[] => {
+      if (!archivedBySource) {
+        archivedBySource = new Map();
+        for (const record of listArchivedSessions(this.config.dataDir, () => true)) {
+          if (!record.handoffSourceId) continue;
+          const group = archivedBySource.get(record.handoffSourceId) ?? [];
+          group.push(record);
+          archivedBySource.set(record.handoffSourceId, group);
+        }
+      }
+      return archivedBySource.get(id) ?? [];
+    };
     return {
       live: (id) => live.get(id),
-      successors: (id) => records.filter((record) => record.handoffSourceId === id),
+      successors: (id) => {
+        const successors = records.filter((record) => record.handoffSourceId === id);
+        const status = live.get(id)?.status;
+        const ended =
+          status === undefined ||
+          status === "completed" ||
+          status === "killed" ||
+          status === "stopped" ||
+          status === "paused";
+        return ended ? [...successors, ...archivedSuccessors(id)] : successors;
+      },
       archived: (id) => readArchivedSession(this.config.dataDir, id) !== null,
       inFlight: (id) =>
         this.handoffsInFlight.has(id) ||
@@ -7347,15 +7374,30 @@ export class SessionService {
       }
       // A fresh read replaces any older cached state of this PR.
       if (state)
-        this.todoWaitPrChecks.set(target.url, {
-          atMs: Date.now(),
-          outcome: state.state === "OPEN" ? null : state.state === "MERGED" ? "merged" : "closed",
-        });
+        this.recordTodoWaitPrCheck(
+          target.url,
+          Date.now(),
+          state.state === "OPEN" ? null : state.state === "MERGED" ? "merged" : "closed",
+        );
       if (state && state.state !== "OPEN")
         throw new InvalidTodoRequestError(
           `PR ${target.url} is already ${state.state.toLowerCase()}`,
         );
     }
+  }
+
+  private recordTodoWaitPrCheck(
+    url: string,
+    atMs: number,
+    outcome: "merged" | "closed" | null,
+  ): void {
+    const closedObservedAt =
+      outcome === "closed" ? atMs : this.todoWaitPrChecks.get(url)?.closedObservedAt;
+    this.todoWaitPrChecks.set(url, {
+      atMs,
+      outcome,
+      ...(closedObservedAt !== undefined ? { closedObservedAt } : {}),
+    });
   }
 
   private readHolderLedger(
@@ -7395,7 +7437,8 @@ export class SessionService {
       const lookup = this.sessionWaitLookup(records);
       const taskLedgers = new Map<string, ReadonlyMap<string, TodoProjection> | Error>();
       const holdKeys = new Set<string>();
-      const urls = new Set<string>();
+      // Awaited PR URL -> earliest hold time among the holds waiting on it.
+      const urls = new Map<string, number>();
       let complete = true;
       for (const session of records) {
         if (
@@ -7410,7 +7453,13 @@ export class SessionService {
           await this.pruneTodoHoldWakeState(session, projection);
           for (const item of heldExternalItems(projection)) {
             holdKeys.add(`${session.id}:${item.itemId}:${item.holdEventId}`);
-            for (const target of item.waitFor ?? []) if (target.kind === "pr") urls.add(target.url);
+            for (const target of item.waitFor ?? []) {
+              if (target.kind !== "pr") continue;
+              urls.set(
+                target.url,
+                Math.min(urls.get(target.url) ?? Infinity, Date.parse(item.heldAt)),
+              );
+            }
             await this.processHeldItem(session, item, lookup, nowMs);
           }
         } catch (error) {
@@ -7451,12 +7500,22 @@ export class SessionService {
     return true;
   }
 
-  // Drops in-memory state of holds and PR URLs that no held item references any more.
-  private pruneTodoWaitState(holdKeys: ReadonlySet<string>, urls: ReadonlySet<string>): void {
+  // Drops in-memory state of holds and PR URLs that no held item references any more, and a close
+  // observation once no hold that predates it remains.
+  private pruneTodoWaitState(
+    holdKeys: ReadonlySet<string>,
+    urls: ReadonlyMap<string, number>,
+  ): void {
     for (const map of [this.todoWaitSkipUntil, this.todoWaitPrNotFound, this.todoWaitHoldLogged])
       for (const key of map.keys()) if (!holdKeys.has(key)) map.delete(key);
-    for (const url of this.todoWaitPrChecks.keys())
-      if (!urls.has(url)) this.todoWaitPrChecks.delete(url);
+    for (const [url, check] of this.todoWaitPrChecks) {
+      const earliestHold = urls.get(url);
+      if (earliestHold === undefined) this.todoWaitPrChecks.delete(url);
+      else if (check.closedObservedAt !== undefined && earliestHold >= check.closedObservedAt) {
+        const { closedObservedAt: _closed, ...rest } = check;
+        this.todoWaitPrChecks.set(url, rest);
+      }
+    }
     for (const key of this.todoWaitLogged) {
       if (key.startsWith("pr_lookup:") && !urls.has(key.slice("pr_lookup:".length)))
         this.todoWaitLogged.delete(key);
@@ -7544,7 +7603,8 @@ export class SessionService {
     // A merge is final. A close can be undone: it answers only holds that began before it was
     // observed, every other hold rechecks after the window.
     if (cached?.outcome === "merged") return cached.outcome;
-    if (cached?.outcome === "closed" && Date.parse(item.heldAt) < cached.atMs) return "closed";
+    if (cached?.closedObservedAt !== undefined && Date.parse(item.heldAt) < cached.closedObservedAt)
+      return "closed";
     if (cached && nowMs - cached.atMs < TODO_WAIT_PR_RECHECK_MS) return null;
     const cwd = session.worktreePath;
     if (!cwd || !workspaceExists(cwd)) {
@@ -7552,7 +7612,7 @@ export class SessionService {
       return null;
     }
     const failed = (notFound: boolean, error: unknown): null => {
-      this.todoWaitPrChecks.set(url, { atMs: nowMs, outcome: null });
+      this.recordTodoWaitPrCheck(url, nowMs, null);
       this.todoWaitSkipUntil.set(holdKey, nowMs + TODO_WAIT_RETRY_MS);
       const kind = notFound ? "pr_not_found" : "pr_lookup";
       const firstLog = notFound
@@ -7591,7 +7651,7 @@ export class SessionService {
     this.todoWaitPrNotFound.delete(holdKey);
     this.todoWaitLogged.delete(`pr_lookup:${url}`);
     const outcome = state.state === "OPEN" ? null : state.state === "MERGED" ? "merged" : "closed";
-    this.todoWaitPrChecks.set(url, { atMs: nowMs, outcome });
+    this.recordTodoWaitPrCheck(url, nowMs, outcome);
     return outcome;
   }
 
@@ -7624,11 +7684,16 @@ export class SessionService {
     sessionId: string,
     plan: TodoHoldWakePlan,
     entry: TodoHoldWakeState | undefined,
-    running: boolean,
+    // true: running only; false: parked only; undefined: either (a parked pane restored in place).
+    running: boolean | undefined,
   ): SessionRecord | null {
     const current = readSession(this.config.dataDir, sessionId);
     if (!current) return null;
-    if (running ? current.status !== "running" : current.status === "running") return null;
+    if (
+      running !== undefined &&
+      (running ? current.status !== "running" : current.status === "running")
+    )
+      return null;
     const projection = readTodoIfPresent(this.config.dataDir, current);
     const held = projection
       ? heldExternalItems(projection).find((candidate) => candidate.itemId === plan.item.itemId)
@@ -7677,6 +7742,9 @@ export class SessionService {
     sessionId: string,
     plan: TodoHoldWakePlan,
     entry: TodoHoldWakeState | undefined,
+    // Parked holder only: the stamp taken before its readiness check. A parked record whose pane
+    // was live is not changed by that check; it matches the stamp and activates here, as send() does.
+    activation?: SessionLifecycleStamp,
   ): Promise<"sent" | "stale" | "cold_input" | "needs_input"> {
     const message = todoHoldWakeMessage(plan);
     const todoResumeWake: TodoResumeWakeOrigin = {
@@ -7685,8 +7753,14 @@ export class SessionService {
       kind: "wait",
     };
     return this.withWorkspaceLifecycleLocks(sessionId, async () => {
-      const current = this.claimHeldItem(sessionId, plan, entry, true);
-      if (!current) return "stale" as const;
+      const claimed = this.claimHeldItem(sessionId, plan, entry, activation ? undefined : true);
+      if (!claimed) return "stale" as const;
+      let current = claimed;
+      if (claimed.status !== "running") {
+        if (!activation || !this.lifecycleStampMatches(claimed, activation))
+          return "stale" as const;
+        current = { ...claimed, status: "running" };
+      }
       if (current.queuedMessages?.coldInput) return "cold_input" as const;
       if (!inputRetiresTaskStatus(current, false)) return "needs_input" as const;
       const marked = withTodoHoldWake(current.todoHoldWakes ?? [], plan, nowIso(), "delivered");
@@ -7760,7 +7834,11 @@ export class SessionService {
     nowMs: number,
   ): Promise<void> {
     if (plan.kind !== "wake") return;
-    let claim: { before: TodoHoldWakeState[]; attempted: TodoHoldWakeState[] } | null;
+    let claim: {
+      before: TodoHoldWakeState[];
+      attempted: TodoHoldWakeState[];
+      stamp: SessionLifecycleStamp;
+    } | null;
     try {
       claim = await this.withWorkspaceLifecycleLocks(session.id, async () => {
         const current = this.claimHeldItem(session.id, plan, entry, false);
@@ -7770,7 +7848,7 @@ export class SessionService {
         const before = current.todoHoldWakes ?? [];
         const attempted = withTodoHoldWake(before, plan, nowIso(), "attempt");
         writeSession(this.config.dataDir, { ...current, todoHoldWakes: attempted });
-        return { before, attempted };
+        return { before, attempted, stamp: this.lifecycleStamp(current) };
       });
     } catch (error) {
       const reason = this.todoWaitSkipReason(error);
@@ -7792,8 +7870,13 @@ export class SessionService {
     const attemptedPlan = { ...plan, attempts: plan.attempts + 1 };
     const attemptedEntry = claim.attempted.find((known) => known.itemId === plan.item.itemId);
     try {
-      await this.ensureReadyForQueuedSend(session.id, this.lifecycleStamp(session));
-      const outcome = await this.commitHoldWake(session.id, attemptedPlan, attemptedEntry);
+      await this.ensureReadyForQueuedSend(session.id, claim.stamp);
+      const outcome = await this.commitHoldWake(
+        session.id,
+        attemptedPlan,
+        attemptedEntry,
+        claim.stamp,
+      );
       if (outcome === "sent") {
         this.todoWaitSkipUntil.delete(holdKey);
         this.scheduleDeliveryRunner(session.id);

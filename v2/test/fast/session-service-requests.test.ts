@@ -22,6 +22,7 @@ import {
   readClaudeJsonlStateMock,
   readCursorJsonlStateMock,
   readCurrentBranchMock,
+  listArchivedSessionsMock,
   readArchivedSessionMock,
   readTaskLedgerSourcesMock,
   readInterfaceConsentMock,
@@ -1471,6 +1472,79 @@ describe("SessionService requests", () => {
       await sweep(service);
       expect(queued(sessions, "api-1")).toHaveLength(1);
       expect(queued(sessions, "api-2")).toHaveLength(1);
+    });
+
+    it("keeps a close observation for older holds when a newer hold reads OPEN", async () => {
+      ghMock.mockResolvedValue(prView("OPEN"));
+      const sessions = createSessionStore(runningSession(), runningSession({ id: "api-2" }));
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      await holdFor(service, prWait);
+      vi.setSystemTime(new Date(Date.now() + 1_000));
+      ghMock.mockResolvedValue(prView("CLOSED"));
+      await expect(holdFor(service, prWait, "api-2")).rejects.toMatchObject({
+        code: "invalid_todo_request",
+      });
+      vi.setSystemTime(new Date(Date.now() + 1_000));
+      ghMock.mockResolvedValue(prView("OPEN"));
+      await holdFor(service, prWait, "api-2");
+      await sweep(service, 1_000);
+      expect(queued(sessions, "api-1")).toHaveLength(1);
+      expect(queued(sessions, "api-2")).toHaveLength(0);
+      expect(waitEvents("wait_wake_sent")).toHaveLength(1);
+      await sweep(service);
+      expect(queued(sessions, "api-1")).toHaveLength(1);
+    });
+
+    it("wakes a parked holder whose pane is live exactly once", async () => {
+      const sessions = createSessionStore(
+        runningSession({ status: "stopped", stopReason: "manual_pause" }),
+        runningSession({ id: "api-9" }),
+      );
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      await holdFor(service, sessionWait("api-9"));
+      sessions.set("api-9", runningSession({ id: "api-9", status: "completed" }));
+      // A live pane: readiness leaves the stopped record untouched.
+      const restore = vi
+        .spyOn(internals(service), "ensureReadyForQueuedSend")
+        .mockResolvedValue(undefined);
+      await sweep(service);
+      expect(restore).toHaveBeenCalledTimes(1);
+      expect(queued(sessions)).toHaveLength(1);
+      expect(sessions.get("api-1")?.status).toBe("running");
+      expect(sessions.get("api-1")?.todoHoldWakes?.[0]?.wake).toMatchObject({ delivered: true });
+      expect(waitEvents("wait_wake_sent")).toHaveLength(1);
+      await sweep(service);
+      await sweep(service, 11 * 60_000);
+      expect(queued(sessions)).toHaveLength(1);
+      expect(waitEvents("wait_wake_sent")).toHaveLength(1);
+    });
+
+    it("does not resolve a session wait through an archived intermediate", async () => {
+      const sessions = createSessionStore(runningSession(), runningSession({ id: "api-9" }));
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      await holdFor(service, sessionWait("api-9"));
+      // GC archived the completed intermediate; its successor still runs.
+      sessions.set(
+        "api-9",
+        runningSession({ id: "api-9", status: "stopped", stopReason: "manual_pause" }),
+      );
+      sessions.set("api-11", runningSession({ id: "api-11", handoffSourceId: "api-10" }));
+      listArchivedSessionsMock.mockReturnValue([
+        runningSession({ id: "api-10", status: "completed", handoffSourceId: "api-9" }),
+      ]);
+      await sweep(service);
+      expect(queued(sessions)).toHaveLength(0);
+      expect(waitEvents("wait_wake_sent")).toHaveLength(0);
+      sessions.set(
+        "api-11",
+        runningSession({ id: "api-11", handoffSourceId: "api-10", status: "completed" }),
+      );
+      await sweep(service);
+      expect(queued(sessions)).toHaveLength(1);
+      expect(waitEvents("wait_wake_sent")).toHaveLength(1);
     });
 
     it("drops in-memory wait state when its hold ends", async () => {

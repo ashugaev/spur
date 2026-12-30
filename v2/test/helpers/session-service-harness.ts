@@ -576,6 +576,7 @@ const consentRepositoryMock: Mock = vi.fn();
 const readTelegramBindingsMock: Mock = vi.fn();
 const readTelegramReplyTargetMock: Mock = vi.fn();
 const readArchivedSessionMock: Mock = vi.fn();
+const listArchivedSessionsMock: Mock = vi.fn();
 const listTelegramTopicSessionIdsMock: Mock = vi.fn();
 const readTelegramTopicGcClockMock: Mock = vi.fn();
 const listUnboundManagedTelegramTopicsMock: Mock = vi.fn();
@@ -951,7 +952,9 @@ vi.mock("../../src/metadata.js", async (importOriginal) => {
     listServiceInstances: listServiceInstancesMock,
     listServiceInstancesForSession: listServiceInstancesForSessionMock,
     listSessions: listSessionsMock,
-    listArchivedSessions: actual.listArchivedSessions,
+    // Real listing unless a test installs an implementation.
+    listArchivedSessions: (...args: Parameters<typeof actual.listArchivedSessions>) =>
+      (listArchivedSessionsMock.getMockImplementation() ?? actual.listArchivedSessions)(...args),
     readAvailableBacklogItems: readAvailableBacklogItemsMock,
     readServiceInstance: readServiceInstanceMock,
     readSession: readSessionMock,
@@ -2007,6 +2010,7 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
     });
   readTelegramReplyTargetMock.mockReset().mockReturnValue(null);
   readArchivedSessionMock.mockReset().mockReturnValue(null);
+  listArchivedSessionsMock.mockReset();
   listTelegramTopicSessionIdsMock.mockReset().mockReturnValue(new Set());
   readTelegramTopicGcClockMock.mockReset().mockReturnValue(null);
   listUnboundManagedTelegramTopicsMock.mockReset().mockReturnValue([]);
@@ -2666,6 +2670,7 @@ export {
   readTelegramBindingsMock,
   readTelegramReplyTargetMock,
   readArchivedSessionMock,
+  listArchivedSessionsMock,
   listTelegramTopicSessionIdsMock,
   readTelegramTopicGcClockMock,
   listUnboundManagedTelegramTopicsMock,
