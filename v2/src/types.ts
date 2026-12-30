@@ -1343,6 +1343,7 @@ export interface SessionPipelineState {
 export interface SessionQueuedMessagesState {
   messages: string[];
   awaitingPrompt: boolean;
+  consentHeld?: string[];
   coldInput?: ColdQueuedInput;
   todoResumeWakes?: Array<{ message: string; origin: TodoResumeWakeOrigin }>;
 }
@@ -1564,6 +1565,8 @@ export interface SessionRecord {
   sidecarLaunches?: Record<string, string>;
   pipeline?: SessionPipelineState;
   queuedMessages?: SessionQueuedMessagesState;
+  /** Durable held-send retry stamps. Null prevents replay of unreadable stamps. */
+  heldSendStamps?: Array<{ keyDigest: string; messageDigest: string }> | null;
   /** Internal final-answer fences; null retains malformed metadata fail-closed. */
   finalQuestionAnswers?: FinalQuestionAnswerBinding[] | null;
   /**
@@ -1587,6 +1590,7 @@ export interface SessionRecord {
     typedAt: string;
     ackBaseline?: SubmitAckBaseline;
     todoResumeWake?: TodoResumeWakeOrigin;
+    consentHeld?: true;
   };
   /**
    * Text an unconfirmed send already put back at the queue head once. Its
@@ -1597,7 +1601,12 @@ export interface SessionRecord {
    * A send the agent never acked, after its one re-queue or past the hold
    * ceiling: the hold is released, the text shown with Retry and Dismiss until the user acts.
    */
-  submitFailedMessage?: { message: string; at: string; todoResumeWake?: TodoResumeWakeOrigin };
+  submitFailedMessage?: {
+    message: string;
+    at: string;
+    todoResumeWake?: TodoResumeWakeOrigin;
+    consentHeld?: true;
+  };
   scheduledWake?: SessionScheduledWakeState;
   intervalWake?: SessionIntervalWakeState;
   dailyWake?: SessionDailyWakeState;
@@ -1755,6 +1764,7 @@ export interface SessionSidecarView {
 export interface SessionView extends Omit<
   SessionRecord,
   | "queuedMessages"
+  | "heldSendStamps"
   | "queuedMessageTyped"
   | "submitFailedMessage"
   | "finalQuestionAnswers"
@@ -1786,8 +1796,14 @@ export interface SessionView extends Omit<
   | "authChangePing"
   | "pipeline"
 > {
-  queuedMessageTyped?: Omit<NonNullable<SessionRecord["queuedMessageTyped"]>, "todoResumeWake">;
-  submitFailedMessage?: Omit<NonNullable<SessionRecord["submitFailedMessage"]>, "todoResumeWake">;
+  queuedMessageTyped?: Omit<
+    NonNullable<SessionRecord["queuedMessageTyped"]>,
+    "todoResumeWake" | "consentHeld"
+  >;
+  submitFailedMessage?: Omit<
+    NonNullable<SessionRecord["submitFailedMessage"]>,
+    "todoResumeWake" | "consentHeld"
+  >;
   authChangePing?: Omit<NonNullable<SessionRecord["authChangePing"]>, "clearPending">;
   spawnIntent?: Omit<DurableSpawnIntent, "closeoutTakenFrom" | "telegramRoute">;
   /** The stored pipeline without its retry bookkeeping (`stepNotLanded`). */
@@ -1839,6 +1855,7 @@ export interface SessionView extends Omit<
  */
 export type DashboardOmittedField =
   | "queuedMessages"
+  | "heldSendStamps"
   | "queuedMessageTyped"
   | "submitFailedMessage"
   | "finalQuestionAnswers"
@@ -2072,6 +2089,10 @@ export interface SendMessageRequest {
 export interface ColdPromptReceipt {
   sessionId: string;
   queued: true;
+}
+
+export interface HeldSendReceipt extends ColdPromptReceipt {
+  holdForConsent: string;
 }
 
 export interface TelegramBotIdentity {

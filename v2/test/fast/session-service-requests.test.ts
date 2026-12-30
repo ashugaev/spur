@@ -3769,6 +3769,272 @@ describe("SessionService requests", () => {
       };
     }
 
+    it("admits a held review receipt once and retains its stamp after the consent drain", async () => {
+      const f = await queuedConsentFixture();
+      const message = "Review receipts in /receipts/1779";
+      const request = { message, holdForConsent: "code-1779-1" };
+      const receipt = { sessionId: "api-1", queued: true, holdForConsent: request.holdForConsent };
+      const baseline = { agent: "claude", file: join(TEST_DATA_DIR, "turn.jsonl"), size: 0 };
+      createAgentSubmitAckBindingMock.mockResolvedValue({
+        baseline,
+        scan: vi.fn().mockResolvedValue({ found: true, lastScannedFile: baseline.file }),
+      });
+      try {
+        const { challenge, generation } = await f.declare();
+        const pending = structuredClone(f.current());
+        const originalWrite = writeSessionMock.getMockImplementation();
+        writeSessionMock.mockImplementationOnce((...args) => {
+          originalWrite?.(...args);
+          throw new Error("post-commit observer failed");
+        });
+        expect(
+          await Promise.all([
+            f.service.sendHeldFromRequest("api-1", request),
+            f.service.sendHeldFromRequest("api-1", request),
+          ]),
+        ).toEqual([receipt, receipt]);
+        await expect(
+          f.service.sendHeldFromRequest("api-1", { ...request, message: "other receipt" }),
+        ).rejects.toThrow("Held send key was used for another message");
+        expect(f.current()).toMatchObject({
+          taskStatusRevision: pending.taskStatusRevision,
+          taskStatus: pending.taskStatus,
+          queuedMessages: { messages: [...f.messages, message], consentHeld: [message] },
+          heldSendStamps: [expect.objectContaining({ keyDigest: expect.any(String) })],
+        });
+        await expect(f.service.send("api-1", { message })).rejects.toMatchObject({
+          statusCode: 409,
+        });
+        await expect(f.service.flushQueuedMessage("api-1", message)).rejects.toMatchObject({
+          statusCode: 409,
+        });
+        expect(await f.drain()).toBe(false);
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+        expect(readInterfaceConsentMock()).toMatchObject({
+          challenge,
+          generation,
+          decision: "pending",
+        });
+
+        await f.service.answerRequest("api-1", {
+          kind: "consent_decision",
+          challenge,
+          decision: "approved",
+        });
+        const queued = [
+          ...f.messages,
+          message,
+          "Answer to your interface approval request: approved",
+        ];
+        for (const next of queued) {
+          vi.setSystemTime(Date.now() + 5_000);
+          mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 2_000 });
+          expect(f.current().queuedMessages?.messages[0]).toBe(next);
+          expect(await f.drain()).toBe(true);
+        }
+        expect(await f.service.sendHeldFromRequest("api-1", request)).toEqual(receipt);
+        expect(await f.drain()).toBe(false);
+        expect(f.current().queuedMessages?.consentHeld).toBeUndefined();
+        expect(sendMessageToTmuxMock.mock.calls.map(([, text]) => text)).toEqual(queued);
+      } finally {
+        f.service.dispose();
+      }
+    });
+
+    it("keeps a held receipt when consent retires a same-text ToDo wake", async () => {
+      const f = await queuedConsentFixture();
+      const message = "Review receipt";
+      const unrelated = "Another ToDo wake";
+      const origin = { itemId: "item", eventId: "hold", kind: "wait" } as const;
+      f.store.set("api-1", {
+        ...f.current(),
+        queuedMessages: {
+          messages: [...f.messages, message, unrelated],
+          awaitingPrompt: true,
+          todoResumeWakes: [
+            { message, origin },
+            { message: unrelated, origin: { ...origin, itemId: "other-item" } },
+          ],
+        },
+      });
+      try {
+        const { challenge } = await f.declare();
+        await f.service.sendHeldFromRequest("api-1", { message, holdForConsent: "lane" });
+        expect(f.current().queuedMessages?.todoResumeWakes?.map((entry) => entry.message)).toEqual([
+          unrelated,
+        ]);
+        await f.service.answerRequest("api-1", {
+          kind: "consent_decision",
+          challenge,
+          decision: "approved",
+        });
+        expect(f.current().queuedMessages).toMatchObject({
+          messages: [...f.messages, message, "Answer to your interface approval request: approved"],
+          consentHeld: [message],
+        });
+      } finally {
+        f.service.dispose();
+      }
+    });
+
+    it("serializes held receipt admission with a consent declaration that awaits policy", async () => {
+      const f = await queuedConsentFixture();
+      const checkingPolicy = Promise.withResolvers<void>();
+      const allowPolicy = Promise.withResolvers<{ repositories: string[] }>();
+      consentPolicyMock.mockImplementationOnce(() => {
+        checkingPolicy.resolve();
+        return allowPolicy.promise;
+      });
+      const message = "Concurrent review receipt";
+      try {
+        const declaration = f.declare();
+        await checkingPolicy.promise;
+        const send = f.service.sendHeldFromRequest("api-1", {
+          message,
+          holdForConsent: "concurrent-lane",
+        });
+        allowPolicy.resolve({ repositories: ["owner/repo"] });
+        const [consent, receipt] = await Promise.all([declaration, send]);
+        expect(receipt.queued).toBe(true);
+        expect(f.current()).toMatchObject({
+          taskStatus: { consentChallenge: consent.challenge },
+          queuedMessages: { messages: [...f.messages, message], consentHeld: [message] },
+          heldSendStamps: [expect.objectContaining({ keyDigest: expect.any(String) })],
+        });
+      } finally {
+        f.service.dispose();
+      }
+    });
+
+    it("blocks a held flush when consent arrives during pane preparation", async () => {
+      const f = await queuedConsentFixture();
+      const message = "Review receipt";
+      try {
+        await f.service.sendHeldFromRequest("api-1", { message, holdForConsent: "lane" });
+        createAgentSubmitAckBindingMock.mockImplementationOnce(async () => {
+          await f.declare();
+          return null;
+        });
+        await expect(f.service.flushQueuedMessage("api-1", message)).rejects.toMatchObject({
+          statusCode: 409,
+        });
+        expect(f.current().queuedMessages?.consentHeld).toEqual([message]);
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+        expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+      } finally {
+        f.service.dispose();
+      }
+    });
+
+    it("scans a flushed receipt for acknowledgement without resending Enter during consent", async () => {
+      const f = await queuedConsentFixture();
+      mockTimerPromisesSleepWithFakeTimers();
+      const message = "Review receipt";
+      const baseline = { agent: "claude", file: join(TEST_DATA_DIR, "turn.jsonl"), size: 0 };
+      const scan = vi.fn().mockResolvedValue({ found: false, lastScannedFile: baseline.file });
+      const resend = vi
+        .spyOn(
+          f.service as unknown as { earlySubmitResendAllowed(): Promise<boolean> },
+          "earlySubmitResendAllowed",
+        )
+        .mockResolvedValue(true);
+      try {
+        await f.service.sendHeldFromRequest("api-1", { message, holdForConsent: "lane" });
+        scan.mockImplementationOnce(async () => {
+          await f.declare(f.current().taskStatusRevision);
+          return { found: false, lastScannedFile: baseline.file };
+        });
+        createAgentSubmitAckBindingMock.mockResolvedValue({ baseline, scan });
+        await f.service.flushQueuedMessage("api-1", message);
+        expect(resend).toHaveBeenCalled();
+        expect(f.current().queuedMessageTyped).toMatchObject({ message, consentHeld: true });
+        expect(readInterfaceConsentMock()).toMatchObject({ decision: "pending" });
+        expect(sendMessageToTmuxMock).toHaveBeenCalledOnce();
+        expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+      } finally {
+        f.service.dispose();
+      }
+    });
+
+    it("retains consent hold provenance when an unconfirmed delivery is put back in the queue", async () => {
+      const f = await queuedConsentFixture();
+      const message = "Retry review receipt";
+      const internals = f.service as unknown as {
+        requeueUnconfirmedSubmit(session: SessionRecord, message: string): SessionRecord;
+      };
+      try {
+        const consent = await f.declare();
+        const typedAt = new Date().toISOString();
+        const unconfirmed: SessionRecord = {
+          ...f.current(),
+          queuedMessageTyped: { message, typedAt, consentHeld: true },
+          submitUnconfirmedAt: typedAt,
+        };
+        f.store.set("api-1", unconfirmed);
+        internals.requeueUnconfirmedSubmit(unconfirmed, message);
+        expect(f.current().queuedMessages?.consentHeld).toEqual([message]);
+        await expect(f.service.flushQueuedMessage("api-1", message)).rejects.toMatchObject({
+          statusCode: 409,
+        });
+        expect(readInterfaceConsentMock()).toEqual(consent);
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      } finally {
+        f.service.dispose();
+      }
+    });
+
+    it("holds a subscription once while its owner is awaiting consent", async () => {
+      const f = await queuedConsentFixture();
+      const lane = runningSession({ id: "review-lane" });
+      f.store.set(lane.id, lane);
+      const dispatch = f.service as unknown as {
+        dispatchStateSubscriptions(
+          target: SessionRecord,
+          transition: {
+            at: string;
+            fromState: "working";
+            toState: "completed";
+            source: "task_status";
+          },
+          declaration: string,
+        ): Promise<void>;
+      };
+      try {
+        await f.declare();
+        const pending = structuredClone(f.current());
+        const subscription = f.service.subscribeToSessionStates("api-1", {
+          targetSessionId: lane.id,
+          states: ["completed"],
+          message: "Load the completed lane receipt",
+        });
+        const transition = {
+          at: new Date().toISOString(),
+          fromState: "working",
+          toState: "completed",
+          source: "task_status",
+        } as const;
+        await dispatch.dispatchStateSubscriptions(lane, transition, "lane-verdict");
+        await dispatch.dispatchStateSubscriptions(lane, transition, "lane-verdict");
+        expect(subscription.record.targetSessionId).toBe(lane.id);
+        const queued = f.current().queuedMessages;
+        expect(queued?.messages).toEqual([
+          ...f.messages,
+          expect.stringContaining("Load the completed lane receipt"),
+        ]);
+        expect(queued?.consentHeld).toEqual(queued?.messages.slice(-1));
+        expect(f.current().stateSubscriptions?.[0]?.lastDeliveredDeclaration).toBe("lane-verdict");
+        expect(f.current().taskStatus).toEqual(pending.taskStatus);
+        expect(f.current().taskStatusRevision).toBe(pending.taskStatusRevision);
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+        expect(logSpurEventMock).not.toHaveBeenCalledWith(
+          expect.anything(),
+          expect.objectContaining({ event: "session.subscription.delivery_failed" }),
+        );
+      } finally {
+        f.service.dispose();
+      }
+    });
+
     it.each([
       "before the attempt",
       "during settle",
