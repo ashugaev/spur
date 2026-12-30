@@ -105,7 +105,10 @@ async function setup() {
       ).map((row) => `${row.binding_key}=${row.task_id}`),
     );
   const worktreeRows = () => bindings().filter((row) => row.startsWith("worktree:"));
-  const spawn = (overrides: Partial<SpawnSessionRequest> = {}, delivery = "foreground" as const) =>
+  const spawn = (
+    overrides: Partial<SpawnSessionRequest> = {},
+    delivery: "foreground" | "background" = "foreground",
+  ) =>
     service.spawnFromRequest({ project: "api", prompt: "go", taskId, ...overrides }, delivery);
   const setTaskStatus = (status: string) =>
     runTaskTransaction(taskStore, TEST_DATA_DIR, (tx) =>
