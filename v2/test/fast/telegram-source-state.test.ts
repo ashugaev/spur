@@ -1339,9 +1339,9 @@ describe("telegram create classification", () => {
   });
 
   it("telegramErrorDetail names code and status and redacts token", async () => {
-    expect(
-      telegramErrorDetail(fetchFailure(sysError("ECONNREFUSED", "connect")), "tok-123"),
-    ).toBe("fetch failed (cause ECONNREFUSED)");
+    expect(telegramErrorDetail(fetchFailure(sysError("ECONNREFUSED", "connect")), "tok-123")).toBe(
+      "fetch failed (cause ECONNREFUSED)",
+    );
     expect(telegramErrorDetail(new Error("bad tok-123 url"), "tok-123")).toBe(
       "bad <telegram-token> url",
     );

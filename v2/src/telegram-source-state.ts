@@ -123,7 +123,11 @@ const CONNECT_SYSCALL_CODES: ReadonlySet<string> = new Set([
   "EHOSTUNREACH",
   "ENETUNREACH",
 ]);
-const RESOLVE_SYSCALL_CODES: ReadonlySet<string> = new Set(["ENOTFOUND", "EAI_AGAIN", "EAI_NONAME"]);
+const RESOLVE_SYSCALL_CODES: ReadonlySet<string> = new Set([
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EAI_NONAME",
+]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
@@ -133,9 +137,7 @@ function provenPreSendCause(cause: unknown): boolean {
   if (!isRecord(cause)) return false;
   const { code, syscall } = cause;
   return (
-    (typeof code === "string" &&
-      syscall === "connect" &&
-      CONNECT_SYSCALL_CODES.has(code)) ||
+    (typeof code === "string" && syscall === "connect" && CONNECT_SYSCALL_CODES.has(code)) ||
     (typeof code === "string" && syscall === "getaddrinfo" && RESOLVE_SYSCALL_CODES.has(code))
   );
 }
