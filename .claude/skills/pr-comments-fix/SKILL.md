@@ -27,7 +27,7 @@ WORKFLOW
        Already fixed              skip, note it
        Valid, PR already merged   never fix here; file an issue per the `github` skill, reply with its link
 
-  3  Apply fixes. Minimal change, verify no regressions.
+  3  Apply fixes. Minimal change, verify no regressions. After pushing, request re-review per github SKILL.md AFTER PUSH.
 
   4  Re-read thread and current head. Verify disposition against code and latest objections.
      Use the inspected latest_comment ID:SHA256 from fetch-comments as LAST_VERSION. It binds the entire visible thread.

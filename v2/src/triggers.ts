@@ -3,10 +3,12 @@ import { autoPingRouteFingerprint, type AutoPingService } from "./auto-ping.js";
 import { writeStderr } from "./io.js";
 import { allowsPrAlertBatch, isOwnerGatedBatch, isPrAlertEvent } from "./pr-alert-owner.js";
 import { isLaneVerdictKey } from "./review-providers/github.js";
+import { resolveWorkspaceState } from "./workspace-store.js";
 import { renderSpawnPrompt } from "./prompt-template.js";
 import { logSpurEvent, logUserInputEvent, type SpurLogEntry } from "./event-log.js";
 import {
   createSendBatchParser,
+  isGitHubEventData,
   restoreSendBatch,
   type SendBatch,
   type SendBatchItem,
@@ -1054,7 +1056,10 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         return { outcome: { status: "suppressed" } as DeliveryOutcome };
       }
       batch.admissionCapRetryAt = undefined;
-      batch.batch.prune(deps.config.dataDir);
+      batch.batch.prune(
+        deps.config.dataDir,
+        resolveWorkspaceState(deps.config.dataDir, session).pr,
+      );
       const snapshotPruned = batch.batch.isEmpty();
       let livePruned = false;
       batch.revision = persisted.revision ?? 0;
@@ -1333,11 +1338,19 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       const ownerGated = isOwnerGatedBatch(batch.eventName, submission.serialize());
       const laneVerdictBatch = ownerGated && !isPrAlertEvent(batch.eventName);
       const recipient = () => readSession(deps.config.dataDir, submission.sessionId) ?? session;
+      // A label wake is bound to the PR it was queued on: recheck the session's binding at submission.
+      const labelWake = submission.holdsLabelWake?.() === true;
+      const guarded = ownerGated || labelWake;
       const allowDelivery = () => {
         const current = recipient();
         const allowed =
           isSendTriggerAllowed(current, batch.triggerId) &&
-          allowsPrAlertBatch(deps.config.dataDir, current, submission.serialize());
+          (!ownerGated ||
+            allowsPrAlertBatch(deps.config.dataDir, current, submission.serialize())) &&
+          (!labelWake ||
+            submission.matchesPrBinding?.(
+              resolveWorkspaceState(deps.config.dataDir, current).pr,
+            ) === true);
         if (!allowed) denied = true;
         return allowed;
       };
@@ -1348,7 +1361,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         ...(batch.batch.interactive && dismissesNativePrompt(session)
           ? { dismissNativePrompt: true as const }
           : {}),
-        ...(ownerGated
+        ...(guarded
           ? {
               allowDelivery,
               observeDelivery: (stage: "input-started" | "accepted") => {
@@ -1363,9 +1376,9 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
             try {
               await delivery;
             } catch (error) {
-              if (!ownerGated || !denied) throw error;
+              if (!guarded || !denied) throw error;
             }
-            if (ownerGated && !accepted && (!allowDelivery() || denied)) {
+            if (guarded && !accepted && (!allowDelivery() || denied)) {
               return await autoPing.withRouteLock(batch.routeFingerprint, async () => {
                 const latest = readPendingSendBatch(deps.config.dataDir, batch.workId);
                 if (latest?.claim?.claimId !== claimId) return { status: "suppressed" };
@@ -2157,7 +2170,19 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       const trigger = project?.triggers[record.triggerId];
       const sendTrigger =
         trigger && isSendTrigger(trigger) && trigger.source === record.sourceId ? trigger : null;
-      const batch = sendTrigger ? restoreSendBatch(record.batch) : null;
+      const stored = sendTrigger ? restoreSendBatch(record.batch) : null;
+      // The current trigger's label filter applies to queued items too: a config narrowed
+      // since they were queued must not deliver an excluded label.
+      const batch =
+        sendTrigger && stored ? restoreSendBatch(record.batch, sendTrigger.labels) : null;
+      if (sendTrigger && stored && !batch) {
+        deletePendingSendBatch(deps.config.dataDir, record.queueKey);
+        continue;
+      }
+      const narrowed =
+        batch !== null &&
+        stored !== null &&
+        batch.retryItems().length !== stored.retryItems().length;
 
       if (!sendTrigger || !batch) {
         const reason = sendTrigger ? "invalid_payload" : "trigger_missing_or_changed";
@@ -2209,10 +2234,13 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         autoPing?: unknown;
       };
       const needsMigration =
-        record.workId === undefined || record.revision === undefined || "autoPing" in record;
+        record.workId === undefined ||
+        record.revision === undefined ||
+        "autoPing" in record ||
+        narrowed;
       const workId = record.workId ?? randomUUID();
       const revision =
-        record.workId === undefined || record.revision === undefined
+        record.workId === undefined || record.revision === undefined || narrowed
           ? (record.revision ?? 0) + 1
           : record.revision;
       if (needsMigration) {
@@ -2284,6 +2312,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         projectId,
         trigger.source,
         "send" in trigger ? trigger.send.prompt : undefined,
+        "send" in trigger ? trigger.labels : undefined,
       );
       const unsubscribe = deps.bus.subscribe((event) => {
         if (stopped) return;
@@ -2296,6 +2325,8 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
           // formatting, and stale pruning live beside the source payload.
           const sendBatch = parseSendBatch(event.data);
           if (!sendBatch) {
+            // Compatible payload, no listed label: filtered out, not malformed.
+            if (trigger.labels !== undefined && isGitHubEventData(event.data)) return;
             logTriggerEvent(deps.config.dataDir, "trigger.send.ignored", {
               level: "warn",
               projectId,
