@@ -167,9 +167,12 @@ it("migrates legacy Telegram reply history without deleting a colliding binding 
   expect(listUnboundManagedTelegramTopics(dataDir)).toEqual([
     { projectId: "api", sourceId: "tg", sessionId: "api-1", chatId: -123, messageThreadId: 22 },
   ]);
-  writeTelegramReplyTarget(dataDir, { ...target, topicName: "Updated" });
+  writeTelegramReplyTarget(dataDir, { ...target, topicName: "Updated", pendingTopicName: "Next" });
   expect(existsSync(path)).toBe(false);
-  expect(readTelegramReplyTarget(dataDir, target.sessionId)?.topicName).toBe("Updated");
+  expect(readTelegramReplyTarget(dataDir, target.sessionId)).toMatchObject({
+    topicName: "Updated",
+    pendingTopicName: "Next",
+  });
   writeFileSync(path, JSON.stringify(target));
   deleteTelegramReplyTarget(dataDir, target.sessionId);
   expect(readTelegramReplyTarget(dataDir, target.sessionId)).toBeNull();
@@ -2340,6 +2343,31 @@ describe("session workspaceId normalization", () => {
     expect(readSession(dataDir, "api-3")?.snapshotNudge).toBeUndefined();
   });
 
+  it("round-trips Waiting automation and drops invalid counters and timestamps", async () => {
+    const dataDir = await newDataDir();
+    const taskReminder = {
+      revision: 2,
+      attempts: 3,
+      attemptedAt: "2026-11-01T00:00:00.000Z",
+      clarified: true,
+      escalated: true,
+    } as const;
+    const record = { ...legacyBase, id: "api-2", tmuxSession: "api-2", taskReminder };
+    writeSession(dataDir, record);
+    expect(readSession(dataDir, record.id)?.taskReminder).toEqual(taskReminder);
+    for (const malformed of [
+      { ...taskReminder, revision: -1 },
+      { ...taskReminder, revision: Number.MAX_SAFE_INTEGER + 1 },
+      { ...taskReminder, attempts: 0 },
+      { ...taskReminder, attempts: 4 },
+      { ...taskReminder, attempts: 1.5 },
+      { ...taskReminder, attemptedAt: "not a date" },
+    ]) {
+      writeSession(dataDir, { ...record, taskReminder: malformed });
+      expect(readSession(dataDir, record.id)?.taskReminder).toBeUndefined();
+    }
+  });
+
   it("round-trips authChangePing and drops malformed claims", async () => {
     const dataDir = await newDataDir();
     const claim = { key: "2:backup", attempts: 2, pinged: false };
@@ -3574,6 +3602,49 @@ describe("session metadata PR migration", () => {
     const { queuedMessageTyped: _cleared, ...acked } = first;
     writeSession(dataDir, acked);
     expect(readSession(dataDir, "api-1")?.queuedMessageTyped).toBeUndefined();
+  });
+
+  it("persists ToDo wake origin throughout the queued, typed and failed records", async () => {
+    const dataDir = await newDataDir();
+    const message = "Continue after Resume";
+    const origin = { itemId: "work", eventId: "release" };
+    const at = "2026-03-18T10:00:30.000Z";
+    const queued: SessionRecord = {
+      id: "api-1",
+      project: "api",
+      agent: "codex",
+      prompt: "ship it",
+      branch: "api-1",
+      worktree: true,
+      worktreePath: "/tmp/spur-worktrees/api/api-1",
+      tmuxSession: "api-1",
+      launchCommand: "codex",
+      status: "running",
+      createdAt: at,
+      updatedAt: at,
+      queuedMessages: {
+        messages: [message],
+        awaitingPrompt: true,
+        todoResumeWakes: [
+          { message, origin },
+          { message: "Removed wake", origin },
+        ],
+      },
+    };
+    writeSession(dataDir, queued);
+    const stored = readSession(dataDir, queued.id);
+    expect(stored?.queuedMessages?.todoResumeWakes).toEqual([{ message, origin }]);
+    if (!stored) throw new Error("Missing persisted fixture");
+    const { queuedMessages: _queue, ...base } = stored;
+
+    const typed = { message, typedAt: at, todoResumeWake: origin };
+    writeSession(dataDir, { ...base, queuedMessageTyped: typed, submitUnconfirmedAt: at });
+    expect(readSession(dataDir, queued.id)?.queuedMessageTyped).toEqual(typed);
+
+    const failed = { message, at, todoResumeWake: origin };
+    writeSession(dataDir, { ...base, submitFailedMessage: failed });
+    expect(readSession(dataDir, queued.id)?.submitFailedMessage).toEqual(failed);
+    expect(listSessions(dataDir)[0]?.submitFailedMessage).toEqual(failed);
   });
 
   it.each([undefined, "expanded-command"] as const)(

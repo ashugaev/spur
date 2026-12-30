@@ -48,6 +48,13 @@ export function parseTaskStatusRequest(value: unknown): TaskStatusRequest {
   const request = parseRequestDeclaration(value, (message) => {
     throw new TaskStatusError(message, 400, "invalid_task_status");
   });
+  if (value.state === "needs_input" && !request) {
+    throw new TaskStatusError(
+      "needs_input requires a question. Pass --question (API: questions) with the blocker and the specific human input needed.",
+      400,
+      "invalid_task_status",
+    );
+  }
   return {
     state: value.state,
     revision: value.revision,
@@ -152,6 +159,7 @@ export function normalizeTaskStatus(value: unknown): TaskStatusDeclaration | und
     value.consentChallenge
       ? value.consentChallenge
       : undefined;
+  if (value.state === "needs_input" && !request && !consentChallenge) return undefined;
   return {
     state: value.state,
     revision: value.revision,

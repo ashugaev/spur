@@ -101,6 +101,8 @@ export const SNAPSHOT_REMINDER_PREFIXES: readonly string[] = [
   "Spur ToDo still has open work:",
   "Spur ToDo needs human input:",
   "Spur ToDo is empty.",
+  "Spur ToDo is resolved.",
+  "Spur ToDo is waiting on external work:",
   "Spur snapshot is stale:",
   DEFAULT_WAKE_MESSAGE,
   RATE_LIMIT_REACTIVATION_PROMPT,

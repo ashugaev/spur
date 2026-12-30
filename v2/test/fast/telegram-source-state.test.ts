@@ -1206,6 +1206,26 @@ describe("editTelegramTopic", () => {
     ).resolves.toBe(false);
   });
 
+  it("does not hold a lifecycle operation for a long edit rate-limit window", async () => {
+    const fetchMock = vi.mocked(fetch);
+    fetchMock.mockImplementation(
+      async () =>
+        new Response(JSON.stringify({ ok: false, parameters: { retry_after: 60 } }), {
+          status: 429,
+        }),
+    );
+    vi.useFakeTimers();
+    try {
+      const edit = editTelegramTopic({ token: "token-123" }, -1001, 22, "New title");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(0);
+      await expect(edit).resolves.toBe(false);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("counts an already-applied name as success", async () => {
     const fetchMock = vi.mocked(fetch);
     fetchMock.mockResolvedValueOnce(

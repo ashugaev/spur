@@ -113,6 +113,15 @@ describe("PR alert authority", () => {
 });
 
 describe("readWorkspaceState", () => {
+  it.each([{}, { telegramTopicTitle: null }, { telegramTopicTitle: "Explicit title" }])(
+    "round-trips Telegram topic title state %o",
+    async (state) => {
+      const dataDir = await newDataDir();
+      writeWorkspaceState(dataDir, "api-1", state);
+      expect(readWorkspaceState(dataDir, "api-1")).toStrictEqual(state);
+    },
+  );
+
   it("returns null when no file exists", async () => {
     const dataDir = await newDataDir();
     expect(readWorkspaceState(dataDir, "api-1")).toBeNull();

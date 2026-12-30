@@ -826,7 +826,10 @@ function recordTelegramReplyTarget(
 ): void {
   const previous = readTelegramReplyTarget(deps.dataDir, target.sessionId);
   const sameTarget =
-    previous !== null && isSameTelegramTarget(previous, target.chatId, target.messageThreadId);
+    previous !== null &&
+    previous.projectId === deps.projectId &&
+    previous.sourceId === deps.sourceId &&
+    isSameTelegramTarget(previous, target.chatId, target.messageThreadId);
   const carriedStatus = sameTarget ? previous.statusMessageId : undefined;
   const lastInboundAt = new Date().toISOString();
   const keepsNewStatus =
@@ -841,6 +844,9 @@ function recordTelegramReplyTarget(
     ...(target.messageThreadId !== undefined ? { messageThreadId: target.messageThreadId } : {}),
     ...(statusMessageId !== undefined ? { statusMessageId } : {}),
     ...(sameTarget && previous.topicName !== undefined ? { topicName: previous.topicName } : {}),
+    ...(sameTarget && previous.pendingTopicName !== undefined
+      ? { pendingTopicName: previous.pendingTopicName }
+      : {}),
     ...(sameTarget && previous.lastPostedQuestion !== undefined
       ? { lastPostedQuestion: previous.lastPostedQuestion }
       : {}),

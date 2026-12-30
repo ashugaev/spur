@@ -20,6 +20,8 @@ import type {
 // session record they always lived on.
 export interface WorkspaceState {
   slots?: SessionSlots;
+  /** Last explicit title change for Telegram. Null records a clear. */
+  telegramTopicTitle?: string | null;
   pr?: SessionPrBinding;
   prAlertOwner?: PrAlertOwner;
 }
@@ -138,6 +140,7 @@ function readWorkspaceStateFile(path: string): WorkspaceState | null {
   if (document.state !== "valid") return null;
   const parsed = document.value;
   let slots = parseSlots(parsed["slots"]);
+  const telegramTopicTitle = parsed["telegramTopicTitle"];
   const pr = parsePrBinding(parsed["pr"]);
   const prAlertOwner = parsePrAlertOwner(parsed["prAlertOwner"]);
   // Read-path upgrade for records written before `ac484aa0f` (the standalone
@@ -153,6 +156,9 @@ function readWorkspaceStateFile(path: string): WorkspaceState | null {
   }
   return {
     ...(slots ? { slots } : {}),
+    ...(typeof telegramTopicTitle === "string" || telegramTopicTitle === null
+      ? { telegramTopicTitle }
+      : {}),
     ...(pr ? { pr } : {}),
     ...(prAlertOwner ? { prAlertOwner } : {}),
   };
@@ -181,6 +187,9 @@ export function writeWorkspaceState(
   const tmpPath = `${path}.tmp.${process.pid}.${Date.now()}`;
   const payload: WorkspaceState = {
     ...(state.slots ? { slots: state.slots } : {}),
+    ...(state.telegramTopicTitle !== undefined
+      ? { telegramTopicTitle: state.telegramTopicTitle }
+      : {}),
     ...(state.pr ? { pr: state.pr } : {}),
     ...(state.prAlertOwner ? { prAlertOwner: state.prAlertOwner } : {}),
   };
