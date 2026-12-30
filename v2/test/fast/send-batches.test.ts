@@ -6,7 +6,7 @@ import {
   createSendBatchParser,
   restoreSendBatch,
 } from "../../src/send-batches.js";
-import type { GitHubSignal, ReviewSnapshot } from "../../src/types.js";
+import type { GitHubPrLabelKind, GitHubSignal, ReviewSnapshot } from "../../src/types.js";
 import type * as ghModule from "../../src/gh.js";
 const { ghMock } = vi.hoisted(() => ({ ghMock: vi.fn() }));
 vi.mock("../../src/gh.js", async (importOriginal) => ({
@@ -503,7 +503,7 @@ describe("GitHub batch", () => {
   });
 
   describe("label events", () => {
-    const labelSignal = (id: string, label: string, kind = "label_added") => ({
+    const labelSignal = (id: string, label: string, kind: GitHubPrLabelKind = "label_added") => ({
       key: `${kind}:${id}`,
       kind,
       label,
