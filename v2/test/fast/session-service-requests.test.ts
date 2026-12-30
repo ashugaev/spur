@@ -1388,10 +1388,12 @@ describe("SessionService requests", () => {
       const service = await createService();
       await holdFor(service, sessionWait("api-9"));
       sessions.set("api-9", runningSession({ id: "api-9", status: "completed" }));
-      stubRestore(service, sessions);
+      const restore = stubRestore(service, sessions);
       const consent = vi.spyOn(internals(service), "hasPendingInterfaceConsent");
       consent.mockReturnValue(true);
       await sweep(service);
+      expect(restore).not.toHaveBeenCalled();
+      expect(sessions.get("api-1")?.status).toBe("stopped");
       expect(sessions.get("api-1")?.todoHoldWakes).toBeUndefined();
       expect(waitEvents("wait_wake_failed")).toHaveLength(0);
       expect(waitEvents("wait_wake_skipped")).toHaveLength(1);
@@ -1400,8 +1402,9 @@ describe("SessionService requests", () => {
       await sweep(service, 11 * 60_000);
       await sweep(service, 11 * 60_000);
       expect(queued(sessions)).toHaveLength(1);
+      expect(restore).toHaveBeenCalledTimes(1);
       expect(sessions.get("api-1")?.todoHoldWakes?.[0]?.wake).toMatchObject({
-        attempts: 0,
+        attempts: 1,
         delivered: true,
       });
       expect(waitEvents("wait_wake_failed")).toHaveLength(0);

@@ -107,6 +107,20 @@ describe("follows the handoff chain", () => {
     expect(resolveSessionWait("a", lookup(records))).toEqual({ resolved: false });
   });
 
+  it("a user-killed intermediate with a running successor is not resolved", () => {
+    const records: Rec[] = [
+      { id: "a", status: "stopped", stopReason: "manual_pause" },
+      { id: "b", status: "killed", handoffSourceId: "a" },
+      { id: "c", status: "running", handoffSourceId: "b" },
+    ];
+    expect(resolveSessionWait("a", lookup(records))).toEqual({ resolved: false });
+    records[2] = { id: "c", status: "completed", handoffSourceId: "b" };
+    expect(resolveSessionWait("a", lookup(records))).toEqual({
+      resolved: true,
+      outcome: "completed",
+    });
+  });
+
   it("a completed successor with no successor of its own resolves", () => {
     const records: Rec[] = [
       { id: "a", status: "stopped", stopReason: "manual_pause" },

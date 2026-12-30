@@ -70,7 +70,7 @@ const UNRESOLVED: SessionWaitResolution = { resolved: false };
 /**
  * A session wait resolves when the session ended for good: completed, killed, archived, gone, or
  * stopped by the user. Daemon parks and errors do not. A handoff is followed through its live
- * successors except killed (rolled-back) ones; in-flight operations never resolve.
+ * successors except killed (rolled-back) leaves; in-flight operations never resolve.
  */
 export function resolveSessionWait(
   id: string,
@@ -79,9 +79,11 @@ export function resolveSessionWait(
 ): SessionWaitResolution {
   if (visited.has(id) || lookup.inFlight(id)) return UNRESOLVED;
   visited.add(id);
-  // A rolled-back handoff leaves its successor killed: ignored. A completed successor ran, and
-  // may have handed off further, so its own chain decides.
-  const successors = lookup.successors(id).filter((record) => record.status !== "killed");
+  // A rolled-back handoff leaves a killed successor with no successors of its own: ignored. A
+  // completed or user-killed successor that handed off further is traversed, so its chain decides.
+  const successors = lookup
+    .successors(id)
+    .filter((record) => record.status !== "killed" || lookup.successors(record.id).length > 0);
   if (successors.length > 0) {
     let last: SessionWaitResolution = UNRESOLVED;
     for (const successor of successors) {

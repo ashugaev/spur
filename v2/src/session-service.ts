@@ -7760,14 +7760,24 @@ export class SessionService {
     nowMs: number,
   ): Promise<void> {
     if (plan.kind !== "wake") return;
-    const claim = await this.withWorkspaceLifecycleLocks(session.id, async () => {
-      const current = this.claimHeldItem(session.id, plan, entry, false);
-      if (!current) return null;
-      const before = current.todoHoldWakes ?? [];
-      const attempted = withTodoHoldWake(before, plan, nowIso(), "attempt");
-      writeSession(this.config.dataDir, { ...current, todoHoldWakes: attempted });
-      return { before, attempted };
-    });
+    let claim: { before: TodoHoldWakeState[]; attempted: TodoHoldWakeState[] } | null;
+    try {
+      claim = await this.withWorkspaceLifecycleLocks(session.id, async () => {
+        const current = this.claimHeldItem(session.id, plan, entry, false);
+        if (!current) return null;
+        // Before the restore: a consent-pending holder must not be resurrected without a message.
+        this.assertQueueConsent(current);
+        const before = current.todoHoldWakes ?? [];
+        const attempted = withTodoHoldWake(before, plan, nowIso(), "attempt");
+        writeSession(this.config.dataDir, { ...current, todoHoldWakes: attempted });
+        return { before, attempted };
+      });
+    } catch (error) {
+      const reason = this.todoWaitSkipReason(error);
+      if (!reason) throw error;
+      this.skipTodoWait(session, plan.item, holdKey, reason, nowMs);
+      return;
+    }
     if (!claim) return;
     const rollback = () =>
       this.withWorkspaceLifecycleLocks(session.id, async () => {
