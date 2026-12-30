@@ -23,6 +23,7 @@ import {
   type TodoItemProjection,
   type TodoMutationRequest,
   type TodoProjection,
+  type TodoWaitTarget,
 } from "./types.js";
 
 export class TodoLedgerCorruptError extends Error {
@@ -156,6 +157,24 @@ function actorValid(actor: unknown): actor is TodoActor {
   );
 }
 
+/** Structural check: 1-2 targets of distinct kinds, each with only its own nonblank field. */
+export function todoWaitTargetsValid(value: unknown): value is TodoWaitTarget[] {
+  if (!Array.isArray(value) || value.length < 1 || value.length > 2) return false;
+  const kinds = new Set<string>();
+  for (const entry of value as unknown[]) {
+    if (!entry || typeof entry !== "object") return false;
+    const target = entry as Record<string, unknown>;
+    const keys = Object.keys(target);
+    const valid =
+      keys.length === 2 &&
+      ((target.kind === "pr" && nonblank(target.url)) ||
+        (target.kind === "session" && nonblank(target.sessionId)));
+    if (!valid) return false;
+    kinds.add(target.kind as string);
+  }
+  return kinds.size === value.length;
+}
+
 function handoffRefValid(ref: unknown): boolean {
   if (ref === undefined) return true;
   if (!ref || typeof ref !== "object") return false;
@@ -211,6 +230,12 @@ function parseEvent(
       !(blocker.kind === "human" && nonblank(blocker.requiredAction))
     ) {
       fail("Hold blocker is invalid");
+    }
+    if (
+      blocker.waitFor !== undefined &&
+      (blocker.kind !== "external" || !todoWaitTargetsValid(blocker.waitFor))
+    ) {
+      fail("Hold wait targets are invalid");
     }
   } else if (event.type === "item_resumed") {
     if (!nonblank(event.itemId)) fail("Resume item id is invalid");
@@ -570,7 +595,7 @@ export function mutateTodo(
       const blocker: TodoBlocker =
         request.blocker === "human"
           ? { kind: "human", requiredAction: request.requiredHumanAction?.trim() ?? "" }
-          : { kind: "external" };
+          : { kind: "external", ...(request.waitFor ? { waitFor: request.waitFor } : {}) };
       event = {
         ...base,
         type: "item_held",
