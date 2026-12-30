@@ -108,8 +108,7 @@ async function setup() {
   const spawn = (
     overrides: Partial<SpawnSessionRequest> = {},
     delivery: "foreground" | "background" = "foreground",
-  ) =>
-    service.spawnFromRequest({ project: "api", prompt: "go", taskId, ...overrides }, delivery);
+  ) => service.spawnFromRequest({ project: "api", prompt: "go", taskId, ...overrides }, delivery);
   const setTaskStatus = (status: string) =>
     runTaskTransaction(taskStore, TEST_DATA_DIR, (tx) =>
       tx.db.prepare("UPDATE tasks SET status = ? WHERE id = ?").run(status, taskId),
@@ -178,6 +177,42 @@ describe("explicit task spawn owns one worktree", () => {
     expect(sessions.get(next.id)?.worktreePath).toBe(homePath);
     expect(sessions.get(next.id)?.closeoutOwner).toBe(true);
     expect(worktreeRows()).toEqual([`worktree:api-1=${taskId}`]);
+    service.dispose();
+  });
+
+  it("joins an archived home on the branch a retained joiner renamed it to", async () => {
+    const { sessions, service, spawn } = await setup();
+    await spawn();
+    await spawn({ restrictWrites: true });
+    const archived = sessions.get("api-1") as SessionRecord;
+    sessions.delete("api-1");
+    readArchivedSessionMock.mockImplementation((_dir: string, id: string) =>
+      id === "api-1" ? archived : null,
+    );
+    sessions.set("api-2", {
+      ...(sessions.get("api-2") as SessionRecord),
+      branch: "feature/renamed",
+    });
+
+    const next = await spawn({ restrictWrites: true });
+    expect(sessions.get(next.id)?.branch).toBe("feature/renamed");
+    await expect(spawn({ restrictWrites: true, branch: archived.branch })).rejects.toThrow(
+      "taskId: branch conflicts with task worktree (feature/renamed)",
+    );
+    service.dispose();
+  });
+
+  it("refuses with task_worktree_conflict when the home checkout vanishes before the bind", async () => {
+    const { sessions, service, worktreeRows, spawn } = await setup();
+    await spawn();
+    const homePath = sessions.get("api-1")?.worktreePath ?? "";
+    reserveNextSessionIdMock.mockImplementationOnce(async () => {
+      rmSync(homePath, { recursive: true });
+      return "api-2";
+    });
+    await expect(spawn({ restrictWrites: true })).rejects.toEqual(conflictError());
+    expect(sessions.has("api-2")).toBe(false);
+    expect(worktreeRows()).toHaveLength(1);
     service.dispose();
   });
 
@@ -581,7 +616,7 @@ describe("legacy sessions with a corrupt task store", () => {
 });
 
 describe("legacy paths with a corrupt task store", () => {
-  it("removes the worktree on completion as before and logs once", async () => {
+  it("keeps the worktree on completion and logs once", async () => {
     const { sessions, service } = await setup();
     const path = join(worktreeRoot, "legacy");
     mkdirSync(path);
@@ -590,7 +625,7 @@ describe("legacy paths with a corrupt task store", () => {
     writeFileSync(join(TEST_DATA_DIR, "tasks.sqlite"), "not a database".repeat(400));
     tmuxSessionExistsMock.mockResolvedValue(false);
     await service.complete("api-1");
-    expect(removeWorktreeMock).toHaveBeenCalledTimes(1);
+    expect(removeWorktreeMock).not.toHaveBeenCalled();
     expect(
       logSpurEventMock.mock.calls.filter(
         ([, entry]) => entry.event === "session.task.hold_check_failed",

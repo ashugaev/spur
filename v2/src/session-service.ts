@@ -20061,6 +20061,28 @@ export class SessionService {
     };
   }
 
+  /**
+   * The home's record with its current branch. An archived home keeps the branch it had at
+   * archival; a retained joiner on the same checkout may have renamed it since, so the live
+   * peer's branch wins.
+   */
+  private readTaskHome(homeId: string): SessionRecord | null {
+    const home = readTaskHomeRecord(this.config.dataDir, homeId);
+    if (!home?.archived) return home?.record ?? null;
+    const path = home.record.worktreePath.trim();
+    const peer = listSessions(this.config.dataDir).find(
+      (candidate) =>
+        candidate.project === home.record.project &&
+        candidate.worktree &&
+        candidate.worktreePath.trim() === path,
+    );
+    if (!peer) return home.record;
+    const current: SessionRecord = { ...home.record, branch: peer.branch };
+    if (peer.branchSource) current.branchSource = peer.branchSource;
+    else delete current.branchSource;
+    return current;
+  }
+
   private taskHomeInFlight(homeId: string): boolean {
     return (
       readSession(this.config.dataDir, homeId)?.status === "spawning" ||
@@ -20111,7 +20133,7 @@ export class SessionService {
       record.worktreePath.trim() !== "" &&
       workspaceExists(record.worktreePath.trim());
     if (homeId !== null) {
-      const record = readTaskHomeRecord(this.config.dataDir, homeId)?.record ?? null;
+      const record = this.readTaskHome(homeId);
       if (usable(record)) return join(homeId, record, homeId);
       if (worktree && this.taskHomeInFlight(homeId)) {
         throw new TaskError({
@@ -20418,10 +20440,11 @@ export class SessionService {
           throw new Error("reuseWorkspaceSessionId: workspace binding changed before spawn");
       }
       if (taskPlan?.join) {
-        const home = readTaskHomeRecord(this.config.dataDir, taskPlan.join.homeId)?.record ?? null;
+        const home = this.readTaskHome(taskPlan.join.homeId);
         if (
           !home ||
           home.project !== record.project ||
+          !workspaceExists(home.worktreePath.trim()) ||
           tryRealpath(home.worktreePath) !== tryRealpath(record.worktreePath) ||
           home.branch !== record.branch
         )
