@@ -881,6 +881,8 @@ import {
   probeWorkspace,
   worktreePathFor,
 } from "./workspace.js";
+import { createCheckoutSyncGit } from "./checkout-sync-git.js";
+import { checkoutSyncStatePath, runCheckoutSyncTick } from "./checkout-sync.js";
 import { createConcurrencyGate } from "./concurrency-gate.js";
 import { renderSelfMarker } from "./review-providers/github.js";
 import { orderedReviewProviderIds, reviewProvider } from "./review-providers/index.js";
@@ -5294,6 +5296,7 @@ export class SessionService {
   private dashboardIdleCursor = 0;
   private dashboardCacheTimer: NodeJS.Timeout | null = null;
   private dashboardLoopRunning: boolean = false;
+  private checkoutSyncRunning = false;
   private dashboardCacheReady: Promise<void> | null = null;
   // Non-live full-view rows, so `list` classifies live rows and misses only.
   private readonly fullViewCache = new Map<string, FullViewCacheEntry>();
@@ -6170,6 +6173,66 @@ export class SessionService {
         level: "warn",
         message: `Auto-update tick failed: ${message}`,
       });
+    }
+  }
+
+  // Reaper-tick driver for checkoutSync. One tick in flight; the guard is set
+  // before the first await so overlapping reaper ticks cannot both start.
+  private async runCheckoutSyncTick(): Promise<void> {
+    if (this.checkoutSyncRunning) return;
+    this.checkoutSyncRunning = true;
+    try {
+      const projects = Object.entries(this.config.projects).flatMap(([id, project]) =>
+        project.checkoutSync?.enabled
+          ? [
+              {
+                id,
+                path: project.path,
+                defaultBranch: project.defaultBranch,
+                intervalMinutes: project.checkoutSync.intervalMinutes,
+              },
+            ]
+          : [],
+      );
+      if (projects.length === 0) return;
+      await runCheckoutSyncTick({
+        now: () => Date.now(),
+        projects,
+        statePath: checkoutSyncStatePath(this.config.dataDir),
+        realpath: (path) => realpathSync(path),
+        listLiveWorktreePaths: () =>
+          listSessions(this.config.dataDir).flatMap((session) => {
+            if (isTerminalSessionStatus(session.status) || !session.worktreePath) return [];
+            try {
+              return [realpathSync(session.worktreePath)];
+            } catch {
+              return [];
+            }
+          }),
+        git: createCheckoutSyncGit(),
+        notify: (projectId, text) => this.sendCheckoutSyncNotice(projectId, text),
+        log: (event, entry) => this.logEvent(event, entry),
+      });
+    } catch (error) {
+      this.logEvent("project.checkout_sync.failed", {
+        level: "warn",
+        message: `Checkout sync tick failed: ${error instanceof Error ? error.message : String(error)}`,
+        details: { stage: "tick" },
+      });
+    } finally {
+      this.checkoutSyncRunning = false;
+    }
+  }
+
+  // One notice per forum chat (chatId < 0) of the owner project's Telegram
+  // sources; no such source: the event log alone carries it.
+  private async sendCheckoutSyncNotice(projectId: string, text: string): Promise<void> {
+    const sent = new Set<number>();
+    for (const source of Object.values(this.config.projects[projectId]?.sources ?? {})) {
+      if (source.type !== "telegram" || source.chatId === undefined || source.chatId > 0) continue;
+      if (sent.has(source.chatId)) continue;
+      sent.add(source.chatId);
+      await sendTelegramReply(source, { chatId: source.chatId }, text, { lifecycle: true });
     }
   }
 
@@ -11577,6 +11640,7 @@ export class SessionService {
       this.compactTerminalSessionLogs();
       flushEventLogCollapse(this.config.dataDir);
       void this.runAutoUpdateTick();
+      void this.trackBackgroundLoop(this.runCheckoutSyncTick());
     }, REAP_INTERVAL_MS);
     this.reaperTimer.unref();
   }

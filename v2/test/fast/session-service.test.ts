@@ -254,7 +254,7 @@ import type * as childProcessModule from "node:child_process";
 import type * as fsPromisesModule from "node:fs/promises";
 import type * as fsModule from "node:fs";
 import { spawn as spawnChildProcess } from "node:child_process";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   appendFileSync,
   closeSync,
@@ -267,6 +267,7 @@ import {
   readFileSync,
   readdirSync,
   readlinkSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -282,6 +283,8 @@ import { parse as parseYaml } from "yaml";
 import { resolveBootstrapConfigReferencePath } from "../../src/bootstrap-prompt.js";
 import { buildIsolatedProjectConfig } from "../../src/isolated-project-config.js";
 import { readPrAlertOwnership, writeWorkspaceState } from "../../src/workspace-store.js";
+import type * as CheckoutSync from "../../src/checkout-sync.js";
+import { runCheckoutSyncTick } from "../../src/checkout-sync.js";
 import type * as CloseoutArchive from "../../src/closeout-archive.js";
 import { writeCloseoutArchive } from "../../src/closeout-archive.js";
 import { allowsPrAlertBatch } from "../../src/pr-alert-owner.js";
@@ -649,6 +652,11 @@ async function useRealTodoLedger(): Promise<void> {
   const actual = await vi.importActual<typeof todoModule>("../../src/todo.js");
   vi.mocked(mocked.ensureTodoLedger).mockImplementation(actual.ensureTodoLedger);
 }
+
+vi.mock("../../src/checkout-sync.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof CheckoutSync>();
+  return { ...actual, runCheckoutSyncTick: vi.fn() };
+});
 
 vi.mock("../../src/closeout-archive.js", async (importOriginal) => {
   const actual = await importOriginal<typeof CloseoutArchive>();
@@ -6915,6 +6923,96 @@ describe("SessionService", () => {
     );
     expect(validateOpenCodeModelMock).not.toHaveBeenCalled();
     service.dispose();
+  });
+
+  describe("checkout sync tick", () => {
+    interface CheckoutSyncInternals {
+      runCheckoutSyncTick(): Promise<void>;
+    }
+
+    async function serviceWithCheckoutSync(enabled = true) {
+      const config = baseConfig();
+      config.projects.api.checkoutSync = { enabled, intervalMinutes: 30 };
+      config.projects.api.sources = {
+        forumA: {
+          type: "telegram",
+          runOnStart: false,
+          token: "t",
+          allowedUsers: [1],
+          chatId: -1001,
+        },
+        forumB: {
+          type: "telegram",
+          runOnStart: false,
+          token: "t",
+          allowedUsers: [1],
+          chatId: -1001,
+        },
+        dm: { type: "telegram", runOnStart: false, token: "t", allowedUsers: [1], chatId: 5 },
+        none: { type: "telegram", runOnStart: false, token: "t", allowedUsers: [1] },
+      };
+      loadConfigMock.mockReturnValue(config);
+      vi.mocked(runCheckoutSyncTick).mockReset();
+      const service = await createDisposedSessionService();
+      return service as unknown as CheckoutSyncInternals & { dispose(): void };
+    }
+
+    it("passes only enabled projects and sends one notice per forum chat", async () => {
+      const service = await serviceWithCheckoutSync();
+      try {
+        const live = mkdtempSync(join(tmpdir(), "spur-checkout-sync-live-"));
+        onTestFinished(() => rmSync(live, { recursive: true, force: true }));
+        listSessionsMock.mockReturnValue([
+          runningSession({ worktreePath: live }),
+          runningSession({ id: "api-2", status: "completed", worktreePath: "/tmp" }),
+        ]);
+        await service.runCheckoutSyncTick();
+        expect(runCheckoutSyncTick).toHaveBeenCalledTimes(1);
+        const deps = vi.mocked(runCheckoutSyncTick).mock.calls[0]?.[0];
+        expect(deps?.projects).toEqual([
+          { id: "api", path: expect.any(String), defaultBranch: "main", intervalMinutes: 30 },
+        ]);
+        expect(deps?.listLiveWorktreePaths()).toEqual([realpathSync(live)]);
+        await deps?.notify("api", "notice text");
+        expect(sendTelegramReplyMock).toHaveBeenCalledTimes(1);
+        expect(sendTelegramReplyMock.mock.calls[0]?.[1]).toEqual({ chatId: -1001 });
+        expect(sendTelegramReplyMock.mock.calls[0]?.[2]).toBe("notice text");
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("skips disabled projects and keeps one tick in flight", async () => {
+      const disabled = await serviceWithCheckoutSync(false);
+      try {
+        await disabled.runCheckoutSyncTick();
+        expect(runCheckoutSyncTick).not.toHaveBeenCalled();
+      } finally {
+        disabled.dispose();
+      }
+
+      const service = await serviceWithCheckoutSync();
+      try {
+        let release: () => void = () => {};
+        vi.mocked(runCheckoutSyncTick).mockImplementation(
+          () =>
+            new Promise<void>((resolve) => {
+              release = resolve;
+            }),
+        );
+        const first = service.runCheckoutSyncTick();
+        await service.runCheckoutSyncTick();
+        expect(runCheckoutSyncTick).toHaveBeenCalledTimes(1);
+        release();
+        await first;
+        const second = service.runCheckoutSyncTick();
+        release();
+        await second;
+        expect(runCheckoutSyncTick).toHaveBeenCalledTimes(2);
+      } finally {
+        service.dispose();
+      }
+    });
   });
 
   describe("Telegram spawn origin", () => {
