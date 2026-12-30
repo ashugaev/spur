@@ -1,3 +1,4 @@
+import { parseSessionPrBinding } from "../session-pr.js";
 import type { ReviewCheck, ReviewDecision, ReviewRequestSummary, ReviewSignal } from "../types.js";
 
 const FAILING_CI_STATES = new Set([
@@ -11,6 +12,21 @@ const FAILING_CI_STATES = new Set([
   "CANCELED",
   "SKIPPED",
 ]);
+
+/**
+ * Canonical PR identity `host/owner/repo#number`, lowercased. The owner/repo comes from the URL
+ * path when it parses as a PR URL (suffixes like `/files` or `#frag` ignored), else from `repo`;
+ * host is empty when no URL is known.
+ */
+export function reviewPrIdentity(pr: {
+  prUrl?: string | undefined;
+  repo?: string | undefined;
+  prNumber: number;
+}): string {
+  const binding = pr.prUrl === undefined ? null : parseSessionPrBinding(pr.prUrl);
+  const host = binding && pr.prUrl !== undefined ? new URL(pr.prUrl).hostname : "";
+  return `${host}/${binding?.repo ?? pr.repo ?? ""}#${pr.prNumber}`.toLowerCase();
+}
 
 export function shortText(value: string, limit = 140): string {
   const clean = value.replace(/\s+/g, " ").trim();

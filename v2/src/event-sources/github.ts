@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { logSpurEvent } from "../event-log.js";
 import { extractGithubErrorText, gh, isGitHubRateLimitError, runGhPollCycle } from "../gh.js";
 import {
+  GITHUB_PR_LABEL_KINDS,
   GITHUB_PR_LIFECYCLE_KINDS,
   GITHUB_WORK_ITEM_NEW_EVENT,
   reviewSnapshotBaseline,
@@ -48,7 +49,7 @@ import {
   isLaneVerdictKey,
   stageGitHubSignalsBatch,
 } from "../review-providers/github.js";
-import { reviewSignalChanged } from "../review-providers/shared.js";
+import { reviewPrIdentity, reviewSignalChanged } from "../review-providers/shared.js";
 import { readPrAlertOwnership, resolveWorkspaceState } from "../workspace-store.js";
 import { workspaceIdOf } from "../session-desk.js";
 import {
@@ -72,6 +73,7 @@ export {
 export type { GitHubCheck, GitHubPrSummary };
 
 const LIFECYCLE_KINDS = new Set<string>(GITHUB_PR_LIFECYCLE_KINDS);
+const LABEL_KINDS = new Set<string>(GITHUB_PR_LABEL_KINDS);
 const RATE_LIMIT_BACKOFF_BASE_MS = 5 * 60 * 1000;
 const RATE_LIMIT_BACKOFF_MAX_MS = 60 * 60 * 1000;
 // Must exceed the configured eventLog.collapseWindowMs (default 60_000, user-settable
@@ -849,9 +851,11 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
             !next.has("merge_conflict") && (!priorClearId || previous?.has("merge_conflict"))
               ? randomUUID()
               : priorClearId;
+          const prIdentity = reviewPrIdentity(collected.data);
           const nextSnapshot: ReviewSnapshot = {
             prNumber: collected.data.prNumber,
             signals: next,
+            labelEventsBaselined: prIdentity,
             ...(mergeConflictClearId !== undefined ? { mergeConflictClearId } : {}),
             ...(observedRollbackId !== undefined ? { ownerRollbackId: observedRollbackId } : {}),
           };
@@ -901,9 +905,15 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
               if (first && !candidates.includes(first)) candidates.push(first);
             }
           }
-          const toEmit = baselined
-            ? candidates
-            : candidates.filter((signal) => !LIFECYCLE_KINDS.has(signal.kind));
+          // Label history on first observation, rebind, or a pre-upgrade snapshot is recorded silently.
+          const labelsBaselined =
+            priorSnapshot?.prNumber === collected.data.prNumber &&
+            priorSnapshot.labelEventsBaselined === prIdentity;
+          const toEmit = candidates.filter(
+            (signal) =>
+              (baselined || !LIFECYCLE_KINDS.has(signal.kind)) &&
+              (labelsBaselined || !LABEL_KINDS.has(signal.kind)),
+          );
           if (restoreReplayId) {
             const mergeConflictSignal = next.get("merge_conflict");
             if (mergeConflictSignal) {
