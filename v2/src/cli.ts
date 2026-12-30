@@ -1688,6 +1688,11 @@ export function renderSessionGcResult(report: GcReport): string {
       `  ${accent(group.action.padEnd(7))}  ${records.padEnd(10)}  ${`${group.ageDays}d`.padEnd(5)}  ${formatBytes(group.sizeBytes).padEnd(9)}  ${detail}`,
     );
     lines.push(dimText(`           ${group.sessionIds.join(" ")}`));
+    if (group.heldByTask) {
+      lines.push(
+        dimText(`           held by task ${group.heldByTask.project}/${group.heldByTask.taskId}`),
+      );
+    }
   }
   lines.push("");
   lines.push(
@@ -3322,6 +3327,9 @@ export function createProgram(cliEntrypoint: string): Command {
         json: Boolean(options.json),
         label: dryRun ? "planning session gc" : "running session gc",
         action: async () => {
+          const deps = createGcDeps(config);
+          // An unreadable task store fails the command before anything is planned or removed.
+          const holds = await deps.readTaskHolds();
           const plan = planSessionGc({
             sessions: listSessions(config.dataDir),
             worktreeDir: config.worktreeDir,
@@ -3331,8 +3339,9 @@ export function createProgram(cliEntrypoint: string): Command {
             limit,
             ...(projectFilter ? { projectFilter } : {}),
             pathExists: (path) => workspaceExists(path),
+            taskHoldOf: holds.holdOf,
           });
-          return executeSessionGc(plan, createGcDeps(config), { dryRun, sizes });
+          return executeSessionGc(plan, deps, { dryRun, sizes });
         },
         render: renderSessionGcResult,
         exitCode: (report) => (report.totals.errors > 0 ? 1 : undefined),
