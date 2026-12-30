@@ -230,6 +230,11 @@ describe("checkout sync tick", () => {
     expect(h.calls).toEqual([]);
     expect(h.events).toEqual(["project.checkout_sync.skipped"]);
 
+    const gone = await harness();
+    gone.unresolved = ["/repo/renamed/pkg"];
+    await gone.tick();
+    expect(gone.calls).toEqual([]);
+
     const other = await harness();
     other.unresolved = ["/repo-other/app"];
     await other.tick();

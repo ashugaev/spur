@@ -7112,7 +7112,7 @@ describe("SessionService", () => {
       }
     });
 
-    it("reuse of a detached in-place checkout keeps the anchor branch", async () => {
+    it("reuse of an in-place workspace keeps the anchor branch whatever the checkout shows", async () => {
       const service = await serviceWithCheckoutSync();
       try {
         const internals = service as unknown as {
@@ -7124,55 +7124,57 @@ describe("SessionService", () => {
             adopt: (resolved: unknown) => void,
           ): Promise<
             | {
-                resolve: () => Promise<{ branch: string; branchSource?: string }>;
+                resolve: () => Promise<{
+                  branch: string;
+                  branchSource?: string;
+                  checkout?: { cwd: string; root: string | null };
+                }>;
               }
             | undefined
           >;
         };
-        const reuse = (anchor: string) => ({
+        const reuse = {
           workspacePath: "/tmp/spur-root",
-          resolvedBranch: { branch: anchor, branchSource: "shared_workspace" },
-        });
-        const input = (requestBranch?: string) => ({
-          repoPath: "/tmp/spur-root",
-          requestBranch,
-          worktree: false,
-          fallbackBranch: "api-9",
-          project: { branchNaming: { regex: "^feature/[a-z]+$" } },
-        });
-        // Real git reports a detached checkout as branch "HEAD".
-        readInPlaceCheckoutMock.mockResolvedValue({
-          cwd: "/tmp/spur-root",
-          root: "/tmp/spur-root",
-          branch: "HEAD",
-        });
-        for (const requestBranch of [undefined, "feature/anchor"]) {
+          resolvedBranch: { branch: "feature/anchor", branchSource: "shared_workspace" },
+        };
+        const input = { repoPath: "/tmp/spur-root", worktree: false, fallbackBranch: "api-9" };
+        for (const current of ["HEAD", "feature/other"]) {
+          readInPlaceCheckoutMock.mockResolvedValue({
+            cwd: "/tmp/spur-root",
+            root: "/tmp/spur-root",
+            branch: current,
+          });
           const inPlace = await internals.inPlaceAdmission(
             { branch: "feature/anchor" },
-            reuse("feature/anchor"),
+            reuse,
             false,
-            input(requestBranch),
+            input,
             () => {},
           );
-          expect(await inPlace?.resolve()).toMatchObject({
+          expect(await inPlace?.resolve()).toEqual({
             branch: "feature/anchor",
             branchSource: "shared_workspace",
+            checkout: { cwd: "/tmp/spur-root", root: "/tmp/spur-root" },
           });
         }
+      } finally {
+        service.dispose();
+      }
+    });
 
-        readInPlaceCheckoutMock.mockResolvedValue({
-          cwd: "/tmp/spur-root",
-          root: "/tmp/spur-root",
-          branch: "feature/other",
-        });
-        const changed = await internals.inPlaceAdmission(
-          { branch: "feature/anchor" },
-          reuse("feature/anchor"),
-          false,
-          input(),
-          () => {},
-        );
-        expect(await changed?.resolve()).toMatchObject({ branch: "feature/other" });
+    it("keeps a live in-place session whose cwd no longer exists", async () => {
+      const service = await serviceWithCheckoutSync();
+      try {
+        const root = mkdtempSync(join(tmpdir(), "spur-checkout-sync-gone-"));
+        onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+        const gone = join(root, "renamed", "pkg");
+        readGitWorkspaceRootMock.mockRejectedValue(new Error("cwd is gone"));
+        listSessionsMock.mockReturnValue([runningSession({ worktree: false, worktreePath: gone })]);
+        await service.runCheckoutSyncTick();
+        const deps = vi.mocked(runCheckoutSyncTick).mock.calls[0]?.[0];
+        const live = await deps?.listLiveWorktreePaths();
+        expect(live?.roots).toEqual([]);
+        expect(live?.unresolved).toContain(join(realpathSync(root), "renamed", "pkg"));
       } finally {
         service.dispose();
       }
@@ -8131,7 +8133,6 @@ describe("SessionService", () => {
       expect(sessions.get("api-1")?.closeoutOwner).toBe(true);
 
       sessions.set("api-1", { ...requireFixtureValue(sessions.get("api-1")), worktree: false });
-      readCurrentBranchMock.mockResolvedValue(requireFixtureValue(sessions.get("api-1")).branch);
       reserveNextSessionIdMock.mockResolvedValueOnce("api-4");
 
       await reuseSpawn(service, "spawn", { overrides: { worktree: false } });
@@ -36913,7 +36914,6 @@ describe("SessionService", () => {
         status: "completed",
         worktreePath: process.cwd(),
       });
-      readCurrentBranchMock.mockResolvedValue(anchor.branch);
       const sessions = createSessionStore(anchor);
       const actualAgents = await vi.importActual<typeof agentIndexModule>(
         "../../src/agents/index.js",

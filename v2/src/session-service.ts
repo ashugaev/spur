@@ -108,7 +108,15 @@ import {
   publicAuthSession,
   scrubManagedClaudeHome,
 } from "./auth-launch.js";
-import { basename, isAbsolute, join, relative, resolve as resolvePath, sep } from "node:path";
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve as resolvePath,
+  sep,
+} from "node:path";
 import { setImmediate as yieldToEventLoop, setTimeout as sleep } from "node:timers/promises";
 import {
   agentBusyQueuedSendAwaitsPrompt,
@@ -2945,6 +2953,13 @@ function tryRealpath(path: string): string {
   } catch {
     return path;
   }
+}
+
+// realpath of the nearest existing ancestor plus the missing remainder.
+function canonicalizeMissing(path: string): string {
+  let ancestor = path;
+  while (!existsSync(ancestor) && dirname(ancestor) !== ancestor) ancestor = dirname(ancestor);
+  return join(tryRealpath(ancestor), relative(ancestor, path));
 }
 
 function checkoutLifecycleId(root: string): string {
@@ -6233,9 +6248,12 @@ export class SessionService {
             : await readGitWorkspaceRoot(session.worktreePath),
         );
       } catch {
-        // Root unknown: fail closed, live for every root containing this cwd.
-        const fallback = tryRealpath(session.worktreePath);
-        if (existsSync(fallback)) unresolved.push(fallback);
+        // Root unknown or cwd gone (the process may survive): never drop a live
+        // session. It counts for every root containing its cwd, spelled
+        // lexically and through the real path of its nearest existing ancestor.
+        const lexical = resolvePath(session.worktreePath);
+        const canonical = canonicalizeMissing(lexical);
+        unresolved.push(...new Set([lexical, canonical]));
       }
     }
     return { roots, unresolved };
@@ -20164,21 +20182,17 @@ export class SessionService {
     return {
       checkout,
       resolve: async () => {
-        // A reuse inherits the anchor's branch (already validated against the
-        // request), so its checkout is re-resolved without a requested branch.
-        const { requestBranch: _requested, requestBranchSource: _source, ...rest } = branchInput;
-        const next = await resolveSpawnBranch(
-          reuseCtx
-            ? { ...rest, requestBranch: undefined, repoPath: reuseCtx.workspacePath }
-            : branchInput,
-        );
-        // Real git reports a detached checkout as branch "HEAD" (a non-git path
-        // falls back to the new session id): neither is a branch change, so the
-        // anchor's branch and source stay. Only a different named branch fails.
-        const detached = next.branch === "HEAD" || next.branchSource !== "shared_workspace";
-        const kept = reuseCtx && detached ? { ...next, ...reuseCtx.resolvedBranch } : next;
-        adopt(kept);
-        return kept;
+        if (reuseCtx) {
+          // A reuse keeps the anchor's branch and source unconditionally; only
+          // the checkout identity (cwd, root) is re-read for the refresh check.
+          const read = await readInPlaceCheckout(reuseCtx.workspacePath);
+          const kept = { ...reuseCtx.resolvedBranch, checkout: { cwd: read.cwd, root: read.root } };
+          adopt(kept);
+          return kept;
+        }
+        const next = await resolveSpawnBranch(branchInput);
+        adopt(next);
+        return next;
       },
     };
   }
