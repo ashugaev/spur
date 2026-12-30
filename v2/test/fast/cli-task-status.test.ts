@@ -92,6 +92,15 @@ describe("task-status CLI", () => {
     expect(postJsonMock).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { options: [], error: "needs_input requires a question" },
+    { options: ["--question", " "], error: "question must be" },
+  ])("rejects a missing or blank question before sending $options", async ({ options, error }) => {
+    vi.stubEnv("SPUR_AGENT_LAUNCH_ID", "launch-a");
+    await expect(run("needs_input", "--revision", "3", ...options)).rejects.toThrow(error);
+    expect(postJsonMock).not.toHaveBeenCalled();
+  });
+
   it("posts a question with options and artifact-relative images", async () => {
     vi.stubEnv("SPUR_AGENT_LAUNCH_ID", "launch-a");
     vi.stubEnv("SPUR_SESSION_ARTIFACTS_DIR", "/tmp/artifacts/api-1");

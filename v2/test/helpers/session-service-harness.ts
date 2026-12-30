@@ -1411,10 +1411,18 @@ function baseConfig() {
 
 async function loadSessionServiceModule(options?: {
   realPaneGeneration?: boolean;
+  disableTodoNudgeScheduling?: boolean;
 }): Promise<typeof sessionServiceModule> {
   vi.resetModules();
   const module = await import("../../src/session-service.js");
   const BaseSessionService = module.SessionService;
+  if (options?.disableTodoNudgeScheduling) {
+    const lifecycle = BaseSessionService.prototype as unknown as Pick<
+      SessionServiceInternals,
+      "scheduleTodoNudge"
+    >;
+    vi.spyOn(lifecycle, "scheduleTodoNudge").mockImplementation(() => {});
+  }
   class TrackedSessionService extends BaseSessionService {
     constructor(...args: ConstructorParameters<typeof BaseSessionService>) {
       super(...args);
@@ -1591,7 +1599,6 @@ type SessionServiceInternals = {
   captureAgentSessionId(session: SessionRecord, timeoutMs: number): Promise<SessionRecord>;
   agentSessionIdPersistBackoffUntil: Map<string, number>;
   lastSuccessfulTodoNudgeAt: Map<string, number>;
-  lastHumanHeldNudgeRevisions: Map<string, string>;
   triggerBatchYieldSince: Map<string, Map<string, number>>;
   triggerBatchHeadYield: Map<string, { head: string; since: number }>;
   pruneSessionScopedState(liveIds: ReadonlySet<string>): void;
