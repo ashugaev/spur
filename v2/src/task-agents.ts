@@ -222,11 +222,13 @@ export function describeRunCompletion(
     sessionId,
     rootId: root.id,
     birth: parseRunBirthKey(root.birthKey),
-    handedOff: () =>
-      [
-        ...listSessions(dataDir, [project]),
-        ...listArchivedSessions(dataDir, () => true, new Set([project])),
-      ].some((session) => session.handoffSourceId === sessionId),
+    handedOff: () => {
+      const isSuccessor = (session: SessionRecord) => session.handoffSourceId === sessionId;
+      return (
+        listSessions(dataDir, [project]).some(isSuccessor) ||
+        listArchivedSessions(dataDir, () => true, new Set([project])).some(isSuccessor)
+      );
+    },
   };
 }
 
