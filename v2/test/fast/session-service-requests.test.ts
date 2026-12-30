@@ -946,10 +946,8 @@ describe("SessionService requests", () => {
       await expect(hold(sessionWait("api-9"))).rejects.toMatchObject({
         code: "invalid_todo_request",
       });
-      for (const state of ["MERGED", "CLOSED"] as const) {
-        ghMock.mockResolvedValue(prView(state));
-        await expect(hold(prWait)).rejects.toMatchObject({ code: "invalid_todo_request" });
-      }
+      ghMock.mockResolvedValue(prView("CLOSED"));
+      await expect(hold(prWait)).rejects.toMatchObject({ code: "invalid_todo_request" });
       ghMock.mockRejectedValue(notFound());
       await expect(hold(prWait)).rejects.toMatchObject({
         code: "invalid_todo_request",
@@ -958,6 +956,9 @@ describe("SessionService requests", () => {
       expect(waitEvents("wait_wake_sent")).toHaveLength(0);
       ghMock.mockResolvedValue(prView("OPEN"));
       await expect(hold(prWait)).resolves.toMatchObject({ items: [{ status: "held" }] });
+      // A merge is recorded for good: it refuses every later hold on that PR.
+      ghMock.mockResolvedValue(prView("MERGED"));
+      await expect(hold(prWait)).rejects.toMatchObject({ code: "invalid_todo_request" });
     });
 
     it("accepts a hold on a parked target or when GitHub is unavailable", async () => {
@@ -1676,21 +1677,36 @@ describe("SessionService requests", () => {
 
     it("keeps a recorded MERGED when a later read of the same PR fails", async () => {
       ghMock.mockResolvedValue(prView("OPEN"));
-      const sessions = createSessionStore(
-        runningSession(),
-        runningSession({ id: "api-2" }),
-        runningSession({ id: "api-3" }),
-      );
+      const sessions = createSessionStore(runningSession(), runningSession({ id: "api-3" }));
       const service = await createService();
       spyOnReleaseDelivery(service);
       await holdFor(service, prWait);
-      await holdFor(service, prWait, "api-2");
-      ghMock.mockResolvedValue(prView("MERGED"));
-      await sweep(service, 6 * 60_000);
+      let release: () => void = () => {};
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let calls = 0;
+      ghMock.mockImplementation(async () => {
+        calls += 1;
+        if (calls > 1) throw new Error("network down");
+        await gate;
+        return prView("MERGED");
+      });
+      const settle = async () => {
+        for (let tick = 0; tick < 100; tick += 1) await Promise.resolve();
+      };
+      const sweeping = sweep(service, 6 * 60_000);
+      await settle();
+      // A hold-time read of a new holder queues behind the sweep's request, then fails.
+      const held = holdFor(service, prWait, "api-3");
+      await settle();
+      expect(calls).toBe(1);
+      release();
+      await sweeping;
+      await held;
+      expect(calls).toBe(2);
+      // The sweep reached the new holder after the merge was recorded: both woken from it.
       expect(waitEvents("wait_wake_sent")).toHaveLength(2);
-      // A later read fails (the hold-time read of a new holder): the merge stays recorded.
-      ghMock.mockRejectedValue(new Error("network down"));
-      await holdFor(service, prWait, "api-3");
       const cache = (service as unknown as { todoWaitPrChecks: Map<string, { outcome: string }> })
         .todoWaitPrChecks;
       expect(cache.get(PR_URL)?.outcome).toBe("merged");
@@ -1704,8 +1720,29 @@ describe("SessionService requests", () => {
       await sweep(service);
       expect(queued(sessions, "api-3")).toHaveLength(1);
       expect(queued(sessions, "api-1")).toHaveLength(1);
-      expect(queued(sessions, "api-2")).toHaveLength(1);
-      expect(waitEvents("wait_wake_sent")).toHaveLength(3);
+      expect(waitEvents("wait_wake_sent")).toHaveLength(2);
+    });
+
+    it("refuses a hold on a PR already known merged, with no worktree or a failing gh", async () => {
+      ghMock.mockResolvedValue(prView("OPEN"));
+      createSessionStore(
+        runningSession(),
+        runningSession({ id: "api-2" }),
+        runningSession({ id: "api-3", worktreePath: "" }),
+      );
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      await holdFor(service, prWait);
+      ghMock.mockResolvedValue(prView("MERGED"));
+      await sweep(service, 6 * 60_000);
+      ghMock.mockClear();
+      ghMock.mockRejectedValue(new Error("network down"));
+      for (const id of ["api-2", "api-3"])
+        await expect(holdFor(service, prWait, id)).rejects.toMatchObject({
+          code: "invalid_todo_request",
+          message: expect.stringContaining("already merged"),
+        });
+      expect(ghMock).not.toHaveBeenCalled();
     });
 
     it("wakes a hold placed while the PR poll was in flight", async () => {

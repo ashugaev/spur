@@ -7376,6 +7376,9 @@ export class SessionService {
       const binding = parseSessionPrBinding(target.url);
       if (!binding)
         throw new InvalidTodoRequestError(`Not a GitHub pull request URL: ${target.url}`);
+      // A merge is final: refuse from the cache, whatever the holder or GitHub can answer now.
+      if (this.todoWaitPrChecks.get(target.url)?.outcome === "merged")
+        throw new InvalidTodoRequestError(`PR ${target.url} is already merged`);
       if (!holder.worktreePath || !workspaceExists(holder.worktreePath)) continue;
       const cwd = holder.worktreePath;
       let state: Awaited<ReturnType<typeof viewSessionPrState>> = null;
