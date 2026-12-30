@@ -3478,14 +3478,18 @@ describe("startConfiguredTriggers", () => {
     }
   });
 
+  // The workspace file owns the binding; a member's own `pr` mirror can be stale or absent.
   it.each([
-    { rebound: false, pr: 42 },
-    { rebound: true, pr: 43 },
+    { name: "unchanged", mirror: true, pr: 42, delivered: true },
+    { name: "workspace rebound, stale member mirror", mirror: true, pr: 43, delivered: false },
+    { name: "member without mirror, workspace bound", mirror: false, pr: 42, delivered: true },
   ])(
-    "rechecks the PR binding at submission for a label wake (rebound=$rebound)",
-    async ({ rebound, pr }) => {
+    "resolves the workspace PR binding at submission for a label wake ($name)",
+    async ({ mirror, pr, delivered }) => {
+      const rebound = !delivered;
       const { startConfiguredTriggers } = await loadTriggersModule();
       const { writeSession } = await import("../../src/metadata.js");
+      const { writeWorkspaceState } = await import("../../src/workspace-store.js");
       const dataDir = mkdtempSync(join(tmpdir(), "spur-label-binding-"));
       const binding = (number: number) => ({
         number,
@@ -3506,9 +3510,10 @@ describe("startConfiguredTriggers", () => {
         status: "running",
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
-        pr: binding(42),
+        ...(mirror ? { pr: binding(42) } : {}),
       };
       writeSession(dataDir, record);
+      writeWorkspaceState(dataDir, "api-1", { pr: binding(42) });
       let allowed: boolean | undefined;
       const deliver = vi.fn(
         async (
@@ -3519,8 +3524,8 @@ describe("startConfiguredTriggers", () => {
             observeDelivery?: (stage: "input-started" | "accepted") => void;
           },
         ) => {
-          // The session rebinds while the send waits for the pane write.
-          writeSession(dataDir, { ...record, pr: binding(pr) });
+          // The workspace rebinds while the send waits for the pane write.
+          writeWorkspaceState(dataDir, "api-1", { pr: binding(pr) });
           allowed = options?.allowDelivery?.();
           if (allowed) options?.observeDelivery?.("accepted");
         },

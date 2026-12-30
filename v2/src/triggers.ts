@@ -3,6 +3,7 @@ import { autoPingRouteFingerprint, type AutoPingService } from "./auto-ping.js";
 import { writeStderr } from "./io.js";
 import { allowsPrAlertBatch, isOwnerGatedBatch, isPrAlertEvent } from "./pr-alert-owner.js";
 import { isLaneVerdictKey } from "./review-providers/github.js";
+import { resolveWorkspaceState } from "./workspace-store.js";
 import { renderSpawnPrompt } from "./prompt-template.js";
 import { logSpurEvent, logUserInputEvent, type SpurLogEntry } from "./event-log.js";
 import {
@@ -1055,7 +1056,10 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         return { outcome: { status: "suppressed" } as DeliveryOutcome };
       }
       batch.admissionCapRetryAt = undefined;
-      batch.batch.prune(deps.config.dataDir, session.pr);
+      batch.batch.prune(
+        deps.config.dataDir,
+        resolveWorkspaceState(deps.config.dataDir, session).pr,
+      );
       const snapshotPruned = batch.batch.isEmpty();
       let livePruned = false;
       batch.revision = persisted.revision ?? 0;
@@ -1343,7 +1347,10 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
           isSendTriggerAllowed(current, batch.triggerId) &&
           (!ownerGated ||
             allowsPrAlertBatch(deps.config.dataDir, current, submission.serialize())) &&
-          (!labelWake || submission.matchesPrBinding?.(current.pr) === true);
+          (!labelWake ||
+            submission.matchesPrBinding?.(
+              resolveWorkspaceState(deps.config.dataDir, current).pr,
+            ) === true);
         if (!allowed) denied = true;
         return allowed;
       };
