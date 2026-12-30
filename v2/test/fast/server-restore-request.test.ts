@@ -17,7 +17,7 @@ import {
 import { SessionService } from "../../src/session-service.js";
 import * as eventSources from "../../src/event-sources/index.js";
 import { writeSession } from "../../src/metadata.js";
-import type { SessionRecord, SessionView } from "../../src/types.js";
+import type { HandoffSessionResponse, SessionRecord, SessionView } from "../../src/types.js";
 
 describe("parseRestoreSessionRequest", () => {
   it.each([parseCompleteSessionRequest, parseRestoreSessionRequest])(
@@ -202,6 +202,50 @@ describe("POST /sessions/:id/restore and /reopen forward the force override", ()
       });
     },
   );
+
+  it("keeps a keyed handoff running after the HTTP client disconnects", async () => {
+    await withServer(async (port, server) => {
+      let start!: () => void;
+      const started = new Promise<void>((resolve) => {
+        start = resolve;
+      });
+      let release!: (value: HandoffSessionResponse) => void;
+      const pending = new Promise<HandoffSessionResponse>((resolve) => {
+        release = resolve;
+      });
+      const successor = { id: "demo-2", movedTodoItems: 0 } as HandoffSessionResponse;
+      const seam = server as unknown as { handoffOnce(): Promise<HandoffSessionResponse> };
+      const birth = vi.spyOn(seam, "handoffOnce").mockImplementation(() => {
+        start();
+        return pending;
+      });
+      const handoff = vi.spyOn(server, "handoff");
+      const controller = new AbortController();
+      const request = (signal?: AbortSignal) =>
+        fetch(`http://127.0.0.1:${port}/sessions/demo-1/handoff`, {
+          method: "POST",
+          body: JSON.stringify({ agent: "codex", idempotencyKey: "disconnect" }),
+          ...(signal ? { signal } : {}),
+        });
+      try {
+        const disconnect = expect(request(controller.signal)).rejects.toThrow();
+        await started;
+        controller.abort();
+        await disconnect;
+        const retry = request();
+        await vi.waitFor(() => expect(handoff).toHaveBeenCalledTimes(2));
+        release(successor);
+        const response = await retry;
+        expect(response.status).toBe(200);
+        expect(await response.json()).toMatchObject({ ...successor, replayed: true });
+        expect(birth).toHaveBeenCalledOnce();
+      } finally {
+        release(successor);
+        birth.mockRestore();
+        handoff.mockRestore();
+      }
+    });
+  });
 
   async function withServer(
     run: (port: number, server: StartedServer) => Promise<void>,

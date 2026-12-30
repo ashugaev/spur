@@ -68429,6 +68429,275 @@ describe("SessionService", () => {
         service.dispose();
       });
 
+      it("settles a handoff deadline behind a held lifecycle lock and retries the same key", async () => {
+        const { service, sessions } = await seedHandoff();
+        reserveNextSessionIdMock.mockResolvedValueOnce("api-2").mockResolvedValueOnce("api-3");
+        let releaseHooks!: () => void;
+        const hooks = new Promise<void>((resolve) => {
+          releaseHooks = resolve;
+        });
+        setupAgentHooksMock.mockImplementationOnce(async () => {
+          await hooks;
+          return {};
+        });
+        let releaseLock!: () => void;
+        const lock = new Promise<void>((resolve) => {
+          releaseLock = resolve;
+        });
+        const internals = service as unknown as {
+          withSessionLifecycleLock<T>(id: string, task: () => Promise<T>): Promise<T>;
+          sessionLifecycleLocks: Map<string, Promise<void>>;
+        };
+        let expire: (() => void) | undefined;
+        const schedule = globalThis.setTimeout;
+        const timer = vi
+          .spyOn(globalThis, "setTimeout")
+          .mockImplementation((callback, delay, ...args) => {
+            if (delay === 20 * 60_000) expire = () => callback(...args);
+            return schedule(callback, delay, ...args);
+          });
+        const request = { agent: "cursor", idempotencyKey: "deadline" } as const;
+        const first = service.handoff("api-1", request).catch((error: unknown) => error);
+        let holding: Promise<void> | undefined;
+        try {
+          await vi.waitFor(() => expect(setupAgentHooksMock).toHaveBeenCalledOnce());
+          const second = service.handoff("api-1", request).catch((error: unknown) => error);
+          holding = internals.withSessionLifecycleLock("api-2", () => lock);
+          const heldOwner = internals.sessionLifecycleLocks.get("api-2");
+          expect(heldOwner).toBeDefined();
+          await expect(service.restore("api-2")).rejects.toThrow("still spawning");
+          releaseHooks();
+          await vi.waitFor(() => {
+            expect(internals.sessionLifecycleLocks.get("api-2")).not.toBe(heldOwner);
+            expect(expire).toBeTypeOf("function");
+          });
+          expire?.();
+          expect(await first).toMatchObject({
+            message: expect.stringContaining("startup timed out"),
+          });
+          expect(await second).toMatchObject({
+            message: expect.stringContaining("startup timed out"),
+          });
+          expect(sessions.get("api-2")).toMatchObject({
+            status: "errored",
+            handoffSourceId: "api-1",
+            launchCommand: "",
+          });
+          expect(sessions.get("api-1")?.handoffIdempotency).toBeUndefined();
+          expect(createTmuxSessionMock).not.toHaveBeenCalled();
+          expect(
+            logSpurEventMock.mock.calls.filter(
+              ([, event]) => event.event === "session.spawn.failed" && event.sessionId === "api-2",
+            ),
+          ).toHaveLength(1);
+          releaseLock();
+          await holding;
+          await expect(service.restore("api-2")).rejects.toThrow(
+            "retry handoff from predecessor api-1",
+          );
+          expect((await service.readTodo("api-2")).items.map((item) => item.status)).toEqual([
+            "cancelled",
+            "cancelled",
+          ]);
+          expect((await service.readTodo("api-1")).items.map((item) => item.status)).toEqual([
+            "open",
+            "held",
+          ]);
+          expect(await service.handoff("api-1", request)).toMatchObject({
+            id: "api-3",
+            movedTodoItems: 2,
+          });
+          expect(createTmuxSessionMock).toHaveBeenCalledOnce();
+          expect(sessions.get("api-2")?.status).toBe("errored");
+        } finally {
+          releaseHooks();
+          releaseLock();
+          await holding;
+          timer.mockRestore();
+          service.dispose();
+        }
+      });
+
+      it.each(["absent", "unreadable", "launch receipt"] as const)(
+        "settles an expired tmux command with %s launch evidence",
+        async (evidence) => {
+          const { service, sessions } = await seedHandoff({ status: "paused" }, { items: false });
+          if (evidence === "launch receipt") {
+            buildAgentLaunchPlanMock.mockReturnValueOnce({
+              agent: "cursor",
+              launchCommand: "cursor",
+              initialMessage: "",
+              readyMarkers: [],
+              initialMessageDeliveredOnLaunch: true,
+            });
+          }
+          findForeignAgentProcessesForSessionMock.mockResolvedValue({ status: "ok", pids: [] });
+          createTmuxSessionMock.mockImplementationOnce(async ({ operation }) => {
+            if (!operation) throw new Error("Expected a bounded tmux launch");
+            vi.spyOn(sessionServiceInternals(service), "readRuntimeSnapshot").mockResolvedValue({
+              runtimeAlive: false,
+              paneUsable: false,
+              processAlive: false,
+              probeUnresponsive: evidence === "unreadable",
+              tmuxActivityAt: null,
+            });
+            await new Promise<void>((_resolve, reject) => {
+              operation.signal.addEventListener("abort", () => reject(operation.signal.reason), {
+                once: true,
+              });
+            });
+          });
+          let expire: (() => void) | undefined;
+          const schedule = globalThis.setTimeout;
+          const timer = vi
+            .spyOn(globalThis, "setTimeout")
+            .mockImplementation((callback, delay, ...args) => {
+              if (delay === 20 * 60_000) expire = () => callback(...args);
+              return schedule(callback, delay, ...args);
+            });
+          const request = { agent: "cursor", idempotencyKey: "native-launch" } as const;
+          const human = { todoActor: { kind: "human", origin: "cli" } } as const;
+          const pending = service.handoff("api-1", request, human).catch((error: unknown) => error);
+          try {
+            await vi.waitFor(() => expect(createTmuxSessionMock).toHaveBeenCalledOnce());
+            expect(expire).toBeTypeOf("function");
+            expire?.();
+            const expected =
+              evidence === "absent" ? "startup timed out" : "launch outcome is unconfirmed";
+            expect(await pending).toMatchObject({ message: expect.stringContaining(expected) });
+            expect(sessions.get("api-2")).toMatchObject({
+              status: "errored",
+              handoffSourceId: "api-1",
+            });
+            if (evidence === "absent") {
+              expect(sessions.get("api-2")).not.toHaveProperty("handoffLaunchUnconfirmed");
+              return;
+            }
+            expect(sessions.get("api-2")).toMatchObject({ handoffLaunchUnconfirmed: true });
+            await expect(service.handoff("api-1", request, human)).rejects.toThrow(
+              "Inspect successor api-2",
+            );
+            await expect(service.restore("api-1")).rejects.toThrow("Inspect successor api-2");
+            expect(createTmuxSessionMock).toHaveBeenCalledOnce();
+          } finally {
+            expire?.();
+            timer.mockRestore();
+            service.dispose();
+          }
+        },
+      );
+
+      it.each(["spawning", "stopped"] as const)(
+        "settles a retained %s handoff successor on restore",
+        async (status) => {
+          const { service, sessions } = await seedHandoff({ status: "paused" });
+          const successor = sessionRecord({
+            id: "api-2",
+            handoffSourceId: "api-1",
+            status,
+            ...(status === "stopped" ? { stopReason: "runtime_lost" } : {}),
+            launchCommand: "",
+          });
+          sessions.set(successor.id, successor);
+          lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: null });
+          try {
+            lookupTmuxPanePidMock.mockResolvedValueOnce({ status: "unavailable" });
+            await expect(service.restore(successor.id)).rejects.toThrow("Cannot confirm");
+            expect(sessions.get(successor.id)).toEqual(successor);
+            for (let attempt = 0; attempt < 2; attempt += 1) {
+              await expect(service.restore(successor.id)).rejects.toMatchObject({
+                payload: {
+                  code: "session_not_restorable",
+                  reason: expect.stringContaining("predecessor api-1"),
+                },
+              });
+              expect(sessions.get(successor.id)).toMatchObject({
+                status: "errored",
+                handoffSourceId: "api-1",
+              });
+            }
+            expect(sessions.get("api-1")?.status).toBe("paused");
+            expect(createTmuxSessionMock).not.toHaveBeenCalled();
+          } finally {
+            service.dispose();
+          }
+        },
+      );
+
+      it("projects a current Codex refusal despite same-turn Stop and allows stalled handoff", async () => {
+        const { service, sessions } = await seedHandoff(
+          {
+            agent: "codex",
+            agentSessionId: "codex-root",
+            launchCommand: "codex",
+          },
+          { items: false },
+        );
+        const timestampMs = Date.now() - 1_000;
+        readCodexRolloutStateMock.mockResolvedValue({
+          rollout: {
+            state: "error",
+            reason: "task_complete",
+            turnId: "turn-refused",
+            filePath: "/tmp/codex-root.jsonl",
+            timestamp: new Date(timestampMs).toISOString(),
+            timestampMs,
+          },
+          rateLimit: null,
+          threadId: "codex-root",
+        });
+        readAgentHookStateMock.mockReturnValue({
+          state: "waiting",
+          hookEvent: "Stop",
+          turnId: "turn-refused",
+          updatedAt: new Date(timestampMs + 500).toISOString(),
+        });
+        captureTmuxPaneMock.mockResolvedValue(
+          ["■ Your workspace is out of credits.", ...Array<string>(30).fill(" ")]
+            .concat("Ready for input")
+            .join("\n"),
+        );
+        const view = {
+          id: "api-1",
+          status: "running",
+          state: "error",
+          error: "Codex provider refused this turn.",
+          runtimeAlive: true,
+        };
+        try {
+          expect(await service.get("api-1")).toMatchObject(view);
+          const source = sessions.get("api-1");
+          if (!source) throw new Error("Expected Codex source");
+          const dashboard = service as unknown as {
+            assembleDashboard(record: SessionRecord): Promise<{ view: SessionView } | undefined>;
+          };
+          expect(await dashboard.assembleDashboard(source)).toMatchObject({ view });
+          expect(sessions.get("api-1")).not.toHaveProperty("serverErrorAt");
+          const handoff = () =>
+            service.handoff("api-1", { agent: "cursor" }, { todoActor: otherAgent });
+          readAgentHookStateMock.mockReturnValueOnce({
+            state: "working",
+            hookEvent: "UserPromptSubmit",
+            turnId: "newer-turn",
+            updatedAt: new Date(timestampMs + 700).toISOString(),
+          });
+          await expect(handoff()).rejects.toMatchObject({
+            payload: { code: "handoff_target_not_stalled" },
+          });
+          sessions.set("api-1", {
+            ...source,
+            codexRestoreStartedAt: new Date(timestampMs + 600).toISOString(),
+          });
+          await expect(handoff()).rejects.toMatchObject({
+            payload: { code: "handoff_target_not_stalled" },
+          });
+          sessions.set("api-1", source);
+          expect(await handoff()).toMatchObject({ id: "api-2" });
+        } finally {
+          service.dispose();
+        }
+      });
+
       it("finalize failure before source commit rolls back successor copies", async () => {
         const { sessions, service } = await seedHandoff();
         const internals = sessionServiceInternals(service);
@@ -68622,39 +68891,45 @@ describe("SessionService", () => {
         service.dispose();
       });
 
-      it("reboot restore skips an unlaunched handoff successor and leaves the source items open", async () => {
-        const { service: seeder, sessions } = await seedCrashWindow("spawning", undefined, {
-          handoffSourceId: "api-1",
-        });
-        seeder.dispose();
-        const config = baseConfig();
-        loadConfigMock.mockReturnValue({
-          ...config,
-          projects: { api: { ...config.projects.api, restoreAfterReboot: true } },
-        });
-        const service = await createDisposedSessionService();
-        tmuxSessionExistsMock.mockResolvedValue(false);
-        const restoreSpy = vi.spyOn(service, "restore").mockResolvedValue({} as never);
+      it.each(["spawning", "stopped"] as const)(
+        "boot fails an unlaunched %s handoff successor and leaves the source items open",
+        async (status) => {
+          const { service: seeder, sessions } = await seedCrashWindow("spawning", undefined, {
+            handoffSourceId: "api-1",
+            status,
+            ...(status === "stopped" ? { stopReason: "runtime_lost" } : {}),
+            launchCommand: "",
+          });
+          seeder.dispose();
+          const config = baseConfig();
+          loadConfigMock.mockReturnValue({
+            ...config,
+            projects: { api: { ...config.projects.api, restoreAfterReboot: true } },
+          });
+          const service = await createDisposedSessionService();
+          tmuxSessionExistsMock.mockResolvedValue(false);
+          const restoreSpy = vi.spyOn(service, "restore").mockResolvedValue({} as never);
 
-        const pending = service.reconcileStoppedSessions();
-        await vi.advanceTimersByTimeAsync(250);
-        const result = await pending;
-        await service.restoreRebootedSessions(result.driftedSessions);
+          const pending = service.reconcileStoppedSessions();
+          await vi.advanceTimersByTimeAsync(250);
+          const result = await pending;
+          await service.restoreRebootedSessions(result.driftedSessions);
 
-        expect(result.scanned).toBe(1);
-        expect(result.drifted).toBe(1);
-        expect(result.driftedSessions).toEqual([]);
-        expect(restoreSpy).not.toHaveBeenCalled();
-        expect(sessions.get("api-2")).toMatchObject({
-          status: "stopped",
-          stopReason: "runtime_lost",
-        });
-        expect((await service.readTodo("api-1")).items.map((item) => item.status)).toEqual([
-          "open",
-          "held",
-        ]);
-        service.dispose();
-      });
+          expect(result.scanned).toBe(1);
+          expect(result.drifted).toBe(1);
+          expect(result.driftedSessions).toEqual([]);
+          expect(restoreSpy).not.toHaveBeenCalled();
+          expect(sessions.get("api-2")).toMatchObject({
+            status: "errored",
+            error: expect.stringContaining("predecessor api-1"),
+          });
+          expect((await service.readTodo("api-1")).items.map((item) => item.status)).toEqual([
+            "open",
+            "held",
+          ]);
+          service.dispose();
+        },
+      );
 
       it("reboot restore skips an unlaunched handoff successor with no ledger copies", async () => {
         const { service: seeder, sessions } = await seedHandoff(

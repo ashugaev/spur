@@ -2133,7 +2133,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "restore_session",
     "POST",
     "/sessions/{sessionId}/restore",
-    "Restore stopped session runtime.",
+    "Restore stopped session runtime. An interrupted handoff successor must be recovered through its predecessor.",
     { body: restore, examples: [{ body: { force: false, overrideTokenBudget: false } }] },
   ),
   operation("reopen_session", "POST", "/sessions/{sessionId}/reopen", "Reopen completed session.", {
@@ -2144,7 +2144,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "handoff_session",
     "POST",
     "/sessions/{sessionId}/handoff",
-    "Hand task to another provider with its own Telegram topic via retained source/default; unresolved predecessor allocation refuses handoff.",
+    "Hand task to another provider with its own Telegram topic via retained source/default. An unresolved allocation or unconfirmed startup timeout blocks retry. A confirmed Codex provider refusal qualifies as stalled.",
     {
       body: requestBodies.handoff,
       examples: [{ body: { agent: "codex", notes: "Continue task" } }],

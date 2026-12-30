@@ -1468,6 +1468,8 @@ export interface SessionRecord {
   telegramHandoffCompletion?: Pick<TelegramTopicAllocation, "sessionId" | "attemptId">;
   /** Internal: source session of the handoff that created this one; set at placeholder write. */
   handoffSourceId?: string;
+  /** Internal: a successor may have launched, but the handoff did not commit. */
+  handoffLaunchUnconfirmed?: true;
   // The id of the workspace (shared git worktree) this session lives in.
   // Equals the session's own id for a session that does not share a
   // workspace; otherwise the id of the session whose workspace it joined
@@ -1760,6 +1762,7 @@ export interface SessionView extends Omit<
   | "handoffIdempotency"
   | "telegramHandoffCompletion"
   | "handoffSourceId"
+  | "handoffLaunchUnconfirmed"
   | "blockedTriggerNotices"
   | "spawnIntent"
   | "sidecarLaunches"
@@ -1853,6 +1856,7 @@ export type DashboardOmittedField =
   | "handoffIdempotency"
   | "telegramHandoffCompletion"
   | "handoffSourceId"
+  | "handoffLaunchUnconfirmed"
   | "blockedTriggerNotices"
   | "spawnIntent"
   | "sidecarLaunches"
