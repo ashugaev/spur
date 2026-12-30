@@ -5281,14 +5281,13 @@ describe("SessionDetail voice input", () => {
         fireEvent.click(trigger);
         const reopened = screen.getByRole("dialog", { name: "Questions from claude" });
         fireEvent.click(within(reopened).getByRole("button", { name: /UTC/ }));
-        await within(reopened).findByText("Answers sent");
+        await waitFor(() => expect(reopened).not.toBeInTheDocument());
         expect(posts).toEqual([
           {
             url: "/api/sessions/api-a1/answer",
             body: { requestId: question.id, questionIndex: 1, value: "utc" },
           },
         ]);
-        fireEvent.click(within(reopened).getByRole("button", { name: "Close dialog" }));
         expect(screen.queryByRole("button", { name: "Answer agent question" })).toBeNull();
         expect(screen.getByRole("textbox", { name: "Native terminal draft" })).toBe(draft);
         expect(draft).toHaveValue("untouched");
@@ -5359,7 +5358,7 @@ describe("SessionDetail voice input", () => {
       expect(card.compareDocumentPosition(message) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     });
 
-    it("Answer opens the ask modal; the last pick posts its index and shows Answers sent", async () => {
+    it("Answer opens the ask modal; the last pick posts its index and closes it", async () => {
       const posts = mockRequestFetch(200);
       await renderChat(<SessionDetail sessionId="api-a1" />);
 
@@ -5376,9 +5375,7 @@ describe("SessionDetail voice input", () => {
           },
         ]),
       );
-      expect(await within(dialog).findByText("Answers sent")).toBeInTheDocument();
-      fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
-      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     });
 
     it("composer Send now answers the pending question", async () => {
