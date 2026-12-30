@@ -880,6 +880,7 @@ import {
   workspaceExists,
   probeWorkspace,
   worktreePathFor,
+  withWorkspaceGitLock,
 } from "./workspace.js";
 import { createCheckoutSyncGit } from "./checkout-sync-git.js";
 import { checkoutSyncStatePath, runCheckoutSyncTick } from "./checkout-sync.js";
@@ -22051,15 +22052,19 @@ export class SessionService {
     record: SessionRecord,
     project: ProjectConfig,
   ): Promise<void> {
-    const checkout = await readInPlaceCheckout(project.path);
-    if (checkout.cwd !== record.worktreePath)
-      throw new Error("Accepted in-place spawn project directory changed or was not canonical");
-    const branch = checkout.root === null ? null : checkout.branch;
-    if (
-      (branch !== null) !== (record.branchSource === "shared_workspace") ||
-      (branch !== null && branch !== record.branch)
-    )
-      throw new Error("Accepted in-place spawn branch changed");
+    // Under the workspace lock so an in-flight checkout sync reset finishes
+    // first and its branch change is what this check sees.
+    await withWorkspaceGitLock(project.path, async () => {
+      const checkout = await readInPlaceCheckout(project.path);
+      if (checkout.cwd !== record.worktreePath)
+        throw new Error("Accepted in-place spawn project directory changed or was not canonical");
+      const branch = checkout.root === null ? null : checkout.branch;
+      if (
+        (branch !== null) !== (record.branchSource === "shared_workspace") ||
+        (branch !== null && branch !== record.branch)
+      )
+        throw new Error("Accepted in-place spawn branch changed");
+    });
   }
 
   private checkpointSpawn(

@@ -77,7 +77,7 @@ async function harness(statePath?: string): Promise<Harness> {
     tree: "t1",
     scan: { kind: "clean" } as ScanResult,
     push: { ok: true } as PushResult,
-    reset: { kind: "done", outsideRoot: [] } as MutationResult,
+    reset: { kind: "done", skippedLinks: [] } as MutationResult,
     scannerAvailable: true,
     live: [] as string[],
     statePath: path,
@@ -108,7 +108,7 @@ async function harness(statePath?: string): Promise<Harness> {
     },
     align: async () => {
       h.calls.push("align");
-      return { kind: "done", outsideRoot: [] };
+      return { kind: "done", skippedLinks: [] };
     },
     reset: async (_path, _branch, _state, _tree, isLive) => {
       h.calls.push("reset");
@@ -292,7 +292,7 @@ describe("checkout sync tick", () => {
     expect(count(h, "push")).toBe(1);
     expect(h.readState().checkouts["/repo"]?.pushed).toHaveLength(1);
 
-    h.reset = { kind: "done", outsideRoot: [] };
+    h.reset = { kind: "done", skippedLinks: [] };
     await advance(h, 31 * MINUTE);
     expect(count(h, "push")).toBe(1);
     expect(count(h, "reset")).toBe(2);

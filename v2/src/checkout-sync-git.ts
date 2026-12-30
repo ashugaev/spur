@@ -57,7 +57,7 @@ export type ScanResult =
 export type PushResult = { ok: true } | { ok: false; message: string };
 
 export type MutationResult =
-  | { kind: "done"; outsideRoot: string[] }
+  | { kind: "done"; skippedLinks: string[] }
   | { kind: "changed" }
   | { kind: "skip"; reason: CheckoutSkipReason | "live_session" }
   | { kind: "failed"; message: string };
@@ -693,7 +693,7 @@ async function align(
         return { kind: "skip", reason: "ignored_overwrite" };
       }
       await gitOk(path, ["checkout", "-B", defaultBranch, originRef(defaultBranch)]);
-      return { kind: "done", outsideRoot: [] };
+      return { kind: "done", skippedLinks: [] };
     });
   } catch (error) {
     return { kind: "failed", message: error instanceof Error ? error.message : String(error) };
@@ -803,11 +803,11 @@ async function reset(
         );
         for (const entry of nulList(listed)) onOrigin.add(entry);
       }
-      const outsideRoot = await removeCaptured(
+      const skippedLinks = await removeCaptured(
         state.root,
         captured.filter((entry) => !onOrigin.has(entry)),
       );
-      return { kind: "done", outsideRoot };
+      return { kind: "done", skippedLinks };
     });
   } catch (error) {
     return { kind: "failed", message: error instanceof Error ? error.message : String(error) };

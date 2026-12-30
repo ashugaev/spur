@@ -130,6 +130,7 @@ import {
   hasUnpushedCommitsMock,
   readCurrentBranchMock,
   readInPlaceCheckoutMock,
+  withWorkspaceGitLockMock,
   readBranchDestinationMock,
   removeWorktreeMock,
   pruneRepoWorktreesMock,
@@ -7037,6 +7038,49 @@ describe("SessionService", () => {
         release();
         await second;
         expect(runCheckoutSyncTick).toHaveBeenCalledTimes(2);
+      } finally {
+        service.dispose();
+      }
+    });
+  });
+
+  describe("in-place spawn admission", () => {
+    it("in-place admission waits on a held withWorkspaceGitLock", async () => {
+      const service = await createDisposedSessionService();
+      try {
+        let release: () => void = () => {};
+        const held = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        withWorkspaceGitLockMock.mockImplementation(
+          async (_path: string, run: () => Promise<unknown>) => {
+            await held;
+            return run();
+          },
+        );
+        const record = runningSession({
+          worktree: false,
+          worktreePath: "/tmp/spur-inplace",
+          branchSource: "shared_workspace",
+          branch: "main",
+        });
+        const admission = (
+          service as unknown as {
+            assertReservedInPlaceCheckout(
+              record: SessionRecord,
+              project: { path: string },
+            ): Promise<void>;
+          }
+        ).assertReservedInPlaceCheckout(record, { path: "/tmp/spur-inplace" });
+        for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
+        expect(withWorkspaceGitLockMock).toHaveBeenCalledWith(
+          "/tmp/spur-inplace",
+          expect.any(Function),
+        );
+        expect(readInPlaceCheckoutMock).not.toHaveBeenCalled();
+        release();
+        await admission;
+        expect(readInPlaceCheckoutMock).toHaveBeenCalledTimes(1);
       } finally {
         service.dispose();
       }

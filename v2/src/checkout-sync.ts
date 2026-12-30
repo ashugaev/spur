@@ -523,8 +523,8 @@ class CheckoutSync {
       }
       return;
     }
-    for (const skipped of result.outsideRoot) {
-      this.failed("reset", "outside_root", { detail: "outside_root", file: skipped });
+    for (const skipped of result.skippedLinks) {
+      this.failed("reset", "skipped_link", { detail: "skipped_link", file: skipped });
     }
     this.deps.log("project.checkout_sync.rescued", {
       level: "warn",

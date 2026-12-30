@@ -115,7 +115,7 @@ describe("checkout sync git", () => {
     if (probe.kind !== "align") return;
     expect(await sync.align(repos.work, "main", probe.state, notLive)).toEqual({
       kind: "done",
-      outsideRoot: [],
+      skippedLinks: [],
     });
     expect(git(repos.work, "rev-parse", "HEAD")).toBe(tip);
     expect(git(repos.work, "for-each-ref", "refs/spur-rescue")).toBe("");
@@ -163,7 +163,7 @@ describe("checkout sync git", () => {
 
     expect(await sync.reset(work, "main", state, tree, notLive)).toEqual({
       kind: "done",
-      outsideRoot: [],
+      skippedLinks: [],
     });
     expect(git(work, "rev-parse", "HEAD")).toBe(tip);
     expect(git(work, "symbolic-ref", "--short", "HEAD")).toBe("main");
@@ -206,7 +206,7 @@ describe("checkout sync git", () => {
     const { tree, commit } = await rescueCommit(sync, work, state);
     expect(await sync.push(work, commit, `rescue/p/${STAMP}`)).toEqual({ ok: true });
     const result = await sync.reset(work, "main", state, tree, notLive);
-    expect(result).toEqual({ kind: "done", outsideRoot: ["dir/x"] });
+    expect(result).toEqual({ kind: "done", skippedLinks: ["dir/x"] });
     expect(readFileSync(join(outside, "x"), "utf8")).toBe("outside\n");
   });
 
@@ -249,7 +249,7 @@ describe("checkout sync git", () => {
     const { tree, commit } = await rescueCommit(sync, work, state);
     expect(await sync.push(work, commit, `rescue/p/${STAMP}`)).toEqual({ ok: true });
     const result = await sync.reset(work, "main", state, tree, notLive);
-    expect(result).toEqual({ kind: "done", outsideRoot: ["d/x"] });
+    expect(result).toEqual({ kind: "done", skippedLinks: ["d/x"] });
     expect(readFileSync(join(work, "target", "x"), "utf8")).toBe("tracked\n");
   });
 
