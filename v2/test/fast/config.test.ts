@@ -1705,7 +1705,7 @@ projects:
   });
 
   it("rejects empty label", async () => {
-    for (const labels of ["[\"\"]", "[]"]) {
+    for (const labels of ['[""]', "[]"]) {
       const configPath = await writeConfig(`
 projects:
   backend:
@@ -1721,7 +1721,9 @@ projects:
         send: {}
 `);
 
-      expect(() => loadConfig(configPath), labels).toThrow(/projects\.backend\.triggers\.added\.labels/);
+      expect(() => loadConfig(configPath), labels).toThrow(
+        /projects\.backend\.triggers\.added\.labels/,
+      );
     }
   });
 

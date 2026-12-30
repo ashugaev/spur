@@ -534,7 +534,9 @@ describe("GitHub batch", () => {
 
     it("label filter drops non-matching to null", () => {
       expect(filtered(["review:requested"], [labelSignal("LE_2", "review:done")])).toBeNull();
-      expect(filtered(["review:requested"], [{ key: "comment:1", kind: "comment", text: "c" }])).toBeNull();
+      expect(
+        filtered(["review:requested"], [{ key: "comment:1", kind: "comment", text: "c" }]),
+      ).toBeNull();
     });
 
     it("label signal changeKey is the timeline event id", () => {
