@@ -4409,11 +4409,11 @@ projects:
     expect(approval.send.prompt).toContain("never PR checkout");
     expect(approval.send.prompt).toContain("review H/B equal current headRefOid/baseRefOid");
     expect(approval.send.prompt).toContain(
-      "each lane's latest final Spur review state comment APPROVED with matching H/B and reviewId",
+      "each lane's newest Spur review state comment (PENDING included) and canonical receipt <receiptRoot>/<owner>/<repo>/<pr>/<lane>.json APPROVED with matching H/B and reviewId",
     );
     expect(approval.send.prompt).toContain("zero unresolved threads");
     expect(approval.send.prompt).toContain(
-      "Lane readback fails while its native review is APPROVED (stale H/B, base moved, or state comment missing/PENDING/mismatched): no arm",
+      "Lane readback fails while its native review is APPROVED (stale H/B, base moved, or state comment or receipt missing/unreadable/PENDING/mismatched): no arm",
     );
     expect(approval.send.prompt).toContain(
       "once per lane per H/B pair, `spur subscribe <reviewer-session> --state waiting --state completed",
