@@ -354,6 +354,7 @@ import { readProcessCwd } from "./process-tree.js";
 import { sendDesktopNotification } from "./desktop-notify.js";
 import {
   claimTelegramTopicDeletion,
+  TELEGRAM_MESSAGE_LIMIT,
   telegramCreateNeverSent,
   telegramCreateWasRejected,
   telegramErrorDetail,
@@ -13306,6 +13307,11 @@ export class SessionService {
             -TELEGRAM_FALLBACK_NOTICE_LIMIT,
           ),
         });
+        // Claimed first, so a moved route logs once and never posts to the stale forum.
+        if (!this.telegramFallbackRouteCurrent(sessionId, journal.route))
+          throw new InvalidSourceReplyInputError(
+            `Telegram fallback unavailable: route changed; ${telegramSettleHint(sessionId)}`,
+          );
         return journal.route;
       });
       if (!route) return;
@@ -13318,15 +13324,25 @@ export class SessionService {
         throw new InvalidSourceReplyInputError("Telegram fallback unavailable: source changed");
       const label = telegramSessionLabel(await this.get(sessionId));
       const footer = `Topic unavailable: Telegram did not confirm topic creation. Answer in Spur web UI or \`spur answer --session ${sessionId}\`. If no stray topic exists: \`spur source settle --session ${sessionId}\`.`;
+      // One message only: a partial multi-chunk delivery would leave unrecorded visible ids.
+      const room = TELEGRAM_MESSAGE_LIMIT - label.length - footer.length - 4;
+      const clipped =
+        text.length > room
+          ? `${text.slice(0, Math.max(0, room - 1)).replace(/[\uD800-\uDBFF]$/u, "")}…`
+          : text;
       const result = await sendTelegramReply(
         source,
         { chatId: route.chatId },
-        `${text}\n\n${footer}`,
+        `${clipped}\n\n${footer}`,
         {
           sessionLabel: label,
           startRequest: (start) =>
             this.withWorkspaceLifecycleLocks(sessionId, async () =>
-              (await isCurrent()) && claimed() ? { request: start() } : null,
+              (await isCurrent()) &&
+              claimed() &&
+              this.telegramFallbackRouteCurrent(sessionId, route)
+                ? { request: start() }
+                : null,
             ),
         },
       ).catch((error: unknown) => {
@@ -13348,6 +13364,19 @@ export class SessionService {
     } catch (error) {
       this.logTelegramNoticeFailure(sessionId, "notice", error);
     }
+  }
+
+  /** The journal's forum is still where this session's notices go: current default, or the stored target. */
+  private telegramFallbackRouteCurrent(sessionId: string, route: TelegramRouteSnapshot): boolean {
+    const stored = readTelegramReplyTarget(this.config.dataDir, sessionId);
+    if (stored) return stored.projectId === route.projectId && stored.sourceId === route.sourceId;
+    if (route.provenance !== "default") return true;
+    const selection = inspectTelegramDefault(this.config);
+    return (
+      selection.kind === "selected" &&
+      selection.destination.projectId === route.projectId &&
+      selection.destination.sourceId === route.sourceId
+    );
   }
 
   private async syncTelegramTopicName(sessionId: string): Promise<void> {

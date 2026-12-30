@@ -46,7 +46,7 @@ function inlineKeyboard(buttons: TelegramInlineButton[]): TelegramInlineKeyboard
   };
 }
 
-const TELEGRAM_MESSAGE_LIMIT = 4096;
+export const TELEGRAM_MESSAGE_LIMIT = 4096;
 const TELEGRAM_RETRY_DELAYS_MS = [250, 1_000] as const;
 const topicDeletions = new Set<string>();
 

@@ -4623,6 +4623,35 @@ describe("telegramSourceModule", () => {
     },
   );
 
+  it("a reply to an unrecorded General fallback post never auto-spawns", async () => {
+    const dataDir = await createTempDir("spur-telegram-source-");
+    tempDirs.push(dataDir);
+    const { bot, emit, spawnSession } = await startSource(dataDir, vi.fn(), vi.fn(), {
+      config: { autoSpawn: { enabled: true, project: "api", agent: "claude" } },
+    });
+    if (!bot) throw new Error("missing bot");
+    const reply = (text: string, isBot: boolean) =>
+      telegramContext({
+        chat: { id: -1001 },
+        message_thread_id: undefined,
+        is_topic_message: undefined,
+        reply_to_message: { message_id: 777, text, from: { is_bot: isBot } },
+      });
+    const fallback = reply(
+      "api-9\\n\\nChoose\\n\\nTopic unavailable. If no stray topic exists: spur source settle --session api-9.",
+      true,
+    );
+    await bot.emitText(fallback);
+    expect(fallback.reply).toHaveBeenCalledWith(
+      "Spur session api-9 is gone. Message not delivered.",
+    );
+    expect(spawnSession).not.toHaveBeenCalled();
+    expect(emit).not.toHaveBeenCalled();
+    // A human message carrying the same text is not a bot post: normal routing applies.
+    await bot.emitText(reply("spur source settle --session api-9", false));
+    expect(spawnSession).toHaveBeenCalledTimes(1);
+  });
+
   it("routes a group reply to an old agent's message by the thread binding, not the message owner", async () => {
     const dataDir = await createTempDir("spur-telegram-source-");
     tempDirs.push(dataDir);

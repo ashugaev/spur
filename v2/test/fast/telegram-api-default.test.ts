@@ -416,6 +416,7 @@ import {
   writeTelegramBindings,
   readTelegramReplyTarget,
   findTelegramQuestionMessages,
+  findTelegramMessageSession,
   readTelegramChoices,
   writeTelegramReplyTarget,
   readTelegramAllocation,
@@ -862,7 +863,11 @@ async function noticePhoto(f: Awaited<ReturnType<typeof fixture>>, owner: string
   );
 }
 
-async function pendingNoticeConsent(f: Awaited<ReturnType<typeof fixture>>, summary: string) {
+async function pendingNoticeConsent(
+  f: Awaited<ReturnType<typeof fixture>>,
+  summary: string,
+  extraSurfaces = 0,
+) {
   const session = required(readSession(f.dataDir, "shp-1"));
   await noticePhoto(f, session.id);
   const consent = proposeConsent(
@@ -878,6 +883,13 @@ async function pendingNoticeConsent(f: Awaited<ReturnType<typeof fixture>>, summ
         baseBranch: "main",
         surfaces: [
           { kind: "CLI", id: "fixture", before: ["Before"], after: [summary], constraints: [] },
+          ...Array.from({ length: extraSurfaces }, (_, index) => ({
+            kind: "CLI",
+            id: `surface-${index}`,
+            before: ["Before"],
+            after: ["After"],
+            constraints: [],
+          })),
         ],
       },
       summary,
@@ -3237,6 +3249,52 @@ describe("global Telegram default real service/store/API", () => {
     expect(notifyFailures(f).messages).toEqual([]);
     expect(f.calls.filter((call) => call.method === "sendMessage")).toHaveLength(0);
     expect(f.calls.filter((call) => call.method === "createForumTopic")).toHaveLength(0);
+  });
+
+  it("a moved default route posts nothing to the stale forum and logs the settle hint once", async () => {
+    const f = await fixture({ carriedForum: true });
+    f.setCreate(async () => {
+      throw new TypeError("fetch failed", {
+        cause: Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET", syscall: "read" }),
+      });
+    });
+    expect((await f.api("shp-1", "source-reply", { message: "lost" })).status).toBe(400);
+    expect(readTelegramAllocation(f.dataDir, "shp-1")?.phase).toBe("unknown");
+    f.service().config.telegram = { defaultSource: { projectId: "source", sourceId: "other" } };
+    const declaration = {
+      state: "needs_input",
+      revision: 0,
+      agentLaunchId: "synthetic-shp-1",
+      questions: [{ question: "Secret question", options: [{ text: "Continue", value: "go" }] }],
+    };
+    await f.api("shp-1", "task-status", declaration, { "x-spur-caller-session": "shp-1" });
+    await f.tick();
+    await f.tick();
+    expect(f.calls.filter((call) => call.method === "sendMessage")).toHaveLength(0);
+    expect(f.calls.filter((call) => call.method === "createForumTopic")).toHaveLength(1);
+    const failures = notifyFailures(f);
+    expect(failures.count).toBe(1);
+    expect(failures.messages.at(-1)).toContain("route changed");
+    expect(failures.messages.at(-1)).toContain("spur source settle --session shp-1");
+  });
+
+  it("an oversized approval posts as one clipped General message", async () => {
+    const f = await fixture();
+    f.setCreate(async () => {
+      throw new TypeError("fetch failed", {
+        cause: Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET", syscall: "read" }),
+      });
+    });
+    await pendingNoticeConsent(f, "Approve oversized fixture?", 600);
+    await f.tick();
+    const messages = f.calls.filter((call) => call.method === "sendMessage");
+    expect(messages).toHaveLength(1);
+    const text = String(required(messages[0]).body.text);
+    expect(text.length).toBeLessThanOrEqual(4096 + 64);
+    expect(text).toContain("spur source settle --session shp-1");
+    expect(
+      findTelegramMessageSession(f.dataDir, "source", "bot", -1001, FIRST_TELEGRAM_MESSAGE_ID),
+    ).toBe("shp-1");
   });
 
   it("fallback send failure logs the settle hint and is never resent after restart", async () => {

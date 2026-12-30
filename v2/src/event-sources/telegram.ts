@@ -123,6 +123,8 @@ interface TelegramTextMessage {
   };
   reply_to_message?: {
     message_id: number;
+    text?: string;
+    from?: { is_bot?: boolean };
   };
   voice?: TelegramFile & { duration: number };
 }
@@ -2384,16 +2386,31 @@ function telegramReplyOwner(
   deps: SourceStartDeps<TelegramSourceConfig>,
   message: TelegramTextMessage,
 ): string | null {
-  const repliedTo = message.reply_to_message?.message_id;
-  return repliedTo === undefined || (message.chat.id < 0 && message.message_thread_id !== undefined)
-    ? null
-    : findTelegramMessageSession(
-        deps.dataDir,
-        deps.projectId,
-        deps.sourceId,
-        message.chat.id,
-        repliedTo,
-      );
+  const replied = message.reply_to_message;
+  if (!replied || (message.chat.id < 0 && message.message_thread_id !== undefined)) return null;
+  return (
+    findTelegramMessageSession(
+      deps.dataDir,
+      deps.projectId,
+      deps.sourceId,
+      message.chat.id,
+      replied.message_id,
+    ) ?? telegramFallbackPostSession(replied)
+  );
+}
+
+/**
+ * A General fallback post names its session in its settle hint. Recognised from
+ * the bot's own text so a reply never auto-spawns when the send ack was lost
+ * before the message ids were recorded.
+ */
+function telegramFallbackPostSession(
+  replied: NonNullable<TelegramTextMessage["reply_to_message"]>,
+): string | null {
+  if (replied.from?.is_bot !== true) return null;
+  return (
+    replied.text?.match(/spur source settle --session ([A-Za-z0-9][A-Za-z0-9_-]*)/u)?.[1] ?? null
+  );
 }
 
 /**
