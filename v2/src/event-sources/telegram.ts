@@ -2410,8 +2410,9 @@ function telegramReplyOwner(
     message.chat.id,
     replied.message_id,
   );
-  if (recorded !== null) return { id: recorded, foreign: false, viaFooter: false };
+  // Fallback posts are identified by their footer whether or not ownership was recorded.
   const named = telegramFallbackPostSession(botId, replied);
+  if (recorded !== null) return { id: recorded, foreign: false, viaFooter: named !== null };
   return named === null
     ? null
     : { id: named, foreign: !fallbackSessionInScope(deps, named), viaFooter: true };

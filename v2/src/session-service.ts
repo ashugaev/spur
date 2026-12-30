@@ -1466,6 +1466,7 @@ class TelegramAllocationUnresolvedError extends InvalidSourceReplyInputError {
 }
 
 const TELEGRAM_FALLBACK_NOTICE_LIMIT = 50;
+const TELEGRAM_FALLBACK_LABEL_MAX = 200;
 
 function telegramSettleHint(sessionId: string): string {
   return `run \`spur source settle --session ${sessionId}\` after checking the forum for a stray topic`;
@@ -13318,7 +13319,12 @@ export class SessionService {
       const source = this.telegramFallbackSource(route);
       if (!source)
         throw new InvalidSourceReplyInputError("Telegram fallback unavailable: source changed");
-      const label = telegramSessionLabel(await this.get(sessionId));
+      const fullLabel = telegramSessionLabel(await this.get(sessionId));
+      // A long title is cut so label, text and footer always fit one message.
+      const label =
+        fullLabel.length > TELEGRAM_FALLBACK_LABEL_MAX
+          ? `${fullLabel.slice(0, TELEGRAM_FALLBACK_LABEL_MAX - 1).replace(/[\uD800-\uDBFF]$/u, "")}…`
+          : fullLabel;
       const footer = `Topic unavailable: Telegram did not confirm topic creation. Answer in Spur web UI or spur answer --session ${sessionId}. If no stray topic exists: spur source settle --session ${sessionId}.`;
       // One message only: a partial multi-chunk delivery would leave unrecorded visible ids.
       const room = TELEGRAM_MESSAGE_LIMIT - label.length - footer.length - 4;

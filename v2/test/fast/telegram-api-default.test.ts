@@ -3354,6 +3354,24 @@ describe("global Telegram default real service/store/API", () => {
     },
   );
 
+  it("a very long session title is cut so the whole fallback stays one message", async () => {
+    const f = await fixture();
+    f.seed("shp-1", "spur-shepherd", { slots: { links: [], title: "T".repeat(5000) } });
+    f.setCreate(async () => {
+      throw new TypeError("fetch failed", {
+        cause: Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET", syscall: "read" }),
+      });
+    });
+    await pendingNoticeConsent(f, "Approve long title fixture?", 600);
+    await f.tick();
+    const messages = f.calls.filter((call) => call.method === "sendMessage");
+    expect(messages).toHaveLength(1);
+    const html = String(required(messages[0]).body.text);
+    expect(html.replace(/<[^>]+>/gu, "").length).toBeLessThanOrEqual(4096);
+    expect(html).toContain("…");
+    expect(html.endsWith("spur source settle --session shp-1.")).toBe(true);
+  });
+
   it("fallback send failure logs the settle hint and is never resent after restart", async () => {
     const f = await fixture();
     f.setSend(async () => {

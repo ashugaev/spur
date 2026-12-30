@@ -4772,6 +4772,48 @@ describe("telegramSourceModule", () => {
     },
   );
 
+  it.each(["text", "photo"] as const)(
+    "a %s replying to a recorded General fallback post leaves a pending /spawn selection untouched",
+    async (kind) => {
+      const dataDir = await createTempDir("spur-telegram-source-");
+      tempDirs.push(dataDir);
+      recordTelegramMessages(
+        dataDir,
+        "api",
+        "telegram",
+        { sessionId: "api-2", chatId: -1001 },
+        [777],
+      );
+      const { bot, spawnSession } = await startSource(dataDir, vi.fn(), vi.fn());
+      if (!bot) throw new Error("missing bot");
+      const general = { message_thread_id: undefined, is_topic_message: undefined };
+      const wizard = telegramContext({ text: "/spawn codex", ...general });
+      await bot.emitText(wizard);
+      await bot.emitCallback(
+        cardCallback(spawnProjectCallbackData(wizard.reply, 0), {
+          message: { message_id: 700, chat: { id: -1001 } },
+        }),
+      );
+      const reply_to_message = {
+        message_id: 777,
+        text: "If no stray topic exists: spur source settle --session api-2.",
+        from: { id: 44 },
+      };
+      const ctx =
+        kind === "text"
+          ? telegramContext({ ...general, reply_to_message })
+          : telegramPhotoContext({ ...general, reply_to_message });
+      if (kind === "text") await bot.emitText(ctx);
+      else await bot.emitPhoto(ctx);
+      expect(ctx.reply).not.toHaveBeenCalledWith(expect.stringContaining("Pick a project"));
+      // Routed to the owner's path, not taken as the spawn prompt.
+      expect(ctx.reply).toHaveBeenCalledWith(expect.stringContaining("agent topic"));
+      expect(spawnSession).not.toHaveBeenCalled();
+      await bot.emitText(telegramContext({ text: "the task", ...general }));
+      expect(spawnSession).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it.each(["-x-1", "_x-1"])("recognises a fallback footer for session id %s", async (id) => {
     const dataDir = await createTempDir("spur-telegram-source-");
     tempDirs.push(dataDir);
