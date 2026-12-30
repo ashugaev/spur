@@ -3537,7 +3537,7 @@ describe("SessionService", () => {
         SPUR_PROJECT: "api",
         SPUR_AGENT: "claude",
         SPUR_AGENT_LAUNCH_ID: expect.any(String),
-        SPUR_TASK: "task-1",
+        SPUR_TASK: "1",
         SPUR_CLOSEOUT_OWNER: "1",
         SPUR_SESSION_TOOL_DIR: expect.any(String),
         SPUR_SESSION_ARTIFACTS_DIR: artifactDirForSession("api-1"),
@@ -8654,17 +8654,21 @@ describe("SessionService", () => {
     });
 
     it.each(["spawn", "spawnInBackground"] as const)(
-      "%s gives closeout back when the todo ledger write fails after the take",
+      "%s gives closeout back when a step fails after the take",
       async (path) => {
         const sessions = seedWorkspace();
         reserveNextSessionIdMock.mockResolvedValue("api-3");
         findAgentSessionIdMock.mockResolvedValue("session-uuid");
         mockExitedThenRestoredProcess();
-        const todo = await import("../../src/todo.js");
-        vi.mocked(todo.ensureTodoLedger).mockImplementationOnce(() => {
-          throw new Error("ledger boom");
-        });
         const service = await newService();
+        // Both spawn paths log the prompt after committing the new closeout owner.
+        const logPrompt = vi
+          .spyOn(service as unknown as { logUserInput(sessionId: string): void }, "logUserInput")
+          .mockImplementationOnce((sessionId) => {
+            expect(sessionId).toBe("api-3");
+            expect(ownerIds(sessions)).toEqual(["api-3"]);
+            throw new Error("prompt log failed");
+          });
         const request = {
           project: "api",
           prompt: "continue the task",
@@ -8673,7 +8677,8 @@ describe("SessionService", () => {
 
         await expect(
           path === "spawn" ? service.spawn(request) : service.spawnInBackground(request),
-        ).rejects.toThrow("ledger boom");
+        ).rejects.toThrow("prompt log failed");
+        expect(logPrompt).toHaveBeenCalledTimes(1);
         await expect(service.restore("api-1")).resolves.toBeDefined();
 
         expect(lastLaunchEnv()?.SPUR_CLOSEOUT_OWNER).toBe("1");
@@ -9274,7 +9279,7 @@ describe("SessionService", () => {
       await service.settleBackgroundSpawns();
 
       expect(createTmuxSessionMock).toHaveBeenCalledWith(
-        expect.objectContaining({ env: expect.objectContaining({ SPUR_TASK: "task-1" }) }),
+        expect.objectContaining({ env: expect.objectContaining({ SPUR_TASK: "1" }) }),
       );
       service.dispose();
     });
@@ -13663,7 +13668,7 @@ describe("SessionService", () => {
         SPUR_PROJECT: "api",
         SPUR_AGENT: "claude",
         SPUR_AGENT_LAUNCH_ID: expect.any(String),
-        SPUR_TASK: "task-1",
+        SPUR_TASK: "1",
         SPUR_CLOSEOUT_OWNER: "0",
         SPUR_SESSION_TOOL_DIR: expect.any(String),
         SPUR_SESSION_ARTIFACTS_DIR: artifactDirForSession("api-1"),
@@ -68814,7 +68819,10 @@ describe("SessionService", () => {
         sendMessageToTmuxMock.mockImplementation(async (name: string) => {
           if (name === "api-2" && ledgerAtLaunch === undefined) {
             markerAtLaunch = sessions.get("api-2")?.handoffSourceId;
-            ledgerAtLaunch = actualTodo.readTodoIfPresent(TEST_DATA_DIR, "api-2");
+            ledgerAtLaunch = actualTodo.readTodoIfPresent(
+              TEST_DATA_DIR,
+              sessions.get("api-2") ?? { id: "api-2", project: "api" },
+            );
           }
         });
 
@@ -69293,7 +69301,10 @@ describe("SessionService", () => {
       ): Promise<Seeded> {
         const actualTodo = await vi.importActual<typeof todoModule>("../../src/todo.js");
         const toC = actualTodo.planHandoffTodo(
-          actualTodo.replayTodo(TEST_DATA_DIR, "api-2"),
+          actualTodo.replayTodo(
+            TEST_DATA_DIR,
+            seeded.sessions.get("api-2") ?? { id: "api-2", project: "api" },
+          ),
           "api-2",
         );
         seeded.sessions.set(
@@ -69401,7 +69412,10 @@ describe("SessionService", () => {
           grew = false;
           for (let n = 1; n <= 9; n += 1) {
             const id = `api-${n}`;
-            const ledger = actualTodo.readTodoIfPresent(TEST_DATA_DIR, id);
+            const ledger = actualTodo.readTodoIfPresent(
+              TEST_DATA_DIR,
+              seeded.sessions.get(id) ?? { id, project: "api" },
+            );
             if (!ledger) continue;
             for (const item of ledger.items) {
               const key = `${id}\0${item.id}`;
@@ -69418,7 +69432,7 @@ describe("SessionService", () => {
           const [id, copyId] = key.split("\0");
           const record = seeded.sessions.get(id ?? "");
           const item = actualTodo
-            .readTodoIfPresent(TEST_DATA_DIR, id ?? "")
+            .readTodoIfPresent(TEST_DATA_DIR, record ?? { id: id ?? "", project: "api" })
             ?.items.find((candidate) => candidate.id === copyId);
           const sessionLive =
             record !== undefined &&
@@ -71624,9 +71638,14 @@ describe("SessionService", () => {
       const { SessionService } = await loadSessionServiceModule();
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
-      service.listSharedMemory("api-2", "task");
+      await service.listSharedMemory("api-2", "task");
 
-      expect(listSharedMemoryKeysMock).toHaveBeenCalledWith(TEST_DATA_DIR, "task", "api-1");
+      expect(listSharedMemoryKeysMock).toHaveBeenCalledWith(
+        TEST_DATA_DIR,
+        "task",
+        "api-1",
+        undefined,
+      );
     });
 
     it("resolves task scope to its own id for a desk parent", async () => {
@@ -71634,9 +71653,14 @@ describe("SessionService", () => {
       const { SessionService } = await loadSessionServiceModule();
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
-      service.listSharedMemory("api-1", "task");
+      await service.listSharedMemory("api-1", "task");
 
-      expect(listSharedMemoryKeysMock).toHaveBeenCalledWith(TEST_DATA_DIR, "task", "api-1");
+      expect(listSharedMemoryKeysMock).toHaveBeenCalledWith(
+        TEST_DATA_DIR,
+        "task",
+        "api-1",
+        undefined,
+      );
     });
 
     it("resolves task scope to its own id for a solo session", async () => {
@@ -71644,9 +71668,14 @@ describe("SessionService", () => {
       const { SessionService } = await loadSessionServiceModule();
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
-      service.listSharedMemory("solo-1", "task");
+      await service.listSharedMemory("solo-1", "task");
 
-      expect(listSharedMemoryKeysMock).toHaveBeenCalledWith(TEST_DATA_DIR, "task", "solo-1");
+      expect(listSharedMemoryKeysMock).toHaveBeenCalledWith(
+        TEST_DATA_DIR,
+        "task",
+        "solo-1",
+        undefined,
+      );
     });
 
     it("resolves project scope to session.project", async () => {
@@ -71654,9 +71683,14 @@ describe("SessionService", () => {
       const { SessionService } = await loadSessionServiceModule();
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
-      service.listSharedMemory("api-1", "project");
+      await service.listSharedMemory("api-1", "project");
 
-      expect(listSharedMemoryKeysMock).toHaveBeenCalledWith(TEST_DATA_DIR, "project", "api");
+      expect(listSharedMemoryKeysMock).toHaveBeenCalledWith(
+        TEST_DATA_DIR,
+        "project",
+        "api",
+        undefined,
+      );
     });
 
     it("resolves global scope to the constant store regardless of the session", async () => {
@@ -71666,9 +71700,14 @@ describe("SessionService", () => {
       const { SessionService } = await loadSessionServiceModule();
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
-      service.listSharedMemory("api-1", "global");
+      await service.listSharedMemory("api-1", "global");
 
-      expect(listSharedMemoryKeysMock).toHaveBeenCalledWith(TEST_DATA_DIR, "global", "global");
+      expect(listSharedMemoryKeysMock).toHaveBeenCalledWith(
+        TEST_DATA_DIR,
+        "global",
+        "global",
+        undefined,
+      );
     });
 
     it("never lets the caller session id override the derived store id", async () => {
@@ -71678,9 +71717,14 @@ describe("SessionService", () => {
       const { SessionService } = await loadSessionServiceModule();
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
-      service.listSharedMemory("weird-session-id-that-looks-like-a-store", "task");
+      await service.listSharedMemory("weird-session-id-that-looks-like-a-store", "task");
 
-      expect(listSharedMemoryKeysMock).toHaveBeenCalledWith(TEST_DATA_DIR, "task", "api-1");
+      expect(listSharedMemoryKeysMock).toHaveBeenCalledWith(
+        TEST_DATA_DIR,
+        "task",
+        "api-1",
+        undefined,
+      );
     });
 
     it("lists, gets, sets, and removes entries per scope", async () => {
@@ -71693,21 +71737,21 @@ describe("SessionService", () => {
       const { SessionService } = await loadSessionServiceModule();
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
-      expect(service.listSharedMemory("api-1", "task")).toEqual({
+      await expect(service.listSharedMemory("api-1", "task")).resolves.toEqual({
         scope: "task",
         keys: ["decision.api"],
       });
-      expect(service.getSharedMemory("api-1", "task", "decision.api")).toEqual({
+      await expect(service.getSharedMemory("api-1", "task", "decision.api")).resolves.toEqual({
         scope: "task",
         entry: { key: "decision.api", body: "Use HTTP API" },
       });
-      expect(
+      await expect(
         service.setSharedMemory("api-1", "task", "decision.api", { body: "Use HTTP API" }),
-      ).toEqual({
+      ).resolves.toEqual({
         scope: "task",
         entry: { key: "decision.api", body: "Use HTTP API" },
       });
-      expect(service.removeSharedMemory("api-1", "task", "decision.api")).toEqual({
+      await expect(service.removeSharedMemory("api-1", "task", "decision.api")).resolves.toEqual({
         scope: "task",
         key: "decision.api",
       });
@@ -71718,12 +71762,14 @@ describe("SessionService", () => {
         "api-1",
         "decision.api",
         "Use HTTP API",
+        undefined,
       );
       expect(removeSharedMemoryMock).toHaveBeenCalledWith(
         TEST_DATA_DIR,
         "task",
         "api-1",
         "decision.api",
+        undefined,
       );
     });
 
@@ -71731,10 +71777,10 @@ describe("SessionService", () => {
       const { InvalidSessionMemoryInputError, SessionService } = await loadSessionServiceModule();
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
-      expect(() => service.listSharedMemory("api-1", "bogus")).toThrow(
+      await expect(service.listSharedMemory("api-1", "bogus")).rejects.toThrow(
         InvalidSessionMemoryInputError,
       );
-      expect(() => service.getSharedMemory("api-1", "task", "Bad")).toThrow(
+      await expect(service.getSharedMemory("api-1", "task", "Bad")).rejects.toThrow(
         InvalidSessionMemoryInputError,
       );
       expect(readSessionMock).not.toHaveBeenCalled();
@@ -71748,10 +71794,12 @@ describe("SessionService", () => {
       const { SessionResourceNotFoundError, SessionService } = await loadSessionServiceModule();
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
-      expect(() => service.listSharedMemory("api-1", "task")).toThrow(SessionResourceNotFoundError);
-      expect(() => service.setSharedMemory("api-1", "task", "decision.api", { body: "x" })).toThrow(
+      await expect(service.listSharedMemory("api-1", "task")).rejects.toThrow(
         SessionResourceNotFoundError,
       );
+      await expect(
+        service.setSharedMemory("api-1", "task", "decision.api", { body: "x" }),
+      ).rejects.toThrow(SessionResourceNotFoundError);
       expect(listSharedMemoryKeysMock).not.toHaveBeenCalled();
       expect(setSharedMemoryMock).not.toHaveBeenCalled();
     });
@@ -71764,10 +71812,10 @@ describe("SessionService", () => {
       const { SessionResourceNotFoundError, SessionService } = await loadSessionServiceModule();
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
-      expect(() => service.getSharedMemory("api-1", "task", "missing")).toThrow(
+      await expect(service.getSharedMemory("api-1", "task", "missing")).rejects.toThrow(
         SessionResourceNotFoundError,
       );
-      expect(() => service.removeSharedMemory("api-1", "task", "missing")).toThrow(
+      await expect(service.removeSharedMemory("api-1", "task", "missing")).rejects.toThrow(
         SessionResourceNotFoundError,
       );
     });
@@ -71778,12 +71826,12 @@ describe("SessionService", () => {
       const { InvalidSessionMemoryInputError, SessionService } = await loadSessionServiceModule();
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
-      expect(() => service.setSharedMemory("api-1", "task", "decision.api", {})).toThrow(
+      await expect(service.setSharedMemory("api-1", "task", "decision.api", {})).rejects.toThrow(
         InvalidSessionMemoryInputError,
       );
-      expect(() => service.setSharedMemory("api-1", "task", "decision.api", { body: 5 })).toThrow(
-        InvalidSessionMemoryInputError,
-      );
+      await expect(
+        service.setSharedMemory("api-1", "task", "decision.api", { body: 5 }),
+      ).rejects.toThrow(InvalidSessionMemoryInputError);
     });
 
     it("wires the real shared memory instructions once into the composed spawn message", async () => {

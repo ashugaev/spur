@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   closeSync,
+  constants,
   existsSync,
   fsyncSync,
   linkSync,
@@ -11,11 +12,16 @@ import {
   unlinkSync,
   writeSync,
 } from "node:fs";
+import { lstat, open, readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { setImmediate as yieldToLoop } from "node:timers/promises";
+import { createConcurrencyGate } from "./concurrency-gate.js";
 import {
   CLAUDE_SERVER_ERROR_REACTIVATION_PROMPT,
   RATE_LIMIT_REACTIVATION_PROMPT,
 } from "./reactivation-prompts.js";
+import { SESSION_ID_PATTERN } from "./session-memory.js";
+import { taskDataOwner, taskSnapshotDir, type TaskDataOwner } from "./task-data.js";
 import { DEFAULT_WAKE_FORMAT_PATTERN, DEFAULT_WAKE_MESSAGE } from "./wake-schedule.js";
 import type {
   AgentName,
@@ -311,7 +317,15 @@ function isLink(value: unknown): value is SessionLink {
   return typeof link["label"] === "string" && typeof link["url"] === "string";
 }
 
-function parseSnapshot(text: string, owner: string, version: number): WorkSnapshot {
+/**
+ * Who a parsed file must belong to: one session (its own view), or a task (any author).
+ * `reader` names the session in a corruption error.
+ */
+type TaskSnapshotOwnerCheck = { kind: "task"; owner: TaskDataOwner; reader: string };
+type SnapshotOwnerCheck = { kind: "session"; sessionId: string } | TaskSnapshotOwnerCheck;
+
+function parseSnapshot(text: string, check: SnapshotOwnerCheck, version: number): WorkSnapshot {
+  const owner = check.kind === "session" ? check.sessionId : check.reader;
   const fail = (message: string): never => {
     throw new SnapshotCorruptError(owner, version, `Snapshot ${version} ${message}`);
   };
@@ -327,7 +341,12 @@ function parseSnapshot(text: string, owner: string, version: number): WorkSnapsh
     value[field] === null || typeof value[field] === "string";
   if (
     value["version"] !== version ||
-    value["sessionId"] !== owner ||
+    (check.kind === "session"
+      ? value["sessionId"] !== check.sessionId
+      : typeof value["sessionId"] !== "string" ||
+        !SESSION_ID_PATTERN.test(value["sessionId"]) ||
+        value["taskId"] !== check.owner.taskId ||
+        value["project"] !== check.owner.project) ||
     typeof value["at"] !== "string" ||
     Number.isNaN(Date.parse(value["at"])) ||
     typeof value["project"] !== "string" ||
@@ -350,13 +369,163 @@ function parseSnapshot(text: string, owner: string, version: number): WorkSnapsh
   return value as unknown as WorkSnapshot;
 }
 
-function readVersion(dir: string, owner: string, version: number): WorkSnapshot {
-  return parseSnapshot(readFileSync(join(dir, `${version}.json`), "utf8"), owner, version);
+function readVersion(dir: string, check: SnapshotOwnerCheck, version: number): WorkSnapshot {
+  return parseSnapshot(readFileSync(join(dir, `${version}.json`), "utf8"), check, version);
 }
 
 function toMeta(snapshot: WorkSnapshot): WorkSnapshotMeta {
   const { content: _content, ...meta } = snapshot;
   return meta;
+}
+
+export interface TaskSnapshotMeta extends WorkSnapshotMeta {
+  source: "task" | "session";
+}
+
+const taskSnapshotReadGate = createConcurrencyGate(4);
+const TASK_SNAPSHOT_YIELD_INTERVAL = 16;
+
+async function readPublishedTaskSnapshot<T>(
+  dataDir: string,
+  dir: string,
+  check: TaskSnapshotOwnerCheck,
+  version: number,
+  project: (snapshot: WorkSnapshot) => T,
+  allowMissing = false,
+): Promise<T | undefined> {
+  return taskSnapshotReadGate.run(async () => {
+    const name = `${version}.json`;
+    const corruptFile = () =>
+      new SnapshotCorruptError(check.reader, version, `Snapshot ${version} is not a regular file`);
+    const file = await open(
+      join(dir, name),
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    ).catch((error: NodeJS.ErrnoException) => {
+      if (allowMissing && error.code === "ENOENT") return undefined;
+      if (error.code === "ELOOP") throw corruptFile();
+      throw error;
+    });
+    if (!file) return undefined;
+    try {
+      const canonical = await file.stat({ bigint: true });
+      if (!canonical.isFile()) throw corruptFile();
+      // Validate even unpublished bodies, so a malformed canonical file fails task history.
+      const snapshot = parseSnapshot(await file.readFile("utf8"), check, version);
+      const author = { id: snapshot.sessionId, project: check.owner.project };
+      for (const location of ["live", "archived"] as const) {
+        const witness = await lstat(join(snapshotDirAt(dataDir, author, location), name), {
+          bigint: true,
+        }).catch((error: NodeJS.ErrnoException) => {
+          if (error.code === "ENOENT") return undefined;
+          throw error;
+        });
+        if (witness?.isFile() && witness.dev === canonical.dev && witness.ino === canonical.ino) {
+          return project(snapshot);
+        }
+      }
+      return undefined;
+    } finally {
+      await file.close();
+    }
+  });
+}
+
+function compareTaskSnapshots(a: TaskSnapshotMeta, b: TaskSnapshotMeta): number {
+  return (
+    Date.parse(b.at) - Date.parse(a.at) ||
+    Number(a.source === "session") - Number(b.source === "session") ||
+    a.sessionId.localeCompare(b.sessionId) ||
+    a.version - b.version
+  );
+}
+
+export async function listTaskSnapshotsView(
+  dataDir: string,
+  owner: TaskDataOwner,
+  members: readonly { session: SessionRecord; location: SnapshotLocation }[],
+  limit: number,
+): Promise<{ snapshots: TaskSnapshotMeta[]; truncated: boolean }> {
+  const snapshots: TaskSnapshotMeta[] = [];
+  let truncated = false;
+  const retain = (meta: TaskSnapshotMeta) => {
+    if (snapshots.length === limit) {
+      truncated = true;
+      const last = snapshots.at(-1);
+      if (last === undefined || compareTaskSnapshots(meta, last) >= 0) return;
+      snapshots.pop();
+    }
+    const index = snapshots.findIndex((entry) => compareTaskSnapshots(meta, entry) < 0);
+    if (index === -1) snapshots.push(meta);
+    else snapshots.splice(index, 0, meta);
+  };
+  const canonical = taskSnapshotDir(dataDir, owner);
+  const check: TaskSnapshotOwnerCheck = {
+    kind: "task",
+    owner,
+    reader: `${owner.project}/${owner.taskId}`,
+  };
+  // Capture names between the synchronous writer's link/rollback operations.
+  for (const version of listVersions(canonical)) {
+    const meta = await readPublishedTaskSnapshot(dataDir, canonical, check, version, toMeta);
+    if (meta) retain({ ...meta, source: "task" });
+  }
+  const collectLegacy = async (
+    session: SessionRecord,
+    location: SnapshotLocation,
+    archiveDir?: string,
+  ) => {
+    let dir = snapshotDirAt(dataDir, session, location);
+    const check: SnapshotOwnerCheck = { kind: "session", sessionId: session.id };
+    let versions = listVersions(dir);
+    if (versions.length === 0 && archiveDir !== undefined) {
+      dir = archiveDir;
+      archiveDir = undefined;
+      versions = listVersions(dir);
+    }
+    for (const version of versions) {
+      try {
+        const meta = await taskSnapshotReadGate.run(async () => {
+          const name = `${version}.json`;
+          const text = await readFile(join(dir, name), "utf8").catch(
+            async (error: NodeJS.ErrnoException) => {
+              if (error.code !== "ENOENT" || archiveDir === undefined) {
+                throw error;
+              }
+              // Archiving can move a legacy member's whole directory between reads.
+              const archivedText = await readFile(join(archiveDir, name), "utf8");
+              dir = archiveDir;
+              archiveDir = undefined;
+              return archivedText;
+            },
+          );
+          return toMeta(parseSnapshot(text, check, version));
+        });
+        retain({ ...meta, source: "session" });
+      } catch (error) {
+        if (
+          error instanceof SnapshotCorruptError ||
+          (error as NodeJS.ErrnoException).code === "ENOENT"
+        ) {
+          continue;
+        }
+        throw error;
+      }
+    }
+  };
+
+  const archivedIds = new Set(
+    members.filter(({ location }) => location === "archived").map(({ session }) => session.id),
+  );
+  for (const { session, location } of members) {
+    await collectLegacy(
+      session,
+      location,
+      location === "live" && !archivedIds.has(session.id)
+        ? snapshotDirAt(dataDir, session, "archived")
+        : undefined,
+    );
+  }
+  return { snapshots, truncated };
 }
 
 export interface SnapshotListQuery {
@@ -405,6 +574,13 @@ export function parseSnapshotListQuery(params: URLSearchParams): SnapshotListQue
   };
 }
 
+const DEFAULT_TASK_SNAPSHOTS_LIMIT = 50;
+
+/** Query of GET /tasks/:project/:taskId/snapshots: a limit only, newest first. */
+export function parseTaskSnapshotsLimit(params: URLSearchParams): number {
+  return integerParam(params, "limit", MAX_SNAPSHOT_LIST_LIMIT) ?? DEFAULT_TASK_SNAPSHOTS_LIMIT;
+}
+
 export function parseSnapshotIncludeDone(params: URLSearchParams): boolean {
   const raw = singleParam(params, "includeDone");
   if (raw !== undefined && raw !== "1")
@@ -412,7 +588,17 @@ export function parseSnapshotIncludeDone(params: URLSearchParams): boolean {
   return raw === "1";
 }
 
-/** Versions in the range, ordered, first `limit`; reads only the selected files. */
+function snapshotListVersions(dir: string, query: SnapshotListQuery): number[] {
+  const { before, after } = query;
+  const versions = listVersions(dir).filter(
+    (version) =>
+      (before === undefined || version < before) && (after === undefined || version > after),
+  );
+  if (query.order === "desc") versions.reverse();
+  return versions;
+}
+
+/** Session-owned versions in the requested range, ordered, first `limit`. */
 export function listSnapshots(
   dataDir: string,
   session: SessionRecord,
@@ -420,15 +606,10 @@ export function listSnapshots(
   query: SnapshotListQuery,
 ): WorkSnapshotMeta[] {
   const dir = snapshotDirAt(dataDir, session, location);
-  const { before, after } = query;
-  const versions = listVersions(dir).filter(
-    (version) =>
-      (before === undefined || version < before) && (after === undefined || version > after),
-  );
-  if (query.order === "desc") versions.reverse();
-  return versions
+  const check: SnapshotOwnerCheck = { kind: "session", sessionId: session.id };
+  return snapshotListVersions(dir, query)
     .slice(0, query.limit)
-    .map((version) => toMeta(readVersion(dir, session.id, version)));
+    .map((version) => toMeta(readVersion(dir, check, version)));
 }
 
 /** Undefined when the requested version (or any version for `latest`) does not exist. */
@@ -441,7 +622,67 @@ export function readSnapshot(
   const dir = snapshotDirAt(dataDir, session, location);
   const target = version === "latest" ? listVersions(dir).at(-1) : version;
   if (target === undefined || !existsSync(join(dir, `${target}.json`))) return undefined;
-  return readVersion(dir, session.id, target);
+  return readVersion(dir, { kind: "session", sessionId: session.id }, target);
+}
+
+async function readPublishedTaskPage<T>(
+  dataDir: string,
+  check: TaskSnapshotOwnerCheck,
+  query: SnapshotListQuery,
+  project: (snapshot: WorkSnapshot) => T,
+): Promise<T[]> {
+  const dir = taskSnapshotDir(dataDir, check.owner);
+  const entries: T[] = [];
+  let inspected = 0;
+  for (const version of snapshotListVersions(dir, query)) {
+    const entry = await readPublishedTaskSnapshot(dataDir, dir, check, version, project);
+    if (entry !== undefined) entries.push(entry);
+    if (entries.length === query.limit) break;
+    inspected += 1;
+    if (inspected % TASK_SNAPSHOT_YIELD_INTERVAL === 0) await yieldToLoop();
+  }
+  return entries;
+}
+
+/** Session routes share only published task snapshots for marked sessions. */
+export async function listRouteSnapshots(
+  dataDir: string,
+  session: SessionRecord,
+  location: SnapshotLocation,
+  query: SnapshotListQuery,
+): Promise<WorkSnapshotMeta[]> {
+  const owner = taskDataOwner(session);
+  if (!owner) return listSnapshots(dataDir, session, location, query);
+  return readPublishedTaskPage(dataDir, { kind: "task", owner, reader: session.id }, query, toMeta);
+}
+
+export async function readRouteSnapshot(
+  dataDir: string,
+  session: SessionRecord,
+  version: number | "latest",
+  location: SnapshotLocation,
+): Promise<WorkSnapshot | undefined> {
+  const owner = taskDataOwner(session);
+  if (!owner) return readSnapshot(dataDir, session, version, location);
+  const check: TaskSnapshotOwnerCheck = { kind: "task", owner, reader: session.id };
+  const content = (snapshot: WorkSnapshot) => snapshot;
+  if (version !== "latest") {
+    return readPublishedTaskSnapshot(
+      dataDir,
+      taskSnapshotDir(dataDir, owner),
+      check,
+      version,
+      content,
+      true,
+    );
+  }
+  const [latest] = await readPublishedTaskPage(
+    dataDir,
+    check,
+    { order: "desc", limit: 1 },
+    content,
+  );
+  return latest;
 }
 
 export interface WriteSnapshotInput {
@@ -468,13 +709,17 @@ export function writeSnapshot(
   if (actualBytes > context.maxBytes) {
     throw new SnapshotTooLargeError(context.maxBytes, actualBytes, session.project);
   }
-  const dir = snapshotDir(dataDir, session.id, session.project);
+  const ownDir = snapshotDir(dataDir, session.id, session.project);
+  const owner = taskDataOwner(session);
+  const dir = owner ? taskSnapshotDir(dataDir, owner) : ownDir;
   mkdirSync(dir, { recursive: true });
+  if (owner) mkdirSync(ownDir, { recursive: true });
   const version = (listVersions(dir).at(-1) ?? 0) + 1;
   const snapshot: WorkSnapshot = {
     version,
     at: new Date().toISOString(),
     sessionId: session.id,
+    ...(owner ? { taskId: owner.taskId } : {}),
     project: session.project,
     agent: session.agent,
     model: session.model ?? null,
@@ -488,6 +733,7 @@ export function writeSnapshot(
     content: input.content,
   };
   const tmp = join(dir, `.${version}.json.tmp.${process.pid}.${randomUUID()}`);
+  const canonical = join(dir, `${version}.json`);
   try {
     const descriptor = openSync(tmp, "wx", 0o600);
     try {
@@ -503,12 +749,20 @@ export function writeSnapshot(
       closeSync(descriptor);
     }
     try {
-      linkSync(tmp, join(dir, `${version}.json`));
+      linkSync(tmp, canonical);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "EEXIST") {
         throw new SnapshotConflictError(`Snapshot version ${version} already exists`);
       }
       throw error;
+    }
+    if (owner) {
+      try {
+        linkSync(tmp, join(ownDir, `${version}.json`));
+      } catch (error) {
+        unlinkSync(canonical);
+        throw error;
+      }
     }
   } finally {
     try {
@@ -532,7 +786,7 @@ export function snapshotGateBlock(
 ): boolean {
   const dir = snapshotDir(dataDir, session.id, session.project);
   for (const version of listVersions(dir).reverse()) {
-    const snapshot = readVersion(dir, session.id, version);
+    const snapshot = readVersion(dir, { kind: "session", sessionId: session.id }, version);
     if (snapshot.todoRevision !== todoRevision) return true;
     if (require === "any" || snapshot.final) return false;
   }

@@ -3,7 +3,8 @@ import type { CursorPersistedSubmitBaseline } from "./agents/cursor-submit-ack.j
 import type { AuthSession } from "./auth-proxy.js";
 import type { QuestionRequest, RequestQuestion, SessionRequestView } from "./session-request.js";
 
-export type AgentName = "claude" | "codex" | "cursor" | "opencode";
+export const AGENT_NAMES = ["claude", "codex", "cursor", "opencode"] as const;
+export type AgentName = (typeof AGENT_NAMES)[number];
 export const SPUR_DAEMON_API_VERSION = 3;
 export const AUTOMATIC_REMINDER_MAX_ATTEMPTS = 3;
 export const AUTH_CHANGE_PING_MAX_ATTEMPTS = 2;
@@ -1490,6 +1491,7 @@ export interface SessionRecord {
   deskId?: string;
   /** Id of the task, in tasks.sqlite under this session's project, the session works on. */
   taskId?: string;
+  taskDataVersion?: 1;
   agent: AgentName;
   model?: string;
   reasoningEffort?: ProviderReasoningEffort;
@@ -2294,6 +2296,21 @@ export interface TodoProjection {
   finishOverrides: TodoEvent[];
 }
 
+/** One ledger behind a task ToDo view: the shared task ledger per session, or a pre-task session's. */
+export interface TaskTodoSource {
+  sessionId: string;
+  kind: "task" | "session";
+  /** Last event id of the session's own events; null when its ledger is unreadable. */
+  revision: string | null;
+}
+
+export interface TaskTodoView {
+  project: string;
+  taskId: string;
+  sources: TaskTodoSource[];
+  items: Array<TodoItemProjection & { sessionId: string }>;
+}
+
 export type TodoMutationRequest =
   | { action: "add"; text: string; reason: string }
   | { action: "complete"; itemId: string; reason: string }
@@ -2313,6 +2330,7 @@ export interface WorkSnapshotMeta {
   version: number;
   at: string;
   sessionId: string;
+  taskId?: string;
   project: string;
   agent: AgentName;
   model: string | null;

@@ -49,15 +49,28 @@
 
 ## Task routes
 
-Project is a configured project id, the Shepherd project, a page project or an unconfigured bootstrap project, as for sessions; unknown or prototype name: `404 project_not_found`. Error bodies `{code, error, ...}`: `400 invalid_task|invalid_status|invalid_statuses|statuses_in_use|unknown_dependency|dependency_cycle|no_changes_requested|missing_project`, `404 task_not_found`, `409 revision_conflict` (`revision` = current), `503 task_store_busy` (retry). `v2/src/tasks.ts`.
+Project is a configured project id, the Shepherd project, a page project or an unconfigured bootstrap project, as for sessions; unknown or prototype name: `404 project_not_found`. Error bodies `{code, error, ...}`: `400 invalid_task|invalid_status|invalid_statuses|statuses_in_use|statuses_referenced|invalid_agent|unknown_dependency|dependency_cycle|no_changes_requested|missing_project`, `404 task_not_found|agent_not_found`, `409 revision_conflict` (`revision` = current), `409 copy_limit_reached|run_key_conflict`, `503 task_store_busy` (retry). `v2/src/tasks.ts`, `v2/src/task-agents.ts`.
 
 - `GET /tasks` — query `project` (required), `limit` (1..100, default 50), `cursor` (`nextCursor` of the previous page); `{tasks, nextCursor?}` newest first.
 - `POST /tasks` — body `project`, `title`, optional `description`, `priority`, `links`, `assignedAgent`, `dependsOn`, `paused`; `201 {task}` in the project's initial status.
 - `GET /tasks/:project/statuses` — effective set: custom if stored, else [default](commands.md#task).
-- `POST /tasks/:project/statuses` — body `expectedRevision` (0 = none yet), `statuses`, `initialStatus`, `finalStatuses`; replaces the set.
+- `POST /tasks/:project/statuses` — body `expectedRevision` (0 = none yet), `statuses`, `initialStatus`, `finalStatuses`; replaces the set; `400 statuses_referenced {references}` while an agent ON DONE rule names a removed status.
+- `GET /tasks/:project/agents` — `{project, agents}` agent definitions by id.
+- `GET /tasks/:project/agents/:agentId` — `{agent}`.
+- `PUT /tasks/:project/agents/:agentId` — body `expectedRevision` (0 creates), `name`, `runtime`, `prompt`, optional `model`, `mode`, `readOnly` (default false), `maxCopies` (1..50, default 1), `onDone` `[{from, to}]`; `201` created, `200` replaced; `400 invalid_agent {reason}`; 100 per project.
+- `DELETE /tasks/:project/agents/:agentId` — query `expectedRevision` (required); started runs keep their snapshot.
+- `POST /tasks/:project/:taskId/runs` — body `agent`, optional `idempotencyKey` (same key replays the run, `replayed: true`); `201 {run, session}` background session bound to the task; `409 copy_limit_reached {agent, limit, sessions}` at `maxCopies` non-terminal copies per project, handoff successors included; `409 run_key_conflict` for a key used by another task or agent, or whose session is archived or deleted; spawn errors as `POST /sessions/background`. The first completion of a run, handoff completions excluded, applies the matching `onDone` rule if the task is still in its start status; later completions of a reopened run never do.
 - `GET /tasks/:project/:taskId`
 - `PATCH /tasks/:project/:taskId` — body `expectedRevision` plus editable fields; status excluded.
 - `POST /tasks/:project/:taskId/status` — body `expectedRevision`, `status`.
+- `GET /tasks/:project/:taskId/journal` — `after` sequence, `limit` 1..200 (default 100), committed departures and reopens delayed by busy storage appear after recovery, `v2/src/tasks.ts`.
+- `POST /tasks/:project/:taskId/journal` — append a note, `v2/src/tasks.ts`.
+- `GET /tasks/:project/:taskId/knowledge` — latest or `revision`, `404 knowledge_not_found`, `v2/src/tasks.ts`.
+- `PUT /tasks/:project/:taskId/knowledge` — replace at `expectedRevision`, `v2/src/tasks.ts`.
+- `GET /tasks/:project/:taskId/artifacts` — artifacts tagged by desk and retained after teardown for desks with a `taskDataVersion: 1` member, `v2/src/session-service.ts`.
+- `GET /tasks/:project/:taskId/artifacts/:deskId/:path` — stream an artifact from a bound desk, `v2/src/server.ts`.
+- `GET /tasks/:project/:taskId/snapshots` — query `limit` (1..100, default 50); `{snapshots, truncated}` newest first: published task snapshots (`source: "task"`) and read-only snapshots from older sessions (`source: "session"`); content through the entry's session route; `400 invalid_snapshot_request`, `500 snapshot_corrupt`; `v2/src/snapshots.ts`.
+- `GET /tasks/:project/:taskId/todo` — `{project, taskId, sources, items}`: every item of the task ledger plus those of sessions from before tasks owned data, each item with `sessionId`; a source is `{sessionId, kind: "task"|"session", revision}`, `revision: null` and no items for an unreadable older ledger; `500 todo_ledger_corrupt`; `v2/src/todo.ts`.
 
 ## Session routes
 
@@ -94,11 +107,11 @@ Project is a configured project id, the Shepherd project, a page project or an u
 - `POST /sessions/:id/handoff` — successor owns a new Telegram topic via retained source/default; unresolved predecessor allocation or ambiguous default `400`; caller from `x-spur-caller-session` (agent actor, supports another session), none = human; `403 handoff_target_not_stalled` body `{ code, sessionId, status, error }`; agent self-handoff `409 todo_ledger_empty`, `409 work_snapshot_required` (running source without rate-limit/server-error marker only); response adds `movedTodoItems`; `reasoningEffort`: omitted carries same-agent override, agent switch drops it, `null` uses project default; optional `idempotencyKey` (same format, scoped to source): retry after success `200` successor view + `movedTodoItems` + `replayed: true`, other request `409 idempotency_key_conflict` with successor `sessionId`, same key while running waits for that result, other/no key on completed source retains existing error; failure after successor launch leaves source open with no stored key, same-key retry starts another successor (check `spur list` first); `v2/src/session-service.ts`.
 - `POST /sessions/:id/respawn` — `reasoningEffort`: omitted carries same-agent override, agent switch drops it, `null` uses project default; `v2/src/session-service.ts`.
 - `POST /sessions/:id/switch-auth` — next-request managed account or Auto; `v2/src/server.ts`.
-- `GET /sessions/:id/todo` — archived too; `404` without a ledger
-- `POST /sessions/:id/todo` — `409 todo_ledger_empty|todo_open_work|todo_transition_conflict`. See [todo](commands.md#todo-snapshot)
-- `GET /sessions/:id/snapshots` — metadata; `order=asc|desc` (default asc), `limit` 1..100, exclusive `before`/`after` versions; archived too; `400 invalid_snapshot_request|404|500 snapshot_corrupt`; `v2/src/snapshots.ts`
+- `GET /sessions/:id/todo` — own items; archived too; `404` without a ledger
+- `POST /sessions/:id/todo` — own items; `409 todo_ledger_empty|todo_open_work|todo_transition_conflict`. See [todo](commands.md#todo-snapshot)
+- `GET /sessions/:id/snapshots` — metadata; `order=asc|desc` (default asc), `limit` 1..100, exclusive `before`/`after` versions; a session with `taskDataVersion: 1` lists published snapshots of its task; archived too; `400 invalid_snapshot_request|404|500 snapshot_corrupt`; `v2/src/snapshots.ts`
 - `POST /sessions/:id/snapshots` — `{content, final?}`; caller header, when set, must equal `:id`; `400|404|409 snapshot_conflict|413 snapshot_too_large`. See [snapshot](commands.md#todo-snapshot)
-- `GET /sessions/:id/snapshots/:version` — positive integer or `latest`; adds `freshness`; `includeDone=1` adds `done`; archived too, no wake; `400|404|500 snapshot_corrupt|500 todo_ledger_corrupt`. See [snapshots](snapshots.md#read)
+- `GET /sessions/:id/snapshots/:version` — positive integer or `latest` published version; valid unfinished versions return `404`; adds `freshness`; `includeDone=1` adds `done`; archived too, no wake; `400|404|500 snapshot_corrupt|500 todo_ledger_corrupt`. See [snapshots](snapshots.md#read)
 - `GET /snapshots/latest` — repeatable `link=label[=url]` (required, AND), `includeDone=1`; per matching session incl. completed, archived; `400 invalid_snapshot_request`, `500 snapshot_corrupt`. See [snapshots](snapshots.md#read)
 - `GET /sessions/:id/closeout` — manifest + `versions`; latest, or `?version=<n>`; live, completed, archived; `404` none or unknown version, `400` bad version, `500 closeout_corrupt`; `v2/src/closeout-archive.ts`
 - `GET /sessions/:id/closeout/files/:path` — `:path` = `<root>/<path>`, attachment bytes; latest, or `?version=<n>`; `404` unsafe, unknown or expired path, `400` bad version
@@ -126,7 +139,7 @@ Project is a configured project id, the Shepherd project, a page project or an u
 - `GET /sessions/:id/session-memory/:key`
 - `POST /sessions/:id/session-memory/:key`
 - `POST /sessions/:id/session-memory/:key/resolve`
-- `GET /sessions/:id/shared-memory/:scope`
+- `GET /sessions/:id/shared-memory/:scope` — scope `task` follows `taskDataVersion: 1`: the task's cells plus older desk cells; `DELETE` removes the task cell only
 - `GET /sessions/:id/shared-memory/:scope/:key`
 - `POST /sessions/:id/shared-memory/:scope/:key`
 - `DELETE /sessions/:id/shared-memory/:scope/:key`
