@@ -4408,12 +4408,16 @@ projects:
     );
     expect(approval.send.prompt).toContain("never PR checkout");
     expect(approval.send.prompt).toContain("review H/B equal current headRefOid/baseRefOid");
+    expect(approval.send.prompt).toContain(
+      "each lane's latest final Spur review state comment APPROVED with matching H/B and reviewId",
+    );
     expect(approval.send.prompt).toContain("zero unresolved threads");
     expect(approval.send.prompt).toContain(
-      "once per lane per H/B pair, `spur send <reviewer-session>` current H/B handoff",
+      "once per lane per H/B pair, `spur subscribe <reviewer-session> --state waiting --state completed",
     );
-    expect(approval.send.prompt).toContain("spur subscribe <reviewer-session> --state waiting");
-    expect(approval.send.prompt).toContain("on that wake re-run readback, arm if it passes");
+    expect(approval.send.prompt).toContain(
+      "then `spur send <reviewer-session>` current H/B handoff, then run readback once; rerun on each wake, arm when it passes",
+    );
     expect(approval.send.prompt).not.toContain("next approval wake");
     expect(approval.send.prompt).toContain("gh pr merge <n> --auto --squash");
     expect(approval.send.prompt).toContain("native auto-merge holds until required checks pass");
