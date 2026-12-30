@@ -401,7 +401,7 @@ export function readTelegramAllocation(
         const notices: unknown = (record as { fallbackNotices?: unknown }).fallbackNotices;
         if (notices === undefined) return { ...identity, phase: record.phase };
         if (Array.isArray(notices) && notices.every((key) => typeof key === "string")) {
-          return { ...identity, phase: record.phase, fallbackNotices: notices as string[] };
+          return { ...identity, phase: record.phase, fallbackNotices: notices };
         }
       }
       if (
