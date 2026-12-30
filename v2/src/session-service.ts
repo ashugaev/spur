@@ -7424,14 +7424,14 @@ export class SessionService {
     });
   }
 
-  // A failed read only moves atMs (the recheck backoff). A merge is final: nothing downgrades it.
+  // A failed read only moves atMs (the recheck backoff).
   private recordTodoWaitPrCheck(
     url: string,
     atMs: number,
     read: "merged" | "closed" | null | "failed",
   ): void {
     const cached = this.todoWaitPrChecks.get(url);
-    if (read === "failed" || cached?.outcome === "merged") {
+    if (read === "failed") {
       this.todoWaitPrChecks.set(url, cached ? { ...cached, atMs } : { atMs, outcome: null });
       return;
     }

@@ -1714,17 +1714,34 @@ describe("SessionService requests", () => {
       const cache = (service as unknown as { todoWaitPrChecks: Map<string, { outcome: string }> })
         .todoWaitPrChecks;
       expect(cache.get(PR_URL)?.outcome).toBe("merged");
-      // Nor does any later read downgrade it.
-      (
-        service as unknown as {
-          recordTodoWaitPrCheck(url: string, atMs: number, read: null): void;
-        }
-      ).recordTodoWaitPrCheck(PR_URL, Date.now(), null);
-      expect(cache.get(PR_URL)?.outcome).toBe("merged");
       await sweep(service);
       expect(queued(sessions, "api-1")).toHaveLength(1);
       expect(queued(sessions, "api-3")).toHaveLength(0);
       expect(waitEvents("wait_wake_sent")).toHaveLength(1);
+    });
+
+    it("a failed read keeps the cached outcome and close observation", async () => {
+      ghMock.mockResolvedValue(prView("OPEN"));
+      createSessionStore(runningSession(), runningSession({ id: "api-2" }));
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      await holdFor(service, prWait);
+      ghMock.mockResolvedValue(prView("CLOSED"));
+      await sweep(service, 6 * 60_000);
+      const cache = (
+        service as unknown as {
+          todoWaitPrChecks: Map<string, { outcome: string | null; closedObservedAt?: number }>;
+        }
+      ).todoWaitPrChecks;
+      const closed = cache.get(PR_URL);
+      expect(closed).toMatchObject({ outcome: "closed" });
+      vi.setSystemTime(new Date(Date.now() + 1_000));
+      ghMock.mockRejectedValue(new Error("network down"));
+      await holdFor(service, prWait, "api-2");
+      expect(cache.get(PR_URL)).toMatchObject({
+        outcome: "closed",
+        closedObservedAt: closed?.closedObservedAt,
+      });
     });
 
     it("refuses a hold on a PR already known merged, with no worktree or a failing gh", async () => {
