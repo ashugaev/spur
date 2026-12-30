@@ -4,22 +4,21 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { AGENT_OPTIONS, type AgentName } from "@/lib/agents";
 import { AgentSelect } from "@/components/AgentSelect";
 import { BusyContent } from "@/components/BusyContent";
+import { PaperclipIcon } from "@/components/FileAttachmentControls";
 import { FileAttachmentTextarea } from "@/components/FileAttachmentTextarea";
 import { IconCloseButton } from "@/components/IconCloseButton";
 import { ModelReasoningField } from "@/components/ModelReasoningField";
-import { QuotaOverrideDialog } from "@/components/QuotaOverrideDialog";
 import { RecoverActionDialog } from "@/components/RecoverActionDialog";
-import { SpawnModal } from "@/components/SpawnModal";
+import { SpawnModal, type SpawnModalProps } from "@/components/SpawnModal";
 import { SwitchAuthDialog } from "@/components/SwitchAuthDialog";
 import { VoiceStatusHint, voicePlaceholder } from "@/components/VoiceInput";
+import { FOCUS_RING_CLASS, ICON_BUTTON_CLASS } from "@/design/classes";
 import { useInputHistory } from "@/hooks/useInputHistory";
 import { useMediaQuery, SESSION_PHONE_QUERY } from "@/hooks/useMediaQuery";
+import { useSpawnAttachments } from "@/hooks/useSpawnAttachments";
 import { useVoiceInput } from "@/hooks/useVoiceInput";
-import {
-  fileAttachmentsFromFiles,
-  mergeAttachmentsWithinLimit,
-  type FileAttachment,
-} from "@/lib/file-attachments";
+import { formatClockTime } from "@/lib/format";
+import { isGitHubPrLinkLabel } from "@/lib/link-icons";
 import {
   errorMessage,
   readApiErrorMessage,
@@ -41,6 +40,7 @@ import {
 import {
   isQuotaBlockedPayload,
   isTerminalSession,
+  quotaBlockedUntil,
   toDashboardSession,
   type DashboardSession,
   type QuotaBlockedPayload,
@@ -50,6 +50,58 @@ import {
 
 const DESK_SPAWN_PROMPT_HISTORY_STORAGE_KEY = "spur:input-history:desk-spawn-prompt";
 const RESPAWN_PROMPT_HISTORY_STORAGE_KEY = "spur:input-history:respawn-prompt";
+
+interface LaunchOverrides {
+  forceQuota?: true;
+  forceKillSource?: true;
+}
+
+interface LaunchFailure {
+  message: string;
+  detail?: string;
+  retry?: { label: string; overrides: LaunchOverrides };
+}
+
+function quotaFailure(
+  payload: QuotaBlockedPayload,
+  label: string,
+  overrides: LaunchOverrides,
+): LaunchFailure {
+  const until = quotaBlockedUntil(payload);
+  return {
+    message: payload.error,
+    detail: until ? `until ${formatClockTime(until)}` : undefined,
+    retry: overrides.forceQuota
+      ? undefined
+      : { label, overrides: { ...overrides, forceQuota: true } },
+  };
+}
+
+function launchAlert(
+  failure: LaunchFailure | null,
+  onDismiss: () => void,
+  submit: (overrides: LaunchOverrides) => Promise<void>,
+  overridePending: boolean,
+  submitDisabled: boolean,
+  dismissInk?: "primary",
+): SpawnModalProps["error"] {
+  if (!failure) return undefined;
+  const { message, detail, retry } = failure;
+  return {
+    message,
+    detail,
+    dismissInk,
+    onDismiss,
+    action: retry
+      ? {
+          label: retry.label,
+          onClick: () => void submit(retry.overrides),
+          busy: overridePending,
+          disabled: submitDisabled,
+        }
+      : undefined,
+  };
+}
 
 export function artifactUrl(sessionId: string, artifactId: string): string {
   const encodedPath = artifactId
@@ -138,6 +190,12 @@ export function useSessionActionDialogs({
   const [target, setTargetState] = useState<DashboardSession | null>(null);
   const [pinned, setPinned] = useState(false);
   const loadRequestRef = useRef(0);
+  useEffect(
+    () => () => {
+      loadRequestRef.current += 1;
+    },
+    [],
+  );
   const setTarget = (next: DashboardSession, full = false) => {
     loadRequestRef.current += 1;
     setTargetState(next);
@@ -175,8 +233,11 @@ export function useSessionActionDialogs({
   // Submit gates on this, not on `respawnModel === null` — a settled-empty
   // catalog also has a null model but is a valid, submittable state.
   const [respawnModelResolved, setRespawnModelResolved] = useState(false);
-  const [respawnAttachments, setRespawnAttachments] = useState<FileAttachment[]>([]);
+  const [respawnAttachmentError, setRespawnAttachmentError] = useState<string | null>(null);
+  const respawnUploads = useSpawnAttachments(setRespawnAttachmentError);
   const [respawnStartupAttachmentIds, setRespawnStartupAttachmentIds] = useState<string[]>([]);
+  const [respawnFailure, setRespawnFailure] = useState<LaunchFailure | null>(null);
+  const [respawnOverridePending, setRespawnOverridePending] = useState(false);
 
   const [handoffOpen, setHandoffOpen] = useState(false);
   const [handoffNotes, setHandoffNotes] = useState("");
@@ -212,12 +273,11 @@ export function useSessionActionDialogs({
   const [deskSpawnBranch, setDeskSpawnBranch] = useState("");
   const [deskSpawnPlanMode, setDeskSpawnPlanMode] = useState(false);
   const [deskSpawnSteps, setDeskSpawnSteps] = useState<{ id: number; value: string }[]>([]);
-  const [deskSpawnAttachments, setDeskSpawnAttachments] = useState<FileAttachment[]>([]);
+  const [deskAttachmentError, setDeskAttachmentError] = useState<string | null>(null);
+  const deskUploads = useSpawnAttachments(setDeskAttachmentError);
   const [deskSpawning, setDeskSpawning] = useState(false);
-  /** account_cooldown refusal text shown in the desk modal with Create anyway. */
-  const [deskSpawnQuotaError, setDeskSpawnQuotaError] = useState<string | null>(null);
+  const [deskFailure, setDeskFailure] = useState<LaunchFailure | null>(null);
   const [deskSpawnForcing, setDeskSpawnForcing] = useState(false);
-  const [respawnQuotaPayload, setRespawnQuotaPayload] = useState<QuotaBlockedPayload | null>(null);
   const deskSpawningRef = useRef(false);
   const deskSpawnPromptRef = useRef<HTMLTextAreaElement>(null);
   const deskSpawnReturnFocusRef = useRef<(() => void) | null>(null);
@@ -225,6 +285,7 @@ export function useSessionActionDialogs({
   const deskSpawnHistory = useInputHistory(DESK_SPAWN_PROMPT_HISTORY_STORAGE_KEY);
   const deskSpawnVoice = useVoiceInput({
     contextKey: `desk-spawn:${sessionKey}`,
+    inline: true,
     onTranscribed: (text) =>
       setDeskSpawnPrompt((current) => (current.trim() ? `${current}\n${text}` : text)),
   });
@@ -233,6 +294,7 @@ export function useSessionActionDialogs({
   const respawnHistory = useInputHistory(RESPAWN_PROMPT_HISTORY_STORAGE_KEY);
   const respawnVoice = useVoiceInput({
     contextKey: `respawn:${sessionKey}`,
+    inline: true,
     onTranscribed: (text) =>
       setRespawnPrompt((current) => (current.trim() ? `${current}\n${text}` : text)),
   });
@@ -250,6 +312,12 @@ export function useSessionActionDialogs({
     respawnVoiceDismiss();
   }, [respawnOpen, respawnVoiceDismiss]);
 
+  const deskVoiceDismiss = deskSpawnVoice.dismissModal;
+  useEffect(() => {
+    if (deskSpawnOpen) return;
+    deskVoiceDismiss();
+  }, [deskSpawnOpen, deskVoiceDismiss]);
+
   const handoffVoiceDismiss = handoffVoice.dismissModal;
   useEffect(() => {
     if (handoffOpen) return;
@@ -262,71 +330,55 @@ export function useSessionActionDialogs({
       session?.artifacts.filter((artifact) => startupAttachmentIds.includes(artifact.id)) ?? []
     );
   }, [session]);
+  const startupArtifactsLabel = startupArtifacts.every(({ kind }) => kind === "image")
+    ? "image"
+    : "attachment";
+  const startupArtifactsKept = startupArtifacts.filter(({ id }) =>
+    respawnStartupAttachmentIds.includes(id),
+  ).length;
   const prLink = session?.links.find((link) => link.label === "pr");
+  const respawnPrLink = session?.links.find((link) => isGitHubPrLinkLabel(link.label));
+  const prNumber = respawnPrLink?.url.match(/\/pull\/(\d+)(?:[/?#]|$)/)?.[1];
 
-  const addFiles = (setter: typeof setRespawnAttachments) => (files: FileList | File[] | null) => {
-    void fileAttachmentsFromFiles(files)
-      .then((entries) => {
-        if (entries.length === 0) return;
-        let rejectedMessage: string | null = null;
-        setter((prev) => {
-          const result = mergeAttachmentsWithinLimit(prev, entries);
-          rejectedMessage = result.rejectedMessage;
-          return result.attachments;
-        });
-        if (rejectedMessage) showErrorToast(rejectedMessage);
-      })
-      .catch(() => {});
-  };
-
-  /**
-   * List rows omit artifacts. With `loadFull`, Respawn reads the full session
-   * first and pins that snapshot.
-   */
-  const loadTarget = async (target: DashboardSession): Promise<DashboardSession | null> => {
+  const openRespawn = async (listed: DashboardSession) => {
+    const request = ++loadRequestRef.current;
+    if (!loadFull) return applyRespawn(listed);
     try {
-      const response = await fetch(`/api/sessions/${encodeURIComponent(target.id)}`, {
+      const response = await fetch(`/api/sessions/${encodeURIComponent(listed.id)}`, {
         cache: "no-store",
       });
       if (!response.ok)
         throw new Error(await readApiErrorMessage(response, "Failed to load Spur session"));
-      const full = toDashboardSession(
-        (await response.json()) as SpurSessionView,
-        target.projectName,
-      );
-      return full;
+      const full = (await response.json()) as SpurSessionView;
+      if (request === loadRequestRef.current)
+        applyRespawn(toDashboardSession(full, listed.projectName));
     } catch (loadError) {
-      showErrorToast(errorMessage(loadError, "Failed to load Spur session"));
-      return null;
+      if (request === loadRequestRef.current)
+        showErrorToast(errorMessage(loadError, "Failed to load Spur session"));
     }
   };
 
-  // Synchronous for an already-full row, so the detail page opens in the same tick.
-  const withFullTarget = async (
-    listed: DashboardSession,
-    apply: (target: DashboardSession) => void,
-  ) => {
-    const request = ++loadRequestRef.current;
-    if (!loadFull) return apply(listed);
-    const target = await loadTarget(listed);
-    // A newer open superseded this read; never open late or twice.
-    if (target && request === loadRequestRef.current) apply(target);
-  };
-
-  const openRespawn = (listed: DashboardSession) => withFullTarget(listed, applyRespawn);
   const applyRespawn = (target: DashboardSession) => {
     setTarget(target, loadFull);
     setRespawnPrompt(target.prompt);
     setRespawnStartupAttachmentIds(target.startupAttachmentIds ?? []);
-    setRespawnAttachments([]);
+    respawnUploads.reset();
+    setRespawnFailure(null);
     setRespawnAgent(target.agent);
     // Not target.model directly: that would seed an unfiltered value ahead
     // of ModelSelect's resolver, bypassing the isListed() check the `carry`
     // rung otherwise applies. Passing carry lets the resolver re-derive the
     // same value, filtered.
     setRespawnModel(null);
+    setRespawnModelResolved(false);
     setRespawnReasoningIntent(initialReasoningIntent(true, target.reasoningEffort));
     setRespawnOpen(true);
+  };
+
+  const closeRespawn = () => {
+    loadRequestRef.current += 1;
+    respawnUploads.reset();
+    setRespawnOpen(false);
   };
 
   const openHandoff = (target: DashboardSession, returnFocus?: () => void) => {
@@ -361,14 +413,15 @@ export function useSessionActionDialogs({
     setDeskSpawnBranch(target.branch ?? "");
     setDeskSpawnPlanMode(false);
     setDeskSpawnSteps([]);
-    setDeskSpawnAttachments([]);
-    setDeskSpawnQuotaError(null);
+    deskUploads.reset();
+    setDeskFailure(null);
     setDeskSpawnOpen(true);
   };
 
   const closeDeskSpawn = () => {
     const returnFocus = deskSpawnReturnFocusRef.current;
     deskSpawnReturnFocusRef.current = null;
+    deskUploads.reset();
     setDeskSpawnOpen(false);
     returnFocus?.();
   };
@@ -415,68 +468,85 @@ export function useSessionActionDialogs({
     }
   };
 
-  const handleRespawn = async (forceQuota = false) => {
-    if (respawningRef.current || !session || !respawnAgent) return;
-    const target = session;
-    const agent = respawnAgent;
-    const submitRespawn = async (forceKillSource: boolean) => {
-      const nextPrompt = respawnPrompt.trim();
+  const respawnHasContent = Boolean(
+    respawnPrompt.trim() || respawnStartupAttachmentIds.length || respawnUploads.attachments.length,
+  );
+  const respawnSubmitDisabled =
+    busy === "respawn" ||
+    !respawnModelResolved ||
+    respawnUploads.reading ||
+    (!respawnHasContent && !respawnVoice.recording && respawnVoice.voiceBusy !== "transcribing");
+  const deskSubmitDisabled = deskSpawning || !deskSpawnModelResolved || deskUploads.reading;
+
+  const handleRespawn = async (overrides: LaunchOverrides = {}) => {
+    if (
+      respawningRef.current ||
+      !respawnOpen ||
+      !session ||
+      !respawnAgent ||
+      !respawnModelResolved ||
+      !respawnHasContent ||
+      respawnUploads.isReading()
+    ) {
+      return;
+    }
+    const nextPrompt = respawnPrompt.trim();
+    respawningRef.current = true;
+    setBusy("respawn");
+    setRespawnOverridePending(Boolean(overrides.forceKillSource || overrides.forceQuota));
+    try {
       const payload = buildRespawnSessionPayload(
         {
           prompt: nextPrompt,
-          agent,
+          agent: respawnAgent,
           model: respawnModel,
           reasoningIntent: respawnReasoningIntent,
-          attachments: respawnAttachments,
+          attachments: respawnUploads.getAttachments(),
           startupAttachmentIds: respawnStartupAttachmentIds,
         },
-        target.agent,
-        forceKillSource,
+        session.agent,
+        overrides.forceKillSource === true,
       );
-      const response = await fetch(`/api/sessions/${encodeURIComponent(target.id)}/respawn`, {
+      const response = await fetch(`/api/sessions/${encodeURIComponent(session.id)}/respawn`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify(forceQuota ? { ...payload, forceQuota: true } : payload),
+        body: JSON.stringify({ ...payload, ...overrides }),
       });
       if (!response.ok) {
         const failure = await readResponsePayload(response);
         if (isQuotaBlockedPayload(failure)) {
-          setRespawnQuotaPayload(failure);
+          setRespawnFailure(quotaFailure(failure, "Respawn anyway", overrides));
           return;
         }
-        throw new Error(responseErrorMessage(failure, "Failed to respawn session"));
+        const message = responseErrorMessage(failure, "Failed to respawn session");
+        if (message.startsWith("Kill confirmation required")) {
+          setRespawnFailure(
+            overrides.forceKillSource
+              ? { message }
+              : {
+                  message: "Uncommitted or unpushed changes",
+                  detail: "Respawn deletes the old worktree with them.",
+                  retry: {
+                    label: "Respawn anyway",
+                    overrides: { ...overrides, forceKillSource: true },
+                  },
+                },
+          );
+          return;
+        }
+        throw new Error(message);
       }
       const data = (await response.json()) as SpurSessionView;
       respawnHistory.saveEntry(nextPrompt);
-      setRespawnQuotaPayload(null);
-      setRespawnOpen(false);
+      closeRespawn();
       onCreated(data);
-    };
-
-    respawningRef.current = true;
-    setBusy("respawn");
-    try {
-      await submitRespawn(false);
-    } catch (respawnFirstError) {
-      const msg = errorMessage(respawnFirstError, "Failed to respawn session");
-      const prefix = "Kill confirmation required";
-      if (
-        msg.startsWith(prefix) &&
-        window.confirm(
-          `${msg}\n\nRespawn anyway and discard the old session worktree (including uncommitted changes or unpushed commits)?`,
-        )
-      ) {
-        try {
-          await submitRespawn(true);
-        } catch (respawnForceError) {
-          showErrorToast(errorMessage(respawnForceError, "Failed to respawn session"));
-        }
-      } else {
-        showErrorToast(msg);
-      }
+    } catch (respawnError) {
+      setRespawnFailure(null);
+      showErrorToast(errorMessage(respawnError, "Failed to respawn session"));
     } finally {
       respawningRef.current = false;
       setBusy(null);
+      setRespawnOverridePending(false);
     }
   };
 
@@ -533,12 +603,20 @@ export function useSessionActionDialogs({
     }
   };
 
-  const handleDeskSpawn = async (forceQuota = false) => {
-    if (!session || deskSpawningRef.current) return;
+  const handleDeskSpawn = async (overrides: LaunchOverrides = {}) => {
+    if (
+      !deskSpawnOpen ||
+      !session ||
+      deskSpawningRef.current ||
+      !deskSpawnModelResolved ||
+      deskUploads.isReading()
+    ) {
+      return;
+    }
     const nextPrompt = deskSpawnPrompt.trim();
     deskSpawningRef.current = true;
     setDeskSpawning(true);
-    setDeskSpawnForcing(forceQuota);
+    setDeskSpawnForcing(overrides.forceQuota === true);
     try {
       const payload = buildDeskSpawnPayload(
         {
@@ -546,7 +624,7 @@ export function useSessionActionDialogs({
           agent: deskSpawnAgent,
           model: deskSpawnModel,
           reasoningIntent: deskSpawnReasoningIntent,
-          attachments: deskSpawnAttachments,
+          attachments: deskUploads.getAttachments(),
           branch: deskSpawnBranch,
           planMode: deskSpawnPlanMode,
           steps: deskSpawnSteps,
@@ -557,27 +635,23 @@ export function useSessionActionDialogs({
       const response = await fetch("/api/spawn", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify(forceQuota ? { ...payload, forceQuota: true } : payload),
+        body: JSON.stringify(overrides.forceQuota ? { ...payload, forceQuota: true } : payload),
       });
       if (!response.ok) {
         const failure = await readResponsePayload(response);
-        const message = responseErrorMessage(failure, spawnFailure);
-        // A cooldown refusal stays in the modal with Create anyway; other errors toast.
         if (isQuotaBlockedPayload(failure) && failure.code === "account_cooldown") {
-          setDeskSpawnQuotaError(message);
+          setDeskFailure(quotaFailure(failure, "Spawn anyway", overrides));
           return;
         }
-        throw new Error(message);
+        throw new Error(responseErrorMessage(failure, spawnFailure));
       }
       const created = (await response.json()) as SpurSessionView;
       deskSpawnHistory.saveEntry(nextPrompt);
-      setDeskSpawnQuotaError(null);
       deskSpawnReturnFocusRef.current = null;
-      setDeskSpawnOpen(false);
+      closeDeskSpawn();
       onCreated(created);
     } catch (deskError) {
-      // A later non-cooldown failure must not keep offering Create anyway.
-      setDeskSpawnQuotaError(null);
+      setDeskFailure(null);
       showErrorToast(errorMessage(deskError, spawnFailure));
     } finally {
       deskSpawningRef.current = false;
@@ -773,12 +847,28 @@ export function useSessionActionDialogs({
         <SpawnModal
           agent={respawnAgent}
           agentAriaLabel="Respawn agent"
-          attachments={respawnAttachments}
+          attachments={respawnUploads.attachments}
           canClose={busy !== "respawn"}
           clearLabel="Clear respawn prompt"
+          error={
+            respawnAttachmentError
+              ? {
+                  message: respawnAttachmentError,
+                  onDismiss: () => setRespawnAttachmentError(null),
+                }
+              : launchAlert(
+                  respawnFailure,
+                  () => setRespawnFailure(null),
+                  handleRespawn,
+                  respawnOverridePending,
+                  respawnSubmitDisabled,
+                )
+          }
+          filesPending={respawnUploads.reading}
           history={{ entries: respawnHistory.entries, onSelect: setRespawnPrompt }}
           mode={{
             kind: "respawn",
+            sourceLabel: session.branch || session.id,
             model: {
               value: respawnModel,
               reasoningIntent: respawnReasoningIntent,
@@ -790,81 +880,94 @@ export function useSessionActionDialogs({
             },
             artifactSlot:
               startupArtifacts.length > 0 ? (
-                <div className="space-y-2">
-                  <div className="text-label font-bold uppercase tracking-label text-[var(--color-text-tertiary)]">
-                    Keep existing images
-                  </div>
-                  <div className="flex flex-wrap gap-2">
-                    {startupArtifacts.map((artifact) => {
-                      const selected = respawnStartupAttachmentIds.includes(artifact.id);
-                      return (
-                        <button
-                          key={artifact.id}
-                          className={`relative border ${selected ? "border-[var(--color-accent)]" : "border-[var(--color-border-default)]"}`}
-                          onClick={() =>
-                            setRespawnStartupAttachmentIds((current) =>
-                              current.includes(artifact.id)
-                                ? current.filter((id) => id !== artifact.id)
-                                : [...current, artifact.id],
-                            )
-                          }
-                          type="button"
+                <div
+                  aria-label={
+                    startupArtifactsLabel === "image"
+                      ? "Images from the last run"
+                      : "Attachments from the last run"
+                  }
+                  className="flex flex-wrap items-center gap-1.5 px-3 pb-2"
+                  data-spawn-inherited-attachments
+                  role="group"
+                >
+                  {startupArtifacts.map((artifact) => (
+                    <button
+                      key={artifact.id}
+                      aria-label={artifact.name}
+                      aria-pressed={respawnStartupAttachmentIds.includes(artifact.id)}
+                      className={`${ICON_BUTTON_CLASS} size-11 bg-[var(--color-bg-surface)] text-[var(--color-text-tertiary)] aria-pressed:border-[var(--color-accent)] aria-pressed:text-[var(--color-text-primary)] aria-[pressed=false]:border-[var(--color-border-default)] aria-[pressed=false]:opacity-50 sm:size-9 sm:pointer-coarse:size-10`}
+                      disabled={busy === "respawn"}
+                      onClick={() =>
+                        setRespawnStartupAttachmentIds((current) =>
+                          current.includes(artifact.id)
+                            ? current.filter((id) => id !== artifact.id)
+                            : [...current, artifact.id],
+                        )
+                      }
+                      title={artifact.name}
+                      type="button"
+                    >
+                      {artifact.kind === "image" ? (
+                        <svg
+                          aria-hidden="true"
+                          className="size-4"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeLinejoin="round"
+                          strokeWidth="1.5"
+                          viewBox="0 0 24 24"
                         >
-                          <img
-                            alt={artifact.name}
-                            className="h-9 w-9 object-cover"
-                            src={artifactUrl(session.id, artifact.id)}
-                          />
-                        </button>
-                      );
-                    })}
-                  </div>
+                          <rect x="3" y="5" width="18" height="14" />
+                          <path d="m3 16 5-5 5 5 3-3 5 5" />
+                        </svg>
+                      ) : (
+                        <PaperclipIcon />
+                      )}
+                    </button>
+                  ))}
+                  <span aria-live="polite" className="text-label text-[var(--color-text-tertiary)]">
+                    {`${startupArtifactsKept} of ${startupArtifacts.length} ${startupArtifactsLabel}${startupArtifacts.length === 1 ? "" : "s"} kept`}
+                  </span>
                 </div>
               ) : null,
-            noteSlot: prLink ? (
-              <div
-                className="border border-[var(--color-border-default)] bg-[var(--color-bg-surface)] px-3 py-2 text-meta leading-snug text-[var(--color-text-secondary)]"
-                role="note"
-              >
-                <div>
-                  This session links a PR ({prLink.url}). Respawn drops the replaced worktree after
-                  success—confirm merges or updates first if needed.
-                </div>
-              </div>
+            noteSlot: respawnPrLink ? (
+              <p className="text-label text-[var(--color-text-tertiary)]" role="note">
+                <a
+                  className={`${FOCUS_RING_CLASS} text-[var(--color-text-secondary)] underline`}
+                  href={respawnPrLink.url}
+                  rel="noopener noreferrer"
+                  target="_blank"
+                >
+                  {prNumber ? `PR #${prNumber}` : "This PR"}
+                </a>{" "}
+                is linked. The old worktree goes away after respawn.
+              </p>
             ) : null,
           }}
-          onAddFiles={addFiles(setRespawnAttachments)}
+          onAddFiles={respawnUploads.addFiles}
           onAgentChange={(next) => {
             setRespawnAgent(next);
             setRespawnModel(null);
+            setRespawnModelResolved(false);
+            setRespawnFailure(null);
             setRespawnReasoningIntent(
               next === session.agent ? { kind: "clear" } : initialReasoningIntent(false),
             );
           }}
-          onClose={() => setRespawnOpen(false)}
+          onClose={closeRespawn}
           onPromptChange={setRespawnPrompt}
-          onRemoveAttachment={(index) =>
-            setRespawnAttachments((current) =>
-              current.filter((_, currentIndex) => currentIndex !== index),
-            )
-          }
+          onRemoveAttachment={respawnUploads.removeAttachment}
           onSubmit={() => void handleRespawn()}
           prompt={respawnPrompt}
+          promptAriaLabel="Respawn prompt"
           promptPlaceholder="Initial message..."
           promptRef={respawnPromptRef}
-          showCancel
           slashEndpoint={`/api/projects/${encodeURIComponent(session.projectId)}/slash-commands?agent=${encodeURIComponent(respawnAgent)}`}
           submitBusyAriaLabel="Respawning session"
-          submitDisabled={
-            busy === "respawn" ||
-            !respawnModelResolved ||
-            (!respawnPrompt.trim() &&
-              respawnStartupAttachmentIds.length === 0 &&
-              respawnAttachments.length === 0)
-          }
+          submitDisabled={respawnSubmitDisabled}
           submitLabel="Respawn"
           submitting={busy === "respawn"}
-          title="Edit & Respawn"
+          title="Respawn"
           voice={respawnVoice}
         />
       ) : null}
@@ -872,13 +975,15 @@ export function useSessionActionDialogs({
         <SpawnModal
           agent={deskSpawnAgent}
           agentAriaLabel={phoneSpawn ? "Agent" : "Desk spawn agent"}
-          attachments={deskSpawnAttachments}
+          attachments={deskUploads.attachments}
           canClose={!deskSpawning}
           clearLabel={phoneSpawn ? "Clear agent prompt" : "Clear desk agent prompt"}
+          filesPending={deskUploads.reading}
           history={{ entries: deskSpawnHistory.entries, onSelect: setDeskSpawnPrompt }}
           mode={{
             kind: "desk",
             phone: phoneSpawn,
+            sourceLabel: session.branch || session.id,
             model: {
               value: deskSpawnModel,
               reasoningIntent: deskSpawnReasoningIntent,
@@ -897,56 +1002,41 @@ export function useSessionActionDialogs({
               onRemove: removeDeskSpawnStep,
             },
           }}
-          onAddFiles={addFiles(setDeskSpawnAttachments)}
+          onAddFiles={deskUploads.addFiles}
           onAgentChange={(next) => {
             setDeskSpawnAgent(next);
             setDeskSpawnModel(null);
             setDeskSpawnReasoningIntent(initialReasoningIntent(false));
             setDeskSpawnModelResolved(false);
+            setDeskFailure(null);
           }}
           onClose={closeDeskSpawn}
           onPromptChange={setDeskSpawnPrompt}
-          onRemoveAttachment={(index) =>
-            setDeskSpawnAttachments((current) =>
-              current.filter((_, currentIndex) => currentIndex !== index),
-            )
-          }
+          onRemoveAttachment={deskUploads.removeAttachment}
           error={
-            deskSpawnQuotaError
-              ? {
-                  message: deskSpawnQuotaError,
-                  onDismiss: () => setDeskSpawnQuotaError(null),
-                  dismissInk: deskErrorDismissInk,
-                  action: {
-                    label: "Create anyway",
-                    onClick: () => void handleDeskSpawn(true),
-                    busy: deskSpawnForcing,
-                  },
-                }
-              : undefined
+            deskAttachmentError
+              ? { message: deskAttachmentError, onDismiss: () => setDeskAttachmentError(null) }
+              : launchAlert(
+                  deskFailure,
+                  () => setDeskFailure(null),
+                  handleDeskSpawn,
+                  deskSpawnForcing,
+                  deskSubmitDisabled,
+                  deskErrorDismissInk,
+                )
           }
           onSubmit={() => void handleDeskSpawn()}
           prompt={deskSpawnPrompt}
           promptAriaLabel={phoneSpawn ? "Agent prompt" : "Desk agent prompt"}
           promptPlaceholder="First message"
           promptRef={deskSpawnPromptRef}
-          showCancel
           slashEndpoint={`/api/projects/${encodeURIComponent(session.projectId)}/slash-commands?agent=${encodeURIComponent(deskSpawnAgent)}`}
           submitBusyAriaLabel={phoneSpawn ? "Spawning agent" : "Spawning desk agent"}
-          submitDisabled={deskSpawning || !deskSpawnModelResolved}
+          submitDisabled={deskSubmitDisabled}
           submitLabel="Spawn"
           submitting={deskSpawning}
-          title={deskTitle}
+          title={phoneSpawn ? "Spawn agent" : "Desk agent"}
           voice={deskSpawnVoice}
-        />
-      ) : null}
-      {respawnQuotaPayload ? (
-        <QuotaOverrideDialog
-          busy={busy === "respawn"}
-          onCancel={() => setRespawnQuotaPayload(null)}
-          onConfirm={() => void handleRespawn(true)}
-          payload={respawnQuotaPayload}
-          verb="Respawn"
         />
       ) : null}
     </>

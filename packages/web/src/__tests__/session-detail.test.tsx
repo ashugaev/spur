@@ -76,6 +76,13 @@ async function clickSessionAction(name: string) {
   else fireEvent.click(openSessionActions().getByRole("menuitem", { name }));
 }
 
+async function selectSpawnAgent(name: RegExp, trigger = "Respawn agent") {
+  const model = screen.getByRole("button", { name: trigger });
+  if (model.getAttribute("aria-expanded") !== "true") fireEvent.click(model);
+  fireEvent.click(await screen.findByRole("button", { name: "Agent and account" }));
+  fireEvent.click(await screen.findByRole("menuitemradio", { name }));
+}
+
 async function revealDetails(name: string) {
   fireEvent.click(await screen.findByText(name, { selector: "summary" }));
 }
@@ -316,7 +323,6 @@ describe("SessionDetail reasoning validity", () => {
       render(<SessionDetail sessionId="api-a1" />);
       await clickSessionAction(opener);
       const desk = opener === "Add agent to desk";
-      const surface = desk ? "Desk spawn" : "Handoff";
       expect(screen.getByRole("dialog")).toHaveAttribute("aria-modal", "true");
       const submit = screen
         .getAllByRole("button", { name: desk ? /^spawn$/i : /^handoff$/i })
@@ -326,16 +332,23 @@ describe("SessionDetail reasoning validity", () => {
           target: { value: "Verify reasoning" },
         });
       await waitFor(() =>
-        expect(screen.getByRole("button", { name: `${surface} model` })).toHaveTextContent(
-          "Selected",
-        ),
+        expect(
+          screen.getByRole("button", { name: desk ? "Desk spawn agent" : "Handoff model" }),
+        ).toHaveTextContent("Selected"),
       );
       await waitFor(() => expect(submit).toBeEnabled());
-      const agent = screen.getByRole("combobox", { name: `${surface} agent` }) as HTMLSelectElement;
-      fireEvent.change(agent, { target: { value: agent.value } });
-      fireEvent.change(screen.getByRole("combobox", { name: `${surface} reasoning` }), {
-        target: { value: "high" },
-      });
+      if (desk) {
+        await selectSpawnAgent(/^claude\b/i, "Desk spawn agent");
+        const high = await screen.findByRole("radio", { name: "high" });
+        fireEvent.click(high);
+        expect(high).toBeChecked();
+      } else {
+        const agent = screen.getByRole("combobox", { name: "Handoff agent" }) as HTMLSelectElement;
+        fireEvent.change(agent, { target: { value: agent.value } });
+        fireEvent.change(screen.getByRole("combobox", { name: "Handoff reasoning" }), {
+          target: { value: "high" },
+        });
+      }
       await waitFor(() => expect(submit).toBeEnabled());
     },
   );
@@ -939,7 +952,7 @@ describe("SessionDetail desktop dialog return focus", () => {
     const action = screen.getByRole("menuitem", { name: "Spawn agent" });
     expect(action).toHaveFocus();
     fireEvent.click(action);
-    const dialog = screen.getByRole("dialog", { name: "Spawn agent" });
+    const dialog = screen.getByRole("dialog", { name: "Desk agent" });
     await waitFor(() =>
       expect(within(dialog).getByRole("button", { name: /^spawn$/i })).toBeEnabled(),
     );
@@ -1063,7 +1076,7 @@ describe("SessionDetail desktop dialog return focus", () => {
     expect(requests).toEqual([]);
   });
 
-  it.each(["Cancel", "Close", "backdrop"])(
+  it.each(["Escape", "Close", "backdrop"])(
     "returns desktop Spawn dialog focus after cooldown refusal and %s",
     async (dismissal) => {
       let release!: (response: Response) => void;
@@ -1078,7 +1091,7 @@ describe("SessionDetail desktop dialog return focus", () => {
       const submit = within(dialog).getByRole("button", { name: /^spawn$/i });
       submit.focus();
       fireEvent.click(submit);
-      expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeDisabled();
+      expect(within(dialog).getByRole("button", { name: "Close" })).toBeDisabled();
       fireEvent.click(dialog);
       expect(dialog).toBeInTheDocument();
       await act(async () =>
@@ -1094,10 +1107,11 @@ describe("SessionDetail desktop dialog return focus", () => {
           ),
         ),
       );
-      await screen.findByRole("button", { name: "Create anyway" });
+      await screen.findByRole("button", { name: "Spawn anyway" });
       expect(prompt).toHaveValue("Retain fixture draft");
       expect(origin).not.toHaveFocus();
       if (dismissal === "backdrop") fireEvent.click(dialog);
+      else if (dismissal === "Escape") fireEvent.keyDown(prompt, { key: "Escape" });
       else {
         const close = within(dialog).getByRole("button", { name: dismissal, exact: true });
         close.focus();
@@ -1109,6 +1123,22 @@ describe("SessionDetail desktop dialog return focus", () => {
       expect(requests).toEqual(["/api/spawn"]);
     },
   );
+
+  it("toasts an ordinary Desk refusal and leaves the draft open", async () => {
+    spawnResponse = async () => Response.json({ error: "Desk launch refused" }, { status: 502 });
+    render(<SessionDetail sessionId="api-a1" />);
+    const { dialog } = await openSpawn();
+    const desk = within(dialog);
+    const prompt = desk.getByRole("textbox", { name: "Desk agent prompt" });
+    fireEvent.change(prompt, { target: { value: "Retain the Desk draft" } });
+    fireEvent.click(desk.getByRole("button", { name: "Spawn" }));
+
+    const alert = (await screen.findByText("Desk launch refused")).closest('[role="alert"]');
+    expect(alert).toContainElement(screen.getByRole("button", { name: "Dismiss toast" }));
+    expect(desk.queryByRole("alert")).toBeNull();
+    expect(prompt).toHaveValue("Retain the Desk draft");
+    expect(desk.getByRole("button", { name: "Spawn" })).toBeEnabled();
+  });
 
   it.each(["Cancel", "Cancel title edit", "backdrop", "Escape"])(
     "returns desktop title-origin focus after refused save and %s",
@@ -1150,7 +1180,8 @@ describe("SessionDetail desktop dialog return focus", () => {
       const other = document.createElement("button");
       document.body.appendChild(other);
       other.focus();
-      fireEvent.click(within(first.dialog).getByRole("button", { name: "Cancel", exact: true }));
+      const closeLabel = kind === "Spawn" ? "Close" : "Cancel";
+      fireEvent.click(within(first.dialog).getByRole("button", { name: closeLabel, exact: true }));
       await waitFor(() => expect(first.dialog).not.toBeInTheDocument());
       expect(other).toHaveFocus();
       first.origin.style.visibility = "";
@@ -1158,7 +1189,7 @@ describe("SessionDetail desktop dialog return focus", () => {
       view.rerender(<SessionDetail sessionId="api-a2" />);
       await waitFor(() => expect(second.origin).not.toBeInTheDocument());
       other.focus();
-      fireEvent.click(within(second.dialog).getByRole("button", { name: "Cancel", exact: true }));
+      fireEvent.click(within(second.dialog).getByRole("button", { name: closeLabel, exact: true }));
       await waitFor(() => expect(second.dialog).not.toBeInTheDocument());
       expect(other).toHaveFocus();
       other.remove();
@@ -1170,19 +1201,48 @@ describe("SessionDetail desktop dialog return focus", () => {
       Response.json(sessionFixture({ id: "api-created" }), { status: 201 });
     render(<SessionDetail sessionId="api-a1" />);
     const { origin, dialog } = await openSpawn();
+    const desk = within(dialog);
+    fireEvent.change(desk.getByRole("textbox", { name: "Desk agent prompt" }), {
+      target: { value: "Run verification" },
+    });
+    fireEvent.click(desk.getByRole("button", { name: "Options" }));
+    const branch = await screen.findByRole("textbox", { name: "branch name" });
+    expect(branch).toHaveValue("feat/auth");
+    fireEvent.change(branch, { target: { value: "verify/auth" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add follow-up" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Step 1" }), {
+      target: { value: "Check results" },
+    });
+    fireEvent.keyDown(branch, { key: "Escape" });
     const submit = within(dialog).getByRole("button", { name: /^spawn$/i });
     submit.focus();
     fireEvent.click(submit);
     await waitFor(() => expect(dialog).not.toBeInTheDocument());
     expect(pushMock).toHaveBeenCalledOnce();
+    expect(fetch).toHaveBeenCalledWith(
+      "/api/spawn",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({
+          projectId: "api",
+          prompt: "Run verification",
+          agent: "claude",
+          reuseWorkspaceSessionId: "api-a1",
+          overrides: { worktree: true },
+          model: "sonnet",
+          branch: "verify/auth",
+          steps: ["Check results"],
+        }),
+      }),
+    );
     expect(origin).not.toHaveFocus();
     switchToPhone();
     fireEvent.click(screen.getByRole("button", { name: "Task actions" }));
     fireEvent.click(screen.getByRole("menuitem", { name: "Add agent" }));
     const legacy = screen.getByRole("dialog", { name: "Spawn agent" });
-    const cancel = within(legacy).getByRole("button", { name: "Cancel" });
-    cancel.focus();
-    fireEvent.click(cancel);
+    const close = within(legacy).getByRole("button", { name: "Close" });
+    close.focus();
+    fireEvent.click(close);
     await waitFor(() => expect(legacy).not.toBeInTheDocument());
     expect(origin).not.toHaveFocus();
     expect(requests).toEqual(["/api/spawn"]);
@@ -2099,7 +2159,7 @@ describe("SessionDetail voice input", () => {
     expect(screen.getByRole("button", { name: "Start voice recording" })).toBeInTheDocument();
   });
 
-  it("respawns with edited prompt and startup images without forcing a project query", async () => {
+  it("respawns with an edited prompt after changing inherited images and adding an attachment", async () => {
     let respawnBody: Record<string, unknown> | null = null;
     vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input.url;
@@ -2109,6 +2169,9 @@ describe("SessionDetail voice input", () => {
             ...sessionFixture(),
             status: "completed",
             runtimeAlive: false,
+            slots: {
+              links: [{ label: "github-pr", url: "https://github.com/example/repo/pull/42" }],
+            },
             startupAttachmentIds: ["1715000000000-source.png"],
             artifacts: [
               {
@@ -2149,19 +2212,36 @@ describe("SessionDetail voice input", () => {
     render(<SessionDetail sessionId="api-a1" />);
 
     await clickSessionAction("Edit & Respawn");
-    expect(screen.getByDisplayValue("Fix auth")).toBeInTheDocument();
+    const dialog = screen.getByRole("dialog", { name: "Respawn" });
+    const prompt = within(dialog).getByDisplayValue("Fix auth");
+    const image = within(dialog).getByRole("button", { name: "1715000000000-source.png" });
+    expect(image).toHaveAttribute("aria-pressed", "true");
+    expect(within(dialog).getByRole("note")).toHaveTextContent("The old worktree goes away");
+    expect(within(dialog).getByRole("link", { name: "PR #42" })).toHaveAttribute(
+      "href",
+      "https://github.com/example/repo/pull/42",
+    );
+    const submit = within(dialog).getByRole("button", { name: "Respawn" });
+    fireEvent.change(prompt, { target: { value: "" } });
+    await waitFor(() => expect(submit).toBeEnabled());
+    fireEvent.click(image);
+    expect(image).toHaveAttribute("aria-pressed", "false");
+    expect(submit).toBeDisabled();
+    fireEvent.keyDown(prompt, { key: "Enter", metaKey: true });
+    expect(respawnBody).toBeNull();
+    expect(within(dialog).getByText("0 of 1 image kept")).toBeInTheDocument();
 
-    fireEvent.change(screen.getByPlaceholderText("Initial message..."), {
+    fireEvent.change(prompt, {
       target: { value: "Re-run with screenshot" },
     });
-    fireEvent.paste(screen.getByPlaceholderText("Initial message..."), {
+    fireEvent.paste(prompt, {
       clipboardData: {
         files: [new File(["png"], "edited.png", { type: "image/png" })],
       },
     });
 
     await waitFor(() => {
-      expect(screen.getByAltText("edited.png")).toBeInTheDocument();
+      expect(within(dialog).getByText("edited.png")).toBeInTheDocument();
     });
 
     await waitFor(() => expect(screen.getByRole("button", { name: "Respawn" })).not.toBeDisabled());
@@ -2172,7 +2252,7 @@ describe("SessionDetail voice input", () => {
     });
     expect(respawnBody).toEqual({
       prompt: "Re-run with screenshot",
-      startupAttachmentIds: ["1715000000000-source.png"],
+      startupAttachmentIds: [],
       attachments: [{ name: "edited.png", data: expect.any(String) }],
       model: "sonnet",
     });
@@ -2216,62 +2296,176 @@ describe("SessionDetail voice input", () => {
     expect(respawnPosts).toBe(1);
   });
 
-  it("asks to force-kill and discard the worktree when the daemon requires kill confirmation", async () => {
-    // readApiErrorMessage unwraps the JSON {error: "..."} body, so this prefix
-    // match can finally fire (previously `await response.text()` returned the
-    // whole JSON string and the prefix check silently never matched).
-    const respawnCalls: Array<Record<string, unknown>> = [];
-    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
+  it("toasts a failed Respawn retry and clears its consumed quota confirmation", async () => {
     vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input.url;
-      if (url === "/api/sessions/api-a1") {
-        return new Response(
-          JSON.stringify({ ...sessionFixture(), status: "completed", runtimeAlive: false }),
-          { status: 200 },
-        );
-      }
-      if (url === "/api/runtime/voice") {
-        return new Response(JSON.stringify({ available: false, modelPath: "" }), { status: 200 });
-      }
+      if (url === "/api/sessions/api-a1")
+        return Response.json(sessionFixture({ status: "completed", runtimeAlive: false }));
       if (url.startsWith("/api/models"))
-        return new Response(JSON.stringify({ models: [{ id: "sonnet", label: "Sonnet" }] }));
+        return Response.json({ models: [{ id: "sonnet", label: "Sonnet" }] });
       if (url.startsWith("/api/projects/api/spawn-defaults"))
-        return new Response(JSON.stringify({ model: null, worktree: true }));
+        return Response.json({ model: null, worktree: true });
+      if (url === "/api/runtime/voice") return Response.json({ available: false, modelPath: "" });
       if (url === "/api/sessions/api-a1/respawn" && init?.method === "POST") {
-        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
-        respawnCalls.push(body);
-        if (!body.forceKillSource) {
-          return new Response(
-            JSON.stringify({
-              error: "Kill confirmation required: worktree has uncommitted changes",
-            }),
-            { status: 409, headers: { "content-type": "application/json" } },
-          );
-        }
-        return new Response(JSON.stringify({ ...sessionFixture(), id: "api-b2" }), {
-          status: 200,
-        });
+        const body = JSON.parse(String(init.body)) as { forceQuota?: boolean };
+        if (body.forceQuota) throw new Error("Respawn connection lost");
+        return Response.json(
+          { code: "account_cooldown", error: "Fixture cooldown", cooldownUntil: null },
+          { status: 409 },
+        );
       }
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
     render(<SessionDetail sessionId="api-a1" />);
-
     await clickSessionAction("Edit & Respawn");
-    await waitFor(() => expect(screen.getByRole("button", { name: "Respawn" })).not.toBeDisabled());
-    fireEvent.click(screen.getByRole("button", { name: "Respawn" }));
+    const dialog = within(screen.getByRole("dialog", { name: "Respawn" }));
+    const prompt = dialog.getByRole("textbox", { name: "Respawn prompt" });
+    fireEvent.change(prompt, { target: { value: "Retain the Respawn draft" } });
+    const submit = dialog.getByRole("button", { name: "Respawn" });
+    await waitFor(() => expect(submit).toBeEnabled());
+    fireEvent.click(submit);
+    fireEvent.click(await dialog.findByRole("button", { name: "Respawn anyway" }));
 
-    await waitFor(() => {
-      expect(pushMock).toHaveBeenCalledWith("/sessions/api-b2");
-    });
-
-    expect(confirmSpy).toHaveBeenCalledWith(
-      "Kill confirmation required: worktree has uncommitted changes\n\nRespawn anyway and discard the old session worktree (including uncommitted changes or unpushed commits)?",
-    );
-    expect(respawnCalls).toHaveLength(2);
-    expect(respawnCalls[0]?.forceKillSource).toBeUndefined();
-    expect(respawnCalls[1]?.forceKillSource).toBe(true);
+    const alert = (await screen.findByText("Respawn connection lost")).closest('[role="alert"]');
+    expect(alert).toContainElement(screen.getByRole("button", { name: "Dismiss toast" }));
+    expect(dialog.queryByRole("alert")).toBeNull();
+    expect(prompt).toHaveValue("Retain the Respawn draft");
+    expect(submit).toBeEnabled();
   });
+
+  it.each(["button", "shortcut"])(
+    "finalizes a recording-only Respawn from the %s",
+    async (trigger) => {
+      let resolveTranscript!: (response: Response) => void;
+      const transcript = new Promise<Response>((resolve) => {
+        resolveTranscript = resolve;
+      });
+      const respawnBodies: unknown[] = [];
+      const fetchMock = vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "/api/sessions/api-a1") {
+          return Response.json(
+            sessionFixture({ prompt: "", status: "completed", runtimeAlive: false }),
+          );
+        }
+        if (url === "/api/runtime/voice") {
+          return Response.json({ available: true, modelPath: "/models/ggml-base.en.bin" });
+        }
+        if (url === "/api/runtime/voice/transcribe") return transcript;
+        if (url.startsWith("/api/models"))
+          return Response.json({ models: [{ id: "sonnet", label: "Sonnet" }] });
+        if (url.startsWith("/api/projects/api/spawn-defaults"))
+          return Response.json({ model: null, worktree: true });
+        if (url === "/api/sessions/api-a1/respawn" && init?.method === "POST") {
+          respawnBodies.push(JSON.parse(String(init.body)));
+          return Response.json(sessionFixture({ id: "api-b2" }));
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      });
+
+      render(<SessionDetail sessionId="api-a1" />);
+      await clickSessionAction("Edit & Respawn");
+      const dialog = within(screen.getByRole("dialog", { name: "Respawn" }));
+      const prompt = dialog.getByRole("textbox");
+      expect(dialog.getByRole("button", { name: "Respawn" })).toBeDisabled();
+      fireEvent.click(await dialog.findByRole("button", { name: "Start voice recording" }));
+      await waitFor(() => expect(dialog.getByRole("button", { name: "Respawn" })).toBeEnabled());
+      if (trigger === "shortcut") fireEvent.keyDown(prompt, { key: "Enter", metaKey: true });
+      else fireEvent.click(dialog.getByRole("button", { name: "Respawn" }));
+      await waitFor(() =>
+        expect(fetchMock).toHaveBeenCalledWith(
+          "/api/runtime/voice/transcribe",
+          expect.objectContaining({ method: "POST" }),
+        ),
+      );
+      expect(respawnBodies).toEqual([]);
+
+      await act(async () => resolveTranscript(Response.json({ text: "Final spoken task" })));
+      await waitFor(() => expect(pushMock).toHaveBeenCalledWith("/sessions/api-b2"));
+      expect(respawnBodies).toEqual([expect.objectContaining({ prompt: "Final spoken task" })]);
+    },
+  );
+
+  it.each(["cleanup", "quota"] as const)(
+    "requires both Respawn confirmations when %s comes first",
+    async (firstRefusal) => {
+      const respawnCalls: Array<Record<string, unknown>> = [];
+      const refusals = {
+        cleanup: { error: "Kill confirmation required: worktree has uncommitted changes" },
+        quota: { code: "account_cooldown", error: "Fixture cooldown", cooldownUntil: null },
+      };
+      const secondRefusal = firstRefusal === "cleanup" ? "quota" : "cleanup";
+      vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "/api/sessions/api-a1") {
+          return new Response(
+            JSON.stringify({ ...sessionFixture(), status: "completed", runtimeAlive: false }),
+            { status: 200 },
+          );
+        }
+        if (url === "/api/runtime/voice") {
+          return new Response(JSON.stringify({ available: false, modelPath: "" }), { status: 200 });
+        }
+        if (url.startsWith("/api/models"))
+          return new Response(JSON.stringify({ models: [{ id: "sonnet", label: "Sonnet" }] }));
+        if (url.startsWith("/api/projects/api/spawn-defaults"))
+          return new Response(JSON.stringify({ model: null, worktree: true }));
+        if (url === "/api/sessions/api-a1/respawn" && init?.method === "POST") {
+          const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+          respawnCalls.push(body);
+          if (respawnCalls.length === 1)
+            return Response.json(refusals[firstRefusal], { status: 409 });
+          if (respawnCalls.length === 2)
+            return Response.json(refusals[secondRefusal], { status: 409 });
+          return new Response(JSON.stringify({ ...sessionFixture(), id: "api-b2" }), {
+            status: 200,
+          });
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      });
+
+      render(<SessionDetail sessionId="api-a1" />);
+
+      await clickSessionAction("Edit & Respawn");
+      const dialog = screen.getByRole("dialog", { name: "Respawn" });
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "Respawn" })).not.toBeDisabled(),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Respawn" }));
+
+      const confirmRefusal = async (refusal: string, expectedCalls: number) => {
+        const message =
+          refusal === "cleanup" ? "Uncommitted or unpushed changes" : "Fixture cooldown";
+        await within(dialog).findByText(message);
+        expect(respawnCalls).toHaveLength(expectedCalls);
+        const confirm = within(dialog).getByRole("button", { name: "Respawn anyway" });
+        fireEvent.click(confirm);
+        fireEvent.click(confirm);
+      };
+      await confirmRefusal(firstRefusal, 1);
+      await confirmRefusal(secondRefusal, 2);
+      await waitFor(() => {
+        expect(pushMock).toHaveBeenCalledWith("/sessions/api-b2");
+      });
+
+      expect(
+        respawnCalls.map(({ forceKillSource, forceQuota }) => [forceKillSource, forceQuota]),
+      ).toEqual(
+        firstRefusal === "cleanup"
+          ? [
+              [undefined, undefined],
+              [true, undefined],
+              [true, true],
+            ]
+          : [
+              [undefined, undefined],
+              [undefined, true],
+              [true, true],
+            ],
+      );
+    },
+  );
 
   it("defaults the respawn agent select to the session agent", async () => {
     vi.spyOn(global, "fetch").mockImplementation(async (input) => {
@@ -2295,8 +2489,7 @@ describe("SessionDetail voice input", () => {
     render(<SessionDetail sessionId="api-a1" />);
 
     await clickSessionAction("Edit & Respawn");
-    const select = screen.getByRole("combobox", { name: "Respawn agent" }) as HTMLSelectElement;
-    expect(select.value).toBe("codex");
+    expect(screen.getByRole("button", { name: "Respawn agent" })).toHaveTextContent(/codex/i);
   });
 
   it("re-carries the session's model when switching back to its original agent, ahead of the catalog default", async () => {
@@ -2340,25 +2533,21 @@ describe("SessionDetail voice input", () => {
     // Opens with the session's own model resolved through the carry rung,
     // once the catalog settles (not seeded directly ahead of that check).
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Respawn model" })).toHaveTextContent("Sonnet");
+      expect(screen.getByRole("button", { name: "Respawn agent" })).toHaveTextContent("Sonnet");
     });
 
     // Switching to a different agent clears the carry (agent mismatch); the
     // control falls through to the catalog's first entry.
-    fireEvent.change(screen.getByRole("combobox", { name: "Respawn agent" }), {
-      target: { value: "codex" },
-    });
+    await selectSpawnAgent(/^codex\b/i);
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Respawn model" })).toHaveTextContent("Opus");
+      expect(screen.getByRole("button", { name: "Respawn agent" })).toHaveTextContent("Opus");
     });
 
     // Switching back to the session's own agent re-enters the carry rung,
     // which must win over the catalog default it just resolved to.
-    fireEvent.change(screen.getByRole("combobox", { name: "Respawn agent" }), {
-      target: { value: "claude" },
-    });
+    await selectSpawnAgent(/^claude\b/i);
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Respawn model" })).toHaveTextContent("Sonnet");
+      expect(screen.getByRole("button", { name: "Respawn agent" })).toHaveTextContent("Sonnet");
     });
   });
 
@@ -2433,9 +2622,7 @@ describe("SessionDetail voice input", () => {
     render(<SessionDetail sessionId="api-a1" />);
 
     await clickSessionAction("Edit & Respawn");
-    fireEvent.change(screen.getByRole("combobox", { name: "Respawn agent" }), {
-      target: { value: "cursor" },
-    });
+    await selectSpawnAgent(/^cursor\b/i);
 
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "Respawn" })).not.toBeDisabled();
@@ -2490,7 +2677,7 @@ describe("SessionDetail voice input", () => {
     // that confirmation either — it should still read as unresolved (a
     // motion-only indicator), not show the (unconfirmed) carried label.
     expect(
-      within(screen.getByRole("button", { name: "Respawn model" })).getByRole("status", {
+      within(screen.getByRole("button", { name: "Respawn agent" })).getByRole("status", {
         name: "Resolving model",
       }),
     ).toBeInTheDocument();
@@ -2504,9 +2691,7 @@ describe("SessionDetail voice input", () => {
       expect(screen.getByRole("button", { name: "Respawn" })).not.toBeDisabled();
     });
 
-    fireEvent.change(screen.getByRole("combobox", { name: "Respawn agent" }), {
-      target: { value: "cursor" },
-    });
+    await selectSpawnAgent(/^cursor\b/i);
     expect(screen.getByRole("button", { name: "Respawn" })).toBeDisabled();
     await waitFor(() => expect(cursorModelsRequested).toBe(true));
 
@@ -2548,9 +2733,7 @@ describe("SessionDetail voice input", () => {
     render(<SessionDetail sessionId="api-a1" />);
 
     await clickSessionAction("Edit & Respawn");
-    fireEvent.change(screen.getByRole("combobox", { name: "Respawn agent" }), {
-      target: { value: "cursor" },
-    });
+    await selectSpawnAgent(/^cursor\b/i);
 
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "Respawn" })).not.toBeDisabled();
@@ -2679,7 +2862,7 @@ describe("SessionDetail voice input", () => {
     expect(handoffBody).not.toHaveProperty("model");
   });
 
-  it("renders slash suggestions and input history in the respawn modal footer", async () => {
+  it("opens slash suggestions from the Respawn prompt and offers input history", async () => {
     vi.spyOn(global, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input.url;
       if (url === "/api/sessions/api-a1") {
@@ -2691,13 +2874,32 @@ describe("SessionDetail voice input", () => {
       if (url === "/api/runtime/voice") {
         return new Response(JSON.stringify({ available: false, modelPath: "" }), { status: 200 });
       }
+      if (url.includes("/slash-commands")) {
+        return Response.json({
+          commands: [
+            {
+              id: "cmd-review",
+              label: "/review",
+              insertText: "/review",
+              detail: "Review the current diff",
+              source: "project",
+              kind: "command",
+            },
+          ],
+          skills: [],
+          agents: [],
+        });
+      }
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
     render(<SessionDetail sessionId="api-a1" />);
 
     await clickSessionAction("Edit & Respawn");
-    expect(screen.getByRole("button", { name: "Slash" })).toBeInTheDocument();
+    const prompt = screen.getByDisplayValue("Fix auth");
+    fireEvent.change(prompt, { target: { value: "/rev", selectionStart: 4 } });
+    const suggestions = await screen.findByRole("listbox", { name: "Slash suggestions" });
+    expect(within(suggestions).getByRole("option", { name: /review/i })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "History" })).toBeInTheDocument();
   });
 

@@ -9,6 +9,7 @@ import {
   mockSpawnDefaults,
   type ProjectInfo,
 } from "./fixtures.js";
+import { chooseSpawnAgent, openSpawnModelMenu } from "./fixtures/spawn-controls.js";
 
 const DEFAULT_PROJECTS: ProjectInfo[] = [{ id: "my-project", name: "my-project" }];
 
@@ -46,62 +47,63 @@ async function openSpawnModal(page: Page): Promise<void> {
 
 // D7c: Spawn modal model picker
 test.describe("D7c: Spawn modal model picker", () => {
-  test("model picker renders next to the agent select and preselects the catalog's first entry", async ({
-    page,
-  }) => {
+  test("combined agent and model picker preselects the catalog's first entry", async ({ page }) => {
     await openSpawnModal(page);
 
-    await expect(page.getByRole("combobox", { name: "Spawn agent" })).toBeVisible();
-    const modelButton = page.getByRole("button", { name: "Spawn model" });
+    const modelButton = page.getByRole("button", { name: "Spawn agent", exact: true });
     await expect(modelButton).toBeVisible();
     await expect(modelButton).toHaveText(/Claude Opus/);
+    const panel = await openSpawnModelMenu(page);
+    await expect(panel.getByRole("button", { name: "Agent and account" })).toBeVisible();
   });
 
   test("switching agent changes the model list", async ({ page }) => {
     await openSpawnModal(page);
 
-    await page.getByRole("button", { name: "Spawn model" }).click();
-    await expect(page.getByRole("menuitem", { name: /Claude Opus/ })).toBeVisible();
+    const panel = await openSpawnModelMenu(page);
+    const models = panel.getByRole("menu", { name: "Model", exact: true });
+    await expect(models.getByRole("menuitemradio", { name: /Claude Opus/ })).toBeVisible();
 
-    // Close the menu, switch agent, reopen — the codex list replaces claude's.
-    await page.getByRole("button", { name: "Spawn model" }).click();
-    await expect(page.getByRole("menu", { name: "Model options" })).toHaveCount(0);
-    await page.getByRole("combobox", { name: "Spawn agent" }).selectOption("codex");
-    await page.getByRole("button", { name: "Spawn model" }).click();
-    await expect(page.getByRole("menuitem", { name: /GPT-5 Mini/ })).toBeVisible();
-    await expect(page.getByRole("menuitem", { name: /Claude Opus/ })).toHaveCount(0);
+    await chooseSpawnAgent(page, "codex");
+    await expect(models.getByRole("menuitemradio", { name: /GPT-5 Mini/ })).toBeVisible();
+    await expect(models.getByRole("menuitemradio", { name: /Claude Opus/ })).toHaveCount(0);
   });
 
   test("typing in the search filters the list", async ({ page }) => {
     await openSpawnModal(page);
 
-    await page.getByRole("button", { name: "Spawn model" }).click();
-    await expect(page.getByRole("menuitem", { name: /Claude Sonnet/ })).toBeVisible();
+    const panel = await openSpawnModelMenu(page);
+    const models = panel.getByRole("menu", { name: "Model", exact: true });
+    await expect(models.getByRole("menuitemradio", { name: /Claude Sonnet/ })).toBeVisible();
 
-    await page.getByRole("textbox", { name: "Search models" }).fill("haiku");
-    await expect(page.getByRole("menuitem", { name: /Claude Haiku/ })).toBeVisible();
-    await expect(page.getByRole("menuitem", { name: /Claude Sonnet/ })).toHaveCount(0);
+    await panel.getByRole("searchbox", { name: "Search models" }).fill("haiku");
+    await expect(models.getByRole("menuitemradio", { name: /Claude Haiku/ })).toBeVisible();
+    await expect(models.getByRole("menuitemradio", { name: /Claude Sonnet/ })).toHaveCount(0);
   });
 
   test("selecting a model reflects in the control", async ({ page }) => {
     await openSpawnModal(page);
 
-    await page.getByRole("button", { name: "Spawn model" }).click();
-    await page.getByRole("menuitem", { name: /Claude Sonnet/ }).click();
+    const panel = await openSpawnModelMenu(page);
+    const selected = panel.getByRole("menuitemradio", { name: /Claude Sonnet/ });
+    await selected.click();
+    await expect(selected).toBeChecked();
 
-    await expect(page.getByRole("button", { name: "Spawn model" })).toHaveText(/Claude Sonnet/);
+    await expect(page.getByRole("button", { name: "Spawn agent", exact: true })).toHaveText(
+      /Claude Sonnet/,
+    );
   });
 
   test("starring a model pins it to the top and persists across reload", async ({ page }) => {
     await openSpawnModal(page);
 
-    await page.getByRole("button", { name: "Spawn model" }).click();
-    await page.getByRole("button", { name: "Add favorite Claude Haiku" }).click();
+    const panel = await openSpawnModelMenu(page);
+    await panel.getByRole("menuitemcheckbox", { name: "Add favorite Claude Haiku" }).click();
 
     // Favorite jumps to the first model row.
-    const firstModel = page
-      .getByRole("menu", { name: "Model options" })
-      .getByRole("menuitem")
+    const firstModel = panel
+      .getByRole("menu", { name: "Model", exact: true })
+      .getByRole("menuitemradio")
       .nth(0);
     await expect(firstModel).toContainText("Claude Haiku");
 
@@ -118,11 +120,13 @@ test.describe("D7c: Spawn modal model picker", () => {
     // an unresolved control preselects (rung 2).
     await page.reload();
     await page.getByRole("button", { name: /spawn session/i }).click();
-    await expect(page.getByRole("button", { name: "Spawn model" })).toHaveText(/Claude Haiku/);
-    await page.getByRole("button", { name: "Spawn model" }).click();
-    const firstModelAfterReload = page
-      .getByRole("menu", { name: "Model options" })
-      .getByRole("menuitem")
+    await expect(page.getByRole("button", { name: "Spawn agent", exact: true })).toHaveText(
+      /Claude Haiku/,
+    );
+    const reopened = await openSpawnModelMenu(page);
+    const firstModelAfterReload = reopened
+      .getByRole("menu", { name: "Model", exact: true })
+      .getByRole("menuitemradio")
       .nth(0);
     await expect(firstModelAfterReload).toContainText("Claude Haiku");
   });
@@ -145,9 +149,10 @@ test.describe("D7c: Spawn modal model picker", () => {
     await page.goto(`/sessions/${session.id}`);
 
     await page.getByRole("button", { name: "Edit and respawn", exact: true }).click();
-    await expect(page.getByRole("combobox", { name: "Respawn agent" })).toBeVisible();
-    const modelButton = page.getByRole("button", { name: "Respawn model" });
+    const modelButton = page.getByRole("button", { name: "Respawn agent", exact: true });
     await expect(modelButton).toBeVisible();
     await expect(modelButton).toHaveText(/Claude Opus/);
+    const panel = await openSpawnModelMenu(page, "Respawn agent");
+    await expect(panel.getByRole("button", { name: "Agent and account" })).toBeVisible();
   });
 });
