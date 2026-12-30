@@ -547,24 +547,24 @@ describe("work-item registry", () => {
     const dataDir = await newDataDir();
     const sessionId = "api-1";
     const identity = "github.com/acme/api#42";
-    expect(observeGitHubBehindEpisode(dataDir, sessionId, identity, true, false, 1)).toEqual({
+    expect(observeGitHubBehindEpisode(dataDir, sessionId, identity, "behind", false, 1)).toEqual({
       status: "current",
     });
     expect(isCurrentGitHubBehindEpisode(dataDir, sessionId, identity, "head")).toBe(true);
-    const cleared = observeGitHubBehindEpisode(dataDir, sessionId, identity, false, true, 2);
+    const cleared = observeGitHubBehindEpisode(dataDir, sessionId, identity, "clear", true, 2);
     expect(cleared).toMatchObject({ status: "current", episodeId: expect.any(String) });
     if (cleared.status !== "current") throw new Error("Expected confirmed clearance");
     expect(isCurrentGitHubBehindEpisode(dataDir, sessionId, identity, "head")).toBe(false);
-    expect(observeGitHubBehindEpisode(dataDir, sessionId, identity, false, true, 2)).toEqual(
+    expect(observeGitHubBehindEpisode(dataDir, sessionId, identity, "clear", true, 2)).toEqual(
       cleared,
     );
-    expect(observeGitHubBehindEpisode(dataDir, sessionId, identity, true, false, 3)).toEqual(
+    expect(observeGitHubBehindEpisode(dataDir, sessionId, identity, "behind", false, 3)).toEqual(
       cleared,
     );
-    expect(observeGitHubBehindEpisode(dataDir, sessionId, identity, true, true, 4)).toEqual(
+    expect(observeGitHubBehindEpisode(dataDir, sessionId, identity, "behind", true, 4)).toEqual(
       cleared,
     );
-    expect(observeGitHubBehindEpisode(dataDir, sessionId, identity, false, true, 3)).toEqual({
+    expect(observeGitHubBehindEpisode(dataDir, sessionId, identity, "clear", true, 3)).toEqual({
       status: "stale",
     });
     expect(isCurrentGitHubBehindEpisode(dataDir, sessionId, identity, "head")).toBe(false);
@@ -576,9 +576,27 @@ describe("work-item registry", () => {
         `head:behind:${cleared.episodeId}`,
       ),
     ).toBe(true);
-    expect(observeGitHubBehindEpisode(dataDir, sessionId, identity, false, true, 5)).not.toEqual(
+    expect(observeGitHubBehindEpisode(dataDir, sessionId, identity, "clear", true, 5)).not.toEqual(
       cleared,
     );
+  });
+
+  it("fences a confirmed conflict and keeps the behind episode until CLEAN", async () => {
+    const dataDir = await newDataDir();
+    const sessionId = "api-1";
+    const identity = "github.com/acme/api#42";
+    const observe = (state: "behind" | "clear" | "conflict", order: number) =>
+      observeGitHubBehindEpisode(dataDir, sessionId, identity, state, false, order);
+    expect(observe("behind", 1)).toEqual({ status: "current" });
+    expect(observe("conflict", 3)).toEqual({ status: "current" });
+    expect(isCurrentGitHubBehindEpisode(dataDir, sessionId, identity, "head")).toBe(false);
+    expect(observe("behind", 2)).toEqual({ status: "stale" });
+    expect(observe("behind", 4)).toEqual({ status: "current" });
+    expect(isCurrentGitHubBehindEpisode(dataDir, sessionId, identity, "head")).toBe(true);
+    expect(observe("conflict", 5)).toEqual({ status: "current" });
+    const cleared = observe("clear", 6);
+    expect(cleared).toMatchObject({ status: "current", episodeId: expect.any(String) });
+    expect(observe("behind", 7)).toEqual(cleared);
   });
 
   it("keeps the behind episode and accepts a new daemon's first observation", async () => {
@@ -597,7 +615,7 @@ describe("work-item registry", () => {
         observationOrder: 10_000,
       }),
     );
-    expect(observeGitHubBehindEpisode(dataDir, sessionId, identity, true, false, 1)).toEqual({
+    expect(observeGitHubBehindEpisode(dataDir, sessionId, identity, "behind", false, 1)).toEqual({
       status: "current",
       episodeId: "persisted-episode",
     });

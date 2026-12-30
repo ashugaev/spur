@@ -16,6 +16,8 @@ import {
   workspaceExistsMock,
 } from "../helpers/session-service-harness.js";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { existsSync, renameSync } from "node:fs";
+import { join } from "node:path";
 import type * as metadataModule from "../../src/metadata.js";
 import type * as workspaceModule from "../../src/workspace.js";
 import type { ReviewEventData, SessionRecord, SessionView } from "../../src/types.js";
@@ -234,15 +236,30 @@ it.each([
   "manual-replay",
   "working",
   "behind-cross-route",
+  "behind-cross-route-conflict",
+  "archived-behind",
+  "archived-behind-cleared",
+  "unarchived-behind-cleared",
+  "unarchived-behind-new-episode",
+  "archived-behind-disagreement",
+  "archived-behind-rebound",
+  "archived-behind-no-evidence",
+  "archiving-behind",
   "ack-binding-retry",
 ] as const)("restarts durable PR alert work for %s owner", async (scenario) => {
   const config = baseConfig();
   const crossRoute = scenario === "behind-cross-route";
+  const behindConflict = scenario === "behind-cross-route-conflict";
+  const archiveInProgress = scenario === "archiving-behind";
+  const unarchived = scenario.startsWith("unarchived-behind");
+  const newUnarchivedEpisode = scenario === "unarchived-behind-new-episode";
+  const archivedOwner = scenario.startsWith("archived-behind") || archiveInProgress || unarchived;
+  const behindAlert = crossRoute || behindConflict || archivedOwner;
   const ackRetry = scenario === "ack-binding-retry";
-  const eventName = crossRoute ? "github:out_of_date" : "github:merge_conflict";
+  const eventName = behindAlert ? "github:out_of_date" : "github:merge_conflict";
   config.projects.api.sources = {
     checks: { type: "github", runOnStart: false },
-    ...(crossRoute ? { alternate: { type: "github", runOnStart: false } } : {}),
+    ...(behindAlert ? { alternate: { type: "github", runOnStart: false } } : {}),
   };
   config.projects.api.triggers = {
     conflict: {
@@ -250,7 +267,7 @@ it.each([
       event: eventName,
       send: { interrupt: scenario === "working" },
     },
-    ...(crossRoute
+    ...(behindAlert
       ? {
           alternate: { source: "alternate", event: eventName, send: { interrupt: false } },
         }
@@ -306,6 +323,9 @@ it.each([
     readPendingSpawnWork,
     recordPendingSendBatch,
     observeGitHubBehindEpisode,
+    readArchivedSession,
+    archiveSessions,
+    writeSession,
   } = await import("../../src/metadata.js");
   const { reviewPrIdentity } = await import("../../src/review-providers/shared.js");
   const { AutoPingService } = await import("../../src/auto-ping.js");
@@ -385,7 +405,7 @@ it.each([
     repo: pr.repo,
     prNumber: pr.number,
     prTitle: "Fix",
-    signals: crossRoute
+    signals: behindAlert
       ? [
           {
             kind: "out_of_date",
@@ -414,7 +434,9 @@ it.each([
         : data,
   };
   const prIdentity = reviewPrIdentity(data);
-  if (crossRoute) observeGitHubBehindEpisode(config.dataDir, owner.id, prIdentity, true, false, 1);
+  if (behindAlert && scenario !== "archived-behind-no-evidence") {
+    observeGitHubBehindEpisode(config.dataDir, owner.id, prIdentity, "behind", false, 1);
+  }
   writeReviewSourceSnapshot(config.dataDir, "github", "api", "checks", owner.id, {
     prNumber: pr.number,
     prIdentity,
@@ -434,16 +456,72 @@ it.each([
     expect(readPendingSendBatches(config.dataDir).size).toBe(1);
     expect(restore).not.toHaveBeenCalled();
     await runtime.stop();
-    const missingOwner = scenario.startsWith("missing-owner");
+    const missingOwner = scenario.startsWith("missing-owner") || (archivedOwner && !unarchived);
     const orphan =
-      scenario === "orphan" || scenario === "exhausted" || scenario === "missing-owner";
+      scenario === "orphan" ||
+      scenario === "exhausted" ||
+      scenario === "missing-owner" ||
+      scenario === "archived-behind" ||
+      archiveInProgress;
     const discarded =
-      scenario === "rebind" || scenario === "rollback" || scenario === "started-before-restart";
-    if (scenario === "rebind" || scenario === "missing-owner-rebound") {
+      scenario === "rebind" ||
+      scenario === "rollback" ||
+      scenario === "started-before-restart" ||
+      scenario === "unarchived-behind-cleared" ||
+      behindConflict;
+    if (
+      scenario === "rebind" ||
+      scenario === "missing-owner-rebound" ||
+      scenario === "archived-behind-rebound"
+    ) {
       writeWorkspaceState(config.dataDir, owner.id, {
         ...workspace,
         pr: { ...pr, repo: "acme/other", url: "https://github.com/acme/other/pull/42" },
       });
+    }
+    if (archivedOwner) {
+      if (
+        scenario === "archived-behind-cleared" ||
+        scenario === "archived-behind-disagreement" ||
+        unarchived
+      ) {
+        observeGitHubBehindEpisode(config.dataDir, owner.id, prIdentity, "clear", true, 2);
+        writeReviewSourceSnapshot(config.dataDir, "github", "api", "alternate", owner.id, {
+          prNumber: pr.number,
+          prIdentity,
+          signals: new Map(),
+        });
+      }
+      writeSession(config.dataDir, owner);
+      expect(archiveSessions(config.dataDir, [owner]).archivedIds).toEqual([owner.id]);
+      expect(readArchivedSession(config.dataDir, owner.id)).toMatchObject({
+        id: owner.id,
+        project: owner.project,
+      });
+      expect(existsSync(join(config.dataDir, "sessions", owner.id, "github-behind.state"))).toBe(
+        false,
+      );
+      expect(
+        existsSync(
+          join(config.dataDir, "sessions-archive", owner.project, owner.id, "github-behind.state"),
+        ),
+      ).toBe(scenario !== "archived-behind-no-evidence");
+      if (archiveInProgress) {
+        // Reproduce the interval after GC moves the record and before it renames the shard.
+        renameSync(
+          join(config.dataDir, "sessions-archive", owner.project, owner.id),
+          join(config.dataDir, "sessions", owner.id),
+        );
+      }
+      if (unarchived) {
+        renameSync(
+          join(config.dataDir, "sessions-archive", owner.project, `${owner.id}.json`),
+          join(config.dataDir, "sessions", owner.project, `${owner.id}.json`),
+        );
+      }
+      if (scenario === "archived-behind-disagreement") {
+        observeGitHubBehindEpisode(config.dataDir, owner.id, prIdentity, "behind", false, 3);
+      }
     }
     if (missingOwner) {
       const { githubSourceModule } = await import("../../src/event-sources/github.js");
@@ -478,7 +556,10 @@ it.each([
       expect(readGitHubSourceSnapshot(config.dataDir, "api", "checks", "api-unrelated")).toBeNull();
       const retained = readGitHubSourceSnapshot(config.dataDir, "api", "checks", owner.id);
       if (noEvidence) expect(retained).toBeNull();
-      else expect(retained?.signals.has("merge_conflict")).toBe(!cleared);
+      else
+        expect(retained?.signals.has(behindAlert ? "out_of_date" : "merge_conflict")).toBe(
+          !cleared,
+        );
     }
     if (scenario === "rollback") {
       writeWorkspaceState(config.dataDir, owner.id, {
@@ -494,15 +575,20 @@ it.each([
       });
     }
     runtime = start();
-    if (crossRoute) {
-      observeGitHubBehindEpisode(config.dataDir, owner.id, prIdentity, false, true, 2);
+    if (behindConflict) {
+      observeGitHubBehindEpisode(config.dataDir, owner.id, prIdentity, "conflict", true, 2);
+    }
+    if (crossRoute || newUnarchivedEpisode) {
+      if (crossRoute)
+        observeGitHubBehindEpisode(config.dataDir, owner.id, prIdentity, "clear", true, 2);
       const observation = observeGitHubBehindEpisode(
         config.dataDir,
         owner.id,
         prIdentity,
-        true,
+        "behind",
         false,
         3,
+        owner.project,
       );
       if (observation.status !== "current" || !observation.episodeId)
         throw new Error("Expected a new behind episode");
@@ -582,16 +668,17 @@ it.each([
     expect(deliver).toHaveBeenCalledTimes(
       orphan || discarded || missingOwner ? 0 : ackRetry ? 2 : 1,
     );
-    if (crossRoute) expect(deliver.mock.calls[0]?.[1]).toContain("Current behind episode");
+    if (crossRoute || newUnarchivedEpisode)
+      expect(deliver.mock.calls[0]?.[1]).toContain("Current behind episode");
     expect(spawn).toHaveBeenCalledTimes(orphan ? 1 : 0);
-    if (missingOwner && !orphan) {
+    if ((missingOwner && !orphan) || unarchived) {
       expect(
         logSpurEventUncollapsedMock.mock.calls.some(
           ([, entry]) => entry.event === "github:pr_alert_orphaned",
         ),
       ).toBe(false);
     }
-    if (scenario === "orphan" || scenario === "missing-owner") {
+    if (orphan && scenario !== "exhausted") {
       const reason = missingOwner ? "owner_session_missing" : "owner_unrestorable";
       expect(spawn).toHaveBeenCalledWith(
         { project: "api", prompt: `Recover ${pr.url} for ${owner.id}: ${reason}` },

@@ -992,7 +992,11 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       : admitsPrAlertRecovery(deps.config.dataDir, session, payload, owner.ownerRollbackId ?? null);
   };
 
-  const isCurrentPrAlert = (batch: PendingBatch, payload = batch.batch.serialize()): boolean => {
+  const isCurrentPrAlert = (
+    batch: PendingBatch,
+    payload = batch.batch.serialize(),
+    missingOwner = false,
+  ): boolean => {
     if (!batch.prAlert) return true;
     if (payload.kind !== "review") return false;
     const prIdentity = reviewPrIdentity(payload);
@@ -1005,6 +1009,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
             payload.sessionId,
             prIdentity,
             signal.revision,
+            { projectId: batch.projectId, ...(missingOwner ? { missing: true } : {}) },
           ),
       )
     )
@@ -1075,7 +1080,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
           )
     )
       return;
-    if (!isCurrentPrAlert(batch, payload)) return;
+    if (!isCurrentPrAlert(batch, payload, !owner)) return;
     if (readPrAlertOrphanReceipts(deps.config.dataDir, sessionId).has(alert.occurrenceId)) return;
     const alertKind = batch.eventName.slice("github:".length);
     const eventData = { sessionId, prUrl, prNumber, repo, alertKind, reason };

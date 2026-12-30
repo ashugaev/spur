@@ -317,6 +317,7 @@ export type GitHubCollectedSignals = {
   mergeableUnknown: boolean;
   /** Only a clean or terminal PR confirms that an observed behind episode ended. */
   behindCleared: boolean;
+  mergeConflictConfirmed: boolean;
   behindObservationOrder: number;
   healthSnapshot?(ignoreChecks?: readonly string[]): Map<string, ReviewSignal>;
 };
@@ -1309,6 +1310,7 @@ function collectSignalsFromNode(
   healthOnly = false,
 ): GitHubCollectedSignals {
   const checks = checksFromPrNode(node);
+  const mergeConflictConfirmed = hasMergeConflict(pr);
   const result = {
     data: {
       sessionId: session.id,
@@ -1320,12 +1322,13 @@ function collectSignalsFromNode(
     },
     ciActive: hasActiveChecks(checks),
     ciCheckFetchFailed: false,
-    mergeableUnknown: isMergeabilityUnknown(pr) && !hasMergeConflict(pr),
+    mergeableUnknown: isMergeabilityUnknown(pr) && !mergeConflictConfirmed,
+    mergeConflictConfirmed,
     behindObservationOrder,
     behindCleared:
       pr.state === "CLOSED" ||
       pr.state === "MERGED" ||
-      normalizeReviewState(pr.mergeStateStatus) === "CLEAN",
+      (!mergeConflictConfirmed && normalizeReviewState(pr.mergeStateStatus) === "CLEAN"),
   };
   const headRepository = isRecord(node.headRepository)
     ? readString(node.headRepository.nameWithOwner)

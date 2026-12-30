@@ -2965,8 +2965,43 @@ export function deleteReviewSourceSnapshot(
   });
 }
 
-function githubBehindEpisodeFile(dataDir: string, sessionId: string): string {
-  return join(sessionShardDir(dataDir, sessionId), "github-behind.state");
+function githubBehindEpisodeFile(
+  dataDir: string,
+  sessionId: string,
+  archivedProjectId?: string,
+): string {
+  const shard = archivedProjectId
+    ? archivedSessionShardDir(dataDir, archivedProjectId, sessionId)
+    : sessionShardDir(dataDir, sessionId);
+  return join(shard, "github-behind.state");
+}
+
+type GitHubBehindEpisodeOwner = { projectId: string; missing?: true };
+
+function readGitHubBehindEpisodeForOwner(
+  dataDir: string,
+  sessionId: string,
+  owner?: GitHubBehindEpisodeOwner,
+): ReturnType<typeof readGitHubBehindEpisode> {
+  // GC renames the record before its shard. Read live first so evidence is
+  // available on either side of that move, then check the exact archived owner.
+  const live = readGitHubBehindEpisode(githubBehindEpisodeFile(dataDir, sessionId));
+  if (!owner || (live && !owner.missing)) return live;
+  const recordPath = archivedSessionFilePath(dataDir, owner.projectId, sessionId);
+  if (lstatPresent(recordPath)) {
+    const archivedOwner = readRawSessionFile(recordPath);
+    if (archivedOwner.id !== sessionId || archivedOwner.project !== owner.projectId)
+      throw new Error("Invalid archived GitHub behind episode owner");
+  } else if (owner.missing) {
+    return live;
+  }
+  // Manual unarchive moves only the record. The exact project shard still
+  // carries its last observation until the active source writes a live one.
+  const archived = readGitHubBehindEpisode(
+    githubBehindEpisodeFile(dataDir, sessionId, owner.projectId),
+  );
+  if (live && archived && !isDeepStrictEqual(live, archived)) return null;
+  return archived ?? live;
 }
 
 // Source reloads share this generation. No in-flight request survives daemon exit.
@@ -2974,7 +3009,9 @@ const githubBehindOrderGeneration = randomUUID();
 
 function readGitHubBehindEpisode(path: string): {
   identity: string;
+  /** The episode saw BEHIND since the last confirmed clearance. */
   behind: boolean;
+  conflicted?: true;
   episodeId?: string;
   orderGeneration?: string;
   observationOrder?: number;
@@ -2986,11 +3023,13 @@ function readGitHubBehindEpisode(path: string): {
     if (
       isRecord(value) &&
       typeof value.identity === "string" &&
-      typeof value.behind === "boolean"
+      typeof value.behind === "boolean" &&
+      (value.conflicted === undefined || value.conflicted === true)
     ) {
       return {
         identity: value.identity,
         behind: value.behind,
+        ...(value.conflicted === true ? { conflicted: true } : {}),
         ...(typeof value.episodeId === "string" ? { episodeId: value.episodeId } : {}),
         ...(typeof value.orderGeneration === "string" &&
         typeof value.observationOrder === "number" &&
@@ -3012,18 +3051,24 @@ export function observeGitHubBehindEpisode(
   dataDir: string,
   sessionId: string,
   identity: string,
-  behind: boolean,
+  state: "behind" | "clear" | "conflict",
   priorSnapshotBehind: boolean,
   observationOrder: number,
+  projectId?: string,
 ): { status: "current"; episodeId?: string } | { status: "stale" } {
   const path = githubBehindEpisodeFile(dataDir, sessionId);
-  const prior = readGitHubBehindEpisode(path);
+  const prior = readGitHubBehindEpisodeForOwner(
+    dataDir,
+    sessionId,
+    projectId === undefined ? undefined : { projectId },
+  );
   const samePr = prior?.identity === identity;
   const priorOrder =
     prior?.orderGeneration === githubBehindOrderGeneration ? prior.observationOrder : undefined;
   if (priorOrder !== undefined && observationOrder < priorOrder) return { status: "stale" };
   if (observationOrder === priorOrder) {
-    return samePr && prior.behind === behind
+    const priorState = prior?.conflicted ? "conflict" : prior?.behind ? "behind" : "clear";
+    return samePr && priorState === state
       ? {
           status: "current",
           ...(prior.episodeId === undefined ? {} : { episodeId: prior.episodeId }),
@@ -3032,10 +3077,14 @@ export function observeGitHubBehindEpisode(
   }
   const wasBehind = samePr ? prior.behind : prior === null && priorSnapshotBehind;
   const priorId = samePr ? prior.episodeId : undefined;
-  const episodeId = (!behind && wasBehind) || (prior && !samePr) ? randomUUID() : priorId;
+  // Conflict makes a behind alert stale without ending its episode.
+  const conflicted = state === "conflict";
+  const behind = state === "behind" || (conflicted && wasBehind);
+  const episodeId = (state === "clear" && wasBehind) || (prior && !samePr) ? randomUUID() : priorId;
   writePrivateJsonFile(path, {
     identity,
     behind,
+    ...(conflicted ? { conflicted: true } : {}),
     episodeId,
     orderGeneration: githubBehindOrderGeneration,
     observationOrder,
@@ -3048,15 +3097,22 @@ export function isCurrentGitHubBehindEpisode(
   sessionId: string,
   identity: string,
   revision: string | undefined,
+  owner?: GitHubBehindEpisodeOwner,
 ): boolean {
-  const current = readGitHubBehindEpisode(githubBehindEpisodeFile(dataDir, sessionId));
-  return (
-    !current ||
-    (current.identity === identity &&
+  try {
+    const current = readGitHubBehindEpisodeForOwner(dataDir, sessionId, owner);
+    if (!current) return owner?.missing !== true;
+    return (
+      current.identity === identity &&
       current.behind &&
+      !current.conflicted &&
       (current.episodeId === undefined ||
-        revision?.endsWith(`:behind:${current.episodeId}`) === true))
-  );
+        revision?.endsWith(`:behind:${current.episodeId}`) === true)
+    );
+  } catch (error) {
+    if (owner) return false;
+    throw error;
+  }
 }
 
 export function readGitHubSourceSnapshots(

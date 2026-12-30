@@ -2368,13 +2368,29 @@ describe("github source", () => {
       signals: [{ revision: "same-head:behind:episode-2", changeKey: "same-head" }],
     });
     expect(snapshot?.signals.get("out_of_date")?.revision).toBe("same-head:behind:episode-2");
+    expect(observeGitHubBehindEpisodeMock).toHaveBeenCalledWith(
+      "/tmp/spur-data",
+      owner.id,
+      expect.any(String),
+      "behind",
+      expect.any(Boolean),
+      expect.any(Number),
+      owner.project,
+    );
+    expect(isCurrentGitHubBehindEpisodeMock).toHaveBeenCalledWith(
+      "/tmp/spur-data",
+      owner.id,
+      expect.any(String),
+      "same-head:behind:episode-2",
+      { projectId: owner.project },
+    );
   });
 
-  it.each(["CLEAN", "BEHIND"] as const)("fences delayed BEHIND after %s", async (state) => {
+  it.each(["CLEAN", "BEHIND", "DIRTY"] as const)("fences BEHIND after %s", async (state) => {
     const actual = await vi.importActual<typeof metadataModule>("../../src/metadata.js");
     const dataDir = await mkdtemp(join(tmpdir(), "spur-behind-order-"));
     const owner = makeSession();
-    const retainPending = state === "BEHIND";
+    const retainPending = state !== "CLEAN";
     const pending = {
       key: "out_of_date",
       kind: "out_of_date",
@@ -2441,7 +2457,19 @@ describe("github source", () => {
     try {
       await vi.waitFor(() => expect(held).toHaveBeenCalledOnce());
       listSessionsMock.mockReturnValue([owner]);
-      mockLifecyclePoll(prView({ mergeStateStatus: state, headRefOid: "head" }));
+      mockLifecyclePoll(
+        prView({
+          mergeable: state === "DIRTY" ? "UNKNOWN" : "MERGEABLE",
+          mergeStateStatus: state,
+          headRefOid: "head",
+        }),
+      );
+      if (state === "DIRTY") {
+        // Recheck still reports unknown mergeability with an explicit DIRTY status.
+        ghMock.mockResolvedValueOnce(
+          JSON.stringify({ mergeable: "UNKNOWN", mergeStateStatus: "DIRTY" }),
+        );
+      }
       latest = await start("newer");
       latest.startPolling?.();
       // Let the new source queue for the shared GitHub budget behind repo 2.
@@ -2449,19 +2477,23 @@ describe("github source", () => {
       await flushPollCycle();
       releaseOther();
       await vi.waitFor(() => expect(observeGitHubBehindEpisodeMock).toHaveBeenCalledTimes(1));
-      expect(observeGitHubBehindEpisodeMock.mock.calls[0]?.[3]).toBe(retainPending);
+      expect(observeGitHubBehindEpisodeMock.mock.calls[0]?.[3]).toBe(
+        state === "DIRTY" ? "conflict" : state === "CLEAN" ? "clear" : "behind",
+      );
       releaseLast();
       await vi.waitFor(() => expect(observeGitHubBehindEpisodeMock).toHaveBeenCalledTimes(2));
       const [fresh, delayed] = observeGitHubBehindEpisodeMock.mock.calls;
-      expect(delayed?.[3]).toBe(true);
+      expect(delayed?.[3]).toBe("behind");
       expect(delayed?.[5]).toBeLessThan(fresh?.[5]);
       await flushPollCycle();
-      expect(admitPrAlert.mock.calls.map(([event]) => event.sourceId)).toEqual(
-        retainPending ? ["newer"] : [],
+      expect(admitPrAlert.mock.calls.map(([event]) => [event.sourceId, event.name])).toEqual(
+        retainPending
+          ? [["newer", state === "DIRTY" ? "github:merge_conflict" : "github:out_of_date"]]
+          : [],
       );
       expect(
         actual.isCurrentGitHubBehindEpisode(dataDir, owner.id, "github.com/acme/api#42", "head"),
-      ).toBe(retainPending);
+      ).toBe(state === "BEHIND");
       if (retainPending) {
         const write = writeReviewSourceSnapshotMock.mock.calls.find(
           (call) => call[3] === "older" && call[4] === owner.id,

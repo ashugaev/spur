@@ -839,17 +839,23 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
     }
     const behindSignal = next.get("out_of_date");
     const previousBehind = previous?.get("out_of_date");
+    const behindState = collected.behindCleared
+      ? "clear"
+      : collected.mergeConflictConfirmed
+        ? "conflict"
+        : behindSignal && !collected.mergeableUnknown
+          ? "behind"
+          : undefined;
     const behindObservation =
-      admitPrAlert &&
-      alertReady &&
-      (collected.behindCleared || (behindSignal && !collected.mergeableUnknown))
+      admitPrAlert && alertReady && behindState
         ? observeGitHubBehindEpisode(
             deps.dataDir,
             session.id,
             prIdentity,
-            behindSignal !== undefined,
+            behindState,
             previousBehind !== undefined,
             collected.behindObservationOrder,
+            session.project,
           )
         : undefined;
     const staleBehind = behindObservation?.status === "stale";
@@ -1009,7 +1015,15 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
           signal.kind === "out_of_date"
             ? () =>
                 isCurrent() &&
-                isCurrentGitHubBehindEpisode(deps.dataDir, session.id, prIdentity, signal.revision)
+                isCurrentGitHubBehindEpisode(
+                  deps.dataDir,
+                  session.id,
+                  prIdentity,
+                  signal.revision,
+                  {
+                    projectId: session.project,
+                  },
+                )
             : isCurrent;
         if (!canAdmit()) continue;
         const occurrenceId = createHash("sha256")
