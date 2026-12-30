@@ -7,15 +7,17 @@ export function AgentSelect({
   value,
   onChange,
   ariaLabel = "Agent",
+  className = INPUT_CLASS,
 }: {
   value: AgentName;
   onChange: (next: AgentName) => void;
   ariaLabel?: string;
+  className?: string;
 }) {
   return (
     <select
       aria-label={ariaLabel}
-      className={INPUT_CLASS}
+      className={className}
       onChange={(event) => onChange(event.target.value as AgentName)}
       value={value}
     >

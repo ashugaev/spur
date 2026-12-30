@@ -33,6 +33,7 @@ By hand: [docs/install-from-npm.md](docs/install-from-npm.md) (npm) · [docs/ins
 - [docs/configuration.md](docs/configuration.md) — config layers, fields, sources/triggers, events
 - [docs/snapshots.md](docs/snapshots.md) — work snapshots: when Spur asks, what counts as work, config
 - [docs/dashboard-search.md](docs/dashboard-search.md) — dashboard search fields and desk behavior
+- [docs/agent-definitions.md](docs/agent-definitions.md) — project agent definitions and completion rules
 - [docs/web-terminal.md](docs/web-terminal.md) — recent web links in terminal output
 - [docs/session-page.md](docs/session-page.md) — agent panes, navigation and controls
 - [docs/claude-accounts.md](docs/claude-accounts.md) — Claude/Codex authorization profiles and rotation

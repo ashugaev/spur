@@ -29,7 +29,8 @@ type VoiceInputContextKey =
   | `respawn:${string}`
   | `handoff:${string}`
   | `page-chat:${string}`
-  | `snippet-chat:${string}`;
+  | `snippet-chat:${string}`
+  | `task-agent:${"name" | "prompt"}:${string}`;
 type RetainedVoiceTakeMode = "insert" | "modal" | "send";
 
 interface RetainedVoiceTake {
