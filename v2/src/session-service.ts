@@ -1,5 +1,6 @@
 import {
   closeSync,
+  constants,
   existsSync,
   fstatSync,
   mkdirSync,
@@ -9,7 +10,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { open } from "node:fs/promises";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { getBuildId } from "./build-identity.js";
 import { configuredTelegramDefault, inspectTelegramDefault } from "./telegram-routing.js";
@@ -21939,7 +21940,8 @@ export class SessionService {
       !intent.pane ||
       ackBaseline?.agent !== "codex" ||
       !message ||
-      !uncertainAt
+      !uncertainAt ||
+      imageIds.length > MAX_ATTACHMENTS
     )
       return false;
     const images = [];
@@ -21947,7 +21949,25 @@ export class SessionService {
       for (const id of imageIds) {
         const artifact = readSessionArtifact(this.config.dataDir, workspaceIdOf(record), id);
         if (!artifact) return false;
-        images.push({ path: artifact.path, bytes: await readFile(artifact.path) });
+        const handle = await open(
+          artifact.path,
+          constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+        );
+        try {
+          const stat = await handle.stat();
+          if (!stat.isFile() || stat.size > MAX_ATTACHMENT_BYTES) return false;
+          const bytes = Buffer.allocUnsafe(stat.size + 1);
+          let offset = 0;
+          while (offset < bytes.length) {
+            const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+            if (!bytesRead) break;
+            offset += bytesRead;
+          }
+          if (offset !== stat.size) return false;
+          images.push({ path: artifact.path, bytes: bytes.subarray(0, offset) });
+        } finally {
+          await handle.close();
+        }
       }
       return await hasCodexStartupReceipt(this.codexSessionsDir(record.id), {
         nativeSessionId: record.agentSessionId,
@@ -21956,6 +21976,7 @@ export class SessionService {
         uncertainAt,
         message,
         images,
+        attemptIdentity: `${record.agentLaunchId}:${intent.pane.pid}:${intent.pane.starttime}`,
       });
     } catch {
       return false;

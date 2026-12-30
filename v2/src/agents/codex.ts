@@ -16,6 +16,7 @@ import {
 } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
+import { performance } from "node:perf_hooks";
 import { createInterface } from "node:readline";
 import { crc32 } from "node:zlib";
 import { shellEscape } from "./shell-escape.js";
@@ -23,10 +24,17 @@ import { resolveWorktreePathCandidates } from "./worktree-path.js";
 import type { AgentLaunchPlan, AgentResumePlan } from "./types.js";
 import {
   MAX_ATTACHMENT_BYTES,
+  MAX_ATTACHMENTS,
   type ProviderReasoningEffort,
   type TranscriptEntry,
   type SidecarMcpBinding,
 } from "../types.js";
+import {
+  CODEX_PREPARED_PNG_BYTES,
+  codexOriginalResize,
+  matchesCodexOriginalResize,
+  type CodexImageSize,
+} from "./codex-startup-resize.js";
 import { MAX_RETAINED_CONVERSATION_ENTRIES } from "../claude-jsonl-state.js";
 import { createConcurrencyGate } from "../concurrency-gate.js";
 import { SCAN_CHUNK_BYTES, scanJsonlLines } from "../jsonl-scan.js";
@@ -320,29 +328,41 @@ function strictSessionMeta(line: unknown): { cwd: string; threadId: string } | n
 async function* readRolloutLines(
   filePath: string,
   start: number,
-  range?: { handle: FileHandle; end: number },
+  range?: { handle: FileHandle; end: number; maxLineBytes?: number },
 ): AsyncGenerator<string> {
   if (range) {
     let position = start;
-    let pending: Buffer = Buffer.alloc(0);
+    let parts: Buffer[] = [];
+    let lineBytes = 0;
     while (position < range.end) {
       const chunk = Buffer.alloc(Math.min(SCAN_CHUNK_BYTES, range.end - position));
       const { bytesRead } = await range.handle.read(chunk, 0, chunk.length, position);
       if (bytesRead === 0) throw new Error("Incomplete original rollout read");
       position += bytesRead;
-      const combined = Buffer.concat([pending, chunk.subarray(0, bytesRead)]);
-      let offset = 0;
-      for (
-        let newline = combined.indexOf(10);
-        newline >= 0;
-        newline = combined.indexOf(10, offset)
-      ) {
-        yield combined.subarray(offset, newline).toString("utf8");
+      const read = chunk.subarray(0, bytesRead);
+      for (let offset = 0; offset < read.length; ) {
+        const newline = read.indexOf(10, offset);
+        const end = newline === -1 ? read.length : newline;
+        const part = read.subarray(offset, end);
+        lineBytes += part.length;
+        if (range.maxLineBytes !== undefined && lineBytes > range.maxLineBytes)
+          throw new Error("Oversize startup rollout line");
+        if (newline === -1) {
+          parts.push(part);
+          break;
+        }
+        if (parts.length) {
+          parts.push(part);
+          yield Buffer.concat(parts, lineBytes).toString("utf8");
+          parts = [];
+        } else {
+          yield part.toString("utf8");
+        }
+        lineBytes = 0;
         offset = newline + 1;
       }
-      pending = combined.subarray(offset);
     }
-    if (pending.length) throw new Error("Incomplete original rollout line");
+    if (lineBytes) throw new Error("Incomplete original rollout line");
     return;
   }
   const input = createReadStream(filePath, { encoding: "utf-8", start });
@@ -1178,6 +1198,7 @@ interface CodexStartupReceipt extends CodexSubmitAckScope {
   uncertainAt: string;
   message: string;
   images: readonly { path: string; bytes: Buffer }[];
+  attemptIdentity?: string;
 }
 
 function parseStartupRolloutLine(line: string): Record<string, unknown> {
@@ -1216,6 +1237,30 @@ function isCodexStartupPrelude(content: unknown[], cwd: string): boolean {
 
 const CODEX_STARTUP_PNG_SIGNATURE = Buffer.from("89504e470d0a1a0a", "hex");
 const CODEX_STARTUP_IMAGE_EDGE = 2048;
+const CODEX_STARTUP_ROLLOUT_BYTES = 128 * 1024 * 1024;
+const CODEX_STARTUP_LINE_BYTES = 69 * 1024 * 1024;
+const CODEX_STARTUP_IMAGES_BYTES = 50 * 1024 * 1024;
+const CODEX_RESIZE_RETRY_MS = 30_000;
+const CODEX_RESIZE_RETRY_ROOTS = 8;
+const codexResizeRetries = new Map<
+  string,
+  { file: string; observed: Stats; attempt: string; retryAt: number }
+>();
+
+function codexResizeAttempt(receipt: CodexStartupReceipt): string {
+  const hash = createHash("sha256").update(
+    JSON.stringify([
+      receipt.nativeSessionId,
+      receipt.worktreePath,
+      receipt.uncertainAt,
+      receipt.attemptIdentity,
+      receipt.message,
+      receipt.images.map(({ path, bytes }) => [path, bytes.length]),
+    ]),
+  );
+  for (const { bytes } of receipt.images) hash.update(bytes);
+  return hash.digest("hex");
+}
 
 function isCompleteStillGif(gif: Buffer): boolean {
   if (gif.length < 14) return false;
@@ -1244,24 +1289,27 @@ function isCompleteStillGif(gif: Buffer): boolean {
   return false;
 }
 
-function codexStartupPngSize(png: Buffer): { width: number; height: number } | null {
+function codexStartupPngSize(png: Buffer, source = false): CodexImageSize | null {
   if (
     png.length < 45 ||
     !png.subarray(0, 8).equals(CODEX_STARTUP_PNG_SIGNATURE) ||
     png.readUInt32BE(8) !== 13 ||
     png.toString("latin1", 12, 16) !== "IHDR" ||
     crc32(png.subarray(12, 29)) !== png.readUInt32BE(29) ||
-    !png.subarray(24, 29).equals(Buffer.from([8, 6, 0, 0, 0]))
+    png[24] !== 8 ||
+    (png[25] !== 6 && !(source && png[25] === 2)) ||
+    png.readUIntBE(26, 3) !== 0
   )
     return null;
   const width = png.readUInt32BE(16);
   const height = png.readUInt32BE(20);
-  if (!width || !height || width > CODEX_STARTUP_IMAGE_EDGE || height > CODEX_STARTUP_IMAGE_EDGE)
-    return null;
+  if (!width || !height) return null;
 
   // Codex's RGBA encoder emits only IHDR, consecutive IDATs, and IEND.
   // Reject APNG and color metadata before asking the decoder for a raster.
   let dataBytes = 0;
+  let seenIdat = false;
+  let seenDensity = false;
   for (let offset = 33; offset + 12 <= png.length; ) {
     const length = png.readUInt32BE(offset);
     const chunk = offset + 4;
@@ -1272,32 +1320,30 @@ function codexStartupPngSize(png: Buffer): { width: number; height: number } | n
       return null;
     if (type === "IEND" && length === 0 && offset === png.length && dataBytes > 0)
       return { width, height };
-    if (type !== "IDAT") return null;
-    dataBytes += length;
+    if (type === "IDAT") {
+      seenIdat = true;
+      dataBytes += length;
+    } else if (
+      type === "pHYs" &&
+      source &&
+      !seenIdat &&
+      !seenDensity &&
+      length === 9 &&
+      png.readUInt8(checksum - 1) <= 1
+    ) {
+      seenDensity = true;
+    } else {
+      return null;
+    }
   }
   return null;
 }
 
-async function matchesCodexStartupImage(bytes: Buffer, imageUrl: string): Promise<boolean> {
-  const data = /^data:(image\/[a-z0-9.+-]+);base64,([a-zA-Z0-9+/=]+)$/.exec(imageUrl);
-  if (!data || data[0] !== imageUrl) return false;
-  const [, mime, encoded] = data;
-  if (encoded === undefined) return false;
-  if (encoded === bytes.toString("base64")) return true;
-  const signature = bytes.toString("latin1", 0, 6);
-  if (
-    mime !== "image/png" ||
-    (signature !== "GIF87a" && signature !== "GIF89a") ||
-    bytes.length > MAX_ATTACHMENT_BYTES ||
-    encoded.length > Math.ceil(MAX_ATTACHMENT_BYTES / 3) * 4 ||
-    !isCompleteStillGif(bytes)
-  )
-    return false;
-  const png = Buffer.from(encoded, "base64");
-  if (png.length > MAX_ATTACHMENT_BYTES || png.toString("base64") !== encoded) return false;
-  const size = codexStartupPngSize(png);
-  if (!size) return false;
-
+async function matchesCodexStartupGif(
+  bytes: Buffer,
+  png: Buffer,
+  size: CodexImageSize,
+): Promise<boolean> {
   // The provider may change the encoding of a still GIF. Compare every RGBA byte.
   const { default: sharp } = await import("sharp");
   const options = { failOn: "warning", limitInputPixels: CODEX_STARTUP_IMAGE_EDGE ** 2 } as const;
@@ -1318,15 +1364,92 @@ async function matchesCodexStartupImage(bytes: Buffer, imageUrl: string): Promis
   return originalRgba.length === size.width * size.height * 4 && originalRgba.equals(preparedRgba);
 }
 
-async function matchesCodexStartupInput(
+type CodexStartupImageEvidence = { url: string; detail: unknown };
+
+async function matchesCodexStartupImages(
+  evidence: CodexStartupImageEvidence[],
+  images: CodexStartupReceipt["images"],
+  resizeStarted: () => void,
+): Promise<boolean> {
+  let aggregate = 0;
+  const preparedEvidence: {
+    entry: CodexStartupImageEvidence;
+    mime: string;
+    offset: number;
+    length: number;
+  }[] = [];
+  for (const entry of evidence) {
+    // Bound the payload before running a full match or allocating decoded bytes.
+    const header = /^data:(image\/[a-z0-9.+-]{1,64});base64,/.exec(entry.url);
+    const mime = header?.[1];
+    if (!header || !mime) return false;
+    const encodedLength = entry.url.length - header[0].length;
+    const padding = entry.url.endsWith("==") ? 2 : entry.url.endsWith("=") ? 1 : 0;
+    const length = (encodedLength / 4) * 3 - padding;
+    aggregate += length;
+    if (
+      !encodedLength ||
+      encodedLength % 4 ||
+      length > CODEX_PREPARED_PNG_BYTES ||
+      aggregate > CODEX_STARTUP_IMAGES_BYTES
+    )
+      return false;
+    preparedEvidence.push({ entry, mime, offset: header[0].length, length });
+  }
+  let resized = false;
+  for (const [index, image] of images.entries()) {
+    const preparedImage = preparedEvidence[index];
+    if (!preparedImage) return false;
+    const { entry, mime, offset, length } = preparedImage;
+    const encoded = entry.url.slice(offset);
+    if (length === image.bytes.length && encoded === image.bytes.toString("base64")) continue;
+    if (mime !== "image/png") return false;
+
+    const isGif = /^GIF8[79]a$/.test(image.bytes.toString("latin1", 0, 6));
+    if (
+      isGif
+        ? length > MAX_ATTACHMENT_BYTES || !isCompleteStillGif(image.bytes)
+        : resized || entry.detail !== "original"
+    )
+      return false;
+    const png = Buffer.from(encoded, "base64");
+    if (png.length !== length || png.toString("base64") !== encoded) return false;
+    const prepared = codexStartupPngSize(png);
+    if (!prepared) return false;
+    if (isGif) {
+      if (
+        Math.max(prepared.width, prepared.height) > CODEX_STARTUP_IMAGE_EDGE ||
+        !(await matchesCodexStartupGif(image.bytes, png, prepared))
+      )
+        return false;
+      continue;
+    }
+    const original = codexStartupPngSize(image.bytes, true);
+    const target = original && codexOriginalResize(original);
+    if (
+      !original ||
+      !target ||
+      target.width !== prepared.width ||
+      target.height !== prepared.height
+    )
+      return false;
+    resizeStarted();
+    if (!(await matchesCodexOriginalResize(image.bytes, png, original, target))) return false;
+    resized = true;
+  }
+  return true;
+}
+
+function codexStartupInput(
   content: unknown[],
   receipt: CodexStartupReceipt,
-): Promise<boolean> {
+): CodexStartupImageEvidence[] | null {
   const prompt = content.at(-1);
   if (!isRecord(prompt) || prompt["type"] !== "input_text" || prompt["text"] !== receipt.message)
-    return false;
-  if (content.length !== receipt.images.length * 3 + 1) return false;
-  for (const [index, { path, bytes }] of receipt.images.entries()) {
+    return null;
+  if (content.length !== receipt.images.length * 3 + 1) return null;
+  const evidence: CodexStartupImageEvidence[] = [];
+  for (const [index, { path }] of receipt.images.entries()) {
     const [opening, image, closing] = content.slice(index * 3, index * 3 + 3);
     if (
       !isRecord(opening) ||
@@ -1339,10 +1462,10 @@ async function matchesCodexStartupInput(
       closing["type"] !== "input_text" ||
       closing["text"] !== "</image>"
     )
-      return false;
-    if (!(await matchesCodexStartupImage(bytes, image["image_url"]))) return false;
+      return null;
+    evidence.push({ url: image["image_url"], detail: image["detail"] });
   }
-  return true;
+  return evidence;
 }
 
 function codexStartupTurnId(
@@ -1416,17 +1539,86 @@ function matchesCodexStartupCompanion(
   return matchedText && matchesPaths(attachments);
 }
 
-function isCodexStartupStopContinuation(content: unknown[], escapedHookPath: string): boolean {
+interface CodexStartupStop {
+  id: string | undefined;
+  fragments: { hookRunId: string; text: string }[];
+  external: boolean;
+}
+
+function decodeCodexStopXml(value: string): string {
+  return value.replace(/&(amp|lt|gt|quot);/g, (entity) => {
+    switch (entity) {
+      case "&amp;":
+        return "&";
+      case "&lt;":
+        return "<";
+      case "&gt;":
+        return ">";
+      default:
+        return '"';
+    }
+  });
+}
+
+function codexStartupStop(
+  content: unknown[],
+  id: unknown,
+  hookPath: string,
+): CodexStartupStop | null {
+  if (
+    !content.length ||
+    (id !== undefined &&
+      (typeof id !== "string" || !id.trim() || Buffer.byteLength(id) > 1024 || /\p{Cc}/u.test(id)))
+  )
+    return null;
+  const fragments: CodexStartupStop["fragments"] = [];
+  let totalBytes = 0;
+  let external = false;
+  for (const entry of content) {
+    if (!isRecord(entry) || entry["type"] !== "input_text" || typeof entry["text"] !== "string")
+      return null;
+    totalBytes += Buffer.byteLength(entry["text"]);
+    if (totalBytes > 64 * 1024) return null;
+    const wrapper =
+      /^<hook_prompt hook_run_id="stop:([0-9]{1,16}):((?:[^"<>&]|&(?:amp|lt|gt|quot);)+)">((?:[^<>&]|&(?:amp|lt|gt);)+)<\/hook_prompt>$/.exec(
+        entry["text"],
+      );
+    const [, order, escapedSource, escapedText] = wrapper ?? [];
+    if (
+      wrapper?.[0] !== entry["text"] ||
+      order === undefined ||
+      escapedSource === undefined ||
+      escapedText === undefined ||
+      !Number.isSafeInteger(Number(order)) ||
+      String(Number(order)) !== order
+    )
+      return null;
+    const source = decodeCodexStopXml(escapedSource);
+    const text = decodeCodexStopXml(escapedText);
+    if (
+      !source.trim() ||
+      Buffer.byteLength(source) > 4096 ||
+      /\p{Cc}/u.test(source) ||
+      /\p{Cc}/u.test(text.replace(/[\t\n\r]/g, ""))
+    )
+      return null;
+    external ||= source !== hookPath;
+    fragments.push({ hookRunId: `stop:${order}:${source}`, text });
+  }
+  if (external && !id) return null;
+  return { id, fragments, external };
+}
+
+function matchesCodexStartupStop(stop: CodexStartupStop, item: Record<string, unknown>): boolean {
+  const fragments = item["fragments"];
   return (
-    content.length > 0 &&
-    content.every((entry) => {
-      if (!isRecord(entry) || entry["type"] !== "input_text" || typeof entry["text"] !== "string")
-        return false;
-      const fragment =
-        /^<hook_prompt hook_run_id="stop:[0-9]+:([^"<>]+)">(?:[^<>&]|&(?:amp|lt|gt);)+<\/hook_prompt>$/.exec(
-          entry["text"],
-        );
-      return fragment?.[0] === entry["text"] && fragment[1] === escapedHookPath;
+    stop.id !== undefined &&
+    item["id"] === stop.id &&
+    Array.isArray(fragments) &&
+    fragments.length === stop.fragments.length &&
+    stop.fragments.every(({ hookRunId, text }, index) => {
+      const fragment: unknown = fragments[index];
+      return isRecord(fragment) && fragment["hookRunId"] === hookRunId && fragment["text"] === text;
     })
   );
 }
@@ -1435,7 +1627,8 @@ async function firstCodexTurnReceivedStartup(
   lines: AsyncIterator<string>,
   header: Record<string, unknown>,
   receipt: CodexStartupReceipt,
-  escapedHookPath: string,
+  hookPath: string,
+  resizeStarted: () => void,
 ): Promise<boolean> {
   const attemptAt = rolloutTimestamp(receipt.uncertainAt);
   const metadataAt = rolloutTimestamp(header["timestamp"]);
@@ -1446,6 +1639,9 @@ async function firstCodexTurnReceivedStartup(
   let preludeSeen = false;
   let stage: "awaitingInput" | "input" | "companion" | "stop" = "awaitingInput";
   let observedAt = metadataAt;
+  let images: CodexStartupImageEvidence[] | null = null;
+  let pendingStop: CodexStartupStop | null = null;
+  const stopIds = new Set<string>();
   for (let next = await lines.next(); !next.done; next = await lines.next()) {
     const record = parseStartupRolloutLine(next.value);
     const payload = record["payload"];
@@ -1457,11 +1653,22 @@ async function firstCodexTurnReceivedStartup(
     const companion =
       event === "user_message" ||
       (event === "item_completed" && isRecord(item) && item["type"] === "UserMessage");
+    const typedStop =
+      event === "item_completed" && isRecord(item) && item["type"] === "HookPrompt" ? item : null;
     const user = record["type"] === "response_item" && payload["role"] === "user";
-    if (!user && !companion && event !== "task_started" && event !== "task_complete") continue;
+    const id = codexStartupTurnId(record, payload);
+    if (
+      !user &&
+      !companion &&
+      !typedStop &&
+      event !== "task_started" &&
+      event !== "task_complete"
+    ) {
+      if (pendingStop?.external && id !== undefined && id !== turnId) return false;
+      continue;
+    }
     if (!(timestamp >= observedAt)) return false;
     observedAt = timestamp;
-    const id = codexStartupTurnId(record, payload);
     if (id === null) return false;
     if (event === "task_started") {
       if (turnId || !id) return false;
@@ -1469,7 +1676,26 @@ async function firstCodexTurnReceivedStartup(
       continue;
     }
     if (id !== undefined && id !== turnId) return false;
-    if (event === "task_complete") return id !== undefined && stage !== "awaitingInput";
+    if (event === "task_complete")
+      return (
+        id !== undefined &&
+        images !== null &&
+        !pendingStop?.external &&
+        (await matchesCodexStartupImages(images, receipt.images, resizeStarted))
+      );
+    if (typedStop) {
+      if (
+        !pendingStop ||
+        !turnId ||
+        id !== turnId ||
+        payload["turn_id"] !== turnId ||
+        payload["thread_id"] !== receipt.nativeSessionId ||
+        !matchesCodexStartupStop(pendingStop, typedStop)
+      )
+        return false;
+      pendingStop = null;
+      continue;
+    }
     if (companion) {
       if (stage !== "input" || !turnId || !matchesCodexStartupCompanion(payload, receipt, turnId))
         return false;
@@ -1479,12 +1705,20 @@ async function firstCodexTurnReceivedStartup(
     const content: unknown = payload["content"];
     if (payload["type"] !== "message" || !Array.isArray(content)) return false;
     if (stage !== "awaitingInput") {
-      if (!isCodexStartupStopContinuation(content, escapedHookPath)) return false;
+      if (pendingStop?.external) return false;
+      pendingStop = codexStartupStop(content, payload["id"], hookPath);
+      if (!pendingStop) return false;
+      if (pendingStop.id !== undefined) {
+        if (stopIds.has(pendingStop.id)) return false;
+        stopIds.add(pendingStop.id);
+      }
       stage = "stop";
     } else if (!preludeSeen && isCodexStartupPrelude(content, receipt.worktreePath)) {
       preludeSeen = true;
     } else {
-      if (!turnId || !(await matchesCodexStartupInput(content, receipt))) return false;
+      if (!turnId) return false;
+      images = codexStartupInput(content, receipt);
+      if (!images) return false;
       stage = "input";
     }
   }
@@ -1495,17 +1729,13 @@ export async function hasCodexStartupReceipt(
   sessionsDir: string,
   receipt: CodexStartupReceipt,
 ): Promise<boolean> {
-  if (!receipt.images.length) return false;
-  const xmlEntities: Record<string, string> = {
-    "&": "&amp;",
-    "<": "&lt;",
-    ">": "&gt;",
-    '"': "&quot;",
-  };
-  const escapedHookPath = join(dirname(sessionsDir), CODEX_HOOKS_FILE).replace(
-    /[&<>"]/g,
-    (character) => xmlEntities[character] ?? character,
-  );
+  if (
+    !receipt.images.length ||
+    receipt.images.length > MAX_ATTACHMENTS ||
+    receipt.images.some(({ bytes }) => bytes.length > MAX_ATTACHMENT_BYTES)
+  )
+    return false;
+  const hookPath = join(dirname(sessionsDir), CODEX_HOOKS_FILE);
   let match: { path: string; handle: FileHandle; observed: Stats } | undefined;
   try {
     const snapshots = new Map<string, Stats>();
@@ -1514,7 +1744,11 @@ export async function hasCodexStartupReceipt(
       if (!rollout) return false;
       const { handle, observed } = rollout;
       snapshots.set(filePath, observed);
-      const lines = readRolloutLines(filePath, 0, { handle, end: observed.size });
+      const lines = readRolloutLines(filePath, 0, {
+        handle,
+        end: Math.min(observed.size, CODEX_STARTUP_ROLLOUT_BYTES),
+        maxLineBytes: CODEX_STARTUP_LINE_BYTES,
+      });
       try {
         const first = await lines.next();
         if (first.done) return false;
@@ -1525,8 +1759,37 @@ export async function hasCodexStartupReceipt(
         if (meta.threadId !== receipt.nativeSessionId) continue;
         if (match || meta.cwd !== receipt.worktreePath || Object.hasOwn(receipt.offsets, filePath))
           return false;
-        if (!(await firstCodexTurnReceivedStartup(lines, header, receipt, escapedHookPath)))
+        const deferred = codexResizeRetries.get(sessionsDir);
+        if (
+          deferred &&
+          deferred.file === filePath &&
+          performance.now() < deferred.retryAt &&
+          sameCodexRolloutStat(observed, deferred.observed) &&
+          deferred.attempt === codexResizeAttempt(receipt)
+        )
           return false;
+        let attemptedResize = false;
+        if (
+          !(await firstCodexTurnReceivedStartup(lines, header, receipt, hookPath, () => {
+            attemptedResize = true;
+          }))
+        ) {
+          if (attemptedResize && (await codexRolloutUnchanged(filePath, handle, observed))) {
+            codexResizeRetries.delete(sessionsDir);
+            if (codexResizeRetries.size >= CODEX_RESIZE_RETRY_ROOTS) {
+              const first = codexResizeRetries.keys().next().value;
+              if (first !== undefined) codexResizeRetries.delete(first);
+            }
+            codexResizeRetries.set(sessionsDir, {
+              file: filePath,
+              observed,
+              attempt: codexResizeAttempt(receipt),
+              retryAt: performance.now() + CODEX_RESIZE_RETRY_MS,
+            });
+          }
+          return false;
+        }
+        codexResizeRetries.delete(sessionsDir);
         match = { path: filePath, ...rollout };
       } finally {
         await lines.return(undefined);

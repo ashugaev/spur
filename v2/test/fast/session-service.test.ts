@@ -270,6 +270,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -35599,12 +35600,33 @@ describe("SessionService", () => {
       expect(reserveNextSessionIdMock).toHaveBeenCalledTimes(1);
     });
 
-    it.each(["reconcile", "stale positive", "stale negative", "changed pane"])(
+    const codexStartupReceiptOutcomes = [
+      "reconcile",
+      "stale positive",
+      "stale negative",
+      "changed pane",
+      "oversize artifact",
+      "symlink artifact",
+      "concurrent admission",
+      "shutdown during proof",
+    ] as const;
+    it.each(codexStartupReceiptOutcomes)(
       "fences a Codex startup image receipt without replaying input: %s",
       async (outcome) => {
         const config = durableConfig();
         config.projects.api.path = process.cwd();
         config.projects.api.worktree = false;
+        if (outcome === "concurrent admission") {
+          const path = join(TEST_DATA_DIR, "independent-checkout");
+          mkdirSync(path, { recursive: true });
+          config.projects.independent = {
+            ...config.projects.api,
+            path,
+            worktree: true,
+            sessionPrefix: "independent",
+          };
+          config.admission.maxLiveSessions = 3;
+        }
         setRecoveryMemory(20_000_000_000);
         const { readProcessStarttime } = await import("../../src/sidecars/reap.js");
         const starttime = await readProcessStarttime(process.pid);
@@ -35648,7 +35670,12 @@ describe("SessionService", () => {
         const sessions = createSessionStore(checkpoint);
         mkdirSync(root, { recursive: true });
         writeFileSync(image, bytes);
+        const link = join(root, "artifact-link.jpg");
+        if (outcome === "oversize artifact")
+          writeFileSync(image, Buffer.alloc(MAX_ATTACHMENT_BYTES + 1));
+        if (outcome === "symlink artifact") symlinkSync(image, link);
         readSessionArtifactMock.mockReturnValue({ path: image });
+        if (outcome === "symlink artifact") readSessionArtifactMock.mockReturnValue({ path: link });
         lookupTmuxPanePidMock.mockResolvedValue({
           status: "ok",
           panePid: process.pid,
@@ -35661,6 +35688,14 @@ describe("SessionService", () => {
         const { SessionService } = await loadSessionServiceModule({ realPaneGeneration: true });
         const service = new SessionService("/tmp/spur.yaml", at(0), { deferBackgroundLoops: true });
         const internals = service as unknown as DurableService;
+        // Binding the store schedules one startup recovery independently of the timer.
+        await Promise.resolve();
+        await service.settleBackgroundSpawns();
+        sessions.set(id, checkpoint);
+        const scanner = vi.spyOn(
+          await import("../../src/agents/codex.js"),
+          "hasCodexStartupReceipt",
+        );
         try {
           if (outcome === "reconcile") {
             await internals.runMemoryShedTick();
@@ -35708,6 +35743,64 @@ describe("SessionService", () => {
             );
           }
           const successor = { ...checkpoint, agentSessionId: "successor", error: "Newer hold" };
+          if (outcome === "oversize artifact" || outcome === "symlink artifact") {
+            await internals.runMemoryShedTick();
+            expect(scanner).not.toHaveBeenCalled();
+            expect(sessions.get(id)?.spawnIntent?.submission.state).toBe("uncertain");
+            expect(sessions.get(id)?.error).toBe(`Startup submission remains uncertain for ${id}`);
+            expect(genericScan).not.toHaveBeenCalled();
+            expect(createTmuxSessionMock).not.toHaveBeenCalled();
+            expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+            return;
+          }
+          if (outcome === "concurrent admission" || outcome === "shutdown during proof") {
+            let signal!: () => void;
+            let release!: (received: boolean) => void;
+            const started = new Promise<void>((resolve) => {
+              signal = resolve;
+            });
+            const blocked = new Promise<boolean>((resolve) => {
+              release = resolve;
+            });
+            scanner.mockImplementation(async () => {
+              signal();
+              return blocked;
+            });
+            const recovery = internals.runMemoryShedTick();
+            try {
+              await Promise.race([started, recovery]);
+              expect(scanner).toHaveBeenCalledTimes(1);
+              expect(sessions.get(id)).toEqual(checkpoint);
+              if (outcome === "concurrent admission") {
+                reserveNextSessionIdMock.mockResolvedValueOnce("independent-1");
+                setRecoveryMemory(7_000_000_000);
+                const accepted = await service.spawnInBackground({
+                  project: "independent",
+                  prompt: "Independent startup",
+                });
+                expect(sessions.get(accepted.id)?.spawnIntent?.phase).toBe("queued");
+                setRecoveryMemory(20_000_000_000);
+                await internals.runMemoryShedTick();
+                await vi.waitFor(() => expect(sessions.get(accepted.id)?.status).toBe("running"));
+                expect(scanner).toHaveBeenCalledTimes(1);
+                expect(sessions.get(id)).toEqual(checkpoint);
+                sessions.set(id, successor);
+              } else {
+                service.dispose();
+              }
+            } finally {
+              release(true);
+              await recovery;
+            }
+            expect(sessions.get(id)).toEqual(
+              outcome === "concurrent admission" ? successor : checkpoint,
+            );
+            expect(sendMessageToTmuxMock.mock.calls.some(([sessionId]) => sessionId === id)).toBe(
+              false,
+            );
+            expect(genericScan).not.toHaveBeenCalled();
+            return;
+          }
           if (outcome === "stale positive" || outcome === "stale negative") {
             verifyPaneAgentLaunchMock
               .mockResolvedValueOnce(true)
@@ -35744,6 +35837,7 @@ describe("SessionService", () => {
           expect(createTmuxSessionMock).not.toHaveBeenCalled();
           expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
         } finally {
+          scanner.mockRestore();
           service.dispose();
           rmSync(root, { recursive: true, force: true });
           rmSync(image, { force: true });

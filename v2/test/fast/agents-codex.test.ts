@@ -5,6 +5,7 @@ import type * as Readline from "node:readline";
 import type * as CodexModule from "../../src/agents/codex.js";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
+import { crc32 } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 
 vi.mock("node:fs", () => ({
@@ -1720,7 +1721,7 @@ describe("scanCodexRolloutForMessage", () => {
     },
   );
 
-  it("proves only an exact image startup in the first completed turn of its fresh rollout", async () => {
+  it("proves original Codex startup receipts", { timeout: 75_000 }, async () => {
     const realFs = await vi.importActual<typeof Fs>("node:fs");
     const realOs = await vi.importActual<typeof Os>("node:os");
     const realPromises = await vi.importActual<typeof FsPromises>("node:fs/promises");
@@ -1755,9 +1756,9 @@ describe("scanCodexRolloutForMessage", () => {
       message: " exact prompt\n",
       images: [image],
     };
-    const imageParts = (url: string, path = image.path, index = 1) => [
+    const imageParts = (url: string, path = image.path, index = 1, detail?: string) => [
       text(`<image name=[Image #${index}] path="${path}">`),
-      { type: "input_image", image_url: url },
+      { type: "input_image", image_url: url, ...(detail !== undefined ? { detail } : {}) },
       text("</image>"),
     ];
     const url = (bytes: Buffer, format = "jpeg") =>
@@ -1799,6 +1800,17 @@ describe("scanCodexRolloutForMessage", () => {
         (await actual.scanCodexRolloutForMessage(root, receipt.message, new Map())).found,
       ).toBe(false);
       await expect(actual.hasCodexStartupReceipt(root, receipt)).resolves.toBe(true);
+      await check(
+        "bounded reader assembles multi-chunk records",
+        [
+          meta,
+          start,
+          record("event_msg", { type: "token_count", padding: "x".repeat(2 << 20) }, 4),
+          prompt,
+          complete,
+        ],
+        true,
+      );
       for (const [label, scope] of [
         ["wrong native ID", { nativeSessionId: "foreign" }],
         ["wrong CWD", { worktreePath: "/foreign" }],
@@ -2082,6 +2094,334 @@ describe("scanCodexRolloutForMessage", () => {
         [meta, user(context, 2), start, prompt, done],
         true,
       );
+      const external = "/no/such/hook & 'quoted'.json";
+      const externalXml = "/no/such/hook &amp; 'quoted'.json";
+      const stopParts = [
+        text(stop("Continue &amp; check &lt;result&gt;", externalXml)),
+        text(stop("Again")),
+      ];
+      const rawStop = user(stopParts, 7, { turnId: "first" }, { id: "raw-stop" });
+      const fragments = [
+        { hookRunId: `stop:0:${external}`, text: "Continue & check <result>" },
+        {
+          hookRunId: `stop:0:${join(base, 'codex\'s "home" & hooks', "hooks.json")}`,
+          text: "Again",
+        },
+      ];
+      const partner = (item: object = {}, payload: object = {}, second = 8, outer: object = {}) =>
+        record(
+          "event_msg",
+          {
+            type: "item_completed",
+            thread_id: "native",
+            turn_id: "first",
+            item: { type: "HookPrompt", id: "raw-stop", fragments, ...item },
+            ...payload,
+          },
+          second,
+          outer,
+        );
+      const hookLifecycle = record(
+        "event_msg",
+        {
+          type: "item_started",
+          turn_id: "first",
+          item: { type: "HookPrompt" },
+        },
+        7,
+      );
+      for (const [label, rows, expected] of [
+        ["external Stop paired", [rawStop, hookLifecycle, partner(), done], true],
+        ["external Stop missing companion", [rawStop, done], false],
+        ["external Stop companion after completion", [rawStop, done, partner({}, {}, 9)], false],
+        ["external Stop raw ID missing", [user(stopParts, 7), partner(), done], false],
+        ["external Stop companion before raw", [partner({}, {}, 6), rawStop, done], false],
+        ["external Stop companion repeated", [rawStop, partner(), partner(), done], false],
+        [
+          "external Stop companion reordered",
+          [rawStop, partner({ fragments: [...fragments].reverse() }), done],
+          false,
+        ],
+        [
+          "external Stop companion text drift",
+          [
+            rawStop,
+            partner({ fragments: [{ ...fragments[0], text: "other" }, fragments[1]] }),
+            done,
+          ],
+          false,
+        ],
+        ["external Stop companion timestamp drift", [rawStop, partner({}, {}, 6), done], false],
+        ["external Stop companion ID drift", [rawStop, partner({ id: "another" }), done], false],
+        [
+          "external Stop companion thread drift",
+          [rawStop, partner({}, { thread_id: "foreign" }), done],
+          false,
+        ],
+        [
+          "external Stop companion conflicting aliases",
+          [rawStop, partner({}, {}, 8, { turnId: "foreign" }), done],
+          false,
+        ],
+        [
+          "external Stop raw conflicting aliases",
+          [user(stopParts, 7, { turnId: "foreign" }, { id: "raw-stop" }), partner(), done],
+          false,
+        ],
+        ["external Stop followed by additional user", [rawStop, hook(), partner(), done], false],
+        [
+          "external Stop followed by UserMessage",
+          [rawStop, partner(), legacy({}, {}, 8), done],
+          false,
+        ],
+        [
+          "external Stop order overflow",
+          [user([text(stop().replace("stop:0:", "stop:9999999999999999:"))], 7), done],
+          false,
+        ],
+        [
+          "private Stop with contradictory companion",
+          [user([text(stop())], 7, {}, { id: "raw-stop" }), partner(), done],
+          false,
+        ],
+      ] as const) {
+        await check(label, [meta, start, prompt, ...rows], expected);
+      }
+
+      // Sparse channel values captured from Codex 0.180.0 debug prompt-input.
+      // Keeping the decoded oracle here avoids shipping multi-MiB PNG fixtures.
+      const { default: sharp } = await import("sharp");
+      type Pixel = readonly [number, number, number, number, number, number];
+      const makePng = async (
+        width: number,
+        height: number,
+        changes: readonly Pixel[],
+        source = false,
+      ) => {
+        const data = Buffer.alloc(width * height * 4).fill(Buffer.from([41, 113, 229, 167]));
+        for (const [x, y, ...pixel] of changes) data.set(pixel, (y * width + x) * 4);
+        const png = await sharp(data, { raw: { width, height, channels: 4 } })
+          .png()
+          .toBuffer();
+        if (source) return png;
+        // Sharp adds pHYs. Native output contains only IHDR, IDAT and IEND.
+        return Buffer.concat([png.subarray(0, 33), png.subarray(54)]);
+      };
+      const sourcePng = (height: number) =>
+        makePng(
+          4096,
+          height,
+          [
+            [0, 0, 31, 59, 127, 0],
+            [1, 0, 175, 3, 17, 204],
+            [0, 1, 101, 197, 5, 27],
+            [1, 2, 21, 87, 242, 250],
+            [4095, height - 1, 218, 9, 27, 77],
+          ],
+          true,
+        );
+      const squarePixels: Pixel[] = [
+        [0, 0, 74, 79, 89, 58],
+        [1, 0, 95, 69, 144, 182],
+        [0, 1, 63, 144, 140, 121],
+        [1, 1, 36, 107, 232, 188],
+        [0, 2, 39, 110, 230, 175],
+        [1, 2, 37, 108, 232, 184],
+        [3199, 3199, 135, 57, 121, 119],
+      ];
+      const rectPixels: Pixel[] = [
+        [0, 0, 57, 70, 101, 31],
+        [1, 0, 129, 41, 90, 191],
+        [0, 1, 80, 167, 83, 78],
+        [1, 1, 37, 108, 231, 182],
+        [0, 2, 39, 111, 230, 175],
+        [1, 2, 31, 100, 236, 209],
+        [3668, 2751, 171, 36, 80, 101],
+      ];
+      const resize = await import("../../src/agents/codex-startup-resize.js");
+      expect(resize.codexOriginalResize({ width: 3200, height: 3200 })).toBeNull();
+      expect(resize.codexOriginalResize({ width: 3201, height: 3200 })).toEqual({
+        width: 3168,
+        height: 3168,
+      });
+      expect(resize.codexOriginalResize({ width: 7000, height: 1 })).toEqual({
+        width: 6000,
+        height: 1,
+      });
+      expect(resize.codexOriginalResize({ width: 4097, height: 4096 })).toBeNull();
+      expect(resize.codexOriginalResize({ width: 4096, height: 4096 })).toEqual({
+        width: 3200,
+        height: 3200,
+      });
+      expect(resize.codexOriginalResize({ width: 4096, height: 3072 })).toEqual({
+        width: 3669,
+        height: 2752,
+      });
+      const square = await sourcePng(4096);
+      const squareTarget = await makePng(3200, 3200, squarePixels);
+      const original = (bytes: Buffer) => ({ ...receipt, images: [{ ...image, bytes }] });
+      const resizePrompt = (prepared: Buffer, detail = "original") =>
+        user(
+          [...imageParts(url(prepared, "png"), image.path, 1, detail), text(receipt.message)],
+          5,
+        );
+      const convert = resize.matchesCodexOriginalResize;
+      const shrink = vi.spyOn(resize, "matchesCodexOriginalResize");
+      try {
+        await check(
+          "no resize before turn completion",
+          [meta, start, resizePrompt(squareTarget)],
+          false,
+          original(square),
+        );
+        expect(shrink).not.toHaveBeenCalled();
+        await writeRollout([meta, start, resizePrompt(squareTarget), complete]);
+        let comparing = false;
+        let yields = 0;
+        shrink.mockImplementationOnce(async (...args) => {
+          comparing = true;
+          try {
+            return await convert(...args);
+          } finally {
+            comparing = false;
+          }
+        });
+        const heartbeat = setInterval(() => {
+          if (comparing) yields++;
+        }, 5);
+        try {
+          await expect(actual.hasCodexStartupReceipt(root, original(square))).resolves.toBe(true);
+          expect(yields).toBeGreaterThan(1);
+        } finally {
+          clearInterval(heartbeat);
+        }
+        await check(
+          "rectangular native resize",
+          [meta, start, resizePrompt(await makePng(3669, 2752, rectPixels)), complete],
+          true,
+          original(await sourcePng(3072)),
+        );
+        const badColor = await makePng(3200, 3200, [
+          [0, 0, 73, 79, 89, 58],
+          ...squarePixels.slice(1),
+        ]);
+        await check(
+          "resize changed RGB",
+          [meta, start, resizePrompt(badColor), complete],
+          false,
+          original(square),
+        );
+        const lateMismatch = await makePng(3200, 3200, [
+          ...squarePixels.slice(0, -1),
+          [3199, 3199, 135, 57, 121, 120],
+        ]);
+        await check(
+          "resize changed final alpha",
+          [meta, start, resizePrompt(lateMismatch), complete],
+          false,
+          original(square),
+        );
+        const beforeRetry = shrink.mock.calls.length;
+        await expect(actual.hasCodexStartupReceipt(root, original(square))).resolves.toBe(false);
+        expect(shrink).toHaveBeenCalledTimes(beforeRetry);
+        const later = performance.now() + 31_000;
+        const clock = vi.spyOn(performance, "now").mockReturnValueOnce(later);
+        try {
+          shrink.mockResolvedValueOnce(false);
+          await expect(actual.hasCodexStartupReceipt(root, original(square))).resolves.toBe(false);
+          expect(shrink).toHaveBeenCalledTimes(beforeRetry + 1);
+        } finally {
+          clock.mockRestore();
+        }
+        const changedArtifact = Buffer.from(square);
+        changedArtifact[49] = 0; // A different valid source pHYs unit also invalidates the receipt retry.
+        changedArtifact.writeUInt32BE(crc32(changedArtifact.subarray(37, 50)), 50);
+        shrink.mockResolvedValueOnce(false);
+        await expect(actual.hasCodexStartupReceipt(root, original(changedArtifact))).resolves.toBe(
+          false,
+        );
+        expect(shrink).toHaveBeenCalledTimes(beforeRetry + 2);
+        await check(
+          "wrong resize detail",
+          [meta, start, resizePrompt(squareTarget, "high"), complete],
+          false,
+          original(square),
+        );
+        await check(
+          "missing resize detail",
+          [
+            meta,
+            start,
+            user([...imageParts(url(squareTarget, "png")), text(receipt.message)], 5),
+            complete,
+          ],
+          false,
+          original(square),
+        );
+        await check(
+          "wrong resize geometry",
+          [meta, start, resizePrompt(transparentPng), complete],
+          false,
+          original(square),
+        );
+        const density = square.subarray(33, 54);
+        const badDensity = Buffer.from(density);
+        badDensity[16] = 2;
+        badDensity.writeUInt32BE(crc32(badDensity.subarray(4, 17)), 17);
+        const interlaced = Buffer.from(square);
+        interlaced[28] = 1;
+        interlaced.writeUInt32BE(crc32(interlaced.subarray(12, 29)), 29);
+        for (const [label, source] of [
+          [
+            "duplicate source pHYs",
+            Buffer.concat([square.subarray(0, 54), density, square.subarray(54)]),
+          ],
+          [
+            "invalid source pHYs unit",
+            Buffer.concat([square.subarray(0, 33), badDensity, square.subarray(54)]),
+          ],
+          [
+            "late source pHYs",
+            Buffer.concat([
+              square.subarray(0, 33),
+              square.subarray(54, -12),
+              density,
+              square.subarray(-12),
+            ]),
+          ],
+          ["interlaced source", interlaced],
+        ] as const)
+          await check(
+            label,
+            [meta, start, resizePrompt(squareTarget), complete],
+            false,
+            original(source),
+          );
+        const preparedDensity = Buffer.concat([
+          squareTarget.subarray(0, 33),
+          density,
+          squareTarget.subarray(33),
+        ]);
+        await check(
+          "prepared pHYs",
+          [meta, start, resizePrompt(preparedDensity), complete],
+          false,
+          original(square),
+        );
+        const beforeOversized = shrink.mock.calls.length;
+        await check(
+          "oversized prepared PNG bytes",
+          [meta, start, resizePrompt(Buffer.alloc(resize.CODEX_PREPARED_PNG_BYTES + 1)), complete],
+          false,
+          original(square),
+        );
+        expect(shrink).toHaveBeenCalledTimes(beforeOversized);
+      } finally {
+        shrink.mockRestore();
+      }
+      await writeRollout([meta, start]);
+      await realPromises.truncate(file, 70 * 1024 * 1024);
+      await expect(actual.hasCodexStartupReceipt(root, receipt)).resolves.toBe(false);
       await writeRollout(rollout);
       await writeRollout(rollout, join(root, "duplicate.jsonl"));
       await expect(actual.hasCodexStartupReceipt(root, receipt)).resolves.toBe(false);
