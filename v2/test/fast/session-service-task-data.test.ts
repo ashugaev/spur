@@ -221,10 +221,10 @@ describe("task-owned session data", { timeout: 120_000 }, () => {
   it("rechecks archive state after a held runtime probe before removing bytes", async () => {
     const f = await retentionFixture();
     const preview = await f.preview();
-    const started = deferred<void>();
+    const started = deferred<undefined>();
     const probe = deferred<{ status: "ok"; sessionIds: string[] }>();
     f.detached.mockImplementationOnce(async () => {
-      started.resolve();
+      started.resolve(undefined);
       return probe.promise;
     });
     const applying = f.service.cleanupTaskArtifacts("test", f.task.id, preview.token);
@@ -246,11 +246,11 @@ describe("task-owned session data", { timeout: 120_000 }, () => {
   it("keeps bytes when a reopen claims the desk during an apply probe", async () => {
     const f = await retentionFixture();
     const preview = await f.preview();
-    const probeStarted = deferred<void>();
+    const probeStarted = deferred<undefined>();
     const probeResult = deferred<{ status: "ok"; sessionIds: string[] }>();
     f.detached.mockResolvedValueOnce({ status: "ok", sessionIds: [] });
     f.detached.mockImplementationOnce(() => {
-      probeStarted.resolve();
+      probeStarted.resolve(undefined);
       return probeResult.promise;
     });
     const applying = f.service.cleanupTaskArtifacts("test", f.task.id, preview.token);
@@ -258,10 +258,10 @@ describe("task-owned session data", { timeout: 120_000 }, () => {
       withWorkspaceLifecycleLocks<T>(id: string, work: () => Promise<T>): Promise<T>;
       prepareReopenLocked(id: string): Promise<never>;
     };
-    const attempted = deferred<void>();
+    const attempted = deferred<undefined>();
     const priorLock = reopening.withWorkspaceLifecycleLocks.bind(reopening);
     vi.spyOn(reopening, "withWorkspaceLifecycleLocks").mockImplementation((id, work) => {
-      attempted.resolve();
+      attempted.resolve(undefined);
       return priorLock(id, work);
     });
     const prepare = vi
