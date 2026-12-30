@@ -124,7 +124,7 @@ interface TelegramTextMessage {
   reply_to_message?: {
     message_id: number;
     text?: string;
-    from?: { is_bot?: boolean };
+    from?: { id: number };
   };
   voice?: TelegramFile & { duration: number };
 }
@@ -2259,7 +2259,7 @@ async function routeTelegramPrompt(
 
   // Private/group-main bot-message replies reach their sender without
   // changing bindings or auto-spawning.
-  const ownerId = telegramReplyOwner(deps, message);
+  const ownerId = telegramReplyOwner(deps, runtime.botIdentity?.id, message);
   if (ownerId !== null) {
     const owner = await findSession(deps, ownerId);
     if (!owner) {
@@ -2384,6 +2384,7 @@ async function postDeliveryAck(
 
 function telegramReplyOwner(
   deps: SourceStartDeps<TelegramSourceConfig>,
+  botId: number | undefined,
   message: TelegramTextMessage,
 ): string | null {
   const replied = message.reply_to_message;
@@ -2395,22 +2396,28 @@ function telegramReplyOwner(
       deps.sourceId,
       message.chat.id,
       replied.message_id,
-    ) ?? telegramFallbackPostSession(replied)
+    ) ?? telegramFallbackPostSession(deps, botId, replied)
   );
 }
 
 /**
- * A General fallback post names its session in its settle hint. Recognised from
- * the bot's own text so a reply never auto-spawns when the send ack was lost
- * before the message ids were recorded.
+ * A General fallback post ends with its session's settle hint. Recognised only
+ * from this bot's own text, by that trailing footer, and only for a session whose
+ * unresolved allocation routes to this source, so a reply never auto-spawns when
+ * the send ack was lost before the message ids were recorded.
  */
 function telegramFallbackPostSession(
+  deps: SourceStartDeps<TelegramSourceConfig>,
+  botId: number | undefined,
   replied: NonNullable<TelegramTextMessage["reply_to_message"]>,
 ): string | null {
-  if (replied.from?.is_bot !== true) return null;
-  return (
-    replied.text?.match(/spur source settle --session ([A-Za-z0-9][A-Za-z0-9_-]*)/u)?.[1] ?? null
-  );
+  if (botId === undefined || replied.from?.id !== botId) return null;
+  const sessionId = replied.text?.match(
+    /If no stray topic exists: spur source settle --session ([A-Za-z0-9][A-Za-z0-9_-]*)\.\s*$/u,
+  )?.[1];
+  if (!sessionId) return null;
+  const route = readTelegramAllocation(deps.dataDir, sessionId)?.route;
+  return route?.projectId === deps.projectId && route.sourceId === deps.sourceId ? sessionId : null;
 }
 
 /**
@@ -2998,7 +3005,7 @@ async function captureMediaIntake(
   const binding = readTelegramBindings(deps.dataDir, deps.projectId, deps.sourceId).get(
     telegramBindingKey(message.chat.id, message.message_thread_id),
   )?.sessionId;
-  const replyOwner = telegramReplyOwner(deps, message);
+  const replyOwner = telegramReplyOwner(deps, runtime.botIdentity?.id, message);
   const pending = peekPendingSpawn(runtime, message.chat.id, message.message_thread_id, from.id);
   if (pending === "expired") {
     clearPendingSpawn(runtime, message.chat.id, message.message_thread_id, from.id);

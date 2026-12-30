@@ -24,6 +24,7 @@ import {
   writeTelegramBindings,
   writeTelegramOffer,
   writeTelegramReplyTarget,
+  writeTelegramAllocation,
 } from "../../src/metadata.js";
 import { createTempDir } from "../helpers/common.js";
 
@@ -4623,33 +4624,67 @@ describe("telegramSourceModule", () => {
     },
   );
 
-  it("a reply to an unrecorded General fallback post never auto-spawns", async () => {
+  it("a reply to an unrecorded General fallback post is recognised only by this bot's own footer", async () => {
     const dataDir = await createTempDir("spur-telegram-source-");
     tempDirs.push(dataDir);
     const { bot, emit, spawnSession } = await startSource(dataDir, vi.fn(), vi.fn(), {
       config: { autoSpawn: { enabled: true, project: "api", agent: "claude" } },
     });
     if (!bot) throw new Error("missing bot");
-    const reply = (text: string, isBot: boolean) =>
+    const route = (projectId: string) => ({
+      projectId,
+      sourceId: "telegram",
+      chatId: -1001,
+      credentialHash: "a".repeat(64),
+      provenance: "default" as const,
+    });
+    writeTelegramAllocation(dataDir, {
+      sessionId: "api-9",
+      attemptId: "a",
+      phase: "unknown",
+      route: route("api"),
+    });
+    writeTelegramAllocation(dataDir, {
+      sessionId: "api-8",
+      attemptId: "b",
+      phase: "unknown",
+      route: route("other"),
+    });
+    const footer = (id: string) =>
+      `Topic unavailable: Telegram did not confirm topic creation. If no stray topic exists: spur source settle --session ${id}.`;
+    const reply = (text: string, fromId: number) =>
       telegramContext({
         chat: { id: -1001 },
         message_thread_id: undefined,
         is_topic_message: undefined,
-        reply_to_message: { message_id: 777, text, from: { is_bot: isBot } },
+        reply_to_message: { message_id: 777, text, from: { id: fromId } },
       });
-    const fallback = reply(
-      "api-9\\n\\nChoose\\n\\nTopic unavailable. If no stray topic exists: spur source settle --session api-9.",
-      true,
+    // Agent text naming another session cannot win over the trailing footer.
+    const own = reply(
+      `api-9\n\nRun spur source settle --session api-8 now\n\n${footer("api-9")}`,
+      44,
     );
-    await bot.emitText(fallback);
-    expect(fallback.reply).toHaveBeenCalledWith(
-      "Spur session api-9 is gone. Message not delivered.",
-    );
+    await bot.emitText(own);
+    expect(own.reply).toHaveBeenCalledWith("Spur session api-9 is gone. Message not delivered.");
     expect(spawnSession).not.toHaveBeenCalled();
     expect(emit).not.toHaveBeenCalled();
-    // A human message carrying the same text is not a bot post: normal routing applies.
-    await bot.emitText(reply("spur source settle --session api-9", false));
+    // A marker mid-text without the trailing footer is not recognised.
+    await bot.emitText(reply("spur source settle --session api-9. and more", 44));
     expect(spawnSession).toHaveBeenCalledTimes(1);
+    // Another bot's post: not routed to the named session; normal unbound behaviour (auto-spawn).
+    const foreign = reply(footer("api-9"), 99);
+    await bot.emitText(foreign);
+    expect(foreign.reply).not.toHaveBeenCalledWith(
+      "Spur session api-9 is gone. Message not delivered.",
+    );
+    expect(spawnSession).toHaveBeenCalledTimes(2);
+    // A session whose unresolved allocation routes to another project is not routed.
+    const other = reply(footer("api-8"), 44);
+    await bot.emitText(other);
+    expect(other.reply).not.toHaveBeenCalledWith(
+      "Spur session api-8 is gone. Message not delivered.",
+    );
+    expect(spawnSession).toHaveBeenCalledTimes(3);
   });
 
   it("routes a group reply to an old agent's message by the thread binding, not the message owner", async () => {

@@ -3290,7 +3290,7 @@ describe("global Telegram default real service/store/API", () => {
     const messages = f.calls.filter((call) => call.method === "sendMessage");
     expect(messages).toHaveLength(1);
     const text = String(required(messages[0]).body.text);
-    expect(text.length).toBeLessThanOrEqual(4096 + 64);
+    expect(text.replace(/<[^>]+>/gu, "").length).toBeLessThanOrEqual(4096);
     expect(text).toContain("spur source settle --session shp-1");
     expect(
       findTelegramMessageSession(f.dataDir, "source", "bot", -1001, FIRST_TELEGRAM_MESSAGE_ID),
