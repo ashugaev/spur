@@ -1,7 +1,11 @@
+import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { open } from "node:fs/promises";
+import { URL } from "node:url";
 import { parentPort } from "node:worker_threads";
+
+const { WebAssembly } = globalThis;
 
 const CODEC_SHA256 = "f9facd979d0c02ff2f4607e1e5c5b05bbc9b38e0aaccd0e30a16bd974ca56ccd";
 const CODEC_BYTES = 512 * 1024;

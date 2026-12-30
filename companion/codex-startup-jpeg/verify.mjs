@@ -1,10 +1,14 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { argv, stdout } from "node:process";
+import { URL } from "node:url";
+
+const { WebAssembly } = globalThis;
 
 const packaged = new URL("../../v2/bin/codex-startup-jpeg/", import.meta.url);
 const worker = readFileSync(new URL("worker.mjs", packaged), "utf8");
 const expected = /const CODEC_SHA256 = "([0-9a-f]{64})";/.exec(worker)?.[1];
-const moduleBytes = readFileSync(process.argv[2] ?? new URL("codec.wasm", packaged));
+const moduleBytes = readFileSync(argv[2] ?? new URL("codec.wasm", packaged));
 const digest = createHash("sha256").update(moduleBytes).digest("hex");
 if (moduleBytes.length > 512 * 1024 || digest !== expected) throw new Error("JPEG codec digest");
 
@@ -54,4 +58,4 @@ while (offset < moduleBytes.length) {
   offset += length;
 }
 if (maximum === undefined) throw new Error("JPEG codec memory missing");
-console.log(`${digest} ${moduleBytes.length} bytes, no imports, max ${maximum} pages`);
+stdout.write(`${digest} ${moduleBytes.length} bytes, no imports, max ${maximum} pages\n`);
