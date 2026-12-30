@@ -419,6 +419,7 @@ import {
   readInterfaceConsent,
   writeInterfaceConsent,
   recordTelegramMessages,
+  retainTelegramGeneralQuestionRoutes,
   findTelegramQuestionMessages,
   writeTelegramOffer,
   retireTelegramSessionChoices,
@@ -23952,6 +23953,7 @@ export class SessionService {
         throw new InvalidSourceReplyInputError(
           `Telegram topic ${receipt.messageThreadId} is recorded for ${sessionId}; settle refused`,
         );
+      retainTelegramGeneralQuestionRoutes(dataDir, journal);
       deleteTelegramAllocation(dataDir, sessionId);
       this.logEvent("source.telegram.allocation_settled", {
         level: "info",

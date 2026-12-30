@@ -3798,22 +3798,57 @@ export function writeTelegramBindings(
   });
 }
 
+function readTelegramMessageLedger(path: string, requireReadable = false): { messages: unknown[] } {
+  if (!requireReadable && !existsSync(path)) return { messages: [] };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(path, "utf-8"));
+  } catch (error) {
+    if (requireReadable && !isEnoent(error)) throw error;
+    return { messages: [] };
+  }
+  if (isRecord(parsed) && Array.isArray(parsed["messages"]))
+    return { ...parsed, messages: parsed["messages"] };
+  if (requireReadable) throw new Error("Invalid Telegram message ownership ledger");
+  return { messages: [] };
+}
+
 function readTelegramMessages(
   dataDir: string,
   projectId: string,
   sourceId: string,
 ): TelegramMessageOwner[] {
+  return readTelegramMessageLedger(
+    telegramMessageFilePath(dataDir, projectId, sourceId),
+  ).messages.filter(isTelegramMessageOwner);
+}
+
+/** Retains legacy General post routes before an operator clears their allocation journal. */
+export function retainTelegramGeneralQuestionRoutes(
+  dataDir: string,
+  allocation: Extract<TelegramTopicAllocation, { phase: "creating" | "unknown" }>,
+): void {
+  const { route, sessionId, fallbackNotices } = allocation;
+  const keys = new Set(fallbackNotices?.filter((key) => key.startsWith("q:")));
+  if (keys.size === 0) return;
+  const { projectId, sourceId, chatId } = route;
   const path = telegramMessageFilePath(dataDir, projectId, sourceId);
-  if (!existsSync(path)) return [];
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(readFileSync(path, "utf-8"));
-  } catch {
-    return [];
-  }
-  if (!parsed || typeof parsed !== "object") return [];
-  const messages = (parsed as { messages?: unknown }).messages;
-  return Array.isArray(messages) ? messages.filter(isTelegramMessageOwner) : [];
+  const ledger = readTelegramMessageLedger(path, true);
+  let changed = false;
+  const messages = ledger.messages.map((owner) => {
+    if (
+      !isTelegramMessageOwner(owner) ||
+      owner.sessionId !== sessionId ||
+      owner.chatId !== chatId ||
+      owner.generalRoute !== undefined ||
+      owner.question === undefined ||
+      !keys.has(`q:${owner.question}`)
+    )
+      return owner;
+    changed = true;
+    return { ...owner, generalRoute: route };
+  });
+  if (changed) writeJsonFile(path, { ...ledger, messages });
 }
 
 /** Records bot messages a session sent, upserting by chat and message id. Empty ids write nothing. */
