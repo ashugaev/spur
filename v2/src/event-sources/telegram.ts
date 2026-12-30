@@ -48,7 +48,7 @@ import {
   telegramErrorDetail,
   telegramTopicIsDeleting,
 } from "../telegram-source-state.js";
-import { PROJECT_ID_PATTERN } from "../config.js";
+import { SESSION_ID_PATTERN } from "../session-memory.js";
 import { telegramStatusEmoji } from "../telegram-status-emoji.js";
 import { ConsentRejectedError, type ConsentRejectReason } from "../review-interface-consent.js";
 import {
@@ -2417,9 +2417,9 @@ function telegramReplyOwner(
     : { id: named, foreign: !fallbackSessionInScope(deps, named), viaFooter: true };
 }
 
-// Session ids are "<prefix>-<n>" with config's own id grammar, so a prefix may start with `_` or `-`.
+// Session ids keep config's id grammar, so a prefix may start with `_` or `-`.
 const FALLBACK_FOOTER_RE = new RegExp(
-  `If no stray topic exists: spur source settle --session (${PROJECT_ID_PATTERN.source.replace(/^\^|\$$/gu, "")})\\.\\s*$`,
+  `If no stray topic exists: spur source settle --session (${SESSION_ID_PATTERN.source.replace(/^\^|\$$/gu, "")})\\.\\s*$`,
   "u",
 );
 
