@@ -77,7 +77,7 @@ const model = field("model", "string", "Provider model identifier or configured 
 const effort = field(
   "reasoningEffort",
   '"none"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max"|"ultra"',
-  "Provider-supported reasoning effort; provider validates supported values.",
+  "Provider-supported reasoning effort. If discovery is unavailable, Claude uses its default when no cached model matches.",
 );
 const nullableEffort: ContractField = { ...effort, type: `${effort.type}|null` };
 const storeData = field("data", "object", "Document JSON object, at most 262144 bytes.", true);

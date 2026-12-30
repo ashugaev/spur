@@ -6,11 +6,13 @@ import {
   DEFAULT_CLAUDE_MODEL,
   discoverClaudeModelCapabilities,
   listClaudeModels,
+  type ClaudeModelCapability,
 } from "./claude.js";
 import { DEFAULT_CURSOR_MODEL, cursorCommand } from "./cursor.js";
 import { codexArgsSelectProvider, codexUsesCustomProvider, readCodexUserConfig } from "./codex.js";
 import { opencodeCommand, readOpenCodeJson } from "./opencode.js";
 import { missingAgentExecutableMessage, resolveAgentExecutable } from "./executable.js";
+import { withTimeout } from "../promise-timeout.js";
 import type { AgentName, ProviderReasoningEffort } from "../types.js";
 
 const execFileAsync = promisify(execFile);
@@ -28,6 +30,11 @@ export interface AgentModelCatalog {
   models: AgentModel[];
   defaultReasoningEfforts: ProviderReasoningEffort[];
   reasoningError?: string;
+}
+
+interface AgentModelOptions {
+  codexHomePath?: string;
+  dataDir?: string;
 }
 
 const REASONING_EFFORTS: ProviderReasoningEffort[] = [
@@ -436,37 +443,46 @@ function cursorSelection(model: string | undefined, models: AgentModel[]) {
   };
 }
 
-async function claudeCatalog(includeCustom = false): Promise<AgentModelCatalog> {
-  const models = listClaudeModels();
-  try {
-    const capabilities = await discoverClaudeModelCapabilities();
-    const projected = models.map((model) => {
-      const row = capabilities.find(
-        (candidate) => candidate.value === model.id || candidate.displayName === model.label,
-      );
-      return {
-        ...model,
-        ...(row ? { reasoningEfforts: orderedEfforts(row.supportedEffortLevels) } : {}),
-      };
-    });
-    for (const row of includeCustom ? capabilities : []) {
-      for (const id of [row.value, row.resolvedModel]) {
-        if (id && !projected.some((model) => model.id === id))
-          projected.push({
-            id,
-            label: row.displayName,
-            reasoningEfforts: orderedEfforts(row.supportedEffortLevels),
-          });
-      }
+function projectClaudeModelCapabilities(
+  capabilities: ClaudeModelCapability[],
+  includeCustom: boolean,
+): AgentModel[] {
+  const models = listClaudeModels().map((model) => {
+    const row = capabilities.find(
+      (candidate) => candidate.value === model.id || candidate.displayName === model.label,
+    );
+    return row ? { ...model, reasoningEfforts: orderedEfforts(row.supportedEffortLevels) } : model;
+  });
+  for (const row of includeCustom ? capabilities : []) {
+    for (const id of [row.value, row.resolvedModel]) {
+      if (id && !models.some((model) => model.id === id))
+        models.push({
+          id,
+          label: row.displayName,
+          reasoningEfforts: orderedEfforts(row.supportedEffortLevels),
+        });
     }
+  }
+  return models;
+}
+
+async function claudeCatalog(dataDir?: string): Promise<AgentModelCatalog> {
+  try {
+    // Bound the whole catalog read below the web proxy's 25-second request deadline.
+    const capabilities = await withTimeout(
+      discoverClaudeModelCapabilities({ dataDir }),
+      22_000,
+      "Claude model capabilities timed out",
+    );
+    const models = projectClaudeModelCapabilities(capabilities?.models ?? [], false);
     return {
-      models: projected,
+      models,
       defaultReasoningEfforts:
-        projected.find((model) => model.id === DEFAULT_CLAUDE_MODEL)?.reasoningEfforts ?? [],
+        models.find((model) => model.id === DEFAULT_CLAUDE_MODEL)?.reasoningEfforts ?? [],
     };
   } catch {
     return {
-      models,
+      models: listClaudeModels(),
       defaultReasoningEfforts: [],
       reasoningError: "Claude model capabilities unavailable",
     };
@@ -475,11 +491,11 @@ async function claudeCatalog(includeCustom = false): Promise<AgentModelCatalog> 
 
 export async function listAgentModelCatalog(
   agent: AgentName,
-  opts?: { codexHomePath?: string },
+  opts?: AgentModelOptions,
 ): Promise<AgentModelCatalog> {
   switch (agent) {
     case "claude":
-      return claudeCatalog();
+      return claudeCatalog(opts?.dataDir);
     case "codex":
       return {
         models: opts?.codexHomePath ? await listCodexModels(opts.codexHomePath) : [],
@@ -504,8 +520,8 @@ export async function resolveAgentReasoningEffort(
   agent: AgentName,
   model: string | undefined,
   reasoningEffort: ProviderReasoningEffort,
-  opts?: { codexHomePath?: string },
-): Promise<{ model?: string; reasoningEffort: ProviderReasoningEffort; variantNames?: string[] }> {
+  opts?: AgentModelOptions,
+): Promise<{ model?: string; reasoningEffort?: ProviderReasoningEffort; variantNames?: string[] }> {
   if (!isReasoningEffort(reasoningEffort)) {
     throw new AgentReasoningEffortError(`Invalid reasoningEffort "${String(reasoningEffort)}"`);
   }
@@ -515,12 +531,17 @@ export async function resolveAgentReasoningEffort(
     );
   switch (agent) {
     case "claude": {
-      const catalog = await claudeCatalog(true);
-      const selected = catalog.models.find(
+      const capabilities = await discoverClaudeModelCapabilities({
+        dataDir: opts?.dataDir,
+        waitForProbe: false,
+      });
+      const selected = projectClaudeModelCapabilities(capabilities?.models ?? [], true).find(
         (candidate) => candidate.id === (model ?? DEFAULT_CLAUDE_MODEL),
       );
-      if (catalog.reasoningError || selected?.reasoningEfforts === undefined)
+      if (selected?.reasoningEfforts === undefined) {
+        if (!capabilities?.fresh) return model !== undefined ? { model } : {};
         throw new AgentReasoningEffortError("Claude model capabilities unavailable");
+      }
       if (!selected.reasoningEfforts.includes(reasoningEffort)) throw unsupported();
       return { ...(model ? { model } : {}), reasoningEffort };
     }
@@ -576,7 +597,7 @@ export async function resolveAgentReasoningEffort(
 
 export async function listAgentModels(
   agent: AgentName,
-  opts?: { codexHomePath?: string },
+  opts?: AgentModelOptions,
 ): Promise<AgentModel[]> {
   return (await listAgentModelCatalog(agent, opts)).models;
 }

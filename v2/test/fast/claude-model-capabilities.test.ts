@@ -1,5 +1,7 @@
 import { EventEmitter } from "node:events";
-import { access } from "node:fs/promises";
+import { access, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -40,6 +42,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   delete process.env["SPUR_CLAUDE_BIN"];
+  vi.restoreAllMocks();
   vi.useRealTimers();
 });
 
@@ -116,10 +119,10 @@ describe("Claude initialize model capabilities", () => {
     child.stdout.write(response.slice(0, 17));
     child.stdout.write(response.slice(17));
     const [models, concurrent] = await Promise.all([first, second]);
-    expect(models).toEqual([
-      rows[0],
-      { ...rows[1], supportsEffort: false, supportedEffortLevels: [] },
-    ]);
+    expect(models).toMatchObject({
+      fresh: true,
+      models: [rows[0], { ...rows[1], supportsEffort: false, supportedEffortLevels: [] }],
+    });
     expect(concurrent).toEqual(models);
     expect(child.kill).toHaveBeenCalledWith("SIGKILL");
     await expect(access(options.cwd)).rejects.toThrow();
@@ -148,15 +151,66 @@ describe("Claude initialize model capabilities", () => {
     vi.useFakeTimers();
     const child = nativeChild();
     spawnMock.mockReturnValue(child);
+    await expect(discoverClaudeModelCapabilities({ waitForProbe: false })).resolves.toBeUndefined();
     const request = discoverClaudeModelCapabilities();
     const rejection = expect(request).rejects.toThrow("timed out");
     await vi.waitFor(() => expect(spawnMock).toHaveBeenCalledTimes(1));
     await vi.advanceTimersByTimeAsync(5_000);
+    expect(child.kill).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(15_000);
     await rejection;
     const [, , options] = spawnMock.mock.calls[0] as [string, string[], { cwd: string }];
     expect(child.kill).toHaveBeenCalledWith("SIGKILL");
     await expect(access(options.cwd)).rejects.toThrow();
   }, 8_000);
+
+  it("serves persisted stale capabilities during and after a failed refresh", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "spur-claude-cache-test-"));
+    try {
+      const firstChild = nativeChild();
+      spawnMock.mockReturnValue(firstChild);
+      const initial = discoverClaudeModelCapabilities({ dataDir });
+      await vi.waitFor(() => expect(spawnMock).toHaveBeenCalledTimes(1));
+      firstChild.stdout.write(
+        JSON.stringify({
+          type: "control_response",
+          response: {
+            subtype: "success",
+            request_id: "spur-model-caps",
+            response: { models: rows },
+          },
+        }) + "\n",
+      );
+      const lastGood = await initial;
+      expect(lastGood).toMatchObject({ fresh: true, models: [rows[0], expect.anything()] });
+
+      vi.spyOn(Date, "now").mockReturnValue(Date.now() + 6 * 60_000);
+      vi.resetModules();
+      const { discoverClaudeModelCapabilities: discoverAfterRestart } =
+        await import("../../src/agents/claude.js");
+      const refresh = nativeChild();
+      spawnMock.mockReturnValueOnce(refresh);
+      const stale = { ...lastGood, fresh: false };
+      await expect(discoverAfterRestart({ dataDir, waitForProbe: false })).resolves.toEqual(stale);
+      await expect(discoverAfterRestart({ dataDir })).resolves.toEqual(stale);
+      await vi.waitFor(() => expect(spawnMock).toHaveBeenCalledTimes(2));
+      const [, , options] = spawnMock.mock.calls[1] as [string, string[], { cwd: string }];
+      refresh.stdout.write("{broken}\n");
+      await vi.waitFor(async () => {
+        await expect(access(options.cwd)).rejects.toThrow();
+      });
+      vi.resetModules();
+      const { discoverClaudeModelCapabilities: discoverAfterFailure } =
+        await import("../../src/agents/claude.js");
+      const retry = nativeChild();
+      spawnMock.mockReturnValueOnce(retry);
+      await expect(discoverAfterFailure({ dataDir })).resolves.toEqual(stale);
+      await vi.waitFor(() => expect(spawnMock).toHaveBeenCalledTimes(3));
+      retry.emit("close", 1);
+    } finally {
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
 
   it.each([
     null,

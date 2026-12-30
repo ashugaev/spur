@@ -12445,6 +12445,59 @@ describe("SessionService", () => {
     expect(resolveAgentReasoningEffortMock).toHaveBeenCalledTimes(1);
   });
 
+  it.each([undefined, "ultra"] as const)(
+    "launches the default Claude model without unverified effort %s",
+    async (requestedEffort) => {
+      const config: ReturnType<typeof baseConfig> & {
+        projects: { api: { reasoningEffort?: AppConfig["projects"][string]["reasoningEffort"] } };
+      } = baseConfig();
+      config.projects.api.reasoningEffort = { claude: "high" };
+      loadConfigMock.mockReturnValue(config);
+      const claude = await import("../../src/agents/claude.js");
+      const probe = vi
+        .spyOn(claude, "discoverClaudeModelCapabilities")
+        .mockResolvedValue(undefined);
+      const models = await vi.importActual<typeof import("../../src/agents/models.js")>(
+        "../../src/agents/models.js",
+      );
+      resolveAgentReasoningEffortMock.mockImplementation(models.resolveAgentReasoningEffort);
+      const sessions = createSessionStore();
+      const service = await createDisposedSessionService();
+      const warning = "session.launch.reasoning_effort_skipped";
+      try {
+        await expect(
+          service.launchOptions({ project: "api", agent: "claude" }),
+        ).resolves.toMatchObject({
+          model: claude.DEFAULT_CLAUDE_MODEL,
+        });
+        expect(logSpurEventMock).not.toHaveBeenCalledWith(
+          expect.any(String),
+          expect.objectContaining({ event: warning }),
+        );
+        await expect(
+          service.spawn({
+            project: "api",
+            agent: "claude",
+            prompt: "hello",
+            ...(requestedEffort !== undefined ? { reasoningEffort: requestedEffort } : {}),
+          }),
+        ).resolves.toMatchObject({ model: claude.DEFAULT_CLAUDE_MODEL });
+        expect(buildAgentLaunchPlanMock.mock.calls[0]?.[2]).toMatchObject({
+          model: claude.DEFAULT_CLAUDE_MODEL,
+        });
+        expect(buildAgentLaunchPlanMock.mock.calls[0]?.[2]).not.toHaveProperty("reasoningEffort");
+        expect(sessions.get("api-1")?.reasoningEffort).toBe(requestedEffort);
+        expect(probe).toHaveBeenCalledWith({ dataDir: config.dataDir, waitForProbe: false });
+        expect(logSpurEventMock).toHaveBeenCalledWith(
+          config.dataDir,
+          expect.objectContaining({ event: warning, level: "warn", projectId: "api" }),
+        );
+      } finally {
+        probe.mockRestore();
+      }
+    },
+  );
+
   it("spawnDefaults exposes current project reasoning without creating an override", async () => {
     const config: ReturnType<typeof baseConfig> & {
       projects: { api: { reasoningEffort?: AppConfig["projects"][string]["reasoningEffort"] } };

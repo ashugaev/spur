@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
-import { readdir, stat, mkdir, writeFile, mkdtemp, rm } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { readdir, stat, mkdir, readFile, writeFile, mkdtemp, rename, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { shellEscape } from "./shell-escape.js";
@@ -43,8 +44,20 @@ export interface ClaudeModelCapability {
   supportedEffortLevels: string[];
 }
 
-const capabilityCache = new Map<string, { models: ClaudeModelCapability[]; expiresAt: number }>();
-const capabilityRequests = new Map<string, Promise<ClaudeModelCapability[]>>();
+const CLAUDE_CAPABILITY_TTL_MS = 5 * 60 * 1000;
+const CLAUDE_CAPABILITY_TIMEOUT_MS = 20_000;
+
+interface ClaudeCapabilityCacheEntry {
+  models: ClaudeModelCapability[];
+  expiresAt: number;
+}
+
+interface ClaudeCapabilityCache {
+  cached: Promise<ClaudeCapabilityCacheEntry | undefined>;
+  refresh?: Promise<ClaudeCapabilityCacheEntry>;
+}
+
+const capabilityCaches = new Map<string, ClaudeCapabilityCache>();
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -127,10 +140,12 @@ async function probeClaudeModelCapabilities(command: string): Promise<ClaudeMode
         clearTimeout(deadline);
         child.stdin.destroy();
         child.kill("SIGKILL");
+        child.stdout.destroy();
+        child.stderr.destroy();
       };
       const deadline = setTimeout(
         () => finish(new Error("Claude model capabilities timed out")),
-        5_000,
+        CLAUDE_CAPABILITY_TIMEOUT_MS,
       );
       child.on("error", (error) => finish(error));
       child.on("close", () => {
@@ -187,24 +202,71 @@ async function probeClaudeModelCapabilities(command: string): Promise<ClaudeMode
       );
     });
   } finally {
-    await rm(cwd, { recursive: true, force: true });
+    await rm(cwd, { recursive: true, force: true }).catch(() => {});
   }
 }
 
-export async function discoverClaudeModelCapabilities(): Promise<ClaudeModelCapability[]> {
+async function readClaudeCapabilityCache(
+  path: string,
+): Promise<ClaudeCapabilityCacheEntry | undefined> {
+  try {
+    const value: unknown = JSON.parse(await readFile(path, "utf-8"));
+    if (!isObject(value)) return undefined;
+    const expiresAt = value["expiresAt"];
+    if (typeof expiresAt !== "number" || !Number.isSafeInteger(expiresAt) || expiresAt <= 0)
+      return undefined;
+    return { expiresAt, models: parseClaudeModelCapabilities(value["models"]) };
+  } catch {
+    return undefined;
+  }
+}
+
+async function writeClaudeCapabilityCache(
+  dir: string,
+  path: string,
+  entry: ClaudeCapabilityCacheEntry,
+): Promise<void> {
+  const temporary = `${path}.tmp.${randomUUID()}`;
+  try {
+    await mkdir(dir, { recursive: true });
+    await writeFile(temporary, JSON.stringify(entry), { mode: 0o600 });
+    await rename(temporary, path);
+  } catch {
+    await rm(temporary, { force: true }).catch(() => {});
+  }
+}
+
+export async function discoverClaudeModelCapabilities(options?: {
+  dataDir?: string;
+  waitForProbe?: boolean;
+}): Promise<(ClaudeCapabilityCacheEntry & { fresh: boolean }) | undefined> {
   const command = claudeCommand();
-  const cached = capabilityCache.get(command);
-  if (cached && cached.expiresAt > Date.now()) return cached.models;
-  const active = capabilityRequests.get(command);
-  if (active) return active;
-  const request = probeClaudeModelCapabilities(command)
-    .then((models) => {
-      capabilityCache.set(command, { models, expiresAt: Date.now() + 5 * 60 * 1000 });
-      return models;
-    })
-    .finally(() => capabilityRequests.delete(command));
-  capabilityRequests.set(command, request);
-  return request;
+  const key = JSON.stringify([options?.dataDir, command]);
+  const dir = options?.dataDir ? join(options.dataDir, "claude-model-capabilities") : undefined;
+  const path = dir && join(dir, `${createHash("sha256").update(command).digest("hex")}.json`);
+  let cache = capabilityCaches.get(key);
+  if (!cache) {
+    cache = { cached: path ? readClaudeCapabilityCache(path) : Promise.resolve(undefined) };
+    capabilityCaches.set(key, cache);
+  }
+  const state = cache;
+  const cached = await state.cached;
+  if (cached && cached.expiresAt > Date.now()) return { ...cached, fresh: true };
+
+  if (!state.refresh) {
+    state.refresh = probeClaudeModelCapabilities(command)
+      .then(async (models) => {
+        const entry = { models, expiresAt: Date.now() + CLAUDE_CAPABILITY_TTL_MS };
+        state.cached = Promise.resolve(entry);
+        if (dir && path) await writeClaudeCapabilityCache(dir, path, entry);
+        return entry;
+      })
+      .finally(() => delete state.refresh);
+    void state.refresh.catch(() => {});
+  }
+  if (!cached && options?.waitForProbe !== false) return { ...(await state.refresh), fresh: true };
+
+  return cached ? { ...cached, fresh: false } : undefined;
 }
 
 const RESTRICT_WRITES_DENY_COMMAND =

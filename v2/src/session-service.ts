@@ -4472,36 +4472,6 @@ interface AgentLaunchSelection {
   reasoningVariantNames?: string[];
 }
 
-async function resolveSpawnRequestLaunchSelection(
-  request: SpawnSessionRequest,
-  project: ProjectConfig,
-  agent: AgentName,
-  codexHomePath: string,
-  preserveModel = false,
-): Promise<AgentLaunchSelection> {
-  const explicitModel = preserveModel ? undefined : request.model;
-  if (agent === "codex" && explicitModel !== undefined) {
-    await validateCodexModel(explicitModel, codexHomePath, project.codexArgs ?? []);
-  }
-  const effort =
-    request.reasoningEffort !== undefined
-      ? request.reasoningEffort
-      : project.reasoningEffort?.[agent];
-  const model = preserveModel
-    ? request.model
-    : resolveSpawnModel({ requestModel: request.model, resolvedAgent: agent, project });
-  if (effort !== undefined) {
-    const selection = await resolveAgentReasoningEffort(agent, model, effort, { codexHomePath });
-    return {
-      ...(selection.model !== undefined ? { model: selection.model } : {}),
-      reasoningEffort: selection.reasoningEffort,
-      ...(selection.variantNames ? { reasoningVariantNames: selection.variantNames } : {}),
-    };
-  }
-  const resolvedModel = await resolveAgentLaunchModel(agent, model, explicitModel);
-  return resolvedModel !== undefined ? { model: resolvedModel } : {};
-}
-
 function resolveSpawnDefaultBranch(args: {
   project: ProjectConfig;
   worktree: boolean;
@@ -8230,11 +8200,11 @@ export class SessionService {
     const project = this.getProject(request.project);
     const agent = resolveSpawnAgent(request.agent, project, this.config);
     const mode = resolveSessionMode(request.mode, project.modes);
-    const selection = await resolveSpawnRequestLaunchSelection(
+    const selection = await this.resolveSpawnRequestLaunchSelection(
       { project: request.project, agent },
       project,
       agent,
-      this.config.models.codexHome,
+      { preview: true },
     );
     return {
       project: request.project,
@@ -8243,6 +8213,49 @@ export class SessionService {
       mode: mode?.name ?? null,
       modes: Object.keys(project.modes ?? {}),
     };
+  }
+
+  private async resolveSpawnRequestLaunchSelection(
+    request: SpawnSessionRequest,
+    project: ProjectConfig,
+    agent: AgentName,
+    options?: { preserveModel?: boolean; preview?: boolean },
+  ): Promise<AgentLaunchSelection> {
+    const codexHomePath = this.config.models.codexHome;
+    const explicitModel = options?.preserveModel ? undefined : request.model;
+    if (agent === "codex" && explicitModel !== undefined) {
+      await validateCodexModel(explicitModel, codexHomePath, project.codexArgs ?? []);
+    }
+    const effort =
+      request.reasoningEffort !== undefined
+        ? request.reasoningEffort
+        : project.reasoningEffort?.[agent];
+    const model = options?.preserveModel
+      ? request.model
+      : resolveSpawnModel({ requestModel: request.model, resolvedAgent: agent, project });
+    if (effort !== undefined) {
+      const selection = await resolveAgentReasoningEffort(agent, model, effort, {
+        codexHomePath,
+        ...(agent === "claude" ? { dataDir: this.config.dataDir } : {}),
+      });
+      if (agent === "claude" && selection.reasoningEffort === undefined && !options?.preview) {
+        this.logEvent("session.launch.reasoning_effort_skipped", {
+          level: "warn",
+          projectId: request.project,
+          message: "Claude model capabilities unavailable. Using Claude's default effort.",
+          details: { agent, model, reasoningEffort: effort },
+        });
+      }
+      return {
+        ...(selection.model !== undefined ? { model: selection.model } : {}),
+        ...(selection.reasoningEffort !== undefined
+          ? { reasoningEffort: selection.reasoningEffort }
+          : {}),
+        ...(selection.variantNames ? { reasoningVariantNames: selection.variantNames } : {}),
+      };
+    }
+    const resolvedModel = await resolveAgentLaunchModel(agent, model, explicitModel);
+    return resolvedModel !== undefined ? { model: resolvedModel } : {};
   }
 
   listUnconfiguredProjects(): UnconfiguredProjectEntry[] {
@@ -18843,12 +18856,7 @@ export class SessionService {
       agent = resolveSpawnAgent(request.agent, project, this.config);
       launchSelection =
         options?.validatedLaunchSelection ??
-        (await resolveSpawnRequestLaunchSelection(
-          request,
-          project,
-          agent,
-          this.config.models.codexHome,
-        ));
+        (await this.resolveSpawnRequestLaunchSelection(request, project, agent));
       resolvedModel = launchSelection.model;
       if (request.branch && !reuseCtx) {
         await resolveSpawnBranch({
@@ -20647,12 +20655,7 @@ export class SessionService {
       agent = resolveSpawnAgent(request.agent, project, this.config);
       launchSelection =
         options.validatedLaunchSelection ??
-        (await resolveSpawnRequestLaunchSelection(
-          request,
-          project,
-          agent,
-          this.config.models.codexHome,
-        ));
+        (await this.resolveSpawnRequestLaunchSelection(request, project, agent));
       resolvedModel = launchSelection.model;
       if (worktree && request.branch && !reuseCtx) {
         await resolveSpawnBranch({
@@ -31210,7 +31213,7 @@ export class SessionService {
       if (options?.wakeClaim?.stage === "unattempted") options.wakeClaim.stage = "input-started";
     };
     assertActive();
-    const launchSelection = await resolveSpawnRequestLaunchSelection(
+    const launchSelection = await this.resolveSpawnRequestLaunchSelection(
       {
         project: session.project,
         ...(session.model !== undefined ? { model: session.model } : {}),
@@ -31220,8 +31223,7 @@ export class SessionService {
       },
       project,
       session.agent,
-      this.config.models.codexHome,
-      true,
+      { preserveModel: true },
     );
     assertActive();
     this.clearTargetGoneNudgeGate(session.id);
@@ -32120,7 +32122,7 @@ export class SessionService {
     );
     const restoreProjectConfig = this.getProject(current.project);
     const launchSelection = await wait(
-      resolveSpawnRequestLaunchSelection(
+      this.resolveSpawnRequestLaunchSelection(
         {
           project: current.project,
           ...(current.model !== undefined ? { model: current.model } : {}),
@@ -32130,8 +32132,7 @@ export class SessionService {
         },
         restoreProjectConfig,
         current.agent,
-        this.config.models.codexHome,
-        true,
+        { preserveModel: true },
       ),
     );
     operation?.assertActive();
@@ -33671,11 +33672,10 @@ export class SessionService {
         ? { reasoningEffort: request.reasoningEffort }
         : {}),
     });
-    const launchSelection = await resolveSpawnRequestLaunchSelection(
+    const launchSelection = await this.resolveSpawnRequestLaunchSelection(
       respawnRequest,
       this.resolveSpawnTarget(respawnRequest, "carried").project,
       respawnRequest.agent ?? session.agent,
-      this.config.models.codexHome,
     );
     if (session.status !== "completed") {
       await this.ensureKillDirtyWorktreeAllowed(session, forceKillSource);
@@ -33845,7 +33845,7 @@ export class SessionService {
         phase: "waiting",
       });
       try {
-        const launchSelection = await resolveSpawnRequestLaunchSelection(
+        const launchSelection = await this.resolveSpawnRequestLaunchSelection(
           resolveRespawnRequest(session, {
             agent,
             ...(request.model !== undefined ? { model: request.model } : {}),
@@ -33855,7 +33855,6 @@ export class SessionService {
           }),
           this.getProject(session.project),
           agent,
-          this.config.models.codexHome,
         );
         if (this.handoffsInFlight.get(sessionId)?.token !== token) {
           throw new SpawnAdmissionCancelledError("handoff");
