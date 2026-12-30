@@ -43,7 +43,11 @@ import type {
   SourceSessionListItem,
   SourceStartDeps,
 } from "./types.js";
-import { formatTelegramSessionLabel, telegramTopicIsDeleting } from "../telegram-source-state.js";
+import {
+  formatTelegramSessionLabel,
+  telegramErrorDetail,
+  telegramTopicIsDeleting,
+} from "../telegram-source-state.js";
 import { telegramStatusEmoji } from "../telegram-status-emoji.js";
 import { ConsentRejectedError, type ConsentRejectReason } from "../review-interface-consent.js";
 import {
@@ -2667,14 +2671,7 @@ function redactedErrorText(deps: SourceStartDeps<TelegramSourceConfig>, error: u
  * "Network request for 'getFile' failed!" (`error`).
  */
 function loggedErrorText(deps: SourceStartDeps<TelegramSourceConfig>, error: unknown): string {
-  const inner = isRecord(error) ? (error.cause ?? error.error) : undefined;
-  const code = isRecord(inner) ? inner.code : undefined;
-  const detail =
-    typeof code === "string" ? code : inner instanceof Error ? inner.message : undefined;
-  return redactTelegramToken(
-    deps,
-    detail ? `${errorText(error)} (cause ${detail})` : errorText(error),
-  );
+  return telegramErrorDetail(error, deps.config.token);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
