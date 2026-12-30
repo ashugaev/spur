@@ -123,9 +123,18 @@ class ReviewSendBatch extends AutoPingAwareBatch implements SendBatch {
     sourceId: string,
     prompt: string | undefined,
     data: unknown,
+    labels?: readonly string[],
   ): ReviewSendBatch | null {
     if (!isReviewEventData(data)) return null;
-    return new ReviewSendBatch(providerId, projectId, sourceId, prompt, data);
+    if (labels === undefined) {
+      return new ReviewSendBatch(providerId, projectId, sourceId, prompt, data);
+    }
+    const wanted = new Set(labels.map((label) => label.toLowerCase()));
+    const signals = data.signals.filter(
+      (signal) => signal.label !== undefined && wanted.has(signal.label.toLowerCase()),
+    );
+    if (signals.length === 0) return null;
+    return new ReviewSendBatch(providerId, projectId, sourceId, prompt, { ...data, signals });
   }
 
   readonly sessionId: string;
@@ -296,6 +305,8 @@ class ReviewSendBatch extends AutoPingAwareBatch implements SendBatch {
           : `until new comment on this ${request}`;
       case "merged":
       case "closed":
+      case "label_added":
+      case "label_removed":
         return "until it changes";
       case "changes_requested":
       case "ci_failed":
@@ -386,6 +397,13 @@ class ReviewSendBatch extends AutoPingAwareBatch implements SendBatch {
     }
     if (kinds.has("approved")) {
       lines.push(`The ${provider.requestLabel} received an approving review.`);
+    }
+    for (const signal of this.signals.values()) {
+      if (signal.kind === "label_added" || signal.kind === "label_removed") {
+        lines.push(
+          `${provider.requestLabel} label ${signal.label ?? ""} was ${signal.kind === "label_added" ? "added" : "removed"}.`,
+        );
+      }
     }
     if (kinds.has("merged")) {
       lines.push(`The ${provider.requestLabel} was merged.`);
@@ -775,9 +793,10 @@ export function createSendBatchParser(
   projectId: string,
   sourceId: string,
   prompt?: string,
+  labels?: readonly string[],
 ): SendBatchParser {
   if (sourceType === "github" || sourceType === "gitlab") {
-    return (data) => ReviewSendBatch.parse(sourceType, projectId, sourceId, prompt, data);
+    return (data) => ReviewSendBatch.parse(sourceType, projectId, sourceId, prompt, data, labels);
   }
   if (sourceType === "service") {
     return (data) => ServiceSendBatch.parse(prompt, data);

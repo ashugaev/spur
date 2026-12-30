@@ -104,7 +104,12 @@ vi.mock("../../src/review-providers/github.js", async (importOriginal) => {
   };
 });
 
-function config(options?: { event?: string; interrupt?: boolean; prompt?: string }) {
+function config(options?: {
+  event?: string;
+  interrupt?: boolean;
+  prompt?: string;
+  labels?: string[];
+}) {
   const event = options?.event ?? "github:comment";
   const interrupt = options?.interrupt ?? false;
   const prompt = options?.prompt;
@@ -121,6 +126,7 @@ function config(options?: { event?: string; interrupt?: boolean; prompt?: string
           send: {
             source: "pr-watch",
             event,
+            ...(options?.labels !== undefined ? { labels: options.labels } : {}),
             send: {
               interrupt,
               ...(prompt !== undefined ? { prompt } : {}),
@@ -3469,6 +3475,88 @@ describe("startConfiguredTriggers", () => {
       await replacement?.stop();
       autoPing.dispose();
       rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("label-filtered trigger delivers review:requested only", async () => {
+    const labelEvent = (id: string, label: string) => ({
+      name: "github:label_added",
+      occurrenceId: `github-${id}`,
+      projectId: "api",
+      sourceId: "pr-watch",
+      data: {
+        sessionId: "api-1",
+        repo: "acme/api",
+        prNumber: 42,
+        prTitle: "Tighten coverage",
+        signals: [
+          {
+            key: `label_added:${id}`,
+            kind: "label_added" as const,
+            label,
+            text: `Label ${label} added.`,
+            changeKey: id,
+            revision: id,
+          },
+        ],
+      },
+    });
+    readGitHubSourceSnapshotMock.mockReturnValue(
+      storedSnapshot([
+        {
+          key: "label_added:LE_1",
+          kind: "label_added",
+          label: "review:requested",
+          text: "Label review:requested added.",
+        },
+        {
+          key: "label_added:LE_2",
+          kind: "label_added",
+          label: "review:done",
+          text: "Label review:done added.",
+        },
+      ]),
+    );
+    const getMock = vi.fn().mockResolvedValue({
+      id: "api-1",
+      status: "stopped",
+      stopReason: "stale_timeout",
+      state: "stale",
+      lastActivityAt: recentActivity(),
+      workspaceExists: true,
+    });
+    const deliverMock = vi.fn().mockResolvedValue(undefined);
+    const warn = vi.fn();
+    logSpurEventMock.mockReset();
+    const { startConfiguredTriggers } = await loadTriggersModule();
+    const bus = new EventBus();
+    const controller = startConfiguredTriggers({
+      config: config({ event: "github:label_added", labels: ["review:requested"] }) as never,
+      bus,
+      sessionService: { get: getMock, deliver: deliverMock } as never,
+      logger: { warn },
+    });
+
+    try {
+      bus.emit(labelEvent("LE_2", "review:done"));
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(deliverMock).not.toHaveBeenCalled();
+      expect(warn).not.toHaveBeenCalled();
+      expect(
+        logSpurEventMock.mock.calls.some(([, entry]) => entry.event === "trigger.send.ignored"),
+      ).toBe(false);
+
+      bus.emit(labelEvent("LE_1", "review:requested"));
+      await vi.waitFor(() => {
+        expect(deliverMock).toHaveBeenCalledWith(
+          "api-1",
+          expect.stringContaining("label review:requested was added."),
+          { interrupt: false },
+        );
+      });
+      expect(deliverMock).toHaveBeenCalledTimes(1);
+    } finally {
+      await controller.stop();
     }
   });
 

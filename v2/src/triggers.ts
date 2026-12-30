@@ -7,6 +7,7 @@ import { renderSpawnPrompt } from "./prompt-template.js";
 import { logSpurEvent, logUserInputEvent, type SpurLogEntry } from "./event-log.js";
 import {
   createSendBatchParser,
+  isGitHubEventData,
   restoreSendBatch,
   type SendBatch,
   type SendBatchItem,
@@ -2284,6 +2285,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         projectId,
         trigger.source,
         "send" in trigger ? trigger.send.prompt : undefined,
+        "send" in trigger ? trigger.labels : undefined,
       );
       const unsubscribe = deps.bus.subscribe((event) => {
         if (stopped) return;
@@ -2296,6 +2298,8 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
           // formatting, and stale pruning live beside the source payload.
           const sendBatch = parseSendBatch(event.data);
           if (!sendBatch) {
+            // Compatible payload, no listed label: filtered out, not malformed.
+            if (trigger.labels !== undefined && isGitHubEventData(event.data)) return;
             logTriggerEvent(deps.config.dataDir, "trigger.send.ignored", {
               level: "warn",
               projectId,

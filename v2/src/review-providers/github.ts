@@ -75,13 +75,15 @@ const GITHUB_REVIEW_BATCH_MAX_TARGETS = 50;
 const GITHUB_GRAPHQL_NODE_LIMIT = 500_000;
 const GITHUB_REVIEW_THREAD_COUNT = 100;
 const GITHUB_REVIEW_REQUEST_COUNT = 20;
+const GITHUB_LABEL_EVENT_COUNT = 50;
 const GITHUB_CONNECTION_PAGE_SIZE = 100;
 const GITHUB_BOUND_PR_NODE_BUDGET =
   1 +
   GITHUB_CONNECTION_PAGE_SIZE +
   GITHUB_REVIEW_THREAD_COUNT * (1 + GITHUB_CONNECTION_PAGE_SIZE) +
   GITHUB_CONNECTION_PAGE_SIZE * 3 +
-  GITHUB_REVIEW_REQUEST_COUNT;
+  GITHUB_REVIEW_REQUEST_COUNT +
+  GITHUB_LABEL_EVENT_COUNT;
 const GITHUB_UNBOUND_PR_CANDIDATES = 5;
 const GITHUB_UNBOUND_TARGET_NODE_BUDGET =
   GITHUB_UNBOUND_PR_CANDIDATES * (1 + GITHUB_BOUND_PR_NODE_BUDGET);
@@ -555,7 +557,8 @@ const GITHUB_REVIEW_BATCH_PR_FIELDS = `id number title url headRefName headRefOi
   reviews(last:100){nodes{databaseId state body author{login}} pageInfo{hasPreviousPage startCursor}}
   latestOpinionatedReviews(last:100){nodes{databaseId state body author{login}} pageInfo{hasPreviousPage}}
   comments(last:100){nodes{databaseId body author{__typename login}} pageInfo{hasPreviousPage startCursor}}
-  reviewRequests(last:${GITHUB_REVIEW_REQUEST_COUNT}){nodes{requestedReviewer{... on User{login}}}}`;
+  reviewRequests(last:${GITHUB_REVIEW_REQUEST_COUNT}){nodes{requestedReviewer{... on User{login}}}}
+  timelineItems(last:${GITHUB_LABEL_EVENT_COUNT},itemTypes:[LABELED_EVENT,UNLABELED_EVENT]){nodes{__typename ... on LabeledEvent{id label{name}} ... on UnlabeledEvent{id label{name}}}}`;
 
 function reviewBatchTargetLimit(bound: boolean): number {
   const nodesPerTarget = bound ? GITHUB_BOUND_PR_NODE_BUDGET : GITHUB_UNBOUND_TARGET_NODE_BUDGET;
@@ -803,6 +806,34 @@ function requestedReviewerLoginsFromPrNode(value: Record<string, unknown>): Set<
     if (login) logins.add(login.toLowerCase());
   }
   return logins;
+}
+
+// One signal per timeline label event, keyed by the event id: presence would
+// miss a remove plus re-add inside one poll window.
+function labelSignalsFromPrNode(value: Record<string, unknown>): ReviewSignal[] {
+  const signals: ReviewSignal[] = [];
+  for (const raw of connectionNodes(value.timelineItems)) {
+    if (!isRecord(raw)) continue;
+    const kind =
+      raw.__typename === "LabeledEvent"
+        ? "label_added"
+        : raw.__typename === "UnlabeledEvent"
+          ? "label_removed"
+          : null;
+    const id = readString(raw.id);
+    const label = isRecord(raw.label) ? readString(raw.label.name) : "";
+    if (!kind || !id || !label) continue;
+    const key = `${kind}:${id}`;
+    signals.push({
+      key,
+      kind,
+      label,
+      text: `Label ${label} ${kind === "label_added" ? "added" : "removed"}.`,
+      changeKey: id,
+      revision: id,
+    });
+  }
+  return signals;
 }
 
 function summaryAndNode(
@@ -1356,6 +1387,9 @@ function collectSignalsFromNode(
       text: `Review requested from ${viewerLogin} on this PR.`,
     });
   }
+  if (pr.state === "OPEN") {
+    for (const signal of labelSignalsFromPrNode(node)) snapshot.set(signal.key, signal);
+  }
   if (
     ownsPr &&
     pr.reviewDecision === "changes_requested" &&
@@ -1504,6 +1538,8 @@ function annotateChangeKeys(
           ? threadKeys.get(target.threadId)
           : latestCommentKey;
       if (changeKey !== undefined) annotated = { ...signal, changeKey };
+    } else if (signal.kind === "label_added" || signal.kind === "label_removed") {
+      // Keeps the event id set at collection: a new label event lifts any until-change mute.
     } else if (signal.kind !== "merged" && signal.kind !== "closed" && head) {
       annotated = { ...signal, changeKey: head };
     }

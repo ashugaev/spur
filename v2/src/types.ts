@@ -252,6 +252,11 @@ export type ReviewSignalKind = (typeof REVIEW_SIGNAL_KINDS)[number];
 export const GITHUB_PR_OCCURRENCE_KINDS = ["review_requested"] as const;
 export type GitHubPrOccurrenceKind = (typeof GITHUB_PR_OCCURRENCE_KINDS)[number];
 
+// GitHub-only signal kinds, one per PR timeline label event. Event id is the
+// identity, so a remove plus re-add inside one poll window still emits twice.
+export const GITHUB_PR_LABEL_KINDS = ["label_added", "label_removed"] as const;
+export type GitHubPrLabelKind = (typeof GITHUB_PR_LABEL_KINDS)[number];
+
 // GitHub-only signal kinds that report a PR state, not a lifecycle transition.
 export const GITHUB_PR_STATE_KINDS = ["out_of_date"] as const;
 export type GitHubPrStateKind = (typeof GITHUB_PR_STATE_KINDS)[number];
@@ -723,6 +728,8 @@ export interface SpawnTriggerConfig {
 export interface SendTriggerConfig {
   source: string;
   event: string;
+  /** Label events only: deliver just the listed label names (case-insensitive). */
+  labels?: string[];
   send: TriggerSendConfig;
 }
 
@@ -730,8 +737,15 @@ export type TriggerConfig = SpawnTriggerConfig | SendTriggerConfig;
 
 export interface ReviewSignal {
   key: string;
-  kind: ReviewSignalKind | GitHubLifecycleKind | GitHubPrOccurrenceKind | GitHubPrStateKind;
+  kind:
+    | ReviewSignalKind
+    | GitHubLifecycleKind
+    | GitHubPrOccurrenceKind
+    | GitHubPrLabelKind
+    | GitHubPrStateKind;
   text: string;
+  /** Label name of a label_added / label_removed signal. */
+  label?: string;
   providerThreadTarget?: AutoPingThreadTarget;
   /** Until-change mute key: a different value means the subject changed. */
   changeKey?: string;
@@ -821,6 +835,8 @@ export interface ReviewSnapshot {
   signals: Map<string, ReviewSignal>;
   mergeConflictClearId?: string;
   ownerRollbackId?: string;
+  /** Set on every written snapshot; absent on pre-label-event snapshots, whose first diff stays silent for label kinds. */
+  labelEventsBaselined?: true;
 }
 
 // The baseline to diff the next poll's signals against: the stored snapshot's

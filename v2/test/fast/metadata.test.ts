@@ -522,6 +522,22 @@ describe("work-item registry", () => {
     );
   });
 
+  it("round-trips the label event baseline flag", async () => {
+    const dataDir = await newDataDir();
+    const snapshot = { prNumber: 42, signals: new Map(), labelEventsBaselined: true as const };
+    writeReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1", snapshot);
+    expect(readReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1")).toEqual(
+      snapshot,
+    );
+    writeReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1", {
+      prNumber: 42,
+      signals: new Map(),
+    });
+    expect(
+      readReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1")?.labelEventsBaselined,
+    ).toBeUndefined();
+  });
+
   it("round-trips confirmed conflict clear IDs and rejects malformed IDs", async () => {
     const dataDir = await newDataDir();
     const snapshot = {
