@@ -8,6 +8,7 @@ import { withWorkspaceGitLock } from "./workspace.js";
 const NETWORK_TIMEOUT_MS = 60_000;
 const LOCAL_TIMEOUT_MS = 60_000;
 const SCAN_TIMEOUT_MS = 120_000;
+const PROBE_TIMEOUT_MS = 10_000;
 const MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 const LS_TREE_CHUNK = 500;
 const DEFAULT_SCANNER = "gitleaks";
@@ -282,6 +283,18 @@ async function lfsPaths(path: string, paths: string[]): Promise<boolean> {
 // (b) a non-directory entry (file, symlink, embedded repo root) where the
 //     target needs a directory, i.e. has a path beneath it.
 // An ignored plain directory only merges with target files beneath it.
+// Case-insensitive checkouts alias spellings (Foo.txt is foo.txt): every path
+// comparison against the target tree folds both sides with this one helper.
+async function pathFolding(
+  path: string,
+): Promise<{ fold: (value: string) => string; active: boolean }> {
+  const active = (await gitText(path, ["config", "--bool", "core.ignorecase"])) === "true";
+  return {
+    active,
+    fold: active ? (value) => value.normalize("NFC").toLowerCase() : (value) => value,
+  };
+}
+
 async function targetCollision(path: string, defaultBranch: string): Promise<boolean> {
   const ignored = nulList(
     await gitOk(
@@ -292,10 +305,7 @@ async function targetCollision(path: string, defaultBranch: string): Promise<boo
   );
   const embedded = parseStatus(await statusOutput(path)).embedded;
   // Case-insensitive checkouts collide on spelling aliases: fold both sides.
-  const fold =
-    (await gitText(path, ["config", "--bool", "core.ignorecase"])) === "true"
-      ? (value: string): string => value.normalize("NFC").toLowerCase()
-      : (value: string): string => value;
+  const { fold } = await pathFolding(path);
   const protectedEntries = [
     ...ignored.map((entry) => ({
       path: fold(entry.replace(/\/$/, "")),
@@ -661,11 +671,22 @@ async function scan(
   });
 }
 
-async function scannerAvailable(scannerBinary: string): Promise<boolean> {
+async function scannerAvailable(scannerBinary: string, timeoutMs: number): Promise<boolean> {
   return new Promise((resolve) => {
     const child = spawn(scannerBinary, ["version"], { stdio: "ignore" });
-    child.on("error", () => resolve(false));
-    child.on("close", () => resolve(true));
+    // A hung probe counts as unavailable: it runs inside the sync fence.
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      resolve(false);
+    }, timeoutMs);
+    child.on("error", () => {
+      clearTimeout(timer);
+      resolve(false);
+    });
+    child.on("close", () => {
+      clearTimeout(timer);
+      resolve(true);
+    });
   });
 }
 
@@ -815,26 +836,37 @@ async function reset(
         ),
       );
       await gitOk(path, ["checkout", "-f", "-B", defaultBranch, originRef(defaultBranch)]);
+      const { fold, active } = await pathFolding(path);
       const onOrigin = new Set<string>();
-      for (let start = 0; start < captured.length; start += LS_TREE_CHUNK) {
+      if (active) {
+        // An aliased spelling is not listed by a literal pathspec: take the whole tree.
         const listed = await gitOk(
           path,
-          [
-            "ls-tree",
-            "-r",
-            "-z",
-            "--name-only",
-            originRef(defaultBranch),
-            "--",
-            ...captured.slice(start, start + LS_TREE_CHUNK),
-          ],
-          { readOnly: true, env: { GIT_LITERAL_PATHSPECS: "1" } },
+          ["ls-tree", "-r", "-z", "--name-only", originRef(defaultBranch)],
+          { readOnly: true },
         );
-        for (const entry of nulList(listed)) onOrigin.add(entry);
+        for (const entry of nulList(listed)) onOrigin.add(fold(entry));
+      } else {
+        for (let start = 0; start < captured.length; start += LS_TREE_CHUNK) {
+          const listed = await gitOk(
+            path,
+            [
+              "ls-tree",
+              "-r",
+              "-z",
+              "--name-only",
+              originRef(defaultBranch),
+              "--",
+              ...captured.slice(start, start + LS_TREE_CHUNK),
+            ],
+            { readOnly: true, env: { GIT_LITERAL_PATHSPECS: "1" } },
+          );
+          for (const entry of nulList(listed)) onOrigin.add(entry);
+        }
       }
       const skippedLinks = await removeCaptured(
         state.root,
-        captured.filter((entry) => !onOrigin.has(entry)),
+        captured.filter((entry) => !onOrigin.has(fold(entry))),
       );
       return { kind: "done", skippedLinks };
     });
@@ -843,12 +875,15 @@ async function reset(
   }
 }
 
-export function createCheckoutSyncGit(options: { scanner?: string } = {}): CheckoutSyncGit {
+export function createCheckoutSyncGit(
+  options: { scanner?: string; probeTimeoutMs?: number } = {},
+): CheckoutSyncGit {
   const scannerBinary = options.scanner ?? DEFAULT_SCANNER;
   return {
     probe,
     snapshotTree,
-    scannerAvailable: () => scannerAvailable(scannerBinary),
+    scannerAvailable: () =>
+      scannerAvailable(scannerBinary, options.probeTimeoutMs ?? PROBE_TIMEOUT_MS),
     createRescueCommit,
     createRescueRef,
     scan: (path, defaultBranch, commit) => scan(path, defaultBranch, commit, scannerBinary),

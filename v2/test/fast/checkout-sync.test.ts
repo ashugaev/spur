@@ -44,6 +44,7 @@ interface Harness {
   reset: MutationResult;
   scannerAvailable: boolean;
   live: string[];
+  unresolved: string[];
   statePath: string;
   git: CheckoutSyncGit;
   tick: (projects?: CheckoutSyncProject[]) => Promise<void>;
@@ -86,6 +87,7 @@ async function harness(statePath?: string): Promise<Harness> {
     reset: { kind: "done", skippedLinks: [] } as MutationResult,
     scannerAvailable: true,
     live: [] as string[],
+    unresolved: [] as string[],
     statePath: path,
   } as Harness;
   let commits = 0;
@@ -127,7 +129,7 @@ async function harness(statePath?: string): Promise<Harness> {
     projects,
     statePath: path,
     realpath: (value) => (value.startsWith("/alias") ? "/repo" : value),
-    listLiveWorktreePaths: async () => h.live,
+    listLiveWorktreePaths: async () => ({ roots: h.live, unresolved: h.unresolved }),
     withMutationFence: async (_root, run) => {
       const start = h.calls.length;
       h.inFence = true;
@@ -219,6 +221,19 @@ describe("checkout sync tick", () => {
     expect(h.notices).toHaveLength(1);
     expect(h.noticeInFence).toEqual([false]);
     expect(h.readState().checkouts["/repo"]?.notified).toEqual(["held:scan_leak"]);
+  });
+
+  it("skips for a live session whose checkout root could not be resolved", async () => {
+    const h = await harness();
+    h.unresolved = ["/repo/packages/app"];
+    await h.tick();
+    expect(h.calls).toEqual([]);
+    expect(h.events).toEqual(["project.checkout_sync.skipped"]);
+
+    const other = await harness();
+    other.unresolved = ["/repo-other/app"];
+    await other.tick();
+    expect(count(other, "probe")).toBe(1);
   });
 
   it("syncs a shared path once", async () => {

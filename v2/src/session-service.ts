@@ -6221,8 +6221,9 @@ export class SessionService {
 
   // Roots live sessions work in. An in-place session may sit in a repo
   // subdirectory, so it counts under its git worktree root, not its cwd.
-  private async listLiveCheckoutRoots(): Promise<string[]> {
+  private async listLiveCheckoutRoots(): Promise<{ roots: string[]; unresolved: string[] }> {
     const roots: string[] = [];
+    const unresolved: string[] = [];
     for (const session of listSessions(this.config.dataDir)) {
       if (isTerminalSessionStatus(session.status) || !session.worktreePath) continue;
       try {
@@ -6232,11 +6233,12 @@ export class SessionService {
             : await readGitWorkspaceRoot(session.worktreePath),
         );
       } catch {
+        // Root unknown: fail closed, live for every root containing this cwd.
         const fallback = tryRealpath(session.worktreePath);
-        if (existsSync(fallback)) roots.push(fallback);
+        if (existsSync(fallback)) unresolved.push(fallback);
       }
     }
-    return roots;
+    return { roots, unresolved };
   }
 
   // One notice per forum chat (chatId < 0) of the owner project's Telegram

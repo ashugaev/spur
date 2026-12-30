@@ -6978,7 +6978,10 @@ describe("SessionService", () => {
         expect(deps?.projects).toEqual([
           { id: "api", path: expect.any(String), defaultBranch: "main", intervalMinutes: 30 },
         ]);
-        expect(await deps?.listLiveWorktreePaths()).toEqual([realpathSync(live)]);
+        expect(await deps?.listLiveWorktreePaths()).toEqual({
+          roots: [realpathSync(live)],
+          unresolved: [],
+        });
         await deps?.notify("api", "notice text");
         expect(sendTelegramReplyMock).toHaveBeenCalledTimes(1);
         expect(sendTelegramReplyMock.mock.calls[0]?.[1]).toEqual({ chatId: -1001 });
@@ -7023,7 +7026,16 @@ describe("SessionService", () => {
         listSessionsMock.mockReturnValue([runningSession({ worktree: false, worktreePath: sub })]);
         await service.runCheckoutSyncTick();
         const deps = vi.mocked(runCheckoutSyncTick).mock.calls[0]?.[0];
-        expect(await deps?.listLiveWorktreePaths()).toEqual([realpathSync(root)]);
+        expect(await deps?.listLiveWorktreePaths()).toEqual({
+          roots: [realpathSync(root)],
+          unresolved: [],
+        });
+
+        readGitWorkspaceRootMock.mockRejectedValue(new Error("git timed out"));
+        expect(await deps?.listLiveWorktreePaths()).toEqual({
+          roots: [],
+          unresolved: [realpathSync(sub)],
+        });
       } finally {
         service.dispose();
       }

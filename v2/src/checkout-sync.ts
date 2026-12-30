@@ -47,12 +47,26 @@ export interface CheckoutSyncProject {
   intervalMinutes: number;
 }
 
+// `roots` are resolved checkout roots; `unresolved` are cwds of live in-place
+// sessions whose root lookup failed (fail closed: live for any root containing them).
+export interface LiveCheckouts {
+  roots: string[];
+  unresolved: string[];
+}
+
+function usesRoot(live: LiveCheckouts, root: string): boolean {
+  return (
+    live.roots.includes(root) ||
+    live.unresolved.some((cwd) => cwd === root || cwd.startsWith(`${root}/`))
+  );
+}
+
 export interface RunCheckoutSyncTickDeps {
   now: () => number;
   projects: CheckoutSyncProject[];
   statePath: string;
   realpath: (path: string) => string;
-  listLiveWorktreePaths: () => Promise<string[]>;
+  listLiveWorktreePaths: () => Promise<LiveCheckouts>;
   // Serializes a whole per-root sync section with in-place spawn admission.
   // Lock order everywhere: this fence, then the workspace git lock.
   withMutationFence: <T>(root: string, run: () => Promise<T>) => Promise<T>;
@@ -254,7 +268,7 @@ export async function runCheckoutSyncTick(deps: RunCheckoutSyncTickDeps): Promis
     let sync: CheckoutSync | undefined;
     try {
       await deps.withMutationFence(key, async () => {
-        if ((await deps.listLiveWorktreePaths()).includes(key)) {
+        if (usesRoot(await deps.listLiveWorktreePaths(), key)) {
           deps.log("project.checkout_sync.skipped", {
             level: "info",
             projectId: owner.id,
@@ -357,7 +371,7 @@ class CheckoutSync {
 
   // Fresh read at the write boundary: a session may have started since the tick began.
   private async isLive(): Promise<boolean> {
-    return (await this.deps.listLiveWorktreePaths()).includes(this.key);
+    return usesRoot(await this.deps.listLiveWorktreePaths(), this.key);
   }
 
   private async mutationSkipped(reason: CheckoutSkipReason | "live_session"): Promise<void> {

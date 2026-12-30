@@ -355,6 +355,30 @@ describe("checkout sync git", () => {
     expect(readFileSync(join(unborn, "wip.txt"), "utf8")).toBe("wip\n");
   });
 
+  it("never unlinks a tracked file aliased by a captured spelling", async () => {
+    const repos = await setupRepos();
+    const { work } = repos;
+    git(work, "config", "core.ignorecase", "true");
+    writeFileSync(join(work, "Foo.txt"), "captured\n");
+    advanceOrigin(repos, "foo.txt", "tracked\n");
+    const state = await probeRescue(sync, work);
+    const { tree, commit } = await rescueCommit(sync, work, state);
+    expect(await sync.push(work, commit, `rescue/p/${STAMP}`)).toEqual({ ok: true });
+    expect((await sync.reset(work, "main", state, tree, notLive)).kind).toBe("done");
+    expect(readFileSync(join(work, "foo.txt"), "utf8")).toBe("tracked\n");
+    expect(existsSync(join(work, "Foo.txt"))).toBe(true);
+  });
+
+  it("bounds the scanner availability probe", async () => {
+    const dir = await createTempDir("spur-checkout-sync-probe-");
+    const hung = fakeScanner(dir, "sleep 5");
+    const started = Date.now();
+    expect(
+      await createCheckoutSyncGit({ scanner: hung, probeTimeoutMs: 200 }).scannerAvailable(),
+    ).toBe(false);
+    expect(Date.now() - started).toBeLessThan(3000);
+  });
+
   it("leaves untracked embedded repositories out of the sync", async () => {
     const repos = await setupRepos();
     const { work } = repos;
