@@ -176,6 +176,12 @@ export interface TaskTransaction {
   runSessionIds(projectId: string, agentId: string): string[];
   /** Fills a NULL session id; false when the run is absent or already bound. */
   setRunSession(projectId: string, runId: string, sessionId: string): boolean;
+  /** Replaces the snapshot of a run no spawn accepted; false when absent or already bound. */
+  refreshRun(
+    projectId: string,
+    runId: string,
+    snapshot: Pick<TaskRun, "agentRevision" | "fromStatus" | "onDoneTo">,
+  ): boolean;
 }
 
 type BlobColumn = Uint8Array;
@@ -928,6 +934,17 @@ function buildTransaction(db: DatabaseSync, isDone: () => boolean): TaskTransact
             "UPDATE task_runs SET session_id = ? WHERE project_id = ? AND run_id = ? AND session_id IS NULL",
           )
           .run(sessionId, projectId, runId).changes === 1
+      );
+    },
+    refreshRun(projectId, runId, { agentRevision, fromStatus, onDoneTo }) {
+      live();
+      return (
+        db
+          .prepare(
+            `UPDATE task_runs SET agent_revision = ?, from_status = ?, on_done_to = ?
+             WHERE project_id = ? AND run_id = ? AND session_id IS NULL`,
+          )
+          .run(agentRevision, fromStatus, onDoneTo, projectId, runId).changes === 1
       );
     },
   };

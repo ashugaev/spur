@@ -347,7 +347,7 @@ it("AC4 runs spawn with the definition's runtime, model, mode, write restriction
 
 it("AC4 rejects unknown task, agent, project and malformed bodies; spawn errors propagate with no slot held", async () => {
   const { agents, tasks, hooks, spawned } = await setup();
-  await expectError(agents.run("api", "1", { agent: "dev" }), 404, { code: "agent_not_found" });
+  await expectError(agents.run("api", "1", { agent: "dev" }), 404, { code: "task_not_found" });
   const task = await taskIn(tasks, "in_progress");
   await expectError(agents.run("api", task.id, { agent: "dev" }), 404, {
     code: "agent_not_found",
@@ -570,6 +570,75 @@ it("AC6 a key whose run session is archived conflicts and starts nothing", async
     code: "run_key_conflict",
     runId: first.run.runId,
     error: `idempotencyKey already started run ${first.run.runId}; its session api-s1 is archived or deleted, use a new key`,
+  });
+  expect(spawned).toHaveLength(1);
+});
+
+it("AC6 a key whose unbound run session was archived conflicts and binds instead of respawning", async () => {
+  const { agents, tasks, dataDir, spawned, hooks, holdLock, tx } = await setup();
+  await agents.put("api", "dev", definition);
+  const task = await taskIn(tasks, "in_progress");
+  let release = () => {};
+  hooks.beforeReturn = () => {
+    release = holdLock();
+  };
+  const first = await agents.run("api", task.id, { agent: "dev", idempotencyKey: "k" });
+  release();
+  delete hooks.beforeReturn;
+  expect(first.run.sessionId).toBeNull();
+  archive(dataDir, "api-s1");
+  await expectError(agents.run("api", task.id, { agent: "dev", idempotencyKey: "k" }), 409, {
+    code: "run_key_conflict",
+    runId: first.run.runId,
+  });
+  expect(spawned).toHaveLength(1);
+  expect(tx((t) => t.getRun("api", first.run.runId))?.sessionId).toBe("api-s1");
+});
+
+it("AC6 a retry after a rejected spawn snapshots and spawns from the same current values", async () => {
+  const { agents, tasks, hooks, spawned, tx } = await setup();
+  await agents.put("api", "dev", definition);
+  const task = await taskIn(tasks, "in_progress");
+  hooks.fail = new Error("spawn refused");
+  await expect(agents.run("api", task.id, { agent: "dev", idempotencyKey: "k" })).rejects.toThrow(
+    "spawn refused",
+  );
+  delete hooks.fail;
+  await tasks.changeStatus("api", task.id, { expectedRevision: 2, status: "todo" });
+  await agents.put("api", "dev", {
+    ...definition,
+    expectedRevision: 1,
+    runtime: "claude",
+    onDone: [{ from: "todo", to: "done" }],
+  });
+  const retried = await agents.run("api", task.id, { agent: "dev", idempotencyKey: "k" });
+  expect(retried.run).toMatchObject({
+    agentRevision: 2,
+    fromStatus: "todo",
+    onDoneTo: "done",
+    sessionId: "api-s1",
+  });
+  expect(spawned[1]).toMatchObject({ agent: "claude", prompt: expect.stringContaining("[todo]") });
+  expect(spawned[1]?.idempotencyKey).toBe(spawned[0]?.idempotencyKey);
+  expect(tx((t) => t.getRun("api", retried.run.runId))).toMatchObject({
+    agentRevision: 2,
+    fromStatus: "todo",
+    onDoneTo: "done",
+  });
+});
+
+it("AC6 a keyed replay of a live run survives deletion of its definition", async () => {
+  const { agents, tasks, spawned } = await setup();
+  await agents.put("api", "dev", definition);
+  const task = await taskIn(tasks, "in_progress");
+  const first = await agents.run("api", task.id, { agent: "dev", idempotencyKey: "k" });
+  await agents.delete("api", "dev", new URLSearchParams("expectedRevision=1"));
+  expect(await agents.run("api", task.id, { agent: "dev", idempotencyKey: "k" })).toEqual({
+    ...first,
+    replayed: true,
+  });
+  await expectError(agents.run("api", task.id, { agent: "dev" }), 404, {
+    code: "agent_not_found",
   });
   expect(spawned).toHaveLength(1);
 });

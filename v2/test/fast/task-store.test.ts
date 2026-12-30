@@ -609,9 +609,14 @@ it("stores runs with a unique request key per project and binds the root session
     tx.insertRun({ ...run, runId: "33333333-3333-4333-8333-333333333333", requestKey: null });
     tx.insertRun({ ...run, runId: "44444444-4444-4444-8444-444444444444", requestKey: null });
     expect(tx.runSessionIds("A", "dev")).toEqual([]);
+    const snapshot = { agentRevision: 3, fromStatus: "todo", onDoneTo: null };
+    expect(tx.refreshRun("A", run.runId, snapshot)).toBe(true);
+    expect(tx.getRun("A", run.runId)).toEqual({ ...run, ...snapshot });
+    expect(tx.refreshRun("A", "missing", snapshot)).toBe(false);
     expect(tx.setRunSession("A", run.runId, "A-root")).toBe(true);
+    expect(tx.refreshRun("A", run.runId, { ...snapshot, fromStatus: "done" })).toBe(false);
     expect(tx.setRunSession("A", run.runId, "A-other")).toBe(false);
-    expect(tx.getRunBySession("A", "A-root")).toEqual({ ...run, sessionId: "A-root" });
+    expect(tx.getRunBySession("A", "A-root")).toEqual({ ...run, ...snapshot, sessionId: "A-root" });
     expect(tx.getRunBySession("B", "A-root")).toBeNull();
     expect(tx.runSessionIds("A", "dev")).toEqual(["A-root"]);
     expect(tx.runSessionIds("A", "other")).toEqual([]);

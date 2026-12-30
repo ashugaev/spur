@@ -430,8 +430,6 @@ export class TaskAgentService {
     assertTaskProject(this.deps, project);
     const request = parseBody(runSchema, body, "invalid_agent");
     const agentId = request.agent;
-    const known = await this.transact(false, false, (tx) => tx.getAgent(project, agentId) !== null);
-    if (!known) throw agentNotFound(project, agentId);
     const key = `${project}\0${agentId}`;
     const entry = this.gates.get(key) ?? { gate: createConcurrencyGate(1), users: 0 };
     this.gates.set(key, entry);
@@ -461,51 +459,36 @@ export class TaskAgentService {
     const loaded = await this.transact(false, null, (tx) => {
       const task = tx.get(project, taskId);
       if (!task) return null;
-      const agent = tx.getAgent(project, agentId);
-      if (!agent) throw agentNotFound(project, agentId);
       const existing = requestKey === null ? null : tx.getRunByRequestKey(project, requestKey);
       if (existing) this.assertSameRun(existing, taskId, agentId);
-      return { task, agent, existing, runSessions: new Set(tx.runSessionIds(project, agentId)) };
+      return {
+        agent: tx.getAgent(project, agentId),
+        existing,
+        runSessions: new Set(tx.runSessionIds(project, agentId)),
+      };
     });
     if (!loaded) throw taskNotFoundError(project, taskId);
-    const { agent, existing } = loaded;
-
-    if (existing) {
-      const born = this.deps.findSpawn(project, runIdempotencyKey(agentId, existing.runId));
-      if (born) {
-        const persisted =
-          existing.sessionId !== null || (await this.bindRunSession(project, existing, born.id));
-        return {
-          run: runView({ ...existing, sessionId: persisted ? born.id : null }),
-          session: await this.deps.getSession(born.id),
-          replayed: true,
-        };
-      }
-      if (existing.sessionId !== null) {
-        throw new TaskError({
-          code: "run_key_conflict",
-          runId: existing.runId,
-          error: `idempotencyKey already started run ${existing.runId}; its session ${existing.sessionId} is archived or deleted, use a new key`,
-        });
-      }
+    if (loaded.existing) {
+      const replayed = await this.replay(dataDir, project, loaded.existing);
+      if (replayed) return replayed;
     }
+    const current = loaded.agent;
+    if (!current) throw agentNotFound(project, agentId);
 
     const sessions = liveCopies(dataDir, project, agentId, loaded.runSessions);
-    if (sessions.length >= agent.maxCopies) {
+    if (sessions.length >= current.maxCopies) {
       throw new TaskError({
         code: "copy_limit_reached",
         agent: agentId,
-        limit: agent.maxCopies,
+        limit: current.maxCopies,
         sessions,
-        error: `Agent ${agentId} has ${sessions.length} of ${agent.maxCopies} live copies`,
+        error: `Agent ${agentId} has ${sessions.length} of ${current.maxCopies} live copies`,
       });
     }
 
-    const { run, task } = existing
-      ? { run: existing, task: loaded.task }
-      : await this.transact(true, undefined, (tx) =>
-          this.insertRun(tx, project, taskId, agent, requestKey),
-        );
+    const { run, task, agent } = await this.transact(true, undefined, (tx) =>
+      this.prepareRun(tx, project, taskId, agentId, requestKey),
+    );
     const prompt = renderSpawnPrompt(agent.prompt, {
       project,
       taskId,
@@ -538,33 +521,80 @@ export class TaskAgentService {
     };
   }
 
-  private insertRun(
+  /**
+   * A keyed run whose spawn was accepted: its live session replays; an archived or deleted one
+   * conflicts. Undefined when no spawn was ever accepted, so the run may start again.
+   */
+  private async replay(
+    dataDir: string,
+    project: string,
+    existing: TaskRun,
+  ): Promise<TaskRunResult | undefined> {
+    const key = runIdempotencyKey(existing.agentId, existing.runId);
+    const born = this.deps.findSpawn(project, key);
+    if (born) {
+      const persisted =
+        existing.sessionId !== null || (await this.bindRunSession(project, existing, born.id));
+      return {
+        run: runView({ ...existing, sessionId: persisted ? born.id : null }),
+        session: await this.deps.getSession(born.id),
+        replayed: true,
+      };
+    }
+    const gone =
+      existing.sessionId ??
+      listArchivedSessions(dataDir, () => true, new Set([project])).find(
+        (session) => session.triggerBirthKey === `api:${key}`,
+      )?.id;
+    if (gone === undefined) return undefined;
+    if (existing.sessionId === null) await this.bindRunSession(project, existing, gone);
+    throw new TaskError({
+      code: "run_key_conflict",
+      runId: existing.runId,
+      error: `idempotencyKey already started run ${existing.runId}; its session ${gone} is archived or deleted, use a new key`,
+    });
+  }
+
+  /**
+   * Inserts the run, or refreshes the snapshot of a keyed run no spawn accepted, from the task and
+   * definition read in this transaction; the caller spawns from the same values.
+   */
+  private prepareRun(
     tx: TaskTransaction,
     project: string,
     taskId: string,
-    agent: StoredAgentDefinition,
+    agentId: string,
     requestKey: string | null,
-  ): { run: TaskRun; task: Task } {
+  ): { run: TaskRun; task: Task; agent: StoredAgentDefinition } {
     const task = tx.get(project, taskId);
     if (!task) throw taskNotFoundError(project, taskId);
-    if (requestKey !== null) {
-      const raced = tx.getRunByRequestKey(project, requestKey);
-      if (raced) this.assertSameRun(raced, taskId, agent.id);
+    const agent = tx.getAgent(project, agentId);
+    if (!agent) throw agentNotFound(project, agentId);
+    const snapshot = {
+      agentRevision: agent.revision,
+      fromStatus: task.status,
+      onDoneTo: agent.onDone.find((rule) => rule.from === task.status)?.to ?? null,
+    };
+    const existing = requestKey === null ? null : tx.getRunByRequestKey(project, requestKey);
+    if (existing) {
+      this.assertSameRun(existing, taskId, agentId);
+      if (!tx.refreshRun(project, existing.runId, snapshot)) {
+        throw new Error(`Run ${existing.runId} was accepted while preparing a retry`);
+      }
+      return { run: { ...existing, ...snapshot }, task, agent };
     }
     const run: TaskRun = {
       projectId: project,
       runId: randomUUID(),
       taskId,
-      agentId: agent.id,
-      agentRevision: agent.revision,
-      fromStatus: task.status,
-      onDoneTo: agent.onDone.find((rule) => rule.from === task.status)?.to ?? null,
+      agentId,
+      ...snapshot,
       requestKey,
       sessionId: null,
       createdAt: new Date().toISOString(),
     };
     tx.insertRun(run);
-    return { run, task };
+    return { run, task, agent };
   }
 
   /** Records the root session; a failed write leaves it to the birth-key fallback. */
