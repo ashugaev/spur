@@ -1521,6 +1521,63 @@ describe("SessionService requests", () => {
       expect(waitEvents("wait_wake_sent")).toHaveLength(1);
     });
 
+    it("activates a live-pane parked holder although readiness rewrites its record", async () => {
+      const sessions = createSessionStore(
+        runningSession({ status: "stopped", stopReason: "manual_pause" }),
+        runningSession({ id: "api-9" }),
+      );
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      await holdFor(service, sessionWait("api-9"));
+      sessions.set("api-9", runningSession({ id: "api-9", status: "completed" }));
+      vi.spyOn(internals(service), "ensureReadyForQueuedSend").mockImplementation(async () => {
+        const holder = sessions.get("api-1");
+        if (holder) sessions.set("api-1", { ...holder, updatedAt: "2026-03-18T10:09:00.000Z" });
+      });
+      await sweep(service);
+      expect(queued(sessions)).toHaveLength(1);
+      expect(sessions.get("api-1")?.status).toBe("running");
+      expect(waitEvents("wait_wake_sent")).toHaveLength(1);
+      await sweep(service, 11 * 60_000);
+      expect(queued(sessions)).toHaveLength(1);
+    });
+
+    it("sends nothing when the user stops the parked holder during readiness", async () => {
+      const sessions = createSessionStore(
+        runningSession({ status: "stopped", stopReason: "manual_pause" }),
+        runningSession({ id: "api-9" }),
+      );
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      await holdFor(service, sessionWait("api-9"));
+      sessions.set("api-9", runningSession({ id: "api-9", status: "completed" }));
+      vi.spyOn(internals(service), "ensureReadyForQueuedSend").mockImplementation(async () => {
+        const holder = sessions.get("api-1");
+        if (holder) sessions.set("api-1", { ...holder, status: "killed" });
+      });
+      await sweep(service);
+      expect(queued(sessions)).toHaveLength(0);
+      expect(sessions.get("api-1")?.status).toBe("killed");
+      expect(waitEvents("wait_wake_sent")).toHaveLength(0);
+    });
+
+    it("reads no archive while a handed-off source has a live successor", async () => {
+      const sessions = createSessionStore(runningSession(), runningSession({ id: "api-9" }));
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      await holdFor(service, sessionWait("api-9"));
+      sessions.set(
+        "api-9",
+        runningSession({ id: "api-9", status: "stopped", stopReason: "manual_pause" }),
+      );
+      sessions.set("api-10", runningSession({ id: "api-10", handoffSourceId: "api-9" }));
+      listArchivedSessionsMock.mockClear();
+      await sweep(service);
+      await sweep(service);
+      expect(listArchivedSessionsMock).not.toHaveBeenCalled();
+      expect(queued(sessions)).toHaveLength(0);
+    });
+
     it("does not resolve a session wait through an archived intermediate", async () => {
       const sessions = createSessionStore(runningSession(), runningSession({ id: "api-9" }));
       const service = await createService();
@@ -1538,6 +1595,13 @@ describe("SessionService requests", () => {
       await sweep(service);
       expect(queued(sessions)).toHaveLength(0);
       expect(waitEvents("wait_wake_sent")).toHaveLength(0);
+      // One project's archive, read once per sweep.
+      expect(listArchivedSessionsMock).toHaveBeenCalledTimes(1);
+      expect(listArchivedSessionsMock).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.any(Function),
+        new Set(["api"]),
+      );
       sessions.set(
         "api-11",
         runningSession({ id: "api-11", handoffSourceId: "api-10", status: "completed" }),

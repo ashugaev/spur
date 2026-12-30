@@ -7301,25 +7301,40 @@ export class SessionService {
 
   private sessionWaitLookup(records: readonly SessionRecord[]): SessionWaitLookup {
     const live = new Map(records.map((record) => [record.id, record]));
-    // GC may archive an ended intermediate of a handoff chain; its successors stay live. Indexed
-    // lazily, once per lookup, and only for a link that has itself ended.
-    let archivedBySource: Map<string, SessionRecord[]> | undefined;
+    // GC may archive an ended intermediate of a handoff chain; its successors stay live. The
+    // archive is read only for a link that has ended and has no live non-killed successor, one
+    // project at a time (a handoff stays in its project), once per lookup.
+    const archivedByProject = new Map<string, Map<string, SessionRecord[]>>();
+    const archivedProjectOf = new Map<string, string>();
     const archivedSuccessors = (id: string): SessionRecord[] => {
-      if (!archivedBySource) {
-        archivedBySource = new Map();
-        for (const record of listArchivedSessions(this.config.dataDir, () => true)) {
+      const project =
+        live.get(id)?.project ??
+        archivedProjectOf.get(id) ??
+        readArchivedSession(this.config.dataDir, id)?.project;
+      if (project === undefined) return [];
+      let bySource = archivedByProject.get(project);
+      if (!bySource) {
+        bySource = new Map();
+        archivedByProject.set(project, bySource);
+        for (const record of listArchivedSessions(
+          this.config.dataDir,
+          () => true,
+          new Set([project]),
+        )) {
+          archivedProjectOf.set(record.id, project);
           if (!record.handoffSourceId) continue;
-          const group = archivedBySource.get(record.handoffSourceId) ?? [];
+          const group = bySource.get(record.handoffSourceId) ?? [];
           group.push(record);
-          archivedBySource.set(record.handoffSourceId, group);
+          bySource.set(record.handoffSourceId, group);
         }
       }
-      return archivedBySource.get(id) ?? [];
+      return bySource.get(id) ?? [];
     };
     return {
       live: (id) => live.get(id),
       successors: (id) => {
         const successors = records.filter((record) => record.handoffSourceId === id);
+        if (successors.some((record) => record.status !== "killed")) return successors;
         const status = live.get(id)?.status;
         const ended =
           status === undefined ||
@@ -7743,7 +7758,7 @@ export class SessionService {
     plan: TodoHoldWakePlan,
     entry: TodoHoldWakeState | undefined,
     // Parked holder only: the stamp taken before its readiness check. A parked record whose pane
-    // was live is not changed by that check; it matches the stamp and activates here, as send() does.
+    // was live keeps its status, stop reason and session there; it activates here, as send() does.
     activation?: SessionLifecycleStamp,
   ): Promise<"sent" | "stale" | "cold_input" | "needs_input"> {
     const message = todoHoldWakeMessage(plan);
@@ -7757,7 +7772,14 @@ export class SessionService {
       if (!claimed) return "stale" as const;
       let current = claimed;
       if (claimed.status !== "running") {
-        if (!activation || !this.lifecycleStampMatches(claimed, activation))
+        // Not updatedAt: readiness may write the record (agent session id capture) without
+        // changing what a user stop or kill changes.
+        if (
+          !activation ||
+          claimed.status !== activation.status ||
+          claimed.stopReason !== activation.stopReason ||
+          claimed.tmuxSession !== activation.tmuxSession
+        )
           return "stale" as const;
         current = { ...claimed, status: "running" };
       }
