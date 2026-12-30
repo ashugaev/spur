@@ -12486,6 +12486,10 @@ describe("SessionService", () => {
         });
         expect(buildAgentLaunchPlanMock.mock.calls[0]?.[2]).not.toHaveProperty("reasoningEffort");
         expect(sessions.get("api-1")?.reasoningEffort).toBe(requestedEffort);
+        expect(sessions.get("api-1")?.claudeEffort).toEqual({
+          state: "native_default",
+          effort: requestedEffort ?? "high",
+        });
         expect(probe).toHaveBeenCalledWith({ dataDir: config.dataDir, waitForProbe: false });
         expect(logSpurEventMock).toHaveBeenCalledWith(
           config.dataDir,
@@ -12494,6 +12498,38 @@ describe("SessionService", () => {
       } finally {
         probe.mockRestore();
       }
+    },
+  );
+
+  it.each(["restore", "relaunch"] as const)(
+    "keeps native-default Claude effort on %s of the same session",
+    async (operation) => {
+      const record = runningSession({
+        agent: "claude",
+        agentSessionId: "session-uuid",
+        model: "opus",
+        reasoningEffort: "ultra",
+        claudeEffort: { state: "native_default", effort: "ultra" },
+        status: "stopped",
+        stopReason: "stale_timeout",
+      });
+      const sessions = createSessionStore(record);
+      resolveAgentReasoningEffortMock.mockRejectedValue(new Error("Claude effort unsupported"));
+      mockClaudeJsonlState("waiting");
+      mockExitedThenRestoredProcess();
+      const service = await createDisposedSessionService();
+      const result =
+        operation === "restore"
+          ? await service.restore(record.id)
+          : await service.send(record.id, { message: "continue", queue: false });
+      expect(result.status).toBe("running");
+      expect(result).not.toHaveProperty("claudeEffort");
+      expect(sessions.get(record.id)?.claudeEffort).toEqual(record.claudeEffort);
+      expect(resolveAgentReasoningEffortMock).not.toHaveBeenCalled();
+      expect(createTmuxSessionMock).toHaveBeenCalledTimes(1);
+      const plan = operation === "restore" ? buildAgentRestorePlanMock : buildAgentLaunchPlanMock;
+      expect(plan.mock.calls[0]?.at(-1)).toHaveProperty("model", "opus");
+      expect(plan.mock.calls[0]?.at(-1)).not.toHaveProperty("reasoningEffort");
     },
   );
 
@@ -34929,6 +34965,114 @@ describe("SessionService", () => {
         swapFreeBytes: 0,
       });
     }
+
+    it.each([
+      ["supported", undefined, ["high"]],
+      ["unsupported", "high", ["low"]],
+      ["unavailable", undefined, undefined],
+    ] as const)(
+      "validates the accepted Claude effort after restart when %s",
+      async (condition, requestedEffort, supportedLevels) => {
+        const config: ReturnType<typeof durableConfig> & {
+          projects: { api: { reasoningEffort?: AppConfig["projects"][string]["reasoningEffort"] } };
+        } = durableConfig();
+        const project = config.projects.api;
+        project.reasoningEffort = { claude: "high" };
+        setRecoveryMemory(7_000_000_000);
+        mockClaudeJsonlState("waiting");
+        const metadata = await vi.importActual<typeof metadataModule>("../../src/metadata.js");
+        readSessionMock.mockImplementation(metadata.readSession);
+        writeSessionMock.mockImplementation(metadata.writeSession);
+        listSessionsMock.mockImplementation(metadata.listSessions);
+        const claude = await import("../../src/agents/claude.js");
+        const probe = vi
+          .spyOn(claude, "discoverClaudeModelCapabilities")
+          .mockResolvedValue(undefined);
+        const models = await vi.importActual<typeof agentModelsModule>(
+          "../../src/agents/models.js",
+        );
+        resolveAgentReasoningEffortMock.mockImplementation(models.resolveAgentReasoningEffort);
+        const first = await createDisposedSessionService();
+        const warning = "session.launch.reasoning_effort_skipped";
+        try {
+          const accepted = await first.spawnInBackground({
+            project: "api",
+            agent: "claude",
+            prompt: "deferred effort",
+            ...(requestedEffort ? { reasoningEffort: requestedEffort } : {}),
+          });
+          expect(accepted).not.toHaveProperty("claudeEffort");
+          expect(metadata.readSession(TEST_DATA_DIR, accepted.id)).toMatchObject({
+            model: claude.DEFAULT_CLAUDE_MODEL,
+            claudeEffort: { state: "deferred", effort: "high" },
+            spawnIntent: {
+              phase: "queued",
+              launchSelection: { model: claude.DEFAULT_CLAUDE_MODEL },
+            },
+          });
+          expect(createTmuxSessionMock).not.toHaveBeenCalled();
+          expect(logSpurEventMock.mock.calls.map(([, entry]) => entry.event)).not.toContain(
+            warning,
+          );
+          first.dispose();
+          await first.settleBackgroundSpawns();
+
+          project.reasoningEffort = { claude: "low" };
+          if (supportedLevels) {
+            probe.mockResolvedValue({
+              fresh: true,
+              expiresAt: Date.now() + 60_000,
+              models: [
+                {
+                  value: claude.DEFAULT_CLAUDE_MODEL,
+                  displayName: "Fixture",
+                  supportsEffort: true,
+                  supportedEffortLevels: [...supportedLevels],
+                },
+              ],
+            });
+          }
+          const restored = await createDisposedSessionService();
+          try {
+            setRecoveryMemory(20_000_000_000);
+            await (restored as unknown as DurableService).runMemoryShedTick();
+            await restored.settleBackgroundSpawns();
+            const record = metadata.readSession(TEST_DATA_DIR, accepted.id);
+            expect(record?.status).toBe("running");
+            expect(record?.spawnIntent).toBeUndefined();
+            expect(record?.reasoningEffort).toBe(requestedEffort);
+            expect(record?.claudeEffort).toEqual({
+              state: condition === "supported" ? "applied" : "native_default",
+              effort: "high",
+            });
+            const plan = buildAgentLaunchPlanMock.mock.calls.at(-1)?.[2];
+            expect(plan).toHaveProperty("model", claude.DEFAULT_CLAUDE_MODEL);
+            const warnings = logSpurEventMock.mock.calls
+              .map(([, entry]) => entry)
+              .filter((entry) => entry.event === warning);
+            if (condition === "supported") {
+              expect(plan).toHaveProperty("reasoningEffort", "high");
+              expect(warnings).toEqual([]);
+            } else {
+              expect(plan).not.toHaveProperty("reasoningEffort");
+              expect(warnings).toEqual([
+                expect.objectContaining({
+                  sessionId: accepted.id,
+                  details: expect.objectContaining({ reason: condition, reasoningEffort: "high" }),
+                }),
+              ]);
+            }
+          } finally {
+            restored.dispose();
+            await restored.settleBackgroundSpawns();
+          }
+        } finally {
+          first.dispose();
+          await first.settleBackgroundSpawns();
+          probe.mockRestore();
+        }
+      },
+    );
 
     it("spawnShepherd skips a pending Telegram launch before its reply target is saved", async () => {
       const config = durableConfig();

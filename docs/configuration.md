@@ -201,7 +201,7 @@ A session bound to a PR GitHub reports as nonexistent stops signal polling after
 
 ## Events
 
-`session.launch.reasoning_effort_skipped` (warn): Claude uses default effort when discovery is unavailable and the cache has no matching model (`v2/src/session-service.ts`).
+`session.launch.reasoning_effort_skipped` (warn): Claude uses default effort when a deferred effort is unverified or unsupported at launch (`v2/src/session-service.ts`).
 
 Cursor input correlation: [send, queue](commands.md#send-queue); retained baseline: [Session routes](daemon-api.md#session-routes).
 

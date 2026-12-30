@@ -520,8 +520,13 @@ export async function resolveAgentReasoningEffort(
   agent: AgentName,
   model: string | undefined,
   reasoningEffort: ProviderReasoningEffort,
-  opts?: AgentModelOptions,
-): Promise<{ model?: string; reasoningEffort?: ProviderReasoningEffort; variantNames?: string[] }> {
+  opts?: AgentModelOptions & { allowDeferredClaudeEffortFallback?: true },
+): Promise<{
+  model?: string;
+  reasoningEffort?: ProviderReasoningEffort;
+  variantNames?: string[];
+  claudeEffortUnsupported?: true;
+}> {
   if (!isReasoningEffort(reasoningEffort)) {
     throw new AgentReasoningEffortError(`Invalid reasoningEffort "${String(reasoningEffort)}"`);
   }
@@ -540,10 +545,15 @@ export async function resolveAgentReasoningEffort(
         (candidate) => candidate.id === (model ?? DEFAULT_CLAUDE_MODEL),
       );
       if (selected?.reasoningEfforts === undefined) {
-        if (!capabilities?.fresh) return model !== undefined ? { model } : {};
+        if (!capabilities?.fresh || opts?.allowDeferredClaudeEffortFallback)
+          return model !== undefined ? { model } : {};
         throw new AgentReasoningEffortError("Claude model capabilities unavailable");
       }
-      if (!selected.reasoningEfforts.includes(reasoningEffort)) throw unsupported();
+      if (!selected.reasoningEfforts.includes(reasoningEffort)) {
+        if (opts?.allowDeferredClaudeEffortFallback)
+          return { ...(model !== undefined ? { model } : {}), claudeEffortUnsupported: true };
+        throw unsupported();
+      }
       return { ...(model ? { model } : {}), reasoningEffort };
     }
     case "codex": {

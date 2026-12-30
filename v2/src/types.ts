@@ -1489,6 +1489,11 @@ export interface SessionRecord {
   agent: AgentName;
   model?: string;
   reasoningEffort?: ProviderReasoningEffort;
+  /** Effective effort held for deferred validation, or the resulting launch outcome. */
+  claudeEffort?: {
+    state: "deferred" | "applied" | "native_default";
+    effort: ProviderReasoningEffort;
+  };
   mode?: string;
   planMode?: boolean;
   restrictWrites?: boolean;
@@ -1750,6 +1755,7 @@ export interface SessionView extends Omit<
   | "finalQuestionAnswers"
   | "prAlertTransfer"
   | "agentLaunchId"
+  | "claudeEffort"
   | "claudeStatusOwner"
   | "taskStatusRevision"
   | "taskStatus"
@@ -1843,6 +1849,7 @@ export type DashboardOmittedField =
   | "allowedTriggers"
   | "agentSessionId"
   | "agentLaunchId"
+  | "claudeEffort"
   | "claudeStatusOwner"
   | "taskStatusRevision"
   | "taskStatus"
