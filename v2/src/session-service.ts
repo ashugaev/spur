@@ -27388,8 +27388,11 @@ export class SessionService {
       const projection = applyTodoMutation(this.config.dataDir, session, request, actor);
       if (request.action === "add" || request.action === "resume") {
         const latest = readSession(this.config.dataDir, sessionId) ?? session;
-        this.writeTaskStatusRecord(latest, clearTaskStatus(latest));
-        this.patchDashboardRequest(sessionId, undefined);
+        // Reopened work retires a declaration, never a pending question.
+        if (inputRetiresTaskStatus(latest, false)) {
+          this.writeTaskStatusRecord(latest, clearTaskStatus(latest));
+          this.patchDashboardRequest(sessionId, undefined);
+        }
       }
       return projection;
     });
