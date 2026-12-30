@@ -11433,6 +11433,108 @@ describe("SessionService", () => {
     },
   );
 
+  it.each(["spawn", "spawnInBackground"] as const)(
+    "restores the accepted Claude effort after budget holds %s",
+    async (spawnMethod) => {
+      const config = baseConfig();
+      const model = "accepted-model";
+      const project = {
+        ...config.projects.api,
+        preflight: { prompt: "Choose a branch" },
+        defaultModels: { claude: model },
+        reasoningEffort: { claude: "high" },
+      };
+      loadConfigMock.mockReturnValue({ ...config, projects: { api: project } });
+      const metadata = await vi.importActual<typeof metadataModule>("../../src/metadata.js");
+      readSessionMock.mockImplementation(metadata.readSession);
+      writeSessionMock.mockImplementation(metadata.writeSession);
+      listSessionsMock.mockImplementation(metadata.listSessions);
+      runSpawnPreflightMock.mockResolvedValueOnce({
+        branch: "feature/preview",
+        usage: { inputTokens: 45, outputTokens: 5, totalTokens: 50 },
+      });
+      const previewService = await createDisposedSessionService();
+      const preview = await previewService.preflight({ project: "api", prompt: "hello" });
+      previewService.dispose();
+      const claude = await import("../../src/agents/claude.js");
+      const probe = vi
+        .spyOn(claude, "discoverClaudeModelCapabilities")
+        .mockResolvedValue(undefined);
+      const models = await vi.importActual<typeof agentModelsModule>("../../src/agents/models.js");
+      resolveAgentReasoningEffortMock.mockImplementation(models.resolveAgentReasoningEffort);
+      const budgetedProject = { ...project, tokenBudget: 50 };
+      loadConfigMock.mockReturnValue({ ...config, projects: { api: budgetedProject } });
+      const budgeted = await createDisposedSessionService();
+      try {
+        const accepted = await budgeted[spawnMethod]({
+          project: "api",
+          agent: "claude",
+          prompt: "hello",
+          branch: "feature/preview",
+          preflightBatchId: preview.preflightBatchId,
+        });
+        await budgeted.settleBackgroundSpawns();
+        const held = metadata.readSession(TEST_DATA_DIR, accepted.id);
+        expect(held).toMatchObject({
+          status: "budget_limited",
+          model,
+          claudeEffort: { state: "deferred", effort: "high" },
+        });
+        expect(held?.spawnIntent).toBeUndefined();
+        expect(held?.reasoningEffort).toBeUndefined();
+        expect(createTmuxSessionMock).not.toHaveBeenCalled();
+        budgeted.dispose();
+
+        loadConfigMock.mockReturnValue({
+          ...config,
+          projects: {
+            api: {
+              ...budgetedProject,
+              defaultModels: { claude: "haiku" },
+              reasoningEffort: { claude: "low" },
+            },
+          },
+        });
+        probe.mockResolvedValue({
+          fresh: true,
+          expiresAt: Date.now() + 60_000,
+          models: [
+            {
+              value: model,
+              displayName: "Fixture",
+              supportsEffort: true,
+              supportedEffortLevels: ["high"],
+            },
+          ],
+        });
+        mockClaudeJsonlState("waiting");
+        mockExitedThenRestoredProcess();
+        const restored = await createDisposedSessionService();
+        try {
+          const result = await restored.restore(accepted.id, { overrideTokenBudget: true });
+          expect(result.status).toBe("running");
+          expect(buildAgentRestorePlanMock.mock.calls[0]?.[3]).toMatchObject({
+            model,
+            reasoningEffort: "high",
+          });
+          expect(metadata.readSession(TEST_DATA_DIR, accepted.id)?.claudeEffort).toEqual({
+            state: "applied",
+            effort: "high",
+          });
+          expect(logSpurEventMock.mock.calls.map(([, entry]) => entry.event)).not.toContain(
+            "session.launch.reasoning_effort_skipped",
+          );
+        } finally {
+          restored.dispose();
+        }
+      } finally {
+        budgeted.dispose();
+        await budgeted.settleBackgroundSpawns();
+        probe.mockRestore();
+      }
+    },
+  );
+
   it("does not retry background spawn after sending the initial prompt", async () => {
     mockClaudeJsonlState("waiting");
     const sessions = createSessionStore();

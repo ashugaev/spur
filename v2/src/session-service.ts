@@ -8287,8 +8287,12 @@ export class SessionService {
     project: ProjectConfig,
   ): Promise<AgentLaunchEffortActivation> {
     const { model, reasoningEffort, claudeEffort } = session;
+    const selection = model !== undefined ? { model } : {};
+    if (claudeEffort?.state === "deferred") {
+      return this.activateLaunchEffort(selection, claudeEffort.effort);
+    }
     if (claudeEffort?.state === "native_default") {
-      return { selection: model !== undefined ? { model } : {} };
+      return { selection };
     }
     return this.activateLaunchEffort(
       await this.resolveSpawnRequestLaunchSelection(
@@ -19324,8 +19328,12 @@ export class SessionService {
             telegramInstructions,
             githubPostInstructions(project, sessionId),
           );
+      const deferredClaudeEffort = launchSelection.deferredClaudeEffort;
       const budgetLimited = this.holdBudgetLimitedLaunch({
         ...placeholder,
+        ...(deferredClaudeEffort !== undefined
+          ? { claudeEffort: { state: "deferred", effort: deferredClaudeEffort } }
+          : {}),
         worktreePath: workspacePath,
         status: "running",
         updatedAt: nowIso(),
