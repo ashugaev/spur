@@ -346,4 +346,40 @@ describe("published interface contracts", () => {
     expect(commands).toContain("knowledge set --file");
     expect(agentSkill).toBe(claudeSkill);
   });
+
+  it("documents task agent definitions, manual runs and their events", async () => {
+    const [commands, configuration, daemonApi, claudeSkill, agentSkill] = await Promise.all([
+      readRepoFile("docs/commands.md"),
+      readRepoFile("docs/configuration.md"),
+      readRepoFile("docs/daemon-api.md"),
+      readRepoFile(".claude/skills/spur/SKILL.md"),
+      readRepoFile(".agents/skills/spur/SKILL.md"),
+    ]);
+    for (const route of [
+      "GET /tasks/:project/agents",
+      "GET /tasks/:project/agents/:agentId",
+      "PUT /tasks/:project/agents/:agentId",
+      "DELETE /tasks/:project/agents/:agentId",
+      "POST /tasks/:project/:taskId/runs",
+    ])
+      expect(daemonApi).toContain(`\`${route}\``);
+    for (const code of [
+      "copy_limit_reached",
+      "run_key_conflict",
+      "statuses_referenced",
+      "agent_not_found",
+      "invalid_agent",
+    ])
+      expect(daemonApi).toContain(code);
+    for (const text of [
+      "spur task agents list",
+      "spur task run <taskId> --agent <id>",
+      "--on-done",
+    ])
+      expect(commands).toContain(text);
+    for (const event of ["task.agent.{saved,deleted}", "task.run.{started,on_done_skipped}"])
+      expect(configuration).toContain(event);
+    expect(claudeSkill).toContain("spur task agents");
+    expect(agentSkill).toBe(claudeSkill);
+  });
 });

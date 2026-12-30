@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { MAX_TASK_ID, TASK_ID_PATTERN } from "./task-id.js";
+import { AGENT_NAMES, type AgentName } from "./types.js";
 
 export type TaskPriority = "low" | "normal" | "high" | "urgent";
 export type TaskSource = { kind: "manual" } | { kind: "linear"; externalId: string; url: string };
@@ -45,8 +46,47 @@ export interface Task extends TaskInput {
   updatedAt: string;
 }
 
+export interface OnDoneRule {
+  from: string;
+  to: string;
+}
+export interface AgentDefinitionInput {
+  name: string;
+  runtime: AgentName;
+  model?: string;
+  mode?: string;
+  prompt: string;
+  readOnly: boolean;
+  maxCopies: number;
+  onDone: OnDoneRule[];
+}
+export interface StoredAgentDefinition extends AgentDefinitionInput {
+  id: string;
+  revision: number;
+  createdAt: string;
+  updatedAt: string;
+}
+/** One manual run; sessionId is the root session, null until the spawn is accepted. */
+export interface TaskRun {
+  projectId: string;
+  runId: string;
+  taskId: string;
+  agentId: string;
+  agentRevision: number;
+  fromStatus: string;
+  onDoneTo: string | null;
+  requestKey: string | null;
+  sessionId: string | null;
+  createdAt: string;
+  /** Set by the first completion that evaluated ON DONE; later completions skip it. */
+  onDoneConsumedAt: string | null;
+}
+
 export type TaskWriteResult = { status: "ok"; task: Task } | { status: "conflict" };
 export type StatusSetWriteResult = { status: "ok"; set: StoredStatusSet } | { status: "conflict" };
+export type AgentWriteResult =
+  | { status: "ok"; agent: StoredAgentDefinition }
+  | { status: "conflict" };
 
 export type TaskSessionJournalEvent =
   | {
@@ -64,8 +104,15 @@ export type TaskJournalEvent =
   | TaskSessionJournalEvent
   | {
       kind: "status_changed";
-      sessionId: null;
-      details: { from: string; to: string; revision: number; final: boolean };
+      sessionId: string | null;
+      details: {
+        from: string;
+        to: string;
+        revision: number;
+        final: boolean;
+        cause?: "on_done";
+        agentId?: string;
+      };
     }
   | { kind: "note"; sessionId: string | null; details: { text: string } };
 
@@ -110,6 +157,35 @@ export interface TaskTransaction {
     taskId: string,
     options: { after: number; limit: number },
   ): TaskJournalEntry[];
+  /** Definitions of a project, by id. */
+  listAgents(projectId: string): StoredAgentDefinition[];
+  getAgent(projectId: string, id: string): StoredAgentDefinition | null;
+  /** expectedRevision 0 inserts; otherwise replaces at that revision. */
+  putAgent(
+    projectId: string,
+    id: string,
+    expectedRevision: number,
+    input: AgentDefinitionInput,
+    now: string,
+  ): AgentWriteResult;
+  /** False when absent or at another revision. */
+  deleteAgent(projectId: string, id: string, expectedRevision: number): boolean;
+  insertRun(run: TaskRun): void;
+  getRun(projectId: string, runId: string): TaskRun | null;
+  getRunByRequestKey(projectId: string, requestKey: string): TaskRun | null;
+  getRunBySession(projectId: string, sessionId: string): TaskRun | null;
+  /** Root session ids of an agent's runs. */
+  runSessionIds(projectId: string, agentId: string): string[];
+  /** Fills a NULL session id; false when the run is absent or already bound. */
+  setRunSession(projectId: string, runId: string, sessionId: string): boolean;
+  /** Replaces the snapshot of a run no spawn accepted; false when absent or already bound. */
+  refreshRun(
+    projectId: string,
+    runId: string,
+    snapshot: Pick<TaskRun, "agentRevision" | "fromStatus" | "onDoneTo">,
+  ): boolean;
+  /** Marks ON DONE evaluated for the run; false when absent or already consumed. */
+  consumeRunOnDone(projectId: string, runId: string, now: string): boolean;
 }
 
 type BlobColumn = Uint8Array;
@@ -157,6 +233,28 @@ interface JournalRow {
   kind: BlobColumn;
   sessionId: BlobColumn | null;
   details: BlobColumn;
+}
+
+interface AgentRow {
+  id: BlobColumn;
+  revision: number;
+  definition: BlobColumn;
+  createdAt: BlobColumn;
+  updatedAt: BlobColumn;
+}
+
+interface RunRow {
+  projectId: BlobColumn;
+  runId: BlobColumn;
+  taskId: BlobColumn;
+  agentId: BlobColumn;
+  agentRevision: number;
+  fromStatus: BlobColumn;
+  onDoneTo: BlobColumn | null;
+  requestKey: BlobColumn | null;
+  sessionId: BlobColumn | null;
+  createdAt: BlobColumn;
+  onDoneConsumedAt: BlobColumn | null;
 }
 
 const SCHEMA = `
@@ -260,6 +358,36 @@ const MIGRATIONS: readonly ((db: DatabaseSync) => void)[] = [
       CREATE INDEX task_bindings_task ON task_bindings (project_id, task_id);
     `);
   },
+  (db) => {
+    db.exec(`
+      CREATE TABLE task_agents (
+        project_id TEXT NOT NULL,
+        id TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        definition TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (project_id, id)
+      );
+      CREATE TABLE task_runs (
+        project_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        agent_revision INTEGER NOT NULL,
+        from_status TEXT NOT NULL,
+        on_done_to TEXT,
+        request_key TEXT,
+        session_id TEXT,
+        created_at TEXT NOT NULL,
+        on_done_consumed_at TEXT,
+        PRIMARY KEY (project_id, run_id)
+      );
+      CREATE UNIQUE INDEX task_runs_request_key ON task_runs (project_id, request_key)
+        WHERE request_key IS NOT NULL;
+      CREATE INDEX task_runs_session ON task_runs (project_id, session_id);
+    `);
+  },
 ];
 
 // Node 22 truncates TEXT results at embedded NULs. Read the complete UTF-8 bytes.
@@ -272,6 +400,14 @@ const TASK_COLUMNS = `CAST(project_id AS BLOB) AS projectId, CAST(id AS BLOB) AS
 const STATUS_SET_COLUMNS = `revision, CAST(statuses AS BLOB) AS statuses,
   CAST(initial_status AS BLOB) AS initialStatus, CAST(final_statuses AS BLOB) AS finalStatuses,
   CAST(updated_at AS BLOB) AS updatedAt`;
+const AGENT_COLUMNS = `CAST(id AS BLOB) AS id, revision, CAST(definition AS BLOB) AS definition,
+  CAST(created_at AS BLOB) AS createdAt, CAST(updated_at AS BLOB) AS updatedAt`;
+const RUN_COLUMNS = `CAST(project_id AS BLOB) AS projectId, CAST(run_id AS BLOB) AS runId,
+  CAST(task_id AS BLOB) AS taskId, CAST(agent_id AS BLOB) AS agentId, agent_revision AS agentRevision,
+  CAST(from_status AS BLOB) AS fromStatus, CAST(on_done_to AS BLOB) AS onDoneTo,
+  CAST(request_key AS BLOB) AS requestKey, CAST(session_id AS BLOB) AS sessionId,
+  CAST(created_at AS BLOB) AS createdAt, CAST(on_done_consumed_at AS BLOB) AS onDoneConsumedAt`;
+const AGENT_RUNTIMES: readonly string[] = AGENT_NAMES;
 const PATCH_COLUMNS = {
   title: "title",
   description: "description",
@@ -382,6 +518,72 @@ function rowToStatusSet(projectId: string, row: StatusSetRow): StoredStatusSet {
     initialStatus: text(row.initialStatus),
     finalStatuses: parseJson(row.finalStatuses, isStringArray, "finalStatuses", projectId),
     updatedAt: text(row.updatedAt),
+  };
+}
+
+function isOptionalString(value: unknown): boolean {
+  return value === undefined || typeof value === "string";
+}
+
+function isAgentDefinitionInput(value: unknown): value is AgentDefinitionInput {
+  return (
+    isRecord(value) &&
+    typeof value.name === "string" &&
+    typeof value.runtime === "string" &&
+    AGENT_RUNTIMES.includes(value.runtime) &&
+    isOptionalString(value.model) &&
+    isOptionalString(value.mode) &&
+    typeof value.prompt === "string" &&
+    typeof value.readOnly === "boolean" &&
+    typeof value.maxCopies === "number" &&
+    Array.isArray(value.onDone) &&
+    value.onDone.every(
+      (rule) => isRecord(rule) && typeof rule.from === "string" && typeof rule.to === "string",
+    )
+  );
+}
+
+function optionalText(value: BlobColumn | null): string | null {
+  return value === null ? null : text(value);
+}
+
+function rowToAgent(projectId: string, row: AgentRow): StoredAgentDefinition {
+  const id = text(row.id);
+  const { name, runtime, model, mode, prompt, readOnly, maxCopies, onDone } = parseJson(
+    row.definition,
+    isAgentDefinitionInput,
+    "agent definition",
+    `${projectId}/${id}`,
+  );
+  return {
+    id,
+    revision: row.revision,
+    name,
+    runtime,
+    ...(model !== undefined ? { model } : {}),
+    ...(mode !== undefined ? { mode } : {}),
+    prompt,
+    readOnly,
+    maxCopies,
+    onDone: onDone.map((rule) => ({ from: rule.from, to: rule.to })),
+    createdAt: text(row.createdAt),
+    updatedAt: text(row.updatedAt),
+  };
+}
+
+function rowToRun(row: RunRow): TaskRun {
+  return {
+    projectId: text(row.projectId),
+    runId: text(row.runId),
+    taskId: text(row.taskId),
+    agentId: text(row.agentId),
+    agentRevision: row.agentRevision,
+    fromStatus: text(row.fromStatus),
+    onDoneTo: optionalText(row.onDoneTo),
+    requestKey: optionalText(row.requestKey),
+    sessionId: optionalText(row.sessionId),
+    createdAt: text(row.createdAt),
+    onDoneConsumedAt: optionalText(row.onDoneConsumedAt),
   };
 }
 
@@ -643,10 +845,149 @@ function buildTransaction(db: DatabaseSync, isDone: () => boolean): TaskTransact
         };
       });
     },
+    listAgents(projectId) {
+      live();
+      const rows = db
+        .prepare(`SELECT ${AGENT_COLUMNS} FROM task_agents WHERE project_id = ? ORDER BY id`)
+        .all(projectId) as unknown as AgentRow[];
+      return rows.map((row) => rowToAgent(projectId, row));
+    },
+    getAgent(projectId, id) {
+      live();
+      const row = db
+        .prepare(`SELECT ${AGENT_COLUMNS} FROM task_agents WHERE project_id = ? AND id = ?`)
+        .get(projectId, id) as unknown as AgentRow | undefined;
+      return row ? rowToAgent(projectId, row) : null;
+    },
+    putAgent(projectId, id, expectedRevision, input, now) {
+      live();
+      const definition = JSON.stringify({
+        name: input.name,
+        runtime: input.runtime,
+        model: input.model,
+        mode: input.mode,
+        prompt: input.prompt,
+        readOnly: input.readOnly,
+        maxCopies: input.maxCopies,
+        onDone: input.onDone,
+      });
+      const [row] = (expectedRevision === 0
+        ? db
+            .prepare(
+              `INSERT INTO task_agents (project_id, id, revision, definition, created_at, updated_at)
+                 VALUES (?, ?, 1, ?, ?, ?)
+                 ON CONFLICT (project_id, id) DO NOTHING RETURNING ${AGENT_COLUMNS}`,
+            )
+            .all(projectId, id, definition, now, now)
+        : db
+            .prepare(
+              `UPDATE task_agents SET revision = revision + 1, definition = ?, updated_at = ?
+                 WHERE project_id = ? AND id = ? AND revision = ? RETURNING ${AGENT_COLUMNS}`,
+            )
+            .all(definition, now, projectId, id, expectedRevision)) as unknown as AgentRow[];
+      return row ? { status: "ok", agent: rowToAgent(projectId, row) } : { status: "conflict" };
+    },
+    deleteAgent(projectId, id, expectedRevision) {
+      live();
+      return (
+        db
+          .prepare("DELETE FROM task_agents WHERE project_id = ? AND id = ? AND revision = ?")
+          .run(projectId, id, expectedRevision).changes === 1
+      );
+    },
+    insertRun(run) {
+      live();
+      db.prepare(
+        `INSERT INTO task_runs (project_id, run_id, task_id, agent_id, agent_revision, from_status,
+           on_done_to, request_key, session_id, created_at, on_done_consumed_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        run.projectId,
+        run.runId,
+        run.taskId,
+        run.agentId,
+        run.agentRevision,
+        run.fromStatus,
+        run.onDoneTo,
+        run.requestKey,
+        run.sessionId,
+        run.createdAt,
+        run.onDoneConsumedAt,
+      );
+    },
+    getRun(projectId, runId) {
+      live();
+      const row = db
+        .prepare(`SELECT ${RUN_COLUMNS} FROM task_runs WHERE project_id = ? AND run_id = ?`)
+        .get(projectId, runId) as unknown as RunRow | undefined;
+      return row ? rowToRun(row) : null;
+    },
+    getRunByRequestKey(projectId, requestKey) {
+      live();
+      const row = db
+        .prepare(`SELECT ${RUN_COLUMNS} FROM task_runs WHERE project_id = ? AND request_key = ?`)
+        .get(projectId, requestKey) as unknown as RunRow | undefined;
+      return row ? rowToRun(row) : null;
+    },
+    getRunBySession(projectId, sessionId) {
+      live();
+      const row = db
+        .prepare(
+          `SELECT ${RUN_COLUMNS} FROM task_runs WHERE project_id = ? AND session_id = ?
+           ORDER BY created_at, run_id LIMIT 1`,
+        )
+        .get(projectId, sessionId) as unknown as RunRow | undefined;
+      return row ? rowToRun(row) : null;
+    },
+    runSessionIds(projectId, agentId) {
+      live();
+      const rows = db
+        .prepare(
+          `SELECT CAST(session_id AS BLOB) AS sessionId FROM task_runs
+           WHERE project_id = ? AND agent_id = ? AND session_id IS NOT NULL`,
+        )
+        .all(projectId, agentId) as unknown as { sessionId: BlobColumn }[];
+      return rows.map((row) => text(row.sessionId));
+    },
+    setRunSession(projectId, runId, sessionId) {
+      live();
+      return (
+        db
+          .prepare(
+            "UPDATE task_runs SET session_id = ? WHERE project_id = ? AND run_id = ? AND session_id IS NULL",
+          )
+          .run(sessionId, projectId, runId).changes === 1
+      );
+    },
+    refreshRun(projectId, runId, { agentRevision, fromStatus, onDoneTo }) {
+      live();
+      return (
+        db
+          .prepare(
+            `UPDATE task_runs SET agent_revision = ?, from_status = ?, on_done_to = ?
+             WHERE project_id = ? AND run_id = ? AND session_id IS NULL`,
+          )
+          .run(agentRevision, fromStatus, onDoneTo, projectId, runId).changes === 1
+      );
+    },
+    consumeRunOnDone(projectId, runId, now) {
+      live();
+      return (
+        db
+          .prepare(
+            `UPDATE task_runs SET on_done_consumed_at = ?
+             WHERE project_id = ? AND run_id = ? AND on_done_consumed_at IS NULL`,
+          )
+          .run(now, projectId, runId).changes === 1
+      );
+    },
   };
 }
 
-/** Project a committed session edge and its private receipt in the same transaction. */
+/**
+ * Project a committed session edge and its private receipt in the same transaction.
+ * appended is false when the receipt already existed: a replayed edge.
+ */
 export function appendSessionJournalEdge(
   tx: TaskTransaction,
   edge: {
@@ -656,7 +997,7 @@ export function appendSessionJournalEdge(
     event: TaskSessionJournalEvent;
     at: string;
   },
-): number {
+): { seq: number; appended: boolean } {
   tx.db.exec(`
     CREATE TABLE IF NOT EXISTS task_session_journal_receipts (
       uuid TEXT PRIMARY KEY NOT NULL,
@@ -681,7 +1022,7 @@ export function appendSessionJournalEdge(
     ) {
       throw new Error("Invalid task session journal receipt");
     }
-    return existing.seq;
+    return { seq: existing.seq, appended: false };
   }
   const { seq } = tx.appendJournal(edge.project, edge.taskId, edge.event, edge.at);
   tx.db
@@ -689,7 +1030,7 @@ export function appendSessionJournalEdge(
       `INSERT INTO task_session_journal_receipts (uuid, project_id, task_id, seq) VALUES (?, ?, ?, ?)`,
     )
     .run(edge.uuid, edge.project, edge.taskId, seq);
-  return seq;
+  return { seq, appended: true };
 }
 
 /** Stores tasks under an existing data directory. The caller supplies the authorized project. */

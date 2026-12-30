@@ -43,7 +43,35 @@ export type TaskErrorPayload =
   | { code: "revision_conflict"; revision: number; error: string }
   | { code: "task_store_busy"; error: string }
   | { code: "task_writer_busy"; project: string; taskId: string; holder: string; error: string }
-  | { code: "task_worktree_conflict"; project: string; taskId: string; error: string };
+  | { code: "task_worktree_conflict"; project: string; taskId: string; error: string }
+  | { code: "agent_not_found"; project: string; agentId: string; error: string }
+  | { code: "invalid_agent"; reason: string; error: string }
+  | {
+      code: "statuses_referenced";
+      references: { agent: string; status: string }[];
+      error: string;
+    }
+  | {
+      code: "copy_limit_reached";
+      agent: string;
+      limit: number;
+      sessions: string[];
+      error: string;
+    }
+  | { code: "run_key_conflict"; runId: string; error: string };
+
+const TASK_ERROR_STATUS: Partial<Record<TaskErrorPayload["code"], 404 | 409 | 503>> = {
+  project_not_found: 404,
+  task_not_found: 404,
+  knowledge_not_found: 404,
+  agent_not_found: 404,
+  revision_conflict: 409,
+  copy_limit_reached: 409,
+  run_key_conflict: 409,
+  task_writer_busy: 409,
+  task_worktree_conflict: 409,
+  task_store_busy: 503,
+};
 
 export class TaskError extends Error {
   readonly statusCode: 400 | 404 | 409 | 503;
@@ -53,18 +81,7 @@ export class TaskError extends Error {
     super(payload.error);
     this.name = "TaskError";
     this.payload = payload;
-    this.statusCode =
-      payload.code === "project_not_found" ||
-      payload.code === "task_not_found" ||
-      payload.code === "knowledge_not_found"
-        ? 404
-        : payload.code === "revision_conflict" ||
-            payload.code === "task_writer_busy" ||
-            payload.code === "task_worktree_conflict"
-          ? 409
-          : payload.code === "task_store_busy"
-            ? 503
-            : 400;
+    this.statusCode = TASK_ERROR_STATUS[payload.code] ?? 400;
   }
 }
 
@@ -117,7 +134,7 @@ const MAX_DEPENDENCIES = 50;
 const COLOR_PATTERN = /^#[0-9a-fA-F]{6}$/;
 
 // Checked at parse time, not module load: CLI tests mock ./config.js without this export.
-const idSchema = z
+export const idSchema = z
   .string()
   .max(64)
   .refine((value) => PROJECT_ID_PATTERN.test(value), "must match ^[a-zA-Z0-9_-]+$");
@@ -149,7 +166,7 @@ const fieldShape = {
     .refine((ids) => new Set(ids).size === ids.length, "must be unique"),
   paused: z.boolean(),
 };
-const revisionSchema = z.number().int().safe();
+export const revisionSchema = z.number().int().safe();
 const optionalFields = {
   title: fieldShape.title.optional(),
   description: fieldShape.description.optional(),
@@ -234,18 +251,23 @@ function definedFields(body: {
   return patch;
 }
 
-function parseBody<T>(
+export function parseBody<T>(
   schema: z.ZodType<T>,
   body: unknown,
-  code: "invalid_task" | "invalid_statuses",
+  code: "invalid_task" | "invalid_statuses" | "invalid_agent",
 ): T {
   const parsed = schema.safeParse(body);
   if (parsed.success) return parsed.data;
   const issue = parsed.error.issues[0];
   const reason = issue ? `${issue.path.join(".") || "body"}: ${issue.message}` : "invalid body";
+  if (code === "invalid_agent") return invalidAgent(reason);
   throw code === "invalid_statuses"
     ? new TaskError({ code, reason, error: `Invalid statuses: ${reason}` })
     : new TaskError({ code, error: `Invalid task request: ${reason}` });
+}
+
+export function invalidAgent(reason: string): never {
+  throw new TaskError({ code: "invalid_agent", reason, error: `Invalid agent: ${reason}` });
 }
 
 function invalidStatuses(reason: string): TaskError {
@@ -399,6 +421,19 @@ export function effectiveStatusSet(tx: TaskTransaction, project: string): TaskSt
   return tx.getStatusSet(project) ?? DEFAULT_TASK_STATUSES;
 }
 
+export function assertTaskProject(
+  deps: Pick<TaskServiceDeps, "hasProject">,
+  project: string,
+): void {
+  if (!deps.hasProject(project)) {
+    throw new TaskError({
+      code: "project_not_found",
+      project,
+      error: `Project "${project}" is not configured`,
+    });
+  }
+}
+
 export function taskNotFoundError(project: string, taskId: string): TaskError {
   return new TaskError({
     code: "task_not_found",
@@ -443,6 +478,21 @@ export function runTaskTransaction<T>(
     }
     throw error;
   }
+}
+
+/**
+ * One store transaction; the store module loads on first use. Without `create`, an absent
+ * store file returns `empty` and is never created.
+ */
+export async function transactTasks<T>(
+  dataDir: string,
+  create: boolean,
+  empty: T | undefined,
+  fn: (tx: TaskTransaction) => T,
+): Promise<T> {
+  const storeModule = await import("./task-store.js");
+  if (!create && !storeModule.TaskStore.exists(dataDir)) return empty as T;
+  return runTaskTransaction(storeModule, dataDir, fn);
 }
 
 /** Owns task semantics. Persistence stays in task-store.ts; routes stay in server.ts. */
@@ -696,6 +746,20 @@ export class TaskService {
           error: `Statuses in use by tasks: ${inUse.map((entry) => `${entry.status} (${entry.count})`).join(", ")}`,
         });
       }
+      const references = tx
+        .listAgents(project)
+        .flatMap((agent) =>
+          [...new Set(agent.onDone.flatMap((rule) => [rule.from, rule.to]))]
+            .filter((status) => !kept.has(status))
+            .map((status) => ({ agent: agent.id, status })),
+        );
+      if (references.length > 0) {
+        throw new TaskError({
+          code: "statuses_referenced",
+          references,
+          error: `Statuses named by agent ON DONE rules: ${references.map((entry) => `${entry.status} (${entry.agent})`).join(", ")}`,
+        });
+      }
       const written = tx.putStatusSet(project, request.expectedRevision, next, now);
       if (written.status === "conflict") {
         throw this.revisionConflict(revision, `Status set is at revision ${revision}`);
@@ -717,13 +781,7 @@ export class TaskService {
   }
 
   private assertProject(project: string): void {
-    if (!this.deps.hasProject(project)) {
-      throw new TaskError({
-        code: "project_not_found",
-        project,
-        error: `Project "${project}" is not configured`,
-      });
-    }
+    assertTaskProject(this.deps, project);
   }
 
   private requireTask(tx: TaskTransaction, project: string, taskId: string): Task {
@@ -814,15 +872,11 @@ export class TaskService {
     return this.transact(true, undefined, fn);
   }
 
-  /** One store transaction per request; the store module loads on first use. */
-  private async transact<T>(
+  private transact<T>(
     create: boolean,
     empty: T | undefined,
     fn: (tx: TaskTransaction) => T,
   ): Promise<T> {
-    const dataDir = this.deps.getDataDir();
-    const storeModule = await import("./task-store.js");
-    if (!create && !storeModule.TaskStore.exists(dataDir)) return empty as T;
-    return runTaskTransaction(storeModule, dataDir, fn);
+    return transactTasks(this.deps.getDataDir(), create, empty, fn);
   }
 }

@@ -11,6 +11,7 @@ import {
   type TaskErrorPayload,
   type TaskView,
 } from "../../src/tasks.js";
+import { TaskAgentService } from "../../src/task-agents.js";
 import { TaskStore } from "../../src/task-store.js";
 import { createTempDir } from "../helpers/common.js";
 
@@ -428,6 +429,47 @@ it("rejects removing an in-use status and writes nothing", async () => {
   });
   expect((await service.getStatuses("api")).custom).toBe(false);
   expect(events().length).toBe(before);
+});
+
+it("rejects removing a status an agent ON DONE rule names and writes nothing", async () => {
+  const { service, dataDir, events } = await setup();
+  const agents = new TaskAgentService({
+    hasProject: (project) => project === "api",
+    getDataDir: () => dataDir,
+    spawn: () => Promise.reject(new Error("no spawn")),
+    findSpawn: () => undefined,
+    getSession: () => Promise.reject(new Error("no session")),
+  });
+  await agents.put("api", "dev", {
+    expectedRevision: 0,
+    name: "Dev",
+    runtime: "claude",
+    prompt: "Work",
+    onDone: [{ from: "in_progress", to: "review" }],
+  });
+  const before = events().length;
+  const keepsTodo = {
+    ...customSet,
+    statuses: [
+      { id: "backlog", name: "Backlog", order: 1 },
+      { id: "review", name: "Review", order: 2 },
+      { id: "done", name: "Done", order: 3 },
+    ],
+    initialStatus: "backlog",
+  };
+
+  await expectError(service.setStatuses("api", keepsTodo), 400, {
+    code: "statuses_referenced",
+    references: [{ agent: "dev", status: "in_progress" }],
+    error: "Statuses named by agent ON DONE rules: in_progress (dev)",
+  });
+  expect((await service.getStatuses("api")).custom).toBe(false);
+  expect(events().length).toBe(before);
+  const withInProgress = {
+    ...keepsTodo,
+    statuses: [...keepsTodo.statuses, { id: "in_progress", name: "Doing", order: 4 }],
+  };
+  expect(await service.setStatuses("api", withInProgress)).toMatchObject({ revision: 1 });
 });
 
 it("rejects invalid status sets with a reason", async () => {

@@ -119,6 +119,8 @@ const taskViewResponse =
   'TaskView {project,id,revision,title,description,status,final:boolean,priority,source:{kind:"manual"}|{kind:"linear",externalId:string,url:string},links,assignedAgent:string|null,dependsOn:string[],paused,createdAt,updatedAt}. 503 task_store_busy when the task store is locked; retry.';
 const taskStatusSetResponse =
   "StatusSetView {project,custom:boolean,revision (0 when default),statuses:{id,name,color?,order}[] by order,initialStatus,finalStatuses}. 503 task_store_busy when the task store is locked; retry.";
+const agentDefinitionResponse =
+  'AgentDefinitionView {project,id,revision,name,runtime:"claude"|"codex"|"cursor"|"opencode",model?,mode?,prompt,readOnly:boolean,maxCopies,onDone:{from,to}[],createdAt,updatedAt}. 503 task_store_busy when the task store is locked; retry.';
 const pageSummaryResponse =
   'PageSummary {id,title,icon?,agent,path,url,source?:{path:string},sync?:{state:"pending"|"syncing"|"synced"|"error",root?:string,lastSyncedAt?:string,error?:string}}. Sync appears only for sourced Pages; lastSyncedAt is the last successful reconciliation ISO time and is retained on errors; error appears only in error state.';
 const taskStatusResponse =
@@ -1717,7 +1719,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "replace_task_statuses",
     "POST",
     "/tasks/{project}/statuses",
-    "Replace the project's task status set; rejected while a task uses a removed status.",
+    "Replace the project's task status set; rejected while a task or an agent ON DONE rule uses a removed status.",
     {
       body: body("ReplaceTaskStatusesRequest", [
         field(
@@ -1751,6 +1753,112 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
       ],
       response: taskStatusSetResponse,
       source: "v2/src/tasks.ts",
+    },
+  ),
+  operation(
+    "list_task_agents",
+    "GET",
+    "/tasks/{project}/agents",
+    "List the project's agent definitions by id.",
+    {
+      examples: [{ pathParams: { project: "api" } }],
+      response: `{project,agents:AgentDefinitionView[]}. ${agentDefinitionResponse}`,
+      source: "v2/src/task-agents.ts",
+    },
+  ),
+  operation(
+    "get_task_agent",
+    "GET",
+    "/tasks/{project}/agents/{agentId}",
+    "Read one agent definition.",
+    {
+      examples: [{ pathParams: { project: "api", agentId: "dev" } }],
+      response: `{agent:AgentDefinitionView}; unknown id 404 agent_not_found. ${agentDefinitionResponse}`,
+      source: "v2/src/task-agents.ts",
+    },
+  ),
+  operation(
+    "put_task_agent",
+    "PUT",
+    "/tasks/{project}/agents/{agentId}",
+    "Create or replace an agent definition under a revision check.",
+    {
+      body: body("PutTaskAgentRequest", [
+        field(
+          "expectedRevision",
+          "integer",
+          "Write only at this revision; 0 creates; 409 revision_conflict otherwise.",
+          true,
+        ),
+        field("name", "string", "1..64 non-blank characters.", true),
+        field("runtime", '"claude"|"codex"|"cursor"|"opencode"', "Session agent runtime.", true),
+        field("model", "string", "1..128 characters, no whitespace; checked at run."),
+        field("mode", "string", "Session mode name, 1..64 characters; checked at run."),
+        field(
+          "prompt",
+          "string",
+          "1..20000 characters; placeholders {{project}} {{taskId}} {{taskTitle}} {{taskStatus}} {{taskDescription}} only.",
+          true,
+        ),
+        field("readOnly", "boolean", "Spawn with restrictWrites.", false, false),
+        field("maxCopies", "integer 1..50", "Live copies across the project.", false, 1),
+        field(
+          "onDone",
+          "{from:string,to:string}[]",
+          "0..50 ON DONE rules; from unique, from != to, both in the status set.",
+        ),
+      ]),
+      status: 201,
+      examples: [
+        {
+          pathParams: { project: "api", agentId: "dev" },
+          body: {
+            expectedRevision: 0,
+            name: "Developer",
+            runtime: "claude",
+            prompt: "Implement task {{taskId}}: {{taskTitle}}",
+            onDone: [{ from: "in_progress", to: "review" }],
+          },
+        },
+      ],
+      response: `{agent:AgentDefinitionView}; 201 created, 200 replaced; 400 invalid_agent {reason}. ${agentDefinitionResponse}`,
+      source: "v2/src/task-agents.ts",
+    },
+  ),
+  operation(
+    "delete_task_agent",
+    "DELETE",
+    "/tasks/{project}/agents/{agentId}",
+    "Delete an agent definition under a revision check; started runs keep their snapshot.",
+    {
+      query: [field("expectedRevision", "positive integer", "Current definition revision.", true)],
+      examples: [
+        { pathParams: { project: "api", agentId: "dev" }, query: { expectedRevision: "2" } },
+      ],
+      response:
+        "{project,id,deleted:true}; unknown id 404 agent_not_found; stale revision 409 revision_conflict. 503 task_store_busy when the task store is locked; retry.",
+      source: "v2/src/task-agents.ts",
+    },
+  ),
+  operation(
+    "run_task_agent",
+    "POST",
+    "/tasks/{project}/{taskId}/runs",
+    "Start a background session bound to the task from an agent definition.",
+    {
+      body: body("RunTaskAgentRequest", [
+        field("agent", "string", "Agent definition id.", true),
+        field(
+          "idempotencyKey",
+          "string",
+          "1..128 characters, no control characters; repeats replay the same run and session.",
+        ),
+      ]),
+      status: 201,
+      examples: [{ pathParams: { project: "api", taskId: "12" }, body: { agent: "dev" } }],
+      response:
+        "{run:TaskRunView,session:SessionView,replayed?:true}. TaskRunView {project,runId,taskId,agentId,agentRevision,fromStatus,onDoneTo:string|null,requestKey:string|null,sessionId:string|null,createdAt}. 404 task_not_found|agent_not_found; 409 copy_limit_reached {agent,limit,sessions} or run_key_conflict {runId}; spawn errors as spawn_background_session. 503 task_store_busy when the task store is locked; retry.",
+      source: "v2/src/task-agents.ts",
     },
   ),
   operation("get_task", "GET", "/tasks/{project}/{taskId}", "Read one task.", {
