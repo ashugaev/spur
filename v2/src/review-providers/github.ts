@@ -235,12 +235,10 @@ function settleBatchAsError(
 // path (possibly "") when none exist. Shared by the main batch call AND the three
 // pagination legs below — a dead targets[0] worktree must not fail the paginating
 // member's requests either, once the batch call itself already resolved a live one.
-function resolveBatchWorktreeCwd(targets: GitHubBatchTarget[]): string {
+function resolveBatchWorktreeCwd(targets: GitHubBatchTarget[], dataDir: string): string {
   return (
     targets.find((target) => target.session.worktreePath && existsSync(target.session.worktreePath))
-      ?.session.worktreePath ??
-    targets[0]?.session.worktreePath ??
-    ""
+      ?.session.worktreePath ?? dataDir
   );
 }
 
@@ -316,6 +314,7 @@ export type GitHubCollectedSignals = {
   ciCheckFetchFailed: boolean;
   /** Mergeability still UNKNOWN after the recheck: absence of a conflict is not proof. */
   mergeableUnknown: boolean;
+  healthSnapshot?(ignoreChecks?: readonly string[]): Map<string, ReviewSignal>;
 };
 
 export type GitHubSignalBatchResult =
@@ -354,6 +353,11 @@ interface GitHubBatchTarget {
 interface GitHubBatchAlias {
   alias: string;
   target: GitHubBatchTarget;
+}
+
+interface GitHubBatchAlertPolicy {
+  healthOnly: ReadonlySet<string>;
+  boundOwners: ReadonlySet<string>;
 }
 
 function parseJson(raw: string): unknown | null {
@@ -935,6 +939,8 @@ async function recheckUnknownMergeable(
       "pr",
       "view",
       String(pr.number),
+      "--repo",
+      `${new URL(pr.url).hostname}/${pr.repo}`,
       "--json",
       "mergeable,mergeStateStatus,statusCheckRollup",
     );
@@ -1294,7 +1300,44 @@ function collectSignalsFromNode(
   laneActors: LaneActors,
   selfMarker?: string,
   ignoreChecks?: readonly string[],
+  boundAlertOwner = false,
+  healthOnly = false,
 ): GitHubCollectedSignals {
+  const checks = checksFromPrNode(node);
+  const result = {
+    data: {
+      sessionId: session.id,
+      repo: pr.repo,
+      prUrl: pr.url,
+      prNumber: pr.number,
+      prTitle: pr.title,
+      signals: [],
+    },
+    ciActive: hasActiveChecks(checks),
+    ciCheckFetchFailed: false,
+    mergeableUnknown: isMergeabilityUnknown(pr) && !hasMergeConflict(pr),
+  };
+  const headRepository = isRecord(node.headRepository)
+    ? readString(node.headRepository.nameWithOwner)
+    : null;
+  const headParts = headRepository?.split("/");
+  const matchingHead =
+    readString(node.headRefName) === session.branch &&
+    expectedHead !== null &&
+    expectedHead.host.toLowerCase() === prHost.toLowerCase() &&
+    headParts?.length === 2 &&
+    headParts[0]?.toLowerCase() === expectedHead.owner.toLowerCase() &&
+    headParts[1]?.toLowerCase() === expectedHead.name.toLowerCase();
+  const ownsPr = !session.pr || matchingHead;
+  const ownsHealth = ownsPr || (boundAlertOwner && pr.state === "OPEN");
+  if (healthOnly) {
+    const healthSnapshot = (ignored?: readonly string[]): Map<string, ReviewSignal> => {
+      const snapshot = prHealthSignals(pr, checks, ignored, ownsHealth && pr.state === "OPEN");
+      annotateChangeKeys(snapshot, pr, node, failingCiChecks(checks, ignored), [], []);
+      return snapshot;
+    };
+    return { ...result, snapshot: healthSnapshot(ignoreChecks), healthSnapshot };
+  }
   const ignored = readIgnoredGitHubFeedback(dataDir, projectId, sourceId, session.id, pr.number);
   const newlyIgnored: string[] = [];
   const renderedMarker =
@@ -1311,7 +1354,6 @@ function collectSignalsFromNode(
     }
     return own;
   };
-  const checks = checksFromPrNode(node);
   const reviews = reviewsFromPrNode(node);
   const currentReviewConnection = isRecord(node.latestOpinionatedReviews)
     ? node.latestOpinionatedReviews
@@ -1330,18 +1372,6 @@ function collectSignalsFromNode(
     sourceId,
     isOwnFeedback,
   );
-  const headRepository = isRecord(node.headRepository)
-    ? readString(node.headRepository.nameWithOwner)
-    : null;
-  const headParts = headRepository?.split("/");
-  const matchingHead =
-    readString(node.headRefName) === session.branch &&
-    expectedHead !== null &&
-    expectedHead.host.toLowerCase() === prHost.toLowerCase() &&
-    headParts?.length === 2 &&
-    headParts[0]?.toLowerCase() === expectedHead.owner.toLowerCase() &&
-    headParts[1]?.toLowerCase() === expectedHead.name.toLowerCase();
-  const ownsPr = !session.pr || matchingHead;
   // A lane verdict counts only from its designated lane App, for this PR at the
   // current head, on the head-branch session. B is not matched: the polled base
   // is the live base tip, which moves with main.
@@ -1356,10 +1386,6 @@ function collectSignalsFromNode(
     pr.state === "MERGED" || pr.state === "CLOSED"
       ? []
       : reviewSummarySignalsFromReviews(reviews, isOwnFeedback);
-  const ciText =
-    normalizeReviewState(pr.statusCheckRollupState) === "SUCCESS"
-      ? null
-      : summarizeFailingCi(checks, ignoreChecks);
   const currentChangeRequests = currentReviews
     .filter((review) => normalizeReviewState(review.state) === "CHANGES_REQUESTED")
     .map((review) =>
@@ -1371,7 +1397,7 @@ function collectSignalsFromNode(
   if (newlyIgnored.length > 0) {
     staged.ignoredFeedback.push({ sessionId: session.id, prNumber: pr.number, ids: newlyIgnored });
   }
-  const snapshot = new Map<string, ReviewSignal>();
+  const snapshot = prHealthSignals(pr, checks, ignoreChecks, ownsHealth);
   // Terminal PRs are excluded for the same reason approvals are: closing a PR
   // does not clear its pending review requests, and a review on a dead PR is
   // not work.
@@ -1403,21 +1429,53 @@ function collectSignalsFromNode(
       text: "Changes requested in review.",
     });
   }
-  if (ownsPr && ciText) {
+  if (pr.draft === false) {
+    snapshot.set("ready_for_review", {
+      key: "ready_for_review",
+      kind: "ready_for_review",
+      text: "PR is ready for review.",
+    });
+  }
+  for (const signal of [...reviewSignals, ...commentSignals, ...approvalSignals]) {
+    snapshot.set(signal.key, signal);
+  }
+  annotateChangeKeys(
+    snapshot,
+    pr,
+    node,
+    failingCiChecks(checks, ignoreChecks),
+    reviews,
+    issueComments,
+  );
+  return { ...result, snapshot };
+}
+
+function prHealthSignals(
+  pr: GitHubPrStatusSummary,
+  checks: GitHubCheck[],
+  ignoreChecks: readonly string[] | undefined,
+  ownsHealth: boolean,
+): Map<string, ReviewSignal> {
+  const snapshot = new Map<string, ReviewSignal>();
+  const ciText =
+    ownsHealth && normalizeReviewState(pr.statusCheckRollupState) !== "SUCCESS"
+      ? summarizeFailingCi(checks, ignoreChecks)
+      : null;
+  if (ciText) {
     snapshot.set("ci_failed", {
       key: "ci_failed",
       kind: "ci_failed",
       text: ciText,
     });
   }
-  if (ownsPr && hasMergeConflict(pr)) {
+  if (ownsHealth && hasMergeConflict(pr)) {
     snapshot.set("merge_conflict", {
       key: "merge_conflict",
       kind: "merge_conflict",
       text: "Merge conflicts are blocking this PR.",
     });
   } else if (
-    ownsPr &&
+    ownsHealth &&
     pr.state === "OPEN" &&
     !isMergeabilityUnknown(pr) &&
     normalizeReviewState(pr.mergeStateStatus) === "BEHIND"
@@ -1426,13 +1484,6 @@ function collectSignalsFromNode(
       key: "out_of_date",
       kind: "out_of_date",
       text: "PR branch is behind its base branch and must be updated before merge.",
-    });
-  }
-  if (pr.draft === false) {
-    snapshot.set("ready_for_review", {
-      key: "ready_for_review",
-      kind: "ready_for_review",
-      text: "PR is ready for review.",
     });
   }
   if (pr.state === "MERGED") {
@@ -1451,32 +1502,7 @@ function collectSignalsFromNode(
     });
   }
 
-  for (const signal of [...reviewSignals, ...commentSignals, ...approvalSignals]) {
-    snapshot.set(signal.key, signal);
-  }
-  annotateChangeKeys(
-    snapshot,
-    pr,
-    node,
-    failingCiChecks(checks, ignoreChecks),
-    reviews,
-    issueComments,
-  );
-
-  return {
-    data: {
-      sessionId: session.id,
-      repo: pr.repo,
-      prUrl: pr.url,
-      prNumber: pr.number,
-      prTitle: pr.title,
-      signals: [],
-    },
-    snapshot,
-    ciActive: hasActiveChecks(checks),
-    ciCheckFetchFailed: false,
-    mergeableUnknown: isMergeabilityUnknown(pr) && !hasMergeConflict(pr),
-  };
+  return snapshot;
 }
 
 // Thread key: newest comment id plus the resolved flag, so a new reply or a
@@ -2091,6 +2117,7 @@ async function runReviewRepoBatch(
   staged: GitHubStagedState,
   selfMarker?: string,
   ignoreChecks?: readonly string[],
+  alertPolicy?: GitHubBatchAlertPolicy,
 ): Promise<Map<string, GitHubSignalBatchResult>> {
   const results = new Map<string, GitHubSignalBatchResult>();
   const slug = targets[0]?.slug;
@@ -2158,7 +2185,7 @@ async function runReviewRepoBatch(
   // Resolved once and reused for the main batch call AND every pagination leg below,
   // so a dead targets[0] worktree can't fail pagination even after the batch call
   // itself already succeeded against a live sibling's cwd.
-  const cwd = resolveBatchWorktreeCwd(targets);
+  const cwd = resolveBatchWorktreeCwd(targets, dataDir);
 
   let envelope: Record<string, unknown>;
   try {
@@ -2209,17 +2236,30 @@ async function runReviewRepoBatch(
       )
       .map(({ alias }) => alias),
   );
-  if (invalidAliases.size === 0) {
+  const reviewTargets = targets.filter((target) => !alertPolicy?.healthOnly.has(target.session.id));
+  const reviewAliases = aliases.filter(({ target }) =>
+    reviewTargets.some(
+      (candidate) => candidate.number === target.number && candidate.branch === target.branch,
+    ),
+  );
+  if (invalidAliases.size === 0 && reviewAliases.length > 0) {
     // Copy: a failed pass must not taint the staged map; a later group in this batch reads
     // the earlier group's staged cursors, as it would have read them from disk.
     const cursors = new Map(
       staged.pagination ?? readGitHubReviewPagination(dataDir, projectId, sourceId),
     );
     const paginationFailures = new Map<string, string>();
-    await paginateReviewThreads(targets, aliases, repository, cursors, paginationFailures, cwd);
+    await paginateReviewThreads(
+      reviewTargets,
+      reviewAliases,
+      repository,
+      cursors,
+      paginationFailures,
+      cwd,
+    );
     await paginateReviewThreadComments(
-      targets,
-      aliases,
+      reviewTargets,
+      reviewAliases,
       repository,
       dataDir,
       projectId,
@@ -2229,8 +2269,8 @@ async function runReviewRepoBatch(
       cwd,
     );
     await paginatePullRequestSignals(
-      targets,
-      aliases,
+      reviewTargets,
+      reviewAliases,
       repository,
       cursors,
       paginationFailures,
@@ -2319,17 +2359,26 @@ async function runReviewRepoBatch(
       }
       continue;
     }
-    const recheckCwd = matchingTargets[0]?.session.worktreePath;
-    const summary: GitHubPrStatusSummary = recheckCwd
-      ? { ...selected.summary, ...(await recheckUnknownMergeable(recheckCwd, selected.summary)) }
-      : selected.summary;
-    const laneActors = hasBotLaneState(selected.node)
-      ? await resolveLaneActors(target.slug.host, summary.repo, dataDir, projectId, sourceId)
-      : {};
+    const summary = {
+      ...selected.summary,
+      ...(await recheckUnknownMergeable(cwd, selected.summary)),
+    };
+    const laneActors =
+      matchingTargets.some(({ session }) => !alertPolicy?.healthOnly.has(session.id)) &&
+      hasBotLaneState(selected.node)
+        ? await resolveLaneActors(target.slug.host, summary.repo, dataDir, projectId, sourceId)
+        : {};
     for (const matching of matchingTargets) {
       const session = matching.session;
       let expectedHead: PrRepoSlug | null = null;
-      if (session.pr && session.branch && session.worktreePath) {
+      const healthOnly = alertPolicy?.healthOnly.has(session.id) ?? false;
+      const boundOwner = alertPolicy?.boundOwners.has(session.id) ?? false;
+      if (
+        session.pr &&
+        session.branch &&
+        session.worktreePath &&
+        (!healthOnly || (!boundOwner && existsSync(session.worktreePath)))
+      ) {
         const key = JSON.stringify([session.worktreePath, session.branch]);
         let pending = expectedHeads.get(key);
         if (!pending) {
@@ -2357,6 +2406,8 @@ async function runReviewRepoBatch(
             laneActors,
             selfMarker,
             ignoreChecks,
+            boundOwner,
+            healthOnly,
           ),
         });
       } catch (error) {
@@ -2379,6 +2430,7 @@ export async function stageGitHubSignalsBatch(
   maxTargets?: number,
   selfMarker?: string,
   ignoreChecks?: readonly string[],
+  alertPolicy?: GitHubBatchAlertPolicy,
 ): Promise<GitHubStagedBatch> {
   const staged: GitHubStagedState = { pagination: null, ignoredFeedback: [] };
   const results = new Map<string, GitHubSignalBatchResult>();
@@ -2481,6 +2533,7 @@ export async function stageGitHubSignalsBatch(
             staged,
             selfMarker,
             ignoreChecks,
+            alertPolicy,
           ),
         );
         if (admission.status === "blocked") {

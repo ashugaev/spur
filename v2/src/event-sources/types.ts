@@ -3,6 +3,7 @@ import type { RequestAnswer } from "../session-request.js";
 import {
   isStaleParked,
   type AgentName,
+  type GitHubSourceConfig,
   type SelfDestructConfig,
   type SendMessageAttachment,
   type SendMessageRequest,
@@ -103,6 +104,11 @@ export interface SourceStartDeps<TConfig extends SourceConfig = SourceConfig> {
   dataDir: string;
   config: TConfig;
   deferInitialSync?: boolean;
+  githubPolling?: {
+    /** Null when another poller owns the target project. */
+    foreignSources(projectId: string): ReadonlyMap<string, GitHubSourceConfig> | null;
+    admitPrAlert?(event: SpurEvent, isCurrent: () => boolean, sendOnly?: boolean): Promise<boolean>;
+  };
   listSessions?(): Promise<SourceSessionListItem[]>;
   /** One session by id, same inclusion as listSessions. */
   getSession?(sessionId: string): Promise<SourceSessionListItem | null>;
@@ -147,6 +153,7 @@ export interface SourceHandle {
   telegramBotIdentity?: TelegramBotIdentity;
   stop(): void | Promise<void>;
   runOnStart?(): void;
+  startPolling?(): void;
   /**
    * github-source-specific: drops sessionId's entry from the handle's
    * in-process pending-poll-disabled override (see github.ts

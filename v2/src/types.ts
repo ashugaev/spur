@@ -271,6 +271,7 @@ export const GITHUB_PR_LIFECYCLE_KINDS = [
 export type GitHubLifecycleKind = (typeof GITHUB_PR_LIFECYCLE_KINDS)[number];
 
 export const GITHUB_WORK_ITEM_NEW_EVENT = "github:work_item.new" as const;
+export const GITHUB_PR_ALERT_ORPHANED_EVENT = "github:pr_alert_orphaned" as const;
 export const SENTRY_ISSUE_NEW_EVENT = "sentry:issue.new" as const;
 export const TELEGRAM_MESSAGE_EVENT = "telegram:message" as const;
 export const WEBHOOK_RECEIVED_EVENT = "webhook:received" as const;
@@ -836,6 +837,8 @@ export interface ReviewSnapshot {
   signals: Map<string, ReviewSignal>;
   mergeConflictClearId?: string;
   ownerRollbackId?: string;
+  prIdentity?: string;
+  pendingPrAlertKinds?: string[];
   /**
    * Canonical PR identity (`reviewPrIdentity`: host, owner/repo, number) whose label history the
    * snapshot covers; set on every written snapshot. Absent or for another PR, the next diff stays
@@ -944,6 +947,13 @@ export interface PersistedPendingBatch {
   sourceId: string;
   /** Route the batch was queued under; a restore under a changed route is skipped. */
   routeFingerprint?: string;
+  prAlert?: {
+    occurrenceId: string;
+    workspaceId?: string;
+    legacyOwner?: true;
+    ownerRollbackId?: string;
+    inputStarted?: true;
+  };
   batch: PersistedSendBatch;
   retryAccounting?: SendBatchRetryEntry[];
   admissionCapRetryAt?: number | undefined;

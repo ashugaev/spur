@@ -1,8 +1,19 @@
-import { readSession } from "./metadata.js";
+import { listSessions, readSession } from "./metadata.js";
 import { githubFeedbackIdentity, isLaneVerdictKey } from "./review-providers/github.js";
 import { workspaceIdOf } from "./session-desk.js";
-import { readPrAlertOwnership, resolveWorkspaceState } from "./workspace-store.js";
-import type { PersistedSendBatch, ProjectConfig, ReviewEventData, SessionRecord } from "./types.js";
+import {
+  readPrAlertOwnership,
+  readWorkspaceState,
+  resolveWorkspaceState,
+} from "./workspace-store.js";
+import {
+  isTerminalSessionStatus,
+  type PersistedSendBatch,
+  type ProjectConfig,
+  type ReviewEventData,
+  type SessionPrBinding,
+  type SessionRecord,
+} from "./types.js";
 
 export class PrAlertOwnerRequestError extends Error {
   readonly statusCode: 400 | 409;
@@ -57,14 +68,72 @@ export function allowsPrAlertIdentity(
   return isCurrentPr(dataDir, session, identity);
 }
 
+export function admitsPrAlertRecovery(
+  dataDir: string,
+  session: SessionRecord,
+  identity: Pick<ReviewEventData, "prUrl" | "prNumber" | "repo">,
+  ownerRollbackId?: string | null,
+): boolean {
+  const owner = readPrAlertOwnership(dataDir, workspaceIdOf(session));
+  return (
+    owner.state === "owned" &&
+    owner.sessionId === session.id &&
+    (ownerRollbackId === undefined || (owner.ownerRollbackId ?? null) === ownerRollbackId) &&
+    isCurrentPr(dataDir, session, identity)
+  );
+}
+
+/** Legacy recovery also requires the provider's existing local-head proof. */
+export function admitsLegacyPrAlertRecovery(
+  dataDir: string,
+  session: SessionRecord,
+  identity: Pick<ReviewEventData, "prUrl" | "prNumber" | "repo">,
+): boolean {
+  const workspaceId = workspaceIdOf(session);
+  return (
+    readPrAlertOwnership(dataDir, workspaceId).state === "unclaimed" &&
+    isCurrentPr(dataDir, session, identity) &&
+    isWorkspaceFounderLine(dataDir, session) &&
+    !listSessions(dataDir, [session.project]).some(
+      (member) =>
+        member.id !== session.id &&
+        workspaceIdOf(member) === workspaceId &&
+        !isTerminalSessionStatus(member.status),
+    )
+  );
+}
+
+/** A deleted session can still be the recorded owner of an unchanged PR. */
+export function retainsPrAlertClaim(
+  dataDir: string,
+  workspaceId: string,
+  sessionId: string,
+  identity: Pick<ReviewEventData, "prUrl" | "prNumber" | "repo">,
+  ownerRollbackId: string | undefined,
+): boolean {
+  const workspace = readWorkspaceState(dataDir, workspaceId);
+  return (
+    workspace?.prAlertOwner?.state === "owned" &&
+    workspace.prAlertOwner.sessionId === sessionId &&
+    workspace.prAlertOwner.ownerRollbackId === ownerRollbackId &&
+    matchesPr(workspace.pr, identity)
+  );
+}
+
 // The session's current workspace PR binding is the PR the signal is about.
 function isCurrentPr(
   dataDir: string,
   session: SessionRecord,
   identity: Pick<ReviewEventData, "prUrl" | "prNumber" | "repo">,
 ): boolean {
+  return matchesPr(resolveWorkspaceState(dataDir, session).pr, identity);
+}
+
+function matchesPr(
+  pr: SessionPrBinding | undefined,
+  identity: Pick<ReviewEventData, "prUrl" | "prNumber" | "repo">,
+): boolean {
   if (!identity.prUrl) return false;
-  const { pr } = resolveWorkspaceState(dataDir, session);
   if (!pr || pr.number !== identity.prNumber) return false;
   try {
     const actual = githubFeedbackIdentity(identity.prUrl, identity.prNumber, identity.repo);

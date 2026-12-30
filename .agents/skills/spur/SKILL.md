@@ -72,7 +72,7 @@ DOCS
   Config, admission, trigger-spawn retry, reviewer App/consent, pane-child fallback, OpenCode heartbeat: docs/configuration.md; events: docs/configuration.md#events
   GitHub PR feedback attribution, ownership and custom markers: docs/configuration.md#field-reference
   Jira backlog linked-issue visibility: docs/configuration.md#field-reference
-  Native PR alert ownership: docs/configuration.md#pr-alert-ownership.
+  PR alert ownership, recovery and fallback: docs/configuration.md#pr-alert-ownership, docs/configuration.md#events.
   Closeout takeover and blocked-trigger notices: docs/commands.md, docs/configuration.md.
   Select models and reasoning effort per agent or session: docs/commands.md, docs/configuration.md, docs/daemon-api.md.
   Saved accounts and rotation: docs/claude-accounts.md. Preview authorization: docs/daemon-api.md. Preflight fallback: docs/configuration.md#field-reference.

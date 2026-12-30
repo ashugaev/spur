@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { existsSync } from "node:fs";
 import type * as ghModule from "../../src/gh.js";
+import type { SpurEvent } from "../../src/event-sources/types.js";
 import { stateBody } from "../../src/review-state.js";
 import type { ReviewSignal, ReviewSnapshot, SessionRecord } from "../../src/types.js";
 
@@ -834,7 +836,7 @@ describe("github source", () => {
   // and re-emitted lifecycle events. Prune only on absence from disk.
   it("keeps persisted snapshot and lifecycle baseline for an existing but ineligible session", async () => {
     readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", storedSnapshot([])]]));
-    listSessionsMock.mockReturnValue([makeSession({ status: "stopped" })]);
+    listSessionsMock.mockReturnValue([makeSession({ status: "paused" })]);
     const logger = { info: vi.fn(), warn: vi.fn() };
 
     const handle = await githubSourceModule.start({
@@ -2052,6 +2054,230 @@ describe("github source", () => {
       .mockResolvedValueOnce("[]")
       .mockResolvedValueOnce(reviewsJson);
   }
+
+  it.each([true, false])("elects one poller (owner route: %s)", async (configured) => {
+    const { startConfiguredSources } = await import("../../src/event-sources/index.js");
+    const { EventBus } = await import("../../src/event-bus.js");
+    const owner = makeSession({ status: "errored", worktreePath: "/vanished-worktree" });
+    vi.mocked(existsSync).mockImplementation(
+      (path) => path !== "/missing-project" && path !== owner.worktreePath,
+    );
+    listSessionsMock.mockReturnValue([owner]);
+    readSessionMock.mockReturnValue(owner);
+    readPrAlertOwnershipMock.mockReturnValue({ state: "owned", sessionId: owner.id });
+    readReviewSourceSnapshotsMock.mockImplementation(() => new Map());
+    // The PR's push head belongs to a different worktree and has unrelated review state.
+    mockLifecyclePoll(
+      prView({
+        headRefName: "feature/other",
+        mergeStateStatus: "BEHIND",
+        headRefOid: "behind-head",
+        reviewDecision: "CHANGES_REQUESTED",
+        ...reviewRequests("review-bot"),
+      }),
+    );
+    const admitPrAlert = vi.fn(async (_event: SpurEvent, current: () => boolean) => current());
+    const bus = new EventBus();
+    const emitBus = vi.spyOn(bus, "emit");
+    const source = { type: "github", intervalMs: 60_000, runOnStart: false };
+    const controller = await startConfiguredSources({
+      config: {
+        dataDir: "/tmp/spur-data",
+        projects: {
+          zeta: { path: "/present", sources: { poll: source } },
+          api: { path: "/missing-project", sources: configured ? { ownerRoute: source } : {} },
+          alpha: { path: "/present", sources: { poll: source } },
+        },
+        ui: { port: 5555 },
+      } as never,
+      bus,
+      listSessions: vi.fn().mockResolvedValue([]),
+      getSession: vi.fn().mockResolvedValue(null),
+      admitPrAlert,
+    });
+    try {
+      await flushPollCycle();
+      expect(ghTransportMock).toHaveBeenCalledExactlyOnceWith(
+        "/tmp/spur-data",
+        "api",
+        "--hostname",
+        "github.com",
+        "graphql",
+        "-f",
+        expect.stringContaining("pullRequest(number:"),
+        "-f",
+        "owner=acme",
+        "-f",
+        "name=api",
+        "-F",
+        "n0=42",
+      );
+      if (configured) {
+        expect(admitPrAlert).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({
+            projectId: "api",
+            sourceId: "ownerRoute",
+            name: "github:out_of_date",
+            data: expect.objectContaining({ sessionId: owner.id }),
+          }),
+          expect.any(Function),
+          true,
+        );
+      } else {
+        expect(admitPrAlert).not.toHaveBeenCalled();
+      }
+      expect(emitBus).not.toHaveBeenCalled();
+      expect(writeGitHubReviewPaginationMock).not.toHaveBeenCalled();
+      expect(writeReviewSourceSnapshotMock.mock.calls.at(-1)).toEqual([
+        "/tmp/spur-data",
+        "github",
+        "api",
+        configured ? "ownerRoute" : "",
+        owner.id,
+        expect.objectContaining({
+          signals: new Map([["out_of_date", expect.objectContaining({ kind: "out_of_date" })]]),
+        }),
+      ]);
+    } finally {
+      await controller.stop();
+      vi.mocked(existsSync).mockReturnValue(true);
+    }
+  });
+
+  it("replays pending admission with its original identity and fences the retired poller", async () => {
+    const owner = makeSession({ status: "stopped" });
+    const behind = {
+      key: "out_of_date",
+      kind: "out_of_date",
+      text: "PR branch is behind its base branch and must be updated before merge.",
+      revision: "same-head",
+      changeKey: "same-head",
+    } as const;
+    const persisted = new Map([[owner.id, storedSnapshot([behind])]]);
+    readReviewSourceSnapshotsMock.mockImplementation(() => new Map(persisted));
+    writeReviewSourceSnapshotMock.mockImplementation(
+      (
+        _dir: string,
+        _kind: string,
+        _project: string,
+        _source: string,
+        id: string,
+        snapshot: ReviewSnapshot,
+      ) => {
+        persisted.set(id, snapshot);
+      },
+    );
+    listSessionsMock.mockReturnValue([owner]);
+    readSessionMock.mockReturnValue(owner);
+    readPrAlertOwnershipMock.mockReturnValue({ state: "owned", sessionId: owner.id });
+    const abort = new AbortController();
+    let settleOld: (accepted: boolean) => void = () => {};
+    const blocked = new Promise<boolean>((resolve) => {
+      settleOld = resolve;
+    });
+    const first = vi.fn((_event: SpurEvent) => blocked);
+    const second = vi.fn(async (_event: SpurEvent, isCurrent: () => boolean) => isCurrent());
+    const sourceDeps = {
+      sourceId: "pr-watch",
+      projectId: "api",
+      dataDir: "/tmp/spur-data",
+      config: {
+        type: "github",
+        intervalMs: 60_000,
+        runOnStart: false,
+        emitExisting: false,
+      } as const,
+      emit: vi.fn(),
+      logger: {},
+      resolveWebBaseUrl: async () => null,
+    };
+    const observation = () =>
+      mockLifecyclePoll(prView({ mergeStateStatus: "BEHIND", headRefOid: "same-head" }));
+    observation();
+    const retired = await githubSourceModule.start({
+      ...sourceDeps,
+      signal: abort.signal,
+      githubPolling: { foreignSources: () => null, admitPrAlert: first },
+    });
+    retired.startPolling?.();
+    let replacement: Awaited<ReturnType<typeof githubSourceModule.start>> | undefined;
+    try {
+      await flushPollCycle();
+      expect(first).toHaveBeenCalledTimes(1);
+      expect(persisted.get(owner.id)?.pendingPrAlertKinds).toEqual(["out_of_date"]);
+      abort.abort();
+      observation();
+      replacement = await githubSourceModule.start({
+        ...sourceDeps,
+        signal: new AbortController().signal,
+        githubPolling: { foreignSources: () => null, admitPrAlert: second },
+      });
+      replacement.startPolling?.();
+      await flushPollCycle();
+      expect(second).toHaveBeenCalledTimes(1);
+      expect(second.mock.calls[0]?.[0].occurrenceId).toBe(first.mock.calls[0]?.[0].occurrenceId);
+      expect(persisted.get(owner.id)?.pendingPrAlertKinds).toEqual([]);
+      const writes = writeReviewSourceSnapshotMock.mock.calls.length;
+      settleOld(true);
+      await retired.stop();
+      expect(writeReviewSourceSnapshotMock).toHaveBeenCalledTimes(writes);
+    } finally {
+      settleOld(false);
+      await retired.stop();
+      await replacement?.stop();
+      writeReviewSourceSnapshotMock.mockReset();
+    }
+  });
+
+  it("keeps a stopped legacy owner's review baseline and offers its proven health alert", async () => {
+    const owner = makeSession({ status: "stopped" });
+    const review = {
+      key: "changes_requested",
+      kind: "changes_requested",
+      text: "Previous review",
+    } as const;
+    readReviewSourceSnapshotsMock.mockReturnValue(new Map([[owner.id, storedSnapshot([review])]]));
+    listSessionsMock.mockReturnValue([owner]);
+    mockLifecyclePoll(prView({ mergeStateStatus: "BEHIND", headRefOid: "legacy-head" }));
+    const emit = vi.fn();
+    const handle = await startLifecycle(emit);
+    try {
+      expect(emit).toHaveBeenCalledExactlyOnceWith(
+        "github:out_of_date",
+        expect.objectContaining({ sessionId: owner.id }),
+      );
+      const [, , , , , snapshot] = writeReviewSourceSnapshotMock.mock.calls.at(-1) ?? [];
+      expect(snapshot.signals.get(review.key)).toEqual(review);
+    } finally {
+      await handle.stop();
+    }
+  });
+
+  it("polls a same-number rebind after an unrelated repository's terminal snapshot", async () => {
+    const owner = makeSession();
+    const terminal = { key: "closed:42", kind: "closed", text: "PR #42 was closed." } as const;
+    readReviewSourceSnapshotsMock.mockReturnValue(
+      new Map([
+        [
+          owner.id,
+          {
+            ...storedSnapshot([terminal]),
+            prIdentity: "github.com/acme/unrelated#42",
+          },
+        ],
+      ]),
+    );
+    listSessionsMock.mockReturnValue([owner]);
+    mockLifecyclePoll(prView({ mergeStateStatus: "BEHIND", headRefOid: "new-binding" }));
+    const emit = vi.fn();
+    const handle = await startLifecycle(emit);
+    try {
+      expect(ghTransportMock).toHaveBeenCalledTimes(1);
+      expect(emit).toHaveBeenCalledWith("github:out_of_date", expect.anything());
+    } finally {
+      await handle.stop();
+    }
+  });
 
   beforeEach(() => {
     ghMock.mockReset();
@@ -6124,6 +6350,7 @@ describe("github source", () => {
         "api-a1b2",
         42,
         expect.any(Number),
+        "github.com/acme/api#42",
       );
 
       handle.stop();

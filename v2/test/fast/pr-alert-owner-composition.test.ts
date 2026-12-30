@@ -5,6 +5,7 @@ import {
   ghMock,
   loadConfigMock,
   loadSessionServiceModule,
+  logSpurEventUncollapsedMock,
   readSessionMock,
   resetSessionServiceHarness,
   reserveNextSessionIdMock,
@@ -13,7 +14,7 @@ import {
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type * as metadataModule from "../../src/metadata.js";
 import type * as workspaceModule from "../../src/workspace.js";
-import type { ReviewEventData, SessionRecord } from "../../src/types.js";
+import type { ReviewEventData, SessionRecord, SessionView } from "../../src/types.js";
 
 beforeEach(() => resetSessionServiceHarness(() => []));
 afterEach(() => disposeSessionServiceHarness());
@@ -208,5 +209,223 @@ it("rechecks both native PR alerts after denied stale-owner handoff rolls back b
     failLaunch();
     service.dispose();
     await service.settleBackgroundSpawns();
+  }
+});
+
+it.each([
+  "stopped",
+  "stale",
+  "errored",
+  "legacy",
+  "orphan",
+  "exhausted",
+  "unknown",
+  "started-before-restart",
+  "rebind",
+  "rollback",
+  "manual-replay",
+  "working",
+] as const)("restarts durable PR alert work for %s owner", async (scenario) => {
+  const config = baseConfig();
+  config.projects.api.sources = { checks: { type: "github", runOnStart: false } };
+  config.projects.api.triggers = {
+    conflict: {
+      source: "checks",
+      event: "github:merge_conflict",
+      send: { interrupt: scenario === "working" },
+    },
+    fallback: {
+      source: "checks",
+      event: "github:pr_alert_orphaned",
+      spawn: { blocks: [{ prompt: "Recover {{prUrl}} for {{sessionId}}: {{reason}}" }] },
+    },
+  };
+  loadConfigMock.mockReturnValue(config);
+  const pr = { number: 42, repo: "acme/api", url: "https://github.com/acme/api/pull/42" };
+  const owner: SessionRecord = {
+    id: "api-1",
+    project: "api",
+    agent: "claude",
+    prompt: "owner",
+    branch: "feature/test",
+    worktree: true,
+    worktreePath: config.dataDir,
+    tmuxSession: "api-1",
+    launchCommand: "claude",
+    status: scenario === "working" ? "running" : scenario === "errored" ? "errored" : "stopped",
+    ...(scenario === "stale" ? { stopReason: "stale_timeout" } : {}),
+    pr,
+    createdAt: "2026-03-18T10:00:00.000Z",
+    updatedAt: "2026-03-18T10:00:00.000Z",
+  };
+  const sessions = createSessionStore(owner);
+  vi.doMock("../../src/metadata.js", async (importOriginal) => ({
+    ...(await importOriginal<typeof metadataModule>()),
+    readSession: readSessionMock,
+    listSessions: () => [...sessions.values()],
+  }));
+  vi.resetModules();
+  const { SessionService, SessionNotRestorableError } = await loadSessionServiceModule();
+  const { writeWorkspaceState } = await import("../../src/workspace-store.js");
+  const {
+    writeReviewSourceSnapshot,
+    readPendingSendBatches,
+    readPendingSpawnWork,
+    recordPendingSendBatch,
+  } = await import("../../src/metadata.js");
+  const { reviewPrIdentity } = await import("../../src/review-providers/shared.js");
+  const { AutoPingService } = await import("../../src/auto-ping.js");
+  const { EventBus } = await import("../../src/event-bus.js");
+  const { startConfiguredTriggers } = await import("../../src/triggers.js");
+  const workspace = {
+    pr,
+    ...(scenario !== "legacy"
+      ? { prAlertOwner: { state: "owned" as const, sessionId: owner.id } }
+      : {}),
+  };
+  writeWorkspaceState(config.dataDir, owner.id, workspace);
+  const service = new SessionService("/tmp/spur.yaml", owner.createdAt, {
+    deferBackgroundLoops: true,
+  });
+  const view = (): SessionView => {
+    const current = sessions.get(owner.id)!;
+    return {
+      ...current,
+      state:
+        scenario === "working"
+          ? "working"
+          : current.status === "running"
+            ? "waiting"
+            : current.status === "errored"
+              ? "error"
+              : scenario === "stale"
+                ? "stale"
+                : "stopped",
+      workspaceExists: scenario !== "orphan",
+      runtimeAlive: current.status === "running",
+      lastActivityAt: current.updatedAt,
+    } as SessionView;
+  };
+  vi.spyOn(service, "get").mockImplementation(async () => view());
+  const restore = vi.spyOn(service, "restore").mockImplementation(async (id, _, options) => {
+    expect(id).toBe(owner.id);
+    expect(options?.allowPrAlertRestore?.(sessions.get(id)!)).toBe(true);
+    if (scenario === "orphan") throw new SessionNotRestorableError(id, "missing workspace", []);
+    if (scenario === "exhausted") throw new Error("restore launch failed");
+    sessions.set(id, { ...sessions.get(id)!, status: "running" });
+    return view();
+  });
+  const deliver = vi.spyOn(service, "deliver").mockImplementation(async (id, _, options) => {
+    expect(id).toBe(owner.id);
+    expect(options?.allowDelivery?.()).toBe(true);
+    expect(options?.noReplay).toBe(true);
+    expect(options?.interrupt).toBe(scenario === "working");
+    options?.observeDelivery?.("input-started");
+    if (scenario === "unknown") throw new Error("native input outcome unknown");
+    options?.observeDelivery?.("accepted");
+    return view();
+  });
+  const spawn = vi.spyOn(service, "spawn").mockImplementation(async () => ({
+    ...view(),
+    id: "api-fallback",
+    status: "running",
+  }));
+  const data: ReviewEventData = {
+    sessionId: owner.id,
+    prUrl: pr.url,
+    repo: pr.repo,
+    prNumber: pr.number,
+    prTitle: "Fix",
+    signals: [
+      { kind: "merge_conflict", key: "merge_conflict", text: "Conflict", revision: "head:base" },
+    ],
+  };
+  const event = {
+    name: "github:merge_conflict",
+    occurrenceId: "episode-1",
+    projectId: "api",
+    sourceId: "checks",
+    data:
+      scenario === "manual-replay"
+        ? { ...data, signals: [{ ...data.signals[0]!, revision: "head:base:restore:manual" }] }
+        : data,
+  };
+  writeReviewSourceSnapshot(config.dataDir, "github", "api", "checks", owner.id, {
+    prNumber: pr.number,
+    prIdentity: reviewPrIdentity(data),
+    signals: new Map(data.signals.map((signal) => [signal.key, signal])),
+  });
+  const autoPing = new AutoPingService(config.dataDir);
+  const start = () =>
+    startConfiguredTriggers({
+      config: service.config,
+      bus: new EventBus(),
+      sessionService: service,
+      autoPing,
+    });
+  let runtime = start();
+  try {
+    expect(await runtime.admitPrAlert(event, () => true)).toBe(true);
+    expect(readPendingSendBatches(config.dataDir).size).toBe(1);
+    expect(restore).not.toHaveBeenCalled();
+    await runtime.stop();
+    const orphan = scenario === "orphan" || scenario === "exhausted";
+    const discarded =
+      scenario === "rebind" || scenario === "rollback" || scenario === "started-before-restart";
+    if (scenario === "rebind") {
+      writeWorkspaceState(config.dataDir, owner.id, {
+        ...workspace,
+        pr: { ...pr, repo: "acme/other", url: "https://github.com/acme/other/pull/42" },
+      });
+    }
+    if (scenario === "rollback") {
+      writeWorkspaceState(config.dataDir, owner.id, {
+        ...workspace,
+        prAlertOwner: { state: "owned", sessionId: owner.id, ownerRollbackId: "api-2" },
+      });
+    }
+    if (scenario === "started-before-restart") {
+      const record = [...readPendingSendBatches(config.dataDir).values()][0]!;
+      recordPendingSendBatch(config.dataDir, {
+        ...record,
+        prAlert: { ...record.prAlert!, inputStarted: true },
+      });
+    }
+    runtime = start();
+    runtime.nudgeSession(owner.id);
+    if (scenario === "exhausted") await vi.advanceTimersByTimeAsync(2_000_000);
+    await vi.waitFor(() => {
+      expect(readPendingSendBatches(config.dataDir).size).toBe(0);
+      if (orphan) expect(spawn).toHaveBeenCalledTimes(1);
+    });
+    await runtime.stop();
+    runtime = start();
+    expect(await runtime.admitPrAlert(event, () => true)).toBe(true);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(readPendingSendBatches(config.dataDir).size).toBe(0);
+    expect(readPendingSpawnWork(config.dataDir).size).toBe(0);
+    expect(restore).toHaveBeenCalledTimes(
+      discarded || scenario === "working" ? 0 : scenario === "exhausted" ? 8 : 1,
+    );
+    expect(deliver).toHaveBeenCalledTimes(orphan || discarded ? 0 : 1);
+    expect(spawn).toHaveBeenCalledTimes(orphan ? 1 : 0);
+    if (scenario === "orphan") {
+      expect(spawn).toHaveBeenCalledWith(
+        { project: "api", prompt: `Recover ${pr.url} for ${owner.id}: owner_unrestorable` },
+        { triggerBirthKey: expect.any(String) },
+      );
+    }
+    if (orphan || scenario === "unknown" || scenario === "started-before-restart") {
+      const diagnostic = orphan ? "github:pr_alert_orphaned" : "trigger.send.unknown";
+      const incidents = logSpurEventUncollapsedMock.mock.calls.filter(
+        ([, entry]) => entry.event === diagnostic,
+      );
+      expect(incidents).toHaveLength(1);
+      expect(incidents[0]?.[1]).toMatchObject({ details: { incidentId: event.occurrenceId } });
+    }
+  } finally {
+    await runtime.stop();
+    autoPing.dispose();
+    service.dispose();
   }
 });

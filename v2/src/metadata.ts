@@ -11,7 +11,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { authSessionSchema } from "./auth-proxy.js";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -511,6 +511,18 @@ function isPersistedPendingBatch(value: unknown): value is PersistedPendingBatch
   }
   const batch = value["batch"];
   if (!isRecord(batch)) return false;
+  const prAlert = value["prAlert"];
+  if (
+    prAlert !== undefined &&
+    (!isRecord(prAlert) ||
+      typeof prAlert["occurrenceId"] !== "string" ||
+      (prAlert["workspaceId"] !== undefined && typeof prAlert["workspaceId"] !== "string") ||
+      (prAlert["legacyOwner"] !== undefined && prAlert["legacyOwner"] !== true) ||
+      (prAlert["ownerRollbackId"] !== undefined &&
+        typeof prAlert["ownerRollbackId"] !== "string") ||
+      (prAlert["inputStarted"] !== undefined && prAlert["inputStarted"] !== true))
+  )
+    return false;
   const admissionCapRetryAt = value["admissionCapRetryAt"];
   if (
     admissionCapRetryAt !== undefined &&
@@ -1218,6 +1230,7 @@ function parseReviewSnapshot(path: string): ReviewSnapshot {
   const prNumber = typeof envelope?.prNumber === "number" ? envelope.prNumber : null;
   const mergeConflictClearId = envelope?.mergeConflictClearId;
   const ownerRollbackId = envelope?.ownerRollbackId;
+  const pendingPrAlertKinds = envelope?.pendingPrAlertKinds;
   if (
     ownerRollbackId !== undefined &&
     (typeof ownerRollbackId !== "string" || !ownerRollbackId.trim())
@@ -1234,6 +1247,11 @@ function parseReviewSnapshot(path: string): ReviewSnapshot {
     prNumber,
     ...(mergeConflictClearId !== undefined ? { mergeConflictClearId } : {}),
     ...(ownerRollbackId !== undefined ? { ownerRollbackId } : {}),
+    ...(typeof envelope?.prIdentity === "string" ? { prIdentity: envelope.prIdentity } : {}),
+    ...(Array.isArray(pendingPrAlertKinds) &&
+    pendingPrAlertKinds.every((kind) => typeof kind === "string")
+      ? { pendingPrAlertKinds }
+      : {}),
     ...(typeof envelope?.labelEventsBaselined === "string" && envelope.labelEventsBaselined
       ? { labelEventsBaselined: envelope.labelEventsBaselined }
       : {}),
@@ -2923,6 +2941,10 @@ export function writeReviewSourceSnapshot(
     ...(snapshot.ownerRollbackId !== undefined
       ? { ownerRollbackId: snapshot.ownerRollbackId }
       : {}),
+    ...(snapshot.prIdentity !== undefined ? { prIdentity: snapshot.prIdentity } : {}),
+    ...(snapshot.pendingPrAlertKinds?.length
+      ? { pendingPrAlertKinds: snapshot.pendingPrAlertKinds }
+      : {}),
     ...(snapshot.labelEventsBaselined !== undefined
       ? { labelEventsBaselined: snapshot.labelEventsBaselined }
       : {}),
@@ -3226,6 +3248,7 @@ export function writeGitHubReviewPagination(
 // the safe direction.
 export interface GitHubPollDisabledEntry {
   prNumber: number;
+  prIdentity?: string;
   disabledAtMs: number;
   lastCheckedAtMs: number;
 }
@@ -3265,6 +3288,9 @@ export function readGitHubPollDisabled(
         if (typeof prNumber === "number" && Number.isInteger(prNumber) && prNumber > 0) {
           result.set(sessionId, {
             prNumber,
+            ...(typeof record["prIdentity"] === "string"
+              ? { prIdentity: record["prIdentity"] }
+              : {}),
             disabledAtMs: coerceTimestamp(record["disabledAtMs"]),
             lastCheckedAtMs: coerceTimestamp(record["lastCheckedAtMs"]),
           });
@@ -3305,11 +3331,17 @@ export function recordGitHubPollDisabledSession(
   sessionId: string,
   prNumber: number,
   nowMs: number,
+  prIdentity?: string,
 ): void {
   const entries = readGitHubPollDisabled(dataDir, projectId, sourceId);
   const existing = entries.get(sessionId);
-  if (existing?.prNumber === prNumber) return;
-  entries.set(sessionId, { prNumber, disabledAtMs: nowMs, lastCheckedAtMs: nowMs });
+  if (existing?.prNumber === prNumber && existing?.prIdentity === prIdentity) return;
+  entries.set(sessionId, {
+    prNumber,
+    ...(prIdentity !== undefined ? { prIdentity } : {}),
+    disabledAtMs: nowMs,
+    lastCheckedAtMs: nowMs,
+  });
   writeGitHubPollDisabled(dataDir, projectId, sourceId, entries);
 }
 
@@ -3622,6 +3654,44 @@ export function recordPendingSendBatch(dataDir: string, record: PersistedPending
       left.queueKey.localeCompare(right.queueKey),
     ),
   });
+}
+
+function prAlertReceiptPath(dataDir: string, key: string): string {
+  const hash = createHash("sha256").update(key).digest("hex");
+  return join(dataDir, "pr-alert-receipts", `${hash}.json`);
+}
+
+export function hasPrAlertReceipt(dataDir: string, key: string, occurrenceId: string): boolean {
+  return readIdRegistry(prAlertReceiptPath(dataDir, key)).has(occurrenceId);
+}
+
+export function writePrAlertReceipt(dataDir: string, key: string, occurrenceId: string): void {
+  const path = prAlertReceiptPath(dataDir, key);
+  const ids = readIdRegistry(path);
+  ids.add(occurrenceId);
+  // Keep a window of consumed episodes so a force-push back to a recent head
+  // doesn't replay an alert that already reached this route.
+  writePrivateJsonFile(path, { ids: [...ids].slice(-128) });
+}
+
+export function readPrAlertOrphanReceipts(dataDir: string, sessionId: string): Set<string> {
+  return readIdRegistry(prAlertReceiptPath(dataDir, JSON.stringify(["orphan", sessionId])));
+}
+
+export function writePrAlertOrphanReceipt(
+  dataDir: string,
+  sessionId: string,
+  occurrenceId: string,
+): void {
+  const kept = readPrAlertOrphanReceipts(dataDir, sessionId);
+  const pending = new Set(
+    [...readPendingSendBatches(dataDir).values()].flatMap((record) =>
+      record.batch.sessionId === sessionId && record.prAlert ? [record.prAlert.occurrenceId] : [],
+    ),
+  );
+  const ids = [...kept].filter((id) => pending.has(id));
+  if (!ids.includes(occurrenceId)) ids.push(occurrenceId);
+  writePrivateJsonFile(prAlertReceiptPath(dataDir, JSON.stringify(["orphan", sessionId])), { ids });
 }
 
 export function deletePendingSendBatch(dataDir: string, queueKey: string): void {

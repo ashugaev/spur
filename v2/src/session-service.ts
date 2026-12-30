@@ -25105,6 +25105,7 @@ export class SessionService {
       sensitive?: true;
       allowDelivery?: () => boolean;
       observeDelivery?: (stage: "input-started" | "accepted") => void;
+      noReplay?: true;
       dismissNativePrompt?: true;
       /** A person sent this text: it retires a pending question. Absent means automated. */
       human?: true;
@@ -25127,6 +25128,7 @@ export class SessionService {
       ...(options?.sensitive ? { sensitive: true as const } : {}),
       ...(options?.allowDelivery ? { allowDelivery: options.allowDelivery } : {}),
       ...(options?.observeDelivery ? { observeDelivery: options.observeDelivery } : {}),
+      ...(options?.noReplay ? { noReplay: true as const } : {}),
       ...(options?.human ? { human: true as const } : {}),
       entryPoint: "deliver",
     });
@@ -25605,6 +25607,7 @@ export class SessionService {
       allowDelivery?: () => boolean;
       beforeInput?: () => (() => void) | undefined;
       observeDelivery?: (stage: "input-started" | "accepted") => void;
+      noReplay?: true;
       wakeClaim?: ScheduledWakeClaim;
       human?: true;
     },
@@ -25783,6 +25786,7 @@ export class SessionService {
         );
         const recoveryOutcome = await this.completeAgentMessage(recoverySubmission, {
           ...(options?.allowDelivery ? { allowDelivery: options.allowDelivery } : {}),
+          ...(options?.noReplay ? { skipResends: true as const } : {}),
           authorizeResend: (send) =>
             this.withSessionLifecycleLocks(prepared.lifecycleIds, async () => {
               const current = readSession(this.config.dataDir, sessionId);
@@ -26255,7 +26259,9 @@ export class SessionService {
         const outcome = await this.completeAgentMessage(submission, {
           authorizeResend: authorizeGenerationResend,
           recoveryGenerationMatches: generationStillMatches,
-          ...(coldQueue || todoResumeWake ? { skipResends: true as const } : {}),
+          ...(coldQueue || todoResumeWake || options?.noReplay
+            ? { skipResends: true as const }
+            : {}),
           allowDelivery: allowAck,
         });
         if (outcome === "stale") {
@@ -26295,7 +26301,12 @@ export class SessionService {
             throw error;
           }
         }
-        if (options?.sensitive && error instanceof TmuxProbeUnknownError && pane.written) {
+        if (
+          options?.sensitive &&
+          !options.noReplay &&
+          error instanceof TmuxProbeUnknownError &&
+          pane.written
+        ) {
           // Written, ack unknown: the text must not be kept to retry, so the
           // send counts as delivered. A probe failure before the write rejects.
           this.logEvent("session.message.sensitive_probe_unknown", {
@@ -26516,6 +26527,7 @@ export class SessionService {
       allowDelivery?: () => boolean;
       beforeInput?: () => (() => void) | undefined;
       observeDelivery?: (stage: "input-started" | "accepted") => void;
+      noReplay?: true;
       wakeClaim?: ScheduledWakeClaim;
       forceQuota?: boolean;
       human?: true;
@@ -26558,12 +26570,13 @@ export class SessionService {
           ...(options.interruptRequestedAt !== undefined
             ? { interruptRequestedAt: options.interruptRequestedAt }
             : {}),
-          recoverOnLiveAckTimeout: true,
+          recoverOnLiveAckTimeout: options.noReplay !== true,
           interactive,
           ...(options.sensitive ? { sensitive: true as const } : {}),
           ...(options.allowDelivery ? { allowDelivery: options.allowDelivery } : {}),
           ...(options.beforeInput ? { beforeInput: options.beforeInput } : {}),
           ...(options.observeDelivery ? { observeDelivery: options.observeDelivery } : {}),
+          ...(options.noReplay ? { noReplay: true as const } : {}),
           ...(options.wakeClaim ? { wakeClaim: options.wakeClaim } : {}),
           ...(options.human ? { human: true as const } : {}),
         },
@@ -31768,7 +31781,7 @@ export class SessionService {
   async restore(
     sessionId: string,
     request: RestoreSessionRequest = {},
-    options?: { signal?: AbortSignal },
+    options?: { signal?: AbortSignal; allowPrAlertRestore?: (session: SessionRecord) => boolean },
   ): Promise<SessionView> {
     if (!readSession(this.config.dataDir, sessionId)) {
       throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
@@ -31776,7 +31789,9 @@ export class SessionService {
     const owner = this.lifecycle.begin("restore", [sessionId], request.operationId);
     const operation = createRestoreOperation(options?.signal, () => this.lifecycle.owns(owner));
     try {
-      const result = await operation.wait(this.restoreWithPaneLock(sessionId, request, operation));
+      const result = await operation.wait(
+        this.restoreWithPaneLock(sessionId, request, operation, options?.allowPrAlertRestore),
+      );
       operation.assertActive();
       const settled = this.settleLifecycle(owner, true);
       return { ...result, lifecycle: settled };
@@ -31793,6 +31808,7 @@ export class SessionService {
     sessionId: string,
     request: RestoreSessionRequest,
     operation?: RestoreOperationContext,
+    allowPrAlertRestore?: (session: SessionRecord) => boolean,
   ): Promise<SessionView> {
     // No lock held here. A failed taking spawn gives closeout back before it
     // settles, so the launch below reads the final flag.
@@ -31813,6 +31829,12 @@ export class SessionService {
             if (!current || current.tmuxSession !== hint.tmuxSession) {
               throw new Error(`Session ${sessionId} changed before restore`);
             }
+            if (
+              allowPrAlertRestore &&
+              ((current.status !== "stopped" && current.status !== "errored") ||
+                !allowPrAlertRestore(current))
+            )
+              return null;
             if (request.restart === true) {
               operation?.assertActive();
               if (current.queuedMessages?.coldInput) {
@@ -31858,6 +31880,7 @@ export class SessionService {
           },
           operation,
         );
+        if (claim === null) return this.get(sessionId);
         try {
           this.launchesInFlight.add(sessionId);
           return await this.restoreLocked(
@@ -31866,6 +31889,7 @@ export class SessionService {
             claim,
             operation,
             preparedAuthorization,
+            allowPrAlertRestore,
           );
         } finally {
           this.launchesInFlight.delete(sessionId);
@@ -31962,6 +31986,7 @@ export class SessionService {
     claim: SessionLifecycleStamp,
     operation?: RestoreOperationContext,
     preparedAuthorization?: RestoreAuthorizationPlan,
+    allowPrAlertRestore?: (session: SessionRecord) => boolean,
   ): Promise<SessionView> {
     operation?.assertActive();
     const wait = <T>(pending: Promise<T>): Promise<T> => operation?.wait(pending) ?? pending;
@@ -31976,6 +32001,11 @@ export class SessionService {
     const lifecycleIds = this.lifecycleIdsFor(session);
     const withLocks = <T>(task: () => Promise<T>): Promise<T> =>
       this.withSessionLifecycleLocks(lifecycleIds, task, operation);
+    const assertPrAlertRestoreAllowed = (latest: SessionRecord): void => {
+      if (allowPrAlertRestore && !allowPrAlertRestore(latest)) {
+        throw new SessionStartingError("PR alert restore admission changed");
+      }
+    };
     if (reopenInvalidated() || !this.lifecycleStateMatches(session, claim)) {
       throw new Error(`Session ${sessionId} changed before restore`);
     }
@@ -32078,6 +32108,7 @@ export class SessionService {
       if (!latest || reopenInvalidated()) {
         throw new Error(`Session ${sessionId} changed before restore`);
       }
+      assertPrAlertRestoreAllowed(latest);
       if (this.lifecycleStateMatches(latest, claim)) return { claim };
       const reconciledDeadRuntime =
         (claim.status === "running" || claim.status === "spawning") &&
@@ -32236,6 +32267,15 @@ export class SessionService {
         current.worktreePath,
       );
       operation?.assertActive();
+      if (allowPrAlertRestore) {
+        await withLocks(async () => {
+          const latest = readSession(this.config.dataDir, sessionId);
+          if (!latest || !this.lifecycleStampMatches(latest, claim)) {
+            throw new SessionStartingError("Session changed before PR alert restore");
+          }
+          assertPrAlertRestoreAllowed(latest);
+        });
+      }
       const mcpStart = await this.startMcpSidecars(current, restoreProjectConfig, operation);
       operation?.assertActive();
       mcpSidecarUpdate = mcpStart.session;
@@ -32382,6 +32422,7 @@ export class SessionService {
         if (!latest || reopenInvalidated() || !this.lifecycleStampMatches(latest, claim)) {
           throw new Error(`Session ${sessionId} changed during restore`);
         }
+        assertPrAlertRestoreAllowed(latest);
         await this.killAgentPaneAndConfirmExit(current, {
           failOnSurvivors: true,
           ...(operation ? { operation } : {}),
@@ -32437,6 +32478,17 @@ export class SessionService {
         launchCommand: restoreLaunchCommand,
         launchScriptDir: sessionToolDir,
         ...(operation ? { operation } : {}),
+        ...(allowPrAlertRestore
+          ? {
+              beforeLaunch: () => {
+                const latest = readSession(this.config.dataDir, sessionId);
+                if (!latest || !this.lifecycleStampMatches(latest, claim)) {
+                  throw new SessionStartingError("Session changed before PR alert launch");
+                }
+                assertPrAlertRestoreAllowed(latest);
+              },
+            }
+          : {}),
         env,
       });
       operation?.assertActive();
@@ -32548,6 +32600,7 @@ export class SessionService {
             operation?.assertActive();
             const latest = readSession(this.config.dataDir, sessionId);
             if (!latest || reopenInvalidated()) return false;
+            assertPrAlertRestoreAllowed(latest);
             if (cold) {
               const authority = this.coldRestoreContextAuthority(
                 provisional,
@@ -32706,11 +32759,13 @@ export class SessionService {
           writeSession(this.config.dataDir, persistedRecovered);
           await this.refreshDashboardCacheEntry(persistedRecovered);
           operation?.assertActive();
-          requestGitHubMergeConflictRestoreReplays(
-            this.config,
-            persistedRecovered.project,
-            persistedRecovered.id,
-          );
+          if (!allowPrAlertRestore) {
+            requestGitHubMergeConflictRestoreReplays(
+              this.config,
+              persistedRecovered.project,
+              persistedRecovered.id,
+            );
+          }
           this.logEvent("session.restore.recovered", {
             level: "warn",
             sessionId,
@@ -32784,6 +32839,7 @@ export class SessionService {
             }
           : {}),
       });
+      if (allowPrAlertRestore && error instanceof SessionStartingError) throw error;
       throw new Error(`Failed to restore ${sessionId}: ${message}`, { cause: error });
     }
 
@@ -32857,11 +32913,13 @@ export class SessionService {
       }
       await this.refreshDashboardCacheEntry(restoredWithSidecars);
       operation?.assertActive();
-      requestGitHubMergeConflictRestoreReplays(
-        this.config,
-        restoredWithSidecars.project,
-        restoredWithSidecars.id,
-      );
+      if (!allowPrAlertRestore) {
+        requestGitHubMergeConflictRestoreReplays(
+          this.config,
+          restoredWithSidecars.project,
+          restoredWithSidecars.id,
+        );
+      }
       this.logEvent("session.restore.completed", {
         level: "info",
         sessionId,

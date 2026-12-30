@@ -185,6 +185,7 @@ The same pass also runs a detect-only step over one shared process-table snapsho
 ## PR alert ownership
 
 - Native spawn `prAlertOwner` (default `false`): exclusive workspace CI/conflict/out-of-date recipient; eligibility, lifecycle and permissions: `v2/src/pr-alert-owner.ts`, `v2/src/session-service.ts`; [spawn API](daemon-api.md#session-routes).
+- Bound GitHub PRs poll across projects and configured alerts restore inactive owners — `v2/src/event-sources/github.ts`, `v2/src/triggers.ts`.
 
 ## Automatic reminders
 
@@ -213,6 +214,7 @@ Event names by source:
 - `github`: `github:changes_requested`, `ci_failed`, `comment`, `merge_conflict`, `out_of_date`, `review_requested`, `label_added`, `label_removed`, `ready_for_review`, `approved`, `merged`, `closed`, `work_item.new` (with `query`). PR URLs seed the native `session.pr` binding; other review URLs go to `slots.links`. `work_item.new` spawn-prompt template: `{{url}} {{number}} {{title}} {{repo}} {{externalId}}`.
 - `github:comment`: skips PR issue comments authored by a GitHub App or Actions bot, except a review lane BLOCKED state comment for the current head posted by that lane's `SPUR_REVIEW_APP_CONFIG` App (github.com, repo in `repositories`), delivered as `lane-verdict:<id>` to one head-branch session: the [PR alert owner](#pr-alert-ownership), else the workspace founder or its handoff successor, while its workspace stays bound to that PR; rechecked at delivery, where a lost recipient drops only the verdict (`trigger.send.dropped` reason `lane_verdict_owner_changed`; a recipient lost during delivery and back retries the verdict on its own attempt budget, other items uncharged; budget spent drops the verdict alone with reason `lane_verdict_retry_exhausted`); lane App unavailable: that lane ignored, retried after 10 min, logs `source.review_lanes.unavailable` once per failure streak — `v2/src/review-providers/github.ts`, `v2/src/pr-alert-owner.ts`.
 - `github:out_of_date`: session-owned open PR, `mergeStateStatus` `BEHIND`, mergeability known; `merge_conflict` wins — `v2/src/review-providers/github.ts`.
+- `github:pr_alert_orphaned`: unrestorable PR alert owner; one optional spawn trigger with one block per project; template fields `prUrl`, `prNumber`, `repo`, `sessionId`, `alertKind`, `reason` — `v2/src/triggers.ts`.
 - `github:label_added`, `github:label_removed`: one per PR timeline label event (last 50), label name in the signal, sent to every bound session incl. the owner; open PRs only; first observation of a PR is silent — `v2/src/review-providers/github.ts`, `v2/src/event-sources/github.ts`.
 - `github:approved`: per-login signals; initial lifecycle suppression — `v2/src/review-providers/github.ts`, `v2/src/event-sources/github.ts`.
 - `github-ci`: `github-ci:run.completed`.
