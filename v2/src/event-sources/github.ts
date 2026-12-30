@@ -49,7 +49,7 @@ import {
   isLaneVerdictKey,
   stageGitHubSignalsBatch,
 } from "../review-providers/github.js";
-import { reviewSignalChanged } from "../review-providers/shared.js";
+import { reviewPrIdentity, reviewSignalChanged } from "../review-providers/shared.js";
 import { readPrAlertOwnership, resolveWorkspaceState } from "../workspace-store.js";
 import { workspaceIdOf } from "../session-desk.js";
 import {
@@ -851,9 +851,7 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
             !next.has("merge_conflict") && (!priorClearId || previous?.has("merge_conflict"))
               ? randomUUID()
               : priorClearId;
-          const prIdentity = (
-            collected.data.prUrl ?? `${collected.data.repo ?? ""}#${collected.data.prNumber}`
-          ).toLowerCase();
+          const prIdentity = reviewPrIdentity(collected.data);
           const nextSnapshot: ReviewSnapshot = {
             prNumber: collected.data.prNumber,
             signals: next,

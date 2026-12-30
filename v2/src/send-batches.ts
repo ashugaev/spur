@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { readGitHubSourceSnapshot, readReviewSourceSnapshot } from "./metadata.js";
 import { reviewProvider } from "./review-providers/index.js";
 import { githubFeedbackIdentity } from "./review-providers/github.js";
+import { reviewPrIdentity } from "./review-providers/shared.js";
 import type { ReviewSignalRefreshResult } from "./review-providers/types.js";
 import type { AutoPingMuteMatch } from "./auto-ping.js";
 import type {
@@ -241,7 +242,8 @@ class ReviewSendBatch extends AutoPingAwareBatch implements SendBatch {
     // snapshot's timeline window until the send settles, and dies with the PR.
     const labelsLive =
       snapshot !== null &&
-      snapshot.prNumber === this.prNumber &&
+      snapshot.labelEventsBaselined ===
+        reviewPrIdentity({ prUrl: this.prUrl, repo: this.repo, prNumber: this.prNumber }) &&
       ![...snapshot.signals.values()].some(
         (signal) => signal.kind === "merged" || signal.kind === "closed",
       );

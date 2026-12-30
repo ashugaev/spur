@@ -511,6 +511,12 @@ describe("GitHub batch", () => {
       changeKey: id,
       revision: id,
     });
+    const PR_URL = "https://github.com/acme/api/pull/42";
+    const labelSnapshot = (
+      signals: GitHubSignal[],
+      identity = PR_URL,
+      prNumber = 42,
+    ): ReviewSnapshot => ({ ...storedSnapshot(signals, prNumber), labelEventsBaselined: identity });
     const filtered = (labels: string[], signals: unknown[]) =>
       createSendBatchParser(
         "github",
@@ -518,7 +524,7 @@ describe("GitHub batch", () => {
         "src-1",
         undefined,
         labels,
-      )(githubEventData({ signals }));
+      )(githubEventData({ signals, prUrl: PR_URL }));
 
     it("label filter keeps matching signals", () => {
       const batch = requireBatch(
@@ -578,7 +584,7 @@ describe("GitHub batch", () => {
         "expected label batch",
       );
       vi.mocked(readGitHubSourceSnapshot).mockReturnValue(
-        storedSnapshot(
+        labelSnapshot(
           Array.from({ length: 50 }, (_, index) => labelSignal(`LE_${index + 2}`, "review:done")),
         ),
       );
@@ -596,7 +602,13 @@ describe("GitHub batch", () => {
           "expected label batch",
         );
       const terminal = { key: "merged:42", kind: "merged", text: "merged" } as const;
-      for (const snapshot of [storedSnapshot([terminal]), storedSnapshot([], 43), null]) {
+      for (const snapshot of [
+        labelSnapshot([terminal]),
+        labelSnapshot([], PR_URL.replace("/42", "/43"), 43),
+        labelSnapshot([], "https://github.com/other/api/pull/42"),
+        storedSnapshot([]),
+        null,
+      ]) {
         vi.mocked(readGitHubSourceSnapshot).mockReturnValue(snapshot);
         const batch = make();
         batch.prune("/data");

@@ -12,6 +12,15 @@ const FAILING_CI_STATES = new Set([
   "SKIPPED",
 ]);
 
+/** Lowercased PR URL (host, owner/repo, number); repo plus number when no URL is known. */
+export function reviewPrIdentity(pr: {
+  prUrl?: string | undefined;
+  repo?: string | undefined;
+  prNumber: number;
+}): string {
+  return (pr.prUrl ?? `${pr.repo ?? ""}#${pr.prNumber}`).toLowerCase();
+}
+
 export function shortText(value: string, limit = 140): string {
   const clean = value.replace(/\s+/g, " ").trim();
   if (clean.length <= limit) return clean;
