@@ -521,7 +521,7 @@ export interface SessionGcExecutorDeps {
   ) => Promise<GcOpenPrIndex>;
   measureSize: (worktreePath: string) => Promise<number | null>;
   removeWorktree: (group: GcGroupPlan, freshMembers: readonly SessionRecord[]) => Promise<void>;
-  archiveGroup: (members: readonly Pick<SessionRecord, "id" | "project">[]) => {
+  archiveGroup: (members: readonly SessionRecord[]) => {
     archivedIds: string[];
   };
   pruneRepo: (group: GcGroupPlan, freshMembers: readonly SessionRecord[]) => Promise<void>;
@@ -825,9 +825,7 @@ export async function executeSessionGc(
               action = "blocked";
               blockReasons = [livenessBlock];
             } else {
-              const result = deps.archiveGroup(
-                acted.map((member) => ({ id: member.id, project: member.project })),
-              );
+              const result = deps.archiveGroup(acted);
               // The receipt, not the plan, is what actually moved.
               archiveSessionIds = result.archivedIds;
               archived = result.archivedIds.length > 0;
@@ -1032,14 +1030,28 @@ export function createGcDeps(
         if (blockReason) throw new Error(`Session GC blocked: ${blockReason}`);
       });
     },
-    archiveGroup: (members) =>
-      archiveSessions(config.dataDir, members, (record) => {
-        const bindings = Object.values(config.projects[record.project]?.backlog ?? {});
-        if (!bindings.some((binding) => binding.hideLinkedTasksAfterClose)) return null;
-        return record.terminalSlotsCaptured
-          ? readWorkspaceState(config.dataDir, workspaceIdOf(record))
-          : resolveWorkspaceState(config.dataDir, record);
-      }),
+    archiveGroup: (members) => {
+      const planned = new Map(members.map((record) => [record.id, record]));
+      return archiveSessions(
+        config.dataDir,
+        members,
+        (record) => {
+          const bindings = Object.values(config.projects[record.project]?.backlog ?? {});
+          if (!bindings.some((binding) => binding.hideLinkedTasksAfterClose)) return null;
+          return record.terminalSlotsCaptured
+            ? readWorkspaceState(config.dataDir, workspaceIdOf(record))
+            : resolveWorkspaceState(config.dataDir, record);
+        },
+        (fresh) => {
+          const previous = planned.get(fresh.id);
+          return (
+            previous !== undefined &&
+            !hasRetainedSessionError(fresh) &&
+            isPlanStillFresh(previous, fresh)
+          );
+        },
+      );
+    },
     pruneRepo: async (_group, freshMembers) => {
       const repoPath = await repoPathForGroup(freshMembers);
       await pruneRepoWorktrees(repoPath);

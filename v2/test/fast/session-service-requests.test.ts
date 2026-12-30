@@ -316,8 +316,11 @@ describe("SessionService requests", () => {
       expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
     });
 
-    it("drops a wake re-held during preparation and sends only the newer resume", async () => {
-      const sessions = createSessionStore(runningSession());
+    it.each([
+      { ledger: "session", owner: {} },
+      { ledger: "task", owner: { taskId: "1", taskDataVersion: 1, todoLedgerVersion: 1 } },
+    ] as const)("drops a stale wake in the $ledger ledger", async ({ owner }) => {
+      const sessions = createSessionStore(runningSession(owner));
       const service = await createService();
       spyOnReleaseDelivery(service);
       const itemId = await holdReleaseWork(service);

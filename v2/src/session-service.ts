@@ -419,6 +419,7 @@ import {
   retireTelegramLegacyState,
   readServiceInstance,
   readSession,
+  sessionRecordExists,
   readInterfaceConsent,
   writeInterfaceConsent,
   recordTelegramMessages,
@@ -577,6 +578,8 @@ import {
   listSharedMemoryKeys,
   removeSharedMemory as removeSharedMemoryEntry,
   setSharedMemory as setSharedMemoryEntry,
+  sharedMemoryDir,
+  type SharedMemoryTarget,
   validateSharedMemoryKey,
   withSharedMemoryInstructions,
 } from "./shared-memory.js";
@@ -787,6 +790,8 @@ import {
   AUTH_CHANGE_PING_MAX_ATTEMPTS,
   AUTOMATIC_REMINDER_MAX_ATTEMPTS,
   type TodoMutationRequest,
+  type TaskTodoSource,
+  type TaskTodoView,
   type TodoProjection,
   type LatestSnapshotEntry,
   type SessionLink,
@@ -819,8 +824,10 @@ import {
   inheritTodo,
   planHandoffReconcile,
   planHandoffTodo,
+  readTaskLedgerSources,
   readTodoIfPresent,
   type HandoffTodoItem,
+  type TodoOwner,
   mutateTodo as applyTodoMutation,
   TodoEmptyLedgerError,
   TodoLedgerCorruptError,
@@ -829,8 +836,11 @@ import {
   todoLedgerBlock,
   unfinishedTodo,
 } from "./todo.js";
+import { TASK_DATA_VERSION, taskDataOwner, taskMemoryDir } from "./task-data.js";
 import {
-  listSnapshots,
+  listRouteSnapshots,
+  listTaskSnapshotsView,
+  readRouteSnapshot,
   readSnapshot as readSnapshotVersion,
   firstAgentWorkMs,
   lastAgentWorkMs,
@@ -846,6 +856,7 @@ import {
   WorkSnapshotRequiredError,
   type SnapshotListQuery,
   type SnapshotLocation,
+  type TaskSnapshotMeta,
 } from "./snapshots.js";
 import { cursorShowsReadyPrompt } from "./cursor-state.js";
 import { readCursorTokenUsage } from "./cursor-token-usage.js";
@@ -2040,7 +2051,7 @@ type PreparedHandoff = {
   token: symbol;
   lifecycleIds: string[];
   sourceStamp: HandoffSourceStamp;
-  sourceProject: string;
+  sourceOwner: TodoOwner;
   sourcePr: SessionRecord["pr"];
   originalTask: string;
   carryTags: string[];
@@ -5906,6 +5917,7 @@ export class SessionService {
     this.admissionStopped = true;
     this.startupReceiptAbort.abort();
     this.durableSpawnIds.clear();
+    void this.trackBackgroundLoop(this.taskBinder.closeSessionJournalScan());
     for (const waiter of this.spawnAdmissionWaiters) {
       this.cancelSpawnAdmission(waiter, "disposed");
     }
@@ -8027,6 +8039,9 @@ export class SessionService {
     mkdirSync(this.config.worktreeDir, { recursive: true });
     const dataDir = resolvePath(this.config.dataDir);
     if (this.transitionsBinding?.dataDir !== dataDir) {
+      if (this.transitionsBinding) {
+        void this.trackBackgroundLoop(this.taskBinder.closeSessionJournalScan());
+      }
       this.transitionsBinding?.unregister();
       this.transitionsBinding = undefined;
       this.stateCache.clear();
@@ -8081,13 +8096,23 @@ export class SessionService {
         if (keepObserved) return undefined;
         return observationOnly ? stoppedObservationState(record) : statusDerivedState(record);
       };
-      binding.unregister = observeSessionWrites(dataDir, (record) => {
+      binding.unregister = observeSessionWrites(dataDir, (record, journalEdge) => {
         if (this.transitionsBinding !== binding) return;
         // A new status bumps the session's epoch (see statusEpochs). Compared with
         // the last record seen here, not the journal, which a failed append lags.
-        if (this.lastWrittenStatuses.get(record.id) !== record.status) {
+        const previousStatus = this.lastWrittenStatuses.get(record.id);
+        if (previousStatus !== record.status) {
           this.statusEpochs.set(record.id, (this.statusEpochs.get(record.id) ?? 0) + 1);
           this.lastWrittenStatuses.set(record.id, record.status);
+        }
+        if (journalEdge) {
+          void this.trackBackgroundLoop(
+            this.taskBinder.projectSessionJournalEdge(
+              record,
+              dataDir,
+              () => this.transitionsBinding === binding && !this.isDeliveryStopped(),
+            ),
+          );
         }
         const derived = writeDerivedState(record);
         try {
@@ -10305,6 +10330,11 @@ export class SessionService {
 
   private async runAttentionMonitor(baseline: boolean): Promise<void> {
     const startedAt = Date.now();
+    if (!baseline) {
+      void this.trackBackgroundLoop(
+        this.taskBinder.drainSessionJournalEdges(() => !this.isDeliveryStopped()),
+      );
+    }
     try {
       await runGhPollCycle({ kind: "attention" }, () => this.pollAttentionStates(baseline));
     } catch (error) {
@@ -17155,18 +17185,42 @@ export class SessionService {
     return { record };
   }
 
-  listSharedMemory(sessionId: string, scope: string): SharedMemoryListResponse {
+  // A marked session's task scope lives on the task: it writes under the task and also reads the
+  // task's older desk cells. Every other session and scope keeps the scope's own directory
+  // (undefined target). Waits for the task store because the bound desks come from it.
+  private async sharedMemoryTarget(
+    session: SessionRecord,
+    scope: SharedMemoryScope,
+  ): Promise<SharedMemoryTarget | undefined> {
+    const owner = scope === "task" ? taskDataOwner(session) : null;
+    if (!owner) return undefined;
+    await this.taskBinder.ready();
+    const write = taskMemoryDir(this.config.dataDir, owner);
+    const desks = this.taskBinder.taskDesks(owner.project, owner.taskId);
+    return {
+      write,
+      read: [write, ...desks.map((desk) => sharedMemoryDir(this.config.dataDir, "task", desk))],
+    };
+  }
+
+  async listSharedMemory(sessionId: string, scope: string): Promise<SharedMemoryListResponse> {
     assertValidSharedMemoryRequest(scope);
     const session = this.requireSession(sessionId);
     const storeId = resolveSharedMemoryStoreId(session, scope);
-    return { scope, keys: listSharedMemoryKeys(this.config.dataDir, scope, storeId) };
+    const target = await this.sharedMemoryTarget(session, scope);
+    return { scope, keys: listSharedMemoryKeys(this.config.dataDir, scope, storeId, target) };
   }
 
-  getSharedMemory(sessionId: string, scope: string, key: string): SharedMemoryEntryResponse {
+  async getSharedMemory(
+    sessionId: string,
+    scope: string,
+    key: string,
+  ): Promise<SharedMemoryEntryResponse> {
     assertValidSharedMemoryRequest(scope, key);
     const session = this.requireSession(sessionId);
     const storeId = resolveSharedMemoryStoreId(session, scope);
-    const entry = getSharedMemoryEntry(this.config.dataDir, scope, storeId, key);
+    const target = await this.sharedMemoryTarget(session, scope);
+    const entry = getSharedMemoryEntry(this.config.dataDir, scope, storeId, key, target);
     if (!entry) {
       throw new SessionResourceNotFoundError(
         `Shared memory key not found: ${scope}/${storeId}/${key}`,
@@ -17175,12 +17229,12 @@ export class SessionService {
     return { scope, entry };
   }
 
-  setSharedMemory(
+  async setSharedMemory(
     sessionId: string,
     scope: string,
     key: string,
     request: unknown,
-  ): SharedMemoryEntryResponse {
+  ): Promise<SharedMemoryEntryResponse> {
     assertValidSharedMemoryRequest(scope, key);
     if (!isRecord(request)) {
       throw new InvalidSessionMemoryInputError("request body must be a JSON object");
@@ -17191,15 +17245,21 @@ export class SessionService {
     }
     const session = this.requireSession(sessionId);
     const storeId = resolveSharedMemoryStoreId(session, scope);
-    const entry = setSharedMemoryEntry(this.config.dataDir, scope, storeId, key, body);
+    const target = await this.sharedMemoryTarget(session, scope);
+    const entry = setSharedMemoryEntry(this.config.dataDir, scope, storeId, key, body, target);
     return { scope, entry };
   }
 
-  removeSharedMemory(sessionId: string, scope: string, key: string): SharedMemoryRemoveResponse {
+  async removeSharedMemory(
+    sessionId: string,
+    scope: string,
+    key: string,
+  ): Promise<SharedMemoryRemoveResponse> {
     assertValidSharedMemoryRequest(scope, key);
     const session = this.requireSession(sessionId);
     const storeId = resolveSharedMemoryStoreId(session, scope);
-    const removed = removeSharedMemoryEntry(this.config.dataDir, scope, storeId, key);
+    const target = await this.sharedMemoryTarget(session, scope);
+    const removed = removeSharedMemoryEntry(this.config.dataDir, scope, storeId, key, target);
     if (!removed) {
       throw new SessionResourceNotFoundError(
         `Shared memory key not found: ${scope}/${storeId}/${key}`,
@@ -17242,6 +17302,44 @@ export class SessionService {
     if (!artifact) {
       throw new SessionResourceNotFoundError(`Artifact not found: ${sessionId}/${artifactId}`);
     }
+    return artifact;
+  }
+
+  async listTaskArtifacts(
+    project: string,
+    taskId: string,
+  ): Promise<{
+    artifacts: Array<
+      ReturnType<typeof listSessionArtifacts>["artifacts"][number] & { deskId: string }
+    >;
+    truncated: boolean;
+  }> {
+    await this.taskBinder.ready();
+    const desks = this.taskBinder.taskDesks(project, taskId);
+    const results = desks.map((deskId) => ({
+      deskId,
+      ...listSessionArtifacts(this.config.dataDir, deskId),
+    }));
+    return {
+      artifacts: results.flatMap(({ deskId, artifacts }) =>
+        artifacts.map((artifact) => ({ ...artifact, deskId })),
+      ),
+      truncated: results.some((result) => result.truncated),
+    };
+  }
+
+  async getTaskArtifact(
+    project: string,
+    taskId: string,
+    deskId: string,
+    artifactId: string,
+  ): Promise<SessionArtifactFile> {
+    await this.taskBinder.ready();
+    const artifact = this.taskBinder.taskDesks(project, taskId).includes(deskId)
+      ? readSessionArtifact(this.config.dataDir, deskId, artifactId)
+      : null;
+    if (!artifact)
+      throw new SessionResourceNotFoundError(`Artifact not found: ${deskId}/${artifactId}`);
     return artifact;
   }
 
@@ -19062,7 +19160,8 @@ export class SessionService {
           ...(reuseCtx ? { reuseWorkspaceSessionId: request.reuseWorkspaceSessionId ?? null } : {}),
         },
       });
-      ensureTodoLedger(this.config.dataDir, placeholder);
+      // A marked placeholder is born at ledger version 1 and never replays the shared ledger.
+      if (!taskDataOwner(placeholder)) ensureTodoLedger(this.config.dataDir, placeholder);
       placeholder.todoLedgerVersion = 1;
       if (options?.inheritedTodo?.length) {
         inheritedWritten = true;
@@ -19544,7 +19643,16 @@ export class SessionService {
       const rollbackInherited = (failedId: string, failedProject: string): void => {
         if (!inheritedWritten || rolledBack || !inheritedItems) return;
         rolledBack = true;
-        this.rollbackInheritedTodoLocked({ id: failedId, project: failedProject }, inheritedItems);
+        this.rollbackInheritedTodoLocked(
+          {
+            id: failedId,
+            project: failedProject,
+            ...(placeholderState.taskId
+              ? { taskId: placeholderState.taskId, taskDataVersion: 1 as const }
+              : {}),
+          },
+          inheritedItems,
+        );
       };
       const rollbackInheritedLocking = async (): Promise<void> => {
         if (!inheritedWritten || !sessionId) return;
@@ -19665,7 +19773,9 @@ export class SessionService {
               ? { triggerBirthKey: options.triggerBirthKey, triggerBirthRequest }
               : {}),
             workspaceId: failedSpawnSession.workspaceId,
-            ...(placeholderState.taskId ? { taskId: placeholderState.taskId } : {}),
+            ...(placeholderState.taskId
+              ? { taskId: placeholderState.taskId, taskDataVersion: 1, todoLedgerVersion: 1 }
+              : {}),
             agent,
             prompt,
             branch: resolvedBranch?.branch ?? sessionId,
@@ -20104,6 +20214,7 @@ export class SessionService {
     },
   ): Promise<void> {
     const launchRecord = record;
+    const taskBirth: { unpublished?: SessionRecord } = {};
     const checkoutRoot = inPlace?.checkout.root ?? null;
     const lockIds = this.lifecycleIdsFor(record);
     if (checkoutRoot !== null) lockIds.push(checkoutLifecycleId(checkoutRoot));
@@ -20136,68 +20247,98 @@ export class SessionService {
       // Validate both bindings before the first durable write.
       validate?.();
       record.taskId = this.taskBinder.bindPlaceholder(record, { taskId: requestTaskId });
+      taskBirth.unpublished = record;
+      // Born on the task: snapshots, ToDo events and task memory live under the task, and the
+      // ledger starts at version 1 with no events of its own.
+      record.taskDataVersion = TASK_DATA_VERSION;
+      record.todoLedgerVersion = 1;
       prepare?.();
     };
     const writePlaceholder = (): void => {
       this.applyCloseoutTake(record, reuseCtx, takeAllowed, (takenFrom) => {
+        delete taskBirth.unpublished;
         if (record.closeoutOwner !== undefined) launchRecord.closeoutOwner = record.closeoutOwner;
         if (record.spawnIntent) launchRecord.spawnIntent = record.spawnIntent;
         onWritten(takenFrom);
       });
     };
-    if (!alertsRequested && !record.prAlertTransfer) {
-      const persist = async (): Promise<void> => {
+    try {
+      if (!alertsRequested && !record.prAlertTransfer) {
+        const persist = async (): Promise<void> => {
+          if (inPlace) await refreshBranch();
+          preparePlaceholder();
+          writePlaceholder();
+        };
+        if (reuseCtx || checkoutRoot !== null)
+          await this.withSessionLifecycleLocks(lockIds, persist);
+        else await persist();
+        return;
+      }
+      await this.withSessionLifecycleLocks(lockIds, async () => {
         if (inPlace) await refreshBranch();
         preparePlaceholder();
-        writePlaceholder();
-      };
-      if (reuseCtx || checkoutRoot !== null) await this.withSessionLifecycleLocks(lockIds, persist);
-      else await persist();
-      return;
-    }
-    await this.withSessionLifecycleLocks(lockIds, async () => {
-      if (inPlace) await refreshBranch();
-      preparePlaceholder();
-      record = normalizeSessionPrBinding(record);
-      const workspaceId = workspaceIdOf(record);
-      const owner = readPrAlertOwnership(this.config.dataDir, workspaceId);
-      const transfer = record.prAlertTransfer;
-      if (transfer?.kind === "owner" && transfer.predecessorWorkspaceId === workspaceId) {
-        if (owner.state !== "owned" || owner.sessionId !== transfer.predecessorSessionId)
-          throw new PrAlertOwnerRequestError(
-            "conflict",
-            "PR alert predecessor changed before placeholder",
-          );
-      } else {
-        if (owner.state !== "unclaimed")
-          throw new PrAlertOwnerRequestError("conflict", "PR alert target already has authority");
-        if (transfer?.kind === "suppressed") {
-          this.claimPrAlertsLocked(record, "birth");
-        } else if (transfer) {
-          const predecessor = readSession(this.config.dataDir, transfer.predecessorSessionId);
-          const prior = readPrAlertOwnership(this.config.dataDir, transfer.predecessorWorkspaceId);
-          if (
-            !predecessor ||
-            workspaceIdOf(predecessor) !== transfer.predecessorWorkspaceId ||
-            prior.state !== "owned" ||
-            prior.sessionId !== predecessor.id
-          )
+        record = normalizeSessionPrBinding(record);
+        const workspaceId = workspaceIdOf(record);
+        const owner = readPrAlertOwnership(this.config.dataDir, workspaceId);
+        const transfer = record.prAlertTransfer;
+        if (transfer?.kind === "owner" && transfer.predecessorWorkspaceId === workspaceId) {
+          if (owner.state !== "owned" || owner.sessionId !== transfer.predecessorSessionId)
             throw new PrAlertOwnerRequestError(
               "conflict",
               "PR alert predecessor changed before placeholder",
             );
-          this.writePrAlertRoleLocked(record, {
-            state: "retired",
-            successorWorkspaceId: transfer.predecessorWorkspaceId,
-            successorSessionId: predecessor.id,
-          });
         } else {
-          this.writePrAlertRoleLocked(record, { state: "owned", sessionId: record.id });
+          if (owner.state !== "unclaimed")
+            throw new PrAlertOwnerRequestError("conflict", "PR alert target already has authority");
+          if (transfer?.kind === "suppressed") {
+            this.claimPrAlertsLocked(record, "birth");
+          } else if (transfer) {
+            const predecessor = readSession(this.config.dataDir, transfer.predecessorSessionId);
+            const prior = readPrAlertOwnership(
+              this.config.dataDir,
+              transfer.predecessorWorkspaceId,
+            );
+            if (
+              !predecessor ||
+              workspaceIdOf(predecessor) !== transfer.predecessorWorkspaceId ||
+              prior.state !== "owned" ||
+              prior.sessionId !== predecessor.id
+            )
+              throw new PrAlertOwnerRequestError(
+                "conflict",
+                "PR alert predecessor changed before placeholder",
+              );
+            this.writePrAlertRoleLocked(record, {
+              state: "retired",
+              successorWorkspaceId: transfer.predecessorWorkspaceId,
+              successorSessionId: predecessor.id,
+            });
+          } else {
+            this.writePrAlertRoleLocked(record, { state: "owned", sessionId: record.id });
+          }
         }
+        writePlaceholder();
+        if (transfer?.kind !== "suppressed") this.claimPrAlertsLocked(record, "birth");
+      });
+    } catch (error) {
+      if (
+        taskBirth.unpublished &&
+        !sessionRecordExists(
+          this.config.dataDir,
+          taskBirth.unpublished.project,
+          taskBirth.unpublished.id,
+        )
+      ) {
+        void this.trackBackgroundLoop(
+          this.taskBinder.appendSessionEntry(taskBirth.unpublished, {
+            kind: "session_left",
+            sessionId: taskBirth.unpublished.id,
+            details: { status: "spawn_failed" },
+          }),
+        );
       }
-      writePlaceholder();
-      if (transfer?.kind !== "suppressed") this.claimPrAlertsLocked(record, "birth");
-    });
+      throw error;
+    }
   }
 
   private prAlertBirthUnlaunched(session: SessionRecord): boolean {
@@ -20731,7 +20872,7 @@ export class SessionService {
           if (startupAttachments.length > 0) {
             placeholder.startupAttachmentIds = startupAttachments.map(({ id }) => id);
           }
-          ensureTodoLedger(this.config.dataDir, placeholder);
+          if (!taskDataOwner(placeholder)) ensureTodoLedger(this.config.dataDir, placeholder);
           placeholder.todoLedgerVersion = 1;
           this.pendingSpawnIds.add(placeholder.id);
           this.spawnsInFlight.add(placeholder.id);
@@ -20870,7 +21011,9 @@ export class SessionService {
             ? { triggerBirthKey: options.triggerBirthKey, triggerBirthRequest }
             : {}),
           workspaceId: erroredWorkspaceId,
-          ...(placeholderState.taskId ? { taskId: placeholderState.taskId } : {}),
+          ...(placeholderState.taskId
+            ? { taskId: placeholderState.taskId, taskDataVersion: 1, todoLedgerVersion: 1 }
+            : {}),
           agent: agent ?? resolveSpawnAgent(request.agent, project, this.config),
           prompt,
           branch: resolvedBranch?.branch ?? request.branch ?? sessionId,
@@ -21151,7 +21294,7 @@ export class SessionService {
         updatedAt: nowIso(),
       };
       this.writeSpawnRecord(spawnPlaceholder);
-      ensureTodoLedger(this.config.dataDir, spawnPlaceholder);
+      if (!taskDataOwner(spawnPlaceholder)) ensureTodoLedger(this.config.dataDir, spawnPlaceholder);
       prepared.placeholder = spawnPlaceholder;
 
       stage = attempt > 1 ? `retry.${attempt}.worktree.create` : "worktree.create";
@@ -24781,7 +24924,7 @@ export class SessionService {
       if (
         action === "dismiss" ||
         (failed.todoResumeWake &&
-          (!this.currentTodoResumeWake(session.id, failed.todoResumeWake) ||
+          (!this.currentTodoResumeWake(session, failed.todoResumeWake) ||
             queuedMessages(session).some(
               (entry) =>
                 queuedEntryCarries(entry, failed.message) && !queuedTodoResumeWake(session, entry),
@@ -25640,8 +25783,8 @@ export class SessionService {
     return removeFirstOccurrence(queue, message);
   }
 
-  private currentTodoResumeWake(sessionId: string, origin: TodoResumeWakeOrigin): boolean {
-    const item = readTodoIfPresent(this.config.dataDir, sessionId)?.items.find(
+  private currentTodoResumeWake(session: SessionRecord, origin: TodoResumeWakeOrigin): boolean {
+    const item = readTodoIfPresent(this.config.dataDir, session)?.items.find(
       (entry) => entry.id === origin.itemId,
     );
     const event = item?.history.at(-1);
@@ -25660,7 +25803,7 @@ export class SessionService {
     origin: TodoResumeWakeOrigin,
   ): boolean {
     if (!isDeepStrictEqual(queuedTodoResumeWake(session, message), origin)) return false;
-    if (this.currentTodoResumeWake(session.id, origin)) return true;
+    if (this.currentTodoResumeWake(session, origin)) return true;
     writeSession(
       this.config.dataDir,
       withQueuedMessages(session, this.queueWithoutFlushed(session, message)),
@@ -27589,11 +27732,11 @@ export class SessionService {
   }
 
   async readTodo(sessionId: string): Promise<TodoProjection> {
-    if (
-      !readSession(this.config.dataDir, sessionId) &&
-      readArchivedSession(this.config.dataDir, sessionId)
-    ) {
-      const archived = readTodoIfPresent(this.config.dataDir, sessionId);
+    const archivedRecord = readSession(this.config.dataDir, sessionId)
+      ? undefined
+      : readArchivedSession(this.config.dataDir, sessionId);
+    if (archivedRecord) {
+      const archived = readTodoIfPresent(this.config.dataDir, archivedRecord);
       if (!archived) {
         throw new SessionResourceNotFoundError(`Session ${sessionId} has no ToDo ledger`);
       }
@@ -28069,9 +28212,70 @@ export class SessionService {
     throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
   }
 
-  readSnapshots(sessionId: string, query: SnapshotListQuery): WorkSnapshotMeta[] {
+  async readSnapshots(sessionId: string, query: SnapshotListQuery): Promise<WorkSnapshotMeta[]> {
     const { session, location } = this.readSnapshotOwner(sessionId);
-    return listSnapshots(this.config.dataDir, session, location, query);
+    return listRouteSnapshots(this.config.dataDir, session, location, query);
+  }
+
+  // Sessions of a task that keep their data under the session (no marker): records of every desk
+  // bound to the task, live and archived. Read only; the task views merge them in.
+  private async preTaskMembers(
+    project: string,
+    taskId: string,
+  ): Promise<Array<{ session: SessionRecord; location: SnapshotLocation }>> {
+    await this.taskBinder.ready();
+    const desks = new Set(this.taskBinder.taskDesks(project, taskId));
+    const inDesks = (session: SessionRecord): boolean =>
+      session.taskDataVersion === undefined && desks.has(workspaceIdOf(session));
+    return [
+      ...listSessions(this.config.dataDir, [project])
+        .filter(inDesks)
+        .map((session) => ({ session, location: "live" as const })),
+      ...listArchivedSessions(this.config.dataDir, () => true, new Set([project]))
+        .filter(inDesks)
+        .map((session) => ({ session, location: "archived" as const })),
+    ];
+  }
+
+  /** Task snapshots plus pre-task members' own, newest first. The caller checked the task exists. */
+  async listTaskSnapshots(
+    project: string,
+    taskId: string,
+    limit: number,
+  ): Promise<{ snapshots: TaskSnapshotMeta[]; truncated: boolean }> {
+    const members = await this.preTaskMembers(project, taskId);
+    return listTaskSnapshotsView(this.config.dataDir, { project, taskId }, members, limit);
+  }
+
+  /** Every ToDo item of the task: the shared ledger and pre-task members' ledgers (read only). */
+  async readTaskTodo(project: string, taskId: string): Promise<TaskTodoView> {
+    const members = await this.preTaskMembers(project, taskId);
+    const sources: TaskTodoSource[] = [];
+    const items: TaskTodoView["items"] = [];
+    const collect = (
+      sessionId: string,
+      kind: TaskTodoSource["kind"],
+      projection: TodoProjection | null,
+    ): void => {
+      sources.push({ sessionId, kind, revision: projection?.revision ?? null });
+      for (const item of projection?.items ?? []) items.push({ ...item, sessionId });
+    };
+    for (const { sessionId, projection } of readTaskLedgerSources(this.config.dataDir, {
+      project,
+      taskId,
+    })) {
+      collect(sessionId, "task", projection);
+    }
+    for (const { session } of members) {
+      try {
+        const projection = readTodoIfPresent(this.config.dataDir, session);
+        if (projection) collect(session.id, "session", projection);
+      } catch (error) {
+        if (!(error instanceof TodoLedgerCorruptError)) throw error;
+        collect(session.id, "session", null);
+      }
+    }
+    return { project, taskId, sources, items };
   }
 
   async readSnapshot(
@@ -28080,7 +28284,7 @@ export class SessionService {
     options: { includeDone: boolean },
   ): Promise<WorkSnapshotRead> {
     const { session, location } = this.readSnapshotOwner(sessionId);
-    const snapshot = readSnapshotVersion(this.config.dataDir, session, version, location);
+    const snapshot = await readRouteSnapshot(this.config.dataDir, session, version, location);
     if (!snapshot) {
       throw new SessionResourceNotFoundError(
         version === "latest"
@@ -28089,7 +28293,7 @@ export class SessionService {
       );
     }
     const read = await this.withFreshness(session, location, snapshot);
-    return options.includeDone ? { ...read, done: this.doneItems(session.id) } : read;
+    return options.includeDone ? { ...read, done: this.doneItems(session) } : read;
   }
 
   /** One entry per session matching every link, its latest snapshot, newest first. */
@@ -28122,7 +28326,7 @@ export class SessionService {
               status: session.status,
               state: this.transitionsBinding?.store.observedState(session.id) ?? null,
               snapshot: options.includeDone
-                ? { ...read, done: this.tolerantDoneItems(session.id) }
+                ? { ...read, done: this.tolerantDoneItems(session) }
                 : read,
             };
           }),
@@ -28133,15 +28337,15 @@ export class SessionService {
       .sort((a, b) => Date.parse(b.snapshot.at) - Date.parse(a.snapshot.at));
   }
 
-  private doneItems(sessionId: string): TodoItemProjection[] {
-    const projection = readTodoIfPresent(this.config.dataDir, sessionId);
+  private doneItems(session: TodoOwner): TodoItemProjection[] {
+    const projection = readTodoIfPresent(this.config.dataDir, session);
     return projection?.items.filter((item) => item.status === "completed") ?? [];
   }
 
   // A damaged ledger costs its own entry the done list, not the whole response.
-  private tolerantDoneItems(sessionId: string): TodoItemProjection[] | null {
+  private tolerantDoneItems(session: TodoOwner): TodoItemProjection[] | null {
     try {
-      return this.doneItems(sessionId);
+      return this.doneItems(session);
     } catch (error) {
       if (error instanceof TodoLedgerCorruptError) return null;
       throw error;
@@ -29526,7 +29730,7 @@ export class SessionService {
       "id" | "project" | "workspaceId" | "deskId" | "startupAttachmentIds"
     >,
     options?: { preserveStartup?: boolean; preserveAgentHistory?: boolean },
-  ): { ranCleanup: boolean } {
+  ): { ranCleanup: boolean; artifactsKept: boolean } {
     const sessionId = session.id;
     // Per-session cleanup: unconditional, regardless of desk membership.
     deleteAgentHookState(this.config.dataDir, sessionId);
@@ -29562,7 +29766,7 @@ export class SessionService {
       (s) => s.id !== sessionId && s.project === session.project && workspaceIdOf(s) === anchorId,
     );
     if (deskMembers.some((s) => !isTerminalSessionStatus(s.status))) {
-      return { ranCleanup: false };
+      return { ranCleanup: false, artifactsKept: true };
     }
     // Startup attachments of EVERY member live in this one shared dir, and
     // respawn re-clones them, so a member's keep-list is not enough: deleting
@@ -29575,10 +29779,22 @@ export class SessionService {
         preservedStartupIds.add(id);
       }
     }
-    if (preservedStartupIds.size > 0) {
-      deleteSessionArtifactsExcept(this.config.dataDir, anchorId, [...preservedStartupIds]);
-    } else {
-      deleteSessionArtifactsDir(this.config.dataDir, anchorId);
+    const stored =
+      readSession(this.config.dataDir, sessionId) ??
+      readArchivedSession(this.config.dataDir, sessionId);
+    const artifactsKept =
+      stored?.taskDataVersion === TASK_DATA_VERSION ||
+      deskMembers.some((member) => member.taskDataVersion === TASK_DATA_VERSION) ||
+      listArchivedSessions(this.config.dataDir, () => true, new Set([session.project])).some(
+        (member) =>
+          workspaceIdOf(member) === anchorId && member.taskDataVersion === TASK_DATA_VERSION,
+      );
+    if (!artifactsKept) {
+      if (preservedStartupIds.size > 0) {
+        deleteSessionArtifactsExcept(this.config.dataDir, anchorId, [...preservedStartupIds]);
+      } else {
+        deleteSessionArtifactsDir(this.config.dataDir, anchorId);
+      }
     }
     // A completed anchor can be reopened, so its codex-home outlives whichever
     // member tears the desk down last.
@@ -29594,7 +29810,7 @@ export class SessionService {
     if (readPrAlertOwnership(this.config.dataDir, anchorId).state === "unclaimed") {
       deleteWorkspaceState(this.config.dataDir, anchorId);
     }
-    return { ranCleanup: true };
+    return { ranCleanup: true, artifactsKept };
   }
 
   // The single path for killing an agent pane. relaunchSessionInPlace,
@@ -30436,7 +30652,7 @@ export class SessionService {
           options?.closeoutHeadSha,
         );
         if (options?.closeoutReport) options.closeoutReport.unverified += unverified;
-        const { ranCleanup } = this.removeSessionArtifacts(session, {
+        const { ranCleanup, artifactsKept } = this.removeSessionArtifacts(session, {
           preserveAgentHistory: true,
         });
         // A live desk member keeps the anchor's shared tool dir whole.
@@ -30448,8 +30664,8 @@ export class SessionService {
         // (files gone), this record's startupAttachmentIds now name deleted
         // files and must be cleared, or a later respawn/handoff reports them
         // missing forever. A skipped cleanup (a still-live desk sibling)
-        // means the files are untouched, so the ids stay.
-        startupAttachmentsCleaned = ranCleanup;
+        // or a retained task desk leaves the files untouched.
+        startupAttachmentsCleaned = ranCleanup && !artifactsKept;
       }
     } catch (error) {
       this.logManualStatusFailure(eventAction, targetStatus, sessionId, session.project, error);
@@ -33958,10 +34174,8 @@ export class SessionService {
         return;
       }
       rolledBack = true;
-      this.rollbackInheritedTodoLocked(
-        { id: successorId, project: prepared.sourceProject },
-        prepared.inheritedTodo,
-      );
+      const successor = readSession(this.config.dataDir, successorId);
+      if (successor) this.rollbackInheritedTodoLocked(successor, prepared.inheritedTodo);
     };
     try {
       await this.withWorkspaceLifecycleLocks(sessionId, async () => {
@@ -34056,7 +34270,7 @@ export class SessionService {
                 sourceCommitted = true;
                 closeTodoItems(
                   this.config.dataDir,
-                  { id: sessionId, project: prepared.sourceProject },
+                  prepared.sourceOwner,
                   prepared.inheritedTodo.map((item) => ({
                     itemId: item.from.itemId,
                     handoffTo: { sessionId: spawned.id, itemId: item.itemId },
@@ -34219,7 +34433,7 @@ export class SessionService {
     sameWorkspace: () => readonly SessionRecord[],
   ): void {
     if (this.handoffsInFlight.has(source.id)) return;
-    const projection = readTodoIfPresent(this.config.dataDir, source.id);
+    const projection = readTodoIfPresent(this.config.dataDir, source);
     if (!projection || projection.counts.open + projection.counts.held === 0) return;
     const ledgers: Array<{ sessionId: string; projection: TodoProjection; live: boolean }> = [];
     for (const candidate of sameWorkspace()) {
@@ -34229,7 +34443,7 @@ export class SessionService {
         !isTerminalSessionStatus(candidate.status) &&
         !(candidate.status === "spawning" && !candidate.agentLaunchId);
       try {
-        const candidateProjection = readTodoIfPresent(this.config.dataDir, candidate.id);
+        const candidateProjection = readTodoIfPresent(this.config.dataDir, candidate);
         if (candidateProjection) {
           ledgers.push({ sessionId: candidate.id, projection: candidateProjection, live });
         }
@@ -34269,7 +34483,7 @@ export class SessionService {
   // copies belong to no agent: cancel them as the failure rollback does, leaving the source items
   // open for the next handoff.
   private neutralizeUnlaunchedHandoffCopies(successor: SessionRecord): void {
-    const projection = readTodoIfPresent(this.config.dataDir, successor.id);
+    const projection = readTodoIfPresent(this.config.dataDir, successor);
     if (!projection) return;
     const bySource = new Map<string, string[]>();
     for (const item of projection.items) {
@@ -34329,7 +34543,7 @@ export class SessionService {
       if (members) members.push(candidate);
       else byWorkspace.set(key, [candidate]);
       try {
-        for (const item of readTodoIfPresent(this.config.dataDir, candidate.id)?.items ?? []) {
+        for (const item of readTodoIfPresent(this.config.dataDir, candidate)?.items ?? []) {
           if (item.handoffFrom) referenced.add(item.handoffFrom.sessionId);
         }
       } catch (error) {
@@ -34365,7 +34579,7 @@ export class SessionService {
   }
 
   private rollbackInheritedTodoLocked(
-    successor: Pick<SessionRecord, "id" | "project">,
+    successor: TodoOwner,
     items: readonly HandoffTodoItem[],
   ): void {
     // Callers pass a non-empty plan from one source ledger.
@@ -34632,7 +34846,7 @@ export class SessionService {
         token,
         lifecycleIds,
         sourceStamp,
-        sourceProject: session.project,
+        sourceOwner: session,
         sourcePr: session.pr,
         originalTask,
         carryTags,
