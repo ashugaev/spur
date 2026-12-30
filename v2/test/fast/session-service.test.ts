@@ -87187,6 +87187,69 @@ describe("SessionService", () => {
         expect(sendIdx).toBeGreaterThan(sidecarIdx);
       });
 
+      it("restores a stale-parked holder for one wait wake", async () => {
+        mockClaudeJsonlState("waiting");
+        const parked: SessionRecord = {
+          id: "api-1",
+          project: "api",
+          agent: "claude",
+          agentSessionId: "session-uuid",
+          prompt: "hello",
+          branch: "api-1",
+          worktree: true,
+          worktreePath: "/tmp/spur-worktrees/api/api-1",
+          tmuxSession: "api-1",
+          launchCommand: "claude --dangerously-skip-permissions",
+          status: "stopped",
+          stopReason: "stale_timeout",
+          createdAt: "2026-03-18T10:00:00.000Z",
+          updatedAt: "2026-03-18T09:00:00.000Z",
+        };
+        const sessions = createSessionStore(parked, { ...parked, id: "api-2", status: "running" });
+        let relaunched = false;
+        tmuxSessionExistsMock.mockImplementation(async () => relaunched);
+        createTmuxSessionMock.mockImplementation(async () => {
+          relaunched = true;
+        });
+        isProcessRunningInTmuxMock.mockResolvedValue(true);
+        sendMessageToTmuxMock.mockResolvedValue(undefined);
+        const service = await createDisposedSessionService();
+        const actor = { kind: "agent", agent: "claude", sessionId: "api-1" } as const;
+        const added = await service.mutateTodo(
+          "api-1",
+          { action: "add", text: "Ship it", reason: "r" },
+          actor,
+        );
+        const itemId = added.items[0]?.id ?? "";
+        await service.mutateTodo(
+          "api-1",
+          {
+            action: "hold",
+            itemId,
+            blocker: "external",
+            reason: "Waiting",
+            waitFor: [{ kind: "session", sessionId: "api-2" }],
+          },
+          actor,
+        );
+        sessions.set("api-2", { ...parked, id: "api-2", status: "completed" });
+        const sweep = () =>
+          (service as unknown as { processTodoHoldWakes(): Promise<void> }).processTodoHoldWakes();
+
+        await sweep();
+        await vi.advanceTimersByTimeAsync(5_000);
+        await sweep();
+
+        expect(createTmuxSessionMock).toHaveBeenCalledTimes(1);
+        expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+        expect(sendMessageToTmuxMock.mock.calls[0]?.[1]).toContain("Spur ToDo wait resolved");
+        expect(sessions.get("api-1")).toMatchObject({
+          status: "running",
+          todoHoldWakes: [{ itemId, wake: { delivered: true } }],
+        });
+        expect(sessions.get("api-1")).not.toHaveProperty("stopReason");
+      });
+
       it("relaunch clears a cached sidecar-start refusal for every project sidecar (restore's fresh-launch fallback shares this same target)", async () => {
         loadConfigMock.mockReturnValue({
           ...baseConfig(),
