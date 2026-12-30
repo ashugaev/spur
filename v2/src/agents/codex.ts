@@ -1262,31 +1262,87 @@ function codexResizeAttempt(receipt: CodexStartupReceipt): string {
   return hash.digest("hex");
 }
 
-function isCompleteStillGif(gif: Buffer): boolean {
-  if (gif.length < 14) return false;
-  // Walk container framing, leaving LZW validation to the strict decoder.
-  const paletteBytes = (flags: number) => (flags & 0x80 ? 3 * 2 ** ((flags & 7) + 1) : 0);
-  let offset = 13 + paletteBytes(gif.readUInt8(10));
-  let image = false;
+interface CodexStillGifFrame {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  palette: { offset: number; entries: number };
+  transparency?: { index: number; packedOffset: number };
+}
+
+function stillGifFrame(gif: Buffer, size: CodexImageSize): CodexStillGifFrame | null {
+  if (gif.length < 14 || gif.readUInt16LE(6) !== size.width || gif.readUInt16LE(8) !== size.height)
+    return null;
+  // Walk container framing, leaving LZW decoding to Sharp.
+  const paletteEntries = (flags: number) => (flags & 0x80 ? 2 ** ((flags & 7) + 1) : 0);
+  const global = { offset: 13, entries: paletteEntries(gif.readUInt8(10)) };
+  let offset = global.offset + global.entries * 3;
+  let frame: CodexStillGifFrame | null = null;
+  let gceSeen = false;
+  let transparency: CodexStillGifFrame["transparency"];
   while (offset < gif.length) {
-    const block = gif[offset++];
-    if (block === 0x3b) return image && offset === gif.length;
+    const block = gif.readUInt8(offset++);
+    if (block === 0x3b) return offset === gif.length ? frame : null;
     if (block === 0x2c) {
-      if (image || offset + 9 >= gif.length) return false;
-      image = true;
-      offset += 10 + paletteBytes(gif.readUInt8(offset + 8));
+      if (frame || offset + 9 >= gif.length) return null;
+      const left = gif.readUInt16LE(offset);
+      const top = gif.readUInt16LE(offset + 2);
+      const width = gif.readUInt16LE(offset + 4);
+      const height = gif.readUInt16LE(offset + 6);
+      const localEntries = paletteEntries(gif.readUInt8(offset + 8));
+      offset += 9;
+      const palette = localEntries ? { offset, entries: localEntries } : global;
+      offset += localEntries * 3;
+      if (
+        !width ||
+        !height ||
+        left + width > size.width ||
+        top + height > size.height ||
+        !palette.entries ||
+        offset + 1 >= gif.length ||
+        (transparency !== undefined && transparency.index >= palette.entries)
+      )
+        return null;
+      const codeSize = gif.readUInt8(offset++);
+      if (codeSize < 2 || codeSize > 8 || gif.readUInt8(offset) === 0) return null;
+      frame = { left, top, width, height, palette, ...(transparency && { transparency }) };
     } else if (block === 0x21) {
-      offset++; // Extension label precedes the sub-blocks.
+      if (offset >= gif.length) return null;
+      const label = gif.readUInt8(offset++);
+      if (label === 0xf9) {
+        if (
+          gceSeen ||
+          frame ||
+          offset + 6 > gif.length ||
+          gif.readUInt8(offset) !== 4 ||
+          gif.readUInt8(offset + 5) !== 0
+        )
+          return null;
+        gceSeen = true;
+        const packedOffset = offset + 1;
+        const packed = gif.readUInt8(packedOffset);
+        if (packed & 0xf0) return null; // Reserved bits or a disposal method above three.
+        if (packed & 1) transparency = { index: gif.readUInt8(offset + 4), packedOffset };
+        offset += 6;
+        continue;
+      }
+      // Comment and application blocks cannot consume a GCE. Plain text can.
+      if (
+        label !== 0xfe &&
+        !(label === 0xff && offset < gif.length && gif.readUInt8(offset) === 11)
+      )
+        return null;
     } else {
-      return false;
+      return null;
     }
     while (offset < gif.length) {
-      const length = gif.readUInt8(offset++);
-      if (length === 0) break;
-      offset += length;
+      const subBlock = gif.readUInt8(offset++);
+      if (subBlock === 0) break;
+      offset += subBlock;
     }
   }
-  return false;
+  return null;
 }
 
 function codexStartupPngSize(png: Buffer, source = false): CodexImageSize | null {
@@ -1344,10 +1400,24 @@ async function matchesCodexStartupGif(
   png: Buffer,
   size: CodexImageSize,
 ): Promise<boolean> {
-  // The provider may change the encoding of a still GIF. Compare every RGBA byte.
+  const frame = stillGifFrame(bytes, size);
+  if (!frame) return false;
+  // Mark palette indices and disable transparency so Sharp cannot erase hidden
+  // RGB or substitute an unmarked pixel for a malformed palette reference.
+  const indexed = Buffer.from(bytes);
+  if (frame.transparency) {
+    const { packedOffset } = frame.transparency;
+    indexed[packedOffset] = indexed.readUInt8(packedOffset) & ~1;
+  }
+  for (let index = 0; index < frame.palette.entries; index++) {
+    const offset = frame.palette.offset + index * 3;
+    indexed[offset] = index;
+    indexed[offset + 1] = 0xa5;
+    indexed[offset + 2] = 0x5a;
+  }
   const { default: sharp } = await import("sharp");
   const options = { failOn: "warning", limitInputPixels: CODEX_STARTUP_IMAGE_EDGE ** 2 } as const;
-  const original = sharp(bytes, options);
+  const original = sharp(indexed, options);
   const prepared = sharp(png, options);
   const gifMeta = await original.metadata();
   if (
@@ -1359,9 +1429,39 @@ async function matchesCodexStartupGif(
     gifMeta.depth !== "uchar"
   )
     return false;
-  const originalRgba = await original.ensureAlpha().raw({ depth: "uchar" }).toBuffer();
-  const preparedRgba = await prepared.raw({ depth: "uchar" }).toBuffer();
-  return originalRgba.length === size.width * size.height * 4 && originalRgba.equals(preparedRgba);
+  const indices = await original.ensureAlpha().raw({ depth: "uchar" }).toBuffer();
+  const pixels = await prepared.raw({ depth: "uchar" }).toBuffer();
+  if (indices.length !== size.width * size.height * 4 || pixels.length !== indices.length)
+    return false;
+  for (let y = 0; y < size.height; y++) {
+    for (let x = 0; x < size.width; x++) {
+      const offset = (y * size.width + x) * 4;
+      if (
+        x < frame.left ||
+        x >= frame.left + frame.width ||
+        y < frame.top ||
+        y >= frame.top + frame.height
+      ) {
+        if (pixels.readUInt32LE(offset) !== 0) return false;
+        continue;
+      }
+      const index = indices.readUInt8(offset);
+      if (
+        index >= frame.palette.entries ||
+        indices.readUInt8(offset + 1) !== 0xa5 ||
+        indices.readUInt8(offset + 2) !== 0x5a ||
+        indices.readUInt8(offset + 3) !== 255
+      )
+        return false;
+      const color = frame.palette.offset + index * 3;
+      if (
+        pixels.readUIntLE(offset, 3) !== bytes.readUIntLE(color, 3) ||
+        pixels.readUInt8(offset + 3) !== (index === frame.transparency?.index ? 0 : 255)
+      )
+        return false;
+    }
+  }
+  return true;
 }
 
 type CodexStartupImageEvidence = { url: string; detail: unknown };
@@ -1406,11 +1506,7 @@ async function matchesCodexStartupImages(
     if (mime !== "image/png") return false;
 
     const isGif = /^GIF8[79]a$/.test(image.bytes.toString("latin1", 0, 6));
-    if (
-      isGif
-        ? length > MAX_ATTACHMENT_BYTES || !isCompleteStillGif(image.bytes)
-        : resized || entry.detail !== "original"
-    )
+    if (isGif ? length > MAX_ATTACHMENT_BYTES : resized || entry.detail !== "original")
       return false;
     const png = Buffer.from(encoded, "base64");
     if (png.length !== length || png.toString("base64") !== encoded) return false;
@@ -1468,12 +1564,9 @@ function codexStartupInput(
   return evidence;
 }
 
-function codexStartupTurnId(
-  record: Record<string, unknown>,
-  payload: Record<string, unknown>,
-): string | null | undefined {
+function codexStartupTurnId(...sources: Record<string, unknown>[]): string | null | undefined {
   let id: string | undefined;
-  for (const source of [record, payload]) {
+  for (const source of sources) {
     for (const key of ["turn_id", "turnId"]) {
       if (!Object.hasOwn(source, key)) continue;
       const value = source[key];
@@ -1656,7 +1749,19 @@ async function firstCodexTurnReceivedStartup(
     const typedStop =
       event === "item_completed" && isRecord(item) && item["type"] === "HookPrompt" ? item : null;
     const user = record["type"] === "response_item" && payload["role"] === "user";
-    const id = codexStartupTurnId(record, payload);
+    let id = codexStartupTurnId(record, payload);
+    const metadataField = "internal_chat_message_metadata_passthrough";
+    if (record["type"] === "response_item" && Object.hasOwn(payload, metadataField)) {
+      const metadata = payload[metadataField];
+      if (!isRecord(metadata)) return false;
+      const nested = codexStartupTurnId(metadata);
+      if (
+        nested === null ||
+        (nested !== undefined && (nested !== turnId || (id !== undefined && id !== nested)))
+      )
+        return false;
+      if (nested !== undefined) id = nested;
+    }
     if (
       !user &&
       !companion &&

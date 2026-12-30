@@ -1875,6 +1875,49 @@ describe("scanCodexRolloutForMessage", () => {
       const oversized = fromBase64(
         "iVBORw0KGgoAAAANSUhEUgAACAEAAAABCAYAAACl1iXMAAAAJUlEQVR4nO3DAQkAAAgDMFPY3zovpTmEDVY9WVVVVVVVVVX1/wNaggOt23JzQgAAAABJRU5ErkJggg==",
       );
+      // These three GIF/PNG pairs come from Codex 0.180.0 prompt preparation.
+      const globalGif = fromBase64(
+        "R0lGODlhAwACAIEAAO0dUxahygAAAAAAACH5BAEAAAAALAAAAAADAAIAAAgIAAMAEBggQEAAOw==",
+      );
+      const globalPng = fromBase64(
+        "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAACddGYaAAAAJUlEQVR4AQEaAOX/ABahyv/tHVMAFqHK/wDtHVMAFqHK/xahyv+dyQy79bRSXAAAAABJRU5ErkJggg==",
+      );
+      const localGif = fromBase64(
+        "R0lGODlhAwACAIEAAO0dUxahygAAAAAAACH5BAEAAAAALAAAAAADAAIAgcZRLBahygAAAAAAAAgIAAMAEBggQEAAOw==",
+      );
+      const localPng = fromBase64(
+        "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAACddGYaAAAAJUlEQVR4AQEaAOX/ABahyv/GUSwAFqHK/wDGUSwAFqHK/xahyv+aowyHOB+mfgAAAABJRU5ErkJggg==",
+      );
+      const offsetGif = fromBase64(
+        "R0lGODlhBQAEAIEAAO0dUxahygAAAAAAACH5BAEAAAAALAEAAQADAAIAAAgIAAMAEBggQEAAOw==",
+      );
+      const offsetPng = fromBase64(
+        "iVBORw0KGgoAAAANSUhEUgAAAAUAAAAECAYAAABGM/VAAAAAX0lEQVR4AQFUAKv/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWocr/7R1TABahyv8AAAAAAAAAAADtHVMAFqHK/xahyv8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADzMMu7j7QIkAAAAASUVORK5CYII=",
+      );
+      const { default: sharp } = await import("sharp");
+      const encodeFixturePng = async (
+        data: Buffer,
+        width: number,
+        height: number,
+        source: boolean,
+      ) => {
+        const png = await sharp(data, { raw: { width, height, channels: 4 } })
+          .png()
+          .toBuffer();
+        // Sharp adds pHYs. Native output contains only IHDR, IDAT and IEND.
+        return source ? png : Buffer.concat([png.subarray(0, 33), png.subarray(54)]);
+      };
+      const replacePixel = async (png: Buffer, index: number, pixel: number[]) => {
+        const { data, info } = await sharp(png).raw().toBuffer({ resolveWithObject: true });
+        data.set(pixel, index * 4);
+        return encodeFixturePng(data, info.width, info.height, false);
+      };
+      const gifByte = (offset: number, value: number) => {
+        const copy = Buffer.from(globalGif);
+        copy[offset] = value;
+        return copy;
+      };
+      const gifGce = globalGif.subarray(25, 33);
       const wrongChecksum = Buffer.concat([png.subarray(0, -1), Buffer.from([0])]);
       const corruptEmptyIdat = fromBase64("AAAAAElEQVQAAAAA");
       for (const [label, original, rendered, expected] of [
@@ -1882,6 +1925,87 @@ describe("scanCodexRolloutForMessage", () => {
         ["Codex re-encoded GIF", gif, url(png, "png"), true],
         ["same dimensions, different pixels", gif, url(wrongPixels, "png"), false],
         ["equal transparent pixels", transparentGif, url(transparentPng, "png"), true],
+        ["native hidden global palette RGB", globalGif, url(globalPng, "png"), true],
+        ["native hidden local palette RGB", localGif, url(localPng, "png"), true],
+        ["native offset transparent frame", offsetGif, url(offsetPng, "png"), true],
+        ["exact GIF bytes", globalGif, url(globalGif, "gif"), true],
+        [
+          "wrong hidden RGB",
+          globalGif,
+          url(await replacePixel(globalPng, 1, [0, 0, 0, 0]), "png"),
+          false,
+        ],
+        [
+          "wrong visible RGB",
+          globalGif,
+          url(await replacePixel(globalPng, 0, [0, 161, 202, 255]), "png"),
+          false,
+        ],
+        [
+          "wrong transparent alpha",
+          globalGif,
+          url(await replacePixel(globalPng, 1, [237, 29, 83, 1]), "png"),
+          false,
+        ],
+        [
+          "nonzero offset border",
+          offsetGif,
+          url(await replacePixel(offsetPng, 0, [237, 29, 83, 0]), "png"),
+          false,
+        ],
+        ["out of frame bounds", gifByte(34, 1), url(globalPng, "png"), false],
+        [
+          "missing active palette",
+          Buffer.concat([gifByte(10, 1).subarray(0, 13), globalGif.subarray(25)]),
+          url(globalPng, "png"),
+          false,
+        ],
+        [
+          "truncated palette",
+          Buffer.concat([globalGif.subarray(0, 24), globalGif.subarray(25)]),
+          url(globalPng, "png"),
+          false,
+        ],
+        ["invalid GCE size", gifByte(27, 3), url(globalPng, "png"), false],
+        ["invalid GCE reserved bits", gifByte(28, 0x21), url(globalPng, "png"), false],
+        ["invalid GCE terminator", gifByte(32, 1), url(globalPng, "png"), false],
+        ["invalid GCE transparency index", gifByte(31, 4), url(globalPng, "png"), false],
+        [
+          "duplicate GCE",
+          Buffer.concat([globalGif.subarray(0, 33), gifGce, globalGif.subarray(33)]),
+          url(globalPng, "png"),
+          false,
+        ],
+        [
+          "late GCE",
+          Buffer.concat([globalGif.subarray(0, -1), gifGce, globalGif.subarray(-1)]),
+          url(globalPng, "png"),
+          false,
+        ],
+        [
+          "plain text consuming GCE",
+          Buffer.concat([
+            globalGif.subarray(0, 33),
+            Buffer.from([0x21, 1, 12, ...Buffer.alloc(12), 0]),
+            globalGif.subarray(33),
+          ]),
+          url(globalPng, "png"),
+          false,
+        ],
+        ["invalid LZW code size", gifByte(43, 9), url(globalPng, "png"), false],
+        [
+          "out of palette LZW pixel",
+          gifByte(46, 9),
+          url(
+            await replacePixel(
+              await replacePixel(globalPng, 0, [237, 29, 83, 0]),
+              2,
+              [237, 29, 83, 0],
+            ),
+            "png",
+          ),
+          false,
+        ],
         ["different alpha", transparentGif, url(wrongAlpha, "png"), false],
         ["animated GIF", animatedGif, url(transparentPng, "png"), false],
         ["APNG", transparentGif, url(apng, "png"), false],
@@ -2130,6 +2254,113 @@ describe("scanCodexRolloutForMessage", () => {
         },
         7,
       );
+      const metadata = (value: unknown) => ({
+        internal_chat_message_metadata_passthrough: value,
+      });
+      for (const [label, nested, expected] of [
+        ["only nested current turn", { turn_id: "first" }, true],
+        ["nested metadata without a turn claim", { content_item_metadata: [] }, true],
+        ["nested foreign turn", { turn_id: "foreign" }, false],
+        ["conflicting nested aliases", { turn_id: "first", turnId: "foreign" }, false],
+        ["null metadata", null, false],
+        ["array metadata", [], false],
+        ["primitive metadata", "first", false],
+        ["null nested turn", { turn_id: null }, false],
+        ["nonstring nested turn", { turn_id: 4 }, false],
+        ["blank nested turn", { turn_id: " " }, false],
+      ] as const) {
+        await check(
+          label,
+          [meta, start, user(promptParts, 5, {}, metadata(nested)), done],
+          expected,
+        );
+      }
+      for (const [label, rows, expected] of [
+        [
+          "nested and direct turn claims agree",
+          [
+            user(
+              promptParts,
+              5,
+              { turn_id: "first" },
+              { turnId: "first", ...metadata({ turnId: "first" }) },
+            ),
+            done,
+          ],
+          true,
+        ],
+        [
+          "nested conflict overrides direct agreement",
+          [
+            user(
+              promptParts,
+              5,
+              { turn_id: "first" },
+              { turnId: "first", ...metadata({ turn_id: "foreign" }) },
+            ),
+            done,
+          ],
+          false,
+        ],
+        [
+          "foreign nested developer continuation before completion",
+          [
+            prompt,
+            record(
+              "response_item",
+              {
+                type: "message",
+                role: "developer",
+                content: [text("Context")],
+                ...metadata({ turn_id: "foreign" }),
+              },
+              6,
+            ),
+            done,
+          ],
+          false,
+        ],
+        [
+          "nested event metadata cannot supply a task boundary",
+          [
+            prompt,
+            record("event_msg", { type: "task_complete", ...metadata({ turn_id: "first" }) }, 9),
+          ],
+          false,
+        ],
+        [
+          "nested event metadata cannot supply a typed companion turn",
+          [
+            prompt,
+            rawStop,
+            partner({}, { turn_id: undefined, ...metadata({ turn_id: "first" }) }),
+            done,
+          ],
+          false,
+        ],
+        [
+          "nested Stop conflict despite exact partner",
+          [
+            prompt,
+            user(
+              stopParts,
+              7,
+              { turnId: "first" },
+              { id: "raw-stop", ...metadata({ turn_id: "foreign" }) },
+            ),
+            partner(),
+            done,
+          ],
+          false,
+        ],
+      ] as const) {
+        await check(label, [meta, start, ...rows], expected);
+      }
+      await check(
+        "nested prelude before the active turn",
+        [meta, user(context, 2, {}, metadata({ turn_id: "first" })), start, prompt, done],
+        false,
+      );
       for (const [label, rows, expected] of [
         ["external Stop paired", [rawStop, hookLifecycle, partner(), done], true],
         ["external Stop missing companion", [rawStop, done], false],
@@ -2190,7 +2421,6 @@ describe("scanCodexRolloutForMessage", () => {
 
       // Sparse channel values captured from Codex 0.180.0 debug prompt-input.
       // Keeping the decoded oracle here avoids shipping multi-MiB PNG fixtures.
-      const { default: sharp } = await import("sharp");
       type Pixel = readonly [number, number, number, number, number, number];
       const makePng = async (
         width: number,
@@ -2200,12 +2430,7 @@ describe("scanCodexRolloutForMessage", () => {
       ) => {
         const data = Buffer.alloc(width * height * 4).fill(Buffer.from([41, 113, 229, 167]));
         for (const [x, y, ...pixel] of changes) data.set(pixel, (y * width + x) * 4);
-        const png = await sharp(data, { raw: { width, height, channels: 4 } })
-          .png()
-          .toBuffer();
-        if (source) return png;
-        // Sharp adds pHYs. Native output contains only IHDR, IDAT and IEND.
-        return Buffer.concat([png.subarray(0, 33), png.subarray(54)]);
+        return encodeFixturePng(data, width, height, source);
       };
       const sourcePng = (height: number) =>
         makePng(
