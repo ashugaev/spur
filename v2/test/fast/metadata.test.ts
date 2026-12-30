@@ -2436,7 +2436,6 @@ describe("session workspaceId normalization", () => {
 
   it("keeps a wait resume-wake origin", async () => {
     const dataDir = await newDataDir();
-    const at = "2026-03-18T10:00:30.000Z";
     const message = "Spur ToDo wait resolved";
     const origin = { itemId: "i1", eventId: "e1", kind: "wait" as const };
     const record: SessionRecord = {
