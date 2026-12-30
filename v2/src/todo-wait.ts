@@ -82,6 +82,10 @@ export function resolveSessionWait(
 ): SessionWaitResolution {
   if (visited.has(id) || lookup.inFlight(id)) return UNRESOLVED;
   visited.add(id);
+  // A live source that is not itself ended (reopened, running, daemon-parked) keeps the wait
+  // open whatever its successors did.
+  const own = lookup.live(id);
+  if (own && !isSessionWaitTerminal(own)) return UNRESOLVED;
   // A rolled-back handoff leaves a killed successor with no successors of its own: ignored. A
   // completed or user-killed successor that handed off further is traversed, so its chain decides.
   const handedOff = (record: SessionWaitRecord): boolean =>
@@ -96,20 +100,14 @@ export function resolveSessionWait(
     }
   }
   if (last) return last;
-  const record = lookup.live(id);
-  if (!record) {
+  if (!own) {
     if (lookup.archived(id)) return { resolved: true, outcome: "archived" };
     return { resolved: true, outcome: "missing" };
   }
-  if (!isSessionWaitTerminal(record)) return UNRESOLVED;
   return {
     resolved: true,
     outcome:
-      record.status === "completed"
-        ? "completed"
-        : record.status === "killed"
-          ? "killed"
-          : "stopped",
+      own.status === "completed" ? "completed" : own.status === "killed" ? "killed" : "stopped",
   };
 }
 

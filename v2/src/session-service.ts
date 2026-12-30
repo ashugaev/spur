@@ -850,7 +850,6 @@ import {
   heldExternalItems,
   planTodoHoldWake,
   pruneTodoHoldWakes,
-  isSessionWaitTerminal,
   resolveSessionWait,
   todoHoldWakeMessage,
   todoWaitCheckDue,
@@ -2392,6 +2391,10 @@ function assertSendableStatus(session: Pick<SessionRecord, "id" | "status">): vo
       throw new Error(`Unknown session status ${String(unhandled)}: ${session.id}`);
     }
   }
+}
+
+function todoWaitPrOutcome(state: { state: string }): "merged" | "closed" | null {
+  return state.state === "OPEN" ? null : state.state === "MERGED" ? "merged" : "closed";
 }
 
 // Parked statuses a held ToDo wake may restore or activate; ended sessions never are.
@@ -7339,13 +7342,7 @@ export class SessionService {
     return {
       live: (id) => live.get(id),
       successors: (id) => records.filter((record) => record.handoffSourceId === id),
-      archivedSuccessors: (id) => {
-        // A daemon-parked source (stopped, not by the user) can still hold archived handoff
-        // successors; a running link has none.
-        const link = live.get(id);
-        const archivable = !link || isSessionWaitTerminal(link) || link.status === "stopped";
-        return archivable ? archivedSuccessors(id) : [];
-      },
+      archivedSuccessors,
       archived: (id) => readArchivedSession(this.config.dataDir, id) !== null,
       inFlight: (id) =>
         this.handoffsInFlight.has(id) ||
@@ -7382,26 +7379,13 @@ export class SessionService {
       if (!holder.worktreePath || !workspaceExists(holder.worktreePath)) continue;
       const cwd = holder.worktreePath;
       let state: Awaited<ReturnType<typeof viewSessionPrState>> = null;
-      let startedMs = Date.now();
       try {
-        const admission = await withGhPollBudget(() => {
-          // After any wait for the poll budget: the read is as old as its gh call.
-          startedMs = Date.now();
-          return viewSessionPrState(cwd, binding);
-        });
+        const admission = await this.readTodoWaitPr(cwd, binding, target.url);
         if (admission.status === "admitted") state = admission.value;
       } catch (error) {
         if (isGitHubPermanentNotFoundError(extractGithubErrorText(error), binding.number))
           throw new InvalidTodoRequestError(`PR not found: ${target.url}`);
       }
-      // A fresh read replaces any older cached state of this PR.
-      if (state)
-        this.recordTodoWaitPrCheck(
-          target.url,
-          Date.now(),
-          state.state === "OPEN" ? null : state.state === "MERGED" ? "merged" : "closed",
-          startedMs,
-        );
       if (state && state.state !== "OPEN")
         throw new InvalidTodoRequestError(
           `PR ${target.url} is already ${state.state.toLowerCase()}`,
@@ -7409,16 +7393,22 @@ export class SessionService {
     }
   }
 
-  // False when the response is older than the cached read: its request started before that read
-  // landed, so it must not overwrite it or stamp a close after the holds placed since.
+  // The one PR read. The cache write sits inside the admission callback, so poll-budget
+  // serialization orders reads and writes alike. The write is stamped at the response: a hold
+  // placed while the request was in flight began before the close was observed.
+  private readTodoWaitPr(cwd: string, binding: SessionPrBinding, url: string) {
+    return withGhPollBudget(async () => {
+      const state = await viewSessionPrState(cwd, binding);
+      if (state) this.recordTodoWaitPrCheck(url, Date.now(), todoWaitPrOutcome(state));
+      return state;
+    });
+  }
+
   private recordTodoWaitPrCheck(
     url: string,
     atMs: number,
     outcome: "merged" | "closed" | null,
-    startedMs = atMs,
-  ): boolean {
-    const cached = this.todoWaitPrChecks.get(url);
-    if (cached && startedMs < cached.atMs) return false;
+  ): void {
     const closedObservedAt =
       outcome === "closed" ? atMs : this.todoWaitPrChecks.get(url)?.closedObservedAt;
     this.todoWaitPrChecks.set(url, {
@@ -7426,7 +7416,6 @@ export class SessionService {
       outcome,
       ...(closedObservedAt !== undefined ? { closedObservedAt } : {}),
     });
-    return true;
   }
 
   private readHolderLedger(
@@ -7660,13 +7649,8 @@ export class SessionService {
       return null;
     };
     let state: Awaited<ReturnType<typeof viewSessionPrState>>;
-    let startedMs = Date.now();
     try {
-      const admission = await withGhPollBudget(() => {
-        // After any wait for the poll budget: the read is as old as its gh call.
-        startedMs = Date.now();
-        return viewSessionPrState(cwd, binding);
-      });
+      const admission = await this.readTodoWaitPr(cwd, binding, url);
       if (admission.status === "blocked") {
         this.skipTodoWait(session, item, holdKey, "gh_budget", nowMs);
         return null;
@@ -7684,10 +7668,7 @@ export class SessionService {
     if (!state) return failed(false, new Error("unreadable gh pr view output"));
     this.todoWaitPrNotFound.delete(holdKey);
     this.todoWaitLogged.delete(`pr_lookup:${url}`);
-    const outcome = state.state === "OPEN" ? null : state.state === "MERGED" ? "merged" : "closed";
-    // Stamped when the response arrived, not at sweep start: a hold added during the poll began
-    // before the close was observed.
-    return this.recordTodoWaitPrCheck(url, Date.now(), outcome, startedMs) ? outcome : null;
+    return todoWaitPrOutcome(state);
   }
 
   private async todoWaitDeliveryBlock(

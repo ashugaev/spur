@@ -130,7 +130,7 @@ describe("follows the handoff chain", () => {
   it("an archived sibling with a running descendant keeps a resolved live branch unresolved", () => {
     const records: Rec[] = [
       { id: "a", status: "stopped", stopReason: "manual_pause" },
-      { id: "d", status: "running", handoffSourceId: "a" },
+      { id: "d", status: "completed", handoffSourceId: "a" },
       { id: "e", status: "completed", handoffSourceId: "d" },
       { id: "c", status: "running", handoffSourceId: "b" },
     ];
@@ -142,6 +142,19 @@ describe("follows the handoff chain", () => {
     expect(resolveSessionWait("a", lookup(records, { archivedRecords }))).toEqual({
       resolved: true,
       outcome: "completed",
+    });
+  });
+
+  it("a reopened running source stays unresolved whatever its successors did", () => {
+    const records: Rec[] = [
+      { id: "a", status: "running" },
+      { id: "d", status: "completed", handoffSourceId: "a" },
+    ];
+    expect(resolveSessionWait("a", lookup(records))).toEqual({ resolved: false });
+    const archivedRecords: Rec[] = [{ id: "b", status: "completed", handoffSourceId: "a" }];
+    records.push({ id: "c", status: "running", handoffSourceId: "b" });
+    expect(resolveSessionWait("a", lookup(records, { archivedRecords }))).toEqual({
+      resolved: false,
     });
   });
 

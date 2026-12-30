@@ -1588,32 +1588,19 @@ describe("SessionService requests", () => {
       expect(waitEvents("wait_wake_failed")).toHaveLength(0);
     });
 
-    it("a live branch resolved through its child does not hide a running archived sibling", async () => {
+    it("a reopened source that runs again keeps the wait open though its successor completed", async () => {
       const sessions = createSessionStore(runningSession(), runningSession({ id: "api-9" }));
       const service = await createService();
       spyOnReleaseDelivery(service);
       await holdFor(service, sessionWait("api-9"));
       sessions.set(
-        "api-9",
-        runningSession({ id: "api-9", status: "stopped", stopReason: "manual_pause" }),
+        "api-12",
+        runningSession({ id: "api-12", handoffSourceId: "api-9", status: "completed" }),
       );
-      // Live D (non-terminal) resolves through its completed child E; archived sibling B leads
-      // to the running C.
-      sessions.set("api-12", runningSession({ id: "api-12", handoffSourceId: "api-9" }));
-      sessions.set(
-        "api-13",
-        runningSession({ id: "api-13", handoffSourceId: "api-12", status: "completed" }),
-      );
-      sessions.set("api-11", runningSession({ id: "api-11", handoffSourceId: "api-10" }));
-      listArchivedSessionsMock.mockReturnValue([
-        runningSession({ id: "api-10", status: "completed", handoffSourceId: "api-9" }),
-      ]);
+      await sweep(service);
       await sweep(service);
       expect(queued(sessions)).toHaveLength(0);
-      sessions.set(
-        "api-11",
-        runningSession({ id: "api-11", handoffSourceId: "api-10", status: "completed" }),
-      );
+      sessions.set("api-9", runningSession({ id: "api-9", status: "completed" }));
       await sweep(service);
       expect(queued(sessions)).toHaveLength(1);
     });
@@ -1647,29 +1634,6 @@ describe("SessionService requests", () => {
       expect(queued(sessions)).toHaveLength(1);
     });
 
-    it("ignores a slow PR response that started before a newer read", async () => {
-      ghMock.mockResolvedValue(prView("OPEN"));
-      const sessions = createSessionStore(runningSession());
-      const service = await createService();
-      spyOnReleaseDelivery(service);
-      await holdFor(service, prWait);
-      const state = service as unknown as {
-        todoWaitPrChecks: Map<string, { outcome: string | null; closedObservedAt?: number }>;
-        recordTodoWaitPrCheck(url: string, atMs: number, outcome: null): boolean;
-      };
-      ghMock.mockImplementation(async () => {
-        // The sweep's request is in flight while a newer read of the PR (a hold's) lands: OPEN.
-        vi.setSystemTime(new Date(Date.now() + 1_000));
-        state.recordTodoWaitPrCheck(PR_URL, Date.now(), null);
-        vi.setSystemTime(new Date(Date.now() + 1_000));
-        return prView("CLOSED");
-      });
-      await sweep(service, 6 * 60_000);
-      expect(queued(sessions, "api-1")).toHaveLength(0);
-      expect(state.todoWaitPrChecks.get(PR_URL)).toMatchObject({ outcome: null });
-      expect(state.todoWaitPrChecks.get(PR_URL)?.closedObservedAt).toBeUndefined();
-    });
-
     it("applies a CLOSED read that queued behind an OPEN poll", async () => {
       ghMock.mockResolvedValue(prView("OPEN"));
       const sessions = createSessionStore(runningSession(), runningSession({ id: "api-2" }));
@@ -1701,6 +1665,10 @@ describe("SessionService requests", () => {
       await sweeping;
       expect(await refused).toMatchObject({ code: "invalid_todo_request" });
       expect(calls).toBe(2);
+      // Reads and cache writes are serialized: the later read is the cached state.
+      const cache = (service as unknown as { todoWaitPrChecks: Map<string, { outcome: string }> })
+        .todoWaitPrChecks;
+      expect(cache.get(PR_URL)?.outcome).toBe("closed");
       await sweep(service);
       expect(queued(sessions, "api-1")).toHaveLength(1);
       expect(waitEvents("wait_wake_sent")).toHaveLength(1);
