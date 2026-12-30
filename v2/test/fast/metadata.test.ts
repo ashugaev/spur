@@ -2443,7 +2443,11 @@ describe("session workspaceId normalization", () => {
       ...legacyBase,
       id: "api-2",
       tmuxSession: "api-2",
-      queuedMessages: { messages: [message], awaitingPrompt: true, todoResumeWakes: [{ message, origin }] },
+      queuedMessages: {
+        messages: [message],
+        awaitingPrompt: true,
+        todoResumeWakes: [{ message, origin }],
+      },
     };
     writeSession(dataDir, record);
     expect(readSession(dataDir, record.id)?.queuedMessages?.todoResumeWakes).toEqual([

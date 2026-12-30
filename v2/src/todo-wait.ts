@@ -1,0 +1,173 @@
+import {
+  AUTOMATIC_REMINDER_MAX_ATTEMPTS,
+  isTerminalSessionStatus,
+  type SessionRecord,
+  type TodoHoldWakeState,
+  type TodoProjection,
+  type TodoWaitTarget,
+} from "./types.js";
+
+export const TODO_WAIT_SWEEP_INTERVAL_MS = 60_000;
+export const TODO_WAIT_PR_RECHECK_MS = 300_000;
+/** Failed-send retry spacing and per-hold skip backoff. */
+export const TODO_WAIT_RETRY_MS = 600_000;
+export const TODO_HOLD_REMINDER_INTERVAL_MS = 14_400_000;
+export const TODO_WAIT_PR_NOT_FOUND_LIMIT = 3;
+
+/** An external hold: its current hold event, and what it waits on (absent: free-text hold). */
+export interface HeldExternalItem {
+  itemId: string;
+  text: string;
+  reason: string;
+  heldAt: string;
+  holdEventId: string;
+  waitFor?: TodoWaitTarget[];
+}
+
+export function heldExternalItems(projection: TodoProjection): HeldExternalItem[] {
+  const held: HeldExternalItem[] = [];
+  for (const item of projection.items) {
+    const transition = item.latestTransition;
+    const last = item.history[item.history.length - 1];
+    if (
+      item.status !== "held" ||
+      transition?.type !== "held" ||
+      transition.blocker?.kind !== "external" ||
+      last?.type !== "item_held"
+    ) {
+      continue;
+    }
+    held.push({
+      itemId: item.id,
+      text: item.text,
+      reason: transition.reason ?? "",
+      heldAt: transition.at,
+      holdEventId: last.eventId,
+      ...(transition.blocker.waitFor ? { waitFor: transition.blocker.waitFor } : {}),
+    });
+  }
+  return held;
+}
+
+type SessionWaitRecord = Pick<SessionRecord, "id" | "status" | "stopReason">;
+
+export interface SessionWaitLookup {
+  live(id: string): SessionWaitRecord | undefined;
+  /** Live records whose handoffSourceId is `id`. */
+  successors(id: string): SessionWaitRecord[];
+  archived(id: string): boolean;
+  /** Handoff, reopen or a pending lifecycle operation owns the session right now. */
+  inFlight(id: string): boolean;
+}
+
+export type SessionWaitOutcome = "completed" | "killed" | "stopped" | "archived" | "missing";
+
+export type SessionWaitResolution =
+  | { resolved: true; outcome: SessionWaitOutcome }
+  | { resolved: false };
+
+const UNRESOLVED: SessionWaitResolution = { resolved: false };
+
+/**
+ * A session wait resolves when the session ended for good: completed, killed, archived, gone, or
+ * stopped by the user. Daemon parks and errors do not. A handoff is followed through its live
+ * non-terminal successors; in-flight operations never resolve.
+ */
+export function resolveSessionWait(
+  id: string,
+  lookup: SessionWaitLookup,
+  visited: Set<string> = new Set(),
+): SessionWaitResolution {
+  if (visited.has(id) || lookup.inFlight(id)) return UNRESOLVED;
+  visited.add(id);
+  const successors = lookup
+    .successors(id)
+    .filter((record) => !isTerminalSessionStatus(record.status));
+  if (successors.length > 0) {
+    let last: SessionWaitResolution = UNRESOLVED;
+    for (const successor of successors) {
+      last = resolveSessionWait(successor.id, lookup, visited);
+      if (!last.resolved) return UNRESOLVED;
+    }
+    return last;
+  }
+  const record = lookup.live(id);
+  if (!record) {
+    if (lookup.archived(id)) return { resolved: true, outcome: "archived" };
+    return { resolved: true, outcome: "missing" };
+  }
+  if (record.status === "completed") return { resolved: true, outcome: "completed" };
+  if (record.status === "killed") return { resolved: true, outcome: "killed" };
+  if (
+    record.status === "paused" ||
+    (record.status === "stopped" && record.stopReason === "manual_pause")
+  )
+    return { resolved: true, outcome: "stopped" };
+  return UNRESOLVED;
+}
+
+export type TodoWaitResolution =
+  | { target: Extract<TodoWaitTarget, { kind: "pr" }>; outcome: "merged" | "closed" }
+  | { target: Extract<TodoWaitTarget, { kind: "session" }>; outcome: SessionWaitOutcome };
+
+export type TodoHoldWakePlan =
+  | {
+      kind: "wake";
+      item: HeldExternalItem;
+      resolution: TodoWaitResolution;
+      /** Attempts already persisted for this hold. */
+      attempts: number;
+    }
+  | { kind: "reminder"; item: HeldExternalItem; count: number };
+
+/**
+ * What one held item needs now, or null. A wait hold wakes once per hold event after its target
+ * resolved; failed sends retry up to the shared cap, spaced by TODO_WAIT_RETRY_MS. A free-text
+ * hold gets up to the shared cap of reminders per item, spaced by TODO_HOLD_REMINDER_INTERVAL_MS.
+ */
+export function planTodoHoldWake(
+  item: HeldExternalItem,
+  entry: TodoHoldWakeState | undefined,
+  resolution: TodoWaitResolution | null,
+  nowMs: number,
+): TodoHoldWakePlan | null {
+  if (item.waitFor) {
+    if (!resolution) return null;
+    const wake = entry?.wake?.holdEventId === item.holdEventId ? entry.wake : undefined;
+    if (wake?.delivered || (wake?.attempts ?? 0) >= AUTOMATIC_REMINDER_MAX_ATTEMPTS) return null;
+    if (wake && wake.attempts > 0 && nowMs < Date.parse(wake.at) + TODO_WAIT_RETRY_MS) return null;
+    return { kind: "wake", item, resolution, attempts: wake?.attempts ?? 0 };
+  }
+  const count = entry?.reminders?.count ?? 0;
+  if (count >= AUTOMATIC_REMINDER_MAX_ATTEMPTS) return null;
+  const sinceMs = Math.max(
+    Date.parse(item.heldAt),
+    Date.parse(entry?.reminders?.at ?? item.heldAt),
+  );
+  if (nowMs < sinceMs + TODO_HOLD_REMINDER_INTERVAL_MS) return null;
+  return { kind: "reminder", item, count };
+}
+
+/** Drops state of items that are completed, cancelled or gone; open and held items keep theirs. */
+export function pruneTodoHoldWakes(
+  entries: readonly TodoHoldWakeState[],
+  projection: TodoProjection,
+): TodoHoldWakeState[] {
+  const live = new Set(
+    projection.items
+      .filter((item) => item.status === "open" || item.status === "held")
+      .map((item) => item.id),
+  );
+  return entries.filter((entry) => live.has(entry.itemId));
+}
+
+export function todoHoldWakeMessage(plan: TodoHoldWakePlan): string {
+  const { item } = plan;
+  const label = `item ${item.itemId} "${item.text}"`;
+  if (plan.kind === "reminder") {
+    return `Spur ToDo reminder ${plan.count + 1}/${AUTOMATIC_REMINDER_MAX_ATTEMPTS}: held ${label} since ${item.heldAt}: ${item.reason}. Resume it if unblocked. If it waits on another PR or session, resume and hold it again with --wait-pr <url> or --wait-session <id>. Hold ${item.holdEventId}.`;
+  }
+  const { target } = plan.resolution;
+  const awaited = target.kind === "pr" ? `PR ${target.url}` : `session ${target.sessionId}`;
+  return `Spur ToDo wait resolved: ${awaited} ${plan.resolution.outcome}. Held ${label}. Resume it with \`"$SPUR_TODO_COMMAND" resume ${item.itemId}\` and continue. Hold ${item.holdEventId}.`;
+}

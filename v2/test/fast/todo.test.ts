@@ -581,7 +581,11 @@ describe("Spur ToDo ledger", () => {
           type: "item_held",
           itemId: "i1",
           reason: "R",
-          blocker: { kind: "human", requiredAction: "A", waitFor: [{ kind: "session", sessionId: "a" }] },
+          blocker: {
+            kind: "human",
+            requiredAction: "A",
+            waitFor: [{ kind: "session", sessionId: "a" }],
+          },
         },
       )}\n`,
     );
