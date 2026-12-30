@@ -4413,11 +4413,15 @@ projects:
     );
     expect(approval.send.prompt).toContain("zero unresolved threads");
     expect(approval.send.prompt).toContain(
+      "Lane readback fails while its native review is APPROVED (stale H/B, base moved, or state comment missing/PENDING/mismatched): no arm",
+    );
+    expect(approval.send.prompt).toContain(
       "once per lane per H/B pair, `spur subscribe <reviewer-session> --state waiting --state completed",
     );
     expect(approval.send.prompt).toContain(
       "then `spur send <reviewer-session>` current H/B handoff, then run readback once; rerun on each wake, arm when it passes",
     );
+    expect(approval.send.prompt).toContain("CHANGES_REQUESTED/BLOCKED lane: fix flow, no handoff");
     expect(approval.send.prompt).not.toContain("next approval wake");
     expect(approval.send.prompt).toContain("gh pr merge <n> --auto --squash");
     expect(approval.send.prompt).toContain("native auto-merge holds until required checks pass");
