@@ -49,12 +49,17 @@
 
 ## Task routes
 
-Project is a configured project id, the Shepherd project, a page project or an unconfigured bootstrap project, as for sessions; unknown or prototype name: `404 project_not_found`. Error bodies `{code, error, ...}`: `400 invalid_task|invalid_status|invalid_statuses|statuses_in_use|unknown_dependency|dependency_cycle|no_changes_requested|missing_project`, `404 task_not_found`, `409 revision_conflict` (`revision` = current), `503 task_store_busy` (retry). `v2/src/tasks.ts`.
+Project is a configured project id, the Shepherd project, a page project or an unconfigured bootstrap project, as for sessions; unknown or prototype name: `404 project_not_found`. Error bodies `{code, error, ...}`: `400 invalid_task|invalid_status|invalid_statuses|statuses_in_use|statuses_referenced|invalid_agent|unknown_dependency|dependency_cycle|no_changes_requested|missing_project`, `404 task_not_found|agent_not_found`, `409 revision_conflict` (`revision` = current), `409 copy_limit_reached|run_key_conflict`, `503 task_store_busy` (retry). `v2/src/tasks.ts`, `v2/src/task-agents.ts`.
 
 - `GET /tasks` — query `project` (required), `limit` (1..100, default 50), `cursor` (`nextCursor` of the previous page); `{tasks, nextCursor?}` newest first.
 - `POST /tasks` — body `project`, `title`, optional `description`, `priority`, `links`, `assignedAgent`, `dependsOn`, `paused`; `201 {task}` in the project's initial status.
 - `GET /tasks/:project/statuses` — effective set: custom if stored, else [default](commands.md#task).
-- `POST /tasks/:project/statuses` — body `expectedRevision` (0 = none yet), `statuses`, `initialStatus`, `finalStatuses`; replaces the set.
+- `POST /tasks/:project/statuses` — body `expectedRevision` (0 = none yet), `statuses`, `initialStatus`, `finalStatuses`; replaces the set; `400 statuses_referenced {references}` while an agent ON DONE rule names a removed status.
+- `GET /tasks/:project/agents` — `{project, agents}` agent definitions by id.
+- `GET /tasks/:project/agents/:agentId` — `{agent}`.
+- `PUT /tasks/:project/agents/:agentId` — body `expectedRevision` (0 creates), `name`, `runtime`, `prompt`, optional `model`, `mode`, `readOnly` (default false), `maxCopies` (1..50, default 1), `onDone` `[{from, to}]`; `201` created, `200` replaced; `400 invalid_agent {reason}`; 100 per project.
+- `DELETE /tasks/:project/agents/:agentId` — query `expectedRevision` (required); started runs keep their snapshot.
+- `POST /tasks/:project/:taskId/runs` — body `agent`, optional `idempotencyKey` (same key replays the run, `replayed: true`); `201 {run, session}` background session bound to the task; `409 copy_limit_reached {agent, limit, sessions}` at `maxCopies` non-terminal copies per project, handoff successors included; `409 run_key_conflict` for a key used by another task or agent, or whose session is gone; spawn errors as `POST /sessions/background`. Run completed (not handed off) with the task still in its start status applies the matching `onDone` rule.
 - `GET /tasks/:project/:taskId`
 - `PATCH /tasks/:project/:taskId` — body `expectedRevision` plus editable fields; status excluded.
 - `POST /tasks/:project/:taskId/status` — body `expectedRevision`, `status`.
