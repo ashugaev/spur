@@ -2259,9 +2259,10 @@ async function routeTelegramPrompt(
 
   // Private/group-main bot-message replies reach their sender without
   // changing bindings or auto-spawning.
-  const ownerId = telegramReplyOwner(deps, runtime.botIdentity?.id, message);
-  if (ownerId !== null) {
-    const owner = await findSession(deps, ownerId);
+  const replyOwner = telegramReplyOwner(deps, runtime.botIdentity?.id, message);
+  if (replyOwner !== null) {
+    const ownerId = replyOwner.id;
+    const owner = replyOwner.foreign ? null : await findSession(deps, ownerId);
     if (!owner) {
       await ctx.reply(`Spur session ${ownerId} is gone. Message not delivered.`);
       return;
@@ -2386,38 +2387,50 @@ function telegramReplyOwner(
   deps: SourceStartDeps<TelegramSourceConfig>,
   botId: number | undefined,
   message: TelegramTextMessage,
-): string | null {
+): { id: string; foreign: boolean } | null {
   const replied = message.reply_to_message;
   if (!replied || (message.chat.id < 0 && message.message_thread_id !== undefined)) return null;
-  return (
-    findTelegramMessageSession(
-      deps.dataDir,
-      deps.projectId,
-      deps.sourceId,
-      message.chat.id,
-      replied.message_id,
-    ) ?? telegramFallbackPostSession(deps, botId, replied)
+  const recorded = findTelegramMessageSession(
+    deps.dataDir,
+    deps.projectId,
+    deps.sourceId,
+    message.chat.id,
+    replied.message_id,
   );
+  if (recorded !== null) return { id: recorded, foreign: false };
+  const named = telegramFallbackPostSession(botId, replied);
+  return named === null ? null : { id: named, foreign: !fallbackSessionInScope(deps, named) };
 }
 
 /**
- * A General fallback post ends with its session's settle hint. Recognised only
- * from this bot's own text, by that trailing footer, and only for a session whose
- * unresolved allocation routes to this source, so a reply never auto-spawns when
+ * A General fallback post ends with its session's settle hint. Recognised from
+ * this bot's own text by that trailing footer, so a reply never auto-spawns when
  * the send ack was lost before the message ids were recorded.
  */
 function telegramFallbackPostSession(
-  deps: SourceStartDeps<TelegramSourceConfig>,
   botId: number | undefined,
   replied: NonNullable<TelegramTextMessage["reply_to_message"]>,
 ): string | null {
   if (botId === undefined || replied.from?.id !== botId) return null;
-  const sessionId = replied.text?.match(
-    /If no stray topic exists: spur source settle --session ([A-Za-z0-9][A-Za-z0-9_-]*)\.\s*$/u,
-  )?.[1];
-  if (!sessionId) return null;
+  return (
+    replied.text?.match(
+      /If no stray topic exists: spur source settle --session ([A-Za-z0-9][A-Za-z0-9_-]*)\.`?\s*$/u,
+    )?.[1] ?? null
+  );
+}
+
+/** A named session that exists must belong to this source: its target or unresolved route, else its project. */
+function fallbackSessionInScope(
+  deps: SourceStartDeps<TelegramSourceConfig>,
+  sessionId: string,
+): boolean {
+  const session = readSession(deps.dataDir, sessionId);
+  if (!session) return true;
+  const target = readTelegramReplyTarget(deps.dataDir, sessionId);
   const route = readTelegramAllocation(deps.dataDir, sessionId)?.route;
-  return route?.projectId === deps.projectId && route.sourceId === deps.sourceId ? sessionId : null;
+  const same = (entry?: { projectId: string; sourceId: string }): boolean =>
+    entry?.projectId === deps.projectId && entry.sourceId === deps.sourceId;
+  return same(target ?? undefined) || same(route) || session.project === deps.projectId;
 }
 
 /**
@@ -3005,7 +3018,8 @@ async function captureMediaIntake(
   const binding = readTelegramBindings(deps.dataDir, deps.projectId, deps.sourceId).get(
     telegramBindingKey(message.chat.id, message.message_thread_id),
   )?.sessionId;
-  const replyOwner = telegramReplyOwner(deps, runtime.botIdentity?.id, message);
+  const owned = telegramReplyOwner(deps, runtime.botIdentity?.id, message);
+  const replyOwner = owned && !owned.foreign ? owned.id : null;
   const pending = peekPendingSpawn(runtime, message.chat.id, message.message_thread_id, from.id);
   if (pending === "expired") {
     clearPendingSpawn(runtime, message.chat.id, message.message_thread_id, from.id);
@@ -3013,6 +3027,10 @@ async function captureMediaIntake(
     return null;
   }
   if (pending?.project !== undefined) return { kind: "spawn", binding, pending };
+  if (owned?.foreign) {
+    await ctx.reply("Agent is not active. Message not delivered.");
+    return null;
+  }
   if (replyOwner !== null || binding !== undefined) {
     const sessionId = replyOwner ?? binding;
     if (sessionId === undefined) return null;
