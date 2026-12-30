@@ -1,3 +1,4 @@
+import type { AgentName } from "./agents";
 import { readApiErrorMessage } from "./json-payload";
 import type { SpurSessionsResponse, SpurSessionView } from "./types";
 
@@ -11,6 +12,7 @@ export async function readDashboardSessions(
   options?: {
     failureMessage?: string;
     onPage?: (page: SpurSessionsResponse) => void;
+    stopAfterPage?: (page: SpurSessionsResponse) => boolean;
     checkHistory?: boolean;
   },
 ): Promise<SpurSessionsResponse> {
@@ -53,11 +55,41 @@ export async function readDashboardSessions(
     if (page.nextCursor && cursors.has(page.nextCursor))
       throw new Error("Session list returned a repeated cursor");
     options?.onPage?.({ ...page, sessions: rows });
-    if (!page.nextCursor) return { ...first, sessions: [...sessions.values()], nextCursor: null };
+    if (!page.nextCursor || options?.stopAfterPage?.(page))
+      return { ...first, sessions: [...sessions.values()], nextCursor: page.nextCursor ?? null };
     cursors.add(page.nextCursor);
     params.set("cursor", page.nextCursor);
     params.delete("checkHistory");
   }
+}
+
+export function findLastUsedModel(
+  sessions: readonly SpurSessionView[],
+  project: string,
+  agent: AgentName,
+): string | undefined {
+  let latest: SpurSessionView | undefined;
+  for (const session of sessions) {
+    if (
+      session.project === project &&
+      session.agent === agent &&
+      session.model &&
+      (!latest ||
+        session.createdAt > latest.createdAt ||
+        (session.createdAt === latest.createdAt && session.id < latest.id))
+    ) {
+      latest = session;
+    }
+  }
+  return latest?.model;
+}
+
+export async function readLastUsedModel(project: string, agent: AgentName, signal: AbortSignal) {
+  const snapshot = await readDashboardSessions(project, "", "all", signal, {
+    // Summary pages are ordered by descending creation time with ID as the tiebreaker.
+    stopAfterPage: (page) => findLastUsedModel(page.sessions, project, agent) !== undefined,
+  });
+  return findLastUsedModel(snapshot.sessions, project, agent) ?? null;
 }
 
 export function mergeDashboardRows(

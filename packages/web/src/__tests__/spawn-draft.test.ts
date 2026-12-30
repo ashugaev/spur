@@ -42,6 +42,18 @@ describe("spawn draft storage", () => {
     expect(window.localStorage.getItem(SPAWN_DRAFT_STORAGE_KEY)).toContain('"version":5');
   });
 
+  it("restores the Take receipt and its tracker label with the automatic model's project", () => {
+    const committedTake = {
+      ...draft,
+      takeSessionId: "api-42",
+      trackerLabel: "TASK-17",
+      automaticModelProjectId: "api",
+    };
+    writeSpawnDraft(committedTake, window.localStorage, NOW);
+
+    expect(readSpawnDraft(window.localStorage, NOW)).toEqual(committedTake);
+  });
+
   it.each([
     ["malformed", "not-json"],
     ["old schema", JSON.stringify({ ...draft, version: 0, savedAt: NOW })],
