@@ -218,7 +218,7 @@ describe("shared session tags", () => {
     expect(controller.isPending(toDashboardSession(restarted))).toBe(false);
   });
 
-  it("reports unconfirmed delivery even when another client added the same tag first", async () => {
+  it("reports unconfirmed delivery and drops unsent toggles even after a matching read", async () => {
     const controller = sessionTags(new QueryClient());
     const source = view("desk-first");
     controller.observe("first", [source], controller.beginRead());
@@ -231,14 +231,22 @@ describe("shared session tags", () => {
       .mockReturnValueOnce(post.promise)
       .mockResolvedValueOnce(Response.json(view(source.id, sibling.slots?.tags)));
     const editing = controller.apply(toDashboardSession(source), { add: ["bug"] });
+    expect(controller.isToggleBlocked(toDashboardSession(source))).toBe(false);
+    await controller.apply(toDashboardSession(source), { toggle: "bug" });
+    await controller.apply(toDashboardSession(source), { toggle: "docs" });
+    expect(controller.project(toDashboardSession(sibling)).tags).toEqual(["docs"]);
+    expect(fetch).toHaveBeenCalledTimes(1);
     controller.observe("first", [sibling], controller.beginRead(), true);
     post.resolve(Response.json({ error: "Connection closed" }, { status: 502 }));
     await editing;
 
-    expect(report).toHaveBeenCalledWith("Connection closed. Refresh to check the tags.");
+    expect(report).toHaveBeenCalledWith(
+      "Connection closed. Queued changes were not sent. Refresh to check the tags and try again.",
+    );
     expect(controller.project(toDashboardSession(sibling)).tags).toEqual(["bug", "external"]);
     expect(controller.isPending(toDashboardSession(sibling))).toBe(true);
-    await controller.apply(toDashboardSession(sibling), { remove: ["bug"] });
+    expect(controller.isToggleBlocked(toDashboardSession(source))).toBe(true);
+    await controller.apply(toDashboardSession(source), { toggle: "bug" });
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
@@ -259,15 +267,21 @@ describe("shared session tags", () => {
     expect(controller.project(toDashboardSession(source)).tags).toEqual(["bug", "external"]);
   });
 
-  it("ignores an old receipt after restart even when the new session has the same ID", async () => {
+  it("ignores an old receipt and queued toggles after restart with the same session ID", async () => {
     const controller = sessionTags(new QueryClient());
     const old = view("desk-first");
     controller.observe("first", [old], controller.beginRead());
+    const report = vi.fn();
+    controller.subscribeToErrors(report);
     const post = Promise.withResolvers<Response>();
-    vi.spyOn(globalThis, "fetch")
+    const fetch = vi
+      .spyOn(globalThis, "fetch")
       .mockReturnValueOnce(post.promise)
       .mockResolvedValueOnce(Response.json(view(old.id, ["new", "accepted"], "second")));
     const editing = controller.apply(toDashboardSession(old), { add: ["old"] });
+    await controller.apply(toDashboardSession(old), { toggle: "queued" });
+    expect(controller.project(toDashboardSession(old)).tags).toEqual(["old", "queued"]);
+    await controller.apply(toDashboardSession(old), { toggle: "old" });
     const restarted = view(old.id, ["new"], "second");
     controller.observe("second", [restarted], controller.beginRead());
     await controller.apply(toDashboardSession(restarted), { add: ["accepted"] });
@@ -275,6 +289,155 @@ describe("shared session tags", () => {
     await editing;
     controller.observe("first", [old], controller.beginRead(), true);
     expect(controller.project(toDashboardSession(restarted)).tags).toEqual(["new", "accepted"]);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(report).toHaveBeenCalledExactlyOnceWith(
+      "Spur restarted while saving tags. Unsent changes: add “queued”, remove “old”. Check the tags and apply these changes again.",
+    );
+  });
+
+  it("sends a queued inverse edit when the closed caller's receipt returns frozen tags", async () => {
+    const controller = sessionTags(new QueryClient());
+    const closed = { ...view("desk-first"), status: "completed" as const };
+    const target = toDashboardSession(closed);
+    controller.observe("first", [closed, view("desk-sibling")], controller.beginRead());
+    const first = Promise.withResolvers<Response>();
+    let workspaceTags: string[] = [];
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      const { add = [], remove = [] } = JSON.parse(String(init?.body)) as {
+        add?: string[];
+        remove?: string[];
+      };
+      workspaceTags = [...new Set([...workspaceTags, ...add])].filter(
+        (tag) => !remove.includes(tag),
+      );
+      return add.length ? first.promise : Response.json(closed);
+    });
+
+    const editing = controller.apply(target, { toggle: "bug" });
+    await controller.apply(target, { toggle: "bug" });
+    expect(workspaceTags).toEqual(["bug"]);
+    first.resolve(Response.json(closed));
+    await editing;
+
+    expect(fetch.mock.calls.map(([, init]) => init?.body)).toEqual([
+      '{"add":["bug"]}',
+      '{"remove":["bug"]}',
+    ]);
+    expect(workspaceTags).toEqual([]);
+    expect(controller.project(target).tags).toEqual([]);
+  });
+
+  it("keeps an accepted workspace tag visible while a second closed-caller write is pending", async () => {
+    const client = new QueryClient();
+    const controller = sessionTags(client);
+    const closed = { ...view("desk-first", ["frozen"]), status: "completed" as const };
+    const target = toDashboardSession(closed);
+    client.setQueryData(["sessions"], { sessions: [closed] });
+    controller.observe("first", [closed], controller.beginRead());
+    const first = Promise.withResolvers<Response>();
+    const second = Promise.withResolvers<Response>();
+    const fetch = vi
+      .spyOn(globalThis, "fetch")
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise)
+      .mockResolvedValueOnce(Response.json(closed));
+    const editing = controller.apply(target, { toggle: "bug" });
+    await controller.apply(target, { toggle: "docs" });
+
+    first.resolve(Response.json(closed));
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+    controller.observe("first", [closed], controller.beginRead(), true);
+    const betweenReceipts = controller.project(target).tags;
+    await controller.apply(target, { toggle: "bug" });
+    second.resolve(Response.json(closed));
+    await editing;
+
+    expect(betweenReceipts).toEqual(["frozen", "bug", "docs"]);
+    expect(fetch.mock.calls.map(([, init]) => init?.body)).toEqual([
+      '{"add":["bug"]}',
+      '{"add":["docs"]}',
+      '{"remove":["bug"]}',
+    ]);
+    expect(controller.project(target).tags).toEqual(["frozen"]);
+    expect(client.getQueryData(["sessions"])).toEqual({ sessions: [closed] });
+  });
+
+  it.each(["detail", "receipt", "workspace move", "stale detail", "stale summary"])(
+    "fences queued toggles on a confirmed caller ownership change from %s",
+    async (observation) => {
+      const controller = sessionTags(new QueryClient());
+      const source = view("desk-first", ["existing"]);
+      const sibling = view("desk-sibling", ["existing"]);
+      const closed = { ...view(source.id, ["frozen"]), status: "completed" as const };
+      const target = toDashboardSession(source);
+      const report = vi.fn();
+      controller.subscribeToErrors(report);
+      controller.observe("first", [source, sibling], controller.beginRead());
+      const staleRead = controller.beginRead();
+      const first = Promise.withResolvers<Response>();
+      const fetch = vi
+        .spyOn(globalThis, "fetch")
+        .mockReturnValueOnce(first.promise)
+        .mockResolvedValueOnce(Response.json(view(source.id, ["existing", "bug", "docs"])));
+
+      const editing = controller.apply(target, { toggle: "bug" });
+      await controller.apply(target, { toggle: "docs" });
+      expect(controller.project(toDashboardSession(sibling)).tags).toEqual([
+        "existing",
+        "bug",
+        "docs",
+      ]);
+
+      if (observation === "detail") {
+        controller.observe("first", [closed], controller.beginRead(), true);
+        controller.observe("first", [source], controller.beginRead(), true);
+        expect(controller.isToggleBlocked(target)).toBe(true);
+        expect(controller.project(toDashboardSession(sibling)).tags).toEqual(["existing", "bug"]);
+      } else if (observation === "workspace move") {
+        const moved = { ...source, workspaceId: "another-desk" };
+        controller.observe("first", [moved], controller.beginRead(), true);
+      } else if (observation === "stale detail") {
+        controller.observe("first", [closed], staleRead, true);
+      } else if (observation === "stale summary") {
+        controller.observe("first", [closed], controller.beginRead());
+      }
+      first.resolve(
+        Response.json(observation === "receipt" ? closed : view(source.id, ["existing", "bug"])),
+      );
+      await editing;
+
+      const interrupted =
+        observation === "detail" || observation === "receipt" || observation === "workspace move";
+      expect(fetch).toHaveBeenCalledTimes(interrupted ? 1 : 2);
+      expect(controller.isPending(target)).toBe(false);
+      expect(controller.project(toDashboardSession(sibling)).tags).toEqual(
+        interrupted ? ["existing", "bug"] : ["existing", "bug", "docs"],
+      );
+      if (interrupted) {
+        expect(report).toHaveBeenCalledWith(
+          "The session changed while saving tags. Queued changes were not sent. Reopen Tags to try again.",
+        );
+      } else {
+        expect(report).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it("keeps frozen tag history when an accepted receipt returns a reopened caller", async () => {
+    const controller = sessionTags(new QueryClient());
+    const closed = { ...view("desk-first", ["frozen"]), status: "completed" as const };
+    const target = toDashboardSession(closed);
+    controller.observe("first", [closed], controller.beginRead());
+    const first = Promise.withResolvers<Response>();
+    const fetch = vi.spyOn(globalThis, "fetch").mockReturnValueOnce(first.promise);
+
+    const editing = controller.apply(target, { toggle: "bug" });
+    await controller.apply(target, { toggle: "docs" });
+    first.resolve(Response.json(view(closed.id, ["existing", "bug"])));
+    await editing;
+
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(controller.project(target).tags).toEqual(["frozen"]);
   });
 
   it("checks a differing warm list without hiding a real subsequent edit", async () => {

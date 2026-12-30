@@ -544,14 +544,23 @@ export interface TelegramMessageOwner {
   question?: string;
 }
 
+export interface TelegramNoticeAttempt {
+  kind: "menu" | "consent";
+  id: string;
+}
+
 export interface TelegramReplyTarget extends TelegramBinding {
   projectId: string;
   sourceId: string;
   statusMessageId?: number;
-  /** Last forum-topic name applied for this session; a rename happens only when the computed name differs. */
+  /** Last confirmed forum-topic name. */
   topicName?: string;
+  /** Requested forum-topic name awaiting confirmation. Retried only by explicit title edits. */
+  pendingTopicName?: string;
   /** "<requestId>:<questionIndex>" of the last declared question posted; claimed before the send. */
   lastPostedQuestion?: string;
+  /** Automatic request identities claimed before transport; retained after uncertain sends. */
+  attemptedNotices?: TelegramNoticeAttempt[];
   lastInboundAt?: string;
   lastReplyAt?: string;
   updatedAt: string;
@@ -560,6 +569,27 @@ export interface TelegramReplyTarget extends TelegramBinding {
 export type TelegramConversation =
   | { kind: "disabled" }
   | { kind: "topic"; projectId: string; sourceId: string; chatId: number; messageThreadId: number };
+
+/** Routing custody, independent of inbound Telegram context. */
+export interface TelegramRouteSnapshot {
+  projectId: string;
+  sourceId: string;
+  chatId: number;
+  credentialHash: string;
+  provenance: "retained" | "default";
+}
+
+export type TelegramTopicAllocation = {
+  sessionId: string;
+  attemptId: string;
+  handoffSourceId?: string;
+  route: TelegramRouteSnapshot;
+} & (
+  | { phase: "creating" }
+  | { phase: "unknown" }
+  | { phase: "allocated"; messageThreadId: number; topicName: string }
+  | { phase: "cleanup_pending"; messageThreadId: number; topicName: string }
+);
 
 export type SourceConfig =
   | CronSourceConfig
@@ -1148,6 +1178,9 @@ export interface HeadroomReport {
 
 export interface AppConfig {
   configPath: string;
+  telegram?: {
+    defaultSource?: Pick<TelegramSpawnOrigin, "projectId" | "sourceId">;
+  };
   server: {
     host: string;
     port: number;
@@ -1290,6 +1323,12 @@ export interface SessionQueuedMessagesState {
   messages: string[];
   awaitingPrompt: boolean;
   coldInput?: ColdQueuedInput;
+  todoResumeWakes?: Array<{ message: string; origin: TodoResumeWakeOrigin }>;
+}
+
+export interface TodoResumeWakeOrigin {
+  itemId: string;
+  eventId: string;
 }
 
 export interface ColdQueuedInput {
@@ -1353,6 +1392,8 @@ export interface SessionStateSubscription {
   createdAt: string;
   updatedAt: string;
   lastDeliveredTransitionId?: string;
+  /** declarationKey of the target's needs_input declaration last pinged: one ping per declaration. */
+  lastDeliveredDeclaration?: string;
   lastDeliveredAt?: string;
 }
 
@@ -1402,6 +1443,8 @@ export interface SessionRecord {
   triggerBirthRequest?: SpawnSessionRequest;
   /** Internal: last keyed handoff of this source. */
   handoffIdempotency?: HandoffIdempotencyReceipt;
+  /** Internal: exact Telegram successor whose handoff completed with this source. */
+  telegramHandoffCompletion?: Pick<TelegramTopicAllocation, "sessionId" | "attemptId">;
   /** Internal: source session of the handoff that created this one; set at placeholder write. */
   handoffSourceId?: string;
   // The id of the workspace (shared git worktree) this session lives in.
@@ -1455,6 +1498,10 @@ export interface SessionRecord {
   agentLaunchId?: string;
   taskStatusRevision?: number;
   taskStatus?: TaskStatusDeclaration;
+  /** declarationKey of the needs_input declaration whose attention was last notified. */
+  notifiedDeclaration?: string;
+  /** Count of real task-status writes; keys a declaration even when two writes share a timestamp. */
+  taskStatusWriteSeq?: number;
   status: SessionStatus;
   /** "memory_shed" is written only by the critical memory shed's session stop. */
   stopReason?: "manual_pause" | "stale_timeout" | "memory_shed" | "token_budget" | "runtime_lost";
@@ -1500,12 +1547,16 @@ export interface SessionRecord {
   /**
    * A message already typed into the pane (and so off the queue) whose
    * submit ack is still pending, or never came (with `submitUnconfirmedAt`).
-   * `ackBaseline` is the ack scan's pre-send transcript position, absent when
-   * the send had no ack scan. A daemon restart with this set, no hold, and no
-   * ack past that position (or no position at all) puts the message back at
-   * the head.
+   * `ackBaseline` is the ack scan's pre-send transcript position. Restart can
+   * requeue an ordinary message without a hold or positive ack. A ToDo resume
+   * wake holds for reconciliation and never requeues automatically.
    */
-  queuedMessageTyped?: { message: string; typedAt: string; ackBaseline?: SubmitAckBaseline };
+  queuedMessageTyped?: {
+    message: string;
+    typedAt: string;
+    ackBaseline?: SubmitAckBaseline;
+    todoResumeWake?: TodoResumeWakeOrigin;
+  };
   /**
    * Text an unconfirmed send already put back at the queue head once. Its
    * next unconfirmed submit releases the hold instead of re-queuing it again.
@@ -1515,7 +1566,7 @@ export interface SessionRecord {
    * A send the agent never acked, after its one re-queue or past the hold
    * ceiling: the hold is released, the text shown with Retry and Dismiss until the user acts.
    */
-  submitFailedMessage?: { message: string; at: string };
+  submitFailedMessage?: { message: string; at: string; todoResumeWake?: TodoResumeWakeOrigin };
   scheduledWake?: SessionScheduledWakeState;
   intervalWake?: SessionIntervalWakeState;
   dailyWake?: SessionDailyWakeState;
@@ -1546,6 +1597,14 @@ export interface SessionRecord {
   serverErrorReactivationAttempts?: number;
   todoNudge?: { fingerprint: string; attempts: number };
   snapshotNudge?: { fingerprint: string; attempts: number };
+  /** Daemon Waiting automation for one task revision. */
+  taskReminder?: {
+    revision: number;
+    attempts: number;
+    attemptedAt: string;
+    clarified?: true;
+    escalated?: true;
+  };
   stateSubscriptions?: SessionStateSubscription[];
   error?: string;
   /** Internal provenance for a retained session error; absent on legacy records. */
@@ -1664,15 +1723,20 @@ export interface SessionSidecarView {
 export interface SessionView extends Omit<
   SessionRecord,
   | "queuedMessages"
+  | "queuedMessageTyped"
+  | "submitFailedMessage"
   | "finalQuestionAnswers"
   | "prAlertTransfer"
   | "agentLaunchId"
   | "claudeStatusOwner"
   | "taskStatusRevision"
   | "taskStatus"
+  | "notifiedDeclaration"
+  | "taskStatusWriteSeq"
   | "triggerBirthKey"
   | "triggerBirthRequest"
   | "handoffIdempotency"
+  | "telegramHandoffCompletion"
   | "handoffSourceId"
   | "blockedTriggerNotices"
   | "spawnIntent"
@@ -1685,11 +1749,14 @@ export interface SessionView extends Omit<
   | "errorSource"
   | "terminalSlotsCaptured"
   | "snapshotNudge"
+  | "taskReminder"
   | "authChangePing"
   | "pipeline"
 > {
+  queuedMessageTyped?: Omit<NonNullable<SessionRecord["queuedMessageTyped"]>, "todoResumeWake">;
+  submitFailedMessage?: Omit<NonNullable<SessionRecord["submitFailedMessage"]>, "todoResumeWake">;
   authChangePing?: Omit<NonNullable<SessionRecord["authChangePing"]>, "clearPending">;
-  spawnIntent?: Omit<DurableSpawnIntent, "closeoutTakenFrom">;
+  spawnIntent?: Omit<DurableSpawnIntent, "closeoutTakenFrom" | "telegramRoute">;
   /** The stored pipeline without its retry bookkeeping (`stepNotLanded`). */
   pipeline?: Omit<SessionPipelineState, "stepNotLanded">;
   lifecycle: SessionLifecycleSnapshot;
@@ -1739,6 +1806,8 @@ export interface SessionView extends Omit<
  */
 export type DashboardOmittedField =
   | "queuedMessages"
+  | "queuedMessageTyped"
+  | "submitFailedMessage"
   | "finalQuestionAnswers"
   | "prAlertTransfer"
   | "cursorRestoreBoundary"
@@ -1755,9 +1824,12 @@ export type DashboardOmittedField =
   | "claudeStatusOwner"
   | "taskStatusRevision"
   | "taskStatus"
+  | "notifiedDeclaration"
+  | "taskStatusWriteSeq"
   | "triggerBirthKey"
   | "triggerBirthRequest"
   | "handoffIdempotency"
+  | "telegramHandoffCompletion"
   | "handoffSourceId"
   | "blockedTriggerNotices"
   | "spawnIntent"
@@ -1768,9 +1840,12 @@ export type DashboardOmittedField =
   | "errorSource"
   | "terminalSlotsCaptured"
   | "snapshotNudge"
+  | "taskReminder"
   | "authChangePing";
 
 export interface DashboardSessionView extends Omit<SessionRecord, DashboardOmittedField> {
+  queuedMessageTyped?: SessionView["queuedMessageTyped"];
+  submitFailedMessage?: SessionView["submitFailedMessage"];
   authChangePing?: SessionView["authChangePing"];
   spawnIntent?: SessionView["spawnIntent"];
   lifecycle: SessionLifecycleSnapshot;
@@ -1927,6 +2002,7 @@ export interface DurableSpawnIntent {
   };
   pane?: { pid: number; starttime: number };
   telegramOrigin?: TelegramSpawnOrigin;
+  telegramRoute?: TelegramRouteSnapshot;
   /** Closeout owners this launch took; given back if the launch finally fails. */
   closeoutTakenFrom?: string[];
 }

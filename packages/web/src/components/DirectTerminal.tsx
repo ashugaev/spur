@@ -19,7 +19,7 @@ import { useShowShortcutHints } from "@/components/ShortcutHints";
 import "xterm/css/xterm.css";
 import type { FitAddon as FitAddonType } from "@xterm/addon-fit";
 import type { Terminal as TerminalType } from "xterm";
-import { FOCUS_RING_CLASS, SAFE_GAP_X_CLASS } from "@/design/classes";
+import { ATTENTION_BUTTON_CLASS, SAFE_GAP_X_CLASS } from "@/design/classes";
 import { ChatIcon } from "@/components/icons/ChatIcon";
 import { IconCloseButton } from "@/components/IconCloseButton";
 import { Spinner } from "@/components/icons/Spinner";
@@ -1024,7 +1024,7 @@ export function DirectTerminal({
   // Extend the 38px face by 3px per side beyond its 1px border.
   const phoneControl = phone && "relative min-h-9.5 min-w-9.5 after:absolute after:-inset-1";
   const terminalControlButtonClass = cn(
-    "flex h-8 items-center justify-center border border-[var(--color-border-strong)] px-2 font-bold uppercase text-[var(--color-text-secondary)] transition hover:border-[var(--color-accent)] hover:text-[var(--color-accent)] active:bg-[var(--color-hover-overlay)] sm:px-3",
+    "flex h-8 items-center justify-center whitespace-nowrap border border-[var(--color-border-strong)] px-2 font-bold uppercase text-[var(--color-text-secondary)] transition hover:border-[var(--color-accent)] hover:text-[var(--color-accent)] active:bg-[var(--color-hover-overlay)] sm:px-3",
     phoneControl,
   );
   const terminalIconButtonClass = cn(
@@ -1049,6 +1049,27 @@ export function DirectTerminal({
   );
   const terminalActiveVoiceButtonClass =
     "border-[var(--color-status-error)] bg-[var(--color-status-error)]/12 text-[var(--color-status-error)]";
+
+  const questionAction = requestAction ? (
+    <button
+      aria-busy={requestAction.pending || undefined}
+      aria-haspopup="dialog"
+      className={cn(
+        ATTENTION_BUTTON_CLASS,
+        "inline-flex min-w-0 items-center gap-2 whitespace-nowrap bg-[var(--color-status-attention-bg)]",
+        phone ? "mb-1.5 min-h-11 w-full px-3" : "h-8 text-label tracking-label",
+      )}
+      disabled={requestAction.pending}
+      onClick={requestAction.onOpen}
+      ref={questionButton}
+      type="button"
+    >
+      <span className="shrink-0" aria-hidden="true">
+        {requestAction.pending ? <Spinner /> : <ChatIcon />}
+      </span>
+      <span className="truncate">{requestAction.label}</span>
+    </button>
+  ) : null;
 
   const voiceConfirmation = showVoiceDraft ? (
     <VoiceConfirmModal
@@ -1158,12 +1179,13 @@ export function DirectTerminal({
         )}
         data-testid="direct-terminal-controls"
       >
+        {phone ? questionAction : null}
         <div
           className={cn(
-            "flex flex-wrap items-center",
+            "flex flex-nowrap items-center",
             phone
               ? "gap-1.5 [&_[role=menu]_button]:min-h-11 [&_[role=menu]_button]:min-w-11"
-              : "gap-1 sm:flex-nowrap",
+              : "gap-1",
           )}
         >
           <div className="relative" ref={hotkeyMenuRef}>
@@ -1307,27 +1329,14 @@ export function DirectTerminal({
               {status === "connected" ? "Terminal connected" : toolbarStatus.title}
             </span>
           ) : null}
-          <div className={cn("ml-auto flex shrink-0 items-center", phone ? "gap-1.5" : "gap-1")}>
-            {requestAction ? (
-              <button
-                aria-busy={requestAction.pending || undefined}
-                aria-haspopup="dialog"
-                aria-label={requestAction.label}
-                className={cn(
-                  terminalIconButtonClass,
-                  FOCUS_RING_CLASS,
-                  "border-[var(--color-status-attention-border)] text-[var(--color-status-attention)]",
-                )}
-                disabled={requestAction.pending}
-                onClick={requestAction.onOpen}
-                ref={questionButton}
-                title={requestAction.label}
-                type="button"
-              >
-                {requestAction.pending ? <Spinner /> : <ChatIcon />}
-              </button>
-            ) : null}
-            <div className="relative" ref={arrowMenuRef}>
+          <div
+            className={cn(
+              "ml-auto flex items-center",
+              phone ? "shrink-0 gap-1.5" : "min-w-0 gap-1",
+            )}
+          >
+            {phone ? null : questionAction}
+            <div className="relative shrink-0" ref={arrowMenuRef}>
               <button
                 aria-expanded={arrowsOpen}
                 aria-haspopup="menu"
@@ -1363,7 +1372,7 @@ export function DirectTerminal({
                 </div>
               ) : null}
             </div>
-            <div className="relative ml-2">
+            <div className="relative ml-2 shrink-0">
               {voice.recording && !voice.voiceModalOpen ? (
                 <div className={cn(floatingControls, "bottom-full", phone ? "mb-1.5" : "mb-1")}>
                   <button

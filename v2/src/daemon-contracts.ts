@@ -403,7 +403,7 @@ const requestBodies = {
     field(
       "questions",
       "{question:string,options?:{text:string,value:string,description?:string}[],images?:string[],multiSelect?:true}[]",
-      "needs_input only; 1..10 questions answered in order, delivered together after the last. question trimmed 1..500; options at most 8, unique text 1..64, value 1..200, description 1..120; multiSelect needs 2+ options; images at most 10 artifact-relative PNG/JPEG/WebP ids and 10000000 bytes across the request. An identical re-declare keeps the request id and answers.",
+      "Required for needs_input; forbidden for other outcomes. 1..10 questions answered in order, delivered together after the last. question trimmed 1..500; options at most 8, unique text 1..64, value 1..200, description 1..120; multiSelect needs 2+ options; images at most 10 artifact-relative PNG/JPEG/WebP ids and 10000000 bytes across the request. An identical re-declare keeps the request id and answers.",
     ),
     field(
       "interfaceManifest",
@@ -1454,13 +1454,13 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "reply_to_source",
     "POST",
     "/sessions/{sessionId}/source-reply",
-    "Send reply and optional choices in assigned Telegram forum topic.",
+    "Send reply and optional choices in the session-owned Telegram topic; preserve binding or select instance default.",
     {
       body: body("SourceReplyRequest", [
         field(
           "message",
           "string",
-          "Nonblank text; nonterminal session and configured Telegram forum required.",
+          "Nonblank text; nonterminal session and configured forum required; ambiguous default or unresolved allocation refuses delivery.",
           true,
         ),
         field(
@@ -1807,14 +1807,21 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "set_task_status",
     "POST",
     "/sessions/{sessionId}/task-status",
-    "Declare or clear task status. Agent-only: requires matching caller-session header; operator MCP has none and returns 403 task_status_forbidden.",
+    "Declare or clear task status; questions and consent deliver through Telegram binding/default. Agent-only: matching caller-session header required; operator MCP returns 403 task_status_forbidden.",
     {
       body: requestBodies.taskStatus,
       response: taskStatusResponse,
       source: "v2/src/task-status.ts",
       examples: [
         { body: { state: "completed", revision: 0, agentLaunchId: "current-launch-id" } },
-        { body: { state: "needs_input", revision: 0, agentLaunchId: "current-launch-id" } },
+        {
+          body: {
+            state: "needs_input",
+            revision: 0,
+            agentLaunchId: "current-launch-id",
+            questions: [{ question: "Deployment needs your approval. Deploy to production now?" }],
+          },
+        },
         { body: { state: "clear", revision: 0, agentLaunchId: "current-launch-id" } },
       ],
     },
@@ -1901,7 +1908,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "handoff_session",
     "POST",
     "/sessions/{sessionId}/handoff",
-    "Hand task to another provider.",
+    "Hand task to another provider with its own Telegram topic via retained source/default; unresolved predecessor allocation refuses handoff.",
     {
       body: requestBodies.handoff,
       examples: [{ body: { agent: "codex", notes: "Continue task" } }],

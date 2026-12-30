@@ -122,12 +122,14 @@ export function SessionSheet({
   onClose,
   opener,
   covered = false,
+  bodyRef,
 }: {
   title: "Runtime" | "Tags" | "Sidecars";
   children: ReactNode;
   onClose: () => void;
   opener: HTMLElement | null;
   covered?: boolean;
+  bodyRef?: RefObject<HTMLDivElement | null>;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const pointerDismissedChild = useRef(false);
@@ -166,7 +168,13 @@ export function SessionSheet({
           </h2>
           <IconCloseButton label={`Close ${title.toLowerCase()}`} onClick={onClose} />
         </div>
-        <div className="min-h-0 overflow-y-auto overscroll-contain px-4 py-3.5 [overflow-wrap:anywhere]">
+        <div
+          className={cn(
+            "min-h-0 overflow-y-auto overscroll-contain px-4 py-3.5 [overflow-wrap:anywhere]",
+            title === "Tags" && "flex-1 [overflow-anchor:none]",
+          )}
+          ref={bodyRef}
+        >
           {children}
         </div>
       </div>

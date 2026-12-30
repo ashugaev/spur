@@ -423,11 +423,15 @@ describe("DirectTerminal embedded lifetime", () => {
       expect(button).toHaveAttribute("aria-haspopup", "dialog");
       expect(button).toHaveClass("text-[var(--color-status-attention)]");
       expect(button).not.toHaveClass("text-[var(--color-text-secondary)]");
-      const group = button.parentElement!;
-      expect(group).toHaveClass("ml-auto", "shrink-0");
-      expect(group).toContainElement(
-        await screen.findByRole("button", { name: "Start voice recording" }),
-      );
+      expect(button).toHaveTextContent(action.label);
+      if (phone) {
+        expect(button).toHaveClass("w-full");
+        expect(button.nextElementSibling).toHaveClass("flex-nowrap");
+      } else {
+        expect(button.parentElement).toContainElement(
+          await screen.findByRole("button", { name: "Start voice recording" }),
+        );
+      }
       expect(button.nextElementSibling).toContainElement(arrows);
       fireEvent.click(button);
       expect(action.onOpen).toHaveBeenCalledOnce();

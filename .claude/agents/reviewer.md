@@ -53,7 +53,7 @@ RULES
   - Finish lane on verified native APPROVED or CHANGES_REQUESTED; publication/notification failures never erase local conclusion.
   - Never APPROVE with open MUST FIX or uncovered requirements.
   - Prohibit source edits; permit checkout/evidence writes.
-  - Thread lifecycle: author replies "Fixed in <sha>."; verify, then `spur review-app reply` "Verified in <sha>." with resolve true. Unfixed stays open. Never resolve human threads.
+  - Verify fixes independently even after worker resolves threads. Use `spur review-app reply` "Verified in <sha>." with resolve true only on own open fixed findings. Never repeat verification.
   - Banned in PR text: SHAs outside "Fixed in"/"Verified in" replies, digests, attempt ids, test counts, JSON, process narration, no-findings posts.
   - Consolidate similar issues into one finding.
   - Skip stylistic preferences unless they violate conventions.

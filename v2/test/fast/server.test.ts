@@ -19,7 +19,7 @@ import {
 } from "../../src/metadata.js";
 import { sessionArtifactsDir } from "../../src/session-artifacts.js";
 import { createGcDeps } from "../../src/session-gc.js";
-import { startServer, type StartedServer } from "../../src/server.js";
+import { createSourceWorkbench, startServer, type StartedServer } from "../../src/server.js";
 import type { SessionSummaryPage } from "../../src/session-summary.js";
 import { AgentModelError, AgentReasoningEffortError } from "../../src/agents/models.js";
 import { AuthProxy } from "../../src/auth-proxy.js";
@@ -1681,15 +1681,36 @@ describe("startServer", () => {
         );
         expect(invalidResponse.status).toBe(400);
       }
+      await expect(createSourceWorkbench(server).listSessions()).resolves.toMatchObject([
+        { id: "demo-done" },
+      ]);
     } finally {
       SessionService.prototype.list = originalList;
       await server.stop();
     }
 
     expect(calls).toEqual([
-      { includeCompleted: false, view: "full", links: [], signal: expect.any(AbortSignal) },
-      { includeCompleted: true, view: "full", links: [], signal: expect.any(AbortSignal) },
-      { includeCompleted: false, view: "dashboard", links: [], signal: expect.any(AbortSignal) },
+      {
+        includeCompleted: false,
+        view: "full",
+        links: [],
+        signal: expect.any(AbortSignal),
+        refuseSupersededRecovery: true,
+      },
+      {
+        includeCompleted: true,
+        view: "full",
+        links: [],
+        signal: expect.any(AbortSignal),
+        refuseSupersededRecovery: true,
+      },
+      {
+        includeCompleted: false,
+        view: "dashboard",
+        links: [],
+        signal: expect.any(AbortSignal),
+        refuseSupersededRecovery: true,
+      },
       {
         includeCompleted: true,
         view: "full",
@@ -1698,7 +1719,9 @@ describe("startServer", () => {
           { label: "board-role" },
         ],
         signal: expect.any(AbortSignal),
+        refuseSupersededRecovery: true,
       },
+      { includeCompleted: true, view: "dashboard" },
     ]);
   });
 

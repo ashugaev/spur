@@ -1,4 +1,11 @@
-import { act, fireEvent, render as rtlRender, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render as rtlRender,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useState, type ReactElement, type ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -81,10 +88,9 @@ describe("SessionDetail tag flow", () => {
         sessions: [sessionFixture([])],
       });
       const cached = () => client.getQueryData<SpurSessionsResponse>(key)?.sessions[0].slots?.tags;
-      let finish!: (response: Response) => void;
-      const pending = new Promise<Response>((resolve) => {
-        finish = resolve;
-      });
+      const first = Promise.withResolvers<Response>();
+      const second = Promise.withResolvers<Response>();
+      const third = Promise.withResolvers<Response>();
       let current = sessionFixture([]);
       const posts: string[] = [];
       vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
@@ -92,8 +98,10 @@ describe("SessionDetail tag flow", () => {
         if (url === "/api/sessions/api-a1") return Response.json(current);
         if (url === "/api/tags") return Response.json({ tags: tagCatalog });
         if (url === "/api/sessions/api-a1/tags" && init?.method === "POST") {
-          posts.push(String(init.body));
-          return pending;
+          const index = posts.push(String(init.body)) - 1;
+          const write = [first, second, third][index];
+          if (!write) throw new Error(`Unexpected tag write ${posts[index]}`);
+          return write.promise;
         }
         if (url.endsWith("/conversation")) return new Response(null, { status: 404 });
         return Response.json({ available: false });
@@ -107,12 +115,22 @@ describe("SessionDetail tag flow", () => {
       expect(screen.queryByLabelText("Tags · 0")).not.toBeInTheDocument();
       fireEvent.click(await screen.findByRole("menuitem", { name: "Add tag" }));
       const bug = await screen.findByRole("checkbox", { name: "bug" });
+      const docs = screen.getByRole("checkbox", { name: "docs" });
+      const sheet = screen.getByRole("dialog", { name: "Tags" });
       fireEvent.click(bug);
       expect(bug).toBeChecked();
-      expect(bug).toBeDisabled();
+      expect(bug).toBeEnabled();
       expect(screen.getByLabelText("Tags · 1")).toBeInTheDocument();
       expect(cached()).toEqual(["bug"]);
+      fireEvent.click(docs);
+      expect(docs).toBeChecked();
+      expect(screen.getByText("2 selected")).toBeInTheDocument();
       fireEvent.keyDown(bug, { key: "Enter" });
+      expect(bug).not.toBeChecked();
+      expect(docs).toBeChecked();
+      expect(screen.getByLabelText("Tags · 1")).toBeInTheDocument();
+      expect(cached()).toEqual(["docs"]);
+      expect(within(sheet).getAllByRole("checkbox")).toEqual([bug, docs]);
       expect(posts).toEqual([JSON.stringify({ add: ["bug"] })]);
 
       current = { ...current, slots: { title: "Poll arrived", links: [], tags: [] } };
@@ -120,31 +138,34 @@ describe("SessionDetail tag flow", () => {
       fireEvent(document, new Event("visibilitychange"));
       await screen.findByText("Poll arrived");
       clock.mockRestore();
-      expect(bug).toBeChecked();
-      expect(screen.getByLabelText("Tags · 1")).toBeInTheDocument();
-      expect(cached()).toEqual(["bug"]);
+      expect(bug).not.toBeChecked();
+      expect(docs).toBeChecked();
+      expect(cached()).toEqual(["docs"]);
 
       const accepted = outcome === "accepted";
-      const tags = accepted ? ["bug", "docs"] : [];
-      current = sessionFixture(tags);
+      current = sessionFixture(accepted ? ["bug", "server"] : ["server"]);
       await act(async () =>
-        finish(
+        first.resolve(
           accepted
             ? Response.json(current)
             : Response.json({ error: "Tag rejected" }, { status: 409 }),
         ),
       );
-      await waitFor(() => expect(bug).toBeEnabled());
-      expect(cached()).toEqual(tags);
+      expect(posts).toEqual([JSON.stringify({ add: ["bug"] }), JSON.stringify({ add: ["docs"] })]);
+      expect(cached()).toEqual(accepted ? ["server", "docs"] : ["docs"]);
+      current = sessionFixture(accepted ? ["bug", "server", "docs"] : ["server", "docs"]);
+      await act(async () => second.resolve(Response.json(current)));
       if (accepted) {
-        expect(screen.getByLabelText(`Tags · ${tags.length}`)).toBeInTheDocument();
-        expect(bug).toBeChecked();
-        expect(screen.getByRole("checkbox", { name: "docs" })).toBeChecked();
+        expect(posts[2]).toBe(JSON.stringify({ remove: ["bug"] }));
+        current = sessionFixture(["server", "docs"]);
+        await act(async () => third.resolve(Response.json(current)));
       } else {
-        expect(bug).not.toBeChecked();
-        expect(screen.queryByLabelText("Tags · 0")).not.toBeInTheDocument();
+        expect(posts).toHaveLength(2);
         expect(screen.getByText(/Tag rejected/)).toBeInTheDocument();
       }
+      expect(bug).not.toBeChecked();
+      expect(docs).toBeChecked();
+      expect(cached()).toEqual(["server", "docs"]);
     },
   );
 
