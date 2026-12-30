@@ -4408,7 +4408,7 @@ export function createProgram(cliEntrypoint: string): Command {
     .option("--revision <integer>", "Revision retained at task start")
     .option(
       "--question <text>",
-      "needs_input only: question a human answers; repeat to ask several in one request",
+      "Required for needs_input: explain the blocker and ask for specific input; repeat to batch questions",
       questionFlag.question,
     )
     .option(

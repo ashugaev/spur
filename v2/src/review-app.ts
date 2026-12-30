@@ -142,6 +142,43 @@ export function parseConfig(value: unknown): Config {
   if (config.code.appId === config.browser.appId) throw new ReviewAppError("duplicate-apps");
   return config;
 }
+/** Host whose logins `GitHubApp` verifies: it only calls api.github.com. */
+export const REVIEW_APP_HOST = "github.com";
+export const LANE_ACTORS_RETRY_MS = 10 * 60_000;
+type LaneActor = { actor: string; repositories: string[] };
+const laneActors = new Map<Attempt["lane"], { pending: Promise<LaneActor>; failedAt?: number }>();
+/**
+ * Bot login of one `SPUR_REVIEW_APP_CONFIG` lane App for `repo` on `REVIEW_APP_HOST`; null for a
+ * repo outside the config `repositories`. Each lane resolves once per process; a failure is retried
+ * after `LANE_ACTORS_RETRY_MS`.
+ */
+export async function reviewLaneActor(lane: Attempt["lane"], repo: string): Promise<string | null> {
+  let entry = laneActors.get(lane);
+  if (
+    !entry ||
+    (entry.failedAt !== undefined && Date.now() - entry.failedAt >= LANE_ACTORS_RETRY_MS)
+  ) {
+    const pending = (async (): Promise<LaneActor> => {
+      const path = process.env.SPUR_REVIEW_APP_CONFIG;
+      if (!path) throw new ReviewAppError("app-config-missing");
+      const config = parseConfig(await readJson(path));
+      return {
+        actor: await new GitHubApp(config[lane], "").actor(),
+        repositories: config.repositories,
+      };
+    })();
+    const created: { pending: Promise<LaneActor>; failedAt?: number } = { pending };
+    entry = created;
+    laneActors.set(lane, created);
+    pending.catch(() => {
+      created.failedAt = Date.now();
+    });
+  }
+  const { actor, repositories } = await entry.pending;
+  return repositories.some((allowed) => allowed.toLowerCase() === repo.toLowerCase())
+    ? actor
+    : null;
+}
 function parseComments(value: unknown): InlineComment[] {
   if (!Array.isArray(value)) throw new ReviewAppError("invalid-comments");
   return value.map((item: unknown): InlineComment => {

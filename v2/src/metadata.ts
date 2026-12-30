@@ -867,6 +867,7 @@ function isTelegramReplyTarget(value: unknown): value is TelegramReplyTarget {
     (target.statusMessageId === undefined ||
       (typeof target.statusMessageId === "number" && Number.isInteger(target.statusMessageId))) &&
     (target.topicName === undefined || typeof target.topicName === "string") &&
+    (target.pendingTopicName === undefined || typeof target.pendingTopicName === "string") &&
     (target.lastPostedQuestion === undefined || typeof target.lastPostedQuestion === "string") &&
     (target.attemptedNotices === undefined ||
       (Array.isArray(target.attemptedNotices) &&
@@ -1235,9 +1236,24 @@ function normalizeQueuedMessagesState(
   queuedMessages: SessionQueuedMessagesState,
 ): SessionQueuedMessagesState {
   const cold = queuedMessages.coldInput;
+  const todoResumeWakes: NonNullable<SessionQueuedMessagesState["todoResumeWakes"]> = [];
+  if (Array.isArray(queuedMessages.todoResumeWakes)) {
+    for (const entry of queuedMessages.todoResumeWakes as unknown[]) {
+      if (
+        !isRecord(entry) ||
+        typeof entry.message !== "string" ||
+        !queuedMessages.messages.includes(entry.message) ||
+        todoResumeWakes.some((binding) => binding.message === entry.message)
+      )
+        continue;
+      const origin = normalizeTodoResumeWakeOrigin(entry.origin);
+      if (origin) todoResumeWakes.push({ message: entry.message, origin });
+    }
+  }
   return {
     messages: queuedMessages.messages,
     awaitingPrompt: queuedMessages.awaitingPrompt,
+    ...(todoResumeWakes.length ? { todoResumeWakes } : {}),
     ...(cold &&
     typeof cold.agentSessionId === "string" &&
     Array.isArray(cold.messages) &&
@@ -1263,6 +1279,18 @@ function normalizeQueuedMessagesState(
         }
       : {}),
   };
+}
+
+function normalizeTodoResumeWakeOrigin(
+  value: unknown,
+): NonNullable<SessionRecord["queuedMessageTyped"]>["todoResumeWake"] {
+  return isRecord(value) &&
+    typeof value.itemId === "string" &&
+    value.itemId.length > 0 &&
+    typeof value.eventId === "string" &&
+    value.eventId.length > 0
+    ? { itemId: value.itemId, eventId: value.eventId }
+    : undefined;
 }
 
 function normalizeFinalQuestionAnswers(value: unknown): SessionRecord["finalQuestionAnswers"] {
@@ -1319,10 +1347,12 @@ function normalizeQueuedMessageTyped(
   typed: NonNullable<SessionRecord["queuedMessageTyped"]>,
 ): NonNullable<SessionRecord["queuedMessageTyped"]> {
   const ackBaseline = normalizeSubmitAckBaseline(typed.ackBaseline);
+  const todoResumeWake = normalizeTodoResumeWakeOrigin(typed.todoResumeWake);
   return {
     message: typed.message,
     typedAt: typed.typedAt,
     ...(ackBaseline ? { ackBaseline } : {}),
+    ...(todoResumeWake ? { todoResumeWake } : {}),
   };
 }
 
@@ -1437,6 +1467,10 @@ function normalizeStateSubscriptions(
       updatedAt: subscription.updatedAt,
       ...(subscription.lastDeliveredTransitionId
         ? { lastDeliveredTransitionId: subscription.lastDeliveredTransitionId }
+        : {}),
+      ...(typeof subscription.lastDeliveredDeclaration === "string" &&
+      subscription.lastDeliveredDeclaration
+        ? { lastDeliveredDeclaration: subscription.lastDeliveredDeclaration }
         : {}),
       ...(subscription.lastDeliveredAt ? { lastDeliveredAt: subscription.lastDeliveredAt } : {}),
     }))
@@ -2013,6 +2047,7 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
   const declaration = normalizeTaskStatus(normalizedSession.taskStatus);
   const taskStatus =
     declaration?.agentLaunchId === normalizedSession.agentLaunchId ? declaration : undefined;
+  const reminder = normalizedSession.taskReminder;
   const sidecarProcs = normalizeSidecarProcs(normalizedSession.sidecarProcs);
   const sidecarLaunches: Record<string, string> = {};
   if (isRecord(normalizedSession.sidecarLaunches)) {
@@ -2028,6 +2063,9 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
   const claudeStatusOwner = normalizeClaudeStatusOwner(normalizedSession.claudeStatusOwner);
   const finalQuestionAnswers = normalizeFinalQuestionAnswers(
     normalizedSession.finalQuestionAnswers,
+  );
+  const failedWake = normalizeTodoResumeWakeOrigin(
+    normalizedSession.submitFailedMessage?.todoResumeWake,
   );
   const parsedAuth =
     normalizedSession.auth === undefined
@@ -2111,6 +2149,13 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
       ? { taskStatusRevision: normalizedSession.taskStatusRevision }
       : {}),
     ...(taskStatus ? { taskStatus } : {}),
+    ...(typeof normalizedSession.notifiedDeclaration === "string" &&
+    normalizedSession.notifiedDeclaration
+      ? { notifiedDeclaration: normalizedSession.notifiedDeclaration }
+      : {}),
+    ...(isTaskStatusRevision(normalizedSession.taskStatusWriteSeq)
+      ? { taskStatusWriteSeq: normalizedSession.taskStatusWriteSeq }
+      : {}),
     ...(normalizedSession.cursorRestoreBoundary &&
     typeof normalizedSession.cursorRestoreBoundary.filePath === "string" &&
     Number.isSafeInteger(normalizedSession.cursorRestoreBoundary.offset) &&
@@ -2196,6 +2241,7 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
           submitFailedMessage: {
             message: normalizedSession.submitFailedMessage.message,
             at: normalizedSession.submitFailedMessage.at,
+            ...(failedWake ? { todoResumeWake: failedWake } : {}),
           },
         }
       : {}),
@@ -2251,6 +2297,23 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     normalizedSession.snapshotNudge.attempts >= 0 &&
     normalizedSession.snapshotNudge.attempts <= AUTOMATIC_REMINDER_MAX_ATTEMPTS
       ? { snapshotNudge: normalizedSession.snapshotNudge }
+      : {}),
+    ...(reminder &&
+    isTaskStatusRevision(reminder.revision) &&
+    Number.isInteger(reminder.attempts) &&
+    reminder.attempts >= 1 &&
+    reminder.attempts <= AUTOMATIC_REMINDER_MAX_ATTEMPTS &&
+    typeof reminder.attemptedAt === "string" &&
+    Number.isFinite(Date.parse(reminder.attemptedAt))
+      ? {
+          taskReminder: {
+            revision: reminder.revision,
+            attempts: reminder.attempts,
+            attemptedAt: reminder.attemptedAt,
+            ...(reminder.clarified === true ? { clarified: true as const } : {}),
+            ...(reminder.escalated === true ? { escalated: true as const } : {}),
+          },
+        }
       : {}),
     ...(normalizedSession.claudeAccountId
       ? { claudeAccountId: normalizedSession.claudeAccountId }
