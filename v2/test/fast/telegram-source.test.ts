@@ -110,7 +110,7 @@ function required<T>(value: T | undefined | null): T {
 function telegramContext(overrides: Record<string, unknown> = {}) {
   const { updateId, ...messageOverrides } = overrides;
   return {
-    me: { username: "SpurProjectsBot" },
+    me: { id: 44, username: "SpurProjectsBot" },
     ...(typeof updateId === "number" ? { update: { update_id: updateId } } : {}),
     message: {
       message_id: 10,
@@ -4686,6 +4686,30 @@ describe("telegramSourceModule", () => {
     // Another bot's post: not routed; normal unbound behaviour (auto-spawn).
     await bot.emitText(reply(footer("api-2"), 99));
     expect(spawnSession).toHaveBeenCalledTimes(2);
+  });
+
+  it("recognises a fallback reply from the context bot id when the startup identity lookup failed", async () => {
+    const dataDir = await createTempDir("spur-telegram-source-");
+    tempDirs.push(dataDir);
+    getMeMock.mockRejectedValueOnce(new Error("startup getMe failure"));
+    const { bot, emit, spawnSession } = await startSource(dataDir, vi.fn(), vi.fn(), {
+      config: { autoSpawn: { enabled: true, project: "api", agent: "claude" } },
+    });
+    if (!bot) throw new Error("missing bot");
+    const ctx = telegramContext({
+      chat: { id: -1001 },
+      message_thread_id: undefined,
+      is_topic_message: undefined,
+      reply_to_message: {
+        message_id: 777,
+        text: "api-9\n\nIf no stray topic exists: spur source settle --session api-9.",
+        from: { id: 44 },
+      },
+    });
+    await bot.emitText(ctx);
+    expect(ctx.reply).toHaveBeenCalledWith("Spur session api-9 is gone. Message not delivered.");
+    expect(spawnSession).not.toHaveBeenCalled();
+    expect(emit).not.toHaveBeenCalled();
   });
 
   it("routes a group reply to an old agent's message by the thread binding, not the message owner", async () => {

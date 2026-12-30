@@ -130,7 +130,7 @@ interface TelegramTextMessage {
 }
 
 interface TelegramTextContext {
-  me?: { username?: string };
+  me?: { id?: number; username?: string };
   update?: {
     update_id?: number;
   };
@@ -2259,7 +2259,7 @@ async function routeTelegramPrompt(
 
   // Private/group-main bot-message replies reach their sender without
   // changing bindings or auto-spawning.
-  const replyOwner = telegramReplyOwner(deps, runtime.botIdentity?.id, message);
+  const replyOwner = telegramReplyOwner(deps, ctx.me?.id, message);
   if (replyOwner !== null) {
     const ownerId = replyOwner.id;
     if (replyOwner.foreign) {
@@ -3022,7 +3022,7 @@ async function captureMediaIntake(
   const binding = readTelegramBindings(deps.dataDir, deps.projectId, deps.sourceId).get(
     telegramBindingKey(message.chat.id, message.message_thread_id),
   )?.sessionId;
-  const owned = telegramReplyOwner(deps, runtime.botIdentity?.id, message);
+  const owned = telegramReplyOwner(deps, ctx.me?.id, message);
   const replyOwner = owned && !owned.foreign ? owned.id : null;
   const pending = peekPendingSpawn(runtime, message.chat.id, message.message_thread_id, from.id);
   if (pending === "expired") {
