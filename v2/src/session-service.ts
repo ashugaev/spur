@@ -23638,6 +23638,7 @@ export class SessionService {
         allocation.phase !== "allocated" ||
         !current ||
         isTerminalSessionStatus(current.status) ||
+        (current.status === "errored" && this.isPrelaunchHandoff(current)) ||
         !this.matchesTelegramPublication(current, allocation)
       )
         throw new InvalidSourceReplyInputError(
