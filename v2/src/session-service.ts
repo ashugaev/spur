@@ -20164,16 +20164,19 @@ export class SessionService {
     return {
       checkout,
       resolve: async () => {
+        // A reuse inherits the anchor's branch (already validated against the
+        // request), so its checkout is re-resolved without a requested branch.
+        const { requestBranch: _requested, requestBranchSource: _source, ...rest } = branchInput;
         const next = await resolveSpawnBranch(
-          reuseCtx ? { ...branchInput, repoPath: reuseCtx.workspacePath } : branchInput,
+          reuseCtx
+            ? { ...rest, requestBranch: undefined, repoPath: reuseCtx.workspacePath }
+            : branchInput,
         );
-        // A detached in-place checkout resolves to the new session id as a
-        // fallback; a reuse inherits the anchor's branch and fails only on a
-        // real branch change.
-        const kept =
-          reuseCtx && next.branchSource !== "shared_workspace"
-            ? { ...next, ...reuseCtx.resolvedBranch }
-            : next;
+        // Real git reports a detached checkout as branch "HEAD" (a non-git path
+        // falls back to the new session id): neither is a branch change, so the
+        // anchor's branch and source stay. Only a different named branch fails.
+        const detached = next.branch === "HEAD" || next.branchSource !== "shared_workspace";
+        const kept = reuseCtx && detached ? { ...next, ...reuseCtx.resolvedBranch } : next;
         adopt(kept);
         return kept;
       },

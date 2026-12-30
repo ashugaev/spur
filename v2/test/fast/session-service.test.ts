@@ -7123,22 +7123,56 @@ describe("SessionService", () => {
             branchInput: unknown,
             adopt: (resolved: unknown) => void,
           ): Promise<
-            { resolve: () => Promise<{ branch: string; branchSource?: string }> } | undefined
+            | {
+                resolve: () => Promise<{ branch: string; branchSource?: string }>;
+              }
+            | undefined
           >;
         };
+        const reuse = (anchor: string) => ({
+          workspacePath: "/tmp/spur-root",
+          resolvedBranch: { branch: anchor, branchSource: "shared_workspace" },
+        });
+        const input = (requestBranch?: string) => ({
+          repoPath: "/tmp/spur-root",
+          requestBranch,
+          worktree: false,
+          fallbackBranch: "api-9",
+          project: { branchNaming: { regex: "^feature/[a-z]+$" } },
+        });
+        // Real git reports a detached checkout as branch "HEAD".
         readInPlaceCheckoutMock.mockResolvedValue({
           cwd: "/tmp/spur-root",
           root: "/tmp/spur-root",
-          branch: null,
+          branch: "HEAD",
         });
-        const inPlace = await internals.inPlaceAdmission(
-          { branch: "api-1" },
-          { workspacePath: "/tmp/spur-root", resolvedBranch: { branch: "api-1" } },
+        for (const requestBranch of [undefined, "feature/anchor"]) {
+          const inPlace = await internals.inPlaceAdmission(
+            { branch: "feature/anchor" },
+            reuse("feature/anchor"),
+            false,
+            input(requestBranch),
+            () => {},
+          );
+          expect(await inPlace?.resolve()).toMatchObject({
+            branch: "feature/anchor",
+            branchSource: "shared_workspace",
+          });
+        }
+
+        readInPlaceCheckoutMock.mockResolvedValue({
+          cwd: "/tmp/spur-root",
+          root: "/tmp/spur-root",
+          branch: "feature/other",
+        });
+        const changed = await internals.inPlaceAdmission(
+          { branch: "feature/anchor" },
+          reuse("feature/anchor"),
           false,
-          { repoPath: "/tmp/spur-root", worktree: false, fallbackBranch: "api-9", project: {} },
+          input(),
           () => {},
         );
-        expect(await inPlace?.resolve()).toMatchObject({ branch: "api-1" });
+        expect(await changed?.resolve()).toMatchObject({ branch: "feature/other" });
       } finally {
         service.dispose();
       }
