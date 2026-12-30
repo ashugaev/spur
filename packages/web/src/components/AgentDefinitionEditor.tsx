@@ -284,6 +284,7 @@ export function AgentDefinitionEditor({
     name: (statusNameCounts.get(name) ?? 0) > 1 ? `${name} (${id})` : name,
   }));
   const ruleIssue = issue?.field === "onDone" ? issue : undefined;
+  const statusesLoading = statusState === "loading";
 
   function update<K extends keyof AgentDraftValues>(field: K, value: AgentDraftValues[K]) {
     onChange({ ...values, [field]: value });
@@ -418,7 +419,7 @@ export function AgentDefinitionEditor({
           <p className={HINT_CLASS}>
             Move the task on completion if its status still matches the starting status.
           </p>
-          {statusState === "loading" ? (
+          {statusesLoading ? (
             <span aria-busy="true" aria-label="Loading project statuses" role="status">
               <Spinner className="h-3 w-3" strokeWidth={1.5} />
             </span>
