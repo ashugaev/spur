@@ -538,7 +538,6 @@ import {
   SessionTaskBinder,
   TASK_BACKFILL_BATCH_DESKS,
   type TaskHomeIndex,
-  type WorktreeClaim,
 } from "./session-tasks.js";
 import { TaskError } from "./tasks.js";
 import {
