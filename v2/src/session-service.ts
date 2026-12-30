@@ -2393,6 +2393,11 @@ function assertSendableStatus(session: Pick<SessionRecord, "id" | "status">): vo
   }
 }
 
+// What a held-ToDo PR read yields: the PR's state, or null when gh output was unreadable.
+type TodoWaitPrRead = {
+  state: NonNullable<Awaited<ReturnType<typeof viewSessionPrState>>>["state"];
+} | null;
+
 function todoWaitPrOutcome(state: { state: string }): "merged" | "closed" | null {
   return state.state === "OPEN" ? null : state.state === "MERGED" ? "merged" : "closed";
 }
@@ -7377,11 +7382,11 @@ export class SessionService {
       if (!binding)
         throw new InvalidTodoRequestError(`Not a GitHub pull request URL: ${target.url}`);
       // A merge is final: refuse from the cache, whatever the holder or GitHub can answer now.
-      if (this.todoWaitPrChecks.get(target.url)?.outcome === "merged")
+      if (this.todoWaitPrMerged(target.url))
         throw new InvalidTodoRequestError(`PR ${target.url} is already merged`);
       if (!holder.worktreePath || !workspaceExists(holder.worktreePath)) continue;
       const cwd = holder.worktreePath;
-      let state: Awaited<ReturnType<typeof viewSessionPrState>> = null;
+      let state: TodoWaitPrRead = null;
       try {
         const admission = await this.readTodoWaitPr(cwd, binding, target.url);
         if (admission.status === "admitted") state = admission.value;
@@ -7396,12 +7401,18 @@ export class SessionService {
     }
   }
 
+  private todoWaitPrMerged(url: string): boolean {
+    return this.todoWaitPrChecks.get(url)?.outcome === "merged";
+  }
+
   // The one PR read. Success and failure both write the cache inside the admission callback, so
   // poll-budget serialization orders reads and writes alike. The write is stamped at the
   // response: a hold placed while the request was in flight began before the close was observed.
+  // A merge recorded while this read waited for admission answers it: no gh call.
   private readTodoWaitPr(cwd: string, binding: SessionPrBinding, url: string) {
-    return withGhPollBudget(async () => {
-      let state: Awaited<ReturnType<typeof viewSessionPrState>>;
+    return withGhPollBudget(async (): Promise<TodoWaitPrRead> => {
+      if (this.todoWaitPrMerged(url)) return { state: "MERGED" };
+      let state: TodoWaitPrRead;
       try {
         state = await viewSessionPrState(cwd, binding);
       } catch (error) {
@@ -7661,7 +7672,7 @@ export class SessionService {
       }
       return null;
     };
-    let state: Awaited<ReturnType<typeof viewSessionPrState>>;
+    let state: TodoWaitPrRead;
     try {
       const admission = await this.readTodoWaitPr(cwd, binding, url);
       if (admission.status === "blocked") {

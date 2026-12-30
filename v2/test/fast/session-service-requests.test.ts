@@ -1675,7 +1675,7 @@ describe("SessionService requests", () => {
       expect(waitEvents("wait_wake_sent")).toHaveLength(1);
     });
 
-    it("keeps a recorded MERGED when a later read of the same PR fails", async () => {
+    it("refuses a hold whose read queued behind a sweep that recorded MERGED", async () => {
       ghMock.mockResolvedValue(prView("OPEN"));
       const sessions = createSessionStore(runningSession(), runningSession({ id: "api-3" }));
       const service = await createService();
@@ -1697,16 +1697,20 @@ describe("SessionService requests", () => {
       };
       const sweeping = sweep(service, 6 * 60_000);
       await settle();
-      // A hold-time read of a new holder queues behind the sweep's request, then fails.
-      const held = holdFor(service, prWait, "api-3");
+      // A hold-time read of a new holder queues behind the sweep's request; its own gh call
+      // would fail.
+      const held = holdFor(service, prWait, "api-3").catch((error: unknown) => error);
       await settle();
       expect(calls).toBe(1);
       release();
       await sweeping;
-      await held;
-      expect(calls).toBe(2);
-      // The sweep reached the new holder after the merge was recorded: both woken from it.
-      expect(waitEvents("wait_wake_sent")).toHaveLength(2);
+      // The merge recorded by the sweep answers the queued read: refused, no second gh call.
+      expect(await held).toMatchObject({
+        code: "invalid_todo_request",
+        message: expect.stringContaining("already merged"),
+      });
+      expect(calls).toBe(1);
+      expect(waitEvents("wait_wake_sent")).toHaveLength(1);
       const cache = (service as unknown as { todoWaitPrChecks: Map<string, { outcome: string }> })
         .todoWaitPrChecks;
       expect(cache.get(PR_URL)?.outcome).toBe("merged");
@@ -1718,9 +1722,9 @@ describe("SessionService requests", () => {
       ).recordTodoWaitPrCheck(PR_URL, Date.now(), null);
       expect(cache.get(PR_URL)?.outcome).toBe("merged");
       await sweep(service);
-      expect(queued(sessions, "api-3")).toHaveLength(1);
       expect(queued(sessions, "api-1")).toHaveLength(1);
-      expect(waitEvents("wait_wake_sent")).toHaveLength(2);
+      expect(queued(sessions, "api-3")).toHaveLength(0);
+      expect(waitEvents("wait_wake_sent")).toHaveLength(1);
     });
 
     it("refuses a hold on a PR already known merged, with no worktree or a failing gh", async () => {
