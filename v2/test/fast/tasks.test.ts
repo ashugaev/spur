@@ -601,3 +601,20 @@ it("runTaskTransaction maps a locked store to task_store_busy and closes after s
   holder.exec("BEGIN IMMEDIATE");
   holder.exec("ROLLBACK");
 });
+
+it("maps the task worktree codes to 409", () => {
+  const busy = new TaskError({
+    code: "task_writer_busy",
+    project: "p",
+    taskId: "1",
+    holder: "p-aaaa",
+    error: "busy",
+  });
+  const conflict = new TaskError({
+    code: "task_worktree_conflict",
+    project: "p",
+    taskId: "1",
+    error: "retry",
+  });
+  expect([busy.statusCode, conflict.statusCode]).toEqual([409, 409]);
+});

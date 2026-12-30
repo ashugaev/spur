@@ -658,3 +658,83 @@ it("numbers tasks per project and applies status set revision CAS", async () => 
     expect(tx.statusCounts("A")).toEqual([{ status: "backlog", count: 3 }]);
   });
 });
+
+function bindHome(store: TaskStore, project: string, taskId: string, key: string): void {
+  store.transaction((tx) =>
+    tx.db
+      .prepare(
+        "INSERT INTO task_bindings (project_id, binding_key, task_id, created_at) VALUES (?, ?, ?, ?)",
+      )
+      .run(project, key, taskId, NOW),
+  );
+}
+
+it("readWorktreeHomeRows reads without creating or migrating a store", async () => {
+  const directory = await createTempDir("spur-task-store-");
+  expect(TaskStore.readWorktreeHomeRows(directory)).toEqual([]);
+  expect(readdirSync(directory)).toEqual([]);
+
+  const old = new DatabaseSync(join(directory, dbFile));
+  old.exec("CREATE TABLE tasks (project_id TEXT, id TEXT); PRAGMA user_version = 1");
+  old.close();
+  expect(TaskStore.readWorktreeHomeRows(directory)).toEqual([]);
+  const check = new DatabaseSync(join(directory, dbFile));
+  expect(userVersion(check)).toBe(1);
+  check.close();
+});
+
+it("readWorktreeHomeRows lists only worktree bindings with status and status set", async () => {
+  const directory = await createTempDir("spur-task-store-");
+  const store = openStore(directory);
+  const first = createSeed(store, "A");
+  const second = createSeed(store, "B");
+  store.transaction((tx) => {
+    tx.putStatusSet(
+      "B",
+      0,
+      {
+        statuses: [
+          { id: "open", name: "Open", order: 1 },
+          { id: "shipped", name: "Shipped", order: 2 },
+        ],
+        initialStatus: "open",
+        finalStatuses: ["shipped"],
+      },
+      LATER,
+    );
+  });
+  bindHome(store, "A", first.id, "worktree:sp-1");
+  bindHome(store, "A", first.id, "desk:sp-1");
+  bindHome(store, "B", second.id, "worktree:sp\0nul");
+  bindHome(store, "B", "99", "worktree:orphan");
+
+  const rows = TaskStore.readWorktreeHomeRows(directory).sort((a, b) =>
+    a.projectId.localeCompare(b.projectId),
+  );
+  expect(rows).toHaveLength(2);
+  expect(rows[0]).toEqual({
+    projectId: "A",
+    taskId: first.id,
+    homeId: "sp-1",
+    status: "backlog",
+    statusSet: null,
+  });
+  expect(rows[1]).toMatchObject({
+    projectId: "B",
+    taskId: second.id,
+    homeId: "sp\0nul",
+    statusSet: { finalStatuses: ["shipped"] },
+  });
+});
+
+it("readWorktreeHomeRows succeeds while a writer holds the write lock", async () => {
+  const directory = await createTempDir("spur-task-store-");
+  const store = openStore(directory);
+  const task = createSeed(store);
+  bindHome(store, "A", task.id, "worktree:sp-1");
+  const writer = new DatabaseSync(join(directory, dbFile));
+  onTestFinished(() => writer.close());
+  writer.exec("BEGIN IMMEDIATE");
+  expect(TaskStore.readWorktreeHomeRows(directory)).toHaveLength(1);
+  writer.exec("ROLLBACK");
+});

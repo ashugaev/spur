@@ -5,6 +5,7 @@ import { promisify } from "node:util";
 import { archiveSessions, listSessions, readSession } from "./metadata.js";
 import { listOpenPullRequests, resolveRepoSlug } from "./session-pr.js";
 import { workspaceIdOf } from "./session-desk.js";
+import { readTaskHolds } from "./session-tasks.js";
 import { readWorkspaceState, resolveWorkspaceState } from "./workspace-store.js";
 import {
   hasUncommittedChanges,
@@ -1001,8 +1002,7 @@ export function createGcDeps(
     readGroupMembers,
     checkGroupLiveness,
     listSessionRecords,
-    // Wired to the task store in the next commit.
-    readTaskHolds: async () => ({ holdOf: () => undefined }),
+    readTaskHolds: () => readTaskHolds(config.dataDir),
     probeGuards: async (group, freshMembers) => {
       if (!group.worktreePath || !existsSync(group.worktreePath)) {
         return [];

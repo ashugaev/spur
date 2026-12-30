@@ -41,7 +41,9 @@ export type TaskErrorPayload =
   | { code: "unknown_dependency"; missing: string[]; error: string }
   | { code: "dependency_cycle"; cycle: string[]; error: string }
   | { code: "revision_conflict"; revision: number; error: string }
-  | { code: "task_store_busy"; error: string };
+  | { code: "task_store_busy"; error: string }
+  | { code: "task_writer_busy"; project: string; taskId: string; holder: string; error: string }
+  | { code: "task_worktree_conflict"; project: string; taskId: string; error: string };
 
 export class TaskError extends Error {
   readonly statusCode: 400 | 404 | 409 | 503;
@@ -56,7 +58,9 @@ export class TaskError extends Error {
       payload.code === "task_not_found" ||
       payload.code === "knowledge_not_found"
         ? 404
-        : payload.code === "revision_conflict"
+        : payload.code === "revision_conflict" ||
+            payload.code === "task_writer_busy" ||
+            payload.code === "task_worktree_conflict"
           ? 409
           : payload.code === "task_store_busy"
             ? 503
