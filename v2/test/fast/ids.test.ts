@@ -6,7 +6,8 @@ import { createTempDir } from "../helpers/common.js";
 const randomBytesMock = vi.fn();
 const tempDirs: string[] = [];
 
-vi.mock("node:crypto", () => ({
+vi.mock("node:crypto", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("node:crypto")>()),
   randomBytes: randomBytesMock,
 }));
 
