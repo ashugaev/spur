@@ -87,6 +87,22 @@ describe("isolated project config", () => {
       buildIsolatedProjectConfig("projects: {}", repoDir, undefined, { project: "missing" }),
     ).toThrow("Unknown isolated project");
   });
+  it("drops checkoutSync from every project", () => {
+    const repoDir = createRepo("spur-isolated-checkout-sync-");
+    cleanupPaths.push(repoDir);
+    const output = buildIsolatedProjectConfig(
+      `projects:\n  api:\n    path: /tmp/api\n    checkoutSync: {enabled: true}\n  other:\n    path: /tmp/other\n    checkoutSync: {enabled: true, intervalMinutes: 10}\n`,
+      repoDir,
+      undefined,
+      { project: "api" },
+    );
+    expect(output).not.toContain("checkoutSync");
+    const unselected = buildIsolatedProjectConfig(
+      `projects:\n  other:\n    path: /tmp/other\n    checkoutSync: {enabled: true}\n`,
+      repoDir,
+    );
+    expect(unselected).not.toContain("checkoutSync");
+  });
   it("matches projects that use the current repository", () => {
     const repoDir = createRepo("spur-isolated-project-config-");
     cleanupPaths.push(repoDir);
