@@ -13,6 +13,7 @@ import type { SignInTarget } from "@/components/AuthSignInFlow";
 import { AgentLogoIcon } from "@/components/icons/AgentLogoIcon";
 import { AlertIcon } from "@/components/icons/AlertIcon";
 import { PRIMARY_BUTTON_CLASS, SECONDARY_BUTTON_CLASS } from "@/design/classes";
+import { AGENT_BRAND_NAMES } from "@/lib/agents";
 import { useAuthAccounts } from "@/lib/auth-accounts";
 import { formatRelativeTime, formatShortTimestamp, formatTokenCount } from "@/lib/format";
 import type {
@@ -49,13 +50,6 @@ const TOKEN_WINDOWS: { value: TokenUsageWindow; label: string }[] = [
   { value: "7d", label: "7D" },
   { value: "30d", label: "30D" },
 ];
-
-const PROVIDER_NAMES: Record<ProviderTokenUsage["provider"], string> = {
-  claude: "Claude",
-  codex: "Codex",
-  cursor: "Cursor",
-  opencode: "OpenCode",
-};
 
 const TONE_TEXT: Record<MeterTone, string> = {
   normal: PRIMARY_TEXT,
@@ -258,7 +252,7 @@ function QuotaTab({
           className={`flex items-center gap-2 px-[13px] pb-0.5 pt-2 font-bold uppercase tracking-label ${PRIMARY_TEXT}`}
         >
           <AgentLogoIcon provider={provider} />
-          <span>{PROVIDER_NAMES[provider]}</span>
+          <span>{AGENT_BRAND_NAMES[provider]}</span>
           <span className={`ml-auto font-normal tracking-normal tabular-nums ${TERTIARY_TEXT}`}>
             {okCount}/{sources.length}
           </span>
@@ -331,7 +325,7 @@ function ProviderRows({ provider }: { provider: ProviderTokenUsage }) {
   return (
     <>
       <TokenRow
-        label={PROVIDER_NAMES[provider.provider]}
+        label={AGENT_BRAND_NAMES[provider.provider]}
         logo={logo}
         model={false}
         sessionCount={provider.sessionCount}

@@ -174,6 +174,8 @@ describe("agent definitions", () => {
     mount("demo");
     await screen.findByRole("button", { name: /Code reviewer/ });
     click("New definition");
+    expect(screen.getByRole("option", { name: "Codex", selected: true })).toBeVisible();
+    expect(screen.getByRole("option", { name: "OpenCode" })).toHaveValue("opencode");
     change("Definition ID", "docs");
     change("Name", "Docs editor");
     change("Prompt", "Edit docs for {{taskTitle}}");
@@ -182,6 +184,8 @@ describe("agent definitions", () => {
     change("To", "active");
     click("Save definition");
     expect(screen.getByText("Choose a different destination status.")).toBeVisible();
+    expect(field("From")).not.toHaveAttribute("aria-invalid");
+    expect(field("To")).toHaveAttribute("aria-invalid", "true");
     expect(writes()).toHaveLength(0);
     change("To", "review");
     click("Save definition");
@@ -206,6 +210,33 @@ describe("agent definitions", () => {
       `${definitionsUrl}/docs`,
       `${definitionsUrl}/docs?expectedRevision=1`,
     ]);
+  });
+
+  it("marks only the incomplete selectors or the duplicate starting status", async () => {
+    mount("demo");
+    await openReviewer();
+    click("Add rule");
+    const [originalFrom, from] = screen.getAllByRole("combobox", { name: "From" });
+    const [originalTo, to] = screen.getAllByRole("combobox", { name: "To" });
+    if (!originalFrom || !from || !originalTo || !to) throw new Error("Missing completion rules");
+
+    click("Save definition");
+    expect(originalFrom).not.toHaveAttribute("aria-invalid");
+    expect(originalTo).not.toHaveAttribute("aria-invalid");
+    expect(from).toHaveAttribute("aria-invalid", "true");
+    expect(to).toHaveAttribute("aria-invalid", "true");
+
+    fireEvent.change(from, { target: { value: "active" } });
+    click("Save definition");
+    expect(from).not.toHaveAttribute("aria-invalid");
+    expect(to).toHaveAttribute("aria-invalid", "true");
+
+    fireEvent.change(to, { target: { value: "review" } });
+    click("Save definition");
+    expect(screen.getByText("Use each starting status once.")).toBeVisible();
+    expect(from).toHaveAttribute("aria-invalid", "true");
+    expect(to).not.toHaveAttribute("aria-invalid");
+    expect(writes()).toHaveLength(0);
   });
 
   it("keeps a late definition or status response out of the next project", async () => {

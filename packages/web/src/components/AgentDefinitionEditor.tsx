@@ -18,9 +18,14 @@ import type {
   OnDoneRule,
   TaskStatusChoice,
 } from "@/lib/agent-definitions-client";
+import { AGENT_BRAND_NAMES } from "@/lib/agents";
 import { isVoiceToggleHotkey } from "@/lib/submit-hotkeys";
 
 export const AGENT_DEFINITION_TOUCH = "max-[1199px]:min-h-10 max-sm:min-h-11";
+const ACTION_HIT_AREA =
+  "max-[1199px]:after:absolute max-[1199px]:after:left-1/2 max-[1199px]:after:top-1/2 max-[1199px]:after:size-10 max-[1199px]:after:-translate-x-1/2 max-[1199px]:after:-translate-y-1/2 max-sm:after:size-11";
+const ACTION_BOX = `relative inline-flex items-center justify-center ${ACTION_HIT_AREA}`;
+export const AGENT_DEFINITION_ACTION = `${ACTION_BOX} min-h-7`;
 const FIELD_CLASS = `${INPUT_CLASS} ${AGENT_DEFINITION_TOUCH} min-h-[34px] w-full min-w-0 py-1.5 disabled:cursor-not-allowed disabled:opacity-50`;
 const LABEL_CLASS =
   "text-label font-bold uppercase tracking-caps text-[var(--color-text-secondary)]";
@@ -35,7 +40,9 @@ export type AgentDraftValues = Omit<AgentDefinitionInput, "maxCopies" | "model" 
 };
 
 type Field = "id" | "name" | "model" | "mode" | "maxCopies" | "prompt" | "onDone";
-export type DraftIssue = { field: Field; message: string; rule?: number };
+export type DraftIssue =
+  | { field: Exclude<Field, "onDone">; message: string }
+  | { field: "onDone"; message: string; rule: number; invalid: keyof OnDoneRule | "both" };
 
 export function validateAgentDraft(
   draft: AgentDraftValues,
@@ -63,11 +70,27 @@ export function validateAgentDraft(
   const known = new Set(statuses.map((status) => status.id));
   const sources = new Set<string>();
   for (const [rule, { from, to }] of draft.onDone.entries()) {
-    let message: string | undefined;
-    if (!known.has(from) || !known.has(to)) message = "Choose two statuses from this project.";
-    else if (from === to) message = "Choose a different destination status.";
-    else if (sources.has(from)) message = "Use each starting status once.";
-    if (message) return { field: "onDone", rule, message };
+    const knownFrom = known.has(from);
+    const knownTo = known.has(to);
+    if (!knownFrom || !knownTo) {
+      return {
+        field: "onDone",
+        rule,
+        invalid: knownFrom ? "to" : knownTo ? "from" : "both",
+        message: "Choose two statuses from this project.",
+      };
+    }
+    if (from === to) {
+      return {
+        field: "onDone",
+        rule,
+        invalid: "to",
+        message: "Choose a different destination status.",
+      };
+    }
+    if (sources.has(from)) {
+      return { field: "onDone", rule, invalid: "from", message: "Use each starting status once." };
+    }
     sources.add(from);
   }
 }
@@ -154,7 +177,7 @@ function AgentVoiceField({
         {!voice.hasRetainedTake ? (
           <VoiceButton
             voice={voice}
-            className={`absolute right-1 top-1 inline-flex h-7 w-7 items-center justify-center border border-[var(--color-border-default)] bg-[var(--color-bg-elevated)] ${FOCUS_RING_CLASS} max-[1199px]:h-10 max-[1199px]:w-10 max-[1199px]:top-0 max-sm:h-11 max-sm:w-11`}
+            className={`absolute right-1 top-1 inline-flex h-7 w-7 items-center justify-center border border-[var(--color-border-default)] bg-[var(--color-bg-elevated)] ${FOCUS_RING_CLASS} ${ACTION_HIT_AREA} max-sm:right-2 max-sm:top-2`}
           />
         ) : null}
       </div>
@@ -259,6 +282,7 @@ export function AgentDefinitionEditor({
     id,
     name: (statusNameCounts.get(name) ?? 0) > 1 ? `${name} (${id})` : name,
   }));
+  const ruleIssue = issue?.field === "onDone" ? issue : undefined;
 
   function update<K extends keyof AgentDraftValues>(field: K, value: AgentDraftValues[K]) {
     onChange({ ...values, [field]: value });
@@ -283,7 +307,7 @@ export function AgentDefinitionEditor({
         </h2>
         <button
           type="button"
-          className={`${SECONDARY_BUTTON_CLASS} ${AGENT_DEFINITION_TOUCH} min-[1200px]:hidden`}
+          className={`${SECONDARY_BUTTON_CLASS} ${AGENT_DEFINITION_ACTION} min-[1200px]:hidden`}
           onClick={onBack}
           disabled={pending}
         >
@@ -323,6 +347,7 @@ export function AgentDefinitionEditor({
                 value={values.runtime}
                 onChange={(value) => update("runtime", value)}
                 className={FIELD_CLASS}
+                formatLabel={(runtime) => AGENT_BRAND_NAMES[runtime]}
               />
             </label>
             <label className="min-w-0 space-y-1">
@@ -400,7 +425,7 @@ export function AgentDefinitionEditor({
               </p>
               <button
                 type="button"
-                className={`${SECONDARY_BUTTON_CLASS} ${AGENT_DEFINITION_TOUCH}`}
+                className={`${SECONDARY_BUTTON_CLASS} ${AGENT_DEFINITION_ACTION}`}
                 onClick={onRetryStatuses}
               >
                 Retry statuses
@@ -416,20 +441,20 @@ export function AgentDefinitionEditor({
                 label="From"
                 value={rule.from}
                 statuses={statusOptions}
-                invalid={issue?.rule === index}
+                invalid={ruleIssue?.rule === index && ruleIssue.invalid !== "to"}
                 onChange={(value) => updateRule(index, "from", value)}
               />
               <StatusSelect
                 label="To"
                 value={rule.to}
                 statuses={statusOptions}
-                invalid={issue?.rule === index}
+                invalid={ruleIssue?.rule === index && ruleIssue.invalid !== "from"}
                 onChange={(value) => updateRule(index, "to", value)}
               />
               <button
                 type="button"
                 aria-label={`Remove completion rule ${index + 1}`}
-                className={`${SECONDARY_BUTTON_CLASS} ${AGENT_DEFINITION_TOUCH} justify-self-end max-sm:col-start-2`}
+                className={`${SECONDARY_BUTTON_CLASS} ${ACTION_BOX} min-h-[34px] justify-self-end max-sm:col-start-2`}
                 onClick={() =>
                   update(
                     "onDone",
@@ -445,7 +470,7 @@ export function AgentDefinitionEditor({
           {!reviewing ? (
             <button
               type="button"
-              className={`${SECONDARY_BUTTON_CLASS} ${AGENT_DEFINITION_TOUCH}`}
+              className={`${SECONDARY_BUTTON_CLASS} ${AGENT_DEFINITION_ACTION}`}
               disabled={statusState !== "ready" || values.onDone.length >= 50}
               onClick={() => update("onDone", [...values.onDone, { from: "", to: "" }])}
             >
@@ -459,7 +484,7 @@ export function AgentDefinitionEditor({
               <button
                 type="button"
                 aria-label={deleting ? "Deleting definition" : undefined}
-                className={`${DANGER_BUTTON_CLASS} ${AGENT_DEFINITION_TOUCH}`}
+                className={`${DANGER_BUTTON_CLASS} ${AGENT_DEFINITION_ACTION}`}
                 disabled={locked}
                 onClick={onDelete}
               >
@@ -469,7 +494,7 @@ export function AgentDefinitionEditor({
             <div className="ml-auto flex flex-wrap gap-2">
               <button
                 type="button"
-                className={`${SECONDARY_BUTTON_CLASS} ${AGENT_DEFINITION_TOUCH}`}
+                className={`${SECONDARY_BUTTON_CLASS} ${AGENT_DEFINITION_ACTION}`}
                 disabled={pending}
                 onClick={onBack}
               >
@@ -478,7 +503,7 @@ export function AgentDefinitionEditor({
               <button
                 type="submit"
                 aria-label={pending && !deleting ? "Saving definition" : undefined}
-                className={`${PRIMARY_BUTTON_CLASS} ${AGENT_DEFINITION_TOUCH}`}
+                className={`${PRIMARY_BUTTON_CLASS} ${AGENT_DEFINITION_ACTION}`}
                 disabled={locked || (statusState !== "ready" && values.onDone.length > 0)}
               >
                 <BusyContent busy={pending && !deleting}>Save definition</BusyContent>

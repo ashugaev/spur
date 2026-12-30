@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
+  AGENT_DEFINITION_ACTION,
   AGENT_DEFINITION_TOUCH,
   AgentDefinitionEditor,
   validateAgentDraft,
@@ -25,7 +26,7 @@ import {
 } from "@/design/classes";
 import { useAgentDefinitionWrites } from "@/hooks/useAgentDefinitionWrites";
 import { useDialogFocus } from "@/hooks/useDialogFocus";
-import { getAgentDisplayName } from "@/lib/agents";
+import { AGENT_BRAND_NAMES } from "@/lib/agents";
 import {
   readTaskStatusChoices,
   type AgentDefinition,
@@ -36,7 +37,7 @@ import { PROJECTS_QUERY_KEY, readDashboardResource } from "@/lib/dashboard-sessi
 import { buildDashboardPath } from "@/lib/project-routes";
 import type { ProjectInfo } from "@/lib/types";
 
-const FORM_BUTTON = `${SECONDARY_BUTTON_CLASS} ${AGENT_DEFINITION_TOUCH}`;
+const FORM_BUTTON = `${SECONDARY_BUTTON_CLASS} ${AGENT_DEFINITION_ACTION}`;
 
 interface Draft {
   key: string;
@@ -98,7 +99,7 @@ function ConfirmDefinitionAction({
             </button>
             <button
               type="button"
-              className={`${DANGER_BUTTON_CLASS} ${AGENT_DEFINITION_TOUCH}`}
+              className={`${DANGER_BUTTON_CLASS} ${AGENT_DEFINITION_ACTION}`}
               onClick={() => {
                 dismiss();
                 confirmation.accept();
@@ -326,7 +327,7 @@ export function AgentDefinitions({ projectId }: { projectId?: string }) {
             <BrandGlyph />
             <Link
               href={dashboardPath}
-              className={`${FORM_BUTTON} inline-flex items-center gap-1.5 text-[var(--color-text-secondary)]! hover:text-[var(--color-text-primary)]! hover:no-underline!`}
+              className={`${FORM_BUTTON} gap-1.5 text-[var(--color-text-secondary)]! hover:text-[var(--color-text-primary)]! hover:no-underline!`}
               onClick={(event) => {
                 if (!dirty) return;
                 event.preventDefault();
@@ -397,7 +398,7 @@ export function AgentDefinitions({ projectId }: { projectId?: string }) {
                 <>
                   <button
                     type="button"
-                    className={`${PRIMARY_BUTTON_CLASS} ${AGENT_DEFINITION_TOUCH} mb-2`}
+                    className={`${PRIMARY_BUTTON_CLASS} ${AGENT_DEFINITION_ACTION} mb-2`}
                     disabled={!definitions.data || Boolean(write)}
                     onClick={() => leaveDraft(() => openDraft())}
                   >
@@ -461,8 +462,8 @@ export function AgentDefinitions({ projectId }: { projectId?: string }) {
                             {agent.id}
                           </span>
                         </span>
-                        <span className="shrink-0 text-meta capitalize text-[var(--color-text-secondary)]">
-                          {getAgentDisplayName(agent.runtime)}
+                        <span className="shrink-0 text-meta text-[var(--color-text-secondary)]">
+                          {AGENT_BRAND_NAMES[agent.runtime]}
                         </span>
                       </button>
                     ))}

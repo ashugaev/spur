@@ -8,11 +8,13 @@ export function AgentSelect({
   onChange,
   ariaLabel = "Agent",
   className = INPUT_CLASS,
+  formatLabel = getAgentDisplayName,
 }: {
   value: AgentName;
   onChange: (next: AgentName) => void;
   ariaLabel?: string;
   className?: string;
+  formatLabel?: (agent: AgentName) => string;
 }) {
   return (
     <select
@@ -23,7 +25,7 @@ export function AgentSelect({
     >
       {AGENT_OPTIONS.map((agent) => (
         <option key={agent} value={agent}>
-          {getAgentDisplayName(agent)}
+          {formatLabel(agent)}
         </option>
       ))}
     </select>
