@@ -33,7 +33,6 @@ export const SESSION_WORK_DIR = ".spur-work";
 export const MAX_NESTED_ARTIFACT_WALK_ENTRIES = 2000;
 // Emitted SessionArtifact objects at depth >= 2. Depth-1 rows never consume this.
 export const MAX_NESTED_ARTIFACT_ROWS = 200;
-export const MAX_TASK_CLEANUP_ROOT_ENTRIES = 2000;
 
 const MIME_BY_EXT: Record<string, string> = {
   ".gif": "image/gif",
@@ -232,34 +231,24 @@ export function isPlainDeskArtifactRoot(dataDir: string, deskId: string): boolea
   return !metadata || (metadata.isFile() && metadata.nlink === 1);
 }
 
-/** Bounded root-only inventory for cleanup of captured history. */
-export function listTaskCleanupRootArtifacts(
+/** Enumerates recorded automatic history candidates without walking the desk. */
+export function listTaskCleanupRootProvenance(
   dataDir: string,
   deskId: string,
-): { artifacts: ArtifactProvenance[]; truncated: boolean } {
-  const path = sessionArtifactsDir(dataDir, deskId);
-  const root = opendirSync(path);
-  const ids: string[] = [];
-  try {
-    let count = 0;
-    for (let entry = root.readSync(); entry; entry = root.readSync()) {
-      if (count === MAX_TASK_CLEANUP_ROOT_ENTRIES) return { artifacts: [], truncated: true };
-      count++;
-      const id = entry.name;
-      if (id.endsWith(".jsonl") && parseArtifactRelativePath(id) === id) ids.push(id);
+): ArtifactProvenance[] {
+  const metadata = readArtifactMetadata(sessionArtifactsDir(dataDir, deskId));
+  const candidates: ArtifactProvenance[] = [];
+  for (const [id, record] of Object.entries(metadata)) {
+    if (
+      record.origin === "automatic" &&
+      id.endsWith(".jsonl") &&
+      !id.includes("/") &&
+      parseArtifactRelativePath(id) === id
+    ) {
+      candidates.push({ id, origin: record.origin, addedByUser: record.addedByUser === true });
     }
-  } finally {
-    root.closeSync();
   }
-  const metadata = readArtifactMetadata(path);
-  return {
-    artifacts: ids.map((id) => ({
-      id,
-      origin: artifactOrigin(metadata, id),
-      addedByUser: artifactAddedByUser(metadata, id),
-    })),
-    truncated: false,
-  };
+  return candidates;
 }
 
 export function ensureSessionArtifactsDir(dataDir: string, sessionId: string): string {

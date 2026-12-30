@@ -6,7 +6,7 @@ import { isEvictableArtifact } from "./artifact-retention.js";
 import {
   deleteSessionArtifactById,
   isPlainDeskArtifactRoot,
-  listTaskCleanupRootArtifacts,
+  listTaskCleanupRootProvenance,
   readSessionArtifact,
   sessionArtifactsDir,
 } from "./session-artifacts.js";
@@ -115,10 +115,16 @@ function cutoffFor(generation: ArchiveGeneration, now: number): number | null {
 }
 
 function historyFileStats(dataDir: string, deskId: string, artifactId: string) {
-  return lstatSync(join(sessionArtifactsDir(dataDir, deskId), artifactId), {
-    bigint: true,
-    throwIfNoEntry: false,
-  });
+  try {
+    return lstatSync(join(sessionArtifactsDir(dataDir, deskId), artifactId), {
+      bigint: true,
+      throwIfNoEntry: false,
+    });
+  } catch (error) {
+    // A provenance entry can outlive its file or name a file the filesystem cannot hold.
+    if ((error as NodeJS.ErrnoException | null)?.code === "ENAMETOOLONG") return undefined;
+    throw error;
+  }
 }
 
 function fileIdentity(file: NonNullable<ReturnType<typeof historyFileStats>>): FileIdentity {
@@ -150,8 +156,7 @@ function selectFiles(
 ): DeskResult<Candidate[]> {
   if (!isPlainDeskArtifactRoot(dataDir, deskId))
     return { reason: "Missing or unsafe artifact root" };
-  const { artifacts, truncated } = listTaskCleanupRootArtifacts(dataDir, deskId);
-  if (truncated) return { reason: "Artifact listing was truncated" };
+  const artifacts = listTaskCleanupRootProvenance(dataDir, deskId);
   const selected: Candidate[] = [];
   for (const artifact of artifacts.sort((a, b) => a.id.localeCompare(b.id))) {
     if (!isEvictableArtifact(artifact) || startupIds.has(artifact.id)) {

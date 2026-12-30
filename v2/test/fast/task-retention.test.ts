@@ -3,6 +3,7 @@ import {
   linkSync,
   mkdirSync,
   readFileSync,
+  rmSync,
   symlinkSync,
   utimesSync,
   writeFileSync,
@@ -153,18 +154,75 @@ it("caps the preview without treating a truncated nested artifact walk as a trun
   expect(existsSync(nestedHistory)).toBe(true);
 });
 
-it("fails closed when the top-level inventory exceeds its budget", async () => {
+it("makes bounded manual and scheduled progress on a desk with over 2,000 root files", async () => {
   const f = await fixture(1);
   await f.bind("desk-a");
   const root = ensureSessionArtifactsDir(f.dataDir, "desk-a");
-  const historyFile = f.artifact("desk-a");
-  for (let index = 0; index < artifactFiles.MAX_TASK_CLEANUP_ROOT_ENTRIES; index++) {
+  for (let index = 0; index < 2001; index++) {
     writeFileSync(join(root, `file-${index}.txt`), "");
   }
-  const plan = await f.preview();
-  const skipped = [{ deskId: "desk-a", reason: "Artifact listing was truncated" }];
-  expect(plan).toMatchObject({ candidates: [], skipped });
-  expect(await f.retention.cleanup(target, plan.token)).toMatchObject({ removed: [], skipped });
+  const ids = Array.from({ length: 301 }, (_, index) =>
+    history.replace("session", `session-${String(index).padStart(3, "0")}`),
+  );
+  const expired = (id: string) => {
+    const path = join(root, id);
+    writeFileSync(path, "abc");
+    utimesSync(path, (NOW - DAY) / 1000, (NOW - DAY) / 1000);
+    return path;
+  };
+  const automatic = { origin: "automatic" };
+  const uploadedId = history.replace("session", "upload");
+  const startupId = history.replace("session", "startup");
+  const unsafeId = ` ${history}`;
+  const untrackedId = history.replace("session", "untracked");
+  const malformedId = history.replace("session", "malformed");
+  const protectedPaths = [uploadedId, startupId, unsafeId, untrackedId, malformedId].map(expired);
+  f.startup.add(startupId);
+  const pending = ids.map(expired);
+  writeFileSync(
+    join(root, ".spur-artifacts.json"),
+    JSON.stringify({
+      ...Object.fromEntries([...ids].reverse().map((id) => [id, automatic])),
+      [uploadedId]: { ...automatic, addedByUser: true },
+      [startupId]: automatic,
+      [unsafeId]: automatic,
+      [malformedId]: { ...automatic, addedByUser: "yes" },
+      [history.replace("session", "0-missing")]: automatic,
+      [`agent-history-0-${"x".repeat(1024)}.jsonl`]: automatic,
+    }),
+  );
+
+  for (const start of [0, 100]) {
+    const plan = await f.preview();
+    expect(plan).toMatchObject({ more: true, candidateBytes: 300, skipped: [] });
+    expect(plan.candidates.map((file) => file.artifactId)).toEqual(ids.slice(start, start + 100));
+    expect(await f.retention.cleanup(target, plan.token)).toMatchObject({
+      removedBytes: 300,
+      more: true,
+      errors: [],
+    });
+  }
+  await f.retention.sweep(NOW);
+  expect(pending.slice(0, 300).some(existsSync)).toBe(false);
+  expect(pending.slice(300).every(existsSync)).toBe(true);
+  await f.retention.sweep(NOW);
+  expect(pending.some(existsSync)).toBe(false);
+  expect(protectedPaths.every(existsSync)).toBe(true);
+  expect(f.logSweep).toHaveBeenNthCalledWith(1, expect.objectContaining({ removedBytes: 300 }));
+  expect(f.logSweep).toHaveBeenNthCalledWith(2, expect.objectContaining({ removedBytes: 3 }));
+});
+
+it("preserves history when the provenance file is malformed or missing", async () => {
+  const f = await fixture(1);
+  await f.bind("desk-a");
+  const historyFile = f.artifact("desk-a");
+  const metadata = join(f.dataDir, "session-artifacts", "desk-a", ".spur-artifacts.json");
+  writeFileSync(metadata, "{ invalid JSON");
+  expect((await f.preview()).candidates).toEqual([]);
+  await f.retention.sweep(NOW);
+  expect(existsSync(historyFile)).toBe(true);
+  rmSync(metadata);
+  expect((await f.preview()).candidates).toEqual([]);
   await f.retention.sweep(NOW);
   expect(existsSync(historyFile)).toBe(true);
 });
