@@ -867,6 +867,7 @@ function isTelegramReplyTarget(value: unknown): value is TelegramReplyTarget {
     (target.statusMessageId === undefined ||
       (typeof target.statusMessageId === "number" && Number.isInteger(target.statusMessageId))) &&
     (target.topicName === undefined || typeof target.topicName === "string") &&
+    (target.pendingTopicName === undefined || typeof target.pendingTopicName === "string") &&
     (target.lastPostedQuestion === undefined || typeof target.lastPostedQuestion === "string") &&
     (target.attemptedNotices === undefined ||
       (Array.isArray(target.attemptedNotices) &&

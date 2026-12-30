@@ -365,7 +365,6 @@ import {
   telegramTopicIsDeleting,
   type TelegramReplySendResult,
 } from "./telegram-source-state.js";
-import { telegramStatusEmoji } from "./telegram-status-emoji.js";
 import {
   projectSourceInfoDiagnostics,
   sourceInfoBindingRejection,
@@ -4995,6 +4994,7 @@ interface TelegramReplyTargetChanges {
   sentStatusMessageId?: number;
   /** Topic name applied to the existing assignment. */
   topicName?: string;
+  pendingTopicName?: string | null;
   lastReplyAt?: string;
   lastPostedQuestion?: string;
   attemptedNotices?: TelegramNoticeAttempt[];
@@ -5005,10 +5005,11 @@ interface ResolvedTelegramNotice {
   source: TelegramSourceConfig;
 }
 
-function telegramTopicName(session: Pick<SessionView, "id" | "agent" | "state" | "slots">): string {
-  const emoji = telegramStatusEmoji(session.state);
+function telegramTopicName(
+  session: Pick<SessionView, "id" | "agent">,
+  title: string | undefined,
+): string {
   const identity = `${session.id} ${session.agent}`;
-  const title = sessionTitle(session);
   const truncate = (value: string, limit: number): string =>
     value.length > limit
       ? value
@@ -5016,11 +5017,11 @@ function telegramTopicName(session: Pick<SessionView, "id" | "agent" | "state" |
           .replace(/[\uD800-\uDBFF]$/u, "")
           .trimEnd() + "…"
       : value;
-  if (!title) return truncate(`${emoji} ${identity}`, TELEGRAM_TOPIC_NAME_MAX);
+  if (!title) return truncate(identity, TELEGRAM_TOPIC_NAME_MAX);
   const suffix = ` — ${identity}`;
-  const titleLimit = TELEGRAM_TOPIC_NAME_MAX - emoji.length - 1 - suffix.length;
-  if (titleLimit < 1) return truncate(`${emoji} ${title}${suffix}`, TELEGRAM_TOPIC_NAME_MAX);
-  return `${emoji} ${truncate(title, titleLimit)}${suffix}`;
+  const titleLimit = TELEGRAM_TOPIC_NAME_MAX - suffix.length;
+  if (titleLimit < 1) return truncate(`${title}${suffix}`, TELEGRAM_TOPIC_NAME_MAX);
+  return `${truncate(title, titleLimit)}${suffix}`;
 }
 
 /** A person sent the text. `keepDialog`: it retires a question but never cancels a native dialog. */
@@ -5303,6 +5304,7 @@ export class SessionService {
   private detachedOrphanScanUnavailable = false;
   // "<sessionId>:<kind>" owner failures already logged by the periodic sweep.
   private readonly detachedOrphanLogged = new Set<string>();
+  private readonly telegramTopicCreatesInFlight = new Set<string>();
   private telegramTopicGcRunning = false;
   private telegramTopicGcClaimAt: number | null = null;
   private backgroundLoopsStarted = false;
@@ -10865,7 +10867,7 @@ export class SessionService {
         const prevRunState = this.lastObservedRunStates.get(view.id);
         if (view.request?.kind !== "menu") batch.runStates.set(view.id, view.state);
         if (!baseline && prevRunState === "working" && view.state === "waiting") {
-          await this.maybeNudgeForgottenReply(view);
+          await this.settleTelegramTyping(view.id);
         }
         if (view.state === "working") this.maybeSendTelegramTyping(view.id);
         // Routine record writes also update view.lastActivityAt. Only genuine
@@ -10955,7 +10957,7 @@ export class SessionService {
           }
           if (view.request?.kind === "question") {
             // A question missed during restart posts once through its marker.
-            await this.postTelegramQuestion(view.id, view);
+            await this.postTelegramQuestion(view.id);
           }
           return false;
         };
@@ -12405,9 +12407,8 @@ export class SessionService {
   }
 
   /**
-   * Telegram adapter of the attention bus. Status shows only in the topic
-   * title; a pending request (question, Claude menu, interface consent) is
-   * content and posts one message with its buttons and photos.
+   * Telegram adapter of the attention bus. Pending requests post with their
+   * buttons and photos.
    */
   private async telegramAttention(event: SessionAttentionEvent): Promise<void> {
     if (event.kind === "request_answered" || event.kind === "request_progress") {
@@ -12424,13 +12425,10 @@ export class SessionService {
       if (event.kind === "request_progress") await this.postTelegramQuestion(event.sessionId);
       return;
     }
-    const { request, view } = event;
-    if (!request) {
-      await this.syncTelegramTopicName(event.sessionId, view);
-      return;
-    }
+    const { request } = event;
+    if (!request) return;
     if (request.kind === "question") {
-      await this.postTelegramQuestion(event.sessionId, view);
+      await this.postTelegramQuestion(event.sessionId);
       return;
     }
     const buttons: TelegramRequestButton[] =
@@ -12450,8 +12448,7 @@ export class SessionService {
         ? presentConsentRequest(request.summary, request.surfaces, request.manifestArtifact)
         : request.question;
     const imageIds = request.kind === "menu" ? [] : request.images;
-    await this.pushTelegramNotice(event.sessionId, view, body, {
-      updateTopicName: true,
+    await this.pushTelegramNotice(event.sessionId, body, {
       noticeAttempt: { kind: request.kind, id: request.id },
       buttons,
       images: this.telegramRequestImages(event.sessionId, imageIds),
@@ -12463,10 +12460,7 @@ export class SessionService {
    * "<requestId>:<index>" marker on the reply target is claimed before the
    * send, so ticks, restarts and repeated events never post it twice.
    */
-  private async postTelegramQuestion(
-    sessionId: string,
-    view?: Pick<SessionView, "id" | "agent" | "state" | "slots">,
-  ): Promise<void> {
+  private async postTelegramQuestion(sessionId: string): Promise<void> {
     const session = readSession(this.config.dataDir, sessionId);
     const request = session ? taskStatusView(session).request : undefined;
     const question = request ? currentQuestion(request) : undefined;
@@ -12481,9 +12475,7 @@ export class SessionService {
       question.question,
       ...optionLines(question.options),
     ].join("\n");
-    const topicSession = view ?? { id: sessionId, agent: session.agent, state: "needs_input" };
-    await this.pushTelegramNotice(sessionId, topicSession, body, {
-      updateTopicName: view !== undefined,
+    await this.pushTelegramNotice(sessionId, body, {
       question: { id: request.id, index: questionIndex },
       buttons: question.multiSelect
         ? []
@@ -13107,7 +13099,6 @@ export class SessionService {
       const view = await this.get(sessionId);
       await this.pushTelegramNotice(
         sessionId,
-        view,
         `${telegramSessionLabel(view)} owns closeout; allowedTriggers blocks ${triggerId}, alert dropped. Fix: spur pause ${sessionId}, then spawn with reuseWorkspaceSessionId and allowedTriggers omitted.`,
       );
     } catch (error) {
@@ -13117,10 +13108,8 @@ export class SessionService {
 
   private async pushTelegramNotice(
     sessionId: string,
-    topicSession: Pick<SessionView, "id" | "agent" | "state" | "slots">,
     text: string,
     options: {
-      updateTopicName?: boolean;
       /** Request-bound buttons; their choices are persisted before the send. */
       buttons?: TelegramRequestButton[];
       images?: TelegramPhoto[];
@@ -13224,34 +13213,41 @@ export class SessionService {
             });
         });
       }
-      if (options.updateTopicName) {
-        await this.syncTelegramTopicName(sessionId, topicSession);
-      }
     } catch (error) {
       this.logTelegramNoticeFailure(sessionId, "notice", error);
     }
   }
 
-  /**
-   * Renames the agent's forum topic when its computed name (status emoji, title,
-   * id, agent) differs from the last name applied. The one place that calls
-   * editTelegramTopic; group topics only.
-   */
-  private async syncTelegramTopicName(
-    sessionId: string,
-    view: Pick<SessionView, "id" | "agent" | "state" | "slots">,
-  ): Promise<void> {
+  private async syncTelegramTopicName(sessionId: string): Promise<void> {
     try {
-      const resolved = this.resolveTelegramNotice(sessionId);
-      if (!resolved) return;
-      const { target, source } = resolved;
-      if (target.chatId >= 0 || target.messageThreadId === undefined) return;
-      const name = telegramTopicName(view);
-      if (target.topicName === name) return;
-      // Recorded only when Telegram accepted it, so a failed rename retries.
-      if (await editTelegramTopic(source, target.chatId, target.messageThreadId, name)) {
-        this.patchTelegramReplyTarget(sessionId, { topicName: name });
-      }
+      if (
+        !this.telegramTopicCreatesInFlight.has(sessionId) &&
+        !this.resolveTelegramNotice(sessionId)
+      )
+        return;
+      // Join any in-flight topic creation before checking the published target.
+      await this.withWorkspaceLifecycleLocks(sessionId, async () => {
+        const session = readSession(this.config.dataDir, sessionId);
+        const resolved = this.resolveTelegramNotice(sessionId);
+        if (!session || !resolved) return;
+        const { target, source } = resolved;
+        if (target.chatId >= 0 || target.messageThreadId === undefined) return;
+        const workspace = resolveWorkspaceState(this.config.dataDir, session);
+        const title = sessionTitle(workspace);
+        const name = telegramTopicName(session, title);
+        if (
+          target.pendingTopicName === undefined &&
+          (workspace.telegramTopicTitle !== (title ?? null) || target.topicName === name)
+        )
+          return;
+        this.patchTelegramReplyTarget(sessionId, { pendingTopicName: name });
+        if (!(await editTelegramTopic(source, target.chatId, target.messageThreadId, name))) return;
+        if (
+          this.telegramAssignmentMatches(sessionId, target) &&
+          readTelegramReplyTarget(this.config.dataDir, sessionId)?.pendingTopicName === name
+        )
+          this.patchTelegramReplyTarget(sessionId, { topicName: name, pendingTopicName: null });
+      });
     } catch (error) {
       this.logTelegramNoticeFailure(sessionId, "topic rename", error);
     }
@@ -13268,13 +13264,16 @@ export class SessionService {
   ): TelegramReplyTarget | null {
     const current = readTelegramReplyTarget(this.config.dataDir, sessionId);
     if (!current) return null;
-    const { updatedAt: _updatedAt, statusMessageId, ...rest } = current;
+    const { updatedAt: _updatedAt, statusMessageId, pendingTopicName, ...rest } = current;
     const keptStatus =
       statusMessageId !== changes.sentStatusMessageId ? statusMessageId : undefined;
+    const pendingName =
+      changes.pendingTopicName === undefined ? pendingTopicName : changes.pendingTopicName;
     const merged = {
       ...rest,
       ...(keptStatus !== undefined ? { statusMessageId: keptStatus } : {}),
       ...(changes.topicName !== undefined ? { topicName: changes.topicName } : {}),
+      ...(typeof pendingName === "string" ? { pendingTopicName: pendingName } : {}),
       ...(changes.lastReplyAt !== undefined ? { lastReplyAt: changes.lastReplyAt } : {}),
       ...(changes.lastPostedQuestion !== undefined
         ? { lastPostedQuestion: changes.lastPostedQuestion }
@@ -13358,28 +13357,22 @@ export class SessionService {
       });
   }
 
-  private async maybeNudgeForgottenReply(
-    view: Pick<SessionView, "id" | "agent" | "state" | "slots">,
-  ): Promise<void> {
+  private async settleTelegramTyping(sessionId: string): Promise<void> {
     try {
-      // The user's message has not reached the agent yet: "waiting" would be a
-      // lie. No stamp either, so the first edge after delivery still nudges.
-      if (hasPendingTelegramSend(this.config.dataDir, view.id, { unclaimedOnly: true })) return;
-      // Status shows in the topic title only; the stamp ends the typing indicator.
-      const unanswered = await this.withWorkspaceLifecycleLocks(view.id, async () => {
-        const target = this.resolveTelegramNotice(view.id)?.target;
+      // Let typing continue once a queued inbound message reaches the agent.
+      if (hasPendingTelegramSend(this.config.dataDir, sessionId, { unclaimedOnly: true })) return;
+      await this.withWorkspaceLifecycleLocks(sessionId, async () => {
+        const target = this.resolveTelegramNotice(sessionId)?.target;
         if (
           !target ||
           (target.lastReplyAt !== undefined &&
             (target.lastInboundAt === undefined || target.lastReplyAt >= target.lastInboundAt))
         )
-          return false;
-        this.patchTelegramReplyTarget(view.id, { lastReplyAt: nowIso() });
-        return true;
+          return;
+        this.patchTelegramReplyTarget(sessionId, { lastReplyAt: nowIso() });
       });
-      if (unanswered) await this.syncTelegramTopicName(view.id, view);
     } catch (error) {
-      this.logTelegramNoticeFailure(view.id, "forgotten-reply nudge", error);
+      this.logTelegramNoticeFailure(sessionId, "typing settlement", error);
     }
   }
 
@@ -23108,12 +23101,10 @@ export class SessionService {
       throw new InvalidSourceReplyInputError(
         `Telegram binding unavailable: ${this.telegramReplyTargetRejection(session, stored)}`,
       );
-    const name = telegramTopicName({
-      id: session.id,
-      agent: session.agent,
-      state: session.status === "errored" ? "error" : "working",
-      ...(session.slots ? { slots: session.slots } : {}),
-    });
+    const name = telegramTopicName(
+      session,
+      sessionTitle(resolveWorkspaceState(this.config.dataDir, session)),
+    );
     const chatId = source.chatId;
     const creationSource = { token: source.token };
     const allocation: TelegramTopicAllocation = {
@@ -23128,6 +23119,7 @@ export class SessionService {
     if (allocation.handoffSourceId)
       writeTelegramHandoffAllocation(this.config.dataDir, allocation.handoffSourceId, allocation);
     let topicId: number;
+    this.telegramTopicCreatesInFlight.add(sessionId);
     try {
       topicId = await createTelegramTopic(creationSource, chatId, name);
     } catch (error) {
@@ -23141,6 +23133,8 @@ export class SessionService {
       throw new InvalidSourceReplyInputError(
         "Telegram allocation outcome unknown; reconcile retained attempt before retry",
       );
+    } finally {
+      this.telegramTopicCreatesInFlight.delete(sessionId);
     }
     const allocated: TelegramTopicAllocation = {
       ...allocation,
@@ -23246,7 +23240,7 @@ export class SessionService {
     ).get(telegramBindingKey(target.chatId, target.messageThreadId));
     if (binding?.sessionId !== session.id)
       throw new InvalidSourceReplyInputError("Telegram topic ownership changed");
-    writeTelegramReplyTarget(this.config.dataDir, target);
+    if (!publishedMatches) writeTelegramReplyTarget(this.config.dataDir, target);
     retireTelegramLegacyState(
       this.config.dataDir,
       target.projectId,
@@ -23467,8 +23461,6 @@ export class SessionService {
       return this.recordTelegramSend(sessionId, target, result, { lastReplyAt: nowIso() });
     });
     const replyTarget = settledTarget ?? target;
-    // Covers a freshly created forum topic too: its key cannot already be taken.
-    if (settledTarget) await this.syncTelegramTopicName(sessionId, view);
     this.logEvent("source.reply.sent", {
       level: "info",
       sessionId,
@@ -28296,10 +28288,16 @@ export class SessionService {
           result: { titleResult: "unchanged" },
         };
     const slots = applied.slots;
+    const titleEdited =
+      applied.result.titleResult === "updated" || applied.result.titleResult === "cleared";
+    const title = sessionTitle(applied);
+    const telegramTopicTitle =
+      titleEdited && sessionTitle(current) !== title ? (title ?? null) : current.telegramTopicTitle;
     const nextPr = nativePr ? nativePr : unlinksPr && !hasGenericPrSlot ? undefined : current.pr;
     const nextState: WorkspaceState = {
       ...(current.prAlertOwner ? { prAlertOwner: current.prAlertOwner } : {}),
       ...(slots ? { slots } : {}),
+      ...(telegramTopicTitle !== undefined ? { telegramTopicTitle } : {}),
       ...(nextPr ? { pr: nextPr } : {}),
     };
     const owner = this.writeWorkspaceStateWithLegacyMirror(session, nextState);
@@ -28335,15 +28333,9 @@ export class SessionService {
         ? owner
         : (readSession(this.config.dataDir, sessionId) ?? currentSession);
     const callerView = await this.enrich(callerRecord);
-    // The title is workspace-shared: every member's topic carries it.
-    for (const member of this.listDeskSessions(session)) {
-      if (member.id === sessionId) {
-        await this.syncTelegramTopicName(sessionId, callerView);
-        continue;
-      }
-      const topic = this.resolveTelegramNotice(member.id)?.target;
-      if (topic && topic.chatId < 0 && topic.messageThreadId !== undefined) {
-        await this.syncTelegramTopicName(member.id, await this.enrich(member));
+    if (titleEdited) {
+      for (const member of this.listDeskSessions(session)) {
+        await this.syncTelegramTopicName(member.id);
       }
     }
     return { ...callerView, slotUpdate: applied.result };
@@ -33593,11 +33585,8 @@ export class SessionService {
                 const workspaceState = resolveWorkspaceState(this.config.dataDir, successor);
                 const slots = applySlotsUpdate(workspaceState.slots, { tags: prepared.carryTags });
                 this.writeWorkspaceStateWithLegacyMirror(successor, {
-                  ...(workspaceState.prAlertOwner
-                    ? { prAlertOwner: workspaceState.prAlertOwner }
-                    : {}),
+                  ...workspaceState,
                   ...(slots ? { slots } : {}),
-                  ...(workspaceState.pr ? { pr: workspaceState.pr } : {}),
                 });
               }
               const successorAfterTags = readSession(this.config.dataDir, spawned.id);

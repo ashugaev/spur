@@ -909,7 +909,7 @@ describe("sidecar stopCommand", () => {
       );
       const spied = [
         "notifyAttention",
-        "maybeNudgeForgottenReply",
+        "settleTelegramTyping",
         "scheduleTodoNudge",
         "checkPrForSession",
       ].map((name) => vi.spyOn(internals as unknown as Record<string, () => unknown>, name));
