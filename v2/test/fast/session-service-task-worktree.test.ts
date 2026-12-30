@@ -216,6 +216,33 @@ describe("explicit task spawn owns one worktree", () => {
     service.dispose();
   });
 
+  it.each(["complete", "kill"] as const)(
+    "keeps the worktree when a session joins it while %s waits to remove it",
+    async (action) => {
+      const { sessions, service, setTaskStatus, spawn } = await setup();
+      await spawn();
+      const path = sessions.get("api-1")?.worktreePath ?? "";
+      setTaskStatus("done");
+      let guardRefused = false;
+      removeWorktreeMock.mockImplementation(async (_repo: string, _path: string, guard) => {
+        sessions.set("api-9", runningSession({ id: "api-9", worktreePath: path, worktree: true }));
+        try {
+          await guard?.();
+        } catch (error) {
+          guardRefused = true;
+          throw error;
+        }
+      });
+      tmuxSessionExistsMock.mockResolvedValue(false);
+      if (action === "complete") await service.complete("api-1");
+      else await service.kill("api-1");
+      expect(guardRefused).toBe(true);
+      expect(removeWorktreeMock).toHaveBeenCalledTimes(1);
+      expect(sessions.get("api-1")?.status).toBe(action === "complete" ? "completed" : "killed");
+      service.dispose();
+    },
+  );
+
   it("removes the worktree on completion once the task is final", async () => {
     const { sessions, service, setTaskStatus, spawn } = await setup();
     await spawn();
@@ -553,6 +580,29 @@ describe("symlinked worktreeDir", () => {
       runningSession({ id: "api-9", worktreePath: realPath("api-1"), worktree: true }),
     );
     await expect(spawn()).rejects.toEqual(busyError("api-9"));
+    service.dispose();
+  });
+
+  it("takes the renamed branch from a joiner recorded under the real path", async () => {
+    const { sessions, service, spawn, realPath } = await symlinked();
+    await spawn();
+    const archived = sessions.get("api-1") as SessionRecord;
+    sessions.delete("api-1");
+    readArchivedSessionMock.mockImplementation((_dir: string, id: string) =>
+      id === "api-1" ? archived : null,
+    );
+    sessions.set(
+      "api-9",
+      runningSession({
+        id: "api-9",
+        worktreePath: realPath("api-1"),
+        worktree: true,
+        restrictWrites: true,
+        branch: "feature/renamed",
+      }),
+    );
+    const next = await spawn({ restrictWrites: true });
+    expect(sessions.get(next.id)?.branch).toBe("feature/renamed");
     service.dispose();
   });
 

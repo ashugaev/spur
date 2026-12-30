@@ -20069,12 +20069,14 @@ export class SessionService {
   private readTaskHome(homeId: string): SessionRecord | null {
     const home = readTaskHomeRecord(this.config.dataDir, homeId);
     if (!home?.archived) return home?.record ?? null;
-    const path = home.record.worktreePath.trim();
+    // Canonical: a handoff successor stores the realpath of a symlinked checkout.
+    const path = tryRealpath(home.record.worktreePath.trim());
     const peer = listSessions(this.config.dataDir).find(
       (candidate) =>
         candidate.project === home.record.project &&
         candidate.worktree &&
-        candidate.worktreePath.trim() === path,
+        candidate.worktreePath.trim() !== "" &&
+        tryRealpath(candidate.worktreePath.trim()) === path,
     );
     if (!peer) return home.record;
     const current: SessionRecord = { ...home.record, branch: peer.branch };
@@ -20813,6 +20815,32 @@ export class SessionService {
         candidate.worktreePath.trim() !== "" &&
         normalize(candidate.worktreePath.trim()) === target,
     );
+  }
+
+  /**
+   * Removes a terminal session's worktree unless another session joined it after the decision to
+   * remove (the guard runs under the Git lock and before the direct-removal fallback). False when
+   * kept because of a joiner.
+   */
+  private async removeUnjoinedWorktree(
+    record: Pick<SessionRecord, "id" | "project" | "workspaceId" | "deskId" | "worktreePath">,
+    repoPath: string,
+  ): Promise<boolean> {
+    const joined = new Error("worktree joined by another session");
+    try {
+      await removeWorktree(repoPath, record.worktreePath, () => {
+        if (
+          this.hasActiveWorkspaceMembers(record) ||
+          this.hasActiveWorktreePathPeers(record, { canonical: true })
+        ) {
+          throw joined;
+        }
+      });
+      return true;
+    } catch (error) {
+      if (error === joined) return false;
+      throw error;
+    }
   }
 
   private async shouldRemoveWorktreeOnTerminal(session: SessionRecord): Promise<boolean> {
@@ -30776,8 +30804,9 @@ export class SessionService {
     if (targetStatus === "completed") await this.cleanupTerminalTelegram(record);
     if (targetStatus === "completed" && (await this.shouldRemoveWorktreeOnTerminal(record))) {
       const cleanup = await this.resolveCleanupContext(record);
-      await removeWorktree(cleanup.repoPath, record.worktreePath);
-      this.unregisterWorktreeConfig(record.worktreePath);
+      if (await this.removeUnjoinedWorktree(record, cleanup.repoPath)) {
+        this.unregisterWorktreeConfig(record.worktreePath);
+      }
     }
     if (!options?.skipEnrichment) await this.refreshDashboardCacheEntry(record);
     this.logEvent(`session.${eventAction}.completed`, {
@@ -30924,8 +30953,9 @@ export class SessionService {
     await this.cleanupTerminalTelegram(record);
     if (await this.shouldRemoveWorktreeOnTerminal(record)) {
       const cleanup = await this.resolveCleanupContext(record);
+      let joined = false;
       try {
-        await removeWorktree(cleanup.repoPath, record.worktreePath);
+        joined = !(await this.removeUnjoinedWorktree(record, cleanup.repoPath));
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         this.logEvent("session.kill.worktree_remove_failed", {
@@ -30940,8 +30970,8 @@ export class SessionService {
       // terminal state either way, and a warn-only removal failure still
       // means Spur no longer manages this worktree going forward — a
       // migration-leftover config entry pointing at it should not survive
-      // the session that owned it.
-      this.unregisterWorktreeConfig(record.worktreePath);
+      // the session that owned it. A worktree a session joined meanwhile stays registered.
+      if (!joined) this.unregisterWorktreeConfig(record.worktreePath);
     }
     await this.refreshDashboardCacheEntry(record);
     this.logEvent("session.kill.completed", {
