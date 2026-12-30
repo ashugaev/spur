@@ -8,10 +8,12 @@ const getJsonMock = vi.fn();
 const postJsonMock = vi.fn();
 const putJsonMock = vi.fn();
 const patchJsonMock = vi.fn();
+const deleteJsonMock = vi.fn();
 const writeStdoutMock = vi.fn();
 
 vi.mock("../../src/client.js", () => ({
   connectProjectConfig: vi.fn(),
+  deleteJson: deleteJsonMock,
   disconnectProjectConfig: vi.fn(),
   getJson: getJsonMock,
   listProjects: vi.fn(),
@@ -70,7 +72,14 @@ describe("task CLI", { timeout: 30_000 }, () => {
   const savedProject = process.env["SPUR_PROJECT"];
   beforeEach(() => {
     vi.resetModules();
-    for (const mock of [getJsonMock, postJsonMock, patchJsonMock, putJsonMock, writeStdoutMock])
+    for (const mock of [
+      getJsonMock,
+      postJsonMock,
+      patchJsonMock,
+      putJsonMock,
+      deleteJsonMock,
+      writeStdoutMock,
+    ])
       mock.mockReset();
     delete process.env["SPUR_PROJECT"];
   });
@@ -400,5 +409,188 @@ describe("task CLI", { timeout: 30_000 }, () => {
     ).rejects.toThrow();
     expect(postJsonMock).not.toHaveBeenCalled();
     expect(getJsonMock).not.toHaveBeenCalled();
+  });
+
+  const agent = (overrides: Record<string, unknown> = {}) => ({
+    project: "api",
+    id: "dev",
+    revision: 2,
+    name: "Dev",
+    runtime: "claude",
+    prompt: "Work",
+    readOnly: false,
+    maxCopies: 1,
+    onDone: [],
+    ...overrides,
+  });
+
+  it("agents set sends the whole definition at the fetched revision, 0 when absent", async () => {
+    getJsonMock.mockResolvedValueOnce({ project: "api", agents: [] });
+    putJsonMock.mockResolvedValue({ agent: agent({ revision: 1 }) });
+    await run([
+      "task",
+      "agents",
+      "set",
+      "dev",
+      "--project",
+      "api",
+      "--runtime",
+      "codex",
+      "--prompt",
+      "Do {{taskId}}",
+      "--model",
+      "gpt-x",
+      "--mode",
+      "manager",
+      "--read-only",
+      "--max-copies",
+      "3",
+      "--on-done",
+      "in_progress=review",
+      "--on-done",
+      "review=done",
+    ]);
+    expect(getJsonMock).toHaveBeenCalledWith(ENTRY, "/tasks/api/agents", CONFIG);
+    expect(putJsonMock).toHaveBeenCalledWith(
+      ENTRY,
+      "/tasks/api/agents/dev",
+      {
+        expectedRevision: 0,
+        name: "dev",
+        runtime: "codex",
+        model: "gpt-x",
+        mode: "manager",
+        prompt: "Do {{taskId}}",
+        readOnly: true,
+        maxCopies: 3,
+        onDone: [
+          { from: "in_progress", to: "review" },
+          { from: "review", to: "done" },
+        ],
+      },
+      CONFIG,
+    );
+    expect(output()).toContain("api/dev rev 1");
+
+    getJsonMock.mockResolvedValueOnce({ project: "api", agents: [agent()] });
+    const file = join(await createTempDir("spur-cli-agent-"), "prompt.md");
+    await writeFile(file, "From file\n");
+    await run([
+      "task",
+      "agents",
+      "set",
+      "dev",
+      "--project",
+      "api",
+      "--runtime",
+      "claude",
+      "--prompt-file",
+      file,
+      "--name",
+      "Developer",
+    ]);
+    expect(putJsonMock).toHaveBeenLastCalledWith(
+      ENTRY,
+      "/tasks/api/agents/dev",
+      {
+        expectedRevision: 2,
+        name: "Developer",
+        runtime: "claude",
+        prompt: "From file\n",
+        readOnly: false,
+        onDone: [],
+      },
+      CONFIG,
+    );
+    await run([
+      "task",
+      "agents",
+      "set",
+      "dev",
+      "--project",
+      "api",
+      "--runtime",
+      "claude",
+      "--prompt",
+      "p",
+      "--revision",
+      "7",
+    ]);
+    expect(getJsonMock).toHaveBeenCalledTimes(2);
+    expect(putJsonMock.mock.lastCall?.[2]).toMatchObject({ expectedRevision: 7 });
+  });
+
+  it("agents set rejects prompt flag misuse and malformed rules before any request", async () => {
+    const base = ["task", "agents", "set", "dev", "--project", "api", "--runtime", "claude"];
+    await expect(run(base)).rejects.toThrow("Pass exactly one of --prompt or --prompt-file");
+    await expect(run([...base, "--prompt", "a", "--prompt-file", "-"])).rejects.toThrow(
+      "Pass exactly one of --prompt or --prompt-file",
+    );
+    await expect(run([...base, "--prompt", "a", "--on-done", "review"])).rejects.toThrow(
+      "--on-done must be <from>=<to>",
+    );
+    await expect(run([...base, "--prompt", "a", "--on-done", "=done"])).rejects.toThrow(
+      "--on-done must be <from>=<to>",
+    );
+    await expect(run([...base, "--prompt", "a", "--max-copies", "two"])).rejects.toThrow(
+      "--max-copies",
+    );
+    expect(getJsonMock).not.toHaveBeenCalled();
+    expect(putJsonMock).not.toHaveBeenCalled();
+  });
+
+  it("agents list, show and delete read the documented routes", async () => {
+    getJsonMock.mockResolvedValueOnce({
+      project: "api",
+      agents: [agent({ readOnly: true }), agent({ id: "qa", runtime: "codex", name: "QA" })],
+    });
+    await run(["task", "agents", "list", "--project", "api"]);
+    expect(output()).toBe("dev  claude  copies 1  read-only  Dev\nqa  codex  copies 1  QA");
+    writeStdoutMock.mockReset();
+    getJsonMock.mockResolvedValueOnce({
+      agent: agent({ model: "m", onDone: [{ from: "in_progress", to: "review" }] }),
+    });
+    await run(["task", "agents", "show", "dev", "--project", "api"]);
+    expect(getJsonMock).toHaveBeenLastCalledWith(ENTRY, "/tasks/api/agents/dev", CONFIG);
+    expect(output()).toContain("on done in_progress -> review");
+    getJsonMock.mockResolvedValueOnce({ agent: agent() });
+    deleteJsonMock.mockResolvedValue({ project: "api", id: "dev", deleted: true });
+    await run(["task", "agents", "delete", "dev", "--project", "api"]);
+    expect(deleteJsonMock).toHaveBeenCalledWith(
+      ENTRY,
+      "/tasks/api/agents/dev?expectedRevision=2",
+      CONFIG,
+    );
+    expect(output()).toContain("api/dev deleted");
+  });
+
+  it("task run posts the agent and idempotency key and prints the run and session", async () => {
+    postJsonMock.mockResolvedValue({
+      run: { project: "api", taskId: "7", runId: "r-1" },
+      session: { id: "api-s1" },
+    });
+    await run(["task", "run", "7", "--project", "api", "--agent", "dev"]);
+    expect(postJsonMock).toHaveBeenCalledWith(ENTRY, "/tasks/api/7/runs", { agent: "dev" }, CONFIG);
+    expect(output()).toBe("api/7 run r-1 session api-s1");
+    await run([
+      "task",
+      "run",
+      "7",
+      "--project",
+      "api",
+      "--agent",
+      "dev",
+      "--idempotency-key",
+      "k1",
+    ]);
+    expect(postJsonMock).toHaveBeenLastCalledWith(
+      ENTRY,
+      "/tasks/api/7/runs",
+      { agent: "dev", idempotencyKey: "k1" },
+      CONFIG,
+    );
+    await expect(run(["task", "run", "x7", "--project", "api", "--agent", "dev"])).rejects.toThrow(
+      "Invalid task id",
+    );
   });
 });

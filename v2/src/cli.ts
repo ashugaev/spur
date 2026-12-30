@@ -43,7 +43,8 @@ import { registerReviewApp } from "./review-app.js";
 import type { TaskKnowledge } from "./task-data.js";
 import { TASK_ID_PATTERN } from "./task-id.js";
 import { parseTaskStatusRequest } from "./task-status.js";
-import type { TaskJournalEntry, TaskLink, TaskStatusDef } from "./task-store.js";
+import type { AgentDefinitionView, TaskRunResult } from "./task-agents.js";
+import type { OnDoneRule, TaskJournalEntry, TaskLink, TaskStatusDef } from "./task-store.js";
 import type { StatusSetView, TaskView } from "./tasks.js";
 import { currentQuestion, type RequestQuestion } from "./session-request.js";
 import { parseSourceInfoDiagnostics } from "./source-info-diagnostics.js";
@@ -1961,6 +1962,15 @@ function parseStatusFlag(value: string, position: number): TaskStatusDef {
   const color = rest.match(/,(#[0-9a-fA-F]{6})$/)?.[1];
   const name = color ? rest.slice(0, -(color.length + 1)) : rest;
   return { id, name, ...(color ? { color } : {}), order: position + 1 };
+}
+
+/** `<from>=<to>` ON DONE rule. */
+function parseOnDoneFlag(value: string): OnDoneRule {
+  const index = value.indexOf("=");
+  const from = value.slice(0, index);
+  const to = value.slice(index + 1);
+  if (index < 1 || !to) throw new Error(`--on-done must be <from>=<to>, got "${value}"`);
+  return { from, to };
 }
 
 function parseSlotLink(value: string): SessionLink {
@@ -5107,6 +5117,208 @@ export function createProgram(cliEntrypoint: string): Command {
             configPath,
           ),
         renderStatusSet,
+      );
+    });
+
+  const agentsPath = (project: string, agentId?: string): string =>
+    `/tasks/${encodeURIComponent(project)}/agents${
+      agentId === undefined ? "" : `/${encodeURIComponent(agentId)}`
+    }`;
+  const renderAgent = (agent: AgentDefinitionView): string =>
+    [
+      `${agent.project}/${agent.id} rev ${agent.revision} ${agent.name}`,
+      `runtime ${agent.runtime}${agent.model ? ` model ${agent.model}` : ""}${
+        agent.mode ? ` mode ${agent.mode}` : ""
+      }`,
+      `copies ${agent.maxCopies}${agent.readOnly ? " read-only" : ""}`,
+      ...agent.onDone.map((rule) => `on done ${rule.from} -> ${rule.to}`),
+      "",
+      agent.prompt,
+    ].join("\n");
+  const taskAgentsCommand = taskCommand
+    .command("agents")
+    .description("Manage a project's agent definitions for task runs.");
+  taskAgentsCommand
+    .command("list")
+    .option(projectOption, projectDescription)
+    .option("--json", "Print raw JSON")
+    .description("List agent definitions by id.")
+    .action(async (options, command) => {
+      const configPath = taskConfigPath(command);
+      const project = taskProject(options);
+      await runTask(
+        options,
+        "loading agents",
+        () =>
+          getJson<{ project: string; agents: AgentDefinitionView[] }>(
+            cliEntrypoint,
+            agentsPath(project),
+            configPath,
+          ),
+        ({ agents }) =>
+          agents
+            .map(
+              (agent) =>
+                `${agent.id}  ${agent.runtime}  copies ${agent.maxCopies}${agent.readOnly ? "  read-only" : ""}  ${agent.name}`,
+            )
+            .join("\n") || "No agents.",
+      );
+    });
+  taskAgentsCommand
+    .command("show")
+    .argument("<agentId>", "Agent definition id")
+    .option(projectOption, projectDescription)
+    .option("--json", "Print raw JSON")
+    .description("Show one agent definition.")
+    .action(async (agentId: string, options, command) => {
+      const configPath = taskConfigPath(command);
+      const project = taskProject(options);
+      await runTask(
+        options,
+        "loading agent",
+        () =>
+          getJson<{ agent: AgentDefinitionView }>(
+            cliEntrypoint,
+            agentsPath(project, agentId),
+            configPath,
+          ),
+        ({ agent }) => renderAgent(agent),
+      );
+    });
+  const currentAgentRevision = async (
+    project: string,
+    agentId: string,
+    configPath: string,
+  ): Promise<number> =>
+    (
+      await getJson<{ agents: AgentDefinitionView[] }>(
+        cliEntrypoint,
+        agentsPath(project),
+        configPath,
+      )
+    ).agents.find((agent) => agent.id === agentId)?.revision ?? 0;
+  taskAgentsCommand
+    .command("set")
+    .argument("<agentId>", "Agent definition id, ^[a-zA-Z0-9_-]{1,64}$")
+    .addOption(
+      new Option("--runtime <runtime>", "Session agent runtime")
+        .choices(["claude", "codex", "cursor", "opencode"])
+        .makeOptionMandatory(),
+    )
+    .option("--prompt <text>", "Session prompt; placeholders in docs/commands.md")
+    .option("--prompt-file <path|->", "Prompt file or - for stdin")
+    .option("--name <text>", "Display name; default the agent id")
+    .option("--model <id>", "Model id")
+    .option("--mode <name>", "Session mode")
+    .option("--read-only", "Spawn sessions with write restriction")
+    .option("--max-copies <n>", "Live copies across the project, 1..50; default 1")
+    .option("--on-done <from=to>", "ON DONE rule; repeatable", collectOptionValue)
+    .option(projectOption, projectDescription)
+    .option("--revision <n>", "Expected revision; default the current revision (0 when absent)")
+    .option("--json", "Print raw JSON")
+    .description("Create or replace an agent definition; replaces every field.")
+    .action(async (agentId: string, options, command) => {
+      const configPath = taskConfigPath(command);
+      const project = taskProject(options);
+      const promptFile = options.promptFile as string | undefined;
+      if ((options.prompt === undefined) === (promptFile === undefined)) {
+        throw new Error("Pass exactly one of --prompt or --prompt-file");
+      }
+      const prompt =
+        promptFile === undefined
+          ? (options.prompt as string)
+          : readFileSync(promptFile === "-" ? 0 : promptFile, "utf8");
+      const maxCopies = options.maxCopies as string | undefined;
+      if (maxCopies !== undefined && !/^\d+$/.test(maxCopies)) {
+        throw new Error("--max-copies must be a positive integer");
+      }
+      const revision = parseTaskRevision(options.revision as string | undefined);
+      const definition = {
+        name: (options.name as string | undefined) ?? agentId,
+        runtime: options.runtime as string,
+        ...(options.model !== undefined ? { model: options.model as string } : {}),
+        ...(options.mode !== undefined ? { mode: options.mode as string } : {}),
+        prompt,
+        readOnly: options.readOnly === true,
+        ...(maxCopies !== undefined ? { maxCopies: Number(maxCopies) } : {}),
+        onDone: ((options.onDone as string[] | undefined) ?? []).map(parseOnDoneFlag),
+      };
+      await runTask(
+        options,
+        "saving agent",
+        async () =>
+          putJson<{ agent: AgentDefinitionView }>(
+            cliEntrypoint,
+            agentsPath(project, agentId),
+            {
+              expectedRevision:
+                revision ?? (await currentAgentRevision(project, agentId, configPath)),
+              ...definition,
+            },
+            configPath,
+          ),
+        ({ agent }) => `${agent.project}/${agent.id} rev ${agent.revision}`,
+      );
+    });
+  taskAgentsCommand
+    .command("delete")
+    .argument("<agentId>", "Agent definition id")
+    .option(projectOption, projectDescription)
+    .option("--revision <n>", revisionDescription)
+    .option("--json", "Print raw JSON")
+    .description("Delete an agent definition; started runs keep their snapshot.")
+    .action(async (agentId: string, options, command) => {
+      const configPath = taskConfigPath(command);
+      const project = taskProject(options);
+      const revision = parseTaskRevision(options.revision as string | undefined);
+      await runTask(
+        options,
+        "deleting agent",
+        async () => {
+          const expectedRevision =
+            revision ??
+            (
+              await getJson<{ agent: AgentDefinitionView }>(
+                cliEntrypoint,
+                agentsPath(project, agentId),
+                configPath,
+              )
+            ).agent.revision;
+          return deleteJson<{ project: string; id: string; deleted: true }>(
+            cliEntrypoint,
+            `${agentsPath(project, agentId)}?expectedRevision=${expectedRevision}`,
+            configPath,
+          );
+        },
+        (result) => `${result.project}/${result.id} deleted`,
+      );
+    });
+  taskCommand
+    .command("run")
+    .argument("<taskId>", "Task id")
+    .requiredOption("--agent <id>", "Agent definition id")
+    .option("--idempotency-key <key>", "Replay key: a repeat returns the same run and session")
+    .option(projectOption, projectDescription)
+    .option("--json", "Print raw JSON")
+    .description("Start a background session for the task from an agent definition.")
+    .action(async (taskId: string, options, command) => {
+      const configPath = taskConfigPath(command);
+      const project = taskProject(options);
+      const key = options.idempotencyKey as string | undefined;
+      await runTask(
+        options,
+        "starting task run",
+        () =>
+          postJson<TaskRunResult>(
+            cliEntrypoint,
+            taskPath(project, taskId, "/runs"),
+            {
+              agent: options.agent as string,
+              ...(key !== undefined ? { idempotencyKey: key } : {}),
+            },
+            configPath,
+          ),
+        ({ run, session }) => `${run.project}/${run.taskId} run ${run.runId} session ${session.id}`,
       );
     });
 
