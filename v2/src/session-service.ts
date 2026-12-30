@@ -7381,9 +7381,6 @@ export class SessionService {
       const binding = parseSessionPrBinding(target.url);
       if (!binding)
         throw new InvalidTodoRequestError(`Not a GitHub pull request URL: ${target.url}`);
-      // A merge is final: refuse from the cache, whatever the holder or GitHub can answer now.
-      if (this.todoWaitPrMerged(target.url))
-        throw new InvalidTodoRequestError(`PR ${target.url} is already merged`);
       if (!holder.worktreePath || !workspaceExists(holder.worktreePath)) continue;
       const cwd = holder.worktreePath;
       let state: TodoWaitPrRead = null;
@@ -7403,6 +7400,14 @@ export class SessionService {
 
   private todoWaitPrMerged(url: string): boolean {
     return this.todoWaitPrChecks.get(url)?.outcome === "merged";
+  }
+
+  // A merge is final. Run under the holder's lock right before the hold is written: it holds
+  // whatever the holder's worktree or the GitHub poll budget allowed the earlier reads to do.
+  private assertTodoWaitNotMerged(waitFor: readonly TodoWaitTarget[]): void {
+    for (const target of waitFor)
+      if (target.kind === "pr" && this.todoWaitPrMerged(target.url))
+        throw new InvalidTodoRequestError(`PR ${target.url} is already merged`);
   }
 
   // The one PR read. Success and failure both write the cache inside the admission callback, so
@@ -28670,6 +28675,8 @@ export class SessionService {
           "Session handoff is already in progress",
         );
       }
+      if (request.action === "hold" && request.waitFor)
+        this.assertTodoWaitNotMerged(request.waitFor);
       const projection = applyTodoMutation(this.config.dataDir, session, request, actor);
       if (request.action !== "add" && request.action !== "resume")
         return { projection, wake: false };

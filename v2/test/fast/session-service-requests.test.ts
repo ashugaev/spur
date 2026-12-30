@@ -1720,6 +1720,35 @@ describe("SessionService requests", () => {
       expect(waitEvents("wait_wake_sent")).toHaveLength(1);
     });
 
+    it("refuses a hold on a cached merge even when the poll budget skips the read", async () => {
+      ghMock.mockResolvedValue(prView("OPEN"));
+      const sessions = createSessionStore(runningSession(), runningSession({ id: "api-2" }));
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      await holdFor(service, prWait);
+      ghMock.mockResolvedValue(prView("MERGED"));
+      await sweep(service, 6 * 60_000);
+      expect(queued(sessions, "api-1")).toHaveLength(1);
+      ghMock.mockClear();
+      const gh = await import("../../src/gh.js");
+      gh.noteGitHubRateLimitHit();
+      try {
+        // Cooldown: the admission callback never runs, so only the locked recheck can refuse.
+        await expect(holdFor(service, prWait, "api-2")).rejects.toMatchObject({
+          code: "invalid_todo_request",
+          message: expect.stringContaining("already merged"),
+        });
+        expect(ghMock).not.toHaveBeenCalled();
+        await sweep(service);
+        expect(queued(sessions, "api-2")).toHaveLength(0);
+        expect(waitEvents("wait_wake_sent")).toHaveLength(1);
+      } finally {
+        // The budget ledger is process-global: let the cooldown expire and clear it.
+        vi.setSystemTime(new Date(Date.now() + 48 * 3_600_000));
+        gh.pollBudgetState();
+      }
+    });
+
     it("a failed read keeps the cached outcome and close observation", async () => {
       ghMock.mockResolvedValue(prView("OPEN"));
       createSessionStore(runningSession(), runningSession({ id: "api-2" }));
