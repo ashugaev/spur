@@ -120,6 +120,29 @@ export type TodoHoldWakePlan =
     }
   | { kind: "reminder"; item: HeldExternalItem; count: number };
 
+/** The wake state of this hold event, when an earlier attempt or delivery recorded one. */
+function holdWake(
+  item: HeldExternalItem,
+  entry: TodoHoldWakeState | undefined,
+): TodoHoldWakeState["wake"] {
+  return entry?.wake?.holdEventId === item.holdEventId ? entry.wake : undefined;
+}
+
+/**
+ * True when a wait hold may check its target now: not delivered, under the attempt cap, and past
+ * the retry spacing of the last failed attempt. Free-text holds never are.
+ */
+export function todoWaitCheckDue(
+  item: HeldExternalItem,
+  entry: TodoHoldWakeState | undefined,
+  nowMs: number,
+): boolean {
+  if (!item.waitFor) return false;
+  const wake = holdWake(item, entry);
+  if (wake?.delivered || (wake?.attempts ?? 0) >= AUTOMATIC_REMINDER_MAX_ATTEMPTS) return false;
+  return !wake || wake.attempts === 0 || nowMs >= Date.parse(wake.at) + TODO_WAIT_RETRY_MS;
+}
+
 /**
  * What one held item needs now, or null. A wait hold wakes once per hold event after its target
  * resolved; failed sends retry up to the shared cap, spaced by TODO_WAIT_RETRY_MS. A free-text
@@ -132,11 +155,8 @@ export function planTodoHoldWake(
   nowMs: number,
 ): TodoHoldWakePlan | null {
   if (item.waitFor) {
-    if (!resolution) return null;
-    const wake = entry?.wake?.holdEventId === item.holdEventId ? entry.wake : undefined;
-    if (wake?.delivered || (wake?.attempts ?? 0) >= AUTOMATIC_REMINDER_MAX_ATTEMPTS) return null;
-    if (wake && wake.attempts > 0 && nowMs < Date.parse(wake.at) + TODO_WAIT_RETRY_MS) return null;
-    return { kind: "wake", item, resolution, attempts: wake?.attempts ?? 0 };
+    if (!resolution || !todoWaitCheckDue(item, entry, nowMs)) return null;
+    return { kind: "wake", item, resolution, attempts: holdWake(item, entry)?.attempts ?? 0 };
   }
   const count = entry?.reminders?.count ?? 0;
   if (count >= AUTOMATIC_REMINDER_MAX_ATTEMPTS) return null;
@@ -146,6 +166,33 @@ export function planTodoHoldWake(
   );
   if (nowMs < sinceMs + TODO_HOLD_REMINDER_INTERVAL_MS) return null;
   return { kind: "reminder", item, count };
+}
+
+/**
+ * The entries after `plan` took effect: a delivered wake, a failed attempt (counted before the
+ * send), or one more reminder. Reminder count and wake state of one item are independent.
+ */
+export function withTodoHoldWake(
+  entries: readonly TodoHoldWakeState[],
+  plan: TodoHoldWakePlan,
+  atIso: string,
+  effect: "delivered" | "attempt",
+): TodoHoldWakeState[] {
+  const known = entries.find((entry) => entry.itemId === plan.item.itemId);
+  const next: TodoHoldWakeState =
+    plan.kind === "reminder"
+      ? { ...known, itemId: plan.item.itemId, reminders: { count: plan.count + 1, at: atIso } }
+      : {
+          ...known,
+          itemId: plan.item.itemId,
+          wake: {
+            holdEventId: plan.item.holdEventId,
+            attempts: effect === "delivered" ? plan.attempts : plan.attempts + 1,
+            at: atIso,
+            ...(effect === "delivered" ? { delivered: true as const } : {}),
+          },
+        };
+  return known ? entries.map((entry) => (entry === known ? next : entry)) : [...entries, next];
 }
 
 /** Drops state of items that are completed, cancelled or gone; open and held items keep theirs. */

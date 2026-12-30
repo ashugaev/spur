@@ -367,6 +367,7 @@ const TODO_PROMPT = `Spur ToDo:
 - The ledger starts empty unless a handoff moved items to you (listed under Inherited ToDo). You own every item.
 - One step, one item: add it with \`"$SPUR_TODO_COMMAND" add --text <step> --reason <why>\` before you do the step, then complete or cancel it right after. \`--text\` is the concrete imperative step; \`--reason\` is why it exists, what triggered it, or the acceptance signal.
 - Hold an item with a reason when blocked; name the required human action for a human hold. Resume held work before continuing.
+- Waiting on another PR or session: hold with \`--wait-pr <url>\` or \`--wait-session <id>\`; Spur wakes you once when it merges, closes or ends.
 - Cannot finish, self-destruct, or hand off yourself with an empty ledger; cannot finish or self-destruct with open/held work. Handoff moves open/held items to the successor.
 
 Spur snapshot:

@@ -559,6 +559,7 @@ const readCodexRolloutStateMock: Mock = vi.fn();
 const codexRateLimitPermissionMock: Mock = vi.fn();
 const scanCodexRolloutForMessageMock: Mock = vi.fn();
 const ghMock: Mock = vi.fn();
+const readTaskLedgerSourcesMock: Mock = vi.fn();
 const TEST_ARTIFACTS_ROOT = mkdtempSync(join(tmpdir(), "spur-session-artifacts-test-"));
 const artifactDirForSession = (sessionId: string) => resolve(TEST_ARTIFACTS_ROOT, sessionId);
 let TEST_DATA_DIR = resolve(`/tmp/spur-session-service-test-${process.pid}`);
@@ -1021,8 +1022,10 @@ vi.mock("../../src/session-tasks.js", async (importOriginal) => {
 
 vi.mock("../../src/todo.js", async (importOriginal) => {
   const actual = await importOriginal<typeof todoModule>();
+  readTaskLedgerSourcesMock.mockImplementation(actual.readTaskLedgerSources);
   return {
     ...actual,
+    readTaskLedgerSources: readTaskLedgerSourcesMock,
     ensureTodoLedger: vi.fn(() => ({
       revision: "fixture-resolved",
       status: "resolved",
@@ -2648,6 +2651,7 @@ export {
   codexRateLimitPermissionMock,
   scanCodexRolloutForMessageMock,
   ghMock,
+  readTaskLedgerSourcesMock,
   TEST_ARTIFACTS_ROOT,
   artifactDirForSession,
   TEST_DATA_DIR,

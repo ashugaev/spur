@@ -206,7 +206,12 @@ import {
   DEFAULT_CLAUDE_MODEL,
   claudeCommand,
 } from "./agents/claude.js";
-import { extractGithubErrorText, isGitHubRateLimitError, runGhPollCycle } from "./gh.js";
+import {
+  extractGithubErrorText,
+  isGitHubRateLimitError,
+  runGhPollCycle,
+  withGhPollBudget,
+} from "./gh.js";
 import {
   CODEX_HOME_DIR,
   CODEX_RESUME_KEEP,
@@ -787,6 +792,8 @@ import {
   type TaskTodoSource,
   type TaskTodoView,
   type TodoProjection,
+  type TodoHoldWakeState,
+  type TodoWaitTarget,
   type LatestSnapshotEntry,
   type SessionLink,
   type SessionLinkFilter,
@@ -823,6 +830,7 @@ import {
   type HandoffTodoItem,
   type TodoOwner,
   mutateTodo as applyTodoMutation,
+  InvalidTodoRequestError,
   TodoEmptyLedgerError,
   TodoLedgerCorruptError,
   TodoOpenWorkError,
@@ -830,6 +838,24 @@ import {
   todoLedgerBlock,
   unfinishedTodo,
 } from "./todo.js";
+import {
+  type HeldExternalItem,
+  type SessionWaitLookup,
+  type TodoHoldWakePlan,
+  type TodoWaitResolution,
+  TODO_WAIT_PR_NOT_FOUND_LIMIT,
+  TODO_WAIT_PR_RECHECK_MS,
+  TODO_WAIT_RETRY_MS,
+  TODO_WAIT_SWEEP_INTERVAL_MS,
+  heldExternalItems,
+  planTodoHoldWake,
+  pruneTodoHoldWakes,
+  resolveSessionWait,
+  todoHoldWakeMessage,
+  todoWaitCheckDue,
+  withTodoHoldWake,
+} from "./todo-wait.js";
+import { isGitHubPermanentNotFoundError } from "./event-sources/github.js";
 import { TASK_DATA_VERSION, taskDataOwner, taskMemoryDir } from "./task-data.js";
 import {
   listRouteSnapshots,
@@ -3588,7 +3614,7 @@ function buildInitialMessage(
   if (branchNamingRegex) {
     base = `${base}\n\nBranch naming:\n- Current project requires branch names to match \`${branchNamingRegex}\`.\n- Use \`spur-branch create <name>\` or \`spur-branch rename <name>\`; it rejects invalid names. \`git push\` is blocked when the current branch does not match.`;
   }
-  const todoInstructions = `Spur ToDo:\n- Spur ToDo is authoritative and always on. Provider or local lists may coexist but do not replace it.\n- The ledger starts empty unless a handoff moved items to you (listed under Inherited ToDo). You own every item.\n- One step, one item: add it with \`"$SPUR_TODO_COMMAND" add --text <step> --reason <why>\` before you do the step, then complete or cancel it right after. \`--text\` is the concrete imperative step; \`--reason\` is why it exists, what triggered it, or the acceptance signal.\n- Hold an item with a reason when blocked; name the required human action for a human hold. Resume held work before continuing.\n- Cannot finish, self-destruct, or hand off yourself with an empty ledger; cannot finish or self-destruct with open/held work. Handoff moves open/held items to the successor.`;
+  const todoInstructions = `Spur ToDo:\n- Spur ToDo is authoritative and always on. Provider or local lists may coexist but do not replace it.\n- The ledger starts empty unless a handoff moved items to you (listed under Inherited ToDo). You own every item.\n- One step, one item: add it with \`"$SPUR_TODO_COMMAND" add --text <step> --reason <why>\` before you do the step, then complete or cancel it right after. \`--text\` is the concrete imperative step; \`--reason\` is why it exists, what triggered it, or the acceptance signal.\n- Hold an item with a reason when blocked; name the required human action for a human hold. Resume held work before continuing.\n- Waiting on another PR or session: hold with \`--wait-pr <url>\` or \`--wait-session <id>\`; Spur wakes you once when it merges, closes or ends.\n- Cannot finish, self-destruct, or hand off yourself with an empty ledger; cannot finish or self-destruct with open/held work. Handoff moves open/held items to the successor.`;
   const snapshotInstructions = `Spur snapshot:\n- Keep a backward-looking Markdown snapshot of your work: \`"$SPUR_SNAPSHOT_COMMAND" write --file <path>\` (\`--file -\` reads stdin). Each write stores a full new version.\n- Write one after each finished step and before you stop. Suggested sections: Now, Established, Tried, Next, Questions and risks, References.\n- When the project requires it, finishing or self-destruct needs a \`--final\` snapshot written after your last ToDo change; handoff needs any snapshot written after it.`;
   base = base ? `${base}\n\n${todoInstructions}` : todoInstructions;
   base = `${base}\n\n${snapshotInstructions}`;
@@ -5355,6 +5381,16 @@ export class SessionService {
   private lastCloseoutRetentionSweepAt = Date.now();
   private scheduledWakeTimer: NodeJS.Timeout | null = null;
   private scheduledWakeMonitorRunning = false;
+  private todoWaitTimer: NodeJS.Timeout | null = null;
+  private todoWaitSweepRunning = false;
+  // In-memory only: reset on restart. Hold key = session:item:holdEvent.
+  private readonly todoWaitSkipUntil = new Map<string, number>();
+  private readonly todoWaitLogged = new Set<string>();
+  private readonly todoWaitPrChecks = new Map<
+    string,
+    { atMs: number; outcome: "merged" | "closed" | null; notFound: boolean }
+  >();
+  private readonly todoWaitPrNotFound = new Map<string, number>();
   private readonly scheduledWakeClaims = new Map<string, ScheduledWakeClaim>();
   private readonly scheduledWakeLastFailure = new Map<string, string>();
   private sidecarReaperTimer: NodeJS.Timeout | null = null;
@@ -5790,6 +5826,7 @@ export class SessionService {
     this.backgroundLoopsStarted = true;
     this.startAttentionMonitor();
     this.startScheduledWakeMonitor();
+    this.startTodoWaitMonitor();
     this.startSidecarReaper();
     this.startMemoryShedLoop();
     this.dashboardCacheReady = this.trackBackgroundLoop(this.runDashboardCacheTick());
@@ -5923,6 +5960,10 @@ export class SessionService {
     if (this.scheduledWakeTimer) {
       clearInterval(this.scheduledWakeTimer);
       this.scheduledWakeTimer = null;
+    }
+    if (this.todoWaitTimer) {
+      clearInterval(this.todoWaitTimer);
+      this.todoWaitTimer = null;
     }
     if (this.sidecarReaperTimer) {
       clearInterval(this.sidecarReaperTimer);
@@ -7215,6 +7256,517 @@ export class SessionService {
         message: `Scheduled wake monitor failed: ${message}`,
       });
     }
+  }
+
+  private startTodoWaitMonitor(): void {
+    if (this.todoWaitTimer) return;
+    this.todoWaitTimer = setInterval(() => {
+      void this.runTodoWaitSweep();
+    }, TODO_WAIT_SWEEP_INTERVAL_MS);
+    this.todoWaitTimer.unref();
+  }
+
+  private async runTodoWaitSweep(): Promise<void> {
+    try {
+      await this.processTodoHoldWakes();
+    } catch (error) {
+      this.logTodoWaitFailure("sweep", undefined, error);
+    }
+  }
+
+  // Each failure state logs once per process; an in-memory key resets on restart.
+  private logTodoWaitFailure(
+    kind: "sweep" | "ledger_unreadable",
+    session: SessionRecord | undefined,
+    error: unknown,
+  ): void {
+    if (error instanceof TodoLedgerCorruptError && error.transient) return;
+    const message = error instanceof Error ? error.message : String(error);
+    const line = error instanceof TodoLedgerCorruptError ? error.line : undefined;
+    const key = `${kind}:${session?.id ?? ""}:${line ?? ""}:${message}`;
+    if (this.todoWaitLogged.has(key)) return;
+    this.todoWaitLogged.add(key);
+    this.logEvent("session.todo.wait_check_failed", {
+      level: "warn",
+      ...(session ? { sessionId: session.id, projectId: session.project } : {}),
+      message: `Held ToDo wait check failed: ${message}`,
+      details: { kind, ...(line !== undefined ? { line } : {}) },
+    });
+  }
+
+  private sessionWaitLookup(records: readonly SessionRecord[]): SessionWaitLookup {
+    const live = new Map(records.map((record) => [record.id, record]));
+    return {
+      live: (id) => live.get(id),
+      successors: (id) => records.filter((record) => record.handoffSourceId === id),
+      archived: (id) => readArchivedSession(this.config.dataDir, id) !== null,
+      inFlight: (id) =>
+        this.handoffsInFlight.has(id) ||
+        this.reopensInFlight.has(id) ||
+        this.lifecycle.snapshot(id).operation?.phase === "pending",
+    };
+  }
+
+  // Refuses a hold whose wait can never wake, before the ledger or lock is touched.
+  private async assertTodoWaitOpen(
+    sessionId: string,
+    waitFor: readonly TodoWaitTarget[],
+  ): Promise<void> {
+    const holder = readSession(this.config.dataDir, sessionId);
+    if (!holder) throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
+    const lookup = this.sessionWaitLookup(listSessions(this.config.dataDir));
+    for (const target of waitFor) {
+      if (target.kind === "session") {
+        if (target.sessionId === sessionId)
+          throw new InvalidTodoRequestError("A session cannot wait on itself");
+        const result = resolveSessionWait(target.sessionId, lookup);
+        if (result.resolved) {
+          throw new InvalidTodoRequestError(
+            result.outcome === "missing"
+              ? `Unknown session: ${target.sessionId}`
+              : `Session ${target.sessionId} already ended (${result.outcome})`,
+          );
+        }
+        continue;
+      }
+      const binding = parseSessionPrBinding(target.url);
+      if (!binding)
+        throw new InvalidTodoRequestError(`Not a GitHub pull request URL: ${target.url}`);
+      if (!holder.worktreePath || !workspaceExists(holder.worktreePath)) continue;
+      const cwd = holder.worktreePath;
+      let state: Awaited<ReturnType<typeof viewSessionPrState>> = null;
+      try {
+        const admission = await withGhPollBudget(() => viewSessionPrState(cwd, binding));
+        if (admission.status === "admitted") state = admission.value;
+      } catch (error) {
+        if (isGitHubPermanentNotFoundError(extractGithubErrorText(error), binding.number))
+          throw new InvalidTodoRequestError(`PR not found: ${target.url}`);
+      }
+      if (state && state.state !== "OPEN")
+        throw new InvalidTodoRequestError(
+          `PR ${target.url} is already ${state.state.toLowerCase()}`,
+        );
+    }
+  }
+
+  private readHolderLedger(
+    session: SessionRecord,
+    taskLedgers: Map<string, ReadonlyMap<string, TodoProjection> | Error>,
+  ): TodoProjection | null {
+    const task = taskDataOwner(session);
+    if (!task) return readTodoIfPresent(this.config.dataDir, session);
+    const key = `${task.project}/${task.taskId}`;
+    let ledger = taskLedgers.get(key);
+    if (!ledger) {
+      try {
+        ledger = new Map(
+          readTaskLedgerSources(this.config.dataDir, task).map((source) => [
+            source.sessionId,
+            source.projection,
+          ]),
+        );
+      } catch (error) {
+        ledger = error instanceof Error ? error : new Error(String(error));
+      }
+      taskLedgers.set(key, ledger);
+    }
+    if (ledger instanceof Error) throw ledger;
+    return ledger.get(session.id) ?? null;
+  }
+
+  private async processTodoHoldWakes(): Promise<void> {
+    if (this.todoWaitSweepRunning) return;
+    this.todoWaitSweepRunning = true;
+    try {
+      const nowMs = Date.now();
+      for (const [key, untilMs] of this.todoWaitSkipUntil) {
+        if (untilMs <= nowMs) this.todoWaitSkipUntil.delete(key);
+      }
+      const records = listSessions(this.config.dataDir);
+      const lookup = this.sessionWaitLookup(records);
+      const taskLedgers = new Map<string, ReadonlyMap<string, TodoProjection> | Error>();
+      for (const session of records) {
+        if (
+          session.status !== "running" &&
+          session.status !== "stopped" &&
+          session.status !== "paused"
+        )
+          continue;
+        try {
+          const projection = this.readHolderLedger(session, taskLedgers);
+          if (!projection) continue;
+          await this.pruneTodoHoldWakeState(session, projection);
+          for (const item of heldExternalItems(projection)) {
+            await this.processHeldItem(session, item, lookup, nowMs);
+          }
+        } catch (error) {
+          this.logTodoWaitFailure("ledger_unreadable", session, error);
+        }
+      }
+    } finally {
+      this.todoWaitSweepRunning = false;
+    }
+  }
+
+  // Completed and cancelled items end their reminder budget and wake state.
+  private async pruneTodoHoldWakeState(
+    session: SessionRecord,
+    projection: TodoProjection,
+  ): Promise<void> {
+    const known = session.todoHoldWakes ?? [];
+    if (pruneTodoHoldWakes(known, projection).length === known.length) return;
+    await this.withWorkspaceLifecycleLocks(session.id, async () => {
+      const current = readSession(this.config.dataDir, session.id);
+      if (!current?.todoHoldWakes) return;
+      const { todoHoldWakes, ...rest } = current;
+      const kept = pruneTodoHoldWakes(todoHoldWakes, projection);
+      if (kept.length === todoHoldWakes.length) return;
+      writeSession(this.config.dataDir, kept.length > 0 ? { ...rest, todoHoldWakes: kept } : rest);
+    });
+  }
+
+  private skipTodoWait(
+    session: SessionRecord,
+    item: HeldExternalItem,
+    holdKey: string,
+    reason: string,
+    nowMs: number,
+  ): void {
+    this.todoWaitSkipUntil.set(holdKey, nowMs + TODO_WAIT_RETRY_MS);
+    const logKey = `skip:${holdKey}:${reason}`;
+    if (this.todoWaitLogged.has(logKey)) return;
+    this.todoWaitLogged.add(logKey);
+    this.logEvent("session.todo.wait_wake_skipped", {
+      level: "info",
+      sessionId: session.id,
+      projectId: session.project,
+      message: `Held ToDo wake for ${session.id} skipped: ${reason}`,
+      details: { itemId: item.itemId, holdEventId: item.holdEventId, reason },
+    });
+  }
+
+  private async processHeldItem(
+    session: SessionRecord,
+    item: HeldExternalItem,
+    lookup: SessionWaitLookup,
+    nowMs: number,
+  ): Promise<void> {
+    const holdKey = `${session.id}:${item.itemId}:${item.holdEventId}`;
+    if ((this.todoWaitSkipUntil.get(holdKey) ?? 0) > nowMs) return;
+    const entry = session.todoHoldWakes?.find((known) => known.itemId === item.itemId);
+    let resolution: TodoWaitResolution | null = null;
+    if (item.waitFor) {
+      if (!todoWaitCheckDue(item, entry, nowMs)) return;
+      resolution = await this.resolveTodoWait(session, item, holdKey, lookup, nowMs);
+    }
+    const plan = planTodoHoldWake(item, entry, resolution, nowMs);
+    if (!plan) return;
+    const blocked = await this.todoWaitDeliveryBlock(session, plan);
+    if (blocked) {
+      this.skipTodoWait(session, item, holdKey, blocked, nowMs);
+      return;
+    }
+    if (session.status === "running")
+      await this.deliverRunningHoldWake(session, plan, entry, holdKey, nowMs);
+    else await this.deliverParkedHoldWake(session, plan, entry, holdKey, nowMs);
+  }
+
+  // Sessions first: no gh call when a session target already resolved.
+  private async resolveTodoWait(
+    session: SessionRecord,
+    item: HeldExternalItem,
+    holdKey: string,
+    lookup: SessionWaitLookup,
+    nowMs: number,
+  ): Promise<TodoWaitResolution | null> {
+    const targets = [...(item.waitFor ?? [])].sort((a, b) =>
+      a.kind === b.kind ? 0 : a.kind === "session" ? -1 : 1,
+    );
+    for (const target of targets) {
+      if (target.kind === "session") {
+        const result = resolveSessionWait(target.sessionId, lookup);
+        if (result.resolved) return { target, outcome: result.outcome };
+        continue;
+      }
+      const outcome = await this.awaitedPrOutcome(session, item, target.url, holdKey, nowMs);
+      if (outcome) return { target, outcome };
+    }
+    return null;
+  }
+
+  private async awaitedPrOutcome(
+    session: SessionRecord,
+    item: HeldExternalItem,
+    url: string,
+    holdKey: string,
+    nowMs: number,
+  ): Promise<"merged" | "closed" | null> {
+    const binding = parseSessionPrBinding(url);
+    if (!binding) return null;
+    if ((this.todoWaitPrNotFound.get(holdKey) ?? 0) >= TODO_WAIT_PR_NOT_FOUND_LIMIT) return null;
+    const cached = this.todoWaitPrChecks.get(url);
+    if (cached?.outcome) return cached.outcome;
+    if (cached && nowMs - cached.atMs < TODO_WAIT_PR_RECHECK_MS) return null;
+    const cwd = session.worktreePath;
+    if (!cwd || !workspaceExists(cwd)) {
+      this.skipTodoWait(session, item, holdKey, "no_worktree", nowMs);
+      return null;
+    }
+    const failed = (notFound: boolean, error: unknown): null => {
+      this.todoWaitPrChecks.set(url, { atMs: nowMs, outcome: null, notFound });
+      this.todoWaitSkipUntil.set(holdKey, nowMs + TODO_WAIT_RETRY_MS);
+      const kind = notFound ? "pr_not_found" : "pr_lookup";
+      const logKey = notFound ? `pr_not_found:${holdKey}` : `pr_lookup:${url}`;
+      if (!this.todoWaitLogged.has(logKey)) {
+        this.todoWaitLogged.add(logKey);
+        this.logEvent("session.todo.wait_check_failed", {
+          level: "warn",
+          sessionId: session.id,
+          projectId: session.project,
+          message: `Held ToDo wait could not read ${url}: ${error instanceof Error ? error.message : String(error)}`,
+          details: { kind, itemId: item.itemId, url },
+        });
+      }
+      return null;
+    };
+    let state: Awaited<ReturnType<typeof viewSessionPrState>>;
+    try {
+      const admission = await withGhPollBudget(() => viewSessionPrState(cwd, binding));
+      if (admission.status === "blocked") {
+        this.skipTodoWait(session, item, holdKey, "gh_budget", nowMs);
+        return null;
+      }
+      state = admission.value;
+    } catch (error) {
+      const notFound = isGitHubPermanentNotFoundError(
+        extractGithubErrorText(error),
+        binding.number,
+      );
+      if (notFound)
+        this.todoWaitPrNotFound.set(holdKey, (this.todoWaitPrNotFound.get(holdKey) ?? 0) + 1);
+      return failed(notFound, error);
+    }
+    if (!state) return failed(false, new Error("unreadable gh pr view output"));
+    this.todoWaitPrNotFound.delete(holdKey);
+    this.todoWaitLogged.delete(`pr_lookup:${url}`);
+    const outcome = state.state === "OPEN" ? null : state.state === "MERGED" ? "merged" : "closed";
+    this.todoWaitPrChecks.set(url, { atMs: nowMs, outcome, notFound: false });
+    return outcome;
+  }
+
+  private async todoWaitDeliveryBlock(
+    session: SessionRecord,
+    plan: TodoHoldWakePlan,
+  ): Promise<string | null> {
+    if (this.tokenBudgetActivationError(session)) return "token_budget";
+    if (this.memoryHold.engaged && !(this.isLiveSessionRecord(session) && !isStaleParked(session)))
+      return "memory_hold";
+    if (session.status === "running")
+      return session.queuedMessages?.coldInput ? "cold_input" : null;
+    if (plan.kind === "reminder") return "not_running";
+    return (await wakeDeliverability(session)) === "deliverable" ? null : "undeliverable";
+  }
+
+  private todoWaitSkipReason(error: unknown): string | null {
+    if (error instanceof PendingQueueConsentError) return "queue_consent";
+    if (error instanceof QueueDeliveryInFlightError) return "queue_in_flight";
+    if (error instanceof SessionAdmissionDeniedError) return "admission_denied";
+    if (error instanceof SessionStartingError) return "starting";
+    if (error instanceof LaunchPromptPendingError) return "launch_prompt_pending";
+    if (error instanceof NativePromptActiveError) return "native_prompt_active";
+    if (error instanceof WakeDispatchConflictError) return "dispatch_conflict";
+    return null;
+  }
+
+  // Re-reads record and ledger under the lock: the planned hold must still be current.
+  private claimHeldItem(
+    sessionId: string,
+    plan: TodoHoldWakePlan,
+    entry: TodoHoldWakeState | undefined,
+    running: boolean,
+  ): SessionRecord | null {
+    const current = readSession(this.config.dataDir, sessionId);
+    if (!current) return null;
+    if (running ? current.status !== "running" : current.status === "running") return null;
+    const projection = readTodoIfPresent(this.config.dataDir, current);
+    const held = projection
+      ? heldExternalItems(projection).find((candidate) => candidate.itemId === plan.item.itemId)
+      : undefined;
+    if (held?.holdEventId !== plan.item.holdEventId) return null;
+    const currentEntry = current.todoHoldWakes?.find((known) => known.itemId === plan.item.itemId);
+    return isDeepStrictEqual(currentEntry, entry) ? current : null;
+  }
+
+  private logTodoWaitSent(session: SessionRecord, plan: TodoHoldWakePlan): void {
+    this.logEvent("session.todo.wait_wake_sent", {
+      level: "info",
+      sessionId: session.id,
+      projectId: session.project,
+      message: `Sent held ToDo ${plan.kind} to ${session.id}`,
+      details: {
+        itemId: plan.item.itemId,
+        holdEventId: plan.item.holdEventId,
+        kind: plan.kind,
+        ...(plan.kind === "wake"
+          ? { outcome: plan.resolution.outcome, target: plan.resolution.target }
+          : {}),
+      },
+    });
+  }
+
+  private logTodoWaitFailed(session: SessionRecord, plan: TodoHoldWakePlan, error: unknown): void {
+    const attempt = (plan.kind === "wake" ? plan.attempts : plan.count) + 1;
+    this.logEvent("session.todo.wait_wake_failed", {
+      level: "warn",
+      sessionId: session.id,
+      projectId: session.project,
+      message: `Held ToDo ${plan.kind} for ${session.id} failed: ${error instanceof Error ? error.message : String(error)}`,
+      details: {
+        itemId: plan.item.itemId,
+        holdEventId: plan.item.holdEventId,
+        attempt,
+        exhausted: attempt >= AUTOMATIC_REMINDER_MAX_ATTEMPTS,
+      },
+    });
+  }
+
+  // Running holder: queue, wait-bound origin and delivered mark land in one record write.
+  private async deliverRunningHoldWake(
+    session: SessionRecord,
+    plan: TodoHoldWakePlan,
+    entry: TodoHoldWakeState | undefined,
+    holdKey: string,
+    nowMs: number,
+  ): Promise<void> {
+    const message = todoHoldWakeMessage(plan);
+    const todoResumeWake: TodoResumeWakeOrigin = {
+      itemId: plan.item.itemId,
+      eventId: plan.item.holdEventId,
+      kind: "wait",
+    };
+    try {
+      const outcome = await this.withWorkspaceLifecycleLocks(session.id, async () => {
+        const current = this.claimHeldItem(session.id, plan, entry, true);
+        if (!current) return "stale" as const;
+        if (current.queuedMessages?.coldInput) return "cold_input" as const;
+        if (!inputRetiresTaskStatus(current, false)) return "needs_input" as const;
+        const marked = withTodoHoldWake(current.todoHoldWakes ?? [], plan, nowIso(), "delivered");
+        this.appendQueuedMessage(
+          { ...current, todoHoldWakes: marked },
+          { message, todoResumeWake },
+          true,
+        );
+        const written = readSession(this.config.dataDir, session.id);
+        if (written && !isDeepStrictEqual(written.todoHoldWakes, marked))
+          writeSession(this.config.dataDir, { ...written, todoHoldWakes: marked });
+        return "sent" as const;
+      });
+      if (outcome === "sent") {
+        this.todoWaitSkipUntil.delete(holdKey);
+        this.scheduleDeliveryRunner(session.id);
+        this.logTodoWaitSent(session, plan);
+      } else if (outcome !== "stale") {
+        this.skipTodoWait(session, plan.item, holdKey, outcome, nowMs);
+      }
+    } catch (error) {
+      const reason = this.todoWaitSkipReason(error);
+      if (reason) {
+        this.skipTodoWait(session, plan.item, holdKey, reason, nowMs);
+        return;
+      }
+      await this.recordTodoWaitFailure(session, plan, entry, holdKey, nowMs, error);
+    }
+  }
+
+  // A failed wake send counts one attempt, persisted; a failed reminder only backs off.
+  private async recordTodoWaitFailure(
+    session: SessionRecord,
+    plan: TodoHoldWakePlan,
+    entry: TodoHoldWakeState | undefined,
+    holdKey: string,
+    nowMs: number,
+    error: unknown,
+  ): Promise<void> {
+    this.todoWaitSkipUntil.set(holdKey, nowMs + TODO_WAIT_RETRY_MS);
+    if (plan.kind === "wake") {
+      await this.withWorkspaceLifecycleLocks(session.id, async () => {
+        const current = this.claimHeldItem(session.id, plan, entry, true);
+        if (!current) return;
+        const attempted = withTodoHoldWake(current.todoHoldWakes ?? [], plan, nowIso(), "attempt");
+        writeSession(this.config.dataDir, { ...current, todoHoldWakes: attempted });
+      });
+    }
+    this.logTodoWaitFailed(session, plan, error);
+  }
+
+  private todoWaitCopyQueued(session: SessionRecord, message: string): boolean {
+    return (
+      queuedMessages(session).some((queued) => queuedEntryCarries(queued, message)) ||
+      session.queuedMessageTyped?.message === message ||
+      session.submitFailedMessage?.message === message
+    );
+  }
+
+  // Parked holder: the attempt persists before send(), which restores the session.
+  private async deliverParkedHoldWake(
+    session: SessionRecord,
+    plan: TodoHoldWakePlan,
+    entry: TodoHoldWakeState | undefined,
+    holdKey: string,
+    nowMs: number,
+  ): Promise<void> {
+    const message = todoHoldWakeMessage(plan);
+    const claim = await this.withWorkspaceLifecycleLocks(session.id, async () => {
+      const current = this.claimHeldItem(session.id, plan, entry, false);
+      if (!current) return null;
+      const before = current.todoHoldWakes ?? [];
+      if (plan.kind === "wake" && plan.attempts > 0 && this.todoWaitCopyQueued(current, message)) {
+        writeSession(this.config.dataDir, {
+          ...current,
+          todoHoldWakes: withTodoHoldWake(before, plan, nowIso(), "delivered"),
+        });
+        return { sent: true as const };
+      }
+      const attempted = withTodoHoldWake(before, plan, nowIso(), "attempt");
+      writeSession(this.config.dataDir, { ...current, todoHoldWakes: attempted });
+      return { sent: false as const, before, attempted };
+    });
+    if (!claim) return;
+    if (claim.sent) {
+      this.logTodoWaitSent(session, plan);
+      return;
+    }
+    try {
+      await this.send(session.id, { message });
+    } catch (error) {
+      const reason = this.todoWaitSkipReason(error);
+      if (!reason) {
+        this.todoWaitSkipUntil.set(holdKey, nowMs + TODO_WAIT_RETRY_MS);
+        this.logTodoWaitFailed(session, plan, error);
+        return;
+      }
+      await this.withWorkspaceLifecycleLocks(session.id, async () => {
+        const current = readSession(this.config.dataDir, session.id);
+        if (!current || !isDeepStrictEqual(current.todoHoldWakes, claim.attempted)) return;
+        const { todoHoldWakes: _attempted, ...rest } = current;
+        writeSession(
+          this.config.dataDir,
+          claim.before.length > 0 ? { ...rest, todoHoldWakes: claim.before } : rest,
+        );
+      });
+      this.skipTodoWait(session, plan.item, holdKey, reason, nowMs);
+      return;
+    }
+    await this.withWorkspaceLifecycleLocks(session.id, async () => {
+      const current = readSession(this.config.dataDir, session.id);
+      if (!current) return;
+      writeSession(this.config.dataDir, {
+        ...current,
+        todoHoldWakes: withTodoHoldWake(current.todoHoldWakes ?? [], plan, nowIso(), "delivered"),
+      });
+    });
+    this.todoWaitSkipUntil.delete(holdKey);
+    this.logTodoWaitSent(session, plan);
   }
 
   private resolveWakeDueAt(request: ScheduleSessionWakeRequest): Date {
@@ -25568,6 +26120,11 @@ export class SessionService {
       (entry) => entry.id === origin.itemId,
     );
     const event = item?.history.at(-1);
+    if (origin.kind === "wait") {
+      return (
+        item?.status === "held" && event?.type === "item_held" && event.eventId === origin.eventId
+      );
+    }
     return (
       item?.status === "open" &&
       event?.type === "item_resumed" &&
@@ -27923,6 +28480,8 @@ export class SessionService {
     request: TodoMutationRequest,
     actor: TodoActor,
   ): Promise<TodoProjection> {
+    if (request.action === "hold" && request.waitFor)
+      await this.assertTodoWaitOpen(sessionId, request.waitFor);
     const { projection, wake } = await this.withWorkspaceLifecycleLocks(sessionId, async () => {
       const session = readSession(this.config.dataDir, sessionId);
       if (!session) throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
@@ -39343,6 +39902,7 @@ export class SessionService {
       terminalSlotsCaptured: _terminalSlotsCaptured,
       snapshotNudge: _snapshotNudge,
       taskReminder: _taskReminder,
+      todoHoldWakes: _todoHoldWakes,
       authChangePing: _authChangePing,
       rateLimitedAt: _oldLimit,
       rateLimitResetAt: _oldReset,
@@ -40040,6 +40600,7 @@ export class SessionService {
       terminalSlotsCaptured: _terminalSlotsCaptured,
       snapshotNudge: _snapshotNudge,
       taskReminder: _taskReminder,
+      todoHoldWakes: _todoHoldWakes,
       authChangePing: _authChangePing,
       pipeline: _pipeline,
       ...sessionWithoutDetailFields
