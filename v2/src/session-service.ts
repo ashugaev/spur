@@ -359,6 +359,7 @@ import {
   telegramCreateWasRejected,
   telegramErrorDetail,
   createTelegramTopic,
+  deleteTelegramMessage,
   deleteTelegramTopic,
   editTelegramTopic,
   formatTelegramSessionLabel,
@@ -366,6 +367,7 @@ import {
   sendTelegramReply,
   type TelegramPhoto,
   telegramTopicIsDeleting,
+  TelegramReplyPartialError,
   type TelegramReplySendResult,
 } from "./telegram-source-state.js";
 import {
@@ -417,6 +419,7 @@ import {
   readInterfaceConsent,
   writeInterfaceConsent,
   recordTelegramMessages,
+  findTelegramQuestionMessages,
   writeTelegramOffer,
   retireTelegramSessionChoices,
   retireTelegramRequestChoices,
@@ -5340,6 +5343,7 @@ export class SessionService {
   // "<sessionId>:<kind>" owner failures already logged by the periodic sweep.
   private readonly detachedOrphanLogged = new Set<string>();
   private readonly telegramTopicCreatesInFlight = new Set<string>();
+  private readonly telegramQuestionPosts = new Map<string, Promise<void>>();
   private telegramTopicGcRunning = false;
   private telegramTopicGcClaimAt: number | null = null;
   private backgroundLoopsStarted = false;
@@ -12524,6 +12528,9 @@ export class SessionService {
     if (!session || !request || !question) return;
     const questionIndex = request.answers.length;
     const marker = `${request.id}:${questionIndex}`;
+    const key = `${sessionId}:${marker}`;
+    const pending = this.telegramQuestionPosts.get(key);
+    if (pending) return pending;
     if (readTelegramReplyTarget(this.config.dataDir, sessionId)?.lastPostedQuestion === marker)
       return;
     const count = request.questions.length;
@@ -12532,18 +12539,58 @@ export class SessionService {
       question.question,
       ...optionLines(question.options),
     ].join("\n");
-    await this.pushTelegramNotice(sessionId, body, {
-      question: { id: request.id, index: questionIndex },
-      buttons: question.multiSelect
-        ? []
-        : question.options.map((option) => ({
-            text: option.text,
-            value: option.value,
-            requestId: request.id,
-            questionIndex,
-          })),
-      images: this.telegramRequestImages(sessionId, question.images),
-    });
+    const posting = Promise.resolve()
+      .then(() =>
+        this.pushTelegramNotice(sessionId, body, {
+          question: { id: request.id, index: questionIndex },
+          buttons: question.multiSelect
+            ? []
+            : question.options.map((option) => ({
+                text: option.text,
+                value: option.value,
+                requestId: request.id,
+                questionIndex,
+              })),
+          images: this.telegramRequestImages(sessionId, question.images),
+        }),
+      )
+      .finally(() => {
+        if (this.telegramQuestionPosts.get(key) === posting) this.telegramQuestionPosts.delete(key);
+      });
+    this.telegramQuestionPosts.set(key, posting);
+    await posting;
+  }
+
+  private async deleteAnsweredTelegramQuestion(sessionId: string, marker: string): Promise<void> {
+    // An accepted send can return its ids after the answer commits.
+    await this.telegramQuestionPosts.get(`${sessionId}:${marker}`);
+    const { dataDir } = this.config;
+    const notice = this.resolveTelegramNotice(sessionId);
+    const journal = notice ? null : readTelegramAllocation(dataDir, sessionId);
+    const fallback =
+      journal &&
+      !journal.handoffSourceId &&
+      (journal.phase === "creating" || journal.phase === "unknown") &&
+      journal.fallbackNotices?.includes(`q:${marker}`) &&
+      this.telegramFallbackRouteCurrent(sessionId, journal.route)
+        ? journal.route
+        : null;
+    const target = notice?.target ?? fallback;
+    const source = notice?.source ?? (fallback ? this.telegramFallbackSource(fallback) : null);
+    if (!target || !source) return;
+    const { projectId, sourceId, chatId } = target;
+    const ids = findTelegramQuestionMessages(dataDir, projectId, sourceId, chatId, marker);
+    await Promise.all(
+      ids.map((id) =>
+        deleteTelegramMessage(source, chatId, id).catch((error: unknown) => {
+          this.logTelegramNoticeFailure(
+            sessionId,
+            "question deletion",
+            telegramErrorDetail(error, source.token),
+          );
+        }),
+      ),
+    );
   }
 
   /** Request photos, or none when any image is gone or invalid (logged). */
@@ -13263,6 +13310,10 @@ export class SessionService {
             : {}),
           ...(options.images?.length ? { images: options.images } : {}),
         });
+      } catch (error) {
+        if (questionMarker !== undefined && error instanceof TelegramReplyPartialError)
+          result = { messageIds: error.messageIds };
+        throw error;
       } finally {
         await this.withWorkspaceLifecycleLocks(sessionId, async () => {
           if (!this.telegramAssignmentMatches(sessionId, target)) return;
@@ -24897,7 +24948,7 @@ export class SessionService {
    * under the session lock; final questions enter the durable queue in that write;
    * the agent receives formatRequestAnswer text naming no source.
    */
-  async answerRequest(sessionId: string, answer: RequestAnswer): Promise<void> {
+  async answerRequest(sessionId: string, answer: RequestAnswer, origin?: "ui"): Promise<void> {
     if (answer.kind === "menu") {
       const view = await this.get(sessionId);
       const request = view.request;
@@ -25005,10 +25056,17 @@ export class SessionService {
       this.patchDashboardRequest(sessionId, undefined);
       return {
         requestId: request.id,
+        questionIndex: answer.questionIndex,
         queued:
           queued.queuedMessages?.awaitingPrompt === true ? ("held" as const) : ("ready" as const),
       };
     });
+    if (origin === "ui" && !("message" in settled)) {
+      const marker = `${settled.requestId}:${settled.questionIndex}`;
+      void this.deleteAnsweredTelegramQuestion(sessionId, marker).catch((error: unknown) => {
+        this.logTelegramNoticeFailure(sessionId, "question deletion", error);
+      });
+    }
     if ("queued" in settled) {
       this.attentionEvents.emit({
         kind: "request_answered",
