@@ -884,7 +884,7 @@ async function pendingNoticeConsent(
         surfaces: [
           { kind: "CLI", id: "fixture", before: ["Before"], after: [summary], constraints: [] },
           ...Array.from({ length: extraSurfaces }, (_, index) => ({
-            kind: "CLI",
+            kind: "CLI" as const,
             id: `surface-${index}`,
             before: ["Before"],
             after: ["After"],

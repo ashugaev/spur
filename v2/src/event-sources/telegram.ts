@@ -2221,7 +2221,7 @@ async function handleTelegramText(
  */
 async function routeTelegramPrompt(
   runtime: TelegramRuntime,
-  ctx: Pick<TelegramTextContext, "reply" | "api">,
+  ctx: Pick<TelegramTextContext, "reply" | "api" | "me">,
   message: TelegramTextMessage,
   from: { id: number; username?: string },
   text: string,
