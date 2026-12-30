@@ -22,7 +22,8 @@ export interface SendBatch {
   /** A person is waiting on this batch: it uses the short send window. */
   readonly interactive: boolean;
   merge(incoming: SendBatch): { retiredItemPrefix: string } | undefined;
-  prune(dataDir: string): void;
+  /** `pr` is the session's current PR binding at flush time. */
+  prune(dataDir: string, pr?: SessionPrBinding): void;
   refresh?(cwd: string, pr?: SessionPrBinding): Promise<ReviewSignalRefreshResult[]>;
   isEmpty(): boolean;
   /** Body, plus the mute footer once a handle is attached. */
@@ -226,7 +227,7 @@ class ReviewSendBatch extends AutoPingAwareBatch implements SendBatch {
     return this.repo === undefined ? {} : { repo: this.repo.toLowerCase() };
   }
 
-  prune(dataDir: string): void {
+  prune(dataDir: string, pr?: SessionPrBinding): void {
     const snapshot =
       this.providerId === "github"
         ? readGitHubSourceSnapshot(dataDir, this.projectId, this.sourceId, this.sessionId)
@@ -247,10 +248,20 @@ class ReviewSendBatch extends AutoPingAwareBatch implements SendBatch {
       ![...snapshot.signals.values()].some(
         (signal) => signal.kind === "merged" || signal.kind === "closed",
       );
+    // The snapshot lags a rebind until the next poll: the session's current binding decides.
+    const bound =
+      pr !== undefined &&
+      reviewPrIdentity({
+        prUrl: this.prUrl === undefined ? undefined : pr.url,
+        repo: pr.repo,
+        prNumber: pr.number,
+      }) === reviewPrIdentity({ prUrl: this.prUrl, repo: this.repo, prNumber: this.prNumber });
     this.filterItems((item) => {
-      if (snapshot?.signals.has(item.key)) return true;
       const kind = this.signals.get(item.key)?.kind;
-      return labelsLive && (kind === "label_added" || kind === "label_removed");
+      if (kind === "label_added" || kind === "label_removed") {
+        return bound && (labelsLive || (snapshot?.signals.has(item.key) ?? false));
+      }
+      return snapshot?.signals.has(item.key) ?? false;
     });
   }
 
@@ -714,7 +725,8 @@ function isPersistedReviewSignals(value: unknown): value is ReviewSignal[] {
     return (
       typeof signal["key"] === "string" &&
       typeof signal["kind"] === "string" &&
-      typeof signal["text"] === "string"
+      typeof signal["text"] === "string" &&
+      (signal["label"] === undefined || typeof signal["label"] === "string")
     );
   });
 }

@@ -3524,6 +3524,7 @@ describe("startConfiguredTriggers", () => {
       state: "stale",
       lastActivityAt: recentActivity(),
       workspaceExists: true,
+      pr: { number: 42, repo: "acme/api", url: "https://github.com/acme/api/pull/42" },
     });
     const deliverMock = vi.fn().mockResolvedValue(undefined);
     const warn = vi.fn();
@@ -7798,6 +7799,7 @@ describe("startConfiguredTriggers", () => {
             state: "waiting",
             lastActivityAt: staleActivity(),
             workspaceExists: true,
+            pr: { number: 42, repo: "acme/api", url: "https://github.com/acme/api/pull/42" },
           }),
           deliver: deliverMock,
         } as never,
@@ -7816,6 +7818,26 @@ describe("startConfiguredTriggers", () => {
         const events = logSpurEventMock.mock.calls.map(([, entry]) => entry.event);
         expect(events).not.toContain("trigger.send.restore_skipped");
         expect(events).not.toContain("trigger.send.restored");
+      } finally {
+        await controller.stop();
+      }
+    });
+
+    it("skips a persisted label send with a non-string label without aborting startup", async () => {
+      const deliverMock = vi.fn().mockResolvedValue(undefined);
+      const bad = labelSignal("LE_1", "review:requested");
+      const persisted = persistedLabels({ ...bad, label: null } as unknown as ReviewSignal);
+      const controller = await start(persisted, deliverMock);
+      try {
+        expect(deletePendingSendBatchMock).toHaveBeenCalledWith(DATA_DIR, persisted.queueKey);
+        const skipped = logSpurEventMock.mock.calls.find(
+          ([, entry]) => entry.event === "trigger.send.restore_skipped",
+        );
+        expect(skipped?.[1].details).toEqual(
+          expect.objectContaining({ reason: "invalid_payload" }),
+        );
+        await advanceSendWindow();
+        expect(deliverMock).not.toHaveBeenCalled();
       } finally {
         await controller.stop();
       }

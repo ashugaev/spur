@@ -1055,7 +1055,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         return { outcome: { status: "suppressed" } as DeliveryOutcome };
       }
       batch.admissionCapRetryAt = undefined;
-      batch.batch.prune(deps.config.dataDir);
+      batch.batch.prune(deps.config.dataDir, session.pr);
       const snapshotPruned = batch.batch.isEmpty();
       let livePruned = false;
       batch.revision = persisted.revision ?? 0;

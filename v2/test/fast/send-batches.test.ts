@@ -512,6 +512,7 @@ describe("GitHub batch", () => {
       revision: id,
     });
     const PR_URL = "https://github.com/acme/api/pull/42";
+    const BINDING = { number: 42, repo: "acme/api", url: PR_URL };
     const labelSnapshot = (
       signals: GitHubSignal[],
       identity = PR_URL,
@@ -571,7 +572,7 @@ describe("GitHub batch", () => {
         ]),
       );
 
-      batch.prune("/data");
+      batch.prune("/data", BINDING);
 
       expect(batch.isEmpty()).toBe(false);
       expect(batch.retryItems().map((item) => item.key)).toEqual(["label_added:LE_1"]);
@@ -589,9 +590,45 @@ describe("GitHub batch", () => {
         ),
       );
 
-      batch.prune("/data");
+      batch.prune("/data", BINDING);
 
       expect(batch.retryItems().map((item) => item.key)).toEqual(["label_added:LE_1"]);
+    });
+
+    it("pending label item is dropped when the session is rebound before the next poll", async () => {
+      const { readGitHubSourceSnapshot } = await import("../../src/metadata.js");
+      // Stale snapshot of the previous PR still holds the key and the old identity.
+      vi.mocked(readGitHubSourceSnapshot).mockReturnValue(
+        labelSnapshot([labelSignal("LE_1", "review:requested")]),
+      );
+      for (const binding of [
+        { number: 43, repo: "acme/api", url: "https://github.com/acme/api/pull/43" },
+        { number: 42, repo: "other/api", url: "https://github.com/other/api/pull/42" },
+        undefined,
+      ]) {
+        const batch = requireBatch(
+          filtered(["review:requested"], [labelSignal("LE_1", "review:requested")]),
+          "expected label batch",
+        );
+        batch.prune("/data", binding);
+        expect(batch.isEmpty()).toBe(true);
+      }
+    });
+
+    it("rejects a persisted signal whose label is not a string", () => {
+      const stored = requireBatch(
+        filtered(["review:requested"], [labelSignal("LE_1", "review:requested")]),
+        "expected label batch",
+      ).serialize();
+      for (const label of [null, 7]) {
+        const bad = {
+          ...stored,
+          signals: [{ ...labelSignal("LE_1", "review:requested"), label }],
+        };
+        expect(() => restoreSendBatch(bad, ["review:requested"])).not.toThrow();
+        expect(restoreSendBatch(bad, ["review:requested"])).toBeNull();
+        expect(restoreSendBatch(bad)).toBeNull();
+      }
     });
 
     it("pending label item is dropped when the PR is terminal, rebound or unknown", async () => {
@@ -611,7 +648,7 @@ describe("GitHub batch", () => {
       ]) {
         vi.mocked(readGitHubSourceSnapshot).mockReturnValue(snapshot);
         const batch = make();
-        batch.prune("/data");
+        batch.prune("/data", BINDING);
         expect(batch.isEmpty()).toBe(true);
       }
     });
