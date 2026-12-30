@@ -826,7 +826,9 @@ describe("Dashboard project create/delete", () => {
       ),
     );
     expect(spawnSubmit()).toBeDisabled();
-    expect(spawnAgentTrigger()).toHaveTextContent("Loading models");
+    expect(
+      within(spawnAgentTrigger()).getByRole("status", { name: "Resolving model" }),
+    ).toBeVisible();
 
     resolveHistory(
       Response.json({

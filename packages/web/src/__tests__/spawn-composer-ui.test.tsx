@@ -129,7 +129,12 @@ describe("SpawnComposer", () => {
       target: { value: "Keep this\n/re details", selectionStart: 13, selectionEnd: 13 },
     });
 
+    const loading = within(screen.getByRole("listbox")).getByRole("status", {
+      name: "Loading suggestions",
+    });
+    expect(loading).toBeEmptyDOMElement();
     const resume = await screen.findByRole("option", { name: /\/resume/ });
+    expect(loading).not.toBeInTheDocument();
     const release = screen.getByRole("option", { name: /\/release/ });
     expect(screen.getAllByRole("option")).toHaveLength(2);
     expect(textarea).toHaveAttribute("aria-activedescendant", resume.id);

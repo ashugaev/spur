@@ -178,8 +178,12 @@ describe("SpawnModelMenu", () => {
     const onPickModel = vi.fn();
     renderMenu({ lastUsedModel: "steady", onPickModel });
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    const trigger = screen.getByRole("button", { name: "Spawn agent" });
+    const loading = within(trigger).getByRole("status", { name: "Resolving model" });
+    expect(loading).toBeEmptyDOMElement();
     await waitFor(() => expect(screen.getByRole("button", { name: "Spawn" })).toBeEnabled());
-    expect(screen.getByRole("button", { name: "Spawn agent" })).toHaveTextContent("Steady");
+    expect(loading).not.toBeInTheDocument();
+    expect(trigger).toHaveTextContent("Steady");
     expect(onPickModel).not.toHaveBeenCalled();
 
     const menu = openModelMenu();

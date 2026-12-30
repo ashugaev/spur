@@ -61,7 +61,11 @@ export function SlashSuggestions({
 }: SlashSuggestionsProps) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
-  const { sections, favorites, suggestions, error, loading } = useSuggestionSections(endpoint, open, query);
+  const { sections, favorites, suggestions, error, loading } = useSuggestionSections(
+    endpoint,
+    open,
+    query,
+  );
 
   const { containerRef, buttonRef, menuRef, menuStyle } = useAnchoredMenu({
     open,
@@ -206,10 +210,15 @@ export function useTypedSlashSuggestions({
   const commands = loading || error ? [] : sections.flatMap((section) => section.items);
   const [active, setActive] = useState<{ key: string; query: string } | null>(null);
   const activeKey = active?.query === query ? active.key : null;
-  const activeIndex = Math.max(0, commands.findIndex((entry) => favoriteKeyForEntry(entry) === activeKey));
+  const activeIndex = Math.max(
+    0,
+    commands.findIndex((entry) => favoriteKeyForEntry(entry) === activeKey),
+  );
   const activeCommand = commands[activeIndex];
-  const optionId = (entry: AgentSuggestionEntry) => `${listId}-${encodeURIComponent(favoriteKeyForEntry(entry))}`;
-  const activate = (entry: AgentSuggestionEntry) => setActive({ key: favoriteKeyForEntry(entry), query });
+  const optionId = (entry: AgentSuggestionEntry) =>
+    `${listId}-${encodeURIComponent(favoriteKeyForEntry(entry))}`;
+  const activate = (entry: AgentSuggestionEntry) =>
+    setActive({ key: favoriteKeyForEntry(entry), query });
   const dismiss = () => {
     setActive(null);
     onClose();
@@ -267,88 +276,115 @@ export function useTypedSlashSuggestions({
     activeId: open && activeCommand ? optionId(activeCommand) : undefined,
     list: open ? (
       <>
-        <div aria-label="Slash suggestions" className="min-h-0 overflow-y-auto" id={listId} role="listbox">
-          {loading || error || sections.length === 0 ? (
-            <div className="px-2 py-2 text-label uppercase tracking-label text-[var(--color-text-tertiary)]" role="status">
-              {loading ? "Loading suggestions" : error ?? "No slash suggestions"}
+        <div
+          aria-label="Slash suggestions"
+          className="min-h-0 overflow-y-auto"
+          id={listId}
+          role="listbox"
+        >
+          {loading ? (
+            <div className="px-2 py-2">
+              <Skeleton className="h-4 w-36" label="Loading suggestions" />
             </div>
-          ) : sections.map((section) => (
-            <div aria-label={section.label} key={section.label} role="group">
-              <div className="px-2 pb-0.5 pt-1.5 text-label font-bold uppercase tracking-label text-[var(--color-text-tertiary)] max-sm:hidden">
-                {section.label}
-              </div>
-              {section.items.map((entry) => {
-                const key = favoriteKeyForEntry(entry);
-                const selected = activeCommand === entry;
-                const favorite = favorites.has(key);
-                const favoriteLabel = `${favorite ? "Remove favorite" : "Add favorite"} ${entry.label}`;
-                const id = optionId(entry);
-                const matchAt = query ? entry.label.toLowerCase().indexOf(query.toLowerCase()) : -1;
-                return (
-                  <div
-                    aria-describedby={`${id}-detail`}
-                    aria-label={entry.label}
-                    aria-selected={selected}
-                    className={cn(
-                      "grid h-7 cursor-pointer grid-cols-[20px_fit-content(45%)_minmax(0,1fr)_auto] items-center gap-x-2 pr-2 max-sm:h-11 max-sm:grid-cols-[minmax(0,1fr)_44px_auto] max-sm:pl-2 sm:pointer-coarse:h-10 sm:pointer-coarse:grid-cols-[40px_fit-content(45%)_minmax(0,1fr)_auto]",
-                      selected && "bg-[var(--color-hover-overlay)]",
-                    )}
-                    id={id}
-                    key={key}
-                    onClick={() => {
-                      onSelect(entry);
-                      setActive(null);
-                    }}
-                    onMouseDown={(event) => event.preventDefault()}
-                    onPointerEnter={(event) => {
-                      if (event.pointerType === "mouse") activate(entry);
-                    }}
-                    role="option"
-                  >
-                    <button
-                      aria-label={favoriteLabel}
-                      aria-pressed={favorite}
+          ) : error || sections.length === 0 ? (
+            <div
+              className="px-2 py-2 text-label uppercase tracking-label text-[var(--color-text-tertiary)]"
+              role="status"
+            >
+              {error ?? "No slash suggestions"}
+            </div>
+          ) : (
+            sections.map((section) => (
+              <div aria-label={section.label} key={section.label} role="group">
+                <div className="px-2 pb-0.5 pt-1.5 text-label font-bold uppercase tracking-label text-[var(--color-text-tertiary)] max-sm:hidden">
+                  {section.label}
+                </div>
+                {section.items.map((entry) => {
+                  const key = favoriteKeyForEntry(entry);
+                  const selected = activeCommand === entry;
+                  const favorite = favorites.has(key);
+                  const favoriteLabel = `${favorite ? "Remove favorite" : "Add favorite"} ${entry.label}`;
+                  const id = optionId(entry);
+                  const matchAt = query
+                    ? entry.label.toLowerCase().indexOf(query.toLowerCase())
+                    : -1;
+                  return (
+                    <div
+                      aria-describedby={`${id}-detail`}
+                      aria-label={entry.label}
+                      aria-selected={selected}
                       className={cn(
-                        ICON_BUTTON_CLASS,
-                        "h-full border-transparent max-sm:order-1",
-                        !selected && "invisible",
-                        favorite ? "text-[var(--color-status-attention)]" : "text-[var(--color-text-tertiary)]",
+                        "grid h-7 cursor-pointer grid-cols-[20px_fit-content(45%)_minmax(0,1fr)_auto] items-center gap-x-2 pr-2 max-sm:h-11 max-sm:grid-cols-[minmax(0,1fr)_44px_auto] max-sm:pl-2 sm:pointer-coarse:h-10 sm:pointer-coarse:grid-cols-[40px_fit-content(45%)_minmax(0,1fr)_auto]",
+                        selected && "bg-[var(--color-hover-overlay)]",
                       )}
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        activate(entry);
-                        favorites.toggle(key);
+                      id={id}
+                      key={key}
+                      onClick={() => {
+                        onSelect(entry);
+                        setActive(null);
                       }}
-                      tabIndex={-1}
-                      title={favoriteLabel}
-                      type="button"
+                      onMouseDown={(event) => event.preventDefault()}
+                      onPointerEnter={(event) => {
+                        if (event.pointerType === "mouse") activate(entry);
+                      }}
+                      role="option"
                     >
-                      <FavoriteIcon active={favorite} />
-                    </button>
-                    <div className="flex min-w-0 flex-col sm:contents">
-                      <strong className="truncate text-[var(--color-text-primary)]" title={entry.label}>
-                        {matchAt === -1 ? entry.label : (
-                          <>
-                            {entry.label.slice(0, matchAt)}
-                            <span className="underline underline-offset-2">{entry.label.slice(matchAt, matchAt + query.length)}</span>
-                            {entry.label.slice(matchAt + query.length)}
-                          </>
+                      <button
+                        aria-label={favoriteLabel}
+                        aria-pressed={favorite}
+                        className={cn(
+                          ICON_BUTTON_CLASS,
+                          "h-full border-transparent max-sm:order-1",
+                          !selected && "invisible",
+                          favorite
+                            ? "text-[var(--color-status-attention)]"
+                            : "text-[var(--color-text-tertiary)]",
                         )}
-                      </strong>
-                      <span
-                        className="truncate text-meta text-[var(--color-text-tertiary)]"
-                        id={`${id}-detail`}
-                        title={entry.detail}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          activate(entry);
+                          favorites.toggle(key);
+                        }}
+                        tabIndex={-1}
+                        title={favoriteLabel}
+                        type="button"
                       >
-                        {entry.detail}
+                        <FavoriteIcon active={favorite} />
+                      </button>
+                      <div className="flex min-w-0 flex-col sm:contents">
+                        <strong
+                          className="truncate text-[var(--color-text-primary)]"
+                          title={entry.label}
+                        >
+                          {matchAt === -1 ? (
+                            entry.label
+                          ) : (
+                            <>
+                              {entry.label.slice(0, matchAt)}
+                              <span className="underline underline-offset-2">
+                                {entry.label.slice(matchAt, matchAt + query.length)}
+                              </span>
+                              {entry.label.slice(matchAt + query.length)}
+                            </>
+                          )}
+                        </strong>
+                        <span
+                          className="truncate text-meta text-[var(--color-text-tertiary)]"
+                          id={`${id}-detail`}
+                          title={entry.detail}
+                        >
+                          {entry.detail}
+                        </span>
+                      </div>
+                      <span className="max-sm:order-2">
+                        <SuggestionSource source={entry.source} />
                       </span>
                     </div>
-                    <span className="max-sm:order-2"><SuggestionSource source={entry.source} /></span>
-                  </div>
-                );
-              })}
-            </div>
-          ))}
+                  );
+                })}
+              </div>
+            ))
+          )}
         </div>
         {activeCommand ? (
           <div className="flex shrink-0 flex-wrap gap-x-3 px-2 pb-0.5 pt-1.5 text-label text-[var(--color-text-tertiary)] max-sm:hidden">
@@ -373,7 +409,17 @@ const SOURCE_PATHS: Record<AgentSuggestionEntry["source"], string> = {
 
 function SuggestionSource({ source }: { source: AgentSuggestionEntry["source"] }) {
   return (
-    <svg aria-label={source} className="size-3.5 text-[var(--color-text-tertiary)]" fill="none" role="img" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.5" viewBox="0 0 24 24">
+    <svg
+      aria-label={source}
+      className="size-3.5 text-[var(--color-text-tertiary)]"
+      fill="none"
+      role="img"
+      stroke="currentColor"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      strokeWidth="1.5"
+      viewBox="0 0 24 24"
+    >
       <title>{source}</title>
       <path d={SOURCE_PATHS[source]} />
     </svg>

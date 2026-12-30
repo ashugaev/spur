@@ -379,7 +379,9 @@ describe("SpawnModal", () => {
   it("keeps retained voice recovery visible while retrying and never offers an inert dismiss", () => {
     const voice = makeVoiceInput({ hasRetainedTake: true, voiceBusy: "transcribing" });
     renderModal({ voice });
-    expect(screen.getByRole("alert")).toHaveTextContent("Transcribing recording…");
+    const alert = within(screen.getByRole("alert"));
+    const status = alert.getByRole("status", { name: "Transcribing recording…" });
+    expect(status).not.toHaveTextContent(/\S/);
     expect(screen.getByRole("button", { name: "Retry" })).toBeDisabled();
     expect(screen.queryByRole("button", { name: "Dismiss voice error" })).toBeNull();
   });

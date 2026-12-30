@@ -31,6 +31,7 @@ import { CheckIcon } from "@/components/icons/CheckIcon";
 import { CloseIcon } from "@/components/icons/CloseIcon";
 import { IconSliders } from "@/components/icons/IconSliders";
 import { BranchIcon, SessionHeaderIcon } from "@/components/icons/SessionHeaderIcons";
+import { Spinner } from "@/components/icons/Spinner";
 import { WarningOutlineIcon } from "@/components/icons/WarningOutlineIcon";
 import {
   DANGER_BUTTON_CLASS,
@@ -657,6 +658,7 @@ export function SpawnModal(props: SpawnModalProps) {
       : null;
   const voiceFailure =
     retainedVoice ?? (voice.voiceError ? voice : optionVoice.voiceError ? optionVoice : null);
+  const retryingVoice = voiceFailure?.voiceBusy && !voiceFailure.voiceError;
   const composerPanel =
     panel === "slash" || panel === "history" || panel === "attachments" ? panel : null;
 
@@ -890,11 +892,18 @@ export function SpawnModal(props: SpawnModalProps) {
             className="flex shrink-0 flex-wrap items-center gap-2 border border-[var(--color-status-error-border)] bg-[var(--color-status-error-bg)] px-2.5 py-1.5 text-meta text-[var(--color-status-error)]"
             role="alert"
           >
-            <WarningOutlineIcon className="size-3.5 shrink-0" />
-            <span className="min-w-0 flex-1 break-words">
-              {voiceFailure.voiceError ??
-                (voiceFailure.voiceBusy ? "Transcribing recording…" : "Recording needs attention.")}
-            </span>
+            {retryingVoice ? (
+              <span aria-label="Transcribing recording…" className="min-w-0 flex-1" role="status">
+                <Spinner className="size-3.5" />
+              </span>
+            ) : (
+              <>
+                <WarningOutlineIcon className="size-3.5 shrink-0" />
+                <span className="min-w-0 flex-1 break-words">
+                  {voiceFailure.voiceError ?? "Recording needs attention."}
+                </span>
+              </>
+            )}
             <SpawnVoiceRecovery disabled={locked} voice={voiceFailure} />
             {!retainedVoice && !voiceFailure.voiceBlocked ? (
               <IconCloseButton
