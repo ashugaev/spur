@@ -6930,7 +6930,10 @@ describe("SessionService", () => {
       runCheckoutSyncTick(): Promise<void>;
     }
 
-    async function serviceWithCheckoutSync(enabled = true) {
+    async function serviceWithCheckoutSync(
+      enabled = true,
+      extraSources: Record<string, unknown> = {},
+    ) {
       const config = baseConfig();
       config.projects.api.checkoutSync = { enabled, intervalMinutes: 30 };
       config.projects.api.sources = {
@@ -6950,7 +6953,8 @@ describe("SessionService", () => {
         },
         dm: { type: "telegram", runOnStart: false, token: "t", allowedUsers: [1], chatId: 5 },
         none: { type: "telegram", runOnStart: false, token: "t", allowedUsers: [1] },
-      };
+        ...extraSources,
+      } as typeof config.projects.api.sources;
       loadConfigMock.mockReturnValue(config);
       vi.mocked(runCheckoutSyncTick).mockReset();
       const service = await createDisposedSessionService();
@@ -6977,6 +6981,30 @@ describe("SessionService", () => {
         expect(sendTelegramReplyMock).toHaveBeenCalledTimes(1);
         expect(sendTelegramReplyMock.mock.calls[0]?.[1]).toEqual({ chatId: -1001 });
         expect(sendTelegramReplyMock.mock.calls[0]?.[2]).toBe("notice text");
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("keeps notifying other chats when one send fails", async () => {
+      const service = await serviceWithCheckoutSync(true, {
+        forumC: {
+          type: "telegram",
+          runOnStart: false,
+          token: "t",
+          allowedUsers: [1],
+          chatId: -1002,
+        },
+      });
+      try {
+        sendTelegramReplyMock.mockRejectedValueOnce(new Error("boom"));
+        await service.runCheckoutSyncTick();
+        const deps = vi.mocked(runCheckoutSyncTick).mock.calls.at(-1)?.[0];
+        await deps?.notify("api", "text");
+        expect(sendTelegramReplyMock.mock.calls.map((call) => call[1])).toEqual([
+          { chatId: -1001 },
+          { chatId: -1002 },
+        ]);
       } finally {
         service.dispose();
       }

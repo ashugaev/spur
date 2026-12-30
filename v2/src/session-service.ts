@@ -6232,7 +6232,16 @@ export class SessionService {
       if (source.type !== "telegram" || source.chatId === undefined || source.chatId > 0) continue;
       if (sent.has(source.chatId)) continue;
       sent.add(source.chatId);
-      await sendTelegramReply(source, { chatId: source.chatId }, text, { lifecycle: true });
+      try {
+        await sendTelegramReply(source, { chatId: source.chatId }, text, { lifecycle: true });
+      } catch (error) {
+        this.logEvent("project.checkout_sync.failed", {
+          level: "warn",
+          projectId,
+          message: `Checkout sync notice to chat ${source.chatId} failed: ${error instanceof Error ? error.message : String(error)}`,
+          details: { stage: "notify", chatId: source.chatId },
+        });
+      }
     }
   }
 

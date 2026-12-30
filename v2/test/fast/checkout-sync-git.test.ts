@@ -283,6 +283,19 @@ describe("checkout sync git", () => {
           advanceOrigin(repos, "dir/file", "x\n");
         },
       ],
+      [
+        "ignored_overwrite",
+        (repos) => {
+          commitFile(repos.work, ".gitignore", "*.log\n");
+          commitFile(repos.work, "a/x", "x\n");
+          git(repos.work, "push", "-q", "origin", "main");
+          writeFileSync(join(repos.work, "a", "keep.log"), "ignored\n");
+          git(repos.other, "pull", "-q", "origin", "main");
+          git(repos.other, "rm", "-q", "-r", "a");
+          commitFile(repos.other, "a", "now a file\n");
+          git(repos.other, "push", "-q", "origin", "main");
+        },
+      ],
     ];
     it.each(cases)("skips %s", async (reason, arrange) => {
       const repos = await setupRepos();
@@ -294,6 +307,14 @@ describe("checkout sync git", () => {
       expect(git(repos.work, "for-each-ref", "refs/heads", "refs/spur-rescue")).toBe(refs);
       expect(git(repos.work, "rev-parse", "HEAD")).toBe(head);
       expect(git(repos.work, "status", "--porcelain")).toBe(status);
+    });
+
+    it("skips not_git for a missing path", async () => {
+      const { work } = await setupRepos();
+      expect(await sync.probe(join(work, "gone"), "main")).toEqual({
+        kind: "skip",
+        reason: "not_git",
+      });
     });
 
     it("skips not_repo_root", async () => {

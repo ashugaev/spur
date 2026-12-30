@@ -424,10 +424,9 @@ class CheckoutSync {
     if (!alreadyPushed) {
       const stored = entry.rescue?.key === rkey ? entry.rescue : undefined;
       let record = stored;
-      let commit = stored?.commit;
       if (!record) {
         const stamp = utcStamp(this.deps.now());
-        commit = await git.createRescueCommit(path, defaultBranch, state, tree, {
+        const commit = await git.createRescueCommit(path, defaultBranch, state, tree, {
           projectId: id,
           stamp,
         });
@@ -443,8 +442,8 @@ class CheckoutSync {
           this.save();
         }
       }
-      if (commit === undefined) return;
 
+      const commit = record.commit;
       const scan = await git.scan(path, defaultBranch, commit);
       if (scan.kind !== "clean") {
         if (retry) {

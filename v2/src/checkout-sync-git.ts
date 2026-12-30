@@ -275,7 +275,6 @@ async function addedPathsHitIgnored(path: string, defaultBranch: string): Promis
       { readOnly: true },
     ),
   );
-  if (added.length === 0) return false;
   const candidates = new Set<string>();
   for (const entry of added) {
     const parts = entry.split("/");
@@ -288,7 +287,24 @@ async function addedPathsHitIgnored(path: string, defaultBranch: string): Promis
       { readOnly: true },
     ),
   );
-  return ignored.some((entry) => candidates.has(entry.replace(/\/$/, "")));
+  if (ignored.length === 0) return false;
+  if (ignored.some((entry) => candidates.has(entry.replace(/\/$/, "")))) return true;
+  // Reverse form: origin holds a FILE where an ignored entry sits at or below
+  // that path (checkout would delete the directory's ignored contents).
+  const originFiles = new Set(
+    nulList(
+      await gitOk(path, ["ls-tree", "-r", "-z", "--name-only", originRef(defaultBranch)], {
+        readOnly: true,
+      }),
+    ),
+  );
+  return ignored.some((entry) => {
+    const parts = entry.replace(/\/$/, "").split("/");
+    for (let end = 1; end <= parts.length; end += 1) {
+      if (originFiles.has(parts.slice(0, end).join("/"))) return true;
+    }
+    return false;
+  });
 }
 
 async function withScratch<T>(run: (dir: string) => Promise<T>): Promise<T> {
@@ -311,6 +327,7 @@ async function snapshotTree(path: string): Promise<string> {
 
 async function probe(path: string, defaultBranch: string): Promise<ProbeResult> {
   const skip = (reason: CheckoutSkipReason): ProbeResult => ({ kind: "skip", reason });
+  if (!existsSync(path)) return skip("not_git");
   const toplevel = await gitText(path, [
     "rev-parse",
     "--path-format=absolute",
