@@ -33,9 +33,11 @@ import {
   listSessions,
   listIgnoredGitHubFeedbackSessions,
   markGitHubPollDisabledChecked,
+  isCurrentGitHubBehindEpisode,
   observeGitHubBehindEpisode,
   readGitHubPollDisabled,
   readLifecycleBaselinedSessions,
+  readPendingSendBatches,
   readSession,
   readReviewSourceSnapshots,
   readWorkItemRegistry,
@@ -836,7 +838,8 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
       next.delete("ci_failed");
     }
     const behindSignal = next.get("out_of_date");
-    const behindEpisode =
+    const previousBehind = previous?.get("out_of_date");
+    const behindObservation =
       admitPrAlert &&
       alertReady &&
       (collected.behindCleared || (behindSignal && !collected.mergeableUnknown))
@@ -845,10 +848,19 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
             session.id,
             prIdentity,
             behindSignal !== undefined,
-            previous?.has("out_of_date") ?? false,
+            previousBehind !== undefined,
+            collected.behindObservationOrder,
           )
         : undefined;
-    if (behindSignal && behindEpisode !== undefined) {
+    const staleBehind = behindObservation?.status === "stale";
+    const behindEpisode =
+      behindObservation?.status === "current" ? behindObservation.episodeId : undefined;
+    if (staleBehind) {
+      // This route's earlier queued work can still be current. Reject the
+      // out-of-order update without consuming or replacing its pending state.
+      if (previousBehind) next.set("out_of_date", previousBehind);
+      else next.delete("out_of_date");
+    } else if (behindSignal && behindEpisode !== undefined) {
       next.set("out_of_date", {
         ...behindSignal,
         revision: `${behindSignal.revision ?? ""}:behind:${behindEpisode}`,
@@ -877,6 +889,7 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
         candidates.set(key, signal);
       }
     }
+    if (staleBehind) candidates.delete("out_of_date");
     const restoreReplayId = readGitHubMergeConflictRestoreReplay(
       deps.dataDir,
       route.projectId,
@@ -901,6 +914,14 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
     const alerts = admitPrAlert
       ? toEmit.filter((signal) => isPrAlertEvent(`github:${signal.kind}`))
       : [];
+    const pendingPrAlertKinds = alerts.map((signal) => signal.key);
+    if (
+      staleBehind &&
+      previousBehind &&
+      priorSnapshot?.pendingPrAlertKinds?.includes("out_of_date")
+    ) {
+      pendingPrAlertKinds.push("out_of_date");
+    }
     const healthOnlyTerminalObserved =
       healthOnly && hasTerminalSignal(next, collected.data.prNumber);
     if (healthOnly) {
@@ -926,7 +947,7 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
       ...(mergeConflictClearId !== undefined ? { mergeConflictClearId } : {}),
       ...(observedRollbackId !== undefined ? { ownerRollbackId: observedRollbackId } : {}),
       ...(healthOnlyTerminalObserved ? { healthOnlyTerminalObserved: true } : {}),
-      ...(alerts.length > 0 ? { pendingPrAlertKinds: alerts.map((signal) => signal.key) } : {}),
+      ...(pendingPrAlertKinds.length > 0 ? { pendingPrAlertKinds } : {}),
     };
     const persist = (snapshot: ReviewSnapshot): void => {
       writeReviewSourceSnapshot(
@@ -984,6 +1005,13 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
       const pending = new Set(nextSnapshot.pendingPrAlertKinds);
       for (const signal of alerts) {
         if (!isCurrent()) return;
+        const canAdmit =
+          signal.kind === "out_of_date"
+            ? () =>
+                isCurrent() &&
+                isCurrentGitHubBehindEpisode(deps.dataDir, session.id, prIdentity, signal.revision)
+            : isCurrent;
+        if (!canAdmit()) continue;
         const occurrenceId = createHash("sha256")
           .update(
             JSON.stringify([
@@ -1008,13 +1036,13 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
             occurrenceId,
             data: { ...data, signals: [signal] },
           },
-          isCurrent,
+          canAdmit,
           healthOnly,
         );
         if (!isCurrent()) return;
         if (accepted) pending.delete(signal.key);
       }
-      if (pending.size !== alerts.length) {
+      if (pending.size !== pendingPrAlertKinds.length) {
         persist({ ...nextSnapshot, pendingPrAlertKinds: [...pending] });
       }
       if (!pending.has("merge_conflict")) clearRestoreReplay();
@@ -1241,9 +1269,26 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
       // still raises it regardless.
       lastCycleCiActive = cycleCiActive || (cycleHadPollError && lastCycleCiActive);
 
+      let retainedAlertSnapshots: Set<string> | undefined;
       for (const route of [localRoute, ...[...foreignRoutes.values()].flat()]) {
         for (const sessionId of [...route.snapshots.keys()]) {
           if (!existingSessionIds.has(sessionId)) {
+            // Keep positive and negative observations until the matching durable
+            // alert settles. A missing snapshot cannot authorize fallback.
+            retainedAlertSnapshots ??= new Set(
+              [...readPendingSendBatches(deps.dataDir, { strict: true }).values()].flatMap(
+                (record) =>
+                  record.prAlert
+                    ? [JSON.stringify([record.projectId, record.sourceId, record.batch.sessionId])]
+                    : [],
+              ),
+            );
+            if (
+              retainedAlertSnapshots.has(
+                JSON.stringify([route.projectId, route.sourceId, sessionId]),
+              )
+            )
+              continue;
             route.snapshots.delete(sessionId);
             deleteReviewSourceSnapshot(
               deps.dataDir,

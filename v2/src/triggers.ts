@@ -992,11 +992,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       : admitsPrAlertRecovery(deps.config.dataDir, session, payload, owner.ownerRollbackId ?? null);
   };
 
-  const isCurrentPrAlert = (
-    batch: PendingBatch,
-    payload = batch.batch.serialize(),
-    allowMissingSnapshot = false,
-  ): boolean => {
+  const isCurrentPrAlert = (batch: PendingBatch, payload = batch.batch.serialize()): boolean => {
     if (!batch.prAlert) return true;
     if (payload.kind !== "review") return false;
     const prIdentity = reviewPrIdentity(payload);
@@ -1019,7 +1015,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       batch.sourceId,
       payload.sessionId,
     );
-    if (!snapshot) return allowMissingSnapshot;
+    if (!snapshot) return false;
     return (
       snapshot.prIdentity === prIdentity &&
       payload.signals.every((signal) => {
@@ -1079,9 +1075,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
           )
     )
       return;
-    // Source cleanup removes the snapshot for a deleted owner. The retained
-    // native workspace claim still fences its durable alert in that case.
-    if (!isCurrentPrAlert(batch, payload, !owner)) return;
+    if (!isCurrentPrAlert(batch, payload)) return;
     if (readPrAlertOrphanReceipts(deps.config.dataDir, sessionId).has(alert.occurrenceId)) return;
     const alertKind = batch.eventName.slice("github:".length);
     const eventData = { sessionId, prUrl, prNumber, repo, alertKind, reason };

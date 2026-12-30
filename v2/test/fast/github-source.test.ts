@@ -1,6 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { existsSync } from "node:fs";
+import type * as fsModule from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type * as ghModule from "../../src/gh.js";
+import type * as metadataModule from "../../src/metadata.js";
 import type { SpurEvent } from "../../src/event-sources/types.js";
 import { stateBody } from "../../src/review-state.js";
 import type { ReviewSignal, ReviewSnapshot, SessionRecord } from "../../src/types.js";
@@ -31,6 +36,7 @@ const writeGitHubPollDisabledMock = vi.fn();
 const recordGitHubPollDisabledSessionMock = vi.fn();
 const clearGitHubPollDisabledSessionMock = vi.fn();
 const markGitHubPollDisabledCheckedMock = vi.fn();
+const isCurrentGitHubBehindEpisodeMock = vi.fn();
 const observeGitHubBehindEpisodeMock = vi.fn();
 const logSpurEventMock = vi.fn();
 const isGitWorktreeMock = vi.fn();
@@ -62,6 +68,7 @@ vi.mock("../../src/metadata.js", () => ({
   deleteReviewSourceSnapshot: deleteReviewSourceSnapshotMock,
   listSessions: listSessionsMock,
   markGitHubPollDisabledChecked: markGitHubPollDisabledCheckedMock,
+  isCurrentGitHubBehindEpisode: isCurrentGitHubBehindEpisodeMock,
   observeGitHubBehindEpisode: observeGitHubBehindEpisodeMock,
   readCommentSeenRegistry: readCommentSeenRegistryMock,
   readIgnoredGitHubFeedback: readIgnoredGitHubFeedbackMock,
@@ -72,6 +79,7 @@ vi.mock("../../src/metadata.js", () => ({
   readGitHubPollDisabled: readGitHubPollDisabledMock,
   readGitHubReviewPagination: readGitHubReviewPaginationMock,
   readLifecycleBaselinedSessions: readLifecycleBaselinedSessionsMock,
+  readPendingSendBatches: () => new Map(),
   readReviewSourceSnapshots: readReviewSourceSnapshotsMock,
   readSession: readSessionMock,
   readWorkItemRegistry: readWorkItemRegistryMock,
@@ -93,7 +101,8 @@ vi.mock("../../src/workspace.js", () => ({
 vi.mock("../../src/user-action-log.js", () => ({
   hasRecentSessionUserAction: hasRecentSessionUserActionMock,
 }));
-vi.mock("node:fs", () => ({
+vi.mock("node:fs", async (importOriginal) => ({
+  ...(await importOriginal<typeof fsModule>()),
   existsSync: vi.fn(() => true),
 }));
 
@@ -300,7 +309,8 @@ describe("github source", () => {
     listIgnoredGitHubFeedbackSessionsMock.mockReturnValue([]);
     readGitHubReviewPaginationMock.mockReturnValue(new Map());
     readGitHubPollDisabledMock.mockReturnValue(new Map());
-    observeGitHubBehindEpisodeMock.mockReset();
+    observeGitHubBehindEpisodeMock.mockReset().mockReturnValue({ status: "current" });
+    isCurrentGitHubBehindEpisodeMock.mockReset().mockReturnValue(true);
     writeGitHubPollDisabledMock.mockReturnValue(undefined);
     recordGitHubPollDisabledSessionMock.mockReturnValue(undefined);
     clearGitHubPollDisabledSessionMock.mockReturnValue(null);
@@ -2319,9 +2329,9 @@ describe("github source", () => {
       .mockResolvedValueOnce(false)
       .mockResolvedValue(true);
     observeGitHubBehindEpisodeMock
-      .mockReturnValueOnce(undefined)
-      .mockReturnValueOnce(undefined)
-      .mockReturnValue("episode-2");
+      .mockReturnValueOnce({ status: "current" })
+      .mockReturnValueOnce({ status: "current" })
+      .mockReturnValue({ status: "current", episodeId: "episode-2" });
     let snapshot: ReviewSnapshot | undefined;
     for (const mergeStateStatus of ["BEHIND", "UNSTABLE", "BEHIND", "CLEAN", "BEHIND", "BEHIND"]) {
       readReviewSourceSnapshotsMock.mockReturnValue(
@@ -2358,6 +2368,115 @@ describe("github source", () => {
       signals: [{ revision: "same-head:behind:episode-2", changeKey: "same-head" }],
     });
     expect(snapshot?.signals.get("out_of_date")?.revision).toBe("same-head:behind:episode-2");
+  });
+
+  it.each(["CLEAN", "BEHIND"] as const)("fences delayed BEHIND after %s", async (state) => {
+    const actual = await vi.importActual<typeof metadataModule>("../../src/metadata.js");
+    const dataDir = await mkdtemp(join(tmpdir(), "spur-behind-order-"));
+    const owner = makeSession();
+    const retainPending = state === "BEHIND";
+    const pending = {
+      key: "out_of_date",
+      kind: "out_of_date",
+      text: "PR branch is behind its base branch and must be updated before merge.",
+      revision: "head",
+      changeKey: "head",
+    } as const;
+    const sibling = makeSession({
+      id: "api-other",
+      pr: { number: 7, repo: "acme/other", url: "https://github.com/acme/other/pull/7" },
+    });
+    const last = makeSession({
+      id: "api-last",
+      pr: { number: 8, repo: "acme/last", url: "https://github.com/acme/last/pull/8" },
+    });
+    readReviewSourceSnapshotsMock.mockImplementation((_dir, _provider, _project, sourceId) =>
+      retainPending && sourceId === "older"
+        ? new Map([
+            [owner.id, { ...storedSnapshot([pending]), pendingPrAlertKinds: [pending.key] }],
+          ])
+        : new Map(),
+    );
+    listSessionsMock.mockReturnValue([owner, sibling, last]);
+    readSessionMock.mockImplementation((_dir: string, id: string) =>
+      id === owner.id ? owner : sibling,
+    );
+    observeGitHubBehindEpisodeMock.mockImplementation(actual.observeGitHubBehindEpisode);
+    isCurrentGitHubBehindEpisodeMock.mockImplementation(actual.isCurrentGitHubBehindEpisode);
+    const held = vi.fn();
+    let releaseOther = () => {};
+    let releaseLast = () => {};
+    const blockedOther = new Promise<void>((resolve) => {
+      releaseOther = resolve;
+    });
+    const blockedLast = new Promise<void>((resolve) => {
+      releaseLast = resolve;
+    });
+    ghTransportMock.mockImplementation(async (cwd: string, ...args: string[]) => {
+      const other = args.includes("name=other");
+      if (other || args.includes("name=last")) {
+        if (other) held();
+        await (other ? blockedOther : blockedLast);
+        return JSON.stringify({ data: { r: { a0: null } } });
+      }
+      return legacyGhAdapter(cwd, ...args);
+    });
+    const admitPrAlert = vi.fn(async (_event: SpurEvent) => true);
+    const start = (sourceId: string) =>
+      githubSourceModule.start({
+        sourceId,
+        projectId: "api",
+        dataDir,
+        config: { type: "github", intervalMs: 60_000, runOnStart: false, emitExisting: false },
+        emit: vi.fn(),
+        signal: new AbortController().signal,
+        logger: {},
+        resolveWebBaseUrl: async () => null,
+        githubPolling: { foreignSources: () => null, admitPrAlert },
+      });
+    mockLifecyclePoll(prView({ mergeStateStatus: "BEHIND", headRefOid: "head" }));
+    const old = await start("older");
+    let latest: Awaited<ReturnType<typeof start>> | undefined;
+    old.startPolling?.();
+    try {
+      await vi.waitFor(() => expect(held).toHaveBeenCalledOnce());
+      listSessionsMock.mockReturnValue([owner]);
+      mockLifecyclePoll(prView({ mergeStateStatus: state, headRefOid: "head" }));
+      latest = await start("newer");
+      latest.startPolling?.();
+      // Let the new source queue for the shared GitHub budget behind repo 2.
+      // It then runs ahead of the older batch's repo 3.
+      await flushPollCycle();
+      releaseOther();
+      await vi.waitFor(() => expect(observeGitHubBehindEpisodeMock).toHaveBeenCalledTimes(1));
+      expect(observeGitHubBehindEpisodeMock.mock.calls[0]?.[3]).toBe(retainPending);
+      releaseLast();
+      await vi.waitFor(() => expect(observeGitHubBehindEpisodeMock).toHaveBeenCalledTimes(2));
+      const [fresh, delayed] = observeGitHubBehindEpisodeMock.mock.calls;
+      expect(delayed?.[3]).toBe(true);
+      expect(delayed?.[5]).toBeLessThan(fresh?.[5]);
+      await flushPollCycle();
+      expect(admitPrAlert.mock.calls.map(([event]) => event.sourceId)).toEqual(
+        retainPending ? ["newer"] : [],
+      );
+      expect(
+        actual.isCurrentGitHubBehindEpisode(dataDir, owner.id, "github.com/acme/api#42", "head"),
+      ).toBe(retainPending);
+      if (retainPending) {
+        const write = writeReviewSourceSnapshotMock.mock.calls.find(
+          (call) => call[3] === "older" && call[4] === owner.id,
+        );
+        const snapshot = write?.[5] as ReviewSnapshot;
+        expect(snapshot.signals.get(pending.key)).toEqual(pending);
+        expect(snapshot.pendingPrAlertKinds).toEqual([pending.key]);
+      }
+    } finally {
+      releaseOther();
+      releaseLast();
+      await old.stop();
+      await latest?.stop();
+      await rm(dataDir, { recursive: true, force: true });
+    }
   });
 
   it("polls a same-number rebind after an unrelated repository's terminal snapshot", async () => {

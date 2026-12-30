@@ -2969,10 +2969,15 @@ function githubBehindEpisodeFile(dataDir: string, sessionId: string): string {
   return join(sessionShardDir(dataDir, sessionId), "github-behind.state");
 }
 
+// Source reloads share this generation. No in-flight request survives daemon exit.
+const githubBehindOrderGeneration = randomUUID();
+
 function readGitHubBehindEpisode(path: string): {
   identity: string;
   behind: boolean;
   episodeId?: string;
+  orderGeneration?: string;
+  observationOrder?: number;
 } | null {
   const raw = existsSync(path) ? readUnlessVanished(() => readFileSync(path, "utf-8")) : null;
   if (raw === null) return null;
@@ -2987,6 +2992,12 @@ function readGitHubBehindEpisode(path: string): {
         identity: value.identity,
         behind: value.behind,
         ...(typeof value.episodeId === "string" ? { episodeId: value.episodeId } : {}),
+        ...(typeof value.orderGeneration === "string" &&
+        typeof value.observationOrder === "number" &&
+        Number.isSafeInteger(value.observationOrder) &&
+        value.observationOrder > 0
+          ? { orderGeneration: value.orderGeneration, observationOrder: value.observationOrder }
+          : {}),
       };
     }
   } catch {
@@ -3003,17 +3014,33 @@ export function observeGitHubBehindEpisode(
   identity: string,
   behind: boolean,
   priorSnapshotBehind: boolean,
-): string | undefined {
+  observationOrder: number,
+): { status: "current"; episodeId?: string } | { status: "stale" } {
   const path = githubBehindEpisodeFile(dataDir, sessionId);
   const prior = readGitHubBehindEpisode(path);
   const samePr = prior?.identity === identity;
+  const priorOrder =
+    prior?.orderGeneration === githubBehindOrderGeneration ? prior.observationOrder : undefined;
+  if (priorOrder !== undefined && observationOrder < priorOrder) return { status: "stale" };
+  if (observationOrder === priorOrder) {
+    return samePr && prior.behind === behind
+      ? {
+          status: "current",
+          ...(prior.episodeId === undefined ? {} : { episodeId: prior.episodeId }),
+        }
+      : { status: "stale" };
+  }
   const wasBehind = samePr ? prior.behind : prior === null && priorSnapshotBehind;
   const priorId = samePr ? prior.episodeId : undefined;
-  if (samePr && wasBehind === behind) return priorId;
-  if (!prior && !behind && !wasBehind) return undefined;
   const episodeId = (!behind && wasBehind) || (prior && !samePr) ? randomUUID() : priorId;
-  writePrivateJsonFile(path, { identity, behind, episodeId });
-  return episodeId;
+  writePrivateJsonFile(path, {
+    identity,
+    behind,
+    episodeId,
+    orderGeneration: githubBehindOrderGeneration,
+    observationOrder,
+  });
+  return { status: "current", ...(episodeId === undefined ? {} : { episodeId }) };
 }
 
 export function isCurrentGitHubBehindEpisode(
@@ -3765,12 +3792,47 @@ export function writePrAlertOrphanReceipt(
 
 export function deletePendingSendBatch(dataDir: string, queueKey: string): void {
   const records = readPendingSendBatches(dataDir);
-  if (!records.delete(queueKey)) return;
+  const current = records.get(queueKey);
+  if (!current) return;
+  records.delete(queueKey);
   writePrivateJsonFile(pendingSendBatchesFilePath(dataDir), {
     records: [...records.values()].sort((left, right) =>
       left.queueKey.localeCompare(right.queueKey),
     ),
   });
+  pruneSettledPrAlertSnapshot(dataDir, current, records);
+}
+
+// A delegated source may no longer load this route after restart. Release the
+// retained observation when the last alert for a deleted session settles.
+function pruneSettledPrAlertSnapshot(
+  dataDir: string,
+  removed: PersistedPendingBatch,
+  remaining: ReadonlyMap<string, PersistedPendingBatch>,
+): void {
+  if (!removed.prAlert) return;
+  const {
+    projectId,
+    sourceId,
+    batch: { sessionId },
+  } = removed;
+  if (
+    [...remaining.values()].some(
+      (record) =>
+        record.prAlert &&
+        record.projectId === projectId &&
+        record.sourceId === sourceId &&
+        record.batch.sessionId === sessionId,
+    )
+  )
+    return;
+  try {
+    if (!readSession(dataDir, sessionId)) {
+      deleteReviewSourceSnapshot(dataDir, "github", projectId, sourceId, sessionId);
+    }
+  } catch {
+    // Queue settlement already committed. The source sweep retries cleanup.
+  }
 }
 
 export function readPendingSendBatch(
@@ -3829,6 +3891,7 @@ export function deletePendingSendBatchConditional(
       left.queueKey.localeCompare(right.queueKey),
     ),
   });
+  pruneSettledPrAlertSnapshot(dataDir, current, records);
   return true;
 }
 

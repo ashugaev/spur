@@ -73,6 +73,7 @@ const TERMINAL_GITHUB_CI_STATES = new Set([
 const REVIEW_BODY_FEEDBACK_STATES = new Set(["COMMENTED", "CHANGES_REQUESTED"]);
 const GITHUB_REVIEW_BATCH_MAX_TARGETS = 50;
 const GITHUB_GRAPHQL_NODE_LIMIT = 500_000;
+let githubReviewObservationOrder = 0;
 const GITHUB_REVIEW_THREAD_COUNT = 100;
 const GITHUB_REVIEW_REQUEST_COUNT = 20;
 const GITHUB_LABEL_EVENT_COUNT = 50;
@@ -316,6 +317,7 @@ export type GitHubCollectedSignals = {
   mergeableUnknown: boolean;
   /** Only a clean or terminal PR confirms that an observed behind episode ended. */
   behindCleared: boolean;
+  behindObservationOrder: number;
   healthSnapshot?(ignoreChecks?: readonly string[]): Map<string, ReviewSignal>;
 };
 
@@ -1298,6 +1300,7 @@ function collectSignalsFromNode(
   projectId: string,
   sourceId: string,
   staged: GitHubStagedState,
+  behindObservationOrder: number,
   viewerLogin: string | null,
   laneActors: LaneActors,
   selfMarker?: string,
@@ -1318,6 +1321,7 @@ function collectSignalsFromNode(
     ciActive: hasActiveChecks(checks),
     ciCheckFetchFailed: false,
     mergeableUnknown: isMergeabilityUnknown(pr) && !hasMergeConflict(pr),
+    behindObservationOrder,
     behindCleared:
       pr.state === "CLOSED" ||
       pr.state === "MERGED" ||
@@ -2193,6 +2197,9 @@ async function runReviewRepoBatch(
   // itself already succeeded against a live sibling's cwd.
   const cwd = resolveBatchWorktreeCwd(targets, dataDir);
 
+  // Result processing can wait on other repositories and pagination. Order
+  // the observation at the request, before a faster source can overtake it.
+  const behindObservationOrder = ++githubReviewObservationOrder;
   let envelope: Record<string, unknown>;
   try {
     envelope = await requestGraphqlEnvelope(cwd, args);
@@ -2408,6 +2415,7 @@ async function runReviewRepoBatch(
             projectId,
             sourceId,
             staged,
+            behindObservationOrder,
             viewerLogin,
             laneActors,
             selfMarker,

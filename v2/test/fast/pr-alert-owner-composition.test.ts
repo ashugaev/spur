@@ -223,6 +223,8 @@ it.each([
   "legacy",
   "orphan",
   "missing-owner",
+  "missing-owner-cleared",
+  "missing-owner-no-evidence",
   "missing-owner-rebound",
   "exhausted",
   "unknown",
@@ -298,6 +300,7 @@ it.each([
   const { writeWorkspaceState } = await import("../../src/workspace-store.js");
   const {
     writeReviewSourceSnapshot,
+    readGitHubSourceSnapshot,
     deleteReviewSourceSnapshot,
     readPendingSendBatches,
     readPendingSpawnWork,
@@ -411,7 +414,7 @@ it.each([
         : data,
   };
   const prIdentity = reviewPrIdentity(data);
-  if (crossRoute) observeGitHubBehindEpisode(config.dataDir, owner.id, prIdentity, true, false);
+  if (crossRoute) observeGitHubBehindEpisode(config.dataDir, owner.id, prIdentity, true, false, 1);
   writeReviewSourceSnapshot(config.dataDir, "github", "api", "checks", owner.id, {
     prNumber: pr.number,
     prIdentity,
@@ -431,7 +434,7 @@ it.each([
     expect(readPendingSendBatches(config.dataDir).size).toBe(1);
     expect(restore).not.toHaveBeenCalled();
     await runtime.stop();
-    const missingOwner = scenario === "missing-owner" || scenario === "missing-owner-rebound";
+    const missingOwner = scenario.startsWith("missing-owner");
     const orphan =
       scenario === "orphan" || scenario === "exhausted" || scenario === "missing-owner";
     const discarded =
@@ -443,8 +446,39 @@ it.each([
       });
     }
     if (missingOwner) {
+      const { githubSourceModule } = await import("../../src/event-sources/github.js");
+      const cleared = scenario === "missing-owner-cleared";
+      const noEvidence = scenario === "missing-owner-no-evidence";
+      if (cleared) {
+        writeReviewSourceSnapshot(config.dataDir, "github", "api", "checks", owner.id, {
+          prNumber: pr.number,
+          prIdentity,
+          signals: new Map(),
+        });
+      }
       sessions.delete(owner.id);
-      deleteReviewSourceSnapshot(config.dataDir, "github", "api", "checks", owner.id);
+      if (noEvidence)
+        deleteReviewSourceSnapshot(config.dataDir, "github", "api", "checks", owner.id);
+      writeReviewSourceSnapshot(config.dataDir, "github", "api", "checks", "api-unrelated", {
+        prNumber: pr.number,
+        prIdentity,
+        signals: new Map(),
+      });
+      const source = await githubSourceModule.start({
+        projectId: "api",
+        sourceId: "checks",
+        dataDir: config.dataDir,
+        config: { type: "github", runOnStart: false, intervalMs: 60_000, emitExisting: false },
+        emit: vi.fn(),
+        signal: new AbortController().signal,
+        logger: {},
+        resolveWebBaseUrl: async () => "http://localhost",
+      });
+      await source.stop();
+      expect(readGitHubSourceSnapshot(config.dataDir, "api", "checks", "api-unrelated")).toBeNull();
+      const retained = readGitHubSourceSnapshot(config.dataDir, "api", "checks", owner.id);
+      if (noEvidence) expect(retained).toBeNull();
+      else expect(retained?.signals.has("merge_conflict")).toBe(!cleared);
     }
     if (scenario === "rollback") {
       writeWorkspaceState(config.dataDir, owner.id, {
@@ -461,13 +495,21 @@ it.each([
     }
     runtime = start();
     if (crossRoute) {
-      observeGitHubBehindEpisode(config.dataDir, owner.id, prIdentity, false, true);
-      const episode = observeGitHubBehindEpisode(config.dataDir, owner.id, prIdentity, true, false);
-      expect(episode).toBeDefined();
+      observeGitHubBehindEpisode(config.dataDir, owner.id, prIdentity, false, true, 2);
+      const observation = observeGitHubBehindEpisode(
+        config.dataDir,
+        owner.id,
+        prIdentity,
+        true,
+        false,
+        3,
+      );
+      if (observation.status !== "current" || !observation.episodeId)
+        throw new Error("Expected a new behind episode");
       const signal = {
         kind: "out_of_date" as const,
         key: "out_of_date",
-        revision: `head:behind:${episode}`,
+        revision: `head:behind:${observation.episodeId}`,
         text: "Current behind episode",
       };
       writeReviewSourceSnapshot(config.dataDir, "github", "api", "alternate", owner.id, {
@@ -527,6 +569,9 @@ it.each([
     await vi.advanceTimersByTimeAsync(60_000);
     expect(readPendingSendBatches(config.dataDir).size).toBe(0);
     expect(readPendingSpawnWork(config.dataDir).size).toBe(0);
+    if (missingOwner) {
+      expect(readGitHubSourceSnapshot(config.dataDir, "api", "checks", owner.id)).toBeNull();
+    }
     expect(restore).toHaveBeenCalledTimes(
       discarded || missingOwner || scenario === "working" || ackRetry
         ? 0
@@ -539,6 +584,13 @@ it.each([
     );
     if (crossRoute) expect(deliver.mock.calls[0]?.[1]).toContain("Current behind episode");
     expect(spawn).toHaveBeenCalledTimes(orphan ? 1 : 0);
+    if (missingOwner && !orphan) {
+      expect(
+        logSpurEventUncollapsedMock.mock.calls.some(
+          ([, entry]) => entry.event === "github:pr_alert_orphaned",
+        ),
+      ).toBe(false);
+    }
     if (scenario === "orphan" || scenario === "missing-owner") {
       const reason = missingOwner ? "owner_session_missing" : "owner_unrestorable";
       expect(spawn).toHaveBeenCalledWith(
