@@ -838,6 +838,7 @@ export interface ReviewSnapshot {
   mergeConflictClearId?: string;
   ownerRollbackId?: string;
   prIdentity?: string;
+  healthOnlyTerminalObserved?: true;
   pendingPrAlertKinds?: string[];
   /**
    * Canonical PR identity (`reviewPrIdentity`: host, owner/repo, number) whose label history the

@@ -1950,6 +1950,7 @@ type AgentMessageOptions = AgentMessageWriteOptions & {
   strictSubmitAck?: true;
   /** Text carries a credential: stdin-loaded, scrubbed buffer, never in argv. */
   sensitive?: true;
+  beforePaste?: () => void;
   authorizeInput?: (send: () => Promise<void>) => Promise<boolean>;
   verifyAgentLiveness?: (current: SessionRecord) => Promise<boolean>;
   withholdPaneWrite?: () => boolean;
@@ -25778,7 +25779,7 @@ export class SessionService {
                   return false;
                 }
                 if (options?.allowDelivery?.() === false) return false;
-                options?.observeDelivery?.("input-started");
+                if (!options?.noReplay) options?.observeDelivery?.("input-started");
                 await send();
                 return true;
               }),
@@ -25798,7 +25799,7 @@ export class SessionService {
                 return false;
               }
               if (options?.allowDelivery?.() === false) return false;
-              options?.observeDelivery?.("input-started");
+              if (!options?.noReplay) options?.observeDelivery?.("input-started");
               await send();
               return true;
             }),
@@ -26045,6 +26046,16 @@ export class SessionService {
           interactive: options?.interactive === true,
           ...(coldQueue ? { strictSubmitAck: true as const } : {}),
           ...(options?.sensitive ? { sensitive: true as const } : {}),
+          ...(options?.noReplay
+            ? {
+                beforePaste: () => {
+                  if (options.allowDelivery?.() === false) {
+                    throw new Error(`Session ${sessionId} changed before message delivery`);
+                  }
+                  options.observeDelivery?.("input-started");
+                },
+              }
+            : {}),
           ...(queuedHead || todoResumeWake
             ? {
                 beforePaneWrite: (ackBaseline: SubmitAckBaseline | null, pastedAt: number) => {
@@ -26131,7 +26142,7 @@ export class SessionService {
                 }
               : {}),
           onPaneWritten: (ackBaseline, pastedAt) => {
-            options?.observeDelivery?.("accepted");
+            if (!options?.noReplay) options?.observeDelivery?.("accepted");
             pane.written = true;
             if (todoResumeWake) {
               this.notifyQueuedPaneWrite(sessionId);
@@ -26250,7 +26261,7 @@ export class SessionService {
                 !retireTaskRevision(latest)
               )
                 return false;
-              options?.observeDelivery?.("input-started");
+              if (!options?.noReplay) options?.observeDelivery?.("input-started");
               await send();
               return true;
             }),
@@ -26262,11 +26273,15 @@ export class SessionService {
           ...(coldQueue || todoResumeWake || options?.noReplay
             ? { skipResends: true as const }
             : {}),
+          ...(options?.noReplay ? { requireSubmitAck: true as const } : {}),
           allowDelivery: allowAck,
         });
         if (outcome === "stale") {
           if ((coldQueue && queuedHead) || promoted()) return { record: null, recovered: null };
           throw new Error(`Session ${sessionId} changed during message delivery`);
+        }
+        if (options?.noReplay && outcome === "submitted" && pane.written) {
+          options.observeDelivery?.("accepted");
         }
         pane.acknowledged =
           outcome === "submitted" &&
@@ -27177,10 +27192,13 @@ export class SessionService {
       if (options?.sensitive) {
         await sendSensitiveMessageToTmux(session.tmuxSession, binding?.inputText ?? message, {
           agent: session.agent,
+          ...(options.beforePaste ? { beforePaste: options.beforePaste } : {}),
         });
       } else if (options?.submitOnly) {
+        options.beforePaste?.();
         await sendSubmitKeyToTmux(session.tmuxSession, options.operation);
       } else {
+        options?.beforePaste?.();
         await sendMessageToTmux(session.tmuxSession, binding?.inputText ?? message, {
           agent: session.agent,
           ...(options?.operation ? { operation: options.operation } : {}),
@@ -27236,6 +27254,7 @@ export class SessionService {
       authorizeResend?: (send: () => Promise<void>) => Promise<boolean>;
       recoveryGenerationMatches?: () => Promise<boolean>;
       skipResends?: true;
+      requireSubmitAck?: true;
     },
   ): Promise<AgentSendOutcome | "stale"> {
     options?.operation?.assertActive();
@@ -27365,7 +27384,13 @@ export class SessionService {
     // a launch send: an unacked launch prompt may still sit unsubmitted (or
     // be gone), so it takes the launch-unconfirmed hold below, like claude
     // and codex.
-    if (session.agent === "cursor" && processAlive && !interactive && !freshLaunch) {
+    if (
+      session.agent === "cursor" &&
+      processAlive &&
+      !interactive &&
+      !freshLaunch &&
+      !options?.requireSubmitAck
+    ) {
       this.logEvent("session.submit.recovered", {
         level: "warn",
         sessionId: session.id,

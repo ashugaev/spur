@@ -31,6 +31,7 @@ const writeGitHubPollDisabledMock = vi.fn();
 const recordGitHubPollDisabledSessionMock = vi.fn();
 const clearGitHubPollDisabledSessionMock = vi.fn();
 const markGitHubPollDisabledCheckedMock = vi.fn();
+const observeGitHubBehindEpisodeMock = vi.fn();
 const logSpurEventMock = vi.fn();
 const isGitWorktreeMock = vi.fn();
 const readBranchPushUrlMock = vi.fn().mockResolvedValue("git@github.com:acme/api.git");
@@ -61,6 +62,7 @@ vi.mock("../../src/metadata.js", () => ({
   deleteReviewSourceSnapshot: deleteReviewSourceSnapshotMock,
   listSessions: listSessionsMock,
   markGitHubPollDisabledChecked: markGitHubPollDisabledCheckedMock,
+  observeGitHubBehindEpisode: observeGitHubBehindEpisodeMock,
   readCommentSeenRegistry: readCommentSeenRegistryMock,
   readIgnoredGitHubFeedback: readIgnoredGitHubFeedbackMock,
   recordIgnoredGitHubFeedback: recordIgnoredGitHubFeedbackMock,
@@ -298,6 +300,7 @@ describe("github source", () => {
     listIgnoredGitHubFeedbackSessionsMock.mockReturnValue([]);
     readGitHubReviewPaginationMock.mockReturnValue(new Map());
     readGitHubPollDisabledMock.mockReturnValue(new Map());
+    observeGitHubBehindEpisodeMock.mockReset();
     writeGitHubPollDisabledMock.mockReturnValue(undefined);
     recordGitHubPollDisabledSessionMock.mockReturnValue(undefined);
     clearGitHubPollDisabledSessionMock.mockReturnValue(null);
@@ -2251,6 +2254,110 @@ describe("github source", () => {
     } finally {
       await handle.stop();
     }
+  });
+
+  it.each(["OPEN", "CLOSED", "MERGED"] as const)(
+    "preserves the full lifecycle baseline during a health-only %s poll",
+    async (state) => {
+      const ready = {
+        key: "ready_for_review",
+        kind: "ready_for_review",
+        text: "PR is ready for review.",
+      } as const;
+      const owner = makeSession({ status: "stopped" });
+      const emit = vi.fn();
+      readReviewSourceSnapshotsMock.mockReturnValue(new Map([[owner.id, storedSnapshot([ready])]]));
+      listSessionsMock.mockReturnValue([owner]);
+      mockLifecyclePoll(prView({ state }));
+      const health = await startLifecycle(emit);
+      await health.stop();
+
+      const healthSnapshot = writeReviewSourceSnapshotMock.mock.calls.at(-1)?.[5] as ReviewSnapshot;
+      expect([...healthSnapshot.signals.keys()]).toEqual([ready.key]);
+      expect(emit).not.toHaveBeenCalled();
+
+      readReviewSourceSnapshotsMock.mockReturnValue(new Map([[owner.id, healthSnapshot]]));
+      if (state !== "OPEN") {
+        expect(healthSnapshot.healthOnlyTerminalObserved).toBe(true);
+        const inactive = await startLifecycle(emit);
+        await inactive.stop();
+        expect(ghTransportMock).toHaveBeenCalledTimes(1);
+      }
+      listSessionsMock.mockReturnValue([{ ...owner, status: "running" }]);
+      ghMock.mockReset();
+      mockLifecyclePoll(prView({ state }));
+      const full = await startLifecycle(emit);
+      await full.stop();
+      expect(ghTransportMock).toHaveBeenCalledTimes(2);
+      if (state === "OPEN") expect(emit).not.toHaveBeenCalled();
+      else {
+        expect(emit).toHaveBeenCalledExactlyOnceWith(
+          `github:${state.toLowerCase()}`,
+          expect.anything(),
+        );
+        const terminalSnapshot = writeReviewSourceSnapshotMock.mock.calls.at(
+          -1,
+        )?.[5] as ReviewSnapshot;
+        readReviewSourceSnapshotsMock.mockReturnValue(new Map([[owner.id, terminalSnapshot]]));
+        const repeat = await startLifecycle(emit);
+        await repeat.stop();
+        expect(ghTransportMock).toHaveBeenCalledTimes(2);
+        expect(emit).toHaveBeenCalledTimes(1);
+      }
+    },
+  );
+
+  it("admits a fresh same-head behind episode and keeps its revision after restart", async () => {
+    const owner = makeSession({ status: "stopped" });
+    listSessionsMock.mockReturnValue([owner]);
+    readSessionMock.mockReturnValue(owner);
+    readPrAlertOwnershipMock.mockReturnValue({ state: "owned", sessionId: owner.id });
+    const admitPrAlert = vi.fn<(event: SpurEvent) => Promise<boolean>>();
+    admitPrAlert
+      .mockResolvedValueOnce(true)
+      .mockResolvedValueOnce(true)
+      .mockResolvedValueOnce(false)
+      .mockResolvedValue(true);
+    observeGitHubBehindEpisodeMock
+      .mockReturnValueOnce(undefined)
+      .mockReturnValueOnce(undefined)
+      .mockReturnValue("episode-2");
+    let snapshot: ReviewSnapshot | undefined;
+    for (const mergeStateStatus of ["BEHIND", "UNSTABLE", "BEHIND", "CLEAN", "BEHIND", "BEHIND"]) {
+      readReviewSourceSnapshotsMock.mockReturnValue(
+        snapshot ? new Map([[owner.id, snapshot]]) : new Map(),
+      );
+      mockLifecyclePoll(prView({ mergeStateStatus, headRefOid: "same-head" }));
+      const handle = await githubSourceModule.start({
+        sourceId: "pr-watch",
+        projectId: "api",
+        dataDir: "/tmp/spur-data",
+        config: { type: "github", intervalMs: 60_000, runOnStart: false, emitExisting: false },
+        emit: vi.fn(),
+        signal: new AbortController().signal,
+        logger: {},
+        resolveWebBaseUrl: async () => null,
+        githubPolling: { foreignSources: () => null, admitPrAlert },
+      });
+      handle.startPolling?.();
+      try {
+        await flushPollCycle();
+        snapshot = writeReviewSourceSnapshotMock.mock.calls.at(-1)?.[5] as ReviewSnapshot;
+      } finally {
+        await handle.stop();
+      }
+    }
+    const events = admitPrAlert.mock.calls.map(([event]) => event);
+    const [first, afterUnstable, second, retried] = events;
+    expect(events).toHaveLength(4);
+    expect(first?.occurrenceId).toBe(afterUnstable?.occurrenceId);
+    expect(first?.occurrenceId).not.toBe(second?.occurrenceId);
+    expect(second?.occurrenceId).toBe(retried?.occurrenceId);
+    expect(first?.data).toMatchObject({ signals: [{ revision: "same-head" }] });
+    expect(second?.data).toMatchObject({
+      signals: [{ revision: "same-head:behind:episode-2", changeKey: "same-head" }],
+    });
+    expect(snapshot?.signals.get("out_of_date")?.revision).toBe("same-head:behind:episode-2");
   });
 
   it("polls a same-number rebind after an unrelated repository's terminal snapshot", async () => {

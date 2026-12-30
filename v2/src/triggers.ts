@@ -30,6 +30,7 @@ import {
 import {
   deletePendingSendBatch,
   readGitHubSourceSnapshot,
+  isCurrentGitHubBehindEpisode,
   readSession,
   readPendingSpawnWork,
   writePendingSpawnWork,
@@ -991,17 +992,36 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       : admitsPrAlertRecovery(deps.config.dataDir, session, payload, owner.ownerRollbackId ?? null);
   };
 
-  const isCurrentPrAlert = (batch: PendingBatch, payload = batch.batch.serialize()): boolean => {
+  const isCurrentPrAlert = (
+    batch: PendingBatch,
+    payload = batch.batch.serialize(),
+    allowMissingSnapshot = false,
+  ): boolean => {
     if (!batch.prAlert) return true;
     if (payload.kind !== "review") return false;
+    const prIdentity = reviewPrIdentity(payload);
+    if (
+      payload.signals.some(
+        (signal) =>
+          signal.kind === "out_of_date" &&
+          !isCurrentGitHubBehindEpisode(
+            deps.config.dataDir,
+            payload.sessionId,
+            prIdentity,
+            signal.revision,
+          ),
+      )
+    )
+      return false;
     const snapshot = readGitHubSourceSnapshot(
       deps.config.dataDir,
       batch.projectId,
       batch.sourceId,
       payload.sessionId,
     );
+    if (!snapshot) return allowMissingSnapshot;
     return (
-      snapshot?.prIdentity === reviewPrIdentity(payload) &&
+      snapshot.prIdentity === prIdentity &&
       payload.signals.every((signal) => {
         const current = snapshot.signals.get(signal.key);
         if (!current) return false;
@@ -1043,8 +1063,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
   const orphanPrAlert = (batch: PendingBatch, reason: string): void => {
     const alert = batch.prAlert;
     const payload = batch.batch.serialize();
-    if (!alert?.workspaceId || payload.kind !== "review" || !isCurrentPrAlert(batch, payload))
-      return;
+    if (!alert?.workspaceId || payload.kind !== "review") return;
     const { sessionId, prUrl, prNumber, repo } = payload;
     const owner = readSession(deps.config.dataDir, sessionId);
     if (
@@ -1060,6 +1079,9 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
           )
     )
       return;
+    // Source cleanup removes the snapshot for a deleted owner. The retained
+    // native workspace claim still fences its durable alert in that case.
+    if (!isCurrentPrAlert(batch, payload, !owner)) return;
     if (readPrAlertOrphanReceipts(deps.config.dataDir, sessionId).has(alert.occurrenceId)) return;
     const alertKind = batch.eventName.slice("github:".length);
     const eventData = { sessionId, prUrl, prNumber, repo, alertKind, reason };

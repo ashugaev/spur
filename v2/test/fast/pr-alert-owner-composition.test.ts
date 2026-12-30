@@ -218,6 +218,8 @@ it.each([
   "errored",
   "legacy",
   "orphan",
+  "missing-owner",
+  "missing-owner-rebound",
   "exhausted",
   "unknown",
   "started-before-restart",
@@ -225,15 +227,26 @@ it.each([
   "rollback",
   "manual-replay",
   "working",
+  "behind-cross-route",
 ] as const)("restarts durable PR alert work for %s owner", async (scenario) => {
   const config = baseConfig();
-  config.projects.api.sources = { checks: { type: "github", runOnStart: false } };
+  const crossRoute = scenario === "behind-cross-route";
+  const eventName = crossRoute ? "github:out_of_date" : "github:merge_conflict";
+  config.projects.api.sources = {
+    checks: { type: "github", runOnStart: false },
+    ...(crossRoute ? { alternate: { type: "github", runOnStart: false } } : {}),
+  };
   config.projects.api.triggers = {
     conflict: {
       source: "checks",
-      event: "github:merge_conflict",
+      event: eventName,
       send: { interrupt: scenario === "working" },
     },
+    ...(crossRoute
+      ? {
+          alternate: { source: "alternate", event: eventName, send: { interrupt: false } },
+        }
+      : {}),
     fallback: {
       source: "checks",
       event: "github:pr_alert_orphaned",
@@ -265,13 +278,16 @@ it.each([
     listSessions: () => [...sessions.values()],
   }));
   vi.resetModules();
-  const { SessionService, SessionNotRestorableError } = await loadSessionServiceModule();
+  const { SessionService, SessionNotRestorableError, SessionResourceNotFoundError } =
+    await loadSessionServiceModule();
   const { writeWorkspaceState } = await import("../../src/workspace-store.js");
   const {
     writeReviewSourceSnapshot,
+    deleteReviewSourceSnapshot,
     readPendingSendBatches,
     readPendingSpawnWork,
     recordPendingSendBatch,
+    observeGitHubBehindEpisode,
   } = await import("../../src/metadata.js");
   const { reviewPrIdentity } = await import("../../src/review-providers/shared.js");
   const { AutoPingService } = await import("../../src/auto-ping.js");
@@ -287,8 +303,7 @@ it.each([
   const service = new SessionService("/tmp/spur.yaml", owner.createdAt, {
     deferBackgroundLoops: true,
   });
-  const view = (): SessionView => {
-    const current = sessions.get(owner.id)!;
+  const view = (current = sessions.get(owner.id)!): SessionView => {
     return {
       ...current,
       state:
@@ -306,7 +321,11 @@ it.each([
       lastActivityAt: current.updatedAt,
     } as SessionView;
   };
-  vi.spyOn(service, "get").mockImplementation(async () => view());
+  vi.spyOn(service, "get").mockImplementation(async (id) => {
+    const current = sessions.get(id);
+    if (!current) throw new SessionResourceNotFoundError(`Session not found: ${id}`);
+    return view(current);
+  });
   const restore = vi.spyOn(service, "restore").mockImplementation(async (id, _, options) => {
     expect(id).toBe(owner.id);
     expect(options?.allowPrAlertRestore?.(sessions.get(id)!)).toBe(true);
@@ -326,7 +345,7 @@ it.each([
     return view();
   });
   const spawn = vi.spyOn(service, "spawn").mockImplementation(async () => ({
-    ...view(),
+    ...view(owner),
     id: "api-fallback",
     status: "running",
   }));
@@ -336,12 +355,26 @@ it.each([
     repo: pr.repo,
     prNumber: pr.number,
     prTitle: "Fix",
-    signals: [
-      { kind: "merge_conflict", key: "merge_conflict", text: "Conflict", revision: "head:base" },
-    ],
+    signals: crossRoute
+      ? [
+          {
+            kind: "out_of_date",
+            key: "out_of_date",
+            text: "Earlier behind episode",
+            revision: "head",
+          },
+        ]
+      : [
+          {
+            kind: "merge_conflict",
+            key: "merge_conflict",
+            text: "Conflict",
+            revision: "head:base",
+          },
+        ],
   };
   const event = {
-    name: "github:merge_conflict",
+    name: eventName,
     occurrenceId: "episode-1",
     projectId: "api",
     sourceId: "checks",
@@ -350,9 +383,11 @@ it.each([
         ? { ...data, signals: [{ ...data.signals[0]!, revision: "head:base:restore:manual" }] }
         : data,
   };
+  const prIdentity = reviewPrIdentity(data);
+  if (crossRoute) observeGitHubBehindEpisode(config.dataDir, owner.id, prIdentity, true, false);
   writeReviewSourceSnapshot(config.dataDir, "github", "api", "checks", owner.id, {
     prNumber: pr.number,
-    prIdentity: reviewPrIdentity(data),
+    prIdentity,
     signals: new Map(data.signals.map((signal) => [signal.key, signal])),
   });
   const autoPing = new AutoPingService(config.dataDir);
@@ -369,14 +404,20 @@ it.each([
     expect(readPendingSendBatches(config.dataDir).size).toBe(1);
     expect(restore).not.toHaveBeenCalled();
     await runtime.stop();
-    const orphan = scenario === "orphan" || scenario === "exhausted";
+    const missingOwner = scenario === "missing-owner" || scenario === "missing-owner-rebound";
+    const orphan =
+      scenario === "orphan" || scenario === "exhausted" || scenario === "missing-owner";
     const discarded =
       scenario === "rebind" || scenario === "rollback" || scenario === "started-before-restart";
-    if (scenario === "rebind") {
+    if (scenario === "rebind" || scenario === "missing-owner-rebound") {
       writeWorkspaceState(config.dataDir, owner.id, {
         ...workspace,
         pr: { ...pr, repo: "acme/other", url: "https://github.com/acme/other/pull/42" },
       });
+    }
+    if (missingOwner) {
+      sessions.delete(owner.id);
+      deleteReviewSourceSnapshot(config.dataDir, "github", "api", "checks", owner.id);
     }
     if (scenario === "rollback") {
       writeWorkspaceState(config.dataDir, owner.id, {
@@ -392,6 +433,34 @@ it.each([
       });
     }
     runtime = start();
+    if (crossRoute) {
+      observeGitHubBehindEpisode(config.dataDir, owner.id, prIdentity, false, true);
+      const episode = observeGitHubBehindEpisode(config.dataDir, owner.id, prIdentity, true, false);
+      expect(episode).toBeDefined();
+      const signal = {
+        kind: "out_of_date" as const,
+        key: "out_of_date",
+        revision: `head:behind:${episode}`,
+        text: "Current behind episode",
+      };
+      writeReviewSourceSnapshot(config.dataDir, "github", "api", "alternate", owner.id, {
+        prNumber: pr.number,
+        prIdentity,
+        signals: new Map([[signal.key, signal]]),
+      });
+      expect(
+        await runtime.admitPrAlert(
+          {
+            ...event,
+            sourceId: "alternate",
+            occurrenceId: "episode-2",
+            data: { ...data, signals: [signal] },
+          },
+          () => true,
+        ),
+      ).toBe(true);
+      expect(readPendingSendBatches(config.dataDir).size).toBe(2);
+    }
     runtime.nudgeSession(owner.id);
     if (scenario === "exhausted") await vi.advanceTimersByTimeAsync(2_000_000);
     await vi.waitFor(() => {
@@ -405,13 +474,15 @@ it.each([
     expect(readPendingSendBatches(config.dataDir).size).toBe(0);
     expect(readPendingSpawnWork(config.dataDir).size).toBe(0);
     expect(restore).toHaveBeenCalledTimes(
-      discarded || scenario === "working" ? 0 : scenario === "exhausted" ? 8 : 1,
+      discarded || missingOwner || scenario === "working" ? 0 : scenario === "exhausted" ? 8 : 1,
     );
-    expect(deliver).toHaveBeenCalledTimes(orphan || discarded ? 0 : 1);
+    expect(deliver).toHaveBeenCalledTimes(orphan || discarded || missingOwner ? 0 : 1);
+    if (crossRoute) expect(deliver.mock.calls[0]?.[1]).toContain("Current behind episode");
     expect(spawn).toHaveBeenCalledTimes(orphan ? 1 : 0);
-    if (scenario === "orphan") {
+    if (scenario === "orphan" || scenario === "missing-owner") {
+      const reason = missingOwner ? "owner_session_missing" : "owner_unrestorable";
       expect(spawn).toHaveBeenCalledWith(
-        { project: "api", prompt: `Recover ${pr.url} for ${owner.id}: owner_unrestorable` },
+        { project: "api", prompt: `Recover ${pr.url} for ${owner.id}: ${reason}` },
         { triggerBirthKey: expect.any(String) },
       );
     }

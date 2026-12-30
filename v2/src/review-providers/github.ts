@@ -314,6 +314,8 @@ export type GitHubCollectedSignals = {
   ciCheckFetchFailed: boolean;
   /** Mergeability still UNKNOWN after the recheck: absence of a conflict is not proof. */
   mergeableUnknown: boolean;
+  /** Only a clean or terminal PR confirms that an observed behind episode ended. */
+  behindCleared: boolean;
   healthSnapshot?(ignoreChecks?: readonly string[]): Map<string, ReviewSignal>;
 };
 
@@ -1316,6 +1318,10 @@ function collectSignalsFromNode(
     ciActive: hasActiveChecks(checks),
     ciCheckFetchFailed: false,
     mergeableUnknown: isMergeabilityUnknown(pr) && !hasMergeConflict(pr),
+    behindCleared:
+      pr.state === "CLOSED" ||
+      pr.state === "MERGED" ||
+      normalizeReviewState(pr.mergeStateStatus) === "CLEAN",
   };
   const headRepository = isRecord(node.headRepository)
     ? readString(node.headRepository.nameWithOwner)

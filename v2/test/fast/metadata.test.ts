@@ -38,6 +38,8 @@ import {
   listGitHubPollDisabledEntries,
   listGitHubPollDisabledSourceIds,
   markGitHubPollDisabledChecked,
+  isCurrentGitHubBehindEpisode,
+  observeGitHubBehindEpisode,
   readCommentSeenRegistry,
   readIgnoredGitHubFeedback,
   recordIgnoredGitHubFeedback,
@@ -541,6 +543,39 @@ describe("Telegram allocation journal", () => {
 });
 
 describe("work-item registry", () => {
+  it("persists behind clearance and rejects alerts from an earlier episode", async () => {
+    const dataDir = await newDataDir();
+    const sessionId = "api-1";
+    const identity = "github.com/acme/api#42";
+    expect(observeGitHubBehindEpisode(dataDir, sessionId, identity, true, false)).toBeUndefined();
+    expect(isCurrentGitHubBehindEpisode(dataDir, sessionId, identity, "head")).toBe(true);
+    const cleared = observeGitHubBehindEpisode(dataDir, sessionId, identity, false, true);
+    expect(cleared).toEqual(expect.any(String));
+    expect(isCurrentGitHubBehindEpisode(dataDir, sessionId, identity, "head")).toBe(false);
+    expect(observeGitHubBehindEpisode(dataDir, sessionId, identity, false, true)).toBe(cleared);
+    expect(observeGitHubBehindEpisode(dataDir, sessionId, identity, true, false)).toBe(cleared);
+    expect(observeGitHubBehindEpisode(dataDir, sessionId, identity, true, true)).toBe(cleared);
+    expect(isCurrentGitHubBehindEpisode(dataDir, sessionId, identity, "head")).toBe(false);
+    expect(
+      isCurrentGitHubBehindEpisode(dataDir, sessionId, identity, `head:behind:${cleared}`),
+    ).toBe(true);
+    expect(observeGitHubBehindEpisode(dataDir, sessionId, identity, false, true)).not.toBe(cleared);
+  });
+
+  it("round-trips a health-only terminal observation separately from lifecycle signals", async () => {
+    const dataDir = await newDataDir();
+    const sessionId = "api-1";
+    const snapshot = {
+      prNumber: 42,
+      signals: new Map(),
+      healthOnlyTerminalObserved: true,
+    } as const;
+    writeReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", sessionId, snapshot);
+    expect(readReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", sessionId)).toEqual(
+      snapshot,
+    );
+  });
+
   it("round-trips PR alert rollback source observation IDs and rejects malformed IDs", async () => {
     const dataDir = await newDataDir();
     const snapshot = { prNumber: 42, signals: new Map(), ownerRollbackId: "api-failed" };

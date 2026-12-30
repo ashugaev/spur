@@ -33,6 +33,7 @@ import {
   listSessions,
   listIgnoredGitHubFeedbackSessions,
   markGitHubPollDisabledChecked,
+  observeGitHubBehindEpisode,
   readGitHubPollDisabled,
   readLifecycleBaselinedSessions,
   readSession,
@@ -670,7 +671,11 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
     const identity = bindingIdentity(pr);
     return target.routes.every(({ snapshots: scoped }) => {
       const snapshot = matchingSnapshot(scoped.get(target.session.id), identity);
-      return snapshot !== undefined && hasTerminalSignal(snapshot.signals, pr.number);
+      return (
+        snapshot !== undefined &&
+        (hasTerminalSignal(snapshot.signals, pr.number) ||
+          (target.healthOnly && snapshot.healthOnlyTerminalObserved === true))
+      );
     });
   };
 
@@ -792,7 +797,12 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
     // UNKNOWN mergeability cannot clear an existing conflict or behind observation.
     for (const kind of ["merge_conflict", "out_of_date"]) {
       const previousSignal = previous?.get(kind);
-      if (collected.mergeableUnknown && previousSignal && !next.has(kind)) {
+      if (
+        collected.mergeableUnknown &&
+        !collected.behindCleared &&
+        previousSignal &&
+        !next.has(kind)
+      ) {
         next.set(kind, previousSignal);
       }
     }
@@ -825,6 +835,25 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
     if (firstCi && !firstCi.ciRun && !previous?.has("ci_failed") && alertOwner.state === "owned") {
       next.delete("ci_failed");
     }
+    const behindSignal = next.get("out_of_date");
+    const behindEpisode =
+      admitPrAlert &&
+      alertReady &&
+      (collected.behindCleared || (behindSignal && !collected.mergeableUnknown))
+        ? observeGitHubBehindEpisode(
+            deps.dataDir,
+            session.id,
+            prIdentity,
+            behindSignal !== undefined,
+            previous?.has("out_of_date") ?? false,
+          )
+        : undefined;
+    if (behindSignal && behindEpisode !== undefined) {
+      next.set("out_of_date", {
+        ...behindSignal,
+        revision: `${behindSignal.revision ?? ""}:behind:${behindEpisode}`,
+      });
+    }
     const candidates = new Map(
       [...next.values()]
         .filter((signal) =>
@@ -839,6 +868,9 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
       if (!signal || candidates.has(key)) continue;
       if (
         priorSnapshot?.pendingPrAlertKinds?.includes(key) ||
+        (key === "out_of_date" &&
+          behindEpisode !== undefined &&
+          previous?.get(key)?.revision !== signal.revision) ||
         ((!previous || recheckRollback || migrateInactiveAlert) &&
           (key !== "ci_failed" || signal.ciRun))
       ) {
@@ -869,11 +901,16 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
     const alerts = admitPrAlert
       ? toEmit.filter((signal) => isPrAlertEvent(`github:${signal.kind}`))
       : [];
-    if (healthOnly && previous) {
-      for (const [key, signal] of previous) {
-        if (!isPrAlertEvent(`github:${signal.kind}`) && !LIFECYCLE_KINDS.has(signal.kind)) {
-          next.set(key, signal);
-        }
+    const healthOnlyTerminalObserved =
+      healthOnly && hasTerminalSignal(next, collected.data.prNumber);
+    if (healthOnly) {
+      // Only full polls own the lifecycle baseline. A terminal signal here
+      // would skip the first full poll that can emit the transition.
+      for (const [key, signal] of next) {
+        if (LIFECYCLE_KINDS.has(signal.kind)) next.delete(key);
+      }
+      for (const [key, signal] of previous ?? []) {
+        if (!isPrAlertEvent(`github:${signal.kind}`)) next.set(key, signal);
       }
     }
     const priorClearId = previous ? priorSnapshot?.mergeConflictClearId : undefined;
@@ -888,6 +925,7 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
       ...(!healthOnly || labelsBaselined ? { labelEventsBaselined: prIdentity } : {}),
       ...(mergeConflictClearId !== undefined ? { mergeConflictClearId } : {}),
       ...(observedRollbackId !== undefined ? { ownerRollbackId: observedRollbackId } : {}),
+      ...(healthOnlyTerminalObserved ? { healthOnlyTerminalObserved: true } : {}),
       ...(alerts.length > 0 ? { pendingPrAlertKinds: alerts.map((signal) => signal.key) } : {}),
     };
     const persist = (snapshot: ReviewSnapshot): void => {

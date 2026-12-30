@@ -1248,6 +1248,7 @@ function parseReviewSnapshot(path: string): ReviewSnapshot {
     ...(mergeConflictClearId !== undefined ? { mergeConflictClearId } : {}),
     ...(ownerRollbackId !== undefined ? { ownerRollbackId } : {}),
     ...(typeof envelope?.prIdentity === "string" ? { prIdentity: envelope.prIdentity } : {}),
+    ...(envelope?.healthOnlyTerminalObserved === true ? { healthOnlyTerminalObserved: true } : {}),
     ...(Array.isArray(pendingPrAlertKinds) &&
     pendingPrAlertKinds.every((kind) => typeof kind === "string")
       ? { pendingPrAlertKinds }
@@ -2942,6 +2943,7 @@ export function writeReviewSourceSnapshot(
       ? { ownerRollbackId: snapshot.ownerRollbackId }
       : {}),
     ...(snapshot.prIdentity !== undefined ? { prIdentity: snapshot.prIdentity } : {}),
+    ...(snapshot.healthOnlyTerminalObserved ? { healthOnlyTerminalObserved: true } : {}),
     ...(snapshot.pendingPrAlertKinds?.length
       ? { pendingPrAlertKinds: snapshot.pendingPrAlertKinds }
       : {}),
@@ -2961,6 +2963,73 @@ export function deleteReviewSourceSnapshot(
   rmSync(reviewSnapshotFilePath(dataDir, providerId, projectId, sourceId, sessionId), {
     force: true,
   });
+}
+
+function githubBehindEpisodeFile(dataDir: string, sessionId: string): string {
+  return join(sessionShardDir(dataDir, sessionId), "github-behind.state");
+}
+
+function readGitHubBehindEpisode(path: string): {
+  identity: string;
+  behind: boolean;
+  episodeId?: string;
+} | null {
+  const raw = existsSync(path) ? readUnlessVanished(() => readFileSync(path, "utf-8")) : null;
+  if (raw === null) return null;
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (
+      isRecord(value) &&
+      typeof value.identity === "string" &&
+      typeof value.behind === "boolean"
+    ) {
+      return {
+        identity: value.identity,
+        behind: value.behind,
+        ...(typeof value.episodeId === "string" ? { episodeId: value.episodeId } : {}),
+      };
+    }
+  } catch {
+    throw new Error("Invalid GitHub behind episode");
+  }
+  throw new Error("Invalid GitHub behind episode");
+}
+
+// Share the episode across a session's logical routes and physical pollers.
+// The session shard is archived or removed with the session.
+export function observeGitHubBehindEpisode(
+  dataDir: string,
+  sessionId: string,
+  identity: string,
+  behind: boolean,
+  priorSnapshotBehind: boolean,
+): string | undefined {
+  const path = githubBehindEpisodeFile(dataDir, sessionId);
+  const prior = readGitHubBehindEpisode(path);
+  const samePr = prior?.identity === identity;
+  const wasBehind = samePr ? prior.behind : prior === null && priorSnapshotBehind;
+  const priorId = samePr ? prior.episodeId : undefined;
+  if (samePr && wasBehind === behind) return priorId;
+  if (!prior && !behind && !wasBehind) return undefined;
+  const episodeId = (!behind && wasBehind) || (prior && !samePr) ? randomUUID() : priorId;
+  writePrivateJsonFile(path, { identity, behind, episodeId });
+  return episodeId;
+}
+
+export function isCurrentGitHubBehindEpisode(
+  dataDir: string,
+  sessionId: string,
+  identity: string,
+  revision: string | undefined,
+): boolean {
+  const current = readGitHubBehindEpisode(githubBehindEpisodeFile(dataDir, sessionId));
+  return (
+    !current ||
+    (current.identity === identity &&
+      current.behind &&
+      (current.episodeId === undefined ||
+        revision?.endsWith(`:behind:${current.episodeId}`) === true))
+  );
 }
 
 export function readGitHubSourceSnapshots(
