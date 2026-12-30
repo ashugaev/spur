@@ -1790,7 +1790,7 @@ describe("scanCodexRolloutForMessage", () => {
         label: string,
         rows: readonly string[],
         expected: boolean,
-        scope = receipt,
+        scope: Parameters<typeof CodexModule.hasCodexStartupReceipt>[1] = receipt,
       ) => {
         await writeRollout(rows);
         await expect(actual.hasCodexStartupReceipt(root, scope), label).resolves.toBe(expected);

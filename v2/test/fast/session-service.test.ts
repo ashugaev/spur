@@ -35619,13 +35619,19 @@ describe("SessionService", () => {
         if (outcome === "concurrent admission") {
           const path = join(TEST_DATA_DIR, "independent-checkout");
           mkdirSync(path, { recursive: true });
-          config.projects.independent = {
-            ...config.projects.api,
-            path,
-            worktree: true,
-            sessionPrefix: "independent",
-          };
           config.admission.maxLiveSessions = 3;
+          loadConfigMock.mockReturnValue({
+            ...config,
+            projects: {
+              ...config.projects,
+              independent: {
+                ...config.projects.api,
+                path,
+                worktree: true,
+                sessionPrefix: "independent",
+              },
+            },
+          });
         }
         setRecoveryMemory(20_000_000_000);
         const { readProcessStarttime } = await import("../../src/sidecars/reap.js");
