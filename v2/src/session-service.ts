@@ -5385,10 +5385,13 @@ export class SessionService {
   private todoWaitSweepRunning = false;
   // In-memory only: reset on restart. Hold key = session:item:holdEvent.
   private readonly todoWaitSkipUntil = new Map<string, number>();
+  // Process-wide failure keys: `pr_lookup:<url>`, ledger and sweep failures.
   private readonly todoWaitLogged = new Set<string>();
+  // Per hold: reasons already logged. Dropped with the hold.
+  private readonly todoWaitHoldLogged = new Map<string, Set<string>>();
   private readonly todoWaitPrChecks = new Map<
     string,
-    { atMs: number; outcome: "merged" | "closed" | null; notFound: boolean }
+    { atMs: number; outcome: "merged" | "closed" | null }
   >();
   private readonly todoWaitPrNotFound = new Map<string, number>();
   private readonly scheduledWakeClaims = new Map<string, ScheduledWakeClaim>();
@@ -7342,6 +7345,12 @@ export class SessionService {
         if (isGitHubPermanentNotFoundError(extractGithubErrorText(error), binding.number))
           throw new InvalidTodoRequestError(`PR not found: ${target.url}`);
       }
+      // A fresh read replaces any older cached state of this PR.
+      if (state)
+        this.todoWaitPrChecks.set(target.url, {
+          atMs: Date.now(),
+          outcome: state.state === "OPEN" ? null : state.state === "MERGED" ? "merged" : "closed",
+        });
       if (state && state.state !== "OPEN")
         throw new InvalidTodoRequestError(
           `PR ${target.url} is already ${state.state.toLowerCase()}`,
@@ -7385,6 +7394,9 @@ export class SessionService {
       const records = listSessions(this.config.dataDir);
       const lookup = this.sessionWaitLookup(records);
       const taskLedgers = new Map<string, ReadonlyMap<string, TodoProjection> | Error>();
+      const holdKeys = new Set<string>();
+      const urls = new Set<string>();
+      let complete = true;
       for (const session of records) {
         if (
           session.status !== "running" &&
@@ -7397,12 +7409,17 @@ export class SessionService {
           if (!projection) continue;
           await this.pruneTodoHoldWakeState(session, projection);
           for (const item of heldExternalItems(projection)) {
+            holdKeys.add(`${session.id}:${item.itemId}:${item.holdEventId}`);
+            for (const target of item.waitFor ?? []) if (target.kind === "pr") urls.add(target.url);
             await this.processHeldItem(session, item, lookup, nowMs);
           }
         } catch (error) {
+          complete = false;
           this.logTodoWaitFailure("ledger_unreadable", session, error);
         }
       }
+      // A failed ledger read hides its holds: keep their state until it reads again.
+      if (complete) this.pruneTodoWaitState(holdKeys, urls);
     } finally {
       this.todoWaitSweepRunning = false;
     }
@@ -7425,6 +7442,27 @@ export class SessionService {
     });
   }
 
+  // True the first time a reason is recorded for the hold.
+  private markTodoWaitHoldLogged(holdKey: string, reason: string): boolean {
+    const reasons = this.todoWaitHoldLogged.get(holdKey) ?? new Set<string>();
+    if (reasons.has(reason)) return false;
+    reasons.add(reason);
+    this.todoWaitHoldLogged.set(holdKey, reasons);
+    return true;
+  }
+
+  // Drops in-memory state of holds and PR URLs that no held item references any more.
+  private pruneTodoWaitState(holdKeys: ReadonlySet<string>, urls: ReadonlySet<string>): void {
+    for (const map of [this.todoWaitSkipUntil, this.todoWaitPrNotFound, this.todoWaitHoldLogged])
+      for (const key of map.keys()) if (!holdKeys.has(key)) map.delete(key);
+    for (const url of this.todoWaitPrChecks.keys())
+      if (!urls.has(url)) this.todoWaitPrChecks.delete(url);
+    for (const key of this.todoWaitLogged) {
+      if (key.startsWith("pr_lookup:") && !urls.has(key.slice("pr_lookup:".length)))
+        this.todoWaitLogged.delete(key);
+    }
+  }
+
   private skipTodoWait(
     session: SessionRecord,
     item: HeldExternalItem,
@@ -7433,9 +7471,7 @@ export class SessionService {
     nowMs: number,
   ): void {
     this.todoWaitSkipUntil.set(holdKey, nowMs + TODO_WAIT_RETRY_MS);
-    const logKey = `skip:${holdKey}:${reason}`;
-    if (this.todoWaitLogged.has(logKey)) return;
-    this.todoWaitLogged.add(logKey);
+    if (!this.markTodoWaitHoldLogged(holdKey, reason)) return;
     this.logEvent("session.todo.wait_wake_skipped", {
       level: "info",
       sessionId: session.id,
@@ -7505,7 +7541,8 @@ export class SessionService {
     if (!binding) return null;
     if ((this.todoWaitPrNotFound.get(holdKey) ?? 0) >= TODO_WAIT_PR_NOT_FOUND_LIMIT) return null;
     const cached = this.todoWaitPrChecks.get(url);
-    if (cached?.outcome) return cached.outcome;
+    // Only a merge is final; a closed PR can reopen.
+    if (cached?.outcome === "merged") return cached.outcome;
     if (cached && nowMs - cached.atMs < TODO_WAIT_PR_RECHECK_MS) return null;
     const cwd = session.worktreePath;
     if (!cwd || !workspaceExists(cwd)) {
@@ -7513,12 +7550,14 @@ export class SessionService {
       return null;
     }
     const failed = (notFound: boolean, error: unknown): null => {
-      this.todoWaitPrChecks.set(url, { atMs: nowMs, outcome: null, notFound });
+      this.todoWaitPrChecks.set(url, { atMs: nowMs, outcome: null });
       this.todoWaitSkipUntil.set(holdKey, nowMs + TODO_WAIT_RETRY_MS);
       const kind = notFound ? "pr_not_found" : "pr_lookup";
-      const logKey = notFound ? `pr_not_found:${holdKey}` : `pr_lookup:${url}`;
-      if (!this.todoWaitLogged.has(logKey)) {
-        this.todoWaitLogged.add(logKey);
+      const firstLog = notFound
+        ? this.markTodoWaitHoldLogged(holdKey, "pr_not_found")
+        : !this.todoWaitLogged.has(`pr_lookup:${url}`);
+      if (firstLog) {
+        if (!notFound) this.todoWaitLogged.add(`pr_lookup:${url}`);
         this.logEvent("session.todo.wait_check_failed", {
           level: "warn",
           sessionId: session.id,
@@ -7550,7 +7589,7 @@ export class SessionService {
     this.todoWaitPrNotFound.delete(holdKey);
     this.todoWaitLogged.delete(`pr_lookup:${url}`);
     const outcome = state.state === "OPEN" ? null : state.state === "MERGED" ? "merged" : "closed";
-    this.todoWaitPrChecks.set(url, { atMs: nowMs, outcome, notFound: false });
+    this.todoWaitPrChecks.set(url, { atMs: nowMs, outcome });
     return outcome;
   }
 

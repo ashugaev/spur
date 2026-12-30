@@ -1341,6 +1341,83 @@ describe("SessionService requests", () => {
       expect(sendMessageToTmuxMock.mock.calls[0]?.[1]).toBe(message);
     });
 
+    it.each(["hold-time read sees the reopen", "hold-time read fails"] as const)(
+      "does not reuse a closed PR after it reopens (%s)",
+      async (mode) => {
+        ghMock.mockResolvedValue(prView("OPEN"));
+        const sessions = createSessionStore(runningSession());
+        const service = await createService();
+        spyOnReleaseDelivery(service);
+        const { itemId } = await holdFor(service, prWait);
+        ghMock.mockResolvedValue(prView("CLOSED"));
+        await sweep(service, 6 * 60_000);
+        expect(queued(sessions)).toHaveLength(1);
+
+        await service.mutateTodo("api-1", { action: "resume", itemId }, agent("api-1"));
+        if (mode === "hold-time read fails") ghMock.mockRejectedValue(new Error("network down"));
+        else ghMock.mockResolvedValue(prView("OPEN"));
+        await service.mutateTodo(
+          "api-1",
+          { action: "hold", itemId, blocker: "external", reason: "Again", waitFor: prWait },
+          agent("api-1"),
+        );
+        ghMock.mockResolvedValue(prView("OPEN"));
+        await sweep(service, 6 * 60_000);
+        await sweep(service, 6 * 60_000);
+        expect(queued(sessions)).toHaveLength(1);
+        expect(waitEvents("wait_wake_sent")).toHaveLength(1);
+      },
+    );
+
+    it("rolls back a parked attempt refused by pending consent", async () => {
+      const sessions = createSessionStore(
+        runningSession({ status: "stopped", stopReason: "manual_pause" }),
+        runningSession({ id: "api-9" }),
+      );
+      const service = await createService();
+      await holdFor(service, sessionWait("api-9"));
+      sessions.set("api-9", runningSession({ id: "api-9", status: "completed" }));
+      const consent = vi.spyOn(internals(service), "hasPendingInterfaceConsent");
+      consent.mockReturnValue(true);
+      await sweep(service);
+      expect(sessions.get("api-1")?.todoHoldWakes).toBeUndefined();
+      expect(waitEvents("wait_wake_failed")).toHaveLength(0);
+      expect(waitEvents("wait_wake_skipped")).toHaveLength(1);
+
+      consent.mockReturnValue(false);
+      const send = vi.spyOn(service, "send").mockResolvedValue({} as SessionView);
+      await sweep(service, 11 * 60_000);
+      await sweep(service, 11 * 60_000);
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(sessions.get("api-1")?.todoHoldWakes?.[0]?.wake).toMatchObject({
+        attempts: 0,
+        delivered: true,
+      });
+    });
+
+    it("drops in-memory wait state when its hold ends", async () => {
+      ghMock.mockResolvedValue(prView("OPEN"));
+      createSessionStore(runningSession());
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      const { itemId } = await holdFor(service, prWait);
+      ghMock.mockRejectedValue(new Error("network down"));
+      await sweep(service, 6 * 60_000);
+      const state = service as unknown as {
+        todoWaitPrChecks: Map<string, unknown>;
+        todoWaitSkipUntil: Map<string, unknown>;
+        todoWaitLogged: Set<string>;
+      };
+      expect(state.todoWaitPrChecks.size).toBe(1);
+      expect(state.todoWaitSkipUntil.size).toBe(1);
+      expect(state.todoWaitLogged.size).toBe(1);
+      await service.mutateTodo("api-1", { action: "resume", itemId }, agent("api-1"));
+      await sweep(service);
+      expect(state.todoWaitPrChecks.size).toBe(0);
+      expect(state.todoWaitSkipUntil.size).toBe(0);
+      expect(state.todoWaitLogged.size).toBe(0);
+    });
+
     it("prunes the state of a completed item", async () => {
       const sessions = createSessionStore(runningSession());
       const service = await createService();
@@ -1438,7 +1515,10 @@ describe("SessionService requests", () => {
       await holdFor(service, prWait);
       await holdFor(service, prWait, "api-2");
       ghMock.mockClear();
+      // The hold-time read counts as the last check.
       await sweep(service);
+      expect(ghMock).not.toHaveBeenCalled();
+      await sweep(service, 5 * 60_000);
       expect(ghMock).toHaveBeenCalledTimes(1);
       await sweep(service);
       expect(ghMock).toHaveBeenCalledTimes(1);
