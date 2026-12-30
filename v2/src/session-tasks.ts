@@ -223,6 +223,21 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** A task home's session record: the live one, else the archived one. Null when neither is readable. */
+export function readTaskHomeRecord(
+  dataDir: string,
+  homeId: string,
+): { record: SessionRecord; archived: boolean } | null {
+  const live = readSession(dataDir, homeId);
+  if (live) return { record: live, archived: false };
+  try {
+    const record = readArchivedSession(dataDir, homeId);
+    return record ? { record, archived: true } : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Canonical path of a task home's checkout, from the home session record's stored worktreePath.
  * Only a path that exists is cached. A home with no live record, no archived record or an
@@ -242,23 +257,18 @@ class HomePaths {
     const cached = this.canonical.get(homeId);
     if (cached !== undefined) return cached;
     if (this.gone.has(homeId)) return null;
-    let record = readSession(this.dataDir, homeId);
-    const archived = record === null;
-    if (record === null) {
-      try {
-        record = readArchivedSession(this.dataDir, homeId);
-      } catch {
-        this.gone.add(homeId);
-        return null;
-      }
+    const home = readTaskHomeRecord(this.dataDir, homeId);
+    if (home === null) {
+      this.gone.add(homeId);
+      return null;
     }
-    const path = record?.worktreePath.trim() ?? "";
+    const path = home.record.worktreePath.trim();
     const canonical = path === "" ? null : canonicalPathIfPresent(path);
     if (canonical !== null) {
       this.canonical.set(homeId, canonical);
       return canonical;
     }
-    if (archived) this.gone.add(homeId);
+    if (home.archived) this.gone.add(homeId);
     return null;
   }
 

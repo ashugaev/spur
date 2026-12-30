@@ -534,6 +534,7 @@ import {
 } from "./session-artifacts.js";
 import { normalizeWorkspaceReuse, sidecarOwnerId, workspaceIdOf } from "./session-desk.js";
 import {
+  readTaskHomeRecord,
   SessionTaskBinder,
   TASK_BACKFILL_BATCH_DESKS,
   type TaskHomeIndex,
@@ -19757,7 +19758,10 @@ export class SessionService {
           if (
             allocatedNewWorktree &&
             workspacePath &&
-            !this.hasOtherLiveWorktreePathUser(sessionId, workspacePath)
+            !this.hasActiveWorktreePathPeers(
+              { id: sessionId, worktreePath: workspacePath },
+              { canonical: true },
+            )
           ) {
             await removeWorktree(project.path, workspacePath);
             this.unregisterWorktreeConfig(workspacePath);
@@ -19959,7 +19963,10 @@ export class SessionService {
       prepared.worktree &&
       workspacePath &&
       !prepared.reuseWorkspacePath &&
-      !this.hasOtherLiveWorktreePathUser(prepared.sessionId, workspacePath)
+      !this.hasActiveWorktreePathPeers(
+        { id: prepared.sessionId, worktreePath: workspacePath },
+        { canonical: true },
+      )
     ) {
       await removeWorktree(prepared.project.path, workspacePath);
       this.unregisterWorktreeConfig(workspacePath);
@@ -20055,16 +20062,6 @@ export class SessionService {
     };
   }
 
-  private readTaskHomeRecord(homeId: string): SessionRecord | null {
-    const live = readSession(this.config.dataDir, homeId);
-    if (live) return live;
-    try {
-      return readArchivedSession(this.config.dataDir, homeId);
-    } catch {
-      return null;
-    }
-  }
-
   private taskHomeInFlight(homeId: string): boolean {
     return (
       readSession(this.config.dataDir, homeId)?.status === "spawning" ||
@@ -20115,7 +20112,7 @@ export class SessionService {
       record.worktreePath.trim() !== "" &&
       workspaceExists(record.worktreePath.trim());
     if (homeId !== null) {
-      const record = this.readTaskHomeRecord(homeId);
+      const record = readTaskHomeRecord(this.config.dataDir, homeId)?.record ?? null;
       if (usable(record)) return join(homeId, record, homeId);
       if (worktree && this.taskHomeInFlight(homeId)) {
         throw new TaskError({
@@ -20422,7 +20419,7 @@ export class SessionService {
           throw new Error("reuseWorkspaceSessionId: workspace binding changed before spawn");
       }
       if (taskPlan?.join) {
-        const home = this.readTaskHomeRecord(taskPlan.join.homeId);
+        const home = readTaskHomeRecord(this.config.dataDir, taskPlan.join.homeId)?.record ?? null;
         if (
           !home ||
           home.project !== record.project ||
@@ -20775,28 +20772,24 @@ export class SessionService {
     return mirrored;
   }
 
-  private hasActiveWorktreePathPeers(session: SessionRecord): boolean {
+  // canonical: compare real paths. A task joiner can share the checkout a failing home spawn
+  // created through a symlinked worktreeDir; it keeps the worktree.
+  private hasActiveWorktreePathPeers(
+    session: Pick<SessionRecord, "id" | "worktreePath">,
+    options?: { canonical?: boolean },
+  ): boolean {
+    const normalize = options?.canonical ? tryRealpath : (path: string) => path;
     const worktreePath = session.worktreePath.trim();
     if (!worktreePath) {
       return false;
     }
+    const target = normalize(worktreePath);
     return listSessions(this.config.dataDir).some(
       (candidate) =>
         candidate.id !== session.id &&
-        candidate.worktreePath.trim() === worktreePath &&
-        !isTerminalSessionStatus(candidate.status),
-    );
-  }
-
-  // A task joiner can share the checkout a failing home spawn created; it keeps the worktree.
-  private hasOtherLiveWorktreePathUser(sessionId: string, worktreePath: string): boolean {
-    const target = tryRealpath(worktreePath);
-    return listSessions(this.config.dataDir).some(
-      (record) =>
-        record.id !== sessionId &&
-        !isTerminalSessionStatus(record.status) &&
-        record.worktreePath.trim() !== "" &&
-        tryRealpath(record.worktreePath.trim()) === target,
+        !isTerminalSessionStatus(candidate.status) &&
+        candidate.worktreePath.trim() !== "" &&
+        normalize(candidate.worktreePath.trim()) === target,
     );
   }
 
