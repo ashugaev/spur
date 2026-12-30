@@ -11433,11 +11433,27 @@ describe("SessionService", () => {
     },
   );
 
-  it.each(["spawn", "spawnInBackground"] as const)(
-    "restores the accepted Claude effort after budget holds %s",
-    async (spawnMethod) => {
+  it.each([
+    ["spawn", "deferred"],
+    ["spawnInBackground", "deferred"],
+    ["spawnInBackground", "verified"],
+  ] as const)(
+    "restores the accepted Claude effort after budget holds %s with %s effort",
+    async (spawnMethod, acceptance) => {
       const config = baseConfig();
       const model = "accepted-model";
+      const catalog = {
+        fresh: true,
+        expiresAt: Date.now() + 60_000,
+        models: [
+          {
+            value: model,
+            displayName: "Fixture",
+            supportsEffort: true,
+            supportedEffortLevels: ["high"],
+          },
+        ],
+      };
       const project = {
         ...config.projects.api,
         preflight: { prompt: "Choose a branch" },
@@ -11459,7 +11475,7 @@ describe("SessionService", () => {
       const claude = await import("../../src/agents/claude.js");
       const probe = vi
         .spyOn(claude, "discoverClaudeModelCapabilities")
-        .mockResolvedValue(undefined);
+        .mockResolvedValue(acceptance === "verified" ? catalog : undefined);
       const models = await vi.importActual<typeof agentModelsModule>("../../src/agents/models.js");
       resolveAgentReasoningEffortMock.mockImplementation(models.resolveAgentReasoningEffort);
       const budgetedProject = { ...project, tokenBudget: 50 };
@@ -11495,18 +11511,7 @@ describe("SessionService", () => {
             },
           },
         });
-        probe.mockResolvedValue({
-          fresh: true,
-          expiresAt: Date.now() + 60_000,
-          models: [
-            {
-              value: model,
-              displayName: "Fixture",
-              supportsEffort: true,
-              supportedEffortLevels: ["high"],
-            },
-          ],
-        });
+        probe.mockResolvedValue(catalog);
         mockClaudeJsonlState("waiting");
         mockExitedThenRestoredProcess();
         const restored = await createDisposedSessionService();
@@ -35117,17 +35122,24 @@ describe("SessionService", () => {
     }
 
     it.each([
-      ["supported", undefined, ["high"]],
-      ["unsupported", "high", ["low"]],
-      ["unavailable", undefined, undefined],
+      ["deferred", "supported", undefined, ["high"]],
+      ["deferred", "unsupported", "high", ["low"]],
+      ["deferred", "unavailable", undefined, undefined],
+      ["verified", "supported", undefined, ["high"]],
+      ["verified", "unsupported", undefined, ["low"]],
+      ["verified", "unavailable", undefined, undefined],
     ] as const)(
-      "validates the accepted Claude effort after restart when %s",
-      async (condition, requestedEffort, supportedLevels) => {
+      "validates the accepted Claude effort after restart when %s becomes %s",
+      async (acceptance, condition, requestedEffort, supportedLevels) => {
         const config: ReturnType<typeof durableConfig> & {
           projects: { api: { reasoningEffort?: AppConfig["projects"][string]["reasoningEffort"] } };
         } = durableConfig();
         const project = config.projects.api;
         project.reasoningEffort = { claude: "high" };
+        if (acceptance === "verified") {
+          project.path = TEST_DATA_DIR;
+          project.worktree = false;
+        }
         setRecoveryMemory(7_000_000_000);
         mockClaudeJsonlState("waiting");
         const metadata = await vi.importActual<typeof metadataModule>("../../src/metadata.js");
@@ -35135,9 +35147,21 @@ describe("SessionService", () => {
         writeSessionMock.mockImplementation(metadata.writeSession);
         listSessionsMock.mockImplementation(metadata.listSessions);
         const claude = await import("../../src/agents/claude.js");
+        const catalog = (levels: readonly string[]) => ({
+          fresh: true,
+          expiresAt: Date.now() + 60_000,
+          models: [
+            {
+              value: claude.DEFAULT_CLAUDE_MODEL,
+              displayName: "Fixture",
+              supportsEffort: true,
+              supportedEffortLevels: [...levels],
+            },
+          ],
+        });
         const probe = vi
           .spyOn(claude, "discoverClaudeModelCapabilities")
-          .mockResolvedValue(undefined);
+          .mockResolvedValue(acceptance === "verified" ? catalog(["high"]) : undefined);
         const models = await vi.importActual<typeof agentModelsModule>(
           "../../src/agents/models.js",
         );
@@ -35152,14 +35176,27 @@ describe("SessionService", () => {
             ...(requestedEffort ? { reasoningEffort: requestedEffort } : {}),
           });
           expect(accepted).not.toHaveProperty("claudeEffort");
-          expect(metadata.readSession(TEST_DATA_DIR, accepted.id)).toMatchObject({
+          const queued = metadata.readSession(TEST_DATA_DIR, accepted.id);
+          expect(queued).toMatchObject({
             model: claude.DEFAULT_CLAUDE_MODEL,
-            claudeEffort: { state: "deferred", effort: "high" },
             spawnIntent: {
               phase: "queued",
               launchSelection: { model: claude.DEFAULT_CLAUDE_MODEL },
             },
           });
+          if (acceptance === "verified") {
+            expect(queued?.claudeEffort).toBeUndefined();
+            expect(queued?.spawnIntent?.launchSelection.reasoningEffort).toBe("high");
+            expect(queued?.reasoningEffort).toBeUndefined();
+            expect(probe).toHaveBeenLastCalledWith({
+              dataDir: config.dataDir,
+              waitForProbe: false,
+              workspacePath: TEST_DATA_DIR,
+            });
+          } else {
+            expect(queued?.claudeEffort).toEqual({ state: "deferred", effort: "high" });
+            expect(queued?.spawnIntent?.launchSelection.reasoningEffort).toBeUndefined();
+          }
           expect(createTmuxSessionMock).not.toHaveBeenCalled();
           expect(logSpurEventMock.mock.calls.map(([, entry]) => entry.event)).not.toContain(
             warning,
@@ -35168,20 +35205,8 @@ describe("SessionService", () => {
           await first.settleBackgroundSpawns();
 
           project.reasoningEffort = { claude: "low" };
-          if (supportedLevels) {
-            probe.mockResolvedValue({
-              fresh: true,
-              expiresAt: Date.now() + 60_000,
-              models: [
-                {
-                  value: claude.DEFAULT_CLAUDE_MODEL,
-                  displayName: "Fixture",
-                  supportsEffort: true,
-                  supportedEffortLevels: [...supportedLevels],
-                },
-              ],
-            });
-          }
+          probe.mockClear();
+          probe.mockResolvedValue(supportedLevels ? catalog(supportedLevels) : undefined);
           const restored = await createDisposedSessionService();
           try {
             setRecoveryMemory(20_000_000_000);

@@ -21438,8 +21438,16 @@ export class SessionService {
             this.telegramInstructions(sessionId, telegramOrigin !== undefined, telegramOrigin),
             githubPostInstructions(project, sessionId),
           );
+      // Recovery re-enters activation with absent runtime and pending submission.
+      const acceptedClaudeEffort =
+        agent === "claude"
+          ? (prepared.placeholder.claudeEffort?.effort ?? prepared.launchSelection.reasoningEffort)
+          : undefined;
       const budgetLimited = this.holdBudgetLimitedLaunch({
         ...spawnPlaceholder,
+        ...(acceptedClaudeEffort !== undefined
+          ? { claudeEffort: { state: "deferred", effort: acceptedClaudeEffort } }
+          : {}),
         worktreePath: workspacePath,
         status: "running",
         updatedAt: nowIso(),
@@ -21479,8 +21487,7 @@ export class SessionService {
       const effortActivation = await this.activateLaunchEffort(
         prepared.launchSelection,
         workspacePath,
-        // Recovery reaches activation again only when no prior runtime was launched.
-        prepared.placeholder.claudeEffort?.effort,
+        acceptedClaudeEffort,
       );
       const hookSetup = await setupSessionAgentHooks({
         agent,
