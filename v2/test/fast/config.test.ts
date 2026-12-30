@@ -4421,7 +4421,9 @@ projects:
     expect(approval.send.prompt).toContain(
       "then `spur send <reviewer-session>` current H/B handoff, then run readback once; rerun on each wake, arm when it passes",
     );
-    expect(approval.send.prompt).toContain("CHANGES_REQUESTED/BLOCKED lane: fix flow, no handoff");
+    expect(approval.send.prompt).toContain(
+      "CHANGES_REQUESTED/BLOCKED at current H/B: fix flow, no handoff; at other H/B behind a current native APPROVED: mismatched, recover as above",
+    );
     expect(approval.send.prompt).not.toContain("next approval wake");
     expect(approval.send.prompt).toContain("gh pr merge <n> --auto --squash");
     expect(approval.send.prompt).toContain("native auto-merge holds until required checks pass");
