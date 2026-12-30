@@ -128,6 +128,44 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("agent definitions", () => {
+  it("reveals the list count only after a successful read", async () => {
+    const firstRead = deferred<Response>();
+    const retry = deferred<Response>();
+    let reads = 0;
+    fetchMock.mockImplementation(async (input) => {
+      if (String(input) === definitionsUrl) {
+        reads += 1;
+        return reads === 1 ? firstRead.promise : retry.promise;
+      }
+      return fixture(input);
+    });
+
+    mount("demo");
+    const list = within(screen.getByRole("region", { name: "Agent definitions list" }));
+    expect(list.getByRole("status", { name: "Loading agent definitions" })).toBeVisible();
+    expect(list.queryByText("Definitions")).not.toBeInTheDocument();
+    expect(list.queryByText("0")).not.toBeInTheDocument();
+    expect(list.getByRole("button", { name: "New definition" })).toBeDisabled();
+
+    await act(async () =>
+      firstRead.resolve(Response.json({ error: "Unavailable" }, { status: 503 })),
+    );
+    expect(await list.findByRole("alert")).toHaveTextContent("Could not load agent definitions.");
+    expect(list.queryByText("Definitions")).not.toBeInTheDocument();
+    expect(list.queryByText("0")).not.toBeInTheDocument();
+    expect(list.getByRole("button", { name: "New definition" })).toBeDisabled();
+
+    fireEvent.click(list.getByRole("button", { name: "Retry" }));
+    expect(await list.findByRole("status", { name: "Loading agent definitions" })).toBeVisible();
+    expect(list.queryByText("0")).not.toBeInTheDocument();
+    await act(async () => retry.resolve(Response.json({ project: "demo", agents: [] })));
+    expect(await list.findByText("No agent definitions yet.")).toBeVisible();
+    expect(list.getByText("Definitions")).toBeVisible();
+    expect(list.getByText("0")).toBeVisible();
+    expect(list.getByRole("button", { name: "New definition" })).toBeEnabled();
+    expect(reads).toBe(2);
+  });
+
   it("chooses one project, reads its status choices, and preserves dashboard entry context", async () => {
     const view = mount();
     await screen.findByRole("option", { name: "Demo" });

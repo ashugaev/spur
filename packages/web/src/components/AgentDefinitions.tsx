@@ -318,6 +318,24 @@ export function AgentDefinitions({ projectId }: { projectId?: string }) {
   const values = reviewing ? (latest ? draftValues(latest) : undefined) : draft?.values;
   const editorKey = reviewing && latest ? `review:${project}:${latest.id}` : draft?.key;
   const showEditor = values !== undefined && editorKey !== undefined;
+  const definitionsError =
+    definitions.isError && !recovery ? (
+      <DataRow>
+        <div
+          role="alert"
+          className="flex flex-wrap items-center gap-2 text-[var(--color-status-error)]"
+        >
+          <p>Could not load agent definitions.</p>
+          <button
+            type="button"
+            className={FORM_BUTTON}
+            onClick={() => !writes.isLocked() && void definitions.refetch()}
+          >
+            Retry
+          </button>
+        </div>
+      </DataRow>
+    ) : null;
 
   return (
     <>
@@ -410,66 +428,55 @@ export function AgentDefinitions({ projectId }: { projectId?: string }) {
                       Definition write in progress…
                     </p>
                   ) : null}
-                  <Zone label="Definitions" tone="accent" count={definitions.data?.length ?? 0}>
-                    {definitions.isPending && !definitions.data ? (
-                      <div role="status" aria-label="Loading agent definitions" aria-busy="true">
-                        {[0, 1, 2].map((index) => (
-                          <DataRow key={index}>
-                            <span className="h-3.5 w-36 animate-pulse bg-[var(--color-bg-elevated)]" />
-                          </DataRow>
-                        ))}
-                      </div>
-                    ) : null}
-                    {definitions.isError && !recovery ? (
-                      <div
-                        role="alert"
-                        className="flex flex-wrap items-center gap-2 px-2 py-2 text-[var(--color-status-error)]"
-                      >
-                        <p>Could not load agent definitions.</p>
+                  {definitions.data ? (
+                    <Zone label="Definitions" tone="accent" count={definitions.data.length}>
+                      {definitionsError}
+                      {definitions.data.length === 0 ? (
+                        <DataRow>
+                          <p className="text-[var(--color-text-secondary)]">
+                            No agent definitions yet.
+                          </p>
+                        </DataRow>
+                      ) : null}
+                      {definitions.data.map((agent) => (
                         <button
+                          key={agent.id}
                           type="button"
-                          className={FORM_BUTTON}
-                          onClick={() => !writes.isLocked() && void definitions.refetch()}
+                          aria-current={
+                            agent.id === draft?.values.id || agent.id === latest?.id
+                              ? "true"
+                              : undefined
+                          }
+                          className={`${DATA_ROW_CLASS} ${FOCUS_RING_CLASS} min-h-12 w-full justify-between border-l-2 border-l-transparent text-left hover:bg-[var(--color-hover-overlay)] aria-[current=true]:border-l-[var(--color-accent)] aria-[current=true]:bg-[var(--color-bg-surface)] disabled:cursor-not-allowed disabled:opacity-50`}
+                          disabled={Boolean(write)}
+                          onClick={() => {
+                            if (draft?.revision && draft.initial.id === agent.id) return;
+                            leaveDraft(() => openDraft(agent));
+                          }}
                         >
-                          Retry
-                        </button>
-                      </div>
-                    ) : null}
-                    {definitions.data?.length === 0 ? (
-                      <DataRow>
-                        <p className="text-[var(--color-text-secondary)]">
-                          No agent definitions yet.
-                        </p>
-                      </DataRow>
-                    ) : null}
-                    {definitions.data?.map((agent) => (
-                      <button
-                        key={agent.id}
-                        type="button"
-                        aria-current={
-                          agent.id === draft?.values.id || agent.id === latest?.id
-                            ? "true"
-                            : undefined
-                        }
-                        className={`${DATA_ROW_CLASS} ${FOCUS_RING_CLASS} min-h-12 w-full justify-between border-l-2 border-l-transparent text-left hover:bg-[var(--color-hover-overlay)] aria-[current=true]:border-l-[var(--color-accent)] aria-[current=true]:bg-[var(--color-bg-surface)] disabled:cursor-not-allowed disabled:opacity-50`}
-                        disabled={Boolean(write)}
-                        onClick={() => {
-                          if (draft?.revision && draft.initial.id === agent.id) return;
-                          leaveDraft(() => openDraft(agent));
-                        }}
-                      >
-                        <span className="min-w-0 [overflow-wrap:anywhere]">
-                          <span className="block font-bold">{agent.name}</span>
-                          <span className="text-meta text-[var(--color-text-secondary)]">
-                            {agent.id}
+                          <span className="min-w-0 [overflow-wrap:anywhere]">
+                            <span className="block font-bold">{agent.name}</span>
+                            <span className="text-meta text-[var(--color-text-secondary)]">
+                              {agent.id}
+                            </span>
                           </span>
-                        </span>
-                        <span className="shrink-0 text-meta text-[var(--color-text-secondary)]">
-                          {AGENT_BRAND_NAMES[agent.runtime]}
-                        </span>
-                      </button>
-                    ))}
-                  </Zone>
+                          <span className="shrink-0 text-meta text-[var(--color-text-secondary)]">
+                            {AGENT_BRAND_NAMES[agent.runtime]}
+                          </span>
+                        </button>
+                      ))}
+                    </Zone>
+                  ) : definitions.isPending ? (
+                    <div role="status" aria-label="Loading agent definitions" aria-busy="true">
+                      {[0, 1, 2].map((index) => (
+                        <DataRow key={index}>
+                          <span className="h-3.5 w-36 animate-pulse bg-[var(--color-bg-elevated)]" />
+                        </DataRow>
+                      ))}
+                    </div>
+                  ) : (
+                    definitionsError
+                  )}
                 </>
               )}
             </section>
