@@ -2786,6 +2786,23 @@ export async function startServer(
         return;
       }
 
+      const sourceSettleSessionId = path.match(/^\/sessions\/([^/]+)\/source-settle$/)?.[1];
+      if (method === "POST" && sourceSettleSessionId) {
+        if (isAgentCaller(origin, request.headers["x-spur-caller-session"])) {
+          failRequest(response, 403, "Agent session cannot settle a Telegram allocation", {
+            method,
+            path,
+          });
+          return;
+        }
+        sendJson(
+          response,
+          200,
+          await service.settleUnknownTelegramAllocation(decodeURIComponent(sourceSettleSessionId)),
+        );
+        return;
+      }
+
       const wakeSessionId = path.match(/^\/sessions\/([^/]+)\/wake$/)?.[1];
       if (method === "POST" && wakeSessionId) {
         const parsed = parseSessionWakeRequest(await readJsonBody<unknown>(request));

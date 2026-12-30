@@ -1510,6 +1510,13 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "Clear source polling suppression for session.",
   ),
   operation(
+    "settle_source_allocation",
+    "POST",
+    "/sessions/{sessionId}/source-settle",
+    "Human only: clear an unresolved (creating or unknown) Telegram topic allocation so the next notice creates one fresh topic; refused when a topic receipt exists for the session.",
+    { response: "SourceSettleResponse" },
+  ),
+  operation(
     "wake_session",
     "POST",
     "/sessions/{sessionId}/wake",

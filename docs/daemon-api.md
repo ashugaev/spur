@@ -89,6 +89,7 @@ Project is a configured project id, the Shepherd project, a page project or an u
 - `POST /sessions/:id/submit-failed/retry` — queues ordinary prompts at the head and current ToDo resume wakes at the tail (wake retry returns `409` during restore or while an interface approval reply awaits queueing) — `v2/src/session-service.ts`.
 - `POST /sessions/:id/submit-failed/dismiss` — drops `submitFailedMessage`
 - `POST /sessions/:id/source-reply` — binding or instance default, ambiguous/unresolved allocation `400`; `images` `{name,data}[]` base64, invalid `400` before send, body cap 15 MB, response `images` count; `v2/src/session-service.ts`.
+- `POST /sessions/:id/source-settle` — human only, agent caller `403`; recorded topic receipt, allocated or handoff allocation `400`; [source](commands.md#source); `v2/src/server.ts`, `v2/src/session-service.ts`.
 - `GET /sessions/:id/source-info` — read-only association; `diagnostics=1` observes binding/default routing with redacted diagnostics/runtime identity, including ambiguous or unavailable defaults; no allocation; `v2/src/server.ts`, `v2/src/session-service.ts`, `v2/src/types.ts`.
 - `POST /sessions/:id/opened`
 - `POST /sessions/:id/pause`

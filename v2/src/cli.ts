@@ -205,6 +205,7 @@ import {
   type SharedMemoryRemoveResponse,
   type SharedMemoryScope,
   type SourcePollEnableResponse,
+  type SourceSettleResponse,
   type SourceInfoResponse,
   type SourceReplyButton,
   type SourceReplyRequest,
@@ -660,6 +661,12 @@ function renderSourcePollEnableResponse(response: SourcePollEnableResponse): str
   return response.cleared
     .map((entry) => `${entry.sourceId}: re-enabled polling for PR #${entry.prNumber}`)
     .join("\n");
+}
+
+function renderSourceSettleResponse(response: SourceSettleResponse): string {
+  return response.settled
+    ? `Settled Telegram topic allocation for ${response.sessionId}`
+    : `No unresolved Telegram topic allocation for ${response.sessionId}`;
 }
 
 function renderStateSubscription(record: SessionStateSubscription): string {
@@ -6702,6 +6709,33 @@ export function createProgram(cliEntrypoint: string): Command {
             configPath,
           ),
         render: renderSourcePollEnableResponse,
+      });
+    });
+
+  source
+    .command("settle")
+    .description(
+      "Human only: clear an unknown Telegram topic create so the next notice creates one topic.",
+    )
+    .requiredOption("--session <id>", "Session id")
+    .option("--json", "Print raw JSON")
+    .action(async (options: { session: string; json?: boolean }, command: Command) => {
+      const configPath = prepareInstanceConfig(
+        (command.parent as Command).parent as Command,
+      ).configPath;
+      const sessionId = options.session.trim();
+      if (!sessionId) throw new Error("source settle requires --session");
+      await outputResult({
+        json: Boolean(options.json),
+        label: "settling Telegram topic allocation",
+        action: () =>
+          postJson<SourceSettleResponse>(
+            cliEntrypoint,
+            `/sessions/${encodeURIComponent(sessionId)}/source-settle`,
+            {},
+            configPath,
+          ),
+        render: renderSourceSettleResponse,
       });
     });
 

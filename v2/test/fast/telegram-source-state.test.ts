@@ -2,7 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   claimTelegramTopicDeletion,
   createTelegramTopic,
+  telegramCreateNeverSent,
   telegramCreateWasRejected,
+  telegramErrorDetail,
   deleteTelegramTopic,
   editTelegramTopic,
   sendTelegramChatAction,
@@ -1287,5 +1289,96 @@ describe("sendTelegramChatAction", () => {
 
     await expect(sendTelegramChatAction({ token: "token-123" }, 123)).resolves.toEqual({});
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+function fetchFailure(cause: unknown): TypeError {
+  return new TypeError("fetch failed", { cause });
+}
+
+function sysError(code: string, syscall?: string): Error {
+  return Object.assign(new Error(code), { code, ...(syscall ? { syscall } : {}) });
+}
+
+describe("telegram create classification", () => {
+  it.each([
+    ["ECONNREFUSED", "connect"],
+    ["EHOSTUNREACH", "connect"],
+    ["ENETUNREACH", "connect"],
+    ["ENOTFOUND", "getaddrinfo"],
+    ["EAI_AGAIN", "getaddrinfo"],
+    ["EAI_NONAME", "getaddrinfo"],
+  ])("classifies only proven pre-send create failures as never sent: %s", (code, syscall) => {
+    expect(telegramCreateNeverSent(fetchFailure(sysError(code, syscall)))).toBe(true);
+    expect(
+      telegramCreateNeverSent(
+        fetchFailure(
+          new AggregateError([sysError(code, syscall), sysError(code, syscall)], "all refused"),
+        ),
+      ),
+    ).toBe(true);
+  });
+
+  it.each([
+    ["ECONNRESET", fetchFailure(sysError("ECONNRESET", "read"))],
+    ["UND_ERR_SOCKET", fetchFailure(sysError("UND_ERR_SOCKET"))],
+    ["EHOSTUNREACH write", fetchFailure(sysError("EHOSTUNREACH", "write"))],
+    ["EHOSTUNREACH read", fetchFailure(sysError("EHOSTUNREACH", "read"))],
+    ["ECONNREFUSED no syscall", fetchFailure(sysError("ECONNREFUSED"))],
+    ["ENOTFOUND connect", fetchFailure(sysError("ENOTFOUND", "connect"))],
+    ["CERT_HAS_EXPIRED", fetchFailure(sysError("CERT_HAS_EXPIRED"))],
+    ["UND_ERR_CONNECT_TIMEOUT", fetchFailure(sysError("UND_ERR_CONNECT_TIMEOUT"))],
+    ["AbortError", new DOMException("aborted", "AbortError")],
+    ["cause-less TypeError", new TypeError("fetch failed")],
+    ["plain Error", Object.assign(new Error("x"), { cause: sysError("ECONNREFUSED", "connect") })],
+    [
+      "mixed AggregateError",
+      fetchFailure(
+        new AggregateError([sysError("ECONNREFUSED", "connect"), sysError("ECONNREFUSED")], "mix"),
+      ),
+    ],
+    ["empty AggregateError", fetchFailure(new AggregateError([], "none"))],
+  ])("keeps ambiguous create failure unknown: %s", (_name, error) => {
+    expect(telegramCreateNeverSent(error)).toBe(false);
+  });
+
+  it("keeps a 5xx API response unknown", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValue(
+          new Response(JSON.stringify({ ok: false, description: "boom" }), { status: 500 }),
+        ),
+    );
+    const failure: unknown = await createTelegramTopic({ token: "fixture" }, -1001, "x").catch(
+      (error: unknown) => error,
+    );
+    expect(telegramCreateNeverSent(failure)).toBe(false);
+    vi.unstubAllGlobals();
+  });
+
+  it("telegramErrorDetail names code and status and redacts token", async () => {
+    expect(telegramErrorDetail(fetchFailure(sysError("ECONNREFUSED", "connect")), "tok-123")).toBe(
+      "fetch failed (cause ECONNREFUSED)",
+    );
+    expect(telegramErrorDetail(new Error("bad tok-123 url"), "tok-123")).toBe(
+      "bad <telegram-token> url",
+    );
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValue(
+          new Response(JSON.stringify({ ok: false, description: "no tok-123" }), { status: 403 }),
+        ),
+    );
+    const failure: unknown = await createTelegramTopic({ token: "tok-123" }, -1001, "x").catch(
+      (error: unknown) => error,
+    );
+    vi.unstubAllGlobals();
+    const detail = telegramErrorDetail(failure, "tok-123");
+    expect(detail).toContain("status 403");
+    expect(detail).not.toContain("tok-123");
   });
 });
