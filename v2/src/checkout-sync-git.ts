@@ -194,16 +194,20 @@ interface StatusEntry {
   submoduleDirty: boolean;
 }
 
-function parseStatus(output: string): StatusEntry[] {
+function parseStatus(output: string): { entries: StatusEntry[]; embedded: string[] } {
   const tokens = output.split("\0");
   const entries: StatusEntry[] = [];
+  const embedded: string[] = [];
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index] ?? "";
     if (token.length === 0) continue;
     const kind = token[0];
     if (kind === "?") {
       // An untracked embedded repository shows as "dir/"; never captured, never touched.
-      if (token.endsWith("/")) continue;
+      if (token.endsWith("/")) {
+        embedded.push(token.slice(2));
+        continue;
+      }
       entries.push({ path: token.slice(2), unmerged: false, submoduleDirty: false });
     } else if (kind === "1" || kind === "2") {
       const fields = token.split(" ");
@@ -220,7 +224,7 @@ function parseStatus(output: string): StatusEntry[] {
       entries.push({ path: fields.slice(10).join(" "), unmerged: true, submoduleDirty: false });
     }
   }
-  return entries;
+  return { entries, embedded };
 }
 
 async function operationBusy(gitDir: string): Promise<"index_locked" | "operation" | null> {
@@ -229,14 +233,16 @@ async function operationBusy(gitDir: string): Promise<"index_locked" | "operatio
   return null;
 }
 
-async function readStatus(path: string): Promise<StatusEntry[]> {
-  return parseStatus(
-    await gitOk(
-      path,
-      ["status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignore-submodules=none"],
-      { readOnly: true },
-    ),
+async function statusOutput(path: string): Promise<string> {
+  return gitOk(
+    path,
+    ["status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignore-submodules=none"],
+    { readOnly: true },
   );
+}
+
+async function readStatus(path: string): Promise<StatusEntry[]> {
+  return parseStatus(await statusOutput(path)).entries;
 }
 
 async function resolveRefs(
@@ -269,27 +275,14 @@ async function lfsPaths(path: string, paths: string[]): Promise<boolean> {
   return false;
 }
 
-async function addedPathsHitIgnored(path: string, defaultBranch: string): Promise<boolean> {
-  const added = nulList(
-    await gitOk(
-      path,
-      [
-        "diff",
-        "--name-only",
-        "-z",
-        "--no-renames",
-        "--diff-filter=A",
-        "HEAD",
-        originRef(defaultBranch),
-      ],
-      { readOnly: true },
-    ),
-  );
-  const candidates = new Set<string>();
-  for (const entry of added) {
-    const parts = entry.split("/");
-    for (let end = 1; end <= parts.length; end += 1) candidates.add(parts.slice(0, end).join("/"));
-  }
+// One collision rule for every local entry git will not capture and the
+// checkout will not preserve: ignored files and directories, and untracked
+// embedded repositories. Against the full target tree, a conflict is
+// (a) a target blob at the entry or at any ancestor of it, or
+// (b) a non-directory entry (file, symlink, embedded repo root) where the
+//     target needs a directory, i.e. has a path beneath it.
+// An ignored plain directory only merges with target files beneath it.
+async function targetCollision(path: string, defaultBranch: string): Promise<boolean> {
   const ignored = nulList(
     await gitOk(
       path,
@@ -297,23 +290,30 @@ async function addedPathsHitIgnored(path: string, defaultBranch: string): Promis
       { readOnly: true },
     ),
   );
-  if (ignored.length === 0) return false;
-  if (ignored.some((entry) => candidates.has(entry.replace(/\/$/, "")))) return true;
-  // Reverse form: origin holds a FILE where an ignored entry sits at or below
-  // that path (checkout would delete the directory's ignored contents).
-  const originFiles = new Set(
+  const embedded = parseStatus(await statusOutput(path)).embedded;
+  const protectedEntries = [
+    ...ignored.map((entry) => ({ path: entry.replace(/\/$/, ""), plainDir: entry.endsWith("/") })),
+    ...embedded.map((entry) => ({ path: entry.replace(/\/$/, ""), plainDir: false })),
+  ];
+  if (protectedEntries.length === 0) return false;
+  const blobs = new Set(
     nulList(
       await gitOk(path, ["ls-tree", "-r", "-z", "--name-only", originRef(defaultBranch)], {
         readOnly: true,
       }),
     ),
   );
-  return ignored.some((entry) => {
-    const parts = entry.replace(/\/$/, "").split("/");
+  const directories = new Set<string>();
+  for (const blob of blobs) {
+    const parts = blob.split("/");
+    for (let end = 1; end < parts.length; end += 1) directories.add(parts.slice(0, end).join("/"));
+  }
+  return protectedEntries.some((entry) => {
+    const parts = entry.path.split("/");
     for (let end = 1; end <= parts.length; end += 1) {
-      if (originFiles.has(parts.slice(0, end).join("/"))) return true;
+      if (blobs.has(parts.slice(0, end).join("/"))) return true;
     }
-    return false;
+    return !entry.plainDir && directories.has(entry.path);
   });
 }
 
@@ -430,7 +430,7 @@ async function probe(path: string, defaultBranch: string): Promise<ProbeResult> 
   if (clean && branch === defaultBranch && headSha === originSha && localSha === headSha) {
     return { kind: "clean_equal" };
   }
-  if (await addedPathsHitIgnored(path, defaultBranch)) {
+  if (await targetCollision(path, defaultBranch)) {
     return skip("ignored_overwrite");
   }
   const origin = originRef(defaultBranch);
@@ -689,7 +689,7 @@ async function align(
       const current = await stateUnchanged(path, defaultBranch, state);
       if (!current.same || current.entries.length > 0) return { kind: "changed" };
       if (isLive()) return { kind: "skip", reason: "live_session" };
-      if (await addedPathsHitIgnored(path, defaultBranch)) {
+      if (await targetCollision(path, defaultBranch)) {
         return { kind: "skip", reason: "ignored_overwrite" };
       }
       await gitOk(path, ["checkout", "-B", defaultBranch, originRef(defaultBranch)]);
@@ -775,7 +775,7 @@ async function reset(
       if (!current.same) return { kind: "changed" };
       if ((await snapshotTree(path)) !== snapshot) return { kind: "changed" };
       if (isLive()) return { kind: "skip", reason: "live_session" };
-      if (await addedPathsHitIgnored(path, defaultBranch)) {
+      if (await targetCollision(path, defaultBranch)) {
         return { kind: "skip", reason: "ignored_overwrite" };
       }
       const captured = nulList(

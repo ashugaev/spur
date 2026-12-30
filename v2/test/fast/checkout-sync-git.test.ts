@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -67,6 +68,15 @@ function advanceOrigin(repos: Repos, name = "upstream.txt", content = "up\n"): s
   commitFile(repos.other, name, content);
   git(repos.other, "push", "-q", "origin", "main");
   return git(repos.other, "rev-parse", "HEAD");
+}
+
+function addNestedRepo(work: string, name: string): void {
+  const nested = join(work, name);
+  mkdirSync(nested);
+  git(nested, "init", "-q", "-b", "main");
+  git(nested, "config", "user.name", "Test");
+  git(nested, "config", "user.email", "test@example.com");
+  commitFile(nested, "n.txt", "n\n");
 }
 
 function fakeScanner(dir: string, body: string): string {
@@ -294,6 +304,21 @@ describe("checkout sync git", () => {
     expect(readFileSync(join(work, "upstream.txt"), "utf8")).toBe("ignored later\n");
   });
 
+  it("rechecks embedded repo collisions before align and reset", async () => {
+    const repos = await setupRepos();
+    const { work } = repos;
+    advanceOrigin(repos, "nested/f.txt", "x\n");
+    const aligning = await sync.probe(work, "main");
+    if (aligning.kind !== "align") throw new Error("expected align");
+    addNestedRepo(work, "nested");
+    expect(await sync.align(work, "main", aligning.state, notLive)).toEqual({
+      kind: "skip",
+      reason: "ignored_overwrite",
+    });
+    expect(existsSync(join(work, "nested", "n.txt"))).toBe(true);
+    expect(git(work, "rev-parse", "HEAD")).toBe(aligning.state.headSha);
+  });
+
   it("leaves untracked embedded repositories out of the sync", async () => {
     const repos = await setupRepos();
     const { work } = repos;
@@ -407,6 +432,31 @@ describe("checkout sync git", () => {
           git(repos.other, "rm", "-q", "-r", "a");
           commitFile(repos.other, "a", "now a file\n");
           git(repos.other, "push", "-q", "origin", "main");
+        },
+      ],
+      [
+        "ignored_overwrite",
+        (repos) => {
+          commitFile(repos.work, "dir/x", "x\n");
+          commitFile(repos.work, ".gitignore", "dir\n");
+          git(repos.work, "push", "-q", "origin", "main");
+          advanceOrigin(repos);
+          rmSync(join(repos.work, "dir"), { recursive: true });
+          writeFileSync(join(repos.work, "dir"), "ignored file over a tracked directory\n");
+        },
+      ],
+      [
+        "ignored_overwrite",
+        (repos) => {
+          addNestedRepo(repos.work, "nested");
+          advanceOrigin(repos, "nested/f.txt", "x\n");
+        },
+      ],
+      [
+        "ignored_overwrite",
+        (repos) => {
+          addNestedRepo(repos.work, "nested");
+          advanceOrigin(repos, "nested", "a file\n");
         },
       ],
     ];
