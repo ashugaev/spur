@@ -1723,7 +1723,7 @@ describe("scanCodexRolloutForMessage", () => {
     },
   );
 
-  it("proves original Codex startup receipts", { timeout: 75_000 }, async () => {
+  async function createStartupReceiptFixture(signal: AbortSignal) {
     const realFs = await vi.importActual<typeof Fs>("node:fs");
     const realOs = await vi.importActual<typeof Os>("node:os");
     const realPromises = await vi.importActual<typeof FsPromises>("node:fs/promises");
@@ -1779,15 +1779,29 @@ describe("scanCodexRolloutForMessage", () => {
     const prompt = input(image.bytes, 5);
     const complete = event("task_complete", 6);
     const rollout = [meta, start, prelude, prompt, complete];
-    const writeRollout = (records: readonly string[], path = file) =>
-      realPromises.writeFile(path, records.join("\n") + "\n");
+    const writeRollout = (records: readonly string[], path = file) => {
+      signal.throwIfAborted();
+      return realPromises.writeFile(path, records.join("\n") + "\n");
+    };
 
     vi.doMock("node:fs", () => realFs);
     vi.doMock("node:fs/promises", () => realPromises);
     vi.doMock("node:readline", () => realReadline);
     vi.resetModules();
+    const dispose = async () => {
+      vi.doMock("node:fs", () => previousFs);
+      vi.doMock("node:fs/promises", () => previousPromises);
+      vi.doMock("node:readline", () => previousReadline);
+      await realPromises.rm(base, { recursive: true, force: true });
+    };
     try {
       const actual = await vi.importActual<typeof CodexModule>("../../src/agents/codex.js");
+      const hasReceipt = (
+        scope: Parameters<typeof CodexModule.hasCodexStartupReceipt>[1] = receipt,
+      ) => {
+        signal.throwIfAborted();
+        return actual.hasCodexStartupReceipt(root, scope, signal);
+      };
       const check = async (
         label: string,
         rows: readonly string[],
@@ -1795,13 +1809,14 @@ describe("scanCodexRolloutForMessage", () => {
         scope: Parameters<typeof CodexModule.hasCodexStartupReceipt>[1] = receipt,
       ) => {
         await writeRollout(rows);
-        await expect(actual.hasCodexStartupReceipt(root, scope), label).resolves.toBe(expected);
+        await expect(hasReceipt(scope), label).resolves.toBe(expected);
       };
       const readPass = async (
         scope: Parameters<typeof CodexModule.scanCodexStartupReceipt>[1],
         progress?: CodexModule.CodexStartupProgress,
       ) => {
-        const result = await actual.scanCodexStartupReceipt(root, scope, undefined, progress);
+        signal.throwIfAborted();
+        const result = await actual.scanCodexStartupReceipt(root, scope, signal, progress);
         if (!result) throw new Error("Missing startup proof pass");
         try {
           expect(result.revalidate()).toBe(true);
@@ -1810,11 +1825,118 @@ describe("scanCodexRolloutForMessage", () => {
           await result.close();
         }
       };
+      return {
+        actual,
+        base,
+        root,
+        file,
+        realPromises,
+        image,
+        at,
+        record,
+        text,
+        user,
+        event,
+        receipt,
+        imageParts,
+        url,
+        promptParts,
+        input,
+        start,
+        prompt,
+        complete,
+        meta,
+        prelude,
+        rollout,
+        writeRollout,
+        hasReceipt,
+        check,
+        readPass,
+        dispose,
+        signal,
+      };
+    } catch (error) {
+      await dispose();
+      throw error;
+    }
+  }
+
+  function startupReceiptTest(
+    name: string,
+    exercise: (fixture: Awaited<ReturnType<typeof createStartupReceiptFixture>>) => Promise<void>,
+  ) {
+    it(name, { timeout: 75_000 }, ({ signal, onTestFinished }) => {
+      const pending = (async () => {
+        const fixture = await createStartupReceiptFixture(signal);
+        try {
+          signal.throwIfAborted();
+          await exercise(fixture);
+        } finally {
+          await fixture.dispose();
+        }
+      })();
+      // A runner timeout aborts the proof. Wait for worker shutdown and file cleanup.
+      onTestFinished(() => pending.catch(() => {}));
+      return pending;
+    });
+  }
+
+  async function encodeFixturePng(data: Buffer, width: number, height: number, source: boolean) {
+    const { default: sharp } = await import("sharp");
+    const png = await sharp(data, { raw: { width, height, channels: 4 } })
+      .png()
+      .toBuffer();
+    // Sharp adds pHYs. Native output contains only IHDR, IDAT and IEND.
+    return source ? png : Buffer.concat([png.subarray(0, 33), png.subarray(54)]);
+  }
+
+  type Pixel = readonly [number, number, number, number, number, number];
+  function makePng(width: number, height: number, changes: readonly Pixel[], source = false) {
+    const data = Buffer.alloc(width * height * 4).fill(Buffer.from([41, 113, 229, 167]));
+    for (const [x, y, ...pixel] of changes) data.set(pixel, (y * width + x) * 4);
+    return encodeFixturePng(data, width, height, source);
+  }
+
+  const transparentPng = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAACddGYaAAAAHElEQVR4nGMQW3jqPwMDA4PYwlP/GWEMBgYGBgBtkQeCGN9UdQAAAABJRU5ErkJggg==",
+    "base64",
+  );
+
+  startupReceiptTest(
+    "proves original Codex startup framing and image receipts",
+    async ({
+      actual,
+      base,
+      root,
+      file,
+      realPromises,
+      image,
+      at,
+      record,
+      text,
+      user,
+      event,
+      receipt,
+      imageParts,
+      url,
+      promptParts,
+      input,
+      start,
+      prompt,
+      complete,
+      meta,
+      prelude,
+      rollout,
+      writeRollout,
+      hasReceipt,
+      check,
+      signal,
+    }) => {
       await writeRollout(rollout);
       expect(
         (await actual.scanCodexRolloutForMessage(root, receipt.message, new Map())).found,
       ).toBe(false);
-      await expect(actual.hasCodexStartupReceipt(root, receipt)).resolves.toBe(true);
+      await expect(hasReceipt()).resolves.toBe(true);
       await check(
         "bounded reader assembles multi-chunk records",
         [
@@ -1833,10 +1955,7 @@ describe("scanCodexRolloutForMessage", () => {
         ["pre-attempt metadata", { uncertainAt: at(2) }],
         ["invalid attempt", { uncertainAt: "invalid" }],
       ] as const) {
-        await expect(
-          actual.hasCodexStartupReceipt(root, { ...receipt, ...scope }),
-          label,
-        ).resolves.toBe(false);
+        await expect(hasReceipt({ ...receipt, ...scope }), label).resolves.toBe(false);
       }
       for (const [label, records] of [
         [
@@ -1875,9 +1994,6 @@ describe("scanCodexRolloutForMessage", () => {
       const transparentGif = fromBase64(
         "R0lGODlhAwACAIEAAAAAABahygAAAAAAACH5BAEAAAAALAAAAAADAAIAAAgIAAMAEBggQEAAOw==",
       );
-      const transparentPng = fromBase64(
-        "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAACddGYaAAAAHElEQVR4nGMQW3jqPwMDA4PYwlP/GWEMBgYGBgBtkQeCGN9UdQAAAABJRU5ErkJggg==",
-      );
       const wrongAlpha = fromBase64(
         "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAACddGYaAAAAHUlEQVR4nGMQW3jqPwMDw3+xhaf+MzIwMDBABRgAf38IgX804DUAAAAASUVORK5CYII=",
       );
@@ -1910,18 +2026,6 @@ describe("scanCodexRolloutForMessage", () => {
         "iVBORw0KGgoAAAANSUhEUgAAAAUAAAAECAYAAABGM/VAAAAAX0lEQVR4AQFUAKv/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWocr/7R1TABahyv8AAAAAAAAAAADtHVMAFqHK/xahyv8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADzMMu7j7QIkAAAAASUVORK5CYII=",
       );
       const { default: sharp } = await import("sharp");
-      const encodeFixturePng = async (
-        data: Buffer,
-        width: number,
-        height: number,
-        source: boolean,
-      ) => {
-        const png = await sharp(data, { raw: { width, height, channels: 4 } })
-          .png()
-          .toBuffer();
-        // Sharp adds pHYs. Native output contains only IHDR, IDAT and IEND.
-        return source ? png : Buffer.concat([png.subarray(0, 33), png.subarray(54)]);
-      };
       const replacePixel = async (png: Buffer, index: number, pixel: number[]) => {
         const { data, info } = await sharp(png).raw().toBuffer({ resolveWithObject: true });
         data.set(pixel, index * 4);
@@ -2434,19 +2538,48 @@ describe("scanCodexRolloutForMessage", () => {
         await check(label, [meta, start, prompt, ...rows], expected);
       }
 
+      await writeRollout([meta, start]);
+      await realPromises.truncate(file, 70 * 1024 * 1024);
+      await expect(hasReceipt()).resolves.toBe(false);
+      await writeRollout(rollout);
+      await writeRollout(rollout, join(root, "duplicate.jsonl"));
+      await expect(hasReceipt()).resolves.toBe(false);
+      const overBudget = join(root, "over-budget");
+      await realPromises.mkdir(overBudget);
+      await realPromises.rm(join(root, "duplicate.jsonl"));
+      await Promise.all(
+        Array.from({ length: 513 }, (_, index) =>
+          realPromises.mkdir(join(overBudget, String(index))),
+        ),
+      );
+      await expect(actual.scanCodexStartupReceipt(root, receipt, signal)).resolves.toBeNull();
+    },
+  );
+
+  startupReceiptTest(
+    "proves resized PNG receipts across ordered bounded passes",
+    async ({
+      root,
+      file,
+      realPromises,
+      image,
+      at,
+      text,
+      user,
+      event,
+      receipt,
+      imageParts,
+      url,
+      start,
+      complete,
+      meta,
+      writeRollout,
+      hasReceipt,
+      check,
+      readPass,
+    }) => {
       // Sparse channel values captured from Codex 0.180.0 debug prompt-input.
       // Keeping the decoded oracle here avoids shipping multi-MiB PNG fixtures.
-      type Pixel = readonly [number, number, number, number, number, number];
-      const makePng = async (
-        width: number,
-        height: number,
-        changes: readonly Pixel[],
-        source = false,
-      ) => {
-        const data = Buffer.alloc(width * height * 4).fill(Buffer.from([41, 113, 229, 167]));
-        for (const [x, y, ...pixel] of changes) data.set(pixel, (y * width + x) * 4);
-        return encodeFixturePng(data, width, height, source);
-      };
       const sourcePng = (height: number) =>
         makePng(
           4096,
@@ -2530,7 +2663,7 @@ describe("scanCodexRolloutForMessage", () => {
           if (comparing) yields++;
         }, 5);
         try {
-          await expect(actual.hasCodexStartupReceipt(root, original(square))).resolves.toBe(true);
+          await expect(hasReceipt(original(square))).resolves.toBe(true);
           expect(yields).toBeGreaterThan(1);
         } finally {
           clearInterval(heartbeat);
@@ -2767,148 +2900,169 @@ describe("scanCodexRolloutForMessage", () => {
         } finally {
           deadlineClock.mockRestore();
         }
-
-        const fixture = async (name: string) =>
-          gunzipSync(
-            await realPromises.readFile(
-              new URL(`../fixtures/codex-startup-jpeg/${name}.jpg.gz`, import.meta.url),
-            ),
-          );
-        const bigJpeg = await fixture("square-original");
-        const nativeJpeg = await fixture("square-prepared");
-        const mixed = { ...pair, images: [{ ...image, bytes: bigJpeg }, slot] };
-        const mixedInput = (jpeg: Buffer, detail = "original", mime = "jpeg") =>
-          user(
-            [
-              ...imageParts(url(jpeg, mime), image.path, 1, detail),
-              ...imageParts(url(wideTarget, "png"), slot.path, 2, "original"),
-              text(receipt.message),
-            ],
-            5,
-          );
-        await check(
-          "mixed ordered JPEG and PNG",
-          [meta, start, mixedInput(nativeJpeg), complete],
-          true,
-          mixed,
-        );
-        await check(
-          "unchanged JPEG and resized PNG",
-          [meta, start, mixedInput(bigJpeg, "high"), complete],
-          true,
-          mixed,
-        );
-        await check(
-          "changed JPEG detail",
-          [meta, start, mixedInput(nativeJpeg, "high"), complete],
-          false,
-          mixed,
-        );
-        await check(
-          "wrong native JPEG MIME",
-          [meta, start, mixedInput(nativeJpeg, "original", "png"), complete],
-          false,
-          mixed,
-        );
-        const badEoi = Buffer.concat([nativeJpeg, Buffer.from([0])]);
-        await check(
-          "trailing bytes after JPEG EOI",
-          [meta, start, mixedInput(badEoi), complete],
-          false,
-          mixed,
-        );
-        const changedJpeg = Buffer.from(nativeJpeg);
-        changedJpeg[changedJpeg.length - 4] = changedJpeg.readUInt8(changedJpeg.length - 4) ^ 1;
-        await check(
-          "changed late JPEG bytes",
-          [meta, start, mixedInput(changedJpeg), complete],
-          false,
-          mixed,
-        );
-        const webp = (name: string) =>
-          realPromises.readFile(
-            new URL(`../fixtures/codex-startup-webp/${name}.webp`, import.meta.url),
-          );
-        const [extended, extendedPrepared, lossless, losslessPrepared] = await Promise.all([
-          webp("extended-source"),
-          webp("extended-prepared"),
-          webp("lossless-source"),
-          webp("lossless-prepared"),
-        ]);
-        const webpInput = (bytes: Buffer, detail = "original", mime = "webp") =>
-          user([...imageParts(url(bytes, mime), image.path, 1, detail), text(receipt.message)], 5);
-        for (const [label, source, prepared] of [
-          ["extended alpha", extended, extendedPrepared],
-          ["lossless alpha", lossless, losslessPrepared],
-        ] as const) {
-          await check(
-            `native ${label} WebP`,
-            [meta, start, webpInput(prepared), complete],
-            true,
-            original(source),
-          );
-        }
-        const hiddenRed = await webp("extended-changed-hidden-red");
-        await check(
-          "WebP red channel changed under zero alpha",
-          [meta, start, webpInput(hiddenRed), complete],
-          false,
-          original(extended),
-        );
-        const badAlphaControl = Buffer.from(extended);
-        badAlphaControl[38] = 2;
-        for (const [label, source, prepared, detail, mime] of [
-          ["unsupported alpha control", badAlphaControl, extendedPrepared, "original", "webp"],
-          ["mismatched pixels", extended, losslessPrepared, "original", "webp"],
-          [
-            "trailing bytes",
-            extended,
-            Buffer.concat([extendedPrepared, Buffer.from([0])]),
-            "original",
-            "webp",
-          ],
-          ["wrong detail", extended, extendedPrepared, "high", "webp"],
-          ["wrong MIME", extended, extendedPrepared, "original", "png"],
-        ] as const) {
-          await check(
-            `WebP ${label}`,
-            [meta, start, webpInput(prepared, detail, mime), complete],
-            false,
-            original(source),
-          );
-        }
       } finally {
         shrink.mockRestore();
       }
-      await writeRollout([meta, start]);
-      await realPromises.truncate(file, 70 * 1024 * 1024);
-      await expect(actual.hasCodexStartupReceipt(root, receipt)).resolves.toBe(false);
-      await writeRollout(rollout);
-      await writeRollout(rollout, join(root, "duplicate.jsonl"));
-      await expect(actual.hasCodexStartupReceipt(root, receipt)).resolves.toBe(false);
-      const overBudget = join(root, "over-budget");
-      await realPromises.mkdir(overBudget);
-      await realPromises.rm(join(root, "duplicate.jsonl"));
-      await Promise.all(
-        Array.from({ length: 513 }, (_, index) =>
-          realPromises.mkdir(join(overBudget, String(index))),
-        ),
+    },
+  );
+
+  startupReceiptTest(
+    "proves mixed ordered JPEG and PNG startup receipts",
+    async ({
+      realPromises,
+      image,
+      text,
+      user,
+      receipt,
+      imageParts,
+      url,
+      start,
+      complete,
+      meta,
+      check,
+    }) => {
+      const fixture = async (name: string) =>
+        gunzipSync(
+          await realPromises.readFile(
+            new URL(`../fixtures/codex-startup-jpeg/${name}.jpg.gz`, import.meta.url),
+          ),
+        );
+      const bigJpeg = await fixture("square-original");
+      const nativeJpeg = await fixture("square-prepared");
+      const wideTarget = await makePng(6000, 1, []);
+      const slot = {
+        path: `${image.path}-second`,
+        bytes: await makePng(7500, 1, [[0, 0, 41, 113, 229, 167]], true),
+      };
+      const mixed = { ...receipt, images: [{ ...image, bytes: bigJpeg }, slot] };
+      const mixedInput = (jpeg: Buffer, detail = "original", mime = "jpeg") =>
+        user(
+          [
+            ...imageParts(url(jpeg, mime), image.path, 1, detail),
+            ...imageParts(url(wideTarget, "png"), slot.path, 2, "original"),
+            text(receipt.message),
+          ],
+          5,
+        );
+      await check(
+        "mixed ordered JPEG and PNG",
+        [meta, start, mixedInput(nativeJpeg), complete],
+        true,
+        mixed,
       );
-      await expect(actual.scanCodexStartupReceipt(root, receipt)).resolves.toBeNull();
-    } finally {
-      vi.doMock("node:fs", () => previousFs);
-      vi.doMock("node:fs/promises", () => previousPromises);
-      vi.doMock("node:readline", () => previousReadline);
-      await realPromises.rm(base, { recursive: true, force: true });
-    }
-  });
+      await check(
+        "unchanged JPEG and resized PNG",
+        [meta, start, mixedInput(bigJpeg, "high"), complete],
+        true,
+        mixed,
+      );
+      await check(
+        "changed JPEG detail",
+        [meta, start, mixedInput(nativeJpeg, "high"), complete],
+        false,
+        mixed,
+      );
+      await check(
+        "wrong native JPEG MIME",
+        [meta, start, mixedInput(nativeJpeg, "original", "png"), complete],
+        false,
+        mixed,
+      );
+      const badEoi = Buffer.concat([nativeJpeg, Buffer.from([0])]);
+      await check(
+        "trailing bytes after JPEG EOI",
+        [meta, start, mixedInput(badEoi), complete],
+        false,
+        mixed,
+      );
+      const changedJpeg = Buffer.from(nativeJpeg);
+      changedJpeg[changedJpeg.length - 4] = changedJpeg.readUInt8(changedJpeg.length - 4) ^ 1;
+      await check(
+        "changed late JPEG bytes",
+        [meta, start, mixedInput(changedJpeg), complete],
+        false,
+        mixed,
+      );
+    },
+  );
+
+  startupReceiptTest(
+    "proves native WebP startup receipts",
+    async ({
+      realPromises,
+      image,
+      text,
+      user,
+      receipt,
+      imageParts,
+      url,
+      start,
+      complete,
+      meta,
+      check,
+    }) => {
+      const original = (bytes: Buffer) => ({ ...receipt, images: [{ ...image, bytes }] });
+      const webp = (name: string) =>
+        realPromises.readFile(
+          new URL(`../fixtures/codex-startup-webp/${name}.webp`, import.meta.url),
+        );
+      const [extended, extendedPrepared, lossless, losslessPrepared] = await Promise.all([
+        webp("extended-source"),
+        webp("extended-prepared"),
+        webp("lossless-source"),
+        webp("lossless-prepared"),
+      ]);
+      const webpInput = (bytes: Buffer, detail = "original", mime = "webp") =>
+        user([...imageParts(url(bytes, mime), image.path, 1, detail), text(receipt.message)], 5);
+      for (const [label, source, prepared] of [
+        ["extended alpha", extended, extendedPrepared],
+        ["lossless alpha", lossless, losslessPrepared],
+      ] as const) {
+        await check(
+          `native ${label} WebP`,
+          [meta, start, webpInput(prepared), complete],
+          true,
+          original(source),
+        );
+      }
+      const hiddenRed = await webp("extended-changed-hidden-red");
+      await check(
+        "WebP red channel changed under zero alpha",
+        [meta, start, webpInput(hiddenRed), complete],
+        false,
+        original(extended),
+      );
+      const badAlphaControl = Buffer.from(extended);
+      badAlphaControl[38] = 2;
+      for (const [label, source, prepared, detail, mime] of [
+        ["unsupported alpha control", badAlphaControl, extendedPrepared, "original", "webp"],
+        ["mismatched pixels", extended, losslessPrepared, "original", "webp"],
+        [
+          "trailing bytes",
+          extended,
+          Buffer.concat([extendedPrepared, Buffer.from([0])]),
+          "original",
+          "webp",
+        ],
+        ["wrong detail", extended, extendedPrepared, "high", "webp"],
+        ["wrong MIME", extended, extendedPrepared, "original", "png"],
+      ] as const) {
+        await check(
+          `WebP ${label}`,
+          [meta, start, webpInput(prepared, detail, mime), complete],
+          false,
+          original(source),
+        );
+      }
+    },
+  );
 
   it(
     "matches a rectangular native JPEG and releases the worker on cancellation",
     {
       timeout: 40_000,
     },
-    async () => {
+    async ({ signal, onTestFinished }) => {
       const realPromises = await vi.importActual<typeof FsPromises>("node:fs/promises");
       const fixture = (name: string) =>
         realPromises
@@ -2928,38 +3082,49 @@ describe("scanCodexRolloutForMessage", () => {
       malformed[3] = 0xe1;
       expect(codexStartupJpegSize(malformed, 4096 ** 2)).toBeNull();
       const deadline = performance.now() + 30_000;
+      const attempts: Promise<boolean>[] = [];
+      const prove = (until: number, attemptSignal = signal) => {
+        signal.throwIfAborted();
+        const attempt = matchesCodexStartupJpeg(
+          original,
+          prepared,
+          size,
+          target,
+          until,
+          attemptSignal,
+        );
+        attempts.push(attempt);
+        return attempt;
+      };
+      onTestFinished(async () => {
+        await Promise.allSettled(attempts);
+      });
       const abort = new AbortController();
-      const cancelled = matchesCodexStartupJpeg(
-        original,
-        prepared,
-        size,
-        target,
-        deadline,
-        abort.signal,
-      );
+      const cancelled = prove(deadline, AbortSignal.any([signal, abort.signal]));
       abort.abort();
-      await expect(
-        matchesCodexStartupJpeg(original, prepared, size, target, deadline),
-      ).resolves.toBe(false);
+      await expect(prove(deadline)).resolves.toBe(false);
       await expect(cancelled).resolves.toBe(false);
-      await expect(
-        matchesCodexStartupJpeg(original, prepared, size, target, performance.now()),
-      ).resolves.toBe(false);
-      await expect(
-        matchesCodexStartupJpeg(original, prepared, size, target, performance.now() + 10),
-      ).resolves.toBe(false);
-      await expect(
-        matchesCodexStartupJpeg(original, prepared, size, target, deadline),
-      ).resolves.toBe(true);
+      await expect(prove(performance.now())).resolves.toBe(false);
+      await expect(prove(performance.now() + 10)).resolves.toBe(false);
+      await expect(prove(deadline)).resolves.toBe(true);
     },
   );
 
-  it("rejects a request after the WebP worker finishes its ordered pair", async () => {
+  it("rejects a request after the WebP worker finishes its ordered pair", async ({
+    signal,
+    onTestFinished,
+  }) => {
     const realPromises = await vi.importActual<typeof FsPromises>("node:fs/promises");
+    signal.throwIfAborted();
     const worker = new Worker(new URL("../../bin/codex-startup-jpeg/worker.mjs", import.meta.url), {
       env: {},
       execArgv: [],
     });
+    let closing: Promise<number> | undefined;
+    const close = async () => {
+      await (closing ??= worker.terminate());
+    };
+    onTestFinished(close);
     try {
       for (const [role, edge] of [
         ["source", 4096],
@@ -2970,7 +3135,7 @@ describe("scanCodexRolloutForMessage", () => {
             new URL(`../fixtures/codex-startup-webp/lossless-${role}.webp`, import.meta.url),
           ),
         );
-        const message = once(worker, "message");
+        const message = once(worker, "message", { signal });
         worker.postMessage(
           {
             kind: role === "source" ? "webpSource" : "webpPrepared",
@@ -2984,7 +3149,7 @@ describe("scanCodexRolloutForMessage", () => {
         expect(pixels).toBeInstanceOf(Uint8Array);
         expect(pixels).toHaveLength(edge * edge * 4);
       }
-      const failure = once(worker, "error");
+      const failure = once(worker, "error", { signal });
       worker.postMessage({ kind: null });
       await expect(failure).resolves.toEqual([
         expect.objectContaining({
@@ -2992,7 +3157,7 @@ describe("scanCodexRolloutForMessage", () => {
         }),
       ]);
     } finally {
-      await worker.terminate();
+      await close();
     }
   });
 
