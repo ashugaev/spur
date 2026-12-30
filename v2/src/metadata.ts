@@ -47,6 +47,7 @@ import {
   type TelegramReplyTarget,
   type TelegramRouteSnapshot,
   type TelegramTopicAllocation,
+  type TodoHoldWakeState,
   type TokenUsageTotals,
   type WorkItemLifecycleRecord,
   type WorkItemLifecycleState,
@@ -1325,8 +1326,63 @@ function normalizeTodoResumeWakeOrigin(
     value.itemId.length > 0 &&
     typeof value.eventId === "string" &&
     value.eventId.length > 0
-    ? { itemId: value.itemId, eventId: value.eventId }
+    ? {
+        itemId: value.itemId,
+        eventId: value.eventId,
+        ...(value.kind === "wait" ? { kind: "wait" as const } : {}),
+      }
     : undefined;
+}
+
+function normalizeTodoHoldWakes(value: unknown): TodoHoldWakeState[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const validTime = (at: unknown): at is string =>
+    typeof at === "string" && Number.isFinite(Date.parse(at));
+  const entries: TodoHoldWakeState[] = [];
+  for (const entry of value as unknown[]) {
+    if (
+      !isRecord(entry) ||
+      typeof entry.itemId !== "string" ||
+      entry.itemId.length === 0 ||
+      entries.some((known) => known.itemId === entry.itemId)
+    ) {
+      continue;
+    }
+    const reminders = entry.reminders;
+    const wake = entry.wake;
+    const validReminders =
+      isRecord(reminders) &&
+      Number.isInteger(reminders.count) &&
+      (reminders.count as number) >= 1 &&
+      (reminders.count as number) <= AUTOMATIC_REMINDER_MAX_ATTEMPTS &&
+      validTime(reminders.at);
+    const validWake =
+      isRecord(wake) &&
+      typeof wake.holdEventId === "string" &&
+      wake.holdEventId.length > 0 &&
+      Number.isInteger(wake.attempts) &&
+      (wake.attempts as number) >= 0 &&
+      (wake.attempts as number) <= AUTOMATIC_REMINDER_MAX_ATTEMPTS &&
+      validTime(wake.at);
+    if (!validReminders && !validWake) continue;
+    entries.push({
+      itemId: entry.itemId,
+      ...(validReminders
+        ? { reminders: { count: reminders.count as number, at: reminders.at as string } }
+        : {}),
+      ...(validWake
+        ? {
+            wake: {
+              holdEventId: wake.holdEventId as string,
+              attempts: wake.attempts as number,
+              at: wake.at as string,
+              ...(wake.delivered === true ? { delivered: true as const } : {}),
+            },
+          }
+        : {}),
+    });
+  }
+  return entries.length > 0 ? entries : undefined;
 }
 
 function normalizeFinalQuestionAnswers(value: unknown): SessionRecord["finalQuestionAnswers"] {
@@ -2084,6 +2140,7 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
   const taskStatus =
     declaration?.agentLaunchId === normalizedSession.agentLaunchId ? declaration : undefined;
   const reminder = normalizedSession.taskReminder;
+  const todoHoldWakes = normalizeTodoHoldWakes(normalizedSession.todoHoldWakes);
   const sidecarProcs = normalizeSidecarProcs(normalizedSession.sidecarProcs);
   const sidecarLaunches: Record<string, string> = {};
   if (isRecord(normalizedSession.sidecarLaunches)) {
@@ -2352,6 +2409,7 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
           },
         }
       : {}),
+    ...(todoHoldWakes ? { todoHoldWakes } : {}),
     ...(normalizedSession.claudeAccountId
       ? { claudeAccountId: normalizedSession.claudeAccountId }
       : {}),
