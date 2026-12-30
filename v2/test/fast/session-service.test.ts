@@ -6936,7 +6936,7 @@ describe("SessionService", () => {
       extraSources: Record<string, unknown> = {},
     ) {
       const config = baseConfig();
-      config.projects.api.checkoutSync = { enabled, intervalMinutes: 30 };
+      Object.assign(config.projects.api, { checkoutSync: { enabled, intervalMinutes: 30 } });
       config.projects.api.sources = {
         forumA: {
           type: "telegram",
