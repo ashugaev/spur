@@ -270,25 +270,29 @@ export function SpawnComposer({
             </button>
           ) : null}
         </div>
-        {attachments.length > 0 || filesPending ? (
-          <div className="flex max-h-28 shrink-0 flex-wrap items-center gap-1 overflow-y-auto px-3 pb-2">
-            <FileAttachmentChips
-              attachments={attachments}
-              disabled={disabled}
-              onRemoveAttachment={onRemoveAttachment}
-            />
-            {filesPending ? (
-              <span
-                aria-label="Reading attachments"
-                className="inline-flex size-6 items-center justify-center text-[var(--color-text-secondary)]"
-                role="status"
-              >
-                <Spinner className="size-3.5" />
-              </span>
-            ) : null}
-          </div>
-        ) : null}
-        {artifactSlot}
+        <div className={styles.attachments}>
+          {attachments.length > 0 || filesPending ? (
+            <div
+              className={`flex max-h-28 shrink-0 flex-wrap items-center gap-1 overflow-y-auto px-3 pb-2 ${styles.uploads}`}
+            >
+              <FileAttachmentChips
+                attachments={attachments}
+                disabled={disabled}
+                onRemoveAttachment={onRemoveAttachment}
+              />
+              {filesPending ? (
+                <span
+                  aria-label="Reading attachments"
+                  className="inline-flex size-6 items-center justify-center text-[var(--color-text-secondary)]"
+                  role="status"
+                >
+                  <Spinner className="size-3.5" />
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+          {artifactSlot}
+        </div>
         {phone ? chips : null}
         <div
           className={`flex shrink-0 items-center border-t border-[var(--color-border-subtle)] ${styles.toolbar}`}

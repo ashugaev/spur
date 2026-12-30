@@ -842,6 +842,7 @@ export function useSessionActionDialogs({
                       : "Attachments from the last run"
                   }
                   className="flex flex-wrap items-center gap-1.5 px-3 pb-2"
+                  data-spawn-inherited-attachments
                   role="group"
                 >
                   {startupArtifacts.map((artifact) => (

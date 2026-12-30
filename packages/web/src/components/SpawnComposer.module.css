@@ -14,6 +14,10 @@
   min-height: min(72px, 40vh);
 }
 
+.attachments {
+  display: contents;
+}
+
 .toolbar {
   gap: 2px;
   padding: 4px 4px 4px 6px;
@@ -75,5 +79,35 @@
     width: 100%;
     max-height: 176px;
     box-shadow: none;
+  }
+}
+
+@container (height <= 32rem) {
+  [data-spawn-mode="respawn"] .prompt {
+    padding-block: 4px;
+  }
+
+  [data-spawn-mode="respawn"] .attachments:not(:empty) {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 6px;
+    overflow-x: auto;
+    padding: 2px 12px;
+  }
+
+  [data-spawn-mode="respawn"] .uploads {
+    display: contents;
+  }
+
+  [data-spawn-mode="respawn"] .uploads > * {
+    flex: none;
+  }
+
+  [data-spawn-mode="respawn"] .attachments > [data-spawn-inherited-attachments] {
+    flex: none;
+    flex-wrap: nowrap;
+    padding: 0;
+    white-space: nowrap;
   }
 }

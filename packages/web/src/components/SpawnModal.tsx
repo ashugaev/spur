@@ -678,6 +678,7 @@ export function SpawnModal(props: SpawnModalProps) {
     >
       <div
         className={`${styles.surface} relative flex min-h-0 flex-col gap-1.5 border border-[var(--color-border-default)] bg-[var(--color-bg-base)] p-3 shadow-modal max-sm:border-0`}
+        data-spawn-mode={mode.kind}
         data-spawn-surface
         onDragEnterCapture={(event) => {
           if (!isFileDrag(event)) return;
