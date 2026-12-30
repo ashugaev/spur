@@ -1873,13 +1873,13 @@ export async function hasCodexStartupReceipt(
           deferred.attempt === codexResizeAttempt(receipt)
         )
           return false;
-        let attemptedResize = false;
+        const resizeAttempt = { started: false };
         if (
           !(await firstCodexTurnReceivedStartup(lines, header, receipt, hookPath, () => {
-            attemptedResize = true;
+            resizeAttempt.started = true;
           }))
         ) {
-          if (attemptedResize && (await codexRolloutUnchanged(filePath, handle, observed))) {
+          if (resizeAttempt.started && (await codexRolloutUnchanged(filePath, handle, observed))) {
             codexResizeRetries.delete(sessionsDir);
             if (codexResizeRetries.size >= CODEX_RESIZE_RETRY_ROOTS) {
               const first = codexResizeRetries.keys().next().value;
