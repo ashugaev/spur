@@ -27570,16 +27570,9 @@ export class SessionService {
         return { projection, wake: false };
 
       const latest = readSession(this.config.dataDir, sessionId) ?? session;
+      // Reopened work never retires a current request or queues a wake ahead of it.
+      if (!inputRetiresTaskStatus(latest, false)) return { projection, wake: false };
       const humanResume = request.action === "resume" && actor.kind === "human";
-      if (humanResume) {
-        const consent = this.currentInterfaceConsent(latest);
-        if (
-          taskStatusView(latest).request ||
-          this.isPendingInterfaceConsent(consent) ||
-          this.isDecidedInterfaceConsent(consent)
-        )
-          return { projection, wake: false };
-      }
 
       const wake = humanResume && latest.status === "running" && !latest.queuedMessages?.coldInput;
       if (wake) {

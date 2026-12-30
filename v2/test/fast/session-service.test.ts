@@ -28562,7 +28562,7 @@ describe("SessionService", () => {
       "replacing the launch behind a staged native Codex prompt",
       "clearing during a staged Claude menu",
       "replacing the launch behind a staged Claude menu",
-      "ToDo clear and redeclare",
+      "ToDo add over a pending question",
       "repeating pending consent",
     ] as const;
     it.each(attentionOwnerChanges)("tracks the attention edge after %s", async (change) => {
@@ -28585,7 +28585,7 @@ describe("SessionService", () => {
       const nativeCodex =
         (stagedNative && !nativeClaude) || change === "clearing during a native Codex prompt";
       const native = nativeClaude || nativeCodex;
-      const todo = change === "ToDo clear and redeclare";
+      const todo = change === "ToDo add over a pending question";
       const consent = change === "repeating pending consent";
       const published = (native && !stagedNative) || todo || change === "clearing a published edge";
       const launch = "original-launch";
@@ -28771,6 +28771,7 @@ describe("SessionService", () => {
         const keepsEdge =
           (native && !replacedNativeLaunch && !replacedMenuLaunch) ||
           consent ||
+          todo ||
           change === "identical status";
         expect(internals.attentionStates.has(anchor.id)).toBe(keepsEdge);
         if (stagedMenu && keepsEdge) {
