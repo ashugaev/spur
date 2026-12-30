@@ -3969,6 +3969,86 @@ describe("archiveSessions", () => {
     expect(listSessions(dataDir).map((s) => s.id)).toEqual(["api-1"]);
   });
 
+  it.each(["absent", "empty", "nonempty"] as const)(
+    "preserves clearance and session data on record-only unarchive with live shard %s",
+    async (liveLayout) => {
+      const dataDir = await newDataDir();
+      const owner = { ...sessionBase, id: "api-1", tmuxSession: "api-1" };
+      const { id, project } = owner;
+      const identity = "github.com/acme/api#42";
+      const liveShard = join(dataDir, "sessions", id);
+      const archiveShard = join(dataDir, "sessions-archive", project, id);
+      const todo = '{"kind":"todo before unarchive"}\n';
+      writeSession(dataDir, owner);
+      appendEventLog(dataDir, {
+        event: "session.test",
+        level: "info",
+        sessionId: id,
+        message: "before unarchive",
+      });
+      writeFileSync(join(liveShard, "todo.jsonl"), todo);
+      if (liveLayout === "empty") mkdirSync(archiveShard, { recursive: true });
+      observeGitHubBehindEpisode(dataDir, id, identity, "behind", false, 1, project);
+      const cleared = observeGitHubBehindEpisode(dataDir, id, identity, "clear", true, 2, project);
+      if (cleared.status !== "current" || !cleared.episodeId)
+        throw new Error("Expected confirmed clearance");
+      expect(archiveSessions(dataDir, [owner]).archivedIds).toEqual([id]);
+      const archivedRecord = join(dataDir, "sessions-archive", project, `${id}.json`);
+      const liveRecord = join(dataDir, "sessions", project, `${id}.json`);
+      renameSync(archivedRecord, liveRecord);
+
+      if (liveLayout === "empty") mkdirSync(liveShard);
+      if (liveLayout === "nonempty") {
+        appendEventLog(dataDir, {
+          event: "session.test",
+          level: "info",
+          sessionId: id,
+          message: "after unarchive",
+        });
+        writeFileSync(join(liveShard, "todo.jsonl"), '{"kind":"todo after unarchive"}\n');
+      }
+      expect(
+        observeGitHubBehindEpisode(dataDir, id, identity, "behind", false, 3, project),
+      ).toEqual(cleared);
+      const revision = `head:behind:${cleared.episodeId}`;
+      expect(
+        isCurrentGitHubBehindEpisode(dataDir, id, identity, "head", { projectId: project }),
+      ).toBe(false);
+      expect(
+        isCurrentGitHubBehindEpisode(dataDir, id, identity, revision, { projectId: project }),
+      ).toBe(true);
+
+      if (liveLayout === "nonempty") {
+        expect(archiveSessions(dataDir, [owner]).archivedIds).toEqual([]);
+        expect(readSession(dataDir, id)?.id).toBe(id);
+        expect(existsSync(archivedRecord)).toBe(false);
+        expect(existsSync(join(liveShard, "github-behind.state"))).toBe(false);
+        expect(readFileSync(join(liveShard, "events.jsonl"), "utf8")).toContain("after unarchive");
+        expect(readFileSync(join(liveShard, "todo.jsonl"), "utf8")).toBe(
+          '{"kind":"todo after unarchive"}\n',
+        );
+      } else {
+        expect(existsSync(archiveShard)).toBe(false);
+        expect(readFileSync(join(liveShard, "events.jsonl"), "utf8")).toContain("before unarchive");
+        expect(readFileSync(join(liveShard, "todo.jsonl"), "utf8")).toBe(todo);
+        expect(archiveSessions(dataDir, [owner]).archivedIds).toEqual([id]);
+        expect(readSession(dataDir, id)).toBeNull();
+        expect(readArchivedSession(dataDir, id)?.id).toBe(id);
+        expect(existsSync(liveShard)).toBe(false);
+        expect(
+          isCurrentGitHubBehindEpisode(dataDir, id, identity, revision, {
+            projectId: project,
+            missing: true,
+          }),
+        ).toBe(true);
+      }
+      expect(readFileSync(join(archiveShard, "events.jsonl"), "utf8")).toContain(
+        "before unarchive",
+      );
+      expect(readFileSync(join(archiveShard, "todo.jsonl"), "utf8")).toBe(todo);
+    },
+  );
+
   it("archives every member of a group and leaves other records untouched", async () => {
     const dataDir = await newDataDir();
     writeSession(dataDir, { ...sessionBase, id: "api-1", tmuxSession: "api-1" });

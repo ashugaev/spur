@@ -2756,17 +2756,22 @@ export function archiveSessions(
           // Preserve the old archive behavior for files already invalid at discovery.
           if (initial || canArchive) return;
         }
+        const shardDir = sessionShardDir(dataDir, member.id);
+        const targetShardDir = archivedSessionShardDir(dataDir, member.project, member.id);
+        const liveShard = lstatPresent(shardDir);
+        const archivedShard = liveShard && lstatPresent(targetShardDir);
+        // A record-only unarchive can leave both shards populated. Keep the
+        // record active until those files can be reconciled without data loss.
+        if (
+          archivedShard &&
+          (!archivedShard.isDirectory() || readdirSync(targetShardDir).length > 0)
+        )
+          return;
         const capture = captures.get(member.id);
         if (capture) writeJsonFile(sourcePath, capture);
         mkdirSync(dirname(targetPath), { recursive: true });
         renameSync(sourcePath, targetPath);
-
-        const shardDir = sessionShardDir(dataDir, member.id);
-        if (lstatPresent(shardDir)) {
-          const targetShardDir = archivedSessionShardDir(dataDir, member.project, member.id);
-          mkdirSync(dirname(targetShardDir), { recursive: true });
-          renameSync(shardDir, targetShardDir);
-        }
+        if (liveShard) renameSync(shardDir, targetShardDir);
         archivedSet.add(member.id);
       });
     } catch (error) {
@@ -2985,7 +2990,8 @@ function readGitHubBehindEpisodeForOwner(
 ): ReturnType<typeof readGitHubBehindEpisode> {
   // GC renames the record before its shard. Read live first so evidence is
   // available on either side of that move, then check the exact archived owner.
-  const live = readGitHubBehindEpisode(githubBehindEpisodeFile(dataDir, sessionId));
+  const livePath = githubBehindEpisodeFile(dataDir, sessionId);
+  const live = readGitHubBehindEpisode(livePath);
   if (!owner || (live && !owner.missing)) return live;
   const recordPath = archivedSessionFilePath(dataDir, owner.projectId, sessionId);
   if (lstatPresent(recordPath)) {
@@ -2995,13 +3001,13 @@ function readGitHubBehindEpisodeForOwner(
   } else if (owner.missing) {
     return live;
   }
-  // Manual unarchive moves only the record. The exact project shard still
-  // carries its last observation until the active source writes a live one.
+  // After record-only unarchive, the archived shard may still hold the episode.
   const archived = readGitHubBehindEpisode(
     githubBehindEpisodeFile(dataDir, sessionId, owner.projectId),
   );
   if (live && archived && !isDeepStrictEqual(live, archived)) return null;
-  return archived ?? live;
+  // A concurrent first poll may move the archived shard back to live.
+  return archived ?? (owner.missing ? live : readGitHubBehindEpisode(livePath));
 }
 
 // Source reloads share this generation. No in-flight request survives daemon exit.
@@ -3055,13 +3061,64 @@ export function observeGitHubBehindEpisode(
   priorSnapshotBehind: boolean,
   observationOrder: number,
   projectId?: string,
+): ReturnType<typeof writeGitHubBehindEpisodeObservation> {
+  const liveEpisode = githubBehindEpisodeFile(dataDir, sessionId);
+  const observe = (path: string) =>
+    writeGitHubBehindEpisodeObservation(
+      path,
+      identity,
+      state,
+      priorSnapshotBehind,
+      observationOrder,
+    );
+  if (projectId === undefined) return observe(liveEpisode);
+  const archivedShard = archivedSessionShardDir(dataDir, projectId, sessionId);
+  if (!lstatPresent(archivedShard)) return observe(liveEpisode);
+
+  const key = { id: sessionId, project: projectId };
+  try {
+    return withSessionRecordLock(dataDir, key, 0, () => {
+      const recordPath = sessionFilePath(dataDir, projectId, sessionId);
+      if (
+        !lstatPresent(recordPath)?.isFile() ||
+        lstatPresent(archivedSessionFilePath(dataDir, projectId, sessionId))
+      )
+        return { status: "stale" };
+      const owner = readRawSessionFile(recordPath);
+      if (owner.id !== sessionId || owner.project !== projectId) return { status: "stale" };
+      const archive = lstatPresent(archivedShard);
+      if (!archive) return observe(liveEpisode);
+      if (!archive.isDirectory()) throw new Error("Invalid archived session shard");
+      try {
+        renameSync(archivedShard, dirname(liveEpisode));
+      } catch (error) {
+        if (!isRecord(error) || (error.code !== "ENOTEMPTY" && error.code !== "EEXIST"))
+          throw error;
+        // A populated live shard blocks the move. Keep archived evidence in
+        // place and avoid turning an empty archive into a collision.
+        const archivedEpisode = githubBehindEpisodeFile(dataDir, sessionId, projectId);
+        return observe(
+          lstatPresent(liveEpisode) || !lstatPresent(archivedEpisode)
+            ? liveEpisode
+            : archivedEpisode,
+        );
+      }
+      return observe(liveEpisode);
+    });
+  } catch (error) {
+    if (error instanceof SessionRecordBusyError) return { status: "stale" };
+    throw error;
+  }
+}
+
+function writeGitHubBehindEpisodeObservation(
+  path: string,
+  identity: string,
+  state: "behind" | "clear" | "conflict",
+  priorSnapshotBehind: boolean,
+  observationOrder: number,
 ): { status: "current"; episodeId?: string } | { status: "stale" } {
-  const path = githubBehindEpisodeFile(dataDir, sessionId);
-  const prior = readGitHubBehindEpisodeForOwner(
-    dataDir,
-    sessionId,
-    projectId === undefined ? undefined : { projectId },
-  );
+  const prior = readGitHubBehindEpisode(path);
   const samePr = prior?.identity === identity;
   const priorOrder =
     prior?.orderGeneration === githubBehindOrderGeneration ? prior.observationOrder : undefined;
