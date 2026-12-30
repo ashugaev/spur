@@ -2348,6 +2348,57 @@ describe("github source", () => {
       handle.stop();
     });
 
+    it("sets no label signal on a closed or merged labelled PR", async () => {
+      for (const state of ["CLOSED", "MERGED"]) {
+        writeReviewSourceSnapshotMock.mockClear();
+        readReviewSourceSnapshotsMock.mockReturnValue(
+          new Map([["review-lane-1", storedSnapshot([])]]),
+        );
+        listSessionsMock.mockReturnValue([lane()]);
+        mockLifecyclePoll(prView({ ...labelled(LABEL), state }));
+        const emit = vi.fn();
+
+        const handle = await startLifecycle(emit, undefined, undefined, LABEL);
+
+        expect(labelEmits(emit), state).toHaveLength(0);
+        const snapshot = writeReviewSourceSnapshotMock.mock.calls[0]?.[5] as
+          | ReviewSnapshot
+          | undefined;
+        expect(snapshot?.signals.has("review_label") ?? false, state).toBe(false);
+        handle.stop();
+      }
+    });
+
+    it("carries viewer request and label together without re-emitting either", async () => {
+      readReviewSourceSnapshotsMock.mockReturnValue(
+        new Map([["review-lane-1", storedSnapshot([])]]),
+      );
+      listSessionsMock.mockReturnValue([lane()]);
+      const both = prView({ ...labelled(LABEL), ...reviewRequests("review-bot") });
+      mockLifecyclePoll(both);
+      mockLifecyclePoll(both);
+      const emit = vi.fn();
+
+      const handle = await startRepollable(emit, undefined, LABEL);
+      handle.runOnStart?.();
+      await flushPollCycle();
+
+      const snapshot = writeReviewSourceSnapshotMock.mock.calls[0]?.[5] as ReviewSnapshot;
+      expect(snapshot.signals.has("review_requested")).toBe(true);
+      expect(snapshot.signals.has("review_label")).toBe(true);
+      const emitted = labelEmits(emit).flatMap(([, data]) =>
+        (data as { signals: { key: string }[] }).signals.map((signal) => signal.key),
+      );
+      expect(emitted.sort()).toEqual(["review_label", "review_requested"]);
+
+      emit.mockClear();
+      handle.runOnStart?.();
+      await flushPollCycle();
+
+      expect(labelEmits(emit)).toHaveLength(0);
+      handle.stop();
+    });
+
     it("does not fire on first observation of a labelled PR", async () => {
       readReviewSourceSnapshotsMock.mockReturnValue(new Map());
       listSessionsMock.mockReturnValue([lane()]);
