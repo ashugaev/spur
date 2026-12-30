@@ -470,7 +470,7 @@ async function claudeCatalog(dataDir?: string): Promise<AgentModelCatalog> {
   try {
     // Bound the whole catalog read below the web proxy's 25-second request deadline.
     const capabilities = await withTimeout(
-      discoverClaudeModelCapabilities({ dataDir }),
+      discoverClaudeModelCapabilities(dataDir === undefined ? undefined : { dataDir }),
       22_000,
       "Claude model capabilities timed out",
     );
@@ -531,8 +531,9 @@ export async function resolveAgentReasoningEffort(
     );
   switch (agent) {
     case "claude": {
+      const dataDir = opts?.dataDir;
       const capabilities = await discoverClaudeModelCapabilities({
-        dataDir: opts?.dataDir,
+        ...(dataDir === undefined ? {} : { dataDir }),
         waitForProbe: false,
       });
       const selected = projectClaudeModelCapabilities(capabilities?.models ?? [], true).find(

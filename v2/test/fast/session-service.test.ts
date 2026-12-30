@@ -312,6 +312,7 @@ import {
 import type * as claudeModule from "../../src/agents/claude.js";
 import type * as codexModule from "../../src/agents/codex.js";
 import type * as agentIndexModule from "../../src/agents/index.js";
+import type * as agentModelsModule from "../../src/agents/models.js";
 import type * as openCodeModule from "../../src/agents/opencode.js";
 import type * as sessionArtifactsModule from "../../src/session-artifacts.js";
 import type * as runtimeTmuxModule from "../../src/runtime-tmux.js";
@@ -12457,9 +12458,7 @@ describe("SessionService", () => {
       const probe = vi
         .spyOn(claude, "discoverClaudeModelCapabilities")
         .mockResolvedValue(undefined);
-      const models = await vi.importActual<typeof import("../../src/agents/models.js")>(
-        "../../src/agents/models.js",
-      );
+      const models = await vi.importActual<typeof agentModelsModule>("../../src/agents/models.js");
       resolveAgentReasoningEffortMock.mockImplementation(models.resolveAgentReasoningEffort);
       const sessions = createSessionStore();
       const service = await createDisposedSessionService();
