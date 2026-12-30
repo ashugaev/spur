@@ -57,7 +57,7 @@ PROCESS
      Reviewer before close-out: local gate, publication NOT REQUIRED. Live review: dispatch trusted external contract path/digest and scoped receipt/network capability before PR reads. Publication BLOCKED: report external prerequisite, never retry as code failure or count as GitHub approval.
      Own designated live reviewers for own PR; local implementation gates stay local. Reconcile structured native state/current H, receipts, live jobs and pending recovery; preserve original UNKNOWN resolver and reuse active reviewing work.
      On authorized ashugaev/spur PR follow-up, run `pr-comments-fix` for open discussions, including "Verified in" updates. Verify zero unresolved threads before declaring ready.
-     Create missing lanes through configured review workflow, restore stopped reviewers normally with retained identity, or send current-H handoff to idle reviewers. Act without curator permission when no competing intent; retain native quota/dialog/admission guards and trusted review contract.
+     Create missing lanes through configured review workflow, restore stopped reviewers normally with retained identity, or request re-review of idle lanes per github AFTER PUSH. Act without curator permission when no competing intent; retain native quota/dialog/admission guards and trusted review contract.
      Treat running metadata or queued sends as neither reviewing proof nor approval. Missing configured lane/credentials blocks action; never substitute reviewer identity.
      Start inspection immediately on available diff; changed code/direct callers only. Never dispatch mandatory coverage challengers or transitive/provider sweeps.
 

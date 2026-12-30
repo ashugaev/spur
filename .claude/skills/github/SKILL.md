@@ -93,6 +93,7 @@ AFTER PUSH
 
   Finish CLOSE-OUT GATE steps 5-8 and manager `self-verify`, then end turn. Never wait for CI inside turn: no `--watch`, poll loop, `sleep`, or background terminal kept alive for CI.
   Spur triggers bring next step: `github:ci_failed`, `github:changes_requested`, `github:comment`, `github:approved`, `github:merge_conflict`, `github:out_of_date`, `github:merged`.
+  Re-review: last fix push leaves a designated lane without APPROVED at current H (changes fixed, approval dismissed by push): `gh pr edit <n> --add-label review:requested` once. Never per commit; lanes remove it.
   Non-Board PR: auto-merge merges once gates pass.
   Board PR: worker merges per references/agent-protocol.md SP BOARD on Board handoff; required checks pending at that read: hold merge, end turn.
   One-shot status read on Spur trigger or explicit user merge request only, never loop.
