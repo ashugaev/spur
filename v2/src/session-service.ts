@@ -19130,7 +19130,12 @@ export class SessionService {
         request.taskId,
         () => {
           if (checkout) {
-            this.assertTaskWriterFree(taskHomes, placeholder, options?.replacingSessionId);
+            this.assertTaskWriterFree(
+              taskHomes,
+              placeholder,
+              options?.replacingSessionId,
+              taskPlan,
+            );
           }
           this.decodeAttachments(request.attachments);
         },
@@ -20151,11 +20156,18 @@ export class SessionService {
     homes: TaskHomeIndex | null,
     candidate: Pick<SessionRecord, "id" | "project" | "worktreePath" | "restrictWrites">,
     excludeId?: string,
+    planned?: TaskWorktreePlan | null,
   ): void {
-    if (!homes || homes.isEmpty || candidate.restrictWrites === true) return;
-    const home = homes.homeAtPath(candidate.worktreePath);
+    if (!homes || candidate.restrictWrites === true) return;
+    // An adopted desk becomes the home only when the bind commits, so the index lacks it until then.
+    const home =
+      homes.homeAtPath(candidate.worktreePath) ??
+      (planned?.join
+        ? { project: candidate.project, taskId: planned.taskId, homeId: planned.join.homeId }
+        : undefined);
     if (!home) return;
-    const homePath = homes.pathOf(home.homeId);
+    const homePath =
+      homes.pathOf(home.homeId) ?? canonicalPathIfPresent(candidate.worktreePath.trim());
     const holder = listSessions(this.config.dataDir, [home.project]).find(
       (record) =>
         record.id !== candidate.id &&
@@ -21023,7 +21035,7 @@ export class SessionService {
         request.taskId,
         () => {
           if (this.admissionStopped) throw new SpawnAdmissionCancelledError("disposed");
-          if (checkout) this.assertTaskWriterFree(taskHomes, placeholder);
+          if (checkout) this.assertTaskWriterFree(taskHomes, placeholder, undefined, taskPlan);
           this.decodeAttachments(request.attachments);
           const { backlogUrl } = request;
           if (backlogUrl !== undefined) {

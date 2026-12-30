@@ -244,6 +244,25 @@ describe("explicit task spawn owns one worktree", () => {
     service.dispose();
   });
 
+  it("refuses an unrestricted adoption onto a running desk writer", async () => {
+    const { sessions, service, binder, taskId, worktreeRows, spawn } = await setup();
+    const desk = join(worktreeRoot, "desk");
+    mkdirSync(desk);
+    const anchor = runningSession({ id: "api-9", worktreePath: desk });
+    sessions.set(anchor.id, anchor);
+    binder.bindPlaceholder(anchor, { taskId });
+
+    await expect(spawn()).rejects.toEqual(busyError("api-9"));
+    await expect(spawn({}, "background")).rejects.toEqual(busyError("api-9"));
+    expect(worktreeRows()).toEqual([]);
+    expect([...sessions.keys()]).toEqual(["api-9"]);
+
+    const reader = await spawn({ restrictWrites: true });
+    expect(sessions.get(reader.id)?.worktreePath).toBe(desk);
+    expect(worktreeRows()).toEqual([`worktree:api-9=${taskId}`]);
+    service.dispose();
+  });
+
   it("creates a new home when the task has two desk worktrees", async () => {
     const { sessions, service, binder, taskId, worktreeRows, spawn } = await setup();
     for (const id of ["api-8", "api-9"]) {
