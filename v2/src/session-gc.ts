@@ -1068,7 +1068,13 @@ export function createGcDeps(
     measureSize: measureWorktreeSize,
     removeWorktree: async (group, freshMembers) => {
       const repoPath = await repoPathForGroup(freshMembers);
-      await removeWorktree(repoPath, group.worktreePath, () => {
+      await removeWorktree(repoPath, group.worktreePath, async () => {
+        // The task may have been reopened while this waited for the Git lock; holds are read
+        // first so the record checks below stay in one synchronous span with the removal.
+        const holds = await readTaskHolds(config.dataDir).catch(() => {
+          throw new Error("Session GC blocked: task_hold_check_failed");
+        });
+        if (holds.holdOf(group.worktreePath)) throw new Error("Session GC blocked: task_worktree");
         const blockReason =
           currentLivenessBlockReason({ checkGroupLiveness }, group.sessionIds) ??
           currentRecordsBlockReason(readGroupMembers, group.sessionIds, group.members) ??

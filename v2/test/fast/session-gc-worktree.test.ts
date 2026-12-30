@@ -1,7 +1,7 @@
 import { existsSync, writeFileSync } from "node:fs";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { loadConfig } from "../../src/config.js";
 import { listSessions, writeSession } from "../../src/metadata.js";
 import {
@@ -11,6 +11,7 @@ import {
   type GcOpenPrIndex,
   type SessionGcExecutorDeps,
 } from "../../src/session-gc.js";
+import { SessionTaskBinder } from "../../src/session-tasks.js";
 import { workspaceExists } from "../../src/workspace.js";
 import type { AppConfig, SessionRecord } from "../../src/types.js";
 import { createTempDir, execFileAsync } from "../helpers/common.js";
@@ -166,6 +167,34 @@ describe("session gc against a real git worktree", () => {
       id: "api-2",
       status: "spawning",
       tmuxSession: "api-2",
+    });
+    await rm(lockPath);
+    await rejection;
+
+    expect(existsSync(fixture.worktreePath)).toBe(true);
+  });
+
+  it("rechecks task holds after waiting for the workspace lock", async () => {
+    const fixture = await createFixture();
+    const group = planFor(fixture.config).groups[0];
+    if (!group) throw new Error("fixture has no GC group");
+    const binder = new SessionTaskBinder(() => fixture.config.dataDir, vi.fn());
+    onTestFinished(() => binder.closeSessionJournalScan());
+    await binder.ready();
+    const taskId = binder.bindPlaceholder({ ...fixture.session, id: "api-task" }, {});
+    const lockPath = join(fixture.repoPath, ".git", "spur-workspace.lock");
+    writeFileSync(lockPath, `${process.pid}:test`);
+    const ownerProbe = vi.spyOn(process, "kill");
+    const removal = createGcDeps(fixture.config).removeWorktree(group, [fixture.session]);
+    const rejection = expect(removal).rejects.toThrow("Session GC blocked: task_worktree");
+    try {
+      await vi.waitFor(() => expect(ownerProbe).toHaveBeenCalledWith(process.pid, 0));
+    } finally {
+      ownerProbe.mockRestore();
+    }
+    binder.bindPlaceholder(fixture.session, {
+      taskId,
+      worktree: { observed: null, home: fixture.session.id },
     });
     await rm(lockPath);
     await rejection;
