@@ -1,9 +1,11 @@
 import { EventEmitter } from "node:events";
 import {
   access,
+  chmod,
   mkdir,
   mkdtemp,
   readFile,
+  readdir,
   realpath,
   rename,
   rm,
@@ -378,12 +380,74 @@ describe("Claude initialize model capabilities", () => {
     await expect(newCatalog).resolves.toMatchObject({ fresh: true });
   });
 
-  it.each(["", "./bin"])("declines an ambiguous PATH directory %j", async (first) => {
+  it.each(["", "."])(
+    "searches a clean probe cwd for PATH entry %j and verifies the launch workspace",
+    async (first) => {
+      vi.stubEnv("SPUR_CLAUDE_BIN", "claude");
+      vi.stubEnv("PATH", [first, fixtureDir].join(delimiter));
+      vi.mocked(realpath).mockClear();
+      const workspacePath = join(fixtureDir, "workspace");
+      await mkdir(workspacePath);
+
+      const child = nativeChild();
+      spawnMock.mockReturnValueOnce(child);
+      const discovery = discoverClaudeModelCapabilities();
+      await vi.waitFor(() => expect(spawnMock).toHaveBeenCalledTimes(1));
+      const [command, , { cwd }] = spawnMock.mock.calls[0] as [string, string[], { cwd: string }];
+      const relativeCandidate = first === "." ? `${cwd}/./claude` : `${cwd}/claude`;
+      expect(realpath).toHaveBeenCalledWith(relativeCandidate);
+      expect(command).toBe(executable);
+      sendCapabilities(child);
+      const catalog = await discovery;
+      expect(catalog).toMatchObject({ fresh: true, models: [supportedModel, expect.anything()] });
+      expect(
+        vi.mocked(realpath).mock.calls.filter(([path]) => path === relativeCandidate),
+      ).toHaveLength(2);
+      await expect(access(cwd)).rejects.toThrow();
+
+      await expect(
+        discoverClaudeModelCapabilities({ waitForProbe: false }),
+      ).resolves.toBeUndefined();
+      const launchOptions = { waitForProbe: false, workspacePath };
+      const workspaceClaude = join(workspacePath, "claude");
+      await writeFile(workspaceClaude, "#!/bin/sh\n", { mode: 0o600 });
+      await expect(discoverClaudeModelCapabilities(launchOptions)).resolves.toEqual(catalog);
+      await chmod(workspaceClaude, 0o700);
+      await expect(discoverClaudeModelCapabilities(launchOptions)).resolves.toBeUndefined();
+      expect(spawnMock).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("stops before spawning when a relative PATH entry escapes to an executable", async () => {
+    const installed = join(fixtureDir, "installed");
+    await mkdir(installed);
+    await writeFile(join(installed, "claude"), "#!/bin/sh\n", { mode: 0o700 });
+    vi.stubEnv("TMPDIR", fixtureDir);
     vi.stubEnv("SPUR_CLAUDE_BIN", "claude");
-    vi.stubEnv("PATH", [first, fixtureDir].join(delimiter));
-    await expect(discoverClaudeModelCapabilities({ waitForProbe: false })).resolves.toBeUndefined();
+    vi.stubEnv("PATH", ["..", installed].join(delimiter));
+    vi.mocked(realpath).mockClear();
+
     await expect(discoverClaudeModelCapabilities()).rejects.toThrow("executable unavailable");
+    expect(vi.mocked(realpath).mock.calls[0]?.[0]).toMatch(
+      /\/spur-claude-models-[^/]+\/\.\.\/claude$/,
+    );
     expect(spawnMock).not.toHaveBeenCalled();
+    expect((await readdir(fixtureDir)).sort()).toEqual(["claude", "installed"]);
+  });
+
+  it("rechecks relative shadowing in the original probe cwd before publishing", async () => {
+    vi.stubEnv("SPUR_CLAUDE_BIN", "claude");
+    vi.stubEnv("PATH", [".", fixtureDir].join(delimiter));
+    const child = nativeChild();
+    spawnMock.mockReturnValueOnce(child);
+    const discovery = discoverClaudeModelCapabilities();
+    const rejection = expect(discovery).rejects.toThrow("executable changed");
+    await vi.waitFor(() => expect(spawnMock).toHaveBeenCalledTimes(1));
+    const [, , { cwd }] = spawnMock.mock.calls[0] as [string, string[], { cwd: string }];
+    await writeFile(join(cwd, "claude"), "#!/bin/sh\n", { mode: 0o700 });
+    sendCapabilities(child);
+    await rejection;
+    await expect(access(cwd)).rejects.toThrow();
   });
 
   it("declines a later PATH candidate when an earlier lookup has an I/O failure", async () => {
