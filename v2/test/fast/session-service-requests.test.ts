@@ -1674,6 +1674,40 @@ describe("SessionService requests", () => {
       expect(waitEvents("wait_wake_sent")).toHaveLength(1);
     });
 
+    it("keeps a recorded MERGED when a later read of the same PR fails", async () => {
+      ghMock.mockResolvedValue(prView("OPEN"));
+      const sessions = createSessionStore(
+        runningSession(),
+        runningSession({ id: "api-2" }),
+        runningSession({ id: "api-3" }),
+      );
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      await holdFor(service, prWait);
+      await holdFor(service, prWait, "api-2");
+      ghMock.mockResolvedValue(prView("MERGED"));
+      await sweep(service, 6 * 60_000);
+      expect(waitEvents("wait_wake_sent")).toHaveLength(2);
+      // A later read fails (the hold-time read of a new holder): the merge stays recorded.
+      ghMock.mockRejectedValue(new Error("network down"));
+      await holdFor(service, prWait, "api-3");
+      const cache = (service as unknown as { todoWaitPrChecks: Map<string, { outcome: string }> })
+        .todoWaitPrChecks;
+      expect(cache.get(PR_URL)?.outcome).toBe("merged");
+      // Nor does any later read downgrade it.
+      (
+        service as unknown as {
+          recordTodoWaitPrCheck(url: string, atMs: number, read: null): void;
+        }
+      ).recordTodoWaitPrCheck(PR_URL, Date.now(), null);
+      expect(cache.get(PR_URL)?.outcome).toBe("merged");
+      await sweep(service);
+      expect(queued(sessions, "api-3")).toHaveLength(1);
+      expect(queued(sessions, "api-1")).toHaveLength(1);
+      expect(queued(sessions, "api-2")).toHaveLength(1);
+      expect(waitEvents("wait_wake_sent")).toHaveLength(3);
+    });
+
     it("wakes a hold placed while the PR poll was in flight", async () => {
       ghMock.mockResolvedValue(prView("OPEN"));
       // An empty worktree path: this holder can read no PR itself and relies on the shared cache.

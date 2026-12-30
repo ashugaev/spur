@@ -7393,27 +7393,38 @@ export class SessionService {
     }
   }
 
-  // The one PR read. The cache write sits inside the admission callback, so poll-budget
-  // serialization orders reads and writes alike. The write is stamped at the response: a hold
-  // placed while the request was in flight began before the close was observed.
+  // The one PR read. Success and failure both write the cache inside the admission callback, so
+  // poll-budget serialization orders reads and writes alike. The write is stamped at the
+  // response: a hold placed while the request was in flight began before the close was observed.
   private readTodoWaitPr(cwd: string, binding: SessionPrBinding, url: string) {
     return withGhPollBudget(async () => {
-      const state = await viewSessionPrState(cwd, binding);
-      if (state) this.recordTodoWaitPrCheck(url, Date.now(), todoWaitPrOutcome(state));
+      let state: Awaited<ReturnType<typeof viewSessionPrState>>;
+      try {
+        state = await viewSessionPrState(cwd, binding);
+      } catch (error) {
+        this.recordTodoWaitPrCheck(url, Date.now(), "failed");
+        throw error;
+      }
+      this.recordTodoWaitPrCheck(url, Date.now(), state ? todoWaitPrOutcome(state) : "failed");
       return state;
     });
   }
 
+  // A failed read only moves atMs (the recheck backoff). A merge is final: nothing downgrades it.
   private recordTodoWaitPrCheck(
     url: string,
     atMs: number,
-    outcome: "merged" | "closed" | null,
+    read: "merged" | "closed" | null | "failed",
   ): void {
-    const closedObservedAt =
-      outcome === "closed" ? atMs : this.todoWaitPrChecks.get(url)?.closedObservedAt;
+    const cached = this.todoWaitPrChecks.get(url);
+    if (read === "failed" || cached?.outcome === "merged") {
+      this.todoWaitPrChecks.set(url, cached ? { ...cached, atMs } : { atMs, outcome: null });
+      return;
+    }
+    const closedObservedAt = read === "closed" ? atMs : cached?.closedObservedAt;
     this.todoWaitPrChecks.set(url, {
       atMs,
-      outcome,
+      outcome: read,
       ...(closedObservedAt !== undefined ? { closedObservedAt } : {}),
     });
   }
@@ -7630,7 +7641,6 @@ export class SessionService {
       return null;
     }
     const failed = (notFound: boolean, error: unknown): null => {
-      this.recordTodoWaitPrCheck(url, nowMs, null);
       this.todoWaitSkipUntil.set(holdKey, nowMs + TODO_WAIT_RETRY_MS);
       const kind = notFound ? "pr_not_found" : "pr_lookup";
       const firstLog = notFound
