@@ -7077,10 +7077,34 @@ describe("SessionService", () => {
           "/tmp/spur-inplace",
           expect.any(Function),
         );
-        expect(readInPlaceCheckoutMock).not.toHaveBeenCalled();
+        expect(readInPlaceCheckoutMock).toHaveBeenCalledTimes(1);
         release();
         await admission;
-        expect(readInPlaceCheckoutMock).toHaveBeenCalledTimes(1);
+        expect(readInPlaceCheckoutMock).toHaveBeenCalledTimes(2);
+      } finally {
+        service.dispose();
+      }
+    });
+  });
+
+  describe("in-place spawn admission without git", () => {
+    it("checks a non-git in-place path without the workspace lock", async () => {
+      const service = await createDisposedSessionService();
+      try {
+        readInPlaceCheckoutMock.mockResolvedValue({ cwd: "/tmp/spur-plain", root: null });
+        withWorkspaceGitLockMock.mockRejectedValue(new Error("not a git repository"));
+        await (
+          service as unknown as {
+            assertReservedInPlaceCheckout(
+              record: SessionRecord,
+              project: { path: string },
+            ): Promise<void>;
+          }
+        ).assertReservedInPlaceCheckout(
+          runningSession({ worktree: false, worktreePath: "/tmp/spur-plain", branch: "api-1" }),
+          { path: "/tmp/spur-plain" },
+        );
+        expect(withWorkspaceGitLockMock).not.toHaveBeenCalled();
       } finally {
         service.dispose();
       }

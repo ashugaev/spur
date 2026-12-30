@@ -22052,9 +22052,7 @@ export class SessionService {
     record: SessionRecord,
     project: ProjectConfig,
   ): Promise<void> {
-    // Under the workspace lock so an in-flight checkout sync reset finishes
-    // first and its branch change is what this check sees.
-    await withWorkspaceGitLock(project.path, async () => {
+    const verify = async (): Promise<boolean> => {
       const checkout = await readInPlaceCheckout(project.path);
       if (checkout.cwd !== record.worktreePath)
         throw new Error("Accepted in-place spawn project directory changed or was not canonical");
@@ -22064,6 +22062,14 @@ export class SessionService {
         (branch !== null && branch !== record.branch)
       )
         throw new Error("Accepted in-place spawn branch changed");
+      return checkout.root !== null;
+    };
+    // A non-git path has no workspace lock (it resolves the git common dir).
+    // A git checkout is re-read under the lock so an in-flight checkout sync
+    // reset finishes first and its branch change is what the check sees.
+    if (!(await verify())) return;
+    await withWorkspaceGitLock(project.path, async () => {
+      await verify();
     });
   }
 
