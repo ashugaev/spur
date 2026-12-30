@@ -10,7 +10,7 @@ import type * as timersPromisesModule from "node:timers/promises";
 // Mock<Procedure> names a vitest-internal type that declaration checking
 // rejects (TS2742) on an exported binding.
 import { type Mock, vi } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type {
@@ -1006,6 +1006,15 @@ vi.mock("../../src/session-tasks.js", async (importOriginal) => {
     async closeSessionJournalScan(): Promise<void> {}
     async drainSessionJournalEdges(): Promise<void> {}
     assertSpawnTask(): void {}
+    async homeIndex(): Promise<InstanceType<typeof actual.TaskHomeIndex>> {
+      return new actual.TaskHomeIndex(TEST_DATA_DIR, []);
+    }
+    async holdsWorktree(): Promise<boolean> {
+      return false;
+    }
+    taskDesks(): string[] {
+      return [];
+    }
     bindPlaceholder(): string {
       return "1";
     }
@@ -1296,6 +1305,14 @@ vi.mock("../../src/shared-memory.js", async (importOriginal) => {
 vi.mock("../../src/workspace.js", () => ({
   branchRefsExist: branchRefsExistMock,
   branchStatus: branchStatusMock,
+  // Real filesystem semantics: absent paths give null, like workspace.ts.
+  canonicalPathIfPresent: (path: string): string | null => {
+    try {
+      return realpathSync(path);
+    } catch {
+      return null;
+    }
+  },
   createWorktree: createWorktreeMock,
   findWorktreePathForBranch: findWorktreePathForBranchMock,
   hasUncommittedChanges: hasUncommittedChangesMock,

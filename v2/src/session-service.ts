@@ -533,7 +533,13 @@ import {
   withSessionArtifactInstructions,
 } from "./session-artifacts.js";
 import { normalizeWorkspaceReuse, sidecarOwnerId, workspaceIdOf } from "./session-desk.js";
-import { SessionTaskBinder, TASK_BACKFILL_BATCH_DESKS } from "./session-tasks.js";
+import {
+  SessionTaskBinder,
+  TASK_BACKFILL_BATCH_DESKS,
+  type TaskHomeIndex,
+  type WorktreeClaim,
+} from "./session-tasks.js";
+import { TaskError } from "./tasks.js";
 import {
   createArtifactRetentionDeps,
   executeArtifactRetention,
@@ -4573,6 +4579,19 @@ interface SessionSpawnOptions {
   telegramOrigin?: TelegramSpawnOrigin;
   telegramRoute?: TelegramRouteSnapshot;
   triggerBirthKey?: string;
+  /** Explicit task spawn: adopt, create or join the task's one worktree. */
+  taskWorktree?: "claim";
+}
+
+/** Task worktree decision of one explicit task spawn. */
+interface TaskWorktreePlan {
+  taskId: string;
+  /** Existing checkout the spawn joins; null when the spawn creates the home. */
+  join: { homeId: string; workspacePath: string; resolvedBranch: ResolvedSpawnBranch } | null;
+  /** Home id the bind compares against: the one this spawn resolved. */
+  observed: string | null;
+  /** Home the bind records; null means the spawning session itself. */
+  home: string | null;
 }
 
 interface PreparedSpawn {
@@ -4633,6 +4652,7 @@ interface BackgroundSpawnOptions {
   validatedLaunchSelection?: AgentLaunchSelection;
   closeoutOwnerTransfer?: boolean;
   prAlertOwnerTransfer?: PrAlertTransfer;
+  taskWorktree?: "claim";
 }
 
 function resolveCarriedSpawnModel(
@@ -11898,6 +11918,20 @@ export class SessionService {
     this.sessionGcRunning = true;
     this.lastSessionGcSweepAt = Date.now();
     try {
+      // A stale-parked session (isStaleParked) merely went idle — it is
+      // an in-progress task, not an abandoned one, and any incoming event
+      // wakes it silently (parkStaleSession/finishStaleWake). Reclaiming
+      // its worktree while parked would surface as "workspace is
+      // missing" on that wake, losing uncommitted work. isLiveSessionRecord
+      // itself stays narrow (running|spawning|restore-warmup) since it also
+      // drives admission control and headroom, where a parked session
+      // correctly does NOT hold a live slot.
+      const gcDeps = createGcDeps(
+        this.config,
+        (session) => this.isLiveSessionRecord(session) || isStaleParked(session),
+      );
+      // An unreadable task store throws here: the sweep is skipped (session.gc.failed).
+      const holds = await gcDeps.readTaskHolds();
       const sessions = listSessions(this.config.dataDir);
       const plan = planSessionGc({
         sessions,
@@ -11912,28 +11946,14 @@ export class SessionService {
         statuses: gcConfig.statuses,
         limit: gcConfig.maxGroupsPerSweep,
         pathExists: (path) => workspaceExists(path),
+        taskHoldOf: holds.holdOf,
       });
       // sizes: true so the sweep can report freed bytes; only reclaim groups
       // are measured, and the executor probes at most 2 * maxGroupsPerSweep.
-      const report = await executeSessionGc(
-        plan,
-        // A stale-parked session (isStaleParked) merely went idle — it is
-        // an in-progress task, not an abandoned one, and any incoming event
-        // wakes it silently (parkStaleSession/finishStaleWake). Reclaiming
-        // its worktree while parked would surface as "workspace is
-        // missing" on that wake, losing uncommitted work. isLiveSessionRecord
-        // itself stays narrow (running|spawning|restore-warmup) since it also
-        // drives admission control and headroom, where a parked session
-        // correctly does NOT hold a live slot.
-        createGcDeps(
-          this.config,
-          (session) => this.isLiveSessionRecord(session) || isStaleParked(session),
-        ),
-        {
-          dryRun: false,
-          sizes: true,
-        },
-      );
+      const report = await executeSessionGc(plan, gcDeps, {
+        dryRun: false,
+        sizes: true,
+      });
       const archivedIds = report.groups
         .filter((g) => g.archived)
         .flatMap((g) => g.archiveSessionIds);
@@ -18699,10 +18719,12 @@ export class SessionService {
   ): Promise<SpawnSessionResponse> {
     const { idempotencyKey, ...rest } = request;
     if (delivery === "foreground") delete rest.backlogUrl;
+    // An explicit taskId from the HTTP boundary claims the task's worktree.
+    const taskWorktree = rest.taskId !== undefined ? ({ taskWorktree: "claim" } as const) : {};
     if (idempotencyKey === undefined) {
       return delivery === "foreground"
-        ? this.spawn(rest, { acceptQueued: true })
-        : this.spawnInBackground(rest);
+        ? this.spawn(rest, { acceptQueued: true, ...taskWorktree })
+        : this.spawnInBackground(rest, taskWorktree);
     }
     const triggerBirthKey = `api:${parseIdempotencyKey(idempotencyKey)}`;
     const { session, replayed } = await this.spawnWithBirthKey(
@@ -18710,10 +18732,11 @@ export class SessionService {
       rest,
       (fingerprint) =>
         delivery === "foreground"
-          ? this.spawnOnce(rest, { acceptQueued: true, triggerBirthKey })
+          ? this.spawnOnce(rest, { acceptQueued: true, triggerBirthKey, ...taskWorktree })
           : this.acceptBackgroundSpawn(rest, {
               triggerBirthKey,
               triggerBirthRequest: fingerprint,
+              ...taskWorktree,
             }).then(({ session: accepted }) => accepted),
     );
     return replayed ? { ...session, replayed: true } : session;
@@ -18821,6 +18844,10 @@ export class SessionService {
       worktree: boolean;
       resolvedBranch: ResolvedSpawnBranch;
     } | null = null;
+    let taskPlan: TaskWorktreePlan | null = null;
+    let taskHomes: TaskHomeIndex | null = null;
+    // The checkout this spawn shares instead of creating: a desk's or the task home's.
+    let checkout: { workspacePath: string; resolvedBranch: ResolvedSpawnBranch } | null = null;
     try {
       ({ project, prompt, steps, mode, planMode, restrictWrites, allowedTriggers, selfDestruct } =
         this.resolveSpawnTarget(request, options?.modeResolution ?? "strict"));
@@ -18839,6 +18866,12 @@ export class SessionService {
       const overrides = parseSpawnOverrides(request.overrides, "overrides");
       worktree = resolveSpawnWorktree(project, overrides);
       reuseCtx = this.resolveWorkspaceReuseContext(request, project, worktree);
+      ({ homes: taskHomes, plan: taskPlan } = await this.planTaskWorktree(
+        request,
+        worktree,
+        options?.taskWorktree,
+      ));
+      checkout = reuseCtx ?? taskPlan?.join ?? null;
       const defaultBranch = resolveSpawnDefaultBranch({ project, worktree, overrides });
       agent = resolveSpawnAgent(request.agent, project, this.config);
       launchSelection =
@@ -18850,7 +18883,7 @@ export class SessionService {
           this.config.models.codexHome,
         ));
       resolvedModel = launchSelection.model;
-      if (request.branch && !reuseCtx) {
+      if (request.branch && !checkout) {
         await resolveSpawnBranch({
           repoPath: project.path,
           requestBranch: request.branch,
@@ -18881,7 +18914,7 @@ export class SessionService {
       this.consumeSpawnAdmission(admissionReservation);
       if (
         request.preflightBatchId ||
-        (!reuseCtx && !request.branch && worktree && project.preflight && prompt)
+        (!checkout && !request.branch && worktree && project.preflight && prompt)
       ) {
         preflightBatchId = await this.preflightUsageStore.resolve(
           request.project,
@@ -18893,7 +18926,7 @@ export class SessionService {
         request.branch ? "explicit" : undefined;
       const reserveSessionId = (project: ProjectConfig) =>
         reserveNextSessionId(this.config.dataDir, request.project, project.sessionPrefix);
-      if (!reuseCtx && !effectiveBranch && worktree && project.preflight && prompt) {
+      if (!checkout && !effectiveBranch && worktree && project.preflight && prompt) {
         if (agent === "claude") {
           const selection = await this.selectSessionAuthorization(
             agent,
@@ -18967,7 +19000,7 @@ export class SessionService {
       if (options?.replacingSessionId) {
         this.handoffSuccessors.set(sessionId, options.replacingSessionId);
       }
-      if (!reuseCtx && preflightOutcome && preflightOutcome !== "quota-fallback") {
+      if (!checkout && preflightOutcome && preflightOutcome !== "quota-fallback") {
         this.logEvent("session.preflight.completed", {
           level: "info",
           sessionId,
@@ -18993,7 +19026,7 @@ export class SessionService {
         project,
         preflightOutcome,
       };
-      if (!reuseCtx) {
+      if (!checkout) {
         resolvedBranch = await resolveSpawnBranch(branchInput);
         if (worktree && resolvedBranch.branch !== sessionId) {
           const branchConflictPath = await findWorktreePathForBranch(
@@ -19028,7 +19061,7 @@ export class SessionService {
           this.logSpawnPreflightQuotaFallback(request.project, sessionId, resolvedBranch.branch);
         }
       } else {
-        resolvedBranch = reuseCtx.resolvedBranch;
+        resolvedBranch = checkout.resolvedBranch;
       }
       const tmuxSession = sessionId;
       createdAt = nowIso();
@@ -19066,7 +19099,7 @@ export class SessionService {
         branch: resolvedBranch.branch,
         ...(resolvedBranch.branchSource ? { branchSource: resolvedBranch.branchSource } : {}),
         worktree,
-        worktreePath: reuseCtx ? reuseCtx.workspacePath : worktree ? "" : project.path,
+        worktreePath: checkout ? checkout.workspacePath : worktree ? "" : project.path,
         tmuxSession,
         launchCommand: "",
         status: "spawning",
@@ -19096,6 +19129,9 @@ export class SessionService {
         },
         request.taskId,
         () => {
+          if (checkout) {
+            this.assertTaskWriterFree(taskHomes, placeholder, options?.replacingSessionId);
+          }
           this.decodeAttachments(request.attachments);
         },
         undefined,
@@ -19108,6 +19144,7 @@ export class SessionService {
               },
             }
           : undefined,
+        taskPlan,
       );
       this.logEvent("session.spawn.started", {
         level: "info",
@@ -19155,8 +19192,8 @@ export class SessionService {
 
       if (worktree) {
         stage = "worktree.create";
-        if (reuseCtx) {
-          workspacePath = reuseCtx.workspacePath;
+        if (checkout) {
+          workspacePath = checkout.workspacePath;
           this.logEvent("session.spawn.workspace_reused", {
             level: "info",
             sessionId,
@@ -19712,7 +19749,11 @@ export class SessionService {
             },
             { preserveStartup: true },
           );
-          if (allocatedNewWorktree && workspacePath) {
+          if (
+            allocatedNewWorktree &&
+            workspacePath &&
+            !this.hasOtherLiveWorktreePathUser(sessionId, workspacePath)
+          ) {
             await removeWorktree(project.path, workspacePath);
             this.unregisterWorktreeConfig(workspacePath);
           }
@@ -19909,7 +19950,12 @@ export class SessionService {
     } else {
       this.resetSpawnAttemptArtifacts(prepared.sessionId);
     }
-    if (prepared.worktree && workspacePath && !prepared.reuseWorkspacePath) {
+    if (
+      prepared.worktree &&
+      workspacePath &&
+      !prepared.reuseWorkspacePath &&
+      !this.hasOtherLiveWorktreePathUser(prepared.sessionId, workspacePath)
+    ) {
       await removeWorktree(prepared.project.path, workspacePath);
       this.unregisterWorktreeConfig(workspacePath);
     }
@@ -19974,6 +20020,161 @@ export class SessionService {
         ...(parent.branchSource ? { branchSource: parent.branchSource } : {}),
       },
     };
+  }
+
+  /** Task home index for checks that proceed without it; the binder logs a load failure. */
+  private async loadTaskHomes(): Promise<TaskHomeIndex | null> {
+    try {
+      return await this.taskBinder.homeIndex();
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Loads the home index for spawns that can land on a task home: explicit task claims (a load
+   * failure fails the spawn) and desk reuse (a load failure skips the writer check).
+   */
+  private async planTaskWorktree(
+    request: SpawnSessionRequest,
+    worktree: boolean,
+    taskWorktree: "claim" | undefined,
+  ): Promise<{ homes: TaskHomeIndex | null; plan: TaskWorktreePlan | null }> {
+    if (request.reuseWorkspaceSessionId) return { homes: await this.loadTaskHomes(), plan: null };
+    if (taskWorktree !== "claim" || request.taskId === undefined)
+      return { homes: null, plan: null };
+    const homes = await this.taskBinder.homeIndex();
+    return {
+      homes,
+      plan: this.resolveTaskWorktree({ ...request, taskId: request.taskId }, worktree, homes),
+    };
+  }
+
+  private readTaskHomeRecord(homeId: string): SessionRecord | null {
+    const live = readSession(this.config.dataDir, homeId);
+    if (live) return live;
+    try {
+      return readArchivedSession(this.config.dataDir, homeId);
+    } catch {
+      return null;
+    }
+  }
+
+  private taskHomeInFlight(homeId: string): boolean {
+    return (
+      readSession(this.config.dataDir, homeId)?.status === "spawning" ||
+      this.spawnsPreparing.has(homeId) ||
+      this.spawnsInFlight.has(homeId) ||
+      this.launchesInFlight.has(homeId)
+    );
+  }
+
+  /**
+   * Decides where an explicit task spawn works: the task's home checkout (join), a desk checkout
+   * it adopts as home, or a new worktree that becomes the home. Null when the spawn is not on a
+   * worktree. The bind later compares and sets the home atomically.
+   */
+  private resolveTaskWorktree(
+    request: SpawnSessionRequest & { taskId: string },
+    worktree: boolean,
+    homes: TaskHomeIndex,
+  ): TaskWorktreePlan | null {
+    const { project, taskId } = request;
+    const homeId = homes.homeIdOf(project, taskId) ?? null;
+    const reqBranch = request.branch?.trim();
+    const join = (id: string, record: SessionRecord, observed: string | null): TaskWorktreePlan => {
+      if (!worktree) {
+        throw new Error("taskId: overrides.worktree conflicts with task worktree");
+      }
+      if (reqBranch && reqBranch !== record.branch) {
+        throw new Error(`taskId: branch conflicts with task worktree (${record.branch})`);
+      }
+      return {
+        taskId,
+        join: {
+          homeId: id,
+          workspacePath: record.worktreePath.trim(),
+          resolvedBranch: {
+            branch: record.branch,
+            ...(record.branchSource ? { branchSource: record.branchSource } : {}),
+          },
+        },
+        observed,
+        home: id,
+      };
+    };
+    const usable = (record: SessionRecord | null): record is SessionRecord =>
+      record !== null &&
+      record.project === project &&
+      record.worktree &&
+      record.worktreePath.trim() !== "" &&
+      workspaceExists(record.worktreePath.trim());
+    if (homeId !== null) {
+      const record = this.readTaskHomeRecord(homeId);
+      if (usable(record)) return join(homeId, record, homeId);
+      if (worktree && this.taskHomeInFlight(homeId)) {
+        throw new TaskError({
+          code: "task_worktree_conflict",
+          project,
+          taskId,
+          error: `Task ${taskId} worktree is being created by ${homeId}; retry after it starts`,
+        });
+      }
+    }
+    if (!worktree) return null;
+    if (homeId === null) {
+      const anchors = this.taskBinder
+        .taskDesks(project, taskId)
+        .map((workspaceId) => readSession(this.config.dataDir, workspaceId))
+        .filter(usable);
+      const [anchor, ...others] = anchors;
+      if (anchor && others.length === 0) return join(workspaceIdOf(anchor), anchor, null);
+    }
+    return { taskId, join: null, observed: homeId, home: null };
+  }
+
+  private holdsWorkspaceWrite(record: SessionRecord): boolean {
+    return (
+      !isReleasedCloseoutStatus(record) ||
+      this.launchesInFlight.has(record.id) ||
+      this.handoffsInFlight.has(record.id) ||
+      this.lifecycle.snapshot(record.id).operation?.phase === "pending"
+    );
+  }
+
+  /**
+   * Refuses a second writing session on a task's home checkout. Synchronous: callers run it in the
+   * same span that marks the session started, with the index loaded earlier in the async frame. A
+   * null index (store unreadable) skips the check.
+   */
+  private assertTaskWriterFree(
+    homes: TaskHomeIndex | null,
+    candidate: Pick<SessionRecord, "id" | "project" | "worktreePath" | "restrictWrites">,
+    excludeId?: string,
+  ): void {
+    if (!homes || homes.isEmpty || candidate.restrictWrites === true) return;
+    const home = homes.homeAtPath(candidate.worktreePath);
+    if (!home) return;
+    const homePath = homes.pathOf(home.homeId);
+    const holder = listSessions(this.config.dataDir, [home.project]).find(
+      (record) =>
+        record.id !== candidate.id &&
+        record.id !== excludeId &&
+        record.restrictWrites !== true &&
+        (record.id === home.homeId ||
+          (homePath !== null &&
+            record.worktreePath.trim() !== "" &&
+            canonicalPathIfPresent(record.worktreePath.trim()) === homePath)) &&
+        this.holdsWorkspaceWrite(record),
+    );
+    if (!holder) return;
+    throw new TaskError({
+      code: "task_writer_busy",
+      project: home.project,
+      taskId: home.taskId,
+      holder: holder.id,
+      error: `Task ${home.taskId} worktree already has a writing session ${holder.id}. Use --restrict-writes for a read-only session, or end the writer: spur kill ${holder.id}`,
+    });
   }
 
   private listDeskSessions(
@@ -20175,6 +20376,7 @@ export class SessionService {
       checkout: NonNullable<ResolvedSpawnBranch["checkout"]>;
       resolve: () => Promise<ResolvedSpawnBranch>;
     },
+    taskPlan?: TaskWorktreePlan | null,
   ): Promise<void> {
     const launchRecord = record;
     const taskBirth: { unpublished?: SessionRecord } = {};
@@ -20207,9 +20409,29 @@ export class SessionService {
         )
           throw new Error("reuseWorkspaceSessionId: workspace binding changed before spawn");
       }
+      if (taskPlan?.join) {
+        const home = this.readTaskHomeRecord(taskPlan.join.homeId);
+        if (
+          !home ||
+          home.project !== record.project ||
+          tryRealpath(home.worktreePath) !== tryRealpath(record.worktreePath) ||
+          home.branch !== record.branch
+        )
+          throw new TaskError({
+            code: "task_worktree_conflict",
+            project: record.project,
+            taskId: taskPlan.taskId,
+            error: `Task ${taskPlan.taskId} worktree changed during spawn; retry`,
+          });
+      }
       // Validate both bindings before the first durable write.
       validate?.();
-      record.taskId = this.taskBinder.bindPlaceholder(record, { taskId: requestTaskId });
+      record.taskId = this.taskBinder.bindPlaceholder(record, {
+        taskId: requestTaskId,
+        ...(taskPlan
+          ? { worktree: { observed: taskPlan.observed, home: taskPlan.home ?? record.id } }
+          : {}),
+      });
       taskBirth.unpublished = record;
       // Born on the task: snapshots, ToDo events and task memory live under the task, and the
       // ledger starts at version 1 with no events of its own.
@@ -20232,7 +20454,7 @@ export class SessionService {
           preparePlaceholder();
           writePlaceholder();
         };
-        if (reuseCtx || checkoutRoot !== null)
+        if (reuseCtx || taskPlan?.join || checkoutRoot !== null)
           await this.withSessionLifecycleLocks(lockIds, persist);
         else await persist();
         return;
@@ -20554,13 +20776,26 @@ export class SessionService {
     );
   }
 
-  private shouldRemoveWorktreeOnTerminal(session: SessionRecord): boolean {
+  // A task joiner can share the checkout a failing home spawn created; it keeps the worktree.
+  private hasOtherLiveWorktreePathUser(sessionId: string, worktreePath: string): boolean {
+    const target = tryRealpath(worktreePath);
+    return listSessions(this.config.dataDir).some(
+      (record) =>
+        record.id !== sessionId &&
+        !isTerminalSessionStatus(record.status) &&
+        record.worktreePath.trim() !== "" &&
+        tryRealpath(record.worktreePath.trim()) === target,
+    );
+  }
+
+  private async shouldRemoveWorktreeOnTerminal(session: SessionRecord): Promise<boolean> {
     return (
       session.worktree &&
       session.worktreePath.trim().length > 0 &&
       workspaceExists(session.worktreePath) &&
       !this.hasActiveWorkspaceMembers(session) &&
-      !this.hasActiveWorktreePathPeers(session)
+      !this.hasActiveWorktreePathPeers(session) &&
+      !(await this.taskBinder.holdsWorktree(session.worktreePath))
     );
   }
 
@@ -20626,6 +20861,10 @@ export class SessionService {
       workspacePath: string;
       resolvedBranch: ResolvedSpawnBranch;
     } | null = null;
+    let taskPlan: TaskWorktreePlan | null = null;
+    let taskHomes: TaskHomeIndex | null = null;
+    // The checkout this spawn shares instead of creating: a desk's or the task home's.
+    let checkout: { workspacePath: string; resolvedBranch: ResolvedSpawnBranch } | null = null;
     try {
       ({ project, prompt, steps, mode, planMode, restrictWrites, allowedTriggers, selfDestruct } =
         this.resolveSpawnTarget(request, options.modeResolution ?? "strict"));
@@ -20643,6 +20882,12 @@ export class SessionService {
       const overrides = parseSpawnOverrides(request.overrides, "overrides");
       worktree = resolveSpawnWorktree(project, overrides);
       reuseCtx = this.resolveWorkspaceReuseContext(request, project, worktree);
+      ({ homes: taskHomes, plan: taskPlan } = await this.planTaskWorktree(
+        request,
+        worktree,
+        options.taskWorktree,
+      ));
+      checkout = reuseCtx ?? taskPlan?.join ?? null;
       const defaultBranch = resolveSpawnDefaultBranch({ project, worktree, overrides });
       agent = resolveSpawnAgent(request.agent, project, this.config);
       launchSelection =
@@ -20654,7 +20899,7 @@ export class SessionService {
           this.config.models.codexHome,
         ));
       resolvedModel = launchSelection.model;
-      if (worktree && request.branch && !reuseCtx) {
+      if (worktree && request.branch && !checkout) {
         await resolveSpawnBranch({
           repoPath: project.path,
           requestBranch: request.branch,
@@ -20690,8 +20935,8 @@ export class SessionService {
         fallbackBranch: sessionId,
         project,
       };
-      if (reuseCtx) {
-        resolvedBranch = reuseCtx.resolvedBranch;
+      if (checkout) {
+        resolvedBranch = checkout.resolvedBranch;
       } else if (!worktree) {
         stage = "branch.resolve";
         resolvedBranch = await resolveSpawnBranch(branchInput);
@@ -20700,8 +20945,8 @@ export class SessionService {
       const placeholderBranch = resolvedBranch?.branch ?? request.branch ?? sessionId;
       const placeholderBranchSource =
         resolvedBranch?.branchSource ?? (worktree && request.branch ? "explicit" : undefined);
-      const placeholderWorktreePath = reuseCtx
-        ? reuseCtx.workspacePath
+      const placeholderWorktreePath = checkout
+        ? checkout.workspacePath
         : worktree
           ? join(this.config.worktreeDir, request.project, sessionId)
           : project.path;
@@ -20715,7 +20960,7 @@ export class SessionService {
           : {}),
       });
       const keepClaudePreflightAuthorization =
-        agent === "claude" && !reuseCtx && !request.branch && worktree
+        agent === "claude" && !checkout && !request.branch && worktree
           ? project.preflight !== undefined && prompt.length > 0
           : undefined;
       const preflightTokenUsage = await this.claimSpawnPreflightBatch(
@@ -20778,6 +21023,7 @@ export class SessionService {
         request.taskId,
         () => {
           if (this.admissionStopped) throw new SpawnAdmissionCancelledError("disposed");
+          if (checkout) this.assertTaskWriterFree(taskHomes, placeholder);
           this.decodeAttachments(request.attachments);
           const { backlogUrl } = request;
           if (backlogUrl !== undefined) {
@@ -20849,6 +21095,7 @@ export class SessionService {
               },
             }
           : undefined,
+        taskPlan,
       );
       ownedClaimBatchId = undefined;
       if (options.telegramOrigin) {
@@ -20914,7 +21161,7 @@ export class SessionService {
         defaultBranch,
         sessionId,
         ...(resolvedBranch ? { resolvedBranch } : {}),
-        ...(reuseCtx ? { reuseWorkspacePath: reuseCtx.workspacePath } : {}),
+        ...(checkout ? { reuseWorkspacePath: checkout.workspacePath } : {}),
         ...(placeholderState.closeoutTakenFrom
           ? { closeoutTakenFrom: placeholderState.closeoutTakenFrom }
           : {}),
@@ -20982,8 +21229,8 @@ export class SessionService {
           branch: resolvedBranch?.branch ?? request.branch ?? sessionId,
           ...(erroredBranchSource ? { branchSource: erroredBranchSource } : {}),
           worktree,
-          worktreePath: reuseCtx
-            ? reuseCtx.workspacePath
+          worktreePath: checkout
+            ? checkout.workspacePath
             : worktree
               ? join(this.config.worktreeDir, request.project, sessionId)
               : (resolvedBranch?.checkout?.cwd ?? persisted?.worktreePath ?? project.path),
@@ -21874,8 +22121,11 @@ export class SessionService {
     }
   }
 
-  async spawnInBackground(request: SpawnSessionRequest): Promise<SessionView> {
-    return (await this.acceptBackgroundSpawn(request)).session;
+  async spawnInBackground(
+    request: SpawnSessionRequest,
+    options?: BackgroundSpawnOptions,
+  ): Promise<SessionView> {
+    return (await this.acceptBackgroundSpawn(request, options)).session;
   }
 
   private async acceptBackgroundSpawn(
@@ -30497,7 +30747,7 @@ export class SessionService {
       }
     }
     if (targetStatus === "completed") await this.cleanupTerminalTelegram(record);
-    if (targetStatus === "completed" && this.shouldRemoveWorktreeOnTerminal(record)) {
+    if (targetStatus === "completed" && (await this.shouldRemoveWorktreeOnTerminal(record))) {
       const cleanup = await this.resolveCleanupContext(record);
       await removeWorktree(cleanup.repoPath, record.worktreePath);
       this.unregisterWorktreeConfig(record.worktreePath);
@@ -30645,7 +30895,7 @@ export class SessionService {
     if (record.spawnIntent) this.retireDurableSpawn(record);
     else writeSession(this.config.dataDir, record);
     await this.cleanupTerminalTelegram(record);
-    if (this.shouldRemoveWorktreeOnTerminal(record)) {
+    if (await this.shouldRemoveWorktreeOnTerminal(record)) {
       const cleanup = await this.resolveCleanupContext(record);
       try {
         await removeWorktree(cleanup.repoPath, record.worktreePath);
@@ -31000,6 +31250,7 @@ export class SessionService {
       this.retainDetectionError(session, diagnostic, "runtime_probe", probeRevision);
       throw new TmuxProbeUnknownError(diagnostic);
     }
+    const taskHomes = await this.loadTaskHomes();
     let current = readSession(this.config.dataDir, session.id) ?? session;
     if (
       ((blocksAutomaticRecovery(current, this.lastClassifiedLogStates.get(session.id)) &&
@@ -31081,6 +31332,8 @@ export class SessionService {
       );
     }
     this.assertNoHeldCloseoutTake(session.id);
+    // Synchronous from here to launchesInFlight.add below.
+    this.assertTaskWriterFree(taskHomes, current);
 
     if (options?.coldInput) {
       const queue = current.queuedMessages;
@@ -31802,6 +32055,7 @@ export class SessionService {
     this.assertNoHeldCloseoutTake(sessionId);
     const hint = readSession(this.config.dataDir, sessionId);
     if (!hint) throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
+    const taskHomes = await this.loadTaskHomes();
     return this.withPaneWriteLock(
       hint.tmuxSession,
       async () => {
@@ -31858,6 +32112,7 @@ export class SessionService {
           },
           operation,
         );
+        this.assertTaskWriterFree(taskHomes, readSession(this.config.dataDir, sessionId) ?? hint);
         try {
           this.launchesInFlight.add(sessionId);
           return await this.restoreLocked(
@@ -33498,13 +33753,7 @@ export class SessionService {
   }
 
   private holdsCloseout(record: SessionRecord): boolean {
-    return (
-      record.closeoutOwner === true &&
-      (!isReleasedCloseoutStatus(record) ||
-        this.launchesInFlight.has(record.id) ||
-        this.handoffsInFlight.has(record.id) ||
-        this.lifecycle.snapshot(record.id).operation?.phase === "pending")
-    );
+    return record.closeoutOwner === true && this.holdsWorkspaceWrite(record);
   }
 
   // Pure read: ids of the workspace's closeout owners when every one is
@@ -33662,6 +33911,14 @@ export class SessionService {
     const respawnSource: SessionRecord = respawnTaskId
       ? { ...session, taskId: respawnTaskId }
       : session;
+    // A source on its task's home checkout respawns into it; any other respawn stays plain.
+    const sourceHome = session.worktree
+      ? (await this.loadTaskHomes())?.homeAtPath(session.worktreePath)
+      : undefined;
+    const respawnOnTaskHome =
+      sourceHome !== undefined &&
+      sourceHome.project === session.project &&
+      sourceHome.taskId === respawnTaskId;
     const respawnRequest = resolveRespawnRequest(respawnSource, {
       ...(sourceSlots?.links.length ? { links: sourceSlots.links } : {}),
       ...(bootstrap ? { bootstrap: true } : {}),
@@ -33740,6 +33997,7 @@ export class SessionService {
         modeResolution: "carried",
         validatedLaunchSelection: launchSelection,
         closeoutOwnerTransfer: session.closeoutOwner === true,
+        ...(respawnOnTaskHome ? { taskWorktree: "claim" } : {}),
         ...(prAlertOwnerTransfer ? { prAlertOwnerTransfer } : {}),
         ...(request.prompt !== undefined ? { promptKind: "respawn_override_prompt" } : {}),
       },

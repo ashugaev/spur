@@ -1,0 +1,383 @@
+// First import: registers the harness's vi.mock()s before any src module loads.
+import {
+  createSessionStore,
+  createWorktreeMock,
+  disposeSessionServiceHarness,
+  isolateSessionSlotTool,
+  loadSessionServiceModule,
+  logSpurEventMock,
+  mockClaudeJsonlState,
+  readArchivedSessionMock,
+  removeWorktreeMock,
+  reserveNextSessionIdMock,
+  resetSessionServiceHarness,
+  runningSession,
+  TEST_DATA_DIR,
+  tmuxSessionExistsMock,
+  workspaceExistsMock,
+} from "../helpers/session-service-harness.js";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type * as SessionTasksModule from "../../src/session-tasks.js";
+import * as taskStore from "../../src/task-store.js";
+import { runTaskTransaction } from "../../src/tasks.js";
+import type { SessionRecord, SpawnSessionRequest } from "../../src/types.js";
+
+let worktreeRoot = "";
+
+beforeEach(async () => {
+  await resetSessionServiceHarness(() => []);
+  isolateSessionSlotTool();
+  worktreeRoot = mkdtempSync(join(tmpdir(), "spur-task-worktree-"));
+});
+
+afterEach(async () => {
+  await disposeSessionServiceHarness();
+  rmSync(worktreeRoot, { recursive: true, force: true });
+});
+
+async function setup() {
+  const sessions = createSessionStore();
+  let counter = 0;
+  reserveNextSessionIdMock.mockImplementation(async () => `api-${++counter}`);
+  workspaceExistsMock.mockImplementation(
+    (path: unknown) => typeof path === "string" && existsSync(path),
+  );
+  createWorktreeMock.mockImplementation(async ({ sessionId }: { sessionId: string }) => {
+    const path = join(worktreeRoot, sessionId);
+    mkdirSync(path);
+    return path;
+  });
+  tmuxSessionExistsMock.mockResolvedValue(true);
+  mockClaudeJsonlState("waiting");
+  const { SessionService } = await loadSessionServiceModule();
+  const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z", {
+    deferBackgroundLoops: true,
+  });
+  // The harness stubs the binder; these tests need the real task store behind it.
+  const real = await vi.importActual<typeof SessionTasksModule>("../../src/session-tasks.js");
+  const binder = new real.SessionTaskBinder(
+    () => TEST_DATA_DIR,
+    (event, entry) => logSpurEventMock(TEST_DATA_DIR, { event, ...entry }),
+  );
+  await binder.ready();
+  Object.assign(service, { taskBinder: binder });
+  mkdirSync(TEST_DATA_DIR, { recursive: true });
+  const taskId = runTaskTransaction(taskStore, TEST_DATA_DIR, (tx) =>
+    tx.create(
+      "api",
+      {
+        title: "task",
+        description: "",
+        status: "in_progress",
+        priority: "normal",
+        source: { kind: "manual" },
+        links: [],
+        assignedAgent: null,
+        dependsOn: [],
+        paused: false,
+      },
+      "2026-03-18T10:00:00.000Z",
+    ),
+  ).id;
+  const bindings = () =>
+    runTaskTransaction(taskStore, TEST_DATA_DIR, (tx) =>
+      (
+        tx.db
+          .prepare("SELECT binding_key, task_id FROM task_bindings ORDER BY 1")
+          .all() as unknown as { binding_key: string; task_id: string }[]
+      ).map((row) => `${row.binding_key}=${row.task_id}`),
+    );
+  const worktreeRows = () => bindings().filter((row) => row.startsWith("worktree:"));
+  const spawn = (overrides: Partial<SpawnSessionRequest> = {}, delivery = "foreground" as const) =>
+    service.spawnFromRequest({ project: "api", prompt: "go", taskId, ...overrides }, delivery);
+  const setTaskStatus = (status: string) =>
+    runTaskTransaction(taskStore, TEST_DATA_DIR, (tx) =>
+      tx.db.prepare("UPDATE tasks SET status = ? WHERE id = ?").run(status, taskId),
+    );
+  return { sessions, service, binder, taskId, bindings, worktreeRows, spawn, setTaskStatus };
+}
+
+function busyError(holder: string) {
+  return expect.objectContaining({
+    statusCode: 409,
+    payload: expect.objectContaining({ code: "task_writer_busy", holder }),
+  });
+}
+
+function conflictError() {
+  return expect.objectContaining({
+    statusCode: 409,
+    payload: expect.objectContaining({ code: "task_worktree_conflict" }),
+  });
+}
+
+describe("explicit task spawn owns one worktree", () => {
+  it("creates the home, joins it restricted, and refuses a second writer", async () => {
+    const { sessions, service, taskId, worktreeRows, spawn } = await setup();
+
+    const home = await spawn();
+    expect(home.id).toBe("api-1");
+    expect(createWorktreeMock).toHaveBeenCalledTimes(1);
+    expect(worktreeRows()).toEqual([`worktree:api-1=${taskId}`]);
+
+    const reader = await spawn({ restrictWrites: true });
+    expect(reader.id).toBe("api-2");
+    expect(createWorktreeMock).toHaveBeenCalledTimes(1);
+    const homeRecord = sessions.get("api-1");
+    const joiner = sessions.get("api-2");
+    expect(joiner?.worktreePath).toBe(homeRecord?.worktreePath);
+    expect(joiner?.branch).toBe(homeRecord?.branch);
+    expect(joiner?.workspaceId).toBe("api-2");
+    expect(joiner?.closeoutOwner).toBe(false);
+    expect(worktreeRows()).toEqual([`worktree:api-1=${taskId}`]);
+
+    await expect(spawn()).rejects.toEqual(busyError("api-1"));
+    await expect(spawn({}, "background")).rejects.toEqual(busyError("api-1"));
+    expect([...sessions.keys()].sort()).toEqual(["api-1", "api-2"]);
+    service.dispose();
+  });
+
+  it("joins an archived home after it completed, keeping the worktree", async () => {
+    const { sessions, service, taskId, worktreeRows, spawn } = await setup();
+    const home = await spawn();
+    const homePath = sessions.get(home.id)?.worktreePath ?? "";
+
+    tmuxSessionExistsMock.mockResolvedValue(false);
+    await service.complete("api-1");
+    expect(removeWorktreeMock).not.toHaveBeenCalled();
+    expect(existsSync(homePath)).toBe(true);
+
+    const archived = sessions.get("api-1") as SessionRecord;
+    sessions.delete("api-1");
+    readArchivedSessionMock.mockImplementation((_dir: string, id: string) =>
+      id === "api-1" ? archived : null,
+    );
+    tmuxSessionExistsMock.mockResolvedValue(true);
+    const next = await spawn();
+    expect(createWorktreeMock).toHaveBeenCalledTimes(1);
+    expect(sessions.get(next.id)?.worktreePath).toBe(homePath);
+    expect(sessions.get(next.id)?.closeoutOwner).toBe(true);
+    expect(worktreeRows()).toEqual([`worktree:api-1=${taskId}`]);
+    service.dispose();
+  });
+
+  it("removes the worktree on completion once the task is final", async () => {
+    const { sessions, service, setTaskStatus, spawn } = await setup();
+    await spawn();
+    setTaskStatus("done");
+    tmuxSessionExistsMock.mockResolvedValue(false);
+    await service.complete("api-1");
+    expect(removeWorktreeMock).toHaveBeenCalledTimes(1);
+    expect(sessions.get("api-1")?.status).toBe("completed");
+    service.dispose();
+  });
+
+  it("refuses a branch or worktree override that conflicts with the task worktree", async () => {
+    const { sessions, service, spawn } = await setup();
+    await spawn();
+    await expect(spawn({ restrictWrites: true, branch: "other" })).rejects.toThrow(
+      "taskId: branch conflicts with task worktree (api-1)",
+    );
+    await expect(spawn({ restrictWrites: true, overrides: { worktree: false } })).rejects.toThrow(
+      "taskId: overrides.worktree conflicts with task worktree",
+    );
+    expect([...sessions.keys()]).toEqual(["api-1"]);
+    service.dispose();
+  });
+
+  it("rebinds the home to a fresh worktree when the old checkout is gone", async () => {
+    const { sessions, service, taskId, worktreeRows, spawn } = await setup();
+    await spawn();
+    sessions.set("api-1", { ...(sessions.get("api-1") as SessionRecord), status: "completed" });
+    rmSync(sessions.get("api-1")?.worktreePath ?? "", { recursive: true });
+
+    const next = await spawn();
+    expect(createWorktreeMock).toHaveBeenCalledTimes(2);
+    expect(next.id).toBe("api-2");
+    expect(worktreeRows()).toEqual([`worktree:api-2=${taskId}`]);
+    service.dispose();
+  });
+
+  it("refuses with task_worktree_conflict while the home is still being created", async () => {
+    const { sessions, service, worktreeRows, spawn } = await setup();
+    await spawn();
+    const home = sessions.get("api-1") as SessionRecord;
+    sessions.set("api-1", { ...home, status: "spawning", worktreePath: "" });
+    await expect(spawn({ restrictWrites: true })).rejects.toEqual(conflictError());
+    await expect(spawn()).rejects.toEqual(conflictError());
+    expect(worktreeRows()).toHaveLength(1);
+    sessions.set("api-1", { ...home, status: "errored", worktreePath: "" });
+    await expect(spawn()).resolves.toMatchObject({ id: "api-2" });
+    expect(worktreeRows()[0]).toContain("worktree:api-2=");
+    service.dispose();
+  });
+
+  it("adopts the task's single desk worktree as home", async () => {
+    const { sessions, service, binder, taskId, worktreeRows, spawn } = await setup();
+    const desk = join(worktreeRoot, "desk");
+    mkdirSync(desk);
+    const anchor = runningSession({ id: "api-9", worktreePath: desk });
+    sessions.set(anchor.id, anchor);
+    binder.bindPlaceholder(anchor, { taskId });
+
+    const reader = await spawn({ restrictWrites: true });
+    expect(createWorktreeMock).not.toHaveBeenCalled();
+    expect(sessions.get(reader.id)?.worktreePath).toBe(desk);
+    expect(worktreeRows()).toEqual([`worktree:api-9=${taskId}`]);
+    service.dispose();
+  });
+
+  it("creates a new home when the task has two desk worktrees", async () => {
+    const { sessions, service, binder, taskId, worktreeRows, spawn } = await setup();
+    for (const id of ["api-8", "api-9"]) {
+      const path = join(worktreeRoot, id);
+      mkdirSync(path);
+      const anchor = runningSession({ id, worktreePath: path });
+      sessions.set(id, anchor);
+      binder.bindPlaceholder(anchor, { taskId });
+    }
+    const home = await spawn();
+    expect(createWorktreeMock).toHaveBeenCalledTimes(1);
+    expect(worktreeRows()).toEqual([`worktree:${home.id}=${taskId}`]);
+    service.dispose();
+  });
+
+  it("leaves requests without a task unchanged and writes no worktree row", async () => {
+    const { sessions, service, worktreeRows, spawn } = await setup();
+    const { taskId: _taskId, ...plain } = { taskId: "", project: "api", prompt: "go" };
+    void _taskId;
+    await service.spawnFromRequest(plain, "foreground");
+    await service.spawnFromRequest(plain, "foreground");
+    expect(createWorktreeMock).toHaveBeenCalledTimes(2);
+    expect(worktreeRows()).toEqual([]);
+    expect(sessions.size).toBe(2);
+    void spawn;
+    service.dispose();
+  });
+});
+
+describe("task worktree holds and writer checks", () => {
+  it("keeps the worktree on kill while the task is open and when the status read fails", async () => {
+    const { sessions, service, binder, spawn, setTaskStatus } = await setup();
+    await spawn();
+    tmuxSessionExistsMock.mockResolvedValue(false);
+    await service.kill("api-1", { force: true });
+    expect(removeWorktreeMock).not.toHaveBeenCalled();
+
+    setTaskStatus("done");
+    // The binder's own copy of the store module, which importActual loads separately.
+    const binderStore = (binder as unknown as { store(): typeof taskStore }).store();
+    const spy = vi.spyOn(binderStore.TaskStore, "readWorktreeHomeRows").mockImplementation(() => {
+      throw new Error("status unreadable");
+    });
+    const second = await spawn();
+    tmuxSessionExistsMock.mockResolvedValue(false);
+    await service.complete(second.id);
+    expect(removeWorktreeMock).not.toHaveBeenCalled();
+    expect(
+      logSpurEventMock.mock.calls.filter(
+        ([, entry]) => entry.event === "session.task.hold_check_failed",
+      ),
+    ).not.toHaveLength(0);
+    spy.mockRestore();
+    expect(sessions.get(second.id)?.status).toBe("completed");
+    service.dispose();
+  });
+
+  it("respawns a completed session on the home checkout without a new worktree", async () => {
+    const { sessions, service, worktreeRows, taskId, spawn } = await setup();
+    await spawn();
+    const homePath = sessions.get("api-1")?.worktreePath;
+    tmuxSessionExistsMock.mockResolvedValue(false);
+    await service.complete("api-1");
+    tmuxSessionExistsMock.mockResolvedValue(true);
+
+    const successor = await service.respawn("api-1");
+    expect(createWorktreeMock).toHaveBeenCalledTimes(1);
+    expect(sessions.get(successor.id)?.worktreePath).toBe(homePath);
+    expect(worktreeRows()).toEqual([`worktree:api-1=${taskId}`]);
+    service.dispose();
+  });
+
+  it("refuses restore while another session writes the home checkout, allows restricted", async () => {
+    const { sessions, service, spawn } = await setup();
+    await spawn();
+    const home = sessions.get("api-1") as SessionRecord;
+    sessions.set("api-1", { ...home, status: "stopped", stopReason: "manual_pause" });
+    await spawn();
+    await expect(service.restore("api-1")).rejects.toEqual(busyError("api-2"));
+    sessions.set("api-1", {
+      ...(sessions.get("api-1") as SessionRecord),
+      restrictWrites: true,
+    });
+    // A restricted record passes the writer check; the fixture then fails on its own state.
+    const error = await service.restore("api-1").then(
+      () => null,
+      (caught: unknown) => caught,
+    );
+    expect(error).not.toEqual(busyError("api-2"));
+    service.dispose();
+  });
+
+  it("refuses an unrestricted desk-reuse spawn onto a running home writer", async () => {
+    const { service, spawn } = await setup();
+    await spawn();
+    await expect(
+      service.spawn({ project: "api", prompt: "x", reuseWorkspaceSessionId: "api-1" }),
+    ).rejects.toEqual(busyError("api-1"));
+    await expect(
+      service.spawn({
+        project: "api",
+        prompt: "x",
+        reuseWorkspaceSessionId: "api-1",
+        restrictWrites: true,
+      }),
+    ).resolves.toBeDefined();
+    service.dispose();
+  });
+
+  it("lets two concurrent first spawns create one worktree and refuse the other", async () => {
+    const { service, worktreeRows, spawn } = await setup();
+    const results = await Promise.allSettled([spawn(), spawn({ restrictWrites: true })]);
+    expect(createWorktreeMock).toHaveBeenCalledTimes(1);
+    const failed = results.filter((result) => result.status === "rejected");
+    expect(failed).toHaveLength(1);
+    expect((failed[0] as PromiseRejectedResult).reason).toEqual(conflictError());
+    expect(worktreeRows()).toHaveLength(1);
+    service.dispose();
+  });
+
+  it("rebinds after a first spawn failed before and after the worktree exists", async () => {
+    const { sessions, service, worktreeRows, spawn } = await setup();
+    createWorktreeMock.mockRejectedValueOnce(new Error("no worktree"));
+    await expect(spawn()).rejects.toThrow("no worktree");
+    expect(sessions.get("api-1")?.status).toBe("errored");
+    const next = await spawn();
+    expect(next.id).toBe("api-2");
+    expect(worktreeRows()[0]).toContain("worktree:api-2=");
+    service.dispose();
+  });
+});
+
+describe("legacy paths with a corrupt task store", () => {
+  it("removes the worktree on completion as before and logs once", async () => {
+    const { sessions, service } = await setup();
+    const path = join(worktreeRoot, "legacy");
+    mkdirSync(path);
+    sessions.set("api-1", runningSession({ id: "api-1", worktreePath: path }));
+    rmSync(join(TEST_DATA_DIR, "tasks.sqlite"));
+    writeFileSync(join(TEST_DATA_DIR, "tasks.sqlite"), "not a database".repeat(400));
+    tmuxSessionExistsMock.mockResolvedValue(false);
+    await service.complete("api-1");
+    expect(removeWorktreeMock).toHaveBeenCalledTimes(1);
+    expect(
+      logSpurEventMock.mock.calls.filter(
+        ([, entry]) => entry.event === "session.task.hold_check_failed",
+      ),
+    ).toHaveLength(1);
+    service.dispose();
+  });
+});

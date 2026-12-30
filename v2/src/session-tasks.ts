@@ -356,8 +356,11 @@ export class SessionTaskBinder {
   } | null = null;
   private journalScanRunning = false;
   private journalWarningAt = -Infinity;
-  private homes: { dataDir: string; loading: Promise<TaskHomeIndex>; index?: TaskHomeIndex } | null =
-    null;
+  private homes: {
+    dataDir: string;
+    loading: Promise<TaskHomeIndex>;
+    index?: TaskHomeIndex;
+  } | null = null;
   private homeLoadFailing = false;
 
   constructor(getDataDir: () => string, logEvent: BinderLogEvent) {
@@ -419,7 +422,9 @@ export class SessionTaskBinder {
       if (!home) return false;
       const row = this.store()
         .TaskStore.readWorktreeHomeRows(resolve(this.getDataDir()))
-        .find((candidate) => candidate.projectId === home.project && candidate.taskId === home.taskId);
+        .find(
+          (candidate) => candidate.projectId === home.project && candidate.taskId === home.taskId,
+        );
       return row !== undefined && !isFinalHomeRow(row);
     } catch (error) {
       this.logHoldFailure({ stage: "status", path, error: errorMessage(error) });
