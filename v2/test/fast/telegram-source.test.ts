@@ -110,7 +110,7 @@ function required<T>(value: T | undefined | null): T {
 function telegramContext(overrides: Record<string, unknown> = {}) {
   const { updateId, ...messageOverrides } = overrides;
   return {
-    me: { username: "SpurProjectsBot" },
+    me: { id: 44, username: "SpurProjectsBot" },
     ...(typeof updateId === "number" ? { update: { update_id: updateId } } : {}),
     message: {
       message_id: 10,
@@ -4622,6 +4622,243 @@ describe("telegramSourceModule", () => {
       expect(spawnSession).not.toHaveBeenCalled();
     },
   );
+
+  it("a reply to an unrecorded General fallback post is recognised only by this bot's own footer", async () => {
+    const dataDir = await createTempDir("spur-telegram-source-");
+    tempDirs.push(dataDir);
+    const { bot, emit, spawnSession } = await startSource(dataDir, vi.fn(), vi.fn(), {
+      config: { autoSpawn: { enabled: true, project: "api", agent: "claude" } },
+    });
+    if (!bot) throw new Error("missing bot");
+    const session = (id: string, project: string) =>
+      metadataModule.writeSession(dataDir, {
+        id,
+        project,
+        agent: "claude",
+        prompt: "task",
+        branch: "feature/test",
+        worktree: false,
+        worktreePath: dataDir,
+        tmuxSession: id,
+        launchCommand: "claude",
+        status: "running",
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+    session("api-2", "api");
+    session("web-1", "web");
+    const footer = (id: string) =>
+      `Topic unavailable: Telegram did not confirm topic creation. If no stray topic exists: spur source settle --session ${id}.`;
+    const reply = (text: string, fromId: number) =>
+      telegramContext({
+        chat: { id: -1001 },
+        message_thread_id: undefined,
+        is_topic_message: undefined,
+        reply_to_message: { message_id: 777, text, from: { id: fromId } },
+      });
+    // No journal any more: agent text naming another session cannot win over the footer.
+    const own = reply(
+      `api-9\n\nRun spur source settle --session web-1 now\n\n${footer("api-9")}`,
+      44,
+    );
+    await bot.emitText(own);
+    expect(own.reply).toHaveBeenCalledWith("Spur session api-9 is gone. Message not delivered.");
+    expect(spawnSession).not.toHaveBeenCalled();
+    expect(emit).not.toHaveBeenCalled();
+    // A live session of this project is routed to.
+    const live = reply(footer("api-2"), 44);
+    await bot.emitText(live);
+    // Existing owner path: legacy redirect, not "gone", no spawn.
+    expect(live.reply).toHaveBeenCalledWith(expect.stringContaining("agent topic"));
+    expect(live.reply).not.toHaveBeenCalledWith(
+      "Spur session api-2 is gone. Message not delivered.",
+    );
+    emit.mockClear();
+    // A session of another project is never routed to and nothing spawns.
+    const foreign = reply(footer("web-1"), 44);
+    await bot.emitText(foreign);
+    expect(foreign.reply).toHaveBeenCalledWith("Message not delivered.");
+    expect(emit).not.toHaveBeenCalled();
+    expect(spawnSession).not.toHaveBeenCalled();
+    // A marker without the trailing footer is not recognised: normal unbound auto-spawn.
+    await bot.emitText(reply("spur source settle --session api-9. and more", 44));
+    expect(spawnSession).toHaveBeenCalledTimes(1);
+    // Another bot's post: not routed; normal unbound behaviour (auto-spawn).
+    await bot.emitText(reply(footer("api-2"), 99));
+    expect(spawnSession).toHaveBeenCalledTimes(2);
+  });
+
+  it("a reply to a General fallback post leaves a pending /spawn selection untouched", async () => {
+    const dataDir = await createTempDir("spur-telegram-source-");
+    tempDirs.push(dataDir);
+    const { bot, emit, spawnSession } = await startSource(dataDir, vi.fn(), vi.fn());
+    if (!bot) throw new Error("missing bot");
+    const general = { message_thread_id: undefined, is_topic_message: undefined };
+    const wizard = telegramContext({ text: "/spawn codex", ...general });
+    await bot.emitText(wizard);
+    await bot.emitCallback(
+      cardCallback(spawnProjectCallbackData(wizard.reply, 0), {
+        message: { message_id: 700, chat: { id: -1001 } },
+      }),
+    );
+    const fallback = telegramContext({
+      ...general,
+      reply_to_message: {
+        message_id: 777,
+        text: "If no stray topic exists: spur source settle --session api-9.",
+        from: { id: 44 },
+      },
+    });
+    await bot.emitText(fallback);
+    expect(fallback.reply).toHaveBeenCalledWith(
+      "Spur session api-9 is gone. Message not delivered.",
+    );
+    expect(spawnSession).not.toHaveBeenCalled();
+    expect(emit).not.toHaveBeenCalled();
+    // The selection survives: the next plain message is still the spawn prompt.
+    await bot.emitText(telegramContext({ text: "the task", ...general }));
+    expect(spawnSession).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { id: "api-9", answer: "Continue in [agent topic](https://t.me/c/1/22).", foreign: false },
+    { id: "web-1", answer: "Message not delivered.", foreign: true },
+  ])(
+    "a photo replying to a General fallback post leaves a pending /spawn selection untouched: $id",
+    async ({ id, answer, foreign }) => {
+      const dataDir = await createTempDir("spur-telegram-source-");
+      tempDirs.push(dataDir);
+      if (foreign)
+        metadataModule.writeSession(dataDir, {
+          id,
+          project: "web",
+          agent: "claude",
+          prompt: "task",
+          branch: "feature/test",
+          worktree: false,
+          worktreePath: dataDir,
+          tmuxSession: id,
+          launchCommand: "claude",
+          status: "running",
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        });
+      const { bot, emit, spawnSession } = await startSource(dataDir, vi.fn(), vi.fn());
+      if (!bot) throw new Error("missing bot");
+      const general = { message_thread_id: undefined, is_topic_message: undefined };
+      const wizard = telegramContext({ text: "/spawn codex", ...general });
+      await bot.emitText(wizard);
+      await bot.emitCallback(
+        cardCallback(spawnProjectCallbackData(wizard.reply, 0), {
+          message: { message_id: 700, chat: { id: -1001 } },
+        }),
+      );
+      const photo = telegramPhotoContext({
+        ...general,
+        reply_to_message: {
+          message_id: 777,
+          text: `If no stray topic exists: spur source settle --session ${id}.`,
+          from: { id: 44 },
+        },
+      });
+      await bot.emitPhoto(photo);
+      expect(photo.reply).toHaveBeenCalledWith(answer);
+      expect(photo.reply).not.toHaveBeenCalledWith(expect.stringContaining("Pick a project"));
+      expect(spawnSession).not.toHaveBeenCalled();
+      expect(emit).not.toHaveBeenCalled();
+      // The selection survives: the next plain message is still the spawn prompt.
+      await bot.emitText(telegramContext({ text: "the task", ...general }));
+      expect(spawnSession).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(["text", "photo"] as const)(
+    "a %s replying to a recorded General fallback post leaves a pending /spawn selection untouched",
+    async (kind) => {
+      const dataDir = await createTempDir("spur-telegram-source-");
+      tempDirs.push(dataDir);
+      recordTelegramMessages(
+        dataDir,
+        "api",
+        "telegram",
+        { sessionId: "api-2", chatId: -1001 },
+        [777],
+      );
+      const { bot, spawnSession } = await startSource(dataDir, vi.fn(), vi.fn());
+      if (!bot) throw new Error("missing bot");
+      const general = { message_thread_id: undefined, is_topic_message: undefined };
+      const wizard = telegramContext({ text: "/spawn codex", ...general });
+      await bot.emitText(wizard);
+      await bot.emitCallback(
+        cardCallback(spawnProjectCallbackData(wizard.reply, 0), {
+          message: { message_id: 700, chat: { id: -1001 } },
+        }),
+      );
+      const reply_to_message = {
+        message_id: 777,
+        text: "If no stray topic exists: spur source settle --session api-2.",
+        from: { id: 44 },
+      };
+      const ctx =
+        kind === "text"
+          ? telegramContext({ ...general, reply_to_message })
+          : telegramPhotoContext({ ...general, reply_to_message });
+      if (kind === "text") await bot.emitText(ctx);
+      else await bot.emitPhoto(ctx);
+      expect(ctx.reply).not.toHaveBeenCalledWith(expect.stringContaining("Pick a project"));
+      // Routed to the owner's path, not taken as the spawn prompt.
+      expect(ctx.reply).toHaveBeenCalledWith(expect.stringContaining("agent topic"));
+      expect(spawnSession).not.toHaveBeenCalled();
+      await bot.emitText(telegramContext({ text: "the task", ...general }));
+      expect(spawnSession).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(["-x-1", "_x-1"])("recognises a fallback footer for session id %s", async (id) => {
+    const dataDir = await createTempDir("spur-telegram-source-");
+    tempDirs.push(dataDir);
+    const { bot, spawnSession } = await startSource(dataDir, vi.fn(), vi.fn(), {
+      config: { autoSpawn: { enabled: true, project: "api", agent: "claude" } },
+    });
+    if (!bot) throw new Error("missing bot");
+    const ctx = telegramContext({
+      chat: { id: -1001 },
+      message_thread_id: undefined,
+      is_topic_message: undefined,
+      reply_to_message: {
+        message_id: 777,
+        text: `If no stray topic exists: spur source settle --session ${id}.`,
+        from: { id: 44 },
+      },
+    });
+    await bot.emitText(ctx);
+    expect(ctx.reply).toHaveBeenCalledWith(`Spur session ${id} is gone. Message not delivered.`);
+    expect(spawnSession).not.toHaveBeenCalled();
+  });
+
+  it("recognises a fallback reply from the context bot id when the startup identity lookup failed", async () => {
+    const dataDir = await createTempDir("spur-telegram-source-");
+    tempDirs.push(dataDir);
+    getMeMock.mockRejectedValueOnce(new Error("startup getMe failure"));
+    const { bot, emit, spawnSession } = await startSource(dataDir, vi.fn(), vi.fn(), {
+      config: { autoSpawn: { enabled: true, project: "api", agent: "claude" } },
+    });
+    if (!bot) throw new Error("missing bot");
+    const ctx = telegramContext({
+      chat: { id: -1001 },
+      message_thread_id: undefined,
+      is_topic_message: undefined,
+      reply_to_message: {
+        message_id: 777,
+        text: "api-9\n\nIf no stray topic exists: spur source settle --session api-9.",
+        from: { id: 44 },
+      },
+    });
+    await bot.emitText(ctx);
+    expect(ctx.reply).toHaveBeenCalledWith("Spur session api-9 is gone. Message not delivered.");
+    expect(spawnSession).not.toHaveBeenCalled();
+    expect(emit).not.toHaveBeenCalled();
+  });
 
   it("routes a group reply to an old agent's message by the thread binding, not the message owner", async () => {
     const dataDir = await createTempDir("spur-telegram-source-");
