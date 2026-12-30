@@ -666,6 +666,23 @@ it("ON DONE: an edge replayed after a lost acknowledgement moves nothing", async
   expect(await onDoneEntries()).toHaveLength(1);
 });
 
+it("ON DONE: a reopened run session completing again never moves the task twice", async () => {
+  const { finish, project, status, service, task, session, dataDir, onDoneEntries } =
+    await runSetup();
+  finish("completed");
+  await project();
+  expect(await status()).toBe("review");
+  await service.changeStatus("demo", task.id, { expectedRevision: 3, status: "in_progress" });
+  const completed = readSession(dataDir, session.id);
+  if (!completed) throw new Error("missing run session");
+  writeSession(dataDir, { ...completed, status: "running" });
+  await project();
+  finish("completed");
+  await project();
+  expect(await status()).toBe("in_progress");
+  expect(await onDoneEntries()).toHaveLength(1);
+});
+
 it("ON DONE: a killed run session moves nothing", async () => {
   const { finish, project, status, onDoneEntries } = await runSetup();
   finish("killed");

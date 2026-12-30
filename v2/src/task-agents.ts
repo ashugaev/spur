@@ -119,8 +119,18 @@ function agentView(project: string, agent: StoredAgentDefinition): AgentDefiniti
 }
 
 function runView(run: TaskRun): TaskRunView {
-  const { projectId, ...rest } = run;
-  return { project: projectId, ...rest };
+  return {
+    project: run.projectId,
+    runId: run.runId,
+    taskId: run.taskId,
+    agentId: run.agentId,
+    agentRevision: run.agentRevision,
+    fromStatus: run.fromStatus,
+    onDoneTo: run.onDoneTo,
+    requestKey: run.requestKey,
+    sessionId: run.sessionId,
+    createdAt: run.createdAt,
+  };
 }
 
 function runIdempotencyKey(agentId: string, runId: string): string {
@@ -291,6 +301,8 @@ export function applyRunCompletion(
     reason,
   });
   if (completion.handedOff()) return skip("handed_off");
+  // Once per run: a reopened run session completing again never re-evaluates.
+  if (!tx.consumeRunOnDone(project, run.runId, now)) return undefined;
   const task = tx.get(project, taskId);
   if (!task) throw taskNotFoundError(project, taskId);
   if (task.status !== run.fromStatus) return skip("status_changed");
@@ -592,6 +604,7 @@ export class TaskAgentService {
       requestKey,
       sessionId: null,
       createdAt: new Date().toISOString(),
+      onDoneConsumedAt: null,
     };
     tx.insertRun(run);
     return { run, task, agent };

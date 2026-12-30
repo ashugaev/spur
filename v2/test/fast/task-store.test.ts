@@ -596,6 +596,7 @@ it("stores runs with a unique request key per project and binds the root session
     requestKey: "key-1",
     sessionId: null,
     createdAt: NOW,
+    onDoneConsumedAt: null,
   };
   store.transaction((tx) => {
     tx.insertRun(run);
@@ -620,6 +621,10 @@ it("stores runs with a unique request key per project and binds the root session
     expect(tx.getRunBySession("B", "A-root")).toBeNull();
     expect(tx.runSessionIds("A", "dev")).toEqual(["A-root"]);
     expect(tx.runSessionIds("A", "other")).toEqual([]);
+    expect(tx.consumeRunOnDone("A", run.runId, LATER)).toBe(true);
+    expect(tx.consumeRunOnDone("A", run.runId, LATER)).toBe(false);
+    expect(tx.consumeRunOnDone("A", "missing", LATER)).toBe(false);
+    expect(tx.getRun("A", run.runId)?.onDoneConsumedAt).toBe(LATER);
   });
 });
 

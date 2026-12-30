@@ -78,6 +78,8 @@ export interface TaskRun {
   requestKey: string | null;
   sessionId: string | null;
   createdAt: string;
+  /** Set by the first completion that evaluated ON DONE; later completions skip it. */
+  onDoneConsumedAt: string | null;
 }
 
 export type TaskWriteResult = { status: "ok"; task: Task } | { status: "conflict" };
@@ -182,6 +184,8 @@ export interface TaskTransaction {
     runId: string,
     snapshot: Pick<TaskRun, "agentRevision" | "fromStatus" | "onDoneTo">,
   ): boolean;
+  /** Marks ON DONE evaluated for the run; false when absent or already consumed. */
+  consumeRunOnDone(projectId: string, runId: string, now: string): boolean;
 }
 
 type BlobColumn = Uint8Array;
@@ -236,6 +240,7 @@ interface RunRow {
   requestKey: BlobColumn | null;
   sessionId: BlobColumn | null;
   createdAt: BlobColumn;
+  onDoneConsumedAt: BlobColumn | null;
 }
 
 const SCHEMA = `
@@ -361,6 +366,7 @@ const MIGRATIONS: readonly ((db: DatabaseSync) => void)[] = [
         request_key TEXT,
         session_id TEXT,
         created_at TEXT NOT NULL,
+        on_done_consumed_at TEXT,
         PRIMARY KEY (project_id, run_id)
       );
       CREATE UNIQUE INDEX task_runs_request_key ON task_runs (project_id, request_key)
@@ -386,7 +392,7 @@ const RUN_COLUMNS = `CAST(project_id AS BLOB) AS projectId, CAST(run_id AS BLOB)
   CAST(task_id AS BLOB) AS taskId, CAST(agent_id AS BLOB) AS agentId, agent_revision AS agentRevision,
   CAST(from_status AS BLOB) AS fromStatus, CAST(on_done_to AS BLOB) AS onDoneTo,
   CAST(request_key AS BLOB) AS requestKey, CAST(session_id AS BLOB) AS sessionId,
-  CAST(created_at AS BLOB) AS createdAt`;
+  CAST(created_at AS BLOB) AS createdAt, CAST(on_done_consumed_at AS BLOB) AS onDoneConsumedAt`;
 const AGENT_RUNTIMES: readonly string[] = AGENT_NAMES;
 const PATCH_COLUMNS = {
   title: "title",
@@ -563,6 +569,7 @@ function rowToRun(row: RunRow): TaskRun {
     requestKey: optionalText(row.requestKey),
     sessionId: optionalText(row.sessionId),
     createdAt: text(row.createdAt),
+    onDoneConsumedAt: optionalText(row.onDoneConsumedAt),
   };
 }
 
@@ -878,7 +885,8 @@ function buildTransaction(db: DatabaseSync, isDone: () => boolean): TaskTransact
       live();
       db.prepare(
         `INSERT INTO task_runs (project_id, run_id, task_id, agent_id, agent_revision, from_status,
-           on_done_to, request_key, session_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           on_done_to, request_key, session_id, created_at, on_done_consumed_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         run.projectId,
         run.runId,
@@ -890,6 +898,7 @@ function buildTransaction(db: DatabaseSync, isDone: () => boolean): TaskTransact
         run.requestKey,
         run.sessionId,
         run.createdAt,
+        run.onDoneConsumedAt,
       );
     },
     getRun(projectId, runId) {
@@ -945,6 +954,17 @@ function buildTransaction(db: DatabaseSync, isDone: () => boolean): TaskTransact
              WHERE project_id = ? AND run_id = ? AND session_id IS NULL`,
           )
           .run(agentRevision, fromStatus, onDoneTo, projectId, runId).changes === 1
+      );
+    },
+    consumeRunOnDone(projectId, runId, now) {
+      live();
+      return (
+        db
+          .prepare(
+            `UPDATE task_runs SET on_done_consumed_at = ?
+             WHERE project_id = ? AND run_id = ? AND on_done_consumed_at IS NULL`,
+          )
+          .run(now, projectId, runId).changes === 1
       );
     },
   };
