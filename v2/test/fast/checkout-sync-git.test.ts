@@ -319,6 +319,21 @@ describe("checkout sync git", () => {
     expect(git(work, "rev-parse", "HEAD")).toBe(aligning.state.headSha);
   });
 
+  it("aligns when an ignored directory holds only unrelated files", async () => {
+    const repos = await setupRepos();
+    const { work } = repos;
+    writeFileSync(join(work, ".git", "info", "exclude"), "build/\n");
+    mkdirSync(join(work, "build"));
+    writeFileSync(join(work, "build", "local.txt"), "local ignored\n");
+    const tip = advanceOrigin(repos, "build/other", "origin\n");
+    const probe = await sync.probe(work, "main");
+    expect(probe.kind).toBe("align");
+    if (probe.kind !== "align") return;
+    expect((await sync.align(work, "main", probe.state, notLive)).kind).toBe("done");
+    expect(git(work, "rev-parse", "HEAD")).toBe(tip);
+    expect(readFileSync(join(work, "build", "local.txt"), "utf8")).toBe("local ignored\n");
+  });
+
   it("leaves untracked embedded repositories out of the sync", async () => {
     const repos = await setupRepos();
     const { work } = repos;
@@ -457,6 +472,15 @@ describe("checkout sync git", () => {
         (repos) => {
           addNestedRepo(repos.work, "nested");
           advanceOrigin(repos, "nested", "a file\n");
+        },
+      ],
+      [
+        "ignored_overwrite",
+        (repos) => {
+          writeFileSync(join(repos.work, ".git", "info", "exclude"), "build/\n");
+          mkdirSync(join(repos.work, "build"));
+          writeFileSync(join(repos.work, "build", "keep"), "local ignored\n");
+          advanceOrigin(repos, "build/keep", "origin\n");
         },
       ],
     ];

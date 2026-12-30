@@ -308,13 +308,36 @@ async function targetCollision(path: string, defaultBranch: string): Promise<boo
     const parts = blob.split("/");
     for (let end = 1; end < parts.length; end += 1) directories.add(parts.slice(0, end).join("/"));
   }
-  return protectedEntries.some((entry) => {
+  for (const entry of protectedEntries) {
     const parts = entry.path.split("/");
     for (let end = 1; end <= parts.length; end += 1) {
       if (blobs.has(parts.slice(0, end).join("/"))) return true;
     }
-    return !entry.plainDir && directories.has(entry.path);
-  });
+    if (!entry.plainDir && directories.has(entry.path)) return true;
+    if (entry.plainDir) {
+      // Wholly ignored directory: any target file under it that already exists
+      // on disk (or whose parent chain holds a non-directory) would be overwritten.
+      for (const blob of blobs) {
+        if (blob.startsWith(`${entry.path}/`) && (await occupiesDisk(path, blob))) return true;
+      }
+    }
+  }
+  return false;
+}
+
+async function occupiesDisk(root: string, blob: string): Promise<boolean> {
+  const parts = blob.split("/");
+  let current = root;
+  for (let index = 0; index < parts.length; index += 1) {
+    current = join(current, parts[index] ?? "");
+    try {
+      const info = await lstat(current);
+      if (index === parts.length - 1 || !info.isDirectory()) return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 async function withScratch<T>(run: (dir: string) => Promise<T>): Promise<T> {
