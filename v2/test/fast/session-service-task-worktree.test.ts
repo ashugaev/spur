@@ -1,6 +1,7 @@
 // First import: registers the harness's vi.mock()s before any src module loads.
 import {
   createSessionStore,
+  createTmuxSessionMock,
   createWorktreeMock,
   disposeSessionServiceHarness,
   isolateSessionSlotTool,
@@ -17,7 +18,15 @@ import {
   tmuxSessionExistsMock,
   workspaceExistsMock,
 } from "../helpers/session-service-harness.js";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -396,6 +405,155 @@ describe("writer refusal on relaunch and handoff", () => {
       { todoActor: { kind: "human", origin: "cli" } },
     );
     expect(sessions.get(result.id)?.worktreePath).toBe(homePath);
+    service.dispose();
+  });
+});
+
+describe("home spawn in flight", () => {
+  it("refuses every other spawn while the worktree is being created, then removes it on failure", async () => {
+    const { sessions, service, worktreeRows, spawn } = await setup();
+    let release: (path: string) => void = () => {};
+    createWorktreeMock.mockImplementationOnce(
+      () => new Promise<string>((resolve) => (release = resolve)),
+    );
+    createTmuxSessionMock.mockRejectedValueOnce(new Error("tmux boom"));
+    // No surviving pane: a failed launch is cleaned up instead of retained as an error.
+    tmuxSessionExistsMock.mockResolvedValue(false);
+    const first = spawn();
+    const settled = first.then(
+      () => null,
+      (caught: unknown) => caught,
+    );
+    await vi.waitFor(() => expect(createWorktreeMock).toHaveBeenCalledTimes(1));
+
+    await expect(spawn()).rejects.toEqual(conflictError());
+    await expect(spawn({ restrictWrites: true })).rejects.toEqual(conflictError());
+    await expect(spawn({}, "background")).rejects.toEqual(conflictError());
+    expect(createWorktreeMock).toHaveBeenCalledTimes(1);
+
+    const path = join(worktreeRoot, "api-1");
+    mkdirSync(path);
+    release(path);
+    expect(await settled).toMatchObject({ message: expect.stringContaining("tmux boom") });
+    expect(removeWorktreeMock).toHaveBeenCalledTimes(1);
+    expect(sessions.get("api-1")?.status).toBe("errored");
+    expect(worktreeRows().length).toBeLessThanOrEqual(1);
+    service.dispose();
+  });
+
+  it("keeps the worktree a restricted joiner shares when the home spawn fails", async () => {
+    const { sessions, service, spawn } = await setup();
+    let fail: (error: Error) => void = () => {};
+    createTmuxSessionMock.mockImplementationOnce(
+      () => new Promise<void>((_resolve, reject) => (fail = reject)),
+    );
+    tmuxSessionExistsMock.mockResolvedValue(false);
+    const first = spawn();
+    const settled = first.then(
+      () => null,
+      (caught: unknown) => caught,
+    );
+    await vi.waitFor(() => expect(createTmuxSessionMock).toHaveBeenCalledTimes(1));
+    // The launch record carries the checkout path once the prompt rides the launch command.
+    const homePath = join(worktreeRoot, "api-1");
+    sessions.set("api-1", {
+      ...(sessions.get("api-1") as SessionRecord),
+      worktreePath: homePath,
+      status: "spawning",
+    });
+    const joiner = await spawn({ restrictWrites: true });
+    expect(sessions.get(joiner.id)?.worktreePath).toBe(sessions.get("api-1")?.worktreePath);
+
+    fail(new Error("tmux boom"));
+    expect(await settled).toBeInstanceOf(Error);
+    expect(removeWorktreeMock).not.toHaveBeenCalled();
+    expect(existsSync(sessions.get(joiner.id)?.worktreePath ?? "")).toBe(true);
+    service.dispose();
+  });
+});
+
+describe("symlinked worktreeDir", () => {
+  async function symlinked() {
+    const ctx = await setup();
+    const realDir = join(worktreeRoot, "real");
+    mkdirSync(realDir);
+    symlinkSync(realDir, join(worktreeRoot, "link"));
+    createWorktreeMock.mockImplementation(async ({ sessionId }: { sessionId: string }) => {
+      mkdirSync(join(realDir, sessionId));
+      return join(worktreeRoot, "link", sessionId);
+    });
+    return { ...ctx, realPath: (id: string) => join(realpathSync(realDir), id) };
+  }
+
+  it("finds a writer recorded under the real path of the home checkout", async () => {
+    const { sessions, service, spawn, realPath } = await symlinked();
+    await spawn();
+    const home = sessions.get("api-1") as SessionRecord;
+    expect(home.worktreePath).toBe(join(worktreeRoot, "link", "api-1"));
+    sessions.set("api-1", { ...home, status: "completed" });
+    sessions.set(
+      "api-9",
+      runningSession({ id: "api-9", worktreePath: realPath("api-1"), worktree: true }),
+    );
+    await expect(spawn()).rejects.toEqual(busyError("api-9"));
+    service.dispose();
+  });
+
+  it("keeps the home checkout on completion while the task is open", async () => {
+    const { sessions, service, spawn } = await symlinked();
+    await spawn();
+    tmuxSessionExistsMock.mockResolvedValue(false);
+    await service.complete("api-1");
+    expect(sessions.get("api-1")?.status).toBe("completed");
+    expect(removeWorktreeMock).not.toHaveBeenCalled();
+    service.dispose();
+  });
+});
+
+describe("legacy sessions with a corrupt task store", () => {
+  async function corrupt() {
+    const ctx = await setup();
+    const path = join(worktreeRoot, "legacy");
+    mkdirSync(path);
+    ctx.sessions.set(
+      "api-1",
+      runningSession({
+        id: "api-1",
+        worktreePath: path,
+        worktree: true,
+        agentSessionId: "agent-uuid",
+        status: "stopped",
+        stopReason: "manual_pause",
+      }),
+    );
+    rmSync(join(TEST_DATA_DIR, "tasks.sqlite"));
+    writeFileSync(join(TEST_DATA_DIR, "tasks.sqlite"), "not a database".repeat(400));
+    const holdCheckFailures = () =>
+      logSpurEventMock.mock.calls.filter(
+        ([, entry]) => entry.event === "session.task.hold_check_failed",
+      ).length;
+    return { ...ctx, holdCheckFailures };
+  }
+
+  it("reads, relaunches on send and restores as before", async () => {
+    const { sessions, service, holdCheckFailures } = await corrupt();
+    await expect(service.get("api-1")).resolves.toMatchObject({ id: "api-1" });
+
+    tmuxSessionExistsMock.mockResolvedValueOnce(false).mockResolvedValueOnce(false);
+    tmuxSessionExistsMock.mockResolvedValue(true);
+    await expect(service.send("api-1", { message: "resume" })).resolves.toMatchObject({
+      status: "running",
+    });
+
+    sessions.set("api-1", {
+      ...(sessions.get("api-1") as SessionRecord),
+      status: "stopped",
+      stopReason: "manual_pause",
+    });
+    tmuxSessionExistsMock.mockResolvedValueOnce(false).mockResolvedValueOnce(false);
+    tmuxSessionExistsMock.mockResolvedValue(true);
+    await expect(service.restore("api-1")).resolves.toMatchObject({ status: "running" });
+    expect(holdCheckFailures()).toBe(1);
     service.dispose();
   });
 });
