@@ -4409,12 +4409,19 @@ projects:
     expect(approval.send.prompt).toContain("never PR checkout");
     expect(approval.send.prompt).toContain("review H/B equal current headRefOid/baseRefOid");
     expect(approval.send.prompt).toContain(
-      "each lane's newest Spur review state comment (PENDING included) and canonical receipt <receiptRoot>/<owner>/<repo>/<pr>/<lane>.json APPROVED with matching H/B and reviewId",
+      "each lane's newest Spur review state comment (PENDING included) and receipt (<lane>.json in the PR receipt directory named by any lane's owner notification for this PR) APPROVED with matching H/B and reviewId",
     );
     expect(approval.send.prompt).toContain("zero unresolved threads");
     expect(approval.send.prompt).toContain(
-      "Lane readback fails while its native review is APPROVED (stale H/B, base moved, or state comment or receipt missing/unreadable/PENDING/mismatched): no arm",
+      "No receipt path received or receipt unreadable: no arm, report to operator via `$SPUR_STATUS_COMMAND needs_input --question`",
     );
+    expect(approval.send.prompt).toContain(
+      "Lane readback fails while its native review is APPROVED (stale H/B, base moved, state comment PENDING/missing/mismatched, or receipt PENDING/mismatched): no arm",
+    );
+    expect(approval.send.prompt).toContain(
+      "Handoff spent for the pair and readback still fails: needs_input to operator",
+    );
+    expect(approval.send.prompt).not.toContain("receiptRoot");
     expect(approval.send.prompt).toContain(
       "once per lane per H/B pair, `spur subscribe <reviewer-session> --state waiting --state completed",
     );
