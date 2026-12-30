@@ -1,10 +1,21 @@
+import { isUtf8 } from "node:buffer";
 import { createHash, type Hash } from "node:crypto";
-import { constants, createReadStream, existsSync, type Stats } from "node:fs";
+import {
+  constants,
+  createReadStream,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  opendirSync,
+  realpathSync,
+  type Stats,
+} from "node:fs";
 import {
   cp,
   lstat,
   mkdir,
   open,
+  opendir,
   readFile,
   realpath,
   readdir,
@@ -258,10 +269,17 @@ function sessionResumeId(line: CodexSessionLine): string | null {
   return null;
 }
 
+interface CodexStartupDiscovery {
+  directories: Map<string, { observed: Stats; entries: Set<string> }>;
+  remainingEntries: number;
+  expired: () => boolean;
+}
+
 export async function collectJsonlFiles(
   dir: string,
   depth = 0,
   requireComplete = false,
+  startup?: CodexStartupDiscovery,
 ): Promise<string[]> {
   if (depth > MAX_SESSION_SCAN_DEPTH) {
     if (requireComplete) throw new Error("Incomplete rollout directory scan");
@@ -270,7 +288,19 @@ export async function collectJsonlFiles(
 
   let entries: string[];
   try {
-    entries = await readdir(dir);
+    if (startup) {
+      const observed = await lstat(dir);
+      if (!observed.isDirectory()) throw new Error("Changed rollout directory");
+      entries = [];
+      for await (const entry of await opendir(dir)) {
+        if (--startup.remainingEntries < 0 || startup.expired())
+          throw new Error("Startup rollout inventory bound exceeded");
+        entries.push(entry.name);
+      }
+      startup.directories.set(dir, { observed, entries: new Set(entries) });
+    } else {
+      entries = await readdir(dir);
+    }
   } catch (error) {
     if (requireComplete) throw error;
     return [];
@@ -278,6 +308,7 @@ export async function collectJsonlFiles(
 
   const files: string[] = [];
   for (const entry of entries) {
+    if (startup?.expired()) throw new Error("Startup rollout inventory timed out");
     const filePath = join(dir, entry);
     if (entry.endsWith(".jsonl")) {
       files.push(filePath);
@@ -285,7 +316,7 @@ export async function collectJsonlFiles(
     }
     try {
       if ((await lstat(filePath)).isDirectory()) {
-        files.push(...(await collectJsonlFiles(filePath, depth + 1, requireComplete)));
+        files.push(...(await collectJsonlFiles(filePath, depth + 1, requireComplete, startup)));
       }
     } catch (error) {
       if (requireComplete) throw error;
@@ -332,7 +363,12 @@ function strictSessionMeta(line: unknown): { cwd: string; threadId: string } | n
 async function* readRolloutLines(
   filePath: string,
   start: number,
-  range?: { handle: FileHandle; end: number; maxLineBytes?: number },
+  range?: {
+    handle: FileHandle;
+    end: number;
+    maxLineBytes?: number;
+    onBytes?: (bytes: Buffer) => void;
+  },
 ): AsyncGenerator<string> {
   if (range) {
     let position = start;
@@ -351,17 +387,16 @@ async function* readRolloutLines(
         lineBytes += part.length;
         if (range.maxLineBytes !== undefined && lineBytes > range.maxLineBytes)
           throw new Error("Oversize startup rollout line");
+        range.onBytes?.(read.subarray(offset, newline === -1 ? end : end + 1));
         if (newline === -1) {
           parts.push(part);
           break;
         }
-        if (parts.length) {
-          parts.push(part);
-          yield Buffer.concat(parts, lineBytes).toString("utf8");
-          parts = [];
-        } else {
-          yield part.toString("utf8");
-        }
+        if (parts.length) parts.push(part);
+        const bytes = parts.length ? Buffer.concat(parts, lineBytes) : part;
+        if (range.onBytes && !isUtf8(bytes)) throw new Error("Invalid startup rollout encoding");
+        yield bytes.toString("utf8");
+        parts = [];
         lineBytes = 0;
         offset = newline + 1;
       }
@@ -1191,6 +1226,7 @@ function sameCodexRolloutStat(current: Stats, observed: Stats): boolean {
   return (
     current.dev === observed.dev &&
     current.ino === observed.ino &&
+    current.mode === observed.mode &&
     current.size === observed.size &&
     current.mtimeMs === observed.mtimeMs &&
     current.ctimeMs === observed.ctimeMs
@@ -1201,7 +1237,7 @@ interface CodexStartupReceipt extends CodexSubmitAckScope {
   offsets: Record<string, number>;
   uncertainAt: string;
   message: string;
-  images: readonly { path: string; bytes: Buffer }[];
+  images: readonly { path: string; bytes: Buffer; identity?: string }[];
   attemptIdentity?: string;
 }
 
@@ -1246,26 +1282,23 @@ const CODEX_STARTUP_LINE_BYTES = 69 * 1024 * 1024;
 const CODEX_STARTUP_IMAGES_BYTES = 50 * 1024 * 1024;
 const CODEX_STARTUP_RESIZE_PIXELS = 2 * (CODEX_ORIGINAL_PIXELS + CODEX_PREPARED_PIXELS);
 const CODEX_STARTUP_IMAGE_DEADLINE_MS = 30_000;
+const CODEX_STARTUP_ROLLOUT_ENTRIES = 512;
 const CODEX_RESIZE_RETRY_MS = 30_000;
-const CODEX_RESIZE_RETRY_ROOTS = 8;
-const codexResizeRetries = new Map<
-  string,
-  { file: string; observed: Stats; attempt: string; retryAt: number }
->();
 
-function codexResizeAttempt(receipt: CodexStartupReceipt): string {
-  const hash = createHash("sha256").update(
-    JSON.stringify([
-      receipt.nativeSessionId,
-      receipt.worktreePath,
-      receipt.uncertainAt,
-      receipt.attemptIdentity,
-      receipt.message,
-      receipt.images.map(({ path, bytes }) => [path, bytes.length]),
-    ]),
-  );
-  for (const { bytes } of receipt.images) hash.update(bytes);
-  return hash.digest("hex");
+export interface CodexStartupProgress {
+  key: string;
+  nextOrdinal: number;
+  retryAt: number;
+}
+
+type CodexStartupOutcome =
+  | { kind: "confirmed" | "unverified" }
+  | { kind: "partial" | "interrupted" | "mismatch" | "deferred"; progress: CodexStartupProgress };
+
+interface CodexStartupPass {
+  outcome: CodexStartupOutcome;
+  revalidate(): boolean;
+  close(): Promise<void>;
 }
 
 interface CodexStillGifFrame {
@@ -1492,11 +1525,23 @@ type CodexStartupImageProjection =
 async function matchesCodexStartupImages(
   evidence: CodexStartupImageEvidence[],
   images: CodexStartupReceipt["images"],
-  resizeStarted: () => void,
+  key: string,
+  progress: CodexStartupProgress | undefined,
+  deadline: number,
   signal?: AbortSignal,
-): Promise<boolean> {
-  const deadline = performance.now() + CODEX_STARTUP_IMAGE_DEADLINE_MS;
+): Promise<CodexStartupOutcome> {
   const expired = () => signal?.aborted || performance.now() >= deadline;
+  const previous = progress?.key === key ? progress : undefined;
+  const cursor = previous?.nextOrdinal ?? 0;
+  const retry = () => performance.now() + CODEX_RESIZE_RETRY_MS;
+  const interrupted = (nextOrdinal: number): CodexStartupOutcome => ({
+    kind: "interrupted",
+    progress: { key, nextOrdinal, retryAt: nextOrdinal === cursor ? retry() : 0 },
+  });
+  const mismatch = (): CodexStartupOutcome => ({
+    kind: "mismatch",
+    progress: { key, nextOrdinal: 0, retryAt: retry() },
+  });
   let aggregate = 0;
   const preparedEvidence: {
     entry: CodexStartupImageEvidence;
@@ -1508,7 +1553,7 @@ async function matchesCodexStartupImages(
     // Bound the payload before running a full match or allocating decoded bytes.
     const header = /^data:(image\/[a-z0-9.+-]{1,64});base64,/.exec(entry.url);
     const mime = header?.[1];
-    if (!header || !mime) return false;
+    if (!header || !mime) return mismatch();
     const encodedLength = entry.url.length - header[0].length;
     const padding = entry.url.endsWith("==") ? 2 : entry.url.endsWith("=") ? 1 : 0;
     const length = (encodedLength / 4) * 3 - padding;
@@ -1519,18 +1564,20 @@ async function matchesCodexStartupImages(
       length > (mime === "image/webp" ? CODEX_PREPARED_WEBP_BYTES : CODEX_PREPARED_IMAGE_BYTES) ||
       aggregate > CODEX_STARTUP_IMAGES_BYTES
     )
-      return false;
+      return mismatch();
     preparedEvidence.push({ entry, mime, offset: header[0].length, length });
   }
-  let resizePixels = 0;
-  const projections: CodexStartupImageProjection[] = [];
+  const projections: (CodexStartupImageProjection | null)[] = [];
   for (const [index, image] of images.entries()) {
-    if (expired()) return false;
+    if (expired()) return interrupted(cursor);
     const preparedImage = preparedEvidence[index];
-    if (!preparedImage) return false;
+    if (!preparedImage) return mismatch();
     const { entry, mime, offset, length } = preparedImage;
     const encoded = entry.url.slice(offset);
-    if (length === image.bytes.length && encoded === image.bytes.toString("base64")) continue;
+    if (length === image.bytes.length && encoded === image.bytes.toString("base64")) {
+      projections.push(null);
+      continue;
+    }
     const isGif = /^GIF8[79]a$/.test(image.bytes.toString("latin1", 0, 6));
     if (
       isGif
@@ -1538,19 +1585,19 @@ async function matchesCodexStartupImages(
         : (mime !== "image/png" && mime !== "image/jpeg" && mime !== "image/webp") ||
           entry.detail !== "original"
     )
-      return false;
+      return mismatch();
     const preparedBytes = Buffer.from(encoded, "base64");
     if (preparedBytes.length !== length || preparedBytes.toString("base64") !== encoded)
-      return false;
+      return mismatch();
     const prepared =
       mime === "image/jpeg"
         ? codexStartupJpegSize(preparedBytes, CODEX_PREPARED_PIXELS)
         : mime === "image/webp"
           ? codexStartupWebpSize(preparedBytes, CODEX_PREPARED_PIXELS, true)
           : codexStartupPngSize(preparedBytes);
-    if (!prepared) return false;
+    if (!prepared) return mismatch();
     if (isGif) {
-      if (Math.max(prepared.width, prepared.height) > CODEX_STARTUP_IMAGE_EDGE) return false;
+      if (Math.max(prepared.width, prepared.height) > CODEX_STARTUP_IMAGE_EDGE) return mismatch();
       projections.push({ kind: "gif", source: image.bytes, encoded, target: prepared });
       continue;
     }
@@ -1567,9 +1614,7 @@ async function matchesCodexStartupImages(
       target.width !== prepared.width ||
       target.height !== prepared.height
     )
-      return false;
-    resizePixels += original.width * original.height + target.width * target.height;
-    if (resizePixels > CODEX_STARTUP_RESIZE_PIXELS) return false;
+      return mismatch();
     projections.push({
       kind: mime === "image/jpeg" ? "jpeg" : mime === "image/webp" ? "webp" : "png",
       source: image.bytes,
@@ -1578,37 +1623,42 @@ async function matchesCodexStartupImages(
       target,
     });
   }
-  for (const projection of projections) {
-    if (expired()) return false;
+  if (previous && performance.now() < previous.retryAt)
+    return { kind: "deferred", progress: previous };
+  let resizePixels = 0;
+  for (let nextOrdinal = cursor; nextOrdinal < projections.length; nextOrdinal++) {
+    if (expired()) return interrupted(nextOrdinal);
+    const projection = projections[nextOrdinal];
+    if (!projection) continue;
     const { source, target } = projection;
+    const original = projection.kind === "gif" ? target : projection.original;
+    resizePixels += original.width * original.height + target.width * target.height;
+    if (resizePixels > CODEX_STARTUP_RESIZE_PIXELS)
+      return { kind: "partial", progress: { key, nextOrdinal, retryAt: 0 } };
     const prepared = Buffer.from(projection.encoded, "base64");
-    if (projection.kind === "gif") {
-      if (!(await matchesCodexStartupGif(source, prepared, target, expired))) return false;
-      continue;
+    let matched: boolean;
+    try {
+      matched =
+        projection.kind === "gif"
+          ? await matchesCodexStartupGif(source, prepared, target, expired)
+          : projection.kind === "png"
+            ? await matchesCodexOriginalResize(source, prepared, original, target, deadline, signal)
+            : await matchesCodexStartupCodec(
+                projection.kind,
+                source,
+                prepared,
+                original,
+                target,
+                deadline,
+                signal,
+              );
+    } catch {
+      matched = false;
     }
-    resizeStarted();
-    const matched =
-      projection.kind === "png"
-        ? await matchesCodexOriginalResize(
-            source,
-            prepared,
-            projection.original,
-            target,
-            deadline,
-            signal,
-          )
-        : await matchesCodexStartupCodec(
-            projection.kind,
-            source,
-            prepared,
-            projection.original,
-            target,
-            deadline,
-            signal,
-          );
-    if (!matched) return false;
+    if (expired()) return interrupted(nextOrdinal);
+    if (!matched) return mismatch();
   }
-  return !expired();
+  return { kind: "confirmed" };
 }
 
 function codexStartupInput(
@@ -1796,9 +1846,8 @@ async function firstCodexTurnReceivedStartup(
   header: Record<string, unknown>,
   receipt: CodexStartupReceipt,
   hookPath: string,
-  resizeStarted: () => void,
   signal?: AbortSignal,
-): Promise<boolean> {
+): Promise<CodexStartupImageEvidence[] | false> {
   const attemptAt = rolloutTimestamp(receipt.uncertainAt);
   const metadataAt = rolloutTimestamp(header["timestamp"]);
   const metadata = header["payload"];
@@ -1812,6 +1861,7 @@ async function firstCodexTurnReceivedStartup(
   let pendingStop: CodexStartupStop | null = null;
   const stopIds = new Set<string>();
   for (let next = await lines.next(); !next.done; next = await lines.next()) {
+    if (signal?.aborted) return false;
     const record = parseStartupRolloutLine(next.value);
     const payload = record["payload"];
     if (!isRecord(payload) || record["type"] === "session_meta") return false;
@@ -1858,12 +1908,7 @@ async function firstCodexTurnReceivedStartup(
     }
     if (id !== undefined && id !== turnId) return false;
     if (event === "task_complete")
-      return (
-        id !== undefined &&
-        images !== null &&
-        !pendingStop?.external &&
-        (await matchesCodexStartupImages(images, receipt.images, resizeStarted, signal))
-      );
+      return id !== undefined && images !== null && !pendingStop?.external ? images : false;
     if (typedStop) {
       if (
         !pendingStop ||
@@ -1906,103 +1951,174 @@ async function firstCodexTurnReceivedStartup(
   return false;
 }
 
-export async function hasCodexStartupReceipt(
+export async function scanCodexStartupReceipt(
   sessionsDir: string,
   receipt: CodexStartupReceipt,
   signal?: AbortSignal,
-): Promise<boolean> {
+  progress?: CodexStartupProgress,
+): Promise<CodexStartupPass | null> {
   if (
     signal?.aborted ||
     !receipt.images.length ||
     receipt.images.length > MAX_ATTACHMENTS ||
     receipt.images.some(({ bytes }) => bytes.length > MAX_ATTACHMENT_BYTES)
   )
-    return false;
+    return null;
   const hookPath = join(dirname(sessionsDir), CODEX_HOOKS_FILE);
-  let match: { path: string; handle: FileHandle; observed: Stats } | undefined;
+  const deadline = performance.now() + CODEX_STARTUP_IMAGE_DEADLINE_MS;
+  const expired = () => signal?.aborted === true || performance.now() >= deadline;
+  const discovery: CodexStartupDiscovery = {
+    directories: new Map(),
+    remainingEntries: CODEX_STARTUP_ROLLOUT_ENTRIES,
+    expired,
+  };
+  const snapshots = new Map<string, Stats>();
+  let target: { path: string; handle: FileHandle } | undefined;
+  const close = async () => {
+    await target?.handle.close().catch(() => {});
+    discovery.directories.clear();
+    snapshots.clear();
+  };
+  let retained = false;
   try {
-    const snapshots = new Map<string, Stats>();
-    for (const filePath of await collectJsonlFiles(sessionsDir, 0, true)) {
-      if (signal?.aborted) return false;
+    const canonicalRoot = resolve(sessionsDir);
+    const rootStat = await lstat(sessionsDir);
+    if (!rootStat.isDirectory() || (await realpath(sessionsDir)) !== canonicalRoot) return null;
+    let match: { images: CodexStartupImageEvidence[] | false; key: string } | undefined;
+    for (const filePath of await collectJsonlFiles(sessionsDir, 0, true, discovery)) {
+      if (expired()) return null;
       const rollout = await openCodexRollout(sessionsDir, filePath);
-      if (!rollout) return false;
+      if (!rollout) return null;
       const { handle, observed } = rollout;
       snapshots.set(filePath, observed);
+      const prefix = createHash("sha256");
+      let extent = 0;
       const lines = readRolloutLines(filePath, 0, {
         handle,
         end: Math.min(observed.size, CODEX_STARTUP_ROLLOUT_BYTES),
         maxLineBytes: CODEX_STARTUP_LINE_BYTES,
+        onBytes: (bytes) => {
+          if (expired()) throw new Error("Startup rollout read timed out");
+          prefix.update(bytes);
+          extent += bytes.length;
+        },
       });
       try {
         const first = await lines.next();
-        if (first.done) return false;
+        if (first.done) return null;
         const header = parseStartupRolloutLine(first.value);
         if (isExplicitSubagentSessionMeta(header)) continue;
         const meta = strictSessionMeta(header);
-        if (!meta) return false;
+        if (!meta) return null;
         if (meta.threadId !== receipt.nativeSessionId) continue;
         if (match || meta.cwd !== receipt.worktreePath || Object.hasOwn(receipt.offsets, filePath))
-          return false;
-        const deferred = codexResizeRetries.get(sessionsDir);
-        if (
-          deferred &&
-          deferred.file === filePath &&
-          performance.now() < deferred.retryAt &&
-          sameCodexRolloutStat(observed, deferred.observed) &&
-          deferred.attempt === codexResizeAttempt(receipt)
-        )
-          return false;
-        const resizeAttempt = { started: false };
-        if (
-          !(await firstCodexTurnReceivedStartup(
-            lines,
-            header,
-            receipt,
-            hookPath,
-            () => {
-              resizeAttempt.started = true;
-            },
-            signal,
-          ))
-        ) {
-          if (resizeAttempt.started && (await codexRolloutUnchanged(filePath, handle, observed))) {
-            codexResizeRetries.delete(sessionsDir);
-            if (codexResizeRetries.size >= CODEX_RESIZE_RETRY_ROOTS) {
-              const first = codexResizeRetries.keys().next().value;
-              if (first !== undefined) codexResizeRetries.delete(first);
-            }
-            codexResizeRetries.set(sessionsDir, {
-              file: filePath,
-              observed,
-              attempt: codexResizeAttempt(receipt),
-              retryAt: performance.now() + CODEX_RESIZE_RETRY_MS,
-            });
-          }
-          return false;
-        }
-        codexResizeRetries.delete(sessionsDir);
-        match = { path: filePath, ...rollout };
+          return null;
+        target = { path: filePath, handle };
+        const images = await firstCodexTurnReceivedStartup(
+          lines,
+          header,
+          receipt,
+          hookPath,
+          signal,
+        );
+        const key = createHash("sha256")
+          .update(
+            JSON.stringify([
+              "codex-startup-receipt",
+              canonicalRoot,
+              rootStat.dev,
+              rootStat.ino,
+              filePath,
+              observed.dev,
+              observed.ino,
+              extent,
+              prefix.digest("hex"),
+              receipt.nativeSessionId,
+              receipt.worktreePath,
+              receipt.uncertainAt,
+              receipt.attemptIdentity,
+              receipt.message,
+              Object.keys(receipt.offsets)
+                .sort()
+                .map((path) => [path, receipt.offsets[path]]),
+              receipt.images.map(({ path, bytes, identity }) => [
+                path,
+                identity,
+                bytes.length,
+                createHash("sha256").update(bytes).digest("hex"),
+              ]),
+            ]),
+          )
+          .digest("hex");
+        match = { images, key };
       } finally {
         await lines.return(undefined);
-        if (match?.handle !== handle) await handle.close().catch(() => {});
+        if (target?.handle !== handle) await handle.close().catch(() => {});
       }
     }
-    if (!match) return false;
-    const currentFiles = await collectJsonlFiles(sessionsDir, 0, true);
-    if (currentFiles.length !== snapshots.size) return false;
-    for (const file of currentFiles) {
-      const observed = snapshots.get(file);
-      if (!observed || !sameCodexRolloutStat(await lstat(file), observed)) return false;
+    const outcome: CodexStartupOutcome = match?.images
+      ? await matchesCodexStartupImages(
+          match.images,
+          receipt.images,
+          match.key,
+          progress,
+          deadline,
+          signal,
+        )
+      : { kind: "unverified" };
+    if (signal?.aborted) return null;
+    function revalidate(): boolean {
+      try {
+        if (
+          signal?.aborted ||
+          realpathSync(sessionsDir) !== canonicalRoot ||
+          !sameCodexRolloutStat(lstatSync(sessionsDir), rootStat)
+        )
+          return false;
+        // Bind the nested inventory even on filesystems with coarse timestamps.
+        for (const [dir, { observed, entries }] of discovery.directories) {
+          if (!sameCodexRolloutStat(lstatSync(dir), observed)) return false;
+          const current = opendirSync(dir);
+          try {
+            const remaining = new Set(entries);
+            for (let entry = current.readSync(); entry; entry = current.readSync()) {
+              if (!remaining.delete(entry.name)) return false;
+            }
+            if (remaining.size) return false;
+          } finally {
+            current.closeSync();
+          }
+        }
+        for (const [file, observed] of snapshots) {
+          if (!sameCodexRolloutStat(lstatSync(file), observed)) return false;
+          if (target?.path === file && !sameCodexRolloutStat(fstatSync(target.handle.fd), observed))
+            return false;
+        }
+        return true;
+      } catch {
+        return false;
+      }
     }
-    return (
-      (await realpath(match.path)) === resolve(match.path) &&
-      (await codexRolloutUnchanged(match.path, match.handle, match.observed)) &&
-      !signal?.aborted
-    );
+    retained = true;
+    return { outcome, revalidate, close };
   } catch {
-    return false;
+    return null;
   } finally {
-    await match?.handle.close().catch(() => {});
+    if (!retained) await close();
+  }
+}
+
+export async function hasCodexStartupReceipt(
+  sessionsDir: string,
+  receipt: CodexStartupReceipt,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const pass = await scanCodexStartupReceipt(sessionsDir, receipt, signal);
+  if (!pass) return false;
+  try {
+    return pass.outcome.kind === "confirmed" && pass.revalidate();
+  } finally {
+    await pass.close();
   }
 }
 

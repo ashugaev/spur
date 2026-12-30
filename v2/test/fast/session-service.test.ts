@@ -34846,6 +34846,7 @@ describe("SessionService", () => {
     type DurableService = {
       runMemoryShedTick(): Promise<void>;
       recoverDurableSpawns(): Promise<void>;
+      protectDurableSpawns(): void;
       pendingSpawnIds: Set<string>;
       spawnsInFlight: Set<string>;
     };
@@ -35605,6 +35606,15 @@ describe("SessionService", () => {
       "stale positive",
       "stale negative",
       "changed pane",
+      "replaced rollout",
+      "mutated rollout",
+      "added candidate",
+      "replaced artifact",
+      "stale mismatch",
+      "stale partial",
+      "round robin prefixes",
+      "restore ABA",
+      "auth rebound",
       "oversize artifact",
       "symlink artifact",
       "concurrent admission",
@@ -35645,6 +35655,14 @@ describe("SessionService", () => {
         const image = join(TEST_DATA_DIR, attachmentId);
         const bytes = Buffer.from("test JPEG");
         const at = (second: number) => `2026-03-18T10:00:0${second}.000Z`;
+        const auth = {
+          sessionId: id,
+          provider: "codex",
+          mode: "auto",
+          accountId: null,
+          effectiveAccountId: "startup-account",
+          generation: 1,
+        } as const;
         const checkpoint = sessionRecord({
           id,
           status: "spawning",
@@ -35654,6 +35672,7 @@ describe("SessionService", () => {
           agentLaunchId: "startup-launch",
           launchCommand: "codex",
           agentSessionId: nativeId,
+          ...(outcome === "auth rebound" ? { auth } : {}),
           error: `Launch ownership remains uncertain for ${id}`,
           errorSource: "other",
           spawnIntent: {
@@ -35675,6 +35694,8 @@ describe("SessionService", () => {
         });
         const sessions = createSessionStore(checkpoint);
         mkdirSync(root, { recursive: true });
+        const nested = join(root, "year", "month");
+        mkdirSync(nested, { recursive: true });
         writeFileSync(image, bytes);
         const link = join(root, "artifact-link.jpg");
         if (outcome === "oversize artifact")
@@ -35698,9 +35719,12 @@ describe("SessionService", () => {
         await Promise.resolve();
         await service.settleBackgroundSpawns();
         sessions.set(id, checkpoint);
+        const { scanCodexStartupReceipt } = await vi.importActual<typeof codexModule>(
+          "../../src/agents/codex.js",
+        );
         const scanner = vi.spyOn(
           await import("../../src/agents/codex.js"),
-          "hasCodexStartupReceipt",
+          "scanCodexStartupReceipt",
         );
         try {
           if (outcome === "reconcile") {
@@ -35730,7 +35754,10 @@ describe("SessionService", () => {
                     { type: "input_text", text: `<image name=[Image #1] path="${image}">` },
                     {
                       type: "input_image",
-                      image_url: `data:image/jpeg;base64,${bytes.toString("base64")}`,
+                      image_url: `data:image/jpeg;base64,${(outcome === "stale mismatch"
+                        ? Buffer.from("mismatch")
+                        : bytes
+                      ).toString("base64")}`,
                     },
                     { type: "input_text", text: "</image>" },
                     { type: "input_text", text: "Startup image task" },
@@ -35748,12 +35775,62 @@ describe("SessionService", () => {
               records.map((record) => JSON.stringify(record)).join("\n") + "\n",
             );
           }
-          const successor = { ...checkpoint, agentSessionId: "successor", error: "Newer hold" };
+          const successor =
+            outcome === "auth rebound"
+              ? { ...checkpoint, auth: { ...auth, generation: 2 } }
+              : { ...checkpoint, agentSessionId: "successor", error: "Newer hold" };
+          if (outcome === "round robin prefixes") {
+            const owners = [id, ...Array.from({ length: 8 }, (_, index) => `api-${index + 2}`)];
+            const raw = readFileSync(join(root, "startup.jsonl"));
+            const copies = owners.slice(1).map((owner) => ({
+              owner,
+              otherRoot: join(TEST_DATA_DIR, "session-tools", owner, "codex-home", "sessions"),
+            }));
+            try {
+              for (const { owner, otherRoot } of copies) {
+                mkdirSync(otherRoot, { recursive: true });
+                writeFileSync(join(otherRoot, "startup.jsonl"), raw);
+                sessions.set(owner, { ...checkpoint, id: owner, tmuxSession: owner });
+              }
+              scanner.mockImplementation(async (...args) => {
+                const pass = await scanCodexStartupReceipt(...args);
+                if (!pass) return null;
+                const [dir, , , progress] = args;
+                if (progress) {
+                  expect(progress).toEqual({ key: dir, nextOrdinal: 2, retryAt: 0 });
+                  return pass;
+                }
+                return {
+                  ...pass,
+                  outcome: { kind: "partial", progress: { key: dir, nextOrdinal: 2, retryAt: 0 } },
+                };
+              });
+              internals.protectDurableSpawns();
+              for (const _owner of owners) await internals.recoverDurableSpawns();
+              expect(new Set(scanner.mock.calls.map(([dir]) => dir)).size).toBe(owners.length);
+              for (const owner of owners)
+                expect(sessions.get(owner)?.spawnIntent?.submission.state).toBe("uncertain");
+              internals.protectDurableSpawns();
+              for (const _owner of owners) await internals.recoverDurableSpawns();
+              expect(scanner).toHaveBeenCalledTimes(owners.length * 2);
+              for (const owner of owners) {
+                expect(sessions.get(owner)?.status).toBe("running");
+                expect(sessions.get(owner)?.spawnIntent).toBeUndefined();
+              }
+              expect(genericScan).not.toHaveBeenCalled();
+              expect(createTmuxSessionMock).not.toHaveBeenCalled();
+              expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+            } finally {
+              for (const { otherRoot } of copies)
+                rmSync(otherRoot, { recursive: true, force: true });
+            }
+            return;
+          }
           if (outcome === "oversize artifact" || outcome === "symlink artifact") {
             await internals.runMemoryShedTick();
             expect(scanner).not.toHaveBeenCalled();
             expect(sessions.get(id)?.spawnIntent?.submission.state).toBe("uncertain");
-            expect(sessions.get(id)?.error).toBe(`Startup submission remains uncertain for ${id}`);
+            expect(sessions.get(id)).toEqual(checkpoint);
             expect(genericScan).not.toHaveBeenCalled();
             expect(createTmuxSessionMock).not.toHaveBeenCalled();
             expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
@@ -35761,16 +35838,17 @@ describe("SessionService", () => {
           }
           if (outcome === "concurrent admission" || outcome === "shutdown during proof") {
             let signal!: () => void;
-            let release!: (received: boolean) => void;
+            let release!: () => void;
             const started = new Promise<void>((resolve) => {
               signal = resolve;
             });
-            const blocked = new Promise<boolean>((resolve) => {
+            const blocked = new Promise<void>((resolve) => {
               release = resolve;
             });
-            scanner.mockImplementation(async () => {
+            scanner.mockImplementation(async (...args) => {
               signal();
-              return blocked;
+              await blocked;
+              return scanCodexStartupReceipt(...args);
             });
             const recovery = internals.runMemoryShedTick();
             try {
@@ -35796,7 +35874,7 @@ describe("SessionService", () => {
                 expect(scanner.mock.calls[0]?.[2]?.aborted).toBe(true);
               }
             } finally {
-              release(true);
+              release();
               await recovery;
             }
             expect(sessions.get(id)).toEqual(
@@ -35808,7 +35886,11 @@ describe("SessionService", () => {
             expect(genericScan).not.toHaveBeenCalled();
             return;
           }
-          if (outcome === "stale positive" || outcome === "stale negative") {
+          const replacedOwner =
+            outcome === "stale positive" ||
+            outcome === "stale negative" ||
+            outcome === "auth rebound";
+          if (replacedOwner) {
             verifyPaneAgentLaunchMock
               .mockResolvedValueOnce(true)
               .mockImplementationOnce(async () => {
@@ -35817,6 +35899,51 @@ describe("SessionService", () => {
               });
           } else if (outcome === "changed pane") {
             verifyPaneAgentLaunchMock.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+          } else if (outcome !== "reconcile") {
+            if (outcome === "stale partial") {
+              scanner.mockImplementationOnce(async (...args) => {
+                const pass = await scanCodexStartupReceipt(...args);
+                return (
+                  pass && {
+                    ...pass,
+                    outcome: {
+                      kind: "partial",
+                      progress: { key: "stale", nextOrdinal: 2, retryAt: 0 },
+                    },
+                  }
+                );
+              });
+            }
+            verifyPaneAgentLaunchMock
+              .mockResolvedValueOnce(true)
+              .mockImplementationOnce(async () => {
+                const file = join(root, "startup.jsonl");
+                const raw = readFileSync(file);
+                if (outcome === "added candidate") {
+                  writeFileSync(join(nested, "duplicate.jsonl"), raw);
+                } else if (
+                  ["mutated rollout", "stale mismatch", "stale partial"].includes(outcome)
+                ) {
+                  writeFileSync(file, Buffer.concat([raw, Buffer.from("\n")]));
+                } else if (outcome === "replaced rollout") {
+                  renameSync(file, join(root, "detached"));
+                  writeFileSync(file, raw);
+                } else if (outcome === "replaced artifact") {
+                  renameSync(image, join(root, "detached"));
+                  writeFileSync(image, bytes);
+                } else if (outcome === "restore ABA") {
+                  const lifecycle = (service as unknown as { lifecycle: SessionLifecycleRegister })
+                    .lifecycle;
+                  const owner = lifecycle.begin("restore", [id]);
+                  lifecycle.settle(
+                    owner,
+                    true,
+                    () => "succeeded",
+                    () => true,
+                  );
+                }
+                return true;
+              });
           }
           writeSessionMock.mockClear();
           await internals.runMemoryShedTick();
@@ -35837,8 +35964,29 @@ describe("SessionService", () => {
               ),
             ).toHaveLength(1);
           } else {
-            expect(sessions.get(id)).toEqual(outcome === "changed pane" ? checkpoint : successor);
+            expect(sessions.get(id)).toEqual(replacedOwner ? successor : checkpoint);
             expect(writeSessionMock).not.toHaveBeenCalled();
+            if (
+              [
+                "replaced rollout",
+                "mutated rollout",
+                "added candidate",
+                "replaced artifact",
+                "restore ABA",
+                "stale partial",
+                "stale mismatch",
+              ].includes(outcome)
+            ) {
+              rmSync(join(nested, "duplicate.jsonl"), { force: true });
+              await internals.recoverDurableSpawns();
+              expect(scanner.mock.calls.at(-1)?.[3]).toBeUndefined();
+              if (outcome === "stale mismatch") {
+                expect(sessions.get(id)?.spawnIntent?.submission.state).toBe("uncertain");
+              } else {
+                expect(sessions.get(id)?.status).toBe("running");
+                expect(sessions.get(id)?.spawnIntent).toBeUndefined();
+              }
+            }
           }
           expect(genericScan).not.toHaveBeenCalled();
           expect(createTmuxSessionMock).not.toHaveBeenCalled();
@@ -35906,7 +36054,7 @@ describe("SessionService", () => {
       setRecoveryMemory(20_000_000_000);
       const sessions = createSessionStore();
       const baseline = { agent: "codex", offsets: {} } as const;
-      const { buildCodexPlan, hasCodexStartupReceipt, scanCodexRolloutForMessage } =
+      const { buildCodexPlan, scanCodexStartupReceipt, scanCodexRolloutForMessage } =
         await vi.importActual<typeof codexModule>("../../src/agents/codex.js");
       const { resumeAgentSubmitAckBinding } = await vi.importActual<typeof agentIndexModule>(
         "../../src/agents/index.js",
@@ -36011,12 +36159,12 @@ describe("SessionService", () => {
         };
       });
       const imageScan = vi
-        .spyOn(await import("../../src/agents/codex.js"), "hasCodexStartupReceipt")
-        .mockImplementation(async (dir, scopedReceipt) => {
+        .spyOn(await import("../../src/agents/codex.js"), "scanCodexStartupReceipt")
+        .mockImplementation(async (dir, ...args) => {
           rolloutDir = dir;
           signalScan();
           await scanReleased;
-          return hasCodexStartupReceipt(dir, scopedReceipt);
+          return scanCodexStartupReceipt(dir, ...args);
         });
       if (overlap === "runtime error before exact receipt")
         sessions.set(accepted.id, { ...checkpoint, ...realError });

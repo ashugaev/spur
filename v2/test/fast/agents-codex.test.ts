@@ -3,8 +3,10 @@ import type * as Fs from "node:fs";
 import type * as Os from "node:os";
 import type * as Readline from "node:readline";
 import type * as CodexModule from "../../src/agents/codex.js";
+import { once } from "node:events";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
+import { Worker } from "node:worker_threads";
 import { crc32, gunzipSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 
@@ -1795,6 +1797,19 @@ describe("scanCodexRolloutForMessage", () => {
         await writeRollout(rows);
         await expect(actual.hasCodexStartupReceipt(root, scope), label).resolves.toBe(expected);
       };
+      const readPass = async (
+        scope: Parameters<typeof CodexModule.scanCodexStartupReceipt>[1],
+        progress?: CodexModule.CodexStartupProgress,
+      ) => {
+        const result = await actual.scanCodexStartupReceipt(root, scope, undefined, progress);
+        if (!result) throw new Error("Missing startup proof pass");
+        try {
+          expect(result.revalidate()).toBe(true);
+          return result.outcome;
+        } finally {
+          await result.close();
+        }
+      };
       await writeRollout(rollout);
       expect(
         (await actual.scanCodexRolloutForMessage(root, receipt.message, new Map())).found,
@@ -2540,31 +2555,27 @@ describe("scanCodexRolloutForMessage", () => {
           ...squarePixels.slice(0, -1),
           [3199, 3199, 135, 57, 121, 120],
         ]);
-        await check(
-          "resize changed final alpha",
-          [meta, start, resizePrompt(lateMismatch), complete],
-          false,
-          original(square),
-        );
+        await writeRollout([meta, start, resizePrompt(lateMismatch), complete]);
+        const negative = await readPass(original(square));
+        expect(negative).toMatchObject({ kind: "mismatch", progress: { nextOrdinal: 0 } });
+        if (!("progress" in negative)) throw new Error("Missing rejected resize cooldown");
         const beforeRetry = shrink.mock.calls.length;
-        await expect(actual.hasCodexStartupReceipt(root, original(square))).resolves.toBe(false);
+        expect(await readPass(original(square), negative.progress)).toMatchObject({
+          kind: "deferred",
+        });
         expect(shrink).toHaveBeenCalledTimes(beforeRetry);
-        const later = performance.now() + 31_000;
-        const clock = vi.spyOn(performance, "now").mockReturnValueOnce(later);
-        try {
-          shrink.mockResolvedValueOnce(false);
-          await expect(actual.hasCodexStartupReceipt(root, original(square))).resolves.toBe(false);
-          expect(shrink).toHaveBeenCalledTimes(beforeRetry + 1);
-        } finally {
-          clock.mockRestore();
-        }
+        shrink.mockResolvedValueOnce(false);
+        expect(
+          await readPass(original(square), { ...negative.progress, retryAt: 0 }),
+        ).toMatchObject({ kind: "mismatch" });
+        expect(shrink).toHaveBeenCalledTimes(beforeRetry + 1);
         const changedArtifact = Buffer.from(square);
         changedArtifact[49] = 0; // A different valid source pHYs unit also invalidates the receipt retry.
         changedArtifact.writeUInt32BE(crc32(changedArtifact.subarray(37, 50)), 50);
         shrink.mockResolvedValueOnce(false);
-        await expect(actual.hasCodexStartupReceipt(root, original(changedArtifact))).resolves.toBe(
-          false,
-        );
+        expect(await readPass(original(changedArtifact), negative.progress)).toMatchObject({
+          kind: "mismatch",
+        });
         expect(shrink).toHaveBeenCalledTimes(beforeRetry + 2);
         await check(
           "wrong resize detail",
@@ -2679,30 +2690,64 @@ describe("scanCodexRolloutForMessage", () => {
           5,
         );
         await check("reordered PNG frames", [meta, start, reordered, complete], false, pair);
-        const oversizedPair = {
+        const triple = {
           ...receipt,
           images: [1, 2, 3].map((index) => ({
             path: `${image.path}-${index}`,
             bytes: square,
           })),
         };
-        const beforePixels = shrink.mock.calls.length;
-        const oversizedPixels = user(
+        const tripleInput = user(
           [
-            ...oversizedPair.images.flatMap(({ path }, index) =>
+            ...triple.images.flatMap(({ path }, index) =>
               imageParts(url(squareTarget, "png"), path, index + 1, "original"),
             ),
             text(receipt.message),
           ],
           5,
         );
-        await check(
-          "aggregate decoded pixel cap",
-          [meta, start, oversizedPixels, complete],
-          false,
-          oversizedPair,
-        );
-        expect(shrink).toHaveBeenCalledTimes(beforePixels);
+        const tripleRows = [meta, start, tripleInput, complete];
+        const beforePixels = shrink.mock.calls.length;
+        await writeRollout(tripleRows);
+        shrink.mockResolvedValueOnce(true).mockResolvedValueOnce(true);
+        const firstPass = await readPass(triple);
+        expect(firstPass).toMatchObject({ kind: "partial", progress: { nextOrdinal: 2 } });
+        expect(shrink).toHaveBeenCalledTimes(beforePixels + 2);
+        if (!("progress" in firstPass)) throw new Error("Missing verified attachment prefix");
+        await writeRollout([...tripleRows, event("task_started", 7, "later")]);
+        shrink.mockResolvedValueOnce(true);
+        expect(await readPass(triple, firstPass.progress)).toMatchObject({ kind: "confirmed" });
+        expect(shrink).toHaveBeenCalledTimes(beforePixels + 3);
+
+        shrink.mockResolvedValueOnce(false);
+        const lateProjection = await readPass(triple, firstPass.progress);
+        expect(lateProjection).toMatchObject({ kind: "mismatch", progress: { nextOrdinal: 0 } });
+        if (!("progress" in lateProjection)) throw new Error("Missing mismatch cooldown");
+        expect(await readPass(triple, lateProjection.progress)).toMatchObject({ kind: "deferred" });
+        expect(shrink).toHaveBeenCalledTimes(beforePixels + 4);
+
+        await realPromises.rename(file, join(root, "detached"));
+        await writeRollout(tripleRows);
+        shrink.mockResolvedValueOnce(true).mockResolvedValueOnce(true);
+        expect(await readPass(triple, firstPass.progress)).toMatchObject({ kind: "partial" });
+        expect(shrink).toHaveBeenCalledTimes(beforePixels + 6);
+        await writeRollout([meta + " ", start, tripleInput, complete]);
+        shrink.mockResolvedValueOnce(true).mockResolvedValueOnce(true);
+        const alteredPrefix = await readPass(triple, firstPass.progress);
+        expect(alteredPrefix).toMatchObject({ kind: "partial" });
+        expect(shrink).toHaveBeenCalledTimes(beforePixels + 8);
+        if (!("progress" in alteredPrefix)) throw new Error("Missing new attachment prefix");
+        shrink.mockResolvedValueOnce(true).mockResolvedValueOnce(true);
+        const replacedArtifact = {
+          ...triple,
+          images: triple.images.map((entry, index) =>
+            index === 2 ? { ...entry, identity: "replacement artifact inode" } : entry,
+          ),
+        };
+        expect(await readPass(replacedArtifact, alteredPrefix.progress)).toMatchObject({
+          kind: "partial",
+        });
+        expect(shrink).toHaveBeenCalledTimes(beforePixels + 10);
         const beforeDeadline = shrink.mock.calls.length;
         const deadlineClock = vi.spyOn(performance, "now");
         try {
@@ -2803,6 +2848,13 @@ describe("scanCodexRolloutForMessage", () => {
             original(source),
           );
         }
+        const hiddenRed = await webp("extended-changed-hidden-red");
+        await check(
+          "WebP red channel changed under zero alpha",
+          [meta, start, webpInput(hiddenRed), complete],
+          false,
+          original(extended),
+        );
         const badAlphaControl = Buffer.from(extended);
         badAlphaControl[38] = 2;
         for (const [label, source, prepared, detail, mime] of [
@@ -2834,6 +2886,15 @@ describe("scanCodexRolloutForMessage", () => {
       await writeRollout(rollout);
       await writeRollout(rollout, join(root, "duplicate.jsonl"));
       await expect(actual.hasCodexStartupReceipt(root, receipt)).resolves.toBe(false);
+      const overBudget = join(root, "over-budget");
+      await realPromises.mkdir(overBudget);
+      await realPromises.rm(join(root, "duplicate.jsonl"));
+      await Promise.all(
+        Array.from({ length: 513 }, (_, index) =>
+          realPromises.mkdir(join(overBudget, String(index))),
+        ),
+      );
+      await expect(actual.scanCodexStartupReceipt(root, receipt)).resolves.toBeNull();
     } finally {
       vi.doMock("node:fs", () => previousFs);
       vi.doMock("node:fs/promises", () => previousPromises);
@@ -2892,6 +2953,48 @@ describe("scanCodexRolloutForMessage", () => {
       ).resolves.toBe(true);
     },
   );
+
+  it("rejects a request after the WebP worker finishes its ordered pair", async () => {
+    const realPromises = await vi.importActual<typeof FsPromises>("node:fs/promises");
+    const worker = new Worker(new URL("../../bin/codex-startup-jpeg/worker.mjs", import.meta.url), {
+      env: {},
+      execArgv: [],
+    });
+    try {
+      for (const [role, edge] of [
+        ["source", 4096],
+        ["prepared", 3200],
+      ] as const) {
+        const bytes = Uint8Array.from(
+          await realPromises.readFile(
+            new URL(`../fixtures/codex-startup-webp/lossless-${role}.webp`, import.meta.url),
+          ),
+        );
+        const message = once(worker, "message");
+        worker.postMessage(
+          {
+            kind: role === "source" ? "webpSource" : "webpPrepared",
+            width: edge,
+            height: edge,
+            bytes,
+          },
+          [bytes.buffer],
+        );
+        const [pixels] = await message;
+        expect(pixels).toBeInstanceOf(Uint8Array);
+        expect(pixels).toHaveLength(edge * edge * 4);
+      }
+      const failure = once(worker, "error");
+      worker.postMessage({ kind: null });
+      await expect(failure).resolves.toEqual([
+        expect.objectContaining({
+          message: "Invalid image codec message",
+        }),
+      ]);
+    } finally {
+      await worker.terminate();
+    }
+  });
 
   it("finds response_item/message user text with exact trimmed match", async () => {
     const line = JSON.stringify({
