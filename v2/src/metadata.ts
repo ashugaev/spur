@@ -1205,6 +1205,9 @@ function parseReviewSnapshot(path: string): ReviewSnapshot {
     prNumber,
     ...(mergeConflictClearId !== undefined ? { mergeConflictClearId } : {}),
     ...(ownerRollbackId !== undefined ? { ownerRollbackId } : {}),
+    ...(typeof envelope?.labelEventsBaselined === "string" && envelope.labelEventsBaselined
+      ? { labelEventsBaselined: envelope.labelEventsBaselined }
+      : {}),
     signals: new Map(
       (signalsRaw ?? []).map((signal) => [signal.key, signal] satisfies [string, ReviewSignal]),
     ),
@@ -2773,6 +2776,9 @@ export function writeReviewSourceSnapshot(
       : {}),
     ...(snapshot.ownerRollbackId !== undefined
       ? { ownerRollbackId: snapshot.ownerRollbackId }
+      : {}),
+    ...(snapshot.labelEventsBaselined !== undefined
+      ? { labelEventsBaselined: snapshot.labelEventsBaselined }
       : {}),
   });
 }

@@ -2212,6 +2212,232 @@ describe("github source", () => {
     handle.stop();
   });
 
+  describe("github label events", () => {
+    const LABEL = "review:requested";
+    const timeline = (...events: Array<[string, string, string]>): Record<string, unknown> => ({
+      timelineItems: {
+        nodes: events.map(([__typename, id, name]) => ({ __typename, id, label: { name } })),
+      },
+    });
+    const added = (id: string, name = LABEL): [string, string, string] => [
+      "LabeledEvent",
+      id,
+      name,
+    ];
+    const removed = (id: string, name = LABEL): [string, string, string] => [
+      "UnlabeledEvent",
+      id,
+      name,
+    ];
+    const PR_IDENTITY = "github.com/acme/api#42";
+    const baselined = (
+      signals: ReviewSignal[] = [],
+      identity: string = PR_IDENTITY,
+    ): ReviewSnapshot => ({
+      ...storedSnapshot(signals),
+      labelEventsBaselined: identity,
+    });
+    const lane = (id = "review-lane-1"): SessionRecord =>
+      makeSession({
+        id,
+        workspaceId: id,
+        worktreePath: `/tmp/spur-worktrees/${id}`,
+        branch: "review-aaaa",
+      });
+    const labelEmits = (emit: ReturnType<typeof vi.fn>, name: string): unknown[][] =>
+      emit.mock.calls.filter(([emitted]) => emitted === name);
+    const labelSignals = (emit: ReturnType<typeof vi.fn>, name: string): unknown[] =>
+      labelEmits(emit, name).flatMap(([, data]) => (data as { signals: unknown[] }).signals);
+    const writtenSnapshot = (): ReviewSnapshot =>
+      writeReviewSourceSnapshotMock.mock.calls[0]?.[5] as ReviewSnapshot;
+    const labelSignal = (id: string, name = LABEL): ReviewSignal => ({
+      key: `label_added:${id}`,
+      kind: "label_added",
+      label: name,
+      text: `Label ${name} added.`,
+      changeKey: id,
+      revision: id,
+    });
+
+    it("emits label_added once per lane", async () => {
+      readReviewSourceSnapshotsMock.mockReturnValue(
+        new Map([
+          ["review-lane-1", baselined()],
+          ["review-lane-2", baselined()],
+        ]),
+      );
+      listSessionsMock.mockReturnValue([lane("review-lane-1"), lane("review-lane-2")]);
+      const node = {
+        ...(JSON.parse(prView({ ...timeline(added("LE_1")), headRefOid: "head-1" })) as Record<
+          string,
+          unknown
+        >),
+        commits: { nodes: [] },
+        reviewThreads: { nodes: [] },
+        reviews: { nodes: [] },
+        comments: { nodes: [] },
+      };
+      ghTransportMock.mockReset().mockResolvedValueOnce(
+        JSON.stringify({
+          data: {
+            rateLimit: { cost: 1, remaining: 4_800, resetAt: "2026-06-19T11:00:00.000Z" },
+            r: { a0: node, a1: node },
+          },
+        }),
+      );
+      const emit = vi.fn();
+
+      const handle = await startLifecycle(emit);
+
+      expect(ghTransportMock.mock.calls[0]?.join(" ")).toContain("timelineItems(");
+      const emits = labelEmits(emit, "github:label_added");
+      expect(emits).toHaveLength(2);
+      expect(emits.map(([, data]) => (data as { sessionId: string }).sessionId).sort()).toEqual([
+        "review-lane-1",
+        "review-lane-2",
+      ]);
+      for (const [, data] of emits) {
+        expect((data as { signals: unknown[] }).signals).toEqual([
+          expect.objectContaining({
+            key: "label_added:LE_1",
+            kind: "label_added",
+            label: LABEL,
+            changeKey: "LE_1",
+          }),
+        ]);
+      }
+      handle.stop();
+    });
+
+    it("no re-emit on re-poll", async () => {
+      readReviewSourceSnapshotsMock.mockReturnValue(new Map([["review-lane-1", baselined()]]));
+      listSessionsMock.mockReturnValue([lane()]);
+      mockLifecyclePoll(prView(timeline(added("LE_1"))));
+      mockLifecyclePoll(prView(timeline(added("LE_1"))));
+      const emit = vi.fn();
+
+      const handle = await startRepollable(emit);
+      handle.runOnStart?.();
+      await flushPollCycle();
+      expect(labelEmits(emit, "github:label_added")).toHaveLength(1);
+      handle.runOnStart?.();
+      await flushPollCycle();
+
+      expect(labelEmits(emit, "github:label_added")).toHaveLength(1);
+      handle.stop();
+    });
+
+    it("no re-emit after restart", async () => {
+      readReviewSourceSnapshotsMock.mockReturnValue(
+        new Map([["review-lane-1", baselined([labelSignal("LE_1")])]]),
+      );
+      listSessionsMock.mockReturnValue([lane()]);
+      mockLifecyclePoll(prView(timeline(added("LE_1"))));
+      const emit = vi.fn();
+
+      const handle = await startLifecycle(emit);
+
+      expect(labelEmits(emit, "github:label_added")).toHaveLength(0);
+      handle.stop();
+    });
+
+    it("remove and re-add within one poll emits again", async () => {
+      readReviewSourceSnapshotsMock.mockReturnValue(
+        new Map([["review-lane-1", baselined([labelSignal("LE_1")])]]),
+      );
+      listSessionsMock.mockReturnValue([lane()]);
+      mockLifecyclePoll(prView(timeline(added("LE_1"), removed("UNLE_2"), added("LE_3"))));
+      const emit = vi.fn();
+
+      const handle = await startLifecycle(emit);
+
+      expect(labelSignals(emit, "github:label_added")).toEqual([
+        expect.objectContaining({ key: "label_added:LE_3", label: LABEL }),
+      ]);
+      expect(labelSignals(emit, "github:label_removed")).toEqual([
+        expect.objectContaining({ key: "label_removed:UNLE_2", label: LABEL }),
+      ]);
+      handle.stop();
+    });
+
+    it("first observation is silent", async () => {
+      readReviewSourceSnapshotsMock.mockReturnValue(new Map());
+      listSessionsMock.mockReturnValue([lane()]);
+      mockLifecyclePoll(prView(timeline(added("LE_1"))));
+      const emit = vi.fn();
+
+      const handle = await startLifecycle(emit);
+
+      expect(labelEmits(emit, "github:label_added")).toHaveLength(0);
+      expect(writtenSnapshot().labelEventsBaselined).toBe(PR_IDENTITY);
+      expect(writtenSnapshot().signals.has("label_added:LE_1")).toBe(true);
+      handle.stop();
+    });
+
+    it("same PR number in another repository is silent", async () => {
+      readReviewSourceSnapshotsMock.mockReturnValue(
+        new Map([["review-lane-1", baselined([], "github.com/other/api#42")]]),
+      );
+      listSessionsMock.mockReturnValue([lane()]);
+      mockLifecyclePoll(prView(timeline(added("LE_1"))));
+      const emit = vi.fn();
+
+      const handle = await startLifecycle(emit);
+
+      expect(labelEmits(emit, "github:label_added")).toHaveLength(0);
+      expect(writtenSnapshot().labelEventsBaselined).toBe(PR_IDENTITY);
+      handle.stop();
+    });
+
+    it("snapshot without the baseline flag is silent and gets the flag", async () => {
+      readReviewSourceSnapshotsMock.mockReturnValue(
+        new Map([["review-lane-1", storedSnapshot([])]]),
+      );
+      listSessionsMock.mockReturnValue([lane()]);
+      mockLifecyclePoll(prView(timeline(added("LE_1"))));
+      const emit = vi.fn();
+
+      const handle = await startLifecycle(emit);
+
+      expect(labelEmits(emit, "github:label_added")).toHaveLength(0);
+      expect(writtenSnapshot().labelEventsBaselined).toBe(PR_IDENTITY);
+      handle.stop();
+    });
+
+    it("owner session receives label events", async () => {
+      readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", baselined()]]));
+      listSessionsMock.mockReturnValue([makeSession()]);
+      mockLifecyclePoll(prView(timeline(added("LE_1", "review:done"))));
+      const emit = vi.fn();
+
+      const handle = await startLifecycle(emit);
+
+      expect(labelSignals(emit, "github:label_added")).toEqual([
+        expect.objectContaining({ key: "label_added:LE_1", label: "review:done" }),
+      ]);
+      handle.stop();
+    });
+
+    it("terminal PR has no label signals", async () => {
+      for (const state of ["CLOSED", "MERGED"]) {
+        writeReviewSourceSnapshotMock.mockClear();
+        readReviewSourceSnapshotsMock.mockReturnValue(new Map([["review-lane-1", baselined()]]));
+        listSessionsMock.mockReturnValue([lane()]);
+        mockLifecyclePoll(prView({ ...timeline(added("LE_1")), state }));
+        const emit = vi.fn();
+
+        const handle = await startLifecycle(emit);
+
+        expect(labelEmits(emit, "github:label_added"), state).toHaveLength(0);
+        const written = writeReviewSourceSnapshotMock.mock.calls[0]?.[5] as
+          | ReviewSnapshot
+          | undefined;
+        expect(written?.signals.has("label_added:LE_1") ?? false, state).toBe(false);
+        handle.stop();
+      }
+    });
+  });
+
   it("emits github:review_requested when the viewer is newly requested", async () => {
     readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", storedSnapshot([])]]));
     listSessionsMock.mockReturnValue([makeSession()]);

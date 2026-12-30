@@ -1627,6 +1627,106 @@ projects:
     });
   });
 
+  it("accepts labels on github:label_added send trigger", async () => {
+    const configPath = await writeConfig(`
+projects:
+  backend:
+    path: $REPO_PATH
+    sources:
+      pr-watch:
+        type: github
+    triggers:
+      added:
+        source: pr-watch
+        event: github:label_added
+        labels: [review:requested]
+        send: {}
+      removed:
+        source: pr-watch
+        event: github:label_removed
+        labels: [review:done, other]
+        send: {}
+      any:
+        source: pr-watch
+        event: github:label_added
+        send: {}
+`);
+
+    const triggers = loadConfig(configPath).projects["backend"]?.triggers;
+    expect(triggers?.["added"]).toMatchObject({
+      event: "github:label_added",
+      labels: ["review:requested"],
+    });
+    expect(triggers?.["removed"]).toMatchObject({ labels: ["review:done", "other"] });
+    expect(triggers?.["any"]).not.toHaveProperty("labels");
+  });
+
+  it("rejects labels on other events", async () => {
+    const configPath = await writeConfig(`
+projects:
+  backend:
+    path: $REPO_PATH
+    sources:
+      pr-watch:
+        type: github
+    triggers:
+      notify:
+        source: pr-watch
+        event: github:comment
+        labels: [review:requested]
+        send: {}
+`);
+
+    expect(() => loadConfig(configPath)).toThrow(
+      "projects.backend.triggers.notify.labels is only supported on github:label_added or github:label_removed",
+    );
+  });
+
+  it("rejects labels on spawn triggers", async () => {
+    const configPath = await writeConfig(`
+projects:
+  backend:
+    path: $REPO_PATH
+    sources:
+      pr-watch:
+        type: github
+    triggers:
+      spawner:
+        source: pr-watch
+        event: github:label_added
+        labels: [review:requested]
+        spawn:
+          prompt: go
+`);
+
+    expect(() => loadConfig(configPath)).toThrow(
+      "projects.backend.triggers.spawner.labels is only supported on send triggers",
+    );
+  });
+
+  it("rejects empty label", async () => {
+    for (const labels of ['[""]', "[]"]) {
+      const configPath = await writeConfig(`
+projects:
+  backend:
+    path: $REPO_PATH
+    sources:
+      pr-watch:
+        type: github
+    triggers:
+      added:
+        source: pr-watch
+        event: github:label_added
+        labels: ${labels}
+        send: {}
+`);
+
+      expect(() => loadConfig(configPath), labels).toThrow(
+        /projects\.backend\.triggers\.added\.labels/,
+      );
+    }
+  });
+
   it("accepts github PR lifecycle events during config validation", async () => {
     const configPath = await writeConfig(`
 projects:
