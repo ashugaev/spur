@@ -231,17 +231,11 @@ Other event names (see source file for trigger conditions): `trigger.spawn.suppr
 
 ## Checkout sync
 
-`projects.<id>.checkoutSync.enabled: true` moves the project main checkout (`path`) to `origin/<defaultBranch>`, on that branch, every `intervalMinutes`. Needs an `origin` remote and the repo root as `path`.
+`projects.<id>.checkoutSync.enabled: true` resets main checkout (`path`: repo root with `origin`) to `origin/<defaultBranch>`, on that branch, every `intervalMinutes`. Local work (dirty or untracked non-ignored files, local commits, other or detached `HEAD`) first goes to ref `refs/spur-rescue/<id>/<UTC stamp>`, `gitleaks` scan (needed on daemon `PATH`), push to origin branch `rescue/<id>/<UTC stamp>`; Spur never deletes either. Ignored files stay.
 
-- Clean checkout behind origin: aligned, nothing saved.
-- Dirty files, untracked non-ignored files, local commits on `HEAD` or the local default branch, other or detached `HEAD`: committed to local ref `refs/spur-rescue/<id>/<UTC stamp>`, scanned with `gitleaks` (must be on the daemon `PATH`), pushed to origin branch `rescue/<id>/<UTC stamp>`, then reset. Spur never deletes rescue refs or branches. Ignored files stay.
-- Scan hit, scan error, `gitleaks` missing, 3 failed pushes, or a checkout that keeps changing: local ref kept, checkout untouched, one Telegram notice per reason until the next good sync, one silent retry per 24 h.
-- Skipped with a notice: not a git repo, not the repo root, no `origin`, no `origin/<defaultBranch>`, unborn `HEAD`, merge/rebase/cherry-pick/revert/bisect in progress, dirty submodule or Git LFS file, ignored file that `origin` now tracks.
-- Skipped silently: a live session uses the path, `index.lock` present, another enabled project on the same real path (first project id by sort order owns it).
-- Notices go to the owner project's `telegram` sources with `chatId < 0`; none: events only.
-- State: `<dataDir>/checkout-sync-state.json`. Events: `project.checkout_sync.{aligned,rescued,held,skipped,failed}`.
-
-`v2/src/checkout-sync.ts`, `v2/src/checkout-sync-git.ts`.
+- Held, local ref kept, checkout untouched, silent retry once per 24 h: scan hit or error, `gitleaks` missing, 3 failed pushes, checkout changing during sync.
+- Skipped silently: live session on the path, `index.lock` present, another enabled project on same real path (first project id by sort owns it). Other skips notify: reason in `project.checkout_sync.skipped`, `v2/src/checkout-sync-git.ts`.
+- Notices: one per reason until next good sync, to owner project's `telegram` sources with `chatId < 0`; none: events only. State: `<dataDir>/checkout-sync-state.json`; `v2/src/checkout-sync.ts`.
 
 ## Page metadata
 
