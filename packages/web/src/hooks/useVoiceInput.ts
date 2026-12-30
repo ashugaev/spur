@@ -450,12 +450,15 @@ export function useVoiceInput(options: {
     let disposed = false;
     let permission: PermissionStatus | undefined;
     const update = () => setMicrophoneDenied(permission?.state === "denied");
-    void navigator.permissions.query({ name: "microphone" }).then((status) => {
-      if (disposed) return;
-      permission = status;
-      update();
-      permission.addEventListener("change", update);
-    }).catch(() => undefined);
+    void navigator.permissions
+      .query({ name: "microphone" })
+      .then((status) => {
+        if (disposed) return;
+        permission = status;
+        update();
+        permission.addEventListener("change", update);
+      })
+      .catch(() => undefined);
     return () => {
       disposed = true;
       permission?.removeEventListener("change", update);
@@ -691,58 +694,64 @@ export function useVoiceInput(options: {
     setRecording(false);
   }, [stopRealtimeSession]);
 
-  const settleInlineTake = useCallback((take: InlineTake, failure?: Error): Promise<boolean> => {
-    if (inlineTakeRef.current !== take) return Promise.resolve(false);
-    if (take.completion) return take.completion;
-    const capture = take.capture;
-    if (!capture || (!failure && take.realtime && (take.startupTimer !== undefined || !take.session?.finish))) {
-      return Promise.resolve(false);
-    }
-
-    setRecording(false);
-    setVoiceBusy("transcribing");
-    const { signal } = take.controller;
-    take.completion = Promise.resolve().then(async () => {
-      if (inlineTakeRef.current !== take) return false;
-      const captured = capture.stop();
-      if (failure) stopInlineTake(take);
-      try {
-        if (failure) throw failure;
-        signal.throwIfAborted();
-        let text: string;
-        if (take.session?.finish) {
-          await take.session.finish();
-          text = inlineFinalizedRef.current;
-        } else {
-          const audio = await captured;
-          capture.close();
-          if (!audio.size) throw new Error(EMPTY_AUDIO_ERROR);
-          text = await transcribeRecording(audio, signal);
-        }
-        signal.throwIfAborted();
-        if (!text) throw new Error(NO_SPEECH_ERROR);
-        clearInlinePreview();
-        await applyTranscription(text, "insert");
-        return !signal.aborted;
-      } catch (error) {
-        const audio = await captured;
-        if (inlineTakeRef.current !== take) return false;
-        if (audio.size) {
-          void setRetainedTake({ blob: audio, mode: "insert", realtime: take.realtime });
-        }
-        setVoiceError(error instanceof Error ? error.message : TRANSCRIBE_ERROR);
-        return false;
-      } finally {
-        if (inlineTakeRef.current === take) {
-          inlineTakeRef.current = null;
-          stopInlineTake(take);
-          clearInlinePreview();
-          setVoiceBusy(null);
-        }
+  const settleInlineTake = useCallback(
+    (take: InlineTake, failure?: Error): Promise<boolean> => {
+      if (inlineTakeRef.current !== take) return Promise.resolve(false);
+      if (take.completion) return take.completion;
+      const capture = take.capture;
+      if (
+        !capture ||
+        (!failure && take.realtime && (take.startupTimer !== undefined || !take.session?.finish))
+      ) {
+        return Promise.resolve(false);
       }
-    });
-    return take.completion;
-  }, [applyTranscription, clearInlinePreview, setRetainedTake]);
+
+      setRecording(false);
+      setVoiceBusy("transcribing");
+      const { signal } = take.controller;
+      take.completion = Promise.resolve().then(async () => {
+        if (inlineTakeRef.current !== take) return false;
+        const captured = capture.stop();
+        if (failure) stopInlineTake(take);
+        try {
+          if (failure) throw failure;
+          signal.throwIfAborted();
+          let text: string;
+          if (take.session?.finish) {
+            await take.session.finish();
+            text = inlineFinalizedRef.current;
+          } else {
+            const audio = await captured;
+            capture.close();
+            if (!audio.size) throw new Error(EMPTY_AUDIO_ERROR);
+            text = await transcribeRecording(audio, signal);
+          }
+          signal.throwIfAborted();
+          if (!text) throw new Error(NO_SPEECH_ERROR);
+          clearInlinePreview();
+          await applyTranscription(text, "insert");
+          return !signal.aborted;
+        } catch (error) {
+          const audio = await captured;
+          if (inlineTakeRef.current !== take) return false;
+          if (audio.size) {
+            void setRetainedTake({ blob: audio, mode: "insert", realtime: take.realtime });
+          }
+          setVoiceError(error instanceof Error ? error.message : TRANSCRIBE_ERROR);
+          return false;
+        } finally {
+          if (inlineTakeRef.current === take) {
+            inlineTakeRef.current = null;
+            stopInlineTake(take);
+            clearInlinePreview();
+            setVoiceBusy(null);
+          }
+        }
+      });
+      return take.completion;
+    },
+    [applyTranscription, clearInlinePreview, setRetainedTake],
+  );
 
   const finishRecording = useCallback(() => {
     const take = inlineTakeRef.current;
@@ -756,8 +765,17 @@ export function useVoiceInput(options: {
       : null;
 
   const startInlineRecording = useCallback(() => {
-    if (!voiceStatus?.available || microphoneBlock || retainedTakeRef.current || inlineRetryRef.current) return;
-    const take: InlineTake = { controller: new AbortController(), realtime: Boolean(voiceStatus.realtime) };
+    if (
+      !voiceStatus?.available ||
+      microphoneBlock ||
+      retainedTakeRef.current ||
+      inlineRetryRef.current
+    )
+      return;
+    const take: InlineTake = {
+      controller: new AbortController(),
+      realtime: Boolean(voiceStatus.realtime),
+    };
     const { signal } = take.controller;
     inlineTakeRef.current = take;
     clearInlinePreview();
@@ -800,7 +818,9 @@ export function useVoiceInput(options: {
             },
             onFinal: (text) => {
               if (signal.aborted) return;
-              inlineFinalizedRef.current = [inlineFinalizedRef.current, text.trim()].filter(Boolean).join(" ");
+              inlineFinalizedRef.current = [inlineFinalizedRef.current, text.trim()]
+                .filter(Boolean)
+                .join(" ");
               setLiveText(inlineFinalizedRef.current);
               setPartialText("");
             },
@@ -1118,7 +1138,9 @@ export function useVoiceInput(options: {
           await discardRetainedTake();
         } catch (error) {
           if (inlineRetryRef.current === controller) {
-            setVoiceError(replayError?.message ?? (error instanceof Error ? error.message : TRANSCRIBE_ERROR));
+            setVoiceError(
+              replayError?.message ?? (error instanceof Error ? error.message : TRANSCRIBE_ERROR),
+            );
           }
         } finally {
           disposeReplay();
@@ -1131,7 +1153,16 @@ export function useVoiceInput(options: {
       }
       await transcribeAndApply(retainedTake.blob, retainedTake.mode, onSend);
     },
-    [applyTranscription, discardRetainedTake, inline, recording, stopRetainedPlayback, transcribeAndApply, voiceBusy, voiceStatus?.realtime],
+    [
+      applyTranscription,
+      discardRetainedTake,
+      inline,
+      recording,
+      stopRetainedPlayback,
+      transcribeAndApply,
+      voiceBusy,
+      voiceStatus?.realtime,
+    ],
   );
 
   const confirmDraft = useCallback(
@@ -1196,7 +1227,12 @@ export function useVoiceInput(options: {
 
   return {
     canUseVoice: Boolean(voiceStatus?.available),
-    ...(inline && { voiceBlocked: Boolean(microphoneBlock), liveText, partialText, finishRecording }),
+    ...(inline && {
+      voiceBlocked: Boolean(microphoneBlock),
+      liveText,
+      partialText,
+      finishRecording,
+    }),
     recording,
     hasRetainedTake,
     retainedTakePlaying,

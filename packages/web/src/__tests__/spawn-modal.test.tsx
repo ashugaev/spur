@@ -391,11 +391,13 @@ describe("SpawnModal", () => {
       vi.mocked(useVoiceInput).mockReturnValue(makeVoiceInput());
       update({});
     });
-    vi.mocked(useVoiceInput).mockReturnValue(makeVoiceInput({
-      hasRetainedTake: true,
-      voiceError: "Option dictation failed",
-      discardRetainedTake,
-    }));
+    vi.mocked(useVoiceInput).mockReturnValue(
+      makeVoiceInput({
+        hasRetainedTake: true,
+        voiceError: "Option dictation failed",
+        discardRetainedTake,
+      }),
+    );
     update({});
 
     const clearDraft = screen.getByRole("button", { name: "Clear draft" });

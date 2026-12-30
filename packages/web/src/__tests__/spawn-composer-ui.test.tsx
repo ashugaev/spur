@@ -9,11 +9,32 @@ import type { AgentSuggestionsResponse } from "@/lib/types";
 const slashCommands: AgentSuggestionsResponse = {
   agent: "claude",
   commands: [
-    { id: "resume", label: "/resume", insertText: "/resume", detail: "Resume a conversation", kind: "command", source: "built-in" },
-    { id: "release", label: "/release", insertText: "/release", detail: "Show release notes", kind: "command", source: "project" },
+    {
+      id: "resume",
+      label: "/resume",
+      insertText: "/resume",
+      detail: "Resume a conversation",
+      kind: "command",
+      source: "built-in",
+    },
+    {
+      id: "release",
+      label: "/release",
+      insertText: "/release",
+      detail: "Show release notes",
+      kind: "command",
+      source: "project",
+    },
   ],
   skills: [
-    { id: "test", label: "Testing", insertText: "/test", detail: "Run tests", kind: "skill", source: "user" },
+    {
+      id: "test",
+      label: "Testing",
+      insertText: "/test",
+      detail: "Run tests",
+      kind: "skill",
+      source: "user",
+    },
   ],
   agents: [],
 };
@@ -80,7 +101,10 @@ function task() {
 describe("SpawnComposer", () => {
   beforeEach(() => {
     window.localStorage.clear();
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, json: async () => slashCommands }));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({ ok: true, json: async () => slashCommands }),
+    );
   });
 
   afterEach(() => {
@@ -128,7 +152,11 @@ describe("SpawnComposer", () => {
 
   it("reserves modified Enter for submit and consumes the first Escape", async () => {
     const onKeyDown = vi.fn();
-    render(<div onKeyDown={onKeyDown}><Harness /></div>);
+    render(
+      <div onKeyDown={onKeyDown}>
+        <Harness />
+      </div>,
+    );
     const textarea = task();
     fireEvent.change(textarea, { target: { value: "/release" } });
     await screen.findByRole("option", { name: /\/release/ });
@@ -150,7 +178,9 @@ describe("SpawnComposer", () => {
     const release = await screen.findByRole("option", { name: /\/release/ });
     fireEvent.keyDown(textarea, { key: "ArrowDown" });
     fireEvent.keyDown(textarea, { key: "f", altKey: true });
-    expect(window.localStorage.getItem("spur:slash-suggestion-favorites")).toBe('["command:project:release"]');
+    expect(window.localStorage.getItem("spur:slash-suggestion-favorites")).toBe(
+      '["command:project:release"]',
+    );
     expect(textarea).toHaveAttribute("aria-activedescendant", release.id);
     fireEvent.click(screen.getByRole("option", { name: /\/release/ }));
     expect(textarea).toHaveValue("/release ");
@@ -160,12 +190,14 @@ describe("SpawnComposer", () => {
     const file = new File(["1234"], "capture.png", { type: "image/png" });
     const onAddFiles = vi.fn();
     const onRemoveAttachment = vi.fn();
-    render(<Harness
-      attachments={[{ file, preview: "data:image/png;base64,MTIzNA==" }]}
-      filesPending
-      onAddFiles={onAddFiles}
-      onRemoveAttachment={onRemoveAttachment}
-    />);
+    render(
+      <Harness
+        attachments={[{ file, preview: "data:image/png;base64,MTIzNA==" }]}
+        filesPending
+        onAddFiles={onAddFiles}
+        onRemoveAttachment={onRemoveAttachment}
+      />,
+    );
     expect(screen.getByText("capture.png")).toBeVisible();
     expect(screen.getByText("4 B")).toBeVisible();
     expect(screen.getByRole("status", { name: "Reading attachments" })).toBeVisible();
@@ -188,7 +220,9 @@ describe("SpawnComposer", () => {
       dispatchEvent: vi.fn(),
     }));
     const pickedInputs: HTMLInputElement[] = [];
-    vi.spyOn(HTMLInputElement.prototype, "click").mockImplementation(function (this: HTMLInputElement) {
+    vi.spyOn(HTMLInputElement.prototype, "click").mockImplementation(function (
+      this: HTMLInputElement,
+    ) {
       pickedInputs.push(this);
     });
     const onAddFiles = vi.fn();
@@ -198,8 +232,13 @@ describe("SpawnComposer", () => {
     fireEvent.click(sheet.getByRole("button", { name: "Photo library" }));
     fireEvent.click(sheet.getByRole("button", { name: "Take photo" }));
     fireEvent.click(sheet.getByRole("button", { name: "Files" }));
-    expect(pickedInputs.map((input) => [input.accept, input.getAttribute("capture"), input.multiple]))
-      .toEqual([["image/*", null, true], ["image/*", "environment", false], ["*/*", null, true]]);
+    expect(
+      pickedInputs.map((input) => [input.accept, input.getAttribute("capture"), input.multiple]),
+    ).toEqual([
+      ["image/*", null, true],
+      ["image/*", "environment", false],
+      ["*/*", null, true],
+    ]);
     const files = [new File(["notes"], "report.txt", { type: "text/plain" })];
     fireEvent.change(pickedInputs[2], { target: { files } });
     expect(onAddFiles).toHaveBeenCalledWith(files);
@@ -209,7 +248,11 @@ describe("SpawnComposer", () => {
   it("replaces the prompt with history and restores focus to the textarea", () => {
     render(<Harness initial="Unsent prompt" />);
     fireEvent.click(screen.getByRole("button", { name: "History" }));
-    fireEvent.click(within(screen.getByRole("dialog", { name: "History" })).getByRole("button", { name: /Previous prompt/ }));
+    fireEvent.click(
+      within(screen.getByRole("dialog", { name: "History" })).getByRole("button", {
+        name: /Previous prompt/,
+      }),
+    );
     expect(task()).toHaveValue("Previous prompt");
     expect(task()).toHaveFocus();
     expect(screen.queryByRole("dialog", { name: "History" })).toBeNull();
@@ -233,16 +276,18 @@ describe("SpawnComposer", () => {
   });
 
   it("previews temporary dictation without writing it into the prompt", () => {
-    const { rerender } = render(<Harness
-      initial="Existing task"
-      voice={{
-        ...voice,
-        canUseVoice: true,
-        recording: true,
-        liveText: "First words",
-        partialText: "still speaking",
-      }}
-    />);
+    const { rerender } = render(
+      <Harness
+        initial="Existing task"
+        voice={{
+          ...voice,
+          canUseVoice: true,
+          recording: true,
+          liveText: "First words",
+          partialText: "still speaking",
+        }}
+      />,
+    );
     expect(task()).toHaveValue("Existing task\nFirst words still speaking");
     expect(task()).toHaveAttribute("readonly");
     fireEvent.click(screen.getByRole("button", { name: "Discard this dictation" }));

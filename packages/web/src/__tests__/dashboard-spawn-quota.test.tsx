@@ -46,7 +46,8 @@ describe("spawn usage-limit override", () => {
   let gate: Promise<void> | undefined;
   let projectPath: string;
 
-  const sharedBranchRefusal = "branch override requires worktree=true; shared workspace is on branch current";
+  const sharedBranchRefusal =
+    "branch override requires worktree=true; shared workspace is on branch current";
 
   beforeEach(() => {
     window.localStorage.clear();
@@ -172,21 +173,31 @@ describe("spawn usage-limit override", () => {
     expect(await within(dialog).findByRole("button", { name: "Spawn anyway" })).toBeEnabled();
 
     fireEvent.click(workspaceRadio("Worktree"));
-    fireEvent.change(within(dialog).getByLabelText("branch name"), { target: { value: "occupied" } });
-    await waitFor(() => expect(within(dialog).getByRole("alert")).toHaveTextContent(/checked out/i));
+    fireEvent.change(within(dialog).getByLabelText("branch name"), {
+      target: { value: "occupied" },
+    });
+    await waitFor(() =>
+      expect(within(dialog).getByRole("alert")).toHaveTextContent(/checked out/i),
+    );
     expect(submit).toBeDisabled();
     expect(within(dialog).queryByRole("button", { name: "Spawn anyway" })).toBeNull();
     fireEvent.click(submit);
     fireEvent.keyDown(within(dialog).getByLabelText("Prompt..."), { key: "Enter", metaKey: true });
     expect(spawnBodies).toHaveLength(1);
 
-    fireEvent.change(within(dialog).getByLabelText("branch name"), { target: { value: "current" } });
+    fireEvent.change(within(dialog).getByLabelText("branch name"), {
+      target: { value: "current" },
+    });
     await waitFor(() => expect(submit).toBeDisabled());
     fireEvent.click(workspaceRadio("Shared"));
     expect(submit).toBeEnabled();
     fireEvent.click(within(dialog).getByRole("button", { name: "Spawn anyway" }));
     await waitFor(() => expect(spawnBodies).toHaveLength(2));
-    expect(spawnBodies[1]).toMatchObject({ forceQuota: true, branch: "current", overrides: { worktree: false } });
+    expect(spawnBodies[1]).toMatchObject({
+      forceQuota: true,
+      branch: "current",
+      overrides: { worktree: false },
+    });
   });
 
   it("lets the daemon verify Shared branches when Git reports a different checkout path", async () => {

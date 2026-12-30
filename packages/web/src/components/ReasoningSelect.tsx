@@ -34,7 +34,11 @@ export function ReasoningSelect({
   const group = useId();
   if (loading)
     return (
-      <div className={variant === "select" ? `w-full sm:w-auto ${INPUT_CLASS}` : "flex min-h-7 items-center"}>
+      <div
+        className={
+          variant === "select" ? `w-full sm:w-auto ${INPUT_CLASS}` : "flex min-h-7 items-center"
+        }
+      >
         <Skeleton className="h-3 w-16" label="Resolving reasoning" />
       </div>
     );
@@ -57,14 +61,26 @@ export function ReasoningSelect({
     if (disabled) {
       return (
         <span className="flex min-h-7 items-center text-meta text-[var(--color-text-secondary)]">
-          {needsModel ? "Pick a model first" : unavailable ? (error ?? "Reasoning capabilities unavailable") : "No reasoning levels"}
+          {needsModel
+            ? "Pick a model first"
+            : unavailable
+              ? (error ?? "Reasoning capabilities unavailable")
+              : "No reasoning levels"}
         </span>
       );
     }
     return (
-      <fieldset aria-label={label} className="m-0 flex flex-wrap border border-[var(--color-border-strong)]" disabled={submitting} role="radiogroup">
+      <fieldset
+        aria-label={label}
+        className="m-0 flex flex-wrap border border-[var(--color-border-strong)]"
+        disabled={submitting}
+        role="radiogroup"
+      >
         {["default", ...(levels ?? [])].map((level) => (
-          <label className="relative flex-1 border-l border-[var(--color-border-strong)] first:border-l-0" key={level}>
+          <label
+            className="relative flex-1 border-l border-[var(--color-border-strong)] first:border-l-0"
+            key={level}
+          >
             <input
               checked={value === level}
               className="peer sr-only"
@@ -77,7 +93,13 @@ export function ReasoningSelect({
               className="flex min-h-11 items-center justify-center px-2 text-label font-bold uppercase text-[var(--color-text-secondary)] transition hover:bg-[var(--color-hover-overlay)] peer-checked:bg-[var(--color-accent)] peer-checked:text-[var(--color-text-inverse)] peer-focus-visible:outline-1 peer-focus-visible:outline-[var(--color-accent)] peer-disabled:opacity-50 sm:min-h-6.5 sm:pointer-coarse:min-h-10"
               title={level === "default" ? title : undefined}
             >
-              {level === "default" ? "Default" : level === "medium" ? "Med" : level === "xhigh" ? "XHigh" : level}
+              {level === "default"
+                ? "Default"
+                : level === "medium"
+                  ? "Med"
+                  : level === "xhigh"
+                    ? "XHigh"
+                    : level}
             </span>
           </label>
         ))}

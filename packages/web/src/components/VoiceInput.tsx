@@ -277,7 +277,8 @@ export function SpawnVoiceControls({
   const field = size === "field";
   const label = voice.recording ? "Stop recording, keep the text" : "Start voice recording";
   const waiting = voice.voiceBusy === "starting" || voice.voiceBusy === "transcribing";
-  const waitingLabel = voice.voiceBusy === "starting" ? "Starting microphone" : "Finishing the last words";
+  const waitingLabel =
+    voice.voiceBusy === "starting" ? "Starting microphone" : "Finishing the last words";
   const slotSize = field ? "size-6" : "size-7 min-sm:touch:size-10 max-sm:size-11";
   const iconSize = field ? "[&>svg]:size-3.5" : "";
   const recordingSurface = `before:pointer-events-none before:absolute before:inset-0 before:border before:border-[var(--color-input-border)] before:bg-[var(--color-bg-base)] [&>svg]:relative ${field ? "" : "max-sm:before:inset-1"}`;
@@ -291,10 +292,18 @@ export function SpawnVoiceControls({
         className={`${ICON_BUTTON_CLASS} ${slotSize} ${iconSize} relative border-0 ${voice.recording ? `${recordingSurface} text-[var(--color-status-error)] hover:text-[var(--color-status-error)]` : "text-[var(--color-text-secondary)]"}`}
         disabled={disabled || waiting || voice.voiceBlocked || voice.hasRetainedTake}
         onClick={voice.toggleRecording}
-        title={waiting ? waitingLabel : showShortcutHints ? `${label} (${VOICE_TOGGLE_HINT})` : label}
+        title={
+          waiting ? waitingLabel : showShortcutHints ? `${label} (${VOICE_TOGGLE_HINT})` : label
+        }
         type="button"
       >
-        {waiting ? <Spinner className="size-3.5" /> : voice.recording ? <StopSquareIcon /> : <MicIcon />}
+        {waiting ? (
+          <Spinner className="size-3.5" />
+        ) : voice.recording ? (
+          <StopSquareIcon />
+        ) : (
+          <MicIcon />
+        )}
       </button>
       {voice.recording ? (
         <button

@@ -332,9 +332,9 @@ describe("SessionDetail reasoning validity", () => {
           target: { value: "Verify reasoning" },
         });
       await waitFor(() =>
-        expect(screen.getByRole("button", { name: desk ? "Desk spawn agent" : "Handoff model" })).toHaveTextContent(
-          "Selected",
-        ),
+        expect(
+          screen.getByRole("button", { name: desk ? "Desk spawn agent" : "Handoff model" }),
+        ).toHaveTextContent("Selected"),
       );
       await waitFor(() => expect(submit).toBeEnabled());
       if (desk) {
@@ -2169,7 +2169,9 @@ describe("SessionDetail voice input", () => {
             ...sessionFixture(),
             status: "completed",
             runtimeAlive: false,
-            slots: { links: [{ label: "github-pr", url: "https://github.com/example/repo/pull/42" }] },
+            slots: {
+              links: [{ label: "github-pr", url: "https://github.com/example/repo/pull/42" }],
+            },
             startupAttachmentIds: ["1715000000000-source.png"],
             artifacts: [
               {
@@ -2303,8 +2305,7 @@ describe("SessionDetail voice input", () => {
         return Response.json({ models: [{ id: "sonnet", label: "Sonnet" }] });
       if (url.startsWith("/api/projects/api/spawn-defaults"))
         return Response.json({ model: null, worktree: true });
-      if (url === "/api/runtime/voice")
-        return Response.json({ available: false, modelPath: "" });
+      if (url === "/api/runtime/voice") return Response.json({ available: false, modelPath: "" });
       if (url === "/api/sessions/api-a1/respawn" && init?.method === "POST") {
         const body = JSON.parse(String(init.body)) as { forceQuota?: boolean };
         if (body.forceQuota) throw new Error("Respawn connection lost");
@@ -2333,111 +2334,138 @@ describe("SessionDetail voice input", () => {
     expect(submit).toBeEnabled();
   });
 
-  it.each(["button", "shortcut"])("finalizes a recording-only Respawn from the %s", async (trigger) => {
-    let resolveTranscript!: (response: Response) => void;
-    const transcript = new Promise<Response>((resolve) => { resolveTranscript = resolve; });
-    const respawnBodies: unknown[] = [];
-    const fetchMock = vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
-      const url = typeof input === "string" ? input : input.url;
-      if (url === "/api/sessions/api-a1") {
-        return Response.json(sessionFixture({ prompt: "", status: "completed", runtimeAlive: false }));
-      }
-      if (url === "/api/runtime/voice") {
-        return Response.json({ available: true, modelPath: "/models/ggml-base.en.bin" });
-      }
-      if (url === "/api/runtime/voice/transcribe") return transcript;
-      if (url.startsWith("/api/models"))
-        return Response.json({ models: [{ id: "sonnet", label: "Sonnet" }] });
-      if (url.startsWith("/api/projects/api/spawn-defaults"))
-        return Response.json({ model: null, worktree: true });
-      if (url === "/api/sessions/api-a1/respawn" && init?.method === "POST") {
-        respawnBodies.push(JSON.parse(String(init.body)));
-        return Response.json(sessionFixture({ id: "api-b2" }));
-      }
-      throw new Error(`Unexpected fetch: ${url}`);
-    });
+  it.each(["button", "shortcut"])(
+    "finalizes a recording-only Respawn from the %s",
+    async (trigger) => {
+      let resolveTranscript!: (response: Response) => void;
+      const transcript = new Promise<Response>((resolve) => {
+        resolveTranscript = resolve;
+      });
+      const respawnBodies: unknown[] = [];
+      const fetchMock = vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "/api/sessions/api-a1") {
+          return Response.json(
+            sessionFixture({ prompt: "", status: "completed", runtimeAlive: false }),
+          );
+        }
+        if (url === "/api/runtime/voice") {
+          return Response.json({ available: true, modelPath: "/models/ggml-base.en.bin" });
+        }
+        if (url === "/api/runtime/voice/transcribe") return transcript;
+        if (url.startsWith("/api/models"))
+          return Response.json({ models: [{ id: "sonnet", label: "Sonnet" }] });
+        if (url.startsWith("/api/projects/api/spawn-defaults"))
+          return Response.json({ model: null, worktree: true });
+        if (url === "/api/sessions/api-a1/respawn" && init?.method === "POST") {
+          respawnBodies.push(JSON.parse(String(init.body)));
+          return Response.json(sessionFixture({ id: "api-b2" }));
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      });
 
-    render(<SessionDetail sessionId="api-a1" />);
-    await clickSessionAction("Edit & Respawn");
-    const dialog = within(screen.getByRole("dialog", { name: "Respawn" }));
-    const prompt = dialog.getByRole("textbox");
-    expect(dialog.getByRole("button", { name: "Respawn" })).toBeDisabled();
-    fireEvent.click(await dialog.findByRole("button", { name: "Start voice recording" }));
-    await waitFor(() => expect(dialog.getByRole("button", { name: "Respawn" })).toBeEnabled());
-    if (trigger === "shortcut") fireEvent.keyDown(prompt, { key: "Enter", metaKey: true });
-    else fireEvent.click(dialog.getByRole("button", { name: "Respawn" }));
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
-      "/api/runtime/voice/transcribe",
-      expect.objectContaining({ method: "POST" }),
-    ));
-    expect(respawnBodies).toEqual([]);
+      render(<SessionDetail sessionId="api-a1" />);
+      await clickSessionAction("Edit & Respawn");
+      const dialog = within(screen.getByRole("dialog", { name: "Respawn" }));
+      const prompt = dialog.getByRole("textbox");
+      expect(dialog.getByRole("button", { name: "Respawn" })).toBeDisabled();
+      fireEvent.click(await dialog.findByRole("button", { name: "Start voice recording" }));
+      await waitFor(() => expect(dialog.getByRole("button", { name: "Respawn" })).toBeEnabled());
+      if (trigger === "shortcut") fireEvent.keyDown(prompt, { key: "Enter", metaKey: true });
+      else fireEvent.click(dialog.getByRole("button", { name: "Respawn" }));
+      await waitFor(() =>
+        expect(fetchMock).toHaveBeenCalledWith(
+          "/api/runtime/voice/transcribe",
+          expect.objectContaining({ method: "POST" }),
+        ),
+      );
+      expect(respawnBodies).toEqual([]);
 
-    await act(async () => resolveTranscript(Response.json({ text: "Final spoken task" })));
-    await waitFor(() => expect(pushMock).toHaveBeenCalledWith("/sessions/api-b2"));
-    expect(respawnBodies).toEqual([expect.objectContaining({ prompt: "Final spoken task" })]);
-  });
+      await act(async () => resolveTranscript(Response.json({ text: "Final spoken task" })));
+      await waitFor(() => expect(pushMock).toHaveBeenCalledWith("/sessions/api-b2"));
+      expect(respawnBodies).toEqual([expect.objectContaining({ prompt: "Final spoken task" })]);
+    },
+  );
 
-  it.each(["cleanup", "quota"] as const)("requires both Respawn confirmations when %s comes first", async (firstRefusal) => {
-    const respawnCalls: Array<Record<string, unknown>> = [];
-    const refusals = {
-      cleanup: { error: "Kill confirmation required: worktree has uncommitted changes" },
-      quota: { code: "account_cooldown", error: "Fixture cooldown", cooldownUntil: null },
-    };
-    const secondRefusal = firstRefusal === "cleanup" ? "quota" : "cleanup";
-    vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
-      const url = typeof input === "string" ? input : input.url;
-      if (url === "/api/sessions/api-a1") {
-        return new Response(
-          JSON.stringify({ ...sessionFixture(), status: "completed", runtimeAlive: false }),
-          { status: 200 },
-        );
-      }
-      if (url === "/api/runtime/voice") {
-        return new Response(JSON.stringify({ available: false, modelPath: "" }), { status: 200 });
-      }
-      if (url.startsWith("/api/models"))
-        return new Response(JSON.stringify({ models: [{ id: "sonnet", label: "Sonnet" }] }));
-      if (url.startsWith("/api/projects/api/spawn-defaults"))
-        return new Response(JSON.stringify({ model: null, worktree: true }));
-      if (url === "/api/sessions/api-a1/respawn" && init?.method === "POST") {
-        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
-        respawnCalls.push(body);
-        if (respawnCalls.length === 1) return Response.json(refusals[firstRefusal], { status: 409 });
-        if (respawnCalls.length === 2) return Response.json(refusals[secondRefusal], { status: 409 });
-        return new Response(JSON.stringify({ ...sessionFixture(), id: "api-b2" }), {
-          status: 200,
-        });
-      }
-      throw new Error(`Unexpected fetch: ${url}`);
-    });
+  it.each(["cleanup", "quota"] as const)(
+    "requires both Respawn confirmations when %s comes first",
+    async (firstRefusal) => {
+      const respawnCalls: Array<Record<string, unknown>> = [];
+      const refusals = {
+        cleanup: { error: "Kill confirmation required: worktree has uncommitted changes" },
+        quota: { code: "account_cooldown", error: "Fixture cooldown", cooldownUntil: null },
+      };
+      const secondRefusal = firstRefusal === "cleanup" ? "quota" : "cleanup";
+      vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "/api/sessions/api-a1") {
+          return new Response(
+            JSON.stringify({ ...sessionFixture(), status: "completed", runtimeAlive: false }),
+            { status: 200 },
+          );
+        }
+        if (url === "/api/runtime/voice") {
+          return new Response(JSON.stringify({ available: false, modelPath: "" }), { status: 200 });
+        }
+        if (url.startsWith("/api/models"))
+          return new Response(JSON.stringify({ models: [{ id: "sonnet", label: "Sonnet" }] }));
+        if (url.startsWith("/api/projects/api/spawn-defaults"))
+          return new Response(JSON.stringify({ model: null, worktree: true }));
+        if (url === "/api/sessions/api-a1/respawn" && init?.method === "POST") {
+          const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+          respawnCalls.push(body);
+          if (respawnCalls.length === 1)
+            return Response.json(refusals[firstRefusal], { status: 409 });
+          if (respawnCalls.length === 2)
+            return Response.json(refusals[secondRefusal], { status: 409 });
+          return new Response(JSON.stringify({ ...sessionFixture(), id: "api-b2" }), {
+            status: 200,
+          });
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      });
 
-    render(<SessionDetail sessionId="api-a1" />);
+      render(<SessionDetail sessionId="api-a1" />);
 
-    await clickSessionAction("Edit & Respawn");
-    const dialog = screen.getByRole("dialog", { name: "Respawn" });
-    await waitFor(() => expect(screen.getByRole("button", { name: "Respawn" })).not.toBeDisabled());
-    fireEvent.click(screen.getByRole("button", { name: "Respawn" }));
+      await clickSessionAction("Edit & Respawn");
+      const dialog = screen.getByRole("dialog", { name: "Respawn" });
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "Respawn" })).not.toBeDisabled(),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Respawn" }));
 
-    const confirmRefusal = async (refusal: string, expectedCalls: number) => {
-      const message = refusal === "cleanup" ? "Uncommitted or unpushed changes" : "Fixture cooldown";
-      await within(dialog).findByText(message);
-      expect(respawnCalls).toHaveLength(expectedCalls);
-      const confirm = within(dialog).getByRole("button", { name: "Respawn anyway" });
-      fireEvent.click(confirm);
-      fireEvent.click(confirm);
-    };
-    await confirmRefusal(firstRefusal, 1);
-    await confirmRefusal(secondRefusal, 2);
-    await waitFor(() => {
-      expect(pushMock).toHaveBeenCalledWith("/sessions/api-b2");
-    });
+      const confirmRefusal = async (refusal: string, expectedCalls: number) => {
+        const message =
+          refusal === "cleanup" ? "Uncommitted or unpushed changes" : "Fixture cooldown";
+        await within(dialog).findByText(message);
+        expect(respawnCalls).toHaveLength(expectedCalls);
+        const confirm = within(dialog).getByRole("button", { name: "Respawn anyway" });
+        fireEvent.click(confirm);
+        fireEvent.click(confirm);
+      };
+      await confirmRefusal(firstRefusal, 1);
+      await confirmRefusal(secondRefusal, 2);
+      await waitFor(() => {
+        expect(pushMock).toHaveBeenCalledWith("/sessions/api-b2");
+      });
 
-    expect(respawnCalls.map(({ forceKillSource, forceQuota }) => [forceKillSource, forceQuota])).toEqual(
-      firstRefusal === "cleanup"
-        ? [[undefined, undefined], [true, undefined], [true, true]]
-        : [[undefined, undefined], [undefined, true], [true, true]],
-    );
-  });
+      expect(
+        respawnCalls.map(({ forceKillSource, forceQuota }) => [forceKillSource, forceQuota]),
+      ).toEqual(
+        firstRefusal === "cleanup"
+          ? [
+              [undefined, undefined],
+              [true, undefined],
+              [true, true],
+            ]
+          : [
+              [undefined, undefined],
+              [undefined, true],
+              [true, true],
+            ],
+      );
+    },
+  );
 
   it("defaults the respawn agent select to the session agent", async () => {
     vi.spyOn(global, "fetch").mockImplementation(async (input) => {
@@ -2848,14 +2876,16 @@ describe("SessionDetail voice input", () => {
       }
       if (url.includes("/slash-commands")) {
         return Response.json({
-          commands: [{
-            id: "cmd-review",
-            label: "/review",
-            insertText: "/review",
-            detail: "Review the current diff",
-            source: "project",
-            kind: "command",
-          }],
+          commands: [
+            {
+              id: "cmd-review",
+              label: "/review",
+              insertText: "/review",
+              detail: "Review the current diff",
+              source: "project",
+              kind: "command",
+            },
+          ],
           skills: [],
           agents: [],
         });

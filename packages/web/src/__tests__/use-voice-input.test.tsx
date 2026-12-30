@@ -322,6 +322,10 @@ function installRealtimeSession(): {
   };
 }
 
+function RTCPeerConnectionStub() {
+  /* realtime client is mocked; only the typeof guard matters */
+}
+
 describe("useVoiceInput", () => {
   beforeEach(() => {
     stubMediaEnvironment();
@@ -337,7 +341,7 @@ describe("useVoiceInput", () => {
 
     it("retains the take when realtime token issuance stalls and retries it only once", async () => {
       const requests = buildRealtimeFetch();
-      vi.stubGlobal("RTCPeerConnection", class {});
+      vi.stubGlobal("RTCPeerConnection", RTCPeerConnectionStub);
       const tracks = [{ stop: vi.fn() }, { stop: vi.fn() }];
       vi.mocked(navigator.mediaDevices.getUserMedia).mockResolvedValueOnce({
         getTracks: () => tracks,
@@ -345,14 +349,18 @@ describe("useVoiceInput", () => {
       const defaultResponse = requests.getMockImplementation()!;
       let tokenRequest!: RequestInit;
       let resolveToken!: (response: Response) => void;
-      const pendingToken = new Promise<Response>((resolve) => { resolveToken = resolve; });
+      const pendingToken = new Promise<Response>((resolve) => {
+        resolveToken = resolve;
+      });
       requests.mockImplementation((input, init) => {
         if (input !== "/api/runtime/voice/realtime-token") return defaultResponse(input, init);
         tokenRequest = init!;
         return pendingToken;
       });
       const onTranscribed = vi.fn();
-      const { result } = renderHook(() => useVoiceInput({ contextKey: "spawn", inline: true, onTranscribed }));
+      const { result } = renderHook(() =>
+        useVoiceInput({ contextKey: "spawn", inline: true, onTranscribed }),
+      );
       await waitFor(() => expect(result.current.canUseVoice).toBe(true));
 
       vi.useFakeTimers();
@@ -376,15 +384,21 @@ describe("useVoiceInput", () => {
       expect(onTranscribed).not.toHaveBeenCalled();
 
       const createObjectURL = vi.fn<(audio: Blob) => string>(() => "blob:retained-take");
-      vi.stubGlobal("URL", class extends URL {
-        static createObjectURL = createObjectURL;
-        static revokeObjectURL = vi.fn();
-      });
+      vi.stubGlobal(
+        "URL",
+        class extends URL {
+          static createObjectURL = createObjectURL;
+          static revokeObjectURL = vi.fn();
+        },
+      );
       const play = vi.fn(async () => {});
-      vi.stubGlobal("Audio", class extends EventTarget {
-        play = play;
-        pause = vi.fn();
-      });
+      vi.stubGlobal(
+        "Audio",
+        class extends EventTarget {
+          play = play;
+          pause = vi.fn();
+        },
+      );
       act(() => result.current.playRetainedTake());
       const playedAudio = createObjectURL.mock.calls[0]?.[0];
       expect(playedAudio?.size).toBeGreaterThan(0);
@@ -410,15 +424,22 @@ describe("useVoiceInput", () => {
 
     it("releases the microphone during stalled realtime setup and closes a late peer", async () => {
       buildRealtimeFetch();
-      vi.stubGlobal("RTCPeerConnection", class {});
+      vi.stubGlobal("RTCPeerConnection", RTCPeerConnectionStub);
       const track = { stop: vi.fn() };
       vi.mocked(navigator.mediaDevices.getUserMedia).mockResolvedValueOnce({
         getTracks: () => [track],
       } as unknown as MediaStream);
       let resolvePeer!: (peer: Awaited<ReturnType<typeof startRealtimeTranscription>>) => void;
-      mockStartRealtime.mockImplementation(() => new Promise((resolve) => { resolvePeer = resolve; }));
+      mockStartRealtime.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            resolvePeer = resolve;
+          }),
+      );
       const onTranscribed = vi.fn();
-      const { result } = renderHook(() => useVoiceInput({ contextKey: "spawn", inline: true, onTranscribed }));
+      const { result } = renderHook(() =>
+        useVoiceInput({ contextKey: "spawn", inline: true, onTranscribed }),
+      );
       await waitFor(() => expect(result.current.canUseVoice).toBe(true));
 
       vi.useFakeTimers();
@@ -449,13 +470,16 @@ describe("useVoiceInput", () => {
 
     it("allows a fresh recording when startup times out with no audio", async () => {
       buildRealtimeFetch();
-      vi.stubGlobal("RTCPeerConnection", class {});
-      vi.stubGlobal("MediaRecorder", class extends MockMediaRecorder {
-        override stop() {
-          this.state = "inactive";
-          this.emit("stop");
-        }
-      });
+      vi.stubGlobal("RTCPeerConnection", RTCPeerConnectionStub);
+      vi.stubGlobal(
+        "MediaRecorder",
+        class extends MockMediaRecorder {
+          override stop() {
+            this.state = "inactive";
+            this.emit("stop");
+          }
+        },
+      );
       mockStartRealtime.mockResolvedValueOnce({
         stop: vi.fn(async () => {}),
         ready: new Promise(() => {}),
@@ -478,23 +502,28 @@ describe("useVoiceInput", () => {
 
     it("does not retain audio if the user cancels while the timed-out recording is flushing", async () => {
       buildRealtimeFetch();
-      vi.stubGlobal("RTCPeerConnection", class {});
+      vi.stubGlobal("RTCPeerConnection", RTCPeerConnectionStub);
       let flushAudio!: () => void;
-      vi.stubGlobal("MediaRecorder", class extends MockMediaRecorder {
-        override stop() {
-          this.state = "inactive";
-          flushAudio = () => {
-            this.emit("dataavailable", new Blob(["late audio"]));
-            this.emit("stop");
-          };
-        }
-      });
+      vi.stubGlobal(
+        "MediaRecorder",
+        class extends MockMediaRecorder {
+          override stop() {
+            this.state = "inactive";
+            flushAudio = () => {
+              this.emit("dataavailable", new Blob(["late audio"]));
+              this.emit("stop");
+            };
+          }
+        },
+      );
       mockStartRealtime.mockResolvedValueOnce({
         stop: vi.fn(async () => {}),
         ready: new Promise(() => {}),
       });
       const onTranscribed = vi.fn();
-      const { result } = renderHook(() => useVoiceInput({ contextKey: "spawn", inline: true, onTranscribed }));
+      const { result } = renderHook(() =>
+        useVoiceInput({ contextKey: "spawn", inline: true, onTranscribed }),
+      );
       await waitFor(() => expect(result.current.canUseVoice).toBe(true));
 
       vi.useFakeTimers();
@@ -518,11 +547,15 @@ describe("useVoiceInput", () => {
       const defaultResponse = fetchRecording.getMockImplementation()!;
       fetchRecording.mockImplementation((input, init) =>
         input === "/api/runtime/voice/transcribe"
-          ? new Promise((resolve) => { resolveTranscription = resolve; })
+          ? new Promise((resolve) => {
+              resolveTranscription = resolve;
+            })
           : defaultResponse(input, init),
       );
       const onTranscribed = vi.fn();
-      const { result } = renderHook(() => useVoiceInput({ contextKey: "spawn", inline: true, onTranscribed }));
+      const { result } = renderHook(() =>
+        useVoiceInput({ contextKey: "spawn", inline: true, onTranscribed }),
+      );
       await waitFor(() => expect(result.current.canUseVoice).toBe(true));
       await startVoice(result.current.toggleRecording);
       let submit: Promise<boolean> | undefined;
@@ -537,13 +570,17 @@ describe("useVoiceInput", () => {
         await expect(submit).resolves.toBe(true);
       });
       expect(onTranscribed).toHaveBeenCalledExactlyOnceWith("full prompt");
-      expect(fetchRecording.mock.calls.filter(([url]) => url === "/api/runtime/voice/transcribe")).toHaveLength(1);
+      expect(
+        fetchRecording.mock.calls.filter(([url]) => url === "/api/runtime/voice/transcribe"),
+      ).toHaveLength(1);
     });
 
     it("retains a failed ordinary take and retries without submitting", async () => {
       buildFetch([{ error: "Transcription unavailable" }, { text: "retried dictation" }]);
       const onTranscribed = vi.fn();
-      const { result } = renderHook(() => useVoiceInput({ contextKey: "spawn", inline: true, onTranscribed }));
+      const { result } = renderHook(() =>
+        useVoiceInput({ contextKey: "spawn", inline: true, onTranscribed }),
+      );
       await waitFor(() => expect(result.current.canUseVoice).toBe(true));
       await startVoice(result.current.toggleRecording);
       await act(async () => {
@@ -563,10 +600,12 @@ describe("useVoiceInput", () => {
 
     it("discards the current realtime take and ignores its late final", async () => {
       buildRealtimeFetch();
-      vi.stubGlobal("RTCPeerConnection", class {});
+      vi.stubGlobal("RTCPeerConnection", RTCPeerConnectionStub);
       const session = installRealtimeSession();
       const onTranscribed = vi.fn();
-      const { result } = renderHook(() => useVoiceInput({ contextKey: "spawn-option:free-text", inline: true, onTranscribed }));
+      const { result } = renderHook(() =>
+        useVoiceInput({ contextKey: "spawn-option:free-text", inline: true, onTranscribed }),
+      );
       await waitFor(() => expect(result.current.canUseVoice).toBe(true));
       await startVoice(result.current.toggleRecording);
       act(() => session.handlers().onFinal("preview only"));
@@ -585,12 +624,19 @@ describe("useVoiceInput", () => {
 
     it("inserts the full realtime transcript only after the delayed final", async () => {
       buildRealtimeFetch();
-      vi.stubGlobal("RTCPeerConnection", class {});
+      vi.stubGlobal("RTCPeerConnection", RTCPeerConnectionStub);
       const session = installRealtimeSession();
       let finish!: () => void;
-      session.finish.mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
+      session.finish.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      );
       const onTranscribed = vi.fn();
-      const { result } = renderHook(() => useVoiceInput({ contextKey: "respawn:one", inline: true, onTranscribed }));
+      const { result } = renderHook(() =>
+        useVoiceInput({ contextKey: "respawn:one", inline: true, onTranscribed }),
+      );
       await waitFor(() => expect(result.current.canUseVoice).toBe(true));
       await startVoice(result.current.toggleRecording);
       act(() => {
@@ -611,18 +657,22 @@ describe("useVoiceInput", () => {
         finish();
         await expect(submit).resolves.toBe(true);
       });
-      expect(onTranscribed).toHaveBeenCalledExactlyOnceWith("Profile first paint then open a draft PR");
+      expect(onTranscribed).toHaveBeenCalledExactlyOnceWith(
+        "Profile first paint then open a draft PR",
+      );
       expect(session.stop).toHaveBeenCalledOnce();
       expect(result.current.liveText).toBe("");
     });
 
     it("replays a failed realtime take through a fresh realtime session", async () => {
       const requests = buildRealtimeFetch();
-      vi.stubGlobal("RTCPeerConnection", class {});
+      vi.stubGlobal("RTCPeerConnection", RTCPeerConnectionStub);
       const first = installRealtimeSession();
       first.finish.mockRejectedValue(new Error("Final transcript timed out"));
       const onTranscribed = vi.fn();
-      const { result } = renderHook(() => useVoiceInput({ contextKey: "spawn", inline: true, onTranscribed }));
+      const { result } = renderHook(() =>
+        useVoiceInput({ contextKey: "spawn", inline: true, onTranscribed }),
+      );
       await waitFor(() => expect(result.current.canUseVoice).toBe(true));
       await startVoice(result.current.toggleRecording);
       await act(async () => {
@@ -641,8 +691,12 @@ describe("useVoiceInput", () => {
       vi.mocked(createRealtimeReplay).mockReturnValueOnce(replay);
       await act(async () => result.current.retryRetainedTake());
 
-      expect(requests.mock.calls.filter(([url]) => url === "/api/runtime/voice/realtime-token")).toHaveLength(2);
-      expect(requests.mock.calls.some(([url]) => url === "/api/runtime/voice/transcribe")).toBe(false);
+      expect(
+        requests.mock.calls.filter(([url]) => url === "/api/runtime/voice/realtime-token"),
+      ).toHaveLength(2);
+      expect(requests.mock.calls.some(([url]) => url === "/api/runtime/voice/transcribe")).toBe(
+        false,
+      );
       expect(retry.finish).toHaveBeenCalledOnce();
       expect(replay.play).toHaveBeenCalledOnce();
       expect(replay.close).toHaveBeenCalledOnce();
@@ -652,18 +706,26 @@ describe("useVoiceInput", () => {
 
     it("rejects a late transcript after switching to another Spawn context", async () => {
       buildRealtimeFetch();
-      vi.stubGlobal("RTCPeerConnection", class {});
+      vi.stubGlobal("RTCPeerConnection", RTCPeerConnectionStub);
       const session = installRealtimeSession();
       let finish!: () => void;
-      session.finish.mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
+      session.finish.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      );
       const onTranscribed = vi.fn();
-      const { result, rerender } = renderHook(({ id }) =>
-        useVoiceInput({ contextKey: `desk-spawn:${id}`, inline: true, onTranscribed }),
-      { initialProps: { id: "one" } });
+      const { result, rerender } = renderHook(
+        ({ id }) => useVoiceInput({ contextKey: `desk-spawn:${id}`, inline: true, onTranscribed }),
+        { initialProps: { id: "one" } },
+      );
       await waitFor(() => expect(result.current.canUseVoice).toBe(true));
       await startVoice(result.current.toggleRecording);
       let submit: Promise<boolean> | undefined;
-      await act(async () => { submit = result.current.finishRecording?.(); });
+      await act(async () => {
+        submit = result.current.finishRecording?.();
+      });
 
       rerender({ id: "two" });
       await act(async () => {
@@ -1178,9 +1240,7 @@ describe("useVoiceInput", () => {
 
   describe("realtime provider", () => {
     beforeEach(() => {
-      vi.stubGlobal("RTCPeerConnection", function RTCPeerConnectionStub() {
-        /* realtime client is mocked; only the typeof guard matters */
-      });
+      vi.stubGlobal("RTCPeerConnection", RTCPeerConnectionStub);
       buildRealtimeFetch();
     });
 

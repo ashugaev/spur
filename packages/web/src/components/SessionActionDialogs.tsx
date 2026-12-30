@@ -484,7 +484,10 @@ export function useSessionActionDialogs({
               : {
                   message: "Uncommitted or unpushed changes",
                   detail: "Respawn deletes the old worktree with them.",
-                  retry: { label: "Respawn anyway", overrides: { ...overrides, forceKillSource: true } },
+                  retry: {
+                    label: "Respawn anyway",
+                    overrides: { ...overrides, forceKillSource: true },
+                  },
                 },
           );
           return;
@@ -804,7 +807,10 @@ export function useSessionActionDialogs({
           clearLabel="Clear respawn prompt"
           error={
             respawnAttachmentError
-              ? { message: respawnAttachmentError, onDismiss: () => setRespawnAttachmentError(null) }
+              ? {
+                  message: respawnAttachmentError,
+                  onDismiss: () => setRespawnAttachmentError(null),
+                }
               : launchAlert(
                   respawnFailure,
                   () => setRespawnFailure(null),

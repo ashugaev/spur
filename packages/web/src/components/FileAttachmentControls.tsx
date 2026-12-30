@@ -159,8 +159,12 @@ export function FileAttachmentChips({
       key={`${file.name}-${index}`}
     >
       <FileIcon className="size-3 shrink-0" />
-      <span className="truncate" title={file.name}>{file.name}</span>
-      <span className="shrink-0 text-[var(--color-text-tertiary)]">{formatFileSize(file.size)}</span>
+      <span className="truncate" title={file.name}>
+        {file.name}
+      </span>
+      <span className="shrink-0 text-[var(--color-text-tertiary)]">
+        {formatFileSize(file.size)}
+      </span>
       <button
         aria-label={`Remove ${file.name}`}
         className={`${ICON_BUTTON_CLASS} relative size-4 border-transparent pointer-coarse:after:absolute pointer-coarse:after:-inset-1 sm:pointer-coarse:size-8 max-sm:size-9 max-sm:after:absolute max-sm:after:-inset-1`}

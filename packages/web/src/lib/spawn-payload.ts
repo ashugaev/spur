@@ -94,7 +94,10 @@ export interface DeskSpawnPayload {
   steps?: string[];
 }
 
-function filteredSteps(fields: Pick<DeskSpawnPayloadFields, "planMode" | "steps">, prompt: string): string[] {
+function filteredSteps(
+  fields: Pick<DeskSpawnPayloadFields, "planMode" | "steps">,
+  prompt: string,
+): string[] {
   if (fields.planMode || !prompt) return [];
   const { steps } = fields;
   return steps.map((step) => step.value.trim()).filter((step) => step.length > 0);

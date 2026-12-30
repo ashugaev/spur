@@ -198,7 +198,10 @@ function createTranscriptDrain(channel: RTCDataChannel, opts: StartRealtimeOptio
   let disablingVad = false;
   let commitAcknowledged = false;
   let closed = false;
-  const readyTimeout = setTimeout(() => fail(new Error("Realtime connection timed out")), FINAL_TRANSCRIPT_TIMEOUT_MS);
+  const readyTimeout = setTimeout(
+    () => fail(new Error("Realtime connection timed out")),
+    FINAL_TRANSCRIPT_TIMEOUT_MS,
+  );
   const commitEventId = "spur-finish-dictation";
 
   const clearTimers = () => {
@@ -254,14 +257,24 @@ function createTranscriptDrain(channel: RTCDataChannel, opts: StartRealtimeOptio
     receive(event: { type: unknown }) {
       if (closed) return;
       const { type } = event;
-      const { item_id: itemId, delta, transcript, error, session } = event as {
+      const {
+        item_id: itemId,
+        delta,
+        transcript,
+        error,
+        session,
+      } = event as {
         item_id?: unknown;
         delta?: unknown;
         transcript?: unknown;
         error?: { code?: string; event_id?: string };
         session?: { audio?: { input?: { turn_detection?: unknown } } };
       };
-      if (type === "session.updated" && disablingVad && session?.audio?.input?.turn_detection === null) {
+      if (
+        type === "session.updated" &&
+        disablingVad &&
+        session?.audio?.input?.turn_detection === null
+      ) {
         disablingVad = false;
         commitSent = true;
         send({ type: "input_audio_buffer.commit", event_id: commitEventId });
@@ -306,18 +319,21 @@ function createTranscriptDrain(channel: RTCDataChannel, opts: StartRealtimeOptio
         () => fail(new Error("Realtime transcription timed out. Retry this recording.")),
         FINAL_TRANSCRIPT_TIMEOUT_MS,
       );
-      void ready.then(() => {
-        if (closed) return;
-        // WebRTC carries audio and control events on separate streams. Let buffered
-        // audio reach the server before committing the last utterance.
-        drainTimer = setTimeout(() => {
-          disablingVad = true;
-          send({
-            type: "session.update",
-            session: { type: "transcription", audio: { input: { turn_detection: null } } },
-          });
-        }, AUDIO_DRAIN_MS);
-      }, () => undefined);
+      void ready.then(
+        () => {
+          if (closed) return;
+          // WebRTC carries audio and control events on separate streams. Let buffered
+          // audio reach the server before committing the last utterance.
+          drainTimer = setTimeout(() => {
+            disablingVad = true;
+            send({
+              type: "session.update",
+              session: { type: "transcription", audio: { input: { turn_detection: null } } },
+            });
+          }, AUDIO_DRAIN_MS);
+        },
+        () => undefined,
+      );
       return finishPromise;
     },
   };

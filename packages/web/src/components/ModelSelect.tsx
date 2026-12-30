@@ -69,15 +69,19 @@ function favoriteKey(agent: AgentName, id: string): string {
   return `${agent}:${id}`;
 }
 
-export function useModelSelect({
-  agent,
-  value,
-  onChange,
-  spawnDefaults,
-  carry,
-  onResolvedChange,
-  onCatalogChange,
-}: ModelSelectProps, query: string, lastUsedModel?: string) {
+export function useModelSelect(
+  {
+    agent,
+    value,
+    onChange,
+    spawnDefaults,
+    carry,
+    onResolvedChange,
+    onCatalogChange,
+  }: ModelSelectProps,
+  query: string,
+  lastUsedModel?: string,
+) {
   const [catalogResult, setCatalogResult] = useState<ModelCatalogResult | null>(null);
   const catalogCallback = useRef(onCatalogChange);
   catalogCallback.current = onCatalogChange;

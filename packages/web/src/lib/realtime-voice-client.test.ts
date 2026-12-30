@@ -215,8 +215,13 @@ describe("startRealtimeTranscription", () => {
     vi.useFakeTimers();
     const onFinal = vi.fn();
     const session = await startRealtimeTranscription({
-      token: "ek_token", model: "gpt-realtime-whisper", language: "en", drainOnStop: true,
-      onPartial: vi.fn(), onFinal, onError: vi.fn(),
+      token: "ek_token",
+      model: "gpt-realtime-whisper",
+      language: "en",
+      drainOnStop: true,
+      onPartial: vi.fn(),
+      onFinal,
+      onError: vi.fn(),
     });
     const { channel } = MockPeerConnection.last;
     channel.fire("open", {});
@@ -226,14 +231,18 @@ describe("startRealtimeTranscription", () => {
     await requestFinalBufferCommit(channel);
     emit(channel, { type: "input_audio_buffer.committed", item_id: "last" });
     emit(channel, {
-      type: "conversation.item.input_audio_transcription.completed", item_id: "last", transcript: "last words",
+      type: "conversation.item.input_audio_transcription.completed",
+      item_id: "last",
+      transcript: "last words",
     });
     expect(onFinal).not.toHaveBeenCalled();
     expect(settled).not.toHaveBeenCalled();
     expect(channel.closed).toBe(false);
 
     emit(channel, {
-      type: "conversation.item.input_audio_transcription.completed", item_id: "early", transcript: "first words",
+      type: "conversation.item.input_audio_transcription.completed",
+      item_id: "early",
+      transcript: "first words",
     });
     await finish;
     await session.stop();
@@ -248,8 +257,13 @@ describe("startRealtimeTranscription", () => {
     const onFinal = vi.fn();
     const onError = vi.fn();
     const session = await startRealtimeTranscription({
-      token: "ek_token", model: "gpt-realtime-whisper", language: "en", drainOnStop: true,
-      onPartial: vi.fn(), onFinal, onError,
+      token: "ek_token",
+      model: "gpt-realtime-whisper",
+      language: "en",
+      drainOnStop: true,
+      onPartial: vi.fn(),
+      onFinal,
+      onError,
     });
     const { channel } = MockPeerConnection.last;
     channel.fire("open", {});
@@ -258,7 +272,11 @@ describe("startRealtimeTranscription", () => {
     await requestFinalBufferCommit(channel);
     const { event_id } = JSON.parse(channel.sent.at(-1)!);
     emit(channel, { type: "error", error: { event_id, code: "input_audio_buffer_commit_empty" } });
-    emit(channel, { type: "conversation.item.input_audio_transcription.completed", item_id: "vad", transcript: "last" });
+    emit(channel, {
+      type: "conversation.item.input_audio_transcription.completed",
+      item_id: "vad",
+      transcript: "last",
+    });
     await finish;
 
     expect(onFinal).toHaveBeenCalledExactlyOnceWith("last");
@@ -270,8 +288,13 @@ describe("startRealtimeTranscription", () => {
     vi.useFakeTimers();
     const onError = vi.fn();
     const session = await startRealtimeTranscription({
-      token: "ek_token", model: "gpt-realtime-whisper", language: "en", drainOnStop: true,
-      onPartial: vi.fn(), onFinal: vi.fn(), onError,
+      token: "ek_token",
+      model: "gpt-realtime-whisper",
+      language: "en",
+      drainOnStop: true,
+      onPartial: vi.fn(),
+      onFinal: vi.fn(),
+      onError,
     });
     const { channel } = MockPeerConnection.last;
     channel.fire("open", {});

@@ -42,7 +42,11 @@ function createVoice(overrides?: Partial<UseVoiceInput>): UseVoiceInput {
 describe("VoiceInput", () => {
   it("uses the Spawn mic slot for Stop, with a distinct discard action and no phone shortcuts", () => {
     const voice = createVoice({ recording: true });
-    render(<ShortcutHints phone><SpawnVoiceControls voice={voice} /></ShortcutHints>);
+    render(
+      <ShortcutHints phone>
+        <SpawnVoiceControls voice={voice} />
+      </ShortcutHints>,
+    );
     const stop = screen.getByRole("button", { name: "Stop recording, keep the text" });
     expect(stop).toHaveAttribute("title", "Stop recording, keep the text");
     expect(stop).not.toHaveAttribute("aria-keyshortcuts");
@@ -55,7 +59,12 @@ describe("VoiceInput", () => {
 
   it("keeps retained take recovery separate from the Spawn mic slot", () => {
     const voice = createVoice({ hasRetainedTake: true });
-    render(<><SpawnVoiceControls voice={voice} /><SpawnVoiceRecovery voice={voice} /></>);
+    render(
+      <>
+        <SpawnVoiceControls voice={voice} />
+        <SpawnVoiceRecovery voice={voice} />
+      </>,
+    );
     expect(screen.getByRole("button", { name: "Start voice recording" })).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "Play" }));
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));

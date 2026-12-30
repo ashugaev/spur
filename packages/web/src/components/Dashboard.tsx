@@ -59,7 +59,11 @@ import {
   readLastUsedModel,
 } from "@/lib/dashboard-sessions";
 import { nextPollDelayMs } from "@/lib/poller";
-import { buildSessionPath, getTerminalQuerySessionId, withTerminalQuery } from "@/lib/project-routes";
+import {
+  buildSessionPath,
+  getTerminalQuerySessionId,
+  withTerminalQuery,
+} from "@/lib/project-routes";
 import { normalizeBranchName } from "@/lib/branch-name";
 import {
   clearSpawnDraft,
@@ -1990,22 +1994,30 @@ export function Dashboard() {
         projectActivity.set(session.projectId, activity);
       }
     }
-    return [...configuredProjectOptions].sort((left, right) =>
-      (projectActivity.get(right.id)?.recentAt ?? "").localeCompare(
-        projectActivity.get(left.id)?.recentAt ?? "",
-      ),
-    ).map((project) => {
-      const runningCount = projectActivity.get(project.id)?.running ?? 0;
-      return {
-        id: project.id,
-        label: projectOptionLabel(project),
-        ...(hasSessionList && (!projectId || projectId === project.id)
-          ? { detail: runningCount ? `${runningCount} running` : "Idle" }
-          : {}),
-      };
-    });
+    return [...configuredProjectOptions]
+      .sort((left, right) =>
+        (projectActivity.get(right.id)?.recentAt ?? "").localeCompare(
+          projectActivity.get(left.id)?.recentAt ?? "",
+        ),
+      )
+      .map((project) => {
+        const runningCount = projectActivity.get(project.id)?.running ?? 0;
+        return {
+          id: project.id,
+          label: projectOptionLabel(project),
+          ...(hasSessionList && (!projectId || projectId === project.id)
+            ? { detail: runningCount ? `${runningCount} running` : "Idle" }
+            : {}),
+        };
+      });
   }, [
-    allSessions, configuredProjectOptions, data, isPlaceholderData, projectId, searchForRead, spawnOpen,
+    allSessions,
+    configuredProjectOptions,
+    data,
+    isPlaceholderData,
+    projectId,
+    searchForRead,
+    spawnOpen,
   ]);
 
   const selectedSpawnProject = filterProjectOptions.find(
@@ -2030,17 +2042,17 @@ export function Dashboard() {
     data?.completeHistory
       ? data.sessions
       : null;
-  const spawnModelHistoryProject = spawnOpen && completeSpawnModelHistory === null
-    ? spawnTargetProjectId
-    : "";
+  const spawnModelHistoryProject =
+    spawnOpen && completeSpawnModelHistory === null ? spawnTargetProjectId : "";
   const spawnModelHistory = useQuery({
     queryKey: ["spawn-last-used-model", spawnModelHistoryProject, spawnAgent],
     enabled: Boolean(spawnModelHistoryProject),
-    queryFn: ({ signal }) => readLastUsedModel(
-      spawnModelHistoryProject,
-      spawnAgent,
-      AbortSignal.any([signal, AbortSignal.timeout(8_000)]),
-    ),
+    queryFn: ({ signal }) =>
+      readLastUsedModel(
+        spawnModelHistoryProject,
+        spawnAgent,
+        AbortSignal.any([signal, AbortSignal.timeout(8_000)]),
+      ),
     gcTime: 0,
     networkMode: "always",
     refetchOnReconnect: false,
@@ -2049,9 +2061,10 @@ export function Dashboard() {
     staleTime: 0,
   });
   const boardLastUsedSpawnModel = useMemo(
-    () => completeSpawnModelHistory
-      ? findLastUsedModel(completeSpawnModelHistory, spawnTargetProjectId, spawnAgent)
-      : undefined,
+    () =>
+      completeSpawnModelHistory
+        ? findLastUsedModel(completeSpawnModelHistory, spawnTargetProjectId, spawnAgent)
+        : undefined,
     [completeSpawnModelHistory, spawnTargetProjectId, spawnAgent],
   );
   const lastUsedSpawnModel = completeSpawnModelHistory
@@ -2099,15 +2112,23 @@ export function Dashboard() {
     spawnTakeSessionIdRef.current = takeSessionId;
     setSpawnTakeSessionId(takeSessionId);
     setSpawnTakeReceiptDismissed(false);
-    setSpawnDraftRestored(Boolean(
-      draft && (
-        draft.prompt || draft.trackerUrl || draft.branchIsExplicit ||
-        draft.planMode || draft.selfDestruct || draft.selfDestructConditions ||
-        draft.steps.length || draft.workspaceModeConfirmedFor || draft.defaultBranch ||
-        draft.sessionMode || (draft.model && !draft.automaticModelProjectId) ||
-        draft.reasoningIntent?.kind === "explicit"
-      )
-    ));
+    setSpawnDraftRestored(
+      Boolean(
+        draft &&
+        (draft.prompt ||
+          draft.trackerUrl ||
+          draft.branchIsExplicit ||
+          draft.planMode ||
+          draft.selfDestruct ||
+          draft.selfDestructConditions ||
+          draft.steps.length ||
+          draft.workspaceModeConfirmedFor ||
+          draft.defaultBranch ||
+          draft.sessionMode ||
+          (draft.model && !draft.automaticModelProjectId) ||
+          draft.reasoningIntent?.kind === "explicit"),
+      ),
+    );
     setSpawnRestoredTake(Boolean(draft && trackerUrl));
     setSpawnProjectId(nextProjectId);
     setSpawnPrompt(draft?.prompt ?? "");
@@ -2302,8 +2323,9 @@ export function Dashboard() {
   // read the same settle. projectId is empty while the owning modal is
   // closed, so no request fires until it is actually open.
   const spawnDefaults = useResolvedSpawnDefaults(spawnOpen ? spawnTargetProjectId : "", spawnAgent);
-  const [dismissedSpawnDefaultsError, setDismissedSpawnDefaultsError] =
-    useState<typeof spawnDefaults | null>(null);
+  const [dismissedSpawnDefaultsError, setDismissedSpawnDefaultsError] = useState<
+    typeof spawnDefaults | null
+  >(null);
   const spawnWorkspaceMode =
     spawnWorkspaceChoice?.projectId === spawnProjectId
       ? spawnWorkspaceChoice.mode
@@ -3918,9 +3940,10 @@ export function Dashboard() {
                     setSpawnModelExplicit(true);
                     setSpawnModel(next);
                   },
-                  spawnDefaults: spawnModelHistoryPending && !spawnDefaults.loading
-                    ? { ...spawnDefaults, loading: true }
-                    : spawnDefaults,
+                  spawnDefaults:
+                    spawnModelHistoryPending && !spawnDefaults.loading
+                      ? { ...spawnDefaults, loading: true }
+                      : spawnDefaults,
                   carry: null,
                   lastUsedModel: lastUsedSpawnModel,
                   onResolvedChange: updateSpawnModelResolution,
@@ -4012,8 +4035,8 @@ export function Dashboard() {
                     ) : null}
                     {showSharedCheckoutAdvisory ? (
                       <p className="text-[var(--color-status-attention)]">
-                        This branch is already checked out. Shared can only use the project’s current
-                        branch.
+                        This branch is already checked out. Shared can only use the project’s
+                        current branch.
                       </p>
                     ) : null}
                     {branchExists && branchExists.exists && !branchExists.checkedOutAt ? (

@@ -64,10 +64,12 @@ export function InputHistoryEntries({
           <div className="text-label uppercase tracking-label text-[var(--color-text-tertiary)]">
             {formatInputHistoryTimestamp(entry.savedAt)}
           </div>
-          <div className={cn(
-            "break-words text-[var(--color-text-primary)]",
-            compact ? "mt-0.5 line-clamp-2" : "mt-1 whitespace-pre-wrap",
-          )}>
+          <div
+            className={cn(
+              "break-words text-[var(--color-text-primary)]",
+              compact ? "mt-0.5 line-clamp-2" : "mt-1 whitespace-pre-wrap",
+            )}
+          >
             {entry.value}
           </div>
         </button>

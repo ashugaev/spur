@@ -12,7 +12,12 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Dashboard } from "@/components/Dashboard";
 import { writeSpawnDraft } from "@/lib/spawn-draft";
 import {
-  chooseSpawnAccount, selectSpawnProject, spawnAgentTrigger, spawnOptions, spawnProject, spawnSubmit,
+  chooseSpawnAccount,
+  selectSpawnProject,
+  spawnAgentTrigger,
+  spawnOptions,
+  spawnProject,
+  spawnSubmit,
   workspaceRadio,
 } from "./fixtures/spawn-controls";
 
@@ -722,7 +727,12 @@ describe("Dashboard project create/delete", () => {
           ],
           sessions: [
             { ...ghostSession(), id: "api-1", project: "api" },
-            { ...ghostSession(), id: "web-1", project: "web", createdAt: "2026-04-03T10:00:00.000Z" },
+            {
+              ...ghostSession(),
+              id: "web-1",
+              project: "web",
+              createdAt: "2026-04-03T10:00:00.000Z",
+            },
           ],
         });
       }
@@ -735,9 +745,12 @@ describe("Dashboard project create/delete", () => {
     expect(spawnProject()).toHaveTextContent("API");
     fireEvent.click(spawnProject());
     const picker = within(screen.getByRole("dialog", { name: "Projects" }));
-    expect(picker.getByRole("button", { name: "Web" }).compareDocumentPosition(
-      picker.getByRole("button", { name: "API", current: true }),
-    ) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(
+      picker
+        .getByRole("button", { name: "Web" })
+        .compareDocumentPosition(picker.getByRole("button", { name: "API", current: true })) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
     expect(picker.getAllByText("1 running")).toHaveLength(2);
   });
 
@@ -760,7 +773,9 @@ describe("Dashboard project create/delete", () => {
       sessionMode: null,
     });
     let resolveHistory!: (value: Response) => void;
-    const history = new Promise<Response>((resolve) => { resolveHistory = resolve; });
+    const history = new Promise<Response>((resolve) => {
+      resolveHistory = resolve;
+    });
     const older = { ...ghostSession(), project: "api", prompt: "Older task", model: "older-model" };
     const recent = {
       ...older,
@@ -776,16 +791,20 @@ describe("Dashboard project create/delete", () => {
         if (url.searchParams.get("scope") === "all") return history;
         return Response.json({
           lifecycleInstanceId: "test-instance",
-          projects: [{ id: "api", name: "API", configured: true, prefix: "api", path: "/repo/api" }],
+          projects: [
+            { id: "api", name: "API", configured: true, prefix: "api", path: "/repo/api" },
+          ],
           sessions: [older],
         });
       }
       if (url.pathname === "/api/models") {
-        return Response.json({ models: [
-          { id: "project-default", label: "Project default" },
-          { id: "older-model", label: "Older model" },
-          { id: "recent-model", label: "Recent model" },
-        ] });
+        return Response.json({
+          models: [
+            { id: "project-default", label: "Project default" },
+            { id: "older-model", label: "Older model" },
+            { id: "recent-model", label: "Recent model" },
+          ],
+        });
       }
       if (url.pathname === "/api/projects/api/spawn-defaults") {
         return Response.json({ model: "project-default", worktree: false });
@@ -796,19 +815,26 @@ describe("Dashboard project create/delete", () => {
     render(<Dashboard />);
     await screen.findByRole("button", { name: "Open web terminal for ghost-1" });
     fireEvent.change(screen.getByLabelText("Filter sessions"), { target: { value: "Older task" } });
-    await waitFor(() => expect(fetch).toHaveBeenCalledWith(
-      "/api/sessions?search=older+task", expect.anything(),
-    ));
+    await waitFor(() =>
+      expect(fetch).toHaveBeenCalledWith("/api/sessions?search=older+task", expect.anything()),
+    );
     fireEvent.click(screen.getAllByRole("button", { name: "Spawn Session" })[0]);
-    await waitFor(() => expect(fetch).toHaveBeenCalledWith(
-      "/api/sessions?limit=100&project=api&scope=all", expect.anything(),
-    ));
+    await waitFor(() =>
+      expect(fetch).toHaveBeenCalledWith(
+        "/api/sessions?limit=100&project=api&scope=all",
+        expect.anything(),
+      ),
+    );
     expect(spawnSubmit()).toBeDisabled();
     expect(spawnAgentTrigger()).toHaveTextContent("Loading models");
 
-    resolveHistory(Response.json({
-      lifecycleInstanceId: "test-instance", sessions: [recent, older], nextCursor: null,
-    }));
+    resolveHistory(
+      Response.json({
+        lifecycleInstanceId: "test-instance",
+        sessions: [recent, older],
+        nextCursor: null,
+      }),
+    );
     await waitFor(() => {
       expect(spawnAgentTrigger()).toHaveTextContent("Recent model");
       expect(spawnSubmit()).toBeEnabled();
@@ -951,9 +977,7 @@ describe("Dashboard project create/delete", () => {
     // must stay disabled — never fall through to sending the "worktree"
     // fallback state as if it were the project's real configured default.
     await waitFor(() => {
-      expect(spawnAgentTrigger()).toHaveTextContent(
-        "Sonnet",
-      );
+      expect(spawnAgentTrigger()).toHaveTextContent("Sonnet");
     });
     expect(spawnSubmit()).toBeDisabled();
     expect(within(dialog).getByText(/daemon unreachable/)).toBeInTheDocument();
@@ -1328,9 +1352,7 @@ describe("Dashboard project create/delete", () => {
     });
 
     await waitFor(() => {
-      expect(spawnAgentTrigger()).toHaveTextContent(
-        "Sonnet",
-      );
+      expect(spawnAgentTrigger()).toHaveTextContent("Sonnet");
     });
     expect(spawnSubmit()).toBeDisabled();
     expect(workspaceRadio("Worktree")).toBeChecked();
@@ -1553,10 +1575,12 @@ describe("Dashboard project create/delete", () => {
         );
       }
       if (url.startsWith("/api/models")) {
-        return Response.json({ models: [
-          { id: "sonnet", label: "Sonnet" },
-          { id: "opus", label: "Opus" },
-        ] });
+        return Response.json({
+          models: [
+            { id: "sonnet", label: "Sonnet" },
+            { id: "opus", label: "Opus" },
+          ],
+        });
       }
       if (url.startsWith("/api/projects/api/spawn-defaults")) {
         return new Response(JSON.stringify({ model: null, worktree: true }));
@@ -1804,7 +1828,7 @@ describe("Dashboard project create/delete", () => {
     });
 
     fireEvent.click(screen.getAllByRole("button", { name: "Spawn Session" })[0]);
-    let dialog = screen.getByRole("dialog");
+    const dialog = screen.getByRole("dialog");
     await waitFor(() => {
       expect(workspaceRadio("Worktree")).toBeChecked();
     });
@@ -1815,7 +1839,7 @@ describe("Dashboard project create/delete", () => {
 
     fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
     fireEvent.click(screen.getAllByRole("button", { name: "Spawn Session" })[0]);
-    dialog = screen.getByRole("dialog");
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
 
     // The explicit choice survives — it is not overwritten back to the
     // project's auto-derived "worktree" default once spawn-defaults settles.

@@ -255,7 +255,9 @@ describe("Dashboard row actions", () => {
     });
     await choose("Edit & Respawn");
     const dialog = await screen.findByRole("dialog");
-    expect(within(dialog).getByRole("group", { name: "Images from the last run" })).toBeInTheDocument();
+    expect(
+      within(dialog).getByRole("group", { name: "Images from the last run" }),
+    ).toBeInTheDocument();
     expect(within(dialog).getByRole("button", { name: "shot.png" })).toBeInTheDocument();
   });
 

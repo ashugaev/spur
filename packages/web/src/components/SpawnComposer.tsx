@@ -163,9 +163,10 @@ export function SpawnComposer({
     const token = textarea && readSlashToken(textarea);
     if (!textarea || !token) return;
     const suffix = textarea.value.slice(token.end);
-    const insertion = /\s$/.test(entry.insertText) || /^\s/.test(suffix)
-      ? entry.insertText
-      : `${entry.insertText} `;
+    const insertion =
+      /\s$/.test(entry.insertText) || /^\s/.test(suffix)
+        ? entry.insertText
+        : `${entry.insertText} `;
     onPromptChange(`${textarea.value.slice(0, token.start)}${insertion}${suffix}`);
     onPanelChange(null);
     queueMicrotask(() => {
@@ -198,9 +199,7 @@ export function SpawnComposer({
   const voiceActive = voice.recording || !!voice.voiceBusy;
   const showClear = !voiceActive && prompt.length > 0;
   const dictation = [voice.liveText, voice.partialText].filter(Boolean).join(" ");
-  const displayPrompt = dictation
-    ? `${prompt}${prompt.trim() ? "\n" : ""}${dictation}`
-    : prompt;
+  const displayPrompt = dictation ? `${prompt}${prompt.trim() ? "\n" : ""}${dictation}` : prompt;
   useLayoutEffect(() => {
     const textarea = promptRef.current;
     if (dictation && textarea) textarea.scrollTop = textarea.scrollHeight;
@@ -212,7 +211,9 @@ export function SpawnComposer({
     <div className="relative flex min-h-0 flex-col max-sm:flex-1" ref={composerRef}>
       {slash.list ? (
         <div className={styles.slashWrapper}>
-          <div className={`flex min-h-0 flex-col border border-[var(--color-border-strong)] bg-[var(--color-bg-base)] p-1 shadow-overlay ${styles.slashMenu}`}>
+          <div
+            className={`flex min-h-0 flex-col border border-[var(--color-border-strong)] bg-[var(--color-bg-base)] p-1 shadow-overlay ${styles.slashMenu}`}
+          >
             {slash.list}
           </div>
         </div>
@@ -277,7 +278,11 @@ export function SpawnComposer({
               onRemoveAttachment={onRemoveAttachment}
             />
             {filesPending ? (
-              <span aria-label="Reading attachments" className="inline-flex size-6 items-center justify-center text-[var(--color-text-secondary)]" role="status">
+              <span
+                aria-label="Reading attachments"
+                className="inline-flex size-6 items-center justify-center text-[var(--color-text-secondary)]"
+                role="status"
+              >
                 <Spinner className="size-3.5" />
               </span>
             ) : null}
@@ -285,7 +290,9 @@ export function SpawnComposer({
         ) : null}
         {artifactSlot}
         {phone ? chips : null}
-        <div className={`flex shrink-0 items-center border-t border-[var(--color-border-subtle)] ${styles.toolbar}`}>
+        <div
+          className={`flex shrink-0 items-center border-t border-[var(--color-border-subtle)] ${styles.toolbar}`}
+        >
           {phone ? (
             <button
               aria-expanded={panel === "attachments"}
@@ -300,7 +307,11 @@ export function SpawnComposer({
               <PaperclipIcon />
             </button>
           ) : (
-            <FilePickerButton className={TOOL_BUTTON_CLASS} disabled={disabled} onAddFiles={addFromPicker}>
+            <FilePickerButton
+              className={TOOL_BUTTON_CLASS}
+              disabled={disabled}
+              onAddFiles={addFromPicker}
+            >
               <PaperclipIcon />
             </FilePickerButton>
           )}
@@ -334,7 +345,9 @@ export function SpawnComposer({
                       >
                         <path d={picker.path} />
                       </svg>
-                    ) : <FileIcon className="size-4.5 shrink-0" />}
+                    ) : (
+                      <FileIcon className="size-4.5 shrink-0" />
+                    )}
                     {label}
                   </FilePickerButton>
                 ))}
@@ -374,7 +387,9 @@ export function SpawnComposer({
           <SpawnVoiceControls disabled={disabled} voice={voice} />
           {submitButton}
         </div>
-        {submitting ? <LoadingBar className="absolute inset-x-0 bottom-0" label="Spawning" /> : null}
+        {submitting ? (
+          <LoadingBar className="absolute inset-x-0 bottom-0" label="Spawning" />
+        ) : null}
       </div>
     </div>
   );

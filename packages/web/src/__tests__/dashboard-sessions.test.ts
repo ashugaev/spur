@@ -81,16 +81,27 @@ describe("dashboard session traversal", () => {
 describe("last used spawn model history", () => {
   it("reads past unrelated pages and stops at the newest retained model for the agent", async () => {
     const signal = new AbortController().signal;
-    const fetch = vi.spyOn(globalThis, "fetch")
-      .mockResolvedValueOnce(page([
-        { ...row("claude"), agent: "claude", model: "other-agent" },
-        { ...row("web"), project: "web", model: "other-project" },
-        row("no-model"),
-      ], "next"))
-      .mockResolvedValueOnce(page([
-        { ...row("recent"), status: "completed", model: "latest" },
-        { ...row("old"), createdAt: "2026-12-20T00:00:00.000Z", model: "old" },
-      ], "older"));
+    const fetch = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        page(
+          [
+            { ...row("claude"), agent: "claude", model: "other-agent" },
+            { ...row("web"), project: "web", model: "other-project" },
+            row("no-model"),
+          ],
+          "next",
+        ),
+      )
+      .mockResolvedValueOnce(
+        page(
+          [
+            { ...row("recent"), status: "completed", model: "latest" },
+            { ...row("old"), createdAt: "2026-12-20T00:00:00.000Z", model: "old" },
+          ],
+          "older",
+        ),
+      );
 
     await expect(readLastUsedModel("api", "codex", signal)).resolves.toBe("latest");
     expect(fetch.mock.calls.map(([url]) => url)).toEqual([
@@ -101,10 +112,16 @@ describe("last used spawn model history", () => {
   });
 
   it("uses creation time and the daemon's ID tiebreaker when reusing complete history", () => {
-    expect(findLastUsedModel([
-      { ...row("b"), model: "other-tie" },
-      { ...row("c"), createdAt: "2026-12-20T00:00:00.000Z", model: "old" },
-      { ...row("a"), model: "latest" },
-    ], "api", "codex")).toBe("latest");
+    expect(
+      findLastUsedModel(
+        [
+          { ...row("b"), model: "other-tie" },
+          { ...row("c"), createdAt: "2026-12-20T00:00:00.000Z", model: "old" },
+          { ...row("a"), model: "latest" },
+        ],
+        "api",
+        "codex",
+      ),
+    ).toBe("latest");
   });
 });
