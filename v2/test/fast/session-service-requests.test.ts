@@ -1559,6 +1559,8 @@ describe("SessionService requests", () => {
       expect(queued(sessions)).toHaveLength(0);
       expect(sessions.get("api-1")?.status).toBe("killed");
       expect(waitEvents("wait_wake_sent")).toHaveLength(0);
+      // The attempt this sweep charged is given back.
+      expect(sessions.get("api-1")?.todoHoldWakes).toBeUndefined();
     });
 
     it("a completed live successor does not hide a running archived branch", async () => {
@@ -1590,11 +1592,35 @@ describe("SessionService requests", () => {
       expect(queued(sessions)).toHaveLength(1);
     });
 
+    it("ignores a slow PR response that started before a newer read", async () => {
+      ghMock.mockResolvedValue(prView("OPEN"));
+      const sessions = createSessionStore(runningSession());
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      await holdFor(service, prWait);
+      const state = service as unknown as {
+        todoWaitPrChecks: Map<string, { outcome: string | null; closedObservedAt?: number }>;
+        recordTodoWaitPrCheck(url: string, atMs: number, outcome: null): boolean;
+      };
+      ghMock.mockImplementation(async () => {
+        // The sweep's request is in flight while a newer read of the PR (a hold's) lands: OPEN.
+        vi.setSystemTime(new Date(Date.now() + 1_000));
+        state.recordTodoWaitPrCheck(PR_URL, Date.now(), null);
+        vi.setSystemTime(new Date(Date.now() + 1_000));
+        return prView("CLOSED");
+      });
+      await sweep(service, 6 * 60_000);
+      expect(queued(sessions, "api-1")).toHaveLength(0);
+      expect(state.todoWaitPrChecks.get(PR_URL)).toMatchObject({ outcome: null });
+      expect(state.todoWaitPrChecks.get(PR_URL)?.closedObservedAt).toBeUndefined();
+    });
+
     it("wakes a hold placed while the PR poll was in flight", async () => {
       ghMock.mockResolvedValue(prView("OPEN"));
+      // An empty worktree path: this holder can read no PR itself and relies on the shared cache.
       const sessions = createSessionStore(
         runningSession(),
-        runningSession({ id: "api-2", worktreePath: undefined }),
+        runningSession({ id: "api-2", worktreePath: "" }),
       );
       const service = await createService();
       spyOnReleaseDelivery(service);

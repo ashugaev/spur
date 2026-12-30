@@ -850,6 +850,7 @@ import {
   heldExternalItems,
   planTodoHoldWake,
   pruneTodoHoldWakes,
+  isSessionWaitTerminal,
   resolveSessionWait,
   todoHoldWakeMessage,
   todoWaitCheckDue,
@@ -7341,24 +7342,12 @@ export class SessionService {
         const successors = records.filter((record) => record.handoffSourceId === id);
         // A successor still running keeps the chain unresolved: no archive read. A terminal one
         // does not settle it, since an archived sibling may run on.
-        if (
-          successors.some(
-            (record) =>
-              record.status !== "completed" &&
-              record.status !== "killed" &&
-              record.status !== "paused" &&
-              !(record.status === "stopped" && record.stopReason === "manual_pause"),
-          )
-        )
-          return successors;
-        const status = live.get(id)?.status;
-        const ended =
-          status === undefined ||
-          status === "completed" ||
-          status === "killed" ||
-          status === "stopped" ||
-          status === "paused";
-        return ended ? [...successors, ...archivedSuccessors(id)] : successors;
+        if (successors.some((record) => !isSessionWaitTerminal(record))) return successors;
+        // A daemon-parked source (stopped, not by the user) can still hold archived handoff
+        // successors, so it is not a running link either.
+        const link = live.get(id);
+        const archivable = !link || isSessionWaitTerminal(link) || link.status === "stopped";
+        return archivable ? [...successors, ...archivedSuccessors(id)] : successors;
       },
       archived: (id) => readArchivedSession(this.config.dataDir, id) !== null,
       inFlight: (id) =>
@@ -7396,6 +7385,7 @@ export class SessionService {
       if (!holder.worktreePath || !workspaceExists(holder.worktreePath)) continue;
       const cwd = holder.worktreePath;
       let state: Awaited<ReturnType<typeof viewSessionPrState>> = null;
+      const startedMs = Date.now();
       try {
         const admission = await withGhPollBudget(() => viewSessionPrState(cwd, binding));
         if (admission.status === "admitted") state = admission.value;
@@ -7409,6 +7399,7 @@ export class SessionService {
           target.url,
           Date.now(),
           state.state === "OPEN" ? null : state.state === "MERGED" ? "merged" : "closed",
+          startedMs,
         );
       if (state && state.state !== "OPEN")
         throw new InvalidTodoRequestError(
@@ -7417,11 +7408,16 @@ export class SessionService {
     }
   }
 
+  // False when the response is older than the cached read: its request started before that read
+  // landed, so it must not overwrite it or stamp a close after the holds placed since.
   private recordTodoWaitPrCheck(
     url: string,
     atMs: number,
     outcome: "merged" | "closed" | null,
-  ): void {
+    startedMs = atMs,
+  ): boolean {
+    const cached = this.todoWaitPrChecks.get(url);
+    if (cached && startedMs < cached.atMs) return false;
     const closedObservedAt =
       outcome === "closed" ? atMs : this.todoWaitPrChecks.get(url)?.closedObservedAt;
     this.todoWaitPrChecks.set(url, {
@@ -7429,6 +7425,7 @@ export class SessionService {
       outcome,
       ...(closedObservedAt !== undefined ? { closedObservedAt } : {}),
     });
+    return true;
   }
 
   private readHolderLedger(
@@ -7662,6 +7659,7 @@ export class SessionService {
       return null;
     };
     let state: Awaited<ReturnType<typeof viewSessionPrState>>;
+    const startedMs = Date.now();
     try {
       const admission = await withGhPollBudget(() => viewSessionPrState(cwd, binding));
       if (admission.status === "blocked") {
@@ -7684,8 +7682,7 @@ export class SessionService {
     const outcome = state.state === "OPEN" ? null : state.state === "MERGED" ? "merged" : "closed";
     // Stamped when the response arrived, not at sweep start: a hold added during the poll began
     // before the close was observed.
-    this.recordTodoWaitPrCheck(url, Date.now(), outcome);
-    return outcome;
+    return this.recordTodoWaitPrCheck(url, Date.now(), outcome, startedMs) ? outcome : null;
   }
 
   private async todoWaitDeliveryBlock(
@@ -7922,9 +7919,10 @@ export class SessionService {
         this.todoWaitSkipUntil.delete(holdKey);
         this.scheduleDeliveryRunner(session.id);
         this.logTodoWaitSent(session, plan);
-      } else if (outcome !== "stale") {
+      } else {
+        // The attempt did not reach the holder: uncharge it.
         await rollback();
-        this.skipTodoWait(session, plan.item, holdKey, outcome, nowMs);
+        if (outcome !== "stale") this.skipTodoWait(session, plan.item, holdKey, outcome, nowMs);
       }
     } catch (error) {
       const reason = this.todoWaitSkipReason(error);

@@ -97,14 +97,28 @@ export function resolveSessionWait(
     if (lookup.archived(id)) return { resolved: true, outcome: "archived" };
     return { resolved: true, outcome: "missing" };
   }
-  if (record.status === "completed") return { resolved: true, outcome: "completed" };
-  if (record.status === "killed") return { resolved: true, outcome: "killed" };
-  if (
+  if (!isSessionWaitTerminal(record)) return UNRESOLVED;
+  return {
+    resolved: true,
+    outcome:
+      record.status === "completed"
+        ? "completed"
+        : record.status === "killed"
+          ? "killed"
+          : "stopped",
+  };
+}
+
+/** The one rule for a session that ended for good: completed, killed, or stopped by the user. */
+export function isSessionWaitTerminal(
+  record: Pick<SessionWaitRecord, "status" | "stopReason">,
+): boolean {
+  return (
+    record.status === "completed" ||
+    record.status === "killed" ||
     record.status === "paused" ||
     (record.status === "stopped" && record.stopReason === "manual_pause")
-  )
-    return { resolved: true, outcome: "stopped" };
-  return UNRESOLVED;
+  );
 }
 
 export type TodoWaitResolution =
