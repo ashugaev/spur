@@ -254,14 +254,17 @@ process.kill(process.pid, "SIGKILL");
 `;
 
 function crash(directory: string, phase: "before" | "after" | "journal"): void {
-  // Type stripping runs .mts files only: copy the store and its import-free leaf under that name.
+  // Type stripping runs .mts files only: copy the store and its value-import leaves under that
+  // name; types.ts has only type imports, which stripping erases.
   const store = readFileSync(new URL("../../src/task-store.ts", import.meta.url), "utf8");
   expect(store).toContain('"./task-id.js"');
+  expect(store).toContain('"./types.js"');
   writeFileSync(
     join(directory, "task-store.mts"),
-    store.replace('"./task-id.js"', '"./task-id.mts"'),
+    store.replace('"./task-id.js"', '"./task-id.mts"').replace('"./types.js"', '"./types.mts"'),
   );
   copyFileSync(new URL("../../src/task-id.ts", import.meta.url), join(directory, "task-id.mts"));
+  copyFileSync(new URL("../../src/types.ts", import.meta.url), join(directory, "types.mts"));
   const result = spawnSync(
     process.execPath,
     ["--experimental-strip-types", "--input-type=module", "--eval", crashWriter, phase],

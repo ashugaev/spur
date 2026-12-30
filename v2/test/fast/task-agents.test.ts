@@ -347,7 +347,7 @@ it("AC4 runs spawn with the definition's runtime, model, mode, write restriction
 
 it("AC4 rejects unknown task, agent, project and malformed bodies; spawn errors propagate with no slot held", async () => {
   const { agents, tasks, hooks, spawned } = await setup();
-  await expectError(agents.run("api", "1", { agent: "dev" }), 404, { code: "task_not_found" });
+  await expectError(agents.run("api", "1", { agent: "dev" }), 404, { code: "agent_not_found" });
   const task = await taskIn(tasks, "in_progress");
   await expectError(agents.run("api", task.id, { agent: "dev" }), 404, {
     code: "agent_not_found",
@@ -360,11 +360,13 @@ it("AC4 rejects unknown task, agent, project and malformed bodies; spawn errors 
     code: "invalid_agent",
   });
   await agents.put("api", "dev", definition);
+  await expectError(agents.run("api", "99", { agent: "dev" }), 404, { code: "task_not_found" });
   hooks.fail = new Error("spawn refused");
   await expect(agents.run("api", task.id, { agent: "dev" })).rejects.toThrow("spawn refused");
   delete hooks.fail;
   expect((await agents.run("api", task.id, { agent: "dev" })).session.id).toBe("api-s1");
   expect(spawned).toHaveLength(2);
+  expect(agents.activeGates).toBe(0);
 });
 
 it("AC5 refuses a run at the copy limit while a copy is non-terminal, paused included", async () => {
@@ -417,6 +419,7 @@ it("AC5 two concurrent runs at maxCopies 1 start exactly one session", async () 
     payload: { code: "copy_limit_reached" },
   });
   expect(spawned).toHaveLength(1);
+  expect(agents.activeGates).toBe(0);
 });
 
 it("AC5 counts a live copy whose run session id was never persisted", async () => {
@@ -548,6 +551,38 @@ it("AC7 skips when the status changed meanwhile, after a handoff, or when the ta
     finalStatuses: ["done"],
   });
   expect(complete(dataDir, "api-s3")).toMatchObject({ kind: "skipped", reason: "status_missing" });
+});
+
+function archive(dataDir: string, id: string): void {
+  const record = readSession(dataDir, id);
+  if (!record) throw new Error(`missing session ${id}`);
+  writeSession(dataDir, { ...record, status: "completed" });
+  expect(archiveSessions(dataDir, [{ id, project: "api" }]).archivedIds).toEqual([id]);
+}
+
+it("AC6 a key whose run session is archived conflicts and starts nothing", async () => {
+  const { agents, tasks, dataDir, spawned } = await setup();
+  await agents.put("api", "dev", definition);
+  const task = await taskIn(tasks, "in_progress");
+  const first = await agents.run("api", task.id, { agent: "dev", idempotencyKey: "k" });
+  archive(dataDir, "api-s1");
+  await expectError(agents.run("api", task.id, { agent: "dev", idempotencyKey: "k" }), 409, {
+    code: "run_key_conflict",
+    runId: first.run.runId,
+    error: `idempotencyKey already started run ${first.run.runId}; its session api-s1 is archived or deleted, use a new key`,
+  });
+  expect(spawned).toHaveLength(1);
+});
+
+it("AC7 a delayed completion of a handed-off source skips even when the successor is archived", async () => {
+  const { agents, tasks, dataDir } = await setup();
+  await agents.put("api", "dev", definition);
+  const task = await taskIn(tasks, "in_progress");
+  await agents.run("api", task.id, { agent: "dev" });
+  writeSession(dataDir, rec("api-next", { taskId: task.id, handoffSourceId: "api-s1" }));
+  archive(dataDir, "api-next");
+  expect(complete(dataDir, "api-s1")).toMatchObject({ kind: "skipped", reason: "handed_off" });
+  expect((await tasks.get("api", task.id)).task.status).toBe("in_progress");
 });
 
 it("AC7 a deleted or edited definition keeps the run snapshot", async () => {

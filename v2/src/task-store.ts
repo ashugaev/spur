@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { MAX_TASK_ID, TASK_ID_PATTERN } from "./task-id.js";
-import type { AgentName } from "./types.js";
+import { AGENT_NAMES, type AgentName } from "./types.js";
 
 export type TaskPriority = "low" | "normal" | "high" | "urgent";
 export type TaskSource = { kind: "manual" } | { kind: "linear"; externalId: string; url: string };
@@ -381,7 +381,7 @@ const RUN_COLUMNS = `CAST(project_id AS BLOB) AS projectId, CAST(run_id AS BLOB)
   CAST(from_status AS BLOB) AS fromStatus, CAST(on_done_to AS BLOB) AS onDoneTo,
   CAST(request_key AS BLOB) AS requestKey, CAST(session_id AS BLOB) AS sessionId,
   CAST(created_at AS BLOB) AS createdAt`;
-const AGENT_RUNTIMES: readonly string[] = ["claude", "codex", "cursor", "opencode"];
+const AGENT_RUNTIMES: readonly string[] = AGENT_NAMES;
 const PATCH_COLUMNS = {
   title: "title",
   description: "description",

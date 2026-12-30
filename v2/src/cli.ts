@@ -230,6 +230,7 @@ import {
   type WorkSnapshotRead,
   type WriteSnapshotRequest,
   type TaskStatusView,
+  AGENT_NAMES,
 } from "./types.js";
 import { getVersion } from "./version.js";
 import {
@@ -5202,7 +5203,7 @@ export function createProgram(cliEntrypoint: string): Command {
     .argument("<agentId>", "Agent definition id, ^[a-zA-Z0-9_-]{1,64}$")
     .addOption(
       new Option("--runtime <runtime>", "Session agent runtime")
-        .choices(["claude", "codex", "cursor", "opencode"])
+        .choices(AGENT_NAMES)
         .makeOptionMandatory(),
     )
     .option("--prompt <text>", "Session prompt; placeholders in docs/commands.md")

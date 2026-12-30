@@ -3,7 +3,8 @@ import type { CursorPersistedSubmitBaseline } from "./agents/cursor-submit-ack.j
 import type { AuthSession } from "./auth-proxy.js";
 import type { QuestionRequest, RequestQuestion, SessionRequestView } from "./session-request.js";
 
-export type AgentName = "claude" | "codex" | "cursor" | "opencode";
+export const AGENT_NAMES = ["claude", "codex", "cursor", "opencode"] as const;
+export type AgentName = (typeof AGENT_NAMES)[number];
 export const SPUR_DAEMON_API_VERSION = 3;
 export const AUTOMATIC_REMINDER_MAX_ATTEMPTS = 3;
 export const AUTH_CHANGE_PING_MAX_ATTEMPTS = 2;

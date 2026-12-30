@@ -2,7 +2,12 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { createConcurrencyGate, type ConcurrencyGate } from "./concurrency-gate.js";
 import { logSpurEvent } from "./event-log.js";
-import { listSessions, readArchivedSession, readSession } from "./metadata.js";
+import {
+  listArchivedSessions,
+  listSessions,
+  readArchivedSession,
+  readSession,
+} from "./metadata.js";
 import { PROMPT_PLACEHOLDER_RE, renderSpawnPrompt } from "./prompt-template.js";
 import type {
   AgentDefinitionInput,
@@ -25,8 +30,8 @@ import {
   type TaskServiceDeps,
 } from "./tasks.js";
 import {
+  AGENT_NAMES,
   isTerminalSessionStatus,
-  type AgentName,
   type SessionRecord,
   type SessionView,
   type SpawnSessionRequest,
@@ -41,7 +46,6 @@ const AGENT_PROMPT_PLACEHOLDERS = [
   "taskStatus",
   "taskDescription",
 ] as const;
-const RUNTIMES = ["claude", "codex", "cursor", "opencode"] as const satisfies readonly AgentName[];
 /** Birth keys of run spawns: spawnFromRequest namespaces an idempotencyKey under "api:". */
 const RUN_BIRTH_PREFIX = "api:task-run:";
 const RUN_BIRTH_KEY = /^api:task-run:([a-zA-Z0-9_-]{1,64}):([0-9a-f-]{36})$/;
@@ -83,7 +87,7 @@ const putSchema = z
       .string()
       .max(64)
       .refine((value) => value.trim().length > 0, "must be 1..64 non-blank characters"),
-    runtime: z.enum(RUNTIMES),
+    runtime: z.enum(AGENT_NAMES),
     model: z.string().min(1).max(128).regex(/^\S+$/, "must not contain whitespace").optional(),
     mode: z.string().min(1).max(64).optional(),
     prompt: z.string().min(1).max(20_000),
@@ -202,7 +206,7 @@ export interface RunCompletion {
   sessionId: string;
   rootId: string;
   birth: { agentId: string; runId: string } | null;
-  /** True when a successor names this session as its handoff source; read only for runs. */
+  /** True when a live or archived successor names this session as its handoff source. */
   handedOff: () => boolean;
 }
 
@@ -219,7 +223,10 @@ export function describeRunCompletion(
     rootId: root.id,
     birth: parseRunBirthKey(root.birthKey),
     handedOff: () =>
-      listSessions(dataDir, [project]).some((session) => session.handoffSourceId === sessionId),
+      [
+        ...listSessions(dataDir, [project]),
+        ...listArchivedSessions(dataDir, () => true, new Set([project])),
+      ].some((session) => session.handoffSourceId === sessionId),
   };
 }
 
@@ -333,7 +340,7 @@ export function logRunCompletion(
 /** Owns agent definitions and manual runs. Persistence stays in task-store.ts. */
 export class TaskAgentService {
   private readonly deps: TaskAgentServiceDeps;
-  private readonly gates = new Map<string, ConcurrencyGate>();
+  private readonly gates = new Map<string, { gate: ConcurrencyGate; users: number }>();
 
   constructor(deps: TaskAgentServiceDeps) {
     this.deps = deps;
@@ -421,13 +428,25 @@ export class TaskAgentService {
     assertTaskProject(this.deps, project);
     const request = parseBody(runSchema, body, "invalid_agent");
     const agentId = request.agent;
+    const known = await this.transact(false, false, (tx) => tx.getAgent(project, agentId) !== null);
+    if (!known) throw agentNotFound(project, agentId);
     const key = `${project}\0${agentId}`;
-    let gate = this.gates.get(key);
-    if (!gate) {
-      gate = createConcurrencyGate(1);
-      this.gates.set(key, gate);
+    const entry = this.gates.get(key) ?? { gate: createConcurrencyGate(1), users: 0 };
+    this.gates.set(key, entry);
+    entry.users += 1;
+    try {
+      return await entry.gate.run(() =>
+        this.runOnce(project, taskId, agentId, request.idempotencyKey ?? null),
+      );
+    } finally {
+      entry.users -= 1;
+      if (entry.users === 0) this.gates.delete(key);
     }
-    return gate.run(() => this.runOnce(project, taskId, agentId, request.idempotencyKey ?? null));
+  }
+
+  /** Per (project, agent) gates holding a run or a waiter. Test seam. */
+  get activeGates(): number {
+    return this.gates.size;
   }
 
   private async runOnce(
@@ -464,7 +483,7 @@ export class TaskAgentService {
         throw new TaskError({
           code: "run_key_conflict",
           runId: existing.runId,
-          error: `Run ${existing.runId} session ${existing.sessionId} is no longer live`,
+          error: `idempotencyKey already started run ${existing.runId}; its session ${existing.sessionId} is archived or deleted, use a new key`,
         });
       }
     }
