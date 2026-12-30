@@ -33,6 +33,8 @@ interface Harness {
   clock: { now: number };
   calls: string[];
   fences: [number, number][];
+  inFence: boolean;
+  noticeInFence: boolean[];
   notices: string[];
   events: string[];
   probe: ProbeResult;
@@ -73,6 +75,8 @@ async function harness(statePath?: string): Promise<Harness> {
     clock: { now: Date.parse("2026-01-01T00:00:00Z") },
     calls: [] as string[],
     fences: [] as [number, number][],
+    inFence: false,
+    noticeInFence: [] as boolean[],
     notices: [] as string[],
     events: [] as string[],
     probe: { kind: "rescue", state: STATE } as ProbeResult,
@@ -126,14 +130,17 @@ async function harness(statePath?: string): Promise<Harness> {
     listLiveWorktreePaths: async () => h.live,
     withMutationFence: async (_root, run) => {
       const start = h.calls.length;
+      h.inFence = true;
       try {
         return await run();
       } finally {
+        h.inFence = false;
         h.fences.push([start, h.calls.length]);
       }
     },
     git: h.git,
     notify: async (_projectId, text) => {
+      h.noticeInFence.push(h.inFence);
       h.notices.push(text);
     },
     log: (event) => {
@@ -203,6 +210,15 @@ describe("checkout sync tick", () => {
     align.probe = { kind: "align", state: STATE };
     await align.tick();
     expect(align.calls.slice(...(align.fences[0] ?? [0, 0]))).toEqual(["probe", "align"]);
+  });
+
+  it("sends notices after the fence is released", async () => {
+    const h = await harness();
+    h.scan = { kind: "leak" };
+    await h.tick();
+    expect(h.notices).toHaveLength(1);
+    expect(h.noticeInFence).toEqual([false]);
+    expect(h.readState().checkouts["/repo"]?.notified).toEqual(["held:scan_leak"]);
   });
 
   it("syncs a shared path once", async () => {

@@ -251,6 +251,7 @@ export async function runCheckoutSyncTick(deps: RunCheckoutSyncTickDeps): Promis
     }
     // The per-root fence spans the whole section (live check through mutation):
     // in-place admission for this root waits, so the live check stays true.
+    let sync: CheckoutSync | undefined;
     try {
       await deps.withMutationFence(key, async () => {
         if ((await deps.listLiveWorktreePaths()).includes(key)) {
@@ -262,7 +263,8 @@ export async function runCheckoutSyncTick(deps: RunCheckoutSyncTickDeps): Promis
           });
           return;
         }
-        await new CheckoutSync(deps, owner, key, entry, save).run();
+        sync = new CheckoutSync(deps, owner, key, entry, save);
+        await sync.run();
       });
     } catch (error) {
       deps.log("project.checkout_sync.failed", {
@@ -272,6 +274,9 @@ export async function runCheckoutSyncTick(deps: RunCheckoutSyncTickDeps): Promis
         details: { path: key, stage: "tick" },
       });
     }
+    // Notices go out after the fence is released: admission never waits on the
+    // network. Their dedupe keys were persisted inside the fence.
+    await sync?.flushNotices();
   }
 }
 
@@ -334,11 +339,19 @@ class CheckoutSync {
     await this.send(text);
   }
 
+  private readonly outbox: string[] = [];
+
   private async send(text: string): Promise<void> {
-    try {
-      await this.deps.notify(this.project.id, text);
-    } catch (error) {
-      this.failed("notify", errorMessage(error));
+    this.outbox.push(text);
+  }
+
+  async flushNotices(): Promise<void> {
+    for (const text of this.outbox.splice(0)) {
+      try {
+        await this.deps.notify(this.project.id, text);
+      } catch (error) {
+        this.failed("notify", errorMessage(error));
+      }
     }
   }
 

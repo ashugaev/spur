@@ -7100,6 +7100,38 @@ describe("SessionService", () => {
       }
     });
 
+    it("reuse of a detached in-place checkout keeps the anchor branch", async () => {
+      const service = await serviceWithCheckoutSync();
+      try {
+        const internals = service as unknown as {
+          inPlaceAdmission(
+            resolved: { branch: string },
+            reuseCtx: { workspacePath: string; resolvedBranch: { branch: string } },
+            worktree: boolean,
+            branchInput: unknown,
+            adopt: (resolved: unknown) => void,
+          ): Promise<
+            { resolve: () => Promise<{ branch: string; branchSource?: string }> } | undefined
+          >;
+        };
+        readInPlaceCheckoutMock.mockResolvedValue({
+          cwd: "/tmp/spur-root",
+          root: "/tmp/spur-root",
+          branch: null,
+        });
+        const inPlace = await internals.inPlaceAdmission(
+          { branch: "api-1" },
+          { workspacePath: "/tmp/spur-root", resolvedBranch: { branch: "api-1" } },
+          false,
+          { repoPath: "/tmp/spur-root", worktree: false, fallbackBranch: "api-9", project: {} },
+          () => {},
+        );
+        expect(await inPlace?.resolve()).toMatchObject({ branch: "api-1" });
+      } finally {
+        service.dispose();
+      }
+    });
+
     it("admission persistence and checkout mutation are mutually exclusive", async () => {
       const service = await serviceWithCheckoutSync();
       try {

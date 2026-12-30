@@ -20141,7 +20141,7 @@ export class SessionService {
   // is re-resolved, the same fence checkout sync holds.
   private async inPlaceAdmission(
     resolved: ResolvedSpawnBranch,
-    reuseCtx: { workspacePath: string } | null,
+    reuseCtx: { workspacePath: string; resolvedBranch: ResolvedSpawnBranch } | null,
     worktree: boolean,
     branchInput: Parameters<typeof resolveSpawnBranch>[0],
     adopt: (resolved: ResolvedSpawnBranch) => void,
@@ -20165,8 +20165,15 @@ export class SessionService {
         const next = await resolveSpawnBranch(
           reuseCtx ? { ...branchInput, repoPath: reuseCtx.workspacePath } : branchInput,
         );
-        adopt(next);
-        return next;
+        // A detached in-place checkout resolves to the new session id as a
+        // fallback; a reuse inherits the anchor's branch and fails only on a
+        // real branch change.
+        const kept =
+          reuseCtx && next.branchSource !== "shared_workspace"
+            ? { ...next, ...reuseCtx.resolvedBranch }
+            : next;
+        adopt(kept);
+        return kept;
       },
     };
   }
