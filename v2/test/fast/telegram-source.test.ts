@@ -4720,6 +4720,58 @@ describe("telegramSourceModule", () => {
     expect(spawnSession).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    { id: "api-9", answer: "Continue in [agent topic](https://t.me/c/1/22).", foreign: false },
+    { id: "web-1", answer: "Message not delivered.", foreign: true },
+  ])(
+    "a photo replying to a General fallback post leaves a pending /spawn selection untouched: $id",
+    async ({ id, answer, foreign }) => {
+      const dataDir = await createTempDir("spur-telegram-source-");
+      tempDirs.push(dataDir);
+      if (foreign)
+        metadataModule.writeSession(dataDir, {
+          id,
+          project: "web",
+          agent: "claude",
+          prompt: "task",
+          branch: "feature/test",
+          worktree: false,
+          worktreePath: dataDir,
+          tmuxSession: id,
+          launchCommand: "claude",
+          status: "running",
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        });
+      const { bot, emit, spawnSession } = await startSource(dataDir, vi.fn(), vi.fn());
+      if (!bot) throw new Error("missing bot");
+      const general = { message_thread_id: undefined, is_topic_message: undefined };
+      const wizard = telegramContext({ text: "/spawn codex", ...general });
+      await bot.emitText(wizard);
+      await bot.emitCallback(
+        cardCallback(spawnProjectCallbackData(wizard.reply, 0), {
+          message: { message_id: 700, chat: { id: -1001 } },
+        }),
+      );
+      const photo = telegramPhotoContext({
+        ...general,
+        reply_to_message: {
+          message_id: 777,
+          text: `If no stray topic exists: spur source settle --session ${id}.`,
+          from: { id: 44 },
+        },
+      });
+      await bot.emitPhoto(photo);
+      expect(photo.reply).toHaveBeenCalledWith(answer);
+      expect(photo.reply).not.toHaveBeenCalledWith(expect.stringContaining("Pick a project"));
+      expect(spawnSession).not.toHaveBeenCalled();
+      expect(emit).not.toHaveBeenCalled();
+      // The selection survives: the next plain message is still the spawn prompt.
+      await bot.emitText(telegramContext({ text: "the task", ...general }));
+      expect(spawnSession).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it.each(["-x-1", "_x-1"])("recognises a fallback footer for session id %s", async (id) => {
     const dataDir = await createTempDir("spur-telegram-source-");
     tempDirs.push(dataDir);
