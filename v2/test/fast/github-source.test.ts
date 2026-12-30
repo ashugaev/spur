@@ -2264,7 +2264,10 @@ describe("github source", () => {
       );
       listSessionsMock.mockReturnValue([lane("review-lane-1"), lane("review-lane-2")]);
       const node = {
-        ...(JSON.parse(prView(timeline(added("LE_1")))) as Record<string, unknown>),
+        ...(JSON.parse(prView({ ...timeline(added("LE_1")), headRefOid: "head-1" })) as Record<
+          string,
+          unknown
+        >),
         commits: { nodes: [] },
         reviewThreads: { nodes: [] },
         reviews: { nodes: [] },
