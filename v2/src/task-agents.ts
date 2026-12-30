@@ -26,6 +26,7 @@ import {
   revisionSchema,
   TaskError,
   taskNotFoundError,
+  taskStatusPatch,
   transactTasks,
   type TaskServiceDeps,
 } from "./tasks.js";
@@ -308,7 +309,7 @@ export function applyRunCompletion(
   if (task.status !== run.fromStatus) return skip("status_changed");
   const set = effectiveStatusSet(tx, project);
   if (!set.statuses.some((status) => status.id === to)) return skip("status_missing");
-  const written = tx.update(project, taskId, task.revision, { status: to }, now);
+  const written = tx.update(project, taskId, task.revision, taskStatusPatch(to, set), now);
   if (written.status === "conflict") throw new Error(`Task ${taskId} changed inside ON DONE`);
   const details = {
     revision: written.task.revision,

@@ -69,6 +69,57 @@ const customSet = {
   finalStatuses: ["done"],
 };
 
+it("archives final tasks and invalidates the archive when their status stops being final", async () => {
+  const { service, events } = await setup();
+  const created = await service.create({ project: "api", title: "Ship" });
+  const { id } = created.task;
+  expect(created.task).toMatchObject({ archivedAt: null, retentionDays: null });
+  await expect(
+    service.updateRetention("api", id, { expectedRevision: 1, archived: true }),
+  ).rejects.toMatchObject({ statusCode: 409, payload: { code: "task_not_final" } });
+  const { task: policy } = await service.updateRetention("api", id, {
+    expectedRevision: 1,
+    retentionDays: 30,
+  });
+  expect(policy).toMatchObject({ archivedAt: null, retentionDays: 30, revision: 2 });
+  await service.changeStatus("api", id, { expectedRevision: 2, status: "done" });
+  const archived = await service.updateRetention("api", id, {
+    expectedRevision: 3,
+    archived: true,
+  });
+  expect(archived.task).toMatchObject({ archivedAt: expect.any(String), revision: 4 });
+  await expect(
+    service.updateRetention("api", id, { expectedRevision: 3, archived: true }),
+  ).rejects.toMatchObject({ payload: { code: "revision_conflict", revision: 4 } });
+  expect(await service.updateRetention("api", id, { expectedRevision: 4, archived: true })).toEqual(
+    archived,
+  );
+  expect(events().at(-1)?.details).toEqual({ taskId: id, revision: 4, fields: ["archivedAt"] });
+
+  await service.setStatuses("api", {
+    ...DEFAULT_TASK_STATUSES,
+    expectedRevision: 0,
+    finalStatuses: ["done", "review"],
+  });
+  const review = await service.changeStatus("api", id, { expectedRevision: 4, status: "review" });
+  expect(review.task.archivedAt).toBe(archived.task.archivedAt);
+  await service.setStatuses("api", { ...DEFAULT_TASK_STATUSES, expectedRevision: 1 });
+  expect((await service.get("api", id)).task).toMatchObject({
+    archivedAt: null,
+    retentionDays: 30,
+    revision: 6,
+  });
+  await service.setStatuses("api", {
+    ...DEFAULT_TASK_STATUSES,
+    expectedRevision: 2,
+    finalStatuses: ["done", "review"],
+  });
+  expect((await service.get("api", id)).task.archivedAt).toBeNull();
+  await service.updateRetention("api", id, { expectedRevision: 6, archived: true });
+  const reopened = await service.changeStatus("api", id, { expectedRevision: 7, status: "todo" });
+  expect(reopened.task).toMatchObject({ archivedAt: null, retentionDays: 30, revision: 8 });
+});
+
 it("returns 404 for unconfigured and prototype project names without touching the store", async () => {
   const { service, files } = await setup();
   for (const project of ["nope", "constructor", "__proto__", "toString"]) {

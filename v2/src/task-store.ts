@@ -44,7 +44,11 @@ export interface Task extends TaskInput {
   revision: number;
   createdAt: string;
   updatedAt: string;
+  archivedAtMs: number | null;
+  retentionDays: number | null;
 }
+
+type TaskPatch = Partial<Omit<TaskInput, "source"> & Pick<Task, "archivedAtMs" | "retentionDays">>;
 
 export interface OnDoneRule {
   from: string;
@@ -133,7 +137,7 @@ export interface TaskTransaction {
     projectId: string,
     id: string,
     expectedRevision: number,
-    patch: Partial<Omit<TaskInput, "source">>,
+    patch: TaskPatch,
     now: string,
   ): TaskWriteResult;
   get(projectId: string, id: string): Task | null;
@@ -204,6 +208,8 @@ interface TaskRow {
   paused: number;
   createdAt: BlobColumn;
   updatedAt: BlobColumn;
+  archivedAtMs: number | null;
+  retentionDays: number | null;
 }
 interface StatusSetRow {
   revision: number;
@@ -374,6 +380,15 @@ const MIGRATIONS: readonly ((db: DatabaseSync) => void)[] = [
       CREATE INDEX task_runs_session ON task_runs (project_id, session_id);
     `);
   },
+  (db) => {
+    db.exec(`
+      ALTER TABLE tasks ADD COLUMN archived_at_ms INTEGER;
+      ALTER TABLE tasks ADD COLUMN retention_days INTEGER CHECK (retention_days > 0);
+      CREATE INDEX task_retention_due ON tasks (archived_at_ms + retention_days * 86400000)
+        WHERE archived_at_ms IS NOT NULL AND retention_days IS NOT NULL;
+      CREATE INDEX task_bindings_root ON task_bindings (binding_key);
+    `);
+  },
 ];
 
 // Node 22 truncates TEXT results at embedded NULs. Read the complete UTF-8 bytes.
@@ -382,7 +397,8 @@ const TASK_COLUMNS = `CAST(project_id AS BLOB) AS projectId, CAST(id AS BLOB) AS
   CAST(status AS BLOB) AS status, CAST(priority AS BLOB) AS priority,
   CAST(source AS BLOB) AS source, CAST(links AS BLOB) AS links,
   CAST(assigned_agent AS BLOB) AS assignedAgent, CAST(depends_on AS BLOB) AS dependsOn,
-  paused, CAST(created_at AS BLOB) AS createdAt, CAST(updated_at AS BLOB) AS updatedAt`;
+  paused, CAST(created_at AS BLOB) AS createdAt, CAST(updated_at AS BLOB) AS updatedAt,
+  archived_at_ms AS archivedAtMs, retention_days AS retentionDays`;
 const STATUS_SET_COLUMNS = `revision, CAST(statuses AS BLOB) AS statuses,
   CAST(initial_status AS BLOB) AS initialStatus, CAST(final_statuses AS BLOB) AS finalStatuses,
   CAST(updated_at AS BLOB) AS updatedAt`;
@@ -403,7 +419,9 @@ const PATCH_COLUMNS = {
   assignedAgent: "assigned_agent",
   dependsOn: "depends_on",
   paused: "paused",
-} as const satisfies Record<keyof Omit<TaskInput, "source">, string>;
+  archivedAtMs: "archived_at_ms",
+  retentionDays: "retention_days",
+} as const satisfies Record<keyof TaskPatch, string>;
 const SQLITE_BUSY = 5;
 const PRIORITIES: readonly string[] = ["low", "normal", "high", "urgent"];
 
@@ -489,6 +507,8 @@ function rowToTask(row: TaskRow): Task {
     paused: row.paused !== 0,
     createdAt: text(row.createdAt),
     updatedAt: text(row.updatedAt),
+    archivedAtMs: row.archivedAtMs,
+    retentionDays: row.retentionDays,
   };
 }
 
@@ -774,7 +794,13 @@ function buildTransaction(db: DatabaseSync, isDone: () => boolean): TaskTransact
               projectId,
               expectedRevision,
             )) as unknown as StatusSetRow[];
-      return row ? { status: "ok", set: rowToStatusSet(projectId, row) } : { status: "conflict" };
+      if (!row) return { status: "conflict" };
+      db.prepare(
+        `UPDATE tasks SET archived_at_ms = NULL, updated_at = ?, revision = revision + 1
+         WHERE project_id = ? AND archived_at_ms IS NOT NULL
+           AND status NOT IN (SELECT value FROM json_each(?))`,
+      ).run(now, projectId, finalStatuses);
+      return { status: "ok", set: rowToStatusSet(projectId, row) };
     },
     appendJournal(projectId, taskId, event, now) {
       live();

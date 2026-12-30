@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as hostMemory from "../../src/host-memory.js";
+import * as tmux from "../../src/runtime-tmux.js";
 import {
   archiveSessions,
   listSessions,
@@ -20,9 +21,15 @@ import {
   writeSession,
 } from "../../src/metadata.js";
 import { SessionService } from "../../src/session-service.js";
+import {
+  ensureSessionArtifactsDir,
+  setSessionArtifactOrigin,
+} from "../../src/session-artifacts.js";
+import { TASK_RETENTION_DAY_MS } from "../../src/session-tasks.js";
+import type { TaskRetention } from "../../src/task-retention.js";
 import { TodoLedgerCorruptError, TodoTransitionConflictError } from "../../src/todo.js";
 import * as taskStore from "../../src/task-store.js";
-import { runTaskTransaction } from "../../src/tasks.js";
+import { runTaskTransaction, TaskService } from "../../src/tasks.js";
 import type { SessionRecord, SpawnSessionRequest, TodoActor } from "../../src/types.js";
 
 const directories: string[] = [];
@@ -117,7 +124,228 @@ const actor = (id: string): TodoActor => ({ kind: "agent", agent: "claude", sess
 const add = (text: string) => ({ action: "add" as const, text, reason: "why" });
 const snapshot = (content: string, final = false) => ({ content, final });
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+async function retentionFixture() {
+  const f = fixture();
+  const tasks = new TaskService({ getDataDir: () => f.dataDir, hasProject: () => true });
+  const task = (await tasks.create({ project: "test", title: "Retain" })).task;
+  await tasks.changeStatus("test", task.id, { expectedRevision: 1, status: "done" });
+  const marked = f.legacy("test-retained", {
+    taskId: task.id,
+    taskDataVersion: 1,
+    status: "completed",
+  });
+  const ahead = runTaskTransaction(taskStore, f.dataDir, (tx) => {
+    tx.db
+      .prepare("INSERT INTO task_bindings VALUES (?, ?, ?, ?)")
+      .run("test", `desk:${marked.id}`, task.id, marked.createdAt);
+    return tx.update(
+      "test",
+      task.id,
+      2,
+      {
+        archivedAtMs: Date.parse(marked.createdAt) - TASK_RETENTION_DAY_MS,
+        retentionDays: 1,
+      },
+      marked.createdAt,
+    );
+  });
+  expect(ahead.status).toBe("ok");
+  writeSession(f.dataDir, marked);
+  const id = "agent-history-retained-2026-01-01-working-to-idle.jsonl";
+  const path = join(ensureSessionArtifactsDir(f.dataDir, marked.id), id);
+  writeFileSync(path, "history");
+  setSessionArtifactOrigin(f.dataDir, marked.id, id, "automatic");
+  const fleet = vi.spyOn(tmux, "readFreshTmuxFleetNames").mockResolvedValue(new Set());
+  const internal = f.service as unknown as {
+    discoverSessionOwners(): Promise<{ status: "ok"; sessionIds: string[] }>;
+    taskRetention: TaskRetention;
+  };
+  const detached = vi
+    .spyOn(internal, "discoverSessionOwners")
+    .mockResolvedValue({ status: "ok", sessionIds: [] });
+  const preview = async () => {
+    const plan = await f.service.cleanupTaskArtifacts("test", task.id);
+    if (!("token" in plan)) throw new Error("Expected preview");
+    return plan;
+  };
+  return {
+    ...f,
+    tasks,
+    task,
+    marked,
+    id,
+    path,
+    detached,
+    fleet,
+    preview,
+    retention: internal.taskRetention,
+  };
+}
+
 describe("task-owned session data", { timeout: 120_000 }, () => {
+  it("cleans a quiescent archived-only desk and refuses a foreign archived member", async () => {
+    const f = await retentionFixture();
+    const foreign = f.legacy("foreign-member", {
+      project: "other",
+      workspaceId: f.marked.id,
+      status: "completed",
+    });
+    writeSession(f.dataDir, foreign);
+    expect(archiveSessions(f.dataDir, [f.marked, foreign]).archivedIds).toEqual([
+      f.marked.id,
+      foreign.id,
+    ]);
+    const blocked = await f.preview();
+    expect(blocked).toMatchObject({ candidates: [], skipped: [{ deskId: f.marked.id }] });
+    await f.retention.sweep(Date.now() + TASK_RETENTION_DAY_MS);
+    expect(existsSync(f.path)).toBe(true);
+
+    rmSync(join(f.dataDir, "sessions-archive", foreign.project, `${foreign.id}.json`));
+    const preview = await f.preview();
+    expect(preview.candidates).toEqual([{ deskId: f.marked.id, artifactId: f.id, bytes: 7 }]);
+    expect(await f.service.cleanupTaskArtifacts("test", f.task.id, preview.token)).toMatchObject({
+      removedBytes: 7,
+      skipped: [],
+    });
+    expect(existsSync(f.path)).toBe(false);
+  });
+
+  it("rechecks archive state after a held runtime probe before removing bytes", async () => {
+    const f = await retentionFixture();
+    const preview = await f.preview();
+    const started = deferred<void>();
+    const probe = deferred<{ status: "ok"; sessionIds: string[] }>();
+    f.detached.mockImplementationOnce(async () => {
+      started.resolve();
+      return probe.promise;
+    });
+    const applying = f.service.cleanupTaskArtifacts("test", f.task.id, preview.token);
+    await Promise.race([
+      started.promise,
+      applying.then(() => {
+        throw new Error("Cleanup returned without checking runtime");
+      }),
+    ]);
+    try {
+      await f.tasks.updateRetention("test", f.task.id, { expectedRevision: 3, archived: false });
+    } finally {
+      probe.resolve({ status: "ok", sessionIds: [] });
+    }
+    await expect(applying).rejects.toMatchObject({ payload: { code: "cleanup_preview_changed" } });
+    expect(existsSync(f.path)).toBe(true);
+  });
+
+  it("keeps bytes when a reopen claims the desk during an apply probe", async () => {
+    const f = await retentionFixture();
+    const preview = await f.preview();
+    const probeStarted = deferred<void>();
+    const probeResult = deferred<{ status: "ok"; sessionIds: string[] }>();
+    f.detached.mockResolvedValueOnce({ status: "ok", sessionIds: [] });
+    f.detached.mockImplementationOnce(() => {
+      probeStarted.resolve();
+      return probeResult.promise;
+    });
+    const applying = f.service.cleanupTaskArtifacts("test", f.task.id, preview.token);
+    const reopening = f.service as unknown as {
+      withWorkspaceLifecycleLocks<T>(id: string, work: () => Promise<T>): Promise<T>;
+      prepareReopenLocked(id: string): Promise<never>;
+    };
+    const attempted = deferred<void>();
+    const priorLock = reopening.withWorkspaceLifecycleLocks.bind(reopening);
+    vi.spyOn(reopening, "withWorkspaceLifecycleLocks").mockImplementation((id, work) => {
+      attempted.resolve();
+      return priorLock(id, work);
+    });
+    const prepare = vi
+      .spyOn(reopening, "prepareReopenLocked")
+      .mockRejectedValue(new Error("fixture stops launch"));
+    await Promise.race([
+      probeStarted.promise,
+      applying.then(() => {
+        throw new Error("Cleanup returned without entering the apply probe");
+      }),
+    ]);
+    const reopen = expect(f.service.reopen(f.marked.id)).rejects.toThrow("fixture stops launch");
+    try {
+      await Promise.race([
+        attempted.promise,
+        reopen.then(() => {
+          throw new Error("Reopen returned without entering the lifecycle lock");
+        }),
+      ]);
+      expect(prepare).not.toHaveBeenCalled();
+    } finally {
+      probeResult.resolve({ status: "ok", sessionIds: [] });
+    }
+    expect(await applying).toMatchObject({
+      removed: [],
+      skipped: [{ deskId: f.marked.id, reason: "Desk members or runtime changed" }],
+    });
+    await reopen;
+    expect(prepare).toHaveBeenCalledWith(f.marked.id);
+    expect(existsSync(f.path)).toBe(true);
+  });
+
+  it("keeps history when the fleet probe fails or an archived session owns a detached process", async () => {
+    const f = await retentionFixture();
+    expect(archiveSessions(f.dataDir, [f.marked]).archivedIds).toEqual([f.marked.id]);
+    f.fleet.mockResolvedValueOnce(null);
+    expect(await f.preview()).toMatchObject({
+      candidates: [],
+      skipped: [{ reason: "Desk runtime could not be checked" }],
+    });
+    f.detached.mockResolvedValue({ status: "ok", sessionIds: [f.marked.id] });
+    expect(await f.preview()).toMatchObject({
+      candidates: [],
+      skipped: [{ reason: "Desk still has an active runtime" }],
+    });
+    await f.retention.sweep(Date.now() + TASK_RETENTION_DAY_MS);
+    expect(existsSync(f.path)).toBe(true);
+  });
+
+  it("blocks cleanup for a terminal runtime and fences history capture completed after close", async () => {
+    const f = await retentionFixture();
+    f.fleet.mockResolvedValue(new Set([f.marked.tmuxSession]));
+    expect(await f.preview()).toMatchObject({
+      candidates: [],
+      skipped: [{ deskId: f.marked.id, reason: "Desk still has an active runtime" }],
+    });
+    f.fleet.mockResolvedValue(new Set());
+    const running = { ...f.marked, status: "running" as const };
+    writeSession(f.dataDir, running);
+    const capture = f.service as unknown as {
+      findAgentHistoryFile(): Promise<string | null>;
+      captureStateTransitionArtifact(
+        record: SessionRecord,
+        transition: { at: string; fromState: "working"; toState: "idle" },
+      ): Promise<string | null>;
+    };
+    const source = deferred<string>();
+    const lookup = vi.spyOn(capture, "findAgentHistoryFile").mockReturnValueOnce(source.promise);
+    const exportPath = join(f.dir, "capture.jsonl");
+    writeFileSync(exportPath, "{}\n");
+    const pending = capture.captureStateTransitionArtifact(running, {
+      at: running.createdAt,
+      fromState: "working",
+      toState: "idle",
+    });
+    expect(lookup).toHaveBeenCalledOnce();
+    writeSession(f.dataDir, f.marked);
+    const preview = await f.preview();
+    await f.service.cleanupTaskArtifacts("test", f.task.id, preview.token);
+    source.resolve(exportPath);
+    await expect(pending).resolves.toBeNull();
+    expect(existsSync(f.path)).toBe(false);
+  });
+
   it("A4 retains artifacts when the last member's desk has an archived marked member", () => {
     const f = fixture();
     const marked = f.legacy("test-marked", {

@@ -27,6 +27,7 @@ import type { SessionRecord, SpawnSessionRequest } from "./types.js";
 
 /** Desks per project handled by one startup-sweep transaction. */
 export const TASK_BACKFILL_BATCH_DESKS = 50;
+export const TASK_RETENTION_DAY_MS = 86_400_000;
 
 type StoreModule = typeof TaskStoreModule;
 export type TaskBindTrigger = "read" | "startup";
@@ -57,6 +58,77 @@ const JOURNAL_WARNING_INTERVAL_MS = 60_000;
 
 function deskBindingKey(workspaceId: string): string {
   return `${DESK_KEY_PREFIX}${workspaceId}`;
+}
+
+export interface TaskDeskCursor {
+  project: string;
+  taskId: string;
+  deskId: string;
+}
+
+function deskIdFromBinding(key: string): string {
+  return key.slice(DESK_KEY_PREFIX.length);
+}
+
+export function taskDeskIds(tx: TaskTransaction, project: string, taskId: string): string[] {
+  const rows = tx.db
+    .prepare(
+      `SELECT CAST(binding_key AS BLOB) AS key FROM task_bindings
+       WHERE project_id = ? AND task_id = ? AND binding_key GLOB ? ORDER BY binding_key`,
+    )
+    .all(project, taskId, `${DESK_KEY_PREFIX}*`) as unknown as { key: Uint8Array }[];
+  return rows.map((row) => deskIdFromBinding(Buffer.from(row.key).toString("utf8")));
+}
+
+export function taskOwnsDeskRoot(tx: TaskTransaction, desk: TaskDeskCursor): boolean {
+  const rows = tx.db
+    .prepare(
+      `SELECT CAST(project_id AS BLOB) AS project, CAST(task_id AS BLOB) AS taskId
+       FROM task_bindings WHERE binding_key = ? LIMIT 2`,
+    )
+    .all(deskBindingKey(desk.deskId)) as unknown as { project: Uint8Array; taskId: Uint8Array }[];
+  const [row] = rows;
+  return (
+    rows.length === 1 &&
+    row !== undefined &&
+    Buffer.from(row.project).toString("utf8") === desk.project &&
+    Buffer.from(row.taskId).toString("utf8") === desk.taskId
+  );
+}
+
+export function dueTaskDesks(
+  tx: TaskTransaction,
+  now: number,
+  after: TaskDeskCursor | null,
+  limit: number,
+): TaskDeskCursor[] {
+  const rows = tx.db
+    .prepare(
+      `SELECT CAST(t.project_id AS BLOB) AS project, CAST(t.id AS BLOB) AS taskId,
+              CAST(b.binding_key AS BLOB) AS key
+       FROM tasks t INDEXED BY task_retention_due
+       CROSS JOIN task_bindings b INDEXED BY task_bindings_task
+         ON b.project_id = t.project_id AND b.task_id = t.id
+       WHERE t.archived_at_ms IS NOT NULL AND t.retention_days IS NOT NULL
+         AND t.archived_at_ms + t.retention_days * ${TASK_RETENTION_DAY_MS} <= ?
+         AND b.binding_key GLOB ?
+         AND (? IS NULL OR (t.project_id, t.id, b.binding_key) > (?, ?, ?))
+       ORDER BY t.project_id, t.id, b.binding_key LIMIT ?`,
+    )
+    .all(
+      now,
+      `${DESK_KEY_PREFIX}*`,
+      after?.project ?? null,
+      after?.project ?? null,
+      after?.taskId ?? null,
+      after ? deskBindingKey(after.deskId) : null,
+      limit,
+    ) as unknown as { project: Uint8Array; taskId: Uint8Array; key: Uint8Array }[];
+  return rows.map((row) => ({
+    project: Buffer.from(row.project).toString("utf8"),
+    taskId: Buffer.from(row.taskId).toString("utf8"),
+    deskId: deskIdFromBinding(Buffer.from(row.key).toString("utf8")),
+  }));
 }
 
 function seedText(record: SessionRecord): string {
@@ -321,21 +393,7 @@ export class SessionTaskBinder {
     const store = this.store();
     const dataDir = resolve(this.getDataDir());
     if (!store.TaskStore.exists(dataDir)) return [];
-    const rows = runTaskTransaction(
-      store,
-      dataDir,
-      (tx) =>
-        tx.db
-          .prepare(
-            "SELECT CAST(binding_key AS BLOB) AS key FROM task_bindings WHERE project_id = ? AND task_id = ?",
-          )
-          .all(project, taskId) as unknown as { key: Uint8Array }[],
-    );
-    return rows
-      .map((row) => Buffer.from(row.key).toString("utf8"))
-      .filter((key) => key.startsWith(DESK_KEY_PREFIX))
-      .map((key) => key.slice(DESK_KEY_PREFIX.length))
-      .sort();
+    return runTaskTransaction(store, dataDir, (tx) => taskDeskIds(tx, project, taskId));
   }
 
   async appendSessionEntry(record: SessionRecord, event: TaskSessionJournalEvent): Promise<void> {
