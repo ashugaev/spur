@@ -1,15 +1,14 @@
 import { performance } from "node:perf_hooks";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 
-const ORIGINAL_EDGE_LIMIT = 6000;
-const ORIGINAL_PIXELS = 4096 ** 2;
-const PREPARED_PIXELS = 3200 ** 2;
+export const CODEX_IMAGE_EDGE_LIMIT = 6000;
+export const CODEX_ORIGINAL_PIXELS = 4096 ** 2;
+export const CODEX_PREPARED_PIXELS = 3200 ** 2;
 const PATCH_EDGE = 32;
 const PATCH_BUDGET = 10_000;
-const CONVERSION_DEADLINE_MS = 15_000;
 const SLICE_MS = 5;
 
-export const CODEX_PREPARED_PNG_BYTES = 32 * 1024 * 1024;
+export const CODEX_PREPARED_IMAGE_BYTES = 32 * 1024 * 1024;
 
 export interface CodexImageSize {
   width: number;
@@ -18,14 +17,14 @@ export interface CodexImageSize {
 
 function fitsOriginalProfile(width: number, height: number): boolean {
   return (
-    Math.max(width, height) <= ORIGINAL_EDGE_LIMIT &&
+    Math.max(width, height) <= CODEX_IMAGE_EDGE_LIMIT &&
     Math.ceil(width / PATCH_EDGE) * Math.ceil(height / PATCH_EDGE) <= PATCH_BUDGET
   );
 }
 
 export function codexOriginalResize({ width, height }: CodexImageSize): CodexImageSize | null {
-  if (width * height > ORIGINAL_PIXELS || fitsOriginalProfile(width, height)) return null;
-  const edgeScale = Math.min(1, ORIGINAL_EDGE_LIMIT / Math.max(width, height));
+  if (width * height > CODEX_ORIGINAL_PIXELS || fitsOriginalProfile(width, height)) return null;
+  const edgeScale = Math.min(1, CODEX_IMAGE_EDGE_LIMIT / Math.max(width, height));
   let targetWidth = Math.max(1, Math.round(width * edgeScale));
   let targetHeight = Math.max(1, Math.round(height * edgeScale));
   if (!fitsOriginalProfile(targetWidth, targetHeight)) {
@@ -42,7 +41,7 @@ export function codexOriginalResize({ width, height }: CodexImageSize): CodexIma
   return targetWidth <= width &&
     targetHeight <= height &&
     (targetWidth < width || targetHeight < height) &&
-    targetWidth * targetHeight <= PREPARED_PIXELS &&
+    targetWidth * targetHeight <= CODEX_PREPARED_PIXELS &&
     fitsOriginalProfile(targetWidth, targetHeight)
     ? { width: targetWidth, height: targetHeight }
     : null;
@@ -71,7 +70,7 @@ function triangleKernel(input: number, output: number, position: number): Triang
 }
 
 function fillVerticalChannels(
-  input: Buffer,
+  input: Uint8Array,
   row: Float32Array,
   stride: number,
   base: number,
@@ -89,10 +88,11 @@ function fillVerticalChannels(
   }
 }
 
-function compareHorizontalPixels(
+function projectHorizontalPixels(
   row: Float32Array,
-  output: Buffer,
+  output: Uint8Array,
   outputIndex: number,
+  channels: 3 | 4,
   kernels: TriangleKernel[],
   first: number,
   start: number,
@@ -102,15 +102,19 @@ function compareHorizontalPixels(
   for (let x = start; x < end; x++) {
     const kernel = kernels[x];
     if (!kernel) return false;
-    const offset = (kernel.left - first) * 4;
-    for (let channel = 0; channel < 4; channel++) {
+    const offset = (kernel.left - first) * channels;
+    for (let channel = 0; channel < channels; channel++) {
       let sum = 0;
       for (let j = 0; j < kernel.weights.length; j++) {
         sum = f32(
-          sum + f32((row[offset + j * 4 + channel] as number) * (kernel.weights[j] as number)),
+          sum +
+            f32((row[offset + j * channels + channel] as number) * (kernel.weights[j] as number)),
         );
       }
-      if (Math.round(Math.max(0, Math.min(255, sum))) !== output[outputIndex++]) return false;
+      const pixel = Math.round(Math.max(0, Math.min(255, sum)));
+      if (channels === 3) output[outputIndex] = pixel;
+      else if (pixel !== output[outputIndex]) return false;
+      outputIndex++;
     }
   }
   return true;
@@ -121,22 +125,49 @@ export async function matchesCodexOriginalResize(
   prepared: Buffer,
   original: CodexImageSize,
   target: CodexImageSize,
+  deadline: number,
+  signal?: AbortSignal,
 ): Promise<boolean> {
-  const deadline = performance.now() + CONVERSION_DEADLINE_MS;
   const { default: sharp } = await import("sharp");
   const decode = (bytes: Buffer, limitInputPixels: number) =>
     sharp(bytes, { failOn: "warning", limitInputPixels })
       .ensureAlpha()
       .raw({ depth: "uchar" })
       .toBuffer();
-  const input = await decode(source, ORIGINAL_PIXELS);
-  if (performance.now() >= deadline) return false;
-  const output = await decode(prepared, PREPARED_PIXELS);
-  if (performance.now() >= deadline) return false;
-  const stride = original.width * 4;
+  const input = await decode(source, CODEX_ORIGINAL_PIXELS);
+  if (signal?.aborted || performance.now() >= deadline) return false;
+  const output = await decode(prepared, CODEX_PREPARED_PIXELS);
+  return projectCodexResize(input, output, original, target, 4, deadline, signal);
+}
+
+export async function resizeCodexRgb(
+  input: Uint8Array,
+  original: CodexImageSize,
+  target: CodexImageSize,
+  deadline: number,
+  signal?: AbortSignal,
+): Promise<Uint8Array<ArrayBuffer> | null> {
+  const output = new Uint8Array(target.width * target.height * 3);
+  return (await projectCodexResize(input, output, original, target, 3, deadline, signal))
+    ? output
+    : null;
+}
+
+async function projectCodexResize(
+  input: Uint8Array,
+  output: Uint8Array,
+  original: CodexImageSize,
+  target: CodexImageSize,
+  channels: 3 | 4,
+  deadline: number,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const stride = original.width * channels;
   if (
     input.length !== stride * original.height ||
-    output.length !== target.width * target.height * 4
+    output.length !== target.width * target.height * channels ||
+    signal?.aborted ||
+    performance.now() >= deadline
   )
     return false;
 
@@ -146,17 +177,17 @@ export async function matchesCodexOriginalResize(
   const ratio = Math.max(1, original.width / target.width);
   const stripWidth = Math.max(1, Math.min(1024, Math.floor(4096 / ratio)));
   const row = new Float32Array(
-    Math.min(original.width, Math.ceil((stripWidth + 2) * ratio) + 2) * 4,
+    Math.min(original.width, Math.ceil((stripWidth + 2) * ratio) + 2) * channels,
   );
   let sliceEnd = performance.now() + SLICE_MS;
   const pause = async () => {
-    if (performance.now() >= deadline) return false;
+    if (signal?.aborted || performance.now() >= deadline) return false;
     await yieldToEventLoop();
     const now = performance.now();
     sliceEnd = now + SLICE_MS;
-    return now < deadline;
+    return now < deadline && !signal?.aborted;
   };
-  const cacheKernels = original.width <= ORIGINAL_EDGE_LIMIT;
+  const cacheKernels = original.width <= CODEX_IMAGE_EDGE_LIMIT;
   for (let y = 0; y < target.height; y++) {
     const { left, weights } = triangleKernel(original.height, target.height, y);
     const sampleBatch = Math.max(1, Math.floor(20_000 / weights.length));
@@ -173,21 +204,22 @@ export async function matchesCodexOriginalResize(
       const first = kernels[0]?.left ?? 0;
       const last = kernels.at(-1);
       if (!last) return false;
-      const columns = (last.left + last.weights.length - first) * 4;
-      const base = left * stride + first * 4;
+      const columns = (last.left + last.weights.length - first) * channels;
+      const base = left * stride + first * channels;
       for (let column = 0; column < columns; column += sampleBatch) {
         const stop = Math.min(columns, column + sampleBatch);
         fillVerticalChannels(input, row, stride, base, weights, column, stop);
         if (performance.now() >= sliceEnd && !(await pause())) return false;
       }
-      const outputBase = (y * target.width + start) * 4;
+      const outputBase = (y * target.width + start) * channels;
       const outputBatch = cacheKernels ? 64 : 1;
       for (let x = 0; x < kernels.length; x += outputBatch) {
         if (
-          !compareHorizontalPixels(
+          !projectHorizontalPixels(
             row,
             output,
-            outputBase + x * 4,
+            outputBase + x * channels,
+            channels,
             kernels,
             first,
             x,
@@ -199,5 +231,5 @@ export async function matchesCodexOriginalResize(
       }
     }
   }
-  return performance.now() < deadline;
+  return !signal?.aborted && performance.now() < deadline;
 }

@@ -5448,6 +5448,7 @@ export class SessionService {
   private readonly spawnAdmissionWaiters = new Set<SpawnAdmissionWaiter>();
   private readonly pendingSpawnIds = new Set<string>();
   private admissionStopped = false;
+  private readonly startupReceiptAbort = new AbortController();
   private readonly foregroundSpawnReceipts = new Map<symbol, ForegroundSpawnReceipt>();
   // Source id -> the keyed handoff running for it, so a same-key retry waits for its result.
   private readonly keyedHandoffsInFlight = new Map<
@@ -5870,6 +5871,7 @@ export class SessionService {
     this.transitionsBinding?.unregister();
     this.transitionsBinding = undefined;
     this.admissionStopped = true;
+    this.startupReceiptAbort.abort();
     for (const waiter of this.spawnAdmissionWaiters) {
       this.cancelSpawnAdmission(waiter, "disposed");
     }
@@ -21969,15 +21971,19 @@ export class SessionService {
           await handle.close();
         }
       }
-      return await hasCodexStartupReceipt(this.codexSessionsDir(record.id), {
-        nativeSessionId: record.agentSessionId,
-        worktreePath: realpathSync(record.worktreePath),
-        offsets: ackBaseline.offsets,
-        uncertainAt,
-        message,
-        images,
-        attemptIdentity: `${record.agentLaunchId}:${intent.pane.pid}:${intent.pane.starttime}`,
-      });
+      return await hasCodexStartupReceipt(
+        this.codexSessionsDir(record.id),
+        {
+          nativeSessionId: record.agentSessionId,
+          worktreePath: realpathSync(record.worktreePath),
+          offsets: ackBaseline.offsets,
+          uncertainAt,
+          message,
+          images,
+          attemptIdentity: `${record.agentLaunchId}:${intent.pane.pid}:${intent.pane.starttime}`,
+        },
+        this.startupReceiptAbort.signal,
+      );
     } catch {
       return false;
     }

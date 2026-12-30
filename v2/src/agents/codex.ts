@@ -30,11 +30,14 @@ import {
   type SidecarMcpBinding,
 } from "../types.js";
 import {
-  CODEX_PREPARED_PNG_BYTES,
+  CODEX_ORIGINAL_PIXELS,
+  CODEX_PREPARED_IMAGE_BYTES,
+  CODEX_PREPARED_PIXELS,
   codexOriginalResize,
   matchesCodexOriginalResize,
   type CodexImageSize,
 } from "./codex-startup-resize.js";
+import { codexStartupJpegSize, matchesCodexStartupJpeg } from "./codex-startup-jpeg.js";
 import { MAX_RETAINED_CONVERSATION_ENTRIES } from "../claude-jsonl-state.js";
 import { createConcurrencyGate } from "../concurrency-gate.js";
 import { SCAN_CHUNK_BYTES, scanJsonlLines } from "../jsonl-scan.js";
@@ -1240,6 +1243,8 @@ const CODEX_STARTUP_IMAGE_EDGE = 2048;
 const CODEX_STARTUP_ROLLOUT_BYTES = 128 * 1024 * 1024;
 const CODEX_STARTUP_LINE_BYTES = 69 * 1024 * 1024;
 const CODEX_STARTUP_IMAGES_BYTES = 50 * 1024 * 1024;
+const CODEX_STARTUP_RESIZE_PIXELS = 2 * (CODEX_ORIGINAL_PIXELS + CODEX_PREPARED_PIXELS);
+const CODEX_STARTUP_IMAGE_DEADLINE_MS = 30_000;
 const CODEX_RESIZE_RETRY_MS = 30_000;
 const CODEX_RESIZE_RETRY_ROOTS = 8;
 const codexResizeRetries = new Map<
@@ -1399,6 +1404,7 @@ async function matchesCodexStartupGif(
   bytes: Buffer,
   png: Buffer,
   size: CodexImageSize,
+  expired: () => boolean,
 ): Promise<boolean> {
   const frame = stillGifFrame(bytes, size);
   if (!frame) return false;
@@ -1416,11 +1422,13 @@ async function matchesCodexStartupGif(
     indexed[offset + 2] = 0x5a;
   }
   const { default: sharp } = await import("sharp");
+  if (expired()) return false;
   const options = { failOn: "warning", limitInputPixels: CODEX_STARTUP_IMAGE_EDGE ** 2 } as const;
   const original = sharp(indexed, options);
   const prepared = sharp(png, options);
   const gifMeta = await original.metadata();
   if (
+    expired() ||
     gifMeta.format !== "gif" ||
     gifMeta.pages !== 1 ||
     gifMeta.hasProfile ||
@@ -1430,8 +1438,13 @@ async function matchesCodexStartupGif(
   )
     return false;
   const indices = await original.ensureAlpha().raw({ depth: "uchar" }).toBuffer();
+  if (expired()) return false;
   const pixels = await prepared.raw({ depth: "uchar" }).toBuffer();
-  if (indices.length !== size.width * size.height * 4 || pixels.length !== indices.length)
+  if (
+    expired() ||
+    indices.length !== size.width * size.height * 4 ||
+    pixels.length !== indices.length
+  )
     return false;
   for (let y = 0; y < size.height; y++) {
     for (let x = 0; x < size.width; x++) {
@@ -1465,12 +1478,24 @@ async function matchesCodexStartupGif(
 }
 
 type CodexStartupImageEvidence = { url: string; detail: unknown };
+type CodexStartupImageProjection =
+  | { kind: "gif"; source: Buffer; encoded: string; target: CodexImageSize }
+  | {
+      kind: "png" | "jpeg";
+      source: Buffer;
+      encoded: string;
+      original: CodexImageSize;
+      target: CodexImageSize;
+    };
 
 async function matchesCodexStartupImages(
   evidence: CodexStartupImageEvidence[],
   images: CodexStartupReceipt["images"],
   resizeStarted: () => void,
+  signal?: AbortSignal,
 ): Promise<boolean> {
+  const deadline = performance.now() + CODEX_STARTUP_IMAGE_DEADLINE_MS;
+  const expired = () => signal?.aborted || performance.now() >= deadline;
   let aggregate = 0;
   const preparedEvidence: {
     entry: CodexStartupImageEvidence;
@@ -1490,37 +1515,45 @@ async function matchesCodexStartupImages(
     if (
       !encodedLength ||
       encodedLength % 4 ||
-      length > CODEX_PREPARED_PNG_BYTES ||
+      length > CODEX_PREPARED_IMAGE_BYTES ||
       aggregate > CODEX_STARTUP_IMAGES_BYTES
     )
       return false;
     preparedEvidence.push({ entry, mime, offset: header[0].length, length });
   }
-  let resized = false;
+  let resizePixels = 0;
+  const projections: CodexStartupImageProjection[] = [];
   for (const [index, image] of images.entries()) {
+    if (expired()) return false;
     const preparedImage = preparedEvidence[index];
     if (!preparedImage) return false;
     const { entry, mime, offset, length } = preparedImage;
     const encoded = entry.url.slice(offset);
     if (length === image.bytes.length && encoded === image.bytes.toString("base64")) continue;
-    if (mime !== "image/png") return false;
-
     const isGif = /^GIF8[79]a$/.test(image.bytes.toString("latin1", 0, 6));
-    if (isGif ? length > MAX_ATTACHMENT_BYTES : resized || entry.detail !== "original")
+    if (
+      isGif
+        ? mime !== "image/png" || length > MAX_ATTACHMENT_BYTES
+        : (mime !== "image/png" && mime !== "image/jpeg") || entry.detail !== "original"
+    )
       return false;
-    const png = Buffer.from(encoded, "base64");
-    if (png.length !== length || png.toString("base64") !== encoded) return false;
-    const prepared = codexStartupPngSize(png);
+    const preparedBytes = Buffer.from(encoded, "base64");
+    if (preparedBytes.length !== length || preparedBytes.toString("base64") !== encoded)
+      return false;
+    const prepared =
+      mime === "image/jpeg"
+        ? codexStartupJpegSize(preparedBytes, CODEX_PREPARED_PIXELS)
+        : codexStartupPngSize(preparedBytes);
     if (!prepared) return false;
     if (isGif) {
-      if (
-        Math.max(prepared.width, prepared.height) > CODEX_STARTUP_IMAGE_EDGE ||
-        !(await matchesCodexStartupGif(image.bytes, png, prepared))
-      )
-        return false;
+      if (Math.max(prepared.width, prepared.height) > CODEX_STARTUP_IMAGE_EDGE) return false;
+      projections.push({ kind: "gif", source: image.bytes, encoded, target: prepared });
       continue;
     }
-    const original = codexStartupPngSize(image.bytes, true);
+    const original =
+      mime === "image/jpeg"
+        ? codexStartupJpegSize(image.bytes, CODEX_ORIGINAL_PIXELS)
+        : codexStartupPngSize(image.bytes, true);
     const target = original && codexOriginalResize(original);
     if (
       !original ||
@@ -1529,11 +1562,31 @@ async function matchesCodexStartupImages(
       target.height !== prepared.height
     )
       return false;
-    resizeStarted();
-    if (!(await matchesCodexOriginalResize(image.bytes, png, original, target))) return false;
-    resized = true;
+    resizePixels += original.width * original.height + target.width * target.height;
+    if (resizePixels > CODEX_STARTUP_RESIZE_PIXELS) return false;
+    projections.push({
+      kind: mime === "image/jpeg" ? "jpeg" : "png",
+      source: image.bytes,
+      encoded,
+      original,
+      target,
+    });
   }
-  return true;
+  for (const projection of projections) {
+    if (expired()) return false;
+    const { source, target } = projection;
+    const prepared = Buffer.from(projection.encoded, "base64");
+    if (projection.kind === "gif") {
+      if (!(await matchesCodexStartupGif(source, prepared, target, expired))) return false;
+      continue;
+    }
+    resizeStarted();
+    const compare =
+      projection.kind === "jpeg" ? matchesCodexStartupJpeg : matchesCodexOriginalResize;
+    if (!(await compare(source, prepared, projection.original, target, deadline, signal)))
+      return false;
+  }
+  return !expired();
 }
 
 function codexStartupInput(
@@ -1722,6 +1775,7 @@ async function firstCodexTurnReceivedStartup(
   receipt: CodexStartupReceipt,
   hookPath: string,
   resizeStarted: () => void,
+  signal?: AbortSignal,
 ): Promise<boolean> {
   const attemptAt = rolloutTimestamp(receipt.uncertainAt);
   const metadataAt = rolloutTimestamp(header["timestamp"]);
@@ -1786,7 +1840,7 @@ async function firstCodexTurnReceivedStartup(
         id !== undefined &&
         images !== null &&
         !pendingStop?.external &&
-        (await matchesCodexStartupImages(images, receipt.images, resizeStarted))
+        (await matchesCodexStartupImages(images, receipt.images, resizeStarted, signal))
       );
     if (typedStop) {
       if (
@@ -1833,8 +1887,10 @@ async function firstCodexTurnReceivedStartup(
 export async function hasCodexStartupReceipt(
   sessionsDir: string,
   receipt: CodexStartupReceipt,
+  signal?: AbortSignal,
 ): Promise<boolean> {
   if (
+    signal?.aborted ||
     !receipt.images.length ||
     receipt.images.length > MAX_ATTACHMENTS ||
     receipt.images.some(({ bytes }) => bytes.length > MAX_ATTACHMENT_BYTES)
@@ -1845,6 +1901,7 @@ export async function hasCodexStartupReceipt(
   try {
     const snapshots = new Map<string, Stats>();
     for (const filePath of await collectJsonlFiles(sessionsDir, 0, true)) {
+      if (signal?.aborted) return false;
       const rollout = await openCodexRollout(sessionsDir, filePath);
       if (!rollout) return false;
       const { handle, observed } = rollout;
@@ -1875,9 +1932,16 @@ export async function hasCodexStartupReceipt(
           return false;
         const resizeAttempt = { started: false };
         if (
-          !(await firstCodexTurnReceivedStartup(lines, header, receipt, hookPath, () => {
-            resizeAttempt.started = true;
-          }))
+          !(await firstCodexTurnReceivedStartup(
+            lines,
+            header,
+            receipt,
+            hookPath,
+            () => {
+              resizeAttempt.started = true;
+            },
+            signal,
+          ))
         ) {
           if (resizeAttempt.started && (await codexRolloutUnchanged(filePath, handle, observed))) {
             codexResizeRetries.delete(sessionsDir);
@@ -1910,7 +1974,8 @@ export async function hasCodexStartupReceipt(
     }
     return (
       (await realpath(match.path)) === resolve(match.path) &&
-      (await codexRolloutUnchanged(match.path, match.handle, match.observed))
+      (await codexRolloutUnchanged(match.path, match.handle, match.observed)) &&
+      !signal?.aborted
     );
   } catch {
     return false;

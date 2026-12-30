@@ -1,0 +1,4 @@
+The Codex startup JPEG verifier links image 0.25.9, zune-core 0.5.1,
+zune-jpeg 0.5.12, and their locked dependencies. License texts for the
+complete dependency closure and the Rust 1.88.0 runtime are included here.
+Rust and Cargo are used by maintainers to regenerate the bundled WebAssembly.

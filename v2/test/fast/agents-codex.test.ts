@@ -5,7 +5,7 @@ import type * as Readline from "node:readline";
 import type * as CodexModule from "../../src/agents/codex.js";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
-import { crc32 } from "node:zlib";
+import { crc32, gunzipSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 
 vi.mock("node:fs", () => ({
@@ -2634,13 +2634,152 @@ describe("scanCodexRolloutForMessage", () => {
           original(square),
         );
         const beforeOversized = shrink.mock.calls.length;
+        const oversizedPrepared = Buffer.alloc(resize.CODEX_PREPARED_IMAGE_BYTES + 1);
         await check(
           "oversized prepared PNG bytes",
-          [meta, start, resizePrompt(Buffer.alloc(resize.CODEX_PREPARED_PNG_BYTES + 1)), complete],
+          [meta, start, resizePrompt(oversizedPrepared), complete],
           false,
           original(square),
         );
         expect(shrink).toHaveBeenCalledTimes(beforeOversized);
+        const firstWide = await makePng(7000, 1, [], true);
+        const secondWide = await makePng(7500, 1, [[0, 0, 41, 113, 229, 167]], true);
+        const wideTarget = await makePng(6000, 1, []);
+        const slot = { path: `${image.path}-second`, bytes: secondWide };
+        const pair = { ...receipt, images: [{ ...image, bytes: firstWide }, slot] };
+        const pairInput = (later?: Buffer, first = wideTarget) =>
+          user(
+            [
+              ...imageParts(url(first, "png"), image.path, 1, "original"),
+              ...(later ? imageParts(url(later, "png"), slot.path, 2, "original") : []),
+              text(receipt.message),
+            ],
+            5,
+          );
+        await check(
+          "ordered resized PNG pair",
+          [meta, start, pairInput(wideTarget), complete],
+          true,
+          pair,
+        );
+        await check("first resized image alone", [meta, start, pairInput(), complete], false, pair);
+        const wrongWide = await makePng(6000, 1, [[5999, 0, 41, 113, 229, 168]]);
+        await check(
+          "wrong late second PNG pixel",
+          [meta, start, pairInput(wrongWide), complete],
+          false,
+          pair,
+        );
+        const reordered = user(
+          [
+            ...imageParts(url(wideTarget, "png"), slot.path, 2, "original"),
+            ...imageParts(url(wideTarget, "png"), image.path, 1, "original"),
+            text(receipt.message),
+          ],
+          5,
+        );
+        await check("reordered PNG frames", [meta, start, reordered, complete], false, pair);
+        const oversizedPair = {
+          ...receipt,
+          images: [1, 2, 3].map((index) => ({
+            path: `${image.path}-${index}`,
+            bytes: square,
+          })),
+        };
+        const beforePixels = shrink.mock.calls.length;
+        const oversizedPixels = user(
+          [
+            ...oversizedPair.images.flatMap(({ path }, index) =>
+              imageParts(url(squareTarget, "png"), path, index + 1, "original"),
+            ),
+            text(receipt.message),
+          ],
+          5,
+        );
+        await check(
+          "aggregate decoded pixel cap",
+          [meta, start, oversizedPixels, complete],
+          false,
+          oversizedPair,
+        );
+        expect(shrink).toHaveBeenCalledTimes(beforePixels);
+        const beforeDeadline = shrink.mock.calls.length;
+        const deadlineClock = vi.spyOn(performance, "now");
+        try {
+          shrink.mockImplementationOnce(
+            async (_source, _prepared, _original, _target, deadline) => {
+              deadlineClock.mockReturnValue(deadline + 1);
+              return true;
+            },
+          );
+          await check(
+            "second pair shares first deadline",
+            [meta, start, pairInput(wideTarget), complete],
+            false,
+            { ...pair, uncertainAt: at(1) },
+          );
+          expect(shrink).toHaveBeenCalledTimes(beforeDeadline + 1);
+        } finally {
+          deadlineClock.mockRestore();
+        }
+
+        const fixture = async (name: string) =>
+          gunzipSync(
+            await realPromises.readFile(
+              new URL(`../fixtures/codex-startup-jpeg/${name}.jpg.gz`, import.meta.url),
+            ),
+          );
+        const bigJpeg = await fixture("square-original");
+        const nativeJpeg = await fixture("square-prepared");
+        const mixed = { ...pair, images: [{ ...image, bytes: bigJpeg }, slot] };
+        const mixedInput = (jpeg: Buffer, detail = "original", mime = "jpeg") =>
+          user(
+            [
+              ...imageParts(url(jpeg, mime), image.path, 1, detail),
+              ...imageParts(url(wideTarget, "png"), slot.path, 2, "original"),
+              text(receipt.message),
+            ],
+            5,
+          );
+        await check(
+          "mixed ordered JPEG and PNG",
+          [meta, start, mixedInput(nativeJpeg), complete],
+          true,
+          mixed,
+        );
+        await check(
+          "unchanged JPEG and resized PNG",
+          [meta, start, mixedInput(bigJpeg, "high"), complete],
+          true,
+          mixed,
+        );
+        await check(
+          "changed JPEG detail",
+          [meta, start, mixedInput(nativeJpeg, "high"), complete],
+          false,
+          mixed,
+        );
+        await check(
+          "wrong native JPEG MIME",
+          [meta, start, mixedInput(nativeJpeg, "original", "png"), complete],
+          false,
+          mixed,
+        );
+        const badEoi = Buffer.concat([nativeJpeg, Buffer.from([0])]);
+        await check(
+          "trailing bytes after JPEG EOI",
+          [meta, start, mixedInput(badEoi), complete],
+          false,
+          mixed,
+        );
+        const changedJpeg = Buffer.from(nativeJpeg);
+        changedJpeg[changedJpeg.length - 4] = changedJpeg.readUInt8(changedJpeg.length - 4) ^ 1;
+        await check(
+          "changed late JPEG bytes",
+          [meta, start, mixedInput(changedJpeg), complete],
+          false,
+          mixed,
+        );
       } finally {
         shrink.mockRestore();
       }
@@ -2657,6 +2796,57 @@ describe("scanCodexRolloutForMessage", () => {
       await realPromises.rm(base, { recursive: true, force: true });
     }
   });
+
+  it(
+    "matches a rectangular native JPEG and releases the worker on cancellation",
+    {
+      timeout: 40_000,
+    },
+    async () => {
+      const realPromises = await vi.importActual<typeof FsPromises>("node:fs/promises");
+      const fixture = (name: string) =>
+        realPromises
+          .readFile(new URL(`../fixtures/codex-startup-jpeg/${name}.jpg.gz`, import.meta.url))
+          .then((bytes) => gunzipSync(bytes));
+      const [original, prepared] = await Promise.all([
+        fixture("rect-original"),
+        fixture("rect-prepared"),
+      ]);
+      const { codexStartupJpegSize, matchesCodexStartupJpeg } =
+        await import("../../src/agents/codex-startup-jpeg.js");
+      const size = { width: 4096, height: 3072 };
+      const target = { width: 3669, height: 2752 };
+      expect(codexStartupJpegSize(original, 4096 ** 2)).toEqual(size);
+      expect(codexStartupJpegSize(prepared, 3200 ** 2)).toEqual(target);
+      const malformed = Buffer.from(original);
+      malformed[3] = 0xe1;
+      expect(codexStartupJpegSize(malformed, 4096 ** 2)).toBeNull();
+      const deadline = performance.now() + 30_000;
+      const abort = new AbortController();
+      const cancelled = matchesCodexStartupJpeg(
+        original,
+        prepared,
+        size,
+        target,
+        deadline,
+        abort.signal,
+      );
+      abort.abort();
+      await expect(
+        matchesCodexStartupJpeg(original, prepared, size, target, deadline),
+      ).resolves.toBe(false);
+      await expect(cancelled).resolves.toBe(false);
+      await expect(
+        matchesCodexStartupJpeg(original, prepared, size, target, performance.now()),
+      ).resolves.toBe(false);
+      await expect(
+        matchesCodexStartupJpeg(original, prepared, size, target, performance.now() + 10),
+      ).resolves.toBe(false);
+      await expect(
+        matchesCodexStartupJpeg(original, prepared, size, target, deadline),
+      ).resolves.toBe(true);
+    },
+  );
 
   it("finds response_item/message user text with exact trimmed match", async () => {
     const line = JSON.stringify({

@@ -35793,6 +35793,7 @@ describe("SessionService", () => {
                 sessions.set(id, successor);
               } else {
                 service.dispose();
+                expect(scanner.mock.calls[0]?.[2]?.aborted).toBe(true);
               }
             } finally {
               release(true);
