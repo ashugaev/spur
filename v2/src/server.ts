@@ -78,6 +78,7 @@ import {
   SessionTransitionsCursorError,
 } from "./session-transitions.js";
 import { ACTIONS_COLLECTION, StoreError, StoreService, type StoreQuery } from "./stores.js";
+import { TaskAgentService } from "./task-agents.js";
 import { decodeTaskSegment, TaskError, TaskService } from "./tasks.js";
 import { SseHub, acceptsEventStream } from "./sse.js";
 import { StoreAgent, parseAgentMessage } from "./store-agent.js";
@@ -1085,6 +1086,13 @@ export async function startServer(
   const tasks = new TaskService({
     hasProject: (project) => service.hasProject(project),
     getDataDir: () => service.config.dataDir,
+  });
+  const taskAgents = new TaskAgentService({
+    hasProject: (project) => service.hasProject(project),
+    getDataDir: () => service.config.dataDir,
+    spawn: (spawnRequest) => service.spawnFromRequest(spawnRequest, "background"),
+    findSpawn: (project, key) => service.getTriggerBirth(project, `api:${key}`),
+    getSession: (sessionId) => service.get(sessionId),
   });
   const sseHub = new SseHub();
   const pageSources = new PageSourceSync(() => service.config.dataDir);
@@ -3322,6 +3330,59 @@ export async function startServer(
           response,
           200,
           await tasks.setStatuses(decodeTaskSegment(taskStatusesMatch[1]), body),
+        );
+        return;
+      }
+      const taskAgentsMatch = path.match(/^\/tasks\/([^/]+)\/agents$/);
+      if (method === "GET" && taskAgentsMatch?.[1]) {
+        sendJson(response, 200, await taskAgents.list(decodeTaskSegment(taskAgentsMatch[1])));
+        return;
+      }
+      const taskAgentMatch = path.match(/^\/tasks\/([^/]+)\/agents\/([^/]+)$/);
+      if (method === "GET" && taskAgentMatch?.[1] && taskAgentMatch[2]) {
+        sendJson(
+          response,
+          200,
+          await taskAgents.get(
+            decodeTaskSegment(taskAgentMatch[1]),
+            decodeTaskSegment(taskAgentMatch[2]),
+          ),
+        );
+        return;
+      }
+      if (method === "PUT" && taskAgentMatch?.[1] && taskAgentMatch[2]) {
+        const body = await readJsonBody<unknown>(request);
+        const { created, agent } = await taskAgents.put(
+          decodeTaskSegment(taskAgentMatch[1]),
+          decodeTaskSegment(taskAgentMatch[2]),
+          body,
+        );
+        sendJson(response, created ? 201 : 200, { agent });
+        return;
+      }
+      if (method === "DELETE" && taskAgentMatch?.[1] && taskAgentMatch[2]) {
+        sendJson(
+          response,
+          200,
+          await taskAgents.delete(
+            decodeTaskSegment(taskAgentMatch[1]),
+            decodeTaskSegment(taskAgentMatch[2]),
+            url.searchParams,
+          ),
+        );
+        return;
+      }
+      const taskRunsMatch = path.match(/^\/tasks\/([^/]+)\/([^/]+)\/runs$/);
+      if (method === "POST" && taskRunsMatch?.[1] && taskRunsMatch[2]) {
+        const body = await readJsonBody<unknown>(request);
+        sendJson(
+          response,
+          201,
+          await taskAgents.run(
+            decodeTaskSegment(taskRunsMatch[1]),
+            decodeTaskSegment(taskRunsMatch[2]),
+            body,
+          ),
         );
         return;
       }

@@ -1,6 +1,7 @@
 import { mkdir, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
+import { writeSession } from "../../src/metadata.js";
 import { startServer } from "../../src/server.js";
 import * as taskStore from "../../src/task-store.js";
 import { runTaskTransaction } from "../../src/tasks.js";
@@ -349,5 +350,142 @@ it("reads and replaces the status set, and persists across a server restart", as
   expect(await second.call("POST", "/tasks", { project: "api", title: "after" })).toMatchObject({
     status: 201,
     body: { task: { id: "2", status: "todo" } },
+  });
+});
+
+it("serves agent definitions and runs ahead of task-id routes with documented codes", async () => {
+  const setup = await prepare();
+  const { call } = await boot(setup);
+  await call("POST", "/tasks", { project: "api", title: "t" });
+  const definition = {
+    expectedRevision: 0,
+    name: "Developer",
+    runtime: "claude",
+    prompt: "Implement {{taskId}}",
+    onDone: [{ from: "in_progress", to: "review" }],
+  };
+
+  expect(await call("GET", "/tasks/api/agents")).toEqual({
+    status: 200,
+    body: { project: "api", agents: [] },
+  });
+  expect(await call("GET", "/tasks/api/agents/journal")).toMatchObject({
+    status: 404,
+    body: { code: "agent_not_found", project: "api", agentId: "journal" },
+  });
+  expect(await call("PUT", "/tasks/api/agents/dev", definition)).toMatchObject({
+    status: 201,
+    body: { agent: { project: "api", id: "dev", revision: 1, maxCopies: 1, readOnly: false } },
+  });
+  expect(await call("PUT", "/tasks/api/agents/dev", definition)).toMatchObject({
+    status: 409,
+    body: { code: "revision_conflict", revision: 1 },
+  });
+  expect(
+    await call("PUT", "/tasks/api/agents/dev", {
+      ...definition,
+      expectedRevision: 1,
+      model: "a b",
+    }),
+  ).toMatchObject({
+    status: 400,
+    body: { code: "invalid_agent", reason: expect.stringMatching(/^model:/) },
+  });
+  expect(
+    await call("PUT", "/tasks/api/agents/dev", { ...definition, prompt: "{{secret}}" }),
+  ).toMatchObject({ status: 400, body: { code: "invalid_agent" } });
+  expect(
+    await call("PUT", "/tasks/api/agents/dev", {
+      ...definition,
+      expectedRevision: 1,
+      maxCopies: 2,
+    }),
+  ).toMatchObject({ status: 200, body: { agent: { revision: 2, maxCopies: 2 } } });
+  expect(await call("GET", "/tasks/api/agents")).toMatchObject({
+    status: 200,
+    body: { agents: [{ id: "dev", revision: 2 }] },
+  });
+  expect(await call("GET", "/tasks/api/agents/dev")).toMatchObject({
+    status: 200,
+    body: { agent: { id: "dev", revision: 2 } },
+  });
+  expect(await call("GET", "/tasks/api/1")).toMatchObject({
+    status: 200,
+    body: { task: { id: "1" } },
+  });
+  expect(await call("GET", "/tasks/nope/agents")).toMatchObject({
+    status: 404,
+    body: { code: "project_not_found" },
+  });
+
+  expect(
+    await call("POST", "/tasks/api/statuses", {
+      expectedRevision: 0,
+      statuses: [
+        { id: "backlog", name: "Backlog", order: 1 },
+        { id: "done", name: "Done", order: 2 },
+      ],
+      initialStatus: "backlog",
+      finalStatuses: ["done"],
+    }),
+  ).toMatchObject({
+    status: 400,
+    body: {
+      code: "statuses_referenced",
+      references: [
+        { agent: "dev", status: "in_progress" },
+        { agent: "dev", status: "review" },
+      ],
+    },
+  });
+
+  expect(await call("POST", "/tasks/api/9/runs", { agent: "dev" })).toMatchObject({
+    status: 404,
+    body: { code: "task_not_found" },
+  });
+  expect(await call("POST", "/tasks/api/1/runs", { agent: "qa" })).toMatchObject({
+    status: 404,
+    body: { code: "agent_not_found", agentId: "qa" },
+  });
+  for (const id of ["api-copy-1", "api-copy-2"]) {
+    writeSession(setup.dataDir, {
+      id,
+      project: "api",
+      agent: "claude",
+      prompt: "copy",
+      branch: "main",
+      worktree: false,
+      worktreePath: setup.dataDir,
+      tmuxSession: id,
+      launchCommand: "claude",
+      status: "stopped",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      triggerBirthKey: `api:task-run:dev:${id === "api-copy-1" ? "1" : "2"}1111111-1111-4111-8111-111111111111`,
+      triggerBirthRequest: { project: "api", prompt: "copy" },
+    });
+  }
+  expect(await call("POST", "/tasks/api/1/runs", { agent: "dev" })).toEqual({
+    status: 409,
+    body: {
+      code: "copy_limit_reached",
+      agent: "dev",
+      limit: 2,
+      sessions: ["api-copy-1", "api-copy-2"],
+      error: "Agent dev has 2 of 2 live copies",
+    },
+  });
+
+  expect(await call("DELETE", "/tasks/api/agents/dev?expectedRevision=1")).toMatchObject({
+    status: 409,
+    body: { code: "revision_conflict", revision: 2 },
+  });
+  expect(await call("DELETE", "/tasks/api/agents/dev?expectedRevision=2")).toEqual({
+    status: 200,
+    body: { project: "api", id: "dev", deleted: true },
+  });
+  expect(await call("DELETE", "/tasks/api/agents/dev?expectedRevision=2")).toMatchObject({
+    status: 404,
+    body: { code: "agent_not_found" },
   });
 });
