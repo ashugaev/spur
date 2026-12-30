@@ -337,4 +337,27 @@ describe("published interface contracts", () => {
     expect(commands).toContain("knowledge set --file");
     expect(agentSkill).toBe(claudeSkill);
   });
+
+  it("documents ToDo wait flags", async () => {
+    const [commands, configuration, daemonApi, claudeSkill, agentSkill] = await Promise.all([
+      readRepoFile("docs/commands.md"),
+      readRepoFile("docs/configuration.md"),
+      readRepoFile("docs/daemon-api.md"),
+      readRepoFile(".claude/skills/spur/SKILL.md"),
+      readRepoFile(".agents/skills/spur/SKILL.md"),
+    ]);
+    for (const text of ["--wait-pr", "--wait-session"]) {
+      expect(commands).toContain(text);
+      expect(claudeSkill).toContain(text);
+    }
+    expect(daemonApi).toContain("waitFor");
+    for (const event of [
+      "wait_wake_sent",
+      "wait_wake_skipped",
+      "wait_wake_failed",
+      "wait_check_failed",
+    ])
+      expect(configuration).toContain(event);
+    expect(agentSkill).toBe(claudeSkill);
+  });
 });
