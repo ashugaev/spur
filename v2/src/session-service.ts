@@ -354,7 +354,10 @@ import { readProcessCwd } from "./process-tree.js";
 import { sendDesktopNotification } from "./desktop-notify.js";
 import {
   claimTelegramTopicDeletion,
+  TELEGRAM_MESSAGE_LIMIT,
+  telegramCreateNeverSent,
   telegramCreateWasRejected,
+  telegramErrorDetail,
   createTelegramTopic,
   deleteTelegramTopic,
   editTelegramTopic,
@@ -381,6 +384,7 @@ import {
   deleteTelegramReplyTarget,
   finishTelegramAllocation,
   readTelegramAllocation,
+  deleteTelegramAllocation,
   readTelegramHandoffAllocation,
   readTelegramHandoffForSuccessor,
   reconcileTelegramHandoffAllocation,
@@ -399,6 +403,7 @@ import {
   readArchivedSession,
   listTelegramTopicSessionIds,
   listUnboundManagedTelegramTopics,
+  listManagedTelegramTopics,
   recordManagedTelegramTopic,
   forgetManagedTelegramTopic,
   readTelegramTopicGcClock,
@@ -700,6 +705,7 @@ import {
   type SidecarPortConflictPayload,
   type SidecarProcessIdentity,
   type SourcePollEnableResponse,
+  type SourceSettleResponse,
   type SourceInfoResponse,
   type SourceInfoDiagnostics,
   type SourceInfoBindingRejection,
@@ -1446,6 +1452,24 @@ export class InvalidSessionMemoryInputError extends Error {
 
 export class InvalidSourceReplyInputError extends Error {
   readonly statusCode = 400;
+}
+
+/** A session allocation whose create outcome is unknown. `origin`: failed in this call, or read from the journal. */
+class TelegramAllocationUnresolvedError extends InvalidSourceReplyInputError {
+  constructor(
+    message: string,
+    readonly journal: TelegramTopicAllocation,
+    readonly origin: "create" | "journal",
+  ) {
+    super(message);
+  }
+}
+
+const TELEGRAM_FALLBACK_NOTICE_LIMIT = 50;
+const TELEGRAM_FALLBACK_LABEL_MAX = 200;
+
+function telegramSettleHint(sessionId: string): string {
+  return `run \`spur source settle --session ${sessionId}\` after checking the forum for a stray topic`;
 }
 
 export class InvalidSessionSubscriptionInputError extends Error {
@@ -12451,6 +12475,9 @@ export class SessionService {
     await this.pushTelegramNotice(event.sessionId, body, {
       noticeAttempt: { kind: request.kind, id: request.id },
       buttons,
+      ...(request.kind === "menu"
+        ? { fallbackText: [body, ...optionLines(request.options)].join("\n") }
+        : {}),
       images: this.telegramRequestImages(event.sessionId, imageIds),
     });
   }
@@ -13117,32 +13144,34 @@ export class SessionService {
       question?: { id: string; index: number };
       /** Persist same-request custody before menu/consent transport, including UNKNOWN outcomes. */
       noticeAttempt?: TelegramNoticeAttempt;
+      /** General-topic text when the topic is unavailable: buttons are dropped, so options go in as lines. */
+      fallbackText?: string;
     } = {},
   ): Promise<void> {
+    const question = options.question;
+    const attempt = options.noticeAttempt;
+    const questionMarker = question && `${question.id}:${question.index}`;
+    const requestIsCurrent = async (): Promise<boolean> => {
+      const session = readSession(this.config.dataDir, sessionId);
+      if (!session || isTerminalSessionStatus(session.status)) return false;
+      if (question || attempt?.kind === "consent") {
+        const request = this.sessionRequestView(session, "needs_input", "task_status", undefined);
+        return question
+          ? request?.kind === "question" &&
+              request.id === question.id &&
+              request.current === question.index
+          : request?.kind === "consent" && request.id === attempt?.id;
+      }
+      if (attempt?.kind === "menu") {
+        const request = (await this.enrichWithClassified(session, [])).view.request;
+        return request?.kind === "menu" && request.id === attempt.id;
+      }
+      return true;
+    };
+    const menuAnswered = () => attempt?.kind === "menu" && this.answeredMenus.has(attempt.id);
     try {
       const assignment = await this.ensureTelegramTopic(sessionId);
       if (assignment.kind === "disabled") return;
-      const question = options.question;
-      const attempt = options.noticeAttempt;
-      const questionMarker = question && `${question.id}:${question.index}`;
-      const requestIsCurrent = async (): Promise<boolean> => {
-        const session = readSession(this.config.dataDir, sessionId);
-        if (!session || isTerminalSessionStatus(session.status)) return false;
-        if (question || attempt?.kind === "consent") {
-          const request = this.sessionRequestView(session, "needs_input", "task_status", undefined);
-          return question
-            ? request?.kind === "question" &&
-                request.id === question.id &&
-                request.current === question.index
-            : request?.kind === "consent" && request.id === attempt?.id;
-        }
-        if (attempt?.kind === "menu") {
-          const request = (await this.enrichWithClassified(session, [])).view.request;
-          return request?.kind === "menu" && request.id === attempt.id;
-        }
-        return true;
-      };
-      const menuAnswered = () => attempt?.kind === "menu" && this.answeredMenus.has(attempt.id);
       const resolved = await this.withWorkspaceLifecycleLocks(sessionId, async () => {
         if (!(await requestIsCurrent()) || menuAnswered()) return null;
         const current = this.resolveTelegramNotice(sessionId);
@@ -13214,8 +13243,164 @@ export class SessionService {
         });
       }
     } catch (error) {
+      const noticeKey = question
+        ? `q:${questionMarker}`
+        : attempt
+          ? `${attempt.kind}:${attempt.id}`
+          : undefined;
+      if (error instanceof TelegramAllocationUnresolvedError) {
+        // Logged once, by the call that saw the create fail; journal re-reads stay silent.
+        if (error.origin === "create") this.logTelegramNoticeFailure(sessionId, "notice", error);
+        if (noticeKey !== undefined && !error.journal.handoffSourceId)
+          await this.pushTelegramFallbackNotice(
+            sessionId,
+            options.fallbackText ?? text,
+            noticeKey,
+            error.journal,
+            async () => (await requestIsCurrent()) && !menuAnswered(),
+            questionMarker,
+          );
+        return;
+      }
       this.logTelegramNoticeFailure(sessionId, "notice", error);
     }
+  }
+
+  /**
+   * One General-topic post per notice key while the topic create outcome is
+   * unknown. The key is persisted on the journal before the send, so ticks and
+   * restarts never repeat it, and a failed send is never retried. Text only.
+   */
+  private async pushTelegramFallbackNotice(
+    sessionId: string,
+    text: string,
+    key: string,
+    unresolved: TelegramTopicAllocation,
+    isCurrent: () => Promise<boolean>,
+    questionMarker: string | undefined,
+  ): Promise<void> {
+    const dataDir = this.config.dataDir;
+    const claimed = (): TelegramTopicAllocation | null => {
+      const journal = readTelegramAllocation(dataDir, sessionId);
+      return journal &&
+        journal.attemptId === unresolved.attemptId &&
+        !journal.handoffSourceId &&
+        (journal.phase === "creating" || journal.phase === "unknown") &&
+        journal.fallbackNotices?.includes(key)
+        ? journal
+        : null;
+    };
+    try {
+      const route = await this.withWorkspaceLifecycleLocks(sessionId, async () => {
+        if (!(await isCurrent())) return null;
+        const journal = readTelegramAllocation(dataDir, sessionId);
+        if (
+          !journal ||
+          journal.attemptId !== unresolved.attemptId ||
+          journal.handoffSourceId ||
+          (journal.phase !== "creating" && journal.phase !== "unknown") ||
+          journal.fallbackNotices?.includes(key)
+        )
+          return null;
+        writeTelegramAllocation(dataDir, {
+          ...journal,
+          fallbackNotices: [...(journal.fallbackNotices ?? []), key].slice(
+            -TELEGRAM_FALLBACK_NOTICE_LIMIT,
+          ),
+        });
+        // Claimed first, so a moved route logs once and never posts to the stale forum.
+        if (!this.telegramFallbackRouteCurrent(sessionId, journal.route))
+          throw new InvalidSourceReplyInputError(
+            `Telegram fallback unavailable: route changed; ${telegramSettleHint(sessionId)}`,
+          );
+        return journal.route;
+      });
+      if (!route) return;
+      const source = this.telegramFallbackSource(route);
+      if (!source)
+        throw new InvalidSourceReplyInputError("Telegram fallback unavailable: source changed");
+      const fullLabel = telegramSessionLabel(await this.get(sessionId));
+      // A long title is cut so label, text and footer always fit one message.
+      const label =
+        fullLabel.length > TELEGRAM_FALLBACK_LABEL_MAX
+          ? `${fullLabel.slice(0, TELEGRAM_FALLBACK_LABEL_MAX - 1).replace(/[\uD800-\uDBFF]$/u, "")}…`
+          : fullLabel;
+      const footer = `Topic unavailable: Telegram did not confirm topic creation. Answer in Spur web UI or spur answer --session ${sessionId}. If no stray topic exists: spur source settle --session ${sessionId}.`;
+      // One message only: a partial multi-chunk delivery would leave unrecorded visible ids.
+      const room = TELEGRAM_MESSAGE_LIMIT - label.length - footer.length - 4;
+      const clipped =
+        text.length > room
+          ? `${text.slice(0, Math.max(0, room - 1)).replace(/[\uD800-\uDBFF]$/u, "")}…`
+          : text;
+      const moved = { source: false };
+      const result = await sendTelegramReply(
+        source,
+        { chatId: route.chatId },
+        `${clipped}\n\n${footer}`,
+        {
+          sessionLabel: label,
+          plainText: true,
+          startRequest: (start) =>
+            this.withWorkspaceLifecycleLocks(sessionId, async () => {
+              if (!(await isCurrent()) || !claimed()) return null;
+              // A reload can swap the chat or token under the same ids while waiting for the lock.
+              if (
+                !this.telegramFallbackRouteCurrent(sessionId, route) ||
+                !this.telegramFallbackSource(route)
+              ) {
+                moved.source = true;
+                return null;
+              }
+              return { request: start() };
+            }),
+        },
+      ).catch((error: unknown) => {
+        throw new Error(
+          `${telegramErrorDetail(error, source.token)}; ${telegramSettleHint(sessionId)}`,
+        );
+      });
+      // A retired start resolves without ids; a moved source is reported, never silent.
+      if (moved.source)
+        throw new Error(
+          `Telegram fallback unavailable: source changed; ${telegramSettleHint(sessionId)}`,
+        );
+      recordTelegramMessages(
+        dataDir,
+        route.projectId,
+        route.sourceId,
+        {
+          sessionId,
+          chatId: route.chatId,
+          ...(questionMarker !== undefined ? { question: questionMarker } : {}),
+        },
+        result.messageIds,
+      );
+    } catch (error) {
+      this.logTelegramNoticeFailure(sessionId, "notice", error);
+    }
+  }
+
+  /** The configured Telegram source the journal route was taken from, unchanged in chat and credential. */
+  private telegramFallbackSource(route: TelegramRouteSnapshot): TelegramSourceConfig | null {
+    const source = this.config.projects[route.projectId]?.sources[route.sourceId];
+    return source?.type === "telegram" &&
+      source.chatId === route.chatId &&
+      createHash("sha256").update(source.token).digest("hex") === route.credentialHash
+      ? source
+      : null;
+  }
+
+  /** The journal's forum is still where this session's notices go: current default, or the stored target. */
+  private telegramFallbackRouteCurrent(sessionId: string, route: TelegramRouteSnapshot): boolean {
+    const stored = readTelegramReplyTarget(this.config.dataDir, sessionId);
+    if (stored) return stored.projectId === route.projectId && stored.sourceId === route.sourceId;
+    if (route.provenance !== "default") return true;
+    const selection = inspectTelegramDefault(this.config);
+    return (
+      selection.kind === "selected" &&
+      selection.destination.projectId === route.projectId &&
+      selection.destination.sourceId === route.sourceId
+    );
   }
 
   private async syncTelegramTopicName(sessionId: string): Promise<void> {
@@ -23129,9 +23314,19 @@ export class SessionService {
           "Telegram topic creation rejected; check bot token and forum permissions",
         );
       }
-      writeTelegramAllocation(this.config.dataDir, { ...allocation, phase: "unknown" });
-      throw new InvalidSourceReplyInputError(
-        "Telegram allocation outcome unknown; reconcile retained attempt before retry",
+      const detail = telegramErrorDetail(error, creationSource.token);
+      if (telegramCreateNeverSent(error)) {
+        finishTelegramAllocation(this.config.dataDir, allocation, "rejected");
+        throw new InvalidSourceReplyInputError(
+          `Telegram topic creation not sent (${detail}); next notice retries`,
+        );
+      }
+      const unknown: TelegramTopicAllocation = { ...allocation, phase: "unknown" };
+      writeTelegramAllocation(this.config.dataDir, unknown);
+      throw new TelegramAllocationUnresolvedError(
+        `Telegram allocation outcome unknown (${detail}); reconcile retained attempt before retry; ${telegramSettleHint(sessionId)}`,
+        unknown,
+        "create",
       );
     } finally {
       this.telegramTopicCreatesInFlight.delete(sessionId);
@@ -23164,8 +23359,10 @@ export class SessionService {
     creationSource?: Pick<TelegramSourceConfig, "token">,
   ): Promise<TelegramConversation> {
     if (allocation.phase === "creating" || allocation.phase === "unknown")
-      throw new InvalidSourceReplyInputError(
+      throw new TelegramAllocationUnresolvedError(
         "Telegram allocation outcome unknown; reconcile retained attempt before retry",
+        allocation,
+        "journal",
       );
     const target: TelegramReplyTarget = {
       sessionId: session.id,
@@ -23501,6 +23698,42 @@ export class SessionService {
   // pendingPollDisabledOverrides entry a failed disk write would otherwise leave
   // gating the session indefinitely. Reports a source as cleared if either layer had
   // something to clear, even when the disk side alone is a no-op.
+  /**
+   * Operator clear of an unresolved (creating or unknown) session topic
+   * allocation. Refuses when a managed-topic receipt already names the session
+   * in the journal's chat, and every non-session allocation.
+   */
+  async settleUnknownTelegramAllocation(sessionId: string): Promise<SourceSettleResponse> {
+    const dataDir = this.config.dataDir;
+    return this.withWorkspaceLifecycleLocks(sessionId, async () => {
+      const journal = readTelegramAllocation(dataDir, sessionId);
+      if (!journal) {
+        if (!readSession(dataDir, sessionId))
+          throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
+        return { ok: true, sessionId, settled: false };
+      }
+      if (journal.handoffSourceId || (journal.phase !== "creating" && journal.phase !== "unknown"))
+        throw new InvalidSourceReplyInputError(
+          `Telegram allocation ${journal.phase} is not an unresolved session allocation`,
+        );
+      const receipt = listManagedTelegramTopics(dataDir).find(
+        (topic) => topic.sessionId === sessionId && topic.chatId === journal.route.chatId,
+      );
+      if (receipt)
+        throw new InvalidSourceReplyInputError(
+          `Telegram topic ${receipt.messageThreadId} is recorded for ${sessionId}; settle refused`,
+        );
+      deleteTelegramAllocation(dataDir, sessionId);
+      this.logEvent("source.telegram.allocation_settled", {
+        level: "info",
+        sessionId,
+        message: `Telegram ${journal.phase} topic allocation settled for ${sessionId}`,
+        details: { attemptId: journal.attemptId, phase: journal.phase },
+      });
+      return { ok: true, sessionId, settled: true };
+    });
+  }
+
   async enableSourcePoll(sessionId: string): Promise<SourcePollEnableResponse> {
     const session = readSession(this.config.dataDir, sessionId);
     if (!session) {

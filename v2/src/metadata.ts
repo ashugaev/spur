@@ -398,7 +398,11 @@ export function readTelegramAllocation(
         route: record.route,
       };
       if (record.phase === "creating" || record.phase === "unknown") {
-        return { ...identity, phase: record.phase };
+        const notices: unknown = (record as { fallbackNotices?: unknown }).fallbackNotices;
+        if (notices === undefined) return { ...identity, phase: record.phase };
+        if (Array.isArray(notices) && notices.every((key) => typeof key === "string")) {
+          return { ...identity, phase: record.phase, fallbackNotices: notices };
+        }
       }
       if (
         (record.phase === "allocated" || record.phase === "cleanup_pending") &&
@@ -4054,9 +4058,17 @@ export function readTelegramTopicOwners(dataDir: string): Map<string, Set<string
 }
 
 export function listUnboundManagedTelegramTopics(dataDir: string): ManagedTelegramTopic[] {
+  const topics = listManagedTelegramTopics(dataDir);
+  if (topics.length === 0) return [];
+  const bound = readTelegramTopicOwners(dataDir);
+  return topics.filter(
+    (topic) => !bound.has(telegramBindingKey(topic.chatId, topic.messageThreadId)),
+  );
+}
+
+export function listManagedTelegramTopics(dataDir: string): ManagedTelegramTopic[] {
   const dir = managedTelegramTopicDir(dataDir);
   if (!existsSync(dir)) return [];
-  const bound = readTelegramTopicOwners(dataDir);
   const candidates: ManagedTelegramTopic[] = [];
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
@@ -4082,14 +4094,13 @@ export function listUnboundManagedTelegramTopics(dataDir: string): ManagedTelegr
     const key = telegramBindingKey(raw.chatId, raw.messageThreadId);
     if (entry.name !== `${key}.json`)
       throw new Error("Managed Telegram topic receipt key mismatch");
-    if (!bound.has(key))
-      candidates.push({
-        projectId: raw["projectId"],
-        sourceId: raw["sourceId"],
-        sessionId: raw.sessionId,
-        chatId: raw.chatId,
-        messageThreadId: raw.messageThreadId,
-      });
+    candidates.push({
+      projectId: raw["projectId"],
+      sourceId: raw["sourceId"],
+      sessionId: raw.sessionId,
+      chatId: raw.chatId,
+      messageThreadId: raw.messageThreadId,
+    });
   }
   return candidates;
 }

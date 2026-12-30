@@ -503,6 +503,41 @@ describe("Telegram allocation journal", () => {
     deleteTelegramAllocation(dataDir, "shp-1");
     expect(readTelegramAllocation(dataDir, "shp-1")).toBeNull();
   });
+
+  const route = {
+    projectId: "registered",
+    sourceId: "bot",
+    chatId: -1001,
+    credentialHash: "a".repeat(64),
+    provenance: "default" as const,
+  };
+
+  it("round-trips fallbackNotices for unknown and creating journals", async () => {
+    const dataDir = await newDataDir();
+    for (const phase of ["unknown", "creating"] as const) {
+      const allocation = {
+        sessionId: `shp-${phase}`,
+        attemptId: "attempt",
+        phase,
+        route,
+        fallbackNotices: ["q:req-1:0", "menu:req-2"],
+      };
+      writeTelegramAllocation(dataDir, allocation);
+      expect(readTelegramAllocation(dataDir, allocation.sessionId)).toEqual(allocation);
+    }
+  });
+
+  it("rejects a journal whose fallbackNotices holds a non-string entry", async () => {
+    const dataDir = await newDataDir();
+    writeTelegramAllocation(dataDir, {
+      sessionId: "shp-bad",
+      attemptId: "attempt",
+      phase: "unknown",
+      route,
+      fallbackNotices: ["ok", 7 as unknown as string],
+    });
+    expect(() => readTelegramAllocation(dataDir, "shp-bad")).toThrow("Invalid Telegram allocation");
+  });
 });
 
 describe("work-item registry", () => {
