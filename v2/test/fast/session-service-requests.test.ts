@@ -1561,6 +1561,83 @@ describe("SessionService requests", () => {
       expect(waitEvents("wait_wake_sent")).toHaveLength(0);
     });
 
+    it("a completed live successor does not hide a running archived branch", async () => {
+      const sessions = createSessionStore(runningSession(), runningSession({ id: "api-9" }));
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      await holdFor(service, sessionWait("api-9"));
+      sessions.set(
+        "api-9",
+        runningSession({ id: "api-9", status: "stopped", stopReason: "manual_pause" }),
+      );
+      // A handed off to B (archived, completed) whose successor C runs; A was reopened and
+      // handed off again to D, which completed.
+      sessions.set(
+        "api-12",
+        runningSession({ id: "api-12", handoffSourceId: "api-9", status: "completed" }),
+      );
+      sessions.set("api-11", runningSession({ id: "api-11", handoffSourceId: "api-10" }));
+      listArchivedSessionsMock.mockReturnValue([
+        runningSession({ id: "api-10", status: "completed", handoffSourceId: "api-9" }),
+      ]);
+      await sweep(service);
+      expect(queued(sessions)).toHaveLength(0);
+      sessions.set(
+        "api-11",
+        runningSession({ id: "api-11", handoffSourceId: "api-10", status: "completed" }),
+      );
+      await sweep(service);
+      expect(queued(sessions)).toHaveLength(1);
+    });
+
+    it("wakes a hold placed while the PR poll was in flight", async () => {
+      ghMock.mockResolvedValue(prView("OPEN"));
+      const sessions = createSessionStore(
+        runningSession(),
+        runningSession({ id: "api-2", worktreePath: undefined }),
+      );
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      await holdFor(service, prWait);
+      ghMock.mockImplementation(async () => {
+        vi.setSystemTime(new Date(Date.now() + 1_000));
+        await holdFor(service, prWait, "api-2");
+        vi.setSystemTime(new Date(Date.now() + 1_000));
+        return prView("CLOSED");
+      });
+      await sweep(service, 6 * 60_000);
+      expect(queued(sessions, "api-1")).toHaveLength(1);
+      expect(queued(sessions, "api-2")).toHaveLength(1);
+    });
+
+    it("never activates a holder killed after the sweep read, pane live or not", async () => {
+      const sessions = createSessionStore(
+        runningSession({ status: "stopped", stopReason: "manual_pause" }),
+        runningSession({ id: "api-9" }),
+      );
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      await holdFor(service, sessionWait("api-9"));
+      sessions.set("api-9", runningSession({ id: "api-9", status: "completed" }));
+      // Killed between the sweep's read and the claim; teardown left the pane alive.
+      const block = internals(service).todoWaitDeliveryBlock.bind(service);
+      vi.spyOn(internals(service), "todoWaitDeliveryBlock").mockImplementation(
+        async (session, plan) => {
+          const holder = sessions.get("api-1");
+          if (holder) sessions.set("api-1", { ...holder, status: "killed" });
+          return block(session, plan);
+        },
+      );
+      const restore = vi
+        .spyOn(internals(service), "ensureReadyForQueuedSend")
+        .mockResolvedValue(undefined);
+      await sweep(service);
+      expect(restore).not.toHaveBeenCalled();
+      expect(queued(sessions)).toHaveLength(0);
+      expect(sessions.get("api-1")?.status).toBe("killed");
+      expect(waitEvents("wait_wake_sent")).toHaveLength(0);
+    });
+
     it("reads no archive while a handed-off source has a live successor", async () => {
       const sessions = createSessionStore(runningSession(), runningSession({ id: "api-9" }));
       const service = await createService();

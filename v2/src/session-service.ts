@@ -2393,6 +2393,11 @@ function assertSendableStatus(session: Pick<SessionRecord, "id" | "status">): vo
   }
 }
 
+// Parked statuses a held ToDo wake may restore or activate; ended sessions never are.
+function isWakeableParkedStatus(status: SessionRecord["status"]): boolean {
+  return status === "stopped" || status === "paused";
+}
+
 type WakeDeliverability = "deliverable" | "status_not_restorable" | "workspace_missing";
 
 // Mirrors ensureSessionReadyForSend's workspace-missing throw condition exactly,
@@ -7334,7 +7339,18 @@ export class SessionService {
       live: (id) => live.get(id),
       successors: (id) => {
         const successors = records.filter((record) => record.handoffSourceId === id);
-        if (successors.some((record) => record.status !== "killed")) return successors;
+        // A successor still running keeps the chain unresolved: no archive read. A terminal one
+        // does not settle it, since an archived sibling may run on.
+        if (
+          successors.some(
+            (record) =>
+              record.status !== "completed" &&
+              record.status !== "killed" &&
+              record.status !== "paused" &&
+              !(record.status === "stopped" && record.stopReason === "manual_pause"),
+          )
+        )
+          return successors;
         const status = live.get(id)?.status;
         const ended =
           status === undefined ||
@@ -7666,7 +7682,9 @@ export class SessionService {
     this.todoWaitPrNotFound.delete(holdKey);
     this.todoWaitLogged.delete(`pr_lookup:${url}`);
     const outcome = state.state === "OPEN" ? null : state.state === "MERGED" ? "merged" : "closed";
-    this.recordTodoWaitPrCheck(url, nowMs, outcome);
+    // Stamped when the response arrived, not at sweep start: a hold added during the poll began
+    // before the close was observed.
+    this.recordTodoWaitPrCheck(url, Date.now(), outcome);
     return outcome;
   }
 
@@ -7776,6 +7794,7 @@ export class SessionService {
         // changing what a user stop or kill changes.
         if (
           !activation ||
+          !isWakeableParkedStatus(claimed.status) ||
           claimed.status !== activation.status ||
           claimed.stopReason !== activation.stopReason ||
           claimed.tmuxSession !== activation.tmuxSession
@@ -7864,7 +7883,7 @@ export class SessionService {
     try {
       claim = await this.withWorkspaceLifecycleLocks(session.id, async () => {
         const current = this.claimHeldItem(session.id, plan, entry, false);
-        if (!current) return null;
+        if (!current || !isWakeableParkedStatus(current.status)) return null;
         // Before the restore: a consent-pending holder must not be resurrected without a message.
         this.assertQueueConsent(current);
         const before = current.todoHoldWakes ?? [];
