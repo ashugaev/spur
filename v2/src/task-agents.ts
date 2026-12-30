@@ -1,0 +1,589 @@
+import { randomUUID } from "node:crypto";
+import { z } from "zod";
+import { createConcurrencyGate, type ConcurrencyGate } from "./concurrency-gate.js";
+import { logSpurEvent } from "./event-log.js";
+import { listSessions, readArchivedSession, readSession } from "./metadata.js";
+import { PROMPT_PLACEHOLDER_RE, renderSpawnPrompt } from "./prompt-template.js";
+import type {
+  AgentDefinitionInput,
+  StoredAgentDefinition,
+  Task,
+  TaskJournalEvent,
+  TaskRun,
+  TaskTransaction,
+} from "./task-store.js";
+import {
+  assertTaskProject,
+  effectiveStatusSet,
+  idSchema,
+  invalidAgent,
+  parseBody,
+  revisionSchema,
+  TaskError,
+  taskNotFoundError,
+  transactTasks,
+  type TaskServiceDeps,
+} from "./tasks.js";
+import {
+  isTerminalSessionStatus,
+  type AgentName,
+  type SessionRecord,
+  type SessionView,
+  type SpawnSessionRequest,
+  type SpawnSessionResponse,
+} from "./types.js";
+
+export const MAX_AGENT_DEFINITIONS = 100;
+export const AGENT_PROMPT_PLACEHOLDERS = [
+  "project",
+  "taskId",
+  "taskTitle",
+  "taskStatus",
+  "taskDescription",
+] as const;
+const RUNTIMES = ["claude", "codex", "cursor", "opencode"] as const satisfies readonly AgentName[];
+/** Birth keys of run spawns: spawnFromRequest namespaces an idempotencyKey under "api:". */
+const RUN_BIRTH_PREFIX = "api:task-run:";
+const RUN_BIRTH_KEY = /^api:task-run:([a-zA-Z0-9_-]{1,64}):([0-9a-f-]{36})$/;
+
+export interface AgentDefinitionView extends StoredAgentDefinition {
+  project: string;
+}
+
+export interface TaskRunView {
+  project: string;
+  runId: string;
+  taskId: string;
+  agentId: string;
+  agentRevision: number;
+  fromStatus: string;
+  onDoneTo: string | null;
+  requestKey: string | null;
+  sessionId: string | null;
+  createdAt: string;
+}
+
+export interface TaskRunResult {
+  run: TaskRunView;
+  session: SpawnSessionResponse;
+  replayed?: true;
+}
+
+export interface TaskAgentServiceDeps extends TaskServiceDeps {
+  spawn: (request: SpawnSessionRequest) => Promise<SpawnSessionResponse>;
+  /** The session an earlier spawn with this idempotencyKey created, if any. */
+  findSpawn: (project: string, idempotencyKey: string) => SessionRecord | undefined;
+  getSession: (sessionId: string) => Promise<SessionView>;
+}
+
+const putSchema = z
+  .object({
+    expectedRevision: revisionSchema.min(0),
+    name: z
+      .string()
+      .max(64)
+      .refine((value) => value.trim().length > 0, "must be 1..64 non-blank characters"),
+    runtime: z.enum(RUNTIMES),
+    model: z.string().min(1).max(128).regex(/^\S+$/, "must not contain whitespace").optional(),
+    mode: z.string().min(1).max(64).optional(),
+    prompt: z.string().min(1).max(20_000),
+    readOnly: z.boolean().optional(),
+    maxCopies: z.number().int().min(1).max(50).optional(),
+    onDone: z
+      .array(z.object({ from: z.string().min(1), to: z.string().min(1) }).strict())
+      .max(50)
+      .optional(),
+  })
+  .strict();
+const runSchema = z
+  .object({
+    agent: idSchema,
+    idempotencyKey: z
+      .string()
+      .min(1)
+      .max(128)
+      .refine(
+        (value) => ![...value].some((char) => char <= "\u001f" || char === "\u007f"),
+        "must not contain control characters",
+      )
+      .optional(),
+  })
+  .strict();
+
+function agentView(project: string, agent: StoredAgentDefinition): AgentDefinitionView {
+  return { project, ...agent };
+}
+
+function runView(run: TaskRun): TaskRunView {
+  const { projectId, ...rest } = run;
+  return { project: projectId, ...rest };
+}
+
+function runIdempotencyKey(agentId: string, runId: string): string {
+  return `task-run:${agentId}:${runId}`;
+}
+
+function agentNotFound(project: string, agentId: string): TaskError {
+  return new TaskError({
+    code: "agent_not_found",
+    project,
+    agentId,
+    error: `Agent ${agentId} not found in project "${project}"`,
+  });
+}
+
+function assertPrompt(prompt: string): void {
+  const allowed: readonly string[] = AGENT_PROMPT_PLACEHOLDERS;
+  for (const [match, key] of prompt.matchAll(PROMPT_PLACEHOLDER_RE)) {
+    if (key === undefined || !allowed.includes(key)) {
+      invalidAgent(`prompt: unknown placeholder ${match}; allowed: ${allowed.join(", ")}`);
+    }
+  }
+}
+
+function assertOnDone(tx: TaskTransaction, project: string, input: AgentDefinitionInput): void {
+  const known = new Set(effectiveStatusSet(tx, project).statuses.map((status) => status.id));
+  const froms = new Set<string>();
+  for (const { from, to } of input.onDone) {
+    for (const status of [from, to]) {
+      if (!known.has(status)) invalidAgent(`onDone: status "${status}" is not in the status set`);
+    }
+    if (from === to) invalidAgent(`onDone: rule "${from}" moves to itself`);
+    if (froms.has(from)) invalidAgent(`onDone: duplicate from status "${from}"`);
+    froms.add(from);
+  }
+}
+
+function readAnySession(dataDir: string, sessionId: string): SessionRecord | null {
+  return readSession(dataDir, sessionId) ?? readArchivedSession(dataDir, sessionId);
+}
+
+/** First session of a handoff chain: follows handoffSourceId through live and archived records. */
+export function runRootOf(
+  dataDir: string,
+  record: SessionRecord,
+): { id: string; birthKey: string | undefined } {
+  const seen = new Set([record.id]);
+  let current = record;
+  while (current.handoffSourceId !== undefined && !seen.has(current.handoffSourceId)) {
+    const source = readAnySession(dataDir, current.handoffSourceId);
+    if (!source) return { id: current.handoffSourceId, birthKey: undefined };
+    seen.add(source.id);
+    current = source;
+  }
+  return { id: current.id, birthKey: current.triggerBirthKey };
+}
+
+function parseRunBirthKey(key: string | undefined): { agentId: string; runId: string } | null {
+  const match = key === undefined ? null : RUN_BIRTH_KEY.exec(key);
+  return match?.[1] && match[2] ? { agentId: match[1], runId: match[2] } : null;
+}
+
+/** Live copies of an agent: non-terminal sessions whose root is one of its runs. Sorted ids. */
+function liveCopies(
+  dataDir: string,
+  project: string,
+  agentId: string,
+  runSessions: ReadonlySet<string>,
+): string[] {
+  const prefix = `${RUN_BIRTH_PREFIX}${agentId}:`;
+  return listSessions(dataDir, [project])
+    .filter((session) => !isTerminalSessionStatus(session.status))
+    .filter((session) => {
+      const root = runRootOf(dataDir, session);
+      return runSessions.has(root.id) || (root.birthKey?.startsWith(prefix) ?? false);
+    })
+    .map((session) => session.id)
+    .sort();
+}
+
+/** What a completed session means for ON DONE; read before the store transaction. */
+export interface RunCompletion {
+  sessionId: string;
+  rootId: string;
+  birth: { agentId: string; runId: string } | null;
+  /** True when a successor names this session as its handoff source; read only for runs. */
+  handedOff: () => boolean;
+}
+
+export function describeRunCompletion(
+  dataDir: string,
+  project: string,
+  sessionId: string,
+): RunCompletion | undefined {
+  const record = readAnySession(dataDir, sessionId);
+  if (!record) return undefined;
+  const root = runRootOf(dataDir, record);
+  return {
+    sessionId,
+    rootId: root.id,
+    birth: parseRunBirthKey(root.birthKey),
+    handedOff: () =>
+      listSessions(dataDir, [project]).some((session) => session.handoffSourceId === sessionId),
+  };
+}
+
+export type RunCompletionOutcome =
+  | {
+      kind: "moved";
+      taskId: string;
+      sessionId: string;
+      runId: string;
+      details: Extract<TaskJournalEvent, { kind: "status_changed" }>["details"];
+    }
+  | {
+      kind: "skipped";
+      taskId: string;
+      sessionId: string;
+      runId: string;
+      agentId: string;
+      reason: "handed_off" | "status_changed" | "status_missing";
+    };
+
+/** The run whose root session is the completion's root; binds it by birth key when unbound. */
+function findCompletedRun(
+  tx: TaskTransaction,
+  project: string,
+  completion: RunCompletion,
+): TaskRun | null {
+  const bound = tx.getRunBySession(project, completion.rootId);
+  if (bound || !completion.birth) return bound;
+  const run = tx.getRun(project, completion.birth.runId);
+  if (
+    run?.agentId !== completion.birth.agentId ||
+    run.sessionId !== null ||
+    !tx.setRunSession(project, run.runId, completion.rootId)
+  ) {
+    return null;
+  }
+  return { ...run, sessionId: completion.rootId };
+}
+
+/**
+ * ON DONE for one fresh completion edge, inside the edge projection transaction. Moves the task
+ * from the run's start status to its rule target only while the task is still in that status.
+ */
+export function applyRunCompletion(
+  tx: TaskTransaction,
+  project: string,
+  taskId: string,
+  completion: RunCompletion,
+  now: string,
+): RunCompletionOutcome | undefined {
+  const run = findCompletedRun(tx, project, completion);
+  if (!run || run.taskId !== taskId || run.onDoneTo === null) return undefined;
+  const to = run.onDoneTo;
+  const skip = (reason: "handed_off" | "status_changed" | "status_missing") => ({
+    kind: "skipped" as const,
+    taskId,
+    sessionId: completion.sessionId,
+    runId: run.runId,
+    agentId: run.agentId,
+    reason,
+  });
+  if (completion.handedOff()) return skip("handed_off");
+  const task = tx.get(project, taskId);
+  if (!task) throw taskNotFoundError(project, taskId);
+  if (task.status !== run.fromStatus) return skip("status_changed");
+  const set = effectiveStatusSet(tx, project);
+  if (!set.statuses.some((status) => status.id === to)) return skip("status_missing");
+  const written = tx.update(project, taskId, task.revision, { status: to }, now);
+  if (written.status === "conflict") throw new Error(`Task ${taskId} changed inside ON DONE`);
+  const details = {
+    revision: written.task.revision,
+    from: task.status,
+    to,
+    final: set.finalStatuses.includes(to),
+    cause: "on_done" as const,
+    agentId: run.agentId,
+  };
+  tx.appendJournal(
+    project,
+    taskId,
+    { kind: "status_changed", sessionId: completion.sessionId, details },
+    now,
+  );
+  return { kind: "moved", taskId, sessionId: completion.sessionId, runId: run.runId, details };
+}
+
+export function logRunCompletion(
+  dataDir: string,
+  project: string,
+  outcome: RunCompletionOutcome,
+): void {
+  if (outcome.kind === "moved") {
+    const { taskId, details, sessionId, runId } = outcome;
+    logSpurEvent(dataDir, {
+      event: "task.status_changed",
+      level: "info",
+      projectId: project,
+      details: { taskId, ...details, sessionId, runId },
+    });
+    return;
+  }
+  const { taskId, sessionId, runId, agentId, reason } = outcome;
+  logSpurEvent(dataDir, {
+    event: "task.run.on_done_skipped",
+    level: "info",
+    projectId: project,
+    details: { taskId, agentId, runId, sessionId, reason },
+  });
+}
+
+/** Owns agent definitions and manual runs. Persistence stays in task-store.ts. */
+export class TaskAgentService {
+  private readonly deps: TaskAgentServiceDeps;
+  private readonly gates = new Map<string, ConcurrencyGate>();
+
+  constructor(deps: TaskAgentServiceDeps) {
+    this.deps = deps;
+  }
+
+  async list(project: string): Promise<{ project: string; agents: AgentDefinitionView[] }> {
+    assertTaskProject(this.deps, project);
+    const agents = await this.transact(false, [], (tx) => tx.listAgents(project));
+    return { project, agents: agents.map((agent) => agentView(project, agent)) };
+  }
+
+  async get(project: string, agentId: string): Promise<{ agent: AgentDefinitionView }> {
+    assertTaskProject(this.deps, project);
+    const agent = await this.transact(false, null, (tx) => tx.getAgent(project, agentId));
+    if (!agent) throw agentNotFound(project, agentId);
+    return { agent: agentView(project, agent) };
+  }
+
+  /** Replaces the whole definition; created is true for expectedRevision 0. */
+  async put(
+    project: string,
+    agentId: string,
+    body: unknown,
+  ): Promise<{ created: boolean; agent: AgentDefinitionView }> {
+    assertTaskProject(this.deps, project);
+    if (!idSchema.safeParse(agentId).success) {
+      invalidAgent("id: must match ^[a-zA-Z0-9_-]{1,64}$");
+    }
+    const request = parseBody(putSchema, body, "invalid_agent");
+    const input: AgentDefinitionInput = {
+      name: request.name,
+      runtime: request.runtime,
+      ...(request.model !== undefined ? { model: request.model } : {}),
+      ...(request.mode !== undefined ? { mode: request.mode } : {}),
+      prompt: request.prompt,
+      readOnly: request.readOnly ?? false,
+      maxCopies: request.maxCopies ?? 1,
+      onDone: request.onDone ?? [],
+    };
+    assertPrompt(input.prompt);
+    const now = new Date().toISOString();
+    const agent = await this.transact(true, undefined, (tx) => {
+      const current = tx.getAgent(project, agentId);
+      const revision = current?.revision ?? 0;
+      if (revision !== request.expectedRevision) throw this.revisionConflict(agentId, revision);
+      if (!current && tx.listAgents(project).length >= MAX_AGENT_DEFINITIONS) {
+        invalidAgent(`id: project already has ${MAX_AGENT_DEFINITIONS} agents`);
+      }
+      assertOnDone(tx, project, input);
+      const written = tx.putAgent(project, agentId, revision, input, now);
+      if (written.status === "conflict") throw this.revisionConflict(agentId, revision);
+      return written.agent;
+    });
+    this.log(project, "task.agent.saved", { agentId, revision: agent.revision });
+    return { created: agent.revision === 1, agent: agentView(project, agent) };
+  }
+
+  async delete(
+    project: string,
+    agentId: string,
+    params: URLSearchParams,
+  ): Promise<{ project: string; id: string; deleted: true }> {
+    assertTaskProject(this.deps, project);
+    const raw = params.getAll("expectedRevision");
+    const [first] = raw;
+    if (raw.length !== 1 || first === undefined || !/^[1-9][0-9]{0,14}$/.test(first)) {
+      invalidAgent("expectedRevision: must be one positive integer");
+    }
+    const expectedRevision = Number(first);
+    const found = await this.transact(false, false, (tx) => {
+      const current = tx.getAgent(project, agentId);
+      if (!current) return false;
+      if (!tx.deleteAgent(project, agentId, expectedRevision)) {
+        throw this.revisionConflict(agentId, current.revision);
+      }
+      return true;
+    });
+    if (!found) throw agentNotFound(project, agentId);
+    this.log(project, "task.agent.deleted", { agentId, revision: expectedRevision });
+    return { project, id: agentId, deleted: true };
+  }
+
+  /** Starts one task session from a definition; serialized per (project, agent). */
+  async run(project: string, taskId: string, body: unknown): Promise<TaskRunResult> {
+    assertTaskProject(this.deps, project);
+    const request = parseBody(runSchema, body, "invalid_agent");
+    const agentId = request.agent;
+    const key = `${project}\0${agentId}`;
+    let gate = this.gates.get(key);
+    if (!gate) {
+      gate = createConcurrencyGate(1);
+      this.gates.set(key, gate);
+    }
+    return gate.run(() => this.runOnce(project, taskId, agentId, request.idempotencyKey ?? null));
+  }
+
+  private async runOnce(
+    project: string,
+    taskId: string,
+    agentId: string,
+    requestKey: string | null,
+  ): Promise<TaskRunResult> {
+    const dataDir = this.deps.getDataDir();
+    const loaded = await this.transact(false, null, (tx) => {
+      const task = tx.get(project, taskId);
+      if (!task) return null;
+      const agent = tx.getAgent(project, agentId);
+      if (!agent) throw agentNotFound(project, agentId);
+      const existing = requestKey === null ? null : tx.getRunByRequestKey(project, requestKey);
+      if (existing) this.assertSameRun(existing, taskId, agentId);
+      return { task, agent, existing, runSessions: new Set(tx.runSessionIds(project, agentId)) };
+    });
+    if (!loaded) throw taskNotFoundError(project, taskId);
+    const { agent, existing } = loaded;
+
+    if (existing) {
+      const born = this.deps.findSpawn(project, runIdempotencyKey(agentId, existing.runId));
+      if (born) {
+        const persisted =
+          existing.sessionId !== null || (await this.bindRunSession(project, existing, born.id));
+        return {
+          run: runView({ ...existing, sessionId: persisted ? born.id : null }),
+          session: await this.deps.getSession(born.id),
+          replayed: true,
+        };
+      }
+      if (existing.sessionId !== null) {
+        throw new TaskError({
+          code: "run_key_conflict",
+          runId: existing.runId,
+          error: `Run ${existing.runId} session ${existing.sessionId} is no longer live`,
+        });
+      }
+    }
+
+    const sessions = liveCopies(dataDir, project, agentId, loaded.runSessions);
+    if (sessions.length >= agent.maxCopies) {
+      throw new TaskError({
+        code: "copy_limit_reached",
+        agent: agentId,
+        limit: agent.maxCopies,
+        sessions,
+        error: `Agent ${agentId} has ${sessions.length} of ${agent.maxCopies} live copies`,
+      });
+    }
+
+    const { run, task } = existing
+      ? { run: existing, task: loaded.task }
+      : await this.transact(true, undefined, (tx) =>
+          this.insertRun(tx, project, taskId, agent, requestKey),
+        );
+    const prompt = renderSpawnPrompt(agent.prompt, {
+      project,
+      taskId,
+      taskTitle: task.title,
+      taskStatus: task.status,
+      taskDescription: task.description,
+    });
+    const session = await this.deps.spawn({
+      project,
+      taskId,
+      agent: agent.runtime,
+      ...(agent.model !== undefined ? { model: agent.model } : {}),
+      ...(agent.mode !== undefined ? { mode: agent.mode } : {}),
+      ...(agent.readOnly ? { restrictWrites: true } : {}),
+      prompt,
+      idempotencyKey: runIdempotencyKey(agentId, run.runId),
+    });
+    const sessionIdPersisted = await this.bindRunSession(project, run, session.id);
+    this.log(project, "task.run.started", {
+      taskId,
+      agentId,
+      runId: run.runId,
+      sessionId: session.id,
+      fromStatus: run.fromStatus,
+      sessionIdPersisted,
+    });
+    return {
+      run: runView({ ...run, sessionId: sessionIdPersisted ? session.id : run.sessionId }),
+      session,
+    };
+  }
+
+  private insertRun(
+    tx: TaskTransaction,
+    project: string,
+    taskId: string,
+    agent: StoredAgentDefinition,
+    requestKey: string | null,
+  ): { run: TaskRun; task: Task } {
+    const task = tx.get(project, taskId);
+    if (!task) throw taskNotFoundError(project, taskId);
+    if (requestKey !== null) {
+      const raced = tx.getRunByRequestKey(project, requestKey);
+      if (raced) this.assertSameRun(raced, taskId, agent.id);
+    }
+    const run: TaskRun = {
+      projectId: project,
+      runId: randomUUID(),
+      taskId,
+      agentId: agent.id,
+      agentRevision: agent.revision,
+      fromStatus: task.status,
+      onDoneTo: agent.onDone.find((rule) => rule.from === task.status)?.to ?? null,
+      requestKey,
+      sessionId: null,
+      createdAt: new Date().toISOString(),
+    };
+    tx.insertRun(run);
+    return { run, task };
+  }
+
+  /** Records the root session; a failed write leaves it to the birth-key fallback. */
+  private async bindRunSession(project: string, run: TaskRun, sessionId: string): Promise<boolean> {
+    try {
+      return await this.transact(true, undefined, (tx) =>
+        tx.setRunSession(project, run.runId, sessionId),
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  private assertSameRun(run: TaskRun, taskId: string, agentId: string): void {
+    if (run.taskId !== taskId || run.agentId !== agentId) {
+      throw new TaskError({
+        code: "run_key_conflict",
+        runId: run.runId,
+        error: `idempotencyKey already started run ${run.runId} for task ${run.taskId} with agent ${run.agentId}`,
+      });
+    }
+  }
+
+  private revisionConflict(agentId: string, revision: number): TaskError {
+    return new TaskError({
+      code: "revision_conflict",
+      revision,
+      error: `Agent ${agentId} is at revision ${revision}`,
+    });
+  }
+
+  private log(project: string, event: string, details: Record<string, unknown>): void {
+    logSpurEvent(this.deps.getDataDir(), { event, level: "info", projectId: project, details });
+  }
+
+  private transact<T>(
+    create: boolean,
+    empty: T | undefined,
+    fn: (tx: TaskTransaction) => T,
+  ): Promise<T> {
+    return transactTasks(this.deps.getDataDir(), create, empty, fn);
+  }
+}
