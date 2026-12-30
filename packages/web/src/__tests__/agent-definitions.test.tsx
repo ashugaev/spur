@@ -277,6 +277,35 @@ describe("agent definitions", () => {
     expect(writes()).toHaveLength(0);
   });
 
+  it("names the status loader and blocks rules until the status retry succeeds", async () => {
+    const statusesUrl = "/api/tasks/demo/statuses";
+    const initial = deferred<Response>();
+    let reads = 0;
+    fetchMock.mockImplementation(async (input) => {
+      if (String(input) === statusesUrl && ++reads === 1) return initial.promise;
+      return fixture(input);
+    });
+
+    mount("demo");
+    fireEvent.click(await screen.findByRole("button", { name: /Code reviewer/ }));
+    const loading = screen.getByRole("status", { name: "Loading project statuses" });
+    expect(loading).toHaveAttribute("aria-busy", "true");
+    expect(loading).toHaveTextContent(/^$/);
+    expect(screen.getByRole("button", { name: "Add rule" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Save definition" })).toBeDisabled();
+
+    await act(async () =>
+      initial.resolve(Response.json({ error: "Unavailable" }, { status: 503 })),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load project statuses.");
+    expect(screen.getByRole("button", { name: "Save definition" })).toBeDisabled();
+    click("Retry statuses");
+    await waitFor(() => expect(screen.getByRole("button", { name: "Add rule" })).toBeEnabled());
+    expect(screen.getByRole("button", { name: "Save definition" })).toBeEnabled();
+    expect(reads).toBe(2);
+    expect(writes()).toHaveLength(0);
+  });
+
   it("keeps a late definition or status response out of the next project", async () => {
     const list = deferred<Response>();
     const choices = deferred<Response>();

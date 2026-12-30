@@ -8,7 +8,6 @@ import { spurRequest } from "@/lib/spur-daemon";
 vi.mock("@/lib/spur-daemon", () => ({ spurRequest: vi.fn() }));
 
 const upstream = vi.mocked(spurRequest);
-const collection = { params: Promise.resolve({ project: "demo" }) };
 const item = { params: Promise.resolve({ project: "demo", agentId: "reviewer" }) };
 const route = "http://spur.test/api/tasks/demo/agents/reviewer";
 

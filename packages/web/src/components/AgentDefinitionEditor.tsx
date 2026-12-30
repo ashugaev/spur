@@ -4,6 +4,7 @@ import { useEffect, type FormEvent, type ReactNode } from "react";
 import { AgentSelect } from "@/components/AgentSelect";
 import { BusyContent } from "@/components/BusyContent";
 import { VoiceButton, VoiceControls, VoiceStatusHint } from "@/components/VoiceInput";
+import { Spinner } from "@/components/icons/Spinner";
 import {
   CHECKBOX_CLASS,
   DANGER_BUTTON_CLASS,
@@ -417,7 +418,11 @@ export function AgentDefinitionEditor({
           <p className={HINT_CLASS}>
             Move the task on completion if its status still matches the starting status.
           </p>
-          {statusState === "loading" ? <p role="status">Loading project statuses…</p> : null}
+          {statusState === "loading" ? (
+            <span aria-busy="true" aria-label="Loading project statuses" role="status">
+              <Spinner className="h-3 w-3" strokeWidth={1.5} />
+            </span>
+          ) : null}
           {statusState === "error" ? (
             <div className="flex flex-wrap items-center gap-2">
               <p role="alert" className="text-[var(--color-status-error)]">
