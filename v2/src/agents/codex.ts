@@ -1221,7 +1221,7 @@ function isCompleteStillGif(gif: Buffer): boolean {
   if (gif.length < 14) return false;
   // Walk container framing, leaving LZW validation to the strict decoder.
   const paletteBytes = (flags: number) => (flags & 0x80 ? 3 * 2 ** ((flags & 7) + 1) : 0);
-  let offset = 13 + paletteBytes(gif[10]!);
+  let offset = 13 + paletteBytes(gif.readUInt8(10));
   let image = false;
   while (offset < gif.length) {
     const block = gif[offset++];
@@ -1229,14 +1229,14 @@ function isCompleteStillGif(gif: Buffer): boolean {
     if (block === 0x2c) {
       if (image || offset + 9 >= gif.length) return false;
       image = true;
-      offset += 10 + paletteBytes(gif[offset + 8]!);
+      offset += 10 + paletteBytes(gif.readUInt8(offset + 8));
     } else if (block === 0x21) {
       offset++; // Extension label precedes the sub-blocks.
     } else {
       return false;
     }
     while (offset < gif.length) {
-      const length = gif[offset++]!;
+      const length = gif.readUInt8(offset++);
       if (length === 0) break;
       offset += length;
     }
@@ -1282,6 +1282,7 @@ async function matchesCodexStartupImage(bytes: Buffer, imageUrl: string): Promis
   const data = /^data:(image\/[a-z0-9.+-]+);base64,([a-zA-Z0-9+/=]+)$/.exec(imageUrl);
   if (!data || data[0] !== imageUrl) return false;
   const [, mime, encoded] = data;
+  if (encoded === undefined) return false;
   if (encoded === bytes.toString("base64")) return true;
   const signature = bytes.toString("latin1", 0, 6);
   if (
