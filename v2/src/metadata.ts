@@ -3335,7 +3335,7 @@ export function recordGitHubPollDisabledSession(
 ): void {
   const entries = readGitHubPollDisabled(dataDir, projectId, sourceId);
   const existing = entries.get(sessionId);
-  if (existing?.prNumber === prNumber && existing?.prIdentity === prIdentity) return;
+  if (existing?.prNumber === prNumber && existing.prIdentity === prIdentity) return;
   entries.set(sessionId, {
     prNumber,
     ...(prIdentity !== undefined ? { prIdentity } : {}),

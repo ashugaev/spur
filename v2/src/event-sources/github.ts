@@ -658,9 +658,8 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
       if (!fullPoll && (!identity || !["running", "stopped", "errored"].includes(record.status))) {
         return [];
       }
-      return [
-        { session: pr ? { ...session, pr } : session, routes, healthOnly: !fullPoll, boundOwner },
-      ];
+      const target: SessionRecord = pr ? { ...session, pr } : session;
+      return [{ session: target, routes, healthOnly: !fullPoll, boundOwner }];
     });
 
   const hasTerminalSnapshot = (

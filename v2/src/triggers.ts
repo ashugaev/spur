@@ -1003,7 +1003,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
     return (
       snapshot?.prIdentity === reviewPrIdentity(payload) &&
       payload.signals.every((signal) => {
-        const current = snapshot?.signals.get(signal.key);
+        const current = snapshot.signals.get(signal.key);
         if (!current) return false;
         const replay =
           signal.kind === "merge_conflict" &&
