@@ -1328,6 +1328,19 @@ describe("SessionService requests", () => {
       expect(queued(sessions)).toEqual([]);
     });
 
+    it("delivers a queued wait wake while its hold is current", async () => {
+      const { sessions, service } = await sessionWaitFixture();
+      sessions.set("api-9", runningSession({ id: "api-9", status: "completed" }));
+      await sweep(service);
+      const [message] = queued(sessions);
+      mockTimerPromisesSleepWithFakeTimers();
+      const drain = internals(service).tryDeliverQueuedMessage("api-1");
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(await drain).toBe(true);
+      expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+      expect(sendMessageToTmuxMock.mock.calls[0]?.[1]).toBe(message);
+    });
+
     it("prunes the state of a completed item", async () => {
       const sessions = createSessionStore(runningSession());
       const service = await createService();
