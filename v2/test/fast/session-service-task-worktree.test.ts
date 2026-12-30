@@ -7,6 +7,7 @@ import {
   loadSessionServiceModule,
   logSpurEventMock,
   mockClaudeJsonlState,
+  probeWorkspaceMock,
   readArchivedSessionMock,
   removeWorktreeMock,
   reserveNextSessionIdMock,
@@ -45,6 +46,10 @@ async function setup() {
   workspaceExistsMock.mockImplementation(
     (path: unknown) => typeof path === "string" && existsSync(path),
   );
+  probeWorkspaceMock.mockImplementation((path: string) => ({
+    exists: existsSync(path),
+    missing: false,
+  }));
   createWorktreeMock.mockImplementation(async ({ sessionId }: { sessionId: string }) => {
     const path = join(worktreeRoot, sessionId);
     mkdirSync(path);
@@ -358,6 +363,39 @@ describe("task worktree holds and writer checks", () => {
     const next = await spawn();
     expect(next.id).toBe("api-2");
     expect(worktreeRows()[0]).toContain("worktree:api-2=");
+    service.dispose();
+  });
+});
+
+describe("writer refusal on relaunch and handoff", () => {
+  it("refuses a send that would relaunch a stopped home while another session writes", async () => {
+    const { sessions, service, spawn } = await setup();
+    await spawn();
+    const home = sessions.get("api-1") as SessionRecord;
+    sessions.set("api-1", { ...home, status: "stopped", stopReason: "manual_pause" });
+    await spawn();
+    tmuxSessionExistsMock.mockResolvedValue(false);
+    await expect(service.send("api-1", { message: "resume" })).rejects.toEqual(busyError("api-2"));
+    expect(sessions.get("api-1")?.status).toBe("stopped");
+    service.dispose();
+  });
+
+  it("lets a handoff replace the writer it succeeds", async () => {
+    const { sessions, service, spawn } = await setup();
+    await spawn();
+    const homePath = sessions.get("api-1")?.worktreePath;
+    sessions.set("api-1", {
+      ...(sessions.get("api-1") as SessionRecord),
+      status: "completed",
+    });
+    await spawn();
+    expect(sessions.get("api-2")?.status).toBe("running");
+    const result = await service.handoff(
+      "api-2",
+      { agent: "claude" },
+      { todoActor: { kind: "human", origin: "cli" } },
+    );
+    expect(sessions.get(result.id)?.worktreePath).toBe(homePath);
     service.dispose();
   });
 });
