@@ -473,33 +473,15 @@ export class TaskAgentService {
       if (!task) return null;
       const existing = requestKey === null ? null : tx.getRunByRequestKey(project, requestKey);
       if (existing) this.assertSameRun(existing, taskId, agentId);
-      return {
-        agent: tx.getAgent(project, agentId),
-        existing,
-        runSessions: new Set(tx.runSessionIds(project, agentId)),
-      };
+      return { existing };
     });
     if (!loaded) throw taskNotFoundError(project, taskId);
     if (loaded.existing) {
       const replayed = await this.replay(dataDir, project, loaded.existing);
       if (replayed) return replayed;
     }
-    const current = loaded.agent;
-    if (!current) throw agentNotFound(project, agentId);
-
-    const sessions = liveCopies(dataDir, project, agentId, loaded.runSessions);
-    if (sessions.length >= current.maxCopies) {
-      throw new TaskError({
-        code: "copy_limit_reached",
-        agent: agentId,
-        limit: current.maxCopies,
-        sessions,
-        error: `Agent ${agentId} has ${sessions.length} of ${current.maxCopies} live copies`,
-      });
-    }
-
     const { run, task, agent } = await this.transact(true, undefined, (tx) =>
-      this.prepareRun(tx, project, taskId, agentId, requestKey),
+      this.prepareRun(tx, dataDir, project, taskId, agentId, requestKey),
     );
     const prompt = renderSpawnPrompt(agent.prompt, {
       project,
@@ -568,11 +550,13 @@ export class TaskAgentService {
   }
 
   /**
-   * Inserts the run, or refreshes the snapshot of a keyed run no spawn accepted, from the task and
-   * definition read in this transaction; the caller spawns from the same values.
+   * Admits the run against the copy limit and inserts it, or refreshes the snapshot of a keyed run
+   * no spawn accepted, all from the definition read in this transaction; the caller spawns from
+   * the same values.
    */
   private prepareRun(
     tx: TaskTransaction,
+    dataDir: string,
     project: string,
     taskId: string,
     agentId: string,
@@ -582,6 +566,21 @@ export class TaskAgentService {
     if (!task) throw taskNotFoundError(project, taskId);
     const agent = tx.getAgent(project, agentId);
     if (!agent) throw agentNotFound(project, agentId);
+    const sessions = liveCopies(
+      dataDir,
+      project,
+      agentId,
+      new Set(tx.runSessionIds(project, agentId)),
+    );
+    if (sessions.length >= agent.maxCopies) {
+      throw new TaskError({
+        code: "copy_limit_reached",
+        agent: agentId,
+        limit: agent.maxCopies,
+        sessions,
+        error: `Agent ${agentId} has ${sessions.length} of ${agent.maxCopies} live copies`,
+      });
+    }
     const snapshot = {
       agentRevision: agent.revision,
       fromStatus: task.status,

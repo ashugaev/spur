@@ -64,7 +64,11 @@ async function setup() {
   const dataDir = await createTempDir("spur-task-agents-");
   const spawned: SpawnSessionRequest[] = [];
   let sessionSeq = 0;
-  const hooks: { beforeReturn?: () => void | Promise<void>; fail?: Error } = {};
+  const hooks: {
+    beforeReturn?: () => void | Promise<void>;
+    fail?: Error;
+    onFindSpawn?: () => void;
+  } = {};
   const deps = {
     hasProject: (project: string) => project === "api",
     getDataDir: () => dataDir,
@@ -83,8 +87,10 @@ async function setup() {
       await hooks.beforeReturn?.();
       return view(id);
     },
-    findSpawn: (_project: string, key: string) =>
-      listSessions(dataDir).find((session) => session.triggerBirthKey === `api:${key}`),
+    findSpawn: (_project: string, key: string) => {
+      hooks.onFindSpawn?.();
+      return listSessions(dataDir).find((session) => session.triggerBirthKey === `api:${key}`);
+    },
     getSession: async (id: string): Promise<SessionView> => view(id),
   };
   const agents = new TaskAgentService(deps);
@@ -402,6 +408,45 @@ it("AC5 counts a handoff successor as the same copy", async () => {
     code: "copy_limit_reached",
     sessions: ["api-next"],
   });
+});
+
+it("AC5 admits a run against the definition revision it launches with", async () => {
+  const { agents, tasks, hooks, spawned, tx } = await setup();
+  await agents.put("api", "dev", { ...definition, maxCopies: 2 });
+  const live = await taskIn(tasks, "in_progress");
+  await agents.run("api", live.id, { agent: "dev" });
+  const task = await taskIn(tasks, "in_progress");
+  hooks.fail = new Error("spawn refused");
+  await expect(agents.run("api", task.id, { agent: "dev", idempotencyKey: "k" })).rejects.toThrow(
+    "spawn refused",
+  );
+  delete hooks.fail;
+  hooks.onFindSpawn = () => {
+    delete hooks.onFindSpawn;
+    // A concurrent PUT lowers the limit after the keyed retry was loaded.
+    tx((t) =>
+      t.putAgent(
+        "api",
+        "dev",
+        1,
+        {
+          name: "Developer",
+          runtime: "codex",
+          prompt: definition.prompt,
+          readOnly: true,
+          maxCopies: 1,
+          onDone: [],
+        },
+        "2026-02-01T00:00:00.000Z",
+      ),
+    );
+  };
+  await expectError(agents.run("api", task.id, { agent: "dev", idempotencyKey: "k" }), 409, {
+    code: "copy_limit_reached",
+    limit: 1,
+    sessions: ["api-s1"],
+  });
+  expect(spawned).toHaveLength(2);
 });
 
 it("AC5 two concurrent runs at maxCopies 1 start exactly one session", async () => {
