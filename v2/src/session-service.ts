@@ -7308,8 +7308,8 @@ export class SessionService {
   private sessionWaitLookup(records: readonly SessionRecord[]): SessionWaitLookup {
     const live = new Map(records.map((record) => [record.id, record]));
     // GC may archive an ended intermediate of a handoff chain; its successors stay live. The
-    // archive is read only for a link that has ended and has no live non-killed successor, one
-    // project at a time (a handoff stays in its project), once per lookup.
+    // archive is read only for an ended link whose live branches all resolved, one project at a
+    // time (a handoff stays in its project), once per lookup.
     const archivedByProject = new Map<string, Map<string, SessionRecord[]>>();
     const archivedProjectOf = new Map<string, string>();
     const archivedSuccessors = (id: string): SessionRecord[] => {
@@ -7338,16 +7338,13 @@ export class SessionService {
     };
     return {
       live: (id) => live.get(id),
-      successors: (id) => {
-        const successors = records.filter((record) => record.handoffSourceId === id);
-        // A successor still running keeps the chain unresolved: no archive read. A terminal one
-        // does not settle it, since an archived sibling may run on.
-        if (successors.some((record) => !isSessionWaitTerminal(record))) return successors;
+      successors: (id) => records.filter((record) => record.handoffSourceId === id),
+      archivedSuccessors: (id) => {
         // A daemon-parked source (stopped, not by the user) can still hold archived handoff
-        // successors, so it is not a running link either.
+        // successors; a running link has none.
         const link = live.get(id);
         const archivable = !link || isSessionWaitTerminal(link) || link.status === "stopped";
-        return archivable ? [...successors, ...archivedSuccessors(id)] : successors;
+        return archivable ? archivedSuccessors(id) : [];
       },
       archived: (id) => readArchivedSession(this.config.dataDir, id) !== null,
       inFlight: (id) =>
@@ -7385,9 +7382,13 @@ export class SessionService {
       if (!holder.worktreePath || !workspaceExists(holder.worktreePath)) continue;
       const cwd = holder.worktreePath;
       let state: Awaited<ReturnType<typeof viewSessionPrState>> = null;
-      const startedMs = Date.now();
+      let startedMs = Date.now();
       try {
-        const admission = await withGhPollBudget(() => viewSessionPrState(cwd, binding));
+        const admission = await withGhPollBudget(() => {
+          // After any wait for the poll budget: the read is as old as its gh call.
+          startedMs = Date.now();
+          return viewSessionPrState(cwd, binding);
+        });
         if (admission.status === "admitted") state = admission.value;
       } catch (error) {
         if (isGitHubPermanentNotFoundError(extractGithubErrorText(error), binding.number))
@@ -7659,9 +7660,13 @@ export class SessionService {
       return null;
     };
     let state: Awaited<ReturnType<typeof viewSessionPrState>>;
-    const startedMs = Date.now();
+    let startedMs = Date.now();
     try {
-      const admission = await withGhPollBudget(() => viewSessionPrState(cwd, binding));
+      const admission = await withGhPollBudget(() => {
+        // After any wait for the poll budget: the read is as old as its gh call.
+        startedMs = Date.now();
+        return viewSessionPrState(cwd, binding);
+      });
       if (admission.status === "blocked") {
         this.skipTodoWait(session, item, holdKey, "gh_budget", nowMs);
         return null;

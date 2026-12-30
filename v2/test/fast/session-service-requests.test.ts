@@ -1588,6 +1588,36 @@ describe("SessionService requests", () => {
       expect(waitEvents("wait_wake_failed")).toHaveLength(0);
     });
 
+    it("a live branch resolved through its child does not hide a running archived sibling", async () => {
+      const sessions = createSessionStore(runningSession(), runningSession({ id: "api-9" }));
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      await holdFor(service, sessionWait("api-9"));
+      sessions.set(
+        "api-9",
+        runningSession({ id: "api-9", status: "stopped", stopReason: "manual_pause" }),
+      );
+      // Live D (non-terminal) resolves through its completed child E; archived sibling B leads
+      // to the running C.
+      sessions.set("api-12", runningSession({ id: "api-12", handoffSourceId: "api-9" }));
+      sessions.set(
+        "api-13",
+        runningSession({ id: "api-13", handoffSourceId: "api-12", status: "completed" }),
+      );
+      sessions.set("api-11", runningSession({ id: "api-11", handoffSourceId: "api-10" }));
+      listArchivedSessionsMock.mockReturnValue([
+        runningSession({ id: "api-10", status: "completed", handoffSourceId: "api-9" }),
+      ]);
+      await sweep(service);
+      expect(queued(sessions)).toHaveLength(0);
+      sessions.set(
+        "api-11",
+        runningSession({ id: "api-11", handoffSourceId: "api-10", status: "completed" }),
+      );
+      await sweep(service);
+      expect(queued(sessions)).toHaveLength(1);
+    });
+
     it("a completed live successor does not hide a running archived branch", async () => {
       const sessions = createSessionStore(runningSession(), runningSession({ id: "api-9" }));
       const service = await createService();
@@ -1638,6 +1668,42 @@ describe("SessionService requests", () => {
       expect(queued(sessions, "api-1")).toHaveLength(0);
       expect(state.todoWaitPrChecks.get(PR_URL)).toMatchObject({ outcome: null });
       expect(state.todoWaitPrChecks.get(PR_URL)?.closedObservedAt).toBeUndefined();
+    });
+
+    it("applies a CLOSED read that queued behind an OPEN poll", async () => {
+      ghMock.mockResolvedValue(prView("OPEN"));
+      const sessions = createSessionStore(runningSession(), runningSession({ id: "api-2" }));
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      await holdFor(service, prWait);
+      let release: () => void = () => {};
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let calls = 0;
+      ghMock.mockImplementation(async () => {
+        calls += 1;
+        if (calls > 1) return prView("CLOSED");
+        await gate;
+        return prView("OPEN");
+      });
+      const settle = async () => {
+        for (let tick = 0; tick < 100; tick += 1) await Promise.resolve();
+      };
+      const sweeping = sweep(service, 6 * 60_000);
+      await settle();
+      // The hold-time read waits in the poll queue behind the sweep's OPEN request.
+      const refused = holdFor(service, prWait, "api-2").catch((error: unknown) => error);
+      await settle();
+      expect(calls).toBe(1);
+      vi.setSystemTime(new Date(Date.now() + 1_000));
+      release();
+      await sweeping;
+      expect(await refused).toMatchObject({ code: "invalid_todo_request" });
+      expect(calls).toBe(2);
+      await sweep(service);
+      expect(queued(sessions, "api-1")).toHaveLength(1);
+      expect(waitEvents("wait_wake_sent")).toHaveLength(1);
     });
 
     it("wakes a hold placed while the PR poll was in flight", async () => {

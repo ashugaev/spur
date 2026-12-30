@@ -24,11 +24,17 @@ type Rec = Pick<SessionRecord, "id" | "status" | "stopReason"> & { handoffSource
 
 function lookup(
   records: Rec[],
-  options: { archived?: string[]; inFlight?: string[] } = {},
+  options: {
+    archived?: string[];
+    inFlight?: string[];
+    archivedRecords?: Rec[];
+  } = {},
 ): SessionWaitLookup {
   return {
     live: (id) => records.find((record) => record.id === id),
     successors: (id) => records.filter((record) => record.handoffSourceId === id),
+    archivedSuccessors: (id) =>
+      (options.archivedRecords ?? []).filter((record) => record.handoffSourceId === id),
     archived: (id) => options.archived?.includes(id) ?? false,
     inFlight: (id) => options.inFlight?.includes(id) ?? false,
   };
@@ -116,6 +122,24 @@ describe("follows the handoff chain", () => {
     expect(resolveSessionWait("a", lookup(records))).toEqual({ resolved: false });
     records[2] = { id: "c", status: "completed", handoffSourceId: "b" };
     expect(resolveSessionWait("a", lookup(records))).toEqual({
+      resolved: true,
+      outcome: "completed",
+    });
+  });
+
+  it("an archived sibling with a running descendant keeps a resolved live branch unresolved", () => {
+    const records: Rec[] = [
+      { id: "a", status: "stopped", stopReason: "manual_pause" },
+      { id: "d", status: "running", handoffSourceId: "a" },
+      { id: "e", status: "completed", handoffSourceId: "d" },
+      { id: "c", status: "running", handoffSourceId: "b" },
+    ];
+    const archivedRecords: Rec[] = [{ id: "b", status: "completed", handoffSourceId: "a" }];
+    expect(resolveSessionWait("a", lookup(records, { archivedRecords }))).toEqual({
+      resolved: false,
+    });
+    records[3] = { id: "c", status: "completed", handoffSourceId: "b" };
+    expect(resolveSessionWait("a", lookup(records, { archivedRecords }))).toEqual({
       resolved: true,
       outcome: "completed",
     });

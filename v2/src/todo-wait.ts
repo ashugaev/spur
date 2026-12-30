@@ -54,6 +54,8 @@ export interface SessionWaitLookup {
   live(id: string): SessionWaitRecord | undefined;
   /** Live records whose handoffSourceId is `id`. */
   successors(id: string): SessionWaitRecord[];
+  /** Archived records whose handoffSourceId is `id`. Read only once the live ones all resolved. */
+  archivedSuccessors(id: string): SessionWaitRecord[];
   archived(id: string): boolean;
   /** Handoff, reopen or a pending lifecycle operation owns the session right now. */
   inFlight(id: string): boolean;
@@ -70,7 +72,8 @@ const UNRESOLVED: SessionWaitResolution = { resolved: false };
 /**
  * A session wait resolves when the session ended for good: completed, killed, archived, gone, or
  * stopped by the user. Daemon parks and errors do not. A handoff is followed through its live
- * successors except killed (rolled-back) leaves; in-flight operations never resolve.
+ * successors, then its archived ones (read only when every live branch resolved), except killed
+ * (rolled-back) leaves; in-flight operations never resolve.
  */
 export function resolveSessionWait(
   id: string,
@@ -81,17 +84,18 @@ export function resolveSessionWait(
   visited.add(id);
   // A rolled-back handoff leaves a killed successor with no successors of its own: ignored. A
   // completed or user-killed successor that handed off further is traversed, so its chain decides.
-  const successors = lookup
-    .successors(id)
-    .filter((record) => record.status !== "killed" || lookup.successors(record.id).length > 0);
-  if (successors.length > 0) {
-    let last: SessionWaitResolution = UNRESOLVED;
-    for (const successor of successors) {
+  const handedOff = (record: SessionWaitRecord): boolean =>
+    record.status !== "killed" ||
+    lookup.successors(record.id).length > 0 ||
+    lookup.archivedSuccessors(record.id).length > 0;
+  let last: SessionWaitResolution | undefined;
+  for (const successors of [() => lookup.successors(id), () => lookup.archivedSuccessors(id)]) {
+    for (const successor of successors().filter(handedOff)) {
       last = resolveSessionWait(successor.id, lookup, visited);
       if (!last.resolved) return UNRESOLVED;
     }
-    return last;
   }
+  if (last) return last;
   const record = lookup.live(id);
   if (!record) {
     if (lookup.archived(id)) return { resolved: true, outcome: "archived" };
