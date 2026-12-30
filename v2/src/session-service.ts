@@ -12410,6 +12410,9 @@ export class SessionService {
       updateTopicName: true,
       noticeAttempt: { kind: request.kind, id: request.id },
       buttons,
+      ...(request.kind === "menu"
+        ? { fallbackText: [body, ...optionLines(request.options)].join("\n") }
+        : {}),
       images: this.telegramRequestImages(event.sessionId, imageIds),
     });
   }
@@ -13084,6 +13087,8 @@ export class SessionService {
       question?: { id: string; index: number };
       /** Persist same-request custody before menu/consent transport, including UNKNOWN outcomes. */
       noticeAttempt?: TelegramNoticeAttempt;
+      /** General-topic text when the topic is unavailable: buttons are dropped, so options go in as lines. */
+      fallbackText?: string;
     } = {},
   ): Promise<void> {
     const question = options.question;
@@ -13189,21 +13194,19 @@ export class SessionService {
         : attempt
           ? `${attempt.kind}:${attempt.id}`
           : undefined;
-      if (
-        error instanceof TelegramAllocationUnresolvedError &&
-        noticeKey !== undefined &&
-        !error.journal.handoffSourceId
-      ) {
+      if (error instanceof TelegramAllocationUnresolvedError) {
+        // Logged once, by the call that saw the create fail; journal re-reads stay silent.
         if (error.origin === "create") this.logTelegramNoticeFailure(sessionId, "notice", error);
-        await this.pushTelegramFallbackNotice(
-          sessionId,
-          topicSession,
-          text,
-          noticeKey,
-          error.journal,
-          async () => (await requestIsCurrent()) && !menuAnswered(),
-          questionMarker,
-        );
+        if (noticeKey !== undefined && !error.journal.handoffSourceId)
+          await this.pushTelegramFallbackNotice(
+            sessionId,
+            topicSession,
+            options.fallbackText ?? text,
+            noticeKey,
+            error.journal,
+            async () => (await requestIsCurrent()) && !menuAnswered(),
+            questionMarker,
+          );
         return;
       }
       this.logTelegramNoticeFailure(sessionId, "notice", error);

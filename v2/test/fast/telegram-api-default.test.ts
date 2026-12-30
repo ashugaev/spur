@@ -3215,6 +3215,52 @@ describe("global Telegram default real service/store/API", () => {
     },
   );
 
+  it("unknown create posts a Claude menu to General with its options as text", async () => {
+    const f = await fixture();
+    f.seed("dst-1", "recipient", { agent: "claude" });
+    f.setCreate(async () => {
+      throw new TypeError("fetch failed", {
+        cause: Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET", syscall: "read" }),
+      });
+    });
+    native.menu = true;
+    await f.tick();
+    const messages = f.calls.filter((call) => call.method === "sendMessage");
+    expect(messages).toHaveLength(1);
+    const text = String(required(messages[0]).body.text);
+    expect(text).toContain("Choose fixture");
+    expect(text).toContain("1. Continue");
+    expect(required(messages[0]).body.reply_markup).toBeUndefined();
+  });
+
+  it("a handoff journal with a pending question logs no journal-origin notify_failed across ticks", async () => {
+    const f = await fixture();
+    f.seed("shp-1", "spur-shepherd", { handoffSourceId: "shp-0" });
+    f.seed("shp-0", "spur-shepherd");
+    const journal: TelegramTopicAllocation = {
+      sessionId: "shp-1",
+      attemptId: "handoff",
+      handoffSourceId: "shp-0",
+      route: f.route(),
+      phase: "unknown",
+    };
+    writeTelegramAllocation(f.dataDir, journal);
+    writeTelegramHandoffAllocation(f.dataDir, "shp-0", journal);
+    const declaration = {
+      state: "needs_input",
+      revision: 0,
+      agentLaunchId: "synthetic-shp-1",
+      questions: [{ question: "Handoff question", options: [{ text: "Continue", value: "go" }] }],
+    };
+    await f.api("shp-1", "task-status", declaration, { "x-spur-caller-session": "shp-1" });
+    await f.tick();
+    await f.tick();
+    await f.tick();
+    expect(notifyFailures(f).messages).toEqual([]);
+    expect(f.calls.filter((call) => call.method === "sendMessage")).toHaveLength(0);
+    expect(f.calls.filter((call) => call.method === "createForumTopic")).toHaveLength(0);
+  });
+
   it("fallback send failure logs the settle hint and is never resent after restart", async () => {
     const f = await fixture();
     f.setSend(async () => {
