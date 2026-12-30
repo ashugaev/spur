@@ -5889,6 +5889,7 @@ export class SessionService {
     this.transitionsBinding?.unregister();
     this.transitionsBinding = undefined;
     this.admissionStopped = true;
+    void this.trackBackgroundLoop(this.taskBinder.closeSessionJournalScan());
     for (const waiter of this.spawnAdmissionWaiters) {
       this.cancelSpawnAdmission(waiter, "disposed");
     }
@@ -8010,6 +8011,9 @@ export class SessionService {
     mkdirSync(this.config.worktreeDir, { recursive: true });
     const dataDir = resolvePath(this.config.dataDir);
     if (this.transitionsBinding?.dataDir !== dataDir) {
+      if (this.transitionsBinding) {
+        void this.trackBackgroundLoop(this.taskBinder.closeSessionJournalScan());
+      }
       this.transitionsBinding?.unregister();
       this.transitionsBinding = undefined;
       this.stateCache.clear();
@@ -8064,7 +8068,7 @@ export class SessionService {
         if (keepObserved) return undefined;
         return observationOnly ? stoppedObservationState(record) : statusDerivedState(record);
       };
-      binding.unregister = observeSessionWrites(dataDir, (record) => {
+      binding.unregister = observeSessionWrites(dataDir, (record, journalEdge) => {
         if (this.transitionsBinding !== binding) return;
         // A new status bumps the session's epoch (see statusEpochs). Compared with
         // the last record seen here, not the journal, which a failed append lags.
@@ -8072,31 +8076,15 @@ export class SessionService {
         if (previousStatus !== record.status) {
           this.statusEpochs.set(record.id, (this.statusEpochs.get(record.id) ?? 0) + 1);
           this.lastWrittenStatuses.set(record.id, record.status);
-          if (record.taskId && previousStatus !== undefined) {
-            if (
-              isTerminalSessionStatus(record.status) &&
-              !isTerminalSessionStatus(previousStatus)
-            ) {
-              void this.trackBackgroundLoop(
-                this.taskBinder.appendSessionEntry(record, {
-                  kind: "session_left",
-                  sessionId: record.id,
-                  details: { status: record.status },
-                }),
-              );
-            } else if (
-              !isTerminalSessionStatus(record.status) &&
-              isTerminalSessionStatus(previousStatus)
-            ) {
-              void this.trackBackgroundLoop(
-                this.taskBinder.appendSessionEntry(record, {
-                  kind: "session_joined",
-                  sessionId: record.id,
-                  details: { workspaceId: workspaceIdOf(record), reason: "reopened" },
-                }),
-              );
-            }
-          }
+        }
+        if (journalEdge) {
+          void this.trackBackgroundLoop(
+            this.taskBinder.projectSessionJournalEdge(
+              record,
+              dataDir,
+              () => this.transitionsBinding === binding && !this.isDeliveryStopped(),
+            ),
+          );
         }
         const derived = writeDerivedState(record);
         try {
@@ -10305,6 +10293,11 @@ export class SessionService {
 
   private async runAttentionMonitor(baseline: boolean): Promise<void> {
     const startedAt = Date.now();
+    if (!baseline) {
+      void this.trackBackgroundLoop(
+        this.taskBinder.drainSessionJournalEdges(() => !this.isDeliveryStopped()),
+      );
+    }
     try {
       await runGhPollCycle({ kind: "attention" }, () => this.pollAttentionStates(baseline));
     } catch (error) {

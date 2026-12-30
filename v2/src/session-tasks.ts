@@ -1,8 +1,15 @@
 import { Buffer } from "node:buffer";
 import { resolve } from "node:path";
+import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import { extractBareUserTask } from "./handoff-prompt.js";
 import { listSessions, readSession, writeSession } from "./metadata.js";
 import { workspaceIdOf } from "./session-desk.js";
+import {
+  acknowledgeSessionJournalEdge,
+  scanSessionJournalEdges,
+  selectSessionJournalEdge,
+} from "./session-journal-edges.js";
+import { SessionRecordBusyError, type SessionRecordKey } from "./session-record-lock.js";
 import type * as TaskStoreModule from "./task-store.js";
 import type { Task, TaskInput, TaskSessionJournalEvent, TaskTransaction } from "./task-store.js";
 import {
@@ -42,6 +49,9 @@ let storeModule: StoreModule | undefined;
 let storeLoading: Promise<void> | undefined;
 
 const DESK_KEY_PREFIX = "desk:";
+const JOURNAL_SCAN_ENTRIES_PER_TICK = 256;
+const JOURNAL_SCAN_RECORDS_PER_TICK = 16;
+const JOURNAL_WARNING_INTERVAL_MS = 60_000;
 
 function deskBindingKey(workspaceId: string): string {
   return `${DESK_KEY_PREFIX}${workspaceId}`;
@@ -145,6 +155,12 @@ export class SessionTaskBinder {
   private readonly logEvent: BinderLogEvent;
   private readonly cache = new Map<string, string>();
   private readonly failing = new Set<string>();
+  private journalScan: {
+    dataDir: string;
+    entries: AsyncGenerator<SessionRecordKey | null>;
+  } | null = null;
+  private journalScanRunning = false;
+  private journalWarningAt = -Infinity;
 
   constructor(getDataDir: () => string, logEvent: BinderLogEvent) {
     this.getDataDir = getDataDir;
@@ -341,6 +357,89 @@ export class SessionTaskBinder {
           error: error instanceof Error ? error.message : String(error),
         },
       });
+    }
+  }
+
+  private warnJournalRecovery(error: unknown, key?: SessionRecordKey): void {
+    if (error instanceof SessionRecordBusyError) return;
+    const now = performance.now();
+    if (now - this.journalWarningAt < JOURNAL_WARNING_INTERVAL_MS) return;
+    this.journalWarningAt = now;
+    this.logEvent("task.journal.append_failed", {
+      level: "warn",
+      ...(key ? { projectId: key.project } : {}),
+      details: {
+        ...(key ? { sessionId: key.id } : {}),
+        error: error instanceof Error ? error.message : String(error),
+      },
+    });
+  }
+
+  async projectSessionJournalEdge(
+    key: SessionRecordKey,
+    dataDir: string,
+    isCurrent: () => boolean,
+  ): Promise<void> {
+    try {
+      if (!isCurrent()) return;
+      await this.ready();
+      if (!isCurrent()) return;
+      const pending = selectSessionJournalEdge(dataDir, key);
+      if (!pending) return;
+      const store = this.store();
+      const edge = pending.descriptor;
+      runTaskTransaction(store, dataDir, (tx) => {
+        if (!tx.get(edge.project, edge.taskId)) throw taskNotFoundError(edge.project, edge.taskId);
+        store.appendSessionJournalEdge(tx, edge);
+      });
+      acknowledgeSessionJournalEdge(dataDir, pending);
+    } catch (error) {
+      this.warnJournalRecovery(error, key);
+    }
+  }
+
+  async closeSessionJournalScan(): Promise<void> {
+    const scan = this.journalScan;
+    this.journalScan = null;
+    try {
+      await scan?.entries.return(undefined);
+    } catch (error) {
+      this.warnJournalRecovery(error);
+    }
+  }
+
+  async drainSessionJournalEdges(isCurrent: () => boolean): Promise<void> {
+    if (this.journalScanRunning || !isCurrent()) return;
+    this.journalScanRunning = true;
+    const dataDir = resolve(this.getDataDir());
+    const current = () => isCurrent() && resolve(this.getDataDir()) === dataDir;
+    try {
+      if (this.journalScan && this.journalScan.dataDir !== dataDir) {
+        await this.closeSessionJournalScan();
+      }
+      if (!current()) return;
+      const scan = (this.journalScan ??= { dataDir, entries: scanSessionJournalEdges(dataDir) });
+      const visited = new Set<string>();
+      for (let i = 0; i < JOURNAL_SCAN_ENTRIES_PER_TICK && current(); i++) {
+        const entry = await scan.entries.next();
+        if (entry.done) {
+          if (this.journalScan === scan) this.journalScan = null;
+          break;
+        }
+        if (!entry.value || this.journalScan !== scan) continue;
+        const { project, id } = entry.value;
+        const owner = `${project}\0${id}`;
+        if (visited.has(owner)) continue;
+        visited.add(owner);
+        await this.projectSessionJournalEdge(entry.value, dataDir, current);
+        await yieldToEventLoop();
+        if (visited.size === JOURNAL_SCAN_RECORDS_PER_TICK) break;
+      }
+    } catch (error) {
+      this.warnJournalRecovery(error);
+      await this.closeSessionJournalScan();
+    } finally {
+      this.journalScanRunning = false;
     }
   }
 

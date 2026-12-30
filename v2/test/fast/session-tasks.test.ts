@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, it, onTestFinished, vi } from "vitest";
@@ -52,6 +52,7 @@ async function setup() {
   const log = vi.fn<BinderLogEvent>();
   const dirs = { current: dataDir };
   const binder = new SessionTaskBinder(() => dirs.current, log);
+  onTestFinished(() => binder.closeSessionJournalScan());
   await binder.ready();
   const write = (...records: SessionRecord[]) => {
     for (const record of records) writeSession(dataDir, record);
@@ -92,6 +93,34 @@ async function setup() {
   };
   return { dataDir, dirs, log, binder, write, tasks, bindings, createdEvents, holdLock };
 }
+
+it("bounds journal discovery per tick and eventually passes an orphan run", async () => {
+  const { dataDir, write, binder } = await setup();
+  const anchor = rec("demo-journal");
+  const taskId = binder.bindPlaceholder(anchor, {});
+  const countDepartures = () =>
+    runTaskTransaction(
+      taskStore,
+      dataDir,
+      (tx) =>
+        tx
+          .listJournal("demo", taskId, { after: 0, limit: 200 })
+          .filter((event) => event.kind === "session_left").length,
+    );
+  const dir = join(dataDir, "sessions", "demo");
+  mkdirSync(dir, { recursive: true });
+  for (let i = 0; i < 520; i++) writeFileSync(join(dir, `.fixture-${i}.stage`), "");
+  for (let i = 0; i < 18; i++) {
+    const running = rec(`demo-journal-${i}`, { taskId, status: "running" });
+    write(running, { ...running, status: "completed" });
+  }
+  await binder.drainSessionJournalEdges(() => true);
+  expect(countDepartures()).toBeLessThanOrEqual(16);
+  for (let i = 0; i < 8 && countDepartures() < 18; i++) {
+    await binder.drainSessionJournalEdges(() => true);
+  }
+  expect(countDepartures()).toBe(18);
+});
 
 it("B1 bindPlaceholder on a new desk creates one task with derived title, description and initial status", async () => {
   const { dataDir, binder, tasks, createdEvents } = await setup();

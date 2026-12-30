@@ -9,9 +9,16 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as hostMemory from "../../src/host-memory.js";
-import { archiveSessions, listSessions, readSession, writeSession } from "../../src/metadata.js";
+import {
+  archiveSessions,
+  listSessions,
+  readArchivedSession,
+  readSession,
+  writeSession,
+} from "../../src/metadata.js";
 import { SessionService } from "../../src/session-service.js";
 import { TodoLedgerCorruptError, TodoTransitionConflictError } from "../../src/todo.js";
 import * as taskStore from "../../src/task-store.js";
@@ -48,6 +55,7 @@ function fixture() {
     configPath,
     JSON.stringify({
       dataDir,
+      sessionGc: { enabled: false },
       worktreeDir: join(dir, "worktrees"),
       tmux: { socketName: `spur-t3-test-${process.pid}` },
       projects: { test: { path: dir } },
@@ -174,6 +182,62 @@ describe("task-owned session data", { timeout: 120_000 }, () => {
     expect(second).toMatchObject({ taskId: "1", taskDataVersion: 1 });
     expect(existsSync(join(f.dataDir, "sessions", first.id, "todo.jsonl"))).toBe(false);
   });
+
+  it.each([false, true])(
+    "5068256045 retains exactly one committed departure through busy completion and restart (archived=%s)",
+    async (archived) => {
+      const f = fixture();
+      const [record] = await markedPair(f);
+      writeSession(f.dataDir, { ...record, status: "stopped", agentLaunchId: "wd1734-lock" });
+      const [item] = (await f.service.mutateTodo(record.id, add("finish"), actor(record.id))).items;
+      await f.service.mutateTodo(
+        record.id,
+        { action: "complete", itemId: item?.id ?? "", reason: "done" },
+        actor(record.id),
+      );
+      await f.service.writeSnapshot(record.id, snapshot("final", true));
+      await f.service.settleBackgroundSpawns();
+      const readEdges = () =>
+        runTaskTransaction(taskStore, f.dataDir, (tx) =>
+          tx
+            .listJournal("test", "1", { after: 0, limit: 20 })
+            .filter((entry) => entry.sessionId === record.id && entry.kind === "session_left"),
+        );
+      expect(readEdges()).toHaveLength(0);
+      const competing = new DatabaseSync(join(f.dataDir, "tasks.sqlite"));
+      let restarted: SessionService;
+      const tick = async (service: SessionService) => {
+        const monitor = service as unknown as {
+          runAttentionMonitor(baseline: boolean): Promise<void>;
+        };
+        await monitor.runAttentionMonitor(false);
+        await service.settleBackgroundSpawns();
+      };
+      competing.exec("BEGIN IMMEDIATE");
+      try {
+        await f.service.complete(record.id, { skipPrCheck: true }, { retainInList: true });
+        expect(readSession(f.dataDir, record.id)?.status).toBe("completed");
+        await f.service.settleBackgroundSpawns();
+        f.service.dispose();
+        if (archived) expect(archiveSessions(f.dataDir, [record]).archivedIds).toEqual([record.id]);
+        restarted = new SessionService(join(f.dir, "spur.yaml"), undefined, {
+          deferBackgroundLoops: true,
+        });
+        services.push(restarted);
+        await tick(restarted);
+        const read = archived ? readArchivedSession : readSession;
+        expect(read(f.dataDir, record.id)?.status).toBe("completed");
+      } finally {
+        competing.exec("ROLLBACK");
+        competing.close();
+      }
+      expect(readEdges()).toHaveLength(0);
+      await tick(restarted);
+      expect(readEdges()).toMatchObject([{ details: { status: "completed" } }]);
+      await tick(restarted);
+      expect(readEdges()).toMatchObject([{ details: { status: "completed" } }]);
+    },
+  );
 
   it("A1 a snapshot of one marked session reads through the other's session routes", async () => {
     const f = fixture();

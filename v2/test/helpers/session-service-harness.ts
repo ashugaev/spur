@@ -1002,6 +1002,9 @@ vi.mock("../../src/session-tasks.js", async (importOriginal) => {
   class PassthroughTaskBinder {
     async ready(): Promise<void> {}
     async appendSessionEntry(): Promise<void> {}
+    async projectSessionJournalEdge(): Promise<void> {}
+    async closeSessionJournalScan(): Promise<void> {}
+    async drainSessionJournalEdges(): Promise<void> {}
     assertSpawnTask(): void {}
     bindPlaceholder(): string {
       return "1";

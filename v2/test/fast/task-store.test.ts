@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, it, onTestFinished } from "vitest";
 import {
+  appendSessionJournalEdge,
   migrateTaskDb,
   TaskStore,
   TaskStoreBusyError,
@@ -196,6 +197,13 @@ it("rejects a stale revision from a second TaskStore connection", async () => {
 
 const holdUpdate =
   "UPDATE tasks SET title = ?, revision = revision + 1 WHERE project_id = ? AND id = ? AND revision = ?";
+const departed = {
+  uuid: "09eaf509-c0f3-4678-8463-82e914936612",
+  project: "A",
+  taskId: "1",
+  event: { kind: "session_left", sessionId: "A-1", details: { status: "completed" } },
+  at: NOW,
+} as const;
 
 it("reports SQLITE_BUSY while a lock owner writes, then rejects a stale retry", async () => {
   const directory = await createTempDir("spur-task-store-");
@@ -220,7 +228,7 @@ const crashWriter = `
 import assert from "node:assert/strict";
 import { writeSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { TaskStore } from "./task-store.mts";
+import { appendSessionJournalEdge, TaskStore } from "./task-store.mts";
 
 const phase = process.argv[1];
 if (phase === "before") {
@@ -229,6 +237,9 @@ if (phase === "before") {
   writer.exec("PRAGMA synchronous = FULL; BEGIN IMMEDIATE");
   const write = writer.prepare(${JSON.stringify(holdUpdate)});
   assert.equal(write.run("Uncommitted", "A", "1", 1).changes, 1);
+} else if (phase === "journal") {
+  const writer = new TaskStore(".");
+  assert.equal(writer.transaction((tx) => appendSessionJournalEdge(tx, ${JSON.stringify(departed)})), 1);
 } else {
   assert.equal(phase, "after");
   const writer = new TaskStore(".");
@@ -242,7 +253,7 @@ writeSync(1, phase);
 process.kill(process.pid, "SIGKILL");
 `;
 
-function crash(directory: string, phase: "before" | "after"): void {
+function crash(directory: string, phase: "before" | "after" | "journal"): void {
   // Type stripping runs .mts files only: copy the store and its import-free leaf under that name.
   const store = readFileSync(new URL("../../src/task-store.ts", import.meta.url), "utf8");
   expect(store).toContain('"./task-id.js"');
@@ -267,6 +278,33 @@ function crash(directory: string, phase: "before" | "after"): void {
   expect(result.signal, result.stderr).toBe("SIGKILL");
   expect(result.stdout).toBe(phase);
 }
+
+it("deduplicates a journal edge after the projector dies after commit", async () => {
+  const directory = await createTempDir("spur-task-store-");
+  seedAndClose(directory);
+  crash(directory, "journal");
+  const store = openStore(directory);
+  store.transaction((tx) => {
+    expect(appendSessionJournalEdge(tx, departed)).toBe(1);
+    const reopened = {
+      uuid: "1fce629d-bddf-4bb7-8df6-fcc17a3a86c7",
+      project: "A",
+      taskId: "1",
+      event: {
+        kind: "session_joined",
+        sessionId: "A-1",
+        details: { workspaceId: "A-1", reason: "reopened" },
+      },
+      at: LATER,
+    } as const;
+    expect(appendSessionJournalEdge(tx, reopened)).toBe(2);
+    expect(appendSessionJournalEdge(tx, reopened)).toBe(2);
+    expect(tx.listJournal("A", "1", { after: 0, limit: 10 })).toEqual([
+      { seq: 1, at: NOW, ...departed.event },
+      { seq: 2, at: LATER, ...reopened.event },
+    ]);
+  });
+});
 
 it("keeps the previous row after the writer dies before commit", async () => {
   const directory = await createTempDir("spur-task-store-");

@@ -632,6 +632,52 @@ function buildTransaction(db: DatabaseSync, isDone: () => boolean): TaskTransact
   };
 }
 
+/** Project a committed session edge and its private receipt in the same transaction. */
+export function appendSessionJournalEdge(
+  tx: TaskTransaction,
+  edge: {
+    uuid: string;
+    project: string;
+    taskId: string;
+    event: TaskSessionJournalEvent;
+    at: string;
+  },
+): number {
+  tx.db.exec(`
+    CREATE TABLE IF NOT EXISTS task_session_journal_receipts (
+      uuid TEXT PRIMARY KEY NOT NULL,
+      project_id TEXT NOT NULL,
+      task_id TEXT NOT NULL,
+      seq INTEGER NOT NULL CHECK (seq > 0)
+    )
+  `);
+  const existing = tx.db
+    .prepare(
+      `SELECT seq, project_id AS project, task_id AS taskId
+         FROM task_session_journal_receipts WHERE uuid = ?`,
+    )
+    .get(edge.uuid);
+  if (existing) {
+    if (
+      typeof existing.seq !== "number" ||
+      !Number.isSafeInteger(existing.seq) ||
+      existing.seq <= 0 ||
+      existing.project !== edge.project ||
+      existing.taskId !== edge.taskId
+    ) {
+      throw new Error("Invalid task session journal receipt");
+    }
+    return existing.seq;
+  }
+  const { seq } = tx.appendJournal(edge.project, edge.taskId, edge.event, edge.at);
+  tx.db
+    .prepare(
+      `INSERT INTO task_session_journal_receipts (uuid, project_id, task_id, seq) VALUES (?, ?, ?, ?)`,
+    )
+    .run(edge.uuid, edge.project, edge.taskId, seq);
+  return seq;
+}
+
 /** Stores tasks under an existing data directory. The caller supplies the authorized project. */
 export class TaskStore {
   private readonly db: DatabaseSync;
