@@ -3478,6 +3478,114 @@ describe("startConfiguredTriggers", () => {
     }
   });
 
+  it.each([
+    { rebound: false, pr: 42 },
+    { rebound: true, pr: 43 },
+  ])(
+    "rechecks the PR binding at submission for a label wake (rebound=$rebound)",
+    async ({ rebound, pr }) => {
+      const { startConfiguredTriggers } = await loadTriggersModule();
+      const { writeSession } = await import("../../src/metadata.js");
+      const dataDir = mkdtempSync(join(tmpdir(), "spur-label-binding-"));
+      const binding = (number: number) => ({
+        number,
+        repo: "acme/api",
+        url: `https://github.com/acme/api/pull/${number}`,
+      });
+      const record: SessionRecord = {
+        id: "api-1",
+        workspaceId: "api-1",
+        project: "api",
+        agent: "claude",
+        prompt: "lane",
+        branch: "review-aaaa",
+        worktree: true,
+        worktreePath: ".",
+        tmuxSession: "api-1",
+        launchCommand: "claude",
+        status: "running",
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        pr: binding(42),
+      };
+      writeSession(dataDir, record);
+      let allowed: boolean | undefined;
+      const deliver = vi.fn(
+        async (
+          _id: string,
+          _message: string,
+          options?: {
+            allowDelivery?: () => boolean;
+            observeDelivery?: (stage: "input-started" | "accepted") => void;
+          },
+        ) => {
+          // The session rebinds while the send waits for the pane write.
+          writeSession(dataDir, { ...record, pr: binding(pr) });
+          allowed = options?.allowDelivery?.();
+          if (allowed) options?.observeDelivery?.("accepted");
+        },
+      );
+      const bus = new EventBus();
+      const autoPing = new AutoPingService(dataDir);
+      const controller = startConfiguredTriggers({
+        config: {
+          ...config({ event: "github:label_added", labels: ["review:requested"] }),
+          dataDir,
+        } as never,
+        bus,
+        autoPing,
+        sessionService: {
+          get: vi.fn().mockResolvedValue({
+            ...record,
+            state: "waiting",
+            workspaceExists: true,
+            lastActivityAt: staleActivity(),
+          }),
+          deliver,
+        } as never,
+      });
+      try {
+        const signal = {
+          key: "label_added:LE_1",
+          kind: "label_added" as const,
+          label: "review:requested",
+          text: "Label review:requested added.",
+          changeKey: "LE_1",
+          revision: "LE_1",
+        };
+        readGitHubSourceSnapshotMock.mockReturnValue({
+          ...storedSnapshot([signal]),
+          labelEventsBaselined: "github.com/acme/api#42",
+        });
+        bus.emit({
+          name: "github:label_added",
+          occurrenceId: "github-LE_1",
+          projectId: "api",
+          sourceId: "pr-watch",
+          data: {
+            sessionId: "api-1",
+            repo: "acme/api",
+            prUrl: "https://github.com/acme/api/pull/42",
+            prNumber: 42,
+            prTitle: "Tighten coverage",
+            signals: [signal],
+          },
+        });
+        await advanceSendWindow();
+        expect(deliver).toHaveBeenCalledTimes(1);
+        expect(allowed).toBe(!rebound);
+        expect(
+          logSpurEventMock.mock.calls.some(([, entry]) => entry.event === "trigger.send.delivered"),
+        ).toBe(!rebound);
+        expect(readPendingSendBatchesMock().size).toBe(0);
+      } finally {
+        await controller.stop();
+        autoPing.dispose();
+        rmSync(dataDir, { recursive: true, force: true });
+      }
+    },
+  );
+
   it("label-filtered trigger delivers review:requested only", async () => {
     const labelEvent = (id: string, label: string) => ({
       name: "github:label_added",

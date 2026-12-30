@@ -24,6 +24,9 @@ export interface SendBatch {
   merge(incoming: SendBatch): { retiredItemPrefix: string } | undefined;
   /** `pr` is the session's current PR binding at flush time. */
   prune(dataDir: string, pr?: SessionPrBinding): void;
+  /** Carries a label-event wake, which is only valid for the PR it was queued on. */
+  holdsLabelWake?(): boolean;
+  matchesPrBinding?(pr?: SessionPrBinding): boolean;
   refresh?(cwd: string, pr?: SessionPrBinding): Promise<ReviewSignalRefreshResult[]>;
   isEmpty(): boolean;
   /** Body, plus the mute footer once a handle is attached. */
@@ -249,20 +252,33 @@ class ReviewSendBatch extends AutoPingAwareBatch implements SendBatch {
         (signal) => signal.kind === "merged" || signal.kind === "closed",
       );
     // The snapshot lags a rebind until the next poll: the session's current binding decides.
-    const bound =
+    const bound = this.matchesPrBinding(pr);
+    this.filterItems((item) => {
+      if (this.isLabelItem(item.key)) {
+        return bound && (labelsLive || (snapshot?.signals.has(item.key) ?? false));
+      }
+      return snapshot?.signals.has(item.key) ?? false;
+    });
+  }
+
+  private isLabelItem(key: string): boolean {
+    const kind = this.signals.get(key)?.kind;
+    return kind === "label_added" || kind === "label_removed";
+  }
+
+  holdsLabelWake(): boolean {
+    return [...this.signals.keys()].some((key) => this.isLabelItem(key));
+  }
+
+  matchesPrBinding(pr?: SessionPrBinding): boolean {
+    return (
       pr !== undefined &&
       reviewPrIdentity({
         prUrl: this.prUrl === undefined ? undefined : pr.url,
         repo: pr.repo,
         prNumber: pr.number,
-      }) === reviewPrIdentity({ prUrl: this.prUrl, repo: this.repo, prNumber: this.prNumber });
-    this.filterItems((item) => {
-      const kind = this.signals.get(item.key)?.kind;
-      if (kind === "label_added" || kind === "label_removed") {
-        return bound && (labelsLive || (snapshot?.signals.has(item.key) ?? false));
-      }
-      return snapshot?.signals.has(item.key) ?? false;
-    });
+      }) === reviewPrIdentity({ prUrl: this.prUrl, repo: this.repo, prNumber: this.prNumber })
+    );
   }
 
   async refresh(cwd: string, pr?: SessionPrBinding): Promise<ReviewSignalRefreshResult[]> {

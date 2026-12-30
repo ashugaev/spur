@@ -1334,11 +1334,16 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       const ownerGated = isOwnerGatedBatch(batch.eventName, submission.serialize());
       const laneVerdictBatch = ownerGated && !isPrAlertEvent(batch.eventName);
       const recipient = () => readSession(deps.config.dataDir, submission.sessionId) ?? session;
+      // A label wake is bound to the PR it was queued on: recheck the session's binding at submission.
+      const labelWake = submission.holdsLabelWake?.() === true;
+      const guarded = ownerGated || labelWake;
       const allowDelivery = () => {
         const current = recipient();
         const allowed =
           isSendTriggerAllowed(current, batch.triggerId) &&
-          allowsPrAlertBatch(deps.config.dataDir, current, submission.serialize());
+          (!ownerGated ||
+            allowsPrAlertBatch(deps.config.dataDir, current, submission.serialize())) &&
+          (!labelWake || submission.matchesPrBinding?.(current.pr) === true);
         if (!allowed) denied = true;
         return allowed;
       };
@@ -1349,7 +1354,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         ...(batch.batch.interactive && dismissesNativePrompt(session)
           ? { dismissNativePrompt: true as const }
           : {}),
-        ...(ownerGated
+        ...(guarded
           ? {
               allowDelivery,
               observeDelivery: (stage: "input-started" | "accepted") => {
@@ -1364,9 +1369,9 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
             try {
               await delivery;
             } catch (error) {
-              if (!ownerGated || !denied) throw error;
+              if (!guarded || !denied) throw error;
             }
-            if (ownerGated && !accepted && (!allowDelivery() || denied)) {
+            if (guarded && !accepted && (!allowDelivery() || denied)) {
               return await autoPing.withRouteLock(batch.routeFingerprint, async () => {
                 const latest = readPendingSendBatch(deps.config.dataDir, batch.workId);
                 if (latest?.claim?.claimId !== claimId) return { status: "suppressed" };
