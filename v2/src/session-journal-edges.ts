@@ -59,10 +59,16 @@ export interface PendingSessionJournalEdge {
   path: string;
 }
 
+type JournalFileKind = "pending" | "published";
+type JournalScanEntry =
+  | { kind: "pending"; key: SessionRecordKey; path: string }
+  | { kind: "published"; key: SessionRecordKey };
+
 const PREFIX = ".task-edge-";
 const UUID = "[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}";
 const EDGE_NAME = new RegExp(`^${PREFIX}([a-f0-9]{64})-([0-9]{16})-(${UUID})\\.edge$`);
 const MAX_DESCRIPTOR_BYTES = 8192;
+const PENDING_SUFFIX = ".pending";
 
 function sessionHash(id: string): string {
   return createHash("sha256").update(id).digest("hex");
@@ -122,7 +128,7 @@ function isEvent(value: unknown): value is JournalEdgeEvent {
   );
 }
 
-function parseDescriptor(text: string, path: string): EdgeDescriptor {
+function parseDescriptor(text: string, path: string, fileKind: JournalFileKind): EdgeDescriptor {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text) as unknown;
@@ -144,11 +150,14 @@ function parseDescriptor(text: string, path: string): EdgeDescriptor {
     !isDate(parsed.at) ||
     !isIdentity(parsed.directory) ||
     !isStageIdentity(parsed.stage) ||
-    !isEvent(parsed.event) ||
-    !EDGE_NAME.test(basename(path)) ||
-    basename(path) !== edgeFileName(parsed.event.sessionId, parsed.ordinal, parsed.uuid)
+    !isEvent(parsed.event)
   ) {
     throw new Error("Invalid session journal edge identity");
+  }
+  const published = edgeFileName(parsed.event.sessionId, parsed.ordinal, parsed.uuid);
+  const expected = fileKind === "pending" ? pendingPath(published) : published;
+  if (!EDGE_NAME.test(published) || basename(path) !== expected) {
+    throw new Error("Invalid session journal edge filename");
   }
   // Project only the public fields of the validated event.
   const { sessionId, kind, details } = parsed.event;
@@ -169,14 +178,14 @@ function parseDescriptor(text: string, path: string): EdgeDescriptor {
   };
 }
 
-function readDescriptor(path: string): EdgeDescriptor {
+function readDescriptor(path: string, kind: JournalFileKind): EdgeDescriptor {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = fstatSync(fd);
     if (!stat.isFile() || stat.nlink !== 1 || stat.size > MAX_DESCRIPTOR_BYTES) {
       throw new Error("Invalid session journal edge file");
     }
-    return parseDescriptor(readFileSync(fd, "utf8"), path);
+    return parseDescriptor(readFileSync(fd, "utf8"), path, kind);
   } finally {
     closeSync(fd);
   }
@@ -229,6 +238,10 @@ function edgeNames(dir: string, id: string): string[] {
 
 function stagePath(path: string): string {
   return `${path}.stage`;
+}
+
+function pendingPath(path: string): string {
+  return `${path}${PENDING_SUFFIX}`;
 }
 
 function stageDigest(content: string | Uint8Array): string {
@@ -299,58 +312,101 @@ export function writeSessionWithJournalEdge(
     const at = new Date().toISOString();
     const edge = join(dir, edgeFileName(record.id, ordinal, uuid));
     const stage = stagePath(edge);
-    const pending = `${edge}.pending`;
+    const pending = pendingPath(edge);
     const stagedBody = JSON.stringify(record, null, 2) + "\n";
     const fd = openSync(stage, "wx", 0o600);
-    let staged: EdgeDescriptor["stage"];
     try {
+      const descriptor: EdgeDescriptor = {
+        version: 1,
+        uuid,
+        ordinal,
+        project: record.project,
+        taskId: record.taskId,
+        at,
+        directory,
+        stage: {
+          ...directoryIdentity(fstatSync(fd, { bigint: true })),
+          digest: stageDigest(stagedBody),
+        },
+        event,
+      };
+      const body = JSON.stringify(descriptor);
+      if (Buffer.byteLength(body) > MAX_DESCRIPTOR_BYTES) {
+        throw new Error("Session journal edge descriptor is too large");
+      }
+      // Publish a durable cleanup witness before any session bytes reach disk.
+      writeFileSync(pending, body, { flag: "wx", mode: 0o600, flush: true });
+      sync();
       writeFileSync(fd, stagedBody);
       fsyncSync(fd);
-      staged = {
-        ...directoryIdentity(fstatSync(fd, { bigint: true })),
-        digest: stageDigest(stagedBody),
-      };
+      renameSync(pending, edge);
+      sync();
+      // Apply the same mode as writeJsonFile to the promoted inode.
+      fchmodSync(fd, 0o666 & ~process.umask());
+      fsyncSync(fd);
     } finally {
       closeSync(fd);
-    }
-    const descriptor: EdgeDescriptor = {
-      version: 1,
-      uuid,
-      ordinal,
-      project: record.project,
-      taskId: record.taskId,
-      at,
-      directory,
-      stage: staged,
-      event,
-    };
-    const body = JSON.stringify(descriptor);
-    if (Buffer.byteLength(body) > MAX_DESCRIPTOR_BYTES) {
-      throw new Error("Session journal edge descriptor is too large");
-    }
-    sync();
-    writeFileSync(pending, body, { flag: "wx", mode: 0o600, flush: true });
-    renameSync(pending, edge);
-    sync();
-    // Apply the same mode as writeJsonFile to the promoted inode.
-    const promoted = openSync(stage, constants.O_RDONLY | constants.O_NOFOLLOW);
-    try {
-      fchmodSync(promoted, 0o666 & ~process.umask());
-      fsyncSync(promoted);
-    } finally {
-      closeSync(promoted);
     }
     renameSync(stage, path);
     sync();
   });
 }
 
-function readInDirectory(path: string, directory: DirectoryIdentity): EdgeDescriptor {
-  const descriptor = readDescriptor(path);
+function readInDirectory(
+  path: string,
+  directory: DirectoryIdentity,
+  kind: JournalFileKind,
+): EdgeDescriptor {
+  const descriptor = readDescriptor(path, kind);
   if (!sameIdentity(descriptor.directory, directory)) {
     throw new Error("Session journal edge belongs to another project directory");
   }
   return descriptor;
+}
+
+function requireAbsent(path: string): void {
+  if (lstatPresent(path)) throw new Error("Session journal edge publication is ambiguous");
+}
+
+/** Keep the cleanup witness until stage removal is durable. */
+function discardPendingEdge(published: string, descriptor: EdgeDescriptor, sync: () => void): void {
+  requireAbsent(published);
+  const stage = stagePath(published);
+  const stat = lstatSync(stage, { bigint: true, throwIfNoEntry: false });
+  if (
+    stat &&
+    (!stat.isFile() ||
+      stat.nlink !== 1n ||
+      !sameIdentity(descriptor.stage, directoryIdentity(stat)))
+  ) {
+    throw new Error("Invalid pending session journal stage identity");
+  }
+  sync();
+  if (stat) {
+    unlinkSync(stage);
+    sync();
+  }
+  unlinkSync(pendingPath(published));
+  sync();
+}
+
+export function cleanupPendingSessionJournalEdge(
+  dataDir: string,
+  entry: Extract<JournalScanEntry, { kind: "pending" }>,
+): void {
+  const { key, path } = entry;
+  const dir = join(realpathSync(dataDir), "sessions", key.project);
+  if (dirname(path) !== dir) throw new Error("Invalid pending session journal edge path");
+  withSessionRecordLock(dataDir, key, 0, () => {
+    if (!lstatPresent(path)) return;
+    withProjectDirectory(dir, (directory, sync) => {
+      const descriptor = readInDirectory(path, directory, "pending");
+      if (descriptor.event.sessionId !== key.id) {
+        throw new Error("Session journal edge belongs to another session");
+      }
+      discardPendingEdge(path.slice(0, -PENDING_SUFFIX.length), descriptor, sync);
+    });
+  });
 }
 
 /** Select only the oldest edge. An extant stage is never installed by recovery. */
@@ -365,17 +421,17 @@ export function selectSessionJournalEdge(
       const oldest = edgeNames(dir, key.id)[0];
       if (!oldest) return null;
       const path = join(dir, oldest);
-      const descriptor = readInDirectory(path, directory);
+      const descriptor = readInDirectory(path, directory, "published");
       if (descriptor.event.sessionId !== key.id) {
         throw new Error("Session journal edge belongs to another session");
       }
+      const pending = pendingPath(path);
+      requireAbsent(pending);
       const stage = stagePath(path);
       if (lstatPresent(stage)) {
         verifyAbandonedStage(stage, descriptor.stage);
-        unlinkSync(path);
-        sync();
-        unlinkSync(stage);
-        sync();
+        renameSync(path, pending);
+        discardPendingEdge(path, descriptor, sync);
         return null;
       }
       sync();
@@ -393,7 +449,8 @@ export function acknowledgeSessionJournalEdge(
   withSessionRecordLock(dataDir, key, 0, () => {
     if (!lstatPresent(path)) return;
     withProjectDirectory(dirname(path), (directory, sync) => {
-      const actual = readInDirectory(path, directory);
+      const actual = readInDirectory(path, directory, "published");
+      requireAbsent(pendingPath(path));
       if (!isDeepStrictEqual(actual, descriptor) || lstatPresent(stagePath(path))) {
         throw new Error("Session journal edge changed before acknowledgement");
       }
@@ -406,7 +463,7 @@ export function acknowledgeSessionJournalEdge(
 /** Stream discovery independent of metadata files, indexes and archive location. */
 export async function* scanSessionJournalEdges(
   dataDir: string,
-): AsyncGenerator<SessionRecordKey | null> {
+): AsyncGenerator<JournalScanEntry | null> {
   const root = join(realpathSync(dataDir), "sessions");
   if (!lstatPresent(root)) return;
   for await (const project of await opendir(root)) {
@@ -416,17 +473,25 @@ export async function* scanSessionJournalEdges(
     if (!lstatPresent(dir)?.isDirectory()) continue;
     for await (const entry of await opendir(dir)) {
       const path = join(dir, entry.name);
-      if (!EDGE_NAME.test(entry.name)) {
+      const kind = entry.name.endsWith(PENDING_SUFFIX) ? "pending" : "published";
+      const published =
+        kind === "pending" ? entry.name.slice(0, -PENDING_SUFFIX.length) : entry.name;
+      if (!EDGE_NAME.test(published)) {
         yield null;
         continue;
       }
       let descriptor: EdgeDescriptor | undefined;
       try {
-        descriptor = readDescriptor(path);
+        descriptor = readDescriptor(path, kind);
       } catch {
-        // A malformed leaf stays on disk. It still blocks its session's later ordinals.
+        // Malformed files stay on disk. Selection checks the oldest published file under lock.
       }
-      yield descriptor ? { project: descriptor.project, id: descriptor.event.sessionId } : null;
+      if (!descriptor) {
+        yield null;
+        continue;
+      }
+      const key = { project: descriptor.project, id: descriptor.event.sessionId };
+      yield kind === "pending" ? { kind, key, path } : { kind, key };
     }
   }
 }

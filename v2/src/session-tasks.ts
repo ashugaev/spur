@@ -6,6 +6,7 @@ import { listSessions, readSession, writeSession } from "./metadata.js";
 import { workspaceIdOf } from "./session-desk.js";
 import {
   acknowledgeSessionJournalEdge,
+  cleanupPendingSessionJournalEdge,
   scanSessionJournalEdges,
   selectSessionJournalEdge,
 } from "./session-journal-edges.js";
@@ -157,7 +158,7 @@ export class SessionTaskBinder {
   private readonly failing = new Set<string>();
   private journalScan: {
     dataDir: string;
-    entries: AsyncGenerator<SessionRecordKey | null>;
+    entries: ReturnType<typeof scanSessionJournalEdges>;
   } | null = null;
   private journalScanRunning = false;
   private journalWarningAt = -Infinity;
@@ -382,10 +383,13 @@ export class SessionTaskBinder {
   ): Promise<void> {
     try {
       if (!isCurrent()) return;
-      await this.ready();
+      // Keep filesystem scans and journal work off the synchronous write observer.
+      await yieldToEventLoop();
       if (!isCurrent()) return;
       const pending = selectSessionJournalEdge(dataDir, key);
       if (!pending) return;
+      await this.ready();
+      if (!isCurrent()) return;
       const store = this.store();
       const edge = pending.descriptor;
       runTaskTransaction(store, dataDir, (tx) => {
@@ -420,20 +424,30 @@ export class SessionTaskBinder {
       if (!current()) return;
       const scan = (this.journalScan ??= { dataDir, entries: scanSessionJournalEdges(dataDir) });
       const visited = new Set<string>();
+      let work = 0;
       for (let i = 0; i < JOURNAL_SCAN_ENTRIES_PER_TICK && current(); i++) {
         const entry = await scan.entries.next();
         if (entry.done) {
           if (this.journalScan === scan) this.journalScan = null;
           break;
         }
-        if (!entry.value || this.journalScan !== scan) continue;
-        const { project, id } = entry.value;
-        const owner = `${project}\0${id}`;
-        if (visited.has(owner)) continue;
-        visited.add(owner);
-        await this.projectSessionJournalEdge(entry.value, dataDir, current);
+        if (!entry.value || this.journalScan !== scan || !current()) continue;
+        const candidate = entry.value;
+        const { project, id } = candidate.key;
+        if (candidate.kind === "pending") {
+          try {
+            cleanupPendingSessionJournalEdge(dataDir, candidate);
+          } catch (error) {
+            this.warnJournalRecovery(error, candidate.key);
+          }
+        } else {
+          const owner = `${project}\0${id}`;
+          if (visited.has(owner)) continue;
+          visited.add(owner);
+          await this.projectSessionJournalEdge(candidate.key, dataDir, current);
+        }
         await yieldToEventLoop();
-        if (visited.size === JOURNAL_SCAN_RECORDS_PER_TICK) break;
+        if (++work === JOURNAL_SCAN_RECORDS_PER_TICK) break;
       }
     } catch (error) {
       this.warnJournalRecovery(error);
