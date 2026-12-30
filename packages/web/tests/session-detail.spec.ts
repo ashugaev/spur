@@ -18,6 +18,11 @@ import {
   installApiRouteGuardsOnContext,
   selectSessionChat,
 } from "./fixtures.js";
+import {
+  closeSpawnPanel,
+  openSpawnModelMenu,
+  openSpawnOptions,
+} from "./fixtures/spawn-controls.js";
 
 type ElementBox = {
   x: number;
@@ -2355,12 +2360,12 @@ test.describe("S2: Actions bar", () => {
     await page.goto(`/sessions/${session.id}`);
 
     await page.getByRole("button", { name: "Edit and respawn", exact: true }).click();
-    const respawnDialog = page.getByRole("dialog", { name: "Edit & Respawn" });
-    await expect(respawnDialog.getByRole("button", { name: "Respawn model" })).toContainText(
+    const respawnDialog = page.getByRole("dialog", { name: "Respawn", exact: true });
+    await expect(respawnDialog.getByRole("button", { name: "Respawn agent" })).toContainText(
       "Opus",
     );
     await expect(respawnDialog.getByRole("button", { name: "Attach file" })).toBeVisible();
-    const textarea = page.getByPlaceholder("Initial message...");
+    const textarea = respawnDialog.getByRole("textbox", { name: "Respawn prompt" });
     await expect(textarea).toHaveValue("Retry with screenshot");
     await textarea.fill("Retry with a fresh screenshot");
     await textarea.evaluate((textarea) => {
@@ -2375,7 +2380,7 @@ test.describe("S2: Actions bar", () => {
       );
     });
 
-    await expect(page.locator('img[alt="respawn.png"]')).toBeVisible({ timeout: 5000 });
+    await expect(respawnDialog.getByRole("button", { name: "Remove respawn.png" })).toBeVisible();
     const respawnSubmit = respawnDialog.getByRole("button", { name: /^respawn$/i });
     await expect(respawnSubmit).toBeEnabled();
     await respawnSubmit.click();
@@ -2397,7 +2402,7 @@ test.describe("S2: Actions bar", () => {
     await page.goto(`/sessions/${session.id}`);
 
     await page.getByRole("button", { name: "Edit and respawn", exact: true }).click();
-    const textarea = page.getByPlaceholder("Initial message...");
+    const textarea = page.getByRole("textbox", { name: "Respawn prompt" });
     await expect(textarea).toHaveValue("Retry with screenshot");
     await page.getByRole("button", { name: "Clear respawn prompt" }).click();
 
@@ -2405,7 +2410,7 @@ test.describe("S2: Actions bar", () => {
     await expect(textarea).toBeFocused();
   });
 
-  test("Edit & Respawn modal footer matches the spawn footer with slash, history, and hotkey submit", async ({
+  test("Respawn composer offers typed slash suggestions, history, and hotkey submit", async ({
     page,
   }) => {
     const session = makeCompletedSession({
@@ -2413,28 +2418,37 @@ test.describe("S2: Actions bar", () => {
       prompt: "Retry with screenshot",
     });
     await mockSessionDetail(page, session);
+    await page.route("**/slash-commands?*", (route) =>
+      route.fulfill({ json: { commands: [], skills: [], agents: [] } }),
+    );
     await page.goto(`/sessions/${session.id}`);
 
     await page.getByRole("button", { name: "Edit and respawn", exact: true }).click();
-    await expect(page.getByRole("button", { name: "Slash" })).toBeVisible();
-    await expect(page.getByRole("button", { name: "History" })).toBeVisible();
-    await expect(page.getByRole("button", { name: /^respawn$/i })).toContainText("⌘ + ⏎");
+    const dialog = page.getByRole("dialog", { name: "Respawn", exact: true });
+    await dialog.getByRole("textbox", { name: "Respawn prompt" }).fill("/");
+    await expect(dialog.getByRole("listbox", { name: "Slash suggestions" })).toBeVisible();
+    await expect(dialog.getByRole("button", { name: "History" })).toBeVisible();
+    await expect(dialog.getByRole("button", { name: "Respawn", exact: true })).toContainText(
+      "⌘ + ⏎",
+    );
   });
 
-  test("Desk agent modal renders a single footer row with slash, history, cancel, and hotkey submit", async ({
+  test("Desk agent composer offers typed slash suggestions, history, close, and hotkey submit", async ({
     page,
   }) => {
     const session = makeWorkingSession({ id: "detail-s2-desk-footer", worktree: true });
     await mockSessionDetail(page, session);
+    await page.route("**/slash-commands?*", (route) =>
+      route.fulfill({ json: { commands: [], skills: [], agents: [] } }),
+    );
     await page.goto(`/sessions/${session.id}`);
 
     await clickSessionAction(page, "Add agent to desk");
-    const deskModal = page
-      .getByRole("heading", { name: "Spawn agent" })
-      .locator("xpath=ancestor::div[contains(@class,'shadow')][1]");
-    await expect(deskModal.getByRole("button", { name: "Slash" })).toBeVisible();
+    const deskModal = page.getByRole("dialog", { name: "Desk agent", exact: true });
+    await deskModal.getByRole("textbox", { name: "Desk agent prompt" }).fill("/");
+    await expect(deskModal.getByRole("listbox", { name: "Slash suggestions" })).toBeVisible();
     await expect(deskModal.getByRole("button", { name: "History" })).toBeVisible();
-    await expect(deskModal.getByRole("button", { name: /^cancel$/i })).toBeVisible();
+    await expect(deskModal.getByRole("button", { name: "Close", exact: true })).toBeVisible();
     await expect(deskModal.getByRole("button", { name: /^spawn$/i })).toContainText("⌘ + ⏎");
   });
 
@@ -2543,69 +2557,83 @@ test.describe("S2: Actions bar", () => {
     expect(calls).toBe(1);
   });
 
-  test("Desk agent modal sends fixed session context with model, branch, plan, and steps", async ({
-    page,
-  }) => {
-    let spawnBody: Record<string, unknown> | null = null;
-    const session = makeWorkingSession({
-      id: "detail-s2-desk-spawn-1",
-      project: "fixed-project",
-      branch: "feature/current-session",
-      worktree: true,
-    });
-    const spawned = makeSpawningSession({ id: "detail-s2-desk-spawn-next" });
-    await mockSessionDetail(page, session);
-    await mockSessionDetail(page, spawned);
-    await page.route("**/api/spawn", async (route) => {
-      spawnBody = (route.request().postDataJSON() as Record<string, unknown>) ?? null;
-      await route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify(spawned),
+  for (const planMode of [false, true]) {
+    test(`Desk agent modal sends fixed context, model, branch and ${planMode ? "plan" : "steps"}`, async ({
+      page,
+    }) => {
+      let spawnBody: Record<string, unknown> | null = null;
+      const session = makeWorkingSession({
+        id: "detail-s2-desk-spawn-1",
+        project: "fixed-project",
+        branch: "feature/current-session",
+        worktree: true,
       });
-    });
-    await mockAgentModels(page, {
-      claude: [{ id: "opus", label: "Opus" }],
-    });
-    await mockSpawnDefaults(page);
-    await page.goto(`/sessions/${session.id}`);
+      const spawned = makeSpawningSession({ id: "detail-s2-desk-spawn-next" });
+      await mockSessionDetail(page, session);
+      await mockSessionDetail(page, spawned);
+      await page.route("**/api/spawn", async (route) => {
+        spawnBody = (route.request().postDataJSON() as Record<string, unknown>) ?? null;
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify(spawned),
+        });
+      });
+      await mockAgentModels(page, {
+        claude: [{ id: "opus", label: "Opus" }],
+      });
+      await mockSpawnDefaults(page);
+      await page.goto(`/sessions/${session.id}`);
 
-    await clickSessionAction(page, "Add agent to desk");
-    const deskDialog = page.getByRole("dialog", { name: "Spawn agent" });
-    await expect(deskDialog.getByRole("combobox", { name: "Spawn project" })).toHaveCount(0);
-    await expect(deskDialog.getByRole("combobox", { name: "workspace mode" })).toHaveCount(0);
-    await expect(deskDialog.getByRole("combobox", { name: "Desk spawn agent" })).toBeVisible();
-    const modelButton = deskDialog.getByRole("button", { name: "Desk spawn model" });
-    await expect(modelButton).toContainText("Opus");
-    await modelButton.click();
-    await page.getByRole("menuitem", { name: /^Opus(?:\(catalog default\))? opus$/ }).click();
-    await expect(page.getByRole("textbox", { name: "branch name" })).toHaveValue(
-      "feature/current-session",
-    );
+      await clickSessionAction(page, "Add agent to desk");
+      const deskDialog = page.getByRole("dialog", { name: "Desk agent", exact: true });
+      await expect(deskDialog.getByRole("button", { name: "Spawn project" })).toHaveCount(0);
+      const modelButton = deskDialog.getByRole("button", { name: "Desk spawn agent" });
+      await expect(modelButton).toContainText("Opus");
+      const models = await openSpawnModelMenu(page, "Desk spawn agent");
+      await models.getByRole("menuitemradio", { name: /^Opus\b/ }).click();
+      await closeSpawnPanel(page, models);
+      await deskDialog.getByRole("textbox", { name: "Desk agent prompt" }).fill("Spawn helper");
+      const options = await openSpawnOptions(page);
+      await expect(options.getByRole("group", { name: "Workspace mode" })).toHaveCount(0);
+      await expect(options.getByRole("textbox", { name: "branch name" })).toHaveValue(
+        "feature/current-session",
+      );
 
-    await page.getByRole("textbox", { name: "Desk agent prompt" }).fill("Spawn helper");
-    await page.getByLabel("Plan").check();
-    await page.getByRole("button", { name: /^\+ step$/i }).click();
-    await page.getByRole("textbox", { name: "step 1" }).fill("Inspect failing test");
-    await page.getByRole("button", { name: /^\+ step$/i }).click();
-    await page.getByRole("textbox", { name: "step 2" }).fill("Patch focused fix");
-    const spawnSubmit = deskDialog.getByRole("button", { name: /^spawn$/i });
-    await expect(spawnSubmit).toBeEnabled();
-    await spawnSubmit.click();
+      const addStep = options.getByRole("button", { name: "Add follow-up", exact: true });
+      if (planMode) {
+        await options.getByRole("checkbox", { name: "Plan" }).check();
+        await expect(addStep).toBeDisabled();
+      } else {
+        await addStep.click();
+        await options.getByRole("textbox", { name: "Step 1" }).fill("Inspect failing test");
+        await addStep.click();
+        await options.getByRole("textbox", { name: "Step 2" }).fill("Patch focused fix");
+      }
+      await closeSpawnPanel(page, options);
+      const spawnSubmit = deskDialog.getByRole("button", { name: /^spawn$/i });
+      await expect(spawnSubmit).toBeEnabled();
+      await spawnSubmit.click();
 
-    await expect(page).toHaveURL(/\/sessions\/detail-s2-desk-spawn-next/);
-    expect(spawnBody).toMatchObject({
-      projectId: "fixed-project",
-      prompt: "Spawn helper",
-      agent: "claude",
-      model: "opus",
-      reuseWorkspaceSessionId: session.id,
-      overrides: { worktree: true },
-      branch: "feature/current-session",
-      planMode: true,
-      steps: ["Inspect failing test", "Patch focused fix"],
+      await expect(page).toHaveURL(/\/sessions\/detail-s2-desk-spawn-next/);
+      expect(spawnBody).toMatchObject({
+        projectId: "fixed-project",
+        prompt: "Spawn helper",
+        agent: "claude",
+        model: "opus",
+        reuseWorkspaceSessionId: session.id,
+        overrides: { worktree: true },
+        branch: "feature/current-session",
+      });
+      if (planMode) {
+        expect(spawnBody).toHaveProperty("planMode", true);
+        expect(spawnBody).not.toHaveProperty("steps");
+      } else {
+        expect(spawnBody).toHaveProperty("steps", ["Inspect failing test", "Patch focused fix"]);
+        expect(spawnBody).not.toHaveProperty("planMode");
+      }
     });
-  });
+  }
 
   test("Desk agent clear button resets the prompt", async ({ page }) => {
     const session = makeWorkingSession({ id: "detail-s2-desk-clear" });
@@ -2642,8 +2670,8 @@ test.describe("S2: Actions bar", () => {
     await page.goto(`/sessions/${session.id}`);
 
     await clickSessionAction(page, "Add agent to desk");
-    const deskDialog = page.getByRole("dialog", { name: "Spawn agent" });
-    await expect(deskDialog.getByRole("button", { name: "Desk spawn model" })).toContainText(
+    const deskDialog = page.getByRole("dialog", { name: "Desk agent", exact: true });
+    await expect(deskDialog.getByRole("button", { name: "Desk spawn agent" })).toContainText(
       "Opus",
     );
     const textarea = page.getByRole("textbox", { name: "Desk agent prompt" });
@@ -2658,14 +2686,15 @@ test.describe("S2: Actions bar", () => {
         }),
       );
     });
-    await expect(page.locator('img[alt="desk.png"]')).toBeVisible();
+    const attachment = deskDialog.getByRole("button", { name: "Remove desk.png" });
+    await expect(attachment).toBeVisible();
     const spawnSubmit = deskDialog.getByRole("button", { name: /^spawn$/i });
     await expect(spawnSubmit).toBeEnabled();
     await spawnSubmit.click();
 
-    await expect(page.getByRole("heading", { name: /spawn agent/i })).toBeVisible();
+    await expect(deskDialog).toBeVisible();
     await expect(textarea).toHaveValue("");
-    await expect(page.locator('img[alt="desk.png"]')).toBeVisible();
+    await expect(attachment).toBeVisible();
     expect(spawnBody).toMatchObject({
       projectId: "test-project",
       prompt: "",
@@ -2700,8 +2729,8 @@ test.describe("S2: Actions bar", () => {
     await page.goto(`/sessions/${session.id}`);
 
     await clickSessionAction(page, "Add agent to desk");
-    const deskDialog = page.getByRole("dialog", { name: "Spawn agent" });
-    await expect(deskDialog.getByRole("button", { name: "Desk spawn model" })).toContainText(
+    const deskDialog = page.getByRole("dialog", { name: "Desk agent", exact: true });
+    await expect(deskDialog.getByRole("button", { name: "Desk spawn agent" })).toContainText(
       "Opus",
     );
     await page.getByRole("textbox", { name: "Desk agent prompt" }).fill("Spawn once");
@@ -2714,7 +2743,7 @@ test.describe("S2: Actions bar", () => {
     await expect(page).toHaveURL(/\/sessions\/detail-s2-desk-single-next/);
   });
 
-  test("desktop Spawn Cancel returns focus after one held quota refusal", async ({ page }) => {
+  test("desktop Desk agent Close returns focus after one held quota refusal", async ({ page }) => {
     await page.setViewportSize({ width: 744, height: 1000 });
     let spawnCalls = 0;
     let releaseSpawn!: () => void;
@@ -2744,19 +2773,19 @@ test.describe("S2: Actions bar", () => {
     await origin.focus();
     await origin.press("ArrowDown");
     await page.getByRole("menuitem", { name: "Spawn agent", exact: true }).press("Enter");
-    const dialog = page.getByRole("dialog", { name: "Spawn agent" });
+    const dialog = page.getByRole("dialog", { name: "Desk agent", exact: true });
     const prompt = dialog.getByRole("textbox", { name: "Desk agent prompt" });
     await prompt.fill("Retain fixture draft");
     const submit = dialog.getByRole("button", { name: /^spawn$/i });
     await expect(submit).toBeEnabled();
     await submit.click();
     await expect.poll(() => spawnCalls).toBe(1);
-    await expect(dialog.getByRole("button", { name: "Cancel", exact: true })).toBeDisabled();
+    await expect(dialog.getByRole("button", { name: "Close", exact: true })).toBeDisabled();
     releaseSpawn();
-    await expect(dialog.getByRole("button", { name: "Create anyway" })).toBeVisible();
+    await expect(dialog.getByRole("button", { name: "Spawn anyway" })).toBeVisible();
     await expect(prompt).toHaveValue("Retain fixture draft");
     await expect(origin).not.toBeFocused();
-    await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+    await dialog.getByRole("button", { name: "Close", exact: true }).click();
     await expect(dialog).toBeHidden();
     await expect(origin).toBeFocused();
     await expect(origin).toHaveAttribute("aria-expanded", "false");
@@ -6661,7 +6690,7 @@ test.describe("Desktop control contrast", () => {
       });
       await page.goto(`/sessions/${session.id}`);
       await clickSessionAction(page, "Add agent to desk");
-      const dialog = page.getByRole("dialog", { name: "Spawn agent" });
+      const dialog = page.getByRole("dialog", { name: "Desk agent", exact: true });
       const prompt = dialog.getByRole("textbox", { name: "Desk agent prompt" });
       await prompt.fill("Retain fixture draft");
       const submit = dialog.getByRole("button", { name: /^spawn$/i });
@@ -6675,8 +6704,8 @@ test.describe("Desktop control contrast", () => {
         if (state === "focus") await dismiss.focus();
         const sample = await controlContrastSample(dismiss, "ink");
         expect(sample.state.glyphColor).toBe(sample.state.tokenColor);
-        expect(sample.state.box.width).toBe(32);
-        expect(sample.state.box.height).toBe(32);
+        expect(sample.state.box.width).toBe(24);
+        expect(sample.state.box.height).toBe(24);
         expect(sample.pixels.matchingInkPixels).toBeGreaterThan(0);
         expect(sample.pixels.ratios[0]).toBeGreaterThanOrEqual(4.5);
         await testInfo.attach(`spawn-dismiss-${state}-${theme}.png`, {
