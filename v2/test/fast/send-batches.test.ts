@@ -570,6 +570,56 @@ describe("GitHub batch", () => {
       expect(batch.isEmpty()).toBe(false);
       expect(batch.retryItems().map((item) => item.key)).toEqual(["label_added:LE_1"]);
     });
+
+    it("pending label item survives 50 later label events evicting its key", async () => {
+      const { readGitHubSourceSnapshot } = await import("../../src/metadata.js");
+      const batch = requireBatch(
+        filtered(["review:requested"], [labelSignal("LE_1", "review:requested")]),
+        "expected label batch",
+      );
+      vi.mocked(readGitHubSourceSnapshot).mockReturnValue(
+        storedSnapshot(
+          Array.from({ length: 50 }, (_, index) => labelSignal(`LE_${index + 2}`, "review:done")),
+        ),
+      );
+
+      batch.prune("/data");
+
+      expect(batch.retryItems().map((item) => item.key)).toEqual(["label_added:LE_1"]);
+    });
+
+    it("pending label item is dropped when the PR is terminal, rebound or unknown", async () => {
+      const { readGitHubSourceSnapshot } = await import("../../src/metadata.js");
+      const make = () =>
+        requireBatch(
+          filtered(["review:requested"], [labelSignal("LE_1", "review:requested")]),
+          "expected label batch",
+        );
+      const terminal = { key: "merged:42", kind: "merged", text: "merged" } as const;
+      for (const snapshot of [storedSnapshot([terminal]), storedSnapshot([], 43), null]) {
+        vi.mocked(readGitHubSourceSnapshot).mockReturnValue(snapshot);
+        const batch = make();
+        batch.prune("/data");
+        expect(batch.isEmpty()).toBe(true);
+      }
+    });
+
+    it("restoreSendBatch applies the current label filter", () => {
+      const stored = requireBatch(
+        filtered(
+          ["review:requested", "review:done"],
+          [labelSignal("LE_1", "review:requested"), labelSignal("LE_2", "review:done")],
+        ),
+        "expected label batch",
+      ).serialize();
+      expect(restoreSendBatch(stored)?.retryItems()).toHaveLength(2);
+      expect(
+        restoreSendBatch(stored, ["Review:Done"])
+          ?.retryItems()
+          .map((item) => item.key),
+      ).toEqual(["label_added:LE_2"]);
+      expect(restoreSendBatch(stored, ["other"])).toBeNull();
+    });
   });
 
   it("isEmpty() returns true after prune with no remaining signals", async () => {

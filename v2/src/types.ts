@@ -835,8 +835,11 @@ export interface ReviewSnapshot {
   signals: Map<string, ReviewSignal>;
   mergeConflictClearId?: string;
   ownerRollbackId?: string;
-  /** Set on every written snapshot; absent on pre-label-event snapshots, whose first diff stays silent for label kinds. */
-  labelEventsBaselined?: true;
+  /**
+   * Lowercased PR URL (host, owner/repo, number) whose label history the snapshot covers; set on
+   * every written snapshot. Absent or for another PR, the next diff stays silent for label kinds.
+   */
+  labelEventsBaselined?: string;
 }
 
 // The baseline to diff the next poll's signals against: the stored snapshot's

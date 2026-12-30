@@ -851,10 +851,13 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
             !next.has("merge_conflict") && (!priorClearId || previous?.has("merge_conflict"))
               ? randomUUID()
               : priorClearId;
+          const prIdentity = (
+            collected.data.prUrl ?? `${collected.data.repo ?? ""}#${collected.data.prNumber}`
+          ).toLowerCase();
           const nextSnapshot: ReviewSnapshot = {
             prNumber: collected.data.prNumber,
             signals: next,
-            labelEventsBaselined: true,
+            labelEventsBaselined: prIdentity,
             ...(mergeConflictClearId !== undefined ? { mergeConflictClearId } : {}),
             ...(observedRollbackId !== undefined ? { ownerRollbackId: observedRollbackId } : {}),
           };
@@ -907,7 +910,7 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
           // Label history on first observation, rebind, or a pre-upgrade snapshot is recorded silently.
           const labelsBaselined =
             priorSnapshot?.prNumber === collected.data.prNumber &&
-            priorSnapshot.labelEventsBaselined === true;
+            priorSnapshot.labelEventsBaselined === prIdentity;
           const toEmit = candidates.filter(
             (signal) =>
               (baselined || !LIFECYCLE_KINDS.has(signal.kind)) &&

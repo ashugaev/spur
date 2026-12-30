@@ -2158,7 +2158,19 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       const trigger = project?.triggers[record.triggerId];
       const sendTrigger =
         trigger && isSendTrigger(trigger) && trigger.source === record.sourceId ? trigger : null;
-      const batch = sendTrigger ? restoreSendBatch(record.batch) : null;
+      const stored = sendTrigger ? restoreSendBatch(record.batch) : null;
+      // The current trigger's label filter applies to queued items too: a config narrowed
+      // since they were queued must not deliver an excluded label.
+      const batch =
+        sendTrigger && stored ? restoreSendBatch(record.batch, sendTrigger.labels) : null;
+      if (sendTrigger && stored && !batch) {
+        deletePendingSendBatch(deps.config.dataDir, record.queueKey);
+        continue;
+      }
+      const narrowed =
+        batch !== null &&
+        stored !== null &&
+        batch.retryItems().length !== stored.retryItems().length;
 
       if (!sendTrigger || !batch) {
         const reason = sendTrigger ? "invalid_payload" : "trigger_missing_or_changed";
@@ -2210,10 +2222,13 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         autoPing?: unknown;
       };
       const needsMigration =
-        record.workId === undefined || record.revision === undefined || "autoPing" in record;
+        record.workId === undefined ||
+        record.revision === undefined ||
+        "autoPing" in record ||
+        narrowed;
       const workId = record.workId ?? randomUUID();
       const revision =
-        record.workId === undefined || record.revision === undefined
+        record.workId === undefined || record.revision === undefined || narrowed
           ? (record.revision ?? 0) + 1
           : record.revision;
       if (needsMigration) {

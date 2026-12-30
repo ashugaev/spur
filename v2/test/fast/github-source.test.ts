@@ -2229,9 +2229,13 @@ describe("github source", () => {
       id,
       name,
     ];
-    const baselined = (signals: ReviewSignal[] = []): ReviewSnapshot => ({
+    const PR_IDENTITY = "https://github.com/acme/api/pull/42";
+    const baselined = (
+      signals: ReviewSignal[] = [],
+      identity: string = PR_IDENTITY,
+    ): ReviewSnapshot => ({
       ...storedSnapshot(signals),
-      labelEventsBaselined: true,
+      labelEventsBaselined: identity,
     });
     const lane = (id = "review-lane-1"): SessionRecord =>
       makeSession({
@@ -2365,8 +2369,23 @@ describe("github source", () => {
       const handle = await startLifecycle(emit);
 
       expect(labelEmits(emit, "github:label_added")).toHaveLength(0);
-      expect(writtenSnapshot().labelEventsBaselined).toBe(true);
+      expect(writtenSnapshot().labelEventsBaselined).toBe(PR_IDENTITY);
       expect(writtenSnapshot().signals.has("label_added:LE_1")).toBe(true);
+      handle.stop();
+    });
+
+    it("same PR number in another repository is silent", async () => {
+      readReviewSourceSnapshotsMock.mockReturnValue(
+        new Map([["review-lane-1", baselined([], "https://github.com/other/api/pull/42")]]),
+      );
+      listSessionsMock.mockReturnValue([lane()]);
+      mockLifecyclePoll(prView(timeline(added("LE_1"))));
+      const emit = vi.fn();
+
+      const handle = await startLifecycle(emit);
+
+      expect(labelEmits(emit, "github:label_added")).toHaveLength(0);
+      expect(writtenSnapshot().labelEventsBaselined).toBe(PR_IDENTITY);
       handle.stop();
     });
 
@@ -2381,7 +2400,7 @@ describe("github source", () => {
       const handle = await startLifecycle(emit);
 
       expect(labelEmits(emit, "github:label_added")).toHaveLength(0);
-      expect(writtenSnapshot().labelEventsBaselined).toBe(true);
+      expect(writtenSnapshot().labelEventsBaselined).toBe(PR_IDENTITY);
       handle.stop();
     });
 

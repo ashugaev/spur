@@ -237,7 +237,19 @@ class ReviewSendBatch extends AutoPingAwareBatch implements SendBatch {
             this.sessionId,
           );
 
-    this.filterItems((item) => snapshot?.signals.has(item.key) ?? false);
+    // A label event is an occurrence, not state: it outlives its eviction from the
+    // snapshot's timeline window until the send settles, and dies with the PR.
+    const labelsLive =
+      snapshot !== null &&
+      snapshot.prNumber === this.prNumber &&
+      ![...snapshot.signals.values()].some(
+        (signal) => signal.kind === "merged" || signal.kind === "closed",
+      );
+    this.filterItems((item) => {
+      if (snapshot?.signals.has(item.key)) return true;
+      const kind = this.signals.get(item.key)?.kind;
+      return labelsLive && (kind === "label_added" || kind === "label_removed");
+    });
   }
 
   async refresh(cwd: string, pr?: SessionPrBinding): Promise<ReviewSignalRefreshResult[]> {
@@ -713,7 +725,7 @@ function isStringArray(value: unknown): value is string[] {
 // Validates the full shape here (unlike the shallow `isPersistedPendingBatch`
 // guard in metadata.ts) and returns null instead of throwing on any mismatch,
 // so a corrupt or stale disk record can never crash trigger startup.
-export function restoreSendBatch(data: unknown): SendBatch | null {
+export function restoreSendBatch(data: unknown, labels?: readonly string[]): SendBatch | null {
   if (!data || typeof data !== "object") return null;
   const record = data as Record<string, unknown>;
 
@@ -749,6 +761,7 @@ export function restoreSendBatch(data: unknown): SendBatch | null {
           ? { mergeConflictClearId: record["mergeConflictClearId"] }
           : {}),
       },
+      labels,
     );
     return batch;
   }

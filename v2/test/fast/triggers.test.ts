@@ -7753,6 +7753,93 @@ describe("startConfiguredTriggers", () => {
     }
   });
 
+  describe("restored label sends", () => {
+    const labelSignal = (id: string, label: string): ReviewSignal => ({
+      key: `label_added:${id}`,
+      kind: "label_added",
+      label,
+      text: `Label ${label} added.`,
+      changeKey: id,
+      revision: id,
+    });
+    const persistedLabels = (...signals: ReviewSignal[]): PersistedPendingBatch => ({
+      queueKey: "api:send:api-1",
+      projectId: "api",
+      triggerId: "send",
+      sourceId: "pr-watch",
+      batch: {
+        kind: "review",
+        providerId: "github",
+        projectId: "api",
+        sourceId: "pr-watch",
+        sessionId: "api-1",
+        prUrl: "https://github.com/acme/api/pull/42",
+        prNumber: 42,
+        prTitle: "Tighten coverage",
+        signals,
+      },
+    });
+    const start = async (
+      persisted: PersistedPendingBatch,
+      deliverMock: ReturnType<typeof vi.fn>,
+    ) => {
+      readPendingSendBatchesMock.mockReturnValue(new Map([[persisted.queueKey, persisted]]));
+      readGitHubSourceSnapshotMock.mockReturnValue(
+        storedSnapshot(persisted.batch.kind === "review" ? persisted.batch.signals : []),
+      );
+      const { startConfiguredTriggers } = await loadTriggersModule();
+      return startConfiguredTriggers({
+        config: config({ event: "github:label_added", labels: ["review:requested"] }) as never,
+        bus: new EventBus(),
+        sessionService: {
+          get: vi.fn().mockResolvedValue({
+            id: "api-1",
+            status: "running",
+            state: "waiting",
+            lastActivityAt: staleActivity(),
+            workspaceExists: true,
+          }),
+          deliver: deliverMock,
+        } as never,
+        logger: { warn: vi.fn() },
+      });
+    };
+
+    it("drops a restored batch whose label the narrowed trigger excludes, silently", async () => {
+      const deliverMock = vi.fn().mockResolvedValue(undefined);
+      const persisted = persistedLabels(labelSignal("LE_1", "review:done"));
+      const controller = await start(persisted, deliverMock);
+      try {
+        await advanceSendWindow();
+        expect(deliverMock).not.toHaveBeenCalled();
+        expect(deletePendingSendBatchMock).toHaveBeenCalledWith(DATA_DIR, persisted.queueKey);
+        const events = logSpurEventMock.mock.calls.map(([, entry]) => entry.event);
+        expect(events).not.toContain("trigger.send.restore_skipped");
+        expect(events).not.toContain("trigger.send.restored");
+      } finally {
+        await controller.stop();
+      }
+    });
+
+    it("delivers only the still-listed label of a restored mixed batch", async () => {
+      const deliverMock = vi.fn().mockResolvedValue(undefined);
+      const persisted = persistedLabels(
+        labelSignal("LE_1", "review:done"),
+        labelSignal("LE_2", "review:requested"),
+      );
+      const controller = await start(persisted, deliverMock);
+      try {
+        await advanceSendWindow();
+        expect(deliverMock).toHaveBeenCalledTimes(1);
+        const body = String(deliverMock.mock.calls[0]?.[1]);
+        expect(body).toContain("label review:requested was added.");
+        expect(body).not.toContain("review:done");
+      } finally {
+        await controller.stop();
+      }
+    });
+  });
+
   it("drops queued send triggers when the session allowlist excludes them", async () => {
     const persisted: PersistedPendingBatch = {
       queueKey: "api:send:api-1",
