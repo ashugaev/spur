@@ -418,14 +418,14 @@ export class SessionTaskBinder {
 
   /**
    * True when path is the checkout of a task home whose task is not final. An unreadable status
-   * keeps the worktree; an index that cannot load (unknown homes) does not.
+   * or an index that cannot load (unknown homes) keeps the worktree.
    */
   async holdsWorktree(path: string): Promise<boolean> {
     let index: TaskHomeIndex;
     try {
       index = await this.homeIndex();
     } catch {
-      return false;
+      return true;
     }
     try {
       const home = index.homeAtPath(path);

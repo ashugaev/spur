@@ -643,6 +643,7 @@ it("homeIndex retries after a load failure and logs once per streak", async () =
   writeFileSync(store, "not a database".repeat(400));
   await expect(binder.homeIndex()).rejects.toThrow();
   await expect(binder.homeIndex()).rejects.toThrow();
+  expect(await binder.holdsWorktree("/unknown")).toBe(true);
   const failures = log.mock.calls.filter(([event]) => event === "session.task.hold_check_failed");
   expect(failures).toHaveLength(1);
 
