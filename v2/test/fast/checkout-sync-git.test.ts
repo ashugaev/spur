@@ -19,7 +19,7 @@ import { withWorkspaceGitLock } from "../../src/workspace.js";
 import { createTempDir } from "../helpers/common.js";
 
 const STAMP = "20260101T000000Z";
-const notLive = (): boolean => false;
+const notLive = async (): Promise<boolean> => false;
 
 function git(cwd: string, ...args: string[]): string {
   // Test setup must not run the host's global hooks; the code under test disables them itself.
@@ -276,7 +276,7 @@ describe("checkout sync git", () => {
       reason: "ignored_overwrite",
     });
     expect(readFileSync(join(work, "upstream.txt"), "utf8")).toBe("ignored later\n");
-    expect(await sync.align(work, "main", aligning.state, () => true)).toEqual({
+    expect(await sync.align(work, "main", aligning.state, async () => true)).toEqual({
       kind: "skip",
       reason: "live_session",
     });
@@ -290,7 +290,7 @@ describe("checkout sync git", () => {
     const state = await probeRescue(sync, work);
     const { tree, commit } = await rescueCommit(sync, work, state);
     expect(await sync.push(work, commit, `rescue/p/${STAMP}`)).toEqual({ ok: true });
-    expect(await sync.reset(work, "main", state, tree, () => true)).toEqual({
+    expect(await sync.reset(work, "main", state, tree, async () => true)).toEqual({
       kind: "skip",
       reason: "live_session",
     });
@@ -332,6 +332,27 @@ describe("checkout sync git", () => {
     expect((await sync.align(work, "main", probe.state, notLive)).kind).toBe("done");
     expect(git(work, "rev-parse", "HEAD")).toBe(tip);
     expect(readFileSync(join(work, "build", "local.txt"), "utf8")).toBe("local ignored\n");
+  });
+
+  it("rescues around an untracked embedded repo that has no commit", async () => {
+    const repos = await setupRepos();
+    const { work } = repos;
+    const unborn = join(work, "unborn");
+    mkdirSync(unborn);
+    git(unborn, "init", "-q", "-b", "main");
+    writeFileSync(join(unborn, "wip.txt"), "wip\n");
+    writeFileSync(join(work, "README.md"), "dirty\n");
+    advanceOrigin(repos);
+    const state = await probeRescue(sync, work);
+    const snapshot = await sync.snapshotTree(work);
+    expect(git(work, "ls-tree", "-r", "--name-only", snapshot)).not.toContain("unborn");
+    const commit = await sync.createRescueCommit(work, "main", state, snapshot, {
+      projectId: "p",
+      stamp: STAMP,
+    });
+    expect(await sync.push(work, commit, `rescue/p/${STAMP}`)).toEqual({ ok: true });
+    expect((await sync.reset(work, "main", state, snapshot, notLive)).kind).toBe("done");
+    expect(readFileSync(join(unborn, "wip.txt"), "utf8")).toBe("wip\n");
   });
 
   it("leaves untracked embedded repositories out of the sync", async () => {
@@ -481,6 +502,15 @@ describe("checkout sync git", () => {
           mkdirSync(join(repos.work, "build"));
           writeFileSync(join(repos.work, "build", "keep"), "local ignored\n");
           advanceOrigin(repos, "build/keep", "origin\n");
+        },
+      ],
+      [
+        "ignored_overwrite",
+        (repos) => {
+          git(repos.work, "config", "core.ignorecase", "true");
+          writeFileSync(join(repos.work, ".git", "info", "exclude"), "*.log\n");
+          writeFileSync(join(repos.work, "Foo.log"), "local ignored\n");
+          advanceOrigin(repos, "foo.log", "origin\n");
         },
       ],
     ];

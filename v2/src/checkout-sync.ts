@@ -52,8 +52,8 @@ export interface RunCheckoutSyncTickDeps {
   projects: CheckoutSyncProject[];
   statePath: string;
   realpath: (path: string) => string;
-  listLiveWorktreePaths: () => string[];
-  // Serializes a checkout mutation with in-place spawn admission for this root.
+  listLiveWorktreePaths: () => Promise<string[]>;
+  // Serializes a whole per-root sync section with in-place spawn admission.
   // Lock order everywhere: this fence, then the workspace git lock.
   withMutationFence: <T>(root: string, run: () => Promise<T>) => Promise<T>;
   git: CheckoutSyncGit;
@@ -223,7 +223,6 @@ export async function runCheckoutSyncTick(deps: RunCheckoutSyncTickDeps): Promis
   }
 
   const state = readState(deps.statePath);
-  let live: Set<string> | undefined;
   for (const [key, { owner, others }] of owners) {
     const previous = state.checkouts[key];
     const now = deps.now();
@@ -250,18 +249,21 @@ export async function runCheckoutSyncTick(deps: RunCheckoutSyncTickDeps): Promis
         details: { path: key, reason: "shared_path", owner: owner.id },
       });
     }
-    live ??= new Set(deps.listLiveWorktreePaths());
-    if (live.has(key)) {
-      deps.log("project.checkout_sync.skipped", {
-        level: "info",
-        projectId: owner.id,
-        message: `Checkout sync skipped for ${owner.id}: a live session uses the checkout.`,
-        details: { path: key, reason: "live_session" },
-      });
-      continue;
-    }
+    // The per-root fence spans the whole section (live check through mutation):
+    // in-place admission for this root waits, so the live check stays true.
     try {
-      await new CheckoutSync(deps, owner, key, entry, save).run();
+      await deps.withMutationFence(key, async () => {
+        if ((await deps.listLiveWorktreePaths()).includes(key)) {
+          deps.log("project.checkout_sync.skipped", {
+            level: "info",
+            projectId: owner.id,
+            message: `Checkout sync skipped for ${owner.id}: a live session uses the checkout.`,
+            details: { path: key, reason: "live_session" },
+          });
+          return;
+        }
+        await new CheckoutSync(deps, owner, key, entry, save).run();
+      });
     } catch (error) {
       deps.log("project.checkout_sync.failed", {
         level: "warn",
@@ -341,8 +343,8 @@ class CheckoutSync {
   }
 
   // Fresh read at the write boundary: a session may have started since the tick began.
-  private isLive(): boolean {
-    return this.deps.listLiveWorktreePaths().includes(this.key);
+  private async isLive(): Promise<boolean> {
+    return (await this.deps.listLiveWorktreePaths()).includes(this.key);
   }
 
   private async mutationSkipped(reason: CheckoutSkipReason | "live_session"): Promise<void> {
@@ -369,10 +371,11 @@ class CheckoutSync {
   }
 
   private async align(state: CheckoutState): Promise<void> {
-    const result = await this.deps.withMutationFence(this.key, () =>
-      this.deps.git.align(this.project.path, this.project.defaultBranch, state, () =>
-        this.isLive(),
-      ),
+    const result = await this.deps.git.align(
+      this.project.path,
+      this.project.defaultBranch,
+      state,
+      () => this.isLive(),
     );
     if (result.kind === "skip") return this.mutationSkipped(result.reason);
     if (result.kind === "failed") {
@@ -508,9 +511,7 @@ class CheckoutSync {
 
   private async reset(state: CheckoutState, tree: string, rkey: string): Promise<void> {
     const { path, defaultBranch, id } = this.project;
-    const result = await this.deps.withMutationFence(this.key, () =>
-      this.deps.git.reset(path, defaultBranch, state, tree, () => this.isLive()),
-    );
+    const result = await this.deps.git.reset(path, defaultBranch, state, tree, () => this.isLive());
     if (result.kind === "skip") return this.mutationSkipped(result.reason);
     const record = this.entry.pushed.find((pushed) => pushed.key === rkey);
     if (result.kind === "failed") {

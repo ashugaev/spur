@@ -6203,15 +6203,7 @@ export class SessionService {
         realpath: (path) => realpathSync(path),
         withMutationFence: (root, run) =>
           this.withSessionLifecycleLocks([checkoutLifecycleId(root)], run),
-        listLiveWorktreePaths: () =>
-          listSessions(this.config.dataDir).flatMap((session) => {
-            if (isTerminalSessionStatus(session.status) || !session.worktreePath) return [];
-            try {
-              return [realpathSync(session.worktreePath)];
-            } catch {
-              return [];
-            }
-          }),
+        listLiveWorktreePaths: () => this.listLiveCheckoutRoots(),
         git: createCheckoutSyncGit(),
         notify: (projectId, text) => this.sendCheckoutSyncNotice(projectId, text),
         log: (event, entry) => this.logEvent(event, entry),
@@ -6225,6 +6217,26 @@ export class SessionService {
     } finally {
       this.checkoutSyncRunning = false;
     }
+  }
+
+  // Roots live sessions work in. An in-place session may sit in a repo
+  // subdirectory, so it counts under its git worktree root, not its cwd.
+  private async listLiveCheckoutRoots(): Promise<string[]> {
+    const roots: string[] = [];
+    for (const session of listSessions(this.config.dataDir)) {
+      if (isTerminalSessionStatus(session.status) || !session.worktreePath) continue;
+      try {
+        roots.push(
+          session.worktree
+            ? realpathSync(session.worktreePath)
+            : await readGitWorkspaceRoot(session.worktreePath),
+        );
+      } catch {
+        const fallback = tryRealpath(session.worktreePath);
+        if (existsSync(fallback)) roots.push(fallback);
+      }
+    }
+    return roots;
   }
 
   // One notice per forum chat (chatId < 0) of the owner project's Telegram
@@ -19077,15 +19089,9 @@ export class SessionService {
           this.decodeAttachments(request.attachments);
         },
         undefined,
-        resolvedBranch.checkout
-          ? {
-              checkout: resolvedBranch.checkout,
-              resolve: async () => {
-                resolvedBranch = await resolveSpawnBranch(branchInput);
-                return resolvedBranch;
-              },
-            }
-          : undefined,
+        await this.inPlaceAdmission(resolvedBranch, reuseCtx, worktree, branchInput, (resolved) => {
+          resolvedBranch = resolved;
+        }),
       );
       this.logEvent("session.spawn.started", {
         level: "info",
@@ -20128,6 +20134,43 @@ export class SessionService {
     });
   }
 
+  // In-place admission input for persistSpawnPlaceholder: a fresh spawn carries
+  // its checkout from branch resolution; a REUSE of an in-place workspace has
+  // none (it inherits the anchor's branch), so read it here. Either way the
+  // placeholder is persisted under the checkout lifecycle lock after the branch
+  // is re-resolved, the same fence checkout sync holds.
+  private async inPlaceAdmission(
+    resolved: ResolvedSpawnBranch,
+    reuseCtx: { workspacePath: string } | null,
+    worktree: boolean,
+    branchInput: Parameters<typeof resolveSpawnBranch>[0],
+    adopt: (resolved: ResolvedSpawnBranch) => void,
+  ): Promise<
+    | {
+        checkout: NonNullable<ResolvedSpawnBranch["checkout"]>;
+        resolve: () => Promise<ResolvedSpawnBranch>;
+      }
+    | undefined
+  > {
+    let checkout = resolved.checkout;
+    if (!checkout && reuseCtx && !worktree) {
+      const read = await readInPlaceCheckout(reuseCtx.workspacePath);
+      if (read.root === null) return undefined;
+      checkout = { cwd: read.cwd, root: read.root };
+    }
+    if (!checkout) return undefined;
+    return {
+      checkout,
+      resolve: async () => {
+        const next = await resolveSpawnBranch(
+          reuseCtx ? { ...branchInput, repoPath: reuseCtx.workspacePath } : branchInput,
+        );
+        adopt(next);
+        return next;
+      },
+    };
+  }
+
   private async persistSpawnPlaceholder(
     record: SessionRecord,
     alertsRequested: boolean,
@@ -20775,14 +20818,16 @@ export class SessionService {
           this.pendingSpawnIds.add(placeholder.id);
           this.spawnsInFlight.add(placeholder.id);
         },
-        resolvedBranch?.checkout
-          ? {
-              checkout: resolvedBranch.checkout,
-              resolve: async () => {
-                resolvedBranch = await resolveSpawnBranch(branchInput);
-                return resolvedBranch;
+        resolvedBranch
+          ? await this.inPlaceAdmission(
+              resolvedBranch,
+              reuseCtx,
+              worktree,
+              branchInput,
+              (resolved) => {
+                resolvedBranch = resolved;
               },
-            }
+            )
           : undefined,
       );
       ownedClaimBatchId = undefined;

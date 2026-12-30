@@ -81,14 +81,14 @@ export interface CheckoutSyncGit {
     path: string,
     defaultBranch: string,
     state: CheckoutState,
-    isLive: () => boolean,
+    isLive: () => Promise<boolean>,
   ): Promise<MutationResult>;
   reset(
     path: string,
     defaultBranch: string,
     state: CheckoutState,
     snapshot: string,
-    isLive: () => boolean,
+    isLive: () => Promise<boolean>,
   ): Promise<MutationResult>;
 }
 
@@ -291,18 +291,25 @@ async function targetCollision(path: string, defaultBranch: string): Promise<boo
     ),
   );
   const embedded = parseStatus(await statusOutput(path)).embedded;
+  // Case-insensitive checkouts collide on spelling aliases: fold both sides.
+  const fold =
+    (await gitText(path, ["config", "--bool", "core.ignorecase"])) === "true"
+      ? (value: string): string => value.normalize("NFC").toLowerCase()
+      : (value: string): string => value;
   const protectedEntries = [
-    ...ignored.map((entry) => ({ path: entry.replace(/\/$/, ""), plainDir: entry.endsWith("/") })),
-    ...embedded.map((entry) => ({ path: entry.replace(/\/$/, ""), plainDir: false })),
+    ...ignored.map((entry) => ({
+      path: fold(entry.replace(/\/$/, "")),
+      plainDir: entry.endsWith("/"),
+    })),
+    ...embedded.map((entry) => ({ path: fold(entry.replace(/\/$/, "")), plainDir: false })),
   ];
   if (protectedEntries.length === 0) return false;
-  const blobs = new Set(
-    nulList(
-      await gitOk(path, ["ls-tree", "-r", "-z", "--name-only", originRef(defaultBranch)], {
-        readOnly: true,
-      }),
-    ),
+  const blobList = nulList(
+    await gitOk(path, ["ls-tree", "-r", "-z", "--name-only", originRef(defaultBranch)], {
+      readOnly: true,
+    }),
   );
+  const blobs = new Set(blobList.map(fold));
   const directories = new Set<string>();
   for (const blob of blobs) {
     const parts = blob.split("/");
@@ -317,8 +324,10 @@ async function targetCollision(path: string, defaultBranch: string): Promise<boo
     if (entry.plainDir) {
       // Wholly ignored directory: any target file under it that already exists
       // on disk (or whose parent chain holds a non-directory) would be overwritten.
-      for (const blob of blobs) {
-        if (blob.startsWith(`${entry.path}/`) && (await occupiesDisk(path, blob))) return true;
+      for (const blob of blobList) {
+        if (fold(blob).startsWith(`${entry.path}/`) && (await occupiesDisk(path, blob))) {
+          return true;
+        }
       }
     }
   }
@@ -355,23 +364,20 @@ async function snapshotTree(path: string): Promise<string> {
   const worktree = await withScratch(async (dir) => {
     const env = { GIT_INDEX_FILE: join(dir, "index") };
     await gitOk(path, ["read-tree", "HEAD"], { env });
-    await gitOk(path, ["add", "-A"], { env });
-    // Untracked embedded repos would enter the tree as gitlinks; keep them out.
-    const added = new Set(
-      nulList(
-        await gitOk(path, ["diff", "--cached", "--name-only", "-z", "--diff-filter=A"], { env }),
-      ),
+    // Untracked embedded repos stay out of the snapshot entirely (an unborn
+    // one would make `add -A` fail).
+    const embedded = parseStatus(await statusOutput(path)).embedded;
+    await gitOk(
+      path,
+      [
+        "add",
+        "-A",
+        "--",
+        ".",
+        ...embedded.map((entry) => `:(exclude,literal)${entry.replace(/\/$/, "")}`),
+      ],
+      { env },
     );
-    const gitlinks = nulList(await gitOk(path, ["ls-files", "-s", "-z"], { env }))
-      .filter((line) => line.startsWith("160000 "))
-      .map((line) => line.slice(line.indexOf("\t") + 1))
-      .filter((entry) => added.has(entry));
-    if (gitlinks.length > 0) {
-      await gitOk(path, ["update-index", "--force-remove", "-z", "--stdin"], {
-        env,
-        input: `${gitlinks.join("\0")}\0`,
-      });
-    }
     return (await gitOk(path, ["write-tree"], { env })).trim();
   });
   const index = (await gitOk(path, ["write-tree"])).trim();
@@ -705,13 +711,13 @@ async function align(
   path: string,
   defaultBranch: string,
   state: CheckoutState,
-  isLive: () => boolean,
+  isLive: () => Promise<boolean>,
 ): Promise<MutationResult> {
   try {
     return await withWorkspaceGitLock(path, async (): Promise<MutationResult> => {
       const current = await stateUnchanged(path, defaultBranch, state);
       if (!current.same || current.entries.length > 0) return { kind: "changed" };
-      if (isLive()) return { kind: "skip", reason: "live_session" };
+      if (await isLive()) return { kind: "skip", reason: "live_session" };
       if (await targetCollision(path, defaultBranch)) {
         return { kind: "skip", reason: "ignored_overwrite" };
       }
@@ -789,7 +795,7 @@ async function reset(
   defaultBranch: string,
   state: CheckoutState,
   snapshot: string,
-  isLive: () => boolean,
+  isLive: () => Promise<boolean>,
 ): Promise<MutationResult> {
   const { worktree: tree } = splitSnapshot(snapshot);
   try {
@@ -797,7 +803,7 @@ async function reset(
       const current = await stateUnchanged(path, defaultBranch, state);
       if (!current.same) return { kind: "changed" };
       if ((await snapshotTree(path)) !== snapshot) return { kind: "changed" };
-      if (isLive()) return { kind: "skip", reason: "live_session" };
+      if (await isLive()) return { kind: "skip", reason: "live_session" };
       if (await targetCollision(path, defaultBranch)) {
         return { kind: "skip", reason: "ignored_overwrite" };
       }
