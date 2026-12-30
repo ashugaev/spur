@@ -216,11 +216,13 @@ function coalesceByWorktreePath(groups: RawGroup[]): RawGroup[] {
     for (const member of group.members) {
       const path = member.worktreePath.trim();
       if (!path) continue;
-      const owner = pathOwner.get(path);
+      // Physical checkout: a record under a symlinked path and one under its real path are peers.
+      const key = tryRealpath(path);
+      const owner = pathOwner.get(key);
       if (owner !== undefined) {
         union(owner, index);
       } else {
-        pathOwner.set(path, index);
+        pathOwner.set(key, index);
       }
     }
   });
@@ -676,14 +678,17 @@ function newMemberBlockReason(
 ): string | undefined {
   const known = new Set(group.sessionIds);
   const workspaceIds = new Set(group.workspaceIds);
-  const paths = new Set(group.members.map(memberPath).filter(Boolean));
-  const joined = deps
-    .listSessionRecords()
-    .some(
-      (record) =>
-        !known.has(record.id) &&
-        (workspaceIds.has(workspaceIdOf(record)) || paths.has(memberPath(record))),
-    );
+  const paths = new Set(
+    group.members
+      .map(memberPath)
+      .filter(Boolean)
+      .map((path) => tryRealpath(path)),
+  );
+  const joined = deps.listSessionRecords().some((record) => {
+    if (known.has(record.id)) return false;
+    const path = memberPath(record);
+    return workspaceIds.has(workspaceIdOf(record)) || (path !== "" && paths.has(tryRealpath(path)));
+  });
   return joined ? "changed_during_run" : undefined;
 }
 

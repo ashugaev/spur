@@ -1,3 +1,6 @@
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { planSessionGc } from "../../src/session-gc.js";
 import { hasRetainedSessionError, type SessionRecord } from "../../src/types.js";
@@ -154,6 +157,33 @@ describe("planSessionGc", () => {
 
     expect(result.groups).toHaveLength(1);
     expect(result.groups[0]?.sessionIds.sort()).toEqual(["api-1", "web-1"]);
+  });
+
+  it("coalesces a record under a symlinked path with one under the real checkout path", () => {
+    const root = mkdtempSync(join(tmpdir(), "spur-gc-symlink-"));
+    try {
+      const real = join(root, "real");
+      const alias = join(root, "alias");
+      mkdirSync(real);
+      symlinkSync(real, alias);
+      const result = plan(
+        [
+          session({ id: "api-1", workspaceId: "api-1", worktreePath: alias }),
+          session({
+            id: "api-2",
+            workspaceId: "api-2",
+            status: "running",
+            worktreePath: real,
+          }),
+        ],
+        { pathExists: () => true },
+      );
+      expect(result.groups).toHaveLength(1);
+      expect(result.groups[0]?.sessionIds.sort()).toEqual(["api-1", "api-2"]);
+      expect(result.groups[0]?.action).toBe("blocked");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("blocks the whole group when a single member has a non-eligible status", () => {

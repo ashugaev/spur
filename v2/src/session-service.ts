@@ -33319,8 +33319,31 @@ export class SessionService {
       );
     }
 
-    const needsWorktree = session.worktree && !workspaceExists(session.worktreePath);
-    if (needsWorktree) {
+    const markStopped = (): SessionRecord => {
+      const stopped: SessionRecord = {
+        ...this.sessionWithReleasedSidecarPorts(session),
+        status: "stopped",
+        stopReason: "manual_pause",
+        updatedAt: nowIso(),
+      };
+      delete stopped.error;
+      delete stopped.errorSource;
+      delete stopped.queuedMessages;
+      if (stopped.pipeline) {
+        stopped.pipeline = { ...stopped.pipeline, status: "completed" };
+      }
+      writeSession(this.config.dataDir, stopped);
+      return stopped;
+    };
+    // The existence check and the transition share the workspace Git lock every removal holds,
+    // so the session never resumes into a checkout a removal is deleting. (Lock order:
+    // lifecycle, then Git.)
+    const transitioned = session.worktree
+      ? await withWorkspaceGitLock(this.getProject(session.project).path, async () =>
+          workspaceExists(session.worktreePath) ? markStopped() : null,
+        )
+      : markStopped();
+    if (transitioned === null) {
       const project = this.getProject(session.project);
       const expectedWorktreePath = worktreePathFor(
         this.config.worktreeDir,
@@ -33371,22 +33394,10 @@ export class SessionService {
       });
     }
 
-    const record: SessionRecord = {
-      ...this.sessionWithReleasedSidecarPorts(session),
-      status: "stopped",
-      stopReason: "manual_pause",
-      updatedAt: nowIso(),
-    };
-    delete record.error;
-    delete record.errorSource;
-    delete record.queuedMessages;
-    if (record.pipeline) {
-      record.pipeline = { ...record.pipeline, status: "completed" };
-    }
-    writeSession(this.config.dataDir, record);
+    const stopped = transitioned ?? markStopped();
     this.stateCache.delete(sessionId);
-    await this.refreshDashboardCacheEntry(record);
-    return this.lifecycleStamp(record);
+    await this.refreshDashboardCacheEntry(stopped);
+    return this.lifecycleStamp(stopped);
   }
 
   private async rollbackReopenLocked(claim: ReopenClaim, error: unknown): Promise<SessionView> {

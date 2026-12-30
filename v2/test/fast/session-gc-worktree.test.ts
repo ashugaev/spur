@@ -1,4 +1,4 @@
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, symlinkSync, writeFileSync } from "node:fs";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
@@ -167,6 +167,36 @@ describe("session gc against a real git worktree", () => {
       id: "api-2",
       status: "spawning",
       tmuxSession: "api-2",
+    });
+    await rm(lockPath);
+    await rejection;
+
+    expect(existsSync(fixture.worktreePath)).toBe(true);
+  });
+
+  it("rechecks for a peer recorded under a symlink of the checkout after waiting for the lock", async () => {
+    const fixture = await createFixture();
+    const group = planFor(fixture.config).groups[0];
+    if (!group) throw new Error("fixture has no GC group");
+    const alias = join(fixture.worktreePath, "..", "alias-of-api-1");
+    symlinkSync(fixture.worktreePath, alias);
+    const lockPath = join(fixture.repoPath, ".git", "spur-workspace.lock");
+    writeFileSync(lockPath, `${process.pid}:test`);
+    const ownerProbe = vi.spyOn(process, "kill");
+    const removal = createGcDeps(fixture.config).removeWorktree(group, [fixture.session]);
+    const rejection = expect(removal).rejects.toThrow("Session GC blocked: changed_during_run");
+    try {
+      await vi.waitFor(() => expect(ownerProbe).toHaveBeenCalledWith(process.pid, 0));
+    } finally {
+      ownerProbe.mockRestore();
+    }
+    writeSession(fixture.config.dataDir, {
+      ...fixture.session,
+      id: "api-2",
+      workspaceId: "api-2",
+      status: "running",
+      tmuxSession: "api-2",
+      worktreePath: alias,
     });
     await rm(lockPath);
     await rejection;

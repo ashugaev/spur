@@ -319,6 +319,55 @@ describe("explicit task spawn owns one worktree", () => {
     service.dispose();
   });
 
+  it("makes reopen wait for a removal in flight, then see the checkout gone", async () => {
+    const { sessions, service, spawn } = await setup();
+    await spawn();
+    const homePath = sessions.get("api-1")?.worktreePath ?? "";
+    tmuxSessionExistsMock.mockResolvedValue(false);
+    await service.complete("api-1");
+    expect(sessions.get("api-1")?.status).toBe("completed");
+    expect(existsSync(homePath)).toBe(true);
+
+    let tail: Promise<unknown> = Promise.resolve();
+    const gitLock = <T>(run: () => Promise<T>): Promise<T> => {
+      const next = tail.then(run);
+      tail = next.catch(() => undefined);
+      return next;
+    };
+    withWorkspaceGitLockMock.mockImplementation((_repo: string, run: () => Promise<unknown>) =>
+      gitLock(run),
+    );
+    let removalStarted = (): void => {};
+    const started = new Promise<void>((resolve) => (removalStarted = resolve));
+    let finishRemoval = (): void => {};
+    const gate = new Promise<void>((resolve) => (finishRemoval = resolve));
+    const removal = gitLock(async () => {
+      removalStarted();
+      await gate;
+      rmSync(homePath, { recursive: true });
+    });
+    await started;
+
+    let settled = false;
+    const reopening = service
+      .reopen("api-1")
+      .catch((error: unknown) => error)
+      .finally(() => {
+        settled = true;
+      });
+    for (let i = 0; i < 200; i++) await Promise.resolve();
+    expect(settled).toBe(false);
+    expect(sessions.get("api-1")?.status).toBe("completed");
+
+    finishRemoval();
+    await removal;
+    expect(await reopening).toMatchObject({
+      message: expect.stringContaining("cannot be reopened"),
+    });
+    expect(sessions.get("api-1")?.status).toBe("completed");
+    service.dispose();
+  });
+
   it("refuses a join that waited behind a branch rename of the shared checkout", async () => {
     const { sessions, service, spawn } = await setup();
     await spawn();
