@@ -53,6 +53,9 @@ export interface RunCheckoutSyncTickDeps {
   statePath: string;
   realpath: (path: string) => string;
   listLiveWorktreePaths: () => string[];
+  // Serializes a checkout mutation with in-place spawn admission for this root.
+  // Lock order everywhere: this fence, then the workspace git lock.
+  withMutationFence: <T>(root: string, run: () => Promise<T>) => Promise<T>;
   git: CheckoutSyncGit;
   notify: (projectId: string, text: string) => Promise<void>;
   log: (event: string, entry: Omit<SpurLogEntry, "timestamp" | "event">) => void;
@@ -366,11 +369,10 @@ class CheckoutSync {
   }
 
   private async align(state: CheckoutState): Promise<void> {
-    const result = await this.deps.git.align(
-      this.project.path,
-      this.project.defaultBranch,
-      state,
-      () => this.isLive(),
+    const result = await this.deps.withMutationFence(this.key, () =>
+      this.deps.git.align(this.project.path, this.project.defaultBranch, state, () =>
+        this.isLive(),
+      ),
     );
     if (result.kind === "skip") return this.mutationSkipped(result.reason);
     if (result.kind === "failed") {
@@ -506,7 +508,9 @@ class CheckoutSync {
 
   private async reset(state: CheckoutState, tree: string, rkey: string): Promise<void> {
     const { path, defaultBranch, id } = this.project;
-    const result = await this.deps.git.reset(path, defaultBranch, state, tree, () => this.isLive());
+    const result = await this.deps.withMutationFence(this.key, () =>
+      this.deps.git.reset(path, defaultBranch, state, tree, () => this.isLive()),
+    );
     if (result.kind === "skip") return this.mutationSkipped(result.reason);
     const record = this.entry.pushed.find((pushed) => pushed.key === rkey);
     if (result.kind === "failed") {

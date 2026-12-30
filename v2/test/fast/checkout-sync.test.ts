@@ -122,6 +122,14 @@ async function harness(statePath?: string): Promise<Harness> {
     statePath: path,
     realpath: (value) => (value.startsWith("/alias") ? "/repo" : value),
     listLiveWorktreePaths: () => h.live,
+    withMutationFence: async (_root, run) => {
+      h.calls.push("fence+");
+      try {
+        return await run();
+      } finally {
+        h.calls.push("fence-");
+      }
+    },
     git: h.git,
     notify: async (_projectId, text) => {
       h.notices.push(text);
@@ -180,6 +188,22 @@ describe("checkout sync tick", () => {
     expect(h.notices).toEqual([]);
     expect(h.events).toEqual(["project.checkout_sync.skipped"]);
     expect(h.readState().checkouts["/repo"]?.changedAborts).toBe(0);
+  });
+
+  it("runs align and reset inside the mutation fence", async () => {
+    const reset = await harness();
+    await reset.tick();
+    const mutating = reset.calls.filter((call) => ["fence+", "reset", "fence-"].includes(call));
+    expect(mutating).toEqual(["fence+", "reset", "fence-"]);
+
+    const align = await harness();
+    align.probe = { kind: "align", state: STATE };
+    await align.tick();
+    expect(align.calls.filter((call) => ["fence+", "align", "fence-"].includes(call))).toEqual([
+      "fence+",
+      "align",
+      "fence-",
+    ]);
   });
 
   it("syncs a shared path once", async () => {
@@ -310,7 +334,7 @@ describe("checkout sync tick", () => {
     held.tree = "t2";
     held.calls.length = 0;
     await advance(held, 24 * HOUR);
-    expect(held.calls.filter((call) => call !== "probe")).toEqual([
+    expect(held.calls.filter((call) => !["probe", "fence+", "fence-"].includes(call))).toEqual([
       "commit",
       "scan",
       "ref",

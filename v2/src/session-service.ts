@@ -6201,6 +6201,8 @@ export class SessionService {
         projects,
         statePath: checkoutSyncStatePath(this.config.dataDir),
         realpath: (path) => realpathSync(path),
+        withMutationFence: (root, run) =>
+          this.withSessionLifecycleLocks([checkoutLifecycleId(root)], run),
         listLiveWorktreePaths: () =>
           listSessions(this.config.dataDir).flatMap((session) => {
             if (isTerminalSessionStatus(session.status) || !session.worktreePath) return [];
@@ -22048,11 +22050,17 @@ export class SessionService {
     };
   }
 
+  private checkoutSyncEnabledFor(root: string): boolean {
+    return Object.values(this.config.projects).some(
+      (project) => project.checkoutSync?.enabled === true && tryRealpath(project.path) === root,
+    );
+  }
+
   private async assertReservedInPlaceCheckout(
     record: SessionRecord,
     project: ProjectConfig,
   ): Promise<void> {
-    const verify = async (): Promise<boolean> => {
+    const verify = async (): Promise<string | null> => {
       const checkout = await readInPlaceCheckout(project.path);
       if (checkout.cwd !== record.worktreePath)
         throw new Error("Accepted in-place spawn project directory changed or was not canonical");
@@ -22062,12 +22070,15 @@ export class SessionService {
         (branch !== null && branch !== record.branch)
       )
         throw new Error("Accepted in-place spawn branch changed");
-      return checkout.root !== null;
+      return checkout.root;
     };
-    // A non-git path has no workspace lock (it resolves the git common dir).
-    // A git checkout is re-read under the lock so an in-flight checkout sync
-    // reset finishes first and its branch change is what the check sees.
-    if (!(await verify())) return;
+    // A non-git path has no workspace lock (it resolves the git common dir),
+    // and a checkout without sync enabled must not get a lock file written to
+    // its git metadata. Only a synced checkout is re-read under the lock, so an
+    // in-flight checkout sync reset finishes first and its branch change is
+    // what the check sees.
+    const root = await verify();
+    if (root === null || !this.checkoutSyncEnabledFor(root)) return;
     await withWorkspaceGitLock(project.path, async () => {
       await verify();
     });

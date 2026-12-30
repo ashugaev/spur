@@ -7011,6 +7011,55 @@ describe("SessionService", () => {
       }
     });
 
+    it("admission persistence and checkout mutation are mutually exclusive", async () => {
+      const service = await serviceWithCheckoutSync();
+      try {
+        await service.runCheckoutSyncTick();
+        const deps = vi.mocked(runCheckoutSyncTick).mock.calls[0]?.[0];
+        const order: string[] = [];
+        let release: () => void = () => {};
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const mutation = deps?.withMutationFence("/tmp/spur-root", async () => {
+          order.push("mutate+");
+          await gate;
+          order.push("mutate-");
+        });
+        const persist = (
+          service as unknown as {
+            persistSpawnPlaceholder(...args: unknown[]): Promise<void>;
+          }
+        )
+          .persistSpawnPlaceholder(
+            runningSession({ worktree: false }),
+            false,
+            null,
+            false,
+            () => {},
+            undefined,
+            undefined,
+            undefined,
+            {
+              checkout: { cwd: "/tmp/spur-root", root: "/tmp/spur-root", branch: "main" },
+              resolve: async () => {
+                order.push("admit");
+                throw new Error("stop after the in-lock refresh");
+              },
+            },
+          )
+          .catch(() => {});
+        for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
+        expect(order).toEqual(["mutate+"]);
+        release();
+        await mutation;
+        await persist;
+        expect(order).toEqual(["mutate+", "mutate-", "admit"]);
+      } finally {
+        service.dispose();
+      }
+    });
+
     it("skips disabled projects and keeps one tick in flight", async () => {
       const disabled = await serviceWithCheckoutSync(false);
       try {
@@ -7045,8 +7094,42 @@ describe("SessionService", () => {
   });
 
   describe("in-place spawn admission", () => {
+    async function serviceWithSync(enabled: boolean) {
+      const config = baseConfig();
+      config.projects.api.path = "/tmp/spur-inplace";
+      Object.assign(config.projects.api, { checkoutSync: { enabled, intervalMinutes: 30 } });
+      loadConfigMock.mockReturnValue(config);
+      return createDisposedSessionService();
+    }
+
+    it("takes no git lock for in-place admission when checkout sync is off", async () => {
+      const service = await serviceWithSync(false);
+      try {
+        await (
+          service as unknown as {
+            assertReservedInPlaceCheckout(
+              record: SessionRecord,
+              project: { path: string },
+            ): Promise<void>;
+          }
+        ).assertReservedInPlaceCheckout(
+          runningSession({
+            worktree: false,
+            worktreePath: "/tmp/spur-inplace",
+            branchSource: "shared_workspace",
+            branch: "main",
+          }),
+          { path: "/tmp/spur-inplace" },
+        );
+        expect(readInPlaceCheckoutMock).toHaveBeenCalledTimes(1);
+        expect(withWorkspaceGitLockMock).not.toHaveBeenCalled();
+      } finally {
+        service.dispose();
+      }
+    });
+
     it("in-place admission waits on a held withWorkspaceGitLock", async () => {
-      const service = await createDisposedSessionService();
+      const service = await serviceWithSync(true);
       try {
         let release: () => void = () => {};
         const held = new Promise<void>((resolve) => {
