@@ -7,13 +7,14 @@ import { parentPort } from "node:worker_threads";
 
 const { WebAssembly } = globalThis;
 
-const CODEC_SHA256 = "f9facd979d0c02ff2f4607e1e5c5b05bbc9b38e0aaccd0e30a16bd974ca56ccd";
+const CODEC_SHA256 = "fb00b029052557b32c7bc2bf3d823750fca907d109962c735672b5b330146ceb";
 const CODEC_BYTES = 512 * 1024;
-const MEMORY_BYTES = 128 * 1024 * 1024;
+const MEMORY_BYTES = 192 * 1024 * 1024;
 const SOURCE_PIXELS = 4096 ** 2;
 const PREPARED_PIXELS = 3200 ** 2;
 const SOURCE_BYTES = 5 * 1024 * 1024;
 const PREPARED_BYTES = 32 * 1024 * 1024;
+const PREPARED_WEBP_BYTES = 40 * 1024 * 1024;
 
 async function loadCodec() {
   const file = await open(
@@ -46,6 +47,7 @@ async function loadCodec() {
     alloc: "function",
     free: "function",
     decode: "function",
+    decode_webp: "function",
     encode_matches: "function",
     __data_end: "global",
     __heap_base: "global",
@@ -60,7 +62,14 @@ async function loadCodec() {
 }
 
 const codec = await loadCodec();
-const { memory, alloc, free, decode, encode_matches: encodeMatches } = codec;
+const {
+  memory,
+  alloc,
+  free,
+  decode,
+  decode_webp: decodeWebp,
+  encode_matches: encodeMatches,
+} = codec;
 
 function range(pointer, length) {
   const buffer = memory.buffer;
@@ -88,11 +97,20 @@ function bytes(value, limit) {
   );
 }
 
-let next = "decode";
+let next;
 parentPort.on("message", (message) => {
-  if (next === null || !message || typeof message !== "object" || message.kind !== next)
-    throw new Error("Invalid JPEG codec message");
+  if (
+    next === null ||
+    !message ||
+    typeof message !== "object" ||
+    (next === undefined
+      ? message.kind !== "decode" && message.kind !== "webpSource"
+      : message.kind !== next)
+  )
+    throw new Error("Invalid image codec message");
   const { kind, width, height, bytes: encoded, rgb } = message;
+  const source = kind === "decode" || kind === "webpSource";
+  const webp = kind === "webpSource" || kind === "webpPrepared";
   if (
     !Number.isInteger(width) ||
     !Number.isInteger(height) ||
@@ -100,39 +118,44 @@ parentPort.on("message", (message) => {
     height < 1 ||
     width > 6000 ||
     height > 6000 ||
-    width * height > (kind === "decode" ? SOURCE_PIXELS : PREPARED_PIXELS) ||
-    !bytes(encoded, kind === "decode" ? SOURCE_BYTES : PREPARED_BYTES)
+    width * height > (source ? SOURCE_PIXELS : PREPARED_PIXELS) ||
+    !bytes(encoded, source ? SOURCE_BYTES : webp ? PREPARED_WEBP_BYTES : PREPARED_BYTES)
   )
-    throw new Error("Invalid JPEG codec dimensions or bytes");
-  const rgbSize = width * height * 3;
-  if (kind === "decode" ? rgb !== undefined : !bytes(rgb, rgbSize) || rgb.byteLength !== rgbSize)
-    throw new Error("Invalid JPEG codec raster");
+    throw new Error("Invalid image codec dimensions or bytes");
+  const pixelBytes = width * height * (webp ? 4 : 3);
+  if (
+    kind === "encode" ? !bytes(rgb, pixelBytes) || rgb.byteLength !== pixelBytes : rgb !== undefined
+  )
+    throw new Error("Invalid image codec raster");
   let input = 0;
   let pixels = 0;
   try {
     input = alloc(encoded.byteLength);
     range(input, encoded.byteLength).set(encoded);
-    pixels = alloc(rgbSize);
-    range(pixels, rgbSize);
-    if (kind === "decode") {
-      next = "encode";
-      if (decode(input, encoded.byteLength, pixels, rgbSize, width, height) !== 1) {
+    pixels = alloc(pixelBytes);
+    range(pixels, pixelBytes);
+    if (kind !== "encode") {
+      next = source ? (webp ? "webpPrepared" : "encode") : null;
+      const decoded = webp
+        ? decodeWebp(input, encoded.byteLength, pixels, pixelBytes, width, height, Number(!source))
+        : decode(input, encoded.byteLength, pixels, pixelBytes, width, height);
+      if (decoded !== 1) {
         parentPort.postMessage(null);
         return;
       }
-      const output = range(pixels, rgbSize).slice();
+      const output = range(pixels, pixelBytes).slice();
       parentPort.postMessage(output, [output.buffer]);
     } else {
       next = null;
-      range(pixels, rgbSize).set(rgb);
+      range(pixels, pixelBytes).set(rgb);
       parentPort.postMessage(
-        encodeMatches(pixels, rgbSize, input, encoded.byteLength, width, height) === 1,
+        encodeMatches(pixels, pixelBytes, input, encoded.byteLength, width, height) === 1,
       );
     }
   } finally {
     if (pixels) {
-      range(pixels, rgbSize);
-      free(pixels, rgbSize);
+      range(pixels, pixelBytes);
+      free(pixels, pixelBytes);
     }
     if (input) {
       range(input, encoded.byteLength);

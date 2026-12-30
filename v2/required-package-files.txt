@@ -32,12 +32,16 @@ licenses/codex-startup-jpeg/bytemuck/LICENSE-ZLIB
 licenses/codex-startup-jpeg/byteorder-lite/LICENSE-MIT
 licenses/codex-startup-jpeg/image/LICENSE-APACHE
 licenses/codex-startup-jpeg/image/LICENSE-MIT
+licenses/codex-startup-jpeg/image-webp/LICENSE-APACHE
+licenses/codex-startup-jpeg/image-webp/LICENSE-MIT
 licenses/codex-startup-jpeg/moxcms/LICENSE-APACHE.md
 licenses/codex-startup-jpeg/moxcms/LICENSE.md
 licenses/codex-startup-jpeg/num-traits/LICENSE-APACHE
 licenses/codex-startup-jpeg/num-traits/LICENSE-MIT
 licenses/codex-startup-jpeg/pxfm/LICENSE-APACHE.md
 licenses/codex-startup-jpeg/pxfm/LICENSE.md
+licenses/codex-startup-jpeg/quick-error/LICENSE-APACHE
+licenses/codex-startup-jpeg/quick-error/LICENSE-MIT
 licenses/codex-startup-jpeg/rust/COPYRIGHT-library.html
 licenses/codex-startup-jpeg/rust/LICENSE-APACHE
 licenses/codex-startup-jpeg/rust/LICENSE-MIT

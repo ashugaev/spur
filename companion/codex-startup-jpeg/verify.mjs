@@ -21,6 +21,7 @@ const expectedAbi = {
   alloc: "function",
   free: "function",
   decode: "function",
+  decode_webp: "function",
   encode_matches: "function",
   __data_end: "global",
   __heap_base: "global",
@@ -52,7 +53,7 @@ while (offset < moduleBytes.length) {
     if (u32() !== 1 || u32() !== 1) throw new Error("JPEG codec memory flags");
     const minimum = u32();
     maximum = u32();
-    if (minimum > maximum || maximum > 2048) throw new Error("JPEG codec memory bound");
+    if (minimum > maximum || maximum !== 3072) throw new Error("Image codec memory bound");
     break;
   }
   offset += length;

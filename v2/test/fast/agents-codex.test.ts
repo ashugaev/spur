@@ -2780,6 +2780,51 @@ describe("scanCodexRolloutForMessage", () => {
           false,
           mixed,
         );
+        const webp = (name: string) =>
+          realPromises.readFile(
+            new URL(`../fixtures/codex-startup-webp/${name}.webp`, import.meta.url),
+          );
+        const [extended, extendedPrepared, lossless, losslessPrepared] = await Promise.all([
+          webp("extended-source"),
+          webp("extended-prepared"),
+          webp("lossless-source"),
+          webp("lossless-prepared"),
+        ]);
+        const webpInput = (bytes: Buffer, detail = "original", mime = "webp") =>
+          user([...imageParts(url(bytes, mime), image.path, 1, detail), text(receipt.message)], 5);
+        for (const [label, source, prepared] of [
+          ["extended alpha", extended, extendedPrepared],
+          ["lossless alpha", lossless, losslessPrepared],
+        ] as const) {
+          await check(
+            `native ${label} WebP`,
+            [meta, start, webpInput(prepared), complete],
+            true,
+            original(source),
+          );
+        }
+        const badAlphaControl = Buffer.from(extended);
+        badAlphaControl[38] = 2;
+        for (const [label, source, prepared, detail, mime] of [
+          ["unsupported alpha control", badAlphaControl, extendedPrepared, "original", "webp"],
+          ["mismatched pixels", extended, losslessPrepared, "original", "webp"],
+          [
+            "trailing bytes",
+            extended,
+            Buffer.concat([extendedPrepared, Buffer.from([0])]),
+            "original",
+            "webp",
+          ],
+          ["wrong detail", extended, extendedPrepared, "high", "webp"],
+          ["wrong MIME", extended, extendedPrepared, "original", "png"],
+        ] as const) {
+          await check(
+            `WebP ${label}`,
+            [meta, start, webpInput(prepared, detail, mime), complete],
+            false,
+            original(source),
+          );
+        }
       } finally {
         shrink.mockRestore();
       }

@@ -137,6 +137,17 @@ export async function matchesCodexOriginalResize(
   const input = await decode(source, CODEX_ORIGINAL_PIXELS);
   if (signal?.aborted || performance.now() >= deadline) return false;
   const output = await decode(prepared, CODEX_PREPARED_PIXELS);
+  return matchesCodexRgba(input, output, original, target, deadline, signal);
+}
+
+export function matchesCodexRgba(
+  input: Uint8Array,
+  output: Uint8Array,
+  original: CodexImageSize,
+  target: CodexImageSize,
+  deadline: number,
+  signal?: AbortSignal,
+): Promise<boolean> {
   return projectCodexResize(input, output, original, target, 4, deadline, signal);
 }
 

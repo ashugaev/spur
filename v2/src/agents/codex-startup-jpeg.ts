@@ -2,6 +2,7 @@ import { performance } from "node:perf_hooks";
 import { Worker } from "node:worker_threads";
 import {
   CODEX_IMAGE_EDGE_LIMIT,
+  matchesCodexRgba,
   resizeCodexRgb,
   type CodexImageSize,
 } from "./codex-startup-resize.js";
@@ -140,7 +141,19 @@ export function codexStartupJpegSize(buffer: Buffer, maxPixels: number): CodexIm
 
 let workerActive = false;
 
-export async function matchesCodexStartupJpeg(
+export function matchesCodexStartupJpeg(
+  source: Buffer,
+  prepared: Buffer,
+  original: CodexImageSize,
+  target: CodexImageSize,
+  deadline: number,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  return matchesCodexStartupCodec("jpeg", source, prepared, original, target, deadline, signal);
+}
+
+export async function matchesCodexStartupCodec(
+  codec: "jpeg" | "webp",
   source: Buffer,
   prepared: Buffer,
   original: CodexImageSize,
@@ -163,7 +176,7 @@ export async function matchesCodexStartupJpeg(
     if (worker) close ??= worker.terminate();
   };
   async function request(
-    kind: "decode" | "encode",
+    kind: "decode" | "encode" | "webpSource" | "webpPrepared",
     size: CodexImageSize,
     encoded: Buffer,
     rgb?: Uint8Array<ArrayBuffer>,
@@ -194,16 +207,26 @@ export async function matchesCodexStartupJpeg(
     worker.once("exit", stop);
     signal?.addEventListener("abort", stop, { once: true });
     timer = setTimeout(stop, Math.max(1, deadline - performance.now()));
-    let decoded = await request("decode", original, source);
+    const channels = codec === "webp" ? 4 : 3;
+    let decoded = await request(codec === "webp" ? "webpSource" : "decode", original, source);
     if (
       !(decoded instanceof Uint8Array) ||
-      decoded.byteLength !== original.width * original.height * 3
+      decoded.byteLength !== original.width * original.height * channels
     )
       return false;
-    const resized = await resizeCodexRgb(decoded, original, target, deadline, signal);
-    decoded = null;
-    if (!resized || status.closed || expired()) return false;
-    matched = (await request("encode", target, prepared, resized)) === true && !status.closed;
+    if (codec === "webp") {
+      const output = await request("webpPrepared", target, prepared);
+      matched =
+        output instanceof Uint8Array &&
+        !status.closed &&
+        (await matchesCodexRgba(decoded, output, original, target, deadline, signal)) &&
+        !status.closed;
+    } else {
+      const resized = await resizeCodexRgb(decoded, original, target, deadline, signal);
+      decoded = null;
+      if (!resized || status.closed || expired()) return false;
+      matched = (await request("encode", target, prepared, resized)) === true && !status.closed;
+    }
   } catch {
     return false;
   } finally {

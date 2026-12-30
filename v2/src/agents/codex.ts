@@ -37,7 +37,8 @@ import {
   matchesCodexOriginalResize,
   type CodexImageSize,
 } from "./codex-startup-resize.js";
-import { codexStartupJpegSize, matchesCodexStartupJpeg } from "./codex-startup-jpeg.js";
+import { codexStartupJpegSize, matchesCodexStartupCodec } from "./codex-startup-jpeg.js";
+import { CODEX_PREPARED_WEBP_BYTES, codexStartupWebpSize } from "./codex-startup-webp.js";
 import { MAX_RETAINED_CONVERSATION_ENTRIES } from "../claude-jsonl-state.js";
 import { createConcurrencyGate } from "../concurrency-gate.js";
 import { SCAN_CHUNK_BYTES, scanJsonlLines } from "../jsonl-scan.js";
@@ -1481,7 +1482,7 @@ type CodexStartupImageEvidence = { url: string; detail: unknown };
 type CodexStartupImageProjection =
   | { kind: "gif"; source: Buffer; encoded: string; target: CodexImageSize }
   | {
-      kind: "png" | "jpeg";
+      kind: "png" | "jpeg" | "webp";
       source: Buffer;
       encoded: string;
       original: CodexImageSize;
@@ -1515,7 +1516,7 @@ async function matchesCodexStartupImages(
     if (
       !encodedLength ||
       encodedLength % 4 ||
-      length > CODEX_PREPARED_IMAGE_BYTES ||
+      length > (mime === "image/webp" ? CODEX_PREPARED_WEBP_BYTES : CODEX_PREPARED_IMAGE_BYTES) ||
       aggregate > CODEX_STARTUP_IMAGES_BYTES
     )
       return false;
@@ -1534,7 +1535,8 @@ async function matchesCodexStartupImages(
     if (
       isGif
         ? mime !== "image/png" || length > MAX_ATTACHMENT_BYTES
-        : (mime !== "image/png" && mime !== "image/jpeg") || entry.detail !== "original"
+        : (mime !== "image/png" && mime !== "image/jpeg" && mime !== "image/webp") ||
+          entry.detail !== "original"
     )
       return false;
     const preparedBytes = Buffer.from(encoded, "base64");
@@ -1543,7 +1545,9 @@ async function matchesCodexStartupImages(
     const prepared =
       mime === "image/jpeg"
         ? codexStartupJpegSize(preparedBytes, CODEX_PREPARED_PIXELS)
-        : codexStartupPngSize(preparedBytes);
+        : mime === "image/webp"
+          ? codexStartupWebpSize(preparedBytes, CODEX_PREPARED_PIXELS, true)
+          : codexStartupPngSize(preparedBytes);
     if (!prepared) return false;
     if (isGif) {
       if (Math.max(prepared.width, prepared.height) > CODEX_STARTUP_IMAGE_EDGE) return false;
@@ -1553,7 +1557,9 @@ async function matchesCodexStartupImages(
     const original =
       mime === "image/jpeg"
         ? codexStartupJpegSize(image.bytes, CODEX_ORIGINAL_PIXELS)
-        : codexStartupPngSize(image.bytes, true);
+        : mime === "image/webp"
+          ? codexStartupWebpSize(image.bytes, CODEX_ORIGINAL_PIXELS, false)
+          : codexStartupPngSize(image.bytes, true);
     const target = original && codexOriginalResize(original);
     if (
       !original ||
@@ -1565,7 +1571,7 @@ async function matchesCodexStartupImages(
     resizePixels += original.width * original.height + target.width * target.height;
     if (resizePixels > CODEX_STARTUP_RESIZE_PIXELS) return false;
     projections.push({
-      kind: mime === "image/jpeg" ? "jpeg" : "png",
+      kind: mime === "image/jpeg" ? "jpeg" : mime === "image/webp" ? "webp" : "png",
       source: image.bytes,
       encoded,
       original,
@@ -1581,10 +1587,26 @@ async function matchesCodexStartupImages(
       continue;
     }
     resizeStarted();
-    const compare =
-      projection.kind === "jpeg" ? matchesCodexStartupJpeg : matchesCodexOriginalResize;
-    if (!(await compare(source, prepared, projection.original, target, deadline, signal)))
-      return false;
+    const matched =
+      projection.kind === "png"
+        ? await matchesCodexOriginalResize(
+            source,
+            prepared,
+            projection.original,
+            target,
+            deadline,
+            signal,
+          )
+        : await matchesCodexStartupCodec(
+            projection.kind,
+            source,
+            prepared,
+            projection.original,
+            target,
+            deadline,
+            signal,
+          );
+    if (!matched) return false;
   }
   return !expired();
 }
