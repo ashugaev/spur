@@ -105,6 +105,19 @@ export interface TaskHolds {
   holdOf: (worktreePath: string) => TaskHold | undefined;
 }
 
+/** A task hold seen under the workspace Git lock, after the reclaim recheck passed. */
+export class GcTaskHoldBlock extends Error {
+  readonly reason: "task_worktree" | "task_hold_check_failed";
+  readonly hold: TaskHold | undefined;
+
+  constructor(reason: GcTaskHoldBlock["reason"], hold?: TaskHold) {
+    super(`Session GC blocked: ${reason}`);
+    this.name = "GcTaskHoldBlock";
+    this.reason = reason;
+    this.hold = hold;
+  }
+}
+
 export interface GcGroupPlan {
   key: string;
   project: string;
@@ -849,10 +862,20 @@ export async function executeSessionGc(
               blockReasons = ["task_worktree"];
               heldByTask = hold;
             } else {
-              await deps.removeWorktree(group, freshMembers);
-              await deps.pruneRepo(group, freshMembers);
-              removed = true;
-              worktreesRemoved += 1;
+              try {
+                await deps.removeWorktree(group, freshMembers);
+              } catch (removeError) {
+                if (!(removeError instanceof GcTaskHoldBlock)) throw removeError;
+                action = "blocked";
+                blockReasons = [removeError.reason];
+                if (removeError.hold) heldByTask = removeError.hold;
+                archiveSessionIds = [];
+              }
+              if (action === "reclaim") {
+                await deps.pruneRepo(group, freshMembers);
+                removed = true;
+                worktreesRemoved += 1;
+              }
             }
           }
           if (action !== "blocked" && !options.dryRun) {
@@ -1072,9 +1095,10 @@ export function createGcDeps(
         // The task may have been reopened while this waited for the Git lock; holds are read
         // first so the record checks below stay in one synchronous span with the removal.
         const holds = await readTaskHolds(config.dataDir).catch(() => {
-          throw new Error("Session GC blocked: task_hold_check_failed");
+          throw new GcTaskHoldBlock("task_hold_check_failed");
         });
-        if (holds.holdOf(group.worktreePath)) throw new Error("Session GC blocked: task_worktree");
+        const hold = holds.holdOf(group.worktreePath);
+        if (hold) throw new GcTaskHoldBlock("task_worktree", hold);
         const blockReason =
           currentLivenessBlockReason({ checkGroupLiveness }, group.sessionIds) ??
           currentRecordsBlockReason(readGroupMembers, group.sessionIds, group.members) ??

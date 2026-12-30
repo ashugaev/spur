@@ -5511,6 +5511,8 @@ export class SessionService {
   // overlapping reopen() calls both passing the completed-status check and
   // racing into restore() for the same tmux session and worktree.
   private readonly reopensInFlight = new Map<string, ReopenClaim>();
+  // Canonical checkout paths a terminal teardown is deleting; a task join must not bind to them.
+  private readonly worktreesRemoving = new Set<string>();
   // Session ids with a scheduleHealedSidecarRestart task currently queued or
   // running, mapped to that task. Claimed synchronously (`has`, before any
   // await) so two classify passes that both observe the same
@@ -20415,6 +20417,11 @@ export class SessionService {
     const checkoutRoot = inPlace?.checkout.root ?? null;
     const lockIds = this.lifecycleIdsFor(record);
     if (checkoutRoot !== null) lockIds.push(checkoutLifecycleId(checkoutRoot));
+    else if (taskPlan?.join) {
+      // Serializes the join bind with spur-branch rename of the shared checkout.
+      const root = await readGitWorkspaceRoot(taskPlan.join.workspacePath).catch(() => null);
+      if (root !== null) lockIds.push(checkoutLifecycleId(root));
+    }
     const refreshBranch = async (): Promise<void> => {
       if (!inPlace) return;
       const resolved = await inPlace.resolve();
@@ -20447,6 +20454,7 @@ export class SessionService {
           !home ||
           home.project !== record.project ||
           !workspaceExists(home.worktreePath.trim()) ||
+          this.worktreesRemoving.has(tryRealpath(home.worktreePath.trim())) ||
           tryRealpath(home.worktreePath) !== tryRealpath(record.worktreePath) ||
           home.branch !== record.branch
         )
@@ -20818,28 +20826,35 @@ export class SessionService {
   }
 
   /**
-   * Removes a terminal session's worktree unless another session joined it after the decision to
-   * remove (the guard runs under the Git lock and before the direct-removal fallback). False when
-   * kept because of a joiner.
+   * Removes a terminal session's worktree unless the task holds it again or another session
+   * joined it after the decision to remove. The guard runs under the Git lock and before the
+   * direct-removal fallback; the task hold is read first (async, fails closed) so the member
+   * checks and the removing mark share one synchronous span. A join binding meanwhile refuses
+   * while the path is marked. False when kept.
    */
   private async removeUnjoinedWorktree(
     record: Pick<SessionRecord, "id" | "project" | "workspaceId" | "deskId" | "worktreePath">,
     repoPath: string,
   ): Promise<boolean> {
-    const joined = new Error("worktree joined by another session");
+    const kept = new Error("worktree is held or joined");
+    const path = tryRealpath(record.worktreePath);
     try {
-      await removeWorktree(repoPath, record.worktreePath, () => {
+      await removeWorktree(repoPath, record.worktreePath, async () => {
+        if (await this.taskBinder.holdsWorktree(record.worktreePath)) throw kept;
         if (
           this.hasActiveWorkspaceMembers(record) ||
           this.hasActiveWorktreePathPeers(record, { canonical: true })
         ) {
-          throw joined;
+          throw kept;
         }
+        this.worktreesRemoving.add(path);
       });
       return true;
     } catch (error) {
-      if (error === joined) return false;
+      if (error === kept) return false;
       throw error;
+    } finally {
+      this.worktreesRemoving.delete(path);
     }
   }
 

@@ -10,6 +10,7 @@ import {
   mockClaudeJsonlState,
   probeWorkspaceMock,
   readArchivedSessionMock,
+  readGitWorkspaceRootMock,
   removeWorktreeMock,
   reserveNextSessionIdMock,
   resetSessionServiceHarness,
@@ -242,6 +243,88 @@ describe("explicit task spawn owns one worktree", () => {
       service.dispose();
     },
   );
+
+  it.each(["complete", "kill"] as const)(
+    "keeps the worktree when the task reopens while %s waits to remove it",
+    async (action) => {
+      const { service, setTaskStatus, spawn } = await setup();
+      await spawn();
+      setTaskStatus("done");
+      let guardRefused = false;
+      removeWorktreeMock.mockImplementation(async (_repo: string, _path: string, guard) => {
+        setTaskStatus("in_progress");
+        try {
+          await guard?.();
+        } catch (error) {
+          guardRefused = true;
+          throw error;
+        }
+      });
+      tmuxSessionExistsMock.mockResolvedValue(false);
+      if (action === "complete") await service.complete("api-1");
+      else await service.kill("api-1");
+      expect(guardRefused).toBe(true);
+      service.dispose();
+    },
+  );
+
+  it("refuses a join that binds while teardown is removing the checkout", async () => {
+    const { sessions, service, setTaskStatus, spawn } = await setup();
+    await spawn();
+    setTaskStatus("done");
+    let joinError: unknown;
+    removeWorktreeMock.mockImplementation(async (_repo: string, _path: string, guard) => {
+      await guard?.();
+      joinError = await spawn({ restrictWrites: true }).catch((error: unknown) => error);
+    });
+    tmuxSessionExistsMock.mockResolvedValue(false);
+    await service.complete("api-1");
+    expect(joinError).toEqual(conflictError());
+    expect([...sessions.keys()]).toEqual(["api-1"]);
+
+    // The mark is cleared once removal settles.
+    removeWorktreeMock.mockReset().mockResolvedValue(undefined);
+    await expect(spawn({ restrictWrites: true })).resolves.toMatchObject({ project: "api" });
+    service.dispose();
+  });
+
+  it("refuses a join that waited behind a branch rename of the shared checkout", async () => {
+    const { sessions, service, spawn } = await setup();
+    await spawn();
+    const home = sessions.get("api-1") as SessionRecord;
+    readGitWorkspaceRootMock.mockResolvedValue("/repo/checkout");
+    const lockId = "\0checkout:/repo/checkout";
+    const withLocks = Reflect.get(service, "withSessionLifecycleLocks") as (
+      ids: string[],
+      task: () => Promise<void>,
+    ) => Promise<void>;
+    let release = (): void => {};
+    let renameHeld = (): void => {};
+    const held = new Promise<void>((resolve) => {
+      renameHeld = resolve;
+    });
+    const rename = withLocks.call(service, [lockId], async () => {
+      renameHeld();
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+    });
+    await held;
+    let settled = false;
+    const joinResult = spawn({ restrictWrites: true })
+      .catch((error: unknown) => error)
+      .finally(() => {
+        settled = true;
+      });
+    for (let i = 0; i < 200; i++) await Promise.resolve();
+    expect(settled).toBe(false);
+    sessions.set("api-1", { ...home, branch: "feature/renamed" });
+    release();
+    await rename;
+    await expect(joinResult).resolves.toEqual(conflictError());
+    expect([...sessions.keys()]).toEqual(["api-1"]);
+    service.dispose();
+  });
 
   it("removes the worktree on completion once the task is final", async () => {
     const { sessions, service, setTaskStatus, spawn } = await setup();

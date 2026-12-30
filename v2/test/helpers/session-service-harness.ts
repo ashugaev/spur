@@ -360,6 +360,7 @@ const countCommitsSinceMock: Mock = vi.fn();
 const readBranchDestinationMock: Mock = vi.fn();
 const readRemoteUrlsMock: Mock = vi.fn();
 const removeWorktreeMock: Mock = vi.fn();
+const readGitWorkspaceRootMock: Mock = vi.fn();
 const pruneRepoWorktreesMock: Mock = vi.fn();
 const resolveRepoPathFromWorktreeMock: Mock = vi.fn();
 const branchRefsExistMock: Mock = vi.fn();
@@ -1330,6 +1331,7 @@ vi.mock("../../src/workspace.js", () => ({
   readBranchDestination: readBranchDestinationMock,
   readRemoteUrls: readRemoteUrlsMock,
   removeWorktree: removeWorktreeMock,
+  readGitWorkspaceRoot: readGitWorkspaceRootMock,
   resolveRepoPathFromWorktree: resolveRepoPathFromWorktreeMock,
   workspaceExists: workspaceExistsMock,
   probeWorkspace: probeWorkspaceMock,
@@ -2246,6 +2248,7 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
     .mockReset()
     .mockResolvedValue(new Map([["origin", "git@github.com:acme/api.git"]]));
   removeWorktreeMock.mockReset().mockResolvedValue(undefined);
+  readGitWorkspaceRootMock.mockReset().mockRejectedValue(new Error("not a Git checkout"));
   resolveRepoPathFromWorktreeMock.mockReset().mockResolvedValue(undefined);
   workspaceExistsMock.mockReset().mockReturnValue(true);
   probeWorkspaceMock
@@ -2592,6 +2595,7 @@ export {
   countCommitsSinceMock,
   readBranchDestinationMock,
   removeWorktreeMock,
+  readGitWorkspaceRootMock,
   pruneRepoWorktreesMock,
   resolveRepoPathFromWorktreeMock,
   branchRefsExistMock,

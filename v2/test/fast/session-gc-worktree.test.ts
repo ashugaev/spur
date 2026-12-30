@@ -202,6 +202,45 @@ describe("session gc against a real git worktree", () => {
     expect(existsSync(fixture.worktreePath)).toBe(true);
   });
 
+  it("reports a task hold that appears under the workspace lock as blocked, not reclaimed", async () => {
+    const fixture = await createFixture();
+    const plan = planFor(fixture.config);
+    const binder = new SessionTaskBinder(() => fixture.config.dataDir, vi.fn());
+    onTestFinished(() => binder.closeSessionJournalScan());
+    await binder.ready();
+    const taskId = binder.bindPlaceholder({ ...fixture.session, id: "api-task" }, {});
+    const lockPath = join(fixture.repoPath, ".git", "spur-workspace.lock");
+    writeFileSync(lockPath, `${process.pid}:test`);
+    const ownerProbe = vi.spyOn(process, "kill");
+    const execution = executeSessionGc(plan, depsWithoutGh(fixture.config, NO_OPEN_PRS), {
+      dryRun: false,
+      sizes: false,
+    });
+    try {
+      await vi.waitFor(() => expect(ownerProbe).toHaveBeenCalledWith(process.pid, 0));
+    } finally {
+      ownerProbe.mockRestore();
+    }
+    binder.bindPlaceholder(fixture.session, {
+      taskId,
+      worktree: { observed: null, home: fixture.session.id },
+    });
+    await rm(lockPath);
+    const report = await execution;
+
+    expect(report.groups[0]).toMatchObject({
+      action: "blocked",
+      blockReasons: ["task_worktree"],
+      heldByTask: { project: "api", taskId },
+      removed: false,
+      archived: false,
+      archiveSessionIds: [],
+    });
+    expect(report.totals.worktreesRemoved).toBe(0);
+    expect(existsSync(fixture.worktreePath)).toBe(true);
+    expect(listSessions(fixture.config.dataDir)).toHaveLength(1);
+  });
+
   it("removes the worktree through git, prunes the repo, archives the record, and reports freed bytes", async () => {
     const fixture = await createFixture();
     const plan = planFor(fixture.config);
