@@ -40,6 +40,39 @@ describe("SDK send outcome", () => {
     },
   );
 
+  it.each([
+    { error: "declined", explicitUnknown: false, retry: true },
+    { error: "network error", explicitUnknown: false, retry: false },
+    { error: "declined", explicitUnknown: true, retry: false },
+  ])(
+    "keeps the embedded draft and allows retry ($retry) for $error, explicit unknown $explicitUnknown",
+    async ({ error, explicitUnknown, retry }) => {
+      const r = await portRig("<spur-chat></spur-chat>");
+      const input = r.doc.querySelector("textarea")!;
+      const send = r.doc.querySelector(".spur-chat-form button") as HTMLButtonElement;
+      const sends = () => r.ofType("agent").filter((entry) => entry.op === "send");
+      input.value = "once";
+      send.click();
+      r.reply("agent", {
+        ok: false,
+        status: 0,
+        body: { error, ...(explicitUnknown ? { sendOutcome: { kind: "unknown" } } : {}) },
+      });
+      await flush();
+      expect(input.value).toBe("once");
+      expect(send.disabled).toBe(!retry);
+      send.click();
+      if (retry) {
+        expect(sends().map((request) => request.message)).toEqual(["once", "once"]);
+        r.reply("agent", { ok: true, status: 200, body: { sessionId: "stable" } });
+        await flush();
+        expect(input.value).toBe("");
+      } else {
+        expect(sends()).toHaveLength(1);
+      }
+    },
+  );
+
   it("chat derives uncertainty from the current draft and retains multiple fences", async () => {
     const r = await pageRig("<spur-chat></spur-chat>");
     r.respond((method, url) =>

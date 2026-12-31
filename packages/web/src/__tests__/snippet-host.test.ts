@@ -631,6 +631,30 @@ describe("gates", () => {
     expect(sent(h)).toBe(0);
   });
 
+  it("declines an embedded send before dispatch and permits confirming the same text", async () => {
+    const h = harness();
+    await flush();
+    const port = await h.connect();
+    const send = (callId: string) =>
+      port.emit({ type: "agent", op: "send", callId, message: "once" });
+
+    send("c1");
+    expect(h.host.getState().confirm).toMatchObject({ kind: "send", message: "once" });
+    h.host.confirmDiscard(true);
+    expect(port.reply("agent", "c1")).toMatchObject({
+      ok: false,
+      status: 0,
+      body: { error: "declined" },
+    });
+    expect(h.daemon.posts("/agent/send")).toHaveLength(0);
+
+    send("c2");
+    h.host.confirmSend(true);
+    await flush();
+    expect(port.reply("agent", "c2")).toMatchObject({ ok: true, status: 200 });
+    expect(h.daemon.posts("/agent/send")).toHaveLength(1);
+  });
+
   it("trusted Send dispatches once; the snippet's promise waits for the final status", async () => {
     const h = harness();
     await flush();

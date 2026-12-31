@@ -926,12 +926,20 @@
             sendOutcome: { kind: "unknown" },
           };
         }
-        const outcome =
-          sendOutcome(response.body) ||
-          (!response.ok && (response.status === 0 || response.status >= 500)
-            ? { kind: "unknown" }
-            : null);
-        if (current.unknown || (outcome && outcome.kind === "unknown")) {
+        const outcome = sendOutcome(response.body);
+        // The embedded host emits this refusal before dispatching the send.
+        const declinedBeforeDispatch =
+          !outcome &&
+          transport.kind === "port" &&
+          !response.ok &&
+          response.status === 0 &&
+          response.body?.error === "declined";
+        if (
+          !declinedBeforeDispatch &&
+          (current.unknown ||
+            outcome?.kind === "unknown" ||
+            (!outcome && !response.ok && (response.status === 0 || response.status >= 500)))
+        ) {
           current.unknown = true;
           return {
             ok: false,
