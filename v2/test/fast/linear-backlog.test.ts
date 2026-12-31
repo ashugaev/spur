@@ -178,8 +178,9 @@ it("takes an issue into the initial status without enrollment, session or attemp
   expect(
     db(
       (reader) =>
-        reader.prepare("SELECT COUNT(*) AS n FROM task_queue_occurrences WHERE phase = 'live'").get()
-          ?.n,
+        reader
+          .prepare("SELECT COUNT(*) AS n FROM task_queue_occurrences WHERE phase = 'live'")
+          .get()?.n,
     ),
   ).toBe(0);
 
@@ -212,7 +213,10 @@ it("links an existing task and leaves the row unchanged", async () => {
   const link = { project: "api", externalId, action: "link", taskId: task.id };
   const first = await service().bind(link);
   expect(first.status).toBe(201);
-  expect(first.body).toMatchObject({ binding: { taskId: task.id, action: "link" }, replayed: false });
+  expect(first.body).toMatchObject({
+    binding: { taskId: task.id, action: "link" },
+    replayed: false,
+  });
   expect(runTaskTransaction(taskStore, dataDir, (tx) => tx.get("api", task.id))).toEqual(before);
   const repeat = await service().bind(link);
   expect(repeat.status).toBe(200);
@@ -244,8 +248,7 @@ it("answers 409 binding_conflict for every non-replay request and keeps the clai
   const task = makeTask();
   const other = makeTask("api", "Other");
   await service().bind({ project: "api", externalId, action: "link", taskId: task.id });
-  const claim = () =>
-    db((reader) => reader.prepare("SELECT * FROM task_issue_claims").all());
+  const claim = () => db((reader) => reader.prepare("SELECT * FROM task_issue_claims").all());
   const stored = claim();
 
   for (const request of [
@@ -270,7 +273,12 @@ it("answers 409 for Link after Take on the same task and Take after Link", async
   const { service } = await setup();
   const first = await service().bind(take);
   const payload = await failure(
-    service().bind({ project: "api", externalId, action: "link", taskId: first.body.binding.taskId }),
+    service().bind({
+      project: "api",
+      externalId,
+      action: "link",
+      taskId: first.body.binding.taskId,
+    }),
   );
   expect(payload.code).toBe("binding_conflict");
   expect(payload).not.toHaveProperty("taskId");
@@ -323,9 +331,9 @@ it("answers 404 linear_not_configured and creates no store when Linear is off", 
   expect((await failure(service().bind({ ...take, project: "plain" }))).code).toBe(
     "linear_not_configured",
   );
-  expect(
-    (await failure(service().list(new URLSearchParams({ project: "plain" })))).code,
-  ).toBe("linear_not_configured");
+  expect((await failure(service().list(new URLSearchParams({ project: "plain" })))).code).toBe(
+    "linear_not_configured",
+  );
   expect((await failure(service().bind({ ...take, project: "nope" }))).code).toBe(
     "project_not_found",
   );

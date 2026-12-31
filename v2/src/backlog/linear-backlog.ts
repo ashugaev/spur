@@ -197,7 +197,8 @@ export class LinearBacklogService {
 
 function matches(receipt: TaskIssueReceipt, request: z.output<typeof bindSchema>): boolean {
   return (
-    receipt.action === request.action && (request.action === "take" || receipt.taskId === request.taskId)
+    receipt.action === request.action &&
+    (request.action === "take" || receipt.taskId === request.taskId)
   );
 }
 

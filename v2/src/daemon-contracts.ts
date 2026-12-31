@@ -1028,7 +1028,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
       status: 201,
       examples: [],
       response:
-        "{binding:{provider:\"linear\",organizationId,issueId,project,taskId,action},task:TaskView,replayed:boolean}. 201 first bind, 200 same replay. 409 binding_conflict; 404 linear_not_configured|issue_not_in_backlog|task_not_found; 503 linear_unavailable {reason}.",
+        '{binding:{provider:"linear",organizationId,issueId,project,taskId,action},task:TaskView,replayed:boolean}. 201 first bind, 200 same replay. 409 binding_conflict; 404 linear_not_configured|issue_not_in_backlog|task_not_found; 503 linear_unavailable {reason}.',
       source: "v2/src/backlog/linear-backlog.ts",
       agentHidden: true,
     },

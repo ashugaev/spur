@@ -119,7 +119,10 @@ it("lists, takes, replays and conflicts through the daemon routes without starti
 
   expect(await call("GET", "/backlog/linear?project=api")).toMatchObject({
     status: 200,
-    body: { items: [{ externalId, key: "DEV-1", title: "Fix it", url: issueUrl }], truncated: false },
+    body: {
+      items: [{ externalId, key: "DEV-1", title: "Fix it", url: issueUrl }],
+      truncated: false,
+    },
   });
   const taken = await call("POST", "/backlog/linear/bindings", {
     project: "api",

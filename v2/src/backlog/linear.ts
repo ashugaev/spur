@@ -166,7 +166,9 @@ export function parseLinearExternalId(
   if (!value.startsWith(EXTERNAL_ID_PREFIX)) return null;
   let parsed: unknown;
   try {
-    parsed = JSON.parse(Buffer.from(value.slice(EXTERNAL_ID_PREFIX.length), "base64url").toString());
+    parsed = JSON.parse(
+      Buffer.from(value.slice(EXTERNAL_ID_PREFIX.length), "base64url").toString(),
+    );
   } catch {
     return null;
   }
