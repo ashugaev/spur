@@ -24,7 +24,7 @@ INTERFACES
   Session branch rename and repair: docs/commands.md#session-tools-and-environment; docs/daemon-api.md#session-routes.
   New session branch upstreams: docs/commands.md#spawn.
   Manual-wake response fields: `docs/daemon-api.md`.
-  Cold composer readiness and admission, queue removal, failed-submit retry: `docs/daemon-api.md#session-routes`.
+  Cold composer readiness and admission, handoff activation holds, queue removal, failed-submit retry: `docs/daemon-api.md#session-routes`.
   Task outcomes, input blocking, completion, final-answer delivery: `docs/commands.md#todo-snapshot`; acceptance: `docs/daemon-api.md`.
   Ask a human: `"$SPUR_STATUS_COMMAND" needs_input --revision <rev> --question "<text>"`. Name the blocker and exact input in each `--question`. Batch all open questions in one request. Never use native question tools such as Claude AskUserQuestion or Codex request_user_input. Options, images, interface consent and answer routes: `docs/commands.md#todo-snapshot`.
   Closeout archive (`complete` only, never `kill`; one version per complete), `spur closeout show|get|list --link`: `docs/commands.md#todo-snapshot`.
@@ -67,8 +67,8 @@ DOCS
   Cursor send correlation and retained acknowledgement baselines: docs/commands.md, docs/daemon-api.md.
   Send outcomes, input holds, consent-held sends and subscription delivery: docs/commands.md#send-queue, docs/daemon-api.md#session-routes.
   Review feedback, partial thread outcomes, accepted reply resolution, recovery, package checks: docs/commands.md
-  Routes, Shepherd reuse, session transitions/reset times, PR reviewer metadata, bounded conversation pages, pre-flight batches, lifecycle receipts, terminal restart, restore cancellation, idempotent spawn/handoff retries: docs/daemon-api.md
-  Session summary, read retries, history revisions, unworked backlog and guarded Take: docs/daemon-api.md#session-routes.
+  Routes, Shepherd reuse, session transitions/reset times, PR reviewer metadata, bounded conversation pages, pre-flight batches, lifecycle receipts, terminal restart, restore cancellation, handoff exit proof and Restore inspection, wake cancellation, idempotent spawn/handoff retries: docs/daemon-api.md
+  Session summary and recovery restrictions, read retries, history revisions, unworked backlog and guarded Take: docs/daemon-api.md#session-routes.
   Config, admission, trigger-spawn retry, reviewer App/consent, pane-child fallback, OpenCode heartbeat: docs/configuration.md; events: docs/configuration.md#events
   GitHub PR feedback attribution, ownership and custom markers: docs/configuration.md#field-reference
   Jira backlog linked-issue visibility: docs/configuration.md#field-reference

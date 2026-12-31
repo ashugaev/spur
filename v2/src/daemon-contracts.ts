@@ -884,7 +884,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
       ],
       examples: [{ query: { includeCompleted: "true", view: "full" } }],
       response:
-        "SessionListView[] with optional submitInputUnknown:true, or { sessions, nextCursor } for summary; x-spur-lifecycle-instance-id header",
+        "SessionListView[] or { sessions, nextCursor } for summary; x-spur-lifecycle-instance-id header. Full and dashboard rows can include submitInputUnknown:true. Full, dashboard and summary rows include recoveryRestriction for unresolved or abandoned prelaunch handoff successors.",
     },
   ),
   operation(
@@ -1094,7 +1094,10 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "GET",
     "/sessions/{sessionId}",
     "Read complete session state, lifecycle, services and artifacts. Active interface consent can coexist with nativePrompt.",
-    { response: "SessionView with optional submitInputUnknown:true for uncertain current input" },
+    {
+      response:
+        "SessionView with optional submitInputUnknown:true for uncertain current input and recoveryRestriction for an unresolved or abandoned prelaunch handoff successor",
+    },
   ),
   operation(
     "list_session_memory",
@@ -1350,7 +1353,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     {
       body: send,
       response:
-        "SessionView or {sessionId,queued:true} on durable human wake admission before native resume. Success or error can carry request-local sendOutcome: queued with optional reason interrupt_guard (tail) / no_interrupt (head), sent with interrupted:boolean and optional confirmed:boolean, or unknown. Only confirmed:true proves exact native acknowledgement. Inspect unknown delivery before retrying. Older queued messages follow a direct send; submitUnconfirmedAt means receipt is unconfirmed. Queued sends return 409 before cancelling a native dialog or storing attachments while interface consent awaits a decision. A human send (origin cli or ui, no caller header) on a Codex MCP permission dialog cancels the dialog and types directly; 409 code native_prompt_active when it stays up. Retry a 409 for an in-flight queue head without a native acknowledgement baseline after that delivery ends.",
+        "SessionView or {sessionId,queued:true} on durable human wake admission before native resume. Success or error can carry request-local sendOutcome: queued with optional reason interrupt_guard (tail) / no_interrupt (head), sent with interrupted:boolean and optional confirmed:boolean, or unknown. Only confirmed:true proves exact native acknowledgement. Inspect unknown delivery before retrying. Older queued messages follow a direct send; submitUnconfirmedAt means receipt is unconfirmed. Queued sends return 409 before cancelling a native dialog or storing attachments while interface consent awaits a decision. A human send (origin cli or ui, no caller header) on a Codex MCP permission dialog cancels the dialog and types directly; 409 code native_prompt_active when it stays up. An unresolved handoff successor blocks predecessor relaunch, returning 409 for direct send and keeping cold input queued. Retry a 409 for an in-flight queue head without a native acknowledgement baseline after that delivery ends.",
       examples: [
         { body: { message: "Continue", queue: true } },
         {
@@ -1573,7 +1576,12 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "/sessions/{sessionId}/opened",
     "Mark session as opened.",
   ),
-  operation("pause_session", "POST", "/sessions/{sessionId}/pause", "Pause session."),
+  operation(
+    "pause_session",
+    "POST",
+    "/sessions/{sessionId}/pause",
+    "Pause session. An unresolved handoff successor cannot be paused.",
+  ),
   operation(
     "clear_session_rate_limit",
     "POST",
@@ -2170,7 +2178,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "complete_session",
     "POST",
     "/sessions/{sessionId}/complete",
-    "Complete session or desk with explicit PR disposition and owned Telegram topic cleanup.",
+    "Complete session or desk with explicit PR disposition and owned Telegram topic cleanup. An unresolved handoff successor requires confirmed runtime exit.",
     {
       body: requestBodies.complete,
       examples: [
@@ -2183,13 +2191,13 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "self_destruct_session",
     "POST",
     "/sessions/{sessionId}/self-destruct",
-    "Perform session self-destruction.",
+    "Perform session self-destruction. An unresolved handoff successor requires confirmed runtime exit.",
   ),
   operation(
     "kill_session",
     "POST",
     "/sessions/{sessionId}/kill",
-    "Terminate session runtime and attempt owned Telegram topic deletion.",
+    "Terminate session runtime and attempt owned Telegram topic deletion. An unresolved handoff successor requires confirmed runtime exit, including with force.",
     {
       body: requestBodies.kill,
       examples: [{ body: { force: true, prAction: "leave_open" } }],
@@ -2199,18 +2207,21 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "restore_session",
     "POST",
     "/sessions/{sessionId}/restore",
-    "Restore stopped session runtime.",
+    "Restore stopped session runtime. Inspect an interrupted prelaunch successor even on a busy task worktree. An unresolved successor blocks predecessor activation. Recover an abandoned handoff through its predecessor.",
     { body: restore, examples: [{ body: { force: false, overrideTokenBudget: false } }] },
   ),
-  operation("reopen_session", "POST", "/sessions/{sessionId}/reopen", "Reopen completed session.", {
-    body: restore,
-    examples: [{ body: { force: false } }],
-  }),
+  operation(
+    "reopen_session",
+    "POST",
+    "/sessions/{sessionId}/reopen",
+    "Reopen a completed session. Recover an abandoned handoff through its predecessor.",
+    { body: restore, examples: [{ body: { force: false } }] },
+  ),
   operation(
     "handoff_session",
     "POST",
     "/sessions/{sessionId}/handoff",
-    "Hand task to another provider with its own Telegram topic via retained source/default; unresolved predecessor allocation refuses handoff.",
+    "Hand task to another provider with its own Telegram topic via retained source/default. Successful handoff cancels existing predecessor wakes. An unresolved allocation or successor blocks retry. A Codex refusal in a native turn error qualifies as stalled.",
     {
       body: requestBodies.handoff,
       examples: [{ body: { agent: "codex", notes: "Continue task" } }],
@@ -2222,7 +2233,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "respawn_session",
     "POST",
     "/sessions/{sessionId}/respawn",
-    "Create replacement session with provider and attachment options.",
+    "Create replacement session with provider and attachment options. Recover an abandoned handoff through its predecessor.",
     {
       body: requestBodies.respawn,
       examples: [{ body: { prompt: "Continue", agent: "codex", forceKillSource: false } }],

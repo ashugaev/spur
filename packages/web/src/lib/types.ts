@@ -824,6 +824,7 @@ export interface SessionLifecycleSnapshot {
 export interface SpurSessionView {
   lifecycle: SessionLifecycleSnapshot;
   lifecyclePending?: SessionTransition;
+  recoveryRestriction?: SessionNotRestorablePayload;
   id: string;
   project: string;
   agent: AgentName;
@@ -1292,6 +1293,7 @@ export interface DashboardRunningSidecar {
 export interface DashboardSession {
   lifecycle?: SessionLifecycleSnapshot;
   lifecyclePending?: SessionTransition;
+  recoveryRestriction?: SessionNotRestorablePayload;
   id: string;
   projectId: string;
   projectName: string;
@@ -1407,6 +1409,7 @@ export function toDashboardSession(
     id: session.id,
     lifecycle: session.lifecycle,
     lifecyclePending: session.lifecyclePending,
+    ...(session.recoveryRestriction ? { recoveryRestriction: session.recoveryRestriction } : {}),
     projectId: session.project,
     projectName,
     agent: session.agent,
