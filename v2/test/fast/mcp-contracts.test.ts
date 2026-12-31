@@ -133,21 +133,21 @@ vi.mock("../../src/session-service.js", async (importOriginal) => {
 
 // Review metadata before re-pinning declarations/DTOs; implementation-only edits keep pins.
 const reviewedFingerprints = {
-  "server.ts": "fae8013b86a86893a92c49448c4ed010ba92ad441385a2208c62470d1ebac51a",
-  "types.ts": "9d474f57406cc88da332e136349bc170667337353979c4b78f00aaf3d86996fe",
-  "cron-job-editor.ts": "7f768cd848f8e5e21473cdb3ea9e7bb0199e87198a54b6c1b813d8221269609f",
-  "session-service.ts": "043d9c5c5bad8ab477e1b36131ef30de05dd5b17d68d4ac4513e0d9d7438214c",
-  "session-summary.ts": "f2c7c3b8dcd3359e140241ee35b4304f92dc7401c9effea030da771144da972c",
-  "session-transitions.ts": "6f98015df4012c0fc49669159eb6f915d385e83ae9a52c5a42fcb41a7ff51344",
-  "session-slots.ts": "a6c8ce09f716b94ed88bcb8ba53b4b2bc3efb1c328cc2d8e35fdafbb8c2c50f0",
-  "task-status.ts": "2b6deb9355739130098aa4e7e7dc9f79afd7cd828b94bb065115854d58a68348",
-  "session-lifecycle.ts": "4e1733b444e6a72efa6b61c7bbaeae0145b3b97258bbff0ecb8a85fae929e215",
-  "session-memory.ts": "d4e03ffc0467eb52adecce9986af2320996e1b9adfbc185f62f27ae8e9d456c0",
-  "shared-memory.ts": "72040dd322624f29b2a3c8197315be96c932903936e8cd230ca1ec9767abf5e2",
+  "server.ts": "7d46c46a453d4cd227994241770940b1b11d9fae83aa66143c4989e7507d768a",
+  "types.ts": "b8190e9193cde18cc370a2c4216534c945b093535246681198474d8642dff288",
+  "cron-job-editor.ts": "9be61e69426a527160c5a7850f0d34509fe02d45437d85dcabc03a647aa14038",
+  "session-service.ts": "3d43d1487870c860ae2a5d8ff3e011675987fd0f43bd4174260401f8f30184de",
+  "session-summary.ts": "c9bc47ff810a9c73375d8b05a0aee005afb9e5098f8cb234d79886f28d13d039",
+  "session-transitions.ts": "5387bb6d030018fbb9e20b4bb5efc223d2f273acd433a8c7720f4582e4ac520a",
+  "session-slots.ts": "1df945ae5ff6b7b1222bc2c9ef8e49b6af94243e9a75ad12dbd237648e3af131",
+  "task-status.ts": "6f30781e7652d223ff209032271d0b7e13ccdb60617fe85dd69bb762ab5d0aad",
+  "session-lifecycle.ts": "30b4695809e35d34aeffcb91b3e56422079959c00d38635e47cd1dfc52cc0f20",
+  "session-memory.ts": "13bd0d4fe792adeadba6d95609a963037cf58cd12aa8de5d2db5db561ca09df0",
+  "shared-memory.ts": "4c0181cc8bac64ca5cb1b253dc88476c5313a6698d5cbf65f31d817366db3ece",
   "wake-schedule.ts": "003b784810cde4eb8867082a93515a70a205c368832777c66c32fea27d302581",
-  "agents/models.ts": "da583f9220bd4ff139664970ecc20c4a7b2a58678cc098bb45db10a78ed05407",
-  "todo.ts": "68152e41c769fcc0f5bc854bcd207938e6028afbb262dee095d490788e340e54",
-  "auto-ping.ts": "f31407edb907de1b08cda44562f6c2927ff2fcea9b4dc72b3938f4a28cfdbf7e",
+  "agents/models.ts": "581e577d477f9a32585d91cb08fd181387cc7ea3d8949a432aa853331f0da605",
+  "todo.ts": "5b905d423aa8152cc84ebec875509f67a158e526d15f6ab16e8755a7f04e6248",
+  "auto-ping.ts": "35ca14ea392908fd80fedeff5e2dc6bbf55ad571c2d21297f6c1715073b8e6d0",
   "review-interface.ts": "bd1fbc16cd1c59898374a7f95c3d9f9d9816c5df06739f9795bbfc9922d33127",
   "review-interface-consent.ts": "46de249d06d62280a9d596776097b5cc34c002d248a957dfe3544cbb8bbe81ae",
 };
@@ -186,16 +186,21 @@ describe("daemon MCP operation contracts", () => {
       (entry) =>
         `${entry.method} ${entry.path.replace(/\{([^}]+)\}/g, (_match, name: string) => (entry.catchAllPathParams?.includes(name) ? "{*}" : "{}"))}`,
     ).sort();
-    expect(routes).toHaveLength(151);
+    expect(routes).toHaveLength(152);
     expect(contracts).toEqual(routes);
-    expect(new Set(DAEMON_OPERATIONS.map((entry) => entry.operationId)).size).toBe(151);
+    expect(new Set(DAEMON_OPERATIONS.map((entry) => entry.operationId)).size).toBe(152);
     expect(getDaemonOperation("issue_auth_lease")).toBeUndefined();
     expect(getDaemonOperation("release_auth_lease")).toBeUndefined();
     expect(
       DAEMON_OPERATIONS.filter((entry) => entry.agentHidden)
         .map((entry) => entry.operationId)
         .sort(),
-    ).toEqual(["issue_auth_lease", "release_auth_lease", "rename_session_branch"]);
+    ).toEqual([
+      "issue_auth_lease",
+      "release_auth_lease",
+      "rename_session_branch",
+      "send_held_message",
+    ]);
     expect(getDaemonOperation("get_latest_snapshots_by_link")?.query).toContainEqual(
       expect.objectContaining({ name: "link", type: "string[]", required: true }),
     );
