@@ -243,7 +243,6 @@ import {
   mockClaudeSessionStatus,
   runningSession,
   sessionServiceInternals,
-  sessionMetadataModule,
   SUBMITTED,
   SUBMIT_UNCONFIRMED,
   agentInterruptKeysMock,
