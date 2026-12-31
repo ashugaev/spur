@@ -9,11 +9,12 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useEffect, useState, type ReactElement, type ReactNode, type RefObject } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import * as RecoverDialog from "@/components/RecoverActionDialog";
 import { SessionDetail } from "@/components/SessionDetail";
 import styles from "@/components/SessionHeader.module.css";
 import { requestAnswers } from "@/lib/request-answers";
 import { setInline } from "@/lib/snippets/snippet-dialog";
-import type { SpurSessionView } from "@/lib/types";
+import type { SessionNotRestorablePayload, SpurSessionView } from "@/lib/types";
 import { DEFAULT_SELF_DESTRUCT_CONDITION } from "@/lib/self-destruct";
 
 // SessionDetail now reads the tag catalog via react-query (useTagCatalog), so
@@ -10853,20 +10854,38 @@ describe("SessionDetail links", () => {
     expect(screen.queryByRole("link", { name: "github pr" })).not.toBeInTheDocument();
   });
 
-  it("shows Recover instead of Restore when the workspace is gone and opens the dialog", async () => {
+  const abandonedRecovery: SessionNotRestorablePayload = {
+    code: "session_not_restorable",
+    sessionId: "api-a1",
+    reason: "Restore or retry handoff from predecessor api-a0.",
+    availableActions: ["force_kill"],
+  };
+  const inspectionRecovery: SessionNotRestorablePayload = {
+    code: "session_not_restorable",
+    sessionId: "api-a1",
+    reason:
+      "Cannot confirm handoff successor api-a1 failed to launch. Inspect its runtime before restoring or retrying handoff from predecessor api-a0.",
+    availableActions: [],
+  };
+
+  it.each([
+    { name: "ordinary", restriction: undefined },
+    { name: "abandoned", restriction: abandonedRecovery },
+    { name: "unresolved", restriction: inspectionRecovery },
+  ])("opens Direct Recover for a missing workspace ($name)", async ({ restriction }) => {
+    const unresolved = restriction === inspectionRecovery;
+    const mutations: string[] = [];
     vi.spyOn(global, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input.url;
       if (url === "/api/sessions/api-a1") {
-        return new Response(
-          JSON.stringify(
-            sessionFixture({
-              status: "errored",
-              state: "error",
-              runtimeAlive: false,
-              workspaceExists: false,
-            }),
-          ),
-          { status: 200 },
+        return Response.json(
+          sessionFixture({
+            status: unresolved ? "stopped" : "errored",
+            state: unresolved ? "stopped" : "error",
+            runtimeAlive: false,
+            workspaceExists: false,
+            recoveryRestriction: restriction,
+          }),
         );
       }
       if (url === "/api/sessions/api-a1/conversation") {
@@ -10875,6 +10894,7 @@ describe("SessionDetail links", () => {
       if (url === "/api/runtime/voice") {
         return new Response(JSON.stringify({ available: false, modelPath: "" }), { status: 200 });
       }
+      if (url.endsWith("/kill") || url.endsWith("/respawn")) mutations.push(url);
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
@@ -10885,14 +10905,82 @@ describe("SessionDetail links", () => {
 
     fireEvent.click(recoverButton);
 
-    expect(screen.getByRole("dialog", { name: "Recover Session" })).toBeInTheDocument();
-    expect(screen.getByText("Session api-a1 is not restorable")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Force Kill" })).toBeInTheDocument();
-    // Respawn renders regardless of availableActions (canForceKill gates Force Kill instead).
-    expect(screen.getByRole("button", { name: "Respawn" })).toBeInTheDocument();
+    const dialog = screen.getByRole("dialog", { name: "Recover Session" });
+    expect(dialog).toHaveTextContent(restriction?.reason ?? "Session api-a1 is not restorable");
+    expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeEnabled();
+    expect(
+      within(dialog).getByRole("button", { name: "Dismiss recover session dialog" }),
+    ).toBeEnabled();
+    const forceKill = within(dialog).queryByRole("button", { name: "Force Kill" });
+    if (unresolved) expect(forceKill).not.toBeInTheDocument();
+    else expect(forceKill).toBeEnabled();
+    const respawn = within(dialog).queryByRole("button", { name: "Respawn" });
+    if (restriction) expect(respawn).not.toBeInTheDocument();
+    else expect(respawn).toBeEnabled();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(dialog).not.toBeInTheDocument();
+    expect(mutations).toEqual([]);
   });
 
-  it("opens the recover dialog when restore returns a 409 not-restorable conflict", async () => {
+  it("rejects a captured Direct Recover action after policy revocation", async () => {
+    let restricted = false;
+    const mutations: string[] = [];
+    const recover = vi.spyOn(RecoverDialog, "RecoverActionDialog");
+    vi.spyOn(global, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url === "/api/sessions/api-a1") {
+        return Response.json(
+          sessionFixture({
+            status: restricted ? "stopped" : "errored",
+            state: restricted ? "stopped" : "error",
+            runtimeAlive: false,
+            workspaceExists: false,
+            ...(restricted
+              ? {
+                  updatedAt: "2026-04-02T10:00:01.000Z",
+                  recoveryRestriction: inspectionRecovery,
+                }
+              : {}),
+          }),
+        );
+      }
+      if (url === "/api/sessions/api-a1/conversation") return Response.json(conversationFixture());
+      if (url === "/api/runtime/voice") return Response.json({ available: false, modelPath: "" });
+      if (url.endsWith("/kill") || url.endsWith("/respawn")) {
+        mutations.push(url);
+        return Response.json({ error: "Unexpected mutation" }, { status: 409 });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    vi.useFakeTimers();
+    try {
+      render(<SessionDetail sessionId="api-a1" />);
+      await act(async () => vi.advanceTimersByTimeAsync(0));
+      fireEvent.click(screen.getByRole("button", { name: "Recover" }));
+      const dialog = screen.getByRole("dialog", { name: "Recover Session" });
+      expect(within(dialog).getByRole("button", { name: "Respawn" })).toBeEnabled();
+      expect(within(dialog).getByRole("button", { name: "Force Kill" })).toBeEnabled();
+      const staleActions = recover.mock.lastCall?.[0];
+      if (!staleActions) throw new Error("Expected rendered recovery callbacks");
+      const renders = recover.mock.calls.length;
+      restricted = true;
+      await act(async () => vi.advanceTimersByTimeAsync(4_000));
+      expect(recover.mock.calls.length).toBeGreaterThan(renders);
+      expect(dialog).toHaveTextContent(inspectionRecovery.reason);
+      await act(async () => staleActions.onRespawn());
+      expect(mutations).toEqual([]);
+      await act(async () => staleActions.onForceKill());
+      expect(mutations).toEqual([]);
+      expect(screen.queryByRole("dialog", { name: "Respawn" })).not.toBeInTheDocument();
+      expect(within(dialog).queryByRole("button", { name: "Respawn" })).not.toBeInTheDocument();
+      expect(within(dialog).queryByRole("button", { name: "Force Kill" })).not.toBeInTheDocument();
+    } finally {
+      recover.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows only Force Kill for an abandoned handoff Restore conflict", async () => {
     vi.spyOn(global, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input.url;
       if (url === "/api/sessions/api-a1") {
@@ -10914,8 +11002,8 @@ describe("SessionDetail links", () => {
           JSON.stringify({
             code: "session_not_restorable",
             sessionId: "api-a1",
-            reason: "Session api-a1 is not restorable",
-            availableActions: ["respawn"],
+            reason: "Restore or retry handoff from predecessor api-a0.",
+            availableActions: ["force_kill"],
           }),
           { status: 409 },
         );
@@ -10930,12 +11018,11 @@ describe("SessionDetail links", () => {
     await waitFor(() => {
       expect(screen.getByRole("dialog", { name: "Recover Session" })).toBeInTheDocument();
     });
-    expect(screen.getByText("Session api-a1 is not restorable")).toBeInTheDocument();
-    // The daemon narrowed availableActions to ["respawn"] for this status, but the
-    // dialog's buttons follow web's own handlers (canForceKill), not the wire payload:
-    // the session under test is "stopped" (non-terminal), so Force Kill still renders.
+    expect(
+      screen.getByText("Restore or retry handoff from predecessor api-a0."),
+    ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Force Kill" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Respawn" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Respawn" })).not.toBeInTheDocument();
   });
 
   it("pins the canForceKill wiring: hides Force Kill in an already-open recover dialog once the polled session turns terminal", async () => {
@@ -10991,7 +11078,7 @@ describe("SessionDetail links", () => {
       });
       expect(screen.getByRole("dialog", { name: "Recover Session" })).toBeInTheDocument();
       expect(screen.getByRole("button", { name: "Force Kill" })).toBeInTheDocument();
-      expect(screen.getByRole("button", { name: "Respawn" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Respawn" })).toBeEnabled();
 
       status = "killed";
       // Matches SessionDetail's internal POLL_INTERVAL_MS for the session refetch.
@@ -11001,7 +11088,8 @@ describe("SessionDetail links", () => {
 
       expect(screen.getByRole("dialog", { name: "Recover Session" })).toBeInTheDocument();
       expect(screen.queryByRole("button", { name: "Force Kill" })).not.toBeInTheDocument();
-      expect(screen.getByRole("button", { name: "Respawn" })).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Respawn" }));
+      expect(screen.getByPlaceholderText("Initial message...")).toBeInTheDocument();
     } finally {
       vi.useRealTimers();
     }

@@ -44,7 +44,11 @@ export interface Task extends TaskInput {
   revision: number;
   createdAt: string;
   updatedAt: string;
+  archivedAtMs: number | null;
+  retentionDays: number | null;
 }
+
+type TaskPatch = Partial<Omit<TaskInput, "source"> & Pick<Task, "archivedAtMs" | "retentionDays">>;
 
 export interface OnDoneRule {
   from: string;
@@ -133,7 +137,7 @@ export interface TaskTransaction {
     projectId: string,
     id: string,
     expectedRevision: number,
-    patch: Partial<Omit<TaskInput, "source">>,
+    patch: TaskPatch,
     now: string,
   ): TaskWriteResult;
   get(projectId: string, id: string): Task | null;
@@ -189,6 +193,20 @@ export interface TaskTransaction {
 }
 
 type BlobColumn = Uint8Array;
+
+/** Binding key of a task's home worktree: `worktree:<home session id>`. */
+export const WORKTREE_KEY_PREFIX = "worktree:";
+// ';' is the character after ':', so [prefix, end) is every key starting with the prefix.
+export const WORKTREE_KEY_END = "worktree;";
+
+export interface WorktreeHomeRow {
+  projectId: string;
+  taskId: string;
+  homeId: string;
+  status: string;
+  statusSet: StoredStatusSet | null;
+}
+
 interface TaskRow {
   projectId: BlobColumn;
   id: BlobColumn;
@@ -204,6 +222,8 @@ interface TaskRow {
   paused: number;
   createdAt: BlobColumn;
   updatedAt: BlobColumn;
+  archivedAtMs: number | null;
+  retentionDays: number | null;
 }
 interface StatusSetRow {
   revision: number;
@@ -374,6 +394,15 @@ const MIGRATIONS: readonly ((db: DatabaseSync) => void)[] = [
       CREATE INDEX task_runs_session ON task_runs (project_id, session_id);
     `);
   },
+  (db) => {
+    db.exec(`
+      ALTER TABLE tasks ADD COLUMN archived_at_ms INTEGER;
+      ALTER TABLE tasks ADD COLUMN retention_days INTEGER CHECK (retention_days > 0);
+      CREATE INDEX task_retention_due ON tasks (archived_at_ms + retention_days * 86400000)
+        WHERE archived_at_ms IS NOT NULL AND retention_days IS NOT NULL;
+      CREATE INDEX task_bindings_root ON task_bindings (binding_key);
+    `);
+  },
 ];
 
 // Node 22 truncates TEXT results at embedded NULs. Read the complete UTF-8 bytes.
@@ -382,7 +411,8 @@ const TASK_COLUMNS = `CAST(project_id AS BLOB) AS projectId, CAST(id AS BLOB) AS
   CAST(status AS BLOB) AS status, CAST(priority AS BLOB) AS priority,
   CAST(source AS BLOB) AS source, CAST(links AS BLOB) AS links,
   CAST(assigned_agent AS BLOB) AS assignedAgent, CAST(depends_on AS BLOB) AS dependsOn,
-  paused, CAST(created_at AS BLOB) AS createdAt, CAST(updated_at AS BLOB) AS updatedAt`;
+  paused, CAST(created_at AS BLOB) AS createdAt, CAST(updated_at AS BLOB) AS updatedAt,
+  archived_at_ms AS archivedAtMs, retention_days AS retentionDays`;
 const STATUS_SET_COLUMNS = `revision, CAST(statuses AS BLOB) AS statuses,
   CAST(initial_status AS BLOB) AS initialStatus, CAST(final_statuses AS BLOB) AS finalStatuses,
   CAST(updated_at AS BLOB) AS updatedAt`;
@@ -403,7 +433,9 @@ const PATCH_COLUMNS = {
   assignedAgent: "assigned_agent",
   dependsOn: "depends_on",
   paused: "paused",
-} as const satisfies Record<keyof Omit<TaskInput, "source">, string>;
+  archivedAtMs: "archived_at_ms",
+  retentionDays: "retention_days",
+} as const satisfies Record<keyof TaskPatch, string>;
 const SQLITE_BUSY = 5;
 const PRIORITIES: readonly string[] = ["low", "normal", "high", "urgent"];
 
@@ -489,6 +521,8 @@ function rowToTask(row: TaskRow): Task {
     paused: row.paused !== 0,
     createdAt: text(row.createdAt),
     updatedAt: text(row.updatedAt),
+    archivedAtMs: row.archivedAtMs,
+    retentionDays: row.retentionDays,
   };
 }
 
@@ -774,7 +808,13 @@ function buildTransaction(db: DatabaseSync, isDone: () => boolean): TaskTransact
               projectId,
               expectedRevision,
             )) as unknown as StatusSetRow[];
-      return row ? { status: "ok", set: rowToStatusSet(projectId, row) } : { status: "conflict" };
+      if (!row) return { status: "conflict" };
+      db.prepare(
+        `UPDATE tasks SET archived_at_ms = NULL, updated_at = ?, revision = revision + 1
+         WHERE project_id = ? AND archived_at_ms IS NOT NULL
+           AND status NOT IN (SELECT value FROM json_each(?))`,
+      ).run(now, projectId, finalStatuses);
+      return { status: "ok", set: rowToStatusSet(projectId, row) };
     },
     appendJournal(projectId, taskId, event, now) {
       live();
@@ -1045,6 +1085,56 @@ export class TaskStore {
 
   static exists(dataDir: string): boolean {
     return existsSync(join(dataDir, "tasks.sqlite"));
+  }
+
+  /**
+   * Task worktree homes (`worktree:<sessionId>` bindings) with their task's status and status
+   * set. Read-only: no schema creation, no migration, no write lock. No file or a store older than
+   * task_bindings gives [].
+   */
+  static readWorktreeHomeRows(dataDir: string): WorktreeHomeRow[] {
+    if (!TaskStore.exists(dataDir)) return [];
+    const db = new DatabaseSync(join(dataDir, "tasks.sqlite"), { readOnly: true });
+    try {
+      db.exec("PRAGMA busy_timeout = 0");
+      if (userVersion(db) < 2) return [];
+      const rows = withBusyError(
+        () =>
+          db
+            .prepare(
+              `SELECT CAST(b.project_id AS BLOB) AS projectId, CAST(b.task_id AS BLOB) AS taskId,
+                 CAST(b.binding_key AS BLOB) AS key, CAST(t.status AS BLOB) AS status
+               FROM task_bindings b
+               JOIN tasks t ON t.project_id = b.project_id AND t.id = b.task_id
+               WHERE b.binding_key >= ? AND b.binding_key < ?`,
+            )
+            .all(WORKTREE_KEY_PREFIX, WORKTREE_KEY_END) as unknown as {
+            projectId: BlobColumn;
+            taskId: BlobColumn;
+            key: BlobColumn;
+            status: BlobColumn;
+          }[],
+      );
+      const statusSets = new Map<string, StoredStatusSet | null>();
+      return rows.map((row) => {
+        const projectId = text(row.projectId);
+        if (!statusSets.has(projectId)) {
+          const setRow = db
+            .prepare(`SELECT ${STATUS_SET_COLUMNS} FROM task_status_sets WHERE project_id = ?`)
+            .get(projectId) as unknown as StatusSetRow | undefined;
+          statusSets.set(projectId, setRow ? rowToStatusSet(projectId, setRow) : null);
+        }
+        return {
+          projectId,
+          taskId: text(row.taskId),
+          homeId: text(row.key).slice(WORKTREE_KEY_PREFIX.length),
+          status: text(row.status),
+          statusSet: statusSets.get(projectId) ?? null,
+        };
+      });
+    } finally {
+      db.close();
+    }
   }
 
   /**

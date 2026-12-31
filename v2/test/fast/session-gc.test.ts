@@ -1,3 +1,6 @@
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { planSessionGc } from "../../src/session-gc.js";
 import { hasRetainedSessionError, type SessionRecord } from "../../src/types.js";
@@ -31,6 +34,8 @@ function plan(
     limit: number;
     projectFilter: string;
     pathExists: (path: string) => boolean;
+    worktreeDir: string;
+    taskHoldOf: (path: string) => { project: string; taskId: string } | undefined;
     now: Date;
     protectedSessionIds: ReadonlySet<string>;
   }> = {},
@@ -40,15 +45,57 @@ function plan(
     ...(overrides.protectedSessionIds
       ? { protectedSessionIds: overrides.protectedSessionIds }
       : {}),
-    worktreeDir: WORKTREE_DIR,
+    worktreeDir: overrides.worktreeDir ?? WORKTREE_DIR,
     now: overrides.now ?? NOW,
     olderThanDays: overrides.olderThanDays ?? 30,
     statuses: overrides.statuses ?? ["completed", "killed", "stopped"],
     limit: overrides.limit ?? 100,
     ...(overrides.projectFilter ? { projectFilter: overrides.projectFilter } : {}),
     pathExists: overrides.pathExists ?? (() => true),
+    ...(overrides.taskHoldOf ? { taskHoldOf: overrides.taskHoldOf } : {}),
   });
 }
+
+describe("planSessionGc task holds", () => {
+  const hold = { project: "api", taskId: "T-1" };
+
+  it("keeps the checkout of a held group and reports the task", () => {
+    const result = plan([session({ id: "api-1" })], {
+      taskHoldOf: (path) => (path === `${WORKTREE_DIR}/api/api-1` ? hold : undefined),
+    });
+    const group = result.groups[0];
+    expect(group?.action).toBe("blocked");
+    expect(group?.blockReasons).toEqual(["task_worktree"]);
+    expect(group?.heldByTask).toEqual(hold);
+    expect(group?.archiveSessionIds).toEqual([]);
+  });
+
+  it("archives older records of a held checkout and keeps one visible record", () => {
+    const result = plan(
+      [
+        session({ id: "api-1", workspaceId: "api-1", updatedAt: "2026-01-01T00:00:00.000Z" }),
+        session({
+          id: "api-2",
+          workspaceId: "api-2",
+          worktreePath: `${WORKTREE_DIR}/api/api-1`,
+          updatedAt: "2026-01-02T00:00:00.000Z",
+        }),
+      ],
+      { taskHoldOf: () => hold },
+    );
+    const group = result.groups[0];
+    expect(group?.action).toBe("partial");
+    expect(group?.blockReasons).toEqual(["task_worktree"]);
+    expect(group?.archiveSessionIds).toHaveLength(1);
+    expect(group?.heldByTask).toEqual(hold);
+  });
+
+  it("reclaims an unheld group unchanged", () => {
+    const result = plan([session({ id: "api-1" })], { taskHoldOf: () => undefined });
+    expect(result.groups[0]?.action).toBe("reclaim");
+    expect(result.groups[0]).not.toHaveProperty("heldByTask");
+  });
+});
 
 describe("planSessionGc", () => {
   it.each(["errored", "stopped", "running"] as const)(
@@ -111,6 +158,65 @@ describe("planSessionGc", () => {
 
     expect(result.groups).toHaveLength(1);
     expect(result.groups[0]?.sessionIds.sort()).toEqual(["api-1", "web-1"]);
+  });
+
+  it("keeps a symlinked worktreeDir inside its root when a peer is recorded under the real path", () => {
+    const root = mkdtempSync(join(tmpdir(), "spur-gc-symlink-dir-"));
+    try {
+      const realDir = join(root, "real-wt");
+      const linkDir = join(root, "link-wt");
+      const checkout = join(realDir, "api", "api-1");
+      mkdirSync(checkout, { recursive: true });
+      symlinkSync(realDir, linkDir);
+      const outside = join(root, "elsewhere", "api-9");
+      mkdirSync(outside, { recursive: true });
+      const result = plan(
+        [
+          session({ id: "api-1", workspaceId: "api-1", worktreePath: checkout }),
+          session({
+            id: "api-2",
+            workspaceId: "api-2",
+            worktreePath: join(linkDir, "api", "api-1"),
+          }),
+          session({ id: "api-9", workspaceId: "api-9", worktreePath: outside }),
+        ],
+        { worktreeDir: linkDir },
+      );
+      const shared = result.groups.find((group) => group.sessionIds.includes("api-1"));
+      expect(shared?.sessionIds.sort()).toEqual(["api-1", "api-2"]);
+      expect(shared?.action).toBe("reclaim");
+      const elsewhere = result.groups.find((group) => group.sessionIds.includes("api-9"));
+      expect(elsewhere?.blockReasons).toEqual(["path_outside_worktree_dir"]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("coalesces a record under a symlinked path with one under the real checkout path", () => {
+    const root = mkdtempSync(join(tmpdir(), "spur-gc-symlink-"));
+    try {
+      const real = join(root, "real");
+      const alias = join(root, "alias");
+      mkdirSync(real);
+      symlinkSync(real, alias);
+      const result = plan(
+        [
+          session({ id: "api-1", workspaceId: "api-1", worktreePath: alias }),
+          session({
+            id: "api-2",
+            workspaceId: "api-2",
+            status: "running",
+            worktreePath: real,
+          }),
+        ],
+        { pathExists: () => true },
+      );
+      expect(result.groups).toHaveLength(1);
+      expect(result.groups[0]?.sessionIds.sort()).toEqual(["api-1", "api-2"]);
+      expect(result.groups[0]?.action).toBe("blocked");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("blocks the whole group when a single member has a non-eligible status", () => {

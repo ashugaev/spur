@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createRestoreOperation } from "../../src/session-lifecycle.js";
 import {
   findOpenCodeSessionId,
   readOpenCodeConversation as readOpenCodeConversationIn,
@@ -335,6 +336,33 @@ describe("OpenCode adapter", () => {
     await expect(first).resolves.toBe("ses_first");
     await expect(second).resolves.toBe("ses_second");
     expect(entered).toEqual(["first", "second"]);
+  });
+
+  it("cancels an OpenCode launch waiting for the workspace identity lock", async () => {
+    const controller = new AbortController();
+    const operation = createRestoreOperation(controller.signal);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const owner = withOpenCodeLaunchIdentityLock("/repo", () => held);
+    const launch = vi.fn(async () => "late launch");
+    const waiting = withOpenCodeLaunchIdentityLock("/repo", launch, operation);
+    const next = vi.fn(async () => "next launch");
+    const successor = withOpenCodeLaunchIdentityLock("/repo", next);
+    try {
+      controller.abort();
+      await expect(waiting).rejects.toThrow("cancelled");
+      expect(launch).not.toHaveBeenCalled();
+      expect(next).not.toHaveBeenCalled();
+      release();
+      await owner;
+      await expect(successor).resolves.toBe("next launch");
+      expect(launch).not.toHaveBeenCalled();
+    } finally {
+      release();
+      operation.dispose();
+    }
   });
 
   it("reads user and assistant text from an exported session", () => {

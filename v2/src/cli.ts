@@ -45,6 +45,7 @@ import { TASK_ID_PATTERN } from "./task-id.js";
 import { parseTaskStatusRequest } from "./task-status.js";
 import type { AgentDefinitionView, TaskRunResult } from "./task-agents.js";
 import type { OnDoneRule, TaskJournalEntry, TaskLink, TaskStatusDef } from "./task-store.js";
+import type { TaskCleanupPreview, TaskCleanupReport } from "./task-retention.js";
 import type { StatusSetView, TaskView } from "./tasks.js";
 import { currentQuestion, type RequestQuestion } from "./session-request.js";
 import { parseSourceInfoDiagnostics } from "./source-info-diagnostics.js";
@@ -158,6 +159,7 @@ import {
 } from "./disk-gc.js";
 import { findBuildCacheDirs } from "./build-cache-scan.js";
 import { snapshotProcesses } from "./process-tree.js";
+import { sharedCheckoutSessionIds } from "./project-checkout.js";
 import {
   readdir as readdirAsync,
   lstat as lstatAsync,
@@ -1695,6 +1697,11 @@ export function renderSessionGcResult(report: GcReport): string {
       `  ${accent(group.action.padEnd(7))}  ${records.padEnd(10)}  ${`${group.ageDays}d`.padEnd(5)}  ${formatBytes(group.sizeBytes).padEnd(9)}  ${detail}`,
     );
     lines.push(dimText(`           ${group.sessionIds.join(" ")}`));
+    if (group.heldByTask) {
+      lines.push(
+        dimText(`           held by task ${group.heldByTask.project}/${group.heldByTask.taskId}`),
+      );
+    }
   }
   lines.push("");
   lines.push(
@@ -3214,6 +3221,8 @@ export function createProgram(cliEntrypoint: string): Command {
               // defines, config-conditional by construction (never fires on a
               // bare host with no project config, since this whole branch is
               // already gated on `existingProjectConfigPath`).
+              const sessions =
+                instanceConfig.status === "ok" ? listSessions(instanceConfig.config.dataDir) : [];
               for (const [projectId, project] of Object.entries(projectConfig.projects)) {
                 hostChecks.push(
                   ...(await checkProjectWorkspace({
@@ -3221,6 +3230,7 @@ export function createProgram(cliEntrypoint: string): Command {
                     path: project.path,
                     defaultBranch: project.defaultBranch,
                     worktree: project.worktree,
+                    sharedSessionIds: sharedCheckoutSessionIds(sessions, projectId, project.path),
                   })),
                 );
               }
@@ -3338,6 +3348,9 @@ export function createProgram(cliEntrypoint: string): Command {
         json: Boolean(options.json),
         label: dryRun ? "planning session gc" : "running session gc",
         action: async () => {
+          const deps = createGcDeps(config);
+          // An unreadable task store fails the command before anything is planned or removed.
+          const holds = await deps.readTaskHolds();
           const plan = planSessionGc({
             sessions: listSessions(config.dataDir),
             worktreeDir: config.worktreeDir,
@@ -3347,8 +3360,9 @@ export function createProgram(cliEntrypoint: string): Command {
             limit,
             ...(projectFilter ? { projectFilter } : {}),
             pathExists: (path) => workspaceExists(path),
+            taskHoldOf: holds.holdOf,
           });
-          return executeSessionGc(plan, createGcDeps(config), { dryRun, sizes });
+          return executeSessionGc(plan, deps, { dryRun, sizes });
         },
         render: renderSessionGcResult,
         exitCode: (report) => (report.totals.errors > 0 ? 1 : undefined),
@@ -3913,9 +3927,11 @@ export function createProgram(cliEntrypoint: string): Command {
 
       // Interactive branch confirmation: TTY, no --json, no explicit --branch
       // A model-generated branch would differ between retries of one idempotency key.
+      // --task spawns keep the task worktree's branch: a confirmed suggestion would be refused.
       const interactive =
         !options.json &&
         !branch &&
+        options.task === undefined &&
         idempotencyKey === undefined &&
         process.stdin.isTTY &&
         process.stdout.isTTY;
@@ -4744,6 +4760,14 @@ export function createProgram(cliEntrypoint: string): Command {
   };
   const renderTaskLine = ({ task }: { task: TaskView }): string =>
     `${task.project}/${task.id} ${task.status} rev ${task.revision}`;
+  const renderTaskRetention = ({ task }: { task: TaskView }): string =>
+    [
+      renderTaskLine({ task }),
+      task.archivedAt ? `Archived: ${task.archivedAt}` : "Unarchived",
+      task.retentionDays
+        ? `Automatic history expiry: ${task.retentionDays} days`
+        : "Automatic history expiry off",
+    ].join("\n");
   const renderStatusSet = (set: StatusSetView): string =>
     [
       set.custom ? "custom" : "default",
@@ -5007,7 +5031,108 @@ export function createProgram(cliEntrypoint: string): Command {
         options,
         "loading task",
         () => getJson<{ task: TaskView }>(cliEntrypoint, taskPath(project, taskId), configPath),
-        renderTaskLine,
+        renderTaskRetention,
+      );
+    });
+  const taskRetentionCommand = (
+    name: string,
+    description: string,
+    fields: (options: { days?: string; keep?: boolean }) => {
+      archived?: boolean;
+      retentionDays?: number | null;
+    },
+  ): Command =>
+    taskCommand
+      .command(name)
+      .argument("<taskId>", "Task id")
+      .option(projectOption, projectDescription)
+      .option("--revision <n>", revisionDescription)
+      .option("--json", "Print raw JSON")
+      .description(description)
+      .action(async (taskId: string, options, command) => {
+        const configPath = taskConfigPath(command);
+        const path = taskPath(taskProject(options), taskId);
+        const revision = parseTaskRevision(options.revision as string | undefined);
+        const change = fields(options);
+        await runTask(
+          options,
+          "updating task retention",
+          async () =>
+            patchJson<{ task: TaskView }>(
+              cliEntrypoint,
+              `${path}/retention`,
+              {
+                expectedRevision:
+                  revision ??
+                  (await getJson<{ task: TaskView }>(cliEntrypoint, path, configPath)).task
+                    .revision,
+                ...change,
+              },
+              configPath,
+            ),
+          renderTaskRetention,
+        );
+      });
+  taskRetentionCommand("archive", "Archive a final task.", () => ({ archived: true }));
+  taskRetentionCommand("unarchive", "Clear a task's archive.", () => ({ archived: false }));
+  taskRetentionCommand(
+    "retention",
+    "Set or clear automatic history expiry based on archive and file age.",
+    (options) => {
+      if (options.keep && options.days === undefined) return { retentionDays: null };
+      const days = Number(options.days);
+      if (
+        options.keep ||
+        !/^\d+$/.test(options.days ?? "") ||
+        !Number.isSafeInteger(days) ||
+        days < 1
+      ) {
+        throw new Error("Pass --days with a positive integer or --keep");
+      }
+      return { retentionDays: days };
+    },
+  )
+    .option("--days <n>", "Retention days")
+    .option("--keep", "Disable automatic task expiry");
+  taskCommand
+    .command("cleanup")
+    .argument("<taskId>", "Task id")
+    .option(projectOption, projectDescription)
+    .option("--apply <preview-token>", "Delete the selected history from this preview")
+    .option("--json", "Print raw JSON")
+    .description("Preview cleanup of an archived task's automatic agent history.")
+    .action(async (taskId: string, options, command) => {
+      const configPath = taskConfigPath(command);
+      const path = taskPath(taskProject(options), taskId, "/cleanup");
+      await runTask(
+        options,
+        "cleaning task history",
+        () =>
+          postJson<TaskCleanupPreview | TaskCleanupReport>(
+            cliEntrypoint,
+            path,
+            options.apply === undefined ? {} : { apply: options.apply },
+            configPath,
+          ),
+        (result) =>
+          [
+            ...("token" in result
+              ? [
+                  `${result.candidates.length} selected, ${result.candidateBytes} bytes`,
+                  ...result.candidates.map(
+                    (file) => `${file.deskId}/${file.artifactId} ${file.bytes} bytes`,
+                  ),
+                  `Apply: --apply ${result.token}`,
+                ]
+              : [
+                  `${result.removed.length} removed, ${result.removedBytes} bytes`,
+                  ...result.errors.map((issue) => `Error ${issue.deskId}: ${issue.reason}`),
+                ]),
+            ...result.skipped.map((issue) => `Skipped ${issue.deskId}: ${issue.reason}`),
+            ...(result.more
+              ? ["More eligible history remains. Preview again after applying."]
+              : []),
+          ].join("\n"),
       );
     });
   taskCommand

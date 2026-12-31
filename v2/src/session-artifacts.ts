@@ -13,9 +13,10 @@ import {
   rmSync,
   rmdirSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { basename, extname, join, sep } from "node:path";
+import { basename, dirname, extname, join, sep } from "node:path";
 import type { SessionArtifact, SessionArtifactKind, SessionArtifactOrigin } from "./types.js";
 
 const ARTIFACTS_DIR = "session-artifacts";
@@ -57,6 +58,8 @@ const MIME_BY_EXT: Record<string, string> = {
 export interface SessionArtifactFile extends SessionArtifact {
   path: string;
 }
+
+export type ArtifactProvenance = Pick<SessionArtifact, "id" | "origin" | "addedByUser">;
 
 interface ArtifactMetadataRecord {
   origin?: SessionArtifactOrigin;
@@ -212,6 +215,42 @@ export function sessionArtifactsDir(dataDir: string, sessionId: string): string 
   return join(dataDir, ARTIFACTS_DIR, sessionId);
 }
 
+/** A task cleanup root cannot alias a different desk or metadata entry. */
+export function isPlainDeskArtifactRoot(dataDir: string, deskId: string): boolean {
+  if (!/^[A-Za-z0-9_-]+$/.test(deskId)) return false;
+  const parent = join(dataDir, ARTIFACTS_DIR);
+  const dir = sessionArtifactsDir(dataDir, deskId);
+  if (
+    !lstatSync(parent, { throwIfNoEntry: false })?.isDirectory() ||
+    !lstatSync(dir, { throwIfNoEntry: false })?.isDirectory() ||
+    dirname(realpathSync(dir)) !== realpathSync(parent)
+  ) {
+    return false;
+  }
+  const metadata = lstatSync(join(dir, ARTIFACT_METADATA_FILE), { throwIfNoEntry: false });
+  return !metadata || (metadata.isFile() && metadata.nlink === 1);
+}
+
+/** Enumerates recorded automatic history candidates without walking the desk. */
+export function listTaskCleanupRootProvenance(
+  dataDir: string,
+  deskId: string,
+): ArtifactProvenance[] {
+  const metadata = readArtifactMetadata(sessionArtifactsDir(dataDir, deskId));
+  const candidates: ArtifactProvenance[] = [];
+  for (const [id, record] of Object.entries(metadata)) {
+    if (
+      record.origin === "automatic" &&
+      id.endsWith(".jsonl") &&
+      !id.includes("/") &&
+      parseArtifactRelativePath(id) === id
+    ) {
+      candidates.push({ id, origin: record.origin, addedByUser: record.addedByUser === true });
+    }
+  }
+  return candidates;
+}
+
 export function ensureSessionArtifactsDir(dataDir: string, sessionId: string): string {
   const dir = sessionArtifactsDir(dataDir, sessionId);
   mkdirSync(dir, { recursive: true });
@@ -298,6 +337,7 @@ export function deleteSessionArtifactById(
   sessionId: string,
   artifactId: string,
   expectedFile?: Pick<Stats, "dev" | "ino">,
+  options?: { reportErrors: true },
 ): boolean {
   const normalizedId = parseArtifactRelativePath(artifactId);
   if (normalizedId === null) {
@@ -312,7 +352,8 @@ export function deleteSessionArtifactById(
     // realpath, not lstat: an id whose own last segment is a symlink pointing outside the
     // root must never be followed into a delete. Containment is checked on the resolution.
     resolvedPath = realpathSync(path);
-  } catch {
+  } catch (error) {
+    if (options?.reportErrors && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     return false;
   }
   if (!resolvedPath.startsWith(`${resolvedRoot}${sep}`)) {
@@ -326,8 +367,10 @@ export function deleteSessionArtifactById(
     ) {
       return false;
     }
-    rmSync(expectedFile ? path : resolvedPath, { force: true });
-  } catch {
+    if (options?.reportErrors) unlinkSync(expectedFile ? path : resolvedPath);
+    else rmSync(expectedFile ? path : resolvedPath, { force: true });
+  } catch (error) {
+    if (options?.reportErrors && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     return false;
   }
   const metadata = readArtifactMetadata(dir);

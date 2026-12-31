@@ -1872,6 +1872,38 @@ describe("durable spawn metadata", () => {
     };
   }
 
+  it.each(["deferred", "applied", "native_default"] as const)(
+    "round-trips the internal Claude effort state %s",
+    async (state) => {
+      const dataDir = await newDataDir();
+      const { spawnIntent, ...record } = acceptedSession();
+      const claudeEffort = { state, effort: "high" } as const;
+      writeSession(dataDir, {
+        ...record,
+        ...(state === "deferred" ? { spawnIntent } : { status: "running" as const }),
+        claudeEffort,
+      });
+      expect(readSession(dataDir, record.id)?.claudeEffort).toEqual(claudeEffort);
+    },
+  );
+
+  it.each([
+    { state: "unknown", effort: "high" },
+    { state: "deferred", effort: "invalid" },
+    { state: "native_default", effort: "high", extra: true },
+  ])("rejects a malformed stored Claude effort %j", async (claudeEffort) => {
+    const dataDir = await newDataDir();
+    const session = acceptedSession();
+    writeSession(dataDir, session);
+    writeFileSync(
+      join(dataDir, "sessions", "api", "api-1.json"),
+      JSON.stringify({ ...session, claudeEffort }),
+    );
+    expect(() => readSession(dataDir, session.id)).toThrow(
+      "Invalid durable spawn metadata: Claude effort",
+    );
+  });
+
   it.each(["queued", "workspace_ready", "launching", "submitted"] as const)(
     "round-trips the %s checkpoint and replay behavior",
     async (phase) => {
@@ -2747,6 +2779,13 @@ describe("handoff source marker", () => {
       writeSession(dataDir, { ...base, handoffSourceId: broken } as unknown as SessionRecord);
       expect(readSession(dataDir, base.id)).not.toHaveProperty("handoffSourceId");
     }
+  });
+  it("persists an unconfirmed launch only with its handoff source", async () => {
+    const dataDir = await newDataDir();
+    writeSession(dataDir, { ...base, handoffSourceId: "api-1", handoffLaunchUnconfirmed: true });
+    expect(readSession(dataDir, base.id)?.handoffLaunchUnconfirmed).toBe(true);
+    writeSession(dataDir, { ...base, handoffLaunchUnconfirmed: true });
+    expect(readSession(dataDir, base.id)).not.toHaveProperty("handoffLaunchUnconfirmed");
   });
 });
 
@@ -4411,6 +4450,19 @@ describe("listSessions record cache", () => {
     expect(thirdApi1).not.toBe(second.find((s) => s.id === "api-1"));
     expect(thirdApi1?.status).toBe("completed");
     expect(thirdApi2).toBe(second.find((s) => s.id === "api-2"));
+  });
+
+  it("reads a case-folded project directory only when foldProjectCase is set", async () => {
+    const dataDir = await newDataDir();
+    writeSession(dataDir, { ...fixtureSession("fold-1"), project: "fold" });
+    writeSession(dataDir, { ...fixtureSession("api-1"), project: "api" });
+    // Case-insensitive volume layout: project fold stored under Fold.
+    renameSync(join(dataDir, "sessions", "fold"), join(dataDir, "sessions", "Fold"));
+
+    expect(listSessions(dataDir, ["fold"])).toEqual([]);
+    expect(
+      listSessions(dataDir, ["fold"], { strict: false, foldProjectCase: true }).map((s) => s.id),
+    ).toEqual(["fold-1"]);
   });
 
   it("settles after the legacy pr-slot rewrite", async () => {

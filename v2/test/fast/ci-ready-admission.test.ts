@@ -86,7 +86,7 @@ const policy = {
   repository,
   codeAppId: 5195083,
   browserAppId: 5195109,
-  contractDigest: "0bf6dde8891d6599d9c738bd873c07f30a11649e02bb7f35a7e4943320afde6a",
+  contractDigest: "a1b9caa27c1fa26473c45ba54e9f2fc574f26d318d78cf3bc080ff4f0a186f0c",
 };
 const actors = { code: 11, browser: 12 };
 const wall = Date.parse("2026-10-15T09:00:00Z");
@@ -1022,6 +1022,7 @@ test("required jobs retain independent admission, hosted runners and readonly pe
       (id) => present(ci.jobs[id]).name,
     ),
   ).toEqual(["Quality", "Playwright E2E", "Runtime Integration", "Real-Agent Smoke"]);
+  expect(present(ci.jobs.playwright)["timeout-minutes"]).toBe(20);
   for (const name of ["release.yml"])
     expect(JSON.stringify(await workflow(name))).not.toContain("ci-ready-admission");
 });

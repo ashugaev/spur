@@ -18,6 +18,7 @@ import {
   authProviderSchema,
 } from "./auth-accounts.js";
 import { authLoginMethodSchema } from "./auth-proxy.js";
+import { isExistingFile } from "./registry.js";
 import { agentPaneChildFallbackEnabled } from "./agents/executable.js";
 import {
   AgentModelError,
@@ -79,7 +80,8 @@ import {
 } from "./session-transitions.js";
 import { ACTIONS_COLLECTION, StoreError, StoreService, type StoreQuery } from "./stores.js";
 import { TaskAgentService } from "./task-agents.js";
-import { decodeTaskSegment, TaskError, TaskService } from "./tasks.js";
+import { taskCleanupSchema } from "./task-retention.js";
+import { decodeTaskSegment, parseBody, TaskError, TaskService } from "./tasks.js";
 import { SseHub, acceptsEventStream } from "./sse.js";
 import { StoreAgent, parseAgentMessage } from "./store-agent.js";
 import { StoreActions } from "./store-actions.js";
@@ -399,14 +401,14 @@ export async function resolveTodoMutationActor(args: {
   throw new Invalid("Request origin is invalid");
 }
 
-async function authorizeAutoPingTarget(args: {
+function authorizeAutoPingTarget(args: {
   origin: UserActionOrigin;
   callerHeader: string | string[] | undefined;
   targetSessionId: string;
-  lookup: (sessionId: string) => Promise<{ id: string }>;
-}): Promise<void> {
+  lookup: (sessionId: string) => { id: string };
+}): void {
   try {
-    await args.lookup(args.targetSessionId);
+    args.lookup(args.targetSessionId);
   } catch {
     throw new AutoPingError("session_not_found", 404, "Auto-ping target session not found");
   }
@@ -888,6 +890,13 @@ function isAgentCaller(
   return origin === "mcp" || callerHeader !== undefined;
 }
 
+function isTaskRetentionOperator(
+  origin: UserActionOrigin,
+  callerHeader: string | string[] | undefined,
+): boolean {
+  return (origin === "cli" || origin === "ui") && !isAgentCaller(origin, callerHeader);
+}
+
 const AGENT_QUOTA_OVERRIDE_ERROR = "Agent session cannot override a usage limit";
 
 // Bounds the wait for a source or trigger controller to stop. Returns normally whether
@@ -1277,7 +1286,7 @@ export async function startServer(
   const reloadAutomation = async (
     preview: ReturnType<SessionService["previewConfigConnect"]>,
     requestConfigPath: string,
-    action: "connect" | "disconnect" | "reload",
+    action: "connect" | "disconnect" | "reload" | "fast-forward",
   ): Promise<void> => {
     // SessionService emits registry warnings while building the preview, so
     // diagnostics still land when no reload is needed.
@@ -1288,6 +1297,7 @@ export async function startServer(
     ready = false;
     const previousConfig = service.config;
     const previousRegistryPaths = service.getRegistryPaths();
+    const previousProjectOwners = service.getProjectOwners();
 
     // One teardown deadline for both stops, so the reload answers a caller (fetch header
     // timeout 300s) within RELOAD_STOP_TIMEOUT_MS plus startup, never twice that.
@@ -1325,12 +1335,15 @@ export async function startServer(
       applyNext: () => {
         service.applyConfig(preview.config, preview.registryPaths, {
           unconfiguredToRemove: preview.unconfiguredToRemove,
+          projectOwners: preview.projectOwners,
         });
         applyLogConfigs(service.config);
       },
       startAutomation,
       applyPrevious: () => {
-        service.applyConfig(previousConfig, previousRegistryPaths);
+        service.applyConfig(previousConfig, previousRegistryPaths, {
+          projectOwners: previousProjectOwners,
+        });
         applyLogConfigs(service.config);
       },
       onReloaded: () =>
@@ -1341,7 +1354,9 @@ export async function startServer(
               ? `Connected daemon project registry from ${requestConfigPath}`
               : action === "reload"
                 ? `Reloaded daemon project registry after cron edit of ${requestConfigPath}`
-                : `Disconnected daemon project registry from ${requestConfigPath}`,
+                : action === "fast-forward"
+                  ? `Reloaded daemon project registry after defaultBranch fast-forward changed ${requestConfigPath}`
+                  : `Disconnected daemon project registry from ${requestConfigPath}`,
           details: {
             configPaths: preview.registryPaths,
             projectCount: Object.keys(preview.config.projects).length,
@@ -1371,6 +1386,60 @@ export async function startServer(
       () => undefined,
     );
     return next;
+  };
+  // Reloads after a config file changed on disk; a failed reload restores the previous config.
+  const reloadChangedConfig = async (
+    configPath: string,
+    action: "reload" | "fast-forward",
+  ): Promise<boolean> => {
+    try {
+      const preview = service.previewConfigReload(configPath);
+      // An unattended reload must not shrink or reshuffle the registry: a preview that drops an
+      // active project or registration, or moves an active project to another config, keeps the
+      // active config and counts as a failed reload. A cron edit and connect stay as they were.
+      if (action === "fast-forward") {
+        const owners = service.getProjectOwners();
+        const active = Object.keys(service.config.projects);
+        const kept = (id: string): boolean => Object.hasOwn(preview.config.projects, id);
+        const dropped = [
+          ...active.filter((id) => !kept(id)),
+          ...service.getRegistryPaths().filter((path) => !preview.registryPaths.includes(path)),
+        ];
+        const reassigned = active.filter(
+          (id) => kept(id) && preview.projectOwners[id] !== owners[id],
+        );
+        if (dropped.length > 0 || reassigned.length > 0) {
+          // connect refuses a directory, so a config file that is gone or replaced needs
+          // a restore or an intentional disconnect instead.
+          if (!isExistingFile(configPath)) {
+            throw new Error(
+              `${configPath} is not a config file; restore it, or run \`spur disconnect ${configPath}\` to remove it intentionally`,
+            );
+          }
+          const invalid = preview.invalidConfigs.find((entry) => entry.configPath === configPath);
+          const reason =
+            invalid?.message ??
+            [
+              ...(dropped.length > 0 ? [`would drop ${dropped.join(", ")}`] : []),
+              ...(reassigned.length > 0 ? [`would reassign ${reassigned.join(", ")}`] : []),
+            ].join(" and ");
+          throw new Error(`${reason}; run \`spur connect ${configPath}\` to apply`);
+        }
+      }
+      await reloadAutomation(preview, configPath, action);
+      return true;
+    } catch (error) {
+      // sources === null: rollback failed, onRollbackFailed already logged.
+      if (sources !== null) {
+        logEvent("daemon.reload.failed", {
+          level: "error",
+          message: `${action === "reload" ? "Cron edit" : "Fast-forward"} reload failed; previous config restored: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        });
+      }
+      return false;
+    }
   };
   const handleRequest = async (
     request: IncomingMessage,
@@ -1942,25 +2011,8 @@ export async function startServer(
           // interleave between the YAML write and the reload.
           const result = await withReloadGate(async () => {
             const saved = saveCronJobDraft(editorContext(), identity, body);
-            try {
-              await reloadAutomation(
-                service.previewConfigReload(saved.ownerPath),
-                saved.ownerPath,
-                "reload",
-              );
-              return { ...saved, activation: "applied" as const };
-            } catch (error) {
-              // sources === null: rollback failed, onRollbackFailed already logged.
-              if (sources !== null) {
-                logEvent("daemon.reload.failed", {
-                  level: "error",
-                  message: `Cron edit reload failed; previous config restored: ${
-                    error instanceof Error ? error.message : String(error)
-                  }`,
-                });
-              }
-              return { ...saved, activation: "failed" as const };
-            }
+            const applied = await reloadChangedConfig(saved.ownerPath, "reload");
+            return { ...saved, activation: applied ? ("applied" as const) : ("failed" as const) };
           });
           sendJson(response, 200, result);
         } catch (error) {
@@ -2018,6 +2070,7 @@ export async function startServer(
           agent,
           ...(await listAgentModelCatalog(agent, {
             codexHomePath: service.config.models.codexHome,
+            dataDir: service.config.dataDir,
           })),
         });
         return;
@@ -2552,11 +2605,11 @@ export async function startServer(
       const autoPingListMatch = path.match(/^\/sessions\/([^/]+)\/auto-ping-suppressions$/);
       if (method === "GET" && autoPingListMatch?.[1]) {
         const targetSessionId = decodeAutoPingPathSegment(autoPingListMatch[1]);
-        await authorizeAutoPingTarget({
+        authorizeAutoPingTarget({
           origin,
           callerHeader: request.headers["x-spur-caller-session"],
           targetSessionId,
-          lookup: (sessionId) => service.get(sessionId),
+          lookup: (sessionId) => service.getSessionIdentity(sessionId),
         });
         sendJson(response, 200, {
           records: autoPing.list(targetSessionId),
@@ -2570,11 +2623,11 @@ export async function startServer(
       const autoPingMuteMatch = path.match(/^\/sessions\/([^/]+)\/auto-ping-suppressions\/mute$/);
       if (method === "POST" && autoPingMuteMatch?.[1]) {
         const targetSessionId = decodeAutoPingPathSegment(autoPingMuteMatch[1]);
-        await authorizeAutoPingTarget({
+        authorizeAutoPingTarget({
           origin,
           callerHeader: request.headers["x-spur-caller-session"],
           targetSessionId,
-          lookup: (sessionId) => service.get(sessionId),
+          lookup: (sessionId) => service.getSessionIdentity(sessionId),
         });
         const body = await readJsonBody<unknown>(request).catch(() => {
           throw new AutoPingError("invalid_request", 400, "Auto-ping body must be valid JSON");
@@ -2606,11 +2659,11 @@ export async function startServer(
       );
       if (method === "POST" && autoPingResumeMatch?.[1]) {
         const targetSessionId = decodeAutoPingPathSegment(autoPingResumeMatch[1]);
-        await authorizeAutoPingTarget({
+        authorizeAutoPingTarget({
           origin,
           callerHeader: request.headers["x-spur-caller-session"],
           targetSessionId,
-          lookup: (sessionId) => service.get(sessionId),
+          lookup: (sessionId) => service.getSessionIdentity(sessionId),
         });
         const body = await readJsonBody<unknown>(request).catch(() => {
           throw new AutoPingError("invalid_request", 400, "Auto-ping body must be valid JSON");
@@ -3235,7 +3288,8 @@ export async function startServer(
               }),
             }
           : humanTodoOptions(origin, callerHeader);
-        sendJson(response, 200, await service.handoff(handoffSessionId, body, todoOptions));
+        const successor = await service.handoff(handoffSessionId, body, todoOptions);
+        if (!response.destroyed) sendJson(response, 200, successor);
         return;
       }
 
@@ -3565,6 +3619,46 @@ export async function startServer(
           return;
         }
         sendArtifact(response, await service.getTaskArtifact(project, taskId, deskId, artifactId));
+        return;
+      }
+      const taskRetentionMatch = path.match(/^\/tasks\/([^/]+)\/([^/]+)\/retention$/);
+      if (method === "PATCH" && taskRetentionMatch?.[1] && taskRetentionMatch[2]) {
+        if (!isTaskRetentionOperator(origin, request.headers["x-spur-caller-session"])) {
+          sendError(
+            response,
+            403,
+            "Task retention writes require CLI or UI origin without an agent caller",
+          );
+          return;
+        }
+        const project = decodeTaskSegment(taskRetentionMatch[1]);
+        const taskId = decodeTaskSegment(taskRetentionMatch[2]);
+        const body = await readJsonBody<unknown>(request);
+        sendJson(response, 200, await tasks.updateRetention(project, taskId, body));
+        return;
+      }
+      const taskCleanupMatch = path.match(/^\/tasks\/([^/]+)\/([^/]+)\/cleanup$/);
+      if (method === "POST" && taskCleanupMatch?.[1] && taskCleanupMatch[2]) {
+        const body = parseBody(
+          taskCleanupSchema,
+          await readJsonBody<unknown>(request),
+          "invalid_task",
+        );
+        if (
+          body.apply !== undefined &&
+          !isTaskRetentionOperator(origin, request.headers["x-spur-caller-session"])
+        ) {
+          sendError(
+            response,
+            403,
+            "Applying task cleanup requires CLI or UI origin without an agent caller",
+          );
+          return;
+        }
+        const project = decodeTaskSegment(taskCleanupMatch[1]);
+        const taskId = decodeTaskSegment(taskCleanupMatch[2]);
+        await tasks.get(project, taskId);
+        sendJson(response, 200, await service.cleanupTaskArtifacts(project, taskId, body.apply));
         return;
       }
       const taskMatch = path.match(/^\/tasks\/([^/]+)\/([^/]+)$/);
@@ -4291,9 +4385,14 @@ export async function startServer(
   });
 
   let shutdownPromise: Promise<void> | null = null;
+  // Holder, not a later const: a signal during startup can run shutdown before the subscription.
+  const projectConfigSubscription: { unsubscribe?: () => void } = {};
   const shutdown = (exitProcess: boolean): Promise<void> => {
     if (shutdownPromise) return shutdownPromise;
     shutdownPromise = (async () => {
+      // No fast-forward reload starts after shutdown begins; an already running reload still
+      // races shutdown (#1749).
+      projectConfigSubscription.unsubscribe?.();
       ready = false;
       logEvent("daemon.stopping", {
         level: "info",
@@ -4441,6 +4540,17 @@ export async function startServer(
       message: `Reboot restore at boot failed: ${message}`,
     });
   }
+
+  // Fire-and-forget: the emitter is a background tick and must not wait on a reload. A queued
+  // entry that reaches the gate after shutdown began does nothing.
+  projectConfigSubscription.unsubscribe = service.projectConfigChanges.subscribe(
+    ({ configPath, acknowledge }) => {
+      void withReloadGate(async () => {
+        if (shutdownPromise) return;
+        acknowledge(await reloadChangedConfig(configPath, "fast-forward"));
+      });
+    },
+  );
 
   return Object.assign(service, {
     async stop(): Promise<void> {

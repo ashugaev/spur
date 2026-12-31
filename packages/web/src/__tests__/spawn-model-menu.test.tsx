@@ -57,10 +57,15 @@ const ACCOUNTS: AuthAccountsResponse = {
 
 function mockCatalog({
   accounts,
+  modelResponse,
   models = MODELS,
-}: { accounts?: Promise<Response>; models?: AgentModelsResponse } = {}) {
+}: {
+  accounts?: Promise<Response>;
+  modelResponse?: Promise<Response>;
+  models?: AgentModelsResponse;
+} = {}) {
   const fetch = vi.fn(async (url: string) => {
-    if (url.startsWith("/api/models?")) return Response.json(models);
+    if (url.startsWith("/api/models?")) return modelResponse ?? Response.json(models);
     if (url === "/api/auth-accounts") return accounts ?? Response.json(ACCOUNTS);
     return new Response(null, { status: 404 });
   });
@@ -261,18 +266,25 @@ describe("SpawnModelMenu", () => {
 
   it("preserves a pin when discovery has no cached account list and leaves model validity independent", async () => {
     let fail: ((result: Response) => void) | undefined;
+    let resolveModels: ((result: Response) => void) | undefined;
     const accounts = new Promise<Response>((resolve) => {
       fail = resolve;
     });
-    mockCatalog({ accounts });
+    const models = new Promise<Response>((resolve) => {
+      resolveModels = resolve;
+    });
+    mockCatalog({ accounts, modelResponse: models });
     renderMenu({ initialAccount: "work" });
     const menu = openModelMenu();
     expect(menu.getByRole("status", { name: "Loading accounts" })).toBeInTheDocument();
     fail?.(Response.json({ error: "down" }, { status: 502 }));
     expect(await menu.findByText("Accounts unavailable")).toBeInTheDocument();
     expect(menu.getByText("Pinned account")).toBeInTheDocument();
+    const spawn = screen.getByRole("button", { name: "Spawn" });
+    expect(spawn).toBeDisabled();
+    resolveModels?.(Response.json(MODELS));
+    await waitFor(() => expect(spawn).toBeEnabled());
     expect(screen.getByLabelText("Selected account")).toHaveTextContent("work");
-    expect(screen.getByRole("button", { name: "Spawn" })).toBeEnabled();
   });
 
   it("keeps an explicitly chosen account through a failed refresh until the user selects Default", async () => {

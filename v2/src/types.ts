@@ -1480,6 +1480,8 @@ export interface SessionRecord {
   telegramHandoffCompletion?: Pick<TelegramTopicAllocation, "sessionId" | "attemptId">;
   /** Internal: source session of the handoff that created this one; set at placeholder write. */
   handoffSourceId?: string;
+  /** Internal: a successor may have launched, but the handoff did not commit. */
+  handoffLaunchUnconfirmed?: true;
   // The id of the workspace (shared git worktree) this session lives in.
   // Equals the session's own id for a session that does not share a
   // workspace; otherwise the id of the session whose workspace it joined
@@ -1501,6 +1503,11 @@ export interface SessionRecord {
   agent: AgentName;
   model?: string;
   reasoningEffort?: ProviderReasoningEffort;
+  /** Effective effort held for deferred validation, or the resulting launch outcome. */
+  claudeEffort?: {
+    state: "deferred" | "applied" | "native_default";
+    effort: ProviderReasoningEffort;
+  };
   mode?: string;
   planMode?: boolean;
   restrictWrites?: boolean;
@@ -1775,6 +1782,7 @@ export interface SessionView extends Omit<
   | "submitInputReceipt"
   | "prAlertTransfer"
   | "agentLaunchId"
+  | "claudeEffort"
   | "claudeStatusOwner"
   | "taskStatusRevision"
   | "taskStatus"
@@ -1785,6 +1793,7 @@ export interface SessionView extends Omit<
   | "handoffIdempotency"
   | "telegramHandoffCompletion"
   | "handoffSourceId"
+  | "handoffLaunchUnconfirmed"
   | "blockedTriggerNotices"
   | "spawnIntent"
   | "sidecarLaunches"
@@ -1817,6 +1826,7 @@ export interface SessionView extends Omit<
   runtimeAlive: boolean;
   coldPromptAvailable?: true;
   workspaceExists: boolean;
+  recoveryRestriction?: SessionNotRestorablePayload;
   state: SessionState;
   stateSource?: StateSource;
   /** Pending question, Claude menu or interface consent the session waits on. */
@@ -1879,6 +1889,7 @@ export type DashboardOmittedField =
   | "allowedTriggers"
   | "agentSessionId"
   | "agentLaunchId"
+  | "claudeEffort"
   | "claudeStatusOwner"
   | "taskStatusRevision"
   | "taskStatus"
@@ -1889,6 +1900,7 @@ export type DashboardOmittedField =
   | "handoffIdempotency"
   | "telegramHandoffCompletion"
   | "handoffSourceId"
+  | "handoffLaunchUnconfirmed"
   | "blockedTriggerNotices"
   | "spawnIntent"
   | "sidecarLaunches"
@@ -1911,6 +1923,7 @@ export interface DashboardSessionView extends Omit<SessionRecord, DashboardOmitt
   lifecycle: SessionLifecycleSnapshot;
   runtimeAlive: boolean;
   workspaceExists: boolean;
+  recoveryRestriction?: SessionNotRestorablePayload;
   state: SessionState;
   stateSource?: StateSource;
   request?: SessionRequestView;

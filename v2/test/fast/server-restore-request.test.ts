@@ -17,7 +17,7 @@ import {
 import { SessionService } from "../../src/session-service.js";
 import * as eventSources from "../../src/event-sources/index.js";
 import { writeSession } from "../../src/metadata.js";
-import type { SessionRecord, SessionView } from "../../src/types.js";
+import type { HandoffSessionResponse, SessionRecord, SessionView } from "../../src/types.js";
 
 describe("parseRestoreSessionRequest", () => {
   it.each([parseCompleteSessionRequest, parseRestoreSessionRequest])(
@@ -202,6 +202,86 @@ describe("POST /sessions/:id/restore and /reopen forward the force override", ()
       });
     },
   );
+
+  it("keeps a keyed handoff running after the HTTP client disconnects", async () => {
+    await withServer(async (port, server) => {
+      let start!: () => void;
+      const started = new Promise<void>((resolve) => {
+        start = resolve;
+      });
+      let release!: (value: HandoffSessionResponse) => void;
+      const pending = new Promise<HandoffSessionResponse>((resolve) => {
+        release = resolve;
+      });
+      const successor = { id: "demo-2", movedTodoItems: 0 } as HandoffSessionResponse;
+      const seam = server as unknown as { handoffOnce(): Promise<HandoffSessionResponse> };
+      const birth = vi.spyOn(seam, "handoffOnce").mockImplementation(() => {
+        start();
+        return pending;
+      });
+      const handoff = vi.spyOn(server, "handoff");
+      const controller = new AbortController();
+      const request = (signal?: AbortSignal) =>
+        fetch(`http://127.0.0.1:${port}/sessions/demo-1/handoff`, {
+          method: "POST",
+          body: JSON.stringify({ agent: "codex", idempotencyKey: "disconnect" }),
+          ...(signal ? { signal } : {}),
+        });
+      try {
+        const disconnect = expect(request(controller.signal)).rejects.toThrow();
+        await started;
+        controller.abort();
+        await disconnect;
+        const retry = request();
+        await vi.waitFor(() => expect(handoff).toHaveBeenCalledTimes(2));
+        release(successor);
+        const response = await retry;
+        expect(response.status).toBe(200);
+        expect(await response.json()).toMatchObject({ ...successor, replayed: true });
+        expect(birth).toHaveBeenCalledOnce();
+      } finally {
+        release(successor);
+        birth.mockRestore();
+        handoff.mockRestore();
+      }
+    });
+  });
+
+  it("returns predecessor recovery actions for an abandoned handoff across recovery routes", async () => {
+    await withServer(async (port, server) => {
+      const now = new Date().toISOString();
+      const successor: SessionRecord = {
+        id: "demo-2",
+        project: "demo",
+        agent: "claude",
+        prompt: "handoff",
+        branch: "demo-1",
+        worktree: false,
+        worktreePath: server.config.worktreeDir,
+        tmuxSession: "demo-2",
+        launchCommand: "",
+        status: "errored",
+        handoffSourceId: "demo-1",
+        createdAt: now,
+        updatedAt: now,
+      };
+      writeSession(server.config.dataDir, successor);
+      for (const action of ["restore", "respawn", "reopen"] as const) {
+        const response = await fetch(`http://127.0.0.1:${port}/sessions/demo-2/${action}`, {
+          method: "POST",
+          body: "{}",
+        });
+        expect(response.status).toBe(409);
+        expect(await response.json()).toMatchObject({
+          code: "session_not_restorable",
+          sessionId: "demo-2",
+          reason:
+            "Handoff successor demo-2 did not launch. Restore or retry handoff from predecessor demo-1.",
+          availableActions: ["force_kill"],
+        });
+      }
+    });
+  });
 
   async function withServer(
     run: (port: number, server: StartedServer) => Promise<void>,

@@ -3,8 +3,11 @@ import type * as Fs from "node:fs";
 import type * as Os from "node:os";
 import type * as Readline from "node:readline";
 import type * as CodexModule from "../../src/agents/codex.js";
+import { once } from "node:events";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
+import { Worker } from "node:worker_threads";
+import { crc32, gunzipSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 
 vi.mock("node:fs", () => ({
@@ -1719,6 +1722,1444 @@ describe("scanCodexRolloutForMessage", () => {
       }
     },
   );
+
+  async function createStartupReceiptFixture(signal: AbortSignal) {
+    const realFs = await vi.importActual<typeof Fs>("node:fs");
+    const realOs = await vi.importActual<typeof Os>("node:os");
+    const realPromises = await vi.importActual<typeof FsPromises>("node:fs/promises");
+    const realReadline = await vi.importActual<typeof Readline>("node:readline");
+    const previousFs = { ...(await import("node:fs")) };
+    const previousPromises = { ...(await import("node:fs/promises")) };
+    const previousReadline = { ...(await import("node:readline")) };
+    const base = await realPromises.mkdtemp(join(realOs.tmpdir(), "spur-codex-startup-"));
+    const root = join(base, `codex's "home" & hooks`, "sessions");
+    await realPromises.mkdir(root, { recursive: true });
+    const file = join(root, "startup.jsonl");
+    const image = { path: join(root, "evidence.jpg"), bytes: Buffer.from("startup image") };
+    const at = (second: number) => `2026-03-18T10:00:0${second}.000Z`;
+    const record = (type: string, payload: object, second: number, meta: object = {}) =>
+      JSON.stringify({ timestamp: at(second), type, payload, ...meta });
+    const text = (text: string) => ({ type: "input_text", text });
+    const user = (content: unknown, second: number, outer: object = {}, payload: object = {}) =>
+      record(
+        "response_item",
+        { type: "message", role: "user", content, ...payload },
+        second,
+        outer,
+      );
+    const event = (type: string, second: number, turn_id = "first") =>
+      record("event_msg", { type, turn_id }, second);
+    const meta = record("session_meta", { id: "native", cwd: "/worktree", timestamp: at(1) }, 2);
+    const receipt = {
+      nativeSessionId: "native",
+      worktreePath: "/worktree",
+      offsets: {},
+      uncertainAt: at(0),
+      message: " exact prompt\n",
+      images: [image],
+    };
+    const imageParts = (url: string, path = image.path, index = 1, detail?: string) => [
+      text(`<image name=[Image #${index}] path="${path}">`),
+      { type: "input_image", image_url: url, ...(detail !== undefined ? { detail } : {}) },
+      text("</image>"),
+    ];
+    const url = (bytes: Buffer, format = "jpeg") =>
+      `data:image/${format};base64,${bytes.toString("base64")}`;
+    const promptParts = [...imageParts(url(image.bytes)), text(receipt.message)];
+    const input = (bytes: Buffer, second: number) =>
+      user([...imageParts(url(bytes)), text(receipt.message)], second);
+    const prelude = user(
+      [
+        text("# AGENTS.md instructions for /worktree\n\nRepository instructions"),
+        text("<environment_context>\n  <cwd>/worktree</cwd>\n</environment_context>"),
+      ],
+      4,
+    );
+    const start = event("task_started", 3);
+    const prompt = input(image.bytes, 5);
+    const complete = event("task_complete", 6);
+    const rollout = [meta, start, prelude, prompt, complete];
+    const writeRollout = (records: readonly string[], path = file) => {
+      signal.throwIfAborted();
+      return realPromises.writeFile(path, records.join("\n") + "\n");
+    };
+
+    vi.doMock("node:fs", () => realFs);
+    vi.doMock("node:fs/promises", () => realPromises);
+    vi.doMock("node:readline", () => realReadline);
+    vi.resetModules();
+    const dispose = async () => {
+      vi.doMock("node:fs", () => previousFs);
+      vi.doMock("node:fs/promises", () => previousPromises);
+      vi.doMock("node:readline", () => previousReadline);
+      await realPromises.rm(base, { recursive: true, force: true });
+    };
+    try {
+      const actual = await vi.importActual<typeof CodexModule>("../../src/agents/codex.js");
+      const hasReceipt = (
+        scope: Parameters<typeof CodexModule.hasCodexStartupReceipt>[1] = receipt,
+      ) => {
+        signal.throwIfAborted();
+        return actual.hasCodexStartupReceipt(root, scope, signal);
+      };
+      const check = async (
+        label: string,
+        rows: readonly string[],
+        expected: boolean,
+        scope: Parameters<typeof CodexModule.hasCodexStartupReceipt>[1] = receipt,
+      ) => {
+        await writeRollout(rows);
+        await expect(hasReceipt(scope), label).resolves.toBe(expected);
+      };
+      const readPass = async (
+        scope: Parameters<typeof CodexModule.scanCodexStartupReceipt>[1],
+        progress?: CodexModule.CodexStartupProgress,
+      ) => {
+        signal.throwIfAborted();
+        const result = await actual.scanCodexStartupReceipt(root, scope, signal, progress);
+        if (!result) throw new Error("Missing startup proof pass");
+        try {
+          expect(result.revalidate()).toBe(true);
+          return result.outcome;
+        } finally {
+          await result.close();
+        }
+      };
+      return {
+        actual,
+        base,
+        root,
+        file,
+        realPromises,
+        image,
+        at,
+        record,
+        text,
+        user,
+        event,
+        receipt,
+        imageParts,
+        url,
+        promptParts,
+        input,
+        start,
+        prompt,
+        complete,
+        meta,
+        prelude,
+        rollout,
+        writeRollout,
+        hasReceipt,
+        check,
+        readPass,
+        dispose,
+        signal,
+      };
+    } catch (error) {
+      await dispose();
+      throw error;
+    }
+  }
+
+  function startupReceiptTest(
+    name: string,
+    exercise: (fixture: Awaited<ReturnType<typeof createStartupReceiptFixture>>) => Promise<void>,
+  ) {
+    it(name, { timeout: 75_000 }, ({ signal, onTestFinished }) => {
+      const pending = (async () => {
+        const fixture = await createStartupReceiptFixture(signal);
+        try {
+          signal.throwIfAborted();
+          await exercise(fixture);
+        } finally {
+          await fixture.dispose();
+        }
+      })();
+      // A runner timeout aborts the proof. Wait for worker shutdown and file cleanup.
+      onTestFinished(() => pending.catch(() => {}));
+      return pending;
+    });
+  }
+
+  async function encodeFixturePng(data: Buffer, width: number, height: number, source: boolean) {
+    const { default: sharp } = await import("sharp");
+    const png = await sharp(data, { raw: { width, height, channels: 4 } })
+      .png()
+      .toBuffer();
+    // Sharp adds pHYs. Native output contains only IHDR, IDAT and IEND.
+    return source ? png : Buffer.concat([png.subarray(0, 33), png.subarray(54)]);
+  }
+
+  type Pixel = readonly [number, number, number, number, number, number];
+  function makePng(width: number, height: number, changes: readonly Pixel[], source = false) {
+    const data = Buffer.alloc(width * height * 4).fill(Buffer.from([41, 113, 229, 167]));
+    for (const [x, y, ...pixel] of changes) data.set(pixel, (y * width + x) * 4);
+    return encodeFixturePng(data, width, height, source);
+  }
+
+  const transparentPng = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAACddGYaAAAAHElEQVR4nGMQW3jqPwMDA4PYwlP/GWEMBgYGBgBtkQeCGN9UdQAAAABJRU5ErkJggg==",
+    "base64",
+  );
+
+  startupReceiptTest(
+    "proves original Codex startup framing and image receipts",
+    async ({
+      actual,
+      base,
+      root,
+      file,
+      realPromises,
+      image,
+      at,
+      record,
+      text,
+      user,
+      event,
+      receipt,
+      imageParts,
+      url,
+      promptParts,
+      input,
+      start,
+      prompt,
+      complete,
+      meta,
+      prelude,
+      rollout,
+      writeRollout,
+      hasReceipt,
+      check,
+      signal,
+    }) => {
+      await writeRollout(rollout);
+      expect(
+        (await actual.scanCodexRolloutForMessage(root, receipt.message, new Map())).found,
+      ).toBe(false);
+      await expect(hasReceipt()).resolves.toBe(true);
+      await check(
+        "bounded reader assembles multi-chunk records",
+        [
+          meta,
+          start,
+          record("event_msg", { type: "token_count", padding: "x".repeat(2 << 20) }, 4),
+          prompt,
+          complete,
+        ],
+        true,
+      );
+      for (const [label, scope] of [
+        ["wrong native ID", { nativeSessionId: "foreign" }],
+        ["wrong CWD", { worktreePath: "/foreign" }],
+        ["recorded zero offset", { offsets: { [file]: 0 } }],
+        ["pre-attempt metadata", { uncertainAt: at(2) }],
+        ["invalid attempt", { uncertainAt: "invalid" }],
+      ] as const) {
+        await expect(hasReceipt({ ...receipt, ...scope }), label).resolves.toBe(false);
+      }
+      for (const [label, records] of [
+        [
+          "wrong image bytes",
+          [meta, start, prelude, input(Buffer.from("other image"), 5), complete],
+        ],
+        ["malformed user content", [meta, start, user("invalid", 4), prompt, complete]],
+        ["missing completion", [meta, start, prelude, prompt]],
+        ["wrong completion", [meta, start, prelude, prompt, event("task_complete", 6, "foreign")]],
+        [
+          "later matching turn",
+          [
+            meta,
+            start,
+            user([text("other input")], 4),
+            event("task_complete", 5),
+            event("task_started", 6, "second"),
+            input(image.bytes, 7),
+            event("task_complete", 8, "second"),
+          ],
+        ],
+      ] as const) {
+        await check(label, records, false);
+      }
+
+      const fromBase64 = (encoded: string) => Buffer.from(encoded, "base64");
+      const gif = fromBase64(
+        "R0lGODlhAwACAPAAABahygAAACH5BAAAAAAAIf8LSW1hZ2VNYWdpY2sOZ2FtbWE9MC40NTQ1NDUALAAAAAADAAIAAAIChF8AOw==",
+      );
+      const png = fromBase64(
+        "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAACddGYaAAAAJUlEQVR4AQEaAOX/ABahyv8Wocr/FqHK/wAWocr/FqHK/xahyv+6bg8BBbklHQAAAABJRU5ErkJggg==",
+      );
+      const wrongPixels = fromBase64(
+        "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAACddGYaAAAAEklEQVR4nGOYu/DUfxhmQOYAAOhPEitfe2F+AAAAAElFTkSuQmCC",
+      );
+      const transparentGif = fromBase64(
+        "R0lGODlhAwACAIEAAAAAABahygAAAAAAACH5BAEAAAAALAAAAAADAAIAAAgIAAMAEBggQEAAOw==",
+      );
+      const wrongAlpha = fromBase64(
+        "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAACddGYaAAAAHUlEQVR4nGMQW3jqPwMDw3+xhaf+MzIwMDBABRgAf38IgX804DUAAAAASUVORK5CYII=",
+      );
+      const apng = fromBase64(
+        "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAACddGYaAAAACGFjVEwAAAACAAAAAPONk3AAAAAaZmNUTAAAAAAAAAADAAAAAgAAAAAAAAAAAAEACgAAP7ZcWAAAABxJREFUeJxjEFt46j8DAwOD2MJT/xlhDAYGBgYAbZEHghjfVHUAAAAaZmNUTAAAAAEAAAABAAAAAQAAAAEAAAAAAAEACgAAAIIFxAAAABFmZEFUAAAAAnicY2BgYPgPAAEEAQBM6W0yAAAAAElFTkSuQmCC",
+      );
+      const animatedGif = fromBase64(
+        "R0lGODlhAwACAIEAAAAAABahygAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQBCgAAACwAAAAAAwACAAAICAADABAYIEBAACH5BAEKAAAALAAAAAACAAIAgQAAABahygAAAAAAAAgGAAEIBBAQADs=",
+      );
+      const oversized = fromBase64(
+        "iVBORw0KGgoAAAANSUhEUgAACAEAAAABCAYAAACl1iXMAAAAJUlEQVR4nO3DAQkAAAgDMFPY3zovpTmEDVY9WVVVVVVVVVX1/wNaggOt23JzQgAAAABJRU5ErkJggg==",
+      );
+      // These three GIF/PNG pairs come from Codex 0.180.0 prompt preparation.
+      const globalGif = fromBase64(
+        "R0lGODlhAwACAIEAAO0dUxahygAAAAAAACH5BAEAAAAALAAAAAADAAIAAAgIAAMAEBggQEAAOw==",
+      );
+      const globalPng = fromBase64(
+        "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAACddGYaAAAAJUlEQVR4AQEaAOX/ABahyv/tHVMAFqHK/wDtHVMAFqHK/xahyv+dyQy79bRSXAAAAABJRU5ErkJggg==",
+      );
+      const localGif = fromBase64(
+        "R0lGODlhAwACAIEAAO0dUxahygAAAAAAACH5BAEAAAAALAAAAAADAAIAgcZRLBahygAAAAAAAAgIAAMAEBggQEAAOw==",
+      );
+      const localPng = fromBase64(
+        "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAACddGYaAAAAJUlEQVR4AQEaAOX/ABahyv/GUSwAFqHK/wDGUSwAFqHK/xahyv+aowyHOB+mfgAAAABJRU5ErkJggg==",
+      );
+      const offsetGif = fromBase64(
+        "R0lGODlhBQAEAIEAAO0dUxahygAAAAAAACH5BAEAAAAALAEAAQADAAIAAAgIAAMAEBggQEAAOw==",
+      );
+      const offsetPng = fromBase64(
+        "iVBORw0KGgoAAAANSUhEUgAAAAUAAAAECAYAAABGM/VAAAAAX0lEQVR4AQFUAKv/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWocr/7R1TABahyv8AAAAAAAAAAADtHVMAFqHK/xahyv8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADzMMu7j7QIkAAAAASUVORK5CYII=",
+      );
+      const { default: sharp } = await import("sharp");
+      const replacePixel = async (png: Buffer, index: number, pixel: number[]) => {
+        const { data, info } = await sharp(png).raw().toBuffer({ resolveWithObject: true });
+        data.set(pixel, index * 4);
+        return encodeFixturePng(data, info.width, info.height, false);
+      };
+      const gifByte = (offset: number, value: number) => {
+        const copy = Buffer.from(globalGif);
+        copy[offset] = value;
+        return copy;
+      };
+      const gifGce = globalGif.subarray(25, 33);
+      const wrongChecksum = Buffer.concat([png.subarray(0, -1), Buffer.from([0])]);
+      const corruptEmptyIdat = fromBase64("AAAAAElEQVQAAAAA");
+      for (const [label, original, rendered, expected] of [
+        ["exact PNG bytes", png, url(png, "png"), true],
+        ["Codex re-encoded GIF", gif, url(png, "png"), true],
+        ["same dimensions, different pixels", gif, url(wrongPixels, "png"), false],
+        ["equal transparent pixels", transparentGif, url(transparentPng, "png"), true],
+        ["native hidden global palette RGB", globalGif, url(globalPng, "png"), true],
+        ["native hidden local palette RGB", localGif, url(localPng, "png"), true],
+        ["native offset transparent frame", offsetGif, url(offsetPng, "png"), true],
+        ["exact GIF bytes", globalGif, url(globalGif, "gif"), true],
+        [
+          "wrong hidden RGB",
+          globalGif,
+          url(await replacePixel(globalPng, 1, [0, 0, 0, 0]), "png"),
+          false,
+        ],
+        [
+          "wrong visible RGB",
+          globalGif,
+          url(await replacePixel(globalPng, 0, [0, 161, 202, 255]), "png"),
+          false,
+        ],
+        [
+          "wrong transparent alpha",
+          globalGif,
+          url(await replacePixel(globalPng, 1, [237, 29, 83, 1]), "png"),
+          false,
+        ],
+        [
+          "nonzero offset border",
+          offsetGif,
+          url(await replacePixel(offsetPng, 0, [237, 29, 83, 0]), "png"),
+          false,
+        ],
+        ["out of frame bounds", gifByte(34, 1), url(globalPng, "png"), false],
+        [
+          "missing active palette",
+          Buffer.concat([gifByte(10, 1).subarray(0, 13), globalGif.subarray(25)]),
+          url(globalPng, "png"),
+          false,
+        ],
+        [
+          "truncated palette",
+          Buffer.concat([globalGif.subarray(0, 24), globalGif.subarray(25)]),
+          url(globalPng, "png"),
+          false,
+        ],
+        ["invalid GCE size", gifByte(27, 3), url(globalPng, "png"), false],
+        ["invalid GCE reserved bits", gifByte(28, 0x21), url(globalPng, "png"), false],
+        ["invalid GCE terminator", gifByte(32, 1), url(globalPng, "png"), false],
+        ["invalid GCE transparency index", gifByte(31, 4), url(globalPng, "png"), false],
+        [
+          "duplicate GCE",
+          Buffer.concat([globalGif.subarray(0, 33), gifGce, globalGif.subarray(33)]),
+          url(globalPng, "png"),
+          false,
+        ],
+        [
+          "late GCE",
+          Buffer.concat([globalGif.subarray(0, -1), gifGce, globalGif.subarray(-1)]),
+          url(globalPng, "png"),
+          false,
+        ],
+        [
+          "plain text consuming GCE",
+          Buffer.concat([
+            globalGif.subarray(0, 33),
+            Buffer.from([0x21, 1, 12, ...Buffer.alloc(12), 0]),
+            globalGif.subarray(33),
+          ]),
+          url(globalPng, "png"),
+          false,
+        ],
+        ["invalid LZW code size", gifByte(43, 9), url(globalPng, "png"), false],
+        [
+          "out of palette LZW pixel",
+          gifByte(46, 9),
+          url(
+            await replacePixel(
+              await replacePixel(globalPng, 0, [237, 29, 83, 0]),
+              2,
+              [237, 29, 83, 0],
+            ),
+            "png",
+          ),
+          false,
+        ],
+        ["different alpha", transparentGif, url(wrongAlpha, "png"), false],
+        ["animated GIF", animatedGif, url(transparentPng, "png"), false],
+        ["APNG", transparentGif, url(apng, "png"), false],
+        ["malformed PNG", gif, url(png.subarray(0, -1), "png"), false],
+        ["IEND checksum", gif, url(wrongChecksum, "png"), false],
+        [
+          "empty IDAT checksum",
+          gif,
+          url(Buffer.concat([png.subarray(0, -12), corruptEmptyIdat, png.subarray(-12)]), "png"),
+          false,
+        ],
+        ["malformed GIF", gif.subarray(0, -1), url(png, "png"), false],
+        [
+          "unknown GIF block before trailer",
+          Buffer.concat([gif.subarray(0, -1), Buffer.from([0, 0x3b])]),
+          url(png, "png"),
+          false,
+        ],
+        ["concatenated GIF streams", Buffer.concat([gif, gif]), url(png, "png"), false],
+        ["noncanonical base64", gif, url(png, "png").replace(/=+$/, ""), false],
+        ["incorrect prepared MIME", gif, url(png, "gif"), false],
+        ["oversize image dimensions", gif, url(oversized, "png"), false],
+      ] as const) {
+        await check(
+          label,
+          [meta, start, user([...imageParts(rendered), text(receipt.message)], 5), complete],
+          expected,
+          { ...receipt, images: [{ ...image, bytes: original }] },
+        );
+      }
+      const wrongPath = `${image.path}-foreign`;
+      await check(
+        "wrong framed path",
+        [
+          meta,
+          start,
+          user([...imageParts(url(image.bytes), wrongPath), text(receipt.message)], 5),
+          complete,
+        ],
+        false,
+      );
+      const secondImage = { path: wrongPath, bytes: Buffer.from("another image") };
+      const parts = imageParts(url(secondImage.bytes), secondImage.path, 2);
+      await check(
+        "wrong image count",
+        [
+          meta,
+          start,
+          user([...promptParts.slice(0, -1), ...parts, text(receipt.message)], 5),
+          complete,
+        ],
+        false,
+      );
+      await check(
+        "wrong ordered images",
+        [
+          meta,
+          start,
+          user(
+            [
+              ...imageParts(url(secondImage.bytes), secondImage.path),
+              ...imageParts(url(image.bytes), image.path, 2),
+              text(receipt.message),
+            ],
+            5,
+          ),
+          complete,
+        ],
+        false,
+        { ...receipt, images: [image, secondImage] },
+      );
+
+      const legacy = (payload: object = {}, outer: object = {}, second = 6) =>
+        record(
+          "event_msg",
+          {
+            type: "user_message",
+            message: receipt.message,
+            local_images: [image.path],
+            ...payload,
+          },
+          second,
+          outer,
+        );
+      const typedInputs = (path = image.path, message = receipt.message) => [
+        { type: "local_image", path },
+        { type: "text", text: message, text_elements: [] },
+      ];
+      const typed = (payload: object = {}) =>
+        record(
+          "event_msg",
+          {
+            type: "item_completed",
+            thread_id: "native",
+            turn_id: "first",
+            item: { type: "UserMessage", content: typedInputs() },
+            ...payload,
+          },
+          6,
+        );
+      const hookPath = join(base, "codex's &quot;home&quot; &amp; hooks", "hooks.json");
+      const stop = (textBody = "Continue &amp; verify &lt;done&gt;", path = hookPath) =>
+        `<hook_prompt hook_run_id="stop:0:${path}">${textBody}</hook_prompt>`;
+      const hook = (fragment = stop(), outer: object = {}, payload: object = {}, second = 7) =>
+        user([text(fragment)], second, outer, payload);
+      const done = event("task_complete", 9);
+      for (const [label, rows, expected] of [
+        ["exact legacy companion", [prompt, legacy(), done], true],
+        [
+          "legacy companion without paths",
+          [prompt, legacy({ local_images: undefined, audio: [] }), done],
+          true,
+        ],
+        ["legacy companion before raw input", [legacy({}, {}, 4), prompt, done], false],
+        ["legacy companion alone", [legacy(), done], false],
+        ["legacy wrong text", [prompt, legacy({ message: "other" }), done], false],
+        ["legacy wrong paths", [prompt, legacy({ local_images: [wrongPath] }), done], false],
+        ["legacy contradictory inline image", [prompt, legacy({ images: ["extra"] }), done], false],
+        [
+          "legacy contradictory local audio",
+          [prompt, legacy({ local_audio: ["extra"] }), done],
+          false,
+        ],
+        ["duplicate legacy companion", [prompt, legacy(), legacy(), done], false],
+        ["exact typed companion", [prompt, typed(), done], true],
+        ["typed wrong thread", [prompt, typed({ thread_id: "foreign" }), done], false],
+        [
+          "typed wrong paths",
+          [prompt, typed({ item: { type: "UserMessage", content: typedInputs(wrongPath) } }), done],
+          false,
+        ],
+        [
+          "typed wrong text",
+          [
+            prompt,
+            typed({ item: { type: "UserMessage", content: typedInputs(image.path, "other") } }),
+            done,
+          ],
+          false,
+        ],
+        ["second typed companion", [prompt, legacy(), typed(), done], false],
+        [
+          "native Stop continuation",
+          [prompt, user([text(stop()), text(stop("More work"))], 7), hook(stop(), {}, {}, 8), done],
+          true,
+        ],
+        ["native quotes in Stop body", [prompt, hook(stop(`Don't skip "review".`)), done], true],
+        ["legacy companion and Stop", [prompt, legacy(), hook(), done], true],
+        ["typed companion and Stop", [prompt, typed(), hook(), done], true],
+        ["legacy companion after Stop", [prompt, hook(), legacy({}, {}, 8), done], false],
+        ["typed companion after Stop", [prompt, hook(stop(), {}, {}, 6), typed(), done], false],
+        ["wrong Stop source", [prompt, hook(stop("Continue", wrongPath)), done], false],
+        ["malformed entity", [prompt, hook(stop("Continue &bad;")), done], false],
+        ["nested Stop", [prompt, hook(stop("<extra>work</extra>")), done], false],
+        [
+          "additional Stop attribute",
+          [prompt, hook(stop().replace('">', '" extra="true">')), done],
+          false,
+        ],
+        ["truncated Stop", [prompt, hook(stop().slice(0, -1)), done], false],
+        ["concatenated Stop wrappers", [prompt, hook(stop() + stop()), done], false],
+        ["mixed Stop content", [prompt, user([text(stop()), text("other")], 7), done], false],
+        ["second genuine raw input", [prompt, input(image.bytes, 7), done], false],
+        ["premature completion", [event("task_complete", 4), prompt, done], false],
+        ["first turn aborted", [prompt, event("turn_aborted", 7), done], false],
+        [
+          "matching turn aliases",
+          [
+            user(promptParts, 5, { turnId: "first" }, { turn_id: "first" }),
+            legacy({ turnId: "first" }),
+            hook(stop(), { turn_id: "first" }),
+            done,
+          ],
+          true,
+        ],
+        ["wrong outer raw turn", [user(promptParts, 5, { turnId: "foreign" }), done], false],
+        ["wrong payload raw turn", [user(promptParts, 5, {}, { turn_id: "foreign" }), done], false],
+        [
+          "conflicting raw aliases",
+          [user(promptParts, 5, { turnId: "first" }, { turn_id: "foreign" }), done],
+          false,
+        ],
+        ["null raw turn", [user(promptParts, 5, { turnId: null }), done], false],
+        ["wrong outer companion turn", [prompt, legacy({}, { turnId: "foreign" }), done], false],
+        ["wrong payload companion turn", [prompt, legacy({ turn_id: "foreign" }), done], false],
+        ["wrong outer Stop turn", [prompt, hook(stop(), { turn_id: "foreign" }), done], false],
+        ["wrong payload Stop turn", [prompt, hook(stop(), {}, { turnId: "foreign" }), done], false],
+        [
+          "conflicting completion aliases",
+          [
+            prompt,
+            record("event_msg", { type: "task_complete", turn_id: "first" }, 9, {
+              turnId: "foreign",
+            }),
+          ],
+          false,
+        ],
+        ["Stop time before companion", [prompt, legacy(), hook(stop(), {}, {}, 5), done], false],
+      ] as const) {
+        await check(label, [meta, start, ...rows], expected);
+      }
+      const context = [text("<environment_context>\n<cwd>/worktree</cwd>\n</environment_context>")];
+      await check(
+        "explicit prelude without live turn",
+        [meta, user(context, 2, { turnId: "first" }), start, prompt, done],
+        false,
+      );
+      await check(
+        "unbound prelude before turn start",
+        [meta, user(context, 2), start, prompt, done],
+        true,
+      );
+      const external = "/no/such/hook & 'quoted'.json";
+      const externalXml = "/no/such/hook &amp; 'quoted'.json";
+      const stopParts = [
+        text(stop("Continue &amp; check &lt;result&gt;", externalXml)),
+        text(stop("Again")),
+      ];
+      const rawStop = user(stopParts, 7, { turnId: "first" }, { id: "raw-stop" });
+      const fragments = [
+        { hookRunId: `stop:0:${external}`, text: "Continue & check <result>" },
+        {
+          hookRunId: `stop:0:${join(base, 'codex\'s "home" & hooks', "hooks.json")}`,
+          text: "Again",
+        },
+      ];
+      const partner = (item: object = {}, payload: object = {}, second = 8, outer: object = {}) =>
+        record(
+          "event_msg",
+          {
+            type: "item_completed",
+            thread_id: "native",
+            turn_id: "first",
+            item: { type: "HookPrompt", id: "raw-stop", fragments, ...item },
+            ...payload,
+          },
+          second,
+          outer,
+        );
+      const hookLifecycle = record(
+        "event_msg",
+        {
+          type: "item_started",
+          turn_id: "first",
+          item: { type: "HookPrompt" },
+        },
+        7,
+      );
+      const metadata = (value: unknown) => ({
+        internal_chat_message_metadata_passthrough: value,
+      });
+      for (const [label, nested, expected] of [
+        ["only nested current turn", { turn_id: "first" }, true],
+        ["nested metadata without a turn claim", { content_item_metadata: [] }, true],
+        ["nested foreign turn", { turn_id: "foreign" }, false],
+        ["conflicting nested aliases", { turn_id: "first", turnId: "foreign" }, false],
+        ["null metadata", null, false],
+        ["array metadata", [], false],
+        ["primitive metadata", "first", false],
+        ["null nested turn", { turn_id: null }, false],
+        ["nonstring nested turn", { turn_id: 4 }, false],
+        ["blank nested turn", { turn_id: " " }, false],
+      ] as const) {
+        await check(
+          label,
+          [meta, start, user(promptParts, 5, {}, metadata(nested)), done],
+          expected,
+        );
+      }
+      for (const [label, rows, expected] of [
+        [
+          "nested and direct turn claims agree",
+          [
+            user(
+              promptParts,
+              5,
+              { turn_id: "first" },
+              { turnId: "first", ...metadata({ turnId: "first" }) },
+            ),
+            done,
+          ],
+          true,
+        ],
+        [
+          "nested conflict overrides direct agreement",
+          [
+            user(
+              promptParts,
+              5,
+              { turn_id: "first" },
+              { turnId: "first", ...metadata({ turn_id: "foreign" }) },
+            ),
+            done,
+          ],
+          false,
+        ],
+        [
+          "foreign nested developer continuation before completion",
+          [
+            prompt,
+            record(
+              "response_item",
+              {
+                type: "message",
+                role: "developer",
+                content: [text("Context")],
+                ...metadata({ turn_id: "foreign" }),
+              },
+              6,
+            ),
+            done,
+          ],
+          false,
+        ],
+        [
+          "nested event metadata cannot supply a task boundary",
+          [
+            prompt,
+            record("event_msg", { type: "task_complete", ...metadata({ turn_id: "first" }) }, 9),
+          ],
+          false,
+        ],
+        [
+          "nested event metadata cannot supply a typed companion turn",
+          [
+            prompt,
+            rawStop,
+            partner({}, { turn_id: undefined, ...metadata({ turn_id: "first" }) }),
+            done,
+          ],
+          false,
+        ],
+        [
+          "nested Stop conflict despite exact partner",
+          [
+            prompt,
+            user(
+              stopParts,
+              7,
+              { turnId: "first" },
+              { id: "raw-stop", ...metadata({ turn_id: "foreign" }) },
+            ),
+            partner(),
+            done,
+          ],
+          false,
+        ],
+      ] as const) {
+        await check(label, [meta, start, ...rows], expected);
+      }
+      await check(
+        "nested prelude before the active turn",
+        [meta, user(context, 2, {}, metadata({ turn_id: "first" })), start, prompt, done],
+        false,
+      );
+      for (const [label, rows, expected] of [
+        ["external Stop paired", [rawStop, hookLifecycle, partner(), done], true],
+        ["external Stop missing companion", [rawStop, done], false],
+        ["external Stop companion after completion", [rawStop, done, partner({}, {}, 9)], false],
+        ["external Stop raw ID missing", [user(stopParts, 7), partner(), done], false],
+        ["external Stop companion before raw", [partner({}, {}, 6), rawStop, done], false],
+        ["external Stop companion repeated", [rawStop, partner(), partner(), done], false],
+        [
+          "external Stop companion reordered",
+          [rawStop, partner({ fragments: [...fragments].reverse() }), done],
+          false,
+        ],
+        [
+          "external Stop companion text drift",
+          [
+            rawStop,
+            partner({ fragments: [{ ...fragments[0], text: "other" }, fragments[1]] }),
+            done,
+          ],
+          false,
+        ],
+        ["external Stop companion timestamp drift", [rawStop, partner({}, {}, 6), done], false],
+        ["external Stop companion ID drift", [rawStop, partner({ id: "another" }), done], false],
+        [
+          "external Stop companion thread drift",
+          [rawStop, partner({}, { thread_id: "foreign" }), done],
+          false,
+        ],
+        [
+          "external Stop companion conflicting aliases",
+          [rawStop, partner({}, {}, 8, { turnId: "foreign" }), done],
+          false,
+        ],
+        [
+          "external Stop raw conflicting aliases",
+          [user(stopParts, 7, { turnId: "foreign" }, { id: "raw-stop" }), partner(), done],
+          false,
+        ],
+        ["external Stop followed by additional user", [rawStop, hook(), partner(), done], false],
+        [
+          "external Stop followed by UserMessage",
+          [rawStop, partner(), legacy({}, {}, 8), done],
+          false,
+        ],
+        [
+          "external Stop order overflow",
+          [user([text(stop().replace("stop:0:", "stop:9999999999999999:"))], 7), done],
+          false,
+        ],
+        [
+          "private Stop with contradictory companion",
+          [user([text(stop())], 7, {}, { id: "raw-stop" }), partner(), done],
+          false,
+        ],
+      ] as const) {
+        await check(label, [meta, start, prompt, ...rows], expected);
+      }
+
+      await writeRollout([meta, start]);
+      await realPromises.truncate(file, 70 * 1024 * 1024);
+      await expect(hasReceipt()).resolves.toBe(false);
+      await writeRollout(rollout);
+      await writeRollout(rollout, join(root, "duplicate.jsonl"));
+      await expect(hasReceipt()).resolves.toBe(false);
+      const overBudget = join(root, "over-budget");
+      await realPromises.mkdir(overBudget);
+      await realPromises.rm(join(root, "duplicate.jsonl"));
+      await Promise.all(
+        Array.from({ length: 513 }, (_, index) =>
+          realPromises.mkdir(join(overBudget, String(index))),
+        ),
+      );
+      await expect(actual.scanCodexStartupReceipt(root, receipt, signal)).resolves.toBeNull();
+    },
+  );
+
+  startupReceiptTest(
+    "proves resized PNG receipts across ordered bounded passes",
+    async ({
+      root,
+      file,
+      realPromises,
+      image,
+      at,
+      text,
+      user,
+      event,
+      receipt,
+      imageParts,
+      url,
+      start,
+      complete,
+      meta,
+      writeRollout,
+      hasReceipt,
+      check,
+      readPass,
+    }) => {
+      // Sparse channel values captured from Codex 0.180.0 debug prompt-input.
+      // Keeping the decoded oracle here avoids shipping multi-MiB PNG fixtures.
+      const sourcePng = (height: number) =>
+        makePng(
+          4096,
+          height,
+          [
+            [0, 0, 31, 59, 127, 0],
+            [1, 0, 175, 3, 17, 204],
+            [0, 1, 101, 197, 5, 27],
+            [1, 2, 21, 87, 242, 250],
+            [4095, height - 1, 218, 9, 27, 77],
+          ],
+          true,
+        );
+      const squarePixels: Pixel[] = [
+        [0, 0, 74, 79, 89, 58],
+        [1, 0, 95, 69, 144, 182],
+        [0, 1, 63, 144, 140, 121],
+        [1, 1, 36, 107, 232, 188],
+        [0, 2, 39, 110, 230, 175],
+        [1, 2, 37, 108, 232, 184],
+        [3199, 3199, 135, 57, 121, 119],
+      ];
+      const rectPixels: Pixel[] = [
+        [0, 0, 57, 70, 101, 31],
+        [1, 0, 129, 41, 90, 191],
+        [0, 1, 80, 167, 83, 78],
+        [1, 1, 37, 108, 231, 182],
+        [0, 2, 39, 111, 230, 175],
+        [1, 2, 31, 100, 236, 209],
+        [3668, 2751, 171, 36, 80, 101],
+      ];
+      const resize = await import("../../src/agents/codex-startup-resize.js");
+      expect(resize.codexOriginalResize({ width: 3200, height: 3200 })).toBeNull();
+      expect(resize.codexOriginalResize({ width: 3201, height: 3200 })).toEqual({
+        width: 3168,
+        height: 3168,
+      });
+      expect(resize.codexOriginalResize({ width: 7000, height: 1 })).toEqual({
+        width: 6000,
+        height: 1,
+      });
+      expect(resize.codexOriginalResize({ width: 4097, height: 4096 })).toBeNull();
+      expect(resize.codexOriginalResize({ width: 4096, height: 4096 })).toEqual({
+        width: 3200,
+        height: 3200,
+      });
+      expect(resize.codexOriginalResize({ width: 4096, height: 3072 })).toEqual({
+        width: 3669,
+        height: 2752,
+      });
+      const square = await sourcePng(4096);
+      const squareTarget = await makePng(3200, 3200, squarePixels);
+      const original = (bytes: Buffer) => ({ ...receipt, images: [{ ...image, bytes }] });
+      const resizePrompt = (prepared: Buffer, detail = "original") =>
+        user(
+          [...imageParts(url(prepared, "png"), image.path, 1, detail), text(receipt.message)],
+          5,
+        );
+      const convert = resize.matchesCodexOriginalResize;
+      const shrink = vi.spyOn(resize, "matchesCodexOriginalResize");
+      try {
+        await check(
+          "no resize before turn completion",
+          [meta, start, resizePrompt(squareTarget)],
+          false,
+          original(square),
+        );
+        expect(shrink).not.toHaveBeenCalled();
+        await writeRollout([meta, start, resizePrompt(squareTarget), complete]);
+        let comparing = false;
+        let yields = 0;
+        shrink.mockImplementationOnce(async (...args) => {
+          comparing = true;
+          try {
+            return await convert(...args);
+          } finally {
+            comparing = false;
+          }
+        });
+        const heartbeat = setInterval(() => {
+          if (comparing) yields++;
+        }, 5);
+        try {
+          await expect(hasReceipt(original(square))).resolves.toBe(true);
+          expect(yields).toBeGreaterThan(1);
+        } finally {
+          clearInterval(heartbeat);
+        }
+        await check(
+          "rectangular native resize",
+          [meta, start, resizePrompt(await makePng(3669, 2752, rectPixels)), complete],
+          true,
+          original(await sourcePng(3072)),
+        );
+        const badColor = await makePng(3200, 3200, [
+          [0, 0, 73, 79, 89, 58],
+          ...squarePixels.slice(1),
+        ]);
+        await check(
+          "resize changed RGB",
+          [meta, start, resizePrompt(badColor), complete],
+          false,
+          original(square),
+        );
+        const lateMismatch = await makePng(3200, 3200, [
+          ...squarePixels.slice(0, -1),
+          [3199, 3199, 135, 57, 121, 120],
+        ]);
+        await writeRollout([meta, start, resizePrompt(lateMismatch), complete]);
+        const negative = await readPass(original(square));
+        expect(negative).toMatchObject({ kind: "mismatch", progress: { nextOrdinal: 0 } });
+        if (!("progress" in negative)) throw new Error("Missing rejected resize cooldown");
+        const beforeRetry = shrink.mock.calls.length;
+        expect(await readPass(original(square), negative.progress)).toMatchObject({
+          kind: "deferred",
+        });
+        expect(shrink).toHaveBeenCalledTimes(beforeRetry);
+        shrink.mockResolvedValueOnce(false);
+        expect(
+          await readPass(original(square), { ...negative.progress, retryAt: 0 }),
+        ).toMatchObject({ kind: "mismatch" });
+        expect(shrink).toHaveBeenCalledTimes(beforeRetry + 1);
+        const changedArtifact = Buffer.from(square);
+        changedArtifact[49] = 0; // A different valid source pHYs unit also invalidates the receipt retry.
+        changedArtifact.writeUInt32BE(crc32(changedArtifact.subarray(37, 50)), 50);
+        shrink.mockResolvedValueOnce(false);
+        expect(await readPass(original(changedArtifact), negative.progress)).toMatchObject({
+          kind: "mismatch",
+        });
+        expect(shrink).toHaveBeenCalledTimes(beforeRetry + 2);
+        await check(
+          "wrong resize detail",
+          [meta, start, resizePrompt(squareTarget, "high"), complete],
+          false,
+          original(square),
+        );
+        await check(
+          "missing resize detail",
+          [
+            meta,
+            start,
+            user([...imageParts(url(squareTarget, "png")), text(receipt.message)], 5),
+            complete,
+          ],
+          false,
+          original(square),
+        );
+        await check(
+          "wrong resize geometry",
+          [meta, start, resizePrompt(transparentPng), complete],
+          false,
+          original(square),
+        );
+        const density = square.subarray(33, 54);
+        const badDensity = Buffer.from(density);
+        badDensity[16] = 2;
+        badDensity.writeUInt32BE(crc32(badDensity.subarray(4, 17)), 17);
+        const interlaced = Buffer.from(square);
+        interlaced[28] = 1;
+        interlaced.writeUInt32BE(crc32(interlaced.subarray(12, 29)), 29);
+        for (const [label, source] of [
+          [
+            "duplicate source pHYs",
+            Buffer.concat([square.subarray(0, 54), density, square.subarray(54)]),
+          ],
+          [
+            "invalid source pHYs unit",
+            Buffer.concat([square.subarray(0, 33), badDensity, square.subarray(54)]),
+          ],
+          [
+            "late source pHYs",
+            Buffer.concat([
+              square.subarray(0, 33),
+              square.subarray(54, -12),
+              density,
+              square.subarray(-12),
+            ]),
+          ],
+          ["interlaced source", interlaced],
+        ] as const)
+          await check(
+            label,
+            [meta, start, resizePrompt(squareTarget), complete],
+            false,
+            original(source),
+          );
+        const preparedDensity = Buffer.concat([
+          squareTarget.subarray(0, 33),
+          density,
+          squareTarget.subarray(33),
+        ]);
+        await check(
+          "prepared pHYs",
+          [meta, start, resizePrompt(preparedDensity), complete],
+          false,
+          original(square),
+        );
+        const beforeOversized = shrink.mock.calls.length;
+        const oversizedPrepared = Buffer.alloc(resize.CODEX_PREPARED_IMAGE_BYTES + 1);
+        await check(
+          "oversized prepared PNG bytes",
+          [meta, start, resizePrompt(oversizedPrepared), complete],
+          false,
+          original(square),
+        );
+        expect(shrink).toHaveBeenCalledTimes(beforeOversized);
+        const firstWide = await makePng(7000, 1, [], true);
+        const secondWide = await makePng(7500, 1, [[0, 0, 41, 113, 229, 167]], true);
+        const wideTarget = await makePng(6000, 1, []);
+        const slot = { path: `${image.path}-second`, bytes: secondWide };
+        const pair = { ...receipt, images: [{ ...image, bytes: firstWide }, slot] };
+        const pairInput = (later?: Buffer, first = wideTarget) =>
+          user(
+            [
+              ...imageParts(url(first, "png"), image.path, 1, "original"),
+              ...(later ? imageParts(url(later, "png"), slot.path, 2, "original") : []),
+              text(receipt.message),
+            ],
+            5,
+          );
+        await check(
+          "ordered resized PNG pair",
+          [meta, start, pairInput(wideTarget), complete],
+          true,
+          pair,
+        );
+        await check("first resized image alone", [meta, start, pairInput(), complete], false, pair);
+        const wrongWide = await makePng(6000, 1, [[5999, 0, 41, 113, 229, 168]]);
+        await check(
+          "wrong late second PNG pixel",
+          [meta, start, pairInput(wrongWide), complete],
+          false,
+          pair,
+        );
+        const reordered = user(
+          [
+            ...imageParts(url(wideTarget, "png"), slot.path, 2, "original"),
+            ...imageParts(url(wideTarget, "png"), image.path, 1, "original"),
+            text(receipt.message),
+          ],
+          5,
+        );
+        await check("reordered PNG frames", [meta, start, reordered, complete], false, pair);
+        const triple = {
+          ...receipt,
+          images: [1, 2, 3].map((index) => ({
+            path: `${image.path}-${index}`,
+            bytes: square,
+          })),
+        };
+        const tripleInput = user(
+          [
+            ...triple.images.flatMap(({ path }, index) =>
+              imageParts(url(squareTarget, "png"), path, index + 1, "original"),
+            ),
+            text(receipt.message),
+          ],
+          5,
+        );
+        const tripleRows = [meta, start, tripleInput, complete];
+        const beforePixels = shrink.mock.calls.length;
+        await writeRollout(tripleRows);
+        shrink.mockResolvedValueOnce(true).mockResolvedValueOnce(true);
+        const firstPass = await readPass(triple);
+        expect(firstPass).toMatchObject({ kind: "partial", progress: { nextOrdinal: 2 } });
+        expect(shrink).toHaveBeenCalledTimes(beforePixels + 2);
+        if (!("progress" in firstPass)) throw new Error("Missing verified attachment prefix");
+        await writeRollout([...tripleRows, event("task_started", 7, "later")]);
+        shrink.mockResolvedValueOnce(true);
+        expect(await readPass(triple, firstPass.progress)).toMatchObject({ kind: "confirmed" });
+        expect(shrink).toHaveBeenCalledTimes(beforePixels + 3);
+
+        shrink.mockResolvedValueOnce(false);
+        const lateProjection = await readPass(triple, firstPass.progress);
+        expect(lateProjection).toMatchObject({ kind: "mismatch", progress: { nextOrdinal: 0 } });
+        if (!("progress" in lateProjection)) throw new Error("Missing mismatch cooldown");
+        expect(await readPass(triple, lateProjection.progress)).toMatchObject({ kind: "deferred" });
+        expect(shrink).toHaveBeenCalledTimes(beforePixels + 4);
+
+        await realPromises.rename(file, join(root, "detached"));
+        await writeRollout(tripleRows);
+        shrink.mockResolvedValueOnce(true).mockResolvedValueOnce(true);
+        expect(await readPass(triple, firstPass.progress)).toMatchObject({ kind: "partial" });
+        expect(shrink).toHaveBeenCalledTimes(beforePixels + 6);
+        await writeRollout([meta + " ", start, tripleInput, complete]);
+        shrink.mockResolvedValueOnce(true).mockResolvedValueOnce(true);
+        const alteredPrefix = await readPass(triple, firstPass.progress);
+        expect(alteredPrefix).toMatchObject({ kind: "partial" });
+        expect(shrink).toHaveBeenCalledTimes(beforePixels + 8);
+        if (!("progress" in alteredPrefix)) throw new Error("Missing new attachment prefix");
+        shrink.mockResolvedValueOnce(true).mockResolvedValueOnce(true);
+        const replacedArtifact = {
+          ...triple,
+          images: triple.images.map((entry, index) =>
+            index === 2 ? { ...entry, identity: "replacement artifact inode" } : entry,
+          ),
+        };
+        expect(await readPass(replacedArtifact, alteredPrefix.progress)).toMatchObject({
+          kind: "partial",
+        });
+        expect(shrink).toHaveBeenCalledTimes(beforePixels + 10);
+        const beforeDeadline = shrink.mock.calls.length;
+        const deadlineClock = vi.spyOn(performance, "now");
+        try {
+          shrink.mockImplementationOnce(
+            async (_source, _prepared, _original, _target, deadline) => {
+              deadlineClock.mockReturnValue(deadline + 1);
+              return true;
+            },
+          );
+          await check(
+            "second pair shares first deadline",
+            [meta, start, pairInput(wideTarget), complete],
+            false,
+            { ...pair, uncertainAt: at(1) },
+          );
+          expect(shrink).toHaveBeenCalledTimes(beforeDeadline + 1);
+        } finally {
+          deadlineClock.mockRestore();
+        }
+      } finally {
+        shrink.mockRestore();
+      }
+    },
+  );
+
+  startupReceiptTest(
+    "proves mixed ordered JPEG and PNG startup receipts",
+    async ({
+      realPromises,
+      image,
+      text,
+      user,
+      receipt,
+      imageParts,
+      url,
+      start,
+      complete,
+      meta,
+      check,
+    }) => {
+      const fixture = async (name: string) =>
+        gunzipSync(
+          await realPromises.readFile(
+            new URL(`../fixtures/codex-startup-jpeg/${name}.jpg.gz`, import.meta.url),
+          ),
+        );
+      const bigJpeg = await fixture("square-original");
+      const nativeJpeg = await fixture("square-prepared");
+      const wideTarget = await makePng(6000, 1, []);
+      const slot = {
+        path: `${image.path}-second`,
+        bytes: await makePng(7500, 1, [[0, 0, 41, 113, 229, 167]], true),
+      };
+      const mixed = { ...receipt, images: [{ ...image, bytes: bigJpeg }, slot] };
+      const mixedInput = (jpeg: Buffer, detail = "original", mime = "jpeg") =>
+        user(
+          [
+            ...imageParts(url(jpeg, mime), image.path, 1, detail),
+            ...imageParts(url(wideTarget, "png"), slot.path, 2, "original"),
+            text(receipt.message),
+          ],
+          5,
+        );
+      await check(
+        "mixed ordered JPEG and PNG",
+        [meta, start, mixedInput(nativeJpeg), complete],
+        true,
+        mixed,
+      );
+      await check(
+        "unchanged JPEG and resized PNG",
+        [meta, start, mixedInput(bigJpeg, "high"), complete],
+        true,
+        mixed,
+      );
+      await check(
+        "changed JPEG detail",
+        [meta, start, mixedInput(nativeJpeg, "high"), complete],
+        false,
+        mixed,
+      );
+      await check(
+        "wrong native JPEG MIME",
+        [meta, start, mixedInput(nativeJpeg, "original", "png"), complete],
+        false,
+        mixed,
+      );
+      const badEoi = Buffer.concat([nativeJpeg, Buffer.from([0])]);
+      await check(
+        "trailing bytes after JPEG EOI",
+        [meta, start, mixedInput(badEoi), complete],
+        false,
+        mixed,
+      );
+      const changedJpeg = Buffer.from(nativeJpeg);
+      changedJpeg[changedJpeg.length - 4] = changedJpeg.readUInt8(changedJpeg.length - 4) ^ 1;
+      await check(
+        "changed late JPEG bytes",
+        [meta, start, mixedInput(changedJpeg), complete],
+        false,
+        mixed,
+      );
+    },
+  );
+
+  startupReceiptTest(
+    "proves native WebP startup receipts",
+    async ({
+      realPromises,
+      image,
+      text,
+      user,
+      receipt,
+      imageParts,
+      url,
+      start,
+      complete,
+      meta,
+      check,
+    }) => {
+      const original = (bytes: Buffer) => ({ ...receipt, images: [{ ...image, bytes }] });
+      const webp = (name: string) =>
+        realPromises.readFile(
+          new URL(`../fixtures/codex-startup-webp/${name}.webp`, import.meta.url),
+        );
+      const [extended, extendedPrepared, lossless, losslessPrepared] = await Promise.all([
+        webp("extended-source"),
+        webp("extended-prepared"),
+        webp("lossless-source"),
+        webp("lossless-prepared"),
+      ]);
+      const webpInput = (bytes: Buffer, detail = "original", mime = "webp") =>
+        user([...imageParts(url(bytes, mime), image.path, 1, detail), text(receipt.message)], 5);
+      for (const [label, source, prepared] of [
+        ["extended alpha", extended, extendedPrepared],
+        ["lossless alpha", lossless, losslessPrepared],
+      ] as const) {
+        await check(
+          `native ${label} WebP`,
+          [meta, start, webpInput(prepared), complete],
+          true,
+          original(source),
+        );
+      }
+      const hiddenRed = await webp("extended-changed-hidden-red");
+      await check(
+        "WebP red channel changed under zero alpha",
+        [meta, start, webpInput(hiddenRed), complete],
+        false,
+        original(extended),
+      );
+      const badAlphaControl = Buffer.from(extended);
+      badAlphaControl[38] = 2;
+      for (const [label, source, prepared, detail, mime] of [
+        ["unsupported alpha control", badAlphaControl, extendedPrepared, "original", "webp"],
+        ["mismatched pixels", extended, losslessPrepared, "original", "webp"],
+        [
+          "trailing bytes",
+          extended,
+          Buffer.concat([extendedPrepared, Buffer.from([0])]),
+          "original",
+          "webp",
+        ],
+        ["wrong detail", extended, extendedPrepared, "high", "webp"],
+        ["wrong MIME", extended, extendedPrepared, "original", "png"],
+      ] as const) {
+        await check(
+          `WebP ${label}`,
+          [meta, start, webpInput(prepared, detail, mime), complete],
+          false,
+          original(source),
+        );
+      }
+    },
+  );
+
+  it(
+    "matches a rectangular native JPEG and releases the worker on cancellation",
+    {
+      timeout: 40_000,
+    },
+    async ({ signal, onTestFinished }) => {
+      const realPromises = await vi.importActual<typeof FsPromises>("node:fs/promises");
+      const fixture = (name: string) =>
+        realPromises
+          .readFile(new URL(`../fixtures/codex-startup-jpeg/${name}.jpg.gz`, import.meta.url))
+          .then((bytes) => gunzipSync(bytes));
+      const [original, prepared] = await Promise.all([
+        fixture("rect-original"),
+        fixture("rect-prepared"),
+      ]);
+      const { codexStartupJpegSize, matchesCodexStartupJpeg } =
+        await import("../../src/agents/codex-startup-jpeg.js");
+      const size = { width: 4096, height: 3072 };
+      const target = { width: 3669, height: 2752 };
+      expect(codexStartupJpegSize(original, 4096 ** 2)).toEqual(size);
+      expect(codexStartupJpegSize(prepared, 3200 ** 2)).toEqual(target);
+      const malformed = Buffer.from(original);
+      malformed[3] = 0xe1;
+      expect(codexStartupJpegSize(malformed, 4096 ** 2)).toBeNull();
+      const deadline = performance.now() + 30_000;
+      const attempts: Promise<boolean>[] = [];
+      const prove = (until: number, attemptSignal = signal) => {
+        signal.throwIfAborted();
+        const attempt = matchesCodexStartupJpeg(
+          original,
+          prepared,
+          size,
+          target,
+          until,
+          attemptSignal,
+        );
+        attempts.push(attempt);
+        return attempt;
+      };
+      onTestFinished(async () => {
+        await Promise.allSettled(attempts);
+      });
+      const abort = new AbortController();
+      const cancelled = prove(deadline, AbortSignal.any([signal, abort.signal]));
+      abort.abort();
+      await expect(prove(deadline)).resolves.toBe(false);
+      await expect(cancelled).resolves.toBe(false);
+      await expect(prove(performance.now())).resolves.toBe(false);
+      await expect(prove(performance.now() + 10)).resolves.toBe(false);
+      await expect(prove(deadline)).resolves.toBe(true);
+    },
+  );
+
+  it("rejects a request after the WebP worker finishes its ordered pair", async ({
+    signal,
+    onTestFinished,
+  }) => {
+    const realPromises = await vi.importActual<typeof FsPromises>("node:fs/promises");
+    signal.throwIfAborted();
+    const worker = new Worker(new URL("../../bin/codex-startup-jpeg/worker.mjs", import.meta.url), {
+      env: {},
+      execArgv: [],
+    });
+    let closing: Promise<number> | undefined;
+    const close = async () => {
+      await (closing ??= worker.terminate());
+    };
+    onTestFinished(close);
+    try {
+      for (const [role, edge] of [
+        ["source", 4096],
+        ["prepared", 3200],
+      ] as const) {
+        const bytes = Uint8Array.from(
+          await realPromises.readFile(
+            new URL(`../fixtures/codex-startup-webp/lossless-${role}.webp`, import.meta.url),
+          ),
+        );
+        const message = once(worker, "message", { signal });
+        worker.postMessage(
+          {
+            kind: role === "source" ? "webpSource" : "webpPrepared",
+            width: edge,
+            height: edge,
+            bytes,
+          },
+          [bytes.buffer],
+        );
+        const [pixels] = await message;
+        expect(pixels).toBeInstanceOf(Uint8Array);
+        expect(pixels).toHaveLength(edge * edge * 4);
+      }
+      const failure = once(worker, "error", { signal });
+      worker.postMessage({ kind: null });
+      await expect(failure).resolves.toEqual([
+        expect.objectContaining({
+          message: "Invalid image codec message",
+        }),
+      ]);
+    } finally {
+      await close();
+    }
+  });
 
   it("finds response_item/message user text with exact trimmed match", async () => {
     const line = JSON.stringify({
