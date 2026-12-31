@@ -17,6 +17,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   archiveSessions,
   decodeTaskDispatchEnvelope,
+  inspectTaskDispatchSession,
   listArchivedSessions,
   listTelegramTopicSessionIds,
   listUnboundManagedTelegramTopics,
@@ -2397,6 +2398,36 @@ describe("task dispatch publication", () => {
     expect(publishTaskDispatchSession(dataDir, candidate, () => false)?.kind).toBe("live");
   });
 
+  it("publishes only the saved binding from a resolved joined authorization", async () => {
+    const dataDir = await newDataDir();
+    const candidate = queuedSession();
+    candidate.taskDispatchReceipt.plan = {
+      kind: "join",
+      observed: null,
+      homeId: "api-home",
+      workspacePath: candidate.worktreePath,
+      checkoutIdentity: "1:2",
+      branch: candidate.branch,
+    };
+    const auth = {
+      sessionId: candidate.id,
+      provider: "codex",
+      mode: "auto",
+      accountId: null,
+      effectiveAccountId: "account",
+      generation: 1,
+    } as const;
+    const registration = { ...auth, token: "in-memory-token", endpoint: "http://127.0.0.1:1" };
+
+    expect(
+      publishTaskDispatchSession(dataDir, { ...candidate, auth: registration }, () => {}),
+    ).toMatchObject({ kind: "created", record: { auth } });
+    expect(readSession(dataDir, candidate.id)?.auth).toEqual(auth);
+    const saved = readFileSync(sessionFilePath(dataDir, candidate.project, candidate.id), "utf8");
+    expect(saved).not.toContain(registration.token);
+    expect(saved).not.toContain(registration.endpoint);
+  });
+
   it("syncs the staged and installed Session before the create result and observer", async () => {
     const dataDir = await newDataDir();
     const candidate = queuedSession();
@@ -2468,7 +2499,17 @@ describe("task dispatch publication", () => {
   it("confirms both sides of an archive rename before returning a rediscovered Session", async () => {
     const dataDir = await newDataDir();
     const candidate = queuedSession();
+    expect(inspectTaskDispatchSession(dataDir, candidate)).toBeNull();
+    expect(existsSync(sessionFilePath(dataDir, candidate.project, candidate.id))).toBe(false);
     const { record } = publishTaskDispatchSession(dataDir, candidate, () => {});
+    dispatchIo.observe = () => {
+      throw new Error("Receipt inspection must not sync or write");
+    };
+    try {
+      expect(inspectTaskDispatchSession(dataDir, candidate)).toEqual({ kind: "live", record });
+    } finally {
+      dispatchIo.observe = undefined;
+    }
     const { spawnIntent: _intent, ...terminal } = record;
     writeSession(dataDir, { ...terminal, status: "killed" });
     expect(archiveSessions(dataDir, [record]).archivedIds).toEqual([record.id]);
@@ -2480,6 +2521,11 @@ describe("task dispatch publication", () => {
       synced.push(path);
     };
     try {
+      expect(inspectTaskDispatchSession(dataDir, candidate)).toMatchObject({
+        kind: "archived",
+        record: { status: "killed", taskDispatchReceipt: candidate.taskDispatchReceipt },
+      });
+      expect(synced).toEqual([]);
       expect(publishTaskDispatchSession(dataDir, candidate)).toMatchObject({
         kind: "archived",
         record: { status: "killed", taskDispatchReceipt: candidate.taskDispatchReceipt },
@@ -2526,6 +2572,9 @@ describe("task dispatch publication", () => {
         taskDispatchReceipt: { ...candidate.taskDispatchReceipt, runId: "different-run" },
       });
       writeFileSync(path, conflicting);
+      expect(() => inspectTaskDispatchSession(dataDir, candidate)).toThrow(
+        "Task dispatch session receipt mismatch",
+      );
       expect(() => publishTaskDispatchSession(dataDir, candidate, noCreate)).toThrow(
         "Task dispatch session receipt mismatch",
       );
@@ -2551,6 +2600,9 @@ describe("task dispatch publication", () => {
     const archive = join(dataDir, "sessions-archive", candidate.project);
     mkdirSync(archive, { recursive: true });
     writeFileSync(join(archive, `${candidate.id}.json`), JSON.stringify(candidate));
+    expect(() => inspectTaskDispatchSession(dataDir, candidate)).toThrow(
+      "Task dispatch session exists both live and archived",
+    );
     expect(() => publishTaskDispatchSession(dataDir, candidate, noCreate)).toThrow(
       "Task dispatch session exists both live and archived",
     );
