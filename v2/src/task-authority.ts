@@ -4,14 +4,17 @@ import {
   constants,
   closeSync,
   fstatSync,
+  fsyncSync,
+  ftruncateSync,
   lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
   readdirSync,
+  renameSync,
   unlinkSync,
 } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import {
@@ -48,7 +51,12 @@ const registry = z
 
 type Principal = z.infer<typeof registry>["principals"][number];
 export const TASK_ACCESS_ENV = "SPUR_TASK_ACCESS_TOKEN";
-const grantFile = /^([0-9a-f-]{36})\.([0-9a-f]{32})$/;
+const grantFile = /^([0-9a-f-]{36})\.([0-9a-f]{32})(?:\.(unused|retired))?$/;
+export interface TaskGrantRetirement {
+  runId: string;
+  launchId: string;
+  kind: "unused" | "retired";
+}
 export type TaskActor =
   | { kind: "operator"; id: string }
   | { kind: "member"; id: string }
@@ -72,21 +80,80 @@ export function taskGrantDirectory(dataDir: string): string {
   return directory;
 }
 
+function syncGrantDirectory(path: string): void {
+  const descriptor = openSync(dirname(path), constants.O_RDONLY | constants.O_DIRECTORY);
+  try {
+    fsyncSync(descriptor);
+  } finally {
+    closeSync(descriptor);
+  }
+}
+
+function retirementPath(dataDir: string, { runId, launchId, kind }: TaskGrantRetirement): string {
+  const name = `${runId}.${launchId}.${kind}`;
+  if (!grantFile.test(name)) throw new Error("Invalid task grant retirement");
+  return join(taskGrantDirectory(dataDir), name);
+}
+
+/** Competes with the pane's unlink of the same source pathname. */
+export function claimUnusedTaskLaunch(dataDir: string, runId: string, launchId: string): boolean {
+  const marker = retirementPath(dataDir, { runId, launchId, kind: "unused" });
+  try {
+    renameSync(marker.slice(0, -".unused".length), marker);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+  return true;
+}
+
 export function recoverTaskGrantFiles(
   dataDir: string,
-  revoke: (runId: string, launchId: string) => void,
+  enqueue: (retirement: TaskGrantRetirement) => void,
+  claimPending: boolean,
 ): void {
-  const directory = taskGrantDirectory(dataDir);
-  for (const name of readdirSync(directory)) {
+  for (const name of readdirSync(taskGrantDirectory(dataDir))) {
     const parsed = grantFile.exec(name);
     if (!parsed?.[1] || !parsed[2]) continue;
-    try {
-      unlinkSync(join(directory, name));
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
-      throw error;
-    }
-    revoke(parsed[1], parsed[2]);
+    const retirement: TaskGrantRetirement = {
+      runId: parsed[1],
+      launchId: parsed[2],
+      kind: parsed[3] === "retired" ? "retired" : "unused",
+    };
+    if (
+      parsed[3] ||
+      (claimPending && claimUnusedTaskLaunch(dataDir, retirement.runId, retirement.launchId))
+    )
+      enqueue(retirement);
+  }
+}
+
+export function persistTaskGrantRetirement(dataDir: string, retirement: TaskGrantRetirement): void {
+  const marker = retirementPath(dataDir, retirement);
+  const descriptor = openSync(
+    marker,
+    constants.O_WRONLY |
+      constants.O_NOFOLLOW |
+      (retirement.kind === "retired" ? constants.O_CREAT : 0),
+    0o600,
+  );
+  try {
+    const info = fstatSync(descriptor);
+    if (!info.isFile() || info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0)
+      throw new Error("Task grant retirement marker must be private and owned by the daemon");
+    ftruncateSync(descriptor, 0);
+    fsyncSync(descriptor);
+  } finally {
+    closeSync(descriptor);
+  }
+  syncGrantDirectory(marker);
+}
+
+export function removeTaskGrantRetirement(dataDir: string, retirement: TaskGrantRetirement): void {
+  try {
+    unlinkSync(retirementPath(dataDir, retirement));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
 }
 
@@ -122,7 +189,7 @@ function readRegistry(dataDir: string): readonly Principal[] {
 
 /** Load the owner-only registry once per daemon generation. Invalid provisioning fails closed. */
 export class TaskAuthority {
-  private principals: readonly Principal[] | undefined;
+  private readonly principals = new Map<string, readonly Principal[]>();
 
   constructor(
     private readonly dataDir: () => string,
@@ -130,7 +197,12 @@ export class TaskAuthority {
   ) {}
 
   private roster(): readonly Principal[] {
-    return (this.principals ??= readRegistry(this.dataDir()));
+    const dataDir = this.dataDir();
+    const existing = this.principals.get(dataDir);
+    if (existing) return existing;
+    const entries = readRegistry(dataDir);
+    this.principals.set(dataDir, entries);
+    return entries;
   }
 
   isMember(project: string, principalId: string): boolean {

@@ -1,13 +1,29 @@
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import * as agentProcesses from "../../src/agent-processes.js";
 import * as hostMemory from "../../src/host-memory.js";
 import { listSessions, sessionFilePath, writeSession } from "../../src/metadata.js";
+import * as runtimeTmux from "../../src/runtime-tmux.js";
 import { IdempotencyKeyConflictError, SessionService } from "../../src/session-service.js";
 import { parseSessionSummaryQuery } from "../../src/session-summary.js";
-import { TaskAuthority, taskGrantDirectory, taskTokenVerifier } from "../../src/task-authority.js";
+import {
+  claimUnusedTaskLaunch,
+  TaskAuthority,
+  taskGrantDirectory,
+  taskTokenVerifier,
+} from "../../src/task-authority.js";
 import { queueAttempt } from "../../src/task-queue-store.js";
 import * as taskStore from "../../src/task-store.js";
 import { runTaskTransaction, TaskError } from "../../src/tasks.js";
@@ -38,7 +54,12 @@ type RecoveryInternals = {
   observeDurableRuntime(
     record: SessionRecord,
   ): Promise<{ state: "absent" | "unknown"; reason?: string }>;
-  prepareOriginalTaskLaunch(record: SessionRecord): { issue(): void } | undefined;
+  prepareOriginalTaskLaunch(
+    record: SessionRecord,
+  ): { access?: { onLaunchFailure(): void }; issue(): void } | undefined;
+  cleanupSessionServices(record: SessionRecord): Promise<void>;
+  lookupPanePidQuietly(name: string): Promise<runtimeTmux.TmuxPanePidLookup>;
+  lookupSessionPanePidsQuietly(name: string): Promise<runtimeTmux.TmuxSessionPanesLookup>;
   restoreWithPaneLock(sessionId: string): Promise<unknown>;
   assertNoHeldCloseoutTake(sessionId: string): void;
   prepareRecoveredSpawn(record: SessionRecord): Promise<unknown>;
@@ -342,6 +363,134 @@ it("keeps the original worker grant after rejected restore and handoff", async (
     grantVerifier: verifier,
   });
 });
+
+it.each(["before scrub", "after scrub"] as const)(
+  "keeps daemon-owned unused launch proof across restart %s while SQLite is busy",
+  async (crash) => {
+    const f = await dispatchProducerFixture("owned", "dispatch-stage");
+    const launch = "a".repeat(32);
+    const intent = f.current.spawnIntent;
+    if (!intent) throw new Error("Missing test spawn intent");
+    const current: SessionRecord = {
+      ...f.current,
+      worktree: true,
+      agentLaunchId: launch,
+      launchCommand: "claude",
+      spawnIntent: { ...intent, phase: "launching" },
+    };
+    writeSession(f.dataDir, current);
+    const prepared = f.internal.prepareOriginalTaskLaunch(current);
+    if (!prepared?.access) throw new Error("Missing test launch access");
+    prepared.issue();
+    const file = join(taskGrantDirectory(f.dataDir), `${f.runId}.${launch}`);
+    const marker = `${file}.unused`;
+    writeFileSync(file, "private fixture data", { mode: 0o600 });
+    const restarted = f.fresh();
+    const recovery = restarted as unknown as RecoveryInternals;
+    const release = f.holdLock();
+    try {
+      if (crash === "before scrub") {
+        expect(claimUnusedTaskLaunch(f.dataDir, f.runId, launch)).toBe(true);
+        expect(readFileSync(marker, "utf8")).toBe("private fixture data");
+      } else {
+        prepared.access.onLaunchFailure();
+        expect(readFileSync(marker, "utf8")).toBe("");
+      }
+      expect(existsSync(file)).toBe(false);
+      await restarted.initializeTaskDispatch(f.authority);
+      expect(readFileSync(marker, "utf8")).toBe("");
+      expect(statSync(marker).mode & 0o777).toBe(0o600);
+    } finally {
+      release();
+    }
+    expect(f.attempt()).toMatchObject({ originalLaunch: launch, grantLaunch: launch });
+    if (crash === "after scrub") {
+      const originalConfig = restarted.config;
+      restarted.applyConfig(
+        { ...originalConfig, dataDir: join(f.dir, "other-data") },
+        restarted.getRegistryPaths(),
+      );
+      await recovery.recoverDurableSpawns();
+      expect(existsSync(marker)).toBe(true);
+      expect(f.attempt()?.originalLaunch).toBe(launch);
+      restarted.applyConfig(originalConfig, restarted.getRegistryPaths());
+    }
+    vi.spyOn(recovery, "observeDurableRuntime").mockResolvedValue({ state: "absent" });
+    vi.spyOn(recovery, "prepareRecoveredSpawn").mockResolvedValue(undefined);
+    const start = vi.spyOn(recovery, "startBackgroundSpawn").mockResolvedValue(undefined);
+    await recovery.recoverDurableSpawns();
+    expect(start).toHaveBeenCalledOnce();
+    expect(f.attempt()).toMatchObject({ originalLaunch: null, grantLaunch: null });
+    expect(existsSync(marker)).toBe(false);
+  },
+);
+
+it.each(["database busy", "marker unavailable"] as const)(
+  "persists pause after confirmed pane exit with %s",
+  async (failure) => {
+    const f = await dispatchProducerFixture("owned", "dispatch-stage");
+    const { spawnIntent: _intent, ...base } = f.current;
+    const launch = "a".repeat(32);
+    const current: SessionRecord = {
+      ...base,
+      status: "running",
+      agentLaunchId: launch,
+      launchCommand: "claude",
+    };
+    writeSession(f.dataDir, current);
+    const prepared = f.internal.prepareOriginalTaskLaunch(current);
+    if (!prepared) throw new Error("Missing test launch");
+    prepared.issue();
+    const directory = taskGrantDirectory(f.dataDir);
+    const marker = join(directory, `${f.runId}.${launch}.retired`);
+    if (failure === "marker unavailable") {
+      rmSync(directory, { recursive: true });
+      writeFileSync(directory, "");
+    }
+    vi.spyOn(runtimeTmux, "killTmuxSession").mockResolvedValue(undefined);
+    vi.spyOn(agentProcesses, "capturePaneAgentProcesses").mockResolvedValue({
+      status: "ok",
+      processes: [],
+    });
+    vi.spyOn(agentProcesses, "terminateAgentProcesses").mockResolvedValue({ status: "clear" });
+    vi.spyOn(f.internal, "lookupPanePidQuietly").mockResolvedValue({
+      status: "ok",
+      panePid: null,
+      paneDead: false,
+    });
+    vi.spyOn(f.internal, "lookupSessionPanePidsQuietly").mockResolvedValue({
+      status: "ok",
+      panePids: [],
+    });
+    const cleanup = vi.spyOn(f.internal, "cleanupSessionServices").mockImplementation(async () => {
+      expect(f.raw("test", current.id).status).toBe("running");
+      expect(f.service.taskGrantSession(current.id)).toBeNull();
+      expect(existsSync(marker)).toBe(failure === "database busy");
+      if (failure === "database busy") {
+        const restarted = f.fresh();
+        await restarted.initializeTaskDispatch(f.authority);
+        expect(restarted.taskGrantSession(current.id)).toBeNull();
+      }
+    });
+    const release = f.holdLock();
+    try {
+      await expect(f.service.pause(current.id)).resolves.toMatchObject({ status: "stopped" });
+      expect(cleanup).toHaveBeenCalledOnce();
+      expect(f.raw("test", current.id).status).toBe("stopped");
+    } finally {
+      release();
+    }
+    expect(f.attempt()).toMatchObject({ originalLaunch: launch, grantLaunch: launch });
+    if (failure === "marker unavailable") rmSync(directory);
+    await f.internal.recoverDurableSpawns();
+    expect(f.attempt()).toMatchObject({
+      originalLaunch: launch,
+      grantLaunch: null,
+      grantVerifier: null,
+    });
+    expect(existsSync(marker)).toBe(false);
+  },
+);
 
 it.each(["staged", "mismatched", "unreadable", "owned"] as const)(
   "checks the exact %s dispatch marker before registration or runtime recovery",

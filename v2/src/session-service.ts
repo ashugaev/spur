@@ -559,10 +559,14 @@ import {
   type TaskHomeIndex,
 } from "./session-tasks.js";
 import {
+  claimUnusedTaskLaunch,
+  persistTaskGrantRetirement,
   recoverTaskGrantFiles,
+  removeTaskGrantRetirement,
   taskGrantDirectory,
   taskTokenVerifier,
   type TaskAuthority,
+  type TaskGrantRetirement,
 } from "./task-authority.js";
 import {
   boundQueueReferences,
@@ -577,7 +581,7 @@ import {
   TASK_DISPATCH_BIRTH_PREFIX,
   type QueueAttempt,
 } from "./task-queue-store.js";
-import type { StoredAgentDefinition, Task } from "./task-store.js";
+import type { StoredAgentDefinition, Task, TaskTransaction } from "./task-store.js";
 import { effectiveStatusSet, TaskError } from "./tasks.js";
 import {
   createArtifactRetentionDeps,
@@ -5574,6 +5578,10 @@ export class SessionService {
   );
   private taskAuthority?: TaskAuthority;
   private taskGrantsReady = false;
+  private readonly taskGrantRetirements = new Map<
+    string,
+    { dataDir: string; retirement: TaskGrantRetirement; persisted: boolean }
+  >();
   private taskDispatchAvailabilityAt = 0;
   private taskDispatchProviderCooldown: Partial<Record<AuthProvider, number>> = {};
   private taskRetention: TaskRetention;
@@ -8815,7 +8823,8 @@ export class SessionService {
   ): void {
     const nextRegistryPaths = [...new Set(registryPaths)];
     this.registryScanner.invalidateRemovedPaths(this.registryPaths, nextRegistryPaths);
-    if (config.dataDir !== this.config.dataDir) {
+    const dataDirChanged = config.dataDir !== this.config.dataDir;
+    if (dataDirChanged) {
       this.taskRetention = this.createTaskRetention(config.dataDir);
     }
     this.config = config;
@@ -8828,6 +8837,7 @@ export class SessionService {
     setTmuxSocketName(this.config.tmux.socketName);
     mkdirSync(this.config.dataDir, { recursive: true });
     mkdirSync(this.config.worktreeDir, { recursive: true });
+    if (dataDirChanged && this.taskAuthority) this.loadTaskGrantRetirements(false);
     const dataDir = resolvePath(this.config.dataDir);
     if (this.transitionsBinding?.dataDir !== dataDir) {
       if (this.transitionsBinding) {
@@ -23418,9 +23428,17 @@ export class SessionService {
   async initializeTaskDispatch(authority: TaskAuthority): Promise<void> {
     await this.taskBinder.ready();
     this.taskAuthority = authority;
+    this.loadTaskGrantRetirements(true);
+  }
+
+  private loadTaskGrantRetirements(claimPending: boolean): void {
+    const dataDir = this.config.dataDir;
+    this.taskGrantsReady = false;
     try {
-      recoverTaskGrantFiles(this.config.dataDir, (runId, launchId) =>
-        this.retireUnusedTaskLaunch(runId, launchId),
+      recoverTaskGrantFiles(
+        dataDir,
+        (retirement) => this.enqueueTaskGrantRetirement(dataDir, retirement),
+        claimPending,
       );
       this.taskGrantsReady = true;
     } catch {
@@ -23430,6 +23448,7 @@ export class SessionService {
           "Task write grants are disabled until the private launch directory is repaired and the daemon restarts",
       });
     }
+    this.reconcileTaskGrantRetirements();
   }
 
   taskGrantSession(sessionId: string): SessionRecord | null {
@@ -23439,7 +23458,19 @@ export class SessionService {
       this.lifecycle.snapshot(sessionId).operation?.phase === "pending"
     )
       return null;
-    return readSession(this.config.dataDir, sessionId);
+    const record = readSession(this.config.dataDir, sessionId);
+    if (!record) return null;
+    const runId = dispatchRunId(record);
+    const launchId = record.agentLaunchId;
+    const key = `${this.config.dataDir}\0${runId}.${launchId}`;
+    if (
+      runId &&
+      launchId &&
+      (this.taskGrantRetirements.has(`${key}.retired`) ||
+        this.taskGrantRetirements.has(`${key}.unused`))
+    )
+      return null;
+    return record;
   }
 
   taskDispatchActive(project: string, taskId: string): boolean {
@@ -23760,18 +23791,75 @@ export class SessionService {
     this.retireDurableSpawn({ ...record, status: "killed", updatedAt: nowIso() });
   }
 
-  private revokeTaskGrant(record: Pick<SessionRecord, "triggerBirthKey" | "agentLaunchId">): void {
+  private revokeTaskGrant(
+    record: Pick<SessionRecord, "triggerBirthKey" | "agentLaunchId">,
+    dataDir: string,
+  ): void {
     const runId = dispatchRunId(record);
     const launchId = record.agentLaunchId;
     if (!runId || !launchId) return;
-    this.taskBinder.dispatchTransaction((tx) => {
-      tx.db
-        .prepare(
-          `UPDATE task_queue_attempts SET grant_verifier = NULL, grant_launch = NULL
-        WHERE run_id = ? AND grant_launch = ?`,
-        )
-        .run(runId, launchId);
-    });
+    this.enqueueTaskGrantRetirement(dataDir, { runId, launchId, kind: "retired" });
+    this.reconcileTaskGrantRetirements();
+  }
+
+  private enqueueTaskGrantRetirement(dataDir: string, retirement: TaskGrantRetirement): void {
+    const key = `${dataDir}\0${retirement.runId}.${retirement.launchId}.${retirement.kind}`;
+    if (this.taskGrantRetirements.has(key)) return;
+    const pending = { dataDir, retirement, persisted: false };
+    this.taskGrantRetirements.set(key, pending);
+    this.persistTaskGrantRetirement(pending);
+  }
+
+  private persistTaskGrantRetirement(pending: {
+    dataDir: string;
+    retirement: TaskGrantRetirement;
+    persisted: boolean;
+  }): void {
+    if (pending.persisted) return;
+    try {
+      persistTaskGrantRetirement(pending.dataDir, pending.retirement);
+      pending.persisted = true;
+    } catch {
+      // Keep the in-memory fence even if the private directory needs repair.
+    }
+  }
+
+  private reconcileTaskGrantRetirements(): void {
+    for (const [key, pending] of this.taskGrantRetirements) {
+      const { dataDir, retirement } = pending;
+      if (dataDir !== this.config.dataDir) continue;
+      const { runId, launchId, kind } = retirement;
+      const generation = `${dataDir}\0${runId}.${launchId}`;
+      if (kind === "retired" && this.taskGrantRetirements.has(`${generation}.unused`)) continue;
+      this.persistTaskGrantRetirement(pending);
+      // The SQLite CAS may use unused proof only after its marker is durable.
+      if (kind === "unused" && !pending.persisted) continue;
+      try {
+        const recovered = this.taskBinder.dispatchTransaction((tx) => {
+          if (kind === "unused" && !this.taskGrantRetirements.has(`${generation}.retired`)) {
+            const record = this.retireUnusedTaskLaunch(tx, runId, launchId);
+            if (record) return record;
+          }
+          tx.db
+            .prepare(
+              `UPDATE task_queue_attempts SET grant_verifier = NULL, grant_launch = NULL
+             WHERE run_id = ? AND grant_launch = ?`,
+            )
+            .run(runId, launchId);
+          return null;
+        });
+        if (recovered) this.registerOwnedDurableSpawn(recovered);
+        removeTaskGrantRetirement(dataDir, retirement);
+        this.taskGrantRetirements.delete(key);
+      } catch (error) {
+        if (error instanceof TaskError && error.payload.code === "task_store_busy") return;
+        this.logEvent("task.queue.grant_retirement_failed", {
+          level: "warn",
+          message: "Task grant retirement remains pending",
+          details: { runId, launchId, kind },
+        });
+      }
+    }
   }
 
   private taskDispatchLaunchCanRetry(record: SessionRecord): boolean {
@@ -23791,39 +23879,36 @@ export class SessionService {
     });
   }
 
-  /** The daemon won the private file's unlink race, so the pane cannot consume it. */
-  private retireUnusedTaskLaunch(runId: string, launchId: string): void {
-    this.taskBinder.dispatchTransaction((tx) => {
-      const attempt = queueAttempt(tx, runId);
-      const record = attempt?.sessionId && readSession(this.config.dataDir, attempt.sessionId);
-      if (
-        attempt?.state === "owned" &&
-        record &&
-        record.status === "spawning" &&
-        record.spawnIntent?.phase === "launching" &&
-        !record.spawnIntent.pane &&
-        record.project === attempt.project &&
-        record.taskId === attempt.taskId &&
-        dispatchRunId(record) === runId &&
-        record.agentLaunchId === launchId &&
-        tx.getRun(record.project, runId)?.sessionId === record.id
-      ) {
-        tx.db
-          .prepare(
-            `UPDATE task_queue_attempts SET original_launch = NULL,
-           grant_verifier = NULL, grant_launch = NULL
-         WHERE run_id = ? AND state = 'owned' AND session_id = ? AND original_launch = ?`,
-          )
-          .run(runId, record.id, launchId);
-      } else {
-        tx.db
-          .prepare(
-            `UPDATE task_queue_attempts SET grant_verifier = NULL, grant_launch = NULL
-           WHERE run_id = ? AND grant_launch = ?`,
-          )
-          .run(runId, launchId);
-      }
-    });
+  /** The daemon won the private file's rename/unlink race, so the pane cannot consume it. */
+  private retireUnusedTaskLaunch(
+    tx: TaskTransaction,
+    runId: string,
+    launchId: string,
+  ): SessionRecord | null {
+    const attempt = queueAttempt(tx, runId);
+    const record = attempt?.sessionId && readSession(this.config.dataDir, attempt.sessionId);
+    if (
+      attempt?.state !== "owned" ||
+      (attempt.originalLaunch !== null && attempt.originalLaunch !== launchId) ||
+      !record ||
+      record.status !== "spawning" ||
+      record.spawnIntent?.phase !== "launching" ||
+      record.spawnIntent.pane ||
+      record.project !== attempt.project ||
+      record.taskId !== attempt.taskId ||
+      dispatchRunId(record) !== runId ||
+      record.agentLaunchId !== launchId ||
+      tx.getRun(record.project, runId)?.sessionId !== record.id
+    )
+      return null;
+    tx.db
+      .prepare(
+        `UPDATE task_queue_attempts SET original_launch = NULL,
+       grant_verifier = NULL, grant_launch = NULL
+     WHERE run_id = ? AND state = 'owned' AND session_id = ? AND original_launch = ?`,
+      )
+      .run(runId, record.id, launchId);
+    return record;
   }
 
   /** Called only after the owned spawn positively proves it has no worker to reconcile. */
@@ -23859,6 +23944,7 @@ export class SessionService {
     if (!runId) return undefined;
     const launch = record.agentLaunchId;
     const taskId = record.taskId;
+    const dataDir = this.config.dataDir;
     if (!launch || !taskId || !this.taskAuthority)
       throw new Error("Task dispatcher cannot issue a private launch");
     const token = this.taskBinder.dispatchTransaction((tx) => {
@@ -23895,12 +23981,18 @@ export class SessionService {
       access: this.taskGrantsReady
         ? {
             token,
-            directory: taskGrantDirectory(this.config.dataDir),
+            directory: taskGrantDirectory(dataDir),
             filename: `${runId}.${launch}`,
-            onUnconsumed: () => this.retireUnusedTaskLaunch(runId, launch),
+            onLaunchFailure: () => {
+              if (!claimUnusedTaskLaunch(dataDir, runId, launch)) return;
+              this.enqueueTaskGrantRetirement(dataDir, { runId, launchId: launch, kind: "unused" });
+              this.reconcileTaskGrantRetirements();
+            },
           }
         : undefined,
       issue: () => {
+        if (dataDir !== this.config.dataDir)
+          throw new Error("Task dispatcher data directory changed");
         if (issued) return;
         this.taskBinder.dispatchTransaction((tx) => {
           const bound = tx.db
@@ -24056,15 +24148,20 @@ export class SessionService {
       !this.ownsTaskDispatch(record)
     )
       return;
+    this.registerOwnedDurableSpawn(record);
+  }
+
+  private registerOwnedDurableSpawn(record: SessionRecord): void {
     const registration = this.durableSpawnIds.get(record.id);
     if (!registration) this.durableSpawnIds.set(record.id, {});
     else if (
       !codexStartupImageIds(record).length ||
-      record.spawnIntent.submission.state !== "uncertain"
+      record.spawnIntent?.submission.state !== "uncertain"
     )
       delete registration.progress;
     this.spawnsInFlight.add(record.id);
-    if (record.spawnIntent.phase === "queued" || record.spawnIntent.phase === "workspace_ready") {
+    const phase = record.spawnIntent?.phase;
+    if (phase === "queued" || phase === "workspace_ready") {
       this.pendingSpawnIds.add(record.id);
     } else {
       this.pendingSpawnIds.delete(record.id);
@@ -24787,6 +24884,7 @@ export class SessionService {
 
   private async recoverDurableSpawns(): Promise<void> {
     if (this.admissionStopped || this.durableRecoveryBusy) return;
+    this.reconcileTaskGrantRetirements();
     const ids = [...this.durableSpawnIds.keys()].filter((id) => !this.durableSpawnRuns.has(id));
     if (ids.length === 0) return;
     const sessionId = ids[this.durableRecoveryCursor++ % ids.length];
@@ -32080,6 +32178,7 @@ export class SessionService {
       assertCurrent?: () => void;
     },
   ): Promise<{ exitConfirmed: boolean }> {
+    const dataDir = this.config.dataDir;
     const operation = options.operation;
     const assertActive = () => {
       operation?.assertActive();
@@ -32192,7 +32291,7 @@ export class SessionService {
         capture.status === "ok" &&
         remaining.status === "ok" &&
         remaining.panePids.length === 0;
-      if (exitConfirmed && dispatch) this.revokeTaskGrant(session);
+      if (exitConfirmed && dispatch) this.revokeTaskGrant(session, dataDir);
       return { exitConfirmed };
     }
     this.logEvent("session.agent_process.survivors", {
@@ -36986,7 +37085,7 @@ export class SessionService {
           retainInList: true,
         };
         writeSession(this.config.dataDir, stopped);
-        this.revokeTaskGrant(stopped);
+        this.revokeTaskGrant(stopped, this.config.dataDir);
         this.stateCache.delete(sessionId);
         await this.killAgentPaneAndConfirmExit(session, { failOnSurvivors: false });
         // The forced stop skips the transition capture: take the tail since the last one.

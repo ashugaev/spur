@@ -1460,7 +1460,7 @@ export async function createTmuxSession(input: {
     token: string | undefined;
     directory: string;
     filename: string;
-    onUnconsumed: () => void;
+    onLaunchFailure: () => void;
   };
   operation?: RestoreOperationContext;
   beforeLaunch?: () => void;
@@ -1496,13 +1496,8 @@ export async function createTmuxSession(input: {
     );
   } catch (error) {
     try {
-      if (access) {
-        // The pane must win this same unlink before it can export or start.
-        unlinkSync(envFile);
-        access.onUnconsumed();
-      } else {
-        rmSync(envFile, { force: true });
-      }
+      if (access) access.onLaunchFailure();
+      else rmSync(envFile, { force: true });
     } catch {
       // Preserve the launch/authorization failure when local cleanup also fails.
     }
