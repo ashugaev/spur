@@ -360,8 +360,7 @@ describe("Dashboard lifecycle callback ownership", () => {
     fireEvent.change(within(dialog).getByLabelText("Prompt..."), {
       target: { value: "Spawn callback" },
     });
-    const submit = dialog.querySelector('button[class*="min-w-32"]');
-    if (!(submit instanceof HTMLButtonElement)) throw new Error("Spawn submit missing");
+    const submit = within(dialog).getByRole("button", { name: "Spawn" });
     await waitFor(() => expect(submit).toBeEnabled());
     fireEvent.click(submit);
     await waitFor(() => expect(entered).toBe(true));

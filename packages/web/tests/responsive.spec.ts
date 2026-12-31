@@ -6,6 +6,11 @@ import {
   mockSessions,
   gotoMocked,
 } from "./fixtures.js";
+import {
+  chooseSpawnProject,
+  closeSpawnPanel,
+  openSpawnOptions,
+} from "./fixtures/spawn-controls.js";
 
 // Header controls share one row but not one exact pixel — the 17px brand
 // glyph sits inside a row of 28px (h-7) controls, so `items-center` offsets
@@ -75,7 +80,7 @@ test.describe("R1: Mobile viewport", () => {
     });
     await page.goto("/");
     await page.getByRole("button", { name: /spawn session/i }).click();
-    await page.getByRole("combobox", { name: "Spawn project" }).selectOption("my-project");
+    await chooseSpawnProject(page, "my-project");
     const idleButton = page.getByRole("button", { name: /^spawn$/i });
     const idleBox = await idleButton.boundingBox();
 
@@ -104,26 +109,33 @@ test.describe("R1: Mobile viewport", () => {
     await page.goto("/");
 
     await page.getByRole("button", { name: /spawn session/i }).click();
-    await page.getByRole("combobox", { name: "Spawn project" }).selectOption("my-project");
-    await page.getByPlaceholder("Prompt...").fill("Keep mobile draft");
-    await page.getByLabel("branch name").fill("feature/mobile-draft");
-    await page.getByLabel("Plan").check();
+    await chooseSpawnProject(page, "my-project");
+    const prompt = page.getByRole("textbox", { name: "Prompt..." });
+    await prompt.fill("Keep mobile draft");
+    const options = await openSpawnOptions(page);
+    const branch = options.getByRole("textbox", { name: "branch name" });
+    await branch.fill("feature/mobile-draft");
+    await options.getByRole("checkbox", { name: "Plan" }).check();
     await expect.poll(() => settledPreflights).toBe(1);
-    await expect(page.getByLabel("branch name")).toHaveValue("feature/mobile-draft");
+    await expect(branch).toHaveValue("feature/mobile-draft");
+    await closeSpawnPanel(page, options);
     await page.getByRole("button", { name: "Close" }).click();
 
     await page.getByRole("button", { name: /spawn session/i }).click();
     await expect.poll(() => settledPreflights).toBe(1);
-    await expect(page.getByPlaceholder("Prompt...")).toHaveValue("Keep mobile draft");
-    await expect(page.getByLabel("branch name")).toHaveValue("feature/mobile-draft");
+    await expect(prompt).toHaveValue("Keep mobile draft");
+    await openSpawnOptions(page);
+    await expect(branch).toHaveValue("feature/mobile-draft");
+    await closeSpawnPanel(page, options);
     await page.getByRole("button", { name: "Close" }).click();
 
     await page.reload();
     await page.getByRole("button", { name: /spawn session/i }).click();
     await expect.poll(() => settledPreflights).toBe(2);
-    await expect(page.getByPlaceholder("Prompt...")).toHaveValue("Keep mobile draft");
-    await expect(page.getByLabel("branch name")).toHaveValue("feature/mobile-draft");
-    await expect(page.getByLabel("Plan")).toBeChecked();
+    await expect(prompt).toHaveValue("Keep mobile draft");
+    await openSpawnOptions(page);
+    await expect(branch).toHaveValue("feature/mobile-draft");
+    await expect(options.getByRole("checkbox", { name: "Plan" })).toBeChecked();
   });
 
   // Design acceptance criteria 1-3: the header collapses to a single row at
@@ -348,6 +360,9 @@ test.describe("R1: Mobile viewport", () => {
 
   test("spawn slash suggestions stay within the viewport on mobile", async ({ page }) => {
     await mockSessions(page, [], [{ id: "my-project", name: "my-project" }]);
+    await page.route("**/api/preflight", (route) =>
+      route.fulfill({ json: { branch: "feature/slash-fixture" } }),
+    );
     const longLabel = "/very-long-command-name-that-keeps-going-for-mobile-bounds";
     const longDetail =
       "Use a detailed slash command description that should expand the popup until the viewport limit";
@@ -383,10 +398,10 @@ test.describe("R1: Mobile viewport", () => {
     await page.goto("/");
 
     await page.getByRole("button", { name: /spawn session/i }).click();
-    await page.getByRole("combobox", { name: "Spawn project" }).selectOption("my-project");
-    await page.getByRole("button", { name: "Slash", exact: true }).click();
+    await chooseSpawnProject(page, "my-project");
+    await page.getByRole("textbox", { name: "Prompt..." }).fill("/");
 
-    const menu = page.getByRole("menu", { name: "Slash suggestions" });
+    const menu = page.getByRole("listbox", { name: "Slash suggestions" });
     await expect(menu).toBeVisible();
     const bounds = await menu.boundingBox();
     expect(bounds).not.toBeNull();
@@ -401,7 +416,7 @@ test.describe("R1: Mobile viewport", () => {
       .toBe(true);
     await expect(menu.getByText(longLabel)).toHaveAttribute("title", longLabel);
     await expect(menu.getByText(longDetail)).toHaveAttribute("title", longDetail);
-    await expect(menu.locator('span[title="built-in"]').first()).toBeVisible();
+    await expect(menu.getByRole("img", { name: "built-in" }).first()).toBeVisible();
   });
 
   test("low-height mobile landscape spawn modal stays in viewport and scrolls to Spawn", async ({
@@ -412,11 +427,11 @@ test.describe("R1: Mobile viewport", () => {
     await page.goto("/");
 
     await page.getByRole("button", { name: /spawn session/i }).click();
-    await page.getByRole("combobox", { name: "Spawn project" }).selectOption("my-project");
+    await chooseSpawnProject(page, "my-project");
 
     const modal = page
-      .getByRole("heading", { name: "Spawn Session" })
-      .locator("xpath=ancestor::div[contains(@class, 'max-h')][1]");
+      .getByRole("dialog", { name: "Spawn Session" })
+      .locator("[data-spawn-surface]");
     await expect(modal).toBeVisible();
 
     const before = await modal.boundingBox();
@@ -447,8 +462,8 @@ test.describe("R1: Mobile viewport", () => {
     await page.getByRole("button", { name: /spawn session/i }).click();
 
     const modal = page
-      .getByRole("heading", { name: "Spawn Session" })
-      .locator("xpath=ancestor::div[contains(@class, 'max-h')][1]");
+      .getByRole("dialog", { name: "Spawn Session" })
+      .locator("[data-spawn-surface]");
     await expect(modal).toBeVisible();
 
     const box = await modal.boundingBox();
