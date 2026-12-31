@@ -153,6 +153,29 @@ async function request(
   }
 }
 
+const EXTERNAL_ID_PREFIX = "linear:v1:";
+
+export function linearExternalId(organizationId: string, issueId: string): string {
+  const tuple = JSON.stringify([organizationId, issueId]);
+  return EXTERNAL_ID_PREFIX + Buffer.from(tuple).toString("base64url");
+}
+
+export function parseLinearExternalId(
+  value: string,
+): { organizationId: string; issueId: string } | null {
+  if (!value.startsWith(EXTERNAL_ID_PREFIX)) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(value.slice(EXTERNAL_ID_PREFIX.length), "base64url").toString());
+  } catch {
+    return null;
+  }
+  const tuple = z.tuple([id, id]).safeParse(parsed);
+  if (!tuple.success) return null;
+  const [organizationId, issueId] = tuple.data;
+  return linearExternalId(organizationId, issueId) === value ? { organizationId, issueId } : null;
+}
+
 export function bindLinearReader(
   filter: z.input<typeof scope>,
   token: string,
@@ -242,8 +265,7 @@ export function bindLinearReader(
         after = pageInfo.endCursor;
       }
       const items = Array.from(rows.values(), (row): Issue => {
-        const tuple = JSON.stringify([organizationId, row.id]);
-        const externalId = "linear:v1:" + Buffer.from(tuple).toString("base64url");
+        const externalId = linearExternalId(organizationId, row.id);
         return { externalId, key: row.identifier, title: row.title, url: row.url };
       });
       if (shouldDiscard()) return cancelled;
