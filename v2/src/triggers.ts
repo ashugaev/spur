@@ -1336,7 +1336,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       latest?.revision !== batch.revision ||
       latest.claim?.claimId !== claimId ||
       latest.prAlert?.occurrenceId !== alert.occurrenceId ||
-      latest.prAlert?.inputStarted ||
+      latest.prAlert.inputStarted ||
       (latest.claim && latest.claim.submission?.phase !== "preparing")
     )
       return false;
