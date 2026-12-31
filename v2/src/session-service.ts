@@ -24619,7 +24619,7 @@ export class SessionService {
               })
             : await this.registerWithQuotaGate(
                 { sessionId: candidate.id, provider: route.provider, accountId: route.accountId },
-                request.forceQuota === true,
+                false,
                 (selection, force) => {
                   if (!isCurrent()) throw new SpawnAdmissionCancelledError("disposed");
                   return proxy.registerPrivateSession(selection, force);
