@@ -133,10 +133,10 @@ vi.mock("../../src/session-service.js", async (importOriginal) => {
 
 // Review metadata before re-pinning declarations/DTOs; implementation-only edits keep pins.
 const reviewedFingerprints = {
-  "server.ts": "ecccbeca618a11de6c5b01baa37e9ce7b1003b514f42dcaf2ae86c96323b4390",
+  "server.ts": "37cf92d6ea108e4e65467b47a5f465c6b28c1800be8676b3bff149ff86708f7f",
   "types.ts": "cfab90a0ade575b618f3a7137e1d1549f59b7a5a3a65485c36b27af087ed2d6c",
   "cron-job-editor.ts": "e1127c560b3ffd161a08994c64aa583720ad86afef4770ddf9b03c1d50b8c958",
-  "session-service.ts": "838d87e5b51e182d8def3ae592d94141f020ae59944a4f84b54ad132d1ef8d83",
+  "session-service.ts": "ce81ba32efe637ef7f0409a27297de7342ae1941dc94768224e69fe715ee20f2",
   "session-summary.ts": "229070dc837816c48bac970f36eb079ef673927be329743eac55eaeca5676cb0",
   "session-transitions.ts": "dd94c602aa0c5d851e11df1d7d6aa78fc429397db669b7a16a6d2b778f428bf5",
   "session-slots.ts": "eb9d5d95741d092c30225331529e25520d37583f7a58ea79d063ed6c92f74514",
@@ -186,9 +186,9 @@ describe("daemon MCP operation contracts", () => {
       (entry) =>
         `${entry.method} ${entry.path.replace(/\{([^}]+)\}/g, (_match, name: string) => (entry.catchAllPathParams?.includes(name) ? "{*}" : "{}"))}`,
     ).sort();
-    expect(routes).toHaveLength(152);
+    expect(routes).toHaveLength(162);
     expect(contracts).toEqual(routes);
-    expect(new Set(DAEMON_OPERATIONS.map((entry) => entry.operationId)).size).toBe(152);
+    expect(new Set(DAEMON_OPERATIONS.map((entry) => entry.operationId)).size).toBe(162);
     expect(getDaemonOperation("issue_auth_lease")).toBeUndefined();
     expect(getDaemonOperation("release_auth_lease")).toBeUndefined();
     expect(
@@ -196,10 +196,18 @@ describe("daemon MCP operation contracts", () => {
         .map((entry) => entry.operationId)
         .sort(),
     ).toEqual([
+      "activate_task_queue",
+      "assign_task",
+      "disable_task_queue",
       "issue_auth_lease",
+      "list_my_tasks",
+      "preview_task_queue",
       "release_auth_lease",
       "rename_session_branch",
       "send_held_message",
+      "set_task_queue_enrollment",
+      "set_task_queue_order",
+      "set_task_queue_policy",
     ]);
     expect(getDaemonOperation("get_latest_snapshots_by_link")?.query).toContainEqual(
       expect.objectContaining({ name: "link", type: "string[]", required: true }),
@@ -705,7 +713,7 @@ describe("daemon MCP operation contracts", () => {
         nextOffset?: number;
       } = describeDaemonOperations({ offset, limit: 7 });
       ids.push(...page.operations.map((entry) => entry.operationId));
-      expect(page.total).toBe(148);
+      expect(page.total).toBe(150);
       expect(
         page.operations.every(
           (entry) => Object.keys(entry).sort().join(",") === "method,operationId,path,summary",

@@ -78,7 +78,9 @@ import {
   SessionTransitionsCursorError,
 } from "./session-transitions.js";
 import { ACTIONS_COLLECTION, StoreError, StoreService, type StoreQuery } from "./stores.js";
-import { TaskAgentService } from "./task-agents.js";
+import { activeTaskAgentRoots, taskAgentPrompt, TaskAgentService } from "./task-agents.js";
+import { TaskAuthority } from "./task-authority.js";
+import { TaskDispatcher } from "./task-dispatcher.js";
 import { decodeTaskSegment, TaskError, TaskService } from "./tasks.js";
 import { SseHub, acceptsEventStream } from "./sse.js";
 import { StoreAgent, parseAgentMessage } from "./store-agent.js";
@@ -1117,16 +1119,36 @@ export async function startServer(
     },
     readSession: (sessionId) => readSession(service.config.dataDir, sessionId),
   });
-  const tasks = new TaskService({
+  const taskDeps = {
     hasProject: (project) => service.hasProject(project),
     getDataDir: () => service.config.dataDir,
-  });
+  } satisfies ConstructorParameters<typeof TaskService>[0];
+  const taskAuthority = new TaskAuthority(taskDeps.getDataDir, (id) =>
+    service.taskGrantSession(id),
+  );
+  const tasks = new TaskService(taskDeps, taskAuthority);
   const taskAgents = new TaskAgentService({
-    hasProject: (project) => service.hasProject(project),
-    getDataDir: () => service.config.dataDir,
+    ...taskDeps,
     spawn: (spawnRequest) => service.spawnFromRequest(spawnRequest, "background"),
     findSpawn: (project, key) => service.getTriggerBirth(project, `api:${key}`),
     getSession: (sessionId) => service.get(sessionId),
+  });
+  const dispatcher = new TaskDispatcher(taskDeps, taskAuthority, {
+    refresh: () => service.refreshTaskDispatchAvailability(),
+    availability: (project, task, agent) => service.taskDispatchAvailability(project, task, agent),
+    activeTask: (project, taskId) => service.taskDispatchActive(project, taskId),
+    activeAgentRoots: (project, agent, roots) =>
+      new Set(activeTaskAgentRoots(taskDeps.getDataDir(), project, agent, new Set(roots)).keys()),
+    lifecycle: (attempt) => service.taskDispatchLifecycle(attempt),
+    withAgent: (project, agent, fn) => taskAgents.withAgent(project, agent, fn),
+    prompt: taskAgentPrompt,
+    launch: (attempt, agent, prompt) => service.launchTaskDispatch(attempt, agent, prompt),
+    error: (error) =>
+      logSpurEvent(taskDeps.getDataDir(), {
+        event: "task.queue.tick_failed",
+        level: "warn",
+        message: error instanceof Error ? error.message : String(error),
+      }),
   });
   const sseHub = new SseHub();
   const pageSources = new PageSourceSync(() => service.config.dataDir);
@@ -1169,6 +1191,7 @@ export async function startServer(
   };
   applyLogConfigs(service.config);
   await service.recoverManagedAuthorization();
+  await service.initializeTaskDispatch(taskAuthority);
   service.startBackgroundLoops();
   service.startTaskBindingSweep();
   const bus = new EventBus();
@@ -3374,7 +3397,135 @@ export async function startServer(
         return;
       }
       if (method === "POST" && path === "/tasks") {
-        sendJson(response, 201, await tasks.create(await readJsonBody<unknown>(request)));
+        sendJson(
+          response,
+          201,
+          await tasks.create(await readJsonBody<unknown>(request), request.headers.authorization),
+        );
+        return;
+      }
+      const taskQueueMatch = path.match(/^\/tasks\/([^/]+)\/queue$/);
+      if (method === "GET" && taskQueueMatch?.[1]) {
+        sendJson(
+          response,
+          200,
+          await dispatcher.list(decodeTaskSegment(taskQueueMatch[1]), url.searchParams),
+        );
+        return;
+      }
+      const taskQueuePolicyMatch = path.match(/^\/tasks\/([^/]+)\/queue\/policy$/);
+      if (method === "GET" && taskQueuePolicyMatch?.[1]) {
+        sendJson(
+          response,
+          200,
+          await dispatcher.policy(decodeTaskSegment(taskQueuePolicyMatch[1])),
+        );
+        return;
+      }
+      if (method === "PUT" && taskQueuePolicyMatch?.[1]) {
+        sendJson(
+          response,
+          200,
+          await dispatcher.setPolicy(
+            decodeTaskSegment(taskQueuePolicyMatch[1]),
+            await readJsonBody<unknown>(request),
+            request.headers.authorization,
+          ),
+        );
+        return;
+      }
+      const taskQueuePreviewMatch = path.match(/^\/tasks\/([^/]+)\/queue\/preview$/);
+      if (method === "POST" && taskQueuePreviewMatch?.[1]) {
+        sendJson(
+          response,
+          200,
+          await dispatcher.preview(
+            decodeTaskSegment(taskQueuePreviewMatch[1]),
+            await readJsonBody<unknown>(request),
+            request.headers.authorization,
+          ),
+        );
+        return;
+      }
+      const taskQueueActivateMatch = path.match(/^\/tasks\/([^/]+)\/queue\/activate$/);
+      if (method === "POST" && taskQueueActivateMatch?.[1]) {
+        sendJson(
+          response,
+          200,
+          await dispatcher.activate(
+            decodeTaskSegment(taskQueueActivateMatch[1]),
+            await readJsonBody<unknown>(request),
+            request.headers.authorization,
+          ),
+        );
+        return;
+      }
+      const taskQueueDisableMatch = path.match(/^\/tasks\/([^/]+)\/queue\/disable$/);
+      if (method === "POST" && taskQueueDisableMatch?.[1]) {
+        sendJson(
+          response,
+          200,
+          await dispatcher.disable(
+            decodeTaskSegment(taskQueueDisableMatch[1]),
+            await readJsonBody<unknown>(request),
+            request.headers.authorization,
+          ),
+        );
+        return;
+      }
+      const taskQueueOrderMatch = path.match(/^\/tasks\/([^/]+)\/([^/]+)\/queue-order$/);
+      if (method === "PUT" && taskQueueOrderMatch?.[1] && taskQueueOrderMatch[2]) {
+        sendJson(
+          response,
+          200,
+          await dispatcher.promote(
+            decodeTaskSegment(taskQueueOrderMatch[1]),
+            decodeTaskSegment(taskQueueOrderMatch[2]),
+            await readJsonBody<unknown>(request),
+            request.headers.authorization,
+          ),
+        );
+        return;
+      }
+      const taskQueueEnrollmentMatch = path.match(/^\/tasks\/([^/]+)\/([^/]+)\/queue-enrollment$/);
+      if (method === "PUT" && taskQueueEnrollmentMatch?.[1] && taskQueueEnrollmentMatch[2]) {
+        sendJson(
+          response,
+          200,
+          await dispatcher.enroll(
+            decodeTaskSegment(taskQueueEnrollmentMatch[1]),
+            decodeTaskSegment(taskQueueEnrollmentMatch[2]),
+            await readJsonBody<unknown>(request),
+            request.headers.authorization,
+          ),
+        );
+        return;
+      }
+      const taskAssigneeMatch = path.match(/^\/tasks\/([^/]+)\/([^/]+)\/assignee$/);
+      if (method === "PUT" && taskAssigneeMatch?.[1] && taskAssigneeMatch[2]) {
+        sendJson(
+          response,
+          200,
+          await tasks.assign(
+            decodeTaskSegment(taskAssigneeMatch[1]),
+            decodeTaskSegment(taskAssigneeMatch[2]),
+            await readJsonBody<unknown>(request),
+            request.headers.authorization,
+          ),
+        );
+        return;
+      }
+      const taskAssignedToMeMatch = path.match(/^\/tasks\/([^/]+)\/assigned-to-me$/);
+      if (method === "GET" && taskAssignedToMeMatch?.[1]) {
+        sendJson(
+          response,
+          200,
+          await tasks.assignedToMe(
+            decodeTaskSegment(taskAssignedToMeMatch[1]),
+            url.searchParams,
+            request.headers.authorization,
+          ),
+        );
         return;
       }
       const taskStatusesMatch = path.match(/^\/tasks\/([^/]+)\/statuses$/);
@@ -3454,6 +3605,7 @@ export async function startServer(
             decodeTaskSegment(taskStatusChangeMatch[1]),
             decodeTaskSegment(taskStatusChangeMatch[2]),
             body,
+            request.headers.authorization,
           ),
         );
         return;
@@ -3585,6 +3737,7 @@ export async function startServer(
             decodeTaskSegment(taskMatch[1]),
             decodeTaskSegment(taskMatch[2]),
             body,
+            request.headers.authorization,
           ),
         );
         return;
@@ -4281,6 +4434,7 @@ export async function startServer(
   }
 
   ready = true;
+  dispatcher.start();
   logEvent("daemon.started", {
     level: "info",
     message: `Spur daemon listening on ${service.config.server.host}:${service.config.server.port}`,
@@ -4342,7 +4496,9 @@ export async function startServer(
         // await, so no tick can re-enter teardown or hold the loop open behind it.
         // It also retires the per-session delivery loops, which park on their own
         // poll sleep and would otherwise keep typing into panes after shutdown.
+        const dispatchStopped = dispatcher.stop();
         service.dispose();
+        await awaitBounded("daemon.shutdown.dispatch_timeout", "dispatcher.stop", dispatchStopped);
         autoPing.dispose();
         const closePromise = closeServer();
         const sourceController = sources;

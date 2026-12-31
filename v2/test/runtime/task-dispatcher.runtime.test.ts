@@ -1,0 +1,253 @@
+import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { expect, it } from "vitest";
+import { taskTokenVerifier } from "../../src/task-authority.js";
+import type { TaskQueueView } from "../../src/task-dispatcher.js";
+import { TaskStore } from "../../src/task-store.js";
+import type { TaskView } from "../../src/tasks.js";
+import type { SessionView } from "../../src/types.js";
+import { findFreePort, pollUntil } from "../helpers/common.js";
+import { createRuntimeTestContext, syncTmuxEnvironment } from "../helpers/runtime.js";
+
+const project = "api";
+
+it("continues a scheduled task on its task home and carries T3 knowledge across workers", async () => {
+  const port = await findFreePort();
+  const context = await createRuntimeTestContext(port);
+  const operator = "fixture-task-dispatch-operator-key-000001";
+  const prefix = `rt-dispatch-${port}`;
+  const root = `http://127.0.0.1:${port}`;
+  const executable = context.env.SPUR_CLAUDE_BIN;
+  if (!executable) throw new Error("Isolated fake-agent launcher unavailable");
+  await rename(executable, `${executable}-fixture`);
+  await writeFile(
+    executable,
+    `#!/bin/sh
+if [ -n "$SPUR_TASK" ] && [ -n "$SPUR_SESSION" ]; then
+  node --input-type=module -e '
+    const { writeFile } = await import("node:fs/promises");
+    const url = ${JSON.stringify(root)} + "/tasks/api/" + process.env.SPUR_TASK + "/knowledge";
+    const response = await fetch(url);
+    const observation = response.ok ? await response.json() : null;
+    if (response.status === 404) {
+      const result = await fetch(url, {method:"PUT",headers:{"content-type":"application/json"},
+        body:JSON.stringify({expectedRevision:0,content:"A saved the next step"})});
+      if (!result.ok) throw new Error("A failed to save task knowledge");
+    }
+    await writeFile(process.env.SPUR_FAKE_AGENT_LOG_DIR + "/" + process.env.SPUR_SESSION + ".task.json",
+      JSON.stringify({task:process.env.SPUR_TASK, grant:Boolean(process.env.SPUR_TASK_ACCESS_TOKEN), observation}));
+  '
+fi
+exec "$(dirname "$0")/claude-fixture" "$@"
+`,
+    { mode: 0o700 },
+  );
+  try {
+    await syncTmuxEnvironment({
+      HOME: context.env.HOME,
+      PATH: context.env.PATH,
+      SPUR_FAKE_AGENT_LOG_DIR: context.agentLogDir,
+      SPUR_FAKE_GH_STATE_FILE: context.ghStateFile,
+    });
+    await mkdir(context.dataDir, { recursive: true });
+    await writeFile(
+      join(context.dataDir, "task-principals.json"),
+      JSON.stringify({
+        principals: [
+          {
+            id: "operator",
+            verifier: taskTokenVerifier(operator),
+            projects: { api: "project-operator" },
+          },
+        ],
+      }),
+      { mode: 0o600 },
+    );
+    const config = await context.writeConfig(
+      "task-dispatcher.yaml",
+      `server:
+  host: 127.0.0.1
+  port: ${port}
+dataDir: ${context.dataDir}
+worktreeDir: ${context.worktreeDir}
+defaultAgent: claude
+projects:
+  api:
+    path: ${context.repoDir}
+    defaultBranch: main
+    sessionPrefix: ${prefix}
+`,
+    );
+    let { child } = await context.startDaemon(config);
+    const api = async <T>(method: string, path: string, body?: unknown): Promise<T> => {
+      const response = await fetch(root + path, {
+        method,
+        headers: { authorization: `Bearer ${operator}`, "content-type": "application/json" },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+      if (!response.ok) throw new Error(`${method} ${path} returned ${response.status}`);
+      return (await response.json()) as T;
+    };
+    const queue = () => api<TaskQueueView>("GET", "/tasks/api/queue");
+    const observe = async (
+      id: string,
+    ): Promise<{ task: string; grant: boolean; observation: unknown } | null> => {
+      const file = join(context.agentLogDir, `${id}.task.json`);
+      try {
+        return JSON.parse(await readFile(file, "utf8")) as {
+          task: string;
+          grant: boolean;
+          observation: unknown;
+        };
+      } catch (error) {
+        if (error instanceof Error && "code" in error && error.code === "ENOENT") return null;
+        throw error;
+      }
+    };
+    const selectOwned = async (after?: string): Promise<string | undefined> => {
+      const store = new TaskStore(context.dataDir);
+      try {
+        return store.transaction((tx) => {
+          const value = tx.db
+            .prepare(
+              `SELECT session_id AS id FROM task_queue_attempts
+            WHERE state = 'owned' AND project_id = ? AND session_id != ?`,
+            )
+            .get(project, after ?? "")?.id;
+          return typeof value === "string" ? value : undefined;
+        });
+      } finally {
+        store.close();
+      }
+    };
+    const crossInterval = () => {
+      const store = new TaskStore(context.dataDir);
+      try {
+        store.transaction((tx) => {
+          // Advance the persisted clock phase without relaxing the production 60-second minimum.
+          const origin = Date.now() - 60_000;
+          tx.db
+            .prepare(
+              `UPDATE task_queue_projects SET activation = json_set(activation, '$.activatedAt', ?)
+            WHERE project_id = ?`,
+            )
+            .run(origin, project);
+          tx.db
+            .prepare(
+              `UPDATE task_queue_slots SET due_at = ?
+            WHERE project_id = ? AND phase = 'live'`,
+            )
+            .run(origin, project);
+        });
+      } finally {
+        store.close();
+      }
+    };
+    try {
+      for (const id of ["a", "b"])
+        await api("PUT", `/tasks/api/agents/${id}`, {
+          expectedRevision: 0,
+          name: id,
+          runtime: "claude",
+          prompt: "Read task context, then work.",
+        });
+      const { task } = await api<{ task: TaskView }>("POST", "/tasks", {
+        project,
+        title: "Same task next interval",
+      });
+      const taskPath = `/tasks/api/${task.id}`;
+      await api("PUT", "/tasks/api/queue/policy", {
+        expectedRevision: 0,
+        rules: [
+          {
+            id: "hourly",
+            statuses: ["backlog"],
+            agents: ["a", "b"],
+            trigger: { kind: "interval", intervalSeconds: 60 },
+          },
+        ],
+      });
+      const { previewId } = await api<{ previewId: string }>("POST", "/tasks/api/queue/preview", {
+        expectedRevision: 1,
+      });
+      expect(await selectOwned()).toBeUndefined();
+      await api("POST", "/tasks/api/queue/activate", {
+        expectedRevision: 1,
+        previewId,
+        trustedControlPlaneAttested: true,
+      });
+      crossInterval();
+      const a = await pollUntil(() => selectOwned(), {
+        label: "worker A",
+        timeoutMs: 20_000,
+        accept: Boolean,
+      });
+      if (!a) throw new Error("Missing dispatcher session");
+      const firstView = await pollUntil(() => api<SessionView>("GET", `/sessions/${a}`), {
+        label: "worker A running",
+        timeoutMs: 30_000,
+        accept: ({ status }) => status === "running",
+      });
+      const first = await pollUntil(() => observe(a), {
+        label: "worker A grant",
+        timeoutMs: 15_000,
+        accept: Boolean,
+      });
+      expect(first).toMatchObject({ task: task.id, grant: true });
+      expect(await readdir(join(context.dataDir, "task-grant-launch"))).toEqual([]);
+      crossInterval();
+      await pollUntil(queue, {
+        label: "overlap slot",
+        timeoutMs: 15_000,
+        accept: (view) => view.occurrences.some(({ state }) => state === "overlap"),
+      });
+      expect(await selectOwned(a)).toBeUndefined();
+      expect(await api("GET", taskPath + "/knowledge")).toMatchObject({
+        knowledge: { content: "A saved the next step" },
+      });
+      await api("POST", `/sessions/${a}/complete`, {});
+      await pollUntil(() => selectOwned(), {
+        label: "A released",
+        timeoutMs: 20_000,
+        accept: (id) => id === undefined,
+      });
+      await context.stopDaemon(child);
+      ({ child } = await context.startDaemon(config));
+      crossInterval();
+      const b = await pollUntil(() => selectOwned(a), {
+        label: "worker B",
+        timeoutMs: 20_000,
+        accept: Boolean,
+      });
+      if (!b) throw new Error("Missing second dispatcher session");
+      const secondView = await pollUntil(() => api<SessionView>("GET", `/sessions/${b}`), {
+        label: "worker B running",
+        timeoutMs: 30_000,
+        accept: ({ status }) => status === "running",
+      });
+      expect(secondView.taskId).toBe(task.id);
+      expect(secondView.worktreePath).toBe(firstView.worktreePath);
+      expect(
+        await pollUntil(() => observe(b), {
+          label: "worker B read",
+          timeoutMs: 15_000,
+          accept: Boolean,
+        }),
+      ).toMatchObject({
+        task: task.id,
+        grant: true,
+        observation: { knowledge: { content: "A saved the next step" } },
+      });
+      expect((await queue()).rows[0]).toMatchObject({
+        taskId: task.id,
+        status: "backlog",
+        agentId: "b",
+      });
+      await api("POST", `/sessions/${b}/complete`, {});
+    } finally {
+      await context.stopDaemon(child);
+    }
+  } finally {
+    await context.cleanup();
+  }
+});

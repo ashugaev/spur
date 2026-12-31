@@ -384,6 +384,14 @@ export class SessionTaskBinder {
     await loadStoreModule();
   }
 
+  cachedHomeIndex(): TaskHomeIndex | undefined {
+    return this.homes?.dataDir === resolve(this.getDataDir()) ? this.homes.index : undefined;
+  }
+
+  dispatchTransaction<T>(fn: (tx: TaskTransaction) => T): T {
+    return runTaskTransaction(this.store(), this.getDataDir(), fn);
+  }
+
   /**
    * Task home index, loaded once per data dir with one read-only query; a failure is returned to
    * the caller and the next call retries. Used only by task-worktree hooks, never by binding.
@@ -668,15 +676,32 @@ export class SessionTaskBinder {
       const store = this.store();
       const edge = pending.descriptor;
       const completion =
-        edge.event.kind === "session_left" && edge.event.details.status === "completed"
+        edge.event.kind === "session_left"
           ? describeRunCompletion(dataDir, edge.project, edge.event.sessionId)
           : undefined;
       const outcome = runTaskTransaction(store, dataDir, (tx) => {
         if (!tx.get(edge.project, edge.taskId)) throw taskNotFoundError(edge.project, edge.taskId);
         const { appended } = store.appendSessionJournalEdge(tx, edge);
-        return appended && completion
-          ? applyRunCompletion(tx, edge.project, edge.taskId, completion, new Date().toISOString())
-          : undefined;
+        if (!appended || !completion || edge.event.kind !== "session_left") return undefined;
+        const outcome =
+          edge.event.details.status === "completed"
+            ? applyRunCompletion(
+                tx,
+                edge.project,
+                edge.taskId,
+                completion,
+                new Date().toISOString(),
+              )
+            : undefined;
+        if (!completion.handedOff()) {
+          tx.db
+            .prepare(
+              `UPDATE task_queue_attempts SET state = 'finished', grant_verifier = NULL, grant_launch = NULL
+            WHERE project_id = ? AND task_id = ? AND session_id = ? AND state = 'owned'`,
+            )
+            .run(edge.project, edge.taskId, completion.rootId);
+        }
+        return outcome;
       });
       acknowledgeSessionJournalEdge(dataDir, pending);
       if (outcome) logRunCompletion(dataDir, edge.project, outcome);

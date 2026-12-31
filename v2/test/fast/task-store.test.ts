@@ -435,6 +435,7 @@ const DROP_V5 = `
   DROP TABLE task_queue_slots;
   DROP TABLE task_queue_tasks;
   DROP TABLE task_queue_projects;
+  DROP INDEX tasks_assigned_member;
   ALTER TABLE tasks DROP COLUMN assigned_member;
 `;
 const DROP_V4 = "DROP TABLE task_agents; DROP TABLE task_runs;";

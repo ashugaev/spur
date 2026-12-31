@@ -140,6 +140,11 @@ export interface TaskTransaction {
   ): TaskWriteResult;
   get(projectId: string, id: string): Task | null;
   list(projectId: string, options: { limit: number; beforeId?: number }): Task[];
+  listAssignedMember(
+    projectId: string,
+    memberId: string,
+    options: { limit: number; beforeId?: number },
+  ): Task[];
   statusCounts(projectId: string): { status: string; count: number }[];
   getStatusSet(projectId: string): StoredStatusSet | null;
   putStatusSet(
@@ -394,6 +399,8 @@ const MIGRATIONS: readonly ((db: DatabaseSync) => void)[] = [
   (db) => {
     db.exec(`
       ALTER TABLE tasks ADD COLUMN assigned_member TEXT;
+      CREATE INDEX tasks_assigned_member ON tasks (project_id, assigned_member)
+        WHERE assigned_member IS NOT NULL;
       CREATE TABLE task_queue_projects (
         project_id TEXT PRIMARY KEY,
         protected INTEGER NOT NULL DEFAULT 0,
@@ -432,6 +439,8 @@ const MIGRATIONS: readonly ((db: DatabaseSync) => void)[] = [
         edge TEXT NOT NULL,
         status_generation INTEGER NOT NULL,
         due_at INTEGER NOT NULL,
+        retry_after INTEGER,
+        blocker TEXT,
         root TEXT NOT NULL,
         state TEXT NOT NULL CHECK (state IN ('pending', 'observed', 'overlap', 'retired', 'taken', 'budget')),
         UNIQUE (project_id, task_id, phase, generation, rule_id, edge)
@@ -453,6 +462,7 @@ const MIGRATIONS: readonly ((db: DatabaseSync) => void)[] = [
         request TEXT NOT NULL,
         state TEXT NOT NULL CHECK (state IN ('prepared', 'owned', 'finished', 'refunded')),
         session_id TEXT,
+        original_launch TEXT,
         grant_verifier TEXT,
         grant_launch TEXT
       );
@@ -477,6 +487,12 @@ const MIGRATIONS: readonly ((db: DatabaseSync) => void)[] = [
         INSERT INTO task_queue_tasks (project_id, task_id, status_generation)
           VALUES (NEW.project_id, NEW.id, 1)
           ON CONFLICT (project_id, task_id) DO UPDATE SET status_generation = status_generation + 1;
+        UPDATE task_queue_occurrences SET state = 'retired'
+          WHERE project_id = NEW.project_id AND task_id = NEW.id AND phase = 'live'
+            AND (state = 'pending' OR id IN (SELECT occurrence_id FROM task_queue_attempts
+              WHERE project_id = NEW.project_id AND task_id = NEW.id AND state = 'prepared'));
+        UPDATE task_queue_attempts SET state = 'refunded'
+          WHERE project_id = NEW.project_id AND task_id = NEW.id AND state = 'prepared';
       END;
       CREATE TRIGGER task_queue_status_set_insert AFTER INSERT ON task_status_sets BEGIN
         INSERT INTO task_queue_projects (project_id, rank_revision) VALUES (NEW.project_id, 1)
@@ -844,6 +860,23 @@ function buildTransaction(db: DatabaseSync, isDone: () => boolean): TaskTransact
            ORDER BY CAST(id AS INTEGER) DESC LIMIT ?`,
         )
         .all(projectId, beforeId ?? null, beforeId ?? null, limit) as unknown as TaskRow[];
+      return rows.map(rowToTask);
+    },
+    listAssignedMember(projectId, memberId, { limit, beforeId }) {
+      live();
+      const rows = db
+        .prepare(
+          `SELECT ${TASK_COLUMNS} FROM tasks
+        WHERE project_id = ? AND assigned_member = ? AND (? IS NULL OR CAST(id AS INTEGER) < ?)
+        ORDER BY CAST(id AS INTEGER) DESC LIMIT ?`,
+        )
+        .all(
+          projectId,
+          memberId,
+          beforeId ?? null,
+          beforeId ?? null,
+          limit,
+        ) as unknown as TaskRow[];
       return rows.map(rowToTask);
     },
     statusCounts(projectId) {
