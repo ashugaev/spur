@@ -20962,8 +20962,6 @@ export class SessionService {
     if (homeId !== null) {
       // A home still spawning may roll its checkout back (symlink setup, launch failure): the
       // directory existing does not make it joinable.
-      // A home still spawning may roll its checkout back (symlink setup, launch failure): the
-      // directory existing does not make it joinable.
       if (worktree && this.taskHomeInFlight(homeId)) {
         throw new TaskError({
           code: "task_worktree_conflict",
