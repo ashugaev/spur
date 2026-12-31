@@ -289,6 +289,32 @@ describe("registered spur.yaml changed by a fast-forward", () => {
     }
   });
 
+  it("reloads a healthy config while an unrelated registration is already broken", async () => {
+    const { root, port, server } = await boot();
+    try {
+      // The broken registration contributes no project, so refusing would protect nothing.
+      const brokenPath = join(root, "broken", "spur.yaml");
+      await mkdir(join(root, "broken"), { recursive: true });
+      await writeFile(brokenPath, "projects: [unclosed\n", "utf8");
+      const connected = await fetch(`http://127.0.0.1:${port}/projects/connect`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ configPath: brokenPath }),
+      });
+      expect(connected.status).toBe(200);
+      const healthyPath = await connectProject(root, port, "healthy", "healthy");
+      await writeFile(
+        healthyPath,
+        projectYaml(root, "healthy").replace("other prompt", "edited prompt"),
+        "utf8",
+      );
+      expect(await emitAndAck(server, "healthy", healthyPath)).toBe(true);
+      expect(await hasProject(port, "healthy")).toBe(true);
+    } finally {
+      await server.stop();
+    }
+  });
+
   it("still reloads a registered config change that keeps every project", async () => {
     const { root, port, server } = await boot();
     try {

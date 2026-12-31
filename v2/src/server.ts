@@ -1389,8 +1389,11 @@ export async function startServer(
           ...Object.keys(service.config.projects).filter((id) => !(id in preview.config.projects)),
           ...service.getRegistryPaths().filter((path) => !preview.registryPaths.includes(path)),
         ];
-        const reason = preview.invalidConfigs[0]?.message ?? `would drop ${dropped.join(", ")}`;
-        if (preview.invalidConfigs.length > 0 || dropped.length > 0) {
+        if (dropped.length > 0) {
+          const invalid =
+            preview.invalidConfigs.find((entry) => entry.configPath === configPath) ??
+            preview.invalidConfigs[0];
+          const reason = invalid?.message ?? `would drop ${dropped.join(", ")}`;
           throw new Error(`${reason}; run \`spur connect ${configPath}\` to apply`);
         }
       }
