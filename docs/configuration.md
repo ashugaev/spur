@@ -13,6 +13,8 @@ Session-state subscriptions accept `completed` for retained task completion; lif
 Reviewer App JSON `repositories`, `receiptRoot`, `code|browser.{appId,keyPath}`: caller-owned `--app-config` file; `v2/src/review-app.ts`.
 `SPUR_REVIEW_APP_CONFIG`: daemon-side reviewer App JSON; `repositories` allowlist required for interface requests/answers; full App config required for publication and for [lane BLOCKED wakes](#events) — `v2/src/review-interface-consent.ts`, `v2/src/review-app.ts`.
 Admission variables `SPUR_CODE_REVIEW_ACTOR`, `SPUR_BROWSER_REVIEW_ACTOR`: distinct bot actor IDs; `.github/workflows/ci-ready-admission.yml`.
+`dataDir/task-principals.json`: daemon-owner-only registry `{principals:[{id,verifier,projects:{<project>:member|project-operator}}]}`; `verifier` is the lowercase SHA-256 hex digest of an out-of-band bearer token; replace atomically and restart daemon — `v2/src/task-authority.ts`.
+`SPUR_TASK_ACCESS_TOKEN`: private bearer for [task commands](commands.md#task) over loopback; direct API requires loopback or protected TLS termination; live activation requires a trusted host and confined legacy control plane — `v2/src/client.ts`, `v2/src/task-authority.ts`.
 
 ## Config registry
 

@@ -28,7 +28,7 @@ INTERFACES
   Task outcomes, input blocking, completion, final-answer delivery: `docs/commands.md#todo-snapshot`; acceptance: `docs/daemon-api.md`.
   Ask a human: `"$SPUR_STATUS_COMMAND" needs_input --revision <rev> --question "<text>"`. Name the blocker and exact input in each `--question`. Batch all open questions in one request. Never use native question tools such as Claude AskUserQuestion or Codex request_user_input. Options, images, interface consent and answer routes: `docs/commands.md#todo-snapshot`.
   Closeout archive (`complete` only, never `kill`; one version per complete), `spur closeout show|get|list --link`: `docs/commands.md#todo-snapshot`.
-  Project tasks: `spur task create|list|show|status|update|note|journal|knowledge|done`, `spur task statuses list|set`, agent definitions `spur task agents list|show|set|delete`, `spur task run <taskId> --agent <id>`; contract `docs/commands.md#task`, `docs/daemon-api.md#task-routes`.
+  Project tasks: `spur task` manages work, agents, dispatch queue and assignment; `docs/commands.md#task`, `docs/daemon-api.md#task-routes`.
   Session task: `$SPUR_TASK` (id in `$SPUR_PROJECT`); `spur spawn --task <id>` joins the task worktree, one writer, `--restrict-writes` to read: `docs/commands.md#spawn`.
   Waiting reminders and escalation: `docs/configuration.md#automatic-reminders`.
   Trigger auto-close policy and deprecated config alias: `docs/configuration.md#field-reference`.
