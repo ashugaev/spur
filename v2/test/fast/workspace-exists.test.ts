@@ -62,12 +62,15 @@ describe("workspaceExists", () => {
     async (path) => {
       const root = await mkdtemp(join(tmpdir(), "spur-workspace-exists-"));
       tempRoots.push(root);
-      if (path === "git") execFileSync("git", ["init", "--quiet", root]);
+      execFileSync("git", ["init", "--quiet", root]);
       const worktreePath = join(root, "worktree");
       await mkdir(worktreePath);
+      // The directory is no registered worktree, so Git refuses it and the fallback guard runs.
+      let calls = 0;
       await expect(
         removeWorktree(root, worktreePath, () => {
-          throw new Error("session error veto");
+          calls += 1;
+          if (path === "git" || calls > 1) throw new Error("session error veto");
         }),
       ).rejects.toThrow("session error veto");
       expect(workspaceExists(worktreePath)).toBe(true);

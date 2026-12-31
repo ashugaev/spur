@@ -314,3 +314,22 @@ describe("gc command", () => {
     }
   });
 });
+
+describe("renderSessionGcResult task holds", () => {
+  it("prints the holding task under a held group only", () => {
+    const rendered = renderSessionGcResult(
+      report({
+        groups: [
+          group({
+            action: "blocked",
+            blockReasons: ["task_worktree"],
+            heldByTask: { project: "api", taskId: "7" },
+          }),
+          group({ key: "api-2", sessionIds: ["api-2"] }),
+        ],
+      }),
+    );
+    expect(rendered).toContain("held by task api/7");
+    expect(rendered.match(/held by task/g)).toHaveLength(1);
+  });
+});

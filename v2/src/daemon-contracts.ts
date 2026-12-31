@@ -192,7 +192,7 @@ const spawn = body("SpawnSessionRequest", [
   field(
     "taskId",
     "string",
-    "Existing task id in the same project; default: new task, or the workspace task with reuseWorkspaceSessionId. Incompatible with reuseWorkspaceSessionId. Unknown 404 task_not_found.",
+    "Existing task id in the same project; default: new task, or the workspace task with reuseWorkspaceSessionId. Incompatible with reuseWorkspaceSessionId. Unknown 404 task_not_found. Runs in the task's one worktree; a second writing session 409 task_writer_busy, restrictWrites joins; 409 task_worktree_conflict retry.",
   ),
   field("originalTaskPrompt", "string", "Original task retained across task handoffs."),
   field("bareSpawnMessage", "boolean", "Use the supplied task without normal spawn wrapping."),

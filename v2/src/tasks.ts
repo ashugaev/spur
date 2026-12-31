@@ -42,6 +42,8 @@ export type TaskErrorPayload =
   | { code: "dependency_cycle"; cycle: string[]; error: string }
   | { code: "revision_conflict"; revision: number; error: string }
   | { code: "task_store_busy"; error: string }
+  | { code: "task_writer_busy"; project: string; taskId: string; holder: string; error: string }
+  | { code: "task_worktree_conflict"; project: string; taskId: string; error: string }
   | { code: "agent_not_found"; project: string; agentId: string; error: string }
   | { code: "invalid_agent"; reason: string; error: string }
   | {
@@ -66,6 +68,8 @@ const TASK_ERROR_STATUS: Partial<Record<TaskErrorPayload["code"], 404 | 409 | 50
   revision_conflict: 409,
   copy_limit_reached: 409,
   run_key_conflict: 409,
+  task_writer_busy: 409,
+  task_worktree_conflict: 409,
   task_store_busy: 503,
 };
 
