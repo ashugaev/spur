@@ -371,6 +371,7 @@ async function buildSample(
   deps: SamplingDeps,
   atMs: number,
   services: readonly ServiceId[],
+  observe?: (id: ServiceId, sample: PollSample) => void,
 ): Promise<PollSample> {
   const targets = makeTargets({
     daemon: deps.readDaemonPort(),
@@ -379,14 +380,16 @@ async function buildSample(
   });
   const sample: PollSample = { atMs, health: {}, units: {} };
   await Promise.all(
-    services.map(async (id) => {
-      const [health, unit] = await Promise.all([
-        deps.probe(targets[id]),
-        deps.unitState(SERVICE_UNITS[id]),
-      ]);
-      sample.health[id] = health;
-      sample.units[id] = unit;
-    }),
+    services.flatMap((id) => [
+      deps.probe(targets[id]).then((health) => {
+        sample.health[id] = health;
+        observe?.(id, sample);
+      }),
+      deps.unitState(SERVICE_UNITS[id]).then((unit) => {
+        sample.units[id] = unit;
+        observe?.(id, sample);
+      }),
+    ]),
   );
   return sample;
 }
@@ -400,16 +403,24 @@ export async function waitForNpmReadiness(
   const controller = new AbortController();
   const remainingTime = () => (controller.signal.aborted ? 0 : deadline - performance.now());
   const deps = makeDeps(controller.signal);
-  let lastSample: PollSample | undefined;
-  let pending = services;
+  const observed: Pick<PollSample, "units" | "health"> = { units: {}, health: {} };
+  let pending = new Set(services);
+  const notReady = (id: ServiceId) =>
+    pending.has(id) || observed.units[id] !== "active" || !observed.health[id]?.ok;
   const poll = async (): Promise<boolean> => {
     while (remainingTime() > 0) {
-      const sample = await buildSample(deps, performance.now(), services);
+      pending = new Set(services);
+      await buildSample(deps, performance.now(), services, (id, sample) => {
+        if (remainingTime() <= 0) return;
+        const state = sample.units[id];
+        const probe = sample.health[id];
+        if (state) observed.units[id] = state;
+        if (probe) observed.health[id] = probe;
+        if (state && probe) pending.delete(id);
+      });
       const remaining = remainingTime();
       if (remaining <= 0) break;
-      lastSample = sample;
-      pending = services.filter((id) => sample.units[id] !== "active" || !sample.health[id]?.ok);
-      if (!pending.length) return true;
+      if (!services.some(notReady)) return true;
       await deps.sleep(Math.min(remaining, NPM_READINESS_INTERVAL_MS));
     }
     return false;
@@ -424,14 +435,22 @@ export async function waitForNpmReadiness(
     clearTimeout(timer);
     controller.abort();
   }
-  const failures = pending.map((id) => {
-    const state = lastSample?.units[id] ?? "unknown";
-    const health = lastSample?.health[id];
+  const failures = services.filter(notReady).map((id) => {
+    const state = observed.units[id] ?? "unknown";
+    const health = observed.health[id];
     const unit = SERVICE_UNITS[id];
-    const readiness = health?.ok ? "ok" : (health?.reason ?? "unknown");
+    const lastResult = health?.ok ? "ok" : (health?.reason ?? "unknown");
+    const readiness = pending.has(id)
+      ? `pending${health && !health.ok ? `, last probe=${health.reason}` : ""}`
+      : lastResult;
     return `${unit}: ActiveState=${state}, readiness=${readiness}; check: journalctl --user -u ${unit} -n 40 --no-pager`;
   });
-  throw new Error(`required units not ready after ${timeoutMs / 1_000}s:\n${failures.join("\n")}`);
+  const duration = `${timeoutMs / 1_000}s`;
+  throw new Error(
+    failures.length
+      ? `required units not ready after ${duration}:\n${failures.join("\n")}`
+      : `readiness deadline exceeded after ${duration}`,
+  );
 }
 
 // Called only by the npm initializer's dedicated readiness process.

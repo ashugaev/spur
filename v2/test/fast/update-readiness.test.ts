@@ -77,6 +77,33 @@ describe("npm startup readiness", () => {
     await failed;
   });
 
+  it("keeps completed observations from a round with a pending probe", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    const ready = waitForNpmReadiness(
+      mandatoryUnits,
+      () =>
+        fixture(
+          async ({ id }) => {
+            if (performance.now() < 1_000) {
+              return id === "mcp" ? { ok: false, reason: "connection-refused" } : healthy;
+            }
+            if (id === "web") return { ok: false, reason: "http-error" };
+            if (id === "daemon") await new Promise<void>((resolve) => setTimeout(resolve, 1_000));
+            return healthy;
+          },
+          async (unit?: string) =>
+            unit === "spur-daemon.service" && performance.now() >= 1_000 ? "activating" : "active",
+        ),
+      1_500,
+    );
+    const failed = expect(ready).rejects.toThrow(
+      /^required units not ready after 1.5s:\nspur-daemon.service: ActiveState=activating, readiness=pending;[^\n]+\nspur-web.service: ActiveState=active, readiness=http-error;[^\n]+$/,
+    );
+    await vi.advanceTimersByTimeAsync(1_500);
+    await failed;
+    await vi.advanceTimersByTimeAsync(500);
+  });
+
   it("rejects an overdue ready sample and aborts its queries", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
     let probeSignal: AbortSignal | undefined;
@@ -91,7 +118,9 @@ describe("npm startup readiness", () => {
       },
       1_000,
     );
-    const failed = expect(ready).rejects.toThrow("spur-daemon.service: ActiveState=unknown");
+    const failed = expect(ready).rejects.toThrow(
+      "spur-daemon.service: ActiveState=active, readiness=pending;",
+    );
     await vi.advanceTimersByTimeAsync(1_000);
     await failed;
     expect(probeSignal?.aborted).toBe(true);
@@ -166,7 +195,7 @@ touch "$HOME/first-sample"
       const failure = expect(command).rejects.toMatchObject({
         code: 1,
         stderr: expect.stringContaining(
-          "spur-web.service: ActiveState=active, readiness=http-error",
+          "spur-web.service: ActiveState=active, readiness=pending, last probe=http-error;",
         ),
       });
       const stdout = command.child.stdout;
