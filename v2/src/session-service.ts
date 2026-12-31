@@ -1,14 +1,18 @@
 import {
   closeSync,
+  constants,
   existsSync,
   fstatSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
   realpathSync,
   statSync,
   writeFileSync,
+  type Stats,
 } from "node:fs";
+import { open, type FileHandle } from "node:fs/promises";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { getBuildId } from "./build-identity.js";
 import { configuredTelegramDefault, inspectTelegramDefault } from "./telegram-routing.js";
@@ -227,6 +231,8 @@ import {
   readCodexRolloutState,
   readCodexTranscriptEntries,
   readCodexUserConfig,
+  scanCodexStartupReceipt,
+  type CodexStartupProgress,
   type CodexConversationReaderState,
   type CodexRolloutReaderState,
   type CodexRolloutStateRecord,
@@ -356,6 +362,12 @@ import {
   type ListenerSnapshot,
 } from "./port-probe.js";
 import { readProcessCwd } from "./process-tree.js";
+import {
+  followProjectConfig,
+  observeProjectCheckouts,
+  ProjectCheckoutAlerts,
+  registryPathsInCheckout,
+} from "./project-checkout.js";
 import { sendDesktopNotification } from "./desktop-notify.js";
 import {
   claimTelegramTopicDeletion,
@@ -634,6 +646,7 @@ import {
   removeConfigRegistryPath,
   removeUnconfiguredProject,
   upsertConfigRegistryPath,
+  type RegistryDiagnostic,
   type RegistryScanResult,
   type UnconfiguredProjectEntry,
 } from "./registry.js";
@@ -1312,6 +1325,16 @@ const PROBE_UNRESPONSIVE_LOG_MAX_KEYS = 4096;
 // unbroken capture failure is a tmux-level fault, not a transient fork loss.
 const RATE_LIMIT_REACTIVATION_PANE_UNAVAILABLE_MAX_TICKS = 60;
 const REAP_INTERVAL_MS = 5 * 60 * 1000;
+/** Reload attempts per (config path, content hash): one per checkout tick, then give up. */
+const CONFIG_RELOAD_ATTEMPTS = 3;
+
+interface PendingConfigReload {
+  projectId: string;
+  hash: string;
+  attempts: number;
+  /** An emitted reload awaits its acknowledgement; the tick does not emit it again. */
+  inFlight: boolean;
+}
 // Fixed tick cadence for the session GC sweep; the actual sweep frequency is
 // gated inside the tick by sessionGc.intervalMinutes (re-read from
 // this.config on every tick, so a config-only reload takes effect without a
@@ -2509,6 +2532,15 @@ function sameSessionRuntimeOwner(left: SessionRuntimeOwner, right: SessionRuntim
   );
 }
 
+function codexStartupImageIds(record: SessionRecord): string[] {
+  const intent = record.spawnIntent;
+  return record.agent === "codex" &&
+    ((intent?.phase === "launching" && intent.submission.state === "uncertain") ||
+      (intent?.phase === "submitted" && intent.submission.state === "confirmed"))
+    ? intent.startupAttachments.map(({ id }) => id).filter(isImageArtifactPath)
+    : [];
+}
+
 function hasRunningCodexStartupCheckpoint(record: SessionRecord): boolean {
   return (
     record.agent === "codex" &&
@@ -2517,14 +2549,24 @@ function hasRunningCodexStartupCheckpoint(record: SessionRecord): boolean {
   );
 }
 
+function hasFencedCodexStartupCheckpoint(record: SessionRecord): boolean {
+  return hasRunningCodexStartupCheckpoint(record) || codexStartupImageIds(record).length > 0;
+}
+
 function sameStartupCheckpoint(current: SessionRecord, observed: SessionRecord): boolean {
   return (
     current.status === observed.status &&
     current.agentLaunchId === observed.agentLaunchId &&
     sameSessionRuntimeOwner(current, observed) &&
+    current.deskId === observed.deskId &&
+    isDeepStrictEqual(current.auth, observed.auth) &&
     isDeepStrictEqual(current.spawnReceipt, observed.spawnReceipt) &&
     isDeepStrictEqual(current.spawnIntent, observed.spawnIntent)
   );
+}
+
+function startupArtifactIdentity(stat: Stats): string {
+  return JSON.stringify([stat.dev, stat.ino, stat.mode, stat.size, stat.mtimeMs, stat.ctimeMs]);
 }
 
 const startupRecoveryDiagnostics = {
@@ -4551,36 +4593,13 @@ interface AgentLaunchSelection {
   model?: string;
   reasoningEffort?: ProviderReasoningEffort;
   reasoningVariantNames?: string[];
+  deferredClaudeEffort?: ProviderReasoningEffort;
 }
 
-async function resolveSpawnRequestLaunchSelection(
-  request: SpawnSessionRequest,
-  project: ProjectConfig,
-  agent: AgentName,
-  codexHomePath: string,
-  preserveModel = false,
-): Promise<AgentLaunchSelection> {
-  const explicitModel = preserveModel ? undefined : request.model;
-  if (agent === "codex" && explicitModel !== undefined) {
-    await validateCodexModel(explicitModel, codexHomePath, project.codexArgs ?? []);
-  }
-  const effort =
-    request.reasoningEffort !== undefined
-      ? request.reasoningEffort
-      : project.reasoningEffort?.[agent];
-  const model = preserveModel
-    ? request.model
-    : resolveSpawnModel({ requestModel: request.model, resolvedAgent: agent, project });
-  if (effort !== undefined) {
-    const selection = await resolveAgentReasoningEffort(agent, model, effort, { codexHomePath });
-    return {
-      ...(selection.model !== undefined ? { model: selection.model } : {}),
-      reasoningEffort: selection.reasoningEffort,
-      ...(selection.variantNames ? { reasoningVariantNames: selection.variantNames } : {}),
-    };
-  }
-  const resolvedModel = await resolveAgentLaunchModel(agent, model, explicitModel);
-  return resolvedModel !== undefined ? { model: resolvedModel } : {};
+interface AgentLaunchEffortActivation {
+  selection: AgentLaunchSelection;
+  outcome?: NonNullable<SessionRecord["claudeEffort"]>;
+  skipped?: "unavailable" | "unsupported";
 }
 
 function resolveSpawnDefaultBranch(args: {
@@ -5174,6 +5193,13 @@ export class SessionService {
   /** Sessions whose latch a user send is releasing; automatic release skips them. */
   private readonly latchReleaseOwners = new Set<string>();
   private readonly authAlerts: AuthAlerts;
+  private readonly checkoutAlerts: ProjectCheckoutAlerts;
+  /** Registered spur.yaml paths a spawn fast-forward rewrote, drained by the checkout tick. */
+  private readonly pendingConfigChanges = new Map<string, PendingConfigReload>();
+  /** Content hash per path whose reload used up its attempts; the same content is never retried. */
+  private readonly abandonedConfigReloads = new Map<string, string>();
+  private projectCheckoutTickRunning = false;
+  private projectCheckoutFailure: string | undefined;
   private readonly authTerminals: AuthTerminalLogins;
   private authSnapshot: { at: number; run: Promise<AuthProxyState> } | undefined;
   private authLeaseClient: AuthLease | undefined;
@@ -5183,6 +5209,7 @@ export class SessionService {
   readonly startedAt: string;
   config: AppConfig;
   private registryPaths: string[];
+  private projectOwners: Record<string, string> = {};
   // Shared by boot and later rescans. Keeps path-local loads hot and bounds
   // registry warnings to one per canonical path for this daemon process.
   private readonly registryScanner = new ConfigRegistryScanner();
@@ -5276,6 +5303,16 @@ export class SessionService {
   private readonly codexMcpDialogOverrides = new Map<string, number>();
   /** Attention and answer events; sources (Telegram today) subscribe to render requests. */
   readonly attentionEvents = new EventBus<SessionAttentionEvent>();
+  /**
+   * A registered spur.yaml changed on disk when a spawn or reopen fast-forwarded the checkout. The
+   * server reloads the registry and calls `acknowledge(true)` once the config is current, or
+   * `acknowledge(false)` when the reload failed and was rolled back.
+   */
+  readonly projectConfigChanges = new EventBus<{
+    projectId: string;
+    configPath: string;
+    acknowledge: (reloaded: boolean) => void;
+  }>();
   /** Claude menu ids already answered this daemon run: a second click is stale. */
   private readonly answeredMenus = new Set<string>();
   private readonly codexPaneLimitObservedAt = new Map<string, number>();
@@ -5558,7 +5595,7 @@ export class SessionService {
   private taskRetention: TaskRetention;
   private readonly backgroundSpawnRuns = new Set<Promise<void>>();
   private readonly durableSpawnRuns = new Set<string>();
-  private readonly durableSpawnIds = new Set<string>();
+  private readonly durableSpawnIds = new Map<string, { progress?: CodexStartupProgress }>();
   private durableRecoveryBusy = false;
   private readonly spawnCompletions = new Map<
     string,
@@ -5579,6 +5616,7 @@ export class SessionService {
   private readonly spawnAdmissionWaiters = new Set<SpawnAdmissionWaiter>();
   private readonly pendingSpawnIds = new Set<string>();
   private admissionStopped = false;
+  private readonly startupReceiptAbort = new AbortController();
   private readonly foregroundSpawnReceipts = new Map<symbol, ForegroundSpawnReceipt>();
   // Source id -> the keyed handoff running for it, so a same-key retry waits for its result.
   private readonly keyedHandoffsInFlight = new Map<
@@ -5852,6 +5890,7 @@ export class SessionService {
       dataDir: this.config.dataDir,
       onOpened: (entry) => logAuthFailed(this.config.dataDir, entry),
     });
+    this.checkoutAlerts = new ProjectCheckoutAlerts({ dataDir: this.config.dataDir });
     this.authTerminals = new AuthTerminalLogins({
       dataDir: this.config.dataDir,
       homeDir: homedir(),
@@ -5878,7 +5917,7 @@ export class SessionService {
       join(this.config.dataDir, CURSOR_TURN_ENDED_STORE_FILE),
       resolveCursorBuild(resolveAgentExecutable("cursor").path),
     );
-    this.applyConfig(scan.config, scan.configPaths);
+    this.applyConfig(scan.config, scan.configPaths, { projectOwners: scan.projectOwners });
     if (!options.deferBackgroundLoops) this.startBackgroundLoops();
   }
 
@@ -5909,6 +5948,7 @@ export class SessionService {
     this.fullViewCacheReady = this.trackBackgroundLoop(this.warmFullViewCache());
     this.startBootErrorRepair();
     this.startDashboardCacheLoop();
+    void this.trackBackgroundLoop(this.runProjectCheckoutTick());
     this.startReaperLoop();
     this.startSessionGcLoop();
     this.startQuotaRecheckLoop();
@@ -6002,6 +6042,8 @@ export class SessionService {
     this.transitionsBinding?.unregister();
     this.transitionsBinding = undefined;
     this.admissionStopped = true;
+    this.startupReceiptAbort.abort();
+    this.durableSpawnIds.clear();
     void this.trackBackgroundLoop(this.taskBinder.closeSessionJournalScan());
     for (const waiter of this.spawnAdmissionWaiters) {
       this.cancelSpawnAdmission(waiter, "disposed");
@@ -8694,6 +8736,7 @@ export class SessionService {
     registryPaths: string[];
     changed: boolean;
     unconfiguredToRemove: string[];
+    projectOwners: Record<string, string>;
   } {
     if (!isAbsolute(configPath)) {
       throw new InvalidConfigPathError(`configPath must be absolute: ${configPath}`);
@@ -8724,6 +8767,8 @@ export class SessionService {
     registryPaths: string[];
     changed: boolean;
     unconfiguredToRemove: string[];
+    invalidConfigs: RegistryDiagnostic[];
+    projectOwners: Record<string, string>;
   } {
     this.registryScanner.invalidatePath(changedPath);
     return this.previewRegistryPaths(this.registryPaths);
@@ -8734,6 +8779,7 @@ export class SessionService {
     registryPaths: string[];
     changed: boolean;
     unconfiguredToRemove: string[];
+    projectOwners: Record<string, string>;
   } {
     if (!isAbsolute(configPath)) {
       throw new InvalidConfigPathError(`configPath must be absolute: ${configPath}`);
@@ -8747,6 +8793,8 @@ export class SessionService {
     registryPaths: string[];
     changed: boolean;
     unconfiguredToRemove: string[];
+    invalidConfigs: RegistryDiagnostic[];
+    projectOwners: Record<string, string>;
   } {
     const paths = dropWorktreeInternalPaths(nextRegistryPaths, this.config.worktreeDir);
     const scan = this.registryScanner.scan({
@@ -8767,10 +8815,13 @@ export class SessionService {
       changed:
         currentSignature !== nextSignature ||
         !isDeepStrictEqual(this.config.telegram, scan.config.telegram) ||
+        !isDeepStrictEqual(this.projectOwners, scan.projectOwners) ||
         scan.configPaths.length !== this.registryPaths.length ||
         scan.configPaths.some((path, index) => path !== this.registryPaths[index]) ||
         unconfiguredToRemove.length > 0,
       unconfiguredToRemove,
+      invalidConfigs: scan.invalidConfigs,
+      projectOwners: scan.projectOwners,
     };
   }
 
@@ -8787,8 +8838,9 @@ export class SessionService {
   applyConfig(
     config: AppConfig,
     registryPaths: string[],
-    options: { unconfiguredToRemove?: string[] } = {},
+    options: { unconfiguredToRemove?: string[]; projectOwners?: Record<string, string> } = {},
   ): void {
+    if (options.projectOwners) this.projectOwners = options.projectOwners;
     const nextRegistryPaths = [...new Set(registryPaths)];
     this.registryScanner.invalidateRemovedPaths(this.registryPaths, nextRegistryPaths);
     if (config.dataDir !== this.config.dataDir) {
@@ -8926,6 +8978,11 @@ export class SessionService {
     this.resumeSessionDelivery();
   }
 
+  /** Project id -> config path that supplied it when the active config was applied. */
+  getProjectOwners(): Record<string, string> {
+    return { ...this.projectOwners };
+  }
+
   getRegistryPaths(): string[] {
     return [...this.registryPaths];
   }
@@ -9025,11 +9082,10 @@ export class SessionService {
     const project = this.getProject(request.project);
     const agent = resolveSpawnAgent(request.agent, project, this.config);
     const mode = resolveSessionMode(request.mode, project.modes);
-    const selection = await resolveSpawnRequestLaunchSelection(
+    const selection = await this.resolveSpawnRequestLaunchSelection(
       { project: request.project, agent },
       project,
       agent,
-      this.config.models.codexHome,
     );
     return {
       project: request.project,
@@ -9038,6 +9094,120 @@ export class SessionService {
       mode: mode?.name ?? null,
       modes: Object.keys(project.modes ?? {}),
     };
+  }
+
+  private async resolveSpawnRequestLaunchSelection(
+    request: SpawnSessionRequest,
+    project: ProjectConfig,
+    agent: AgentName,
+    options?: { preserveModel?: true; workspacePath?: string | undefined },
+  ): Promise<AgentLaunchSelection> {
+    const { preserveModel, workspacePath } = options ?? {};
+    const codexHomePath = this.config.models.codexHome;
+    const explicitModel = preserveModel ? undefined : request.model;
+    if (agent === "codex" && explicitModel !== undefined) {
+      await validateCodexModel(explicitModel, codexHomePath, project.codexArgs ?? []);
+    }
+    const effort =
+      request.reasoningEffort !== undefined
+        ? request.reasoningEffort
+        : project.reasoningEffort?.[agent];
+    const model = preserveModel
+      ? request.model
+      : resolveSpawnModel({ requestModel: request.model, resolvedAgent: agent, project });
+    if (effort !== undefined) {
+      const selection = await resolveAgentReasoningEffort(agent, model, effort, {
+        codexHomePath,
+        ...(agent === "claude" ? { dataDir: this.config.dataDir } : {}),
+        ...(agent === "claude" && workspacePath !== undefined ? { workspacePath } : {}),
+      });
+      return {
+        ...(selection.model !== undefined ? { model: selection.model } : {}),
+        ...(selection.reasoningEffort !== undefined
+          ? { reasoningEffort: selection.reasoningEffort }
+          : {}),
+        ...(selection.variantNames ? { reasoningVariantNames: selection.variantNames } : {}),
+        ...(agent === "claude" && selection.reasoningEffort === undefined
+          ? { deferredClaudeEffort: effort }
+          : {}),
+      };
+    }
+    const resolvedModel = await resolveAgentLaunchModel(agent, model, explicitModel);
+    return resolvedModel !== undefined ? { model: resolvedModel } : {};
+  }
+
+  private async activateLaunchEffort(
+    { deferredClaudeEffort, ...selection }: AgentLaunchSelection,
+    workspacePath: string,
+    effort = deferredClaudeEffort,
+  ): Promise<AgentLaunchEffortActivation> {
+    if (effort === undefined) return { selection };
+    const { reasoningEffort: _previousEffort, ...base } = selection;
+    const result = await resolveAgentReasoningEffort("claude", selection.model, effort, {
+      dataDir: this.config.dataDir,
+      workspacePath,
+      allowDeferredClaudeEffortFallback: true,
+    });
+    if (result.reasoningEffort !== undefined) {
+      return {
+        selection: { ...base, reasoningEffort: result.reasoningEffort },
+        outcome: { state: "applied", effort },
+      };
+    }
+    return {
+      selection: base,
+      outcome: { state: "native_default", effort },
+      skipped: result.claudeEffortUnsupported ? "unsupported" : "unavailable",
+    };
+  }
+
+  private async resolveRecordedLaunchEffort(
+    session: SessionRecord,
+    project: ProjectConfig,
+  ): Promise<AgentLaunchEffortActivation> {
+    const { model, reasoningEffort, claudeEffort, worktreePath: workspacePath } = session;
+    const selection = model !== undefined ? { model } : {};
+    if (claudeEffort?.state === "deferred") {
+      return this.activateLaunchEffort(selection, workspacePath, claudeEffort.effort);
+    }
+    if (claudeEffort?.state === "native_default") {
+      return { selection };
+    }
+    return this.activateLaunchEffort(
+      await this.resolveSpawnRequestLaunchSelection(
+        {
+          project: session.project,
+          ...(model !== undefined ? { model } : {}),
+          ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+        },
+        project,
+        session.agent,
+        { preserveModel: true, workspacePath },
+      ),
+      workspacePath,
+    );
+  }
+
+  private warnSkippedLaunchEffort(
+    session: Pick<SessionRecord, "id" | "project" | "model">,
+    { outcome, skipped }: AgentLaunchEffortActivation,
+  ): void {
+    if (!outcome || !skipped) return;
+    this.logEvent("session.launch.reasoning_effort_skipped", {
+      level: "warn",
+      sessionId: session.id,
+      projectId: session.project,
+      message:
+        skipped === "unsupported"
+          ? "Claude model does not support the accepted effort. Using Claude's default effort."
+          : "Claude model capabilities unavailable. Using Claude's default effort.",
+      details: {
+        agent: "claude",
+        model: session.model,
+        reasoningEffort: outcome.effort,
+        reason: skipped,
+      },
+    });
   }
 
   listUnconfiguredProjects(): UnconfiguredProjectEntry[] {
@@ -9245,7 +9415,7 @@ export class SessionService {
         throw new SessionResourceNotFoundError(`Session not found: ${id}`);
       }
     }
-    const owner = this.lifecycle.begin(action, targetIds, operationId);
+    const owner = this.beginLifecycle(action, targetIds, operationId);
     let settled: SessionLifecycleSnapshot;
     let result: SessionView | { completedIds: string[] };
     try {
@@ -9272,6 +9442,15 @@ export class SessionService {
       annotateLifecycleError(error, settled);
       throw error;
     }
+  }
+
+  private beginLifecycle(action: LifecycleAction, targetIds: string[], operationId?: string) {
+    const owner = this.lifecycle.begin(action, targetIds, operationId);
+    for (const id of targetIds) {
+      const registration = this.durableSpawnIds.get(id);
+      if (registration) delete registration.progress;
+    }
+    return owner;
   }
 
   private settleLifecycle(owner: SessionLifecycleSnapshot, succeeded: boolean) {
@@ -12406,8 +12585,89 @@ export class SessionService {
       this.compactTerminalSessionLogs();
       flushEventLogCollapse(this.config.dataDir);
       void this.runAutoUpdateTick();
+      void this.trackBackgroundLoop(this.runProjectCheckoutTick());
     }, REAP_INTERVAL_MS);
     this.reaperTimer.unref();
+  }
+
+  /**
+   * Spawn and reopen fast-forward the project checkout. A registered spur.yaml that the checkout's
+   * `merge --ff-only` rewrote is queued here and emitted by the checkout tick, never inside the
+   * spawn span.
+   */
+  private async createProjectWorktree(
+    input: Parameters<typeof createWorktree>[0],
+  ): Promise<string> {
+    const aroundFastForward = followProjectConfig(
+      await registryPathsInCheckout(input.repoPath, this.registryPaths),
+      (configPath, hash) => this.queueConfigReload(configPath, input.projectId, hash),
+    );
+    return createWorktree({ ...input, aroundFastForward });
+  }
+
+  private queueConfigReload(configPath: string, projectId: string, hash: string): void {
+    if (this.abandonedConfigReloads.get(configPath) === hash) return;
+    this.abandonedConfigReloads.delete(configPath);
+    if (this.pendingConfigChanges.get(configPath)?.hash === hash) return;
+    this.pendingConfigChanges.set(configPath, { projectId, hash, attempts: 0, inFlight: false });
+  }
+
+  /** A reload that failed stays pending for the next tick, up to CONFIG_RELOAD_ATTEMPTS per hash. */
+  private settleConfigReload(
+    configPath: string,
+    entry: PendingConfigReload,
+    reloaded: boolean,
+  ): void {
+    if (this.pendingConfigChanges.get(configPath) !== entry) return;
+    entry.inFlight = false;
+    if (reloaded) {
+      this.pendingConfigChanges.delete(configPath);
+      return;
+    }
+    entry.attempts += 1;
+    if (entry.attempts < CONFIG_RELOAD_ATTEMPTS) return;
+    this.pendingConfigChanges.delete(configPath);
+    this.abandonedConfigReloads.set(configPath, entry.hash);
+    this.logEvent("daemon.registry.warning", {
+      level: "warn",
+      projectId: entry.projectId,
+      message: `Registry reload after fast-forward of ${configPath} failed ${CONFIG_RELOAD_ATTEMPTS} times; giving up on this content`,
+    });
+  }
+
+  private async runProjectCheckoutTick(): Promise<void> {
+    if (this.projectCheckoutTickRunning || this.admissionStopped) return;
+    this.projectCheckoutTickRunning = true;
+    try {
+      // No listener yet (boot, before the server subscribes) or none left (shutdown): the entry
+      // stays pending for a later tick instead of being marked in flight with nobody to ack it.
+      for (const [configPath, entry] of this.pendingConfigChanges) {
+        if (entry.inFlight || !this.projectConfigChanges.hasListeners()) continue;
+        entry.inFlight = true;
+        this.projectConfigChanges.emit({
+          projectId: entry.projectId,
+          configPath,
+          acknowledge: (reloaded) => this.settleConfigReload(configPath, entry, reloaded),
+        });
+      }
+      await this.checkoutAlerts.evaluate(
+        await observeProjectCheckouts(this.config.projects, listSessions(this.config.dataDir)),
+        new Date(),
+      );
+      this.projectCheckoutFailure = undefined;
+    } catch (error) {
+      // One line per distinct failure; a repeating failure stays quiet until it clears or changes.
+      const message = error instanceof Error ? error.message : String(error);
+      if (message !== this.projectCheckoutFailure) {
+        this.projectCheckoutFailure = message;
+        this.logEvent("daemon.registry.warning", {
+          level: "warn",
+          message: `Project checkout check failed: ${message}`,
+        });
+      }
+    } finally {
+      this.projectCheckoutTickRunning = false;
+    }
   }
 
   // Gzips each terminal (killed/completed/stopped) session's live event-log
@@ -19882,12 +20142,9 @@ export class SessionService {
       agent = resolveSpawnAgent(request.agent, project, this.config);
       launchSelection =
         options?.validatedLaunchSelection ??
-        (await resolveSpawnRequestLaunchSelection(
-          request,
-          project,
-          agent,
-          this.config.models.codexHome,
-        ));
+        (await this.resolveSpawnRequestLaunchSelection(request, project, agent, {
+          workspacePath: checkout?.workspacePath ?? (worktree ? undefined : project.path),
+        }));
       resolvedModel = launchSelection.model;
       if (request.branch && !checkout) {
         await resolveSpawnBranch({
@@ -20216,7 +20473,7 @@ export class SessionService {
             },
           });
         } else {
-          workspacePath = await createWorktree({
+          workspacePath = await this.createProjectWorktree({
             repoPath: project.path,
             worktreeBaseDir: this.config.worktreeDir,
             projectId: request.project,
@@ -20296,8 +20553,12 @@ export class SessionService {
             telegramInstructions,
             githubPostInstructions(project, sessionId),
           );
+      const deferredClaudeEffort = launchSelection.deferredClaudeEffort;
       const budgetLimited = this.holdBudgetLimitedLaunch({
         ...placeholder,
+        ...(deferredClaudeEffort !== undefined
+          ? { claudeEffort: { state: "deferred", effort: deferredClaudeEffort } }
+          : {}),
         worktreePath: workspacePath,
         status: "running",
         updatedAt: nowIso(),
@@ -20308,6 +20569,8 @@ export class SessionService {
         { ...placeholder, worktreePath: workspacePath },
         project,
       );
+      const effortActivation = await this.activateLaunchEffort(launchSelection, workspacePath);
+      launchSelection = effortActivation.selection;
       const hookSetup = await setupSessionAgentHooks({
         agent,
         dataDir: this.config.dataDir,
@@ -20368,6 +20631,7 @@ export class SessionService {
       const agentLaunchId = newAgentLaunchId();
       let runningRecord: SessionRecord = {
         ...sessionForMcp,
+        ...(effortActivation.outcome ? { claudeEffort: effortActivation.outcome } : {}),
         planMode,
         restrictWrites,
         ...(allowedTriggers !== undefined ? { allowedTriggers } : {}),
@@ -20434,6 +20698,7 @@ export class SessionService {
             this.assertTelegramHandoffRoute(runningRecord, options?.telegramRoute);
           },
         });
+        this.warnSkippedLaunchEffort(runningRecord, effortActivation);
         await this.withWorkspaceLifecycleLocks(launchSessionId, async () =>
           this.assertSpawnNotKilled(launchSessionId),
         );
@@ -21992,12 +22257,9 @@ export class SessionService {
       agent = resolveSpawnAgent(request.agent, project, this.config);
       launchSelection =
         options.validatedLaunchSelection ??
-        (await resolveSpawnRequestLaunchSelection(
-          request,
-          project,
-          agent,
-          this.config.models.codexHome,
-        ));
+        (await this.resolveSpawnRequestLaunchSelection(request, project, agent, {
+          workspacePath: checkout?.workspacePath ?? (worktree ? undefined : project.path),
+        }));
       resolvedModel = launchSelection.model;
       if (worktree && request.branch && !checkout) {
         await resolveSpawnBranch({
@@ -22069,6 +22331,8 @@ export class SessionService {
         sessionId,
       );
       ownedClaimBatchId = preflightBatchId;
+      const { deferredClaudeEffort, ...acceptedLaunchSelection } = launchSelection;
+      launchSelection = acceptedLaunchSelection;
       const placeholder: SessionRecord = {
         id: sessionId,
         project: request.project,
@@ -22080,6 +22344,9 @@ export class SessionService {
         ...(resolvedModel !== undefined ? { model: resolvedModel } : {}),
         ...(request.reasoningEffort !== undefined
           ? { reasoningEffort: request.reasoningEffort }
+          : {}),
+        ...(deferredClaudeEffort !== undefined
+          ? { claudeEffort: { state: "deferred", effort: deferredClaudeEffort } }
           : {}),
         ...(mode !== undefined ? { mode: mode.name } : {}),
         planMode,
@@ -22622,7 +22889,7 @@ export class SessionService {
             },
           });
         } else {
-          workspacePath = await createWorktree({
+          workspacePath = await this.createProjectWorktree({
             repoPath: project.path,
             worktreeBaseDir: this.config.worktreeDir,
             projectId: request.project,
@@ -22688,8 +22955,16 @@ export class SessionService {
             this.telegramInstructions(sessionId, telegramOrigin !== undefined, telegramOrigin),
             githubPostInstructions(project, sessionId),
           );
+      // Recovery re-enters activation with absent runtime and pending submission.
+      const acceptedClaudeEffort =
+        agent === "claude"
+          ? (prepared.placeholder.claudeEffort?.effort ?? prepared.launchSelection.reasoningEffort)
+          : undefined;
       const budgetLimited = this.holdBudgetLimitedLaunch({
         ...spawnPlaceholder,
+        ...(acceptedClaudeEffort !== undefined
+          ? { claudeEffort: { state: "deferred", effort: acceptedClaudeEffort } }
+          : {}),
         worktreePath: workspacePath,
         status: "running",
         updatedAt: nowIso(),
@@ -22726,6 +23001,11 @@ export class SessionService {
         project.codexArgs,
         workspacePath,
       );
+      const effortActivation = await this.activateLaunchEffort(
+        prepared.launchSelection,
+        workspacePath,
+        acceptedClaudeEffort,
+      );
       const hookSetup = await setupSessionAgentHooks({
         agent,
         dataDir: this.config.dataDir,
@@ -22733,7 +23013,7 @@ export class SessionService {
         worktreePath: workspacePath,
         sessionToolDir,
         ...(authRegistration ? { managedAuth: true } : {}),
-        ...prepared.launchSelection,
+        ...effortActivation.selection,
         restrictWrites,
         modelsCacheHome: this.config.models.codexHome,
         ...(mcpBindings.length > 0 ? { mcpBindings } : {}),
@@ -22751,7 +23031,7 @@ export class SessionService {
         ...withAgentModeOptions(
           withProjectAgentOptions(project, {
             ...hookSetup,
-            ...prepared.launchSelection,
+            ...effortActivation.selection,
             ...(sessionAgentConfig.planOptions ?? {}),
           }),
           { planMode, restrictWrites },
@@ -22777,6 +23057,7 @@ export class SessionService {
       const agentLaunchId = newAgentLaunchId();
       let runningRecord: SessionRecord = {
         ...sessionForMcp,
+        ...(effortActivation.outcome ? { claudeEffort: effortActivation.outcome } : {}),
         ...(authRegistration ? { auth: publicAuthSession(authRegistration) } : {}),
         planMode,
         restrictWrites,
@@ -22867,6 +23148,7 @@ export class SessionService {
             this.assertTelegramHandoffRoute(runningRecord, telegramRoute);
           },
         });
+        this.warnSkippedLaunchEffort(runningRecord, effortActivation);
         this.assertSpawnNotKilled(launchSessionId);
         const current = readSession(this.config.dataDir, runningRecord.id);
         if (current && hasQueuedMessages(current)) {
@@ -23352,7 +23634,13 @@ export class SessionService {
 
   private registerDurableSpawn(record: SessionRecord): void {
     if (!record.spawnIntent || isTerminalSessionStatus(record.status)) return;
-    this.durableSpawnIds.add(record.id);
+    const registration = this.durableSpawnIds.get(record.id);
+    if (!registration) this.durableSpawnIds.set(record.id, {});
+    else if (
+      !codexStartupImageIds(record).length ||
+      record.spawnIntent.submission.state !== "uncertain"
+    )
+      delete registration.progress;
     this.spawnsInFlight.add(record.id);
     if (record.spawnIntent.phase === "queued" || record.spawnIntent.phase === "workspace_ready") {
       this.pendingSpawnIds.add(record.id);
@@ -23377,7 +23665,7 @@ export class SessionService {
     if (this.admissionStopped) return;
     const current = readSession(this.config.dataDir, sessionId);
     if (!current?.spawnIntent || isTerminalSessionStatus(current.status)) return;
-    if (recovery && hasRunningCodexStartupCheckpoint(recovery)) {
+    if (recovery && hasFencedCodexStartupCheckpoint(recovery)) {
       if (!sameStartupCheckpoint(current, recovery)) return;
       if (
         hasIndependentStartupError(current) &&
@@ -23591,6 +23879,130 @@ export class SessionService {
     };
   }
 
+  private async scanCodexImageStartupReceipt(
+    record: SessionRecord,
+    intent: DurableSpawnIntent,
+    imageIds: string[],
+    lifecycle: SessionLifecycleSnapshot,
+    progress: CodexStartupProgress | undefined,
+  ) {
+    const { ackBaseline, message, uncertainAt } = intent.submission;
+    if (
+      !record.agentSessionId ||
+      !intent.pane ||
+      ackBaseline?.agent !== "codex" ||
+      !message ||
+      !uncertainAt ||
+      imageIds.length > MAX_ATTACHMENTS
+    )
+      return null;
+    const workspace = workspaceIdOf(record);
+    const { submission: _submission, ...launchIntent } = intent;
+    const artifacts: { id: string; path: string; handle: FileHandle; identity: string }[] = [];
+    const handles: FileHandle[] = [];
+    const closeArtifacts = async () => {
+      for (const handle of handles) await handle.close().catch(() => {});
+    };
+    let retained = false;
+    try {
+      const cwd = realpathSync(record.worktreePath);
+      const images = [];
+      for (const id of imageIds) {
+        const artifact = readSessionArtifact(this.config.dataDir, workspace, id);
+        if (!artifact) return null;
+        const handle = await open(
+          artifact.path,
+          constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+        );
+        handles.push(handle);
+        const stat = await handle.stat();
+        const identity = startupArtifactIdentity(stat);
+        if (
+          !stat.isFile() ||
+          stat.size > MAX_ATTACHMENT_BYTES ||
+          startupArtifactIdentity(lstatSync(artifact.path)) !== identity
+        )
+          return null;
+        const bytes = Buffer.allocUnsafe(stat.size + 1);
+        let offset = 0;
+        while (offset < bytes.length) {
+          const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+          if (!bytesRead) break;
+          offset += bytesRead;
+        }
+        if (
+          offset !== stat.size ||
+          startupArtifactIdentity(fstatSync(handle.fd)) !== identity ||
+          startupArtifactIdentity(lstatSync(artifact.path)) !== identity
+        )
+          return null;
+        artifacts.push({ id, path: artifact.path, handle, identity });
+        images.push({ path: artifact.path, bytes: bytes.subarray(0, offset), identity });
+      }
+      const pass = await scanCodexStartupReceipt(
+        this.codexSessionsDir(record.id),
+        {
+          nativeSessionId: record.agentSessionId,
+          worktreePath: cwd,
+          offsets: ackBaseline.offsets,
+          uncertainAt,
+          message,
+          images,
+          attemptIdentity: JSON.stringify([
+            record.id,
+            record.project,
+            workspace,
+            record.deskId,
+            record.status,
+            record.tmuxSession,
+            record.launchCommand,
+            record.agentLaunchId,
+            record.worktreePath,
+            record.spawnReceipt,
+            launchIntent,
+            record.auth,
+            lifecycle.instanceId,
+            lifecycle.revision,
+            imageIds,
+          ]),
+        },
+        this.startupReceiptAbort.signal,
+        progress,
+      );
+      if (!pass) return null;
+      retained = true;
+      return {
+        outcome: pass.outcome,
+        revalidate: pass.revalidate,
+        artifactsUnchanged: () => {
+          try {
+            return (
+              artifacts.every(
+                ({ id, path, handle, identity }) =>
+                  readSessionArtifact(this.config.dataDir, workspace, id)?.path === path &&
+                  startupArtifactIdentity(fstatSync(handle.fd)) === identity &&
+                  startupArtifactIdentity(lstatSync(path)) === identity,
+              ) && realpathSync(record.worktreePath) === cwd
+            );
+          } catch {
+            return false;
+          }
+        },
+        async close(): Promise<void> {
+          try {
+            await pass.close();
+          } finally {
+            await closeArtifacts();
+          }
+        },
+      };
+    } catch {
+      return null;
+    } finally {
+      if (!retained) await closeArtifacts();
+    }
+  }
+
   private readCurrentStartupCheckpoint(observed: SessionRecord): SessionRecord | null {
     if (this.admissionStopped) return null;
     const current = readSession(this.config.dataDir, observed.id);
@@ -23600,17 +24012,23 @@ export class SessionService {
   private async recoverDurableRuntime(record: SessionRecord): Promise<void> {
     const intent = record.spawnIntent;
     if (!intent) return;
-    const fenceStartupReceipt = hasRunningCodexStartupCheckpoint(record);
+    const startupImageIds =
+      intent.submission.state === "uncertain" ? codexStartupImageIds(record) : [];
+    const registration = this.durableSpawnIds.get(record.id);
+    const lifecycle = this.lifecycle.snapshot(record.id);
+    if (startupImageIds.length && this.restoreOwnsRuntimeRecovery(record.id)) return;
     if (record.agent === "opencode" && !record.agentSessionId) {
       throw new Error(`OpenCode native launch identity remains uncertain for ${record.id}`);
     }
     const evidence = await this.observeDurableRuntime(record);
+    if (registration && evidence.state !== "matching") delete registration.progress;
     if (evidence.state === "unknown") throw new Error(evidence.reason);
     const openCodeLaunchConfirmed =
       record.agent === "opencode" &&
       record.agentSessionId !== undefined &&
       (await waitForOpenCodeLaunchMessage(record.agentSessionId, record.worktreePath, 0));
     if (evidence.state === "absent") {
+      const fenceStartupReceipt = hasRunningCodexStartupCheckpoint(record);
       await this.withWorkspaceLifecycleLocks(record.id, async () => {
         let current = readSession(this.config.dataDir, record.id);
         if (
@@ -23698,7 +24116,21 @@ export class SessionService {
         observed.generation.processStarttime === generation.processStarttime
       );
     };
-    if (intent.submission.state !== "confirmed" && !openCodeLaunchConfirmed) {
+    const fenceStartupReceipt = hasFencedCodexStartupCheckpoint(record);
+    const imagePass = startupImageIds.length
+      ? await this.scanCodexImageStartupReceipt(
+          record,
+          intent,
+          startupImageIds,
+          lifecycle,
+          registration?.progress,
+        )
+      : null;
+    if (startupImageIds.length && !imagePass) {
+      if (registration) delete registration.progress;
+      return;
+    }
+    if (!imagePass && intent.submission.state !== "confirmed" && !openCodeLaunchConfirmed) {
       const message = intent.submission.message;
       if (intent.submission.state === "pending" && message !== undefined) {
         if (message.trim()) {
@@ -23765,8 +24197,8 @@ export class SessionService {
           throw new Error(startupRecoveryMessage("uncertainSubmission", record.id));
       }
     }
-    await this.withWorkspaceLifecycleLocks(record.id, async () => {
-      const current = readSession(this.config.dataDir, record.id);
+    const adopt = async () => {
+      let current = readSession(this.config.dataDir, record.id);
       if (
         this.admissionStopped ||
         !current?.spawnIntent ||
@@ -23775,13 +24207,40 @@ export class SessionService {
         (fenceStartupReceipt && !sameStartupCheckpoint(current, record))
       )
         return;
+      const currentSubmission = current.spawnIntent.submission;
+      if (imagePass) {
+        if (!(await verifyAgentLiveness(current).catch(() => false))) return;
+        if (!imagePass.revalidate() || !imagePass.artifactsUnchanged()) return;
+        const verified = this.readCurrentStartupCheckpoint(record);
+        const latestLifecycle = this.lifecycle.snapshot(record.id);
+        if (
+          !verified ||
+          !registration ||
+          registration !== this.durableSpawnIds.get(record.id) ||
+          latestLifecycle.instanceId !== lifecycle.instanceId ||
+          latestLifecycle.revision !== lifecycle.revision ||
+          this.restoreOwnsRuntimeRecovery(record.id)
+        )
+          return;
+        if ("progress" in imagePass.outcome) registration.progress = imagePass.outcome.progress;
+        else delete registration.progress;
+        if (imagePass.outcome.kind !== "confirmed") {
+          this.holdDurableSpawn(
+            record.id,
+            startupRecoveryMessage("uncertainSubmission", record.id),
+            verified,
+          );
+          return;
+        }
+        current = verified;
+      }
       const confirmed = this.checkpointSpawn(current, "submitted", {
-        ...current.spawnIntent.submission,
+        ...currentSubmission,
         state: "confirmed",
       });
-      if (!(await verifyAgentLiveness(confirmed)))
+      if (!imagePass && !(await verifyAgentLiveness(confirmed)))
         throw new Error(startupRecoveryMessage("changedGeneration", record.id));
-      const latest = readSession(this.config.dataDir, record.id);
+      const latest = !imagePass ? readSession(this.config.dataDir, record.id) : confirmed;
       if (
         latest?.spawnIntent?.submission.state !== "confirmed" ||
         isTerminalSessionStatus(latest.status) ||
@@ -23798,6 +24257,7 @@ export class SessionService {
       this.assertSpawnNotKilled(launched.id);
       launched = this.carrySpawnQueue(launched);
       writeSession(this.config.dataDir, launched);
+      const adopted = launched;
       const project = this.getProject(launched.project);
       const recoverySidecar = fenceStartupReceipt ? startupSidecarHold(latest) : undefined;
       const requiredSidecar =
@@ -23830,13 +24290,13 @@ export class SessionService {
         this.holdDurableSpawn(
           record.id,
           startupSidecarRecoveryPrefix(record.id) + error.message,
-          confirmed,
+          adopted,
         );
         return;
       }
       if (retryIncomplete()) return;
       if (fenceStartupReceipt) {
-        const current = this.readCurrentStartupCheckpoint(confirmed);
+        const current = this.readCurrentStartupCheckpoint(adopted);
         if (!current) return;
         launched = current;
       }
@@ -23854,12 +24314,17 @@ export class SessionService {
       if (completion) completion.resolve(await this.enrich(launched));
       this.spawnCompletions.delete(record.id);
       if (this.shouldRunDelivery(launched)) this.scheduleDeliveryRunner(launched.id);
-    });
+    };
+    try {
+      await this.withWorkspaceLifecycleLocks(record.id, adopt);
+    } finally {
+      await imagePass?.close();
+    }
   }
 
   private async recoverDurableSpawns(): Promise<void> {
     if (this.admissionStopped || this.durableRecoveryBusy) return;
-    const ids = [...this.durableSpawnIds].filter((id) => !this.durableSpawnRuns.has(id));
+    const ids = [...this.durableSpawnIds.keys()].filter((id) => !this.durableSpawnRuns.has(id));
     if (ids.length === 0) return;
     const sessionId = ids[this.durableRecoveryCursor++ % ids.length];
     if (!sessionId) return;
@@ -32617,7 +33082,7 @@ export class SessionService {
     let coldRestoreSucceeded = false;
     try {
       if (options?.coldInput) {
-        coldOwner = this.lifecycle.begin("restore", [session.id]);
+        coldOwner = this.beginLifecycle("restore", [session.id]);
         this.coldRestoreOwners.set(session.id, coldOwner);
         if (options.preparedObservation) options.preparedObservation.revision = coldOwner.revision;
       }
@@ -32700,19 +33165,8 @@ export class SessionService {
       if (options?.wakeClaim?.stage === "unattempted") options.wakeClaim.stage = "input-started";
     };
     assertActive();
-    const launchSelection = await resolveSpawnRequestLaunchSelection(
-      {
-        project: session.project,
-        ...(session.model !== undefined ? { model: session.model } : {}),
-        ...(session.reasoningEffort !== undefined
-          ? { reasoningEffort: session.reasoningEffort }
-          : {}),
-      },
-      project,
-      session.agent,
-      this.config.models.codexHome,
-      true,
-    );
+    const effortActivation = await this.resolveRecordedLaunchEffort(session, project);
+    const launchSelection = effortActivation.selection;
     assertActive();
     this.clearTargetGoneNudgeGate(session.id);
     // A relaunch replays every sidecar from scratch; a cached refusal from
@@ -32731,12 +33185,15 @@ export class SessionService {
       ...(operation ? { operation } : {}),
     });
     assertActive();
-    const sessionWithAgentId = await this.capturePreparedAgentSessionId(
-      session,
-      this.lifecycle.snapshot(session.id).revision,
-      options,
-      options?.wakeClaim?.manual === true,
-    );
+    const sessionWithAgentId = {
+      ...(await this.capturePreparedAgentSessionId(
+        session,
+        this.lifecycle.snapshot(session.id).revision,
+        options,
+        options?.wakeClaim?.manual === true,
+      )),
+      ...(effortActivation.outcome ? { claudeEffort: effortActivation.outcome } : {}),
+    };
     assertActive();
     let recoveredAgentSessionId = sessionWithAgentId.agentSessionId;
     const sessionToolDir = this.prepareSessionTools(session.id, session.agent, session.project);
@@ -33163,6 +33620,7 @@ export class SessionService {
     }
 
     assertActive();
+    this.warnSkippedLaunchEffort(session, effortActivation);
     let recoveryMessage: PlannedAgentMessage | null = null;
     if (usedFreshLaunch) {
       // Pane confirmed alive by the checks above; deliver task context before
@@ -33263,7 +33721,7 @@ export class SessionService {
     if (!readSession(this.config.dataDir, sessionId)) {
       throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
     }
-    const owner = this.lifecycle.begin("restore", [sessionId], request.operationId);
+    const owner = this.beginLifecycle("restore", [sessionId], request.operationId);
     const operation = createRestoreOperation(options?.signal, () => this.lifecycle.owns(owner));
     try {
       const result = await operation.wait(this.restoreWithPaneLock(sessionId, request, operation));
@@ -33611,21 +34069,10 @@ export class SessionService {
       request.restart === true ? { replacingSessionId: current.id } : undefined,
     );
     const restoreProjectConfig = this.getProject(current.project);
-    const launchSelection = await wait(
-      resolveSpawnRequestLaunchSelection(
-        {
-          project: current.project,
-          ...(current.model !== undefined ? { model: current.model } : {}),
-          ...(current.reasoningEffort !== undefined
-            ? { reasoningEffort: current.reasoningEffort }
-            : {}),
-        },
-        restoreProjectConfig,
-        current.agent,
-        this.config.models.codexHome,
-        true,
-      ),
+    const effortActivation = await wait(
+      this.resolveRecordedLaunchEffort(current, restoreProjectConfig),
     );
+    const launchSelection = effortActivation.selection;
     operation?.assertActive();
 
     this.logEvent("session.restore.started", {
@@ -33931,6 +34378,7 @@ export class SessionService {
         ...(operation ? { operation } : {}),
         env,
       });
+      this.warnSkippedLaunchEffort(current, effortActivation);
       operation?.assertActive();
       launched = true;
       restoreGeneration = await wait(this.capturePaneGeneration(current));
@@ -33949,6 +34397,7 @@ export class SessionService {
         const provisional = this.applyReservedSidecars(
           {
             ...latest,
+            ...(effortActivation.outcome ? { claudeEffort: effortActivation.outcome } : {}),
             status: "running",
             launchCommand: restoredLaunchCommand,
             ...(authRegistration ? { auth: publicAuthSession(authRegistration) } : {}),
@@ -34226,6 +34675,7 @@ export class SessionService {
       const launchCandidate = this.applyReservedSidecars(
         {
           ...current,
+          ...(effortActivation.outcome ? { claudeEffort: effortActivation.outcome } : {}),
           launchCommand: restoredLaunchCommand,
           ...(restoreAgentLaunchId ? { agentLaunchId: restoreAgentLaunchId } : {}),
         },
@@ -34509,7 +34959,7 @@ export class SessionService {
       }
       let created: string;
       try {
-        created = await createWorktree({
+        created = await this.createProjectWorktree({
           repoPath: project.path,
           worktreeBaseDir: this.config.worktreeDir,
           projectId: session.project,
@@ -35176,11 +35626,18 @@ export class SessionService {
         ? { reasoningEffort: request.reasoningEffort }
         : {}),
     });
-    const launchSelection = await resolveSpawnRequestLaunchSelection(
+    const respawnProject = this.resolveSpawnTarget(respawnRequest, "carried").project;
+    const taskWorkspacePath = session.worktreePath.trim();
+    const workspacePath = !session.worktree
+      ? respawnProject.path
+      : respawnOnTaskHome && workspaceExists(taskWorkspacePath)
+        ? taskWorkspacePath
+        : undefined;
+    const launchSelection = await this.resolveSpawnRequestLaunchSelection(
       respawnRequest,
-      this.resolveSpawnTarget(respawnRequest, "carried").project,
+      respawnProject,
       respawnRequest.agent ?? session.agent,
-      this.config.models.codexHome,
+      { workspacePath },
     );
     if (session.status !== "completed") {
       await this.ensureKillDirtyWorktreeAllowed(session, forceKillSource);
@@ -35351,7 +35808,7 @@ export class SessionService {
         phase: "waiting",
       });
       try {
-        const launchSelection = await resolveSpawnRequestLaunchSelection(
+        const launchSelection = await this.resolveSpawnRequestLaunchSelection(
           resolveRespawnRequest(session, {
             agent,
             ...(request.model !== undefined ? { model: request.model } : {}),
@@ -35361,7 +35818,7 @@ export class SessionService {
           }),
           this.getProject(session.project),
           agent,
-          this.config.models.codexHome,
+          { workspacePath: session.worktreePath },
         );
         if (this.handoffsInFlight.get(sessionId)?.token !== token) {
           throw new SpawnAdmissionCancelledError("handoff");
@@ -40871,6 +41328,7 @@ export class SessionService {
       agentSessionId: _agentSessionId,
       agentLaunchId: _agentLaunchId,
       claudeStatusOwner: _claudeStatusOwner,
+      claudeEffort: _claudeEffort,
       taskStatus: _taskStatus,
       taskStatusRevision: _taskStatusRevision,
       notifiedDeclaration: _notifiedDeclaration,
@@ -41560,6 +42018,7 @@ export class SessionService {
       originalTaskPrompt: _originalTaskPrompt,
       agentLaunchId: _agentLaunchId,
       claudeStatusOwner: _claudeStatusOwner,
+      claudeEffort: _claudeEffort,
       taskStatus: _taskStatus,
       taskStatusRevision: _taskStatusRevision,
       notifiedDeclaration: _notifiedDeclaration,

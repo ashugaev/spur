@@ -11,5 +11,6 @@ node_modules/
 coverage/
 *.tsbuildinfo
 v2/skills/
+v2/licenses/codex-startup-jpeg/
 pnpm-lock.yaml
 packages/web/tests/fixtures/snippets/

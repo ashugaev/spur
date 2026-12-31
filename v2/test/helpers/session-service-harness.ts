@@ -58,6 +58,7 @@ import type { ProcSnapshot } from "../../src/sidecars/reap.js";
 import type { ListenerSnapshot } from "../../src/port-probe.js";
 import type { SessionLifecycleRegister } from "../../src/session-lifecycle.js";
 import type {
+  DashboardSessionView,
   ServiceInstanceRecord,
   SessionRecord,
   SessionState,
@@ -1661,7 +1662,9 @@ type SessionServiceInternals = {
   queuedDeliveryAckedAt: Map<string, number>;
   withWorkspaceLifecycleLocks<T>(sessionId: string, task: () => Promise<T>): Promise<T>;
   withSessionLifecycleLocks<T>(sessionIds: readonly string[], task: () => Promise<T>): Promise<T>;
-  enrichDashboard(session: SessionRecord): Promise<{ id: string; model?: string }>;
+  enrichDashboard(
+    session: SessionRecord,
+  ): Promise<Pick<DashboardSessionView, "id" | "model" | "error">>;
   dashboardCache: Map<string, { id: string; state: SessionState }>;
   runDashboardCacheTick(): Promise<void>;
   startDashboardCacheLoop(): void;

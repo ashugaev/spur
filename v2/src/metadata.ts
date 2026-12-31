@@ -1834,6 +1834,17 @@ function durableEffort(value: unknown): boolean {
 }
 
 function validateDurableSpawnFields(session: SessionRecord): void {
+  if (session.claudeEffort !== undefined) {
+    const effort = durableObject(session.claudeEffort, ["state", "effort"], "Claude effort");
+    durableCheck(
+      session.agent === "claude" &&
+        (effort["state"] === "deferred" ||
+          effort["state"] === "applied" ||
+          effort["state"] === "native_default") &&
+        durableEffort(effort["effort"]),
+      "Claude effort",
+    );
+  }
   if (session.spawnReceipt !== undefined) {
     const receipt = durableObject(session.spawnReceipt, ["version", "acceptedAt"], "receipt");
     durableCheck(
@@ -2307,6 +2318,7 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     ...(normalizedSession.reasoningEffort !== undefined
       ? { reasoningEffort: normalizedSession.reasoningEffort }
       : {}),
+    ...(normalizedSession.claudeEffort ? { claudeEffort: normalizedSession.claudeEffort } : {}),
     ...(normalizedSession.mode !== undefined ? { mode: normalizedSession.mode } : {}),
     ...(normalizedSession.planMode !== undefined ? { planMode: normalizedSession.planMode } : {}),
     ...(normalizedSession.restrictWrites !== undefined
