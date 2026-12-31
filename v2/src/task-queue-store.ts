@@ -383,5 +383,15 @@ export function queueSpawnSnapshot(
   runId: string,
 ): { agent: StoredAgentDefinition; prompt: string } | null {
   const row = tx.db.prepare("SELECT request FROM task_queue_attempts WHERE run_id = ?").get(runId);
-  return stored(requestSchema, row?.request);
+  const snapshot = stored(requestSchema, row?.request);
+  if (!snapshot) return null;
+  const { model, mode, ...agent } = snapshot.agent;
+  return {
+    agent: {
+      ...agent,
+      ...(model === undefined ? {} : { model }),
+      ...(mode === undefined ? {} : { mode }),
+    },
+    prompt: snapshot.prompt,
+  };
 }
