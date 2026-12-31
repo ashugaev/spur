@@ -229,9 +229,16 @@ export class AuthLease {
   async revoke(sessionId: string, capturedLeaseId?: string): Promise<void> {
     const response = await this.fetchImpl(
       new URL(`/auth-leases/${this.bindingId(sessionId, capturedLeaseId)}`, this.leaseUrl),
-      { method: "DELETE", signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) },
+      {
+        method: "DELETE",
+        ...(capturedLeaseId !== undefined ? { redirect: "error" as const } : {}),
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      },
     );
     await response.body?.cancel();
+    if (capturedLeaseId !== undefined && response.redirected) {
+      throw new Error("Host authorization lease release followed a redirect");
+    }
     if (!response.ok && response.status !== 404) {
       throw new Error(`Host authorization lease release failed: HTTP ${response.status}`);
     }

@@ -143,7 +143,7 @@ describe("AuthLease client", () => {
 
     await lease.revoke(sessionId, capturedLeaseId);
     expect(String(fetchMock.mock.calls[1]?.[0])).toBe(`${leaseUrl}/auth-leases/${capturedLeaseId}`);
-    expect(fetchMock.mock.calls[1]?.[1]?.method).toBe("DELETE");
+    expect(fetchMock.mock.calls[1]?.[1]).toMatchObject({ method: "DELETE", redirect: "error" });
     expect(lease.leaseIdFor(sessionId)).not.toBe(capturedLeaseId);
     expect(lease.ownerDir()).not.toBe(capturedOwnerDir);
   });
@@ -325,8 +325,33 @@ describe("AuthLease client", () => {
     expect(String(fetchMock.mock.calls[0]?.[0])).toBe(
       `http://127.0.0.1:4320/auth-leases/${lease.leaseIdFor("sp-1")}`,
     );
+    expect(fetchMock.mock.calls[0]?.[1]).not.toHaveProperty("redirect");
     fetchMock.mockResolvedValueOnce(json(500, { error: "boom" }));
     await expect(lease.revoke("sp-1")).rejects.toThrow("HTTP 500");
+  });
+
+  it("requires a captured lease release result from the original lender", async () => {
+    const { dataDir, configPath } = fixture();
+    const fetchMock = vi.fn<typeof fetch>();
+    const lease = new AuthLease("http://127.0.0.1:4320", dataDir, configPath, fetchMock);
+    const release = () => lease.revoke("sp-1", lease.leaseIdFor("sp-1"));
+
+    fetchMock.mockRejectedValueOnce(new Error("Redirect refused"));
+    await expect(release()).rejects.toThrow("Redirect refused");
+    const forwarded = json(404, { error: "Not found" });
+    Object.defineProperty(forwarded, "redirected", { value: true });
+    fetchMock.mockResolvedValueOnce(forwarded);
+    await expect(release()).rejects.toThrow("Host authorization lease release followed a redirect");
+    fetchMock.mockResolvedValueOnce(json(302, {}));
+    await expect(release()).rejects.toThrow("HTTP 302");
+    fetchMock.mockResolvedValueOnce(json(404, { error: "Not found" }));
+    await expect(release()).resolves.toBeUndefined();
+    expect(fetchMock.mock.calls.map(([, init]) => init?.redirect)).toEqual([
+      "error",
+      "error",
+      "error",
+      "error",
+    ]);
   });
 });
 
