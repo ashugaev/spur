@@ -21567,9 +21567,16 @@ export class SessionService {
     });
   }
 
+  // Desk members share the session's project, so the default batch reads only
+  // that project's records: a fleet-wide listSessions stats every record file
+  // on each single-session view. Case folding keeps members stored under a
+  // case-distinct project's directory on a case-insensitive volume.
   private listDeskSessions(
     session: SessionRecord,
-    sessionBatch: readonly SessionRecord[] = listSessions(this.config.dataDir),
+    sessionBatch: readonly SessionRecord[] = listSessions(this.config.dataDir, [session.project], {
+      strict: false,
+      foldProjectCase: true,
+    }),
   ): SessionRecord[] {
     const anchor = workspaceIdOf(session);
     return sessionBatch
