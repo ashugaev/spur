@@ -68,7 +68,7 @@ let clock = Date.parse("2026-01-01T00:00:00.000Z");
 
 type RecoveryInternals = {
   durableSpawnIds: Map<string, object>;
-  protectDurableSpawns(records: readonly SessionRecord[]): void;
+  protectDurableSpawns(records?: readonly SessionRecord[]): void;
   recoverDurableSpawns(): Promise<void>;
   recoverDurableRuntime(record: SessionRecord): Promise<void>;
   publishTaskDispatch(publication: TaskDispatchPublication): Promise<void>;
