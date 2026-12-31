@@ -21101,6 +21101,7 @@ export class SessionService {
   private holdsWorkspaceWrite(record: SessionRecord): boolean {
     return (
       !isReleasedCloseoutStatus(record) ||
+      (record.handoffLaunchUnconfirmed === true && !isTerminalSessionStatus(record.status)) ||
       this.launchesInFlight.has(record.id) ||
       this.handoffsInFlight.has(record.id) ||
       this.lifecycle.snapshot(record.id).operation?.phase === "pending"

@@ -18,6 +18,7 @@ import {
   reserveNextSessionIdMock,
   resetSessionServiceHarness,
   runningSession,
+  sendMessageToTmuxMock,
   TEST_DATA_DIR,
   tmuxSessionExistsMock,
   workspaceExistsMock,
@@ -624,6 +625,101 @@ describe("task worktree holds and writer checks", () => {
 });
 
 describe("writer refusal on relaunch and handoff", () => {
+  async function seedUnconfirmedWriter() {
+    const fixture = await setup();
+    await fixture.spawn();
+    const home = fixture.sessions.get("api-1");
+    if (!home) throw new Error("Expected task home");
+    fixture.sessions.set(home.id, { ...home, status: "stopped", stopReason: "manual_pause" });
+    const holder = {
+      ...home,
+      id: "api-9",
+      tmuxSession: "api-9",
+      status: "errored",
+      handoffSourceId: home.id,
+      handoffLaunchUnconfirmed: true,
+    } satisfies SessionRecord;
+    fixture.sessions.set(holder.id, holder);
+    return { ...fixture, home, holder };
+  }
+
+  it("keeps an unresolved handoff successor as task-home writer after restart", async () => {
+    const { sessions, service, binder, taskId, home, holder } = await seedUnconfirmedWriter();
+    service.dispose();
+    const { SessionService } = await loadSessionServiceModule();
+    const restarted = new SessionService("/tmp/spur.yaml", "2026-03-18T10:01:00.000Z", {
+      deferBackgroundLoops: true,
+    });
+    Object.assign(restarted, { taskBinder: binder });
+    const request = { project: "api", prompt: "go", taskId };
+    sessions.set("api-7", {
+      ...home,
+      id: "api-7",
+      workspaceId: "api-7",
+      tmuxSession: "api-7",
+      status: "errored",
+    });
+    const existingIds = [...sessions.keys()];
+    createTmuxSessionMock.mockClear();
+    try {
+      for (const delivery of ["foreground", "background"] as const) {
+        await expect(restarted.spawnFromRequest(request, delivery)).rejects.toEqual(
+          busyError(holder.id),
+        );
+        expect([...sessions.keys()]).toEqual(existingIds);
+        expect(createTmuxSessionMock).not.toHaveBeenCalled();
+      }
+
+      const reader = await restarted.spawnFromRequest(
+        { ...request, restrictWrites: true },
+        "foreground",
+      );
+      expect(sessions.get(reader.id)).toMatchObject({
+        restrictWrites: true,
+        worktreePath: home.worktreePath,
+      });
+      tmuxSessionExistsMock.mockResolvedValue(false);
+      await restarted.kill(holder.id, { force: true });
+      expect(sessions.get(holder.id)?.status).toBe("killed");
+      tmuxSessionExistsMock.mockResolvedValue(true);
+      const writer = await restarted.spawnFromRequest(request, "foreground");
+      expect(sessions.get(writer.id)?.worktreePath).toBe(home.worktreePath);
+      expect(createWorktreeMock).toHaveBeenCalledTimes(1);
+    } finally {
+      restarted.dispose();
+    }
+  });
+
+  it("blocks a different task-home writer from restoring while handoff launch is unconfirmed", async () => {
+    const { sessions, service, home, holder } = await seedUnconfirmedWriter();
+    const peer = {
+      ...home,
+      id: "api-8",
+      workspaceId: "api-8",
+      tmuxSession: "api-8",
+      status: "stopped",
+      stopReason: "manual_pause",
+    } satisfies SessionRecord;
+    sessions.set(peer.id, peer);
+    const existingIds = [...sessions.keys()];
+    createTmuxSessionMock.mockClear();
+    sendMessageToTmuxMock.mockClear();
+    tmuxSessionExistsMock.mockResolvedValue(false);
+    try {
+      await expect(service.restore(peer.id)).rejects.toEqual(busyError(holder.id));
+      await expect(service.send(peer.id, { message: "resume" })).rejects.toEqual(
+        busyError(holder.id),
+      );
+      expect([...sessions.keys()]).toEqual(existingIds);
+      expect(sessions.get(peer.id)).toEqual(peer);
+      expect(sessions.get(holder.id)).toEqual(holder);
+      expect(createTmuxSessionMock).not.toHaveBeenCalled();
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+    } finally {
+      service.dispose();
+    }
+  });
+
   it("refuses a send that would relaunch a stopped home while another session writes", async () => {
     const { sessions, service, spawn } = await setup();
     await spawn();
