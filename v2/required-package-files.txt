@@ -9,6 +9,7 @@ dist/mcp-http.js
 dist/mcp-results.js
 dist/mcp-tunnel.js
 dist/installed-instance.js
+dist/update.js
 dist/build-identity.js
 dist/daemon-contracts.js
 dist/review-app-cli.js
