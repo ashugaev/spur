@@ -2,12 +2,19 @@ import { Buffer } from "node:buffer";
 import { z } from "zod";
 import { PROJECT_ID_PATTERN } from "./config.js";
 import { logSpurEvent } from "./event-log.js";
+import {
+  MAX_TASK_KNOWLEDGE_BYTES,
+  readKnowledge,
+  writeKnowledge,
+  type TaskKnowledge,
+} from "./task-data.js";
 import { TASK_ID_PATTERN } from "./task-id.js";
 import type * as TaskStoreModule from "./task-store.js";
 import type {
   StoredStatusSet,
   Task,
   TaskInput,
+  TaskJournalEntry,
   TaskLink,
   TaskPriority,
   TaskSource,
@@ -20,6 +27,13 @@ export type TaskErrorPayload =
   | { code: "project_not_found"; project: string; error: string }
   | { code: "missing_project"; error: string }
   | { code: "task_not_found"; project: string; taskId: string; error: string }
+  | {
+      code: "knowledge_not_found";
+      project: string;
+      taskId: string;
+      revision: number;
+      error: string;
+    }
   | { code: "invalid_task" | "no_changes_requested"; error: string }
   | { code: "invalid_status"; status: string; allowed: string[]; error: string }
   | { code: "invalid_statuses"; reason: string; error: string }
@@ -27,7 +41,33 @@ export type TaskErrorPayload =
   | { code: "unknown_dependency"; missing: string[]; error: string }
   | { code: "dependency_cycle"; cycle: string[]; error: string }
   | { code: "revision_conflict"; revision: number; error: string }
-  | { code: "task_store_busy"; error: string };
+  | { code: "task_store_busy"; error: string }
+  | { code: "agent_not_found"; project: string; agentId: string; error: string }
+  | { code: "invalid_agent"; reason: string; error: string }
+  | {
+      code: "statuses_referenced";
+      references: { agent: string; status: string }[];
+      error: string;
+    }
+  | {
+      code: "copy_limit_reached";
+      agent: string;
+      limit: number;
+      sessions: string[];
+      error: string;
+    }
+  | { code: "run_key_conflict"; runId: string; error: string };
+
+const TASK_ERROR_STATUS: Partial<Record<TaskErrorPayload["code"], 404 | 409 | 503>> = {
+  project_not_found: 404,
+  task_not_found: 404,
+  knowledge_not_found: 404,
+  agent_not_found: 404,
+  revision_conflict: 409,
+  copy_limit_reached: 409,
+  run_key_conflict: 409,
+  task_store_busy: 503,
+};
 
 export class TaskError extends Error {
   readonly statusCode: 400 | 404 | 409 | 503;
@@ -37,14 +77,7 @@ export class TaskError extends Error {
     super(payload.error);
     this.name = "TaskError";
     this.payload = payload;
-    this.statusCode =
-      payload.code === "project_not_found" || payload.code === "task_not_found"
-        ? 404
-        : payload.code === "revision_conflict"
-          ? 409
-          : payload.code === "task_store_busy"
-            ? 503
-            : 400;
+    this.statusCode = TASK_ERROR_STATUS[payload.code] ?? 400;
   }
 }
 
@@ -97,7 +130,7 @@ const MAX_DEPENDENCIES = 50;
 const COLOR_PATTERN = /^#[0-9a-fA-F]{6}$/;
 
 // Checked at parse time, not module load: CLI tests mock ./config.js without this export.
-const idSchema = z
+export const idSchema = z
   .string()
   .max(64)
   .refine((value) => PROJECT_ID_PATTERN.test(value), "must match ^[a-zA-Z0-9_-]+$");
@@ -129,7 +162,7 @@ const fieldShape = {
     .refine((ids) => new Set(ids).size === ids.length, "must be unique"),
   paused: z.boolean(),
 };
-const revisionSchema = z.number().int().safe();
+export const revisionSchema = z.number().int().safe();
 const optionalFields = {
   title: fieldShape.title.optional(),
   description: fieldShape.description.optional(),
@@ -147,6 +180,32 @@ const updateSchema = z
   .strict();
 const statusChangeSchema = z
   .object({ expectedRevision: revisionSchema.min(1), status: z.string().min(1) })
+  .strict();
+const authorSchema = z
+  .string()
+  .regex(/^[A-Za-z0-9_-]+$/)
+  .optional();
+const noteSchema = z
+  .object({
+    text: z
+      .string()
+      .min(1)
+      .max(4000)
+      .refine((text) => text.trim().length > 0),
+    sessionId: authorSchema,
+  })
+  .strict();
+const knowledgeWriteSchema = z
+  .object({
+    expectedRevision: revisionSchema.min(0),
+    content: z
+      .string()
+      .refine(
+        (content) => Buffer.byteLength(content, "utf8") <= MAX_TASK_KNOWLEDGE_BYTES,
+        `Knowledge must be at most ${MAX_TASK_KNOWLEDGE_BYTES} UTF-8 bytes`,
+      ),
+    sessionId: authorSchema,
+  })
   .strict();
 const statusSetSchema = z
   .object({
@@ -188,18 +247,23 @@ function definedFields(body: {
   return patch;
 }
 
-function parseBody<T>(
+export function parseBody<T>(
   schema: z.ZodType<T>,
   body: unknown,
-  code: "invalid_task" | "invalid_statuses",
+  code: "invalid_task" | "invalid_statuses" | "invalid_agent",
 ): T {
   const parsed = schema.safeParse(body);
   if (parsed.success) return parsed.data;
   const issue = parsed.error.issues[0];
   const reason = issue ? `${issue.path.join(".") || "body"}: ${issue.message}` : "invalid body";
+  if (code === "invalid_agent") return invalidAgent(reason);
   throw code === "invalid_statuses"
     ? new TaskError({ code, reason, error: `Invalid statuses: ${reason}` })
     : new TaskError({ code, error: `Invalid task request: ${reason}` });
+}
+
+export function invalidAgent(reason: string): never {
+  throw new TaskError({ code: "invalid_agent", reason, error: `Invalid agent: ${reason}` });
 }
 
 function invalidStatuses(reason: string): TaskError {
@@ -314,6 +378,30 @@ export function decodeTaskSegment(raw: string): string {
   }
 }
 
+function integerQuery(
+  params: URLSearchParams,
+  key: string,
+  min: number,
+  max = Number.MAX_SAFE_INTEGER,
+): number | undefined {
+  const [raw, ...rest] = params.getAll(key);
+  if (raw === undefined) return undefined;
+  const value = Number(raw);
+  if (
+    rest.length ||
+    !/^(0|[1-9][0-9]*)$/.test(raw) ||
+    !Number.isSafeInteger(value) ||
+    value < min ||
+    value > max
+  ) {
+    throw new TaskError({
+      code: "invalid_task",
+      error: `${key} must be an integer from ${min} to ${max}`,
+    });
+  }
+  return value;
+}
+
 export interface TaskServiceDeps {
   hasProject: (project: string) => boolean;
   getDataDir: () => string;
@@ -327,6 +415,19 @@ interface Outcome<T> {
 
 export function effectiveStatusSet(tx: TaskTransaction, project: string): TaskStatusSetInput {
   return tx.getStatusSet(project) ?? DEFAULT_TASK_STATUSES;
+}
+
+export function assertTaskProject(
+  deps: Pick<TaskServiceDeps, "hasProject">,
+  project: string,
+): void {
+  if (!deps.hasProject(project)) {
+    throw new TaskError({
+      code: "project_not_found",
+      project,
+      error: `Project "${project}" is not configured`,
+    });
+  }
 }
 
 export function taskNotFoundError(project: string, taskId: string): TaskError {
@@ -373,6 +474,21 @@ export function runTaskTransaction<T>(
     }
     throw error;
   }
+}
+
+/**
+ * One store transaction; the store module loads on first use. Without `create`, an absent
+ * store file returns `empty` and is never created.
+ */
+export async function transactTasks<T>(
+  dataDir: string,
+  create: boolean,
+  empty: T | undefined,
+  fn: (tx: TaskTransaction) => T,
+): Promise<T> {
+  const storeModule = await import("./task-store.js");
+  if (!create && !storeModule.TaskStore.exists(dataDir)) return empty as T;
+  return runTaskTransaction(storeModule, dataDir, fn);
 }
 
 /** Owns task semantics. Persistence stays in task-store.ts; routes stay in server.ts. */
@@ -504,21 +620,92 @@ export class TaskService {
       if (current.status === request.status) return { result: { task: taskView(current, set) } };
       const written = tx.update(project, taskId, current.revision, { status: request.status }, now);
       if (written.status === "conflict") throw this.conflict(tx, project, taskId);
+      const details = {
+        revision: written.task.revision,
+        from: current.status,
+        to: request.status,
+        final: set.finalStatuses.includes(request.status),
+      };
+      tx.appendJournal(project, taskId, { kind: "status_changed", sessionId: null, details }, now);
       return {
         result: { task: taskView(written.task, set) },
         event: {
           event: "task.status_changed",
-          details: {
-            taskId,
-            revision: written.task.revision,
-            from: current.status,
-            to: request.status,
-            final: set.finalStatuses.includes(request.status),
-          },
+          details: { taskId, ...details },
         },
       };
     });
     return this.finish(project, outcome);
+  }
+
+  async listJournal(
+    project: string,
+    taskId: string,
+    params: URLSearchParams,
+  ): Promise<{ entries: TaskJournalEntry[]; nextAfter?: number }> {
+    this.assertProject(project);
+    const after = integerQuery(params, "after", 0) ?? 0;
+    const limit = integerQuery(params, "limit", 1, 200) ?? 100;
+    const rows = await this.read<TaskJournalEntry[] | null>(null, (tx) => {
+      this.requireTask(tx, project, taskId);
+      return tx.listJournal(project, taskId, { after, limit: limit + 1 });
+    });
+    if (!rows) throw taskNotFoundError(project, taskId);
+    const entries = rows.slice(0, limit);
+    const last = entries.at(-1);
+    return rows.length > limit && last ? { entries, nextAfter: last.seq } : { entries };
+  }
+
+  async appendNote(
+    project: string,
+    taskId: string,
+    body: unknown,
+  ): Promise<{ entry: TaskJournalEntry }> {
+    this.assertProject(project);
+    const { text, sessionId } = parseBody(noteSchema, body, "invalid_task");
+    return this.write((tx) => {
+      this.requireTask(tx, project, taskId);
+      return {
+        entry: tx.appendJournal(
+          project,
+          taskId,
+          {
+            kind: "note",
+            sessionId: sessionId ?? null,
+            details: { text },
+          },
+          new Date().toISOString(),
+        ),
+      };
+    });
+  }
+
+  async getKnowledge(
+    project: string,
+    taskId: string,
+    params: URLSearchParams,
+  ): Promise<TaskKnowledge> {
+    await this.get(project, taskId);
+    const revision = integerQuery(params, "revision", 0);
+    const knowledge = readKnowledge(this.deps.getDataDir(), { project, taskId }, revision);
+    if (knowledge) return knowledge;
+    if (revision === undefined) throw new Error("Current task knowledge is missing");
+    throw new TaskError({
+      code: "knowledge_not_found",
+      project,
+      taskId,
+      revision,
+      error: `Knowledge revision ${revision} does not exist`,
+    });
+  }
+
+  async putKnowledge(project: string, taskId: string, body: unknown): Promise<TaskKnowledge> {
+    await this.get(project, taskId);
+    const request = parseBody(knowledgeWriteSchema, body, "invalid_task");
+    const result = writeKnowledge(this.deps.getDataDir(), { project, taskId }, request);
+    if ("conflict" in result)
+      throw this.revisionConflict(result.conflict, `Knowledge is at revision ${result.conflict}`);
+    return result.knowledge;
   }
 
   async getStatuses(project: string): Promise<StatusSetView> {
@@ -555,6 +742,20 @@ export class TaskService {
           error: `Statuses in use by tasks: ${inUse.map((entry) => `${entry.status} (${entry.count})`).join(", ")}`,
         });
       }
+      const references = tx
+        .listAgents(project)
+        .flatMap((agent) =>
+          [...new Set(agent.onDone.flatMap((rule) => [rule.from, rule.to]))]
+            .filter((status) => !kept.has(status))
+            .map((status) => ({ agent: agent.id, status })),
+        );
+      if (references.length > 0) {
+        throw new TaskError({
+          code: "statuses_referenced",
+          references,
+          error: `Statuses named by agent ON DONE rules: ${references.map((entry) => `${entry.status} (${entry.agent})`).join(", ")}`,
+        });
+      }
       const written = tx.putStatusSet(project, request.expectedRevision, next, now);
       if (written.status === "conflict") {
         throw this.revisionConflict(revision, `Status set is at revision ${revision}`);
@@ -576,13 +777,7 @@ export class TaskService {
   }
 
   private assertProject(project: string): void {
-    if (!this.deps.hasProject(project)) {
-      throw new TaskError({
-        code: "project_not_found",
-        project,
-        error: `Project "${project}" is not configured`,
-      });
-    }
+    assertTaskProject(this.deps, project);
   }
 
   private requireTask(tx: TaskTransaction, project: string, taskId: string): Task {
@@ -673,15 +868,11 @@ export class TaskService {
     return this.transact(true, undefined, fn);
   }
 
-  /** One store transaction per request; the store module loads on first use. */
-  private async transact<T>(
+  private transact<T>(
     create: boolean,
     empty: T | undefined,
     fn: (tx: TaskTransaction) => T,
   ): Promise<T> {
-    const dataDir = this.deps.getDataDir();
-    const storeModule = await import("./task-store.js");
-    if (!create && !storeModule.TaskStore.exists(dataDir)) return empty as T;
-    return runTaskTransaction(storeModule, dataDir, fn);
+    return transactTasks(this.deps.getDataDir(), create, empty, fn);
   }
 }

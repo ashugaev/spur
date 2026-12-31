@@ -1,9 +1,11 @@
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -11,7 +13,7 @@ import {
 } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { authSessionSchema } from "./auth-proxy.js";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { isCursorDeliveryId } from "./agents/cursor-submit-ack.js";
 import { appendEventLog } from "./event-log.js";
@@ -38,17 +40,28 @@ import {
   type SessionRecord,
   type SessionTokenUsageRecord,
   type SessionStateSubscription,
+  type SendBatchRetryEntry,
   type SidecarProcessIdentity,
   type TelegramBinding,
   type TelegramChoice,
   type TelegramMessageOwner,
   type TelegramReplyTarget,
+  type TelegramRouteSnapshot,
+  type TelegramTopicAllocation,
+  type TodoHoldWakeState,
   type TokenUsageTotals,
   type WorkItemLifecycleRecord,
   type WorkItemLifecycleState,
 } from "./types.js";
 import { normalizeSessionPrBinding, parseSessionPrBinding } from "./session-pr.js";
 import { normalizeWorkspaceReuse, workspaceIdOf } from "./session-desk.js";
+import { sessionJournalEdge, writeSessionWithJournalEdge } from "./session-journal-edges.js";
+import {
+  lstatPresent,
+  SESSION_RECORD_WRITE_WAIT_MS,
+  SessionRecordBusyError,
+  withSessionRecordLock,
+} from "./session-record-lock.js";
 import { aggregateTokenUsage } from "./token-usage.js";
 import { normalizePreflightTotals } from "./preflight-usage-store.js";
 import { parseArtifactRelativePath } from "./session-artifacts.js";
@@ -185,6 +198,252 @@ function telegramReplyTargetFilePath(dataDir: string, sessionId: string, legacy 
   return join(telegramReplyTargetDir(dataDir, legacy), `${encodeURIComponent(sessionId)}.json`);
 }
 
+function telegramAllocationFilePath(dataDir: string, sessionId: string): string {
+  return join(
+    dataDir,
+    "source-state",
+    "telegram-topic-allocations",
+    `${encodeURIComponent(sessionId)}.json`,
+  );
+}
+
+type TelegramAllocationIdentity = Pick<TelegramTopicAllocation, "sessionId" | "attemptId">;
+type TelegramAllocationOutcome = "published" | "committed" | "rejected" | "deleted";
+type TelegramHandoffAllocation = TelegramAllocationIdentity & {
+  outcome?: TelegramAllocationOutcome;
+};
+
+const telegramOutcomePhase = {
+  published: "allocated",
+  committed: "allocated",
+  rejected: "creating",
+  deleted: "cleanup_pending",
+} as const;
+
+function telegramHandoffAllocationPath(dataDir: string, predecessorId: string): string {
+  return join(
+    dataDir,
+    "source-state",
+    "telegram-handoff-allocations",
+    `${encodeURIComponent(predecessorId)}.json`,
+  );
+}
+
+export function readTelegramHandoffAllocation(
+  dataDir: string,
+  predecessorId: string,
+): TelegramHandoffAllocation | null {
+  const path = telegramHandoffAllocationPath(dataDir, predecessorId);
+  if (!existsSync(path)) return null;
+  let value: unknown;
+  try {
+    value = JSON.parse(readFileSync(path, "utf8")) as unknown;
+  } catch {
+    throw new Error(
+      "Unreadable Telegram handoff allocation; reconcile retained attempt before retry",
+    );
+  }
+  if (
+    isRecord(value) &&
+    typeof value.sessionId === "string" &&
+    value.sessionId.length > 0 &&
+    value.sessionId !== predecessorId &&
+    typeof value.attemptId === "string" &&
+    value.attemptId.length > 0 &&
+    (value.outcome === undefined ||
+      value.outcome === "published" ||
+      value.outcome === "committed" ||
+      value.outcome === "rejected" ||
+      value.outcome === "deleted")
+  ) {
+    return {
+      sessionId: value.sessionId,
+      attemptId: value.attemptId,
+      ...(value.outcome === undefined ? {} : { outcome: value.outcome }),
+    };
+  }
+  throw new Error("Invalid Telegram handoff allocation; reconcile retained attempt before retry");
+}
+
+export function readTelegramHandoffForSuccessor(
+  dataDir: string,
+  sessionId: string,
+): { predecessorId: string; fence: TelegramHandoffAllocation } | null {
+  const dir = dirname(telegramHandoffAllocationPath(dataDir, sessionId));
+  if (!existsSync(dir)) return null;
+  for (const entry of readdirSync(dir)) {
+    if (!entry.endsWith(".json")) continue;
+    try {
+      const predecessorId = decodeURIComponent(entry.slice(0, -5));
+      const fence = readTelegramHandoffAllocation(dataDir, predecessorId);
+      if (fence?.sessionId === sessionId) return { predecessorId, fence };
+    } catch {
+      // Unreadable records are still rejected by their predecessor's direct lookup.
+    }
+  }
+  return null;
+}
+
+export function writeTelegramHandoffAllocation(
+  dataDir: string,
+  predecessorId: string,
+  { sessionId, attemptId }: TelegramAllocationIdentity,
+): void {
+  writePrivateJsonFile(telegramHandoffAllocationPath(dataDir, predecessorId), {
+    sessionId,
+    attemptId,
+  });
+}
+
+function sameTelegramAllocation(
+  left: TelegramAllocationIdentity,
+  right: TelegramAllocationIdentity,
+): boolean {
+  return left.sessionId === right.sessionId && left.attemptId === right.attemptId;
+}
+
+export function reconcileTelegramHandoffAllocation(
+  dataDir: string,
+  predecessorId: string,
+  expected: TelegramAllocationIdentity,
+): boolean {
+  const fence = readTelegramHandoffAllocation(dataDir, predecessorId);
+  if (!fence?.outcome || fence.outcome === "published" || !sameTelegramAllocation(fence, expected))
+    return false;
+  const pending = readTelegramAllocation(dataDir, fence.sessionId);
+  if (pending) {
+    if (
+      !sameTelegramAllocation(fence, pending) ||
+      pending.handoffSourceId !== predecessorId ||
+      pending.phase !== telegramOutcomePhase[fence.outcome]
+    )
+      return false;
+    deleteTelegramAllocation(dataDir, pending.sessionId);
+  }
+  rmSync(telegramHandoffAllocationPath(dataDir, predecessorId), { force: true });
+  return true;
+}
+
+export function finishTelegramAllocation(
+  dataDir: string,
+  allocation: TelegramTopicAllocation,
+  outcome: TelegramAllocationOutcome,
+): void {
+  const predecessorId = allocation.handoffSourceId;
+  if (!predecessorId) {
+    deleteTelegramAllocation(dataDir, allocation.sessionId);
+    return;
+  }
+  const fence = readTelegramHandoffAllocation(dataDir, predecessorId);
+  const pending = readTelegramAllocation(dataDir, allocation.sessionId);
+  if (
+    !fence ||
+    !sameTelegramAllocation(fence, allocation) ||
+    (outcome === "committed" && fence.outcome !== "published") ||
+    (fence.outcome !== undefined &&
+      !(fence.outcome === "published" && (outcome === "committed" || outcome === "deleted"))) ||
+    !pending ||
+    !sameTelegramAllocation(pending, allocation) ||
+    pending.handoffSourceId !== predecessorId ||
+    pending.phase !== telegramOutcomePhase[outcome]
+  )
+    throw new Error("Telegram handoff allocation changed before settlement");
+  // Keep the outcome on the predecessor until both records can be retired.
+  writePrivateJsonFile(telegramHandoffAllocationPath(dataDir, predecessorId), {
+    ...fence,
+    outcome,
+  });
+  // Native setup and handoff finalization can still fail after publication.
+  // Keep the exact allocation until success commits or a strict delete settles.
+  if (outcome === "published") return;
+  deleteTelegramAllocation(dataDir, allocation.sessionId);
+  rmSync(telegramHandoffAllocationPath(dataDir, predecessorId), { force: true });
+}
+
+function isTelegramRouteSnapshot(value: unknown): value is TelegramRouteSnapshot {
+  if (typeof value !== "object" || value === null) return false;
+  const route = value as Partial<TelegramRouteSnapshot>;
+  return (
+    typeof route.projectId === "string" &&
+    route.projectId.length > 0 &&
+    typeof route.sourceId === "string" &&
+    route.sourceId.length > 0 &&
+    typeof route.chatId === "number" &&
+    Number.isSafeInteger(route.chatId) &&
+    route.chatId < 0 &&
+    typeof route.credentialHash === "string" &&
+    /^[a-f0-9]{64}$/.test(route.credentialHash) &&
+    (route.provenance === "retained" || route.provenance === "default")
+  );
+}
+
+export function readTelegramAllocation(
+  dataDir: string,
+  sessionId: string,
+): TelegramTopicAllocation | null {
+  const path = telegramAllocationFilePath(dataDir, sessionId);
+  if (!existsSync(path)) return null;
+  let value: unknown;
+  try {
+    value = JSON.parse(readFileSync(path, "utf8")) as unknown;
+  } catch {
+    throw new Error("Unreadable Telegram allocation; reconcile retained attempt before retry");
+  }
+  if (typeof value === "object" && value !== null) {
+    const record = value as Partial<TelegramTopicAllocation>;
+    if (
+      record.sessionId === sessionId &&
+      typeof record.attemptId === "string" &&
+      record.attemptId.length > 0 &&
+      (record.handoffSourceId === undefined ||
+        (typeof record.handoffSourceId === "string" &&
+          record.handoffSourceId.length > 0 &&
+          record.handoffSourceId !== sessionId)) &&
+      isTelegramRouteSnapshot(record.route)
+    ) {
+      const identity = {
+        sessionId,
+        attemptId: record.attemptId,
+        ...(record.handoffSourceId ? { handoffSourceId: record.handoffSourceId } : {}),
+        route: record.route,
+      };
+      if (record.phase === "creating" || record.phase === "unknown") {
+        const notices: unknown = (record as { fallbackNotices?: unknown }).fallbackNotices;
+        if (notices === undefined) return { ...identity, phase: record.phase };
+        if (Array.isArray(notices) && notices.every((key) => typeof key === "string")) {
+          return { ...identity, phase: record.phase, fallbackNotices: notices };
+        }
+      }
+      if (
+        (record.phase === "allocated" || record.phase === "cleanup_pending") &&
+        typeof record.messageThreadId === "number" &&
+        Number.isSafeInteger(record.messageThreadId) &&
+        record.messageThreadId > 1 &&
+        typeof record.topicName === "string"
+      ) {
+        return {
+          ...identity,
+          phase: record.phase,
+          messageThreadId: record.messageThreadId,
+          topicName: record.topicName,
+        };
+      }
+    }
+  }
+  throw new Error("Invalid Telegram allocation; reconcile retained attempt before retry");
+}
+
+export function writeTelegramAllocation(
+  dataDir: string,
+  allocation: TelegramTopicAllocation,
+): void {
+  writePrivateJsonFile(telegramAllocationFilePath(dataDir, allocation.sessionId), allocation);
+}
+
+export function deleteTelegramAllocation(dataDir: string, sessionId: string): void {
+  rmSync(telegramAllocationFilePath(dataDir, sessionId), { force: true });
+}
+
 function runtimeLogCursorDir(dataDir: string, sessionId: string): string {
   return join(dataDir, "runtime-log-state", sessionId);
 }
@@ -239,10 +498,47 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
+type PendingSendSubmission =
+  | { phase: "preparing" }
+  | {
+      phase: "submitting";
+      items: Pick<SendBatchRetryEntry, "itemKey" | "fingerprint">[];
+      confirmed?: true;
+    };
+
+export type StoredPendingSendBatch = PersistedPendingBatch & {
+  claim?: { submission?: PendingSendSubmission };
+};
+
+function isPendingSendSubmission(value: unknown): value is PendingSendSubmission {
+  if (!isRecord(value)) return false;
+  const items = value["items"];
+  const confirmed = value["confirmed"];
+  if (value["phase"] === "preparing") return items === undefined && confirmed === undefined;
+  if (confirmed !== undefined && confirmed !== true) return false;
+  if (value["phase"] !== "submitting" || !Array.isArray(items) || items.length === 0) {
+    return false;
+  }
+  const keys = new Set<string>();
+  for (const item of items as unknown[]) {
+    if (
+      !isRecord(item) ||
+      typeof item["itemKey"] !== "string" ||
+      item["itemKey"].length === 0 ||
+      keys.has(item["itemKey"]) ||
+      typeof item["fingerprint"] !== "string" ||
+      !/^[a-f0-9]{64}$/.test(item["fingerprint"])
+    )
+      return false;
+    keys.add(item["itemKey"]);
+  }
+  return true;
+}
+
 // Shallow guard only: the queue metadata (queueKey/projectId/triggerId/sourceId)
 // plus a `batch.kind` check. Deep validation of the batch payload itself is
 // `restoreSendBatch`'s job (send-batches.ts), not this module's.
-function isPersistedPendingBatch(value: unknown): value is PersistedPendingBatch {
+function isPersistedPendingBatch(value: unknown): value is StoredPendingSendBatch {
   if (!isRecord(value)) return false;
   if (
     typeof value["queueKey"] !== "string" ||
@@ -254,6 +550,16 @@ function isPersistedPendingBatch(value: unknown): value is PersistedPendingBatch
   }
   const batch = value["batch"];
   if (!isRecord(batch)) return false;
+  const claim = value["claim"];
+  if (
+    claim !== undefined &&
+    (!isRecord(claim) ||
+      typeof claim["controllerId"] !== "string" ||
+      typeof claim["routeLeaseId"] !== "string" ||
+      typeof claim["claimId"] !== "string" ||
+      typeof claim["claimedAt"] !== "string")
+  )
+    return false;
   const admissionCapRetryAt = value["admissionCapRetryAt"];
   if (
     admissionCapRetryAt !== undefined &&
@@ -382,9 +688,15 @@ function pruneInvalidSessionLogEntries(rootDir: string, visited: Set<string>): v
   }
 }
 
-function tryReadSessionFile(dataDir: string, path: string): SessionRecord | null {
+function tryReadSessionFile(
+  dataDir: string,
+  path: string,
+  rewriteLegacy = true,
+): SessionRecord | null {
   try {
-    const record = readSessionFileCached(path);
+    const record = rewriteLegacy
+      ? readSessionFileCached(dataDir, path)
+      : normalizeSessionRecord(readRawSessionFile(path));
     loggedInvalidSessionFiles.delete(path);
     return record;
   } catch (error) {
@@ -399,7 +711,7 @@ function tryReadSessionFile(dataDir: string, path: string): SessionRecord | null
   }
 }
 
-function readSessionFile(path: string): SessionRecord {
+function readRawSessionFile(path: string): SessionRecord {
   let text: string;
   try {
     text = readFileSync(path, "utf-8");
@@ -421,11 +733,26 @@ function readSessionFile(path: string): SessionRecord {
   if (!isSessionRecord(rawSession)) {
     throw new InvalidSessionMetadataError(`Invalid session metadata shape at ${path}`);
   }
-  const normalizedSession = normalizeSessionRecord(rawSession);
-  if ((!rawSession.pr && normalizedSession.pr) || hasLegacyPrSlotAlias(rawSession)) {
-    writeJsonFile(path, normalizedSession);
-  }
-  return normalizedSession;
+  return rawSession;
+}
+
+function needsLegacyPrRewrite(raw: SessionRecord, normalized: SessionRecord): boolean {
+  return (!raw.pr && Boolean(normalized.pr)) || hasLegacyPrSlotAlias(raw);
+}
+
+function readSessionFile(dataDir: string, path: string): SessionRecord {
+  const raw = readRawSessionFile(path);
+  const normalized = normalizeSessionRecord(raw);
+  if (!needsLegacyPrRewrite(raw, normalized)) return normalized;
+
+  // Derive the lock from the actual live/archive path, not possibly stale JSON.
+  const key = { project: basename(dirname(path)), id: basename(path, ".json") };
+  return withSessionRecordLock(dataDir, key, SESSION_RECORD_WRITE_WAIT_MS, () => {
+    const current = readRawSessionFile(path);
+    const fresh = normalizeSessionRecord(current);
+    if (needsLegacyPrRewrite(current, fresh)) writeJsonFile(path, fresh);
+    return fresh;
+  });
 }
 
 // Uncached, listSessions() and readSession() re-parse session files on every
@@ -481,12 +808,12 @@ function sameFingerprint(a: FileFingerprint, b: FileFingerprint): boolean {
   return a.ino === b.ino && a.mtimeMs === b.mtimeMs && a.size === b.size;
 }
 
-function readSessionFileCached(path: string): SessionRecord {
+function readSessionFileCached(dataDir: string, path: string): SessionRecord {
   // File vanished (or was never there) between readdir and this stat. Fall
   // through to the raw read so the caller sees today's exact error.
   const preStat = statFingerprint(path);
   if (!preStat) {
-    return readSessionFile(path);
+    return readSessionFile(dataDir, path);
   }
 
   const cached = sessionFileCache.get(path);
@@ -494,7 +821,7 @@ function readSessionFileCached(path: string): SessionRecord {
     return cached.record;
   }
 
-  const record = readSessionFile(path);
+  const record = readSessionFile(dataDir, path);
 
   // Cache keyed on the PRE-read fingerprint. writeJsonFile (the only writer
   // of session JSON) always writes to a tmp path and renameSync's it into
@@ -554,7 +881,8 @@ function isTelegramMessageOwner(value: unknown): value is TelegramMessageOwner {
     Number.isInteger(owner.messageId) &&
     typeof owner.sessionId === "string" &&
     owner.sessionId.length > 0 &&
-    (owner.question === undefined || typeof owner.question === "string")
+    (owner.question === undefined || typeof owner.question === "string") &&
+    (owner.generalRoute === undefined || isTelegramRouteSnapshot(owner.generalRoute))
   );
 }
 
@@ -622,7 +950,17 @@ function isTelegramReplyTarget(value: unknown): value is TelegramReplyTarget {
     (target.statusMessageId === undefined ||
       (typeof target.statusMessageId === "number" && Number.isInteger(target.statusMessageId))) &&
     (target.topicName === undefined || typeof target.topicName === "string") &&
+    (target.pendingTopicName === undefined || typeof target.pendingTopicName === "string") &&
     (target.lastPostedQuestion === undefined || typeof target.lastPostedQuestion === "string") &&
+    (target.attemptedNotices === undefined ||
+      (Array.isArray(target.attemptedNotices) &&
+        target.attemptedNotices.every(
+          (attempt: unknown) =>
+            isRecord(attempt) &&
+            (attempt.kind === "menu" || attempt.kind === "consent") &&
+            typeof attempt.id === "string" &&
+            attempt.id.length > 0,
+        ))) &&
     (target.lastInboundAt === undefined || typeof target.lastInboundAt === "string") &&
     (target.lastReplyAt === undefined || typeof target.lastReplyAt === "string") &&
     typeof target.updatedAt === "string"
@@ -819,7 +1157,7 @@ function isWorkItemLifecycleState(value: unknown): value is WorkItemLifecycleSta
 function readPendingSendBatchesFile(
   path: string,
   strict = false,
-): Map<string, PersistedPendingBatch> {
+): Map<string, StoredPendingSendBatch> {
   try {
     const parsed = JSON.parse(readFileSync(path, "utf-8")) as unknown;
     const records = isRecord(parsed) ? parsed["records"] : undefined;
@@ -827,7 +1165,7 @@ function readPendingSendBatchesFile(
       if (strict) throw new Error("Invalid pending send batches");
       return new Map();
     }
-    const result = new Map<string, PersistedPendingBatch>();
+    const result = new Map<string, StoredPendingSendBatch>();
     for (const record of records) {
       if (!isPersistedPendingBatch(record)) {
         if (strict) throw new Error("Invalid pending send batch");
@@ -846,12 +1184,19 @@ function readPendingSendBatchesFile(
       if (record.admissionCapRetryAt !== undefined && record.admissionCapDenials === undefined) {
         record.admissionCapDenials = 1;
       }
+      if (record.claim && !isPendingSendSubmission(record.claim.submission)) {
+        // Keep ownership even when an older or malformed marker says nothing about the write.
+        delete record.claim.submission;
+      }
       result.set(record.queueKey, record);
     }
     return result;
-  } catch {
+  } catch (error) {
+    if (isRecord(error) && error["code"] === "ENOENT") return new Map();
     if (strict)
-      throw new Error("Unreadable pending send state; repair it before reconciling topics");
+      throw new Error("Unreadable pending send state; repair it before reconciling topics", {
+        cause: error,
+      });
     return new Map();
   }
 }
@@ -912,7 +1257,6 @@ function writePrivateJsonFile(path: string, value: unknown): void {
   });
   chmodSync(tmpPath, 0o600);
   renameSync(tmpPath, path);
-  chmodSync(path, 0o600);
 }
 
 // Discriminates the current envelope (`{prNumber, signals}`) from the legacy
@@ -946,6 +1290,9 @@ function parseReviewSnapshot(path: string): ReviewSnapshot {
     prNumber,
     ...(mergeConflictClearId !== undefined ? { mergeConflictClearId } : {}),
     ...(ownerRollbackId !== undefined ? { ownerRollbackId } : {}),
+    ...(typeof envelope?.labelEventsBaselined === "string" && envelope.labelEventsBaselined
+      ? { labelEventsBaselined: envelope.labelEventsBaselined }
+      : {}),
     signals: new Map(
       (signalsRaw ?? []).map((signal) => [signal.key, signal] satisfies [string, ReviewSignal]),
     ),
@@ -981,9 +1328,28 @@ function normalizeQueuedMessagesState(
   queuedMessages: SessionQueuedMessagesState,
 ): SessionQueuedMessagesState {
   const cold = queuedMessages.coldInput;
+  const consentHeld = Array.isArray(queuedMessages.consentHeld)
+    ? queuedMessages.messages.filter((message) => queuedMessages.consentHeld?.includes(message))
+    : [];
+  const todoResumeWakes: NonNullable<SessionQueuedMessagesState["todoResumeWakes"]> = [];
+  if (Array.isArray(queuedMessages.todoResumeWakes)) {
+    for (const entry of queuedMessages.todoResumeWakes as unknown[]) {
+      if (
+        !isRecord(entry) ||
+        typeof entry.message !== "string" ||
+        !queuedMessages.messages.includes(entry.message) ||
+        todoResumeWakes.some((binding) => binding.message === entry.message)
+      )
+        continue;
+      const origin = normalizeTodoResumeWakeOrigin(entry.origin);
+      if (origin) todoResumeWakes.push({ message: entry.message, origin });
+    }
+  }
   return {
     messages: queuedMessages.messages,
     awaitingPrompt: queuedMessages.awaitingPrompt,
+    ...(consentHeld.length ? { consentHeld } : {}),
+    ...(todoResumeWakes.length ? { todoResumeWakes } : {}),
     ...(cold &&
     typeof cold.agentSessionId === "string" &&
     Array.isArray(cold.messages) &&
@@ -1009,6 +1375,95 @@ function normalizeQueuedMessagesState(
         }
       : {}),
   };
+}
+
+function normalizeHeldSendStamps(value: unknown): SessionRecord["heldSendStamps"] {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) return null;
+  const sha256 = /^[0-9a-f]{64}$/;
+  const stamps: NonNullable<SessionRecord["heldSendStamps"]> = [];
+  const keys = new Set<string>();
+  for (const entry of value as unknown[]) {
+    if (
+      !isRecord(entry) ||
+      typeof entry.keyDigest !== "string" ||
+      !sha256.test(entry.keyDigest) ||
+      typeof entry.messageDigest !== "string" ||
+      !sha256.test(entry.messageDigest) ||
+      keys.has(entry.keyDigest)
+    )
+      return null;
+    keys.add(entry.keyDigest);
+    stamps.push({ keyDigest: entry.keyDigest, messageDigest: entry.messageDigest });
+  }
+  return stamps;
+}
+
+function normalizeTodoResumeWakeOrigin(
+  value: unknown,
+): NonNullable<SessionRecord["queuedMessageTyped"]>["todoResumeWake"] {
+  return isRecord(value) &&
+    typeof value.itemId === "string" &&
+    value.itemId.length > 0 &&
+    typeof value.eventId === "string" &&
+    value.eventId.length > 0
+    ? {
+        itemId: value.itemId,
+        eventId: value.eventId,
+        ...(value.kind === "wait" ? { kind: "wait" as const } : {}),
+      }
+    : undefined;
+}
+
+function normalizeTodoHoldWakes(value: unknown): TodoHoldWakeState[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const validTime = (at: unknown): at is string =>
+    typeof at === "string" && Number.isFinite(Date.parse(at));
+  const entries: TodoHoldWakeState[] = [];
+  for (const entry of value as unknown[]) {
+    if (
+      !isRecord(entry) ||
+      typeof entry.itemId !== "string" ||
+      entry.itemId.length === 0 ||
+      entries.some((known) => known.itemId === entry.itemId)
+    ) {
+      continue;
+    }
+    const reminders = entry.reminders;
+    const wake = entry.wake;
+    const validReminders =
+      isRecord(reminders) &&
+      Number.isInteger(reminders.count) &&
+      (reminders.count as number) >= 1 &&
+      (reminders.count as number) <= AUTOMATIC_REMINDER_MAX_ATTEMPTS &&
+      validTime(reminders.at);
+    const validWake =
+      isRecord(wake) &&
+      typeof wake.holdEventId === "string" &&
+      wake.holdEventId.length > 0 &&
+      Number.isInteger(wake.attempts) &&
+      (wake.attempts as number) >= 0 &&
+      (wake.attempts as number) <= AUTOMATIC_REMINDER_MAX_ATTEMPTS &&
+      validTime(wake.at);
+    if (!validReminders && !validWake) continue;
+    entries.push({
+      itemId: entry.itemId,
+      ...(validReminders
+        ? { reminders: { count: reminders.count as number, at: reminders.at as string } }
+        : {}),
+      ...(validWake
+        ? {
+            wake: {
+              holdEventId: wake.holdEventId as string,
+              attempts: wake.attempts as number,
+              at: wake.at as string,
+              ...(wake.delivered === true ? { delivered: true as const } : {}),
+            },
+          }
+        : {}),
+    });
+  }
+  return entries.length > 0 ? entries : undefined;
 }
 
 function normalizeFinalQuestionAnswers(value: unknown): SessionRecord["finalQuestionAnswers"] {
@@ -1065,10 +1520,13 @@ function normalizeQueuedMessageTyped(
   typed: NonNullable<SessionRecord["queuedMessageTyped"]>,
 ): NonNullable<SessionRecord["queuedMessageTyped"]> {
   const ackBaseline = normalizeSubmitAckBaseline(typed.ackBaseline);
+  const todoResumeWake = normalizeTodoResumeWakeOrigin(typed.todoResumeWake);
   return {
     message: typed.message,
     typedAt: typed.typedAt,
     ...(ackBaseline ? { ackBaseline } : {}),
+    ...(todoResumeWake ? { todoResumeWake } : {}),
+    ...(typed.consentHeld === true ? { consentHeld: true as const } : {}),
   };
 }
 
@@ -1183,6 +1641,10 @@ function normalizeStateSubscriptions(
       updatedAt: subscription.updatedAt,
       ...(subscription.lastDeliveredTransitionId
         ? { lastDeliveredTransitionId: subscription.lastDeliveredTransitionId }
+        : {}),
+      ...(typeof subscription.lastDeliveredDeclaration === "string" &&
+      subscription.lastDeliveredDeclaration
+        ? { lastDeliveredDeclaration: subscription.lastDeliveredDeclaration }
         : {}),
       ...(subscription.lastDeliveredAt ? { lastDeliveredAt: subscription.lastDeliveredAt } : {}),
     }))
@@ -1403,6 +1865,7 @@ function validateDurableSpawnFields(session: SessionRecord): void {
       "submission",
       "pane",
       "telegramOrigin",
+      "telegramRoute",
       "closeoutTakenFrom",
     ],
     "intent",
@@ -1642,6 +2105,9 @@ function validateDurableSpawnFields(session: SessionRecord): void {
       "pane identity",
     );
   }
+  if (intent["telegramRoute"] !== undefined) {
+    durableCheck(isTelegramRouteSnapshot(intent["telegramRoute"]), "Telegram route");
+  }
   if (intent["telegramOrigin"] !== undefined) {
     const origin = durableObject(
       intent["telegramOrigin"],
@@ -1707,6 +2173,7 @@ function normalizeClaudeStatusOwner(value: unknown): SessionRecord["claudeStatus
 function normalizeSessionRecord(session: SessionRecord): SessionRecord {
   validateDurableSpawnFields(session);
   const normalizedSession = normalizeSessionPrBinding(session);
+  const heldSendStamps = normalizeHeldSendStamps(normalizedSession.heldSendStamps);
   // The request is an equality fingerprint, never replayed as executable input.
   const birthRequest = normalizedSession.triggerBirthRequest;
   const triggerBirth =
@@ -1735,10 +2202,28 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     normalizedSession.handoffSourceId.length > 0
       ? { handoffSourceId: normalizedSession.handoffSourceId }
       : {};
+  const completion = normalizedSession.telegramHandoffCompletion;
+  const telegramHandoffCompletion =
+    normalizedSession.status === "completed" &&
+    isRecord(completion) &&
+    typeof completion.sessionId === "string" &&
+    completion.sessionId.length > 0 &&
+    completion.sessionId !== normalizedSession.id &&
+    typeof completion.attemptId === "string" &&
+    completion.attemptId.length > 0
+      ? {
+          telegramHandoffCompletion: {
+            sessionId: completion.sessionId,
+            attemptId: completion.attemptId,
+          },
+        }
+      : {};
   const stateSubscriptions = normalizeStateSubscriptions(normalizedSession.stateSubscriptions);
   const declaration = normalizeTaskStatus(normalizedSession.taskStatus);
   const taskStatus =
     declaration?.agentLaunchId === normalizedSession.agentLaunchId ? declaration : undefined;
+  const reminder = normalizedSession.taskReminder;
+  const todoHoldWakes = normalizeTodoHoldWakes(normalizedSession.todoHoldWakes);
   const sidecarProcs = normalizeSidecarProcs(normalizedSession.sidecarProcs);
   const sidecarLaunches: Record<string, string> = {};
   if (isRecord(normalizedSession.sidecarLaunches)) {
@@ -1754,6 +2239,9 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
   const claudeStatusOwner = normalizeClaudeStatusOwner(normalizedSession.claudeStatusOwner);
   const finalQuestionAnswers = normalizeFinalQuestionAnswers(
     normalizedSession.finalQuestionAnswers,
+  );
+  const failedWake = normalizeTodoResumeWakeOrigin(
+    normalizedSession.submitFailedMessage?.todoResumeWake,
   );
   const parsedAuth =
     normalizedSession.auth === undefined
@@ -1803,6 +2291,7 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     ...triggerBirth,
     ...handoffIdempotency,
     ...handoffSourceId,
+    ...telegramHandoffCompletion,
     // Legacy on-disk records only have `deskId` (or neither field); this is
     // where a pre-workspaceId record gets migrated in memory on every read.
     // Delegates to workspaceIdOf so the `deskId ?? id` fallback chain itself
@@ -1836,6 +2325,13 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
       ? { taskStatusRevision: normalizedSession.taskStatusRevision }
       : {}),
     ...(taskStatus ? { taskStatus } : {}),
+    ...(typeof normalizedSession.notifiedDeclaration === "string" &&
+    normalizedSession.notifiedDeclaration
+      ? { notifiedDeclaration: normalizedSession.notifiedDeclaration }
+      : {}),
+    ...(isTaskStatusRevision(normalizedSession.taskStatusWriteSeq)
+      ? { taskStatusWriteSeq: normalizedSession.taskStatusWriteSeq }
+      : {}),
     ...(normalizedSession.cursorRestoreBoundary &&
     typeof normalizedSession.cursorRestoreBoundary.filePath === "string" &&
     Number.isSafeInteger(normalizedSession.cursorRestoreBoundary.offset) &&
@@ -1868,6 +2364,7 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     ...(typeof normalizedSession.taskId === "string" && normalizedSession.taskId !== ""
       ? { taskId: normalizedSession.taskId }
       : {}),
+    ...(normalizedSession.taskDataVersion === 1 ? { taskDataVersion: 1 } : {}),
     ...(normalizedSession.startupAttachmentIds
       ? { startupAttachmentIds: normalizedSession.startupAttachmentIds }
       : {}),
@@ -1909,6 +2406,7 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     ...(normalizedSession.queuedMessages
       ? { queuedMessages: normalizeQueuedMessagesState(normalizedSession.queuedMessages) }
       : {}),
+    ...(heldSendStamps !== undefined ? { heldSendStamps } : {}),
     ...(finalQuestionAnswers !== undefined ? { finalQuestionAnswers } : {}),
     ...(submitUnconfirmedAt ? { submitUnconfirmedAt } : {}),
     ...(typeof normalizedSession.submitRequeuedMessage === "string"
@@ -1921,6 +2419,10 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
           submitFailedMessage: {
             message: normalizedSession.submitFailedMessage.message,
             at: normalizedSession.submitFailedMessage.at,
+            ...(failedWake ? { todoResumeWake: failedWake } : {}),
+            ...(normalizedSession.submitFailedMessage.consentHeld === true
+              ? { consentHeld: true as const }
+              : {}),
           },
         }
       : {}),
@@ -1977,6 +2479,24 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     normalizedSession.snapshotNudge.attempts <= AUTOMATIC_REMINDER_MAX_ATTEMPTS
       ? { snapshotNudge: normalizedSession.snapshotNudge }
       : {}),
+    ...(reminder &&
+    isTaskStatusRevision(reminder.revision) &&
+    Number.isInteger(reminder.attempts) &&
+    reminder.attempts >= 1 &&
+    reminder.attempts <= AUTOMATIC_REMINDER_MAX_ATTEMPTS &&
+    typeof reminder.attemptedAt === "string" &&
+    Number.isFinite(Date.parse(reminder.attemptedAt))
+      ? {
+          taskReminder: {
+            revision: reminder.revision,
+            attempts: reminder.attempts,
+            attemptedAt: reminder.attemptedAt,
+            ...(reminder.clarified === true ? { clarified: true as const } : {}),
+            ...(reminder.escalated === true ? { escalated: true as const } : {}),
+          },
+        }
+      : {}),
+    ...(todoHoldWakes ? { todoHoldWakes } : {}),
     ...(normalizedSession.claudeAccountId
       ? { claudeAccountId: normalizedSession.claudeAccountId }
       : {}),
@@ -2009,7 +2529,7 @@ function normalizeServiceInstanceRecord(service: ServiceInstanceRecord): Service
   };
 }
 
-type SessionWriteObserver = (session: SessionRecord) => void;
+type SessionWriteObserver = (session: SessionRecord, journalEdge?: true) => void;
 const sessionWriteObservers = new Map<string, Set<SessionWriteObserver>>();
 
 export function observeSessionWrites(dataDir: string, observer: SessionWriteObserver): () => void {
@@ -2027,8 +2547,41 @@ export function writeSession(dataDir: string, session: SessionRecord): void {
   const path = sessionFilePath(dataDir, session.project, session.id);
   const observers = sessionWriteObservers.get(resolve(dataDir));
   const normalized = normalizeSessionRecord(session);
-  writeJsonFile(path, normalized);
-  for (const observer of observers ?? []) observer(normalized);
+  const queuedEdge = withSessionRecordLock(
+    dataDir,
+    normalized,
+    SESSION_RECORD_WRITE_WAIT_MS,
+    () => {
+      let previous: SessionRecord | null = null;
+      const live = lstatPresent(path);
+      if (live) {
+        if (!live.isFile() || live.nlink !== 1) {
+          throw new Error(`Invalid live session record: ${normalized.id}`);
+        }
+        try {
+          previous = readRawSessionFile(path);
+        } catch (error) {
+          if (!(error instanceof InvalidSessionMetadataError)) throw error;
+        }
+      } else {
+        const archived = archivedSessionFilePath(dataDir, normalized.project, normalized.id);
+        if (lstatPresent(archived))
+          throw new Error(`Session record has been archived: ${normalized.id}`);
+      }
+      const edge = sessionJournalEdge(previous, normalized);
+      if (edge && normalized.taskId) {
+        const canonical = sessionFilePath(realpathSync(dataDir), normalized.project, normalized.id);
+        writeSessionWithJournalEdge(canonical, { ...normalized, taskId: normalized.taskId }, edge);
+        return true;
+      }
+      writeJsonFile(path, normalized);
+      return false;
+    },
+  );
+  for (const observer of observers ?? []) {
+    if (queuedEdge) observer(normalized, true);
+    else observer(normalized);
+  }
   writeSessionIndexEntry(dataDir, session.id, path);
 }
 
@@ -2113,6 +2666,14 @@ function listSessionDirJsonNames(dir: string): readonly string[] {
 }
 
 export function listSessions(dataDir: string, projects: readonly string[] = []): SessionRecord[] {
+  return collectSessions(dataDir, projects, (path) => tryReadSessionFile(dataDir, path));
+}
+
+function collectSessions(
+  dataDir: string,
+  projects: readonly string[],
+  read: (path: string) => SessionRecord | null,
+): SessionRecord[] {
   const rootDir = join(dataDir, "sessions");
   if (!existsSync(rootDir)) {
     pruneStaleSessionFileCacheEntries(rootDir, new Set());
@@ -2131,7 +2692,7 @@ export function listSessions(dataDir: string, projects: readonly string[] = []):
     for (const fileName of listSessionDirJsonNames(projectDir)) {
       const filePath = join(projectDir, fileName);
       visited.add(filePath);
-      const session = tryReadSessionFile(dataDir, filePath);
+      const session = read(filePath);
       if (session) {
         sessions.push(session);
       }
@@ -2150,20 +2711,29 @@ export function listSessions(dataDir: string, projects: readonly string[] = []):
 
 export function readSession(dataDir: string, sessionId: string): SessionRecord | null {
   const path = findSessionFilePath(dataDir, sessionId);
-  return path ? readSessionFileCached(path) : null;
+  return path ? readSessionFileCached(dataDir, path) : null;
+}
+
+function findArchivedSessionFilePath(dataDir: string, sessionId: string): string | null {
+  const root = join(dataDir, "sessions-archive");
+  if (!existsSync(root)) return null;
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const path = archivedSessionFilePath(dataDir, entry.name, sessionId);
+    if (existsSync(path)) return path;
+  }
+  return null;
+}
+
+export function archivedSessionRecordExists(dataDir: string, sessionId: string): boolean {
+  return findArchivedSessionFilePath(dataDir, sessionId) !== null;
 }
 
 // Archived record lookup for the Telegram topic GC. Throws on an unreadable
 // or invalid file (unknown, never "missing").
 export function readArchivedSession(dataDir: string, sessionId: string): SessionRecord | null {
-  const root = join(dataDir, "sessions-archive");
-  if (!existsSync(root)) return null;
-  for (const entry of readdirSync(root, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue;
-    const path = join(root, entry.name, `${sessionId}.json`);
-    if (existsSync(path)) return readSessionFile(path);
-  }
-  return null;
+  const path = findArchivedSessionFilePath(dataDir, sessionId);
+  return path ? readSessionFile(dataDir, path) : null;
 }
 
 // Scope projects before listing directories and apply the predicate before reading records.
@@ -2187,7 +2757,7 @@ export function listArchivedSessions(
       visited.add(filePath);
       if (!include(projectEntry.name, fileName.slice(0, -".json".length))) continue;
       try {
-        sessions.push(readSessionFileCached(filePath));
+        sessions.push(readSessionFileCached(dataDir, filePath));
       } catch (error) {
         if (!(error instanceof InvalidSessionMetadataError) && !isEnoentCause(error)) throw error;
       }
@@ -2198,7 +2768,7 @@ export function listArchivedSessions(
   return sessions;
 }
 
-// Group-atomic archival for session GC: moves every member's record (and its
+// Group archival for session GC: moves eligible members' records (and their
 // per-session log shard dir, if any) out of dataDir/sessions/ into the
 // sibling dataDir/sessions-archive/ tree, then rewrites the index once. Files
 // move first, the index second — a crash in between leaves stale index
@@ -2215,15 +2785,31 @@ export function archiveSessions(
   dataDir: string,
   members: readonly Pick<SessionRecord, "id" | "project">[],
   resolveSlots?: (record: SessionRecord) => Pick<SessionRecord, "slots"> | null,
+  canArchive?: (record: SessionRecord) => boolean,
 ): { archivedIds: string[]; retainedAnchorIds: string[]; archiveDir: string } {
   const archiveDir = join(dataDir, "sessions-archive");
-  const archivedIds: string[] = [];
   const retainedAnchorIds: string[] = [];
   const memberProjects = new Map(members.map(({ id, project }) => [id, project]));
-  const current = listSessions(dataDir);
+  const observed = new Map<string, FileFingerprint>();
+  const current = collectSessions(dataDir, [], (path) => {
+    const expected = statFingerprint(path);
+    const record = tryReadSessionFile(dataDir, path, false);
+    if (expected && record) observed.set(path, expected);
+    return record;
+  });
   const heldAnchorIds = new Set(
     current.filter((record) => !memberProjects.has(record.id)).map(workspaceIdOf),
   );
+  const dependents = new Map<string, string[]>();
+  for (const record of current) {
+    const anchor = workspaceIdOf(record);
+    if (anchor === record.id || !memberProjects.has(record.id)) continue;
+    const ids = dependents.get(anchor) ?? [];
+    ids.push(record.id);
+    dependents.set(anchor, ids);
+  }
+  const captures = new Map<string, SessionRecord>();
+  const deferred = new Set<string>();
   if (resolveSlots) {
     // Resolve before renaming so siblings can still read legacy anchors.
     for (const record of current) {
@@ -2234,41 +2820,91 @@ export function archiveSessions(
         !record.launchCommand.trim()
       )
         continue;
-      const snapshot = resolveSlots(record);
-      if (!snapshot) continue;
-      const captured = { ...record, terminalSlotsCaptured: true };
-      if (snapshot.slots) captured.slots = snapshot.slots;
-      else delete captured.slots;
-      writeJsonFile(sessionFilePath(dataDir, record.project, record.id), captured);
+      const path = sessionFilePath(dataDir, record.project, record.id);
+      try {
+        const input = withSessionRecordLock(dataDir, record, 0, () => {
+          const expected = lstatPresent(path);
+          const initial = observed.get(path);
+          if (!expected?.isFile() || !initial || !sameFingerprint(initial, expected)) return null;
+          const fresh = normalizeSessionRecord(readRawSessionFile(path));
+          return fresh.status === "stopped" && fresh.launchCommand.trim() ? fresh : null;
+        });
+        if (!input) {
+          deferred.add(record.id);
+          continue;
+        }
+        const snapshot = resolveSlots(input);
+        if (!snapshot) continue;
+        const captured: SessionRecord = { ...input, terminalSlotsCaptured: true };
+        if (snapshot.slots) captured.slots = snapshot.slots;
+        else delete captured.slots;
+        captures.set(record.id, captured);
+      } catch (error) {
+        if (
+          !(error instanceof SessionRecordBusyError) &&
+          !(error instanceof InvalidSessionMetadataError) &&
+          !isEnoentCause(error)
+        ) {
+          throw error;
+        }
+        deferred.add(record.id);
+      }
     }
   }
-  for (const member of members) {
-    if (heldAnchorIds.has(member.id)) {
+  const archivedSet = new Set<string>();
+  // A member that defers on its lock or fingerprint still needs its anchor.
+  const ordered = [...members].sort(
+    (left, right) => Number(dependents.has(left.id)) - Number(dependents.has(right.id)),
+  );
+  for (const member of ordered) {
+    if (
+      heldAnchorIds.has(member.id) ||
+      dependents.get(member.id)?.some((id) => !archivedSet.has(id))
+    ) {
       retainedAnchorIds.push(member.id);
       continue;
     }
+    if (deferred.has(member.id)) continue;
     const sourcePath = sessionFilePath(dataDir, member.project, member.id);
-    if (!existsSync(sourcePath)) {
-      continue;
-    }
     const targetPath = archivedSessionFilePath(dataDir, member.project, member.id);
-    mkdirSync(dirname(targetPath), { recursive: true });
-    renameSync(sourcePath, targetPath);
+    try {
+      withSessionRecordLock(dataDir, member, 0, () => {
+        const source = lstatPresent(sourcePath);
+        if (!source) return;
+        const initial = observed.get(sourcePath);
+        if (initial && !sameFingerprint(initial, source)) return;
+        try {
+          const record = readRawSessionFile(sourcePath);
+          if (!initial || record.id !== member.id || record.project !== member.project) return;
+          if (canArchive && !canArchive(normalizeSessionRecord(record))) return;
+        } catch (error) {
+          if (!(error instanceof InvalidSessionMetadataError)) throw error;
+          // Preserve the old archive behavior for files already invalid at discovery.
+          if (initial || canArchive) return;
+        }
+        const capture = captures.get(member.id);
+        if (capture) writeJsonFile(sourcePath, capture);
+        mkdirSync(dirname(targetPath), { recursive: true });
+        renameSync(sourcePath, targetPath);
 
-    const shardDir = sessionShardDir(dataDir, member.id);
-    if (existsSync(shardDir)) {
-      const targetShardDir = archivedSessionShardDir(dataDir, member.project, member.id);
-      mkdirSync(dirname(targetShardDir), { recursive: true });
-      renameSync(shardDir, targetShardDir);
+        const shardDir = sessionShardDir(dataDir, member.id);
+        if (lstatPresent(shardDir)) {
+          const targetShardDir = archivedSessionShardDir(dataDir, member.project, member.id);
+          mkdirSync(dirname(targetShardDir), { recursive: true });
+          renameSync(shardDir, targetShardDir);
+        }
+        archivedSet.add(member.id);
+      });
+    } catch (error) {
+      if (!(error instanceof SessionRecordBusyError)) throw error;
     }
-    archivedIds.push(member.id);
   }
 
+  const archivedIds = [...memberProjects.keys()].filter((id) => archivedSet.has(id));
   if (archivedIds.length > 0) {
-    const archivedIdSet = new Set(archivedIds);
     const index = readSessionIndex(dataDir);
     const nextIndex = Object.fromEntries(
-      Object.entries(index).filter(([id]) => !archivedIdSet.has(id)),
+      Object.entries(index).filter(([id]) => !archivedSet.has(id)),
     );
     writeSessionIndexFile(dataDir, nextIndex);
   }
@@ -2431,6 +3067,9 @@ export function writeReviewSourceSnapshot(
       : {}),
     ...(snapshot.ownerRollbackId !== undefined
       ? { ownerRollbackId: snapshot.ownerRollbackId }
+      : {}),
+    ...(snapshot.labelEventsBaselined !== undefined
+      ? { labelEventsBaselined: snapshot.labelEventsBaselined }
       : {}),
   });
 }
@@ -2977,9 +3616,11 @@ export function deleteWorkItemLifecycle(
 export function readPendingSendBatches(
   dataDir: string,
   options?: { strict?: true },
-): Map<string, PersistedPendingBatch> {
+): Map<string, StoredPendingSendBatch> {
   const path = pendingSendBatchesFilePath(dataDir);
-  return existsSync(path) ? readPendingSendBatchesFile(path, options?.strict) : new Map();
+  return options?.strict || existsSync(path)
+    ? readPendingSendBatchesFile(path, options?.strict)
+    : new Map();
 }
 
 export function readPendingSpawnWork(dataDir: string): Map<string, PersistedSpawnWork> {
@@ -3120,8 +3761,8 @@ export function pendingTriggerSendWorkIds(dataDir: string, sessionId: string): s
   return workIds;
 }
 
-export function recordPendingSendBatch(dataDir: string, record: PersistedPendingBatch): void {
-  const records = readPendingSendBatches(dataDir);
+export function recordPendingSendBatch(dataDir: string, record: StoredPendingSendBatch): void {
+  const records = readPendingSendBatches(dataDir, { strict: true });
   records.set(record.queueKey, record);
   writePrivateJsonFile(pendingSendBatchesFilePath(dataDir), {
     records: [...records.values()].sort((left, right) =>
@@ -3131,7 +3772,7 @@ export function recordPendingSendBatch(dataDir: string, record: PersistedPending
 }
 
 export function deletePendingSendBatch(dataDir: string, queueKey: string): void {
-  const records = readPendingSendBatches(dataDir);
+  const records = readPendingSendBatches(dataDir, { strict: true });
   if (!records.delete(queueKey)) return;
   writePrivateJsonFile(pendingSendBatchesFilePath(dataDir), {
     records: [...records.values()].sort((left, right) =>
@@ -3143,7 +3784,7 @@ export function deletePendingSendBatch(dataDir: string, queueKey: string): void 
 export function readPendingSendBatch(
   dataDir: string,
   workId: string,
-): PersistedPendingBatch | null {
+): StoredPendingSendBatch | null {
   return (
     [...readPendingSendBatches(dataDir).values()].find((record) => record.workId === workId) ?? null
   );
@@ -3152,9 +3793,9 @@ export function readPendingSendBatch(
 export function updatePendingSendBatchConditional(
   dataDir: string,
   expected: { workId: string; revision: number; claimId?: string },
-  next: PersistedPendingBatch,
+  next: StoredPendingSendBatch,
 ): boolean {
-  const records = readPendingSendBatches(dataDir);
+  const records = readPendingSendBatches(dataDir, { strict: true });
   const current = [...records.values()].find((record) => record.workId === expected.workId);
   if (
     !current ||
@@ -3181,7 +3822,7 @@ export function deletePendingSendBatchConditional(
   dataDir: string,
   expected: { workId: string; revision?: number; claimId?: string },
 ): boolean {
-  const records = readPendingSendBatches(dataDir);
+  const records = readPendingSendBatches(dataDir, { strict: true });
   const current = [...records.values()].find((record) => record.workId === expected.workId);
   if (
     !current ||
@@ -3303,22 +3944,56 @@ export function writeTelegramBindings(
   });
 }
 
+function readTelegramMessageLedger(path: string, requireReadable = false): { messages: unknown[] } {
+  if (!requireReadable && !existsSync(path)) return { messages: [] };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(path, "utf-8"));
+  } catch (error) {
+    if (requireReadable && !isEnoent(error)) throw error;
+    return { messages: [] };
+  }
+  if (isRecord(parsed) && Array.isArray(parsed["messages"]))
+    return { ...parsed, messages: parsed["messages"] };
+  if (requireReadable) throw new Error("Invalid Telegram message ownership ledger");
+  return { messages: [] };
+}
+
 function readTelegramMessages(
   dataDir: string,
   projectId: string,
   sourceId: string,
 ): TelegramMessageOwner[] {
+  return readTelegramMessageLedger(
+    telegramMessageFilePath(dataDir, projectId, sourceId),
+  ).messages.filter(isTelegramMessageOwner);
+}
+
+/** Retains legacy General post routes before an operator clears their allocation journal. */
+export function retainTelegramGeneralQuestionRoutes(
+  dataDir: string,
+  allocation: Extract<TelegramTopicAllocation, { phase: "creating" | "unknown" }>,
+): void {
+  const { route, sessionId, fallbackNotices } = allocation;
+  const keys = new Set(fallbackNotices?.filter((key) => key.startsWith("q:")));
+  if (keys.size === 0) return;
+  const { projectId, sourceId, chatId } = route;
   const path = telegramMessageFilePath(dataDir, projectId, sourceId);
-  if (!existsSync(path)) return [];
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(readFileSync(path, "utf-8"));
-  } catch {
-    return [];
-  }
-  if (!parsed || typeof parsed !== "object") return [];
-  const messages = (parsed as { messages?: unknown }).messages;
-  return Array.isArray(messages) ? messages.filter(isTelegramMessageOwner) : [];
+  const ledger = readTelegramMessageLedger(path, true);
+  const messages = ledger.messages.map((owner) => {
+    if (
+      !isTelegramMessageOwner(owner) ||
+      owner.sessionId !== sessionId ||
+      owner.chatId !== chatId ||
+      owner.generalRoute !== undefined ||
+      owner.question === undefined ||
+      !keys.has(`q:${owner.question}`)
+    )
+      return owner;
+    return { ...owner, generalRoute: route };
+  });
+  if (messages.some((message, index) => message !== ledger.messages[index]))
+    writeJsonFile(path, { ...ledger, messages });
 }
 
 /** Records bot messages a session sent, upserting by chat and message id. Empty ids write nothing. */
@@ -3326,7 +4001,7 @@ export function recordTelegramMessages(
   dataDir: string,
   projectId: string,
   sourceId: string,
-  owner: { sessionId: string; chatId: number; question?: string },
+  owner: Omit<TelegramMessageOwner, "messageId">,
   messageIds: number[],
 ): void {
   if (messageIds.length === 0) return;
@@ -3335,10 +4010,8 @@ export function recordTelegramMessages(
     (message) => message.chatId !== owner.chatId || !recorded.has(message.messageId),
   );
   const added = [...recorded].map((messageId) => ({
-    chatId: owner.chatId,
+    ...owner,
     messageId,
-    sessionId: owner.sessionId,
-    ...(owner.question !== undefined ? { question: owner.question } : {}),
   }));
   writeJsonFile(telegramMessageFilePath(dataDir, projectId, sourceId), {
     messages: [...kept, ...added].slice(-MAX_TELEGRAM_MESSAGES),
@@ -3380,9 +4053,15 @@ export function findTelegramQuestionMessages(
   sourceId: string,
   chatId: number,
   question: string,
+  matchesOwner?: (owner: TelegramMessageOwner) => boolean,
 ): number[] {
   return readTelegramMessages(dataDir, projectId, sourceId)
-    .filter((message) => message.chatId === chatId && message.question === question)
+    .filter(
+      (message) =>
+        message.chatId === chatId &&
+        message.question === question &&
+        (matchesOwner === undefined || matchesOwner(message)),
+    )
     .map((message) => message.messageId);
 }
 
@@ -3581,6 +4260,16 @@ export function readTelegramReplyTarget(
   );
 }
 
+export function hasTelegramReplyTargetFile(dataDir: string, sessionId: string): boolean {
+  return [false, true].some((legacy) =>
+    Boolean(
+      lstatSync(telegramReplyTargetFilePath(dataDir, sessionId, legacy), {
+        throwIfNoEntry: false,
+      }),
+    ),
+  );
+}
+
 function readTelegramReplyTargetFile(path: string, sessionId: string): TelegramReplyTarget | null {
   if (!existsSync(path)) return null;
   try {
@@ -3613,8 +4302,11 @@ export function listTelegramTopicSessionIds(
       }
     }
   }
-  for (const legacy of [false, true]) {
-    const targetDir = telegramReplyTargetDir(dataDir, legacy);
+  for (const [targetDir, legacy] of [
+    [telegramReplyTargetDir(dataDir), false],
+    [telegramReplyTargetDir(dataDir, true), true],
+    [dirname(telegramAllocationFilePath(dataDir, "")), false],
+  ] as const) {
     if (!existsSync(targetDir)) continue;
     for (const entry of readdirSync(targetDir, { withFileTypes: true })) {
       if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
@@ -3697,9 +4389,17 @@ export function readTelegramTopicOwners(dataDir: string): Map<string, Set<string
 }
 
 export function listUnboundManagedTelegramTopics(dataDir: string): ManagedTelegramTopic[] {
+  const topics = listManagedTelegramTopics(dataDir);
+  if (topics.length === 0) return [];
+  const bound = readTelegramTopicOwners(dataDir);
+  return topics.filter(
+    (topic) => !bound.has(telegramBindingKey(topic.chatId, topic.messageThreadId)),
+  );
+}
+
+export function listManagedTelegramTopics(dataDir: string): ManagedTelegramTopic[] {
   const dir = managedTelegramTopicDir(dataDir);
   if (!existsSync(dir)) return [];
-  const bound = readTelegramTopicOwners(dataDir);
   const candidates: ManagedTelegramTopic[] = [];
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
@@ -3725,14 +4425,13 @@ export function listUnboundManagedTelegramTopics(dataDir: string): ManagedTelegr
     const key = telegramBindingKey(raw.chatId, raw.messageThreadId);
     if (entry.name !== `${key}.json`)
       throw new Error("Managed Telegram topic receipt key mismatch");
-    if (!bound.has(key))
-      candidates.push({
-        projectId: raw["projectId"],
-        sourceId: raw["sourceId"],
-        sessionId: raw.sessionId,
-        chatId: raw.chatId,
-        messageThreadId: raw.messageThreadId,
-      });
+    candidates.push({
+      projectId: raw["projectId"],
+      sourceId: raw["sourceId"],
+      sessionId: raw.sessionId,
+      chatId: raw.chatId,
+      messageThreadId: raw.messageThreadId,
+    });
   }
   return candidates;
 }

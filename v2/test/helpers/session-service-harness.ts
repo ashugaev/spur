@@ -134,6 +134,7 @@ const archiveSessionsMock = vi.fn(() => ({
 const readAvailableBacklogItemsMock: Mock = vi.fn();
 const readSessionMock: Mock = vi.fn();
 const writeSessionMock: Mock = vi.fn();
+const sessionRecordExistsMock = vi.fn<typeof metadataModule.sessionRecordExists>();
 const requestGitHubMergeConflictRestoreReplayMock: Mock = vi.fn();
 const clearGitHubPollDisabledSessionMock: Mock = vi.fn();
 const listGitHubPollDisabledSourceIdsMock: Mock = vi.fn();
@@ -558,6 +559,7 @@ const readCodexRolloutStateMock: Mock = vi.fn();
 const codexRateLimitPermissionMock: Mock = vi.fn();
 const scanCodexRolloutForMessageMock: Mock = vi.fn();
 const ghMock: Mock = vi.fn();
+const readTaskLedgerSourcesMock: Mock = vi.fn();
 const TEST_ARTIFACTS_ROOT = mkdtempSync(join(tmpdir(), "spur-session-artifacts-test-"));
 const artifactDirForSession = (sessionId: string) => resolve(TEST_ARTIFACTS_ROOT, sessionId);
 let TEST_DATA_DIR = resolve(`/tmp/spur-session-service-test-${process.pid}`);
@@ -574,6 +576,7 @@ const consentRepositoryMock: Mock = vi.fn();
 const readTelegramBindingsMock: Mock = vi.fn();
 const readTelegramReplyTargetMock: Mock = vi.fn();
 const readArchivedSessionMock: Mock = vi.fn();
+const listArchivedSessionsMock: Mock = vi.fn();
 const listTelegramTopicSessionIdsMock: Mock = vi.fn();
 const readTelegramTopicGcClockMock: Mock = vi.fn();
 const listUnboundManagedTelegramTopicsMock: Mock = vi.fn();
@@ -586,6 +589,7 @@ const sendTelegramReplyMock: Mock = vi.fn();
 const sendTelegramChatActionMock: Mock = vi.fn();
 const editTelegramTopicMock: Mock = vi.fn();
 const closeTelegramTopicMock: Mock = vi.fn();
+const deleteTelegramMessageMock: Mock = vi.fn();
 const deleteTelegramTopicMock: Mock = vi.fn();
 const createTelegramTopicMock: Mock = vi.fn();
 const writeTelegramBindingsMock: Mock = vi.fn();
@@ -886,6 +890,7 @@ vi.mock("../../src/desktop-notify.js", () => ({
 
 vi.mock("../../src/telegram-source-state.js", async (importOriginal) => ({
   ...(await importOriginal<typeof telegramSourceStateModule>()),
+  deleteTelegramMessage: deleteTelegramMessageMock,
   deleteTelegramTopic: deleteTelegramTopicMock,
   createTelegramTopic: createTelegramTopicMock,
   sendTelegramReply: sendTelegramReplyMock,
@@ -949,10 +954,11 @@ vi.mock("../../src/metadata.js", async (importOriginal) => {
     listServiceInstances: listServiceInstancesMock,
     listServiceInstancesForSession: listServiceInstancesForSessionMock,
     listSessions: listSessionsMock,
-    listArchivedSessions: actual.listArchivedSessions,
+    listArchivedSessions: listArchivedSessionsMock,
     readAvailableBacklogItems: readAvailableBacklogItemsMock,
     readServiceInstance: readServiceInstanceMock,
     readSession: readSessionMock,
+    sessionRecordExists: sessionRecordExistsMock,
     readTelegramBindings: readTelegramBindingsMock,
     readTelegramTopicOwners: (dataDir: string) => {
       const bindings = readTelegramBindingsMock(dataDir) as ReturnType<
@@ -961,6 +967,14 @@ vi.mock("../../src/metadata.js", async (importOriginal) => {
       return new Map([...bindings].map(([key, binding]) => [key, new Set([binding.sessionId])]));
     },
     readTelegramReplyTarget: readTelegramReplyTargetMock,
+    hasTelegramReplyTargetFile: actual.hasTelegramReplyTargetFile,
+    readTelegramAllocation: actual.readTelegramAllocation,
+    writeTelegramAllocation: actual.writeTelegramAllocation,
+    readTelegramHandoffAllocation: actual.readTelegramHandoffAllocation,
+    readTelegramHandoffForSuccessor: actual.readTelegramHandoffForSuccessor,
+    writeTelegramHandoffAllocation: actual.writeTelegramHandoffAllocation,
+    reconcileTelegramHandoffAllocation: actual.reconcileTelegramHandoffAllocation,
+    finishTelegramAllocation: actual.finishTelegramAllocation,
     readArchivedSession: readArchivedSessionMock,
     listTelegramTopicSessionIds: listTelegramTopicSessionIdsMock,
     listUnboundManagedTelegramTopics: listUnboundManagedTelegramTopicsMock,
@@ -971,6 +985,7 @@ vi.mock("../../src/metadata.js", async (importOriginal) => {
     readTelegramTopicGcFailures: readTelegramTopicGcFailuresMock,
     writeTelegramTopicGcFailures: writeTelegramTopicGcFailuresMock,
     recordTelegramMessages: recordTelegramMessagesMock,
+    findTelegramQuestionMessages: actual.findTelegramQuestionMessages,
     requestGitHubMergeConflictRestoreReplay: requestGitHubMergeConflictRestoreReplayMock,
     writeTelegramBindings: writeTelegramBindingsMock,
     writeTelegramReplyTarget: writeTelegramReplyTargetMock,
@@ -991,9 +1006,13 @@ vi.mock("../../src/session-tasks.js", async (importOriginal) => {
   const actual = await importOriginal<typeof sessionTasksModule>();
   class PassthroughTaskBinder {
     async ready(): Promise<void> {}
+    async appendSessionEntry(): Promise<void> {}
+    async projectSessionJournalEdge(): Promise<void> {}
+    async closeSessionJournalScan(): Promise<void> {}
+    async drainSessionJournalEdges(): Promise<void> {}
     assertSpawnTask(): void {}
     bindPlaceholder(): string {
-      return "task-1";
+      return "1";
     }
     bindRecords<T>(records: T[]): T[] {
       return records;
@@ -1007,8 +1026,10 @@ vi.mock("../../src/session-tasks.js", async (importOriginal) => {
 
 vi.mock("../../src/todo.js", async (importOriginal) => {
   const actual = await importOriginal<typeof todoModule>();
+  readTaskLedgerSourcesMock.mockImplementation(actual.readTaskLedgerSources);
   return {
     ...actual,
+    readTaskLedgerSources: readTaskLedgerSourcesMock,
     ensureTodoLedger: vi.fn(() => ({
       revision: "fixture-resolved",
       status: "resolved",
@@ -1134,6 +1155,9 @@ vi.mock("../../src/runtime-tmux.js", async (importOriginal) => {
     PasteNotInComposerError: actual.PasteNotInComposerError,
     ClaudeStartupDialogError: actual.ClaudeStartupDialogError,
     TmuxProbeUnknownError: actual.TmuxProbeUnknownError,
+    SensitiveTmuxTransportError: actual.SensitiveTmuxTransportError,
+    isSensitiveSubmitUnknown: actual.isSensitiveSubmitUnknown,
+    isSensitiveSubmitRejected: actual.isSensitiveSubmitRejected,
     isHistoricalPsProbeDiagnostic: actual.isHistoricalPsProbeDiagnostic,
     captureTmuxPane: captureTmuxPaneMock,
     captureTmuxPaneWithCursor: captureTmuxPaneWithCursorMock,
@@ -1400,10 +1424,18 @@ function baseConfig() {
 
 async function loadSessionServiceModule(options?: {
   realPaneGeneration?: boolean;
+  disableTodoNudgeScheduling?: boolean;
 }): Promise<typeof sessionServiceModule> {
   vi.resetModules();
   const module = await import("../../src/session-service.js");
   const BaseSessionService = module.SessionService;
+  if (options?.disableTodoNudgeScheduling) {
+    const lifecycle = BaseSessionService.prototype as unknown as Pick<
+      SessionServiceInternals,
+      "scheduleTodoNudge"
+    >;
+    vi.spyOn(lifecycle, "scheduleTodoNudge").mockImplementation(() => {});
+  }
   class TrackedSessionService extends BaseSessionService {
     constructor(...args: ConstructorParameters<typeof BaseSessionService>) {
       super(...args);
@@ -1462,6 +1494,9 @@ function createSessionStore(...initial: SessionRecord[]) {
   writeSessionMock.mockImplementation((_dataDir: string, session: SessionRecord) => {
     sessions.set(session.id, normalizeSessionPrBinding(clone(session)));
   });
+  sessionRecordExistsMock.mockImplementation(
+    (_dataDir, projectId, sessionId) => sessions.get(sessionId)?.project === projectId,
+  );
   listSessionsMock.mockImplementation(() =>
     [...sessions.values()].map((session) => {
       const record = normalizeSessionPrBinding(clone(session));
@@ -1577,7 +1612,6 @@ type SessionServiceInternals = {
   captureAgentSessionId(session: SessionRecord, timeoutMs: number): Promise<SessionRecord>;
   agentSessionIdPersistBackoffUntil: Map<string, number>;
   lastSuccessfulTodoNudgeAt: Map<string, number>;
-  lastHumanHeldNudgeRevisions: Map<string, string>;
   triggerBatchYieldSince: Map<string, Map<string, number>>;
   triggerBatchHeadYield: Map<string, { head: string; since: number }>;
   pruneSessionScopedState(liveIds: ReadonlySet<string>): void;
@@ -1957,23 +1991,35 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
   writeInterfaceConsentMock.mockReset();
   consentPolicyMock.mockReset();
   consentRepositoryMock.mockReset();
-  readTelegramBindingsMock.mockReset().mockImplementation(() => {
-    const target = readTelegramReplyTargetMock();
-    return target?.messageThreadId !== undefined
-      ? new Map([
-          [
-            `${target.chatId}:${target.messageThreadId}`,
-            {
-              chatId: target.chatId,
-              messageThreadId: target.messageThreadId,
-              sessionId: target.sessionId,
-            },
-          ],
-        ])
-      : new Map();
-  });
+  readTelegramBindingsMock
+    .mockReset()
+    .mockImplementation((dataDir: string, projectId: string, sourceId: string) => {
+      const bindings = actualMetadataModule.readTelegramBindings(dataDir, projectId, sourceId);
+      const target = readTelegramReplyTargetMock();
+      if (
+        target?.projectId === projectId &&
+        target.sourceId === sourceId &&
+        target.messageThreadId !== undefined
+      ) {
+        const key = actualMetadataModule.telegramBindingKey(target.chatId, target.messageThreadId);
+        if (!bindings.has(key)) {
+          bindings.set(key, {
+            chatId: target.chatId,
+            messageThreadId: target.messageThreadId,
+            sessionId: target.sessionId,
+          });
+        }
+      }
+      return bindings;
+    });
   readTelegramReplyTargetMock.mockReset().mockReturnValue(null);
   readArchivedSessionMock.mockReset().mockReturnValue(null);
+  // Real listing unless a test installs an implementation; calls stay countable.
+  listArchivedSessionsMock
+    .mockReset()
+    .mockImplementation((...args: Parameters<typeof metadataModule.listArchivedSessions>) =>
+      actualMetadataModule.listArchivedSessions(...args),
+    );
   listTelegramTopicSessionIdsMock.mockReset().mockReturnValue(new Set());
   readTelegramTopicGcClockMock.mockReset().mockReturnValue(null);
   listUnboundManagedTelegramTopicsMock.mockReset().mockReturnValue([]);
@@ -1990,7 +2036,11 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
   pendingTriggerSendWorkIdsMock.mockReset().mockReturnValue([]);
   editTelegramTopicMock.mockReset().mockResolvedValue(true);
   closeTelegramTopicMock.mockReset().mockResolvedValue(undefined);
-  writeTelegramBindingsMock.mockReset();
+  writeTelegramBindingsMock
+    .mockReset()
+    .mockImplementation((...args: Parameters<typeof metadataModule.writeTelegramBindings>) =>
+      actualMetadataModule.writeTelegramBindings(...args),
+    );
   writeTelegramReplyTargetMock
     .mockReset()
     .mockImplementation((_dir: string, target: Record<string, unknown>) => {
@@ -2058,6 +2108,7 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
     .mockImplementation(async (input: { beforeLaunch?: () => void }) => {
       input?.beforeLaunch?.();
     });
+  deleteTelegramMessageMock.mockReset().mockResolvedValue(undefined);
   deleteTelegramTopicMock.mockReset().mockResolvedValue("deleted");
   createTelegramTopicMock.mockReset().mockResolvedValue(55);
   timerPromisesImmediateMock.mockReset().mockResolvedValue(undefined);
@@ -2614,6 +2665,7 @@ export {
   codexRateLimitPermissionMock,
   scanCodexRolloutForMessageMock,
   ghMock,
+  readTaskLedgerSourcesMock,
   TEST_ARTIFACTS_ROOT,
   artifactDirForSession,
   TEST_DATA_DIR,
@@ -2628,6 +2680,7 @@ export {
   readTelegramBindingsMock,
   readTelegramReplyTargetMock,
   readArchivedSessionMock,
+  listArchivedSessionsMock,
   listTelegramTopicSessionIdsMock,
   readTelegramTopicGcClockMock,
   listUnboundManagedTelegramTopicsMock,
@@ -2640,6 +2693,7 @@ export {
   sendTelegramChatActionMock,
   editTelegramTopicMock,
   closeTelegramTopicMock,
+  deleteTelegramMessageMock,
   deleteTelegramTopicMock,
   createTelegramTopicMock,
   timerPromisesImmediateMock,

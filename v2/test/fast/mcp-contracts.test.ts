@@ -133,26 +133,27 @@ vi.mock("../../src/session-service.js", async (importOriginal) => {
 
 // Review metadata before re-pinning declarations/DTOs; implementation-only edits keep pins.
 const reviewedFingerprints = {
-  "server.ts": "a6698545c2a1a8e5958ca6d7705926b3ede94ee82100495e046f9fdcdb3f496d",
-  "types.ts": "90cb878dbf0b7a6525467acaebef855f05817e4341a764d89d8e2d9e422f396d",
-  "cron-job-editor.ts": "a525c245dd810ea88ae1b9668acfb2f526487a95287c66ee0e3a636544fe7fc4",
-  "session-service.ts": "7c8dd61e60f473307d2a735fbe5a4353e5386eff24e245f9ff8a9cd7b3a5392c",
-  "session-summary.ts": "055dedd2a062e918cae5bc056d97e0ace24f955df3feb5836c1110d687e79f50",
-  "session-transitions.ts": "59beb41e10ec38b20a511b98b28868ddb4bc0a5a22f0a3a71e3de6fac0b30e4b",
-  "session-slots.ts": "cc072338c53f91ae712cc10ff07807c3e7b6d1262dfa497efcfddeb9cd1d9be6",
-  "task-status.ts": "c9219189f7dffd983be2da7e146c79943265db4581101f039ab033eab7083b2a",
-  "session-lifecycle.ts": "c19d3e906c544a7ba3289453867f352d18f872f0a6bba4592ffad1388892f946",
-  "session-memory.ts": "bb7d45030663129194d411b9d743b7be60495eb020e771b0162f832d3f619811",
-  "shared-memory.ts": "2663db7ab6a225ce7dc45ed77f7dfe471af4673b974f17edb35699491b9e89ad",
+  "server.ts": "065c0cede28a49af86ddb507e458cbee315e1c42ad3a13b6f7f8475899d3c2ad",
+  "types.ts": "cfab90a0ade575b618f3a7137e1d1549f59b7a5a3a65485c36b27af087ed2d6c",
+  "cron-job-editor.ts": "e1127c560b3ffd161a08994c64aa583720ad86afef4770ddf9b03c1d50b8c958",
+  "session-service.ts": "8bb55723c03879cbd50e9dcef1ca24a30bbbab67e96625580fccdb34cdec8a93",
+  "session-summary.ts": "229070dc837816c48bac970f36eb079ef673927be329743eac55eaeca5676cb0",
+  "session-transitions.ts": "dd94c602aa0c5d851e11df1d7d6aa78fc429397db669b7a16a6d2b778f428bf5",
+  "session-slots.ts": "eb9d5d95741d092c30225331529e25520d37583f7a58ea79d063ed6c92f74514",
+  "task-status.ts": "1931fdec95cbb27c1117813721927163f803b77983a4e33d1166bdd7e53a0a86",
+  "session-lifecycle.ts": "5d09b593822a4dd3a035655cdb74cdf63a830f330fb6b08370d8ca9c54ba3a81",
+  "session-memory.ts": "e4cb1af1f8cefca7cc59f5a6c1911351ec9891591628d996a759598d13ceddde",
+  "shared-memory.ts": "37ca5c56624ea3bd8e2039913fa0d7a46f0367ed92fb3b44f2713c46baae194d",
   "wake-schedule.ts": "003b784810cde4eb8867082a93515a70a205c368832777c66c32fea27d302581",
-  "agents/models.ts": "ad283a04f3a6b5d399b590f5ae0e1e464f3cbee066c62f87e88c3263fe00dd0f",
-  "todo.ts": "3936f72c82ad2762d01f40d59e4ae3d0d98f87de2854abac80541d8fa3c8a2cf",
-  "auto-ping.ts": "3d1b20f3c19f190147efa0732f7f51376e69bc1299c22c1902a70363f8aedb55",
+  "agents/models.ts": "63e7b6e6a533e14efa84f6abe344a63f68483ae59114512c08604bdd3069d2c9",
+  "todo.ts": "af80697802882f01a30a0296b46edfa18c5c3da4573783c6e9678e2b0502ecdd",
+  "auto-ping.ts": "acf3bdc52cf60ee63baa878f85ec0c74d0a9620e40de0442d889329e6481014c",
   "review-interface.ts": "bd1fbc16cd1c59898374a7f95c3d9f9d9816c5df06739f9795bbfc9922d33127",
   "review-interface-consent.ts": "46de249d06d62280a9d596776097b5cc34c002d248a957dfe3544cbb8bbe81ae",
 };
 // Keep the same ordered review batch for baseline and source overrides.
 const fingerprints = contractFingerprints(sourceRoot, Object.keys(reviewedFingerprints));
+
 // Holds PageSourceSync.attempt on the bound source's lstat, after it publishes "syncing".
 const sourceGate = vi.hoisted(() => ({
   path: undefined as string | undefined,
@@ -185,16 +186,21 @@ describe("daemon MCP operation contracts", () => {
       (entry) =>
         `${entry.method} ${entry.path.replace(/\{([^}]+)\}/g, (_match, name: string) => (entry.catchAllPathParams?.includes(name) ? "{*}" : "{}"))}`,
     ).sort();
-    expect(routes).toHaveLength(137);
+    expect(routes).toHaveLength(152);
     expect(contracts).toEqual(routes);
-    expect(new Set(DAEMON_OPERATIONS.map((entry) => entry.operationId)).size).toBe(137);
+    expect(new Set(DAEMON_OPERATIONS.map((entry) => entry.operationId)).size).toBe(152);
     expect(getDaemonOperation("issue_auth_lease")).toBeUndefined();
     expect(getDaemonOperation("release_auth_lease")).toBeUndefined();
     expect(
       DAEMON_OPERATIONS.filter((entry) => entry.agentHidden)
         .map((entry) => entry.operationId)
         .sort(),
-    ).toEqual(["issue_auth_lease", "release_auth_lease", "rename_session_branch"]);
+    ).toEqual([
+      "issue_auth_lease",
+      "release_auth_lease",
+      "rename_session_branch",
+      "send_held_message",
+    ]);
     expect(getDaemonOperation("get_latest_snapshots_by_link")?.query).toContainEqual(
       expect.objectContaining({ name: "link", type: "string[]", required: true }),
     );
@@ -381,7 +387,13 @@ describe("daemon MCP operation contracts", () => {
         `"${state}"`,
       );
       for (const revision of [0, Number.MAX_SAFE_INTEGER]) {
-        const body = { state, revision, agentLaunchId: "current-launch-id" };
+        const questions = [{ question: "Approval needed. Deploy now?", options: [], images: [] }];
+        const body = {
+          state,
+          revision,
+          agentLaunchId: "current-launch-id",
+          ...(state === "needs_input" ? { questions } : {}),
+        };
         expect(parseTaskStatusRequest(body)).toEqual(body);
       }
     }
@@ -693,7 +705,7 @@ describe("daemon MCP operation contracts", () => {
         nextOffset?: number;
       } = describeDaemonOperations({ offset, limit: 7 });
       ids.push(...page.operations.map((entry) => entry.operationId));
-      expect(page.total).toBe(134);
+      expect(page.total).toBe(148);
       expect(
         page.operations.every(
           (entry) => Object.keys(entry).sort().join(",") === "method,operationId,path,summary",
@@ -919,6 +931,24 @@ describe("catalog examples at the real daemon router", () => {
       expect(response.status).toBe(403);
       expect(await response.json()).toMatchObject({
         error: "Agent session cannot clear a rate limit",
+      });
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("settle_source_allocation is a human-only operation denied through the MCP catalog", async () => {
+    expect(getDaemonOperation("settle_source_allocation")).toMatchObject({
+      method: "POST",
+      path: "/sessions/{sessionId}/source-settle",
+    });
+    expect(getDaemonOperation("settle_source_allocation")?.agentHidden).not.toBe(true);
+    const { server, request } = await fixture();
+    try {
+      const response = await request("settle_source_allocation", {}, { sessionId: "any" });
+      expect(response.status).toBe(403);
+      expect(await response.json()).toMatchObject({
+        error: "Agent session cannot settle a Telegram allocation",
       });
     } finally {
       await server.stop();
