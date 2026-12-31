@@ -1,19 +1,38 @@
-import { existsSync, mkdirSync, readFileSync, renameSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { eventLogPath } from "../../src/event-log.js";
-import { listSessions, readSession, sessionFilePath, writeSession } from "../../src/metadata.js";
 import {
+  archiveSessions,
+  listSessions,
+  readArchivedSession,
+  readSession,
+  sessionFilePath,
+  writeSession,
+} from "../../src/metadata.js";
+import {
+  readTaskHolds,
   SessionTaskBinder,
   TASK_BACKFILL_BATCH_DESKS,
   type BinderLogEvent,
 } from "../../src/session-tasks.js";
+import { acknowledgeSessionJournalEdge } from "../../src/session-journal-edges.js";
+import { TaskAgentService } from "../../src/task-agents.js";
 import * as taskStore from "../../src/task-store.js";
-import { runTaskTransaction, TaskError } from "../../src/tasks.js";
-import type { SessionRecord } from "../../src/types.js";
+import { runTaskTransaction, TaskError, TaskService } from "../../src/tasks.js";
+import type { SessionRecord, SpawnSessionRequest, SpawnSessionResponse } from "../../src/types.js";
 import type * as MetadataModule from "../../src/metadata.js";
+import type * as JournalEdgesModule from "../../src/session-journal-edges.js";
 import { createTempDir } from "../helpers/common.js";
+
+vi.mock("../../src/session-journal-edges.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof JournalEdgesModule>();
+  return {
+    ...actual,
+    acknowledgeSessionJournalEdge: vi.fn(actual.acknowledgeSessionJournalEdge),
+  };
+});
 
 // ESM spies cannot replace these exports; the mock passes through unless a test overrides it.
 vi.mock("../../src/metadata.js", async (importOriginal) => {
@@ -21,6 +40,7 @@ vi.mock("../../src/metadata.js", async (importOriginal) => {
   return {
     ...actual,
     readSession: vi.fn(actual.readSession),
+    readArchivedSession: vi.fn(actual.readArchivedSession),
     writeSession: vi.fn(actual.writeSession),
   };
 });
@@ -52,6 +72,7 @@ async function setup() {
   const log = vi.fn<BinderLogEvent>();
   const dirs = { current: dataDir };
   const binder = new SessionTaskBinder(() => dirs.current, log);
+  onTestFinished(() => binder.closeSessionJournalScan());
   await binder.ready();
   const write = (...records: SessionRecord[]) => {
     for (const record of records) writeSession(dataDir, record);
@@ -92,6 +113,34 @@ async function setup() {
   };
   return { dataDir, dirs, log, binder, write, tasks, bindings, createdEvents, holdLock };
 }
+
+it("bounds journal discovery per tick and eventually passes an orphan run", async () => {
+  const { dataDir, write, binder } = await setup();
+  const anchor = rec("demo-journal");
+  const taskId = binder.bindPlaceholder(anchor, {});
+  const countDepartures = () =>
+    runTaskTransaction(
+      taskStore,
+      dataDir,
+      (tx) =>
+        tx
+          .listJournal("demo", taskId, { after: 0, limit: 200 })
+          .filter((event) => event.kind === "session_left").length,
+    );
+  const dir = join(dataDir, "sessions", "demo");
+  mkdirSync(dir, { recursive: true });
+  for (let i = 0; i < 520; i++) writeFileSync(join(dir, `.fixture-${i}.stage`), "");
+  for (let i = 0; i < 18; i++) {
+    const running = rec(`demo-journal-${i}`, { taskId, status: "running" });
+    write(running, { ...running, status: "completed" });
+  }
+  await binder.drainSessionJournalEdges(() => true);
+  expect(countDepartures()).toBeLessThanOrEqual(16);
+  for (let i = 0; i < 8 && countDepartures() < 18; i++) {
+    await binder.drainSessionJournalEdges(() => true);
+  }
+  expect(countDepartures()).toBe(18);
+});
 
 it("B1 bindPlaceholder on a new desk creates one task with derived title, description and initial status", async () => {
   const { dataDir, binder, tasks, createdEvents } = await setup();
@@ -476,6 +525,50 @@ it("exposes the startup batch size", () => {
   expect(TASK_BACKFILL_BATCH_DESKS).toBe(50);
 });
 
+it("lists legacy and new desks for the same task and journals only new spawns", async () => {
+  const { binder, dataDir, write, holdLock, log } = await setup();
+  const legacy = rec("demo-aaaa");
+  write(legacy);
+  const [first] = binder.bindRecords([legacy]);
+  const taskId = first?.taskId;
+  if (!taskId) throw new Error("missing backfilled task");
+  const joined = rec("demo-cccc");
+  expect(binder.bindPlaceholder(joined, { taskId })).toBe(taskId);
+  expect(binder.taskDesks("demo", taskId)).toEqual(["demo-aaaa", "demo-cccc"]);
+  const rows = () =>
+    runTaskTransaction(taskStore, dataDir, (tx) =>
+      tx.listJournal("demo", taskId, { after: 0, limit: 20 }),
+    );
+  expect(rows()).toMatchObject([
+    {
+      seq: 1,
+      kind: "session_joined",
+      sessionId: joined.id,
+      details: { workspaceId: joined.id, reason: "spawn" },
+    },
+  ]);
+  const release = holdLock();
+  try {
+    await binder.appendSessionEntry(
+      { ...joined, taskId },
+      {
+        kind: "session_left",
+        sessionId: joined.id,
+        details: { status: "completed" },
+      },
+    );
+  } finally {
+    release();
+  }
+  expect(log).toHaveBeenCalledExactlyOnceWith(
+    "task.journal.append_failed",
+    expect.objectContaining({
+      details: expect.objectContaining({ kind: "session_left", taskId }),
+    }),
+  );
+  expect(rows()).toHaveLength(1);
+});
+
 it("B8d seed derivation and post-commit write errors propagate; the committed row is reused", async () => {
   const { dataDir, binder, write, tasks } = await setup();
   write(rec("demo-aaaa"), rec("demo-bbbb", { workspaceId: "demo-aaaa" }));
@@ -504,4 +597,268 @@ it("B8d seed derivation and post-commit write errors propagate; the committed ro
   const bound = restarted.bindRecords(listSessions(dataDir));
   expect(bound.map((record) => record.taskId)).toEqual(["1", "1"]);
   expect(tasks()).toHaveLength(1);
+});
+
+async function homeSetup() {
+  const ctx = await setup();
+  const taskId = ctx.binder.bindPlaceholder(rec("demo-task"), {});
+  const worktrees = await createTempDir("spur-session-tasks-wt-");
+  const checkout = (name: string): string => {
+    const path = join(worktrees, name);
+    mkdirSync(path);
+    return path;
+  };
+  const claim = (id: string, observed: string | null, home = id) =>
+    ctx.binder.bindPlaceholder(rec(id), { taskId, worktree: { observed, home } });
+  const worktreeRows = () => ctx.bindings().filter((row) => row.includes("/worktree:"));
+  return { ...ctx, taskId, checkout, claim, worktreeRows };
+}
+
+it("claims a task home with compare-and-set and rebinds it", async () => {
+  const { binder, taskId, claim, worktreeRows } = await homeSetup();
+  const index = await binder.homeIndex();
+  expect(index.isEmpty).toBe(true);
+
+  claim("demo-home1", null);
+  expect(worktreeRows()).toEqual([`demo/worktree:demo-home1=${taskId}`]);
+  expect(index.homeIdOf("demo", taskId)).toBe("demo-home1");
+
+  expect(() => claim("demo-late", null)).toThrow(
+    expect.objectContaining({
+      statusCode: 409,
+      payload: expect.objectContaining({ code: "task_worktree_conflict" }),
+    }),
+  );
+  expect(worktreeRows()).toEqual([`demo/worktree:demo-home1=${taskId}`]);
+
+  claim("demo-home2", "demo-home1");
+  expect(worktreeRows()).toEqual([`demo/worktree:demo-home2=${taskId}`]);
+  expect(index.homeIdOf("demo", taskId)).toBe("demo-home2");
+  expect(index.homeOf("demo-home1")).toBeUndefined();
+
+  claim("demo-join", "demo-home2", "demo-home2");
+  expect(worktreeRows()).toEqual([`demo/worktree:demo-home2=${taskId}`]);
+});
+
+it("task desks list excludes worktree bindings", async () => {
+  const { binder, taskId, claim } = await homeSetup();
+  claim("demo-home1", null);
+  expect(binder.taskDesks("demo", taskId)).toEqual(["demo-home1", "demo-task"]);
+  expect(binder.taskDesks("demo", taskId)).not.toContain("worktree:demo-home1");
+});
+
+it("homeIndex retries after a load failure and logs once per streak", async () => {
+  const { dataDir, binder, log } = await homeSetup();
+  const store = join(dataDir, "tasks.sqlite");
+  renameSync(store, `${store}.keep`);
+  writeFileSync(store, "not a database".repeat(400));
+  await expect(binder.homeIndex()).rejects.toThrow();
+  await expect(binder.homeIndex()).rejects.toThrow();
+  expect(await binder.holdsWorktree("/unknown")).toBe(true);
+  const failures = log.mock.calls.filter(([event]) => event === "session.task.hold_check_failed");
+  expect(failures).toHaveLength(1);
+
+  renameSync(`${store}.keep`, store);
+  expect((await binder.homeIndex()).isEmpty).toBe(true);
+});
+
+it("caches a missing home as gone after one archive scan and tolerates a bad archive", async () => {
+  const { dataDir, binder, taskId, claim, write, checkout } = await homeSetup();
+  const home = rec("demo-home1", { worktree: true, worktreePath: checkout("home1") });
+  write(home);
+  claim("demo-home1", null);
+  const index = await binder.homeIndex();
+  expect(index.pathOf("demo-home1")).toBe(home.worktreePath);
+
+  archiveSessions(dataDir, [home]);
+  vi.mocked(readArchivedSession).mockClear();
+  expect(index.pathOf("demo-home1")).toBe(home.worktreePath);
+  expect(readArchivedSession).not.toHaveBeenCalled();
+
+  const missing = rec("demo-home2", { worktree: true, worktreePath: join(dataDir, "absent") });
+  write(missing);
+  claim("demo-home2", "demo-home1");
+  archiveSessions(dataDir, [missing]);
+  vi.mocked(readArchivedSession).mockClear();
+  for (let i = 0; i < 3; i++) expect(index.pathOf("demo-home2")).toBeNull();
+  expect(readArchivedSession).toHaveBeenCalledTimes(1);
+  expect(index.homeAtPath(join(dataDir, "absent"))).toBeUndefined();
+
+  vi.mocked(readArchivedSession).mockImplementationOnce(() => {
+    throw new Error("invalid archive file");
+  });
+  claim("demo-home3", "demo-home2");
+  expect(index.pathOf("demo-home3")).toBeNull();
+  expect(index.pathOf("demo-home3")).toBeNull();
+  expect(taskId).toBeTruthy();
+});
+
+it("holds a home checkout until the task is final and keeps it when status is unreadable", async () => {
+  const { dataDir, binder, taskId, claim, write, checkout, log } = await homeSetup();
+  const path = checkout("home1");
+  write(rec("demo-home1", { worktree: true, worktreePath: path }));
+  claim("demo-home1", null);
+  expect(await binder.holdsWorktree(path)).toBe(true);
+  expect(await binder.holdsWorktree(checkout("other"))).toBe(false);
+  expect((await readTaskHolds(dataDir)).holdOf(path)).toEqual({ project: "demo", taskId });
+
+  const spy = vi.spyOn(taskStore.TaskStore, "readWorktreeHomeRows");
+  spy.mockImplementationOnce(() => {
+    throw new Error("status unreadable");
+  });
+  expect(await binder.holdsWorktree(path)).toBe(true);
+  expect(log).toHaveBeenCalledWith(
+    "session.task.hold_check_failed",
+    expect.objectContaining({ details: expect.objectContaining({ path }) }),
+  );
+  spy.mockRestore();
+
+  runTaskTransaction(taskStore, dataDir, (tx) =>
+    tx.db.prepare("UPDATE tasks SET status = 'done' WHERE id = ?").run(taskId),
+  );
+  expect(await binder.holdsWorktree(path)).toBe(false);
+  expect((await readTaskHolds(dataDir)).holdOf(path)).toBeUndefined();
+});
+
+it("readTaskHolds throws on a corrupt store and returns no holds without one", async () => {
+  const dataDir = await createTempDir("spur-session-tasks-");
+  expect((await readTaskHolds(dataDir)).holdOf("/x")).toBeUndefined();
+  expect(existsSync(join(dataDir, "tasks.sqlite"))).toBe(false);
+  writeFileSync(join(dataDir, "tasks.sqlite"), "not a database".repeat(400));
+  await expect(readTaskHolds(dataDir)).rejects.toThrow();
+});
+
+async function runSetup() {
+  const base = await setup();
+  const { dataDir, binder } = base;
+  const deps = {
+    hasProject: (project: string) => project === "demo",
+    getDataDir: () => dataDir,
+    spawn: async (request: SpawnSessionRequest): Promise<SpawnSessionResponse> => {
+      const record = rec(`demo-run-${request.idempotencyKey?.slice(-4)}`, {
+        status: "running",
+        ...(request.taskId !== undefined ? { taskId: request.taskId } : {}),
+        triggerBirthKey: `api:${request.idempotencyKey}`,
+        triggerBirthRequest: { project: "demo", prompt: "fingerprint" },
+      });
+      writeSession(dataDir, record);
+      return { id: record.id } as unknown as SpawnSessionResponse;
+    },
+    findSpawn: () => undefined,
+    getSession: () => Promise.reject(new Error("unused")),
+  };
+  const service = new TaskService(deps);
+  const agents = new TaskAgentService(deps);
+  await agents.put("demo", "dev", {
+    expectedRevision: 0,
+    name: "Dev",
+    runtime: "claude",
+    prompt: "Work on {{taskId}}",
+    onDone: [{ from: "in_progress", to: "review" }],
+  });
+  const { task } = await service.create({ project: "demo", title: "Run" });
+  await service.changeStatus("demo", task.id, { expectedRevision: 1, status: "in_progress" });
+  const { session } = await agents.run("demo", task.id, { agent: "dev" });
+  const finish = (status: "completed" | "killed") => {
+    const current = readSession(dataDir, session.id);
+    if (!current) throw new Error("missing run session");
+    writeSession(dataDir, { ...current, status });
+  };
+  const project = () =>
+    binder.projectSessionJournalEdge({ project: "demo", id: session.id }, dataDir, () => true);
+  const status = async () => (await service.get("demo", task.id)).task.status;
+  const onDoneEntries = async () =>
+    (await service.listJournal("demo", task.id, new URLSearchParams())).entries.filter(
+      (entry) => entry.kind === "status_changed" && "cause" in entry.details,
+    );
+  return { ...base, service, task, session, finish, project, status, onDoneEntries };
+}
+
+it("ON DONE: a completion edge moves the task once and journals the run session", async () => {
+  const { finish, project, status, onDoneEntries, session } = await runSetup();
+  finish("completed");
+  await project();
+  expect(await status()).toBe("review");
+  expect(await onDoneEntries()).toEqual([
+    expect.objectContaining({
+      kind: "status_changed",
+      sessionId: session.id,
+      details: expect.objectContaining({ from: "in_progress", to: "review", cause: "on_done" }),
+    }),
+  ]);
+  await project();
+  expect(await onDoneEntries()).toHaveLength(1);
+});
+
+it("ON DONE: an edge replayed after a lost acknowledgement moves nothing", async () => {
+  const { finish, project, status, service, task, onDoneEntries } = await runSetup();
+  finish("completed");
+  vi.mocked(acknowledgeSessionJournalEdge).mockImplementationOnce(() => {
+    throw new Error("projector died before acknowledging");
+  });
+  await project();
+  expect(await status()).toBe("review");
+  await service.changeStatus("demo", task.id, { expectedRevision: 3, status: "in_progress" });
+  await project();
+  expect(await status()).toBe("in_progress");
+  expect(await onDoneEntries()).toHaveLength(1);
+});
+
+it("ON DONE: a reopened run session completing again never moves the task twice", async () => {
+  const { finish, project, status, service, task, session, dataDir, onDoneEntries } =
+    await runSetup();
+  finish("completed");
+  await project();
+  expect(await status()).toBe("review");
+  await service.changeStatus("demo", task.id, { expectedRevision: 3, status: "in_progress" });
+  const completed = readSession(dataDir, session.id);
+  if (!completed) throw new Error("missing run session");
+  writeSession(dataDir, { ...completed, status: "running" });
+  await project();
+  finish("completed");
+  await project();
+  expect(await status()).toBe("in_progress");
+  expect(await onDoneEntries()).toHaveLength(1);
+});
+
+it("ON DONE: a killed run session moves nothing", async () => {
+  const { finish, project, status, onDoneEntries } = await runSetup();
+  finish("killed");
+  await project();
+  expect(await status()).toBe("in_progress");
+  expect(await onDoneEntries()).toEqual([]);
+});
+
+it("ON DONE: a status moved mid-run stays put and logs task.run.on_done_skipped", async () => {
+  const { finish, project, status, service, task, session, dataDir } = await runSetup();
+  await service.changeStatus("demo", task.id, { expectedRevision: 2, status: "todo" });
+  finish("completed");
+  await project();
+  expect(await status()).toBe("todo");
+  const skipped = readFileSync(eventLogPath(dataDir), "utf8")
+    .split("\n")
+    .filter((line) => line.includes('"event":"task.run.on_done_skipped"'))
+    .map((line) => (JSON.parse(line) as { details: unknown }).details);
+  expect(skipped).toEqual([
+    expect.objectContaining({
+      taskId: task.id,
+      agentId: "dev",
+      sessionId: session.id,
+      reason: "status_changed",
+    }),
+  ]);
+});
+
+it("ON DONE: a busy store leaves the edge pending and the next drain applies it once", async () => {
+  const { finish, project, status, onDoneEntries, holdLock, binder } = await runSetup();
+  finish("completed");
+  const release = holdLock();
+  await project();
+  release();
+  expect(await status()).toBe("in_progress");
+  await binder.drainSessionJournalEdges(() => true);
+  expect(await status()).toBe("review");
+  await binder.closeSessionJournalScan();
+  await binder.drainSessionJournalEdges(() => true);
+  expect(await onDoneEntries()).toHaveLength(1);
 });

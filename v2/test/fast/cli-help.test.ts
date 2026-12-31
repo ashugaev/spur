@@ -274,8 +274,10 @@ describe("spur help", () => {
       throw new Error("Expected source reply command to be registered");
     }
 
-    expect(source.helpInformation()).toContain("Work with source-bound session messages.");
+    expect(source.helpInformation()).toContain("send through configured Telegram");
     const help = reply.helpInformation();
+    expect(help).toContain("session-owned Telegram topic");
+    expect(help).toContain("using its binding or instance default");
     expect(help).toContain("reply [options] <message...>");
     expect(help).toContain("--session <id>");
     expect(help).toContain("defaults to SPUR_SESSION");
@@ -295,6 +297,21 @@ describe("spur help", () => {
     const help = pollEnable.helpInformation();
     expect(help).toContain("--session <id>");
     expect(help).toContain("defaults to SPUR_SESSION");
+  });
+
+  it("documents source settle", () => {
+    const program = buildProgram();
+    const source = program.commands.find((command) => command.name() === "source");
+    const settle = source?.commands.find((command) => command.name() === "settle");
+
+    if (!settle) {
+      throw new Error("Expected source settle command to be registered");
+    }
+
+    const help = settle.helpInformation();
+    expect(help).toContain("--session <id>");
+    expect(help).not.toContain("SPUR_SESSION");
+    expect(help).toContain("Human only");
   });
 
   it("documents exact session-memory commands without aliases", () => {

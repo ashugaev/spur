@@ -609,8 +609,13 @@ function QuestionSteps({
       setAnsweredElsewhere(null);
       onAnswered();
       if (next.length >= steps.length) {
-        setSent(true);
         onSent?.(steps.length);
+        if (request.kind === "question" && onClose) {
+          // Escape may have unmounted this dialog while the answer was in flight.
+          if (bodyRef.current) onClose();
+        } else {
+          setSent(true);
+        }
       } else {
         setStep(next.length);
       }
@@ -1396,7 +1401,7 @@ function NeedsInputSentCard({ total }: { total: number }) {
 /**
  * Ask modal for a needs_input request: questions one at a time, a detected
  * Claude menu, or interface consent. Opens on the first unanswered question;
- * answering the last one shows "Answers sent". Progress lives daemon-side, so
+ * accepting the last question's answer closes the dialog. Progress lives daemon-side, so
  * closing keeps it.
  */
 export function NeedsInputDialog({

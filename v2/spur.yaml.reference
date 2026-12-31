@@ -1,3 +1,6 @@
+# Instance only; reference an existing inline or registered Telegram forum source.
+# telegram:
+#   defaultSource: {projectId: reference-project, sourceId: telegram}
 projects:
   reference-project:
     name: "Reference Project"

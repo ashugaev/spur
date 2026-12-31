@@ -225,7 +225,7 @@ async function resolveWorkspaceLockPath(repoPath: string): Promise<string> {
   return join(realpathSync(gitCommonDir), WORKSPACE_LOCK_FILE);
 }
 
-async function withWorkspaceGitLock<T>(repoPath: string, run: () => Promise<T>): Promise<T> {
+export async function withWorkspaceGitLock<T>(repoPath: string, run: () => Promise<T>): Promise<T> {
   const queueKey = realpathSync(repoPath);
   const previous = workspaceGitLockTails.get(queueKey) ?? Promise.resolve();
   let release: () => void = () => {};
@@ -1066,27 +1066,24 @@ export async function removeWorktree(
   worktreePath: string,
   guard?: () => Promise<void> | void,
 ): Promise<void> {
-  const guardState = { failed: false };
-  try {
-    await withWorkspaceGitLock(repoPath, async () => {
-      guardState.failed = true;
-      await guard?.();
-      guardState.failed = false;
+  // The fallback stays under the lock: a join that binds meanwhile (any process) waits, then
+  // finds the checkout gone. No lock, no deletion.
+  await withWorkspaceGitLock(repoPath, async () => {
+    await guard?.();
+    try {
       await git(repoPath, "worktree", "remove", "--force", worktreePath);
-    });
-    return;
-  } catch (error) {
-    if (guardState.failed) throw error;
-    // Fall back to direct removal below.
-  }
-
-  await guard?.();
-  try {
-    rmSync(worktreePath, { recursive: true, force: true });
-  } catch {
-    // Root-owned files (e.g. from Docker) block rmSync; escalate via sudo.
-    execFileSync("sudo", ["rm", "-rf", worktreePath]);
-  }
+      return;
+    } catch {
+      // Fall back to direct removal below.
+    }
+    await guard?.();
+    try {
+      rmSync(worktreePath, { recursive: true, force: true });
+    } catch {
+      // Root-owned files (e.g. from Docker) block rmSync; escalate via sudo.
+      execFileSync("sudo", ["rm", "-rf", worktreePath]);
+    }
+  });
 }
 
 export async function resolveRepoPathFromWorktree(

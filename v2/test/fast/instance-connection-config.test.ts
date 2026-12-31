@@ -71,10 +71,11 @@ it("reads connection fields with daemon-only Telegram secrets absent without rea
   const full = loadInstanceConfigReadOnly(path);
   expect(full.status).toBe("ok");
   vi.stubEnv("TELEGRAM_BOT_TOKEN", undefined);
-  expect(loadInstanceConfigReadOnly(path)).toMatchObject({
-    status: "invalid",
-    error: expect.stringContaining("token"),
-  });
+  vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+  const disabled = loadInstanceConfigReadOnly(path);
+  expect(disabled.status).toBe("ok");
+  if (disabled.status !== "ok") throw new Error("Expected valid config");
+  expect(disabled.config.projects["test"]?.sources["telegram"]).toBeUndefined();
   vi.mocked(readFileSync).mockClear();
   const narrow = loadInstanceConnectionConfigReadOnly(path);
   expect(narrow).toMatchObject({
