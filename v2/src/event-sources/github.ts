@@ -47,6 +47,7 @@ import {
   GitHubReviewBatchError,
   hasTerminalSignal,
   isLaneVerdictKey,
+  isOwnerGatedSignal,
   stageGitHubSignalsBatch,
 } from "../review-providers/github.js";
 import { reviewPrIdentity, reviewSignalChanged } from "../review-providers/shared.js";
@@ -810,6 +811,16 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
           const heldOutOfDate = previous?.get("out_of_date");
           if (collected.mergeableUnknown && !next.has("out_of_date") && heldOutOfDate) {
             next.set("out_of_date", heldOutOfDate);
+          }
+          // Ownership unproven (detached HEAD, other branch): keep a prior owner-gated
+          // signal only while GitHub still yields it for an owner with the same text and
+          // revision. Anything else drops silently; the owner re-emits it once proven.
+          if (collected.ownerGatedIfOwned) {
+            for (const [key, signal] of previous ?? []) {
+              if (next.has(key) || !isOwnerGatedSignal(signal)) continue;
+              const candidate = collected.ownerGatedIfOwned.get(key);
+              if (candidate && !reviewSignalChanged(signal, candidate)) next.set(key, signal);
+            }
           }
           const alertReady = allowsPrAlertIdentity(deps.dataDir, session, collected.data);
           const alertOwner = readPrAlertOwnership(deps.dataDir, workspaceIdOf(session));

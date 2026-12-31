@@ -37,6 +37,7 @@ const resolveWorkspaceStateMock = vi.fn();
 const readPrAlertOwnershipMock = vi.fn();
 const reviewLaneActorMock = vi.fn();
 const readSessionMock = vi.fn();
+const readCurrentBranchMock = vi.fn();
 
 vi.mock("../../src/workspace-store.js", () => ({
   resolveWorkspaceState: resolveWorkspaceStateMock,
@@ -81,7 +82,7 @@ vi.mock("../../src/metadata.js", () => ({
   writeGitHubReviewPagination: writeGitHubReviewPaginationMock,
 }));
 vi.mock("../../src/workspace.js", () => ({
-  readCurrentBranch: vi.fn(),
+  readCurrentBranch: readCurrentBranchMock,
   readBranchPushUrl: readBranchPushUrlMock,
   readRemoteUrls: vi.fn().mockResolvedValue(new Map([["origin", "git@github.com:acme/api.git"]])),
   isGitWorktree: isGitWorktreeMock,
@@ -288,6 +289,8 @@ describe("github source", () => {
       Promise.resolve(lane === "code" ? "spur-code-review[bot]" : "spur-ui-tester[bot]"),
     );
     readSessionMock.mockReturnValue(null);
+    // No live-branch proof unless a test supplies one.
+    readCurrentBranchMock.mockReset().mockResolvedValue("HEAD");
     ghTransportMock.mockImplementation(legacyGhAdapter);
     readGitHubMergeConflictRestoreReplayMock.mockReturnValue(undefined);
     readWorkItemRegistryMock.mockReturnValue(new Set());
@@ -1565,19 +1568,20 @@ describe("github source", () => {
     ).toBe(false);
   });
 
+  const conflictSignal = (extra: Partial<ReviewSignal> = {}): ReviewSignal => ({
+    key: "merge_conflict",
+    kind: "merge_conflict",
+    text: "Merge conflicts are blocking this PR.",
+    ...extra,
+  });
+  const lastSnapshot = (): ReviewSnapshot =>
+    writeReviewSourceSnapshotMock.mock.calls.at(-1)?.[5] as ReviewSnapshot;
+  const conflictEmits = (emit: ReturnType<typeof vi.fn>) =>
+    emit.mock.calls.filter(([name]) => name === "github:merge_conflict");
+  const baseTip = (oid: string) => ({ baseRef: { target: { oid } } });
+
   describe("merge conflict detection", () => {
-    const conflictSignal = (extra: Partial<ReviewSignal> = {}): ReviewSignal => ({
-      key: "merge_conflict",
-      kind: "merge_conflict",
-      text: "Merge conflicts are blocking this PR.",
-      ...extra,
-    });
-    const lastSnapshot = (): ReviewSnapshot =>
-      writeReviewSourceSnapshotMock.mock.calls.at(-1)?.[5] as ReviewSnapshot;
-    const conflictEmits = (emit: ReturnType<typeof vi.fn>) =>
-      emit.mock.calls.filter(([name]) => name === "github:merge_conflict");
     const unknownView = { mergeable: "UNKNOWN", mergeStateStatus: "UNKNOWN" };
-    const baseTip = (oid: string) => ({ baseRef: { target: { oid } } });
     const recheckView = (overrides: Record<string, unknown>) => JSON.stringify(overrides);
     const recheckCalls = () =>
       ghMock.mock.calls.filter(
@@ -2021,6 +2025,258 @@ describe("github source", () => {
       expect(revisions[0]).toBe(revisions[1]);
       expect(revisions[2]).toBe(revisions[1]);
       expect(emit.mock.calls.filter(([name]) => name === "github:ci_failed")).toHaveLength(1);
+    });
+
+    describe("base moves under an unchanged head", () => {
+      const dirty = (base: string) =>
+        prView({ mergeable: "CONFLICTING", headRefOid: "h1", ...baseTip(base) });
+
+      it("emits once when the base tip moves under an unchanged head (CLEAN -> DIRTY)", async () => {
+        readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", storedSnapshot([])]]));
+        listSessionsMock.mockReturnValue([makeSession()]);
+        mockLifecyclePoll(prView({ headRefOid: "h1", ...baseTip("b1") }));
+        const emit = vi.fn();
+        const handle = await startRepollable(emit);
+        handle.runOnStart?.();
+        await flushPollCycle();
+        expect(conflictEmits(emit)).toHaveLength(0);
+
+        mockLifecyclePoll(dirty("b2"));
+        handle.runOnStart?.();
+        await flushPollCycle();
+        expect(conflictEmits(emit)).toHaveLength(1);
+        expect(lastSnapshot().signals.get("merge_conflict")?.revision).toBe("h1:b2");
+
+        mockLifecyclePoll(dirty("b2"));
+        handle.runOnStart?.();
+        await flushPollCycle();
+        expect(conflictEmits(emit)).toHaveLength(1);
+        handle.stop();
+      });
+
+      it("does not re-emit after restart at the same head and base tip", async () => {
+        readReviewSourceSnapshotsMock.mockReturnValue(
+          new Map([
+            [
+              "api-a1b2",
+              storedSnapshot([conflictSignal({ revision: "h1:b2", changeKey: "h1:b2" })]),
+            ],
+          ]),
+        );
+        listSessionsMock.mockReturnValue([makeSession()]);
+        mockLifecyclePoll(dirty("b2"));
+        const emit = vi.fn();
+        const handle = await startLifecycle(emit);
+        expect(conflictEmits(emit)).toHaveLength(0);
+        handle.stop();
+      });
+    });
+
+    describe("ownership through the live worktree branch", () => {
+      const LIVE = "feature/native-pr-binding";
+      const GATED = [
+        "github:merge_conflict",
+        "github:changes_requested",
+        "github:ci_failed",
+        "github:out_of_date",
+      ];
+      const dirtyView = (extra: Record<string, unknown> = {}) =>
+        prView({ mergeable: "CONFLICTING", headRefOid: "h1", ...baseTip("b1"), ...extra });
+      const emitsFor = (emit: ReturnType<typeof vi.fn>, name: string, sessionId = "api-a1b2") =>
+        emit.mock.calls.filter(
+          ([emitted, data]) =>
+            emitted === name && (data as { sessionId?: string }).sessionId === sessionId,
+        );
+      const gatedEmits = (emit: ReturnType<typeof vi.fn>, sessionId = "api-a1b2") =>
+        GATED.flatMap((name) => emitsFor(emit, name, sessionId));
+      const spawnNamed = () => makeSession({ branch: "feature/spawn-name" });
+      const repoll = async (
+        handle: Awaited<ReturnType<typeof startRepollable>>,
+        view: string,
+        liveBranch: string | Error,
+      ) => {
+        if (liveBranch instanceof Error) readCurrentBranchMock.mockRejectedValue(liveBranch);
+        else readCurrentBranchMock.mockResolvedValue(liveBranch);
+        mockLifecyclePoll(view);
+        handle.runOnStart?.();
+        await flushPollCycle();
+      };
+      const emptyFor = (...ids: string[]) =>
+        new Map(ids.map((id) => [id, storedSnapshot([])] as const));
+
+      it("emits the conflict for a session whose live branch is the PR head", async () => {
+        readReviewSourceSnapshotsMock.mockReturnValue(emptyFor("api-a1b2"));
+        listSessionsMock.mockReturnValue([spawnNamed()]);
+        readCurrentBranchMock.mockResolvedValue(LIVE);
+        mockLifecyclePoll(dirtyView());
+        const emit = vi.fn();
+        const handle = await startLifecycle(emit);
+        expect(conflictEmits(emit)).toHaveLength(1);
+        expect(readBranchPushUrlMock).toHaveBeenCalledWith("/tmp/spur-worktrees/api-a1b2", LIVE);
+        handle.stop();
+      });
+
+      it("skips the live-branch read when the spawn branch is the PR head", async () => {
+        readReviewSourceSnapshotsMock.mockReturnValue(emptyFor("api-a1b2"));
+        listSessionsMock.mockReturnValue([makeSession()]);
+        mockLifecyclePoll(dirtyView());
+        const emit = vi.fn();
+        const handle = await startLifecycle(emit);
+        expect(conflictEmits(emit)).toHaveLength(1);
+        expect(readCurrentBranchMock).not.toHaveBeenCalled();
+        handle.stop();
+      });
+
+      it.each([
+        ["a read-only shared-checkout reviewer", { worktree: false, restrictWrites: true }],
+        ["a writable worktree:false session", { worktree: false }],
+      ])("keeps %s unowned when the checkout is on the PR head", async (_name, flags) => {
+        const reviewer = makeSession({
+          id: "review-x",
+          workspaceId: "review-x",
+          branch: "feature/spawn-other",
+          branchSource: "shared_workspace",
+          worktreePath: "/tmp/spur-worktrees/review-x",
+          ...flags,
+        });
+        readReviewSourceSnapshotsMock.mockReturnValue(emptyFor("api-a1b2", "review-x"));
+        listSessionsMock.mockReturnValue([makeSession(), reviewer]);
+        readCurrentBranchMock.mockResolvedValue(LIVE);
+        mockLifecyclePoll(dirtyView({ reviewDecision: "CHANGES_REQUESTED" }));
+        const emit = vi.fn();
+        const handle = await startLifecycle(emit);
+        expect(emitsFor(emit, "github:merge_conflict")).toHaveLength(1);
+        expect(emitsFor(emit, "github:changes_requested")).toHaveLength(1);
+        expect(gatedEmits(emit, "review-x")).toHaveLength(0);
+        expect(readCurrentBranchMock).not.toHaveBeenCalled();
+        handle.stop();
+      });
+
+      it.each([false, true])(
+        "does not hand a writable worktree member's ownership to a read-only one (read-only first: %s)",
+        async (readOnlyFirst) => {
+          const shared = {
+            worktree: true,
+            branch: "feature/spawn",
+            worktreePath: "/tmp/spur-worktrees/shared",
+          };
+          const writable = makeSession({ id: "w", workspaceId: "w", ...shared });
+          const readOnly = makeSession({
+            id: "r",
+            workspaceId: "r",
+            restrictWrites: true,
+            ...shared,
+          });
+          readReviewSourceSnapshotsMock.mockReturnValue(emptyFor("w", "r"));
+          listSessionsMock.mockReturnValue(
+            readOnlyFirst ? [readOnly, writable] : [writable, readOnly],
+          );
+          readCurrentBranchMock.mockResolvedValue(LIVE);
+          mockLifecyclePoll(dirtyView({ reviewDecision: "CHANGES_REQUESTED" }));
+          const emit = vi.fn();
+          const handle = await startLifecycle(emit);
+          expect(emitsFor(emit, "github:merge_conflict", "w")).toHaveLength(1);
+          expect(emitsFor(emit, "github:changes_requested", "w")).toHaveLength(1);
+          expect(gatedEmits(emit, "r")).toHaveLength(0);
+          handle.stop();
+        },
+      );
+
+      describe.each([
+        ["detached HEAD", "HEAD"],
+        ["another branch", "main"],
+        ["an unreadable worktree", new Error("missing worktree")],
+      ])("while ownership is unproven (%s)", (_name, away) => {
+        it("holds owner-gated signals across the gap", async () => {
+          readReviewSourceSnapshotsMock.mockReturnValue(emptyFor("api-a1b2"));
+          listSessionsMock.mockReturnValue([spawnNamed()]);
+          readCurrentBranchMock.mockResolvedValue(LIVE);
+          mockLifecyclePoll(prView({ reviewDecision: "CHANGES_REQUESTED" }));
+          const emit = vi.fn();
+          const handle = await startRepollable(emit);
+          handle.runOnStart?.();
+          await flushPollCycle();
+          expect(emitsFor(emit, "github:changes_requested")).toHaveLength(1);
+
+          await repoll(handle, prView({ reviewDecision: "CHANGES_REQUESTED" }), away);
+          expect(lastSnapshot().signals.has("changes_requested")).toBe(true);
+          await repoll(handle, prView({ reviewDecision: "CHANGES_REQUESTED" }), LIVE);
+          expect(emitsFor(emit, "github:changes_requested")).toHaveLength(1);
+          handle.stop();
+        });
+      });
+
+      it("holds across restart while detached and stays silent once back on the head", async () => {
+        const held = [
+          conflictSignal({ revision: "h1:b1", changeKey: "h1:b1" }),
+          {
+            key: "changes_requested",
+            kind: "changes_requested",
+            text: "Changes requested in review.",
+          } satisfies ReviewSignal,
+        ];
+        readReviewSourceSnapshotsMock.mockReturnValue(
+          new Map([["api-a1b2", storedSnapshot(held)]]),
+        );
+        listSessionsMock.mockReturnValue([spawnNamed()]);
+        readCurrentBranchMock.mockResolvedValue("HEAD");
+        const view = dirtyView({ reviewDecision: "CHANGES_REQUESTED" });
+        mockLifecyclePoll(view);
+        const emit = vi.fn();
+        const handle = await startRepollable(emit);
+        handle.runOnStart?.();
+        await flushPollCycle();
+        expect(gatedEmits(emit)).toHaveLength(0);
+        expect([...lastSnapshot().signals.keys()]).toEqual(
+          expect.arrayContaining(["merge_conflict", "changes_requested"]),
+        );
+
+        await repoll(handle, view, LIVE);
+        expect(gatedEmits(emit)).toHaveLength(0);
+        handle.stop();
+      });
+
+      it("drops a held conflict that clears while detached", async () => {
+        readReviewSourceSnapshotsMock.mockReturnValue(emptyFor("api-a1b2"));
+        listSessionsMock.mockReturnValue([spawnNamed()]);
+        readCurrentBranchMock.mockResolvedValue(LIVE);
+        mockLifecyclePoll(dirtyView());
+        const emit = vi.fn();
+        const handle = await startRepollable(emit);
+        handle.runOnStart?.();
+        await flushPollCycle();
+        expect(conflictEmits(emit)).toHaveLength(1);
+        const clearIdBefore = lastSnapshot().mergeConflictClearId;
+
+        await repoll(handle, prView({ headRefOid: "h1", ...baseTip("b1") }), "HEAD");
+        expect(lastSnapshot().signals.has("merge_conflict")).toBe(false);
+        expect(lastSnapshot().mergeConflictClearId).toBeDefined();
+        expect(lastSnapshot().mergeConflictClearId).not.toBe(clearIdBefore);
+        await repoll(handle, prView({ headRefOid: "h1", ...baseTip("b1") }), LIVE);
+        expect(gatedEmits(emit)).toHaveLength(1);
+        handle.stop();
+      });
+
+      it("drops a held conflict whose revision moved while detached, then emits once", async () => {
+        readReviewSourceSnapshotsMock.mockReturnValue(emptyFor("api-a1b2"));
+        listSessionsMock.mockReturnValue([spawnNamed()]);
+        readCurrentBranchMock.mockResolvedValue(LIVE);
+        mockLifecyclePoll(dirtyView());
+        const emit = vi.fn();
+        const handle = await startRepollable(emit);
+        handle.runOnStart?.();
+        await flushPollCycle();
+        expect(conflictEmits(emit)).toHaveLength(1);
+
+        const moved = prView({ mergeable: "CONFLICTING", headRefOid: "h1", ...baseTip("b2") });
+        await repoll(handle, moved, "HEAD");
+        expect(lastSnapshot().signals.has("merge_conflict")).toBe(false);
+        expect(conflictEmits(emit)).toHaveLength(1);
+        await repoll(handle, moved, LIVE);
+        expect(conflictEmits(emit)).toHaveLength(2);
+        expect(lastSnapshot().signals.get("merge_conflict")?.revision).toBe("h1:b2");
+        handle.stop();
+      });
     });
   });
 

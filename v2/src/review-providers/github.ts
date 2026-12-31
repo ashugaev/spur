@@ -316,6 +316,35 @@ export type GitHubCollectedSignals = {
   ciCheckFetchFailed: boolean;
   /** Mergeability still UNKNOWN after the recheck: absence of a conflict is not proof. */
   mergeableUnknown: boolean;
+  /**
+   * Set only while ownership of the PR head is unproven (detached HEAD, unreadable or other
+   * branch): the owner-gated signals an owner would see now, so a held signal is kept only
+   * when GitHub still reproduces it.
+   */
+  ownerGatedIfOwned?: Map<string, ReviewSignal>;
+};
+
+/** Snapshot kinds produced only for the session that owns the PR head. */
+const OWNER_GATED_KINDS: ReadonlySet<string> = new Set([
+  "changes_requested",
+  "ci_failed",
+  "merge_conflict",
+  "out_of_date",
+]);
+
+export function isOwnerGatedSignal(signal: ReviewSignal): boolean {
+  return OWNER_GATED_KINDS.has(signal.kind) || isLaneVerdictKey(signal.key);
+}
+
+/** Resolved head repository of the session's branch, or "unproven" when the live branch is unknown. */
+type ExpectedHead = PrRepoSlug | "unproven" | null;
+
+/** Per-cycle git facts only; ownership is derived per session, never cached. */
+type HeadProofCache = {
+  /** worktreePath -> trimmed live branch, null when detached or unreadable. */
+  liveBranches: Map<string, Promise<string | null>>;
+  /** [worktreePath, branch] -> push destination of that branch. */
+  pushTargets: Map<string, Promise<PrRepoSlug | null>>;
 };
 
 export type GitHubSignalBatchResult =
@@ -1284,8 +1313,61 @@ function collectSignalsFromNode(
   session: SessionRecord,
   pr: GitHubPrStatusSummary,
   node: Record<string, unknown>,
-  expectedHead: PrRepoSlug | null,
+  expectedHead: ExpectedHead,
   prHost: string,
+  dataDir: string,
+  projectId: string,
+  sourceId: string,
+  staged: GitHubStagedState,
+  viewerLogin: string | null,
+  laneActors: LaneActors,
+  selfMarker?: string,
+  ignoreChecks?: readonly string[],
+): GitHubCollectedSignals {
+  const headRepository = isRecord(node.headRepository)
+    ? readString(node.headRepository.nameWithOwner)
+    : null;
+  const headParts = headRepository?.split("/");
+  const matchingHead =
+    expectedHead !== null &&
+    expectedHead !== "unproven" &&
+    expectedHead.host.toLowerCase() === prHost.toLowerCase() &&
+    headParts?.length === 2 &&
+    headParts[0]?.toLowerCase() === expectedHead.owner.toLowerCase() &&
+    headParts[1]?.toLowerCase() === expectedHead.name.toLowerCase();
+  const ownsPr = !session.pr || matchingHead;
+  const collect = (owns: boolean, target: GitHubStagedState): GitHubCollectedSignals =>
+    collectSignalsForOwnership(
+      session,
+      pr,
+      node,
+      owns,
+      dataDir,
+      projectId,
+      sourceId,
+      target,
+      viewerLogin,
+      laneActors,
+      selfMarker,
+      ignoreChecks,
+    );
+  const collected = collect(ownsPr, staged);
+  if (expectedHead !== "unproven") return collected;
+  // Scratch staging: the second pass re-derives the same ignored feedback keys.
+  const ifOwned = collect(true, { pagination: null, ignoredFeedback: [] });
+  return {
+    ...collected,
+    ownerGatedIfOwned: new Map(
+      [...ifOwned.snapshot].filter(([, signal]) => isOwnerGatedSignal(signal)),
+    ),
+  };
+}
+
+function collectSignalsForOwnership(
+  session: SessionRecord,
+  pr: GitHubPrStatusSummary,
+  node: Record<string, unknown>,
+  ownsPr: boolean,
   dataDir: string,
   projectId: string,
   sourceId: string,
@@ -1330,18 +1412,6 @@ function collectSignalsFromNode(
     sourceId,
     isOwnFeedback,
   );
-  const headRepository = isRecord(node.headRepository)
-    ? readString(node.headRepository.nameWithOwner)
-    : null;
-  const headParts = headRepository?.split("/");
-  const matchingHead =
-    readString(node.headRefName) === session.branch &&
-    expectedHead !== null &&
-    expectedHead.host.toLowerCase() === prHost.toLowerCase() &&
-    headParts?.length === 2 &&
-    headParts[0]?.toLowerCase() === expectedHead.owner.toLowerCase() &&
-    headParts[1]?.toLowerCase() === expectedHead.name.toLowerCase();
-  const ownsPr = !session.pr || matchingHead;
   // A lane verdict counts only from its designated lane App, for this PR at the
   // current head, on the head-branch session. B is not matched: the polled base
   // is the live base tip, which moves with main.
@@ -2087,7 +2157,7 @@ async function runReviewRepoBatch(
   projectId: string,
   sourceId: string,
   maxTargets: number,
-  expectedHeads: Map<string, Promise<PrRepoSlug | null>>,
+  proofs: HeadProofCache,
   staged: GitHubStagedState,
   selfMarker?: string,
   ignoreChecks?: readonly string[],
@@ -2328,17 +2398,40 @@ async function runReviewRepoBatch(
       : {};
     for (const matching of matchingTargets) {
       const session = matching.session;
-      let expectedHead: PrRepoSlug | null = null;
+      let expectedHead: ExpectedHead = null;
       if (session.pr && session.branch && session.worktreePath) {
-        const key = JSON.stringify([session.worktreePath, session.branch]);
-        let pending = expectedHeads.get(key);
-        if (!pending) {
-          pending = readBranchPushUrl(session.worktreePath, session.branch).then((url) =>
-            url ? parseRepoSlugFromRemoteUrl(url) : null,
-          );
-          expectedHeads.set(key, pending);
+        const headRefName = readString(selected.node.headRefName);
+        // Only the writable session owning a Spur worktree may prove the head by its live branch.
+        const mayUseLiveBranch = session.worktree === true && session.restrictWrites !== true;
+        let branchToProve: string | null = session.branch === headRefName ? session.branch : null;
+        if (branchToProve === null && mayUseLiveBranch) {
+          let liveBranch = proofs.liveBranches.get(session.worktreePath);
+          if (!liveBranch) {
+            const worktreePath = session.worktreePath;
+            liveBranch = (async () => {
+              try {
+                return (await readCurrentBranch(worktreePath)).trim() || null;
+              } catch {
+                return null;
+              }
+            })();
+            proofs.liveBranches.set(session.worktreePath, liveBranch);
+          }
+          const live = await liveBranch;
+          if (live !== null && live === headRefName) branchToProve = live;
+          else expectedHead = "unproven";
         }
-        expectedHead = await pending;
+        if (branchToProve !== null) {
+          const key = JSON.stringify([session.worktreePath, branchToProve]);
+          let pending = proofs.pushTargets.get(key);
+          if (!pending) {
+            pending = readBranchPushUrl(session.worktreePath, branchToProve).then((url) =>
+              url ? parseRepoSlugFromRemoteUrl(url) : null,
+            );
+            proofs.pushTargets.set(key, pending);
+          }
+          expectedHead = await pending;
+        }
       }
       try {
         results.set(matching.session.id, {
@@ -2382,7 +2475,7 @@ export async function stageGitHubSignalsBatch(
 ): Promise<GitHubStagedBatch> {
   const staged: GitHubStagedState = { pagination: null, ignoredFeedback: [] };
   const results = new Map<string, GitHubSignalBatchResult>();
-  const expectedHeads = new Map<string, Promise<PrRepoSlug | null>>();
+  const proofs: HeadProofCache = { liveBranches: new Map(), pushTargets: new Map() };
   const byRepo = new Map<string, GitHubBatchTarget[]>();
   for (const session of sessions) {
     const target = await targetForSession(session);
@@ -2477,7 +2570,7 @@ export async function stageGitHubSignalsBatch(
             projectId,
             sourceId,
             limit,
-            expectedHeads,
+            proofs,
             staged,
             selfMarker,
             ignoreChecks,
