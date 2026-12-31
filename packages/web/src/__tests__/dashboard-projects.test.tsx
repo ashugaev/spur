@@ -11,6 +11,15 @@ import { type ReactElement, type ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Dashboard } from "@/components/Dashboard";
 import { writeSpawnDraft } from "@/lib/spawn-draft";
+import {
+  chooseSpawnAccount,
+  selectSpawnProject,
+  spawnAgentTrigger,
+  spawnOptions,
+  spawnProject,
+  spawnSubmit,
+  workspaceRadio,
+} from "./fixtures/spawn-controls";
 
 function createTestQueryClient() {
   return new QueryClient({
@@ -602,8 +611,8 @@ describe("Dashboard project create/delete", () => {
     fireEvent.click(projectFilterButton());
 
     fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
-    const spawnProjectSelect = screen.getByRole("combobox", { name: "Spawn project" });
-    expect(within(spawnProjectSelect).queryByRole("option", { name: "ghost-id" })).toBeNull();
+    expect(spawnProject()).toBeDisabled();
+    expect(screen.getByText("No projects configured yet.")).toBeInTheDocument();
   });
 
   it("spawns with the project-resolved model and workspace mode when the user touches neither control", async () => {
@@ -687,17 +696,10 @@ describe("Dashboard project create/delete", () => {
       target: { value: "Do the thing" },
     });
 
-    const submitButton = () => {
-      const button = dialog.querySelector('button[class*="min-w-32"]');
-      if (!(button instanceof HTMLButtonElement)) {
-        throw new Error("spawn submit button not found");
-      }
-      return button;
-    };
     await waitFor(() => {
-      expect(submitButton()).not.toBeDisabled();
+      expect(spawnSubmit()).not.toBeDisabled();
     });
-    fireEvent.click(submitButton());
+    fireEvent.click(spawnSubmit());
 
     await waitFor(() => {
       expect(spawnInit).toBeDefined();
@@ -711,6 +713,134 @@ describe("Dashboard project create/delete", () => {
     // Dashboard fetches this once and passes it into ModelSelect; ModelSelect
     // must not also fetch its own copy for the same project+agent.
     expect(spawnDefaultsRequests).toBe(1);
+  });
+
+  it("shows recent projects first without changing the default selection", async () => {
+    vi.spyOn(global, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url === "/api/sessions") {
+        return Response.json({
+          lifecycleInstanceId: "test-instance",
+          projects: [
+            { id: "api", name: "API", configured: true, prefix: "api", path: "/repo/api" },
+            { id: "web", name: "Web", configured: true, prefix: "web", path: "/repo/web" },
+          ],
+          sessions: [
+            { ...ghostSession(), id: "api-1", project: "api" },
+            {
+              ...ghostSession(),
+              id: "web-1",
+              project: "web",
+              createdAt: "2026-04-03T10:00:00.000Z",
+            },
+          ],
+        });
+      }
+      return Response.json({ available: false });
+    });
+
+    render(<Dashboard />);
+    await screen.findByRole("button", { name: "Open web terminal for api-1" });
+    fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
+    expect(spawnProject()).toHaveTextContent("API");
+    fireEvent.click(spawnProject());
+    const picker = within(screen.getByRole("dialog", { name: "Projects" }));
+    expect(
+      picker
+        .getByRole("button", { name: "Web" })
+        .compareDocumentPosition(picker.getByRole("button", { name: "API", current: true })) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(picker.getAllByText("1 running")).toHaveLength(2);
+  });
+
+  it("waits for unfiltered project history and replaces an automatic model from a blank draft", async () => {
+    writeSpawnDraft({
+      prompt: "",
+      agent: "claude",
+      model: "older-model",
+      automaticModelProjectId: "api",
+      branch: "",
+      branchIsExplicit: false,
+      workspaceMode: "worktree",
+      workspaceModeConfirmedFor: null,
+      defaultBranch: "",
+      planMode: false,
+      selfDestruct: false,
+      selfDestructConditions: "",
+      steps: [],
+      trackerUrl: null,
+      sessionMode: null,
+    });
+    let resolveHistory!: (value: Response) => void;
+    const history = new Promise<Response>((resolve) => {
+      resolveHistory = resolve;
+    });
+    const older = { ...ghostSession(), project: "api", prompt: "Older task", model: "older-model" };
+    const recent = {
+      ...older,
+      id: "recent",
+      model: "recent-model",
+      status: "completed",
+      state: "stopped",
+      createdAt: "2026-04-03T10:00:00.000Z",
+    };
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(typeof input === "string" ? input : input.url, window.location.href);
+      if (url.pathname === "/api/sessions") {
+        if (url.searchParams.get("scope") === "all") return history;
+        return Response.json({
+          lifecycleInstanceId: "test-instance",
+          projects: [
+            { id: "api", name: "API", configured: true, prefix: "api", path: "/repo/api" },
+          ],
+          sessions: [older],
+        });
+      }
+      if (url.pathname === "/api/models") {
+        return Response.json({
+          models: [
+            { id: "project-default", label: "Project default" },
+            { id: "older-model", label: "Older model" },
+            { id: "recent-model", label: "Recent model" },
+          ],
+        });
+      }
+      if (url.pathname === "/api/projects/api/spawn-defaults") {
+        return Response.json({ model: "project-default", worktree: false });
+      }
+      return Response.json({ available: false });
+    });
+
+    render(<Dashboard />);
+    await screen.findByRole("button", { name: "Open web terminal for ghost-1" });
+    fireEvent.change(screen.getByLabelText("Filter sessions"), { target: { value: "Older task" } });
+    await waitFor(() =>
+      expect(fetch).toHaveBeenCalledWith("/api/sessions?search=older+task", expect.anything()),
+    );
+    fireEvent.click(screen.getAllByRole("button", { name: "Spawn Session" })[0]);
+    await waitFor(() =>
+      expect(fetch).toHaveBeenCalledWith(
+        "/api/sessions?limit=100&project=api&scope=all",
+        expect.anything(),
+      ),
+    );
+    expect(spawnSubmit()).toBeDisabled();
+    expect(
+      within(spawnAgentTrigger()).getByRole("status", { name: "Resolving model" }),
+    ).toBeVisible();
+
+    resolveHistory(
+      Response.json({
+        lifecycleInstanceId: "test-instance",
+        sessions: [recent, older],
+        nextCursor: null,
+      }),
+    );
+    await waitFor(() => {
+      expect(spawnAgentTrigger()).toHaveTextContent("Recent model");
+      expect(spawnSubmit()).toBeEnabled();
+    });
   });
 
   it("does not fetch spawn-defaults while the Spawn modal stays closed", async () => {
@@ -845,34 +975,22 @@ describe("Dashboard project create/delete", () => {
       target: { value: "Do the thing" },
     });
 
-    const submitButton = () => {
-      const button = dialog.querySelector('button[class*="min-w-32"]');
-      if (!(button instanceof HTMLButtonElement)) {
-        throw new Error("spawn submit button not found");
-      }
-      return button;
-    };
-
     // The model resolves fine; the workspace default request fails. Submit
     // must stay disabled — never fall through to sending the "worktree"
     // fallback state as if it were the project's real configured default.
     await waitFor(() => {
-      expect(within(dialog).getByRole("button", { name: "Spawn model" })).toHaveTextContent(
-        "Sonnet",
-      );
+      expect(spawnAgentTrigger()).toHaveTextContent("Sonnet");
     });
-    expect(submitButton()).toBeDisabled();
+    expect(spawnSubmit()).toBeDisabled();
     expect(within(dialog).getByText(/daemon unreachable/)).toBeInTheDocument();
 
     // Only a manual pick unblocks it, and only the user's own explicit
     // choice is what gets sent — never a guess.
-    fireEvent.change(within(dialog).getByRole("combobox", { name: "workspace mode" }), {
-      target: { value: "shared" },
-    });
+    fireEvent.click(workspaceRadio("Shared"));
     await waitFor(() => {
-      expect(submitButton()).not.toBeDisabled();
+      expect(spawnSubmit()).not.toBeDisabled();
     });
-    fireEvent.click(submitButton());
+    fireEvent.click(spawnSubmit());
 
     await waitFor(() => {
       expect(spawnInit).toBeDefined();
@@ -1031,9 +1149,11 @@ describe("Dashboard project create/delete", () => {
 
     render(<Dashboard />);
     fireEvent.click((await screen.findAllByRole("button", { name: "Spawn Session" }))[0]!);
-    const dialog = within(screen.getByRole("dialog"));
-    const branch = dialog.getByPlaceholderText("Branch name");
-    const account = await dialog.findByLabelText("Spawn account");
+    const dialog = within(screen.getByRole("dialog", { name: "Spawn Session" }));
+    const branch = () => {
+      spawnOptions();
+      return dialog.getByLabelText("branch name");
+    };
     fireEvent.change(dialog.getByLabelText("Prompt..."), { target: { value: "Branch preview" } });
     await waitFor(() => expect(previews).toHaveLength(1));
     expect(previews[0]?.payload).toMatchObject({
@@ -1041,11 +1161,12 @@ describe("Dashboard project create/delete", () => {
       preflightBatchId: "account-batch",
     });
     previews[0]?.resolve(response("feature/from-auto", 1));
-    await waitFor(() => expect(branch).toHaveValue("feature/from-auto"));
+    const branchInput = branch();
+    await waitFor(() => expect(branchInput).toHaveValue("feature/from-auto"));
 
-    fireEvent.blur(branch);
-    fireEvent.change(account, { target: { value: "saved" } });
-    expect(branch).toHaveValue("");
+    fireEvent.blur(branch());
+    chooseSpawnAccount(/^Work(?: Pin account)?$/i, "Claude");
+    expect(branch()).toHaveValue("");
     expect(dialog.getByText("Pre-flight tokens: 4")).toBeInTheDocument();
     await waitFor(() => expect(previews).toHaveLength(2));
     expect(previews[1]?.payload).toMatchObject({
@@ -1053,28 +1174,30 @@ describe("Dashboard project create/delete", () => {
       preflightBatchId: "account-batch",
     });
 
-    fireEvent.change(account, { target: { value: "" } });
+    chooseSpawnAccount(/Default/i, "Claude");
+    spawnOptions();
     previews[1]?.resolve(response("feature/stale-pin", 2));
     await dialog.findByText("Pre-flight tokens: 8");
-    expect(branch).toHaveValue("");
+    expect(branch()).toHaveValue("");
     await waitFor(() => expect(previews).toHaveLength(3));
     expect(previews[2]?.payload).toMatchObject({
       authAccountId: null,
       preflightBatchId: "account-batch",
     });
-    fireEvent.change(branch, { target: { value: "feature/typed" } });
+    fireEvent.change(branch(), { target: { value: "feature/typed" } });
     previews[2]?.resolve(response("feature/new-auto", 3));
     await dialog.findByText("Pre-flight tokens: 12");
-    expect(branch).toHaveValue("feature/typed");
+    expect(branch()).toHaveValue("feature/typed");
 
     fireEvent.click(dialog.getByRole("button", { name: "Spawn", exact: true }));
     await waitFor(() => expect(finishSpawn).toBeDefined());
-    fireEvent.change(account, { target: { value: "saved" } });
-    expect(dialog.getByText("Checking branch preview…")).toBeInTheDocument();
-    await waitFor(() => expect(dialog.queryByText("Checking branch preview…")).toBeNull());
+    expect(spawnAgentTrigger()).toBeDisabled();
     expect(previews).toHaveLength(3);
     finishSpawn?.(Response.json({ error: "Synthetic refusal" }, { status: 422 }));
 
+    await waitFor(() => expect(spawnAgentTrigger()).toBeEnabled());
+    chooseSpawnAccount(/^Work(?: Pin account)?$/i, "Claude");
+    spawnOptions();
     await waitFor(() => expect(previews).toHaveLength(4));
     expect(previews[3]?.payload).toMatchObject({
       authAccountId: "saved",
@@ -1082,7 +1205,7 @@ describe("Dashboard project create/delete", () => {
     });
     previews[3]?.resolve(response("feature/new-pin", 4));
     await dialog.findByText("Pre-flight tokens: 16");
-    expect(branch).toHaveValue("feature/typed");
+    expect(branch()).toHaveValue("feature/typed");
   });
 
   it("shows preview loading and failure beside recorded token usage", async () => {
@@ -1126,6 +1249,7 @@ describe("Dashboard project create/delete", () => {
     fireEvent.change(within(dialog).getByLabelText("Prompt..."), {
       target: { value: "Check the branch" },
     });
+    spawnOptions();
 
     expect(await within(dialog).findByText("Checking branch preview…")).toHaveAttribute(
       "role",
@@ -1151,8 +1275,8 @@ describe("Dashboard project create/delete", () => {
       ),
     );
     expect(
-      await within(dialog).findByText("Branch preview failed. Token usage may still count."),
-    ).toHaveAttribute("role", "alert");
+      await within(dialog).findByText("No branch preview. Token usage may still count."),
+    ).toHaveAttribute("role", "status");
     expect(within(dialog).getByText("Pre-flight tokens: 12")).toBeInTheDocument();
     expect(within(dialog).queryByText("Checking branch preview…")).not.toBeInTheDocument();
   });
@@ -1229,35 +1353,17 @@ describe("Dashboard project create/delete", () => {
       target: { value: "Do the thing" },
     });
 
-    const submitButton = () => {
-      const button = dialog.querySelector('button[class*="min-w-32"]');
-      if (!(button instanceof HTMLButtonElement)) {
-        throw new Error("spawn submit button not found");
-      }
-      return button;
-    };
-
     await waitFor(() => {
-      expect(within(dialog).getByRole("button", { name: "Spawn model" })).toHaveTextContent(
-        "Sonnet",
-      );
+      expect(spawnAgentTrigger()).toHaveTextContent("Sonnet");
     });
-    expect(submitButton()).toBeDisabled();
-
-    // The select already shows "Worktree" (the initial state), so re-picking
-    // it from the select itself fires no native change event — a real
-    // <select> does not notify on a same-value re-selection, in any
-    // browser. The error banner's explicit "Use worktree" action is a real
-    // <button>, so it always fires a click regardless of input modality and
-    // regardless of whether the confirmed value matches what's shown.
-    const workspaceModeSelect = within(dialog).getByRole("combobox", { name: "workspace mode" });
-    expect(workspaceModeSelect).toHaveValue("worktree");
+    expect(spawnSubmit()).toBeDisabled();
+    expect(workspaceRadio("Worktree")).toBeChecked();
     fireEvent.click(within(dialog).getByRole("button", { name: "Use worktree" }));
 
     await waitFor(() => {
-      expect(submitButton()).not.toBeDisabled();
+      expect(spawnSubmit()).not.toBeDisabled();
     });
-    fireEvent.click(submitButton());
+    fireEvent.click(spawnSubmit());
 
     await waitFor(() => {
       expect(spawnInit).toBeDefined();
@@ -1266,7 +1372,7 @@ describe("Dashboard project create/delete", () => {
     expect(body.overrides).toEqual({ worktree: true });
   });
 
-  it("still applies the project's real workspace default after a mousedown-then-dismiss that picks nothing", async () => {
+  it("still applies the project's workspace default after dismissing Options without a choice", async () => {
     // B1 regression: opening the workspace-mode select and dismissing it
     // without picking anything is a look-only interaction. It must not be
     // mistaken for a manual override — the project's real (slow-to-arrive)
@@ -1344,35 +1450,21 @@ describe("Dashboard project create/delete", () => {
       target: { value: "Do the thing" },
     });
 
-    // Open the native select (mousedown) and dismiss it without choosing an
-    // option — a look-only pass, no confirmation. (Not simulated via an
-    // Escape keydown: that bubbles to the modal's own window-level Escape
-    // handler in jsdom, closing the whole modal — a real native <select>
-    // popup's dismissal is opaque to the page and never does that.)
-    const workspaceModeSelect = within(dialog).getByRole("combobox", { name: "workspace mode" });
-    expect(workspaceModeSelect).toHaveValue("worktree");
-    fireEvent.mouseDown(workspaceModeSelect);
-    fireEvent.blur(workspaceModeSelect);
+    expect(workspaceRadio("Worktree")).toBeChecked();
+    fireEvent.keyDown(workspaceRadio("Worktree"), { key: "Escape" });
+    expect(screen.queryByRole("radio", { name: "Worktree" })).toBeNull();
+    expect(dialog).toBeInTheDocument();
 
     resolveSpawnDefaults?.(
       new Response(JSON.stringify({ model: null, worktree: false }), { status: 200 }),
     );
 
+    spawnOptions();
+    await waitFor(() => expect(workspaceRadio("Shared")).toBeChecked());
     await waitFor(() => {
-      expect(workspaceModeSelect).toHaveValue("shared");
+      expect(spawnSubmit()).not.toBeDisabled();
     });
-
-    const submitButton = () => {
-      const button = dialog.querySelector('button[class*="min-w-32"]');
-      if (!(button instanceof HTMLButtonElement)) {
-        throw new Error("spawn submit button not found");
-      }
-      return button;
-    };
-    await waitFor(() => {
-      expect(submitButton()).not.toBeDisabled();
-    });
-    fireEvent.click(submitButton());
+    fireEvent.click(spawnSubmit());
 
     await waitFor(() => {
       expect(spawnInit).toBeDefined();
@@ -1423,30 +1515,21 @@ describe("Dashboard project create/delete", () => {
     fireEvent.click(screen.getAllByRole("button", { name: "Spawn Session" })[0]);
     const dialog = screen.getByRole("dialog");
 
-    const submitButton = () => {
-      const button = dialog.querySelector('button[class*="min-w-32"]');
-      if (!(button instanceof HTMLButtonElement)) {
-        throw new Error("spawn submit button not found");
-      }
-      return button;
-    };
     await waitFor(() => {
       expect(within(dialog).getByText(/daemon unreachable/)).toBeInTheDocument();
     });
-    expect(submitButton()).toBeDisabled();
+    expect(spawnSubmit()).toBeDisabled();
 
     const useSharedButton = within(dialog).getByRole("button", { name: "Use shared" });
     fireEvent.click(useSharedButton);
 
     await waitFor(() => {
-      expect(within(dialog).getByRole("combobox", { name: "workspace mode" })).toHaveValue(
-        "shared",
-      );
-      expect(submitButton()).not.toBeDisabled();
+      expect(spawnSubmit()).not.toBeDisabled();
     });
+    expect(workspaceRadio("Shared")).toBeChecked();
   });
 
-  it("re-derives the workspace mode from the newly selected project after a project switch, even with an explicitly-confirmed stored draft", async () => {
+  it("resolves the new project's workspace and automatic model after a project switch", async () => {
     // This targets the in-modal switch path specifically: even a draft
     // that recorded a genuine explicit confirmation (workspaceModeConfirmedFor:
     // "api") was confirmed against whatever project it was saved for, not
@@ -1494,13 +1577,18 @@ describe("Dashboard project create/delete", () => {
         );
       }
       if (url.startsWith("/api/models")) {
-        return new Response(JSON.stringify({ models: [{ id: "sonnet", label: "Sonnet" }] }));
+        return Response.json({
+          models: [
+            { id: "sonnet", label: "Sonnet" },
+            { id: "opus", label: "Opus" },
+          ],
+        });
       }
       if (url.startsWith("/api/projects/api/spawn-defaults")) {
         return new Response(JSON.stringify({ model: null, worktree: true }));
       }
       if (url.startsWith("/api/projects/web/spawn-defaults")) {
-        return new Response(JSON.stringify({ model: null, worktree: false }));
+        return Response.json({ model: "opus", worktree: false });
       }
       if (url.endsWith("/preflight-batches")) {
         return new Response(JSON.stringify({ preflightBatchId: "test-batch" }));
@@ -1513,7 +1601,7 @@ describe("Dashboard project create/delete", () => {
             lifecycle: { instanceId: "test-instance", revision: 0, operation: null },
             project: "web",
             agent: "claude",
-            model: "sonnet",
+            model: "opus",
             prompt: "Do the thing",
             branch: "web-a1",
             worktree: false,
@@ -1546,41 +1634,35 @@ describe("Dashboard project create/delete", () => {
       target: { value: "Do the thing" },
     });
 
-    const workspaceModeSelect = within(dialog).getByRole("combobox", { name: "workspace mode" });
     // The restored draft (workspaceMode: "worktree") agrees with the
     // initial project's ("api") own resolved default, so this alone doesn't
     // distinguish the bug.
     await waitFor(() => {
-      expect(workspaceModeSelect).toHaveValue("worktree");
+      expect(workspaceRadio("Worktree")).toBeChecked();
+      expect(spawnAgentTrigger()).toHaveTextContent("Sonnet");
     });
 
-    fireEvent.change(within(dialog).getByRole("combobox", { name: "Spawn project" }), {
-      target: { value: "web" },
-    });
+    selectSpawnProject("Web");
 
     // "web" is configured shared. The shown mode must follow it, not the
     // stale draft/previous-project value.
     await waitFor(() => {
-      expect(workspaceModeSelect).toHaveValue("shared");
+      expect(workspaceRadio("Shared")).toBeChecked();
+      expect(spawnAgentTrigger()).toHaveTextContent("Opus");
     });
 
-    const submitButton = () => {
-      const button = dialog.querySelector('button[class*="min-w-32"]');
-      if (!(button instanceof HTMLButtonElement)) {
-        throw new Error("spawn submit button not found");
-      }
-      return button;
-    };
     await waitFor(() => {
-      expect(submitButton()).not.toBeDisabled();
+      expect(spawnSubmit()).not.toBeDisabled();
     });
-    fireEvent.click(submitButton());
+    fireEvent.click(spawnSubmit());
 
     await waitFor(() => {
       expect(spawnInit).toBeDefined();
     });
-    const body = JSON.parse(spawnInit?.body as string) as { overrides?: { worktree: boolean } };
-    expect(body.overrides).toEqual({ worktree: false });
+    expect(JSON.parse(spawnInit?.body as string)).toMatchObject({
+      model: "opus",
+      overrides: { worktree: false },
+    });
   });
 
   it("re-derives the workspace mode from the dashboard-filter-resolved project on open, even with a stored draft", async () => {
@@ -1688,24 +1770,16 @@ describe("Dashboard project create/delete", () => {
       target: { value: "Do the thing" },
     });
 
-    expect(within(dialog).getByRole("combobox", { name: "Spawn project" })).toHaveValue("web");
+    expect(spawnProject()).toHaveTextContent("Web");
 
-    const workspaceModeSelect = within(dialog).getByRole("combobox", { name: "workspace mode" });
     await waitFor(() => {
-      expect(workspaceModeSelect).toHaveValue("shared");
+      expect(workspaceRadio("Shared")).toBeChecked();
     });
 
-    const submitButton = () => {
-      const button = dialog.querySelector('button[class*="min-w-32"]');
-      if (!(button instanceof HTMLButtonElement)) {
-        throw new Error("spawn submit button not found");
-      }
-      return button;
-    };
     await waitFor(() => {
-      expect(submitButton()).not.toBeDisabled();
+      expect(spawnSubmit()).not.toBeDisabled();
     });
-    fireEvent.click(submitButton());
+    fireEvent.click(spawnSubmit());
 
     await waitFor(() => {
       expect(spawnInit).toBeDefined();
@@ -1756,28 +1830,26 @@ describe("Dashboard project create/delete", () => {
     });
 
     fireEvent.click(screen.getAllByRole("button", { name: "Spawn Session" })[0]);
-    let dialog = screen.getByRole("dialog");
-    const workspaceModeSelect = () =>
-      within(dialog).getByRole("combobox", { name: "workspace mode" });
+    const dialog = screen.getByRole("dialog");
     await waitFor(() => {
-      expect(workspaceModeSelect()).toHaveValue("worktree");
+      expect(workspaceRadio("Worktree")).toBeChecked();
     });
 
     // The user explicitly overrides the project's real ("worktree") default.
-    fireEvent.change(workspaceModeSelect(), { target: { value: "shared" } });
-    expect(workspaceModeSelect()).toHaveValue("shared");
+    fireEvent.click(workspaceRadio("Shared"));
+    expect(workspaceRadio("Shared")).toBeChecked();
 
     fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
     fireEvent.click(screen.getAllByRole("button", { name: "Spawn Session" })[0]);
-    dialog = screen.getByRole("dialog");
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
 
     // The explicit choice survives — it is not overwritten back to the
     // project's auto-derived "worktree" default once spawn-defaults settles.
-    expect(workspaceModeSelect()).toHaveValue("shared");
+    expect(workspaceRadio("Shared")).toBeChecked();
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Spawn model" })).toHaveTextContent("Sonnet");
+      expect(spawnAgentTrigger()).toHaveTextContent("Sonnet");
     });
-    expect(workspaceModeSelect()).toHaveValue("shared");
+    expect(workspaceRadio("Shared")).toBeChecked();
   });
 
   it("does not carry a project's explicit confirmation onto a different project resolved by the dashboard filter", async () => {
@@ -1883,24 +1955,16 @@ describe("Dashboard project create/delete", () => {
       target: { value: "Do the thing" },
     });
 
-    expect(within(dialog).getByRole("combobox", { name: "Spawn project" })).toHaveValue("web");
+    expect(spawnProject()).toHaveTextContent("Web");
 
-    const workspaceModeSelect = within(dialog).getByRole("combobox", { name: "workspace mode" });
     await waitFor(() => {
-      expect(workspaceModeSelect).toHaveValue("shared");
+      expect(workspaceRadio("Shared")).toBeChecked();
     });
 
-    const submitButton = () => {
-      const button = dialog.querySelector('button[class*="min-w-32"]');
-      if (!(button instanceof HTMLButtonElement)) {
-        throw new Error("spawn submit button not found");
-      }
-      return button;
-    };
     await waitFor(() => {
-      expect(submitButton()).not.toBeDisabled();
+      expect(spawnSubmit()).not.toBeDisabled();
     });
-    fireEvent.click(submitButton());
+    fireEvent.click(spawnSubmit());
 
     await waitFor(() => {
       expect(spawnInit).toBeDefined();
@@ -1990,38 +2054,29 @@ describe("Dashboard project create/delete", () => {
       target: { value: "Do the thing" },
     });
 
-    const workspaceModeSelect = within(dialog).getByRole("combobox", { name: "workspace mode" });
-    const projectSelect = within(dialog).getByRole("combobox", { name: "Spawn project" });
     await waitFor(() => {
-      expect(workspaceModeSelect).toHaveValue("worktree");
+      expect(workspaceRadio("Worktree")).toBeChecked();
     });
 
     // Explicitly override api's own ("worktree") default.
-    fireEvent.change(workspaceModeSelect, { target: { value: "shared" } });
-    expect(workspaceModeSelect).toHaveValue("shared");
+    fireEvent.click(workspaceRadio("Shared"));
+    expect(workspaceRadio("Shared")).toBeChecked();
 
-    fireEvent.change(projectSelect, { target: { value: "web" } });
+    selectSpawnProject("Web");
     await waitFor(() => {
-      expect(workspaceModeSelect).toHaveValue("shared");
+      expect(workspaceRadio("Shared")).toBeChecked();
     });
 
-    fireEvent.change(projectSelect, { target: { value: "api" } });
+    selectSpawnProject("API");
 
     // The confirmation belongs to api, so it must still hold once api is
     // resolved again — not silently dropped by the trip through web.
-    expect(workspaceModeSelect).toHaveValue("shared");
+    expect(workspaceRadio("Shared")).toBeChecked();
 
-    const submitButton = () => {
-      const button = dialog.querySelector('button[class*="min-w-32"]');
-      if (!(button instanceof HTMLButtonElement)) {
-        throw new Error("spawn submit button not found");
-      }
-      return button;
-    };
     await waitFor(() => {
-      expect(submitButton()).not.toBeDisabled();
+      expect(spawnSubmit()).not.toBeDisabled();
     });
-    fireEvent.click(submitButton());
+    fireEvent.click(spawnSubmit());
 
     await waitFor(() => {
       expect(spawnInit).toBeDefined();
