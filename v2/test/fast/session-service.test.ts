@@ -368,6 +368,7 @@ const TODO_PROMPT = `Spur ToDo:
 - The ledger starts empty unless a handoff moved items to you (listed under Inherited ToDo). You own every item.
 - One step, one item: add it with \`"$SPUR_TODO_COMMAND" add --text <step> --reason <why>\` before you do the step, then complete or cancel it right after. \`--text\` is the concrete imperative step; \`--reason\` is why it exists, what triggered it, or the acceptance signal.
 - Hold an item with a reason when blocked; name the required human action for a human hold. Resume held work before continuing.
+- Waiting on another PR or session: hold with \`--wait-pr <url>\` or \`--wait-session <id>\`; Spur wakes you once when it merges, closes or ends.
 - Cannot finish, self-destruct, or hand off yourself with an empty ledger; cannot finish or self-destruct with open/held work. Handoff moves open/held items to the successor.
 
 Spur snapshot:
@@ -47248,6 +47249,38 @@ describe("SessionService", () => {
     expect(writeSessionMock).not.toHaveBeenCalled();
   });
 
+  it("keeps a stale errored record errored when the pane is live but the agent process is gone", async () => {
+    const sessions = createSessionStore();
+    sessions.set("api-1", {
+      id: "api-1",
+      project: "api",
+      agent: "claude",
+      prompt: "hello",
+      branch: "api-1",
+      worktree: true,
+      worktreePath: "/tmp/spur-worktrees/api/api-1",
+      tmuxSession: "api-1",
+      launchCommand: "claude --dangerously-skip-permissions",
+      status: "errored",
+      error: "Agent runtime exited unexpectedly.",
+      errorSource: "inferred_runtime_exit",
+      createdAt: "2026-03-18T10:00:00.000Z",
+      updatedAt: "2026-03-18T10:01:00.000Z",
+    });
+    tmuxSessionExistsMock.mockResolvedValue(true);
+    tmuxPaneDeadMock.mockResolvedValue(false);
+    isProcessRunningInTmuxMock.mockResolvedValue(false);
+
+    const service = await createDisposedSessionService();
+
+    const result = await service.get("api-1");
+
+    expect(result.status).toBe("errored");
+    expect(result.state).toBe("error");
+    expect(sessions.get("api-1")?.status).toBe("errored");
+    expect(writeSessionMock).not.toHaveBeenCalled();
+  });
+
   it("does not promote manual pause or terminal stopped-like records", async () => {
     const records: SessionRecord[] = [
       {
@@ -87655,6 +87688,72 @@ describe("SessionService", () => {
         expect(sendIdx).toBeGreaterThan(sidecarIdx);
       });
 
+      it("restores a stale-parked holder for one wait wake", async () => {
+        mockClaudeJsonlState("waiting");
+        const parked: SessionRecord = {
+          id: "api-1",
+          project: "api",
+          agent: "claude",
+          agentSessionId: "session-uuid",
+          prompt: "hello",
+          branch: "api-1",
+          worktree: true,
+          worktreePath: "/tmp/spur-worktrees/api/api-1",
+          tmuxSession: "api-1",
+          launchCommand: "claude --dangerously-skip-permissions",
+          status: "stopped",
+          stopReason: "stale_timeout",
+          createdAt: "2026-03-18T10:00:00.000Z",
+          updatedAt: "2026-03-18T09:00:00.000Z",
+        };
+        const sessions = createSessionStore(parked, { ...parked, id: "api-2", status: "running" });
+        let relaunched = false;
+        tmuxSessionExistsMock.mockImplementation(async () => relaunched);
+        createTmuxSessionMock.mockImplementation(async () => {
+          relaunched = true;
+        });
+        isProcessRunningInTmuxMock.mockResolvedValue(true);
+        sendMessageToTmuxMock.mockResolvedValue(undefined);
+        const service = await createDisposedSessionService();
+        const actor = { kind: "agent", agent: "claude", sessionId: "api-1" } as const;
+        const added = await service.mutateTodo(
+          "api-1",
+          { action: "add", text: "Ship it", reason: "r" },
+          actor,
+        );
+        const itemId = added.items[0]?.id ?? "";
+        await service.mutateTodo(
+          "api-1",
+          {
+            action: "hold",
+            itemId,
+            blocker: "external",
+            reason: "Waiting",
+            waitFor: [{ kind: "session", sessionId: "api-2" }],
+          },
+          actor,
+        );
+        sessions.set("api-2", { ...parked, id: "api-2", status: "completed" });
+        const sweep = () =>
+          (service as unknown as { processTodoHoldWakes(): Promise<void> }).processTodoHoldWakes();
+
+        await sweep();
+        await vi.advanceTimersByTimeAsync(60_000);
+        await sweep();
+        await vi.advanceTimersByTimeAsync(60_000);
+
+        expect(createTmuxSessionMock).toHaveBeenCalledTimes(1);
+        expect(sessions.get("api-1")).toMatchObject({
+          status: "running",
+          todoHoldWakes: [{ itemId, wake: { delivered: true } }],
+          queuedMessages: {
+            messages: [expect.stringContaining("Spur ToDo wait resolved")],
+            todoResumeWakes: [{ origin: { itemId, kind: "wait" } }],
+          },
+        });
+        expect(sessions.get("api-1")).not.toHaveProperty("stopReason");
+      });
+
       it("relaunch clears a cached sidecar-start refusal for every project sidecar (restore's fresh-launch fallback shares this same target)", async () => {
         loadConfigMock.mockReturnValue({
           ...baseConfig(),
@@ -94884,13 +94983,13 @@ describe("SessionService", () => {
       });
       service.startBackgroundLoops();
 
-      // AC10: `startBackgroundLoops` registers exactly the eight pre-existing
+      // AC10: `startBackgroundLoops` registers exactly the nine pre-existing
       // loops (attention, scheduled wake, sidecar reaper, memory shed,
-      // dashboard cache, reaper, session gc, usage recheck) — no extra timer
-      // for this feature. Not asserted by filtering on REAP_INTERVAL_MS's value alone:
+      // dashboard cache, reaper, session gc, usage recheck, ToDo wait sweep)
+      // — no extra timer for this feature. Not asserted by filtering on REAP_INTERVAL_MS's value alone:
       // SESSION_GC_TICK_MS coincidentally shares the same 5-minute period, so
       // two calls legitimately carry that same ms argument already.
-      expect(setIntervalSpy).toHaveBeenCalledTimes(8);
+      expect(setIntervalSpy).toHaveBeenCalledTimes(9);
       const reaperIntervalCalls = setIntervalSpy.mock.calls.filter(
         (call) => call[1] === REAP_INTERVAL_MS,
       );

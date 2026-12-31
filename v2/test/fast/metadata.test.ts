@@ -391,6 +391,28 @@ describe("final question answer metadata", () => {
     return { session, binding };
   }
 
+  it("keeps durable held-send stamps after the matching queue binding drains", async () => {
+    const dataDir = await newDataDir();
+    const { session } = fixture(dataDir);
+    writeSession(dataDir, session);
+    expect(readSession(dataDir, session.id)?.heldSendStamps).toBeUndefined();
+
+    const heldSendStamps = [{ keyDigest: "1".repeat(64), messageDigest: "2".repeat(64) }];
+    const queuedMessages = {
+      messages: ["review receipt"],
+      awaitingPrompt: false,
+      consentHeld: ["review receipt"],
+    };
+    writeSession(dataDir, { ...session, heldSendStamps, queuedMessages });
+    expect(readSession(dataDir, session.id)).toMatchObject({ queuedMessages, heldSendStamps });
+    writeSession(dataDir, { ...session, heldSendStamps });
+    expect(readSession(dataDir, session.id)?.queuedMessages).toBeUndefined();
+    expect(readSession(dataDir, session.id)?.heldSendStamps).toEqual(heldSendStamps);
+
+    writeSession(dataDir, { ...session, heldSendStamps: [...heldSendStamps, ...heldSendStamps] });
+    expect(readSession(dataDir, session.id)?.heldSendStamps).toBeNull();
+  });
+
   it("round-trips final-answer fences through queue, typed, failed and retry records", async () => {
     const dataDir = await newDataDir();
     const { session, binding } = fixture(dataDir);
@@ -2400,6 +2422,69 @@ describe("session workspaceId normalization", () => {
       writeSession(dataDir, { ...record, taskReminder: malformed });
       expect(readSession(dataDir, record.id)?.taskReminder).toBeUndefined();
     }
+  });
+
+  it("normalizes todoHoldWakes", async () => {
+    const dataDir = await newDataDir();
+    const at = "2026-11-01T00:00:00.000Z";
+    const good = {
+      itemId: "i1",
+      reminders: { count: 3, at },
+      wake: { holdEventId: "e1", attempts: 2, at, delivered: true as const },
+    };
+    const record = { ...legacyBase, id: "api-2", tmuxSession: "api-2" };
+    writeSession(dataDir, { ...record, todoHoldWakes: [good] });
+    expect(readSession(dataDir, record.id)?.todoHoldWakes).toEqual([good]);
+    writeSession(dataDir, {
+      ...record,
+      todoHoldWakes: [
+        good,
+        { ...good },
+        { itemId: "i2", reminders: { count: 4, at } },
+        { itemId: "i3", reminders: { count: 0, at } },
+        { itemId: "i4", wake: { holdEventId: "e", attempts: 4, at } },
+        { itemId: "i5", wake: { holdEventId: "", attempts: 1, at } },
+        { itemId: "i6", reminders: { count: 1, at: "nope" } },
+        { itemId: "i7", wake: { holdEventId: "e", attempts: 0, at, delivered: false } },
+      ] as never,
+    });
+    expect(readSession(dataDir, record.id)?.todoHoldWakes).toEqual([
+      good,
+      { itemId: "i7", wake: { holdEventId: "e", attempts: 0, at } },
+    ]);
+    writeSession(dataDir, { ...record, todoHoldWakes: "x" as never });
+    expect(readSession(dataDir, record.id)?.todoHoldWakes).toBeUndefined();
+  });
+
+  it("keeps a wait resume-wake origin", async () => {
+    const dataDir = await newDataDir();
+    const message = "Spur ToDo wait resolved";
+    const origin = { itemId: "i1", eventId: "e1", kind: "wait" as const };
+    const record: SessionRecord = {
+      ...legacyBase,
+      id: "api-2",
+      tmuxSession: "api-2",
+      queuedMessages: {
+        messages: [message],
+        awaitingPrompt: true,
+        todoResumeWakes: [{ message, origin }],
+      },
+    };
+    writeSession(dataDir, record);
+    expect(readSession(dataDir, record.id)?.queuedMessages?.todoResumeWakes).toEqual([
+      { message, origin },
+    ]);
+    writeSession(dataDir, {
+      ...record,
+      queuedMessages: {
+        messages: [message],
+        awaitingPrompt: true,
+        todoResumeWakes: [{ message, origin: { ...origin, kind: "other" } as never }],
+      },
+    });
+    expect(readSession(dataDir, record.id)?.queuedMessages?.todoResumeWakes).toEqual([
+      { message, origin: { itemId: "i1", eventId: "e1" } },
+    ]);
   });
 
   it("round-trips authChangePing and drops malformed claims", async () => {

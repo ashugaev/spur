@@ -559,6 +559,7 @@ const readCodexRolloutStateMock: Mock = vi.fn();
 const codexRateLimitPermissionMock: Mock = vi.fn();
 const scanCodexRolloutForMessageMock: Mock = vi.fn();
 const ghMock: Mock = vi.fn();
+const readTaskLedgerSourcesMock: Mock = vi.fn();
 const TEST_ARTIFACTS_ROOT = mkdtempSync(join(tmpdir(), "spur-session-artifacts-test-"));
 const artifactDirForSession = (sessionId: string) => resolve(TEST_ARTIFACTS_ROOT, sessionId);
 let TEST_DATA_DIR = resolve(`/tmp/spur-session-service-test-${process.pid}`);
@@ -575,6 +576,7 @@ const consentRepositoryMock: Mock = vi.fn();
 const readTelegramBindingsMock: Mock = vi.fn();
 const readTelegramReplyTargetMock: Mock = vi.fn();
 const readArchivedSessionMock: Mock = vi.fn();
+const listArchivedSessionsMock: Mock = vi.fn();
 const listTelegramTopicSessionIdsMock: Mock = vi.fn();
 const readTelegramTopicGcClockMock: Mock = vi.fn();
 const listUnboundManagedTelegramTopicsMock: Mock = vi.fn();
@@ -587,6 +589,7 @@ const sendTelegramReplyMock: Mock = vi.fn();
 const sendTelegramChatActionMock: Mock = vi.fn();
 const editTelegramTopicMock: Mock = vi.fn();
 const closeTelegramTopicMock: Mock = vi.fn();
+const deleteTelegramMessageMock: Mock = vi.fn();
 const deleteTelegramTopicMock: Mock = vi.fn();
 const createTelegramTopicMock: Mock = vi.fn();
 const writeTelegramBindingsMock: Mock = vi.fn();
@@ -887,6 +890,7 @@ vi.mock("../../src/desktop-notify.js", () => ({
 
 vi.mock("../../src/telegram-source-state.js", async (importOriginal) => ({
   ...(await importOriginal<typeof telegramSourceStateModule>()),
+  deleteTelegramMessage: deleteTelegramMessageMock,
   deleteTelegramTopic: deleteTelegramTopicMock,
   createTelegramTopic: createTelegramTopicMock,
   sendTelegramReply: sendTelegramReplyMock,
@@ -950,7 +954,7 @@ vi.mock("../../src/metadata.js", async (importOriginal) => {
     listServiceInstances: listServiceInstancesMock,
     listServiceInstancesForSession: listServiceInstancesForSessionMock,
     listSessions: listSessionsMock,
-    listArchivedSessions: actual.listArchivedSessions,
+    listArchivedSessions: listArchivedSessionsMock,
     readAvailableBacklogItems: readAvailableBacklogItemsMock,
     readServiceInstance: readServiceInstanceMock,
     readSession: readSessionMock,
@@ -981,6 +985,7 @@ vi.mock("../../src/metadata.js", async (importOriginal) => {
     readTelegramTopicGcFailures: readTelegramTopicGcFailuresMock,
     writeTelegramTopicGcFailures: writeTelegramTopicGcFailuresMock,
     recordTelegramMessages: recordTelegramMessagesMock,
+    findTelegramQuestionMessages: actual.findTelegramQuestionMessages,
     requestGitHubMergeConflictRestoreReplay: requestGitHubMergeConflictRestoreReplayMock,
     writeTelegramBindings: writeTelegramBindingsMock,
     writeTelegramReplyTarget: writeTelegramReplyTargetMock,
@@ -1021,8 +1026,10 @@ vi.mock("../../src/session-tasks.js", async (importOriginal) => {
 
 vi.mock("../../src/todo.js", async (importOriginal) => {
   const actual = await importOriginal<typeof todoModule>();
+  readTaskLedgerSourcesMock.mockImplementation(actual.readTaskLedgerSources);
   return {
     ...actual,
+    readTaskLedgerSources: readTaskLedgerSourcesMock,
     ensureTodoLedger: vi.fn(() => ({
       revision: "fixture-resolved",
       status: "resolved",
@@ -2004,6 +2011,12 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
     });
   readTelegramReplyTargetMock.mockReset().mockReturnValue(null);
   readArchivedSessionMock.mockReset().mockReturnValue(null);
+  // Real listing unless a test installs an implementation; calls stay countable.
+  listArchivedSessionsMock
+    .mockReset()
+    .mockImplementation((...args: Parameters<typeof metadataModule.listArchivedSessions>) =>
+      actualMetadataModule.listArchivedSessions(...args),
+    );
   listTelegramTopicSessionIdsMock.mockReset().mockReturnValue(new Set());
   readTelegramTopicGcClockMock.mockReset().mockReturnValue(null);
   listUnboundManagedTelegramTopicsMock.mockReset().mockReturnValue([]);
@@ -2092,6 +2105,7 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
     .mockImplementation(async (input: { beforeLaunch?: () => void }) => {
       input?.beforeLaunch?.();
     });
+  deleteTelegramMessageMock.mockReset().mockResolvedValue(undefined);
   deleteTelegramTopicMock.mockReset().mockResolvedValue("deleted");
   createTelegramTopicMock.mockReset().mockResolvedValue(55);
   timerPromisesImmediateMock.mockReset().mockResolvedValue(undefined);
@@ -2648,6 +2662,7 @@ export {
   codexRateLimitPermissionMock,
   scanCodexRolloutForMessageMock,
   ghMock,
+  readTaskLedgerSourcesMock,
   TEST_ARTIFACTS_ROOT,
   artifactDirForSession,
   TEST_DATA_DIR,
@@ -2662,6 +2677,7 @@ export {
   readTelegramBindingsMock,
   readTelegramReplyTargetMock,
   readArchivedSessionMock,
+  listArchivedSessionsMock,
   listTelegramTopicSessionIdsMock,
   readTelegramTopicGcClockMock,
   listUnboundManagedTelegramTopicsMock,
@@ -2674,6 +2690,7 @@ export {
   sendTelegramChatActionMock,
   editTelegramTopicMock,
   closeTelegramTopicMock,
+  deleteTelegramMessageMock,
   deleteTelegramTopicMock,
   createTelegramTopicMock,
   timerPromisesImmediateMock,

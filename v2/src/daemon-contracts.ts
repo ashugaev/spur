@@ -375,11 +375,16 @@ const requestBodies = {
         "string",
         "Nonblank required for hold with human blocker; forbidden with external blocker.",
       ),
+      field(
+        "waitFor",
+        'Array<{kind:"pr",url:string}|{kind:"session",sessionId:string}>',
+        "Hold with external blocker only. One or two targets of distinct kinds; pr url is a GitHub pull request URL. Refused with 400 invalid_todo_request for the holder itself, an unknown or ended session, or a merged, closed or missing PR.",
+      ),
     ],
     [
       "add:{action,text,reason}",
       "complete/cancel:{action,itemId,reason}",
-      "hold:{action,itemId,reason,blocker,requiredHumanAction?}",
+      "hold:{action,itemId,reason,blocker,requiredHumanAction?,waitFor?}",
       "resume:{action,itemId}",
     ],
   ),
@@ -1360,6 +1365,27 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     },
   ),
   operation(
+    "send_held_message",
+    "POST",
+    "/sessions/{sessionId}/send-held",
+    "Durably queue plain text without interrupting a pending interface consent request.",
+    {
+      agentHidden: true,
+      body: body("HeldSendRequest", [
+        field("message", "string", "Nonblank text; slash commands are refused.", true),
+        field(
+          "holdForConsent",
+          "string",
+          "Per-destination retry key, 1–128 characters without control characters.",
+          true,
+        ),
+      ]),
+      response:
+        "{sessionId,queued:true,holdForConsent} after durable acceptance. Identical retries return the receipt after drain; changed text with the same key returns 409.",
+      examples: [],
+    },
+  ),
+  operation(
     "remove_queued_message",
     "POST",
     "/sessions/{sessionId}/queue/remove",
@@ -1438,7 +1464,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "submit_launch",
     "POST",
     "/sessions/{sessionId}/launch/submit",
-    "Submit pending launch prompt.",
+    "Submit a pending prompt; held text returns 409 while interface consent awaits a decision.",
   ),
   operation(
     "retry_submit",

@@ -10,6 +10,7 @@ import {
   sendTelegramChatAction,
   sendTelegramReply,
   type TelegramPhoto,
+  TelegramReplyPartialError,
   telegramTopicIsDeleting,
 } from "../../src/telegram-source-state.js";
 import { presentConsent, proposeConsent } from "../../src/review-interface-consent.js";
@@ -632,13 +633,14 @@ describe("sendTelegramReply images", () => {
         }),
       );
 
-    await expect(
-      sendTelegramReply(config, { chatId: -1001, messageThreadId: 7 }, "done", {
-        images: [png("a.png"), png("b.png")],
-      }),
-    ).rejects.toThrow(
+    const sent = sendTelegramReply(config, { chatId: -1001, messageThreadId: 7 }, "done", {
+      images: [png("a.png"), png("b.png")],
+    });
+    await expect(sent).rejects.toThrow(
       "Telegram reply failed after 2 photo(s) were sent (message ids: 10, 11); later text may have been accepted; nothing resent: Telegram reply failed: Bad Request: chat not found",
     );
+    await expect(sent).rejects.toBeInstanceOf(TelegramReplyPartialError);
+    await expect(sent).rejects.toMatchObject({ messageIds: [10, 11] });
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
@@ -769,11 +771,11 @@ describe("Telegram message acceptance uncertainty", () => {
     { outcome: "mixed validity", result: [{ message_id: 10 }, { message_id: "invalid" }] },
   ])("retains known IDs from $outcome album without later text or replay", async ({ result }) => {
     vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify({ ok: true, result })));
-    await expect(
-      sendTelegramReply(config, { chatId: -1001, messageThreadId: 7 }, "later text", {
-        images: [photo, photo],
-      }),
-    ).rejects.toThrow("known message ids: 10");
+    const sent = sendTelegramReply(config, { chatId: -1001, messageThreadId: 7 }, "later text", {
+      images: [photo, photo],
+    });
+    await expect(sent).rejects.toThrow("known message ids: 10");
+    await expect(sent).rejects.toMatchObject({ messageIds: [10] });
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(vi.mocked(fetch).mock.calls.map(([url]) => String(url).split("/").at(-1))).toEqual([
       "sendMediaGroup",
@@ -788,13 +790,13 @@ describe("Telegram message acceptance uncertainty", () => {
           new Response(JSON.stringify({ ok: true, result: { message_id: 77 } })),
         )
         .mockRejectedValue(new Error("accepted later chunk; response lost"));
-      await expect(
-        sendTelegramReply(
-          config,
-          { chatId: 123, ...(placeholder ? { statusMessageId: 77 } : {}) },
-          "x".repeat(9000),
-        ),
-      ).rejects.toThrow("message ids: 77");
+      const sent = sendTelegramReply(
+        config,
+        { chatId: 123, ...(placeholder ? { statusMessageId: 77 } : {}) },
+        "x".repeat(9000),
+      );
+      await expect(sent).rejects.toThrow("message ids: 77");
+      await expect(sent).rejects.toMatchObject({ messageIds: [77] });
       expect(fetch).toHaveBeenCalledTimes(2);
     },
   );

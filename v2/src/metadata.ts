@@ -47,6 +47,7 @@ import {
   type TelegramReplyTarget,
   type TelegramRouteSnapshot,
   type TelegramTopicAllocation,
+  type TodoHoldWakeState,
   type TokenUsageTotals,
   type WorkItemLifecycleRecord,
   type WorkItemLifecycleState,
@@ -832,7 +833,8 @@ function isTelegramMessageOwner(value: unknown): value is TelegramMessageOwner {
     Number.isInteger(owner.messageId) &&
     typeof owner.sessionId === "string" &&
     owner.sessionId.length > 0 &&
-    (owner.question === undefined || typeof owner.question === "string")
+    (owner.question === undefined || typeof owner.question === "string") &&
+    (owner.generalRoute === undefined || isTelegramRouteSnapshot(owner.generalRoute))
   );
 }
 
@@ -1272,6 +1274,9 @@ function normalizeQueuedMessagesState(
   queuedMessages: SessionQueuedMessagesState,
 ): SessionQueuedMessagesState {
   const cold = queuedMessages.coldInput;
+  const consentHeld = Array.isArray(queuedMessages.consentHeld)
+    ? queuedMessages.messages.filter((message) => queuedMessages.consentHeld?.includes(message))
+    : [];
   const todoResumeWakes: NonNullable<SessionQueuedMessagesState["todoResumeWakes"]> = [];
   if (Array.isArray(queuedMessages.todoResumeWakes)) {
     for (const entry of queuedMessages.todoResumeWakes as unknown[]) {
@@ -1289,6 +1294,7 @@ function normalizeQueuedMessagesState(
   return {
     messages: queuedMessages.messages,
     awaitingPrompt: queuedMessages.awaitingPrompt,
+    ...(consentHeld.length ? { consentHeld } : {}),
     ...(todoResumeWakes.length ? { todoResumeWakes } : {}),
     ...(cold &&
     typeof cold.agentSessionId === "string" &&
@@ -1317,6 +1323,28 @@ function normalizeQueuedMessagesState(
   };
 }
 
+function normalizeHeldSendStamps(value: unknown): SessionRecord["heldSendStamps"] {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) return null;
+  const sha256 = /^[0-9a-f]{64}$/;
+  const stamps: NonNullable<SessionRecord["heldSendStamps"]> = [];
+  const keys = new Set<string>();
+  for (const entry of value as unknown[]) {
+    if (
+      !isRecord(entry) ||
+      typeof entry.keyDigest !== "string" ||
+      !sha256.test(entry.keyDigest) ||
+      typeof entry.messageDigest !== "string" ||
+      !sha256.test(entry.messageDigest) ||
+      keys.has(entry.keyDigest)
+    )
+      return null;
+    keys.add(entry.keyDigest);
+    stamps.push({ keyDigest: entry.keyDigest, messageDigest: entry.messageDigest });
+  }
+  return stamps;
+}
+
 function normalizeTodoResumeWakeOrigin(
   value: unknown,
 ): NonNullable<SessionRecord["queuedMessageTyped"]>["todoResumeWake"] {
@@ -1325,8 +1353,63 @@ function normalizeTodoResumeWakeOrigin(
     value.itemId.length > 0 &&
     typeof value.eventId === "string" &&
     value.eventId.length > 0
-    ? { itemId: value.itemId, eventId: value.eventId }
+    ? {
+        itemId: value.itemId,
+        eventId: value.eventId,
+        ...(value.kind === "wait" ? { kind: "wait" as const } : {}),
+      }
     : undefined;
+}
+
+function normalizeTodoHoldWakes(value: unknown): TodoHoldWakeState[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const validTime = (at: unknown): at is string =>
+    typeof at === "string" && Number.isFinite(Date.parse(at));
+  const entries: TodoHoldWakeState[] = [];
+  for (const entry of value as unknown[]) {
+    if (
+      !isRecord(entry) ||
+      typeof entry.itemId !== "string" ||
+      entry.itemId.length === 0 ||
+      entries.some((known) => known.itemId === entry.itemId)
+    ) {
+      continue;
+    }
+    const reminders = entry.reminders;
+    const wake = entry.wake;
+    const validReminders =
+      isRecord(reminders) &&
+      Number.isInteger(reminders.count) &&
+      (reminders.count as number) >= 1 &&
+      (reminders.count as number) <= AUTOMATIC_REMINDER_MAX_ATTEMPTS &&
+      validTime(reminders.at);
+    const validWake =
+      isRecord(wake) &&
+      typeof wake.holdEventId === "string" &&
+      wake.holdEventId.length > 0 &&
+      Number.isInteger(wake.attempts) &&
+      (wake.attempts as number) >= 0 &&
+      (wake.attempts as number) <= AUTOMATIC_REMINDER_MAX_ATTEMPTS &&
+      validTime(wake.at);
+    if (!validReminders && !validWake) continue;
+    entries.push({
+      itemId: entry.itemId,
+      ...(validReminders
+        ? { reminders: { count: reminders.count as number, at: reminders.at as string } }
+        : {}),
+      ...(validWake
+        ? {
+            wake: {
+              holdEventId: wake.holdEventId as string,
+              attempts: wake.attempts as number,
+              at: wake.at as string,
+              ...(wake.delivered === true ? { delivered: true as const } : {}),
+            },
+          }
+        : {}),
+    });
+  }
+  return entries.length > 0 ? entries : undefined;
 }
 
 function normalizeFinalQuestionAnswers(value: unknown): SessionRecord["finalQuestionAnswers"] {
@@ -1389,6 +1472,7 @@ function normalizeQueuedMessageTyped(
     typedAt: typed.typedAt,
     ...(ackBaseline ? { ackBaseline } : {}),
     ...(todoResumeWake ? { todoResumeWake } : {}),
+    ...(typed.consentHeld === true ? { consentHeld: true as const } : {}),
   };
 }
 
@@ -2035,6 +2119,7 @@ function normalizeClaudeStatusOwner(value: unknown): SessionRecord["claudeStatus
 function normalizeSessionRecord(session: SessionRecord): SessionRecord {
   validateDurableSpawnFields(session);
   const normalizedSession = normalizeSessionPrBinding(session);
+  const heldSendStamps = normalizeHeldSendStamps(normalizedSession.heldSendStamps);
   // The request is an equality fingerprint, never replayed as executable input.
   const birthRequest = normalizedSession.triggerBirthRequest;
   const triggerBirth =
@@ -2084,6 +2169,7 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
   const taskStatus =
     declaration?.agentLaunchId === normalizedSession.agentLaunchId ? declaration : undefined;
   const reminder = normalizedSession.taskReminder;
+  const todoHoldWakes = normalizeTodoHoldWakes(normalizedSession.todoHoldWakes);
   const sidecarProcs = normalizeSidecarProcs(normalizedSession.sidecarProcs);
   const sidecarLaunches: Record<string, string> = {};
   if (isRecord(normalizedSession.sidecarLaunches)) {
@@ -2266,6 +2352,7 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     ...(normalizedSession.queuedMessages
       ? { queuedMessages: normalizeQueuedMessagesState(normalizedSession.queuedMessages) }
       : {}),
+    ...(heldSendStamps !== undefined ? { heldSendStamps } : {}),
     ...(finalQuestionAnswers !== undefined ? { finalQuestionAnswers } : {}),
     ...(submitUnconfirmedAt ? { submitUnconfirmedAt } : {}),
     ...(typeof normalizedSession.submitRequeuedMessage === "string"
@@ -2279,6 +2366,9 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
             message: normalizedSession.submitFailedMessage.message,
             at: normalizedSession.submitFailedMessage.at,
             ...(failedWake ? { todoResumeWake: failedWake } : {}),
+            ...(normalizedSession.submitFailedMessage.consentHeld === true
+              ? { consentHeld: true as const }
+              : {}),
           },
         }
       : {}),
@@ -2352,6 +2442,7 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
           },
         }
       : {}),
+    ...(todoHoldWakes ? { todoHoldWakes } : {}),
     ...(normalizedSession.claudeAccountId
       ? { claudeAccountId: normalizedSession.claudeAccountId }
       : {}),
@@ -3797,22 +3888,56 @@ export function writeTelegramBindings(
   });
 }
 
+function readTelegramMessageLedger(path: string, requireReadable = false): { messages: unknown[] } {
+  if (!requireReadable && !existsSync(path)) return { messages: [] };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(path, "utf-8"));
+  } catch (error) {
+    if (requireReadable && !isEnoent(error)) throw error;
+    return { messages: [] };
+  }
+  if (isRecord(parsed) && Array.isArray(parsed["messages"]))
+    return { ...parsed, messages: parsed["messages"] };
+  if (requireReadable) throw new Error("Invalid Telegram message ownership ledger");
+  return { messages: [] };
+}
+
 function readTelegramMessages(
   dataDir: string,
   projectId: string,
   sourceId: string,
 ): TelegramMessageOwner[] {
+  return readTelegramMessageLedger(
+    telegramMessageFilePath(dataDir, projectId, sourceId),
+  ).messages.filter(isTelegramMessageOwner);
+}
+
+/** Retains legacy General post routes before an operator clears their allocation journal. */
+export function retainTelegramGeneralQuestionRoutes(
+  dataDir: string,
+  allocation: Extract<TelegramTopicAllocation, { phase: "creating" | "unknown" }>,
+): void {
+  const { route, sessionId, fallbackNotices } = allocation;
+  const keys = new Set(fallbackNotices?.filter((key) => key.startsWith("q:")));
+  if (keys.size === 0) return;
+  const { projectId, sourceId, chatId } = route;
   const path = telegramMessageFilePath(dataDir, projectId, sourceId);
-  if (!existsSync(path)) return [];
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(readFileSync(path, "utf-8"));
-  } catch {
-    return [];
-  }
-  if (!parsed || typeof parsed !== "object") return [];
-  const messages = (parsed as { messages?: unknown }).messages;
-  return Array.isArray(messages) ? messages.filter(isTelegramMessageOwner) : [];
+  const ledger = readTelegramMessageLedger(path, true);
+  const messages = ledger.messages.map((owner) => {
+    if (
+      !isTelegramMessageOwner(owner) ||
+      owner.sessionId !== sessionId ||
+      owner.chatId !== chatId ||
+      owner.generalRoute !== undefined ||
+      owner.question === undefined ||
+      !keys.has(`q:${owner.question}`)
+    )
+      return owner;
+    return { ...owner, generalRoute: route };
+  });
+  if (messages.some((message, index) => message !== ledger.messages[index]))
+    writeJsonFile(path, { ...ledger, messages });
 }
 
 /** Records bot messages a session sent, upserting by chat and message id. Empty ids write nothing. */
@@ -3820,7 +3945,7 @@ export function recordTelegramMessages(
   dataDir: string,
   projectId: string,
   sourceId: string,
-  owner: { sessionId: string; chatId: number; question?: string },
+  owner: Omit<TelegramMessageOwner, "messageId">,
   messageIds: number[],
 ): void {
   if (messageIds.length === 0) return;
@@ -3829,10 +3954,8 @@ export function recordTelegramMessages(
     (message) => message.chatId !== owner.chatId || !recorded.has(message.messageId),
   );
   const added = [...recorded].map((messageId) => ({
-    chatId: owner.chatId,
+    ...owner,
     messageId,
-    sessionId: owner.sessionId,
-    ...(owner.question !== undefined ? { question: owner.question } : {}),
   }));
   writeJsonFile(telegramMessageFilePath(dataDir, projectId, sourceId), {
     messages: [...kept, ...added].slice(-MAX_TELEGRAM_MESSAGES),
@@ -3874,9 +3997,15 @@ export function findTelegramQuestionMessages(
   sourceId: string,
   chatId: number,
   question: string,
+  matchesOwner?: (owner: TelegramMessageOwner) => boolean,
 ): number[] {
   return readTelegramMessages(dataDir, projectId, sourceId)
-    .filter((message) => message.chatId === chatId && message.question === question)
+    .filter(
+      (message) =>
+        message.chatId === chatId &&
+        message.question === question &&
+        (matchesOwner === undefined || matchesOwner(message)),
+    )
     .map((message) => message.messageId);
 }
 

@@ -548,6 +548,8 @@ export interface TelegramMessageOwner {
   sessionId: string;
   /** "<requestId>:<questionIndex>" when the message posted a declared question. */
   question?: string;
+  /** Original route of a question posted in General before its topic was settled. */
+  generalRoute?: TelegramRouteSnapshot;
 }
 
 export interface TelegramNoticeAttempt {
@@ -1343,6 +1345,7 @@ export interface SessionPipelineState {
 export interface SessionQueuedMessagesState {
   messages: string[];
   awaitingPrompt: boolean;
+  consentHeld?: string[];
   coldInput?: ColdQueuedInput;
   todoResumeWakes?: Array<{ message: string; origin: TodoResumeWakeOrigin }>;
 }
@@ -1350,6 +1353,15 @@ export interface SessionQueuedMessagesState {
 export interface TodoResumeWakeOrigin {
   itemId: string;
   eventId: string;
+  /** "wait": daemon wake or reminder bound to the item_held event `eventId`. */
+  kind?: "wait";
+}
+
+/** Per held item: free-text reminder budget and the one dependency wake of the current hold. */
+export interface TodoHoldWakeState {
+  itemId: string;
+  reminders?: { count: number; at: string };
+  wake?: { holdEventId: string; attempts: number; at: string; delivered?: true };
 }
 
 export interface ColdQueuedInput {
@@ -1555,6 +1567,8 @@ export interface SessionRecord {
   sidecarLaunches?: Record<string, string>;
   pipeline?: SessionPipelineState;
   queuedMessages?: SessionQueuedMessagesState;
+  /** Durable held-send retry stamps. Null prevents replay of unreadable stamps. */
+  heldSendStamps?: Array<{ keyDigest: string; messageDigest: string }> | null;
   /** Internal final-answer fences; null retains malformed metadata fail-closed. */
   finalQuestionAnswers?: FinalQuestionAnswerBinding[] | null;
   /**
@@ -1578,6 +1592,7 @@ export interface SessionRecord {
     typedAt: string;
     ackBaseline?: SubmitAckBaseline;
     todoResumeWake?: TodoResumeWakeOrigin;
+    consentHeld?: true;
   };
   /**
    * Text an unconfirmed send already put back at the queue head once. Its
@@ -1588,7 +1603,12 @@ export interface SessionRecord {
    * A send the agent never acked, after its one re-queue or past the hold
    * ceiling: the hold is released, the text shown with Retry and Dismiss until the user acts.
    */
-  submitFailedMessage?: { message: string; at: string; todoResumeWake?: TodoResumeWakeOrigin };
+  submitFailedMessage?: {
+    message: string;
+    at: string;
+    todoResumeWake?: TodoResumeWakeOrigin;
+    consentHeld?: true;
+  };
   scheduledWake?: SessionScheduledWakeState;
   intervalWake?: SessionIntervalWakeState;
   dailyWake?: SessionDailyWakeState;
@@ -1627,6 +1647,7 @@ export interface SessionRecord {
     clarified?: true;
     escalated?: true;
   };
+  todoHoldWakes?: TodoHoldWakeState[];
   stateSubscriptions?: SessionStateSubscription[];
   error?: string;
   /** Internal provenance for a retained session error; absent on legacy records. */
@@ -1745,6 +1766,7 @@ export interface SessionSidecarView {
 export interface SessionView extends Omit<
   SessionRecord,
   | "queuedMessages"
+  | "heldSendStamps"
   | "queuedMessageTyped"
   | "submitFailedMessage"
   | "finalQuestionAnswers"
@@ -1772,11 +1794,18 @@ export interface SessionView extends Omit<
   | "terminalSlotsCaptured"
   | "snapshotNudge"
   | "taskReminder"
+  | "todoHoldWakes"
   | "authChangePing"
   | "pipeline"
 > {
-  queuedMessageTyped?: Omit<NonNullable<SessionRecord["queuedMessageTyped"]>, "todoResumeWake">;
-  submitFailedMessage?: Omit<NonNullable<SessionRecord["submitFailedMessage"]>, "todoResumeWake">;
+  queuedMessageTyped?: Omit<
+    NonNullable<SessionRecord["queuedMessageTyped"]>,
+    "todoResumeWake" | "consentHeld"
+  >;
+  submitFailedMessage?: Omit<
+    NonNullable<SessionRecord["submitFailedMessage"]>,
+    "todoResumeWake" | "consentHeld"
+  >;
   authChangePing?: Omit<NonNullable<SessionRecord["authChangePing"]>, "clearPending">;
   spawnIntent?: Omit<DurableSpawnIntent, "closeoutTakenFrom" | "telegramRoute">;
   /** The stored pipeline without its retry bookkeeping (`stepNotLanded`). */
@@ -1828,6 +1857,7 @@ export interface SessionView extends Omit<
  */
 export type DashboardOmittedField =
   | "queuedMessages"
+  | "heldSendStamps"
   | "queuedMessageTyped"
   | "submitFailedMessage"
   | "finalQuestionAnswers"
@@ -1863,6 +1893,7 @@ export type DashboardOmittedField =
   | "terminalSlotsCaptured"
   | "snapshotNudge"
   | "taskReminder"
+  | "todoHoldWakes"
   | "authChangePing";
 
 export interface DashboardSessionView extends Omit<SessionRecord, DashboardOmittedField> {
@@ -2062,6 +2093,10 @@ export interface ColdPromptReceipt {
   queued: true;
 }
 
+export interface HeldSendReceipt extends ColdPromptReceipt {
+  holdForConsent: string;
+}
+
 export interface TelegramBotIdentity {
   id: number;
   username?: string;
@@ -2209,7 +2244,11 @@ export type TodoActor =
   | { kind: "human"; origin: "cli" | "ui" | "mcp" | "telegram" }
   | { kind: "system"; source: "spawn" | "legacy_migration" | "handoff" };
 
-export type TodoBlocker = { kind: "external" } | { kind: "human"; requiredAction: string };
+export type TodoWaitTarget = { kind: "pr"; url: string } | { kind: "session"; sessionId: string };
+
+export type TodoBlocker =
+  | { kind: "external"; waitFor?: TodoWaitTarget[] }
+  | { kind: "human"; requiredAction: string };
 
 export interface TodoHandoffRef {
   sessionId: string;
@@ -2315,6 +2354,7 @@ export type TodoMutationRequest =
       reason: string;
       blocker: "external" | "human";
       requiredHumanAction?: string;
+      waitFor?: TodoWaitTarget[];
     }
   | { action: "resume"; itemId: string };
 
