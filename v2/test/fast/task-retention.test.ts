@@ -18,6 +18,7 @@ import {
 } from "../../src/session-artifacts.js";
 import { dueTaskDesks, TASK_RETENTION_DAY_MS } from "../../src/session-tasks.js";
 import { TaskRetention } from "../../src/task-retention.js";
+import { WORKTREE_KEY_PREFIX } from "../../src/task-store.js";
 import { TaskService, transactTasks } from "../../src/tasks.js";
 import { createTempDir } from "../helpers/common.js";
 
@@ -274,14 +275,22 @@ it("reclaims at exact age, retains policy-null or young files, and refuses a for
   await f.bind("desk-a");
   await f.bind("desk-b");
   await f.bind("desk-b", "web");
+  const homeKey = `${WORKTREE_KEY_PREFIX}desk-a`;
+  await f.tx((tx) =>
+    tx.db
+      .prepare(
+        "INSERT INTO task_bindings (project_id, binding_key, task_id, created_at) VALUES (?, ?, ?, ?)",
+      )
+      .run(target.project, homeKey, target.taskId, new Date(NOW).toISOString()),
+  );
   const expired = f.artifact("desk-a");
   const young = f.artifact("desk-a", history.replace("working", "new"), NOW - DAY + 1);
   const shared = f.artifact("desk-b");
   const desks = await f.tx((tx) => dueTaskDesks(tx, NOW, null, 1));
   expect(desks).toEqual([{ ...target, deskId: "desk-a" }]);
-  expect(await f.tx((tx) => dueTaskDesks(tx, NOW, desks[0] ?? null, 1))).toEqual([
-    { ...target, deskId: "desk-b" },
-  ]);
+  const next = await f.tx((tx) => dueTaskDesks(tx, NOW, desks[0] ?? null, 1));
+  expect(next).toEqual([{ ...target, deskId: "desk-b" }]);
+  expect(await f.tx((tx) => dueTaskDesks(tx, NOW, next[0] ?? null, 1))).toEqual([]);
   const plan = await f.preview();
   expect(plan.skipped).toEqual([
     { deskId: "desk-b", reason: "Desk ownership conflicts or changed" },
@@ -289,6 +298,14 @@ it("reclaims at exact age, retains policy-null or young files, and refuses a for
   await f.retention.sweep(NOW);
   expect(existsSync(expired)).toBe(false);
   expect([young, shared].every(existsSync)).toBe(true);
+  expect(
+    await f.tx(
+      (tx) =>
+        tx.db
+          .prepare("SELECT task_id FROM task_bindings WHERE project_id = ? AND binding_key = ?")
+          .get(target.project, homeKey)?.task_id,
+    ),
+  ).toBe(target.taskId);
   const disabled = f.artifact("desk-a");
   await f.archive(null, NOW - DAY);
   await f.retention.sweep(NOW);
