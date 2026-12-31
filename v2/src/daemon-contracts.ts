@@ -999,6 +999,40 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
       ),
     ],
   }),
+  operation(
+    "list_linear_backlog",
+    "GET",
+    "/backlog/linear",
+    "Read the project's verified Linear Backlog issues live.",
+    {
+      query: [field("project", "string", "Project with linearBacklog configured.", true)],
+      examples: [],
+      response:
+        "{items:{externalId,key,title,url}[],truncated:boolean}. 404 linear_not_configured; 503 linear_unavailable {reason}.",
+      source: "v2/src/backlog/linear-backlog.ts",
+      agentHidden: true,
+    },
+  ),
+  operation(
+    "bind_linear_issue",
+    "POST",
+    "/backlog/linear/bindings",
+    "Bind a Linear Backlog issue to an existing task (link) or a new task (take); no session starts.",
+    {
+      body: body("BindLinearIssueRequest", [
+        field("project", "string", "Project with linearBacklog configured.", true),
+        field("externalId", "string", "externalId from list_linear_backlog.", true),
+        field("action", '"link"|"take"', "link binds an existing task; take creates one.", true),
+        field("taskId", "string", "Task to bind; required for link, rejected for take."),
+      ]),
+      status: 201,
+      examples: [],
+      response:
+        "{binding:{provider:\"linear\",organizationId,issueId,project,taskId,action},task:TaskView,replayed:boolean}. 201 first bind, 200 same replay. 409 binding_conflict; 404 linear_not_configured|issue_not_in_backlog|task_not_found; 503 linear_unavailable {reason}.",
+      source: "v2/src/backlog/linear-backlog.ts",
+      agentHidden: true,
+    },
+  ),
   operation("list_models", "GET", "/models", "Discover provider model catalog.", {
     query: [{ ...agent, required: true }],
     examples: [{ query: { agent: "codex" } }],
