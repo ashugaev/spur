@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { pathToFileURL } from "node:url";
 import { shellEscape } from "./shell-escape.js";
 import { createConcurrencyGate } from "../concurrency-gate.js";
+import type { RestoreOperationContext } from "../session-lifecycle.js";
 import { resolveTempDir } from "../temp-dir.js";
 import type { AgentLaunchPlan, AgentResumePlan } from "./types.js";
 import type { ProviderReasoningEffort, SidecarMcpBinding, TranscriptEntry } from "../types.js";
@@ -326,6 +327,7 @@ const launchIdentityTails = new Map<string, Promise<void>>();
 export async function withOpenCodeLaunchIdentityLock<T>(
   worktreePath: string,
   task: () => Promise<T>,
+  operation?: RestoreOperationContext,
 ): Promise<T> {
   const previous = launchIdentityTails.get(worktreePath) ?? Promise.resolve();
   let release: () => void = () => {};
@@ -334,14 +336,17 @@ export async function withOpenCodeLaunchIdentityLock<T>(
   });
   const tail = previous.then(() => current);
   launchIdentityTails.set(worktreePath, tail);
-  await previous;
   try {
+    await (operation?.wait(previous) ?? previous);
+    operation?.assertActive();
     return await task();
   } finally {
     release();
-    if (launchIdentityTails.get(worktreePath) === tail) {
-      launchIdentityTails.delete(worktreePath);
-    }
+    void tail.then(() => {
+      if (launchIdentityTails.get(worktreePath) === tail) {
+        launchIdentityTails.delete(worktreePath);
+      }
+    });
   }
 }
 

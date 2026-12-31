@@ -2752,6 +2752,13 @@ describe("handoff source marker", () => {
       expect(readSession(dataDir, base.id)).not.toHaveProperty("handoffSourceId");
     }
   });
+  it("persists an unconfirmed launch only with its handoff source", async () => {
+    const dataDir = await newDataDir();
+    writeSession(dataDir, { ...base, handoffSourceId: "api-1", handoffLaunchUnconfirmed: true });
+    expect(readSession(dataDir, base.id)?.handoffLaunchUnconfirmed).toBe(true);
+    writeSession(dataDir, { ...base, handoffLaunchUnconfirmed: true });
+    expect(readSession(dataDir, base.id)).not.toHaveProperty("handoffLaunchUnconfirmed");
+  });
 });
 
 describe("staleSidecars", () => {
