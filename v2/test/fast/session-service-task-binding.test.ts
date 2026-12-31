@@ -7,6 +7,7 @@ import * as hostMemory from "../../src/host-memory.js";
 import { listSessions, sessionFilePath, writeSession } from "../../src/metadata.js";
 import { IdempotencyKeyConflictError, SessionService } from "../../src/session-service.js";
 import { parseSessionSummaryQuery } from "../../src/session-summary.js";
+import { TaskAuthority } from "../../src/task-authority.js";
 import * as taskStore from "../../src/task-store.js";
 import { runTaskTransaction, TaskError } from "../../src/tasks.js";
 import type * as MetadataModule from "../../src/metadata.js";
@@ -27,6 +28,16 @@ afterEach(() => {
 });
 
 let clock = Date.parse("2026-01-01T00:00:00.000Z");
+
+type RecoveryInternals = {
+  durableSpawnIds: Set<string>;
+  protectDurableSpawns(records: readonly SessionRecord[]): void;
+  recoverDurableSpawns(): Promise<void>;
+  prepareRecoveredSpawn(record: SessionRecord): Promise<unknown>;
+  startBackgroundSpawn(prepared: unknown): Promise<unknown>;
+  holdBudgetLimitedLaunch(record: SessionRecord): SessionRecord | undefined;
+  tokenBudgetActivationError(record: SessionRecord): Error | undefined;
+};
 
 function fixture(projects: string[] = ["test"]) {
   vi.spyOn(hostMemory, "readHostMemory").mockReturnValue({
@@ -124,6 +135,129 @@ function fixture(projects: string[] = ["test"]) {
       .sort();
   return { dir, dataDir, fresh, legacy, raw, tasks, seedTasks, holdLock, listing };
 }
+
+async function dispatchProducerFixture(state: "prepared" | "owned", sessionId: string | null) {
+  const f = fixture();
+  const service = f.fresh();
+  const internal = service as unknown as RecoveryInternals;
+  f.seedTasks(1);
+  await service.initializeTaskDispatch(
+    new TaskAuthority(
+      () => f.dataDir,
+      () => null,
+    ),
+  );
+  const runId = "7bdb96c1-7346-47b5-ae35-587c9266ef7f";
+  const request: SpawnSessionRequest = {
+    project: "test",
+    taskId: "1",
+    agent: "claude",
+    prompt: "fixture dispatch",
+  };
+  const current = f.legacy("dispatch-stage", {
+    taskId: "1",
+    triggerBirthKey: `task-dispatch:${runId}`,
+    triggerBirthRequest: request,
+    status: "spawning",
+    launchCommand: "",
+    spawnIntent: {
+      version: 1,
+      phase: "queued",
+      request,
+      defaultBranch: "main",
+      preflightBatchId: "fixture",
+      startupAttachments: [],
+      launchSelection: {},
+      submission: { state: "pending" },
+    },
+    spawnReceipt: { version: 1, acceptedAt: new Date(clock).toISOString() },
+  });
+  runTaskTransaction(taskStore, f.dataDir, (tx) => {
+    tx.insertRun({
+      projectId: "test",
+      taskId: "1",
+      runId,
+      agentId: "agent",
+      agentRevision: 1,
+      sessionId,
+      fromStatus: "backlog",
+      onDoneTo: null,
+      requestKey: null,
+      createdAt: current.createdAt,
+      onDoneConsumedAt: null,
+    });
+    tx.db
+      .prepare(
+        `INSERT INTO task_queue_occurrences
+      (project_id, task_id, phase, generation, rule_id, edge, status_generation, due_at, root, state)
+      VALUES ('test', '1', 'live', 1, 'rule', 'create:0', 0, 0, 'root', 'taken')`,
+      )
+      .run();
+    tx.db
+      .prepare(
+        `INSERT INTO task_queue_attempts
+      (run_id, occurrence_id, project_id, task_id, epoch, rule_id, root, task_status,
+        agent_id, owner, request, state, session_id)
+      VALUES (?, 1, 'test', '1', 1, 'rule', 'root', 'backlog', 'agent', 'owner', '{}', ?, ?)`,
+      )
+      .run(runId, state, sessionId);
+  });
+  writeSession(f.dataDir, current);
+  return { ...f, internal, current, service, runId };
+}
+
+it.each(["staged", "mismatched", "unreadable", "owned"] as const)(
+  "checks the exact %s dispatch marker before registration or runtime recovery",
+  async (variant) => {
+    const f = await dispatchProducerFixture(
+      variant === "staged" ? "prepared" : "owned",
+      variant === "staged" ? null : variant === "mismatched" ? "other-session" : "dispatch-stage",
+    );
+    const recovered = { placeholder: f.current };
+    const prepare = vi.spyOn(f.internal, "prepareRecoveredSpawn").mockResolvedValue(recovered);
+    const start = vi.spyOn(f.internal, "startBackgroundSpawn").mockResolvedValue(undefined);
+    const release = variant === "unreadable" ? f.holdLock() : undefined;
+    try {
+      f.internal.protectDurableSpawns([f.current]);
+      expect(f.internal.durableSpawnIds.has(f.current.id)).toBe(variant === "owned");
+      // Even a stale in-memory registration must independently recheck before runtime recovery.
+      f.internal.durableSpawnIds.add(f.current.id);
+      await f.internal.recoverDurableSpawns();
+      if (variant === "owned") {
+        expect(prepare).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ id: f.current.id }),
+        );
+        expect(start).toHaveBeenCalledExactlyOnceWith(recovered);
+      } else {
+        expect(prepare).not.toHaveBeenCalled();
+        expect(start).not.toHaveBeenCalled();
+        await expect(f.service.restore(f.current.id)).rejects.toMatchObject({
+          statusCode: 409,
+          payload: { code: "queue_conflict" },
+        });
+        expect(f.raw("test", f.current.id).status).toBe("spawning");
+      }
+    } finally {
+      release?.();
+      await f.service.settleBackgroundSpawns();
+    }
+  },
+  15_000,
+);
+
+it("releases a budget-limited dispatch before any pane exists and records its departure once", async () => {
+  const f = await dispatchProducerFixture("owned", "dispatch-stage");
+  vi.spyOn(f.internal, "tokenBudgetActivationError").mockReturnValue(new Error("quota exhausted"));
+  expect(f.internal.holdBudgetLimitedLaunch(f.current)?.status).toBe("budget_limited");
+  runTaskTransaction(taskStore, f.dataDir, (tx) => {
+    expect(
+      tx.db.prepare("SELECT state FROM task_queue_attempts WHERE run_id = ?").get(f.runId)?.state,
+    ).toBe("finished");
+    expect(tx.listJournal("test", "1", { after: 0, limit: 10 })).toMatchObject([
+      { kind: "session_left", sessionId: f.current.id, details: { status: "spawn_failed" } },
+    ]);
+  });
+});
 
 const request: SpawnSessionRequest = {
   project: "test",

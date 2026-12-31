@@ -26,17 +26,34 @@ it("continues a scheduled task on its task home and carries T3 knowledge across 
 if [ -n "$SPUR_TASK" ] && [ -n "$SPUR_SESSION" ]; then
   node --input-type=module -e '
     const { writeFile } = await import("node:fs/promises");
-    const url = ${JSON.stringify(root)} + "/tasks/api/" + process.env.SPUR_TASK + "/knowledge";
+    const { setTimeout: wait } = await import("node:timers/promises");
+    const task = process.env.SPUR_TASK;
+    const tasks = ${JSON.stringify(root)} + "/tasks/api/";
+    const url = tasks + task + "/knowledge";
     const response = await fetch(url);
     const observation = response.ok ? await response.json() : null;
-    if (response.status === 404) {
+    let assignment;
+    let wrongTask;
+    if (observation?.revision === 0) {
       const result = await fetch(url, {method:"PUT",headers:{"content-type":"application/json"},
         body:JSON.stringify({expectedRevision:0,content:"A saved the next step"})});
       if (!result.ok) throw new Error("A failed to save task knowledge");
+    } else if (observation?.content) {
+      const assign = (id) => fetch(tasks + id + "/assignee", {
+        method:"PUT", headers:{"content-type":"application/json",
+          authorization:"Bearer " + process.env.SPUR_TASK_ACCESS_TOKEN},
+        body:JSON.stringify({expectedRevision:1,assignee:{kind:"member",id:"operator"}}),
+      });
+      for (let poll = 0; poll < 60; poll += 1) {
+        assignment = (await assign(task)).status;
+        if (assignment !== 403) break;
+        await wait(250);
+      }
+      wrongTask = (await assign("2")).status;
     }
     await writeFile(process.env.SPUR_FAKE_AGENT_LOG_DIR + "/" + process.env.SPUR_SESSION + ".task.json",
-      JSON.stringify({task:process.env.SPUR_TASK, grant:Boolean(process.env.SPUR_TASK_ACCESS_TOKEN), observation}));
-  '
+      JSON.stringify({task, grant:Boolean(process.env.SPUR_TASK_ACCESS_TOKEN), observation, assignment, wrongTask}));
+  ' &
 fi
 exec "$(dirname "$0")/claude-fixture" "$@"
 `,
@@ -156,6 +173,12 @@ projects:
         title: "Same task next interval",
       });
       const taskPath = `/tasks/api/${task.id}`;
+      const other = await fetch(root + "/tasks", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ project, title: "Unenrolled other task" }),
+      });
+      expect(other.status).toBe(201);
       await api("PUT", "/tasks/api/queue/policy", {
         expectedRevision: 0,
         rules: [
@@ -203,7 +226,7 @@ projects:
       });
       expect(await selectOwned(a)).toBeUndefined();
       expect(await api("GET", taskPath + "/knowledge")).toMatchObject({
-        knowledge: { content: "A saved the next step" },
+        content: "A saved the next step",
       });
       await api("POST", `/sessions/${a}/complete`, {});
       await pollUntil(() => selectOwned(), {
@@ -236,12 +259,15 @@ projects:
       ).toMatchObject({
         task: task.id,
         grant: true,
-        observation: { knowledge: { content: "A saved the next step" } },
+        observation: { content: "A saved the next step" },
+        assignment: 200,
+        wrongTask: 403,
       });
       expect((await queue()).rows[0]).toMatchObject({
         taskId: task.id,
         status: "backlog",
-        agentId: "b",
+        assignee: { kind: "member", id: "operator" },
+        state: "waiting_for_operator",
       });
       await api("POST", `/sessions/${b}/complete`, {});
     } finally {

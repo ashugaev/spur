@@ -2,11 +2,101 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { startServer } from "../../src/server.js";
-import { taskTokenVerifier } from "../../src/task-authority.js";
+import { TaskAuthority, taskTokenVerifier } from "../../src/task-authority.js";
+import { TaskStore } from "../../src/task-store.js";
+import { TaskService } from "../../src/tasks.js";
 import { createTempDir, findFreePort } from "../helpers/common.js";
 
 const op = "fixture-project-operator-token-00000001";
 const member = "fixture-project-member-token-00000002";
+
+it("fences a verified writing worker to its own task, current launch and narrow edit rights", async () => {
+  const dataDir = await createTempDir("spur-task-grant-scope-");
+  await writeFile(
+    join(dataDir, "task-principals.json"),
+    JSON.stringify({
+      principals: [
+        { id: "owner", projects: { api: "project-operator" }, verifier: taskTokenVerifier(op) },
+      ],
+    }),
+    { mode: 0o600 },
+  );
+  let agentLaunchId = "launch-first";
+  const authority = new TaskAuthority(
+    () => dataDir,
+    (id) =>
+      id === "worker" ? { project: "api", taskId: "1", status: "running", agentLaunchId } : null,
+  );
+  const service = new TaskService(
+    { hasProject: (id) => id === "api", getDataDir: () => dataDir },
+    authority,
+  );
+  await service.create({ project: "api", title: "Worker task" }, `Bearer ${op}`);
+  await service.create({ project: "api", title: "Another task" });
+  const runId = "24ba26e0-5471-401a-858a-a7fa32fde6e5";
+  const token = `task-worker.${runId}.${"x".repeat(43)}`;
+  const header = `Bearer ${token}`;
+  const now = new Date().toISOString();
+  const store = new TaskStore(dataDir);
+  try {
+    store.transaction((tx) => {
+      const result = tx.putAgent(
+        "api",
+        "a",
+        0,
+        {
+          name: "A",
+          runtime: "codex",
+          prompt: "fixture",
+          readOnly: false,
+          maxCopies: 1,
+          onDone: [],
+        },
+        now,
+      );
+      if (result.status !== "ok") throw new Error("could not create fixture agent");
+      tx.db
+        .prepare(
+          `INSERT INTO task_queue_occurrences
+        (project_id, task_id, phase, generation, rule_id, edge, status_generation, due_at, root, state)
+        VALUES ('api', '1', 'live', 1, 'rule', 'create:0', 0, 0, 'root', 'taken')`,
+        )
+        .run();
+      tx.db
+        .prepare(
+          `INSERT INTO task_queue_attempts
+        (run_id, occurrence_id, project_id, task_id, epoch, rule_id, root, task_status,
+          agent_id, owner, request, state, session_id, original_launch, grant_launch, grant_verifier)
+        VALUES (?, 1, 'api', '1', 1, 'rule', 'root', 'backlog', 'a', 'owner', ?, 'owned',
+          'worker', 'launch-first', 'launch-first', ?)`,
+        )
+        .run(
+          runId,
+          JSON.stringify({ agent: result.agent, prompt: "fixture" }),
+          taskTokenVerifier(token),
+        );
+    });
+  } finally {
+    store.close();
+  }
+  const assign = { expectedRevision: 1, assignee: { kind: "member", id: "owner" } };
+  await expect(service.assign("api", "2", assign, header)).rejects.toMatchObject({
+    statusCode: 403,
+  });
+  await expect(
+    service.update("api", "1", { expectedRevision: 1, priority: "high" }, header),
+  ).rejects.toMatchObject({ statusCode: 403 });
+  expect(await service.assign("api", "1", assign, header)).toMatchObject({
+    task: { status: "backlog", assignee: { kind: "member", id: "owner" }, revision: 2 },
+  });
+  expect(
+    await service.changeStatus("api", "1", { expectedRevision: 2, status: "todo" }, header),
+  ).toMatchObject({ task: { status: "todo", revision: 3 } });
+  agentLaunchId = "launch-replacement";
+  await expect(
+    service.changeStatus("api", "1", { expectedRevision: 3, status: "done" }, header),
+  ).rejects.toMatchObject({ statusCode: 403 });
+});
 
 it("writes queue and assignment routes under project authority and preserves the old unprotected task path", async () => {
   const root = await createTempDir("spur-server-task-dispatcher-");

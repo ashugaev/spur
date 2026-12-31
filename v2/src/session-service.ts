@@ -11305,6 +11305,7 @@ export class SessionService {
       stopReason: "token_budget",
       updatedAt: nowIso(),
     };
+    this.settleTaskDispatchFailure(limited);
     writeSession(this.config.dataDir, limited);
     this.stateCache.delete(limited.id);
     this.dashboardCache.delete(limited.id);
@@ -23076,36 +23077,12 @@ export class SessionService {
             this.holdDurableSpawn(sessionId, message);
             return;
           }
-          const dispatchRun = dispatchRunId(current);
           const noRuntime =
             launchProvenAbsent ||
             (!launchCandidate &&
               (current.spawnIntent?.phase === "queued" ||
                 current.spawnIntent?.phase === "workspace_ready"));
-          if (dispatchRun && noRuntime && current.taskId) {
-            const taskId = current.taskId;
-            this.taskBinder.dispatchTransaction((tx) => {
-              const released = tx.db
-                .prepare(
-                  `UPDATE task_queue_attempts SET state = 'finished',
-                grant_verifier = NULL, grant_launch = NULL
-                WHERE run_id = ? AND state = 'owned' AND session_id = ? AND project_id = ? AND task_id = ?
-                RETURNING run_id`,
-                )
-                .get(dispatchRun, current.id, current.project, taskId);
-              if (released)
-                tx.appendJournal(
-                  current.project,
-                  taskId,
-                  {
-                    kind: "session_left",
-                    sessionId: current.id,
-                    details: { status: "spawn_failed" },
-                  },
-                  failure.updatedAt,
-                );
-            });
-          }
+          if (noRuntime) this.settleTaskDispatchFailure(failure);
           this.retireDurableSpawn(
             outcome ? this.settlePrAlertTransferLocked(failure, outcome) : failure,
           );
@@ -23310,6 +23287,22 @@ export class SessionService {
     }
   }
 
+  private taskDispatchIsStaged(record: SessionRecord): boolean {
+    return (
+      record.spawnIntent !== undefined &&
+      dispatchRunId(record) !== undefined &&
+      !this.ownsTaskDispatch(record)
+    );
+  }
+
+  private assertTaskDispatchActivated(record: SessionRecord): void {
+    if (this.taskDispatchIsStaged(record))
+      throw new TaskError({
+        code: "queue_conflict",
+        error: "The dispatcher has not accepted this worker launch",
+      });
+  }
+
   private acceptTaskDispatch(record: SessionRecord, attempt: QueueAttempt): boolean {
     if (
       !this.taskAuthority ||
@@ -23481,6 +23474,34 @@ export class SessionService {
         WHERE run_id = ? AND (? IS NULL OR grant_launch = ?)`,
         )
         .run(runId, launchId ?? null, launchId ?? null);
+    });
+  }
+
+  /** Called only after the owned spawn positively proves it has no worker to reconcile. */
+  private settleTaskDispatchFailure(record: SessionRecord): void {
+    const runId = dispatchRunId(record);
+    const taskId = record.taskId;
+    if (runId === undefined || taskId === undefined) return;
+    this.taskBinder.dispatchTransaction((tx) => {
+      const released = tx.db
+        .prepare(
+          `UPDATE task_queue_attempts SET state = 'finished',
+        grant_verifier = NULL, grant_launch = NULL
+        WHERE run_id = ? AND state = 'owned' AND session_id = ? AND project_id = ? AND task_id = ?
+        RETURNING run_id`,
+        )
+        .get(runId, record.id, record.project, taskId);
+      if (released)
+        tx.appendJournal(
+          record.project,
+          taskId,
+          {
+            kind: "session_left",
+            sessionId: record.id,
+            details: { status: "spawn_failed" },
+          },
+          record.updatedAt,
+        );
     });
   }
 
@@ -25913,6 +25934,7 @@ export class SessionService {
     if (!session) {
       throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
     }
+    this.assertTaskDispatchActivated(session);
     if (queuedNativeOverride || request.queue !== false) this.assertQueueConsent(session);
     this.assertTokenBudgetAllowsActivation(session);
     if (!hasMessageContent(request)) {
@@ -33601,6 +33623,7 @@ export class SessionService {
     if (!current) {
       throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
     }
+    this.assertTaskDispatchActivated(current);
     const owner = this.lifecycle.begin("restore", [sessionId], request.operationId);
     const operation = createRestoreOperation(options?.signal, () => this.lifecycle.owns(owner));
     try {
@@ -33644,6 +33667,7 @@ export class SessionService {
             if (!current || current.tmuxSession !== hint.tmuxSession) {
               throw new Error(`Session ${sessionId} changed before restore`);
             }
+            this.assertTaskDispatchActivated(current);
             if (request.restart === true) {
               operation?.assertActive();
               if (current.queuedMessages?.coldInput) {
@@ -35989,6 +36013,7 @@ export class SessionService {
     if (!session) {
       throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
     }
+    this.assertTaskDispatchActivated(session);
     if (
       session.status !== "running" &&
       session.status !== "spawning" &&
@@ -39076,6 +39101,7 @@ export class SessionService {
       return { session, runtime };
     }
     const protectedRuntime = (ownedPane?: Promise<void>) =>
+      this.taskDispatchIsStaged(session) ||
       this.spawnsInFlight.has(session.id) ||
       this.launchesInFlight.has(session.id) ||
       this.lifecycle.snapshot(session.id).revision !== probeRevision ||
