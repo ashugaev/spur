@@ -110,6 +110,54 @@ describe("AuthLease client", () => {
     });
   });
 
+  it("registers and revokes the captured identity after the instance paths change", async () => {
+    const original = fixture();
+    const replacement = fixture();
+    const leaseUrl = "http://127.0.0.1:4320";
+    const sessionId = "sp-1";
+    const initial = new AuthLease(leaseUrl, original.dataDir, original.configPath);
+    const capturedOwnerDir = initial.ownerDir();
+    const capturedLeaseId = initial.leaseIdFor(sessionId);
+    const fetchMock = vi.fn<typeof fetch>(async (_url, init) => {
+      if (init?.method === "DELETE") return json(200, {});
+      const { leaseId } = JSON.parse(String(init?.body)) as { leaseId: string };
+      return json(201, registration(leaseId));
+    });
+    const lease = new AuthLease(leaseUrl, replacement.dataDir, replacement.configPath, fetchMock);
+    await expect(
+      lease.register(sessionId, {
+        capturedLeaseId,
+        capturedOwnerDir,
+        durableCleanup: true,
+        preserveCooldown: true,
+      }),
+    ).resolves.toMatchObject({ sessionId, leaseUrl });
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
+      provider: "codex",
+      ownerDir: original.ownerDir,
+      leaseId: capturedLeaseId,
+    });
+
+    await lease.revoke(sessionId, capturedLeaseId);
+    expect(String(fetchMock.mock.calls[1]?.[0])).toBe(`${leaseUrl}/auth-leases/${capturedLeaseId}`);
+    expect(fetchMock.mock.calls[1]?.[1]?.method).toBe("DELETE");
+    expect(lease.leaseIdFor(sessionId)).not.toBe(capturedLeaseId);
+    expect(lease.ownerDir()).not.toBe(capturedOwnerDir);
+  });
+
+  it("rejects malformed captured identity before contacting the lender", async () => {
+    const { configPath, dataDir } = fixture();
+    const fetchMock = vi.fn<typeof fetch>();
+    const lease = new AuthLease("http://127.0.0.1:4320", dataDir, configPath, fetchMock);
+    await expect(lease.register("sp-1", { capturedOwnerDir: "relative" })).rejects.toThrow(
+      "owner directory must be absolute and normalized",
+    );
+    await expect(lease.revoke("sp-1", "untrusted/lease-id")).rejects.toThrow(
+      "Invalid captured authorization lease id",
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it.each([404, 409, 400])("rejects HTTP %i without a release call", async (status) => {
     const { dataDir, configPath } = fixture();
     const fetchMock = vi.fn<typeof fetch>(async () =>
@@ -197,6 +245,25 @@ describe("AuthLease client", () => {
       "Host authorization lease unreachable: The operation timed out",
     );
     expect(fetchMock.mock.calls.map(([, init]) => init?.method)).toEqual(["POST", "DELETE"]);
+  });
+
+  it("leaves cleanup to the durable caller after an ambiguous captured POST", async () => {
+    const { dataDir, configPath } = fixture();
+    const fetchMock = vi.fn<typeof fetch>(async () => {
+      throw new Error("response lost");
+    });
+    const lease = new AuthLease("http://127.0.0.1:4320", dataDir, configPath, fetchMock);
+    const error = await lease
+      .register("sp-1", {
+        capturedOwnerDir: lease.ownerDir(),
+        capturedLeaseId: lease.leaseIdFor("sp-1"),
+        durableCleanup: true,
+        preserveCooldown: true,
+      })
+      .catch((error: unknown) => error);
+    expect(error).toBeInstanceOf(AuthorizationError);
+    expect(error).not.toBeInstanceOf(AuthorizationCooldownError);
+    expect(fetchMock.mock.calls.map(([, init]) => init?.method)).toEqual(["POST"]);
   });
 
   it("revokes with DELETE and tolerates 404 only", async () => {

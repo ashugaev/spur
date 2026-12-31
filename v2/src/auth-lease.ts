@@ -9,7 +9,7 @@ import {
 } from "node:fs";
 import { lstat } from "node:fs/promises";
 import { createConnection } from "node:net";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
 import { AuthorizationCooldownError, AuthorizationError } from "./auth-accounts.js";
 import { registrationSchema, type AuthRegistration } from "./auth-proxy.js";
@@ -132,17 +132,34 @@ export class AuthLease {
     return `lease_${digest.slice(0, 32)}`;
   }
 
+  ownerDir(): string {
+    return dirname(realpathSync(this.configPath));
+  }
+
   async register(
     sessionId: string,
     {
       preserveCooldown = false,
       durableCleanup = false,
+      capturedOwnerDir,
+      capturedLeaseId,
     }: {
       preserveCooldown?: boolean;
       durableCleanup?: boolean;
+      capturedOwnerDir?: string;
+      capturedLeaseId?: string;
     } = {},
   ): Promise<AuthRegistration> {
-    const leaseId = this.leaseIdFor(sessionId);
+    const leaseId = this.bindingId(sessionId, capturedLeaseId);
+    if (
+      capturedOwnerDir !== undefined &&
+      (!isAbsolute(capturedOwnerDir) || resolve(capturedOwnerDir) !== capturedOwnerDir)
+    ) {
+      throw new AuthorizationError(
+        "Authorization lease owner directory must be absolute and normalized",
+        400,
+      );
+    }
     let response: Response;
     try {
       response = await this.fetchImpl(new URL("/auth-leases", this.leaseUrl), {
@@ -151,7 +168,7 @@ export class AuthLease {
         body: JSON.stringify({
           provider: "codex",
           leaseId,
-          ownerDir: dirname(realpathSync(this.configPath)),
+          ownerDir: capturedOwnerDir ?? this.ownerDir(),
         }),
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
@@ -188,15 +205,22 @@ export class AuthLease {
     return { ...parsed.data, sessionId, leaseUrl: this.leaseUrl };
   }
 
-  async revoke(sessionId: string): Promise<void> {
+  async revoke(sessionId: string, capturedLeaseId?: string): Promise<void> {
     const response = await this.fetchImpl(
-      new URL(`/auth-leases/${this.leaseIdFor(sessionId)}`, this.leaseUrl),
+      new URL(`/auth-leases/${this.bindingId(sessionId, capturedLeaseId)}`, this.leaseUrl),
       { method: "DELETE", signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) },
     );
     await response.body?.cancel();
     if (!response.ok && response.status !== 404) {
       throw new Error(`Host authorization lease release failed: HTTP ${response.status}`);
     }
+  }
+
+  private bindingId(sessionId: string, capturedLeaseId: string | undefined): string {
+    if (capturedLeaseId === undefined) return this.leaseIdFor(sessionId);
+    if (!AUTH_LEASE_ID_PATTERN.test(capturedLeaseId))
+      throw new AuthorizationError("Invalid captured authorization lease id", 400);
+    return capturedLeaseId;
   }
 
   /** After an ambiguous POST the host may hold the lease; release it best effort. */
