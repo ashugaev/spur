@@ -584,7 +584,6 @@ import {
 import {
   ackTaskDispatchPublication,
   insertTaskDispatchPublication,
-  ownedPrelaunchOccurrence,
   queueAttempt,
   queueProject,
   queueSpawnSnapshot,
@@ -3781,32 +3780,29 @@ function retainColdQueue(target: SessionRecord, current: SessionRecord | null): 
   };
 }
 
-function retainJoinedDispatchAuthorization(
+function retainNewerSessionAuthorization(
   target: SessionRecord,
   current: SessionRecord | null,
 ): SessionRecord {
-  // The proxy can switch accounts after the joined auth checkpoint without changing its routing key.
+  const saved = current?.auth;
+  const auth = target.auth;
   if (
-    !current ||
-    target.taskDispatchReceipt?.plan.kind !== "join" ||
-    !isDeepStrictEqual(current.taskDispatchReceipt, target.taskDispatchReceipt)
+    !saved ||
+    !auth ||
+    auth.sessionId !== saved.sessionId ||
+    auth.provider !== saved.provider ||
+    auth.leaseUrl !== saved.leaseUrl ||
+    auth.generation >= saved.generation
   )
     return target;
-  const { taskDispatchAuthIntent: _intent, ...base } = target;
-  return {
-    ...base,
-    ...(current.taskDispatchAuthIntent
-      ? { taskDispatchAuthIntent: current.taskDispatchAuthIntent }
-      : {}),
-    ...(current.auth ? { auth: current.auth } : {}),
-  };
+  return { ...target, auth: saved };
 }
 
 function retainSidecarOwnerState(
   target: SessionRecord,
   current: SessionRecord | null,
 ): SessionRecord {
-  const queued = retainJoinedDispatchAuthorization(retainColdQueue(target, current), current);
+  const queued = retainNewerSessionAuthorization(retainColdQueue(target, current), current);
   if (
     !current ||
     !target.agentLaunchId ||
@@ -4749,7 +4745,6 @@ interface TaskWorktreePlan {
 
 class TaskDispatchCheckoutChangedError extends Error {}
 class TaskDispatchCheckoutReplacedError extends TaskDispatchCheckoutChangedError {}
-class TaskDispatchAuthorizationDeferredError extends Error {}
 
 interface PreparedSpawn {
   launchSelection: AgentLaunchSelection;
@@ -5660,8 +5655,6 @@ export class SessionService {
   private taskAuthority?: TaskAuthority;
   private taskGrantsReady = false;
   private readonly taskDispatchPublicationsInFlight = new Set<string>();
-  private retiredDispatchAuthorizationCleanup: Promise<void> | undefined;
-  private readonly retiredDispatchAuthorizationIds = new Set<string>();
   private readonly taskGrantRetirements = new Map<
     string,
     { dataDir: string; retirement: TaskGrantRetirement; persisted: boolean }
@@ -8934,10 +8927,7 @@ export class SessionService {
     setTmuxSocketName(this.config.tmux.socketName);
     mkdirSync(this.config.dataDir, { recursive: true });
     mkdirSync(this.config.worktreeDir, { recursive: true });
-    if (dataDirChanged && this.taskAuthority) {
-      this.loadTaskGrantRetirements(false);
-      this.loadRetiredDispatchAuthorizationCleanup();
-    }
+    if (dataDirChanged && this.taskAuthority) this.loadTaskGrantRetirements(false);
     const dataDir = resolvePath(this.config.dataDir);
     if (this.transitionsBinding?.dataDir !== dataDir) {
       if (this.transitionsBinding) {
@@ -20084,7 +20074,7 @@ export class SessionService {
     }
     const carried = this.carrySpawnQueue({
       ...persisted,
-      ...retainJoinedDispatchAuthorization(record, persisted),
+      ...retainNewerSessionAuthorization(record, persisted),
     });
     writeSession(this.config.dataDir, carried);
     return carried;
@@ -22977,126 +22967,13 @@ export class SessionService {
     }
   }
 
-  /** Caller holds the Session lifecycle lock. Absence also settles the exact pending binding. */
-  private async clearPendingJoinedAuthorization(
-    record: SessionRecord,
-    dataDir = this.config.dataDir,
-  ): Promise<SessionRecord> {
-    const intent = record.taskDispatchAuthIntent;
-    if (!intent) return record;
-    const readCurrent = (): SessionRecord => {
-      const current = readSession(dataDir, record.id);
-      if (
-        !current ||
-        current.auth ||
-        !isDeepStrictEqual(current.taskDispatchReceipt, record.taskDispatchReceipt) ||
-        !isDeepStrictEqual(current.taskDispatchAuthIntent, intent)
-      )
-        throw new Error("Task dispatch authorization intent changed before teardown");
-      return current;
-    };
-    readCurrent();
-    if (intent.lease) {
-      const lease = this.authLeaseFor(intent.lease.url);
-      if (lease.leaseIdFor(record.id) !== intent.lease.id)
-        throw new Error("Task dispatch authorization lease identity changed");
-      await lease.revoke(record.id);
-    } else {
-      if (dataDir !== this.authProxyDataDir)
-        throw new Error("Task dispatch local authorization data directory changed");
-      const state = await this.authProxy.getState();
-      const binding = state.sessions.find(({ sessionId }) => sessionId === record.id);
-      if (binding) {
-        if (
-          binding.provider !== intent.provider ||
-          binding.accountId !== intent.accountId ||
-          binding.generation !== 1
-        )
-          throw new Error("Task dispatch authorization binding generation changed");
-        await this.authProxy.revokeSession(record.id);
-      }
-    }
-    const { taskDispatchAuthIntent: _intent, ...settled } = readCurrent();
-    writeSession(dataDir, settled, intent);
-    if (dataDir === this.config.dataDir) this.retiredDispatchAuthorizationIds.delete(record.id);
-    return settled;
-  }
-
-  /** Same-ID activation cannot replace a binding whose original cleanup is still pending. */
-  private async settlePriorDispatchAuthorization(record: SessionRecord): Promise<SessionRecord> {
-    this.assertRestoreSpawnIsUnowned(record);
-    if (isTerminalSessionStatus(record.status))
-      throw new SessionEndedError(`Session ${record.id} has ended`);
-    const dataDir = this.config.dataDir;
-    try {
-      const settled = await this.clearPendingJoinedAuthorization(record, dataDir);
-      if (dataDir !== this.config.dataDir) throw new Error("Session data directory changed");
-      return settled;
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      throw new AuthorizationError(`Previous managed authorization cleanup is pending: ${reason}`);
-    }
-  }
-
-  private async tryClearRetiredDispatchAuthorization(
-    record: SessionRecord,
-  ): Promise<SessionRecord> {
-    if (!record.taskDispatchAuthIntent || record.spawnIntent) return record;
-    try {
-      return await this.clearPendingJoinedAuthorization(record);
-    } catch (error) {
-      this.logTaskDispatchRecovery(record.taskDispatchAuthIntent.runId, error);
-      return record;
-    }
-  }
-
-  private loadRetiredDispatchAuthorizationCleanup(): void {
-    this.retiredDispatchAuthorizationIds.clear();
-    for (const record of listSessions(this.config.dataDir)) {
-      if (record.taskDispatchAuthIntent && !record.spawnIntent)
-        this.retiredDispatchAuthorizationIds.add(record.id);
-    }
-    this.scheduleRetiredDispatchAuthorizationCleanup();
-  }
-
-  private scheduleRetiredDispatchAuthorizationCleanup(): void {
-    if (
-      this.retiredDispatchAuthorizationCleanup ||
-      this.admissionStopped ||
-      !this.retiredDispatchAuthorizationIds.size
-    )
-      return;
-    const dataDir = this.config.dataDir;
-    this.retiredDispatchAuthorizationCleanup = this.trackBackgroundLoop(
-      (async () => {
-        for (const id of [...this.retiredDispatchAuthorizationIds]) {
-          await this.withWorkspaceLifecycleLocks(id, async () => {
-            if (!this.isTaskDispatchCurrent(dataDir)) return;
-            const current = readSession(dataDir, id);
-            if (current?.taskDispatchAuthIntent && !current.spawnIntent)
-              await this.tryClearRetiredDispatchAuthorization(current);
-            else this.retiredDispatchAuthorizationIds.delete(id);
-          }).catch((error: unknown) => {
-            this.logEvent("session.spawn.failed", {
-              level: "warn",
-              sessionId: id,
-              message: error instanceof Error ? error.message : String(error),
-              details: { stage: "auth.rollback" },
-            });
-          });
-        }
-      })().finally(() => {
-        this.retiredDispatchAuthorizationCleanup = undefined;
-      }),
-    );
-  }
-
-  private prepareJoinedDispatchAuthorization(
+  private resumePublishedJoinedAuthorization(
     prepared: PreparedSpawn,
   ): Promise<AuthRegistration | undefined> {
-    const { sessionId, placeholder, agent, project, request } = prepared;
+    const { sessionId, placeholder, request } = prepared;
     const dataDir = this.config.dataDir;
-    const readCurrent = (): SessionRecord => {
+    return this.withWorkspaceLifecycleLocks(sessionId, async () => {
+      if (!this.isTaskDispatchCurrent(dataDir)) throw new SpawnAdmissionCancelledError("disposed");
       const current = readSession(dataDir, sessionId);
       if (
         current?.status !== "spawning" ||
@@ -23105,115 +22982,23 @@ export class SessionService {
         !isDeepStrictEqual(current.taskDispatchReceipt, placeholder.taskDispatchReceipt)
       )
         throw new SpawnAdmissionCancelledError("killed");
-      return current;
-    };
-    // Kill and completion must read the binding after registration, or win before it starts.
-    return this.withWorkspaceLifecycleLocks(sessionId, async () => {
-      if (!this.isTaskDispatchCurrent(dataDir)) throw new SpawnAdmissionCancelledError("disposed");
-      const accepted = readCurrent();
-      const saved = accepted.auth;
-      const pending = accepted.taskDispatchAuthIntent;
-      const leaseUrl = pending
-        ? pending.lease?.url
-        : saved
-          ? saved.leaseUrl
-          : this.config.authRotation.leaseUrl;
-      const lease =
-        agent === "codex" && leaseUrl !== undefined ? this.authLeaseFor(leaseUrl) : undefined;
-      const clearPending = async (): Promise<void> => {
-        try {
-          prepared.placeholder = await this.clearPendingJoinedAuthorization(readCurrent(), dataDir);
-        } catch (error) {
-          const runId = dispatchRunId(placeholder);
-          if (runId) this.logTaskDispatchRecovery(runId, error);
-          throw new TaskDispatchAuthorizationDeferredError();
-        }
-      };
-      const registration = await this.prepareSessionAuthorization(
-        sessionId,
-        agent,
-        project,
-        pending
-          ? pending.accountId
-          : saved
-            ? saved.accountId
-            : requestedAuthAccount(request, agent),
-        saved !== undefined,
+      prepared.placeholder = current;
+      const saved = current.auth;
+      if (!saved) return undefined;
+      const lease = saved.leaseUrl === undefined ? undefined : this.authLeaseFor(saved.leaseUrl);
+      if (!lease && dataDir !== this.authProxyDataDir)
+        throw new AuthorizationError("Saved local authorization data directory changed");
+      const registration = await this.registerAuthorization(
+        { sessionId, provider: saved.provider, accountId: saved.accountId },
+        true,
         request.forceQuota === true,
         false,
-        {
-          lease,
-          beforeRegister: async (selection) => {
-            if (!this.isTaskDispatchCurrent(dataDir))
-              throw new SpawnAdmissionCancelledError("disposed");
-            if (!lease && dataDir !== this.authProxyDataDir)
-              throw new SpawnAdmissionCancelledError("disposed");
-            const receipt = readCurrent().taskDispatchReceipt;
-            if (saved) return;
-            if (!receipt) throw new Error("Task dispatch authorization has no receipt");
-            const intent: NonNullable<SessionRecord["taskDispatchAuthIntent"]> = {
-              runId: receipt.runId,
-              provider: selection.provider,
-              accountId: selection.accountId,
-              ...(lease ? { lease: { url: lease.leaseUrl, id: lease.leaseIdFor(sessionId) } } : {}),
-            };
-            if (pending) {
-              if (!isDeepStrictEqual(pending, intent))
-                throw new Error("Task dispatch authorization route changed");
-              return;
-            }
-            if (
-              !lease &&
-              (await this.authProxy.getState()).sessions.some(
-                (binding) => binding.sessionId === sessionId,
-              )
-            )
-              throw new Error("Task dispatch authorization already has a binding");
-            if (!this.isTaskDispatchCurrent(dataDir))
-              throw new SpawnAdmissionCancelledError("disposed");
-            const marked = { ...readCurrent(), taskDispatchAuthIntent: intent };
-            writeSession(dataDir, marked, null);
-            prepared.placeholder = marked;
-          },
-        },
-      ).catch((error: unknown) => {
-        if (!this.isTaskDispatchCurrent(dataDir))
-          throw new SpawnAdmissionCancelledError("disposed");
-        if (error instanceof AuthorizationCooldownError) {
-          this.deferTaskDispatchAuthorization(readCurrent(), error);
-          throw new TaskDispatchAuthorizationDeferredError();
-        }
-        throw error;
-      });
-      if (registration) {
-        const auth = publicAuthSession(registration);
-        try {
-          const { taskDispatchAuthIntent: settledIntent, ...current } = readCurrent();
-          const updated = { ...current, auth, updatedAt: nowIso() };
-          if (settledIntent) writeSession(dataDir, updated, settledIntent);
-          else writeSession(dataDir, updated);
-          prepared.placeholder = updated;
-        } catch (error) {
-          // A write observer can fail after the checkpoint landed. Leave that binding to teardown.
-          try {
-            if (!saved && !isDeepStrictEqual(readSession(dataDir, sessionId)?.auth, auth)) {
-              if (readCurrent().taskDispatchAuthIntent) await clearPending();
-              else if (lease) await lease.revoke(sessionId);
-              else await this.authProxy.revokeSession(sessionId);
-            }
-          } catch (cleanupError) {
-            if (cleanupError instanceof TaskDispatchAuthorizationDeferredError) throw cleanupError;
-            this.logEvent("session.spawn.failed", {
-              level: "warn",
-              sessionId,
-              message: `Could not revoke authorization after a failed spawn checkpoint: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`,
-              details: { stage: "auth.rollback" },
-            });
-          }
-          throw error;
-        }
-      } else if (this.isTaskDispatchCurrent(dataDir)) await clearPending();
+        { lease },
+      );
       if (!this.isTaskDispatchCurrent(dataDir)) throw new SpawnAdmissionCancelledError("disposed");
+      if (!registration) throw new AuthorizationError("Saved authorization is unavailable");
+      prepared.placeholder = { ...current, auth: publicAuthSession(registration) };
+      writeSession(dataDir, prepared.placeholder);
       return registration;
     });
   }
@@ -23519,7 +23304,7 @@ export class SessionService {
         agent === "claude"
           ? (prepared.placeholder.claudeEffort?.effort ?? prepared.launchSelection.reasoningEffort)
           : undefined;
-      let budgetCandidate: SessionRecord = {
+      const budgetCandidate: SessionRecord = {
         ...spawnPlaceholder,
         ...(acceptedClaudeEffort !== undefined
           ? { claudeEffort: { state: "deferred", effort: acceptedClaudeEffort } }
@@ -23528,16 +23313,6 @@ export class SessionService {
         status: "running",
         updatedAt: nowIso(),
       };
-      if (
-        budgetCandidate.taskDispatchAuthIntent &&
-        this.tokenBudgetActivationError(budgetCandidate)
-      ) {
-        prepared.placeholder = await this.withWorkspaceLifecycleLocks(sessionId, () =>
-          this.clearPendingJoinedAuthorization(prepared.placeholder),
-        );
-        const { taskDispatchAuthIntent: _intent, ...cleared } = budgetCandidate;
-        budgetCandidate = cleared;
-      }
       const budgetLimited = this.holdBudgetLimitedLaunch(budgetCandidate);
       if (budgetLimited) {
         prepared.placeholder = this.retireDurableSpawn(budgetLimited);
@@ -23546,7 +23321,7 @@ export class SessionService {
 
       const joinedDispatch = prepared.placeholder.taskDispatchReceipt?.plan.kind === "join";
       let authRegistration = joinedDispatch
-        ? await this.prepareJoinedDispatchAuthorization(prepared)
+        ? await this.resumePublishedJoinedAuthorization(prepared)
         : undefined;
       if (joinedDispatch) this.assertSpawnNotKilled(sessionId);
       const { session: sessionForMcp, mcpBindings } = await this.startMcpSidecars(
@@ -23926,8 +23701,7 @@ export class SessionService {
       }
       return "completed";
     } catch (error) {
-      if (error instanceof TaskDispatchAuthorizationDeferredError) return "completed";
-      let interrupted = readSession(this.config.dataDir, sessionId);
+      const interrupted = readSession(this.config.dataDir, sessionId);
       const dispatch = interrupted && dispatchRunId(interrupted);
       if (dispatch && error instanceof TaskDispatchCheckoutChangedError) {
         this.logTaskDispatchRecovery(dispatch, error);
@@ -23955,18 +23729,6 @@ export class SessionService {
           });
         }
         return "completed";
-      }
-      if (interrupted?.taskDispatchAuthIntent) {
-        const pending = interrupted;
-        try {
-          interrupted = await this.withWorkspaceLifecycleLocks(sessionId, () =>
-            this.clearPendingJoinedAuthorization(pending),
-          );
-          prepared.placeholder = interrupted;
-        } catch (cleanupError) {
-          if (dispatch) this.logTaskDispatchRecovery(dispatch, cleanupError);
-          return "completed";
-        }
       }
       let launchProvenAbsent = false;
       if (interrupted?.spawnIntent?.phase === "launching") {
@@ -24133,7 +23895,6 @@ export class SessionService {
     this.taskAuthority = authority;
     this.loadTaskGrantRetirements(true);
     this.scheduleTaskDispatchPublications();
-    this.loadRetiredDispatchAuthorizationCleanup();
   }
 
   private loadTaskGrantRetirements(claimPending: boolean): void {
@@ -24326,40 +24087,7 @@ export class SessionService {
         throw new Error("Task dispatch accepted home no longer belongs to this task");
       if (taskDispatchPublication(tx, receipt.runId))
         throw new Error("Task dispatch publication acknowledgement is pending");
-      if (
-        receipt.plan.kind === "join" &&
-        (record.spawnIntent?.phase === "queued" || record.spawnIntent?.phase === "workspace_ready")
-      ) {
-        const occurrence = ownedPrelaunchOccurrence(tx, receipt.runId, receipt.sessionId);
-        if (occurrence?.blocker === "rate_limit" && (occurrence.retryAfter ?? 0) > Date.now())
-          throw new TaskDispatchAuthorizationDeferredError();
-      }
     });
-  }
-
-  private deferTaskDispatchAuthorization(
-    record: SessionRecord,
-    error: AuthorizationCooldownError,
-  ): void {
-    const runId = dispatchRunId(record);
-    if (runId === undefined) return;
-    const cooldownUntil = Date.parse(error.cooldownUntil ?? "");
-    const now = Date.now();
-    const nextAt = cooldownUntil > now ? cooldownUntil : now + 5_000;
-    try {
-      this.taskBinder.dispatchTransaction((tx) => {
-        const receipt = this.requireTaskDispatchOwner(tx, record);
-        const occurrence = ownedPrelaunchOccurrence(tx, receipt.runId, receipt.sessionId);
-        if (!occurrence) throw new Error("Task dispatch no longer owns a prelaunch occurrence");
-        tx.db
-          .prepare(
-            "UPDATE task_queue_occurrences SET retry_after = ?, blocker = 'rate_limit' WHERE id = ?",
-          )
-          .run(nextAt, occurrence.id);
-      });
-    } catch (error) {
-      this.logTaskDispatchRecovery(runId, error);
-    }
   }
 
   private scheduleTaskDispatchPublications(): void {
@@ -24646,7 +24374,6 @@ export class SessionService {
   }
 
   private logTaskDispatchRecovery(runId: string, error: unknown): void {
-    if (error instanceof TaskDispatchAuthorizationDeferredError) return;
     if (error instanceof TaskError && error.payload.code === "task_store_busy") return;
     this.logEvent("task.queue.publication_held", {
       level: "warn",
@@ -25405,7 +25132,6 @@ export class SessionService {
         ? this.settlePrAlertTransferLocked(record, "commit")
         : record;
     const { spawnIntent: _intent, ...settled } = completed;
-    if (settled.taskDispatchAuthIntent) this.retiredDispatchAuthorizationIds.add(settled.id);
     writeSession(this.config.dataDir, settled);
     this.durableSpawnIds.delete(record.id);
     this.pendingSpawnIds.delete(record.id);
@@ -25941,7 +25667,6 @@ export class SessionService {
     try {
       this.reconcileTaskGrantRetirements();
       this.scheduleTaskDispatchPublications();
-      if (this.taskAuthority) this.scheduleRetiredDispatchAuthorizationCleanup();
       const ids = [...this.durableSpawnIds.keys()].filter((id) => !this.durableSpawnRuns.has(id));
       const sessionId = ids.length > 0 ? ids[this.durableRecoveryCursor++ % ids.length] : undefined;
       if (!sessionId) return;
@@ -34069,8 +33794,6 @@ export class SessionService {
       }
       if (confirmedDetached || !request.skipRuntimeTeardown) {
         await this.cleanupSessionServices(session);
-        if (session.taskDispatchAuthIntent)
-          session = await this.tryClearRetiredDispatchAuthorization(session);
         if (targetStatus === "completed" && session.auth) {
           await this.revokeManagedAuthorization(session.id, session.auth);
         }
@@ -34246,8 +33969,6 @@ export class SessionService {
         await this.terminateDetachedSessionProcesses(session);
       }
       await this.cleanupSessionServices(session);
-      if (session.taskDispatchAuthIntent)
-        session = await this.tryClearRetiredDispatchAuthorization(session);
       if (session.auth) await this.revokeManagedAuthorization(session.id, session.auth);
       if (currentSession.status !== "killed") terminalSlots = this.captureTerminalSlots(session);
       this.removeSessionArtifacts(session, { preserveStartup: true });
@@ -34745,12 +34466,6 @@ export class SessionService {
       );
     }
     this.assertNoHeldCloseoutTake(session.id);
-    if (current.taskDispatchAuthIntent || session.taskDispatchAuthIntent) {
-      if (current.taskDispatchAuthIntent)
-        current = await this.settlePriorDispatchAuthorization(current);
-      assertActive();
-      session = current;
-    }
     // Synchronous from here to launchesInFlight.add below.
     this.assertTaskWriterFree(taskHomes, current);
 
@@ -35478,7 +35193,7 @@ export class SessionService {
         const prepared = await this.withSessionLifecycleLocks(
           this.lifecycleIdsFor(hint),
           async () => {
-            let current = readSession(this.config.dataDir, sessionId);
+            const current = readSession(this.config.dataDir, sessionId);
             if (!current || current.tmuxSession !== hint.tmuxSession) {
               throw new Error(`Session ${sessionId} changed before restore`);
             }
@@ -35529,10 +35244,6 @@ export class SessionService {
               if (!stopped)
                 throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
               return { claim: this.lifecycleStamp(stopped) };
-            }
-            if (current.taskDispatchAuthIntent && !isTerminalSessionStatus(current.status)) {
-              current = await this.settlePriorDispatchAuthorization(current);
-              operation?.assertActive();
             }
             return { claim: this.lifecycleStamp(current) };
           },
@@ -35830,11 +35541,6 @@ export class SessionService {
         availableActions,
       );
     }
-    if (current.taskDispatchAuthIntent)
-      throw new AuthorizationError(
-        "Previous managed authorization cleanup is pending. Retry restore.",
-      );
-
     this.assertAdmissible(
       current.project,
       "restore",
@@ -38467,19 +38173,14 @@ export class SessionService {
         session.status === "errored"
       ) {
         const observedState = this.stateCache.get(sessionId)?.state;
-        let stopped: SessionRecord = {
+        const stopped: SessionRecord = {
           ...this.sessionWithReleasedSidecarPorts(session),
           status: "stopped",
           stopReason: "manual_pause",
           updatedAt: nowIso(),
           retainInList: true,
         };
-        if (stopped.spawnIntent && stopped.taskDispatchAuthIntent) {
-          stopped = this.retireDurableSpawn(stopped);
-          for (const waiter of this.spawnAdmissionWaiters) {
-            if (waiter.sessionId === sessionId) this.cancelSpawnAdmission(waiter, "handoff");
-          }
-        } else writeSession(this.config.dataDir, stopped);
+        writeSession(this.config.dataDir, stopped);
         this.revokeTaskGrant(stopped, this.config.dataDir);
         this.stateCache.delete(sessionId);
         await this.killAgentPaneAndConfirmExit(session, { failOnSurvivors: false });
@@ -38492,8 +38193,6 @@ export class SessionService {
         // The pre-release record: `stopped` already dropped the source's own sidecarPorts.
         await this.cleanupSessionServices(session);
         sourceForSpawn = readSession(this.config.dataDir, sessionId) ?? stopped;
-        if (sourceForSpawn.taskDispatchAuthIntent)
-          sourceForSpawn = await this.tryClearRetiredDispatchAuthorization(sourceForSpawn);
       }
 
       const prompt = renderHandoffPrompt({
@@ -43376,7 +43075,6 @@ export class SessionService {
       blockedTriggerNotices: _blockedTriggerNotices,
       spawnIntent: _spawnIntent,
       taskDispatchReceipt: _taskDispatchReceipt,
-      taskDispatchAuthIntent: _taskDispatchAuthIntent,
       sidecarLaunches: _sidecarLaunches,
       branchSource: _branchSource,
       error: _error,
@@ -44073,7 +43771,6 @@ export class SessionService {
       blockedTriggerNotices: _blockedTriggerNotices,
       spawnIntent: _spawnIntent,
       taskDispatchReceipt: _taskDispatchReceipt,
-      taskDispatchAuthIntent: _taskDispatchAuthIntent,
       sidecarLaunches: _sidecarLaunches,
       tokenUsage: _tokenUsage,
       preflightTokenUsage: _preflightTokenUsage,

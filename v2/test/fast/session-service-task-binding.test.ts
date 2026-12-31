@@ -15,14 +15,8 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as agentProcesses from "../../src/agent-processes.js";
-import * as codexAgent from "../../src/agents/codex.js";
-import {
-  AuthAccounts,
-  AuthorizationCooldownError,
-  AuthorizationError,
-} from "../../src/auth-accounts.js";
 import { AuthLease } from "../../src/auth-lease.js";
-import { AuthProxy, type AuthProxyState, type AuthRegistration } from "../../src/auth-proxy.js";
+import { AuthProxy, type AuthRegistration } from "../../src/auth-proxy.js";
 import * as hostMemory from "../../src/host-memory.js";
 import {
   archiveSessions,
@@ -48,7 +42,6 @@ import { boundQueueReferences } from "../../src/task-dispatcher.js";
 import {
   ackTaskDispatchPublication,
   insertTaskDispatchPublication,
-  ownedPrelaunchOccurrence,
   queueAttempt,
   taskDispatchPublication,
   type TaskDispatchPublication,
@@ -56,7 +49,7 @@ import {
 import * as taskStore from "../../src/task-store.js";
 import { runTaskTransaction, TaskError } from "../../src/tasks.js";
 import type * as MetadataModule from "../../src/metadata.js";
-import type { SessionRecord, SessionView, SpawnSessionRequest } from "../../src/types.js";
+import type { SessionRecord, SpawnSessionRequest } from "../../src/types.js";
 import { withWorkspaceGitLock } from "../../src/workspace.js";
 
 // ESM spies cannot replace these exports. The mocks pass through unless a test overrides them.
@@ -96,7 +89,6 @@ type RecoveryInternals = {
   lookupPanePidQuietly(name: string): Promise<runtimeTmux.TmuxPanePidLookup>;
   lookupSessionPanePidsQuietly(name: string): Promise<runtimeTmux.TmuxSessionPanesLookup>;
   restoreWithPaneLock(sessionId: string): Promise<unknown>;
-  restoreLocked(sessionId: string): Promise<SessionView>;
   withWorkspaceLifecycleLocks<T>(sessionId: string, run: () => Promise<T>): Promise<T>;
   ensureSessionReadyForSend(record: SessionRecord): Promise<unknown>;
   readRuntimeSnapshot(record: SessionRecord): Promise<{
@@ -104,7 +96,7 @@ type RecoveryInternals = {
     processAlive: boolean;
     probeUnresponsive: boolean;
   }>;
-  relaunchSessionInPlace(record: SessionRecord): Promise<unknown>;
+  killAgentPaneAndConfirmExit(record: SessionRecord): Promise<void>;
   assertNoHeldCloseoutTake(sessionId: string): void;
   prepareRecoveredSpawn(record: SessionRecord): Promise<unknown>;
   startBackgroundSpawn(prepared: unknown): Promise<unknown>;
@@ -112,6 +104,11 @@ type RecoveryInternals = {
   authLeaseFor(url: string): AuthLease;
   prepareSessionTools(sessionId: string): string;
   prepareSessionAuthorization(sessionId: string): Promise<AuthRegistration | undefined>;
+  resumePublishedJoinedAuthorization(prepared: {
+    sessionId: string;
+    placeholder: SessionRecord;
+    request: SpawnSessionRequest;
+  }): Promise<AuthRegistration | undefined>;
   writeSpawnRecord(record: SessionRecord): SessionRecord;
   holdBudgetLimitedLaunch(record: SessionRecord): SessionRecord | undefined;
   tokenBudgetActivationError(record: SessionRecord): Error | undefined;
@@ -905,58 +902,6 @@ async function joinedDispatchFixture(agent: SessionRecord["agent"] = "claude") {
   return { ...f, homeId, worktreePath, candidate, publication };
 }
 
-it("binds joined dispatcher authorization only after publication, including after restart", async () => {
-  const f = await dispatchProducerFixture("prepared", null, "private");
-  const { home } = createJoinedCheckout(f);
-  const attempt = f.attempt();
-  if (!attempt) throw new Error("Expected prepared attempt");
-  const agent = activateFixtureDispatch(f.dataDir);
-  runTaskTransaction(taskStore, f.dataDir, (tx) => {
-    tx.db
-      .prepare(
-        `INSERT INTO task_bindings (project_id, binding_key, task_id, created_at)
-         VALUES ('test', ?, '1', ?)`,
-      )
-      .run(`worktree:${home.id}`, home.createdAt);
-  });
-  const prepareAuth = vi
-    .spyOn(f.internal, "prepareSessionAuthorization")
-    .mockResolvedValue(undefined);
-  vi.spyOn(f.internal, "publishTaskDispatch").mockRejectedValue(
-    new Error("Publication interrupted"),
-  );
-  await expect(f.service.launchTaskDispatch(attempt, agent, agent.prompt)).resolves.toEqual({
-    status: "owned",
-  });
-  expect(prepareAuth).not.toHaveBeenCalled();
-  const outbox = f.outbox();
-  if (!outbox) throw new Error("Expected private publication");
-  const candidate = JSON.parse(outbox.envelope) as SessionRecord;
-  expect(candidate.taskDispatchReceipt?.plan).toMatchObject({ kind: "join", homeId: home.id });
-  expect(candidate.auth).toBeUndefined();
-  expect(candidate.spawnIntent?.keepClaudePreflightAuthorization).toBe(false);
-  expect(readSession(f.dataDir, candidate.id)).toBeNull();
-
-  const restarted = f.fresh();
-  const recovery = restarted as unknown as RecoveryInternals;
-  let atAuthorization: SessionRecord | null = null;
-  const launchAuth = vi
-    .spyOn(recovery, "prepareSessionAuthorization")
-    .mockImplementation(async (id) => {
-      atAuthorization = readSession(f.dataDir, id);
-      restarted.dispose();
-      throw new Error("Stop fixture before contacting the authorization provider");
-    });
-  await restarted.initializeTaskDispatch(f.authority);
-  await restarted.settleBackgroundSpawns();
-  expect(launchAuth).toHaveBeenCalledOnce();
-  expect(atAuthorization).toMatchObject({
-    id: candidate.id,
-    taskDispatchReceipt: candidate.taskDispatchReceipt,
-  });
-  expect(f.outbox()).toBeNull();
-});
-
 const joinedAuthorization = (sessionId: string): AuthRegistration => ({
   sessionId,
   provider: "claude",
@@ -968,341 +913,79 @@ const joinedAuthorization = (sessionId: string): AuthRegistration => ({
   token: "fixture-routing-key",
 });
 
-function localJoinedAuthFixture(sessionId: string) {
-  const registration = joinedAuthorization(sessionId);
-  const { endpoint: _endpoint, token: _token, ...summary } = registration;
-  let binding: AuthProxyState["sessions"][number] | undefined;
-  vi.spyOn(AuthAccounts.prototype, "read").mockReturnValue({
-    schema: 1,
-    accounts: [
-      {
-        id: registration.effectiveAccountId,
-        provider: "claude",
-        createdAt: new Date().toISOString(),
-      },
-    ],
-    pools: {
-      claude: {
-        defaultAccountId: registration.effectiveAccountId,
-        defaultGeneration: 1,
-        autoRotate: false,
-      },
-    },
-  });
-  vi.spyOn(AuthProxy.prototype, "getState").mockImplementation(async () => ({
-    accounts: [{ id: registration.effectiveAccountId, provider: "claude", status: "ready" }],
-    sessions: binding ? [binding] : [],
-  }));
-  const revoke = vi.spyOn(AuthProxy.prototype, "revokeSession").mockImplementation(async () => {
-    binding = undefined;
-  });
-  return {
-    registration,
-    revoke,
-    commit: (generation = 1) => {
-      binding = { ...summary, generation };
-    },
-  };
-}
+it.each(["restore", "implicit relaunch"] as const)(
+  "uses ordinary %s for a direct joined Session while the lender is unavailable",
+  async (activation) => {
+    const f = await joinedDispatchFixture("codex");
+    const { spawnIntent: _intent, ...candidate } = f.candidate;
+    const stopped: SessionRecord = {
+      ...candidate,
+      status: "stopped",
+      stopReason: "manual_pause",
+    };
+    publishTaskDispatchSession(f.dataDir, f.candidate, () => undefined);
+    writeSession(f.dataDir, stopped);
+    runTaskTransaction(taskStore, f.dataDir, (tx) => ackTaskDispatchPublication(tx, f.publication));
+    const leaseUrl = "http://127.0.0.1:1";
+    f.service.config.authRotation.leaseUrl = leaseUrl;
+    const lease = new AuthLease(leaseUrl, f.dataDir, f.service.config.configPath);
+    vi.spyOn(f.internal, "authLeaseFor").mockReturnValue(lease);
+    const lender = vi
+      .spyOn(lease, "register")
+      .mockRejectedValue(new Error("Original lender unavailable"));
+    const local = vi
+      .spyOn(AuthProxy.prototype, "registerSession")
+      .mockRejectedValue(new Error("Local provider unavailable"));
+    const nativeBoundary = vi
+      .spyOn(f.internal, "startMcpSidecars")
+      .mockRejectedValue(new Error("Stop before native launch"));
+    vi.spyOn(f.internal, "readRuntimeSnapshot").mockResolvedValue({
+      runtimeAlive: false,
+      processAlive: false,
+      probeUnresponsive: false,
+    });
+    vi.spyOn(f.internal, "killAgentPaneAndConfirmExit").mockResolvedValue(undefined);
+    const restoring =
+      activation === "restore"
+        ? f.service.restore(stopped.id)
+        : f.internal.withWorkspaceLifecycleLocks(stopped.id, () =>
+            f.internal.ensureSessionReadyForSend(stopped),
+          );
+    await expect(restoring).rejects.toThrow("Stop before native launch");
+    expect(nativeBoundary).toHaveBeenCalledOnce();
+    expect(local).not.toHaveBeenCalled();
+    expect(lender).not.toHaveBeenCalled();
+  },
+);
 
-async function pendingJoinedAuthorizationFixture() {
-  const f = await joinedDispatchFixture();
+it("reacquires published managed launch authorization from the saved lender", async () => {
+  const f = await joinedDispatchFixture("codex");
   const { spawnIntent } = f.candidate;
   if (!spawnIntent) throw new Error("Missing fixture spawn intent");
+  const original = "http://127.0.0.1:4320";
+  const { endpoint: _endpoint, token: _token, ...auth } = joinedAuthorization(f.candidate.id);
+  const record: SessionRecord = {
+    ...f.candidate,
+    spawnIntent: { ...spawnIntent, phase: "workspace_ready" },
+    auth: { ...auth, provider: "codex", leaseUrl: original },
+  };
   publishTaskDispatchSession(f.dataDir, f.candidate, () => undefined);
-  const intent = { runId: f.runId, provider: "claude" as const, accountId: null };
-  writeSession(
-    f.dataDir,
-    {
-      ...f.candidate,
-      spawnIntent: { ...spawnIntent, phase: "workspace_ready" },
-      taskDispatchAuthIntent: intent,
-    },
-    null,
+  writeSession(f.dataDir, record);
+  const lease = new AuthLease(original, f.dataDir, f.service.config.configPath);
+  const register = vi
+    .spyOn(lease, "register")
+    .mockRejectedValueOnce(new Error("Original lender unavailable"));
+  const lender = vi.spyOn(f.internal, "authLeaseFor").mockReturnValue(lease);
+  const local = vi.spyOn(AuthProxy.prototype, "registerSession");
+  f.service.config.authRotation.leaseUrl = "http://127.0.0.1:4321";
+  const prepared = { sessionId: record.id, placeholder: record, request: spawnIntent.request };
+  await expect(f.internal.resumePublishedJoinedAuthorization(prepared)).rejects.toThrow(
+    "Original lender unavailable",
   );
-  runTaskTransaction(taskStore, f.dataDir, (tx) => ackTaskDispatchPublication(tx, f.publication));
-  const local = localJoinedAuthFixture(f.candidate.id);
-  local.commit();
-  return { ...f, intent, local };
-}
-
-it("restores a stopped joined Session after settling the exact pending authorization", async () => {
-  const f = await pendingJoinedAuthorizationFixture();
-  const id = f.candidate.id;
-  await expect(f.service.restore(id)).rejects.toThrow("is still spawning");
-  expect(f.local.revoke).not.toHaveBeenCalled();
-  f.local.revoke.mockRejectedValueOnce(new Error("Original proxy unavailable"));
-  await expect(f.service.pause(id)).resolves.toMatchObject({ status: "stopped" });
-  expect(readSession(f.dataDir, id)?.spawnIntent).toBeUndefined();
-  expect(readSession(f.dataDir, id)?.taskDispatchAuthIntent).toEqual(f.intent);
-
-  const restore = vi.spyOn(f.internal, "restoreLocked").mockImplementation(async (sessionId) => {
-    expect(readSession(f.dataDir, sessionId)?.taskDispatchAuthIntent).toBeUndefined();
-    return f.service.get(sessionId);
-  });
-  f.local.revoke.mockRejectedValueOnce(new Error("Original proxy unavailable"));
-  const refused = await f.service.restore(id).catch((error: unknown) => error);
-  expect(refused).toBeInstanceOf(AuthorizationError);
-  expect(refused).toMatchObject({
-    message: "Previous managed authorization cleanup is pending: Original proxy unavailable",
-  });
-  expect(restore).not.toHaveBeenCalled();
-  expect(readSession(f.dataDir, id)?.taskDispatchAuthIntent).toEqual(f.intent);
-
-  await expect(f.service.restore(id)).resolves.toMatchObject({ id });
-  expect(restore).toHaveBeenCalledOnce();
-  expect(f.local.revoke.mock.calls).toEqual([[id], [id], [id]]);
-});
-
-it("passes the cleaned joined Session to implicit same-ID relaunch", async () => {
-  const f = await pendingJoinedAuthorizationFixture();
-  const id = f.candidate.id;
-  f.local.revoke.mockRejectedValueOnce(new Error("Original proxy unavailable"));
-  await f.service.pause(id);
-  const stopped = readSession(f.dataDir, id);
-  if (!stopped) throw new Error("Missing stopped Session");
-  expect(stopped.taskDispatchAuthIntent).toEqual(f.intent);
-  vi.spyOn(f.internal, "readRuntimeSnapshot").mockResolvedValue({
-    runtimeAlive: false,
-    processAlive: false,
-    probeUnresponsive: false,
-  });
-  const relaunch = vi
-    .spyOn(f.internal, "relaunchSessionInPlace")
-    .mockRejectedValue(new Error("Stop at native relaunch"));
-  await expect(
-    f.internal.withWorkspaceLifecycleLocks(id, () => f.internal.ensureSessionReadyForSend(stopped)),
-  ).rejects.toThrow("Stop at native relaunch");
-  expect(relaunch.mock.calls[0]?.[0]).toMatchObject({ id, status: "stopped" });
-  expect(relaunch.mock.calls[0]?.[0]).not.toHaveProperty("taskDispatchAuthIntent");
-});
-
-it("retires pending joined startup before handoff without requiring its old proxy", async () => {
-  const f = await pendingJoinedAuthorizationFixture();
-  const id = f.candidate.id;
-  f.local.revoke.mockRejectedValueOnce(new Error("Original proxy unavailable"));
-  const successor = vi.spyOn(f.service, "spawn").mockImplementation(async () => {
-    const source = readSession(f.dataDir, id);
-    expect(source).toMatchObject({ status: "stopped", taskDispatchAuthIntent: f.intent });
-    expect(source?.spawnIntent).toBeUndefined();
-    throw new Error("Stop at ordinary successor spawn");
-  });
-  await expect(
-    f.service.handoff(id, { agent: "claude" }, { todoActor: { kind: "human", origin: "cli" } }),
-  ).rejects.toThrow("Stop at ordinary successor spawn");
-  expect(successor).toHaveBeenCalledOnce();
-  expect(f.local.revoke).toHaveBeenCalledExactlyOnceWith(id);
-  const start = vi.spyOn(f.internal, "startBackgroundSpawn").mockResolvedValue(undefined);
-  f.internal.protectDurableSpawns();
-  await f.internal.recoverDurableSpawns();
-  await f.service.settleBackgroundSpawns();
-  expect(start).not.toHaveBeenCalled();
-});
-
-it("retains a lost local registration through a weak kill-time match, then reconciles it after restart", async () => {
-  const f = await joinedDispatchFixture();
-  const local = localJoinedAuthFixture(f.candidate.id);
-  const intent = { runId: f.runId, provider: "claude", accountId: null };
-  const register = vi.spyOn(AuthProxy.prototype, "registerSession").mockImplementation(async () => {
-    expect(readSession(f.dataDir, f.candidate.id)?.taskDispatchAuthIntent).toEqual(intent);
-    local.commit();
-    f.service.dispose();
-    throw new Error("Committed without returning the registration");
-  });
-  await f.internal.publishTaskDispatch(f.publication);
-  await f.service.settleBackgroundSpawns();
+  expect(lender).toHaveBeenCalledExactlyOnceWith(original);
   expect(register).toHaveBeenCalledOnce();
-  const pending = readSession(f.dataDir, f.candidate.id);
-  if (!pending) throw new Error("Missing Session with pending authorization");
-  expect(pending).toMatchObject({ status: "spawning", taskDispatchAuthIntent: intent });
-  expect(pending.auth).toBeUndefined();
-  const { taskDispatchAuthIntent: _intent, ...stale } = pending;
-  expect(() => writeSession(f.dataDir, stale)).toThrow("authorization checkpoint changed");
-
-  local.commit(2);
-  const restarted = f.fresh();
-  expect(await restarted.get(f.candidate.id)).not.toHaveProperty("taskDispatchAuthIntent");
-  await expect(
-    restarted.kill(f.candidate.id, { force: true, skipPrCheck: true }),
-  ).resolves.toMatchObject({ status: "killed" });
-  expect(local.revoke).not.toHaveBeenCalled();
-  const retired = readSession(f.dataDir, f.candidate.id);
-  if (!retired) throw new Error("Missing killed Session");
-  expect(retired.taskDispatchAuthIntent).toEqual(intent);
-  expect(archiveSessions(f.dataDir, [retired]).archivedIds).toEqual([]);
-  local.commit();
-  const recovery = f.fresh();
-  await recovery.initializeTaskDispatch(f.authority);
-  await recovery.settleBackgroundSpawns();
-  expect(local.revoke).toHaveBeenCalledExactlyOnceWith(f.candidate.id);
-  expect(readSession(f.dataDir, f.candidate.id)?.taskDispatchAuthIntent).toBeUndefined();
-  expect(() => writeSession(f.dataDir, retired)).toThrow("authorization checkpoint changed");
-});
-
-it("completes a joined Session by revoking the original hosted binding after a lost response", async () => {
-  const f = await joinedDispatchFixture("codex");
-  const leaseUrl = "http://127.0.0.1:4320";
-  let leased = false;
-  const fetchMock = vi.fn<typeof fetch>(async (_url, init) => {
-    if (init?.method === "POST") {
-      leased = true;
-      f.service.dispose();
-      throw new Error("Lender committed before the connection closed");
-    }
-    leased = false;
-    return new Response(null, { status: 200 });
-  });
-  const lease = new AuthLease(leaseUrl, f.dataDir, f.service.config.configPath, fetchMock);
-  f.service.config.authRotation.leaseUrl = leaseUrl;
-  vi.spyOn(f.internal, "authLeaseFor").mockReturnValue(lease);
-  vi.spyOn(codexAgent, "readCodexUserConfig").mockResolvedValue("");
-  await f.internal.publishTaskDispatch(f.publication);
-  await f.service.settleBackgroundSpawns();
-  const leaseId = lease.leaseIdFor(f.candidate.id);
-  const pending = readSession(f.dataDir, f.candidate.id);
-  expect(pending?.auth).toBeUndefined();
-  expect(pending?.taskDispatchAuthIntent).toEqual({
-    runId: f.runId,
-    provider: "codex",
-    accountId: null,
-    lease: { url: leaseUrl, id: leaseId },
-  });
-  expect(leased).toBe(true);
-  const restarted = f.fresh();
-  restarted.config.authRotation.leaseUrl = "http://127.0.0.1:4321";
-  const lender = vi
-    .spyOn(restarted as unknown as RecoveryInternals, "authLeaseFor")
-    .mockReturnValue(lease);
-  await expect(
-    restarted.complete(
-      f.candidate.id,
-      { skipPrCheck: true },
-      { todoActor: { kind: "human", origin: "cli" } },
-    ),
-  ).resolves.toMatchObject({ status: "completed" });
-  expect(lender).toHaveBeenCalledExactlyOnceWith(leaseUrl);
-  expect(fetchMock.mock.calls.map(([url, init]) => [String(url), init?.method])).toEqual([
-    [`${leaseUrl}/auth-leases`, "POST"],
-    [`${leaseUrl}/auth-leases/${leaseId}`, "DELETE"],
-  ]);
-  expect(leased).toBe(false);
-  expect(readSession(f.dataDir, f.candidate.id)?.taskDispatchAuthIntent).toBeUndefined();
-});
-
-it("clears a recovered local binding before a permanent startup failure settles the task", async () => {
-  const f = await joinedDispatchFixture();
-  const local = localJoinedAuthFixture(f.candidate.id);
-  vi.spyOn(AuthProxy.prototype, "registerSession").mockImplementation(async () => {
-    local.commit();
-    f.service.dispose();
-    throw new Error("Interrupted registration");
-  });
-  await f.internal.publishTaskDispatch(f.publication);
-  await f.service.settleBackgroundSpawns();
-  expect(readSession(f.dataDir, f.candidate.id)?.taskDispatchAuthIntent).toBeDefined();
-  const restarted = f.fresh();
-  const recovery = restarted as unknown as RecoveryInternals;
-  vi.spyOn(recovery, "prepareSessionTools").mockImplementation(() => {
-    throw new Error("Workspace setup failed");
-  });
-  await restarted.initializeTaskDispatch(f.authority);
-  await restarted.settleBackgroundSpawns();
-  recovery.protectDurableSpawns();
-  await recovery.recoverDurableSpawns();
-  await restarted.settleBackgroundSpawns();
-  expect(local.revoke).toHaveBeenCalledExactlyOnceWith(f.candidate.id);
-  const settled = readSession(f.dataDir, f.candidate.id);
-  expect(settled?.taskDispatchAuthIntent).toBeUndefined();
-  expect(settled?.status).toBe("errored");
-  expect(f.attempt()).toMatchObject({ state: "finished", originalLaunch: null });
-});
-
-it("revokes joined dispatcher authorization when kill overlaps its registration", async () => {
-  const f = await joinedDispatchFixture();
-  const registration = joinedAuthorization(f.candidate.id);
-  const active = new Set<string>();
-  const revoke = vi.spyOn(AuthProxy.prototype, "revokeSession").mockImplementation(async (id) => {
-    active.delete(id);
-  });
-  let enter!: () => void;
-  const entered = new Promise<void>((resolve) => {
-    enter = resolve;
-  });
-  let release!: () => void;
-  const released = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  vi.spyOn(f.internal, "prepareSessionAuthorization").mockImplementation(async (id) => {
-    enter();
-    await released;
-    active.add(id);
-    return registration;
-  });
-  const launch = vi.spyOn(runtimeTmux, "createTmuxSession").mockResolvedValue(undefined);
-  try {
-    await f.internal.publishTaskDispatch(f.publication);
-    await entered;
-    expect(readSession(f.dataDir, registration.sessionId)?.auth).toBeUndefined();
-    const killed = f.service.kill(registration.sessionId, { force: true, skipPrCheck: true });
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    release();
-    await expect(killed).resolves.toMatchObject({ status: "killed" });
-    expect(revoke).toHaveBeenCalledExactlyOnceWith(registration.sessionId);
-    expect(active.size).toBe(0);
-    expect(launch).not.toHaveBeenCalled();
-  } finally {
-    release();
-    await f.service.settleBackgroundSpawns();
-  }
-});
-
-it("revokes a new joined dispatch binding when its checkpoint fails", async () => {
-  const f = await joinedDispatchFixture();
-  const registration = joinedAuthorization(f.candidate.id);
-  vi.spyOn(f.internal, "prepareSessionAuthorization").mockImplementation(async () => {
-    vi.mocked(writeSession).mockImplementationOnce(() => {
-      throw new Error("Fixture could not write authorization checkpoint");
-    });
-    return registration;
-  });
-  const revoke = vi.spyOn(AuthProxy.prototype, "revokeSession").mockImplementation(async () => {
-    f.service.dispose();
-  });
-  await f.internal.publishTaskDispatch(f.publication);
-  await f.service.settleBackgroundSpawns();
-  expect(revoke).toHaveBeenCalledExactlyOnceWith(registration.sessionId);
-  expect(readSession(f.dataDir, registration.sessionId)?.auth).toBeUndefined();
-});
-
-it("keeps a returned joined dispatch binding available to teardown after disposal", async () => {
-  const f = await joinedDispatchFixture();
-  const local = localJoinedAuthFixture(f.candidate.id);
-  const { registration, revoke } = local;
-  vi.spyOn(AuthProxy.prototype, "registerSession").mockImplementation(async () => {
-    expect(readSession(f.dataDir, f.candidate.id)?.taskDispatchAuthIntent).toBeDefined();
-    local.commit();
-    f.service.dispose();
-    return registration;
-  });
-  const launch = vi.spyOn(runtimeTmux, "createTmuxSession").mockResolvedValue(undefined);
-  await f.internal.publishTaskDispatch(f.publication);
-  await f.service.settleBackgroundSpawns();
-  expect(readSession(f.dataDir, registration.sessionId)).toMatchObject({
-    status: "spawning",
-    spawnIntent: { phase: "workspace_ready" },
-    auth: {
-      sessionId: registration.sessionId,
-      effectiveAccountId: registration.effectiveAccountId,
-    },
-  });
-  expect(readSession(f.dataDir, registration.sessionId)?.taskDispatchAuthIntent).toBeUndefined();
-  expect(launch).not.toHaveBeenCalled();
-  expect(revoke).not.toHaveBeenCalled();
-
-  await expect(
-    f.fresh().kill(registration.sessionId, { force: true, skipPrCheck: true }),
-  ).resolves.toMatchObject({ status: "killed" });
-  expect(revoke).toHaveBeenCalledExactlyOnceWith(registration.sessionId);
+  expect(local).not.toHaveBeenCalled();
+  expect(readSession(f.dataDir, record.id)?.auth).toEqual(record.auth);
 });
 
 it("keeps a newer joined authorization generation when startup advances the checkpoint", async () => {
@@ -1313,191 +996,6 @@ it("keeps a newer joined authorization generation when startup advances the chec
   writeSession(f.dataDir, { ...f.candidate, auth: switched });
   expect(f.internal.writeSpawnRecord({ ...f.candidate, auth })).toMatchObject({ auth: switched });
   expect(readSession(f.dataDir, f.candidate.id)?.auth).toEqual(switched);
-});
-
-it("holds a joined authorization cooldown across restart and resumes the same occurrence", async () => {
-  const f = await joinedDispatchFixture();
-  const deadline = Date.now() + 60_000;
-  const auth = vi
-    .spyOn(f.internal, "prepareSessionAuthorization")
-    .mockRejectedValue(
-      new AuthorizationCooldownError(
-        "Default account is cooling down",
-        "claude",
-        new Date(deadline).toISOString(),
-      ),
-    );
-  const sidecars = vi.spyOn(f.internal, "startMcpSidecars");
-  await f.internal.publishTaskDispatch(f.publication);
-  await f.service.settleBackgroundSpawns();
-  expect(auth).toHaveBeenCalledOnce();
-  expect(sidecars).not.toHaveBeenCalled();
-  expect(f.attempt()).toMatchObject({ state: "owned", originalLaunch: null, grantLaunch: null });
-  expect(readSession(f.dataDir, f.candidate.id)).toMatchObject({
-    status: "spawning",
-    spawnIntent: { phase: "workspace_ready" },
-  });
-  const occurrence = () =>
-    runTaskTransaction(taskStore, f.dataDir, (tx) =>
-      ownedPrelaunchOccurrence(tx, f.runId, f.candidate.id),
-    );
-  expect(occurrence()).toMatchObject({ blocker: "rate_limit", retryAfter: deadline });
-  expect(f.outbox()).toBeNull();
-
-  const restarted = f.fresh();
-  const recovery = restarted as unknown as RecoveryInternals;
-  const start = vi.spyOn(recovery, "startBackgroundSpawn").mockResolvedValue(undefined);
-  const recoveryEvents = bindEvents(restarted);
-  await restarted.initializeTaskDispatch(f.authority);
-  await restarted.settleBackgroundSpawns();
-  recovery.protectDurableSpawns();
-  expect(recovery.durableSpawnIds.has(f.candidate.id)).toBe(true);
-  await recovery.recoverDurableSpawns();
-  expect(start).not.toHaveBeenCalled();
-
-  runTaskTransaction(taskStore, f.dataDir, (tx) => {
-    tx.db.prepare("UPDATE task_queue_occurrences SET retry_after = ?").run(Date.now() - 1);
-  });
-  expect(occurrence()?.retryAfter).toBeLessThan(Date.now());
-  await recovery.recoverDurableSpawns();
-  expect(
-    start,
-    JSON.stringify(
-      recoveryEvents.mock.calls.filter(([event]) => event === "task.queue.publication_held"),
-    ),
-  ).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sessionId: f.candidate.id }));
-  const launch = "a".repeat(32);
-  const issuer = recovery.prepareOriginalTaskLaunch({ ...f.candidate, agentLaunchId: launch });
-  if (!issuer) throw new Error("Expected original launch issuer");
-  issuer.issue();
-  issuer.issue();
-  expect(f.attempt()).toMatchObject({ state: "owned", originalLaunch: launch });
-  runTaskTransaction(taskStore, f.dataDir, (tx) => {
-    expect(
-      tx.db.prepare("SELECT state, blocker, retry_after FROM task_queue_occurrences").all(),
-    ).toEqual([{ state: "taken", blocker: null, retry_after: null }]);
-    expect(tx.db.prepare("SELECT run_id FROM task_queue_attempts").all()).toEqual([
-      { run_id: f.runId },
-    ]);
-    expect(tx.getRun("test", f.runId)?.sessionId).toBe(f.candidate.id);
-  });
-});
-
-it("keeps a refused joined attempt owned when recording its cooldown is busy", async () => {
-  const f = await joinedDispatchFixture();
-  let release: (() => void) | undefined;
-  const auth = vi.spyOn(f.internal, "prepareSessionAuthorization").mockImplementation(async () => {
-    release = f.holdLock();
-    throw new AuthorizationCooldownError("Quota unavailable", "claude");
-  });
-  try {
-    await f.internal.publishTaskDispatch(f.publication);
-    await f.service.settleBackgroundSpawns();
-  } finally {
-    release?.();
-  }
-  expect(auth).toHaveBeenCalledOnce();
-  expect(f.attempt()).toMatchObject({ state: "owned", originalLaunch: null, grantLaunch: null });
-  expect(readSession(f.dataDir, f.candidate.id)).toMatchObject({
-    status: "spawning",
-    spawnIntent: { phase: "workspace_ready" },
-  });
-});
-
-it.each([false, true])(
-  "holds hosted Codex cooldown without host fallback (saved lease=%s)",
-  async (saved) => {
-    const f = await joinedDispatchFixture();
-    const { spawnIntent } = f.candidate;
-    if (!spawnIntent) throw new Error("Missing test spawn intent");
-    const leaseUrl = "http://127.0.0.1:4320";
-    const auth: SessionRecord["auth"] = saved
-      ? {
-          sessionId: f.candidate.id,
-          provider: "codex",
-          mode: "auto",
-          accountId: null,
-          effectiveAccountId: "test-lender",
-          generation: 1,
-          leaseUrl,
-        }
-      : undefined;
-    const candidate: SessionRecord = {
-      ...f.candidate,
-      agent: "codex",
-      spawnIntent: { ...spawnIntent, request: { ...spawnIntent.request, agent: "codex" } },
-    };
-    const publication = { ...f.publication, envelope: JSON.stringify(candidate) };
-    runTaskTransaction(taskStore, f.dataDir, (tx) => {
-      ackTaskDispatchPublication(tx, f.publication);
-      insertTaskDispatchPublication(tx, publication);
-    });
-    if (auth) {
-      publishTaskDispatchSession(f.dataDir, candidate, () => undefined);
-      writeSession(f.dataDir, { ...candidate, auth });
-    }
-    const startedAt = Date.now();
-    const deadline = startedAt + 30_000;
-    const fetchMock = vi.fn<typeof fetch>(
-      async () =>
-        new Response(
-          JSON.stringify({
-            code: "account_cooldown",
-            error: "Cooling down",
-            provider: saved ? null : "codex",
-            cooldownUntil: saved ? null : new Date(deadline).toISOString(),
-          }),
-          { status: 409 },
-        ),
-    );
-    const lease = new AuthLease(leaseUrl, f.dataDir, f.service.config.configPath, fetchMock);
-    f.service.config.authRotation.leaseUrl = leaseUrl;
-    vi.spyOn(f.internal, "authLeaseFor").mockReturnValue(lease);
-    vi.spyOn(codexAgent, "readCodexUserConfig").mockResolvedValue("");
-    const local = vi
-      .spyOn(AuthProxy.prototype, "registerSession")
-      .mockRejectedValue(new Error("Unexpected local binding"));
-    const launch = vi.spyOn(runtimeTmux, "createTmuxSession").mockResolvedValue(undefined);
-    await f.internal.publishTaskDispatch(publication);
-    await f.service.settleBackgroundSpawns();
-    expect(fetchMock.mock.calls.map(([, init]) => init?.method)).toEqual(["POST"]);
-    expect(local).not.toHaveBeenCalled();
-    expect(launch).not.toHaveBeenCalled();
-    expect(f.attempt()).toMatchObject({ state: "owned", originalLaunch: null, grantLaunch: null });
-    const current = readSession(f.dataDir, candidate.id);
-    expect(current).toMatchObject({
-      status: "spawning",
-      spawnIntent: { phase: "workspace_ready" },
-    });
-    expect(current?.auth).toEqual(auth);
-    const hold = runTaskTransaction(taskStore, f.dataDir, (tx) =>
-      ownedPrelaunchOccurrence(tx, f.runId, candidate.id),
-    );
-    expect(hold?.blocker).toBe("rate_limit");
-    if (saved) expect(hold?.retryAfter).toBeGreaterThanOrEqual(startedAt + 5_000);
-    else expect(hold?.retryAfter).toBe(deadline);
-  },
-);
-
-it("uses a retry delay for an unknown cooldown and allows ordinary kill while held", async () => {
-  const f = await joinedDispatchFixture();
-  const auth = vi
-    .spyOn(f.internal, "prepareSessionAuthorization")
-    .mockRejectedValue(new AuthorizationCooldownError("Quota unavailable", "claude"));
-  const startingAt = Date.now();
-  await f.internal.publishTaskDispatch(f.publication);
-  await f.service.settleBackgroundSpawns();
-  const hold = runTaskTransaction(taskStore, f.dataDir, (tx) =>
-    ownedPrelaunchOccurrence(tx, f.runId, f.candidate.id),
-  );
-  expect(hold).toMatchObject({ blocker: "rate_limit", retryAfter: expect.any(Number) });
-  expect(hold?.retryAfter).toBeGreaterThanOrEqual(startingAt + 5_000);
-  await expect(
-    f.service.kill(f.candidate.id, { force: true, skipPrCheck: true }),
-  ).resolves.toMatchObject({ status: "killed" });
-  await f.service.settleBackgroundSpawns();
-  expect(f.attempt()).toMatchObject({ state: "finished", originalLaunch: null });
-  expect(auth).toHaveBeenCalledOnce();
 });
 
 it("holds a missing unpublished join and retires it once when the checkout is replaced", async () => {
