@@ -98902,12 +98902,17 @@ describe("SessionService", () => {
         await service.get(record.id);
         expect(internals.runtimeObservedAlive.get(record.id)?.agentLaunchId).toBe("launch-1");
         tmuxSessionExistsMock.mockResolvedValue(false);
-        await service.get(record.id);
+        expect(await service.get(record.id)).not.toHaveProperty("runtimeRecovery");
         expect(sessions.get(record.id)).toMatchObject({
           status: "stopped",
           stopReason: "runtime_lost",
           runtimeRecovery: { lostLaunchId: "launch-1", attempts: 0 },
         });
+        const current = sessions.get(record.id)!;
+        expect(await internals.enrichDashboard(current)).not.toHaveProperty("runtimeRecovery");
+        expect((await service.list()).find((view) => view.id === record.id)).not.toHaveProperty(
+          "runtimeRecovery",
+        );
         expect(killTmuxSessionMock).not.toHaveBeenCalled();
       } finally {
         service.dispose();

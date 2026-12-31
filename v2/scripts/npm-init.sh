@@ -112,7 +112,10 @@ NODE
 export SPUR_CONFIG="$selected_config"
 
 required_units=(spur-daemon.service spur-web.service spur-mcp.service)
-if [[ -f "$HOME/.spur/mcp-tunnel.env" ]]; then
+tunnel_env_file="$HOME/.spur/mcp-tunnel.env"
+tunnel_configured=0
+if [[ -f "$tunnel_env_file" ]]; then
+  tunnel_configured=1
   required_units+=(spur-mcp-tunnel.service)
 fi
 started_names=""
@@ -163,7 +166,7 @@ for (const name of ['daemon', 'web', 'mcp', 'mcp-tunnel']) {
   writeFileSync(path, renderPinnedUnit(readFileSync(path, 'utf8'), configPath, name === 'web'));
 }
 NODE
-if [[ ! -f "$HOME/.spur/mcp-tunnel.env" ]]; then
+if [[ "$tunnel_configured" -eq 0 ]]; then
   systemctl --user disable --now spur-mcp-tunnel.service 2>/dev/null || true
 fi
 
@@ -303,12 +306,12 @@ NODE
 if [[ "$NO_START" -eq 0 ]]; then
   systemctl --user enable "${required_units[@]}"
   systemctl --user stop spur-web.service 2>/dev/null || true
-  systemctl --user restart spur-daemon.service
+  systemctl --user restart spur-daemon.service || die "restart spur-daemon.service failed"
   sleep 2
-  systemctl --user start spur-web.service
-  systemctl --user restart spur-mcp.service
-  if [[ -f "$HOME/.spur/mcp-tunnel.env" ]]; then
-    systemctl --user restart spur-mcp-tunnel.service
+  systemctl --user start spur-web.service || die "start spur-web.service failed"
+  systemctl --user restart spur-mcp.service || die "restart spur-mcp.service failed"
+  if [[ "$tunnel_configured" -eq 1 ]]; then
+    systemctl --user restart spur-mcp-tunnel.service || die "restart spur-mcp-tunnel.service failed"
   fi
 fi
 
@@ -319,55 +322,13 @@ if [[ "$NO_START" -eq 1 ]]; then
   exit 0
 fi
 
-# Poll instead of sampling is-active once immediately after `start` returns
-# (F2: a racy immediate check reported false-positive "active" before a
-# later crash).
-active_daemon=0
-active_web=0
-active_mcp=0
-# A registry with many configs and sources can take over 20 seconds to become
-# reachable after systemd reports the unit active. Keep the install alive long
-# enough for that normal boot path before update treats it as a failed deploy.
-for _ in $(seq 1 60); do
-  active_daemon=0
-  active_web=0
-  systemctl --user is-active --quiet spur-daemon.service && active_daemon=1
-  systemctl --user is-active --quiet spur-web.service && active_web=1
-  active_mcp=0
-  systemctl --user is-active --quiet spur-mcp.service && active_mcp=1
-  daemon_code=000
-  if node --input-type=module - "$PKG_ROOT" <<'NODE'
+# Probe the exact unit plan using the tunnel environment selected by the unit.
+SPUR_MCP_TUNNEL_ENV_FILE="$tunnel_env_file" \
+  node --input-type=module - "$PKG_ROOT" "$selected_config" "${required_units[@]}" <<'NODE'
 import { pathToFileURL } from 'node:url';
-const entrypoint = `${process.argv[2]}/dist/cli.js`;
-const { createRealUpdateDeps } = await import(pathToFileURL(`${process.argv[2]}/dist/update.js`));
-const deps = createRealUpdateDeps(entrypoint);
-const { makeTargets, SERVICE_UNITS } = await import(pathToFileURL(`${process.argv[2]}/dist/update-health.js`));
-const targets = makeTargets({ daemon: deps.readDaemonPort(), web: deps.readWebPort(), mcp: deps.readMcpPort() });
-const results = await Promise.all(deps.requiredServices().map(async id => {
-  const [probe, state] = await Promise.all([deps.probe(targets[id]), deps.unitState(SERVICE_UNITS[id])]);
-  return probe.ok && state === 'active';
-}));
-process.exitCode = results.every(Boolean) ? 0 : 1;
+const [root, config, ...units] = process.argv.slice(2);
+const { runNpmReadiness } = await import(pathToFileURL(`${root}/dist/update.js`));
+await runNpmReadiness(`${root}/dist/cli.js`, config, units);
 NODE
-  then
-    daemon_code=200
-  fi
-  web_code="$(curl -fsS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${web_port}/" 2>/dev/null || echo 000)"
-  if [[ "$active_daemon" -eq 1 && "$active_web" -eq 1 && "$active_mcp" -eq 1 && "$daemon_code" = "200" && "$web_code" = "200" ]]; then
-    break
-  fi
-  sleep 1
-done
-
-echo "npm-init: spur-daemon active=$active_daemon spur-web active=$active_web spur-mcp active=$active_mcp"
-echo "npm-init: verify:"
-echo "  curl -fsS -o /dev/null -w '%{http_code}\\n' http://127.0.0.1:4310/sessions"
-echo "  curl -fsS -o /dev/null -w '%{http_code}\\n' http://127.0.0.1:${web_port}/"
-
-if [[ "$active_daemon" -ne 1 || "$active_web" -ne 1 || "$active_mcp" -ne 1 || "$daemon_code" != "200" || "$web_code" != "200" ]]; then
-  web_active_state="$(systemctl --user show -p ActiveState --value spur-web.service 2>/dev/null || echo unknown)"
-  web_last_log="$(journalctl --user -u spur-web -n 5 --no-pager 2>/dev/null | tail -1)"
-  die "one or more units failed to start — spur-web ActiveState=$web_active_state, last log: ${web_last_log:-<none>} — check: journalctl --user -u spur-daemon -u spur-web -u spur-mcp -u spur-mcp-tunnel -n 40 --no-pager"
-fi
 
 print_summary
