@@ -68815,7 +68815,7 @@ describe("SessionService", () => {
             );
           try {
             const inspectionReason =
-              "Cannot confirm handoff successor api-2 failed to launch. Inspect its runtime before retrying.";
+              "Cannot confirm handoff successor api-2 failed to launch. Inspect its runtime before restoring or retrying handoff from predecessor api-1.";
             getTmuxSessionPresenceMock.mockResolvedValueOnce({
               present: false,
               unresponsive: true,

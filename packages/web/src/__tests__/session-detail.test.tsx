@@ -10784,7 +10784,7 @@ describe("SessionDetail links", () => {
     code: "session_not_restorable",
     sessionId: "api-a1",
     reason:
-      "Cannot confirm handoff successor api-a1 failed to launch. Inspect its runtime before retrying.",
+      "Cannot confirm handoff successor api-a1 failed to launch. Inspect its runtime before restoring or retrying handoff from predecessor api-a0.",
     availableActions: [],
   };
 

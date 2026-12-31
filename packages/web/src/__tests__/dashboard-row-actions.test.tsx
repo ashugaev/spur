@@ -390,7 +390,7 @@ describe("Dashboard row actions", () => {
 
   it("offers inspection only for an unresolved successor in Direct Recover", async () => {
     const reason =
-      "Cannot confirm handoff successor row-one failed to launch. Inspect its runtime before retrying.";
+      "Cannot confirm handoff successor row-one failed to launch. Inspect its runtime before restoring or retrying handoff from predecessor api-a0.";
     const row: SpurSessionView = {
       ...running,
       status: "stopped",

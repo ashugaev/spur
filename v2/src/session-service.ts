@@ -35227,7 +35227,7 @@ export class SessionService {
 
   private interruptedHandoffError(record: SessionRecord): SessionStartingError {
     return new SessionStartingError(
-      `Cannot confirm handoff successor ${record.id} failed to launch. Inspect its runtime before retrying.`,
+      `Cannot confirm handoff successor ${record.id} failed to launch. Inspect its runtime before restoring or retrying handoff from predecessor ${record.handoffSourceId}.`,
     );
   }
 
