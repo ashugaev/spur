@@ -68807,6 +68807,12 @@ describe("SessionService", () => {
           tmuxSessionExistsMock.mockResolvedValue(false);
           findForeignAgentProcessesForSessionMock.mockResolvedValue({ status: "ok", pids: [] });
           const internals = sessionServiceInternals(service);
+          const readSummary = () =>
+            service.listSummary(
+              parseSessionSummaryQuery(new URLSearchParams({ scope: "all" })),
+              [],
+              new AbortController().signal,
+            );
           try {
             const inspectionReason =
               "Cannot confirm handoff successor api-2 failed to launch. Inspect its runtime before retrying.";
@@ -68842,6 +68848,14 @@ describe("SessionService", () => {
               "recoveryRestriction",
               inspection,
             );
+            const pendingSummary = await readSummary();
+            expect(pendingSummary.sessions.find((row) => row.id === successor.id)).toHaveProperty(
+              "recoveryRestriction",
+              inspection,
+            );
+            const predecessorSummary = pendingSummary.sessions.find((row) => row.id === "api-1");
+            expect(predecessorSummary).toBeDefined();
+            expect(predecessorSummary).not.toHaveProperty("recoveryRestriction");
             expect(await service.get("api-1")).not.toHaveProperty("recoveryRestriction");
             expect(sessions.get(successor.id)).toEqual(successor);
             await expect(service.restore("api-1")).rejects.toThrow("Inspect successor api-2");
@@ -68877,6 +68891,11 @@ describe("SessionService", () => {
                 expected.payload,
               );
               expect(await internals.enrichDashboard(persisted)).toHaveProperty(
+                "recoveryRestriction",
+                expected.payload,
+              );
+              const summary = await readSummary();
+              expect(summary.sessions.find((row) => row.id === successor.id)).toHaveProperty(
                 "recoveryRestriction",
                 expected.payload,
               );

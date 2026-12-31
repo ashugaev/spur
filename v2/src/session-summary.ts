@@ -139,6 +139,7 @@ export function projectSessionSummary(view: DashboardSessionView, search: string
     lastOpenedAt: view.lastOpenedAt,
     runtimeAlive: view.runtimeAlive,
     workspaceExists: view.workspaceExists,
+    ...(view.recoveryRestriction && { recoveryRestriction: view.recoveryRestriction }),
     workspaceId: view.workspaceId ?? view.deskId ?? view.id,
     worktreePath: view.worktreePath,
     lifecycle: {
