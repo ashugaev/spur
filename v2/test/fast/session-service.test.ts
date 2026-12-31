@@ -3522,6 +3522,7 @@ describe("SessionService", () => {
       defaultBranch: "main",
       branch: "api-1",
       symlinks: [".env"],
+      aroundFastForward: expect.any(Function),
     });
     expect(createTmuxSessionMock).toHaveBeenCalledWith({
       sessionName: "api-1",
@@ -9827,6 +9828,7 @@ describe("SessionService", () => {
       defaultBranch: "main",
       branch: "api-1",
       symlinks: [".env"],
+      aroundFastForward: expect.any(Function),
     });
     expect(
       writeSessionMock.mock.calls.some(
@@ -53092,6 +53094,7 @@ describe("SessionService", () => {
       defaultBranch: "release",
       branch: "api-1",
       symlinks: [".env"],
+      aroundFastForward: expect.any(Function),
     });
   });
 
@@ -53113,6 +53116,7 @@ describe("SessionService", () => {
       defaultBranch: "main",
       branch: "feature/api-1",
       symlinks: [".env"],
+      aroundFastForward: expect.any(Function),
     });
     expect(result.branchSource).toBe("explicit");
     expect(runSpawnPreflightMock).not.toHaveBeenCalled();
@@ -53195,6 +53199,7 @@ describe("SessionService", () => {
       defaultBranch: "main",
       branch: "WEBDEV-4964",
       symlinks: [".env"],
+      aroundFastForward: expect.any(Function),
     });
     expect(result.branchSource).toBe("explicit");
     expect(runSpawnPreflightMock).not.toHaveBeenCalled();
@@ -53241,6 +53246,7 @@ describe("SessionService", () => {
       defaultBranch: "main",
       branch: "Feature-Foo",
       symlinks: [".env"],
+      aroundFastForward: expect.any(Function),
     });
   });
 
@@ -53262,6 +53268,7 @@ describe("SessionService", () => {
       defaultBranch: "main",
       branch: "claude-PROJ_5542",
       symlinks: [".env"],
+      aroundFastForward: expect.any(Function),
     });
     expect(result.branchSource).toBe("explicit");
   });
@@ -53293,6 +53300,7 @@ describe("SessionService", () => {
       defaultBranch: "main",
       branch: "claude-PROJ-5542",
       symlinks: [".env"],
+      aroundFastForward: expect.any(Function),
     });
     expect(result.branch).toBe("claude-PROJ-5542");
     expect(result.branchSource).toBe("explicit");
@@ -53436,6 +53444,7 @@ describe("SessionService", () => {
       defaultBranch: "main",
       branch: "feature/runtime-preflight",
       symlinks: [".env"],
+      aroundFastForward: expect.any(Function),
     });
     expect(result.branch).toBe("feature/runtime-preflight");
     expect(result.branchSource).toBe("preflight");
@@ -53769,6 +53778,7 @@ describe("SessionService", () => {
       defaultBranch: "main",
       branch: "feature/runtime-preflight-two",
       symlinks: [".env"],
+      aroundFastForward: expect.any(Function),
     });
     expect(result.branch).toBe("feature/runtime-preflight-two");
     expect(result.branchSource).toBe("preflight");
@@ -53849,6 +53859,7 @@ describe("SessionService", () => {
       defaultBranch: "main",
       branch: "feature/runtime-preflight",
       symlinks: [".env"],
+      aroundFastForward: expect.any(Function),
     });
   });
 
@@ -61395,6 +61406,7 @@ describe("SessionService", () => {
         defaultBranch: "main",
         branch: "api-1",
         symlinks: [".env"],
+        aroundFastForward: expect.any(Function),
       });
       expect(reopened).toMatchObject({ id: "api-1", status: "running" });
     });
@@ -68106,6 +68118,7 @@ describe("SessionService", () => {
         defaultBranch: "main",
         branch: "feature/api-1",
         symlinks: [".env"],
+        aroundFastForward: expect.any(Function),
       });
       expect(result.id).toBe("api-2");
       expect(sessions.get("api-1")?.status).toBe("completed");
@@ -68156,6 +68169,7 @@ describe("SessionService", () => {
         defaultBranch: "main",
         branch: "api-2",
         symlinks: [".env"],
+        aroundFastForward: expect.any(Function),
       });
       expect(result.id).toBe("api-2");
       expect(result.branch).toBe("api-2");
