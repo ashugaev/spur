@@ -720,7 +720,7 @@ it.each([true, false])(
     const unsubscribe = observeSessionWrites(f.dataDir, watched);
     try {
       await expect(
-        f.service.launchTaskDispatch(attempt, agent, agent.prompt),
+        f.service.launchTaskDispatch({ ...attempt }, agent, agent.prompt),
       ).resolves.toMatchObject({
         status: currentEpoch ? "owned" : "rejected",
       });

@@ -4211,6 +4211,11 @@ function dispatchRunId(record: Pick<SessionRecord, "triggerBirthKey">): string |
     : undefined;
 }
 
+function samePreparedTaskDispatch(current: QueueAttempt | null, expected: QueueAttempt): boolean {
+  // The synchronous prepare path returns an object literal. SQLite returns a null-prototype row.
+  return current?.state === "prepared" && isDeepStrictEqual({ ...current }, { ...expected });
+}
+
 function sidecarViewPorts(
   session: Pick<SessionRecord, "sidecarPorts">,
   sidecarName: string,
@@ -24054,7 +24059,7 @@ export class SessionService {
       throw new SpawnAdmissionCancelledError("disposed");
     const accepted = this.taskBinder.dispatchTransaction((tx) => {
       const current = queueAttempt(tx, attempt.runId);
-      if (current?.state !== "prepared" || !isDeepStrictEqual(current, attempt)) return false;
+      if (!current || !samePreparedTaskDispatch(current, attempt)) return false;
       const { policy, activation } = queueProject(tx, current.project);
       if (
         !policy ||
@@ -24149,7 +24154,7 @@ export class SessionService {
         await this.publishTaskDispatch(prior.publication);
       } else if (prior.attempt?.state === "owned" || prior.attempt?.state === "finished") {
         return { status: "owned" };
-      } else if (isDeepStrictEqual(prior.attempt, attempt)) {
+      } else if (samePreparedTaskDispatch(prior.attempt, attempt)) {
         await this.prepareBackgroundSpawn(request, {
           dispatchAttempt: attempt,
           triggerBirthKey: key,
