@@ -195,6 +195,9 @@ const snapshotProcessesMock = vi
   .mockResolvedValue({ ok: true, byPid: new Map(), byPgid: new Map() });
 const sidecarTmuxAliveMock: Mock = vi.fn();
 const refreshTmuxFleetSnapshotMock = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+const readFreshTmuxFleetNamesMock = vi
+  .fn<() => Promise<ReadonlySet<string> | null>>()
+  .mockResolvedValue(new Set());
 const sidecarTmuxSessionMock = vi.fn((id: string, name: string) => `${id}--${name}`);
 const listTmuxSessionNamesMock = vi.fn<() => Promise<Set<string>>>().mockResolvedValue(new Set());
 const getTmuxSessionActivityMock: Mock = vi.fn();
@@ -1182,6 +1185,7 @@ vi.mock("../../src/runtime-tmux.js", async (importOriginal) => {
     sidecarTmuxAlive: sidecarTmuxAliveMock,
     getSidecarTmuxPresence: getSidecarTmuxPresenceMock,
     refreshTmuxFleetSnapshot: refreshTmuxFleetSnapshotMock,
+    readFreshTmuxFleetNames: readFreshTmuxFleetNamesMock,
     sidecarTmuxSession: sidecarTmuxSessionMock,
     listTmuxSessionNames: listTmuxSessionNamesMock,
     getTmuxSessionActivity: getTmuxSessionActivityMock,
@@ -1752,6 +1756,7 @@ type SessionServiceInternals = {
   requeueTypedMessageAtHead(sessionId: string, message: string): void;
   withPaneWriteLock<T>(paneKey: string, task: () => Promise<T>): Promise<T>;
   lifecycle: SessionLifecycleRegister;
+  reapOrphanedTmux(): Promise<void>;
 };
 
 function sessionServiceInternals(service: unknown): SessionServiceInternals {
@@ -2171,6 +2176,7 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
     .mockResolvedValue({ ok: true, byPid: new Map(), byPgid: new Map() });
   sidecarTmuxAliveMock.mockReset().mockResolvedValue(false);
   refreshTmuxFleetSnapshotMock.mockReset().mockResolvedValue(undefined);
+  readFreshTmuxFleetNamesMock.mockReset().mockResolvedValue(new Set());
   sidecarTmuxSessionMock
     .mockReset()
     .mockImplementation((id: string, name: string) => `${id}--${name}`);
@@ -2572,6 +2578,7 @@ export {
   snapshotProcessesMock,
   sidecarTmuxAliveMock,
   refreshTmuxFleetSnapshotMock,
+  readFreshTmuxFleetNamesMock,
   listTmuxSessionNamesMock,
   getTmuxSessionActivityMock,
   getTmuxPanePidMock,
