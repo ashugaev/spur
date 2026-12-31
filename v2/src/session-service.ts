@@ -474,6 +474,7 @@ import {
   killTmuxSession,
   killTmuxSessionTree,
   listTmuxSessionNames,
+  readFreshTmuxFleetNames,
   readTmuxServerPid,
   refreshTmuxFleetSnapshot,
   sendSubmitKeyToTmux,
@@ -544,6 +545,7 @@ import {
   withSessionArtifactInstructions,
 } from "./session-artifacts.js";
 import { normalizeWorkspaceReuse, sidecarOwnerId, workspaceIdOf } from "./session-desk.js";
+import { TaskRetention, type InspectTaskDesk } from "./task-retention.js";
 import {
   readTaskHomeRecord,
   SessionTaskBinder,
@@ -5540,6 +5542,7 @@ export class SessionService {
     () => this.config.dataDir,
     (event, entry) => this.logEvent(event, entry),
   );
+  private taskRetention: TaskRetention;
   private readonly backgroundSpawnRuns = new Set<Promise<void>>();
   private readonly durableSpawnRuns = new Set<string>();
   private readonly durableSpawnIds = new Set<string>();
@@ -5797,6 +5800,7 @@ export class SessionService {
     });
     this.emitRegistryScan(bootstrap.config.dataDir, scan);
     this.config = bootstrap.config;
+    this.taskRetention = this.createTaskRetention(this.config.dataDir);
     this.authAccounts = new AuthAccounts(
       this.config.dataDir,
       () => this.config.authRotation.autoRotateOnRateLimit,
@@ -8774,6 +8778,9 @@ export class SessionService {
   ): void {
     const nextRegistryPaths = [...new Set(registryPaths)];
     this.registryScanner.invalidateRemovedPaths(this.registryPaths, nextRegistryPaths);
+    if (config.dataDir !== this.config.dataDir) {
+      this.taskRetention = this.createTaskRetention(config.dataDir);
+    }
     this.config = config;
     // Local project configs are parsed with the daemon config as defaults, so
     // every cached resolution is stale the moment the daemon config changes.
@@ -12648,6 +12655,14 @@ export class SessionService {
       void this.trackBackgroundLoop(this.runSessionToolsSweep("tick"));
       void this.runDiskBudgetSweep();
       this.runArtifactRetentionSweep();
+      void this.trackBackgroundLoop(
+        this.taskRetention.sweep().catch((error: unknown) => {
+          this.logEvent("task.retention.failed", {
+            level: "warn",
+            message: error instanceof Error ? error.message : String(error),
+          });
+        }),
+      );
       this.runCloseoutRetentionSweep();
       void this.runTelegramTopicGcSweep();
     }, SESSION_GC_TICK_MS);
@@ -18148,6 +18163,128 @@ export class SessionService {
     };
   }
 
+  cleanupTaskArtifacts(project: string, taskId: string, apply?: string) {
+    return this.taskRetention.cleanup({ project, taskId }, apply);
+  }
+
+  private createTaskRetention(dataDir: string): TaskRetention {
+    const retention: TaskRetention = new TaskRetention(dataDir, {
+      inspectDesk: (desk, inspect) => this.inspectTaskRetentionDesk(desk, inspect),
+      isActive: () => !this.isDeliveryStopped() && this.taskRetention === retention,
+      logSweep: (result) =>
+        this.logEvent("task.retention.sweep", {
+          level: result.errors.length ? "warn" : "info",
+          details: {
+            removedFiles: result.removed.length,
+            removedBytes: result.removedBytes,
+            errors: result.errors,
+          },
+        }),
+    });
+    return retention;
+  }
+
+  private readonly inspectTaskRetentionDesk: InspectTaskDesk = async (desk, inspect) => {
+    const { dataDir } = this.config;
+    const generation = this.configGeneration;
+    const options = {
+      strict: true,
+      select: (record: SessionRecord) => workspaceIdOf(record) === desk.deskId,
+    };
+    const readMembers = () => [
+      ...listSessions(dataDir, [], options),
+      ...listArchivedSessions(dataDir, () => true, undefined, options),
+    ];
+    const readEvidence = () => {
+      const members = readMembers();
+      // The store transaction proves the canonical binding. Even an unmarked
+      // member can veto it with a conflicting recorded task or project.
+      if (
+        !members.some((member) => member.taskId === desk.taskId) ||
+        members.some(
+          (member) =>
+            member.project !== desk.project ||
+            (member.taskId !== undefined && member.taskId !== desk.taskId) ||
+            (member.taskDataVersion === TASK_DATA_VERSION && member.taskId === undefined),
+        )
+      ) {
+        return null;
+      }
+      const ids = new Set([desk.deskId, ...members.map((member) => member.id)]);
+      if (
+        members.some(
+          (member) =>
+            !isTerminalSessionStatus(member.status) ||
+            Object.keys(member.sidecarProcs ?? {}).length ||
+            Object.keys(member.sidecarLaunches ?? {}).length ||
+            Object.keys(member.sidecarPorts ?? {}).length,
+        ) ||
+        [...ids].some(
+          (id) =>
+            this.pendingSpawnIds.has(id) ||
+            this.spawnsInFlight.has(id) ||
+            this.launchesInFlight.has(id) ||
+            this.reopensInFlight.has(id) ||
+            this.handoffsInFlight.has(id) ||
+            this.handoffSuccessors.has(id) ||
+            this.lifecycle.snapshot(id).operation?.phase === "pending" ||
+            listServiceInstancesForSession(dataDir, id).length > 0,
+        )
+      ) {
+        return null;
+      }
+      const startupIds = new Set(members.flatMap((member) => member.startupAttachmentIds ?? []));
+      const signature = JSON.stringify([
+        members
+          .map((member) =>
+            JSON.stringify([
+              member.id,
+              member.taskId,
+              member.taskDataVersion,
+              member.status,
+              member.updatedAt,
+              member.tmuxSession,
+              member.agentLaunchId,
+            ]),
+          )
+          .sort(),
+        [...ids]
+          .sort()
+          .map((id) => [id, this.lifecycle.snapshot(id).revision, this.statusEpochs.get(id)]),
+        [...startupIds].sort(),
+      ]);
+      return { members, ids, startupIds, signature };
+    };
+    const lockedIds = new Set([desk.deskId, ...readMembers().map((member) => member.id)]);
+    return this.withSessionLifecycleLocks([...lockedIds], async () => {
+      const observed = readEvidence();
+      if (!observed || [...observed.ids].some((id) => !lockedIds.has(id))) {
+        return { reason: "Desk ownership or inactive membership could not be established" };
+      }
+      const [fleet, detached] = await Promise.all([
+        readFreshTmuxFleetNames(),
+        this.discoverSessionOwners(this.sessionToolsSweepAbort.signal),
+      ]);
+      if (!fleet || detached?.status !== "ok") {
+        return { reason: "Desk runtime could not be checked" };
+      }
+      if (
+        detached.sessionIds.some((id) => observed.ids.has(id)) ||
+        observed.members.some((member) => fleet.has(member.tmuxSession)) ||
+        [...observed.ids].some((id) =>
+          [...fleet].some((name) => name === id || name.startsWith(sidecarTmuxSession(id, ""))),
+        )
+      ) {
+        return { reason: "Desk still has an active runtime" };
+      }
+      return inspect(() => {
+        if (this.configGeneration !== generation || this.isDeliveryStopped()) return null;
+        const current = readEvidence();
+        return current?.signature === observed.signature ? current.startupIds : null;
+      });
+    });
+  };
+
   async getTaskArtifact(
     project: string,
     taskId: string,
@@ -18736,6 +18873,16 @@ export class SessionService {
   }
 
   async runService(
+    sessionId: string,
+    serviceId: string,
+    request: RunServiceRequest,
+  ): Promise<ServiceInstanceView> {
+    return this.withWorkspaceLifecycleLocks(sessionId, () =>
+      this.runServiceLocked(sessionId, serviceId, request),
+    );
+  }
+
+  private async runServiceLocked(
     sessionId: string,
     serviceId: string,
     request: RunServiceRequest,
@@ -28117,10 +28264,7 @@ export class SessionService {
   }
 
   private async captureStateTransitionArtifact(
-    session: Pick<
-      SessionRecord,
-      "agent" | "id" | "status" | "worktreePath" | "workspaceId" | "deskId"
-    >,
+    session: SessionRecord,
     transition: {
       at: string;
       fromState: SessionState;
@@ -28131,12 +28275,24 @@ export class SessionService {
     if (isTerminalSessionStatus(session.status)) {
       return null;
     }
+    const { dataDir } = this.config;
+    const lifecycle = this.lifecycle.snapshot(session.id).revision;
+    const epoch = this.statusEpochs.get(session.id);
     const sourcePath = historySourcePath ?? (await this.findAgentHistoryFile(session));
-    if (!sourcePath) {
-      return null;
-    }
+    if (!sourcePath || dataDir !== this.config.dataDir) return null;
     const stampKey = historyStampKey(session.id, sourcePath);
     try {
+      const current = readSession(dataDir, session.id);
+      if (
+        !current ||
+        isTerminalSessionStatus(current.status) ||
+        current.agentLaunchId !== session.agentLaunchId ||
+        !sameSessionRuntimeOwner(session, current) ||
+        this.statusEpochs.get(session.id) !== epoch ||
+        this.lifecycle.snapshot(session.id).revision !== lifecycle
+      ) {
+        return null;
+      }
       const artifactId = stateTransitionArtifactId(
         session.id,
         transition.at,
@@ -28169,10 +28325,7 @@ export class SessionService {
   }
 
   private async logStateTransition(
-    session: Pick<
-      SessionRecord,
-      "agent" | "id" | "project" | "status" | "worktreePath" | "workspaceId" | "deskId"
-    >,
+    session: SessionRecord,
     transition: {
       at: string;
       fromState: SessionState;

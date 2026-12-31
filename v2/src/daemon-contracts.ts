@@ -116,7 +116,7 @@ const taskDependsOn = field(
 const taskPaused = field("paused", "boolean", "Stored pause flag.");
 const taskDescription = field("description", "string", "At most 20000 chars.");
 const taskViewResponse =
-  'TaskView {project,id,revision,title,description,status,final:boolean,priority,source:{kind:"manual"}|{kind:"linear",externalId:string,url:string},links,assignedAgent:string|null,dependsOn:string[],paused,createdAt,updatedAt}. 503 task_store_busy when the task store is locked; retry.';
+  'TaskView {project,id,revision,title,description,status,final:boolean,priority,source:{kind:"manual"}|{kind:"linear",externalId:string,url:string},links,assignedAgent:string|null,dependsOn:string[],paused,createdAt,updatedAt,archivedAt:string|null,retentionDays:integer|null}. 503 task_store_busy when the task store is locked; retry.';
 const taskStatusSetResponse =
   "StatusSetView {project,custom:boolean,revision (0 when default),statuses:{id,name,color?,order}[] by order,initialStatus,finalStatuses}. 503 task_store_busy when the task store is locked; retry.";
 const agentDefinitionResponse =
@@ -1936,6 +1936,46 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
       ],
       response: `{task:TaskView}. ${taskViewResponse}`,
       source: "v2/src/tasks.ts",
+    },
+  ),
+  operation(
+    "update_task_retention",
+    "PATCH",
+    "/tasks/{project}/{taskId}/retention",
+    "Archive a final task, clear its archive, or set its automatic history retention period.",
+    {
+      body: body("UpdateTaskRetentionRequest", [
+        taskExpectedRevision,
+        field("archived", "boolean", "True requires a final status; false clears the archive."),
+        field(
+          "retentionDays",
+          "integer|null",
+          "Positive safe integer; null disables automatic history expiry.",
+        ),
+      ]),
+      examples: [],
+      response: `{task:TaskView}. CLI or UI origin without a session caller required. 409 task_not_final or revision_conflict. ${taskViewResponse}`,
+      agentHidden: true,
+      source: "v2/src/tasks.ts",
+    },
+  ),
+  operation(
+    "cleanup_task_history",
+    "POST",
+    "/tasks/{project}/{taskId}/cleanup",
+    "Preview cleanup of an archived final task's automatic agent history.",
+    {
+      body: body("TaskCleanupRequest", [
+        field(
+          "apply",
+          "string",
+          "Preview token; applying requires CLI or UI origin without a session caller.",
+        ),
+      ]),
+      examples: [{ pathParams: { project: "api", taskId: "12" }, body: {} }],
+      response:
+        "Preview {token,candidates,candidateBytes,skipped,more}; apply {removed,removedBytes,skipped,errors,more}. Files have deskId, artifactId and bytes; issues have deskId, optional artifactId and reason. 409 task_not_archived or cleanup_preview_changed.",
+      source: "v2/src/task-retention.ts",
     },
   ),
   operation(
