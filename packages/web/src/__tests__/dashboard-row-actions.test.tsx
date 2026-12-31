@@ -314,6 +314,113 @@ describe("Dashboard row actions", () => {
     expect(within(dialog).getByRole("button", { name: /force kill/i })).toBeInTheDocument();
   });
 
+  it("opens Respawn from Direct Recover after the killed row leaves the dashboard", async () => {
+    const source = { ...running, workspaceExists: false };
+    const killed = { ...source, status: "killed", state: "killed", runtimeAlive: false };
+    let rows = [source];
+    let releaseDetail!: (response: Response) => void;
+    const fullDetail = new Promise<Response>((resolve) => {
+      releaseDetail = resolve;
+    });
+    const requests: string[] = [];
+    mount(async (url) => {
+      if (url === "/api/sessions") return list(rows);
+      if (url === `/api/sessions/${source.id}/kill`) {
+        requests.push("kill");
+        rows = [];
+        return json({ ok: true });
+      }
+      if (url === `/api/sessions/${source.id}`) {
+        if (requests.length === 1) {
+          requests.push("reconcile");
+          return json(killed);
+        }
+        requests.push("editor");
+        return fullDetail;
+      }
+      const editor = editorFetch(url);
+      if (editor) return editor;
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    await choose("Recover");
+    fireEvent.click(screen.getByRole("button", { name: "Respawn" }));
+    await waitFor(() => expect(requests).toEqual(["kill", "reconcile", "editor"]));
+    expect(
+      screen.queryByRole("button", { name: `Actions for ${source.id}` }),
+    ).not.toBeInTheDocument();
+    await act(async () => {
+      releaseDetail(json(killed));
+    });
+    expect(await screen.findByRole("dialog", { name: "Respawn" })).toBeInTheDocument();
+  });
+
+  it("shows only permitted Direct Recover actions for an abandoned successor row", async () => {
+    let row: SpurSessionView = {
+      ...running,
+      status: "errored",
+      state: "error",
+      runtimeAlive: false,
+      workspaceExists: false,
+      recoveryRestriction: {
+        code: "session_not_restorable",
+        sessionId: running.id,
+        reason: "Restore or retry handoff from predecessor api-a0.",
+        availableActions: ["force_kill"],
+      },
+    };
+    const mutations: string[] = [];
+    mount(async (url) => {
+      if (url === "/api/sessions") return list([row]);
+      if (url.endsWith("/kill")) {
+        mutations.push("kill");
+        row = { ...row, status: "killed", state: "killed" };
+        return json({ ok: true });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    await choose("Recover");
+    const dialog = await screen.findByRole("dialog", { name: "Recover Session" });
+    expect(dialog).toHaveTextContent("predecessor api-a0");
+    expect(within(dialog).queryByRole("button", { name: "Respawn" })).not.toBeInTheDocument();
+    expect(mutations).toEqual([]);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Force Kill" }));
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+    expect(mutations).toEqual(["kill"]);
+  });
+
+  it("offers inspection only for an unresolved successor in Direct Recover", async () => {
+    const reason =
+      "Cannot confirm handoff successor row-one failed to launch. Inspect its runtime before restoring or retrying handoff from predecessor api-a0.";
+    const row: SpurSessionView = {
+      ...running,
+      status: "stopped",
+      state: "stopped",
+      runtimeAlive: false,
+      workspaceExists: false,
+      recoveryRestriction: {
+        code: "session_not_restorable",
+        sessionId: running.id,
+        reason,
+        availableActions: [],
+      },
+    };
+    const mutations: string[] = [];
+    mount(async (url) => {
+      if (url === "/api/sessions") return list([row]);
+      if (url.endsWith("/kill") || url.endsWith("/respawn")) mutations.push(url);
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    await choose("Recover");
+    const dialog = screen.getByRole("dialog", { name: "Recover Session" });
+    expect(dialog).toHaveTextContent(reason);
+    expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeEnabled();
+    expect(within(dialog).queryByRole("button", { name: "Force Kill" })).not.toBeInTheDocument();
+    expect(within(dialog).queryByRole("button", { name: "Respawn" })).not.toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Dismiss recover session dialog" }));
+    expect(dialog).not.toBeInTheDocument();
+    expect(mutations).toEqual([]);
+  });
+
   it("opens the usage limit dialog for a cooled restore and retries with forceQuota", async () => {
     let rows: SpurSessionView[] = [
       { ...running, status: "stopped", state: "stopped", runtimeAlive: false },
@@ -353,7 +460,7 @@ describe("Dashboard row actions", () => {
     ]);
   });
 
-  it("opens Recover for a not-restorable restore and force-kills from it", async () => {
+  it("opens Restore recovery with only Force Kill for an abandoned handoff", async () => {
     let rows: SpurSessionView[] = [
       { ...running, status: "stopped", state: "stopped", runtimeAlive: false },
     ];
@@ -366,8 +473,8 @@ describe("Dashboard row actions", () => {
           {
             code: "session_not_restorable",
             sessionId: running.id,
-            reason: "Workspace is gone",
-            availableActions: ["force_kill", "respawn"],
+            reason: "Restore or retry handoff from predecessor api-a0.",
+            availableActions: ["force_kill"],
           },
           409,
         );
@@ -381,7 +488,9 @@ describe("Dashboard row actions", () => {
     });
     await choose("Restore");
     const dialog = await screen.findByRole("dialog");
-    expect(dialog).toHaveTextContent("Workspace is gone");
+    expect(dialog).toHaveTextContent("predecessor api-a0");
+    expect(within(dialog).queryByRole("button", { name: "Respawn" })).not.toBeInTheDocument();
+    expect(calls).toEqual(["restore"]);
     fireEvent.click(within(dialog).getByRole("button", { name: /force kill/i }));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     expect(calls).toEqual(["restore", "kill"]);

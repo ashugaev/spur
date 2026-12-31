@@ -1160,6 +1160,8 @@ const PANE_WRITE_FENCE_MS = 30_000;
 // any realistic single inference. 300s makes a false flip on a live inference highly unlikely while
 // still clearing an indefinite-"working" hang.
 const CODEX_HUNG_AFTER_TOOLS_MS = 300_000;
+const CODEX_REFUSAL_ERROR = "Codex provider refused this turn.";
+const UNCONFIRMED_HANDOFF_LAUNCH = "Handoff successor launch outcome is unconfirmed.";
 // Hookless turns have no hook to rule out a running tool, so require longer rollout silence (pure inference observed to ~312s).
 const CODEX_HOOKLESS_HUNG_MS = 600_000;
 // A typed send unacked this long with the agent waiting at its prompt moves to
@@ -1657,13 +1659,19 @@ interface RuntimeRecoveryClaim {
 
 class RuntimeRecoveryLostRaceError extends Error {}
 
-function sameRuntimeRecoveryOwner(left: SessionRecord, right: SessionRecord): boolean {
+function sameRuntimeRecoveryLaunch(left: SessionRecord, right: SessionRecord): boolean {
   return Boolean(
     left.agentLaunchId?.trim() &&
     left.agentLaunchId === right.agentLaunchId &&
     sameSessionRuntimeOwner(left, right) &&
-    isDeepStrictEqual(left.auth, right.auth) &&
-    isDeepStrictEqual(left.runtimeRecovery, right.runtimeRecovery),
+    isDeepStrictEqual(left.auth, right.auth),
+  );
+}
+
+function sameRuntimeRecoveryOwner(left: SessionRecord, right: SessionRecord): boolean {
+  return (
+    sameRuntimeRecoveryLaunch(left, right) &&
+    isDeepStrictEqual(left.runtimeRecovery, right.runtimeRecovery)
   );
 }
 
@@ -2276,6 +2284,7 @@ interface SessionStateResult {
   historySourcePath?: string | null;
   workspacePresent: boolean;
   workspaceDiagnostic?: string;
+  codexRefusal?: boolean;
   serverError: boolean;
   serverErrorEvidence?: "error" | "recovered";
   rateLimitResetAt?: string;
@@ -3473,7 +3482,7 @@ function shouldUseCodexRolloutState(
     hookState.turnId === rolloutState.turnId;
   const hookUpdatedAtMs = hookState ? new Date(hookState.updatedAt).getTime() : 0;
   const rolloutNewerThanHook = !hookState || rolloutState.timestampMs >= hookUpdatedAtMs;
-  if (rolloutState.state === "working" || rolloutState.state === "needs_input") {
+  if (rolloutState.state !== "waiting") {
     return sameTurn || rolloutNewerThanHook;
   }
   return !hookState || sameTurn || hookState.state === "needs_input";
@@ -5552,6 +5561,7 @@ export class SessionService {
   private readonly runtimeRecoveryAbort = new AbortController();
   private readonly runtimeObservedAlive = new Map<string, SessionRecord>();
   private readonly runtimeRecoveryWorkingSeen = new Map<string, SessionRecord>();
+  private readonly runtimeRecoveryRefused = new Map<string, SessionRecord>();
   private readonly stateCache = new Map<
     string,
     { state: SessionState; classifiedAt: number; owner: SessionRecord }
@@ -6078,6 +6088,7 @@ export class SessionService {
     this.runtimeRecoveryAbort.abort();
     this.runtimeObservedAlive.clear();
     this.runtimeRecoveryWorkingSeen.clear();
+    this.runtimeRecoveryRefused.clear();
     this.durableSpawnIds.clear();
     void this.trackBackgroundLoop(this.taskBinder.closeSessionJournalScan());
     for (const waiter of this.spawnAdmissionWaiters) {
@@ -6175,7 +6186,10 @@ export class SessionService {
     // request before restoring it; this projection grants no runtime authority.
     const requestOwner =
       record.status === "stopped" ? { ...record, status: "running" as const } : record;
+    const refused = this.runtimeRecoveryRefused.get(record.id);
     return (
+      (refused !== undefined && sameRuntimeRecoveryLaunch(refused, record)) ||
+      this.isUnconfirmedHandoffSuccessor(record) ||
       this.hasColdInputRequest(requestOwner) ||
       Boolean(record.queuedMessageTyped) ||
       Boolean(record.submitUnconfirmedAt) ||
@@ -6434,6 +6448,8 @@ export class SessionService {
     const recovery = session.runtimeRecovery;
     const launchId = session.agentLaunchId;
     if (
+      classified.codexRefusal ||
+      this.runtimeRecoveryProtected(session) ||
       !recovery ||
       !launchId?.trim() ||
       launchId === recovery.lostLaunchId ||
@@ -9244,6 +9260,7 @@ export class SessionService {
       this.psDeadlineDelivery.clear();
       this.runtimeObservedAlive.clear();
       this.runtimeRecoveryWorkingSeen.clear();
+      this.runtimeRecoveryRefused.clear();
       this.claudeRateLimitReconfirmOverrides.clear();
       this.codexPaneLimitObservedAt.clear();
       this.claudeCompactingOverrides.clear();
@@ -11549,11 +11566,16 @@ export class SessionService {
     );
   }
 
-  private withWorkspaceLifecycleLocks<T>(sessionId: string, task: () => Promise<T>): Promise<T> {
+  private withWorkspaceLifecycleLocks<T>(
+    sessionId: string,
+    task: () => Promise<T>,
+    operation?: RestoreOperationContext,
+  ): Promise<T> {
     const session = readSession(this.config.dataDir, sessionId);
     return this.withSessionLifecycleLocks(
       session ? this.lifecycleIdsFor(session) : [sessionId],
       task,
+      operation,
     );
   }
 
@@ -12586,6 +12608,8 @@ export class SessionService {
       if (!liveIds.has(id)) this.runtimeObservedAlive.delete(id);
     for (const id of this.runtimeRecoveryWorkingSeen.keys())
       if (!liveIds.has(id)) this.runtimeRecoveryWorkingSeen.delete(id);
+    for (const id of this.runtimeRecoveryRefused.keys())
+      if (!liveIds.has(id)) this.runtimeRecoveryRefused.delete(id);
     this.codexRateLimitPoller.prune(liveIds);
     for (const id of this.taskStatusWrites.keys()) {
       if (!liveIds.has(id)) this.taskStatusWrites.delete(id);
@@ -19389,7 +19413,10 @@ export class SessionService {
     driftedSessions: { id: string; project: string }[];
   }> {
     const candidates = listSessions(this.config.dataDir).filter(
-      (session) => session.status === "running" || session.status === "spawning",
+      (session) =>
+        session.status === "running" ||
+        session.status === "spawning" ||
+        this.isInterruptedHandoff(session),
     );
     let alive = 0;
     let drifted = 0;
@@ -19438,6 +19465,7 @@ export class SessionService {
           (reconciled.session.status === "stopped" ||
             (reconciled.session.errorSource === "inferred_runtime_exit" &&
               !reconciled.session.serverErrorAt)) &&
+          !this.isInterruptedHandoff(current) &&
           !(this.isUnlaunchedSpawn(current) && current.handoffSourceId !== undefined)
         ) {
           driftedSessions.push({ id: session.id, project: session.project });
@@ -20483,6 +20511,9 @@ export class SessionService {
     let preflightBatchId: string | undefined;
     let preflightTokenUsage = aggregatePreflightAttempts([]);
     let allocatedNewWorktree = false;
+    let prelaunch: ReturnType<typeof createRestoreOperation> | undefined;
+    const waitPrelaunch = <T>(pending: Promise<T>): Promise<T> =>
+      prelaunch?.wait(pending) ?? pending;
     let reuseCtx: {
       workspaceId: string;
       workspacePath: string;
@@ -20807,6 +20838,13 @@ export class SessionService {
           ...(reuseCtx ? { reuseWorkspaceSessionId: request.reuseWorkspaceSessionId ?? null } : {}),
         },
       });
+      if (placeholder.handoffSourceId) {
+        prelaunch = createRestoreOperation(
+          undefined,
+          undefined,
+          () => new Error(`Handoff successor ${placeholder.id} startup timed out during ${stage}`),
+        );
+      }
       // A marked placeholder is born at ledger version 1 and never replays the shared ledger.
       if (!taskDataOwner(placeholder)) ensureTodoLedger(this.config.dataDir, placeholder);
       placeholder.todoLedgerVersion = 1;
@@ -20829,7 +20867,9 @@ export class SessionService {
         );
       }
       if (options?.telegramRoute) {
-        await this.ensureTelegramTopic(sessionId, undefined, options.telegramRoute);
+        stage = "telegram.route";
+        await this.ensureTelegramTopic(sessionId, undefined, options.telegramRoute, prelaunch);
+        prelaunch?.assertActive();
       }
       this.admissionReservations.delete(admissionReservation);
       admissionReserved = false;
@@ -20944,25 +20984,32 @@ export class SessionService {
       });
       if (budgetLimited) return await this.enrich(budgetLimited);
 
+      stage = "sidecars.start";
       const { session: sessionForMcp, mcpBindings } = await this.startMcpSidecars(
         { ...placeholder, worktreePath: workspacePath },
         project,
+        prelaunch,
       );
-      const effortActivation = await this.activateLaunchEffort(launchSelection, workspacePath);
+      stage = "hooks.setup";
+      const effortActivation = await waitPrelaunch(
+        this.activateLaunchEffort(launchSelection, workspacePath),
+      );
       launchSelection = effortActivation.selection;
-      const hookSetup = await setupSessionAgentHooks({
-        agent,
-        dataDir: this.config.dataDir,
-        sessionId,
-        worktreePath: workspacePath,
-        sessionToolDir,
-        restrictWrites,
-        modelsCacheHome: this.config.models.codexHome,
-        ...(authRegistration ? { managedAuth: true } : {}),
-        ...launchSelection,
-        ...(mcpBindings.length > 0 ? { mcpBindings } : {}),
-        ...(project.mcp?.exclude.length ? { mcpExclude: project.mcp.exclude } : {}),
-      });
+      const hookSetup = await waitPrelaunch(
+        setupSessionAgentHooks({
+          agent,
+          dataDir: this.config.dataDir,
+          sessionId,
+          worktreePath: workspacePath,
+          sessionToolDir,
+          restrictWrites,
+          modelsCacheHome: this.config.models.codexHome,
+          ...(authRegistration ? { managedAuth: true } : {}),
+          ...launchSelection,
+          ...(mcpBindings.length > 0 ? { mcpBindings } : {}),
+          ...(project.mcp?.exclude.length ? { mcpExclude: project.mcp.exclude } : {}),
+        }),
+      );
       const sessionAgentConfig = this.sessionAgentConfig({
         agent,
         id: sessionId,
@@ -20982,11 +21029,8 @@ export class SessionService {
       const claudeSessionId = agent === "claude" ? randomUUID() : undefined;
       const launchOptions = {
         ...planOptions,
-        ...(await managedAuthLaunch(
-          authRegistration,
-          sessionToolDir,
-          planOptions.codexArgs,
-          workspacePath,
+        ...(await waitPrelaunch(
+          managedAuthLaunch(authRegistration, sessionToolDir, planOptions.codexArgs, workspacePath),
         )),
         ...(resolvedModel !== undefined ? { model: resolvedModel } : {}),
         ...(startupImagePaths.length > 0 ? { startupImagePaths } : {}),
@@ -21044,21 +21088,25 @@ export class SessionService {
         ...(runningRecord.taskId ? { taskId: runningRecord.taskId } : {}),
         extraEnv: {
           ...sessionAgentConfig.env,
-          ...(await managedAuthLaunch(authRegistration, sessionToolDir)).env,
+          ...(await waitPrelaunch(managedAuthLaunch(authRegistration, sessionToolDir))).env,
         },
       });
       const launchAgent = agent;
       const launchSessionId = sessionId;
       const launchAndBind = async (): Promise<void> => {
+        prelaunch?.assertActive();
         const openCodeSessionBaseline =
           launchAgent === "opencode"
-            ? await captureOpenCodeSessionBaseline(workspacePath)
+            ? await waitPrelaunch(captureOpenCodeSessionBaseline(workspacePath))
             : undefined;
 
         stage = "tmux.create";
-        await this.withWorkspaceLifecycleLocks(launchSessionId, async () =>
-          this.assertSpawnNotKilled(launchSessionId),
+        await this.withWorkspaceLifecycleLocks(
+          launchSessionId,
+          async () => this.assertSpawnNotKilled(launchSessionId),
+          prelaunch,
         );
+        prelaunch?.assertActive();
         launchCandidate = runningRecord;
         prAlertLaunchStarted = true;
         // The prompt leaves with the process start when it rides the launch command, so the
@@ -21072,15 +21120,21 @@ export class SessionService {
           launchCommand: launchPlan.launchCommand,
           launchScriptDir: sessionToolDir,
           env: sessionEnv,
+          ...(prelaunch ? { operation: prelaunch } : {}),
           beforeLaunch: () => {
             this.assertSpawnNotKilled(launchSessionId);
             this.assertTelegramHandoffRoute(runningRecord, options?.telegramRoute);
           },
         });
-        this.warnSkippedLaunchEffort(runningRecord, effortActivation);
-        await this.withWorkspaceLifecycleLocks(launchSessionId, async () =>
-          this.assertSpawnNotKilled(launchSessionId),
+        await this.withWorkspaceLifecycleLocks(
+          launchSessionId,
+          async () => this.assertSpawnNotKilled(launchSessionId),
+          prelaunch,
         );
+        prelaunch?.assertActive();
+        this.warnSkippedLaunchEffort(runningRecord, effortActivation);
+        prelaunch?.dispose();
+        prelaunch = undefined;
         const current = readSession(this.config.dataDir, runningRecord.id);
         if (current && hasQueuedMessages(current)) {
           runningRecord = withQueuedMessages(
@@ -21126,7 +21180,8 @@ export class SessionService {
         }
       };
       if (launchAgent === "opencode") {
-        await withOpenCodeLaunchIdentityLock(workspacePath, launchAndBind);
+        stage = "opencode.identity";
+        await withOpenCodeLaunchIdentityLock(workspacePath, launchAndBind, prelaunch);
       } else {
         await launchAndBind();
       }
@@ -21258,6 +21313,45 @@ export class SessionService {
 
       return await this.enrich(updatedRecord);
     } catch (error) {
+      if (
+        sessionId &&
+        prelaunch?.signal.aborted &&
+        (error === prelaunch.signal.reason || !launchCandidate)
+      ) {
+        // createTmuxSession waits for its subprocess to close on cancellation.
+        // A surviving or unreadable pane or a persisted launch receipt still
+        // owns its generation and follows launched-error recovery.
+        const mayHaveLaunched = launchCandidate
+          ? await this.handoffLaunchMayRemain(launchCandidate)
+          : false;
+        const current = readSession(this.config.dataDir, sessionId);
+        if (current?.status === "spawning") {
+          if (launchCandidate && (mayHaveLaunched || current.agentLaunchId)) {
+            this.writeSpawnRecord({
+              ...launchCandidate,
+              ...current,
+              launchCommand: launchCandidate.launchCommand,
+              ...(launchCandidate.agentLaunchId
+                ? { agentLaunchId: launchCandidate.agentLaunchId }
+                : {}),
+              status: "errored",
+              handoffLaunchUnconfirmed: true,
+              error: UNCONFIRMED_HANDOFF_LAUNCH,
+              errorSource: "other",
+              updatedAt: nowIso(),
+            });
+            this.stateCache.delete(sessionId);
+            throw new Error(
+              `${UNCONFIRMED_HANDOFF_LAUNCH} Inspect successor ${sessionId} before retrying.`,
+              { cause: error },
+            );
+          } else if (this.isPrelaunchHandoff(current)) {
+            const diagnostic = error instanceof Error ? error.message : String(error);
+            this.failUnlaunchedHandoff(current, diagnostic, stage);
+          }
+        }
+        throw error;
+      }
       if (authRegistration && sessionId && agent && !placeholderState.written) {
         authorizationRollbackWarning =
           "Saved authorization retained: process exit or revocation could not be confirmed";
@@ -21434,6 +21528,9 @@ export class SessionService {
             ...(options?.prAlertOwnerTransfer
               ? { prAlertTransfer: options.prAlertOwnerTransfer }
               : {}),
+            ...(options?.handoffSourceId && !prAlertLaunchStarted
+              ? { handoffSourceId: options.handoffSourceId }
+              : {}),
             ...(options?.triggerBirthKey && triggerBirthRequest
               ? { triggerBirthKey: options.triggerBirthKey, triggerBirthRequest }
               : {}),
@@ -21524,10 +21621,23 @@ export class SessionService {
             ),
           );
         }
-        return await this.withSessionLifecycleLocks(
-          failedLifecycleIds(sessionId),
-          cleanupFailedSpawn,
-        );
+        try {
+          return await this.withSessionLifecycleLocks(
+            failedLifecycleIds(sessionId),
+            cleanupFailedSpawn,
+            prelaunch,
+          );
+        } catch (cleanupError) {
+          if (prelaunch?.signal.aborted && cleanupError === prelaunch.signal.reason) {
+            const current = readSession(this.config.dataDir, sessionId);
+            if (current?.status === "spawning" && this.isPrelaunchHandoff(current)) {
+              const diagnostic = error instanceof Error ? error.message : String(error);
+              this.failUnlaunchedHandoff(current, diagnostic, stage);
+            }
+            throw error;
+          }
+          throw cleanupError;
+        }
       }
 
       const message = error instanceof Error ? error.message : String(error);
@@ -21554,6 +21664,7 @@ export class SessionService {
       });
       throw error;
     } finally {
+      prelaunch?.dispose();
       if (prAlertReservation) this.prAlertReservations.delete(prAlertReservation);
       if (admissionReserved && admissionReservation !== undefined) {
         this.admissionReservations.delete(admissionReservation);
@@ -21816,6 +21927,7 @@ export class SessionService {
   private holdsWorkspaceWrite(record: SessionRecord): boolean {
     return (
       !isReleasedCloseoutStatus(record) ||
+      (record.handoffLaunchUnconfirmed === true && !isTerminalSessionStatus(record.status)) ||
       this.launchesInFlight.has(record.id) ||
       this.handoffsInFlight.has(record.id) ||
       this.lifecycle.snapshot(record.id).operation?.phase === "pending"
@@ -25499,9 +25611,12 @@ export class SessionService {
     sessionId: string,
     origin?: TelegramSpawnOrigin,
     route?: TelegramRouteSnapshot,
+    operation?: RestoreOperationContext,
   ): Promise<TelegramConversation> {
-    return this.withWorkspaceLifecycleLocks(sessionId, () =>
-      this.ensureTelegramTopicLocked(sessionId, origin, route),
+    return this.withWorkspaceLifecycleLocks(
+      sessionId,
+      () => this.ensureTelegramTopicLocked(sessionId, origin, route),
+      operation,
     );
   }
 
@@ -25736,6 +25851,7 @@ export class SessionService {
         allocation.phase !== "allocated" ||
         !current ||
         isTerminalSessionStatus(current.status) ||
+        (current.status === "errored" && this.isPrelaunchHandoff(current)) ||
         !this.matchesTelegramPublication(current, allocation)
       )
         throw new InvalidSourceReplyInputError(
@@ -32217,6 +32333,36 @@ export class SessionService {
     }
   }
 
+  private async proveHandoffSuccessorExit(
+    session: SessionRecord,
+  ): Promise<Extract<DetachedSweepOutcome, { status: "clear" }>> {
+    const retry = () =>
+      new SessionStartingError(
+        `Cannot confirm handoff successor ${session.id} exited. Inspect successor ${session.id} before retrying.`,
+      );
+    const assertCurrent = () => {
+      const latest = readSession(this.config.dataDir, session.id);
+      if (
+        !latest ||
+        !this.matchesHandoffRuntime(latest, session) ||
+        this.handoffStartupOwned(latest)
+      )
+        throw retry();
+    };
+    const { exitConfirmed } = await this.killAgentPaneAndConfirmExit(session, {
+      failOnSurvivors: false,
+      confirmExit: true,
+      assertCurrent,
+    });
+    assertCurrent();
+    if (!exitConfirmed) throw retry();
+    const detached = await this.terminateDetachedSessionProcesses(session);
+    assertCurrent();
+    if (detached?.status !== "clear" || (await this.handoffLaunchMayRemain(session))) throw retry();
+    assertCurrent();
+    return detached;
+  }
+
   private readOwnerRecord(sessionId: string): SessionRecord | null | "unreadable" {
     try {
       return (
@@ -32662,8 +32808,6 @@ export class SessionService {
       closeoutReport?: CloseoutReport;
     },
   ): Promise<SessionView | void> {
-    const reopenClaim = this.reopensInFlight.get(sessionId);
-    if (reopenClaim) reopenClaim.invalidated = true;
     const pauseReason = options?.stopReason ?? "manual_pause";
     const handoffCompletion = {
       ...(options?.handoffReceipt ? { handoffIdempotency: options.handoffReceipt } : {}),
@@ -32675,6 +32819,17 @@ export class SessionService {
     if (!currentSession) {
       throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
     }
+    if (
+      targetStatus === "stopped" &&
+      pauseReason === "manual_pause" &&
+      this.requiresHandoffExitProof(currentSession)
+    ) {
+      throw new SessionStartingError(
+        `${UNCONFIRMED_HANDOFF_LAUNCH} Inspect successor ${sessionId} before retrying.`,
+      );
+    }
+    const reopenClaim = this.reopensInFlight.get(sessionId);
+    if (reopenClaim) reopenClaim.invalidated = true;
     let session = currentSession;
     if (targetStatus === "stopped" && session.status === "paused") {
       const migrated: SessionRecord = {
@@ -32722,6 +32877,22 @@ export class SessionService {
     }
     const eventAction: ManualStatusAction =
       options?.eventAction ?? (targetStatus === "stopped" ? "pause" : "complete");
+    let confirmedDetached: Extract<DetachedSweepOutcome, { status: "clear" }> | undefined;
+    const commitRecord = (source: SessionRecord): SessionRecord => {
+      const record: SessionRecord = {
+        ...source,
+        status: targetStatus,
+        updatedAt: nowIso(),
+        ...handoffCompletion,
+      };
+      if (confirmedDetached) delete record.handoffLaunchUnconfirmed;
+      if (targetStatus === "completed" && eventAction === "handoff") {
+        delete record.scheduledWake;
+        delete record.intervalWake;
+        delete record.dailyWake;
+      }
+      return record;
+    };
     let startupAttachmentsCleaned = false;
     let terminalSlots: SessionSlots | undefined;
     // Own tool dir is safe to trim to the Codex rollouts once teardown ends clean.
@@ -32744,6 +32915,9 @@ export class SessionService {
       if (targetStatus === "completed" && !request.skipPrCheck) {
         session = await this.applyOpenPrAction(session, request.prAction);
       }
+      if (targetStatus === "completed" && this.requiresHandoffExitProof(session)) {
+        confirmedDetached = await this.proveHandoffSuccessorExit(session);
+      }
       if (
         targetStatus === "completed" &&
         session.prAlertTransfer &&
@@ -32753,25 +32927,14 @@ export class SessionService {
         writeSession(this.config.dataDir, session);
       }
       if (session.spawnIntent) {
-        session = this.retireDurableSpawn(
-          withQueuedMessages(
-            {
-              ...session,
-              status: targetStatus,
-              updatedAt: nowIso(),
-              // This write marks the source completed first; the receipt must land with it.
-              ...handoffCompletion,
-            },
-            [],
-            false,
-          ),
-        );
+        // Retiring the intent can be the first durable completion of the source.
+        session = this.retireDurableSpawn(withQueuedMessages(commitRecord(session), [], false));
         for (const waiter of this.spawnAdmissionWaiters) {
           if (waiter.sessionId === sessionId) this.cancelSpawnAdmission(waiter, "killed");
         }
       }
-      let paneExitConfirmed = false;
-      if (!request.skipRuntimeTeardown) {
+      let paneExitConfirmed = confirmedDetached !== undefined;
+      if (!paneExitConfirmed && !request.skipRuntimeTeardown) {
         ({ exitConfirmed: paneExitConfirmed } = await this.killAgentPaneAndConfirmExit(session, {
           failOnSurvivors: options?.restoreOperation !== undefined,
           // Only a Codex tool dir has state left to trim.
@@ -32780,6 +32943,8 @@ export class SessionService {
             : {}),
           ...(options?.restoreOperation ? { operation: options.restoreOperation } : {}),
         }));
+      }
+      if (confirmedDetached || !request.skipRuntimeTeardown) {
         await this.cleanupSessionServices(session);
         if (targetStatus === "completed" && session.auth) {
           await this.revokeManagedAuthorization(session.id, session.auth);
@@ -32798,7 +32963,9 @@ export class SessionService {
         });
         // A live desk member keeps the anchor's shared tool dir whole.
         trimToolsAfterTeardown =
-          paneExitConfirmed && (ranCleanup || workspaceIdOf(session) !== sessionId);
+          session.agent === "codex" &&
+          paneExitConfirmed &&
+          (ranCleanup || workspaceIdOf(session) !== sessionId);
         // removeSessionArtifacts never preserves this session's own startup
         // ids when preserveStartup is unset (as here) — a live desk sibling
         // can only keep ITS OWN ids, not this session's. So whenever it ran
@@ -32815,14 +32982,11 @@ export class SessionService {
 
     this.stateCache.delete(sessionId);
     const cleanedSession = readSession(this.config.dataDir, sessionId) ?? session;
-    const record: SessionRecord = {
+    const record = commitRecord({
       ...this.sessionWithReleasedSidecarPorts(cleanedSession),
-      status: targetStatus,
       ...(targetStatus === "stopped" ? { stopReason: pauseReason } : {}),
-      updatedAt: nowIso(),
       ...(options?.retainInList ? { retainInList: true } : {}),
-      ...handoffCompletion,
-    };
+    });
     if (targetStatus === "completed") {
       record.terminalSlotsCaptured = true;
       if (terminalSlots) record.slots = terminalSlots;
@@ -32843,7 +33007,7 @@ export class SessionService {
     }
     writeSession(this.config.dataDir, record);
     if (targetStatus === "completed") {
-      const detached = await this.terminateDetachedSessionProcesses(record);
+      const detached = confirmedDetached ?? (await this.terminateDetachedSessionProcesses(record));
       if (trimToolsAfterTeardown && detached?.status === "clear") {
         // Best-effort: the record is already written, and the sweep retries.
         try {
@@ -32917,6 +33081,7 @@ export class SessionService {
     await this.ensureKillDirtyWorktreeAllowed(session, request.force === true);
 
     let terminalSlots: SessionSlots | undefined;
+    let requiresExitProof: boolean;
 
     try {
       if (session.status !== "killed" && !request.skipPrCheck) {
@@ -32931,6 +33096,8 @@ export class SessionService {
           session = await this.applyOpenPrAction(session, request.prAction);
         }
       }
+      requiresExitProof = this.requiresHandoffExitProof(session);
+      if (requiresExitProof) await this.proveHandoffSuccessorExit(session);
       this.cancelWaitingHandoff(sessionId);
       const closeoutRecord = readSession(this.config.dataDir, sessionId);
       const closeoutTakenFrom =
@@ -32949,8 +33116,10 @@ export class SessionService {
       for (const waiter of this.spawnAdmissionWaiters) {
         if (waiter.sessionId === sessionId) this.cancelSpawnAdmission(waiter, "killed");
       }
-      await this.killAgentPaneAndConfirmExit(session, { failOnSurvivors: false });
-      await this.terminateDetachedSessionProcesses(session);
+      if (!requiresExitProof) {
+        await this.killAgentPaneAndConfirmExit(session, { failOnSurvivors: false });
+        await this.terminateDetachedSessionProcesses(session);
+      }
       await this.cleanupSessionServices(session);
       if (session.auth) await this.revokeManagedAuthorization(session.id, session.auth);
       if (currentSession.status !== "killed") terminalSlots = this.captureTerminalSlots(session);
@@ -33004,6 +33173,7 @@ export class SessionService {
     delete record.submitRequeuedMessage;
     delete record.submitFailedMessage;
     delete record.finalQuestionAnswers;
+    if (requiresExitProof) delete record.handoffLaunchUnconfirmed;
     if (record.spawnIntent) this.retireDurableSpawn(record);
     else writeSession(this.config.dataDir, record);
     await this.cleanupTerminalTelegram(record);
@@ -33356,6 +33526,11 @@ export class SessionService {
         recoveryMessage: null,
       };
     }
+    const taskHomes = await this.loadTaskHomes();
+    assertActive();
+    let current = readSession(this.config.dataDir, session.id) ?? session;
+    this.assertHandoffActivationAllowed(current.id);
+    this.assertHandoffSuccessorRecoverable(current);
     if (runtime.probeUnresponsive && options?.paneAlreadyConfirmedGone !== true) {
       const diagnostic =
         runtime.diagnostic ?? "runtime probe (tmux or ps) timed out; runtime state unknown";
@@ -33363,8 +33538,6 @@ export class SessionService {
       this.retainDetectionError(session, diagnostic, "runtime_probe", probeRevision);
       throw new TmuxProbeUnknownError(diagnostic);
     }
-    const taskHomes = await this.loadTaskHomes();
-    let current = readSession(this.config.dataDir, session.id) ?? session;
     if (
       ((blocksAutomaticRecovery(current, this.lastClassifiedLogStates.get(session.id)) &&
         !(options?.coldInput && current.errorSource === "inferred_runtime_exit")) ||
@@ -34133,9 +34306,12 @@ export class SessionService {
       automaticRecovery?: RuntimeRecoveryClaim;
     },
   ): Promise<SessionView> {
-    if (!readSession(this.config.dataDir, sessionId)) {
+    const initial = readSession(this.config.dataDir, sessionId);
+    if (!initial) {
       throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
     }
+    this.assertRestoreSpawnIsUnowned(initial);
+    this.assertHandoffActivationAllowed(sessionId);
     const automatic = options?.automaticRecovery;
     if (automatic) this.assertRuntimeRecoveryClaim(automatic);
     let owner: SessionLifecycleSnapshot;
@@ -34201,13 +34377,20 @@ export class SessionService {
       hint.tmuxSession,
       async () => {
         let preparedAuthorization: RestoreAuthorizationPlan | undefined;
-        const claim = await this.withSessionLifecycleLocks(
+        const prepared = await this.withSessionLifecycleLocks(
           this.lifecycleIdsFor(hint),
           async () => {
             const current = readSession(this.config.dataDir, sessionId);
             if (!current || current.tmuxSession !== hint.tmuxSession) {
               throw new Error(`Session ${sessionId} changed before restore`);
             }
+            this.assertRestoreSpawnIsUnowned(current);
+            this.assertHandoffActivationAllowed(sessionId);
+            if (request.restart !== true && this.isInterruptedHandoff(current)) {
+              if (this.handoffStartupOwned(current)) throw this.interruptedHandoffError(current);
+              return { interrupted: current };
+            }
+            this.assertHandoffSuccessorRecoverable(current);
             if (request.restart === true) {
               operation?.assertActive();
               if (current.queuedMessages?.coldInput) {
@@ -34247,19 +34430,21 @@ export class SessionService {
               const stopped = readSession(this.config.dataDir, sessionId);
               if (!stopped)
                 throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
-              return this.lifecycleStamp(stopped);
+              return { claim: this.lifecycleStamp(stopped) };
             }
-            return this.lifecycleStamp(current);
+            return { claim: this.lifecycleStamp(current) };
           },
           operation,
         );
+        if (prepared.interrupted)
+          return this.inspectInterruptedHandoffRestore(prepared.interrupted, operation);
         this.assertTaskWriterFree(taskHomes, readSession(this.config.dataDir, sessionId) ?? hint);
         try {
           this.launchesInFlight.add(sessionId);
           return await this.restoreLocked(
             sessionId,
             request,
-            claim,
+            prepared.claim,
             operation,
             preparedAuthorization,
             launchMessage,
@@ -34269,6 +34454,39 @@ export class SessionService {
           this.launchesInFlight.delete(sessionId);
           this.coldRestoreConsentReplies.delete(sessionId);
         }
+      },
+      operation,
+    );
+  }
+
+  private async inspectInterruptedHandoffRestore(
+    session: SessionRecord,
+    operation?: RestoreOperationContext,
+  ): Promise<never> {
+    const wait = <T>(pending: Promise<T>): Promise<T> => operation?.wait(pending) ?? pending;
+    const presence = await wait(getTmuxSessionPresence(session.tmuxSession, { fresh: true }));
+    const mayRemain =
+      presence.present ||
+      presence.unresponsive ||
+      presence.diagnostic ||
+      (await wait(this.handoffDetachedAgentMayRemain(session)));
+    return this.withSessionLifecycleLocks(
+      this.lifecycleIdsFor(session),
+      async () => {
+        operation?.assertActive();
+        const latest = readSession(this.config.dataDir, session.id);
+        if (
+          !latest ||
+          this.reopensInFlight.get(session.id)?.invalidated ||
+          !this.matchesHandoffRuntime(latest, session) ||
+          !this.isInterruptedHandoff(latest)
+        )
+          throw new Error(`Session ${session.id} changed before restore reconciliation`);
+        if (mayRemain || this.handoffStartupOwned(latest))
+          throw this.interruptedHandoffError(latest);
+        const failure = this.unlaunchedHandoffRestoreError(latest);
+        this.failUnlaunchedHandoff(latest, failure.message);
+        throw failure;
       },
       operation,
     );
@@ -34379,6 +34597,8 @@ export class SessionService {
     if (reopenInvalidated() || !this.lifecycleStateMatches(session, claim)) {
       throw new Error(`Session ${sessionId} changed before restore`);
     }
+    this.assertRestoreSpawnIsUnowned(session);
+    this.assertHandoffSuccessorRecoverable(session);
     if (request.overrideTokenBudget === true) {
       session = await withLocks(async () => {
         const latest = readSession(this.config.dataDir, sessionId);
@@ -35370,6 +35590,8 @@ export class SessionService {
     if (!session) {
       throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
     }
+    this.assertHandoffSuccessorRecoverable(session);
+    this.assertHandoffActivationAllowed(sessionId);
     if (session.status !== "completed") {
       // enrich() can persist a write here via three reconcilers it calls
       // unconditionally (classifySessionRecord, ~14743-14753 below):
@@ -36075,6 +36297,7 @@ export class SessionService {
     if (!session) {
       throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
     }
+    this.assertHandoffSuccessorRecoverable(session);
     if (!isRespawnableStatus(session.status)) {
       throw new Error(
         `Session ${sessionId} is not in a terminal state (status: ${session.status})`,
@@ -36282,7 +36505,7 @@ export class SessionService {
       if (this.handoffsInFlight.has(sessionId) || this.handoffSuccessors.has(sessionId)) {
         throw new Error(`Handoff already in flight for ${sessionId}`);
       }
-      const { session } = this.validateHandoffSource(sessionId, options);
+      const { session } = await this.validateHandoffSource(sessionId, options);
       // A take may have landed while this call waited on the lock.
       this.assertNoHeldCloseoutTake(sessionId);
       if (this.prAlertTransferFrom(session, "handoff")?.kind === "owner")
@@ -36578,18 +36801,19 @@ export class SessionService {
     }
   }
 
-  private validateHandoffSource(
+  private async validateHandoffSource(
     sessionId: string,
     options?: { todoActor?: TodoActor },
-  ): {
+  ): Promise<{
     session: SessionRecord;
     projection: TodoProjection;
     snapshotGate?: HandoffEventDetails["snapshotGate"];
-  } {
+  }> {
     const session = readSession(this.config.dataDir, sessionId);
     if (!session) {
       throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
     }
+    this.assertHandoffSuccessorRecoverable(session);
     if (
       session.status !== "running" &&
       session.status !== "spawning" &&
@@ -36614,16 +36838,20 @@ export class SessionService {
       session.status === "paused" ||
       session.status === "errored" ||
       !markerless;
-    if (otherAgent && !stalled) {
+    if (
+      otherAgent &&
+      !stalled &&
+      (session.agent !== "codex" || !(await this.classifyCodexState(session)).providerRefused)
+    ) {
       const error = new HandoffTargetNotStalledError(sessionId, session.status);
       this.logManualStatusFailure("handoff", "completed", sessionId, session.project, error);
       throw error;
     }
-    this.reconcileHandoffTodoLocked(session, () =>
-      listSessions(this.config.dataDir).filter(
-        (candidate) => workspaceIdOf(candidate) === workspaceIdOf(session),
-      ),
+    const siblings = listSessions(this.config.dataDir).filter(
+      (candidate) => workspaceIdOf(candidate) === workspaceIdOf(session),
     );
+    this.assertNoUnconfirmedHandoffSuccessor(sessionId, siblings);
+    this.reconcileHandoffTodoLocked(session, () => siblings);
     const handoffProjection = ensureTodoLedger(this.config.dataDir, session);
     if (!human && !otherAgent && todoLedgerBlock(handoffProjection) === "empty") {
       const error = new TodoEmptyLedgerError([sessionId]);
@@ -36670,6 +36898,8 @@ export class SessionService {
       // Live: not terminal and, while `spawning`, past the start of its launch (`agentLaunchId`).
       const live =
         !isTerminalSessionStatus(candidate.status) &&
+        !this.isPrelaunchHandoff(candidate) &&
+        !candidate.handoffLaunchUnconfirmed &&
         !(candidate.status === "spawning" && !candidate.agentLaunchId);
       try {
         const candidateProjection = readTodoIfPresent(this.config.dataDir, candidate);
@@ -36708,6 +36938,178 @@ export class SessionService {
     );
   }
 
+  private assertRestoreSpawnIsUnowned(record: SessionRecord): void {
+    if (
+      record.status === "spawning" &&
+      (this.spawnsInFlight.has(record.id) || record.spawnIntent)
+    ) {
+      throw new SessionStartingError(
+        `Session ${record.id} is still spawning. Retry after startup settles.`,
+      );
+    }
+  }
+
+  private assertNoUnconfirmedHandoffSuccessor(
+    sessionId: string,
+    records = listSessions(this.config.dataDir),
+  ): void {
+    const successor = records.find(
+      (candidate) =>
+        candidate.handoffSourceId === sessionId && this.isUnconfirmedHandoffSuccessor(candidate),
+    );
+    if (successor) {
+      throw new SessionStartingError(
+        `${UNCONFIRMED_HANDOFF_LAUNCH} Inspect successor ${successor.id} before retrying.`,
+      );
+    }
+  }
+
+  private isUnconfirmedHandoffSuccessor(record: SessionRecord): boolean {
+    return (
+      Boolean(record.handoffSourceId) &&
+      !isTerminalSessionStatus(record.status) &&
+      (record.handoffLaunchUnconfirmed === true ||
+        record.status === "spawning" ||
+        this.isInterruptedHandoff(record))
+    );
+  }
+
+  private requiresHandoffExitProof(record: SessionRecord): boolean {
+    return (
+      Boolean(record.handoffSourceId) &&
+      (this.isUnconfirmedHandoffSuccessor(record) ||
+        this.isUnconfirmedHandoffSuccessor(readSession(this.config.dataDir, record.id) ?? record))
+    );
+  }
+
+  private handoffStartupOwned(record: SessionRecord): boolean {
+    return (
+      Boolean(record.spawnIntent) ||
+      this.spawnsInFlight.has(record.id) ||
+      this.launchesInFlight.has(record.id) ||
+      this.handoffSuccessors.has(record.id)
+    );
+  }
+
+  private matchesHandoffRuntime(latest: SessionRecord, expected: SessionRecord): boolean {
+    return (
+      this.lifecycleStampMatches(latest, this.lifecycleStamp(expected)) &&
+      sameSessionRuntimeOwner(latest, expected) &&
+      latest.agentLaunchId === expected.agentLaunchId &&
+      latest.handoffSourceId === expected.handoffSourceId &&
+      latest.handoffLaunchUnconfirmed === expected.handoffLaunchUnconfirmed
+    );
+  }
+
+  private assertHandoffActivationAllowed(sessionId: string): void {
+    this.assertNoUnconfirmedHandoffSuccessor(sessionId);
+    if (this.handoffsInFlight.get(sessionId)?.phase === "activating") {
+      throw new SessionStartingError(`Handoff is in progress for ${sessionId}.`);
+    }
+  }
+
+  private isPrelaunchHandoff(record: SessionRecord): boolean {
+    return Boolean(
+      record.handoffSourceId &&
+      !record.agentLaunchId &&
+      !record.launchCommand &&
+      !record.spawnIntent,
+    );
+  }
+
+  private isInterruptedHandoff(record: SessionRecord): boolean {
+    return (
+      this.isPrelaunchHandoff(record) &&
+      (record.status === "spawning" ||
+        (record.status === "stopped" && record.stopReason === "runtime_lost"))
+    );
+  }
+
+  private unlaunchedHandoffRestoreError(record: SessionRecord): SessionNotRestorableError {
+    return new SessionNotRestorableError(
+      record.id,
+      `Handoff successor ${record.id} did not launch. Restore or retry handoff from predecessor ${record.handoffSourceId}.`,
+      isTerminalSessionStatus(record.status) ? [] : ["force_kill"],
+    );
+  }
+
+  private handoffRecoveryRestriction(
+    record: SessionRecord,
+  ): Pick<SessionView, "recoveryRestriction"> {
+    if (this.isInterruptedHandoff(record)) {
+      return {
+        recoveryRestriction: {
+          code: "session_not_restorable",
+          sessionId: record.id,
+          reason: this.interruptedHandoffError(record).message,
+          availableActions: [],
+        },
+      };
+    }
+    return this.isPrelaunchHandoff(record)
+      ? { recoveryRestriction: this.unlaunchedHandoffRestoreError(record).payload }
+      : {};
+  }
+
+  private assertHandoffSuccessorRecoverable(record: SessionRecord): void {
+    if (this.isInterruptedHandoff(record)) throw this.interruptedHandoffError(record);
+    if (this.isPrelaunchHandoff(record)) throw this.unlaunchedHandoffRestoreError(record);
+  }
+
+  private interruptedHandoffError(record: SessionRecord): SessionStartingError {
+    return new SessionStartingError(
+      `Cannot confirm handoff successor ${record.id} failed to launch. Inspect its runtime before restoring or retrying handoff from predecessor ${record.handoffSourceId}.`,
+    );
+  }
+
+  private failUnlaunchedHandoff(
+    record: SessionRecord,
+    error: string,
+    stage = "reconcile",
+  ): SessionRecord {
+    this.rollbackUnlaunchedHandoffCopy(record);
+    const { stopReason: _stopReason, ...unlaunched } = record;
+    const failed: SessionRecord = {
+      ...unlaunched,
+      status: "errored",
+      error,
+      errorSource: "other",
+      updatedAt: nowIso(),
+    };
+    writeSession(this.config.dataDir, failed);
+    this.stateCache.delete(record.id);
+    this.logEvent("session.spawn.failed", {
+      level: "error",
+      sessionId: record.id,
+      projectId: record.project,
+      message: `Failed to spawn ${record.id}: ${error}`,
+      details: { stage },
+    });
+    if (failed.prAlertTransfer) {
+      // The transfer is shared with the predecessor and needs its lifecycle locks.
+      // The failed successor is already durable while this cleanup waits.
+      void this.withWorkspaceLifecycleLocks(failed.id, async () => {
+        const current = readSession(this.config.dataDir, failed.id);
+        if (
+          !current ||
+          current.status !== "errored" ||
+          !this.isPrelaunchHandoff(current) ||
+          !current.prAlertTransfer
+        )
+          return;
+        writeSession(this.config.dataDir, this.settlePrAlertTransferLocked(current, "rollback"));
+      }).catch((error: unknown) => {
+        this.logEvent("session.handoff.todo_reconcile_failed", {
+          level: "warn",
+          sessionId: failed.id,
+          projectId: failed.project,
+          message: error instanceof Error ? error.message : String(error),
+        });
+      });
+    }
+    return failed;
+  }
+
   // A successor still `spawning` without `agentLaunchId` never began its launch, so its inherited
   // copies belong to no agent: cancel them as the failure rollback does, leaving the source items
   // open for the next handoff.
@@ -36744,17 +37146,22 @@ export class SessionService {
   // nothing else writes a spawning record's ledger, so no lifecycle lock is needed.
   private rollbackUnlaunchedHandoffCopies(sessions: readonly SessionRecord[]): void {
     for (const successor of sessions) {
-      if (!this.isUnlaunchedSpawn(successor)) continue;
-      try {
-        this.neutralizeUnlaunchedHandoffCopies(successor);
-      } catch (error) {
-        this.logEvent("session.handoff.todo_reconcile_failed", {
-          level: "warn",
-          sessionId: successor.id,
-          projectId: successor.project,
-          message: `Could not neutralize handoff ToDo copies of ${successor.id}: ${error instanceof Error ? error.message : String(error)}`,
-        });
-      }
+      if (this.spawnsInFlight.has(successor.id)) continue;
+      if (!this.isUnlaunchedSpawn(successor) && !this.isInterruptedHandoff(successor)) continue;
+      this.rollbackUnlaunchedHandoffCopy(successor);
+    }
+  }
+
+  private rollbackUnlaunchedHandoffCopy(successor: SessionRecord): void {
+    try {
+      this.neutralizeUnlaunchedHandoffCopies(successor);
+    } catch (error) {
+      this.logEvent("session.handoff.todo_reconcile_failed", {
+        level: "warn",
+        sessionId: successor.id,
+        projectId: successor.project,
+        message: `Could not neutralize handoff ToDo copies of ${successor.id}: ${error instanceof Error ? error.message : String(error)}`,
+      });
     }
   }
 
@@ -36900,7 +37307,10 @@ export class SessionService {
     waiting: HandoffAdmission,
     oldSuccessor: SessionRecord | null,
   ): Promise<PreparedHandoff> {
-    const { session, projection, snapshotGate } = this.validateHandoffSource(sessionId, options);
+    const { session, projection, snapshotGate } = await this.validateHandoffSource(
+      sessionId,
+      options,
+    );
     const admissionReservation = waiting.admissionReservation;
     if (
       this.handoffsInFlight.get(sessionId)?.token !== waiting.token ||
@@ -38417,6 +38827,7 @@ export class SessionService {
     source: StateSource;
     hookState: ReturnType<typeof readAgentHookState>;
     rolloutState: CodexRolloutStateRecord | null;
+    providerRefused: boolean;
     rateLimit: RateLimitDetection | null;
     rateLimitObservedAtMs?: number;
     rateLimitOrdinals?: Record<string, number>;
@@ -38452,7 +38863,13 @@ export class SessionService {
     if (restoreMarkerReady) {
       state = "waiting";
       source = "jsonl";
-    } else if (rolloutState && shouldUseCodexRolloutState(hookState, rolloutState)) {
+    } else if (
+      rolloutState &&
+      (rolloutState.state !== "error" ||
+        !Number.isFinite(restoreStartedAtMs) ||
+        rolloutState.timestampMs >= restoreStartedAtMs) &&
+      shouldUseCodexRolloutState(hookState, rolloutState)
+    ) {
       state = rolloutState.state;
       source = "jsonl";
     }
@@ -38494,6 +38911,8 @@ export class SessionService {
       source,
       hookState,
       rolloutState,
+      providerRefused:
+        source === "jsonl" && rolloutState?.providerRefused === true && state === "error",
       rateLimit: rolloutRead.rateLimit,
       ...(rolloutRead.rateLimitOrdinals
         ? { rateLimitOrdinals: rolloutRead.rateLimitOrdinals }
@@ -39673,11 +40092,17 @@ export class SessionService {
     if (this.isDeliveryStopped() || this.staleParksInFlight.has(session.id)) {
       return { session, runtime };
     }
-    if (session.status !== "running" && session.status !== "spawning") {
+    if (
+      session.status !== "running" &&
+      session.status !== "spawning" &&
+      !this.isInterruptedHandoff(session)
+    ) {
       return { session, runtime };
     }
     const protectedRuntime = (ownedPane?: Promise<void>) =>
       this.spawnsInFlight.has(session.id) ||
+      this.handoffSuccessors.has(session.id) ||
+      Boolean(session.spawnIntent && session.status === "spawning") ||
       this.launchesInFlight.has(session.id) ||
       this.lifecycle.snapshot(session.id).revision !== probeRevision ||
       (this.paneWriteLocks.has(session.tmuxSession) &&
@@ -39744,6 +40169,7 @@ export class SessionService {
       if (
         live(confirmedRuntime) &&
         session.status === "spawning" &&
+        !this.isPrelaunchHandoff(session) &&
         reason !== "boot" &&
         !hasRetainedSessionError(session, this.lastClassifiedLogStates.get(session.id)) &&
         !session.serverErrorAt
@@ -39807,12 +40233,35 @@ export class SessionService {
       }
     }
 
+    const unconfirmedHandoff = this.isUnconfirmedHandoffSuccessor(session);
+    const handoffRuntimeMayRemain =
+      unconfirmedHandoff &&
+      (confirmedRuntime.runtimeAlive ||
+        confirmedRuntime.probeUnresponsive ||
+        (workspaceGone
+          ? await this.handoffLaunchMayRemain(session)
+          : await this.handoffDetachedAgentMayRemain(session)));
     const latest = readSession(this.config.dataDir, session.id);
     if (!latest) {
       return { session, runtime };
     }
-    if (protectedRuntime() || !runtimeOwnerMatches(latest)) {
+    if (
+      protectedRuntime() ||
+      !runtimeOwnerMatches(latest) ||
+      ((unconfirmedHandoff || this.isUnconfirmedHandoffSuccessor(latest)) &&
+        (!this.matchesHandoffRuntime(latest, session) || this.handoffStartupOwned(latest)))
+    ) {
       return { session: latest, runtime };
+    }
+    if (handoffRuntimeMayRemain) return { session: latest, runtime: confirmedRuntime };
+    if (this.isInterruptedHandoff(latest)) {
+      return {
+        session: this.failUnlaunchedHandoff(
+          latest,
+          this.unlaunchedHandoffRestoreError(latest).message,
+        ),
+        runtime: confirmedRuntime,
+      };
     }
 
     const terminalUnavailable =
@@ -39917,6 +40366,7 @@ export class SessionService {
     // session that heals the fleet stuck under a status the runtime refutes.
     if (
       session.status !== "stopped" ||
+      this.isInterruptedHandoff(session) ||
       session.stopReason === "manual_pause" ||
       session.stopReason === "token_budget" ||
       isStaleParked(session) ||
@@ -39982,6 +40432,8 @@ export class SessionService {
     // reconcileStaleStoppedSession above.
     if (
       session.status !== "errored" ||
+      this.isPrelaunchHandoff(session) ||
+      session.handoffLaunchUnconfirmed ||
       runtime.probeUnresponsive ||
       !workspacePresent ||
       !runtime.runtimeAlive ||
@@ -40424,6 +40876,27 @@ export class SessionService {
     }
   }
 
+  private async handoffLaunchMayRemain(session: SessionRecord): Promise<boolean> {
+    return (
+      (await this.agentLaunchResourcesMayRemain(session)) ||
+      this.handoffDetachedAgentMayRemain(session)
+    );
+  }
+
+  private async handoffDetachedAgentMayRemain(session: SessionRecord): Promise<boolean> {
+    try {
+      const scan = await findForeignAgentProcessesForSession({
+        sessionId: session.id,
+        processMatchers: sessionProcessMatchers(session),
+        excludePanePids: [],
+        requireOwnershipProof: true,
+      });
+      return scan.status !== "ok" || scan.pids.length > 0;
+    } catch {
+      return true;
+    }
+  }
+
   private async clearStoppedListWindowsAbort(
     session: SessionRecord,
     resource: string | undefined,
@@ -40490,6 +40963,8 @@ export class SessionService {
   ): Promise<ClassifiedSessionObservation> {
     const probeLifecycle = this.lifecycle.snapshot(session.id);
     const probeRevision = probeLifecycle.revision;
+    const observationDataDir = this.config.dataDir;
+    const recoveryOwner = session.agent === "codex" ? structuredClone(session) : undefined;
     const pendingDeliveryAtRead = this.psDeadlineDelivery.get(session.id);
     const ackEntry = { ...session };
     const entryTyped = structuredClone(session.queuedMessageTyped);
@@ -40752,6 +41227,7 @@ export class SessionService {
     // today for non-running/dead-pane sessions). A later branch's assignment
     // overrides an earlier one exactly as it overrides `state`.
     let classifiedDetail: string | undefined;
+    let codexRefusal = false;
     const nowMs = Date.now();
     // Set true only in the compaction override branches, so the expired-rate-
     // limit arm below knows not to clobber a classifiedDetail the compaction
@@ -40773,7 +41249,9 @@ export class SessionService {
     let codexProbeRecovery: Awaited<ReturnType<SessionService["classifyCodexState"]>> | undefined;
     if (
       options?.reconcileRuntime !== false &&
-      (effectiveSession.status === "running" || effectiveSession.status === "spawning")
+      (effectiveSession.status === "running" ||
+        effectiveSession.status === "spawning" ||
+        this.isInterruptedHandoff(effectiveSession))
     ) {
       const reconciled = await this.reconcileUnexpectedStop(
         effectiveSession,
@@ -41139,6 +41617,24 @@ export class SessionService {
         const codexState = await this.classifyCodexState(session);
         state = codexState.state;
         stateSource = codexState.source;
+        codexRefusal = codexState.providerRefused;
+        const current = readSession(this.config.dataDir, session.id);
+        if (
+          recoveryOwner &&
+          current &&
+          observationDataDir === this.config.dataDir &&
+          !this.isDeliveryStopped() &&
+          sameRuntimeRecoveryLaunch(recoveryOwner, current)
+        ) {
+          const refused = this.runtimeRecoveryRefused.get(session.id);
+          if (codexRefusal) {
+            this.runtimeRecoveryRefused.set(session.id, recoveryOwner);
+            this.runtimeObservedAlive.delete(session.id);
+            this.runtimeRecoveryWorkingSeen.delete(session.id);
+          } else if (refused && !sameRuntimeRecoveryLaunch(refused, current)) {
+            this.runtimeRecoveryRefused.delete(session.id);
+          }
+        }
         rateLimit = this.fencedStructuredRateLimit(session, codexState.rateLimit);
         codexLimitObservedAtMs = codexState.rateLimitObservedAtMs ?? 0;
         if (codexState.state === "waiting" && rateLimit?.limited) {
@@ -41156,6 +41652,9 @@ export class SessionService {
         if (stateSource === "codex_stale" && codexState.rolloutState) {
           historySourcePath = codexState.rolloutState.filePath;
           classifiedDetail = `State: ${state} (codex stale, idle=${Date.now() - codexState.activityMs}ms)`;
+        } else if (codexRefusal && codexState.rolloutState) {
+          historySourcePath = codexState.rolloutState.filePath;
+          classifiedDetail = CODEX_REFUSAL_ERROR;
         } else if (stateSource === "jsonl" && codexState.rolloutState) {
           historySourcePath = codexState.rolloutState.filePath;
           classifiedDetail = `State: ${state} (codex jsonl=${codexState.rolloutState.reason})`;
@@ -41366,7 +41865,7 @@ export class SessionService {
           compactingApplied = true;
           classifiedDetail = "State: working (claude compacting)";
         }
-      } else if (scanPane && strategy === "hook") {
+      } else if (scanPane && strategy === "hook" && !codexRefusal) {
         // Codex-specific: a hard rate-limit banner always wins. Otherwise,
         // whenever the pane shows a live MCP tool-permission dialog (whether or
         // not a soft rate-limit signal is also present) the session is
@@ -41406,7 +41905,7 @@ export class SessionService {
             this.codexMcpDialogOverrides.delete(session.id);
           }
         }
-      } else if (!scanPane && strategy === "hook") {
+      } else if (!scanPane && strategy === "hook" && !codexRefusal) {
         // The scanPane:false dashboard tick can't afford its own capture-pane
         // fork (see enrichDashboard), but it can still reuse the last live
         // pane-scan's dialog confirmation while it's fresh, so the dashboard
@@ -41475,7 +41974,12 @@ export class SessionService {
           state = "waiting";
           classifiedDetail = "State: waiting (cursor pane ready override)";
         }
-      } else if (scanPane && !rateLimit?.limited && strategy !== "opencode") {
+      } else if (
+        scanPane &&
+        !rateLimit?.limited &&
+        strategy !== "opencode" &&
+        strategy !== "hook"
+      ) {
         const paneText = await captureTmuxPane(session.tmuxSession);
         // A failed fork takes no observation: it only ever promotes on a hit,
         // so this is a pure guard.
@@ -41656,6 +42160,7 @@ export class SessionService {
       serverError: state === "error" && hasServerErrorRecord,
       ...(serverErrorEvidence ? { serverErrorEvidence } : {}),
       workspacePresent: workspace.exists,
+      ...(state === "error" && codexRefusal ? { codexRefusal: true } : {}),
       ...(workspace.diagnostic ? { workspaceDiagnostic: workspace.diagnostic } : {}),
       ...(heldFailures.length > 0 ? { heldFailures } : {}),
       agentActivityAt,
@@ -41845,6 +42350,7 @@ export class SessionService {
       handoffIdempotency: _handoffIdempotency,
       telegramHandoffCompletion: _telegramHandoffCompletion,
       handoffSourceId: _handoffSourceId,
+      handoffLaunchUnconfirmed: _handoffLaunchUnconfirmed,
       blockedTriggerNotices: _blockedTriggerNotices,
       spawnIntent: _spawnIntent,
       sidecarLaunches: _sidecarLaunches,
@@ -41875,12 +42381,16 @@ export class SessionService {
       lateAbortSuperseded ? undefined : classified.pendingMenu,
     );
     const nativePrompt = this.nativePromptOf(session, state, stateSource);
-    const error = projectReportingError(session, heldFailure);
+    const error =
+      state === "error" && !runtimeOwnerChanged && classified.codexRefusal
+        ? CODEX_REFUSAL_ERROR
+        : projectReportingError(session, heldFailure);
     return {
       source,
       ...(prior && !abortSuperseded && !lateAbortSuperseded ? { psDeadline: true } : {}),
       view: {
         ...dashboardSession,
+        ...this.handoffRecoveryRestriction(marked),
         ...publicSubmitState(queuedMessageTyped, submitFailedMessage),
         ...(session.authChangePing
           ? { authChangePing: publicAuthChangePing(session.authChangePing) }
@@ -42536,6 +43046,7 @@ export class SessionService {
       handoffIdempotency: _handoffIdempotency,
       telegramHandoffCompletion: _telegramHandoffCompletion,
       handoffSourceId: _handoffSourceId,
+      handoffLaunchUnconfirmed: _handoffLaunchUnconfirmed,
       blockedTriggerNotices: _blockedTriggerNotices,
       spawnIntent: _spawnIntent,
       sidecarLaunches: _sidecarLaunches,
@@ -42571,10 +43082,16 @@ export class SessionService {
       lateAbortSuperseded ? undefined : classified.pendingMenu,
     );
     const nativePrompt = this.nativePromptOf(session, state, stateSource);
-    const error = projectReportingError(session, heldFailure);
+    const error =
+      state === "error" && !runtimeOwnerChanged && classified.codexRefusal
+        ? CODEX_REFUSAL_ERROR
+        : projectReportingError(session, heldFailure);
     const currentSidecars = runtimeOwnerChanged ? [] : sidecars;
     const view: Omit<SessionListItemView, "lifecycle"> = {
       ...sessionWithoutDetailFields,
+      ...this.handoffRecoveryRestriction(
+        marked.handoffSourceId ? (readSession(this.config.dataDir, marked.id) ?? marked) : marked,
+      ),
       ...publicSubmitState(queuedMessageTyped, submitFailedMessage),
       ...(error !== undefined ? { error } : {}),
       ...(session.authChangePing

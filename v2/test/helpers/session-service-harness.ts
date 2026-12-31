@@ -1674,7 +1674,7 @@ type SessionServiceInternals = {
   classifySessionRecord(
     session: SessionRecord,
     options?: { scanPane?: boolean },
-  ): Promise<{ state: SessionState; session: SessionRecord }>;
+  ): Promise<Parameters<SessionServiceInternals["trackRuntimeRecoverySurvival"]>[0]>;
   classifySessionState(session: SessionRecord): Promise<SessionState>;
   codexMcpDialogOverrides: Map<string, number>;
   claudeCompactingOverrides: Map<string, number>;
@@ -1769,6 +1769,7 @@ type SessionServiceInternals = {
     state: SessionState;
     source: string;
     agentActivityAt: Date | null;
+    codexRefusal?: boolean;
   }): Promise<void>;
   reportRuntimeRecoveryExhausted(
     record: SessionRecord,
