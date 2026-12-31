@@ -205,6 +205,8 @@ A session bound to a PR GitHub reports as nonexistent stops signal polling after
 
 ## Events
 
+`session.launch.reasoning_effort_skipped` (warn): Claude uses default effort when a deferred effort is unverified or unsupported at launch (`v2/src/session-service.ts`).
+
 Cursor input correlation: [send, queue](commands.md#send-queue); retained baseline: [Session routes](daemon-api.md#session-routes).
 
 Sources emit events; triggers `spawn` or `send`. Auto-ping mute modes: [commands.md#auto-ping](commands.md#auto-ping). Until-change mutes need `github` or `gitlab` pings; `telegram` and `service` pings offer `--for` and `--forever` only. `cron`, `github-ci`, `sentry`, `jira`, `script` carry no auto-ping controls at all (spawn-only sources). Retry/backoff and poll-cost mechanics: `v2/src/event-sources/*.ts`.
