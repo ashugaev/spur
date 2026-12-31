@@ -11,6 +11,10 @@ export class EventBus<E = SpurEvent> {
     };
   }
 
+  hasListeners(): boolean {
+    return this.listeners.size > 0;
+  }
+
   emit(event: E): void {
     for (const listener of this.listeners) {
       try {
