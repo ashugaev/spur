@@ -5,7 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { expect, it } from "vitest";
 import { taskTokenVerifier } from "../../src/task-authority.js";
 import type { TaskQueueView } from "../../src/task-dispatcher.js";
-import { TaskStore } from "../../src/task-store.js";
+import { TaskStore, TaskStoreBusyError } from "../../src/task-store.js";
 import type { TaskView } from "../../src/tasks.js";
 import type { SessionView } from "../../src/types.js";
 import { findFreePort, pollUntil } from "../helpers/common.js";
@@ -18,6 +18,29 @@ import {
 const project = "api";
 const SQLITE_BUSY = 5;
 const SQLITE_LOCKED = 6;
+
+async function retryContention<T>(
+  operation: () => T,
+  isBusy: (error: unknown) => boolean,
+): Promise<T> {
+  const deadline = Date.now() + 1_000;
+  for (;;) {
+    try {
+      return operation();
+    } catch (error) {
+      if (!isBusy(error) || Date.now() >= deadline) throw error;
+      await delay(25);
+    }
+  }
+}
+
+function isReadContention(error: unknown): boolean {
+  if (!(error instanceof Error) || !("errcode" in error) || typeof error.errcode !== "number")
+    return false;
+  // SQLite extended codes share their low byte with the primary code.
+  const code = error.errcode & 0xff;
+  return code === SQLITE_BUSY || code === SQLITE_LOCKED;
+}
 
 it("continues a scheduled task on its task home and carries T3 knowledge across workers", async () => {
   const port = await findFreePort();
@@ -150,29 +173,12 @@ projects:
         db.close();
       }
     };
-    const selectOwned = async (after?: string): Promise<string | undefined> => {
-      const deadline = Date.now() + 1_000;
-      for (;;) {
-        try {
-          return readOwned(after);
-        } catch (error) {
-          // SQLite extended codes share their low byte with the primary code.
-          const code =
-            error instanceof Error && "errcode" in error && typeof error.errcode === "number"
-              ? error.errcode & 0xff
-              : undefined;
-          if ((code !== SQLITE_BUSY && code !== SQLITE_LOCKED) || Date.now() >= deadline)
-            throw error;
-          await delay(25);
-        }
-      }
-    };
-    const crossInterval = () => {
+    const selectOwned = (after?: string) =>
+      retryContention(() => readOwned(after), isReadContention);
+    const writeClock = (origin: number) => {
       const store = new TaskStore(context.dataDir);
       try {
         store.transaction((tx) => {
-          // Advance the persisted clock phase without relaxing the production 60-second minimum.
-          const origin = Date.now() - 60_000;
           tx.db
             .prepare(
               `UPDATE task_queue_projects SET activation = json_set(activation, '$.activatedAt', ?)
@@ -189,6 +195,14 @@ projects:
       } finally {
         store.close();
       }
+    };
+    const crossInterval = () => {
+      // Advance the persisted clock phase without relaxing the production 60-second minimum.
+      const origin = Date.now() - 60_000;
+      return retryContention(
+        () => writeClock(origin),
+        (error) => error instanceof TaskStoreBusyError,
+      );
     };
     try {
       for (const id of ["a", "b"])
@@ -229,7 +243,7 @@ projects:
         previewId,
         trustedControlPlaneAttested: true,
       });
-      crossInterval();
+      await crossInterval();
       const a = await pollUntil(() => selectOwned(), {
         label: "worker A",
         timeoutMs: 20_000,
@@ -248,7 +262,7 @@ projects:
       });
       expect(first).toMatchObject({ task: task.id, grant: true });
       expect(await readdir(join(context.dataDir, "task-grant-launch"))).toEqual([]);
-      crossInterval();
+      await crossInterval();
       await pollUntil(queue, {
         label: "overlap slot",
         timeoutMs: 15_000,
@@ -266,7 +280,7 @@ projects:
       });
       await context.stopDaemon(child);
       ({ child } = await context.startDaemon(config));
-      crossInterval();
+      await crossInterval();
       const b = await pollUntil(() => selectOwned(a), {
         label: "worker B",
         timeoutMs: 20_000,
