@@ -1,14 +1,18 @@
 import {
   closeSync,
+  constants,
   existsSync,
   fstatSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
   realpathSync,
   statSync,
   writeFileSync,
+  type Stats,
 } from "node:fs";
+import { open, type FileHandle } from "node:fs/promises";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { getBuildId } from "./build-identity.js";
 import { configuredTelegramDefault, inspectTelegramDefault } from "./telegram-routing.js";
@@ -235,6 +239,8 @@ import {
   readCodexRolloutState,
   readCodexTranscriptEntries,
   readCodexUserConfig,
+  scanCodexStartupReceipt,
+  type CodexStartupProgress,
   type CodexConversationReaderState,
   type CodexRolloutReaderState,
   type CodexRolloutStateRecord,
@@ -364,6 +370,12 @@ import {
   type ListenerSnapshot,
 } from "./port-probe.js";
 import { readProcessCwd } from "./process-tree.js";
+import {
+  followProjectConfig,
+  observeProjectCheckouts,
+  ProjectCheckoutAlerts,
+  registryPathsInCheckout,
+} from "./project-checkout.js";
 import { sendDesktopNotification } from "./desktop-notify.js";
 import {
   claimTelegramTopicDeletion,
@@ -482,6 +494,7 @@ import {
   killTmuxSession,
   killTmuxSessionTree,
   listTmuxSessionNames,
+  readFreshTmuxFleetNames,
   readTmuxServerPid,
   refreshTmuxFleetSnapshot,
   sendSubmitKeyToTmux,
@@ -552,6 +565,7 @@ import {
   withSessionArtifactInstructions,
 } from "./session-artifacts.js";
 import { normalizeWorkspaceReuse, sidecarOwnerId, workspaceIdOf } from "./session-desk.js";
+import { TaskRetention, type InspectTaskDesk } from "./task-retention.js";
 import {
   readTaskHomeRecord,
   SessionTaskBinder,
@@ -640,6 +654,7 @@ import {
   removeConfigRegistryPath,
   removeUnconfiguredProject,
   upsertConfigRegistryPath,
+  type RegistryDiagnostic,
   type RegistryScanResult,
   type UnconfiguredProjectEntry,
 } from "./registry.js";
@@ -1143,6 +1158,8 @@ const PANE_WRITE_FENCE_MS = 30_000;
 // any realistic single inference. 300s makes a false flip on a live inference highly unlikely while
 // still clearing an indefinite-"working" hang.
 const CODEX_HUNG_AFTER_TOOLS_MS = 300_000;
+const CODEX_REFUSAL_ERROR = "Codex provider refused this turn.";
+const UNCONFIRMED_HANDOFF_LAUNCH = "Handoff successor launch outcome is unconfirmed.";
 // Hookless turns have no hook to rule out a running tool, so require longer rollout silence (pure inference observed to ~312s).
 const CODEX_HOOKLESS_HUNG_MS = 600_000;
 // A typed send unacked this long with the agent waiting at its prompt moves to
@@ -1320,6 +1337,16 @@ const PROBE_UNRESPONSIVE_LOG_MAX_KEYS = 4096;
 // unbroken capture failure is a tmux-level fault, not a transient fork loss.
 const RATE_LIMIT_REACTIVATION_PANE_UNAVAILABLE_MAX_TICKS = 60;
 const REAP_INTERVAL_MS = 5 * 60 * 1000;
+/** Reload attempts per (config path, content hash): one per checkout tick, then give up. */
+const CONFIG_RELOAD_ATTEMPTS = 3;
+
+interface PendingConfigReload {
+  projectId: string;
+  hash: string;
+  attempts: number;
+  /** An emitted reload awaits its acknowledgement; the tick does not emit it again. */
+  inFlight: boolean;
+}
 // Fixed tick cadence for the session GC sweep; the actual sweep frequency is
 // gated inside the tick by sessionGc.intervalMinutes (re-read from
 // this.config on every tick, so a config-only reload takes effect without a
@@ -2225,6 +2252,7 @@ interface SessionStateResult {
   historySourcePath?: string | null;
   workspacePresent: boolean;
   workspaceDiagnostic?: string;
+  codexRefusal?: boolean;
   serverError: boolean;
   serverErrorEvidence?: "error" | "recovered";
   rateLimitResetAt?: string;
@@ -2504,6 +2532,15 @@ function sameSessionRuntimeOwner(left: SessionRuntimeOwner, right: SessionRuntim
   );
 }
 
+function codexStartupImageIds(record: SessionRecord): string[] {
+  const intent = record.spawnIntent;
+  return record.agent === "codex" &&
+    ((intent?.phase === "launching" && intent.submission.state === "uncertain") ||
+      (intent?.phase === "submitted" && intent.submission.state === "confirmed"))
+    ? intent.startupAttachments.map(({ id }) => id).filter(isImageArtifactPath)
+    : [];
+}
+
 function hasRunningCodexStartupCheckpoint(record: SessionRecord): boolean {
   return (
     record.agent === "codex" &&
@@ -2512,14 +2549,24 @@ function hasRunningCodexStartupCheckpoint(record: SessionRecord): boolean {
   );
 }
 
+function hasFencedCodexStartupCheckpoint(record: SessionRecord): boolean {
+  return hasRunningCodexStartupCheckpoint(record) || codexStartupImageIds(record).length > 0;
+}
+
 function sameStartupCheckpoint(current: SessionRecord, observed: SessionRecord): boolean {
   return (
     current.status === observed.status &&
     current.agentLaunchId === observed.agentLaunchId &&
     sameSessionRuntimeOwner(current, observed) &&
+    current.deskId === observed.deskId &&
+    isDeepStrictEqual(current.auth, observed.auth) &&
     isDeepStrictEqual(current.spawnReceipt, observed.spawnReceipt) &&
     isDeepStrictEqual(current.spawnIntent, observed.spawnIntent)
   );
+}
+
+function startupArtifactIdentity(stat: Stats): string {
+  return JSON.stringify([stat.dev, stat.ino, stat.mode, stat.size, stat.mtimeMs, stat.ctimeMs]);
 }
 
 const startupRecoveryDiagnostics = {
@@ -3410,7 +3457,7 @@ function shouldUseCodexRolloutState(
     hookState.turnId === rolloutState.turnId;
   const hookUpdatedAtMs = hookState ? new Date(hookState.updatedAt).getTime() : 0;
   const rolloutNewerThanHook = !hookState || rolloutState.timestampMs >= hookUpdatedAtMs;
-  if (rolloutState.state === "working" || rolloutState.state === "needs_input") {
+  if (rolloutState.state !== "waiting") {
     return sameTurn || rolloutNewerThanHook;
   }
   return !hookState || sameTurn || hookState.state === "needs_input";
@@ -4553,36 +4600,13 @@ interface AgentLaunchSelection {
   model?: string;
   reasoningEffort?: ProviderReasoningEffort;
   reasoningVariantNames?: string[];
+  deferredClaudeEffort?: ProviderReasoningEffort;
 }
 
-async function resolveSpawnRequestLaunchSelection(
-  request: SpawnSessionRequest,
-  project: ProjectConfig,
-  agent: AgentName,
-  codexHomePath: string,
-  preserveModel = false,
-): Promise<AgentLaunchSelection> {
-  const explicitModel = preserveModel ? undefined : request.model;
-  if (agent === "codex" && explicitModel !== undefined) {
-    await validateCodexModel(explicitModel, codexHomePath, project.codexArgs ?? []);
-  }
-  const effort =
-    request.reasoningEffort !== undefined
-      ? request.reasoningEffort
-      : project.reasoningEffort?.[agent];
-  const model = preserveModel
-    ? request.model
-    : resolveSpawnModel({ requestModel: request.model, resolvedAgent: agent, project });
-  if (effort !== undefined) {
-    const selection = await resolveAgentReasoningEffort(agent, model, effort, { codexHomePath });
-    return {
-      ...(selection.model !== undefined ? { model: selection.model } : {}),
-      reasoningEffort: selection.reasoningEffort,
-      ...(selection.variantNames ? { reasoningVariantNames: selection.variantNames } : {}),
-    };
-  }
-  const resolvedModel = await resolveAgentLaunchModel(agent, model, explicitModel);
-  return resolvedModel !== undefined ? { model: resolvedModel } : {};
+interface AgentLaunchEffortActivation {
+  selection: AgentLaunchSelection;
+  outcome?: NonNullable<SessionRecord["claudeEffort"]>;
+  skipped?: "unavailable" | "unsupported";
 }
 
 function resolveSpawnDefaultBranch(args: {
@@ -5176,6 +5200,13 @@ export class SessionService {
   /** Sessions whose latch a user send is releasing; automatic release skips them. */
   private readonly latchReleaseOwners = new Set<string>();
   private readonly authAlerts: AuthAlerts;
+  private readonly checkoutAlerts: ProjectCheckoutAlerts;
+  /** Registered spur.yaml paths a spawn fast-forward rewrote, drained by the checkout tick. */
+  private readonly pendingConfigChanges = new Map<string, PendingConfigReload>();
+  /** Content hash per path whose reload used up its attempts; the same content is never retried. */
+  private readonly abandonedConfigReloads = new Map<string, string>();
+  private projectCheckoutTickRunning = false;
+  private projectCheckoutFailure: string | undefined;
   private readonly authTerminals: AuthTerminalLogins;
   private authSnapshot: { at: number; run: Promise<AuthProxyState> } | undefined;
   private authLeaseClient: AuthLease | undefined;
@@ -5185,6 +5216,7 @@ export class SessionService {
   readonly startedAt: string;
   config: AppConfig;
   private registryPaths: string[];
+  private projectOwners: Record<string, string> = {};
   // Shared by boot and later rescans. Keeps path-local loads hot and bounds
   // registry warnings to one per canonical path for this daemon process.
   private readonly registryScanner = new ConfigRegistryScanner();
@@ -5278,6 +5310,16 @@ export class SessionService {
   private readonly codexMcpDialogOverrides = new Map<string, number>();
   /** Attention and answer events; sources (Telegram today) subscribe to render requests. */
   readonly attentionEvents = new EventBus<SessionAttentionEvent>();
+  /**
+   * A registered spur.yaml changed on disk when a spawn or reopen fast-forwarded the checkout. The
+   * server reloads the registry and calls `acknowledge(true)` once the config is current, or
+   * `acknowledge(false)` when the reload failed and was rolled back.
+   */
+  readonly projectConfigChanges = new EventBus<{
+    projectId: string;
+    configPath: string;
+    acknowledge: (reloaded: boolean) => void;
+  }>();
   /** Claude menu ids already answered this daemon run: a second click is stale. */
   private readonly answeredMenus = new Set<string>();
   private readonly codexPaneLimitObservedAt = new Map<string, number>();
@@ -5558,9 +5600,10 @@ export class SessionService {
     () => this.config.dataDir,
     (event, entry) => this.logEvent(event, entry),
   );
+  private taskRetention: TaskRetention;
   private readonly backgroundSpawnRuns = new Set<Promise<void>>();
   private readonly durableSpawnRuns = new Set<string>();
-  private readonly durableSpawnIds = new Set<string>();
+  private readonly durableSpawnIds = new Map<string, { progress?: CodexStartupProgress }>();
   private durableRecoveryBusy = false;
   private readonly spawnCompletions = new Map<
     string,
@@ -5581,6 +5624,7 @@ export class SessionService {
   private readonly spawnAdmissionWaiters = new Set<SpawnAdmissionWaiter>();
   private readonly pendingSpawnIds = new Set<string>();
   private admissionStopped = false;
+  private readonly startupReceiptAbort = new AbortController();
   private readonly foregroundSpawnReceipts = new Map<symbol, ForegroundSpawnReceipt>();
   // Source id -> the keyed handoff running for it, so a same-key retry waits for its result.
   private readonly keyedHandoffsInFlight = new Map<
@@ -5815,6 +5859,7 @@ export class SessionService {
     });
     this.emitRegistryScan(bootstrap.config.dataDir, scan);
     this.config = bootstrap.config;
+    this.taskRetention = this.createTaskRetention(this.config.dataDir);
     this.authAccounts = new AuthAccounts(
       this.config.dataDir,
       () => this.config.authRotation.autoRotateOnRateLimit,
@@ -5853,6 +5898,7 @@ export class SessionService {
       dataDir: this.config.dataDir,
       onOpened: (entry) => logAuthFailed(this.config.dataDir, entry),
     });
+    this.checkoutAlerts = new ProjectCheckoutAlerts({ dataDir: this.config.dataDir });
     this.authTerminals = new AuthTerminalLogins({
       dataDir: this.config.dataDir,
       homeDir: homedir(),
@@ -5879,7 +5925,7 @@ export class SessionService {
       join(this.config.dataDir, CURSOR_TURN_ENDED_STORE_FILE),
       resolveCursorBuild(resolveAgentExecutable("cursor").path),
     );
-    this.applyConfig(scan.config, scan.configPaths);
+    this.applyConfig(scan.config, scan.configPaths, { projectOwners: scan.projectOwners });
     if (!options.deferBackgroundLoops) this.startBackgroundLoops();
   }
 
@@ -5910,6 +5956,7 @@ export class SessionService {
     this.fullViewCacheReady = this.trackBackgroundLoop(this.warmFullViewCache());
     this.startBootErrorRepair();
     this.startDashboardCacheLoop();
+    void this.trackBackgroundLoop(this.runProjectCheckoutTick());
     this.startReaperLoop();
     this.startSessionGcLoop();
     this.startQuotaRecheckLoop();
@@ -6003,6 +6050,8 @@ export class SessionService {
     this.transitionsBinding?.unregister();
     this.transitionsBinding = undefined;
     this.admissionStopped = true;
+    this.startupReceiptAbort.abort();
+    this.durableSpawnIds.clear();
     void this.trackBackgroundLoop(this.taskBinder.closeSessionJournalScan());
     for (const waiter of this.spawnAdmissionWaiters) {
       this.cancelSpawnAdmission(waiter, "disposed");
@@ -8783,6 +8832,7 @@ export class SessionService {
     registryPaths: string[];
     changed: boolean;
     unconfiguredToRemove: string[];
+    projectOwners: Record<string, string>;
   } {
     if (!isAbsolute(configPath)) {
       throw new InvalidConfigPathError(`configPath must be absolute: ${configPath}`);
@@ -8813,6 +8863,8 @@ export class SessionService {
     registryPaths: string[];
     changed: boolean;
     unconfiguredToRemove: string[];
+    invalidConfigs: RegistryDiagnostic[];
+    projectOwners: Record<string, string>;
   } {
     this.registryScanner.invalidatePath(changedPath);
     return this.previewRegistryPaths(this.registryPaths);
@@ -8823,6 +8875,7 @@ export class SessionService {
     registryPaths: string[];
     changed: boolean;
     unconfiguredToRemove: string[];
+    projectOwners: Record<string, string>;
   } {
     if (!isAbsolute(configPath)) {
       throw new InvalidConfigPathError(`configPath must be absolute: ${configPath}`);
@@ -8836,6 +8889,8 @@ export class SessionService {
     registryPaths: string[];
     changed: boolean;
     unconfiguredToRemove: string[];
+    invalidConfigs: RegistryDiagnostic[];
+    projectOwners: Record<string, string>;
   } {
     const paths = dropWorktreeInternalPaths(nextRegistryPaths, this.config.worktreeDir);
     const scan = this.registryScanner.scan({
@@ -8856,10 +8911,13 @@ export class SessionService {
       changed:
         currentSignature !== nextSignature ||
         !isDeepStrictEqual(this.config.telegram, scan.config.telegram) ||
+        !isDeepStrictEqual(this.projectOwners, scan.projectOwners) ||
         scan.configPaths.length !== this.registryPaths.length ||
         scan.configPaths.some((path, index) => path !== this.registryPaths[index]) ||
         unconfiguredToRemove.length > 0,
       unconfiguredToRemove,
+      invalidConfigs: scan.invalidConfigs,
+      projectOwners: scan.projectOwners,
     };
   }
 
@@ -8876,10 +8934,14 @@ export class SessionService {
   applyConfig(
     config: AppConfig,
     registryPaths: string[],
-    options: { unconfiguredToRemove?: string[] } = {},
+    options: { unconfiguredToRemove?: string[]; projectOwners?: Record<string, string> } = {},
   ): void {
+    if (options.projectOwners) this.projectOwners = options.projectOwners;
     const nextRegistryPaths = [...new Set(registryPaths)];
     this.registryScanner.invalidateRemovedPaths(this.registryPaths, nextRegistryPaths);
+    if (config.dataDir !== this.config.dataDir) {
+      this.taskRetention = this.createTaskRetention(config.dataDir);
+    }
     this.config = config;
     // Local project configs are parsed with the daemon config as defaults, so
     // every cached resolution is stale the moment the daemon config changes.
@@ -9012,6 +9074,11 @@ export class SessionService {
     this.resumeSessionDelivery();
   }
 
+  /** Project id -> config path that supplied it when the active config was applied. */
+  getProjectOwners(): Record<string, string> {
+    return { ...this.projectOwners };
+  }
+
   getRegistryPaths(): string[] {
     return [...this.registryPaths];
   }
@@ -9111,11 +9178,10 @@ export class SessionService {
     const project = this.getProject(request.project);
     const agent = resolveSpawnAgent(request.agent, project, this.config);
     const mode = resolveSessionMode(request.mode, project.modes);
-    const selection = await resolveSpawnRequestLaunchSelection(
+    const selection = await this.resolveSpawnRequestLaunchSelection(
       { project: request.project, agent },
       project,
       agent,
-      this.config.models.codexHome,
     );
     return {
       project: request.project,
@@ -9124,6 +9190,120 @@ export class SessionService {
       mode: mode?.name ?? null,
       modes: Object.keys(project.modes ?? {}),
     };
+  }
+
+  private async resolveSpawnRequestLaunchSelection(
+    request: SpawnSessionRequest,
+    project: ProjectConfig,
+    agent: AgentName,
+    options?: { preserveModel?: true; workspacePath?: string | undefined },
+  ): Promise<AgentLaunchSelection> {
+    const { preserveModel, workspacePath } = options ?? {};
+    const codexHomePath = this.config.models.codexHome;
+    const explicitModel = preserveModel ? undefined : request.model;
+    if (agent === "codex" && explicitModel !== undefined) {
+      await validateCodexModel(explicitModel, codexHomePath, project.codexArgs ?? []);
+    }
+    const effort =
+      request.reasoningEffort !== undefined
+        ? request.reasoningEffort
+        : project.reasoningEffort?.[agent];
+    const model = preserveModel
+      ? request.model
+      : resolveSpawnModel({ requestModel: request.model, resolvedAgent: agent, project });
+    if (effort !== undefined) {
+      const selection = await resolveAgentReasoningEffort(agent, model, effort, {
+        codexHomePath,
+        ...(agent === "claude" ? { dataDir: this.config.dataDir } : {}),
+        ...(agent === "claude" && workspacePath !== undefined ? { workspacePath } : {}),
+      });
+      return {
+        ...(selection.model !== undefined ? { model: selection.model } : {}),
+        ...(selection.reasoningEffort !== undefined
+          ? { reasoningEffort: selection.reasoningEffort }
+          : {}),
+        ...(selection.variantNames ? { reasoningVariantNames: selection.variantNames } : {}),
+        ...(agent === "claude" && selection.reasoningEffort === undefined
+          ? { deferredClaudeEffort: effort }
+          : {}),
+      };
+    }
+    const resolvedModel = await resolveAgentLaunchModel(agent, model, explicitModel);
+    return resolvedModel !== undefined ? { model: resolvedModel } : {};
+  }
+
+  private async activateLaunchEffort(
+    { deferredClaudeEffort, ...selection }: AgentLaunchSelection,
+    workspacePath: string,
+    effort = deferredClaudeEffort,
+  ): Promise<AgentLaunchEffortActivation> {
+    if (effort === undefined) return { selection };
+    const { reasoningEffort: _previousEffort, ...base } = selection;
+    const result = await resolveAgentReasoningEffort("claude", selection.model, effort, {
+      dataDir: this.config.dataDir,
+      workspacePath,
+      allowDeferredClaudeEffortFallback: true,
+    });
+    if (result.reasoningEffort !== undefined) {
+      return {
+        selection: { ...base, reasoningEffort: result.reasoningEffort },
+        outcome: { state: "applied", effort },
+      };
+    }
+    return {
+      selection: base,
+      outcome: { state: "native_default", effort },
+      skipped: result.claudeEffortUnsupported ? "unsupported" : "unavailable",
+    };
+  }
+
+  private async resolveRecordedLaunchEffort(
+    session: SessionRecord,
+    project: ProjectConfig,
+  ): Promise<AgentLaunchEffortActivation> {
+    const { model, reasoningEffort, claudeEffort, worktreePath: workspacePath } = session;
+    const selection = model !== undefined ? { model } : {};
+    if (claudeEffort?.state === "deferred") {
+      return this.activateLaunchEffort(selection, workspacePath, claudeEffort.effort);
+    }
+    if (claudeEffort?.state === "native_default") {
+      return { selection };
+    }
+    return this.activateLaunchEffort(
+      await this.resolveSpawnRequestLaunchSelection(
+        {
+          project: session.project,
+          ...(model !== undefined ? { model } : {}),
+          ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+        },
+        project,
+        session.agent,
+        { preserveModel: true, workspacePath },
+      ),
+      workspacePath,
+    );
+  }
+
+  private warnSkippedLaunchEffort(
+    session: Pick<SessionRecord, "id" | "project" | "model">,
+    { outcome, skipped }: AgentLaunchEffortActivation,
+  ): void {
+    if (!outcome || !skipped) return;
+    this.logEvent("session.launch.reasoning_effort_skipped", {
+      level: "warn",
+      sessionId: session.id,
+      projectId: session.project,
+      message:
+        skipped === "unsupported"
+          ? "Claude model does not support the accepted effort. Using Claude's default effort."
+          : "Claude model capabilities unavailable. Using Claude's default effort.",
+      details: {
+        agent: "claude",
+        model: session.model,
+        reasoningEffort: outcome.effort,
+        reason: skipped,
+      },
+    });
   }
 
   listUnconfiguredProjects(): UnconfiguredProjectEntry[] {
@@ -9331,7 +9511,7 @@ export class SessionService {
         throw new SessionResourceNotFoundError(`Session not found: ${id}`);
       }
     }
-    const owner = this.lifecycle.begin(action, targetIds, operationId);
+    const owner = this.beginLifecycle(action, targetIds, operationId);
     let settled: SessionLifecycleSnapshot;
     let result: SessionView | { completedIds: string[] };
     try {
@@ -9358,6 +9538,15 @@ export class SessionService {
       annotateLifecycleError(error, settled);
       throw error;
     }
+  }
+
+  private beginLifecycle(action: LifecycleAction, targetIds: string[], operationId?: string) {
+    const owner = this.lifecycle.begin(action, targetIds, operationId);
+    for (const id of targetIds) {
+      const registration = this.durableSpawnIds.get(id);
+      if (registration) delete registration.progress;
+    }
+    return owner;
   }
 
   private settleLifecycle(owner: SessionLifecycleSnapshot, succeeded: boolean) {
@@ -11082,11 +11271,16 @@ export class SessionService {
     );
   }
 
-  private withWorkspaceLifecycleLocks<T>(sessionId: string, task: () => Promise<T>): Promise<T> {
+  private withWorkspaceLifecycleLocks<T>(
+    sessionId: string,
+    task: () => Promise<T>,
+    operation?: RestoreOperationContext,
+  ): Promise<T> {
     const session = readSession(this.config.dataDir, sessionId);
     return this.withSessionLifecycleLocks(
       session ? this.lifecycleIdsFor(session) : [sessionId],
       task,
+      operation,
     );
   }
 
@@ -12489,8 +12683,89 @@ export class SessionService {
       flushEventLogCollapse(this.config.dataDir);
       void this.runAutoUpdateTick();
       void this.trackBackgroundLoop(this.runCheckoutSyncTick());
+      void this.trackBackgroundLoop(this.runProjectCheckoutTick());
     }, REAP_INTERVAL_MS);
     this.reaperTimer.unref();
+  }
+
+  /**
+   * Spawn and reopen fast-forward the project checkout. A registered spur.yaml that the checkout's
+   * `merge --ff-only` rewrote is queued here and emitted by the checkout tick, never inside the
+   * spawn span.
+   */
+  private async createProjectWorktree(
+    input: Parameters<typeof createWorktree>[0],
+  ): Promise<string> {
+    const aroundFastForward = followProjectConfig(
+      await registryPathsInCheckout(input.repoPath, this.registryPaths),
+      (configPath, hash) => this.queueConfigReload(configPath, input.projectId, hash),
+    );
+    return createWorktree({ ...input, aroundFastForward });
+  }
+
+  private queueConfigReload(configPath: string, projectId: string, hash: string): void {
+    if (this.abandonedConfigReloads.get(configPath) === hash) return;
+    this.abandonedConfigReloads.delete(configPath);
+    if (this.pendingConfigChanges.get(configPath)?.hash === hash) return;
+    this.pendingConfigChanges.set(configPath, { projectId, hash, attempts: 0, inFlight: false });
+  }
+
+  /** A reload that failed stays pending for the next tick, up to CONFIG_RELOAD_ATTEMPTS per hash. */
+  private settleConfigReload(
+    configPath: string,
+    entry: PendingConfigReload,
+    reloaded: boolean,
+  ): void {
+    if (this.pendingConfigChanges.get(configPath) !== entry) return;
+    entry.inFlight = false;
+    if (reloaded) {
+      this.pendingConfigChanges.delete(configPath);
+      return;
+    }
+    entry.attempts += 1;
+    if (entry.attempts < CONFIG_RELOAD_ATTEMPTS) return;
+    this.pendingConfigChanges.delete(configPath);
+    this.abandonedConfigReloads.set(configPath, entry.hash);
+    this.logEvent("daemon.registry.warning", {
+      level: "warn",
+      projectId: entry.projectId,
+      message: `Registry reload after fast-forward of ${configPath} failed ${CONFIG_RELOAD_ATTEMPTS} times; giving up on this content`,
+    });
+  }
+
+  private async runProjectCheckoutTick(): Promise<void> {
+    if (this.projectCheckoutTickRunning || this.admissionStopped) return;
+    this.projectCheckoutTickRunning = true;
+    try {
+      // No listener yet (boot, before the server subscribes) or none left (shutdown): the entry
+      // stays pending for a later tick instead of being marked in flight with nobody to ack it.
+      for (const [configPath, entry] of this.pendingConfigChanges) {
+        if (entry.inFlight || !this.projectConfigChanges.hasListeners()) continue;
+        entry.inFlight = true;
+        this.projectConfigChanges.emit({
+          projectId: entry.projectId,
+          configPath,
+          acknowledge: (reloaded) => this.settleConfigReload(configPath, entry, reloaded),
+        });
+      }
+      await this.checkoutAlerts.evaluate(
+        await observeProjectCheckouts(this.config.projects, listSessions(this.config.dataDir)),
+        new Date(),
+      );
+      this.projectCheckoutFailure = undefined;
+    } catch (error) {
+      // One line per distinct failure; a repeating failure stays quiet until it clears or changes.
+      const message = error instanceof Error ? error.message : String(error);
+      if (message !== this.projectCheckoutFailure) {
+        this.projectCheckoutFailure = message;
+        this.logEvent("daemon.registry.warning", {
+          level: "warn",
+          message: `Project checkout check failed: ${message}`,
+        });
+      }
+    } finally {
+      this.projectCheckoutTickRunning = false;
+    }
   }
 
   // Gzips each terminal (killed/completed/stopped) session's live event-log
@@ -12755,6 +13030,14 @@ export class SessionService {
       void this.trackBackgroundLoop(this.runSessionToolsSweep("tick"));
       void this.runDiskBudgetSweep();
       this.runArtifactRetentionSweep();
+      void this.trackBackgroundLoop(
+        this.taskRetention.sweep().catch((error: unknown) => {
+          this.logEvent("task.retention.failed", {
+            level: "warn",
+            message: error instanceof Error ? error.message : String(error),
+          });
+        }),
+      );
       this.runCloseoutRetentionSweep();
       void this.runTelegramTopicGcSweep();
     }, SESSION_GC_TICK_MS);
@@ -18255,6 +18538,128 @@ export class SessionService {
     };
   }
 
+  cleanupTaskArtifacts(project: string, taskId: string, apply?: string) {
+    return this.taskRetention.cleanup({ project, taskId }, apply);
+  }
+
+  private createTaskRetention(dataDir: string): TaskRetention {
+    const retention: TaskRetention = new TaskRetention(dataDir, {
+      inspectDesk: (desk, inspect) => this.inspectTaskRetentionDesk(desk, inspect),
+      isActive: () => !this.isDeliveryStopped() && this.taskRetention === retention,
+      logSweep: (result) =>
+        this.logEvent("task.retention.sweep", {
+          level: result.errors.length ? "warn" : "info",
+          details: {
+            removedFiles: result.removed.length,
+            removedBytes: result.removedBytes,
+            errors: result.errors,
+          },
+        }),
+    });
+    return retention;
+  }
+
+  private readonly inspectTaskRetentionDesk: InspectTaskDesk = async (desk, inspect) => {
+    const { dataDir } = this.config;
+    const generation = this.configGeneration;
+    const options = {
+      strict: true,
+      select: (record: SessionRecord) => workspaceIdOf(record) === desk.deskId,
+    };
+    const readMembers = () => [
+      ...listSessions(dataDir, [], options),
+      ...listArchivedSessions(dataDir, () => true, undefined, options),
+    ];
+    const readEvidence = () => {
+      const members = readMembers();
+      // The store transaction proves the canonical binding. Even an unmarked
+      // member can veto it with a conflicting recorded task or project.
+      if (
+        !members.some((member) => member.taskId === desk.taskId) ||
+        members.some(
+          (member) =>
+            member.project !== desk.project ||
+            (member.taskId !== undefined && member.taskId !== desk.taskId) ||
+            (member.taskDataVersion === TASK_DATA_VERSION && member.taskId === undefined),
+        )
+      ) {
+        return null;
+      }
+      const ids = new Set([desk.deskId, ...members.map((member) => member.id)]);
+      if (
+        members.some(
+          (member) =>
+            !isTerminalSessionStatus(member.status) ||
+            Object.keys(member.sidecarProcs ?? {}).length ||
+            Object.keys(member.sidecarLaunches ?? {}).length ||
+            Object.keys(member.sidecarPorts ?? {}).length,
+        ) ||
+        [...ids].some(
+          (id) =>
+            this.pendingSpawnIds.has(id) ||
+            this.spawnsInFlight.has(id) ||
+            this.launchesInFlight.has(id) ||
+            this.reopensInFlight.has(id) ||
+            this.handoffsInFlight.has(id) ||
+            this.handoffSuccessors.has(id) ||
+            this.lifecycle.snapshot(id).operation?.phase === "pending" ||
+            listServiceInstancesForSession(dataDir, id).length > 0,
+        )
+      ) {
+        return null;
+      }
+      const startupIds = new Set(members.flatMap((member) => member.startupAttachmentIds ?? []));
+      const signature = JSON.stringify([
+        members
+          .map((member) =>
+            JSON.stringify([
+              member.id,
+              member.taskId,
+              member.taskDataVersion,
+              member.status,
+              member.updatedAt,
+              member.tmuxSession,
+              member.agentLaunchId,
+            ]),
+          )
+          .sort(),
+        [...ids]
+          .sort()
+          .map((id) => [id, this.lifecycle.snapshot(id).revision, this.statusEpochs.get(id)]),
+        [...startupIds].sort(),
+      ]);
+      return { members, ids, startupIds, signature };
+    };
+    const lockedIds = new Set([desk.deskId, ...readMembers().map((member) => member.id)]);
+    return this.withSessionLifecycleLocks([...lockedIds], async () => {
+      const observed = readEvidence();
+      if (!observed || [...observed.ids].some((id) => !lockedIds.has(id))) {
+        return { reason: "Desk ownership or inactive membership could not be established" };
+      }
+      const [fleet, detached] = await Promise.all([
+        readFreshTmuxFleetNames(),
+        this.discoverSessionOwners(this.sessionToolsSweepAbort.signal),
+      ]);
+      if (!fleet || detached?.status !== "ok") {
+        return { reason: "Desk runtime could not be checked" };
+      }
+      if (
+        detached.sessionIds.some((id) => observed.ids.has(id)) ||
+        observed.members.some((member) => fleet.has(member.tmuxSession)) ||
+        [...observed.ids].some((id) =>
+          [...fleet].some((name) => name === id || name.startsWith(sidecarTmuxSession(id, ""))),
+        )
+      ) {
+        return { reason: "Desk still has an active runtime" };
+      }
+      return inspect(() => {
+        if (this.configGeneration !== generation || this.isDeliveryStopped()) return null;
+        const current = readEvidence();
+        return current?.signature === observed.signature ? current.startupIds : null;
+      });
+    });
+  };
+
   async getTaskArtifact(
     project: string,
     taskId: string,
@@ -18703,7 +19108,10 @@ export class SessionService {
     driftedSessions: { id: string; project: string }[];
   }> {
     const candidates = listSessions(this.config.dataDir).filter(
-      (session) => session.status === "running" || session.status === "spawning",
+      (session) =>
+        session.status === "running" ||
+        session.status === "spawning" ||
+        this.isInterruptedHandoff(session),
     );
     let alive = 0;
     let drifted = 0;
@@ -18752,6 +19160,7 @@ export class SessionService {
           (reconciled.session.status === "stopped" ||
             (reconciled.session.errorSource === "inferred_runtime_exit" &&
               !reconciled.session.serverErrorAt)) &&
+          !this.isInterruptedHandoff(current) &&
           !(this.isUnlaunchedSpawn(current) && current.handoffSourceId !== undefined)
         ) {
           driftedSessions.push({ id: session.id, project: session.project });
@@ -18843,6 +19252,16 @@ export class SessionService {
   }
 
   async runService(
+    sessionId: string,
+    serviceId: string,
+    request: RunServiceRequest,
+  ): Promise<ServiceInstanceView> {
+    return this.withWorkspaceLifecycleLocks(sessionId, () =>
+      this.runServiceLocked(sessionId, serviceId, request),
+    );
+  }
+
+  private async runServiceLocked(
     sessionId: string,
     serviceId: string,
     request: RunServiceRequest,
@@ -19787,6 +20206,9 @@ export class SessionService {
     let preflightBatchId: string | undefined;
     let preflightTokenUsage = aggregatePreflightAttempts([]);
     let allocatedNewWorktree = false;
+    let prelaunch: ReturnType<typeof createRestoreOperation> | undefined;
+    const waitPrelaunch = <T>(pending: Promise<T>): Promise<T> =>
+      prelaunch?.wait(pending) ?? pending;
     let reuseCtx: {
       workspaceId: string;
       workspacePath: string;
@@ -19825,12 +20247,9 @@ export class SessionService {
       agent = resolveSpawnAgent(request.agent, project, this.config);
       launchSelection =
         options?.validatedLaunchSelection ??
-        (await resolveSpawnRequestLaunchSelection(
-          request,
-          project,
-          agent,
-          this.config.models.codexHome,
-        ));
+        (await this.resolveSpawnRequestLaunchSelection(request, project, agent, {
+          workspacePath: checkout?.workspacePath ?? (worktree ? undefined : project.path),
+        }));
       resolvedModel = launchSelection.model;
       if (request.branch && !checkout) {
         await resolveSpawnBranch({
@@ -20108,6 +20527,13 @@ export class SessionService {
           ...(reuseCtx ? { reuseWorkspaceSessionId: request.reuseWorkspaceSessionId ?? null } : {}),
         },
       });
+      if (placeholder.handoffSourceId) {
+        prelaunch = createRestoreOperation(
+          undefined,
+          undefined,
+          () => new Error(`Handoff successor ${placeholder.id} startup timed out during ${stage}`),
+        );
+      }
       // A marked placeholder is born at ledger version 1 and never replays the shared ledger.
       if (!taskDataOwner(placeholder)) ensureTodoLedger(this.config.dataDir, placeholder);
       placeholder.todoLedgerVersion = 1;
@@ -20130,7 +20556,9 @@ export class SessionService {
         );
       }
       if (options?.telegramRoute) {
-        await this.ensureTelegramTopic(sessionId, undefined, options.telegramRoute);
+        stage = "telegram.route";
+        await this.ensureTelegramTopic(sessionId, undefined, options.telegramRoute, prelaunch);
+        prelaunch?.assertActive();
       }
       this.admissionReservations.delete(admissionReservation);
       admissionReserved = false;
@@ -20153,7 +20581,7 @@ export class SessionService {
             },
           });
         } else {
-          workspacePath = await createWorktree({
+          workspacePath = await this.createProjectWorktree({
             repoPath: project.path,
             worktreeBaseDir: this.config.worktreeDir,
             projectId: request.project,
@@ -20233,31 +20661,44 @@ export class SessionService {
             telegramInstructions,
             githubPostInstructions(project, sessionId),
           );
+      const deferredClaudeEffort = launchSelection.deferredClaudeEffort;
       const budgetLimited = this.holdBudgetLimitedLaunch({
         ...placeholder,
+        ...(deferredClaudeEffort !== undefined
+          ? { claudeEffort: { state: "deferred", effort: deferredClaudeEffort } }
+          : {}),
         worktreePath: workspacePath,
         status: "running",
         updatedAt: nowIso(),
       });
       if (budgetLimited) return await this.enrich(budgetLimited);
 
+      stage = "sidecars.start";
       const { session: sessionForMcp, mcpBindings } = await this.startMcpSidecars(
         { ...placeholder, worktreePath: workspacePath },
         project,
+        prelaunch,
       );
-      const hookSetup = await setupSessionAgentHooks({
-        agent,
-        dataDir: this.config.dataDir,
-        sessionId,
-        worktreePath: workspacePath,
-        sessionToolDir,
-        restrictWrites,
-        modelsCacheHome: this.config.models.codexHome,
-        ...(authRegistration ? { managedAuth: true } : {}),
-        ...launchSelection,
-        ...(mcpBindings.length > 0 ? { mcpBindings } : {}),
-        ...(project.mcp?.exclude.length ? { mcpExclude: project.mcp.exclude } : {}),
-      });
+      stage = "hooks.setup";
+      const effortActivation = await waitPrelaunch(
+        this.activateLaunchEffort(launchSelection, workspacePath),
+      );
+      launchSelection = effortActivation.selection;
+      const hookSetup = await waitPrelaunch(
+        setupSessionAgentHooks({
+          agent,
+          dataDir: this.config.dataDir,
+          sessionId,
+          worktreePath: workspacePath,
+          sessionToolDir,
+          restrictWrites,
+          modelsCacheHome: this.config.models.codexHome,
+          ...(authRegistration ? { managedAuth: true } : {}),
+          ...launchSelection,
+          ...(mcpBindings.length > 0 ? { mcpBindings } : {}),
+          ...(project.mcp?.exclude.length ? { mcpExclude: project.mcp.exclude } : {}),
+        }),
+      );
       const sessionAgentConfig = this.sessionAgentConfig({
         agent,
         id: sessionId,
@@ -20277,11 +20718,8 @@ export class SessionService {
       const claudeSessionId = agent === "claude" ? randomUUID() : undefined;
       const launchOptions = {
         ...planOptions,
-        ...(await managedAuthLaunch(
-          authRegistration,
-          sessionToolDir,
-          planOptions.codexArgs,
-          workspacePath,
+        ...(await waitPrelaunch(
+          managedAuthLaunch(authRegistration, sessionToolDir, planOptions.codexArgs, workspacePath),
         )),
         ...(resolvedModel !== undefined ? { model: resolvedModel } : {}),
         ...(startupImagePaths.length > 0 ? { startupImagePaths } : {}),
@@ -20305,6 +20743,7 @@ export class SessionService {
       const agentLaunchId = newAgentLaunchId();
       let runningRecord: SessionRecord = {
         ...sessionForMcp,
+        ...(effortActivation.outcome ? { claudeEffort: effortActivation.outcome } : {}),
         planMode,
         restrictWrites,
         ...(allowedTriggers !== undefined ? { allowedTriggers } : {}),
@@ -20338,21 +20777,25 @@ export class SessionService {
         ...(runningRecord.taskId ? { taskId: runningRecord.taskId } : {}),
         extraEnv: {
           ...sessionAgentConfig.env,
-          ...(await managedAuthLaunch(authRegistration, sessionToolDir)).env,
+          ...(await waitPrelaunch(managedAuthLaunch(authRegistration, sessionToolDir))).env,
         },
       });
       const launchAgent = agent;
       const launchSessionId = sessionId;
       const launchAndBind = async (): Promise<void> => {
+        prelaunch?.assertActive();
         const openCodeSessionBaseline =
           launchAgent === "opencode"
-            ? await captureOpenCodeSessionBaseline(workspacePath)
+            ? await waitPrelaunch(captureOpenCodeSessionBaseline(workspacePath))
             : undefined;
 
         stage = "tmux.create";
-        await this.withWorkspaceLifecycleLocks(launchSessionId, async () =>
-          this.assertSpawnNotKilled(launchSessionId),
+        await this.withWorkspaceLifecycleLocks(
+          launchSessionId,
+          async () => this.assertSpawnNotKilled(launchSessionId),
+          prelaunch,
         );
+        prelaunch?.assertActive();
         launchCandidate = runningRecord;
         prAlertLaunchStarted = true;
         // The prompt leaves with the process start when it rides the launch command, so the
@@ -20366,14 +20809,21 @@ export class SessionService {
           launchCommand: launchPlan.launchCommand,
           launchScriptDir: sessionToolDir,
           env: sessionEnv,
+          ...(prelaunch ? { operation: prelaunch } : {}),
           beforeLaunch: () => {
             this.assertSpawnNotKilled(launchSessionId);
             this.assertTelegramHandoffRoute(runningRecord, options?.telegramRoute);
           },
         });
-        await this.withWorkspaceLifecycleLocks(launchSessionId, async () =>
-          this.assertSpawnNotKilled(launchSessionId),
+        await this.withWorkspaceLifecycleLocks(
+          launchSessionId,
+          async () => this.assertSpawnNotKilled(launchSessionId),
+          prelaunch,
         );
+        prelaunch?.assertActive();
+        this.warnSkippedLaunchEffort(runningRecord, effortActivation);
+        prelaunch?.dispose();
+        prelaunch = undefined;
         const current = readSession(this.config.dataDir, runningRecord.id);
         if (current && hasQueuedMessages(current)) {
           runningRecord = withQueuedMessages(
@@ -20419,7 +20869,8 @@ export class SessionService {
         }
       };
       if (launchAgent === "opencode") {
-        await withOpenCodeLaunchIdentityLock(workspacePath, launchAndBind);
+        stage = "opencode.identity";
+        await withOpenCodeLaunchIdentityLock(workspacePath, launchAndBind, prelaunch);
       } else {
         await launchAndBind();
       }
@@ -20551,6 +21002,45 @@ export class SessionService {
 
       return await this.enrich(updatedRecord);
     } catch (error) {
+      if (
+        sessionId &&
+        prelaunch?.signal.aborted &&
+        (error === prelaunch.signal.reason || !launchCandidate)
+      ) {
+        // createTmuxSession waits for its subprocess to close on cancellation.
+        // A surviving or unreadable pane or a persisted launch receipt still
+        // owns its generation and follows launched-error recovery.
+        const mayHaveLaunched = launchCandidate
+          ? await this.handoffLaunchMayRemain(launchCandidate)
+          : false;
+        const current = readSession(this.config.dataDir, sessionId);
+        if (current?.status === "spawning") {
+          if (launchCandidate && (mayHaveLaunched || current.agentLaunchId)) {
+            this.writeSpawnRecord({
+              ...launchCandidate,
+              ...current,
+              launchCommand: launchCandidate.launchCommand,
+              ...(launchCandidate.agentLaunchId
+                ? { agentLaunchId: launchCandidate.agentLaunchId }
+                : {}),
+              status: "errored",
+              handoffLaunchUnconfirmed: true,
+              error: UNCONFIRMED_HANDOFF_LAUNCH,
+              errorSource: "other",
+              updatedAt: nowIso(),
+            });
+            this.stateCache.delete(sessionId);
+            throw new Error(
+              `${UNCONFIRMED_HANDOFF_LAUNCH} Inspect successor ${sessionId} before retrying.`,
+              { cause: error },
+            );
+          } else if (this.isPrelaunchHandoff(current)) {
+            const diagnostic = error instanceof Error ? error.message : String(error);
+            this.failUnlaunchedHandoff(current, diagnostic, stage);
+          }
+        }
+        throw error;
+      }
       if (authRegistration && sessionId && agent && !placeholderState.written) {
         authorizationRollbackWarning =
           "Saved authorization retained: process exit or revocation could not be confirmed";
@@ -20727,6 +21217,9 @@ export class SessionService {
             ...(options?.prAlertOwnerTransfer
               ? { prAlertTransfer: options.prAlertOwnerTransfer }
               : {}),
+            ...(options?.handoffSourceId && !prAlertLaunchStarted
+              ? { handoffSourceId: options.handoffSourceId }
+              : {}),
             ...(options?.triggerBirthKey && triggerBirthRequest
               ? { triggerBirthKey: options.triggerBirthKey, triggerBirthRequest }
               : {}),
@@ -20817,10 +21310,23 @@ export class SessionService {
             ),
           );
         }
-        return await this.withSessionLifecycleLocks(
-          failedLifecycleIds(sessionId),
-          cleanupFailedSpawn,
-        );
+        try {
+          return await this.withSessionLifecycleLocks(
+            failedLifecycleIds(sessionId),
+            cleanupFailedSpawn,
+            prelaunch,
+          );
+        } catch (cleanupError) {
+          if (prelaunch?.signal.aborted && cleanupError === prelaunch.signal.reason) {
+            const current = readSession(this.config.dataDir, sessionId);
+            if (current?.status === "spawning" && this.isPrelaunchHandoff(current)) {
+              const diagnostic = error instanceof Error ? error.message : String(error);
+              this.failUnlaunchedHandoff(current, diagnostic, stage);
+            }
+            throw error;
+          }
+          throw cleanupError;
+        }
       }
 
       const message = error instanceof Error ? error.message : String(error);
@@ -20847,6 +21353,7 @@ export class SessionService {
       });
       throw error;
     } finally {
+      prelaunch?.dispose();
       if (prAlertReservation) this.prAlertReservations.delete(prAlertReservation);
       if (admissionReserved && admissionReservation !== undefined) {
         this.admissionReservations.delete(admissionReservation);
@@ -21109,6 +21616,7 @@ export class SessionService {
   private holdsWorkspaceWrite(record: SessionRecord): boolean {
     return (
       !isReleasedCloseoutStatus(record) ||
+      (record.handoffLaunchUnconfirmed === true && !isTerminalSessionStatus(record.status)) ||
       this.launchesInFlight.has(record.id) ||
       this.handoffsInFlight.has(record.id) ||
       this.lifecycle.snapshot(record.id).operation?.phase === "pending"
@@ -21981,12 +22489,9 @@ export class SessionService {
       agent = resolveSpawnAgent(request.agent, project, this.config);
       launchSelection =
         options.validatedLaunchSelection ??
-        (await resolveSpawnRequestLaunchSelection(
-          request,
-          project,
-          agent,
-          this.config.models.codexHome,
-        ));
+        (await this.resolveSpawnRequestLaunchSelection(request, project, agent, {
+          workspacePath: checkout?.workspacePath ?? (worktree ? undefined : project.path),
+        }));
       resolvedModel = launchSelection.model;
       if (worktree && request.branch && !checkout) {
         await resolveSpawnBranch({
@@ -22058,6 +22563,8 @@ export class SessionService {
         sessionId,
       );
       ownedClaimBatchId = preflightBatchId;
+      const { deferredClaudeEffort, ...acceptedLaunchSelection } = launchSelection;
+      launchSelection = acceptedLaunchSelection;
       const placeholder: SessionRecord = {
         id: sessionId,
         project: request.project,
@@ -22069,6 +22576,9 @@ export class SessionService {
         ...(resolvedModel !== undefined ? { model: resolvedModel } : {}),
         ...(request.reasoningEffort !== undefined
           ? { reasoningEffort: request.reasoningEffort }
+          : {}),
+        ...(deferredClaudeEffort !== undefined
+          ? { claudeEffort: { state: "deferred", effort: deferredClaudeEffort } }
           : {}),
         ...(mode !== undefined ? { mode: mode.name } : {}),
         planMode,
@@ -22613,7 +23123,7 @@ export class SessionService {
             },
           });
         } else {
-          workspacePath = await createWorktree({
+          workspacePath = await this.createProjectWorktree({
             repoPath: project.path,
             worktreeBaseDir: this.config.worktreeDir,
             projectId: request.project,
@@ -22679,8 +23189,16 @@ export class SessionService {
             this.telegramInstructions(sessionId, telegramOrigin !== undefined, telegramOrigin),
             githubPostInstructions(project, sessionId),
           );
+      // Recovery re-enters activation with absent runtime and pending submission.
+      const acceptedClaudeEffort =
+        agent === "claude"
+          ? (prepared.placeholder.claudeEffort?.effort ?? prepared.launchSelection.reasoningEffort)
+          : undefined;
       const budgetLimited = this.holdBudgetLimitedLaunch({
         ...spawnPlaceholder,
+        ...(acceptedClaudeEffort !== undefined
+          ? { claudeEffort: { state: "deferred", effort: acceptedClaudeEffort } }
+          : {}),
         worktreePath: workspacePath,
         status: "running",
         updatedAt: nowIso(),
@@ -22717,6 +23235,11 @@ export class SessionService {
         project.codexArgs,
         workspacePath,
       );
+      const effortActivation = await this.activateLaunchEffort(
+        prepared.launchSelection,
+        workspacePath,
+        acceptedClaudeEffort,
+      );
       const hookSetup = await setupSessionAgentHooks({
         agent,
         dataDir: this.config.dataDir,
@@ -22724,7 +23247,7 @@ export class SessionService {
         worktreePath: workspacePath,
         sessionToolDir,
         ...(authRegistration ? { managedAuth: true } : {}),
-        ...prepared.launchSelection,
+        ...effortActivation.selection,
         restrictWrites,
         modelsCacheHome: this.config.models.codexHome,
         ...(mcpBindings.length > 0 ? { mcpBindings } : {}),
@@ -22742,7 +23265,7 @@ export class SessionService {
         ...withAgentModeOptions(
           withProjectAgentOptions(project, {
             ...hookSetup,
-            ...prepared.launchSelection,
+            ...effortActivation.selection,
             ...(sessionAgentConfig.planOptions ?? {}),
           }),
           { planMode, restrictWrites },
@@ -22768,6 +23291,7 @@ export class SessionService {
       const agentLaunchId = newAgentLaunchId();
       let runningRecord: SessionRecord = {
         ...sessionForMcp,
+        ...(effortActivation.outcome ? { claudeEffort: effortActivation.outcome } : {}),
         ...(authRegistration ? { auth: publicAuthSession(authRegistration) } : {}),
         planMode,
         restrictWrites,
@@ -22858,6 +23382,7 @@ export class SessionService {
             this.assertTelegramHandoffRoute(runningRecord, telegramRoute);
           },
         });
+        this.warnSkippedLaunchEffort(runningRecord, effortActivation);
         this.assertSpawnNotKilled(launchSessionId);
         const current = readSession(this.config.dataDir, runningRecord.id);
         if (current && hasQueuedMessages(current)) {
@@ -23343,7 +23868,13 @@ export class SessionService {
 
   private registerDurableSpawn(record: SessionRecord): void {
     if (!record.spawnIntent || isTerminalSessionStatus(record.status)) return;
-    this.durableSpawnIds.add(record.id);
+    const registration = this.durableSpawnIds.get(record.id);
+    if (!registration) this.durableSpawnIds.set(record.id, {});
+    else if (
+      !codexStartupImageIds(record).length ||
+      record.spawnIntent.submission.state !== "uncertain"
+    )
+      delete registration.progress;
     this.spawnsInFlight.add(record.id);
     if (record.spawnIntent.phase === "queued" || record.spawnIntent.phase === "workspace_ready") {
       this.pendingSpawnIds.add(record.id);
@@ -23368,7 +23899,7 @@ export class SessionService {
     if (this.admissionStopped) return;
     const current = readSession(this.config.dataDir, sessionId);
     if (!current?.spawnIntent || isTerminalSessionStatus(current.status)) return;
-    if (recovery && hasRunningCodexStartupCheckpoint(recovery)) {
+    if (recovery && hasFencedCodexStartupCheckpoint(recovery)) {
       if (!sameStartupCheckpoint(current, recovery)) return;
       if (
         hasIndependentStartupError(current) &&
@@ -23601,6 +24132,130 @@ export class SessionService {
     };
   }
 
+  private async scanCodexImageStartupReceipt(
+    record: SessionRecord,
+    intent: DurableSpawnIntent,
+    imageIds: string[],
+    lifecycle: SessionLifecycleSnapshot,
+    progress: CodexStartupProgress | undefined,
+  ) {
+    const { ackBaseline, message, uncertainAt } = intent.submission;
+    if (
+      !record.agentSessionId ||
+      !intent.pane ||
+      ackBaseline?.agent !== "codex" ||
+      !message ||
+      !uncertainAt ||
+      imageIds.length > MAX_ATTACHMENTS
+    )
+      return null;
+    const workspace = workspaceIdOf(record);
+    const { submission: _submission, ...launchIntent } = intent;
+    const artifacts: { id: string; path: string; handle: FileHandle; identity: string }[] = [];
+    const handles: FileHandle[] = [];
+    const closeArtifacts = async () => {
+      for (const handle of handles) await handle.close().catch(() => {});
+    };
+    let retained = false;
+    try {
+      const cwd = realpathSync(record.worktreePath);
+      const images = [];
+      for (const id of imageIds) {
+        const artifact = readSessionArtifact(this.config.dataDir, workspace, id);
+        if (!artifact) return null;
+        const handle = await open(
+          artifact.path,
+          constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+        );
+        handles.push(handle);
+        const stat = await handle.stat();
+        const identity = startupArtifactIdentity(stat);
+        if (
+          !stat.isFile() ||
+          stat.size > MAX_ATTACHMENT_BYTES ||
+          startupArtifactIdentity(lstatSync(artifact.path)) !== identity
+        )
+          return null;
+        const bytes = Buffer.allocUnsafe(stat.size + 1);
+        let offset = 0;
+        while (offset < bytes.length) {
+          const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+          if (!bytesRead) break;
+          offset += bytesRead;
+        }
+        if (
+          offset !== stat.size ||
+          startupArtifactIdentity(fstatSync(handle.fd)) !== identity ||
+          startupArtifactIdentity(lstatSync(artifact.path)) !== identity
+        )
+          return null;
+        artifacts.push({ id, path: artifact.path, handle, identity });
+        images.push({ path: artifact.path, bytes: bytes.subarray(0, offset), identity });
+      }
+      const pass = await scanCodexStartupReceipt(
+        this.codexSessionsDir(record.id),
+        {
+          nativeSessionId: record.agentSessionId,
+          worktreePath: cwd,
+          offsets: ackBaseline.offsets,
+          uncertainAt,
+          message,
+          images,
+          attemptIdentity: JSON.stringify([
+            record.id,
+            record.project,
+            workspace,
+            record.deskId,
+            record.status,
+            record.tmuxSession,
+            record.launchCommand,
+            record.agentLaunchId,
+            record.worktreePath,
+            record.spawnReceipt,
+            launchIntent,
+            record.auth,
+            lifecycle.instanceId,
+            lifecycle.revision,
+            imageIds,
+          ]),
+        },
+        this.startupReceiptAbort.signal,
+        progress,
+      );
+      if (!pass) return null;
+      retained = true;
+      return {
+        outcome: pass.outcome,
+        revalidate: pass.revalidate,
+        artifactsUnchanged: () => {
+          try {
+            return (
+              artifacts.every(
+                ({ id, path, handle, identity }) =>
+                  readSessionArtifact(this.config.dataDir, workspace, id)?.path === path &&
+                  startupArtifactIdentity(fstatSync(handle.fd)) === identity &&
+                  startupArtifactIdentity(lstatSync(path)) === identity,
+              ) && realpathSync(record.worktreePath) === cwd
+            );
+          } catch {
+            return false;
+          }
+        },
+        async close(): Promise<void> {
+          try {
+            await pass.close();
+          } finally {
+            await closeArtifacts();
+          }
+        },
+      };
+    } catch {
+      return null;
+    } finally {
+      if (!retained) await closeArtifacts();
+    }
+  }
+
   private readCurrentStartupCheckpoint(observed: SessionRecord): SessionRecord | null {
     if (this.admissionStopped) return null;
     const current = readSession(this.config.dataDir, observed.id);
@@ -23610,17 +24265,23 @@ export class SessionService {
   private async recoverDurableRuntime(record: SessionRecord): Promise<void> {
     const intent = record.spawnIntent;
     if (!intent) return;
-    const fenceStartupReceipt = hasRunningCodexStartupCheckpoint(record);
+    const startupImageIds =
+      intent.submission.state === "uncertain" ? codexStartupImageIds(record) : [];
+    const registration = this.durableSpawnIds.get(record.id);
+    const lifecycle = this.lifecycle.snapshot(record.id);
+    if (startupImageIds.length && this.restoreOwnsRuntimeRecovery(record.id)) return;
     if (record.agent === "opencode" && !record.agentSessionId) {
       throw new Error(`OpenCode native launch identity remains uncertain for ${record.id}`);
     }
     const evidence = await this.observeDurableRuntime(record);
+    if (registration && evidence.state !== "matching") delete registration.progress;
     if (evidence.state === "unknown") throw new Error(evidence.reason);
     const openCodeLaunchConfirmed =
       record.agent === "opencode" &&
       record.agentSessionId !== undefined &&
       (await waitForOpenCodeLaunchMessage(record.agentSessionId, record.worktreePath, 0));
     if (evidence.state === "absent") {
+      const fenceStartupReceipt = hasRunningCodexStartupCheckpoint(record);
       await this.withWorkspaceLifecycleLocks(record.id, async () => {
         let current = readSession(this.config.dataDir, record.id);
         if (
@@ -23708,7 +24369,21 @@ export class SessionService {
         observed.generation.processStarttime === generation.processStarttime
       );
     };
-    if (intent.submission.state !== "confirmed" && !openCodeLaunchConfirmed) {
+    const fenceStartupReceipt = hasFencedCodexStartupCheckpoint(record);
+    const imagePass = startupImageIds.length
+      ? await this.scanCodexImageStartupReceipt(
+          record,
+          intent,
+          startupImageIds,
+          lifecycle,
+          registration?.progress,
+        )
+      : null;
+    if (startupImageIds.length && !imagePass) {
+      if (registration) delete registration.progress;
+      return;
+    }
+    if (!imagePass && intent.submission.state !== "confirmed" && !openCodeLaunchConfirmed) {
       const message = intent.submission.message;
       if (intent.submission.state === "pending" && message !== undefined) {
         if (message.trim()) {
@@ -23775,8 +24450,8 @@ export class SessionService {
           throw new Error(startupRecoveryMessage("uncertainSubmission", record.id));
       }
     }
-    await this.withWorkspaceLifecycleLocks(record.id, async () => {
-      const current = readSession(this.config.dataDir, record.id);
+    const adopt = async () => {
+      let current = readSession(this.config.dataDir, record.id);
       if (
         this.admissionStopped ||
         !current?.spawnIntent ||
@@ -23785,13 +24460,40 @@ export class SessionService {
         (fenceStartupReceipt && !sameStartupCheckpoint(current, record))
       )
         return;
+      const currentSubmission = current.spawnIntent.submission;
+      if (imagePass) {
+        if (!(await verifyAgentLiveness(current).catch(() => false))) return;
+        if (!imagePass.revalidate() || !imagePass.artifactsUnchanged()) return;
+        const verified = this.readCurrentStartupCheckpoint(record);
+        const latestLifecycle = this.lifecycle.snapshot(record.id);
+        if (
+          !verified ||
+          !registration ||
+          registration !== this.durableSpawnIds.get(record.id) ||
+          latestLifecycle.instanceId !== lifecycle.instanceId ||
+          latestLifecycle.revision !== lifecycle.revision ||
+          this.restoreOwnsRuntimeRecovery(record.id)
+        )
+          return;
+        if ("progress" in imagePass.outcome) registration.progress = imagePass.outcome.progress;
+        else delete registration.progress;
+        if (imagePass.outcome.kind !== "confirmed") {
+          this.holdDurableSpawn(
+            record.id,
+            startupRecoveryMessage("uncertainSubmission", record.id),
+            verified,
+          );
+          return;
+        }
+        current = verified;
+      }
       const confirmed = this.checkpointSpawn(current, "submitted", {
-        ...current.spawnIntent.submission,
+        ...currentSubmission,
         state: "confirmed",
       });
-      if (!(await verifyAgentLiveness(confirmed)))
+      if (!imagePass && !(await verifyAgentLiveness(confirmed)))
         throw new Error(startupRecoveryMessage("changedGeneration", record.id));
-      const latest = readSession(this.config.dataDir, record.id);
+      const latest = !imagePass ? readSession(this.config.dataDir, record.id) : confirmed;
       if (
         latest?.spawnIntent?.submission.state !== "confirmed" ||
         isTerminalSessionStatus(latest.status) ||
@@ -23808,6 +24510,7 @@ export class SessionService {
       this.assertSpawnNotKilled(launched.id);
       launched = this.carrySpawnQueue(launched);
       writeSession(this.config.dataDir, launched);
+      const adopted = launched;
       const project = this.getProject(launched.project);
       const recoverySidecar = fenceStartupReceipt ? startupSidecarHold(latest) : undefined;
       const requiredSidecar =
@@ -23840,13 +24543,13 @@ export class SessionService {
         this.holdDurableSpawn(
           record.id,
           startupSidecarRecoveryPrefix(record.id) + error.message,
-          confirmed,
+          adopted,
         );
         return;
       }
       if (retryIncomplete()) return;
       if (fenceStartupReceipt) {
-        const current = this.readCurrentStartupCheckpoint(confirmed);
+        const current = this.readCurrentStartupCheckpoint(adopted);
         if (!current) return;
         launched = current;
       }
@@ -23864,12 +24567,17 @@ export class SessionService {
       if (completion) completion.resolve(await this.enrich(launched));
       this.spawnCompletions.delete(record.id);
       if (this.shouldRunDelivery(launched)) this.scheduleDeliveryRunner(launched.id);
-    });
+    };
+    try {
+      await this.withWorkspaceLifecycleLocks(record.id, adopt);
+    } finally {
+      await imagePass?.close();
+    }
   }
 
   private async recoverDurableSpawns(): Promise<void> {
     if (this.admissionStopped || this.durableRecoveryBusy) return;
-    const ids = [...this.durableSpawnIds].filter((id) => !this.durableSpawnRuns.has(id));
+    const ids = [...this.durableSpawnIds.keys()].filter((id) => !this.durableSpawnRuns.has(id));
     if (ids.length === 0) return;
     const sessionId = ids[this.durableRecoveryCursor++ % ids.length];
     if (!sessionId) return;
@@ -24665,9 +25373,12 @@ export class SessionService {
     sessionId: string,
     origin?: TelegramSpawnOrigin,
     route?: TelegramRouteSnapshot,
+    operation?: RestoreOperationContext,
   ): Promise<TelegramConversation> {
-    return this.withWorkspaceLifecycleLocks(sessionId, () =>
-      this.ensureTelegramTopicLocked(sessionId, origin, route),
+    return this.withWorkspaceLifecycleLocks(
+      sessionId,
+      () => this.ensureTelegramTopicLocked(sessionId, origin, route),
+      operation,
     );
   }
 
@@ -24902,6 +25613,7 @@ export class SessionService {
         allocation.phase !== "allocated" ||
         !current ||
         isTerminalSessionStatus(current.status) ||
+        (current.status === "errored" && this.isPrelaunchHandoff(current)) ||
         !this.matchesTelegramPublication(current, allocation)
       )
         throw new InvalidSourceReplyInputError(
@@ -28291,10 +29003,7 @@ export class SessionService {
   }
 
   private async captureStateTransitionArtifact(
-    session: Pick<
-      SessionRecord,
-      "agent" | "id" | "status" | "worktreePath" | "workspaceId" | "deskId"
-    >,
+    session: SessionRecord,
     transition: {
       at: string;
       fromState: SessionState;
@@ -28305,12 +29014,24 @@ export class SessionService {
     if (isTerminalSessionStatus(session.status)) {
       return null;
     }
+    const { dataDir } = this.config;
+    const lifecycle = this.lifecycle.snapshot(session.id).revision;
+    const epoch = this.statusEpochs.get(session.id);
     const sourcePath = historySourcePath ?? (await this.findAgentHistoryFile(session));
-    if (!sourcePath) {
-      return null;
-    }
+    if (!sourcePath || dataDir !== this.config.dataDir) return null;
     const stampKey = historyStampKey(session.id, sourcePath);
     try {
+      const current = readSession(dataDir, session.id);
+      if (
+        !current ||
+        isTerminalSessionStatus(current.status) ||
+        current.agentLaunchId !== session.agentLaunchId ||
+        !sameSessionRuntimeOwner(session, current) ||
+        this.statusEpochs.get(session.id) !== epoch ||
+        this.lifecycle.snapshot(session.id).revision !== lifecycle
+      ) {
+        return null;
+      }
       const artifactId = stateTransitionArtifactId(
         session.id,
         transition.at,
@@ -28343,10 +29064,7 @@ export class SessionService {
   }
 
   private async logStateTransition(
-    session: Pick<
-      SessionRecord,
-      "agent" | "id" | "project" | "status" | "worktreePath" | "workspaceId" | "deskId"
-    >,
+    session: SessionRecord,
     transition: {
       at: string;
       fromState: SessionState;
@@ -31345,6 +32063,36 @@ export class SessionService {
     }
   }
 
+  private async proveHandoffSuccessorExit(
+    session: SessionRecord,
+  ): Promise<Extract<DetachedSweepOutcome, { status: "clear" }>> {
+    const retry = () =>
+      new SessionStartingError(
+        `Cannot confirm handoff successor ${session.id} exited. Inspect successor ${session.id} before retrying.`,
+      );
+    const assertCurrent = () => {
+      const latest = readSession(this.config.dataDir, session.id);
+      if (
+        !latest ||
+        !this.matchesHandoffRuntime(latest, session) ||
+        this.handoffStartupOwned(latest)
+      )
+        throw retry();
+    };
+    const { exitConfirmed } = await this.killAgentPaneAndConfirmExit(session, {
+      failOnSurvivors: false,
+      confirmExit: true,
+      assertCurrent,
+    });
+    assertCurrent();
+    if (!exitConfirmed) throw retry();
+    const detached = await this.terminateDetachedSessionProcesses(session);
+    assertCurrent();
+    if (detached?.status !== "clear" || (await this.handoffLaunchMayRemain(session))) throw retry();
+    assertCurrent();
+    return detached;
+  }
+
   private readOwnerRecord(sessionId: string): SessionRecord | null | "unreadable" {
     try {
       return (
@@ -31790,8 +32538,6 @@ export class SessionService {
       closeoutReport?: CloseoutReport;
     },
   ): Promise<SessionView | void> {
-    const reopenClaim = this.reopensInFlight.get(sessionId);
-    if (reopenClaim) reopenClaim.invalidated = true;
     const pauseReason = options?.stopReason ?? "manual_pause";
     const handoffCompletion = {
       ...(options?.handoffReceipt ? { handoffIdempotency: options.handoffReceipt } : {}),
@@ -31803,6 +32549,17 @@ export class SessionService {
     if (!currentSession) {
       throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
     }
+    if (
+      targetStatus === "stopped" &&
+      pauseReason === "manual_pause" &&
+      this.requiresHandoffExitProof(currentSession)
+    ) {
+      throw new SessionStartingError(
+        `${UNCONFIRMED_HANDOFF_LAUNCH} Inspect successor ${sessionId} before retrying.`,
+      );
+    }
+    const reopenClaim = this.reopensInFlight.get(sessionId);
+    if (reopenClaim) reopenClaim.invalidated = true;
     let session = currentSession;
     if (targetStatus === "stopped" && session.status === "paused") {
       const migrated: SessionRecord = {
@@ -31850,6 +32607,22 @@ export class SessionService {
     }
     const eventAction: ManualStatusAction =
       options?.eventAction ?? (targetStatus === "stopped" ? "pause" : "complete");
+    let confirmedDetached: Extract<DetachedSweepOutcome, { status: "clear" }> | undefined;
+    const commitRecord = (source: SessionRecord): SessionRecord => {
+      const record: SessionRecord = {
+        ...source,
+        status: targetStatus,
+        updatedAt: nowIso(),
+        ...handoffCompletion,
+      };
+      if (confirmedDetached) delete record.handoffLaunchUnconfirmed;
+      if (targetStatus === "completed" && eventAction === "handoff") {
+        delete record.scheduledWake;
+        delete record.intervalWake;
+        delete record.dailyWake;
+      }
+      return record;
+    };
     let startupAttachmentsCleaned = false;
     let terminalSlots: SessionSlots | undefined;
     // Own tool dir is safe to trim to the Codex rollouts once teardown ends clean.
@@ -31872,6 +32645,9 @@ export class SessionService {
       if (targetStatus === "completed" && !request.skipPrCheck) {
         session = await this.applyOpenPrAction(session, request.prAction);
       }
+      if (targetStatus === "completed" && this.requiresHandoffExitProof(session)) {
+        confirmedDetached = await this.proveHandoffSuccessorExit(session);
+      }
       if (
         targetStatus === "completed" &&
         session.prAlertTransfer &&
@@ -31881,25 +32657,14 @@ export class SessionService {
         writeSession(this.config.dataDir, session);
       }
       if (session.spawnIntent) {
-        session = this.retireDurableSpawn(
-          withQueuedMessages(
-            {
-              ...session,
-              status: targetStatus,
-              updatedAt: nowIso(),
-              // This write marks the source completed first; the receipt must land with it.
-              ...handoffCompletion,
-            },
-            [],
-            false,
-          ),
-        );
+        // Retiring the intent can be the first durable completion of the source.
+        session = this.retireDurableSpawn(withQueuedMessages(commitRecord(session), [], false));
         for (const waiter of this.spawnAdmissionWaiters) {
           if (waiter.sessionId === sessionId) this.cancelSpawnAdmission(waiter, "killed");
         }
       }
-      let paneExitConfirmed = false;
-      if (!request.skipRuntimeTeardown) {
+      let paneExitConfirmed = confirmedDetached !== undefined;
+      if (!paneExitConfirmed && !request.skipRuntimeTeardown) {
         ({ exitConfirmed: paneExitConfirmed } = await this.killAgentPaneAndConfirmExit(session, {
           failOnSurvivors: options?.restoreOperation !== undefined,
           // Only a Codex tool dir has state left to trim.
@@ -31908,6 +32673,8 @@ export class SessionService {
             : {}),
           ...(options?.restoreOperation ? { operation: options.restoreOperation } : {}),
         }));
+      }
+      if (confirmedDetached || !request.skipRuntimeTeardown) {
         await this.cleanupSessionServices(session);
         if (targetStatus === "completed" && session.auth) {
           await this.revokeManagedAuthorization(session.id, session.auth);
@@ -31926,7 +32693,9 @@ export class SessionService {
         });
         // A live desk member keeps the anchor's shared tool dir whole.
         trimToolsAfterTeardown =
-          paneExitConfirmed && (ranCleanup || workspaceIdOf(session) !== sessionId);
+          session.agent === "codex" &&
+          paneExitConfirmed &&
+          (ranCleanup || workspaceIdOf(session) !== sessionId);
         // removeSessionArtifacts never preserves this session's own startup
         // ids when preserveStartup is unset (as here) — a live desk sibling
         // can only keep ITS OWN ids, not this session's. So whenever it ran
@@ -31943,14 +32712,11 @@ export class SessionService {
 
     this.stateCache.delete(sessionId);
     const cleanedSession = readSession(this.config.dataDir, sessionId) ?? session;
-    const record: SessionRecord = {
+    const record = commitRecord({
       ...this.sessionWithReleasedSidecarPorts(cleanedSession),
-      status: targetStatus,
       ...(targetStatus === "stopped" ? { stopReason: pauseReason } : {}),
-      updatedAt: nowIso(),
       ...(options?.retainInList ? { retainInList: true } : {}),
-      ...handoffCompletion,
-    };
+    });
     if (targetStatus === "completed") {
       record.terminalSlotsCaptured = true;
       if (terminalSlots) record.slots = terminalSlots;
@@ -31971,7 +32737,7 @@ export class SessionService {
     }
     writeSession(this.config.dataDir, record);
     if (targetStatus === "completed") {
-      const detached = await this.terminateDetachedSessionProcesses(record);
+      const detached = confirmedDetached ?? (await this.terminateDetachedSessionProcesses(record));
       if (trimToolsAfterTeardown && detached?.status === "clear") {
         // Best-effort: the record is already written, and the sweep retries.
         try {
@@ -32045,6 +32811,7 @@ export class SessionService {
     await this.ensureKillDirtyWorktreeAllowed(session, request.force === true);
 
     let terminalSlots: SessionSlots | undefined;
+    let requiresExitProof: boolean;
 
     try {
       if (session.status !== "killed" && !request.skipPrCheck) {
@@ -32059,6 +32826,8 @@ export class SessionService {
           session = await this.applyOpenPrAction(session, request.prAction);
         }
       }
+      requiresExitProof = this.requiresHandoffExitProof(session);
+      if (requiresExitProof) await this.proveHandoffSuccessorExit(session);
       this.cancelWaitingHandoff(sessionId);
       const closeoutRecord = readSession(this.config.dataDir, sessionId);
       const closeoutTakenFrom =
@@ -32077,8 +32846,10 @@ export class SessionService {
       for (const waiter of this.spawnAdmissionWaiters) {
         if (waiter.sessionId === sessionId) this.cancelSpawnAdmission(waiter, "killed");
       }
-      await this.killAgentPaneAndConfirmExit(session, { failOnSurvivors: false });
-      await this.terminateDetachedSessionProcesses(session);
+      if (!requiresExitProof) {
+        await this.killAgentPaneAndConfirmExit(session, { failOnSurvivors: false });
+        await this.terminateDetachedSessionProcesses(session);
+      }
       await this.cleanupSessionServices(session);
       if (session.auth) await this.revokeManagedAuthorization(session.id, session.auth);
       if (currentSession.status !== "killed") terminalSlots = this.captureTerminalSlots(session);
@@ -32132,6 +32903,7 @@ export class SessionService {
     delete record.submitRequeuedMessage;
     delete record.submitFailedMessage;
     delete record.finalQuestionAnswers;
+    if (requiresExitProof) delete record.handoffLaunchUnconfirmed;
     if (record.spawnIntent) this.retireDurableSpawn(record);
     else writeSession(this.config.dataDir, record);
     await this.cleanupTerminalTelegram(record);
@@ -32484,6 +33256,11 @@ export class SessionService {
         recoveryMessage: null,
       };
     }
+    const taskHomes = await this.loadTaskHomes();
+    assertActive();
+    let current = readSession(this.config.dataDir, session.id) ?? session;
+    this.assertHandoffActivationAllowed(current.id);
+    this.assertHandoffSuccessorRecoverable(current);
     if (runtime.probeUnresponsive && options?.paneAlreadyConfirmedGone !== true) {
       const diagnostic =
         runtime.diagnostic ?? "runtime probe (tmux or ps) timed out; runtime state unknown";
@@ -32491,8 +33268,6 @@ export class SessionService {
       this.retainDetectionError(session, diagnostic, "runtime_probe", probeRevision);
       throw new TmuxProbeUnknownError(diagnostic);
     }
-    const taskHomes = await this.loadTaskHomes();
-    let current = readSession(this.config.dataDir, session.id) ?? session;
     if (
       ((blocksAutomaticRecovery(current, this.lastClassifiedLogStates.get(session.id)) &&
         !(options?.coldInput && current.errorSource === "inferred_runtime_exit")) ||
@@ -32621,7 +33396,7 @@ export class SessionService {
     let coldRestoreSucceeded = false;
     try {
       if (options?.coldInput) {
-        coldOwner = this.lifecycle.begin("restore", [session.id]);
+        coldOwner = this.beginLifecycle("restore", [session.id]);
         this.coldRestoreOwners.set(session.id, coldOwner);
         if (options.preparedObservation) options.preparedObservation.revision = coldOwner.revision;
       }
@@ -32704,19 +33479,8 @@ export class SessionService {
       if (options?.wakeClaim?.stage === "unattempted") options.wakeClaim.stage = "input-started";
     };
     assertActive();
-    const launchSelection = await resolveSpawnRequestLaunchSelection(
-      {
-        project: session.project,
-        ...(session.model !== undefined ? { model: session.model } : {}),
-        ...(session.reasoningEffort !== undefined
-          ? { reasoningEffort: session.reasoningEffort }
-          : {}),
-      },
-      project,
-      session.agent,
-      this.config.models.codexHome,
-      true,
-    );
+    const effortActivation = await this.resolveRecordedLaunchEffort(session, project);
+    const launchSelection = effortActivation.selection;
     assertActive();
     this.clearTargetGoneNudgeGate(session.id);
     // A relaunch replays every sidecar from scratch; a cached refusal from
@@ -32735,12 +33499,15 @@ export class SessionService {
       ...(operation ? { operation } : {}),
     });
     assertActive();
-    const sessionWithAgentId = await this.capturePreparedAgentSessionId(
-      session,
-      this.lifecycle.snapshot(session.id).revision,
-      options,
-      options?.wakeClaim?.manual === true,
-    );
+    const sessionWithAgentId = {
+      ...(await this.capturePreparedAgentSessionId(
+        session,
+        this.lifecycle.snapshot(session.id).revision,
+        options,
+        options?.wakeClaim?.manual === true,
+      )),
+      ...(effortActivation.outcome ? { claudeEffort: effortActivation.outcome } : {}),
+    };
     assertActive();
     let recoveredAgentSessionId = sessionWithAgentId.agentSessionId;
     const sessionToolDir = this.prepareSessionTools(session.id, session.agent, session.project);
@@ -33167,6 +33934,7 @@ export class SessionService {
     }
 
     assertActive();
+    this.warnSkippedLaunchEffort(session, effortActivation);
     let recoveryMessage: PlannedAgentMessage | null = null;
     if (usedFreshLaunch) {
       // Pane confirmed alive by the checks above; deliver task context before
@@ -33264,10 +34032,13 @@ export class SessionService {
     request: RestoreSessionRequest = {},
     options?: { signal?: AbortSignal },
   ): Promise<SessionView> {
-    if (!readSession(this.config.dataDir, sessionId)) {
+    const initial = readSession(this.config.dataDir, sessionId);
+    if (!initial) {
       throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
     }
-    const owner = this.lifecycle.begin("restore", [sessionId], request.operationId);
+    this.assertRestoreSpawnIsUnowned(initial);
+    this.assertHandoffActivationAllowed(sessionId);
+    const owner = this.beginLifecycle("restore", [sessionId], request.operationId);
     const operation = createRestoreOperation(options?.signal, () => this.lifecycle.owns(owner));
     try {
       const result = await operation.wait(this.restoreWithPaneLock(sessionId, request, operation));
@@ -33301,13 +34072,20 @@ export class SessionService {
       hint.tmuxSession,
       async () => {
         let preparedAuthorization: RestoreAuthorizationPlan | undefined;
-        const claim = await this.withSessionLifecycleLocks(
+        const prepared = await this.withSessionLifecycleLocks(
           this.lifecycleIdsFor(hint),
           async () => {
             const current = readSession(this.config.dataDir, sessionId);
             if (!current || current.tmuxSession !== hint.tmuxSession) {
               throw new Error(`Session ${sessionId} changed before restore`);
             }
+            this.assertRestoreSpawnIsUnowned(current);
+            this.assertHandoffActivationAllowed(sessionId);
+            if (request.restart !== true && this.isInterruptedHandoff(current)) {
+              if (this.handoffStartupOwned(current)) throw this.interruptedHandoffError(current);
+              return { interrupted: current };
+            }
+            this.assertHandoffSuccessorRecoverable(current);
             if (request.restart === true) {
               operation?.assertActive();
               if (current.queuedMessages?.coldInput) {
@@ -33347,19 +34125,21 @@ export class SessionService {
               const stopped = readSession(this.config.dataDir, sessionId);
               if (!stopped)
                 throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
-              return this.lifecycleStamp(stopped);
+              return { claim: this.lifecycleStamp(stopped) };
             }
-            return this.lifecycleStamp(current);
+            return { claim: this.lifecycleStamp(current) };
           },
           operation,
         );
+        if (prepared.interrupted)
+          return this.inspectInterruptedHandoffRestore(prepared.interrupted, operation);
         this.assertTaskWriterFree(taskHomes, readSession(this.config.dataDir, sessionId) ?? hint);
         try {
           this.launchesInFlight.add(sessionId);
           return await this.restoreLocked(
             sessionId,
             request,
-            claim,
+            prepared.claim,
             operation,
             preparedAuthorization,
           );
@@ -33367,6 +34147,39 @@ export class SessionService {
           this.launchesInFlight.delete(sessionId);
           this.coldRestoreConsentReplies.delete(sessionId);
         }
+      },
+      operation,
+    );
+  }
+
+  private async inspectInterruptedHandoffRestore(
+    session: SessionRecord,
+    operation?: RestoreOperationContext,
+  ): Promise<never> {
+    const wait = <T>(pending: Promise<T>): Promise<T> => operation?.wait(pending) ?? pending;
+    const presence = await wait(getTmuxSessionPresence(session.tmuxSession, { fresh: true }));
+    const mayRemain =
+      presence.present ||
+      presence.unresponsive ||
+      presence.diagnostic ||
+      (await wait(this.handoffDetachedAgentMayRemain(session)));
+    return this.withSessionLifecycleLocks(
+      this.lifecycleIdsFor(session),
+      async () => {
+        operation?.assertActive();
+        const latest = readSession(this.config.dataDir, session.id);
+        if (
+          !latest ||
+          this.reopensInFlight.get(session.id)?.invalidated ||
+          !this.matchesHandoffRuntime(latest, session) ||
+          !this.isInterruptedHandoff(latest)
+        )
+          throw new Error(`Session ${session.id} changed before restore reconciliation`);
+        if (mayRemain || this.handoffStartupOwned(latest))
+          throw this.interruptedHandoffError(latest);
+        const failure = this.unlaunchedHandoffRestoreError(latest);
+        this.failUnlaunchedHandoff(latest, failure.message);
+        throw failure;
       },
       operation,
     );
@@ -33475,6 +34288,8 @@ export class SessionService {
     if (reopenInvalidated() || !this.lifecycleStateMatches(session, claim)) {
       throw new Error(`Session ${sessionId} changed before restore`);
     }
+    this.assertRestoreSpawnIsUnowned(session);
+    this.assertHandoffSuccessorRecoverable(session);
     if (request.overrideTokenBudget === true) {
       session = await withLocks(async () => {
         const latest = readSession(this.config.dataDir, sessionId);
@@ -33615,21 +34430,10 @@ export class SessionService {
       request.restart === true ? { replacingSessionId: current.id } : undefined,
     );
     const restoreProjectConfig = this.getProject(current.project);
-    const launchSelection = await wait(
-      resolveSpawnRequestLaunchSelection(
-        {
-          project: current.project,
-          ...(current.model !== undefined ? { model: current.model } : {}),
-          ...(current.reasoningEffort !== undefined
-            ? { reasoningEffort: current.reasoningEffort }
-            : {}),
-        },
-        restoreProjectConfig,
-        current.agent,
-        this.config.models.codexHome,
-        true,
-      ),
+    const effortActivation = await wait(
+      this.resolveRecordedLaunchEffort(current, restoreProjectConfig),
     );
+    const launchSelection = effortActivation.selection;
     operation?.assertActive();
 
     this.logEvent("session.restore.started", {
@@ -33935,6 +34739,7 @@ export class SessionService {
         ...(operation ? { operation } : {}),
         env,
       });
+      this.warnSkippedLaunchEffort(current, effortActivation);
       operation?.assertActive();
       launched = true;
       restoreGeneration = await wait(this.capturePaneGeneration(current));
@@ -33953,6 +34758,7 @@ export class SessionService {
         const provisional = this.applyReservedSidecars(
           {
             ...latest,
+            ...(effortActivation.outcome ? { claudeEffort: effortActivation.outcome } : {}),
             status: "running",
             launchCommand: restoredLaunchCommand,
             ...(authRegistration ? { auth: publicAuthSession(authRegistration) } : {}),
@@ -34230,6 +35036,7 @@ export class SessionService {
       const launchCandidate = this.applyReservedSidecars(
         {
           ...current,
+          ...(effortActivation.outcome ? { claudeEffort: effortActivation.outcome } : {}),
           launchCommand: restoredLaunchCommand,
           ...(restoreAgentLaunchId ? { agentLaunchId: restoreAgentLaunchId } : {}),
         },
@@ -34438,6 +35245,8 @@ export class SessionService {
     if (!session) {
       throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
     }
+    this.assertHandoffSuccessorRecoverable(session);
+    this.assertHandoffActivationAllowed(sessionId);
     if (session.status !== "completed") {
       // enrich() can persist a write here via three reconcilers it calls
       // unconditionally (classifySessionRecord, ~14743-14753 below):
@@ -34513,7 +35322,7 @@ export class SessionService {
       }
       let created: string;
       try {
-        created = await createWorktree({
+        created = await this.createProjectWorktree({
           repoPath: project.path,
           worktreeBaseDir: this.config.worktreeDir,
           projectId: session.project,
@@ -35143,6 +35952,7 @@ export class SessionService {
     if (!session) {
       throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
     }
+    this.assertHandoffSuccessorRecoverable(session);
     if (!isRespawnableStatus(session.status)) {
       throw new Error(
         `Session ${sessionId} is not in a terminal state (status: ${session.status})`,
@@ -35180,11 +35990,18 @@ export class SessionService {
         ? { reasoningEffort: request.reasoningEffort }
         : {}),
     });
-    const launchSelection = await resolveSpawnRequestLaunchSelection(
+    const respawnProject = this.resolveSpawnTarget(respawnRequest, "carried").project;
+    const taskWorkspacePath = session.worktreePath.trim();
+    const workspacePath = !session.worktree
+      ? respawnProject.path
+      : respawnOnTaskHome && workspaceExists(taskWorkspacePath)
+        ? taskWorkspacePath
+        : undefined;
+    const launchSelection = await this.resolveSpawnRequestLaunchSelection(
       respawnRequest,
-      this.resolveSpawnTarget(respawnRequest, "carried").project,
+      respawnProject,
       respawnRequest.agent ?? session.agent,
-      this.config.models.codexHome,
+      { workspacePath },
     );
     if (session.status !== "completed") {
       await this.ensureKillDirtyWorktreeAllowed(session, forceKillSource);
@@ -35343,7 +36160,7 @@ export class SessionService {
       if (this.handoffsInFlight.has(sessionId) || this.handoffSuccessors.has(sessionId)) {
         throw new Error(`Handoff already in flight for ${sessionId}`);
       }
-      const { session } = this.validateHandoffSource(sessionId, options);
+      const { session } = await this.validateHandoffSource(sessionId, options);
       // A take may have landed while this call waited on the lock.
       this.assertNoHeldCloseoutTake(sessionId);
       if (this.prAlertTransferFrom(session, "handoff")?.kind === "owner")
@@ -35355,7 +36172,7 @@ export class SessionService {
         phase: "waiting",
       });
       try {
-        const launchSelection = await resolveSpawnRequestLaunchSelection(
+        const launchSelection = await this.resolveSpawnRequestLaunchSelection(
           resolveRespawnRequest(session, {
             agent,
             ...(request.model !== undefined ? { model: request.model } : {}),
@@ -35365,7 +36182,7 @@ export class SessionService {
           }),
           this.getProject(session.project),
           agent,
-          this.config.models.codexHome,
+          { workspacePath: session.worktreePath },
         );
         if (this.handoffsInFlight.get(sessionId)?.token !== token) {
           throw new SpawnAdmissionCancelledError("handoff");
@@ -35639,18 +36456,19 @@ export class SessionService {
     }
   }
 
-  private validateHandoffSource(
+  private async validateHandoffSource(
     sessionId: string,
     options?: { todoActor?: TodoActor },
-  ): {
+  ): Promise<{
     session: SessionRecord;
     projection: TodoProjection;
     snapshotGate?: HandoffEventDetails["snapshotGate"];
-  } {
+  }> {
     const session = readSession(this.config.dataDir, sessionId);
     if (!session) {
       throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
     }
+    this.assertHandoffSuccessorRecoverable(session);
     if (
       session.status !== "running" &&
       session.status !== "spawning" &&
@@ -35675,16 +36493,20 @@ export class SessionService {
       session.status === "paused" ||
       session.status === "errored" ||
       !markerless;
-    if (otherAgent && !stalled) {
+    if (
+      otherAgent &&
+      !stalled &&
+      (session.agent !== "codex" || !(await this.classifyCodexState(session)).providerRefused)
+    ) {
       const error = new HandoffTargetNotStalledError(sessionId, session.status);
       this.logManualStatusFailure("handoff", "completed", sessionId, session.project, error);
       throw error;
     }
-    this.reconcileHandoffTodoLocked(session, () =>
-      listSessions(this.config.dataDir).filter(
-        (candidate) => workspaceIdOf(candidate) === workspaceIdOf(session),
-      ),
+    const siblings = listSessions(this.config.dataDir).filter(
+      (candidate) => workspaceIdOf(candidate) === workspaceIdOf(session),
     );
+    this.assertNoUnconfirmedHandoffSuccessor(sessionId, siblings);
+    this.reconcileHandoffTodoLocked(session, () => siblings);
     const handoffProjection = ensureTodoLedger(this.config.dataDir, session);
     if (!human && !otherAgent && todoLedgerBlock(handoffProjection) === "empty") {
       const error = new TodoEmptyLedgerError([sessionId]);
@@ -35731,6 +36553,8 @@ export class SessionService {
       // Live: not terminal and, while `spawning`, past the start of its launch (`agentLaunchId`).
       const live =
         !isTerminalSessionStatus(candidate.status) &&
+        !this.isPrelaunchHandoff(candidate) &&
+        !candidate.handoffLaunchUnconfirmed &&
         !(candidate.status === "spawning" && !candidate.agentLaunchId);
       try {
         const candidateProjection = readTodoIfPresent(this.config.dataDir, candidate);
@@ -35769,6 +36593,178 @@ export class SessionService {
     );
   }
 
+  private assertRestoreSpawnIsUnowned(record: SessionRecord): void {
+    if (
+      record.status === "spawning" &&
+      (this.spawnsInFlight.has(record.id) || record.spawnIntent)
+    ) {
+      throw new SessionStartingError(
+        `Session ${record.id} is still spawning. Retry after startup settles.`,
+      );
+    }
+  }
+
+  private assertNoUnconfirmedHandoffSuccessor(
+    sessionId: string,
+    records = listSessions(this.config.dataDir),
+  ): void {
+    const successor = records.find(
+      (candidate) =>
+        candidate.handoffSourceId === sessionId && this.isUnconfirmedHandoffSuccessor(candidate),
+    );
+    if (successor) {
+      throw new SessionStartingError(
+        `${UNCONFIRMED_HANDOFF_LAUNCH} Inspect successor ${successor.id} before retrying.`,
+      );
+    }
+  }
+
+  private isUnconfirmedHandoffSuccessor(record: SessionRecord): boolean {
+    return (
+      Boolean(record.handoffSourceId) &&
+      !isTerminalSessionStatus(record.status) &&
+      (record.handoffLaunchUnconfirmed === true ||
+        record.status === "spawning" ||
+        this.isInterruptedHandoff(record))
+    );
+  }
+
+  private requiresHandoffExitProof(record: SessionRecord): boolean {
+    return (
+      Boolean(record.handoffSourceId) &&
+      (this.isUnconfirmedHandoffSuccessor(record) ||
+        this.isUnconfirmedHandoffSuccessor(readSession(this.config.dataDir, record.id) ?? record))
+    );
+  }
+
+  private handoffStartupOwned(record: SessionRecord): boolean {
+    return (
+      Boolean(record.spawnIntent) ||
+      this.spawnsInFlight.has(record.id) ||
+      this.launchesInFlight.has(record.id) ||
+      this.handoffSuccessors.has(record.id)
+    );
+  }
+
+  private matchesHandoffRuntime(latest: SessionRecord, expected: SessionRecord): boolean {
+    return (
+      this.lifecycleStampMatches(latest, this.lifecycleStamp(expected)) &&
+      sameSessionRuntimeOwner(latest, expected) &&
+      latest.agentLaunchId === expected.agentLaunchId &&
+      latest.handoffSourceId === expected.handoffSourceId &&
+      latest.handoffLaunchUnconfirmed === expected.handoffLaunchUnconfirmed
+    );
+  }
+
+  private assertHandoffActivationAllowed(sessionId: string): void {
+    this.assertNoUnconfirmedHandoffSuccessor(sessionId);
+    if (this.handoffsInFlight.get(sessionId)?.phase === "activating") {
+      throw new SessionStartingError(`Handoff is in progress for ${sessionId}.`);
+    }
+  }
+
+  private isPrelaunchHandoff(record: SessionRecord): boolean {
+    return Boolean(
+      record.handoffSourceId &&
+      !record.agentLaunchId &&
+      !record.launchCommand &&
+      !record.spawnIntent,
+    );
+  }
+
+  private isInterruptedHandoff(record: SessionRecord): boolean {
+    return (
+      this.isPrelaunchHandoff(record) &&
+      (record.status === "spawning" ||
+        (record.status === "stopped" && record.stopReason === "runtime_lost"))
+    );
+  }
+
+  private unlaunchedHandoffRestoreError(record: SessionRecord): SessionNotRestorableError {
+    return new SessionNotRestorableError(
+      record.id,
+      `Handoff successor ${record.id} did not launch. Restore or retry handoff from predecessor ${record.handoffSourceId}.`,
+      isTerminalSessionStatus(record.status) ? [] : ["force_kill"],
+    );
+  }
+
+  private handoffRecoveryRestriction(
+    record: SessionRecord,
+  ): Pick<SessionView, "recoveryRestriction"> {
+    if (this.isInterruptedHandoff(record)) {
+      return {
+        recoveryRestriction: {
+          code: "session_not_restorable",
+          sessionId: record.id,
+          reason: this.interruptedHandoffError(record).message,
+          availableActions: [],
+        },
+      };
+    }
+    return this.isPrelaunchHandoff(record)
+      ? { recoveryRestriction: this.unlaunchedHandoffRestoreError(record).payload }
+      : {};
+  }
+
+  private assertHandoffSuccessorRecoverable(record: SessionRecord): void {
+    if (this.isInterruptedHandoff(record)) throw this.interruptedHandoffError(record);
+    if (this.isPrelaunchHandoff(record)) throw this.unlaunchedHandoffRestoreError(record);
+  }
+
+  private interruptedHandoffError(record: SessionRecord): SessionStartingError {
+    return new SessionStartingError(
+      `Cannot confirm handoff successor ${record.id} failed to launch. Inspect its runtime before restoring or retrying handoff from predecessor ${record.handoffSourceId}.`,
+    );
+  }
+
+  private failUnlaunchedHandoff(
+    record: SessionRecord,
+    error: string,
+    stage = "reconcile",
+  ): SessionRecord {
+    this.rollbackUnlaunchedHandoffCopy(record);
+    const { stopReason: _stopReason, ...unlaunched } = record;
+    const failed: SessionRecord = {
+      ...unlaunched,
+      status: "errored",
+      error,
+      errorSource: "other",
+      updatedAt: nowIso(),
+    };
+    writeSession(this.config.dataDir, failed);
+    this.stateCache.delete(record.id);
+    this.logEvent("session.spawn.failed", {
+      level: "error",
+      sessionId: record.id,
+      projectId: record.project,
+      message: `Failed to spawn ${record.id}: ${error}`,
+      details: { stage },
+    });
+    if (failed.prAlertTransfer) {
+      // The transfer is shared with the predecessor and needs its lifecycle locks.
+      // The failed successor is already durable while this cleanup waits.
+      void this.withWorkspaceLifecycleLocks(failed.id, async () => {
+        const current = readSession(this.config.dataDir, failed.id);
+        if (
+          !current ||
+          current.status !== "errored" ||
+          !this.isPrelaunchHandoff(current) ||
+          !current.prAlertTransfer
+        )
+          return;
+        writeSession(this.config.dataDir, this.settlePrAlertTransferLocked(current, "rollback"));
+      }).catch((error: unknown) => {
+        this.logEvent("session.handoff.todo_reconcile_failed", {
+          level: "warn",
+          sessionId: failed.id,
+          projectId: failed.project,
+          message: error instanceof Error ? error.message : String(error),
+        });
+      });
+    }
+    return failed;
+  }
+
   // A successor still `spawning` without `agentLaunchId` never began its launch, so its inherited
   // copies belong to no agent: cancel them as the failure rollback does, leaving the source items
   // open for the next handoff.
@@ -35805,17 +36801,22 @@ export class SessionService {
   // nothing else writes a spawning record's ledger, so no lifecycle lock is needed.
   private rollbackUnlaunchedHandoffCopies(sessions: readonly SessionRecord[]): void {
     for (const successor of sessions) {
-      if (!this.isUnlaunchedSpawn(successor)) continue;
-      try {
-        this.neutralizeUnlaunchedHandoffCopies(successor);
-      } catch (error) {
-        this.logEvent("session.handoff.todo_reconcile_failed", {
-          level: "warn",
-          sessionId: successor.id,
-          projectId: successor.project,
-          message: `Could not neutralize handoff ToDo copies of ${successor.id}: ${error instanceof Error ? error.message : String(error)}`,
-        });
-      }
+      if (this.spawnsInFlight.has(successor.id)) continue;
+      if (!this.isUnlaunchedSpawn(successor) && !this.isInterruptedHandoff(successor)) continue;
+      this.rollbackUnlaunchedHandoffCopy(successor);
+    }
+  }
+
+  private rollbackUnlaunchedHandoffCopy(successor: SessionRecord): void {
+    try {
+      this.neutralizeUnlaunchedHandoffCopies(successor);
+    } catch (error) {
+      this.logEvent("session.handoff.todo_reconcile_failed", {
+        level: "warn",
+        sessionId: successor.id,
+        projectId: successor.project,
+        message: `Could not neutralize handoff ToDo copies of ${successor.id}: ${error instanceof Error ? error.message : String(error)}`,
+      });
     }
   }
 
@@ -35961,7 +36962,10 @@ export class SessionService {
     waiting: HandoffAdmission,
     oldSuccessor: SessionRecord | null,
   ): Promise<PreparedHandoff> {
-    const { session, projection, snapshotGate } = this.validateHandoffSource(sessionId, options);
+    const { session, projection, snapshotGate } = await this.validateHandoffSource(
+      sessionId,
+      options,
+    );
     const admissionReservation = waiting.admissionReservation;
     if (
       this.handoffsInFlight.get(sessionId)?.token !== waiting.token ||
@@ -37478,6 +38482,7 @@ export class SessionService {
     source: StateSource;
     hookState: ReturnType<typeof readAgentHookState>;
     rolloutState: CodexRolloutStateRecord | null;
+    providerRefused: boolean;
     rateLimit: RateLimitDetection | null;
     rateLimitObservedAtMs?: number;
     rateLimitOrdinals?: Record<string, number>;
@@ -37513,7 +38518,13 @@ export class SessionService {
     if (restoreMarkerReady) {
       state = "waiting";
       source = "jsonl";
-    } else if (rolloutState && shouldUseCodexRolloutState(hookState, rolloutState)) {
+    } else if (
+      rolloutState &&
+      (rolloutState.state !== "error" ||
+        !Number.isFinite(restoreStartedAtMs) ||
+        rolloutState.timestampMs >= restoreStartedAtMs) &&
+      shouldUseCodexRolloutState(hookState, rolloutState)
+    ) {
       state = rolloutState.state;
       source = "jsonl";
     }
@@ -37555,6 +38566,8 @@ export class SessionService {
       source,
       hookState,
       rolloutState,
+      providerRefused:
+        source === "jsonl" && rolloutState?.providerRefused === true && state === "error",
       rateLimit: rolloutRead.rateLimit,
       ...(rolloutRead.rateLimitOrdinals
         ? { rateLimitOrdinals: rolloutRead.rateLimitOrdinals }
@@ -38734,11 +39747,17 @@ export class SessionService {
     if (this.isDeliveryStopped() || this.staleParksInFlight.has(session.id)) {
       return { session, runtime };
     }
-    if (session.status !== "running" && session.status !== "spawning") {
+    if (
+      session.status !== "running" &&
+      session.status !== "spawning" &&
+      !this.isInterruptedHandoff(session)
+    ) {
       return { session, runtime };
     }
     const protectedRuntime = (ownedPane?: Promise<void>) =>
       this.spawnsInFlight.has(session.id) ||
+      this.handoffSuccessors.has(session.id) ||
+      Boolean(session.spawnIntent && session.status === "spawning") ||
       this.launchesInFlight.has(session.id) ||
       this.lifecycle.snapshot(session.id).revision !== probeRevision ||
       (this.paneWriteLocks.has(session.tmuxSession) &&
@@ -38805,6 +39824,7 @@ export class SessionService {
       if (
         live(confirmedRuntime) &&
         session.status === "spawning" &&
+        !this.isPrelaunchHandoff(session) &&
         reason !== "boot" &&
         !hasRetainedSessionError(session, this.lastClassifiedLogStates.get(session.id)) &&
         !session.serverErrorAt
@@ -38868,12 +39888,35 @@ export class SessionService {
       }
     }
 
+    const unconfirmedHandoff = this.isUnconfirmedHandoffSuccessor(session);
+    const handoffRuntimeMayRemain =
+      unconfirmedHandoff &&
+      (confirmedRuntime.runtimeAlive ||
+        confirmedRuntime.probeUnresponsive ||
+        (workspaceGone
+          ? await this.handoffLaunchMayRemain(session)
+          : await this.handoffDetachedAgentMayRemain(session)));
     const latest = readSession(this.config.dataDir, session.id);
     if (!latest) {
       return { session, runtime };
     }
-    if (protectedRuntime() || !runtimeOwnerMatches(latest)) {
+    if (
+      protectedRuntime() ||
+      !runtimeOwnerMatches(latest) ||
+      ((unconfirmedHandoff || this.isUnconfirmedHandoffSuccessor(latest)) &&
+        (!this.matchesHandoffRuntime(latest, session) || this.handoffStartupOwned(latest)))
+    ) {
       return { session: latest, runtime };
+    }
+    if (handoffRuntimeMayRemain) return { session: latest, runtime: confirmedRuntime };
+    if (this.isInterruptedHandoff(latest)) {
+      return {
+        session: this.failUnlaunchedHandoff(
+          latest,
+          this.unlaunchedHandoffRestoreError(latest).message,
+        ),
+        runtime: confirmedRuntime,
+      };
     }
 
     const terminalUnavailable =
@@ -38957,6 +40000,7 @@ export class SessionService {
     // session that heals the fleet stuck under a status the runtime refutes.
     if (
       session.status !== "stopped" ||
+      this.isInterruptedHandoff(session) ||
       session.stopReason === "manual_pause" ||
       session.stopReason === "token_budget" ||
       isStaleParked(session) ||
@@ -39022,6 +40066,8 @@ export class SessionService {
     // reconcileStaleStoppedSession above.
     if (
       session.status !== "errored" ||
+      this.isPrelaunchHandoff(session) ||
+      session.handoffLaunchUnconfirmed ||
       runtime.probeUnresponsive ||
       !workspacePresent ||
       !runtime.runtimeAlive ||
@@ -39464,6 +40510,27 @@ export class SessionService {
     }
   }
 
+  private async handoffLaunchMayRemain(session: SessionRecord): Promise<boolean> {
+    return (
+      (await this.agentLaunchResourcesMayRemain(session)) ||
+      this.handoffDetachedAgentMayRemain(session)
+    );
+  }
+
+  private async handoffDetachedAgentMayRemain(session: SessionRecord): Promise<boolean> {
+    try {
+      const scan = await findForeignAgentProcessesForSession({
+        sessionId: session.id,
+        processMatchers: sessionProcessMatchers(session),
+        excludePanePids: [],
+        requireOwnershipProof: true,
+      });
+      return scan.status !== "ok" || scan.pids.length > 0;
+    } catch {
+      return true;
+    }
+  }
+
   private async clearStoppedListWindowsAbort(
     session: SessionRecord,
     resource: string | undefined,
@@ -39780,6 +40847,7 @@ export class SessionService {
     // today for non-running/dead-pane sessions). A later branch's assignment
     // overrides an earlier one exactly as it overrides `state`.
     let classifiedDetail: string | undefined;
+    let codexRefusal = false;
     const nowMs = Date.now();
     // Set true only in the compaction override branches, so the expired-rate-
     // limit arm below knows not to clobber a classifiedDetail the compaction
@@ -39801,7 +40869,9 @@ export class SessionService {
     let codexProbeRecovery: Awaited<ReturnType<SessionService["classifyCodexState"]>> | undefined;
     if (
       options?.reconcileRuntime !== false &&
-      (effectiveSession.status === "running" || effectiveSession.status === "spawning")
+      (effectiveSession.status === "running" ||
+        effectiveSession.status === "spawning" ||
+        this.isInterruptedHandoff(effectiveSession))
     ) {
       const reconciled = await this.reconcileUnexpectedStop(
         effectiveSession,
@@ -40167,6 +41237,7 @@ export class SessionService {
         const codexState = await this.classifyCodexState(session);
         state = codexState.state;
         stateSource = codexState.source;
+        codexRefusal = codexState.providerRefused;
         rateLimit = this.fencedStructuredRateLimit(session, codexState.rateLimit);
         codexLimitObservedAtMs = codexState.rateLimitObservedAtMs ?? 0;
         if (codexState.state === "waiting" && rateLimit?.limited) {
@@ -40184,6 +41255,9 @@ export class SessionService {
         if (stateSource === "codex_stale" && codexState.rolloutState) {
           historySourcePath = codexState.rolloutState.filePath;
           classifiedDetail = `State: ${state} (codex stale, idle=${Date.now() - codexState.activityMs}ms)`;
+        } else if (codexRefusal && codexState.rolloutState) {
+          historySourcePath = codexState.rolloutState.filePath;
+          classifiedDetail = CODEX_REFUSAL_ERROR;
         } else if (stateSource === "jsonl" && codexState.rolloutState) {
           historySourcePath = codexState.rolloutState.filePath;
           classifiedDetail = `State: ${state} (codex jsonl=${codexState.rolloutState.reason})`;
@@ -40394,7 +41468,7 @@ export class SessionService {
           compactingApplied = true;
           classifiedDetail = "State: working (claude compacting)";
         }
-      } else if (scanPane && strategy === "hook") {
+      } else if (scanPane && strategy === "hook" && !codexRefusal) {
         // Codex-specific: a hard rate-limit banner always wins. Otherwise,
         // whenever the pane shows a live MCP tool-permission dialog (whether or
         // not a soft rate-limit signal is also present) the session is
@@ -40434,7 +41508,7 @@ export class SessionService {
             this.codexMcpDialogOverrides.delete(session.id);
           }
         }
-      } else if (!scanPane && strategy === "hook") {
+      } else if (!scanPane && strategy === "hook" && !codexRefusal) {
         // The scanPane:false dashboard tick can't afford its own capture-pane
         // fork (see enrichDashboard), but it can still reuse the last live
         // pane-scan's dialog confirmation while it's fresh, so the dashboard
@@ -40503,7 +41577,12 @@ export class SessionService {
           state = "waiting";
           classifiedDetail = "State: waiting (cursor pane ready override)";
         }
-      } else if (scanPane && !rateLimit?.limited && strategy !== "opencode") {
+      } else if (
+        scanPane &&
+        !rateLimit?.limited &&
+        strategy !== "opencode" &&
+        strategy !== "hook"
+      ) {
         const paneText = await captureTmuxPane(session.tmuxSession);
         // A failed fork takes no observation: it only ever promotes on a hit,
         // so this is a pure guard.
@@ -40684,6 +41763,7 @@ export class SessionService {
       serverError: state === "error" && hasServerErrorRecord,
       ...(serverErrorEvidence ? { serverErrorEvidence } : {}),
       workspacePresent: workspace.exists,
+      ...(state === "error" && codexRefusal ? { codexRefusal: true } : {}),
       ...(workspace.diagnostic ? { workspaceDiagnostic: workspace.diagnostic } : {}),
       ...(heldFailures.length > 0 ? { heldFailures } : {}),
       agentActivityAt,
@@ -40863,6 +41943,7 @@ export class SessionService {
       agentSessionId: _agentSessionId,
       agentLaunchId: _agentLaunchId,
       claudeStatusOwner: _claudeStatusOwner,
+      claudeEffort: _claudeEffort,
       taskStatus: _taskStatus,
       taskStatusRevision: _taskStatusRevision,
       notifiedDeclaration: _notifiedDeclaration,
@@ -40872,6 +41953,7 @@ export class SessionService {
       handoffIdempotency: _handoffIdempotency,
       telegramHandoffCompletion: _telegramHandoffCompletion,
       handoffSourceId: _handoffSourceId,
+      handoffLaunchUnconfirmed: _handoffLaunchUnconfirmed,
       blockedTriggerNotices: _blockedTriggerNotices,
       spawnIntent: _spawnIntent,
       sidecarLaunches: _sidecarLaunches,
@@ -40901,12 +41983,16 @@ export class SessionService {
       lateAbortSuperseded ? undefined : classified.pendingMenu,
     );
     const nativePrompt = this.nativePromptOf(session, state, stateSource);
-    const error = projectReportingError(session, heldFailure);
+    const error =
+      state === "error" && !runtimeOwnerChanged && classified.codexRefusal
+        ? CODEX_REFUSAL_ERROR
+        : projectReportingError(session, heldFailure);
     return {
       source,
       ...(prior && !abortSuperseded && !lateAbortSuperseded ? { psDeadline: true } : {}),
       view: {
         ...dashboardSession,
+        ...this.handoffRecoveryRestriction(marked),
         ...publicSubmitState(queuedMessageTyped, submitFailedMessage),
         ...(session.authChangePing
           ? { authChangePing: publicAuthChangePing(session.authChangePing) }
@@ -41552,6 +42638,7 @@ export class SessionService {
       originalTaskPrompt: _originalTaskPrompt,
       agentLaunchId: _agentLaunchId,
       claudeStatusOwner: _claudeStatusOwner,
+      claudeEffort: _claudeEffort,
       taskStatus: _taskStatus,
       taskStatusRevision: _taskStatusRevision,
       notifiedDeclaration: _notifiedDeclaration,
@@ -41561,6 +42648,7 @@ export class SessionService {
       handoffIdempotency: _handoffIdempotency,
       telegramHandoffCompletion: _telegramHandoffCompletion,
       handoffSourceId: _handoffSourceId,
+      handoffLaunchUnconfirmed: _handoffLaunchUnconfirmed,
       blockedTriggerNotices: _blockedTriggerNotices,
       spawnIntent: _spawnIntent,
       sidecarLaunches: _sidecarLaunches,
@@ -41595,10 +42683,16 @@ export class SessionService {
       lateAbortSuperseded ? undefined : classified.pendingMenu,
     );
     const nativePrompt = this.nativePromptOf(session, state, stateSource);
-    const error = projectReportingError(session, heldFailure);
+    const error =
+      state === "error" && !runtimeOwnerChanged && classified.codexRefusal
+        ? CODEX_REFUSAL_ERROR
+        : projectReportingError(session, heldFailure);
     const currentSidecars = runtimeOwnerChanged ? [] : sidecars;
     const view: Omit<SessionListItemView, "lifecycle"> = {
       ...sessionWithoutDetailFields,
+      ...this.handoffRecoveryRestriction(
+        marked.handoffSourceId ? (readSession(this.config.dataDir, marked.id) ?? marked) : marked,
+      ),
       ...publicSubmitState(queuedMessageTyped, submitFailedMessage),
       ...(error !== undefined ? { error } : {}),
       ...(session.authChangePing

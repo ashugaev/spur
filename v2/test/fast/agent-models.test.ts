@@ -51,15 +51,18 @@ beforeEach(() => {
   process.env["SPUR_OPENCODE_BIN"] = `opencode-model-test-${++openCodeBinSeq}`;
   execFileMock.mockReset();
   readOpenCodeJsonMock.mockReset();
-  claudeCapabilitiesMock.mockReset().mockResolvedValue([
-    ...["opus", "sonnet", "fable"].map((value) => ({
-      value,
-      displayName: value.charAt(0).toUpperCase() + value.slice(1),
-      supportsEffort: true,
-      supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"],
-    })),
-    { value: "haiku", displayName: "Haiku", supportsEffort: false, supportedEffortLevels: [] },
-  ]);
+  claudeCapabilitiesMock.mockReset().mockResolvedValue({
+    fresh: true,
+    models: [
+      ...["opus", "sonnet", "fable"].map((value) => ({
+        value,
+        displayName: value.charAt(0).toUpperCase() + value.slice(1),
+        supportsEffort: true,
+        supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"],
+      })),
+      { value: "haiku", displayName: "Haiku", supportsEffort: false, supportedEffortLevels: [] },
+    ],
+  });
 });
 
 describe("resolveAgentReasoningEffort", () => {
@@ -70,15 +73,25 @@ describe("resolveAgentReasoningEffort", () => {
     await expect(resolveAgentReasoningEffort("claude", "haiku", "high")).rejects.toThrow(
       "not available",
     );
-    claudeCapabilitiesMock.mockRejectedValue(new Error("offline"));
+    claudeCapabilitiesMock.mockRejectedValueOnce(new Error("offline"));
     expect((await listAgentModelCatalog("claude")).reasoningError).toContain("unavailable");
-    await expect(resolveAgentReasoningEffort("claude", "sonnet", "high")).rejects.toThrow(
-      "capabilities unavailable",
-    );
+    claudeCapabilitiesMock.mockResolvedValueOnce(undefined);
+    await expect(resolveAgentReasoningEffort("claude", "sonnet", "high")).resolves.toEqual({
+      model: "sonnet",
+    });
+  });
+
+  it("passes the actual workspace to Claude effort discovery", async () => {
+    const opts = { dataDir: "/spur-data", workspacePath: "/worktrees/spur-1" };
+    await expect(resolveAgentReasoningEffort("claude", "sonnet", "high", opts)).resolves.toEqual({
+      model: "sonnet",
+      reasoningEffort: "high",
+    });
+    expect(claudeCapabilitiesMock).toHaveBeenCalledWith({ ...opts, waitForProbe: false });
   });
 
   it("matches Claude custom IDs and resolved IDs without model-version tables", async () => {
-    claudeCapabilitiesMock.mockResolvedValue([
+    const models = [
       {
         value: "custom",
         resolvedModel: "resolved",
@@ -86,7 +99,8 @@ describe("resolveAgentReasoningEffort", () => {
         supportsEffort: true,
         supportedEffortLevels: ["max", "low", "max"],
       },
-    ]);
+    ];
+    claudeCapabilitiesMock.mockResolvedValue({ fresh: true, models });
     expect(
       (await listAgentModelCatalog("claude")).models.find((model) => model.id === "fable")
         ?.reasoningEfforts,
@@ -98,6 +112,17 @@ describe("resolveAgentReasoningEffort", () => {
     await expect(resolveAgentReasoningEffort("claude", "unadvertised", "max")).rejects.toThrow(
       "capabilities unavailable",
     );
+    claudeCapabilitiesMock.mockResolvedValue({ fresh: false, models });
+    await expect(resolveAgentReasoningEffort("claude", "resolved", "max")).resolves.toEqual({
+      model: "resolved",
+      reasoningEffort: "max",
+    });
+    await expect(resolveAgentReasoningEffort("claude", "resolved", "high")).rejects.toThrow(
+      "not available",
+    );
+    await expect(resolveAgentReasoningEffort("claude", "unadvertised", "max")).resolves.toEqual({
+      model: "unadvertised",
+    });
   });
 
   it("advertises omitted-model Codex compatibility without inventing model rows", async () => {
@@ -373,6 +398,22 @@ describe("listAgentModels claude", () => {
     expect(models.map((m) => m.id)).toEqual(["opus", "sonnet", "haiku", "fable"]);
     expect(models.find((m) => m.id === "opus")?.isDefault).toBeUndefined();
     expect(models.find((m) => m.id === "sonnet")?.isDefault).toBe(true);
+  });
+
+  it("returns curated choices before the web deadline when discovery stays pending", async () => {
+    vi.useFakeTimers();
+    try {
+      claudeCapabilitiesMock.mockReturnValue(new Promise(() => {}));
+      const catalog = listAgentModelCatalog("claude");
+      await vi.advanceTimersByTimeAsync(22_000);
+      expect(await catalog).toMatchObject({
+        models: expect.arrayContaining([{ id: "sonnet", label: "Sonnet", isDefault: true }]),
+        defaultReasoningEfforts: [],
+        reasoningError: "Claude model capabilities unavailable",
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

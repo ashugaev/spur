@@ -77,7 +77,7 @@ const model = field("model", "string", "Provider model identifier or configured 
 const effort = field(
   "reasoningEffort",
   '"none"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max"|"ultra"',
-  "Provider-supported reasoning effort; provider validates supported values.",
+  "Provider-supported reasoning effort. Claude uses its default if deferred effort is unverified or unsupported at launch.",
 );
 const nullableEffort: ContractField = { ...effort, type: `${effort.type}|null` };
 const storeData = field("data", "object", "Document JSON object, at most 262144 bytes.", true);
@@ -116,7 +116,7 @@ const taskDependsOn = field(
 const taskPaused = field("paused", "boolean", "Stored pause flag.");
 const taskDescription = field("description", "string", "At most 20000 chars.");
 const taskViewResponse =
-  'TaskView {project,id,revision,title,description,status,final:boolean,priority,source:{kind:"manual"}|{kind:"linear",externalId:string,url:string},links,assignedAgent:string|null,dependsOn:string[],paused,createdAt,updatedAt}. 503 task_store_busy when the task store is locked; retry.';
+  'TaskView {project,id,revision,title,description,status,final:boolean,priority,source:{kind:"manual"}|{kind:"linear",externalId:string,url:string},links,assignedAgent:string|null,dependsOn:string[],paused,createdAt,updatedAt,archivedAt:string|null,retentionDays:integer|null}. 503 task_store_busy when the task store is locked; retry.';
 const taskStatusSetResponse =
   "StatusSetView {project,custom:boolean,revision (0 when default),statuses:{id,name,color?,order}[] by order,initialStatus,finalStatuses}. 503 task_store_busy when the task store is locked; retry.";
 const agentDefinitionResponse =
@@ -884,7 +884,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
       ],
       examples: [{ query: { includeCompleted: "true", view: "full" } }],
       response:
-        "SessionListView[] or { sessions, nextCursor } for summary; x-spur-lifecycle-instance-id header",
+        "SessionListView[] or { sessions, nextCursor } for summary; x-spur-lifecycle-instance-id header. Full, dashboard and summary rows include recoveryRestriction for unresolved or abandoned prelaunch handoff successors.",
     },
   ),
   operation(
@@ -1094,7 +1094,10 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "GET",
     "/sessions/{sessionId}",
     "Read complete session state, lifecycle, services and artifacts. Active interface consent can coexist with nativePrompt.",
-    { response: "SessionView" },
+    {
+      response:
+        "SessionView with recoveryRestriction for an unresolved or abandoned prelaunch handoff successor",
+    },
   ),
   operation(
     "list_session_memory",
@@ -1350,7 +1353,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     {
       body: send,
       response:
-        "SessionView; explicit queue:false + interrupt:true adds sendOutcome: sent with interrupted:boolean, or queued with reason interrupt_guard (tail) / no_interrupt (head). Older queued messages follow a direct send; submitUnconfirmedAt means receipt is unconfirmed. Queued sends return 409 before cancelling a native dialog or storing attachments while interface consent awaits a decision. A human send (origin cli or ui, no caller header) on a Codex MCP permission dialog cancels the dialog and types directly; 409 code native_prompt_active when it stays up. Human wakeIfStopped:true returns {sessionId,queued:true} upon durable admission before native resume. Retry a 409 for an in-flight queue head without a native acknowledgement baseline after that delivery ends.",
+        "SessionView; explicit queue:false + interrupt:true adds sendOutcome: sent with interrupted:boolean, or queued with reason interrupt_guard (tail) / no_interrupt (head). Older queued messages follow a direct send; submitUnconfirmedAt means receipt is unconfirmed. Queued sends return 409 before cancelling a native dialog or storing attachments while interface consent awaits a decision. A human send (origin cli or ui, no caller header) on a Codex MCP permission dialog cancels the dialog and types directly; 409 code native_prompt_active when it stays up. Human wakeIfStopped:true returns {sessionId,queued:true} upon durable admission before native resume. An unresolved handoff successor blocks predecessor relaunch and keeps cold input queued. Retry a 409 for an in-flight queue head without a native acknowledgement baseline after that delivery ends.",
       examples: [
         { body: { message: "Continue", queue: true } },
         {
@@ -1573,7 +1576,12 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "/sessions/{sessionId}/opened",
     "Mark session as opened.",
   ),
-  operation("pause_session", "POST", "/sessions/{sessionId}/pause", "Pause session."),
+  operation(
+    "pause_session",
+    "POST",
+    "/sessions/{sessionId}/pause",
+    "Pause session. An unresolved handoff successor cannot be paused.",
+  ),
   operation(
     "clear_session_rate_limit",
     "POST",
@@ -1939,6 +1947,46 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     },
   ),
   operation(
+    "update_task_retention",
+    "PATCH",
+    "/tasks/{project}/{taskId}/retention",
+    "Archive a final task, clear its archive, or set its automatic history retention period.",
+    {
+      body: body("UpdateTaskRetentionRequest", [
+        taskExpectedRevision,
+        field("archived", "boolean", "True requires a final status; false clears the archive."),
+        field(
+          "retentionDays",
+          "integer|null",
+          "Positive safe integer; null disables automatic history expiry.",
+        ),
+      ]),
+      examples: [],
+      response: `{task:TaskView}. CLI or UI origin without a session caller required. 409 task_not_final or revision_conflict. ${taskViewResponse}`,
+      agentHidden: true,
+      source: "v2/src/tasks.ts",
+    },
+  ),
+  operation(
+    "cleanup_task_history",
+    "POST",
+    "/tasks/{project}/{taskId}/cleanup",
+    "Preview cleanup of an archived final task's automatic agent history.",
+    {
+      body: body("TaskCleanupRequest", [
+        field(
+          "apply",
+          "string",
+          "Preview token; applying requires CLI or UI origin without a session caller.",
+        ),
+      ]),
+      examples: [{ pathParams: { project: "api", taskId: "12" }, body: {} }],
+      response:
+        "Preview {token,candidates,candidateBytes,skipped,more}; apply {removed,removedBytes,skipped,errors,more}. Files have deskId, artifactId and bytes; issues have deskId, optional artifactId and reason. 409 task_not_archived or cleanup_preview_changed.",
+      source: "v2/src/task-retention.ts",
+    },
+  ),
+  operation(
     "list_task_snapshots",
     "GET",
     "/tasks/{project}/{taskId}/snapshots",
@@ -2130,7 +2178,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "complete_session",
     "POST",
     "/sessions/{sessionId}/complete",
-    "Complete session or desk with explicit PR disposition and owned Telegram topic cleanup.",
+    "Complete session or desk with explicit PR disposition and owned Telegram topic cleanup. An unresolved handoff successor requires confirmed runtime exit.",
     {
       body: requestBodies.complete,
       examples: [
@@ -2143,13 +2191,13 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "self_destruct_session",
     "POST",
     "/sessions/{sessionId}/self-destruct",
-    "Perform session self-destruction.",
+    "Perform session self-destruction. An unresolved handoff successor requires confirmed runtime exit.",
   ),
   operation(
     "kill_session",
     "POST",
     "/sessions/{sessionId}/kill",
-    "Terminate session runtime and attempt owned Telegram topic deletion.",
+    "Terminate session runtime and attempt owned Telegram topic deletion. An unresolved handoff successor requires confirmed runtime exit, including with force.",
     {
       body: requestBodies.kill,
       examples: [{ body: { force: true, prAction: "leave_open" } }],
@@ -2159,18 +2207,21 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "restore_session",
     "POST",
     "/sessions/{sessionId}/restore",
-    "Restore stopped session runtime.",
+    "Restore stopped session runtime. Inspect an interrupted prelaunch successor even on a busy task worktree. An unresolved successor blocks predecessor activation. Recover an abandoned handoff through its predecessor.",
     { body: restore, examples: [{ body: { force: false, overrideTokenBudget: false } }] },
   ),
-  operation("reopen_session", "POST", "/sessions/{sessionId}/reopen", "Reopen completed session.", {
-    body: restore,
-    examples: [{ body: { force: false } }],
-  }),
+  operation(
+    "reopen_session",
+    "POST",
+    "/sessions/{sessionId}/reopen",
+    "Reopen a completed session. Recover an abandoned handoff through its predecessor.",
+    { body: restore, examples: [{ body: { force: false } }] },
+  ),
   operation(
     "handoff_session",
     "POST",
     "/sessions/{sessionId}/handoff",
-    "Hand task to another provider with its own Telegram topic via retained source/default; unresolved predecessor allocation refuses handoff.",
+    "Hand task to another provider with its own Telegram topic via retained source/default. Successful handoff cancels existing predecessor wakes. An unresolved allocation or successor blocks retry. A Codex refusal in a native turn error qualifies as stalled.",
     {
       body: requestBodies.handoff,
       examples: [{ body: { agent: "codex", notes: "Continue task" } }],
@@ -2182,7 +2233,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "respawn_session",
     "POST",
     "/sessions/{sessionId}/respawn",
-    "Create replacement session with provider and attachment options.",
+    "Create replacement session with provider and attachment options. Recover an abandoned handoff through its predecessor.",
     {
       body: requestBodies.respawn,
       examples: [{ body: { prompt: "Continue", agent: "codex", forceKillSource: false } }],

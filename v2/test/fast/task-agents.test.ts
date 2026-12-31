@@ -562,6 +562,24 @@ it("AC7 ON DONE moves the task from the start status and journals the session an
   });
 });
 
+it("clears an archive when ON DONE moves the task to a nonfinal status", async () => {
+  const { agents, tasks, dataDir } = await setup();
+  await agents.put("api", "dev", { ...definition, onDone: [{ from: "done", to: "review" }] });
+  const task = await taskIn(tasks, "done");
+  await tasks.updateRetention("api", task.id, {
+    expectedRevision: 2,
+    archived: true,
+    retentionDays: 7,
+  });
+  await agents.run("api", task.id, { agent: "dev" });
+  expect(complete(dataDir, "api-s1")).toMatchObject({ kind: "moved" });
+  expect((await tasks.get("api", task.id)).task).toMatchObject({
+    status: "review",
+    archivedAt: null,
+    retentionDays: 7,
+  });
+});
+
 it("AC7 skips when the status changed meanwhile, after a handoff, or when the target status is gone", async () => {
   const { agents, tasks, dataDir } = await setup();
   await agents.put("api", "dev", { ...definition, maxCopies: 5 });

@@ -1844,6 +1844,38 @@ describe("durable spawn metadata", () => {
     };
   }
 
+  it.each(["deferred", "applied", "native_default"] as const)(
+    "round-trips the internal Claude effort state %s",
+    async (state) => {
+      const dataDir = await newDataDir();
+      const { spawnIntent, ...record } = acceptedSession();
+      const claudeEffort = { state, effort: "high" } as const;
+      writeSession(dataDir, {
+        ...record,
+        ...(state === "deferred" ? { spawnIntent } : { status: "running" as const }),
+        claudeEffort,
+      });
+      expect(readSession(dataDir, record.id)?.claudeEffort).toEqual(claudeEffort);
+    },
+  );
+
+  it.each([
+    { state: "unknown", effort: "high" },
+    { state: "deferred", effort: "invalid" },
+    { state: "native_default", effort: "high", extra: true },
+  ])("rejects a malformed stored Claude effort %j", async (claudeEffort) => {
+    const dataDir = await newDataDir();
+    const session = acceptedSession();
+    writeSession(dataDir, session);
+    writeFileSync(
+      join(dataDir, "sessions", "api", "api-1.json"),
+      JSON.stringify({ ...session, claudeEffort }),
+    );
+    expect(() => readSession(dataDir, session.id)).toThrow(
+      "Invalid durable spawn metadata: Claude effort",
+    );
+  });
+
   it.each(["queued", "workspace_ready", "launching", "submitted"] as const)(
     "round-trips the %s checkpoint and replay behavior",
     async (phase) => {
@@ -2719,6 +2751,13 @@ describe("handoff source marker", () => {
       writeSession(dataDir, { ...base, handoffSourceId: broken } as unknown as SessionRecord);
       expect(readSession(dataDir, base.id)).not.toHaveProperty("handoffSourceId");
     }
+  });
+  it("persists an unconfirmed launch only with its handoff source", async () => {
+    const dataDir = await newDataDir();
+    writeSession(dataDir, { ...base, handoffSourceId: "api-1", handoffLaunchUnconfirmed: true });
+    expect(readSession(dataDir, base.id)?.handoffLaunchUnconfirmed).toBe(true);
+    writeSession(dataDir, { ...base, handoffLaunchUnconfirmed: true });
+    expect(readSession(dataDir, base.id)).not.toHaveProperty("handoffLaunchUnconfirmed");
   });
 });
 

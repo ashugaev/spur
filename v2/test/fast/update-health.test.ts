@@ -10,6 +10,7 @@ import {
 import {
   makeTargets,
   parseWebUnitOptions,
+  probe,
   probeInfoWith,
   probeDaemonIdentity,
   probeWith,
@@ -17,6 +18,8 @@ import {
   resolveDaemonPortReadOnly,
   resolveWebPort,
   resolveMcpPort,
+  unitMainPidWith,
+  unitStateWith,
   type FetchLike,
   type JsonFetchLike,
 } from "../../src/update-health.js";
@@ -204,6 +207,55 @@ describe("makeTargets", () => {
     const targets = makeTargets({ daemon: 5310, web: 4311 });
     expect(targets.daemon.url).toBe("http://127.0.0.1:5310/info");
   });
+});
+
+describe("installer web readiness", () => {
+  it.each([204, 302])(
+    "rejects HTTP %s from the configured root without retrying",
+    async (status) => {
+      const fetch = vi.fn().mockResolvedValue(new Response(null, { status }));
+      vi.stubGlobal("fetch", fetch);
+      const target = makeTargets({ daemon: 4310, web: 6200 }).web;
+      expect(await probe(target, true)).toEqual({ ok: false, reason: "http-error" });
+      expect(fetch).toHaveBeenCalledExactlyOnceWith(
+        "http://127.0.0.1:6200/",
+        expect.objectContaining({ redirect: "manual" }),
+      );
+    },
+  );
+
+  it("accepts direct HTTP 200 and leaves routine probes on the default HTTP policy", async () => {
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(null, { status: 200 }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", fetch);
+    const target = makeTargets({ daemon: 4310, web: 6200 }).web;
+    expect(await probe(target, true)).toEqual({ ok: true });
+    expect(await probe(target)).toEqual({ ok: true });
+    expect(fetch).toHaveBeenLastCalledWith(target.url, { signal: expect.any(AbortSignal) });
+  });
+});
+
+it("bounds stalled systemctl state and PID queries", async () => {
+  const bin = await createTempDir("spur-update-systemctl-");
+  tempDirs.push(bin);
+  writeFileSync(join(bin, "systemctl"), "#!/bin/sh\nexec /bin/sleep 20\n", { mode: 0o755 });
+  vi.stubEnv("PATH", bin);
+  const scope = {
+    kind: "user" as const,
+    unitDir: bin,
+    ctl: ["systemctl", "--user"],
+    restartCmd: "systemctl --user restart",
+  };
+  const started = performance.now();
+  await expect(
+    Promise.all([
+      unitStateWith(scope, "spur-daemon.service"),
+      unitMainPidWith(scope, "spur-daemon.service"),
+    ]),
+  ).resolves.toEqual(["unknown", undefined]);
+  expect(performance.now() - started).toBeLessThan(5_000);
 });
 
 describe("probeWith", () => {
