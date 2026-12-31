@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { copyFileSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { expect, it, onTestFinished } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import {
   appendSessionJournalEdge,
   migrateTaskDb,
@@ -452,6 +452,9 @@ const DROP_V5 = `DROP INDEX task_retention_due; DROP INDEX task_bindings_root;
 
 it("adds the private publication outbox without changing existing v6 worktree homes", async () => {
   const directory = await createTempDir("spur-task-store-");
+  const selectPublications = vi.fn().mockReturnValue([]);
+  expect(TaskStore.readDispatchPublications(directory, selectPublications)).toEqual([]);
+  expect(readdirSync(directory)).toEqual([]);
   seedAndClose(directory);
   const raw = new DatabaseSync(join(directory, dbFile));
   onTestFinished(() => raw.close());
@@ -461,6 +464,8 @@ it("adds the private publication outbox without changing existing v6 worktree ho
   expect(original).toHaveLength(1);
   expect(original[0]).toMatchObject({ projectId: "A", taskId: "1", homeId: "home" });
   expect(original[0]).not.toHaveProperty("pendingPublication");
+  expect(TaskStore.readDispatchPublications(directory, selectPublications)).toEqual([]);
+  expect(selectPublications).not.toHaveBeenCalled();
   expect(userVersion(raw)).toBe(6);
 
   openStore(directory).transaction((tx) => {

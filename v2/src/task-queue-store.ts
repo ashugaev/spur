@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import type { StoredAgentDefinition, Task, TaskAssignee, TaskTransaction } from "./task-store.js";
 
@@ -152,11 +153,15 @@ export function taskDispatchPublication(
   return row ? publicationRowSchema.parse(row) : null;
 }
 
-export function taskDispatchPublications(tx: TaskTransaction): TaskDispatchPublication[] {
-  return tx.db
+export function readTaskDispatchPublicationRows(db: DatabaseSync): TaskDispatchPublication[] {
+  return db
     .prepare(`SELECT ${publicationColumns} FROM task_dispatch_publications ORDER BY rowid`)
     .all()
     .map((row) => publicationRowSchema.parse(row));
+}
+
+export function taskDispatchPublications(tx: TaskTransaction): TaskDispatchPublication[] {
+  return readTaskDispatchPublicationRows(tx.db);
 }
 
 export function ackTaskDispatchPublication(

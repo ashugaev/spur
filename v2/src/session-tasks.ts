@@ -13,6 +13,10 @@ import {
 } from "./session-journal-edges.js";
 import { SessionRecordBusyError, type SessionRecordKey } from "./session-record-lock.js";
 import { applyRunCompletion, describeRunCompletion, logRunCompletion } from "./task-agents.js";
+import {
+  readTaskDispatchPublicationRows,
+  type TaskDispatchPublication,
+} from "./task-queue-store.js";
 import type * as TaskStoreModule from "./task-store.js";
 import type {
   Task,
@@ -514,6 +518,13 @@ export class SessionTaskBinder {
 
   dispatchTransaction<T>(fn: (tx: TaskTransaction) => T): T {
     return runTaskTransaction(this.store(), this.getDataDir(), fn);
+  }
+
+  readDispatchPublications(): TaskDispatchPublication[] {
+    return this.store().TaskStore.readDispatchPublications(
+      this.getDataDir(),
+      readTaskDispatchPublicationRows,
+    );
   }
 
   /**

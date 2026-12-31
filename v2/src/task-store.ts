@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { MAX_TASK_ID, TASK_ID_PATTERN } from "./task-id.js";
+import type { TaskDispatchPublication } from "./task-queue-store.js";
 import { AGENT_NAMES, type AgentName } from "./types.js";
 
 export type TaskPriority = "low" | "normal" | "high" | "urgent";
@@ -1240,6 +1241,24 @@ export class TaskStore {
 
   static exists(dataDir: string): boolean {
     return existsSync(join(dataDir, "tasks.sqlite"));
+  }
+
+  /** Read committed outbox rows without initializing the store or taking its writer lock. */
+  static readDispatchPublications(
+    dataDir: string,
+    select: (db: DatabaseSync) => TaskDispatchPublication[],
+  ): TaskDispatchPublication[] {
+    if (!TaskStore.exists(dataDir)) return [];
+    return withBusyError(() => {
+      const db = new DatabaseSync(join(dataDir, "tasks.sqlite"), { readOnly: true });
+      try {
+        const version = userVersion(db);
+        assertSchemaKnown(version);
+        return version < TASK_DISPATCH_PUBLICATIONS_VERSION ? [] : select(db);
+      } finally {
+        db.close();
+      }
+    });
   }
 
   /**

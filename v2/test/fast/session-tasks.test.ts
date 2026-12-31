@@ -752,10 +752,12 @@ it("commits a private home reservation with the exact accepted run and protects 
   write({ ...worker, worktreePath: path, status: "completed" });
   binder.dispatchTransaction((tx) => {
     expect(ackTaskDispatchPublication(tx, publication)).toBe(true);
+    expect(restarted.readDispatchPublications()).toEqual([publication]);
     expect(ackTaskDispatchPublication(tx, publication)).toBe(false);
     expect(taskDispatchPublication(tx, publication.runId)).toBeNull();
     expect(tx.getRun(worker.project, publication.runId)?.sessionId).toBe(worker.id);
   });
+  expect(restarted.readDispatchPublications()).toEqual([]);
   restartedIndex.finishPublication(worker.id);
   expect(restartedIndex.hasPendingPublication(worker.id)).toBe(false);
   expect(restartedIndex.pathOf(worker.id)).toBe(path);
