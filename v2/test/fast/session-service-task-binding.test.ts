@@ -191,8 +191,9 @@ async function dispatchProducerFixture(
   state: "prepared" | "owned",
   sessionId: string | null,
   visibility: "private" | "public" = "public",
+  projects?: string[],
 ) {
-  const f = fixture();
+  const f = fixture(projects);
   const service = f.fresh();
   const internal = service as unknown as RecoveryInternals;
   f.seedTasks(1);
@@ -806,8 +807,8 @@ it.each(["terminal", "archived"] as const)(
   },
 );
 
-it("restarts an acknowledged join only on its original checkout", async () => {
-  const f = await dispatchProducerFixture("owned", "dispatch-stage", "private");
+async function joinedDispatchFixture(projects?: string[]) {
+  const f = await dispatchProducerFixture("owned", "dispatch-stage", "private", projects);
   const git = (...args: string[]) => execFileSync("git", args, { cwd: f.dir, stdio: "ignore" });
   git("init", "-b", "main");
   git(
@@ -859,6 +860,127 @@ it("restarts an acknowledged join only on its original checkout", async () => {
       .run(`worktree:${homeId}`);
     insertTaskDispatchPublication(tx, publication);
   });
+  return { ...f, homeId, worktreePath, candidate, publication };
+}
+
+it("holds a missing unpublished join and retires it once when the checkout is replaced", async () => {
+  const f = await joinedDispatchFixture();
+  const start = vi.spyOn(f.internal, "startBackgroundSpawn").mockResolvedValue(undefined);
+  renameSync(f.worktreePath, join(f.dir, "moved-checkout"));
+  await expect(f.internal.publishTaskDispatch(f.publication)).rejects.toThrow("ENOENT");
+  expect(f.outbox()).toEqual(f.publication);
+  expect(f.attempt()?.state).toBe("owned");
+  expect(readSession(f.dataDir, f.candidate.id)).toBeNull();
+
+  mkdirSync(f.worktreePath);
+  runTaskTransaction(taskStore, f.dataDir, (tx) => {
+    tx.db.prepare("UPDATE task_bindings SET binding_key = 'worktree:replacement-home'").run();
+  });
+  await f.internal.publishTaskDispatch(f.publication);
+  await f.internal.publishTaskDispatch(f.publication);
+  expect(f.outbox()).toBeNull();
+  expect(f.attempt()).toMatchObject({ state: "finished", sessionId: f.candidate.id });
+  expect(readSession(f.dataDir, f.candidate.id)).toBeNull();
+  expect(readArchivedSession(f.dataDir, f.candidate.id)).toBeNull();
+  expect(start).not.toHaveBeenCalled();
+  expect(taskStore.TaskStore.readWorktreeHomeRows(f.dataDir)).toMatchObject([
+    { homeId: "replacement-home" },
+  ]);
+  runTaskTransaction(taskStore, f.dataDir, (tx) => {
+    expect(tx.db.prepare("SELECT state FROM task_queue_occurrences WHERE id = 1").get()).toEqual({
+      state: "retired",
+    });
+    expect(tx.getRun("test", f.runId)?.sessionId).toBe(f.candidate.id);
+    expect(tx.listJournal("test", "1", { after: 0, limit: 10 })).toMatchObject([
+      { kind: "session_left", sessionId: f.candidate.id },
+    ]);
+  });
+});
+
+it("holds a detached unpublished join on its original checkout", async () => {
+  const f = await joinedDispatchFixture();
+  execFileSync("git", ["switch", "--detach"], { cwd: f.worktreePath, stdio: "ignore" });
+  await expect(f.internal.publishTaskDispatch(f.publication)).rejects.toThrow(
+    "Cannot verify the accepted task dispatch branch and repository",
+  );
+  expect(f.outbox()).toEqual(f.publication);
+  expect(f.attempt()?.state).toBe("owned");
+  expect(readSession(f.dataDir, f.candidate.id)).toBeNull();
+});
+
+it("acknowledges an exact published join receipt after checkout replacement", async () => {
+  const f = await joinedDispatchFixture();
+  const start = vi.spyOn(f.internal, "startBackgroundSpawn").mockResolvedValue(undefined);
+  publishTaskDispatchSession(f.dataDir, f.candidate, () => undefined);
+  renameSync(f.worktreePath, join(f.dir, "moved-checkout"));
+  mkdirSync(f.worktreePath);
+  await expect(f.internal.publishTaskDispatch(f.publication)).rejects.toThrow(
+    "Task dispatch joined checkout was replaced",
+  );
+  expect(f.outbox()).toBeNull();
+  expect(f.attempt()?.state).toBe("owned");
+  expect(readSession(f.dataDir, f.candidate.id)?.taskDispatchReceipt).toEqual(
+    f.candidate.taskDispatchReceipt,
+  );
+  expect(start).not.toHaveBeenCalled();
+});
+
+it("reserves a joined checkout against branch rename while allowing same-name repair", async () => {
+  const f = await joinedDispatchFixture();
+  const request = { project: "test", cwdRoot: f.worktreePath };
+  const release = f.holdLock();
+  try {
+    await expect(
+      f.service.renameBranch(f.homeId, { ...request, name: "renamed" }),
+    ).rejects.toMatchObject({
+      statusCode: 409,
+      message: "Workspace lifecycle operation is in progress",
+    });
+    const home = readSession(f.dataDir, f.homeId);
+    if (!home) throw new Error("Missing test home");
+    writeSession(f.dataDir, { ...home, branch: "stale" });
+    await expect(
+      f.service.renameBranch(f.homeId, { ...request, name: "joined" }),
+    ).resolves.toMatchObject({ branch: "joined" });
+  } finally {
+    release();
+  }
+  expect(readSession(f.dataDir, f.candidate.id)).toBeNull();
+  expect(readSession(f.dataDir, f.homeId)?.branch).toBe("joined");
+  expect(f.outbox()).toEqual(f.publication);
+});
+
+it("reserves an archived home checkout against branch rename from another project", async () => {
+  const f = await joinedDispatchFixture(["test", "other"]);
+  const home = readSession(f.dataDir, f.homeId);
+  if (!home) throw new Error("Missing test home");
+  expect(archiveSessions(f.dataDir, [home]).archivedIds).toEqual([f.homeId]);
+  const other = f.legacy(
+    "other-checkout-holder",
+    { worktree: true, worktreePath: f.worktreePath, branch: "joined" },
+    "other",
+  );
+  writeSession(f.dataDir, other);
+  const request = { project: "other", cwdRoot: f.worktreePath, name: "renamed" };
+  await expect(f.service.renameBranch(other.id, request)).rejects.toMatchObject({
+    statusCode: 409,
+    message: "Workspace lifecycle operation is in progress",
+  });
+  publishTaskDispatchSession(f.dataDir, f.candidate, () => undefined);
+  const { spawnIntent: _intent, ...record } = f.candidate;
+  const completed = { ...record, status: "completed" as const };
+  writeSession(f.dataDir, completed);
+  expect(archiveSessions(f.dataDir, [completed]).archivedIds).toEqual([completed.id]);
+
+  await expect(f.service.renameBranch(other.id, request)).resolves.toMatchObject({
+    branch: "renamed",
+  });
+  expect(f.outbox()).toEqual(f.publication);
+});
+
+it("restarts an acknowledged join only on its original checkout", async () => {
+  const f = await joinedDispatchFixture();
+  const { candidate, homeId, publication, worktreePath } = f;
   publishTaskDispatchSession(f.dataDir, candidate, () => undefined);
   await withWorkspaceGitLock(f.dir, async () => {
     await expect(f.internal.publishTaskDispatch(publication)).rejects.toThrow(

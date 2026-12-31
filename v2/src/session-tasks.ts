@@ -520,10 +520,12 @@ export class SessionTaskBinder {
     return runTaskTransaction(this.store(), this.getDataDir(), fn);
   }
 
-  readDispatchPublications(): TaskDispatchPublication[] {
-    return this.store().TaskStore.readDispatchPublications(
-      this.getDataDir(),
-      readTaskDispatchPublicationRows,
+  readDispatchPublications(join?: {
+    project: string;
+    checkout: string;
+  }): TaskDispatchPublication[] {
+    return this.store().TaskStore.readDispatchPublications(this.getDataDir(), (db) =>
+      readTaskDispatchPublicationRows(db, join),
     );
   }
 

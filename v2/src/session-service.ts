@@ -433,6 +433,7 @@ import {
   readServiceInstance,
   readSession,
   decodeTaskDispatchEnvelope,
+  inspectTaskDispatchSession,
   publishTaskDispatchSession,
   sessionRecordExists,
   readInterfaceConsent,
@@ -4722,6 +4723,7 @@ interface TaskWorktreePlan {
 }
 
 class TaskDispatchCheckoutChangedError extends Error {}
+class TaskDispatchCheckoutReplacedError extends TaskDispatchCheckoutChangedError {}
 
 interface PreparedSpawn {
   launchSelection: AgentLaunchSelection;
@@ -24232,19 +24234,28 @@ export class SessionService {
     if (
       home?.project !== record.project ||
       !home.worktree ||
-      tryRealpath(home.worktreePath) !== plan.workspacePath ||
-      record.worktreePath !== plan.workspacePath ||
-      this.taskCheckoutIdentity(plan.workspacePath) !== plan.checkoutIdentity
+      record.worktreePath !== plan.workspacePath
     )
       throw new Error("Task dispatch joined checkout changed or is missing");
+    const homePath = realpathSync(home.worktreePath);
+    if (homePath !== plan.workspacePath) {
+      // A failed probe is uncertainty; a readable competing checkout is positive replacement.
+      await readGitWorkspaceIdentity(homePath);
+      throw new TaskDispatchCheckoutReplacedError("Task dispatch home points to another checkout");
+    }
+    if (this.taskCheckoutIdentity(plan.workspacePath) !== plan.checkoutIdentity)
+      throw new TaskDispatchCheckoutReplacedError("Task dispatch joined checkout was replaced");
     const checkout = await readGitWorkspaceIdentity(plan.workspacePath);
-    const repo = await readGitWorkspaceIdentity(project.path);
     if (
       checkout.root !== plan.workspacePath ||
-      checkout.branch !== plan.branch ||
-      checkout.commonDir !== repo.commonDir
+      (checkout.branch !== "HEAD" && checkout.branch !== plan.branch)
     )
-      throw new Error("Task dispatch joined checkout no longer has its accepted branch");
+      throw new TaskDispatchCheckoutReplacedError(
+        "Task dispatch joined checkout no longer has its accepted root and branch",
+      );
+    const repo = await readGitWorkspaceIdentity(project.path);
+    if (checkout.branch === "HEAD" || checkout.commonDir !== repo.commonDir)
+      throw new Error("Cannot verify the accepted task dispatch branch and repository");
     const homes = await this.taskBinder.homeIndex();
     this.assertTaskWriterFree(homes, record, undefined, {
       taskId: receipt.taskId,
@@ -24280,8 +24291,7 @@ export class SessionService {
     return !this.admissionStopped && this.config.dataDir === dataDir;
   }
 
-  private async publishTaskDispatch(publication: TaskDispatchPublication): Promise<void> {
-    const dataDir = this.config.dataDir;
+  private decodeTaskDispatchPublication(publication: TaskDispatchPublication) {
     const candidate = decodeTaskDispatchEnvelope(publication.envelope);
     const receipt = candidate.taskDispatchReceipt;
     if (
@@ -24292,6 +24302,64 @@ export class SessionService {
       (receipt.plan.kind === "fresh") !== publication.fresh
     )
       throw new Error("Task dispatch outbox identity mismatch");
+    return { candidate, receipt };
+  }
+
+  private retireReplacedTaskDispatch(
+    publication: TaskDispatchPublication,
+    candidate: SessionRecord,
+  ): void {
+    this.taskBinder.dispatchTransaction((tx) => {
+      const receipt = this.requireTaskDispatchOwner(tx, candidate);
+      if (!ackTaskDispatchPublication(tx, publication))
+        throw new Error("Task dispatch outbox entry changed before retirement");
+      const ended = tx.db
+        .prepare(
+          `UPDATE task_queue_attempts SET state = 'finished'
+           WHERE run_id = ? AND session_id = ? AND project_id = ? AND task_id = ?
+             AND state = 'owned' AND original_launch IS NULL AND grant_launch IS NULL
+             AND grant_verifier IS NULL
+           RETURNING occurrence_id`,
+        )
+        .get(receipt.runId, receipt.sessionId, receipt.project, receipt.taskId);
+      if (typeof ended?.occurrence_id !== "number")
+        throw new Error("Unpublished task dispatch retirement ownership changed");
+      const retired = tx.db
+        .prepare(
+          `UPDATE task_queue_occurrences SET state = 'retired', retry_after = NULL, blocker = NULL
+           WHERE id = ? AND project_id = ? AND task_id = ? AND state = 'taken'`,
+        )
+        .run(ended.occurrence_id, receipt.project, receipt.taskId);
+      if (retired.changes !== 1)
+        throw new Error("Unpublished task dispatch retirement occurrence changed");
+      tx.appendJournal(
+        receipt.project,
+        receipt.taskId,
+        {
+          kind: "session_left",
+          sessionId: receipt.sessionId,
+          details: { status: "spawn_failed" },
+        },
+        nowIso(),
+      );
+    });
+  }
+
+  private blocksTaskDispatchJoinRename(project: string, checkout: string): boolean {
+    if (!this.taskAuthority) return false;
+    return this.taskBinder.readDispatchPublications({ project, checkout }).some((publication) => {
+      const { candidate, receipt } = this.decodeTaskDispatchPublication(publication);
+      return (
+        receipt.plan.kind === "join" &&
+        receipt.plan.workspacePath === checkout &&
+        inspectTaskDispatchSession(this.config.dataDir, candidate) === null
+      );
+    });
+  }
+
+  private async publishTaskDispatch(publication: TaskDispatchPublication): Promise<void> {
+    const dataDir = this.config.dataDir;
+    const { candidate, receipt } = this.decodeTaskDispatchPublication(publication);
     await this.withSessionLifecycleLocks(this.dispatchLifecycleIds(candidate), async () => {
       if (this.admissionStopped || this.config.dataDir !== dataDir) return;
       const current = this.taskBinder.dispatchTransaction((tx) =>
@@ -24301,10 +24369,14 @@ export class SessionService {
       if (!isDeepStrictEqual(current, publication))
         throw new Error("Task dispatch outbox entry changed");
       const publish = (invalid?: Error) =>
-        publishTaskDispatchSession(dataDir, candidate, () => {
-          if (invalid) throw invalid;
-          if (this.admissionStopped || this.config.dataDir !== dataDir)
+        publishTaskDispatchSession(dataDir, candidate, (): false | undefined => {
+          if (!this.isTaskDispatchCurrent(dataDir))
             throw new SpawnAdmissionCancelledError("disposed");
+          if (invalid instanceof TaskDispatchCheckoutReplacedError) {
+            this.retireReplacedTaskDispatch(publication, candidate);
+            return false;
+          }
+          if (invalid) throw invalid;
           this.taskBinder.dispatchTransaction((tx) => {
             this.requireTaskDispatchOwner(tx, candidate);
             if (!isDeepStrictEqual(taskDispatchPublication(tx, receipt.runId), publication))
@@ -24319,11 +24391,12 @@ export class SessionService {
             )
               throw new Error("Task dispatch accepted home changed before publication");
           });
+          return undefined;
         });
       const outcome =
         publishTaskDispatchSession(dataDir, candidate) ??
         (await this.withVerifiedDispatchCheckout(candidate, publish));
-      if (!this.isTaskDispatchCurrent(dataDir)) return;
+      if (!outcome || !this.isTaskDispatchCurrent(dataDir)) return;
       const record = outcome.record;
       if (outcome.kind === "created") this.logTaskDispatchPublication(record);
       if (this.config.dataDir !== dataDir) return;
@@ -24360,14 +24433,15 @@ export class SessionService {
     try {
       return await this.withDispatchGitLock(candidate, async () => {
         state.entered = true;
+        let invalid: Error | undefined;
         try {
           await this.validateTaskDispatchCheckout(candidate);
-          if (this.configGeneration !== configGeneration)
-            throw new Error("Task dispatch project configuration changed");
         } catch (error) {
-          return perform(error instanceof Error ? error : new Error(String(error)));
+          invalid = error instanceof Error ? error : new Error(String(error));
         }
-        return perform();
+        if (this.configGeneration !== configGeneration)
+          invalid = new Error("Task dispatch project configuration changed");
+        return perform(invalid);
       });
     } catch (error) {
       if (state.entered) throw error;
@@ -31773,6 +31847,13 @@ export class SessionService {
         )
           return conflict("Git checkout changed before branch rename");
         assertBindings(readMembers());
+        let dispatchJoin: boolean;
+        try {
+          dispatchJoin = this.blocksTaskDispatchJoinRename(initial.project, identity.root);
+        } catch {
+          return conflict("Cannot verify pending task worktree ownership");
+        }
+        if (dispatchJoin) return conflict("Workspace lifecycle operation is in progress");
         try {
           await renameWorkspaceBranch(identity.root, identity.branch, request.name);
         } catch (error) {

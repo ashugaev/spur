@@ -19,6 +19,15 @@ const project = "api";
 const SQLITE_BUSY = 5;
 const SQLITE_LOCKED = 6;
 
+class FixtureHttpError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
 async function retryContention<T>(
   operation: () => T,
   isBusy: (error: unknown) => boolean,
@@ -139,9 +148,29 @@ projects:
           /^[a-z0-9_]{1,64}$/.test(details.code)
             ? ` (${details.code})`
             : "";
-        throw new Error(`${method} ${path} returned ${response.status}${code}`);
+        throw new FixtureHttpError(
+          response.status,
+          `${method} ${path} returned ${response.status}${code}`,
+        );
       }
       return (await response.json()) as T;
+    };
+    const waitForRunningWorker = (id: string, label: string) => {
+      let published = false;
+      return pollUntil(
+        async () => {
+          try {
+            const view = await api<SessionView>("GET", `/sessions/${id}`);
+            published = true;
+            return view;
+          } catch (error) {
+            if (!published && error instanceof FixtureHttpError && error.status === 404)
+              return null;
+            throw error;
+          }
+        },
+        { label, timeoutMs: 30_000, accept: (view) => view?.status === "running" },
+      );
     };
     const queue = () => api<TaskQueueView>("GET", "/tasks/api/queue");
     const observe = async (
@@ -250,11 +279,8 @@ projects:
         accept: Boolean,
       });
       if (!a) throw new Error("Missing dispatcher session");
-      const firstView = await pollUntil(() => api<SessionView>("GET", `/sessions/${a}`), {
-        label: "worker A running",
-        timeoutMs: 30_000,
-        accept: ({ status }) => status === "running",
-      });
+      const firstView = await waitForRunningWorker(a, "worker A running");
+      if (!firstView) throw new Error("Missing published worker A");
       const first = await pollUntil(() => observe(a), {
         label: "worker A grant",
         timeoutMs: 15_000,
@@ -287,11 +313,8 @@ projects:
         accept: Boolean,
       });
       if (!b) throw new Error("Missing second dispatcher session");
-      const secondView = await pollUntil(() => api<SessionView>("GET", `/sessions/${b}`), {
-        label: "worker B running",
-        timeoutMs: 30_000,
-        accept: ({ status }) => status === "running",
-      });
+      const secondView = await waitForRunningWorker(b, "worker B running");
+      if (!secondView) throw new Error("Missing published worker B");
       expect(secondView.taskId).toBe(task.id);
       expect(secondView.worktreePath).toBe(firstView.worktreePath);
       expect(
