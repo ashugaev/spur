@@ -746,6 +746,7 @@ import {
   type SharedMemoryRemoveResponse,
   type SubmitAckBaseline,
   type ColdPromptReceipt,
+  type HeldSendReceipt,
   type ColdQueuedInput,
   type SharedMemoryScope,
   type StartSidecarRequest,
@@ -3752,6 +3753,7 @@ function withQueuedMessages(
   messages: string[],
   awaitingPrompt = session.queuedMessages?.awaitingPrompt ?? false,
   wakeBindings = session.queuedMessages?.todoResumeWakes,
+  heldBindings = session.queuedMessages?.consentHeld,
 ): SessionRecord {
   if (messages.length === 0 && !awaitingPrompt) {
     const next = { ...session };
@@ -3761,12 +3763,14 @@ function withQueuedMessages(
   const cold = session.queuedMessages?.coldInput;
   const coldMessages = cold?.messages.filter((message) => messages.includes(message));
   const todoResumeWakes = wakeBindings?.filter((binding) => messages.includes(binding.message));
+  const consentHeld = messages.filter((message) => heldBindings?.includes(message));
   return {
     ...session,
     queuedMessages: {
       messages,
       awaitingPrompt,
       ...(todoResumeWakes?.length ? { todoResumeWakes } : {}),
+      ...(consentHeld.length ? { consentHeld } : {}),
       ...(cold && coldMessages?.length
         ? {
             coldInput: {
@@ -3782,6 +3786,15 @@ function withQueuedMessages(
         : {}),
     },
   };
+}
+
+function withConsentHeldBinding(
+  session: SessionRecord,
+  message: string,
+  holdForConsent: boolean,
+): string[] | undefined {
+  const held = session.queuedMessages?.consentHeld;
+  return holdForConsent && !held?.includes(message) ? [...(held ?? []), message] : held;
 }
 
 function queuedTodoResumeWake(
@@ -5051,11 +5064,11 @@ function publicSubmitState(
 ): Pick<SessionView, "queuedMessageTyped" | "submitFailedMessage"> {
   const view: Pick<SessionView, "queuedMessageTyped" | "submitFailedMessage"> = {};
   if (typed) {
-    const { todoResumeWake: _origin, ...queuedMessageTyped } = typed;
+    const { todoResumeWake: _origin, consentHeld: _held, ...queuedMessageTyped } = typed;
     view.queuedMessageTyped = queuedMessageTyped;
   }
   if (failed) {
-    const { todoResumeWake: _origin, ...submitFailedMessage } = failed;
+    const { todoResumeWake: _origin, consentHeld: _held, ...submitFailedMessage } = failed;
     view.submitFailedMessage = submitFailedMessage;
   }
   return view;
@@ -19106,12 +19119,14 @@ export class SessionService {
     const persisted = readSession(this.config.dataDir, record.id);
     if (!persisted) return record;
     const retained = retainFinalQuestionSubmit(record, persisted);
+    if (persisted.heldSendStamps !== undefined) retained.heldSendStamps = persisted.heldSendStamps;
     return hasQueuedMessages(persisted)
       ? withQueuedMessages(
           retained,
           queuedMessages(persisted),
           true,
           persisted.queuedMessages?.todoResumeWakes ?? [],
+          persisted.queuedMessages?.consentHeld ?? [],
         )
       : retained;
   }
@@ -19445,6 +19460,7 @@ export class SessionService {
               message,
               at: nowIso(),
               ...(typed?.todoResumeWake ? { todoResumeWake: typed.todoResumeWake } : {}),
+              ...(typed?.consentHeld ? { consentHeld: true as const } : {}),
             },
     };
     writeSession(this.config.dataDir, failed);
@@ -19469,7 +19485,7 @@ export class SessionService {
       return latest;
     const {
       submitUnconfirmedAt: _held,
-      queuedMessageTyped: _typed,
+      queuedMessageTyped: typed,
       submitRequeuedMessage: requeued,
       ...base
     } = latest;
@@ -19481,6 +19497,8 @@ export class SessionService {
       { ...ordinary, submitRequeuedMessage: message, updatedAt: nowIso() },
       [message, ...removeFirstOccurrence(queuedMessages(ordinary), message)],
       false,
+      undefined,
+      withConsentHeldBinding(ordinary, message, typed?.consentHeld === true),
     );
     writeSession(this.config.dataDir, record);
     this.logEvent("session.message.requeued", {
@@ -24900,6 +24918,39 @@ export class SessionService {
     return this.send(sessionId, request, options);
   }
 
+  async sendHeldFromRequest(
+    sessionId: string,
+    request: { message: unknown; holdForConsent: unknown },
+  ): Promise<HeldSendReceipt> {
+    const holdForConsent = parseIdempotencyKey(request.holdForConsent);
+    const message = typeof request.message === "string" ? request.message.trim() : "";
+    if (!message || message.startsWith("/"))
+      throw new InvalidIdempotencyKeyError("Held send requires plain text");
+    await this.enqueueConsentHeld(sessionId, message, {
+      keyDigest: createHash("sha256").update(holdForConsent).digest("hex"),
+      messageDigest: createHash("sha256").update(message).digest("hex"),
+    });
+    return { sessionId, queued: true, holdForConsent };
+  }
+
+  private async enqueueConsentHeld(
+    sessionId: string,
+    message: string,
+    holdForConsent: true | NonNullable<SessionRecord["heldSendStamps"]>[number],
+  ): Promise<void> {
+    const queued = await this.withWorkspaceLifecycleLocks(sessionId, async () => {
+      const session = readSession(this.config.dataDir, sessionId);
+      if (!session) throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
+      return this.appendQueuedMessage(
+        session,
+        { message, holdForConsent },
+        session.status === "spawning" || session.queuedMessages?.awaitingPrompt === true,
+      );
+    });
+    if (queued.status === "running" && hasQueuedMessages(queued))
+      this.scheduleDeliveryRunner(sessionId);
+  }
+
   private async queueColdPrompt(
     sessionId: string,
     request: SendMessageRequest,
@@ -25412,6 +25463,7 @@ export class SessionService {
           message: string;
           persistAttachments?: PersistStagedAttachments;
           todoResumeWake?: TodoResumeWakeOrigin;
+          holdForConsent?: true | NonNullable<SessionRecord["heldSendStamps"]>[number];
         },
     awaitingPrompt: boolean,
     wakeClaim?: ScheduledWakeClaim,
@@ -25420,7 +25472,30 @@ export class SessionService {
     human?: true,
   ): SessionRecord {
     const latest = readSession(this.config.dataDir, base.id) ?? base;
-    this.assertQueueConsent(latest);
+    const holdForConsent = typeof input === "string" ? undefined : input.holdForConsent;
+    const stamp = typeof holdForConsent === "object" ? holdForConsent : undefined;
+    if (holdForConsent) {
+      if (stamp) {
+        if (latest.heldSendStamps === null)
+          throw new QueueDeliveryInFlightError("Held send receipt history is unreadable");
+        const prior = latest.heldSendStamps?.find((entry) => entry.keyDigest === stamp.keyDigest);
+        if (prior) {
+          if (prior.messageDigest !== stamp.messageDigest)
+            throw new IdempotencyKeyConflictError(
+              "Held send key was used for another message",
+              latest.id,
+            );
+          return latest;
+        }
+      }
+      if (latest.status !== "running" && latest.status !== "spawning")
+        throw new SessionEndedError(
+          `Held send requires a running or spawning session: ${latest.id}`,
+        );
+      this.assertTokenBudgetAllowsActivation(latest);
+    } else {
+      this.assertQueueConsent(latest);
+    }
     if (wakeClaim && !this.scheduledWakeClaimCurrent(wakeClaim, latest)) {
       throw new WakeDispatchConflictError(`Wake target "scheduled" changed for ${base.id}`);
     }
@@ -25480,7 +25555,8 @@ export class SessionService {
       throw new LaunchPromptPendingError(
         "Final question answer awaits acknowledgement or dismissal",
       );
-    if (latestQueued.some((entry) => queuedEntryCarries(entry, message))) {
+    const sameHeldMessage = holdForConsent && latestQueued.includes(message);
+    if (!holdForConsent && latestQueued.some((entry) => queuedEntryCarries(entry, message))) {
       this.logEvent("session.message.duplicate_ignored", {
         level: "info",
         sessionId: base.id,
@@ -25502,11 +25578,14 @@ export class SessionService {
       return record;
     }
     const retires =
-      completedBinding !== undefined || inputRetiresTaskStatus(latest, human === true);
-    const retained = {
-      ...retainFinalQuestionSubmit(completedBinding ? latest : acceptedBase, latest),
-      taskStatusRevision: latest.taskStatusRevision ?? 0,
-    };
+      !holdForConsent &&
+      (completedBinding !== undefined || inputRetiresTaskStatus(latest, human === true));
+    const retained = holdForConsent
+      ? latest
+      : {
+          ...retainFinalQuestionSubmit(completedBinding ? latest : acceptedBase, latest),
+          taskStatusRevision: latest.taskStatusRevision ?? 0,
+        };
     const queuedMessage =
       completedBinding || todoResumeWake || !retires
         ? message
@@ -25520,16 +25599,18 @@ export class SessionService {
         ...(completedBinding
           ? { finalQuestionAnswers: [...(latest.finalQuestionAnswers ?? []), completedBinding] }
           : {}),
+        ...(stamp ? { heldSendStamps: [...(latest.heldSendStamps ?? []), stamp] } : {}),
         updatedAt: nowIso(),
       },
-      [...latestQueued, queuedMessage],
+      sameHeldMessage ? latestQueued : [...latestQueued, queuedMessage],
       awaitingPrompt,
       todoResumeWake
         ? [...(wakeBindings ?? []), { message, origin: todoResumeWake }]
         : (wakeBindings ?? []),
+      withConsentHeldBinding(nextQueue, message, holdForConsent !== undefined),
     );
     const rollback = typeof input === "string" ? undefined : input.persistAttachments?.();
-    if (rollback || coldInput) {
+    if (rollback || coldInput || holdForConsent) {
       record = this.writeQueueWithReadback(record, (persisted) => {
         if (isDeepStrictEqual(persisted, latest)) rollback?.();
       });
@@ -25575,6 +25656,7 @@ export class SessionService {
         isDeepStrictEqual(persisted.taskStatus, record.taskStatus) &&
         isDeepStrictEqual(persisted.scheduledWake, record.scheduledWake) &&
         isDeepStrictEqual(persisted.queuedMessages, record.queuedMessages) &&
+        isDeepStrictEqual(persisted.heldSendStamps, record.heldSendStamps) &&
         isDeepStrictEqual(persisted.queuedMessageTyped, record.queuedMessageTyped)
       )
         return persisted;
@@ -25663,6 +25745,7 @@ export class SessionService {
         failed.todoResumeWake
           ? [...bindings, { message: failed.message, origin: failed.todoResumeWake }]
           : bindings,
+        withConsentHeldBinding(queue, failed.message, failed.consentHeld === true),
       );
       writeSession(this.config.dataDir, record);
       this.logEvent("session.message.requeued", {
@@ -25723,6 +25806,7 @@ export class SessionService {
               "The ToDo resume wake awaits acknowledgement. Inspect the queue before retrying.",
               current.submitUnconfirmedAt,
             );
+          if (current.queuedMessageTyped?.consentHeld) this.assertQueueConsent(current);
           const writeStartedAt = Date.now();
           await sendSubmitKeyToTmux(current.tmuxSession);
           this.recordPaneWrite(current, writeStartedAt);
@@ -26165,6 +26249,7 @@ export class SessionService {
   // for flush.
   async flushQueuedMessage(sessionId: string, message: string): Promise<SessionView> {
     const session = this.readSessionWithQueuedMessage(sessionId, message);
+    if (session.queuedMessages?.consentHeld?.includes(message)) this.assertQueueConsent(session);
     if (session.queuedMessages?.coldInput)
       throw new QueueDeliveryInFlightError(
         "Cold prompts deliver in queue order. Inspect the queue.",
@@ -26261,6 +26346,11 @@ export class SessionService {
         return null;
     }
     if (intent.kind === "queued-drain" && this.hasPendingInterfaceConsent(current)) return null;
+    if (
+      intent.kind === "queued-flush" &&
+      current.queuedMessages?.consentHeld?.includes(intent.message)
+    )
+      this.assertQueueConsent(current);
     this.assertTokenBudgetAllowsActivation(current);
     const cold = current.queuedMessages?.coldInput;
     if (cold?.attempt || (cold && intent.kind !== "queued-drain")) {
@@ -26649,6 +26739,13 @@ export class SessionService {
         return queueGuardedInterrupt(held);
       }
       if (!prepared) return { record: null, recovered: null };
+      const claimedHeldFlush =
+        intent.kind === "queued-flush" &&
+        (hint.queuedMessages?.consentHeld?.includes(message) === true ||
+          prepared.session.queuedMessages?.consentHeld?.includes(message) === true);
+      const isHeldFlush = (record: SessionRecord) =>
+        intent.kind === "queued-flush" &&
+        (claimedHeldFlush || record.queuedMessages?.consentHeld?.includes(message) === true);
       const coldPrompt =
         intent.kind === "queued-drain" &&
         prepared.session.queuedMessages?.coldInput?.messages.includes(message) === true;
@@ -26668,6 +26765,9 @@ export class SessionService {
             return false;
           const state = this.queuedDeliveryState(await this.classifySessionRecord(current));
           if (options.allowDelivery?.() === false) return false;
+          const latest = readSession(this.config.dataDir, sessionId);
+          if (!latest) return false;
+          if (isHeldFlush(latest)) this.assertQueueConsent(latest);
           if (state === "waiting") return false;
           await this.queueAheadOfBusyTurn(
             current,
@@ -26707,6 +26807,9 @@ export class SessionService {
                   return false;
                 }
                 if (options?.allowDelivery?.() === false) return false;
+                const latest = readSession(this.config.dataDir, sessionId);
+                if (!latest) return false;
+                if (isHeldFlush(latest)) this.assertQueueConsent(latest);
                 options?.observeDelivery?.("input-started");
                 await send();
                 return true;
@@ -26726,6 +26829,9 @@ export class SessionService {
                 return false;
               }
               if (options?.allowDelivery?.() === false) return false;
+              const latest = readSession(this.config.dataDir, sessionId);
+              if (!latest) return false;
+              if (isHeldFlush(latest) && this.hasPendingInterfaceConsent(latest)) return true;
               options?.observeDelivery?.("input-started");
               await send();
               return true;
@@ -26951,7 +27057,8 @@ export class SessionService {
           if (promoted() || (intent.kind === "queued-drain" && latest.queuedMessages?.coldInput))
             return false;
           // Keep scanning the existing write for an ack without pressing Enter again.
-          if (queuedHead && this.hasPendingInterfaceConsent(latest)) return true;
+          if ((queuedHead || isHeldFlush(latest)) && this.hasPendingInterfaceConsent(latest))
+            return true;
           if (!retireTaskRevision(latest)) return false;
           options?.observeDelivery?.("input-started");
           await send();
@@ -27002,6 +27109,7 @@ export class SessionService {
                     ...(typedMessage !== message ? { queueMessage: message } : {}),
                     ...(ackBaseline ? { ackBaseline } : {}),
                     ...(todoResumeWake ? { todoResumeWake } : {}),
+                    ...(queue.consentHeld?.includes(message) ? { consentHeld: true as const } : {}),
                     typedAt: new Date(pastedAt).toISOString(),
                   };
                   if (todoResumeWake) {
@@ -27071,14 +27179,17 @@ export class SessionService {
               this.notifyQueuedPaneWrite(sessionId);
               return;
             }
+            const latest = readSession(this.config.dataDir, sessionId);
             const typed = {
               message: typedMessage,
               typedAt: new Date(pastedAt).toISOString(),
               ...(ackBaseline ? { ackBaseline } : {}),
+              ...(claimedHeldFlush || latest?.queuedMessages?.consentHeld?.includes(message)
+                ? { consentHeld: true as const }
+                : {}),
             };
             pane.typed = typed;
             if (intent.kind !== "queued-drain" && !finalAnswer) return;
-            const latest = readSession(this.config.dataDir, sessionId);
             if (!latest) return;
             const writing = this.ordinaryQueueWrites.get(sessionId);
             if (
@@ -27159,7 +27270,8 @@ export class SessionService {
                 )
                   return false;
               }
-              if (intent.kind === "queued-drain") this.assertQueueConsent(latest);
+              if (intent.kind === "queued-drain" || isHeldFlush(latest))
+                this.assertQueueConsent(latest);
               if (
                 latest.queuedMessages?.coldInput &&
                 (this.memoryHold.engaged || this.hasColdInputRequest(latest))
@@ -36204,7 +36316,7 @@ export class SessionService {
       latest.finalQuestionAnswers?.some((entry) => entry.message === message)
     )
       return;
-    const { queuedMessageTyped: _typed, ...base } = latest;
+    const { queuedMessageTyped: typed, ...base } = latest;
     const ordinary = withoutQueuedTodoResumeWakes(base, message);
     writeSession(
       this.config.dataDir,
@@ -36212,6 +36324,8 @@ export class SessionService {
         { ...ordinary, updatedAt: nowIso() },
         [message, ...removeFirstOccurrence(queuedMessages(ordinary), message)],
         false,
+        undefined,
+        withConsentHeldBinding(ordinary, message, typed?.consentHeld === true),
       ),
     );
   }
@@ -38043,13 +38157,17 @@ export class SessionService {
         );
         for (const subscription of deliverable) {
           try {
-            await this.send(currentSubscriber.id, {
-              message: formatStateSubscriptionMessage({
-                targetSessionId: targetSession.id,
-                transition,
-                ...(subscription.message ? { customMessage: subscription.message } : {}),
-              }),
+            const message = formatStateSubscriptionMessage({
+              targetSessionId: targetSession.id,
+              transition,
+              ...(subscription.message ? { customMessage: subscription.message } : {}),
             });
+            try {
+              await this.send(currentSubscriber.id, { message });
+            } catch (error) {
+              if (!(error instanceof PendingQueueConsentError)) throw error;
+              await this.enqueueConsentHeld(currentSubscriber.id, message, true);
+            }
             const deliveredAt = nowIso();
             const freshSubscriber = readSession(this.config.dataDir, subscriberId);
             if (!freshSubscriber) {
@@ -40497,6 +40615,7 @@ export class SessionService {
       queuedMessageTyped,
       submitFailedMessage,
       finalQuestionAnswers: _finalQuestionAnswers,
+      heldSendStamps: _heldSendStamps,
       pipeline: _pipeline,
       sidecarNames: _sidecarNames,
       sidecarPorts: _sidecarPorts,
@@ -41228,6 +41347,7 @@ export class SessionService {
       queuedMessageTyped,
       submitFailedMessage,
       finalQuestionAnswers: _finalQuestionAnswers,
+      heldSendStamps: _heldSendStamps,
       error: canonicalError,
       errorSource: _errorSource,
       pr: _recordPr,
