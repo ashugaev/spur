@@ -1,6 +1,7 @@
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
 import { expect, it } from "vitest";
 import { taskTokenVerifier } from "../../src/task-authority.js";
 import type { TaskQueueView } from "../../src/task-dispatcher.js";
@@ -15,6 +16,8 @@ import {
 } from "../helpers/runtime.js";
 
 const project = "api";
+const SQLITE_BUSY = 5;
+const SQLITE_LOCKED = 6;
 
 it("continues a scheduled task on its task home and carries T3 knowledge across workers", async () => {
   const port = await findFreePort();
@@ -133,7 +136,7 @@ projects:
         throw error;
       }
     };
-    const selectOwned = async (after?: string): Promise<string | undefined> => {
+    const readOwned = (after?: string): string | undefined => {
       const db = new DatabaseSync(join(context.dataDir, "tasks.sqlite"), { readOnly: true });
       try {
         const value = db
@@ -145,6 +148,23 @@ projects:
         return typeof value === "string" ? value : undefined;
       } finally {
         db.close();
+      }
+    };
+    const selectOwned = async (after?: string): Promise<string | undefined> => {
+      const deadline = Date.now() + 1_000;
+      for (;;) {
+        try {
+          return readOwned(after);
+        } catch (error) {
+          // SQLite extended codes share their low byte with the primary code.
+          const code =
+            error instanceof Error && "errcode" in error && typeof error.errcode === "number"
+              ? error.errcode & 0xff
+              : undefined;
+          if ((code !== SQLITE_BUSY && code !== SQLITE_LOCKED) || Date.now() >= deadline)
+            throw error;
+          await delay(25);
+        }
       }
     };
     const crossInterval = () => {
