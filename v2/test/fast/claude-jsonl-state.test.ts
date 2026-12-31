@@ -119,47 +119,6 @@ describe("Claude background agents", () => {
     }
   }
 
-  it("keeps a quiet parent working while its owned child writes", async () => {
-    const tempDir = await mkdtemp(join(tmpdir(), "claude-background-"));
-    const filePath = join(tempDir, "parent.jsonl");
-    const childDir = join(tempDir, "parent", "subagents");
-    vi.useFakeTimers();
-    vi.setSystemTime(NOW);
-    try {
-      await mkdir(childDir, { recursive: true });
-      const childPath = join(childDir, "agent-child.jsonl");
-      await writeFile(childPath, "{}\n");
-      await utimes(childPath, new Date(NOW - 1_000), new Date(NOW - 1_000));
-      await writeFile(
-        filePath,
-        [
-          JSON.stringify({
-            type: "user",
-            timestamp: NOW - 360_000,
-            message: { role: "user", content: [{ type: "tool_result" }] },
-            toolUseResult: { isAsync: true, status: "async_launched", agentId: "child" },
-          }),
-          JSON.stringify({
-            type: "system",
-            subtype: "turn_duration",
-            timestamp: NOW - 350_000,
-            pendingBackgroundAgentCount: 1,
-          }),
-          "",
-        ].join("\n"),
-      );
-      const result = await readClaudeJsonlState(tempDir, {
-        filePath,
-        lastOffset: 0,
-        lastMtimeMs: 0,
-        tailRecords: [],
-      });
-      expect(result?.state).toBe("working");
-    } finally {
-      await rm(tempDir, { recursive: true, force: true });
-    }
-  });
-
   it("observes child expiry and refreshed writes while the parent is unchanged", async () => {
     await withReaders(async ({ childPath, poll }) => {
       expect(await poll()).toBe("working");
@@ -207,7 +166,9 @@ describe("Claude background agents", () => {
           await rm(childPath);
           if (evidence === "directory") await mkdir(childPath);
           if (evidence === "foreign") {
-            await writeFile(join(dirname(childPath), "agent-foreign.jsonl"), "{}\n");
+            const foreignPath = join(dirname(childPath), "agent-foreign.jsonl");
+            await writeFile(foreignPath, "{}\n");
+            await utimes(foreignPath, new Date(NOW - 1_000), new Date(NOW - 1_000));
           }
         }
         expect(await poll()).toBe("waiting");

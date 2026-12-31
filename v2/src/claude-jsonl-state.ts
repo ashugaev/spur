@@ -826,6 +826,37 @@ async function readClaudePrefixHash(filePath: string, endOffset: number): Promis
   }
 }
 
+async function reusableClaudeReader<
+  T extends Pick<
+    ClaudeJsonlReaderState,
+    "filePath" | "fileIno" | "lastOffset" | "lastMtimeMs" | "prefixHash"
+  >,
+>(
+  filePath: string,
+  fileStat: { size: number; mtimeMs: number; ino: number },
+  reader: T | undefined,
+): Promise<{ reader?: T; verifiedPrefix: Hash | null }> {
+  if (
+    !reader ||
+    reader.filePath !== filePath ||
+    reader.fileIno !== fileStat.ino ||
+    fileStat.size < reader.lastOffset ||
+    fileStat.mtimeMs < reader.lastMtimeMs
+  ) {
+    return { verifiedPrefix: null };
+  }
+  if (fileStat.size === reader.lastOffset) {
+    return {
+      ...(fileStat.mtimeMs === reader.lastMtimeMs ? { reader } : {}),
+      verifiedPrefix: null,
+    };
+  }
+  const verifiedPrefix = await readClaudePrefixHash(filePath, reader.lastOffset);
+  return verifiedPrefix && verifiedPrefix.copy().digest("hex") === reader.prefixHash
+    ? { reader, verifiedPrefix }
+    : { verifiedPrefix: null };
+}
+
 export async function readClaudeJsonlState(
   worktreePath: string,
   reader?: ClaudeJsonlReaderState,
@@ -855,32 +886,20 @@ export async function readClaudeJsonlState(
     return null;
   }
 
-  const candidateReuse =
-    reader !== undefined &&
-    reader.filePath === filePath &&
-    reader.fileIno === fileStat.ino &&
-    fileStat.size >= reader.lastOffset &&
-    fileStat.mtimeMs >= reader.lastMtimeMs;
-  const verifiedPrefix =
-    candidateReuse && fileStat.size > reader.lastOffset
-      ? await readClaudePrefixHash(filePath, reader.lastOffset)
-      : null;
-  const reuse =
-    candidateReuse &&
-    (fileStat.size === reader.lastOffset
-      ? fileStat.mtimeMs === reader.lastMtimeMs
-      : verifiedPrefix !== null && verifiedPrefix.copy().digest("hex") === reader.prefixHash);
-  const currentReader: ClaudeJsonlReaderState = reuse
-    ? reader
-    : {
-        filePath,
-        lastOffset: 0,
-        lastMtimeMs: 0,
-        tailRecords: [],
-        rateLimitCounts: {},
-        usageByMessage: new Map(),
-        fileIno: fileStat.ino,
-      };
+  const { reader: reusableReader, verifiedPrefix } = await reusableClaudeReader(
+    filePath,
+    fileStat,
+    reader,
+  );
+  const currentReader: ClaudeJsonlReaderState = reusableReader ?? {
+    filePath,
+    lastOffset: 0,
+    lastMtimeMs: 0,
+    tailRecords: [],
+    rateLimitCounts: {},
+    usageByMessage: new Map(),
+    fileIno: fileStat.ino,
+  };
   const usageByMessage = currentReader.usageByMessage ?? new Map();
   const rateLimitCounts = { ...currentReader.rateLimitCounts };
   const detectLimit = (records: readonly ParsedRecord[]): RateLimitDetection | null => {
@@ -969,7 +988,7 @@ export async function readClaudeJsonlState(
   const readOffset = unreadFrom;
   const nowMs = Date.now();
 
-  const prefixHasher = reuse && verifiedPrefix ? verifiedPrefix : createHash("sha256");
+  const prefixHasher = verifiedPrefix ?? createHash("sha256");
   const chunk = await scanJsonlRecords(filePath, fileStat.size, readOffset, nowMs, (bytes) =>
     prefixHasher.update(bytes),
   );
@@ -1262,39 +1281,26 @@ export async function readClaudeConversationTail(
     return null;
   }
 
-  // Verify the consumed prefix before retaining ownership across an append.
-  const candidateReuse =
-    reader !== undefined &&
-    reader.filePath === filePath &&
-    reader.fileIno === fileStat.ino &&
-    fileStat.size >= reader.lastOffset &&
-    fileStat.mtimeMs >= reader.lastMtimeMs;
-  const verifiedPrefix =
-    candidateReuse && fileStat.size > reader.lastOffset
-      ? await readClaudePrefixHash(filePath, reader.lastOffset)
-      : null;
-  const reuse =
-    candidateReuse &&
-    (fileStat.size === reader.lastOffset
-      ? fileStat.mtimeMs === reader.lastMtimeMs
-      : verifiedPrefix !== null && verifiedPrefix.copy().digest("hex") === reader.prefixHash);
-  const base: ClaudeConversationReaderState = reuse
-    ? reader
-    : {
-        filePath,
-        lastOffset: 0,
-        lastMtimeMs: 0,
-        tailEntries: [],
-        tailRecords: [],
-        totalEntries: 0,
-        fileIno: fileStat.ino,
-      };
+  const { reader: reusableReader, verifiedPrefix } = await reusableClaudeReader(
+    filePath,
+    fileStat,
+    reader,
+  );
+  const base: ClaudeConversationReaderState = reusableReader ?? {
+    filePath,
+    lastOffset: 0,
+    lastMtimeMs: 0,
+    tailEntries: [],
+    tailRecords: [],
+    totalEntries: 0,
+    fileIno: fileStat.ino,
+  };
 
   // Nothing appended (same mtime and size) and we already have content → skip
   // re-read. Comparing size as well as mtime guards against coarse-granularity
   // filesystem timestamps where a second write lands within the same mtime tick.
   if (
-    reuse &&
+    reusableReader &&
     fileStat.mtimeMs === base.lastMtimeMs &&
     fileStat.size === base.lastOffset &&
     base.tailRecords.length > 0
@@ -1337,9 +1343,7 @@ export async function readClaudeConversationTail(
     fileIno: fileStat.ino,
     lastOffset: readOffset + chunk.consumedBytes,
     lastMtimeMs: fileStat.mtimeMs,
-    prefixHash: (reuse && verifiedPrefix ? verifiedPrefix : createHash("sha256"))
-      .update(chunk.consumedText)
-      .digest("hex"),
+    prefixHash: (verifiedPrefix ?? createHash("sha256")).update(chunk.consumedText).digest("hex"),
     tailEntries,
     tailRecords,
     totalEntries,
