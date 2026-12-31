@@ -4551,6 +4551,7 @@ export function createProgram(cliEntrypoint: string): Command {
     .description("Answer the session's pending question, Claude menu or interface approval.")
     .argument("[text...]", "Free-text answer to a question")
     .option("--session <id>", "Session id; defaults to SPUR_SESSION")
+    .option("--challenge <id>", "Require this exact pending interface approval challenge")
     .option(
       "--option <value>",
       "Option value of the current question (repeat on a multi-select question), menu option label, or approved/rejected for interface approval",
@@ -4560,7 +4561,7 @@ export function createProgram(cliEntrypoint: string): Command {
     .action(
       async (
         words: string[],
-        options: { session?: string; option?: string[]; json?: boolean },
+        options: { session?: string; option?: string[]; challenge?: string; json?: boolean },
         command: Command,
       ) => {
         const configPath = prepareInstanceConfig(command.parent as Command).configPath;
@@ -4569,8 +4570,13 @@ export function createProgram(cliEntrypoint: string): Command {
         const text = words.join(" ").trim();
         if ((options.option === undefined) === !text)
           throw new Error("answer takes either text or --option <value>");
+        const challenge = options.challenge;
+        if (challenge !== undefined && !challenge.trim())
+          throw new Error("--challenge requires a nonempty interface approval challenge");
         const path = `/sessions/${encodeURIComponent(sessionId)}`;
         const { request } = await getJson<SessionView>(cliEntrypoint, path, configPath);
+        if (challenge !== undefined && (request?.kind !== "consent" || request.id !== challenge))
+          throw new Error(`No pending interface approval for ${sessionId} matches --challenge`);
         if (!request) throw new Error(`No pending question for ${sessionId}`);
         const picked = options.option ?? [];
         const question = request.kind === "question" ? currentQuestion(request) : undefined;
@@ -4595,7 +4601,7 @@ export function createProgram(cliEntrypoint: string): Command {
         } else {
           if (option !== "approved" && option !== "rejected")
             throw new Error("Interface approval takes --option approved or --option rejected");
-          body = { challenge: request.id, decision: option };
+          body = { challenge: challenge ?? request.id, decision: option };
         }
         const result = await postJson<{ ok: true }>(
           cliEntrypoint,
