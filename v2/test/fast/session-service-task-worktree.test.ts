@@ -7,6 +7,7 @@ import {
   createWorktreeMock,
   disposeSessionServiceHarness,
   isolateSessionSlotTool,
+  killTmuxSessionMock,
   loadSessionServiceModule,
   logSpurEventMock,
   mockClaudeJsonlState,
@@ -16,6 +17,7 @@ import {
   withWorkspaceGitLockMock,
   removeWorktreeMock,
   reserveNextSessionIdMock,
+  resolveAgentReasoningEffortMock,
   resetSessionServiceHarness,
   runningSession,
   TEST_DATA_DIR,
@@ -159,6 +161,33 @@ describe("explicit task spawn owns one worktree", () => {
     expect([...sessions.keys()].sort()).toEqual(["api-1", "api-2"]);
     service.dispose();
   });
+
+  it.each(["foreground", "background"] as const)(
+    "validates Claude effort in the existing task checkout before %s admission",
+    async (delivery) => {
+      const { sessions, service, spawn } = await setup();
+      try {
+        const home = await spawn();
+        const checkout = sessions.get(home.id)?.worktreePath;
+        expect(checkout).toEqual(expect.any(String));
+        reserveNextSessionIdMock.mockClear();
+        resolveAgentReasoningEffortMock.mockRejectedValueOnce(new Error("unsupported reasoning"));
+
+        await expect(
+          spawn({ agent: "claude", reasoningEffort: "high", restrictWrites: true }, delivery),
+        ).rejects.toThrow("unsupported reasoning");
+        expect(resolveAgentReasoningEffortMock).toHaveBeenCalledWith(
+          "claude",
+          expect.any(String),
+          "high",
+          expect.objectContaining({ workspacePath: checkout }),
+        );
+        expect(reserveNextSessionIdMock).not.toHaveBeenCalled();
+      } finally {
+        service.dispose();
+      }
+    },
+  );
 
   it("joins an archived home after it completed, keeping the worktree", async () => {
     const { sessions, service, taskId, worktreeRows, spawn } = await setup();
@@ -561,6 +590,35 @@ describe("task worktree holds and writer checks", () => {
     expect(sessions.get(successor.id)?.worktreePath).toBe(homePath);
     expect(worktreeRows()).toEqual([`worktree:api-1=${taskId}`]);
     service.dispose();
+  });
+
+  it("rejects unsupported Claude effort in the existing task checkout before respawn teardown", async () => {
+    const { sessions, service, spawn } = await setup();
+    try {
+      const home = await spawn();
+      tmuxSessionExistsMock.mockResolvedValue(false);
+      await service.complete(home.id);
+      tmuxSessionExistsMock.mockResolvedValue(true);
+      const checkout = sessions.get(home.id)?.worktreePath;
+      expect(checkout).toEqual(expect.any(String));
+      killTmuxSessionMock.mockClear();
+      reserveNextSessionIdMock.mockClear();
+      resolveAgentReasoningEffortMock.mockRejectedValueOnce(new Error("unsupported reasoning"));
+
+      await expect(
+        service.respawn(home.id, { agent: "claude", reasoningEffort: "high" }),
+      ).rejects.toThrow("unsupported reasoning");
+      expect(resolveAgentReasoningEffortMock).toHaveBeenCalledWith(
+        "claude",
+        expect.any(String),
+        "high",
+        expect.objectContaining({ workspacePath: checkout }),
+      );
+      expect(killTmuxSessionMock).not.toHaveBeenCalled();
+      expect(reserveNextSessionIdMock).not.toHaveBeenCalled();
+    } finally {
+      service.dispose();
+    }
   });
 
   it("refuses restore while another session writes the home checkout, allows restricted", async () => {
