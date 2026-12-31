@@ -104,6 +104,7 @@ Type/constraint/default per key; full validation source `v2/src/config.ts`.
 - `sessionGc.{enabled false, olderThanDays 30, intervalMinutes 360, maxGroupsPerSweep 20, statuses [completed,killed,stopped]}`: [`spur gc`](commands.md#gc).
 - `artifactRetention.{enabled false, olderThanDays 30, intervalMinutes 360, maxAnchorsPerSweep 20, maxBytesPerSession 2147483648, maxFilesPerSession 500}`: [Artifact retention](#artifact-retention).
 - `sidecarGc.{enabled true, idleTtlMinutes 120, maxAgeWarnMinutes 360}`: [Sidecar reaping](#sidecar-reaping).
+- `runtimeRecovery.enabled` (`true`, instance only, hot reload): bounded automatic restore after recent observed runtime loss; protected or unconfirmed input blocks recovery; policy/limits: `v2/src/runtime-recovery.ts`, `v2/src/session-service.ts`.
 - `diskBudget.{enabled false, intervalMinutes 360, warnAttributableGb 60, npmCacheMaxGb 20, buildCacheOlderThanDays 14, maxWorktreesPerSweep 20}`: [Disk budget](#disk-budget).
 - `tmux.socketName` (`spur-<server.port>`, instance only).
 - `eventLog.{hotBytes 134217728, shardHotBytes 16777216, retainArchives 5, collapseWindowMs 60000}`, `userActionLog.{hotBytes 134217728, shardHotBytes 16777216, retainArchives 5}`: [Event log retention](#event-log-retention).
@@ -156,13 +157,10 @@ OpenCode recovery without a persisted native session id stays `session.spawn.rec
 
 Restore and wake reject memory-guard or cap denial (`429`); `v2/src/session-service.ts`.
 Limits: `v2/src/config.ts`; reports: [`GET /headroom`](daemon-api.md), [`spur doctor`](commands.md#doctor).
-
 `stopReason: "runtime_lost"`: confirmed runtime loss becomes restorable `stopped`, retains error evidence, releases capacity; unknown probes retain capacity (`v2/src/session-service.ts`).
 
 The shed's session stop writes `status: "stopped"`, `stopReason: "memory_shed"`. Queued trigger batches for such a session are held, not dropped, and its wake passes the admission gate.
-
 Memory guard floors (`enforceFloors`) also defer spawn and deny restore or wake while the daemon cgroup's `memory.max` headroom is within the shed's emergency threshold, or its release band while the shed is latched. Unreadable cgroup or unlimited `memory.max` adds no denial.
-
 Events: `daemon.memory.shed`(`.failed`), `session.admission.denied`, `session.admission.memory_guard`, `session.spawn.recovery_held`, `daemon.memory.unbounded`, `daemon.memory.hold.engaged`(`.cleared`/`.failed`), `trigger.send.suppressed_memory_guard`.
 
 ## Artifact retention
@@ -216,6 +214,7 @@ Trigger spawn retry: cap/memory denials persist across restarts, preserve succes
 Event names by source:
 
 - `cron`: `cron:tick`.
+- Runtime recovery: `session.runtime.recovery.{attempt,exhausted}`; `v2/src/session-service.ts`.
 - `github`: `github:changes_requested`, `ci_failed`, `comment`, `merge_conflict`, `out_of_date`, `review_requested`, `label_added`, `label_removed`, `ready_for_review`, `approved`, `merged`, `closed`, `work_item.new` (with `query`). PR URLs seed the native `session.pr` binding; other review URLs go to `slots.links`. `work_item.new` spawn-prompt template: `{{url}} {{number}} {{title}} {{repo}} {{externalId}}`.
 - `github:comment`: skips PR issue comments authored by a GitHub App or Actions bot, except a review lane BLOCKED state comment for the current head posted by that lane's `SPUR_REVIEW_APP_CONFIG` App (github.com, repo in `repositories`), delivered as `lane-verdict:<id>` to one head-branch session: the [PR alert owner](#pr-alert-ownership), else the workspace founder or its handoff successor, while its workspace stays bound to that PR; rechecked at delivery, where a lost recipient drops only the verdict (`trigger.send.dropped` reason `lane_verdict_owner_changed`; a recipient lost during delivery and back retries the verdict on its own attempt budget, other items uncharged; budget spent drops the verdict alone with reason `lane_verdict_retry_exhausted`); lane App unavailable: that lane ignored, retried after 10 min, logs `source.review_lanes.unavailable` once per failure streak — `v2/src/review-providers/github.ts`, `v2/src/pr-alert-owner.ts`.
 - `github:out_of_date`: session-owned open PR, `mergeStateStatus` `BEHIND`, mergeability known; `merge_conflict` wins — `v2/src/review-providers/github.ts`.
