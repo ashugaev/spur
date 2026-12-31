@@ -1,3 +1,4 @@
+import type * as Crypto from "node:crypto";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -7,7 +8,7 @@ const randomBytesMock = vi.fn();
 const tempDirs: string[] = [];
 
 vi.mock("node:crypto", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("node:crypto")>()),
+  ...(await importOriginal<typeof Crypto>()),
   randomBytes: randomBytesMock,
 }));
 
