@@ -2377,6 +2377,9 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     ...triggerBirth,
     ...handoffIdempotency,
     ...handoffSourceId,
+    ...(handoffSourceId.handoffSourceId && normalizedSession.handoffLaunchUnconfirmed === true
+      ? { handoffLaunchUnconfirmed: true as const }
+      : {}),
     ...telegramHandoffCompletion,
     // Legacy on-disk records only have `deskId` (or neither field); this is
     // where a pre-workspaceId record gets migrated in memory on every read.
@@ -2764,33 +2767,40 @@ function readTaskDispatchPublication(path: string): SessionRecord | null {
 export function publishTaskDispatchSession(
   dataDir: string,
   candidate: SessionRecord,
+): { kind: "live" | "archived"; record: SessionRecord } | null;
+export function publishTaskDispatchSession(
+  dataDir: string,
+  candidate: SessionRecord,
   beforeCreate: () => void,
-): { kind: "created" | "live" | "archived"; record: SessionRecord } {
+): { kind: "created" | "live" | "archived"; record: SessionRecord };
+export function publishTaskDispatchSession(
+  dataDir: string,
+  candidate: SessionRecord,
+  beforeCreate?: () => void,
+): { kind: "created" | "live" | "archived"; record: SessionRecord } | null {
   const normalized = normalizeTaskDispatchEnvelope(candidate);
   const path = sessionFilePath(dataDir, normalized.project, normalized.id);
   const archivePath = archivedSessionFilePath(dataDir, normalized.project, normalized.id);
-  const { kind, record, queuedEdge } = withSessionRecordLock(
-    dataDir,
-    normalized,
-    SESSION_RECORD_WRITE_WAIT_MS,
-    () => {
-      const live = readTaskDispatchPublication(path);
-      const archived = readTaskDispatchPublication(archivePath);
-      if (live && archived) throw new Error("Task dispatch session exists both live and archived");
-      const existing = live ?? archived;
-      if (existing) {
-        if (!isDeepStrictEqual(existing.taskDispatchReceipt, normalized.taskDispatchReceipt))
-          throw new Error("Task dispatch session receipt mismatch");
-        return { kind: live ? ("live" as const) : ("archived" as const), record: existing };
-      }
-      beforeCreate();
-      return {
-        kind: "created" as const,
-        record: normalized,
-        queuedEdge: writeSessionRecordLocked(dataDir, path, null, normalized),
-      };
-    },
-  );
+  const result = withSessionRecordLock(dataDir, normalized, SESSION_RECORD_WRITE_WAIT_MS, () => {
+    const live = readTaskDispatchPublication(path);
+    const archived = readTaskDispatchPublication(archivePath);
+    if (live && archived) throw new Error("Task dispatch session exists both live and archived");
+    const existing = live ?? archived;
+    if (existing) {
+      if (!isDeepStrictEqual(existing.taskDispatchReceipt, normalized.taskDispatchReceipt))
+        throw new Error("Task dispatch session receipt mismatch");
+      return { kind: live ? ("live" as const) : ("archived" as const), record: existing };
+    }
+    if (!beforeCreate) return null;
+    beforeCreate();
+    return {
+      kind: "created" as const,
+      record: normalized,
+      queuedEdge: writeSessionRecordLocked(dataDir, path, null, normalized),
+    };
+  });
+  if (!result) return null;
+  const { kind, record, queuedEdge } = result;
   if (kind === "created") finishSessionWrite(dataDir, path, record, queuedEdge);
   return { kind, record };
 }

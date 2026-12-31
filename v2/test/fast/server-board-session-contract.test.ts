@@ -491,21 +491,18 @@ describe("Board HTTP session contract", () => {
         expect(
           await json(await callSession(target, "/restore", { restart: true }), 409),
         ).toMatchObject({
-          code: "session_not_restorable",
-          reason: `Session ${target} is not running`,
+          error: `Session ${target} is still spawning. Retry after startup settles.`,
         });
         expect(await json(await callSession(target, "/handoff", { agent: "claude" }), 500)).toEqual(
           { error: `Session ${target} has no reusable workspace for handoff` },
         );
       }
-      const normalRestore = await json<{ reason: string; availableActions: string[] }>(
+      const normalRestore = await json<{ error: string }>(
         await callSession(control, "/restore", {}),
         409,
       );
       expect(await json(await callSession(id, "/restore", {}), 409)).toMatchObject({
-        code: "session_not_restorable",
-        reason: normalRestore.reason.replace(control, id),
-        availableActions: normalRestore.availableActions,
+        error: normalRestore.error.replace(control, id),
       });
       expect(readSession(fixture.dataDir, id)).toMatchObject({
         taskDispatchReceipt: candidate.taskDispatchReceipt,

@@ -48,6 +48,7 @@ import * as taskStore from "../../src/task-store.js";
 import { runTaskTransaction, TaskError } from "../../src/tasks.js";
 import type * as MetadataModule from "../../src/metadata.js";
 import type { SessionRecord, SpawnSessionRequest } from "../../src/types.js";
+import { withWorkspaceGitLock } from "../../src/workspace.js";
 
 // ESM spies cannot replace this export; the mock passes through unless a test overrides it.
 vi.mock("../../src/metadata.js", async (importOriginal) => {
@@ -623,6 +624,40 @@ it("keeps a committed fresh home private while publication is busy, then publish
   }
 });
 
+it("leaves daemon startup and ordinary spawn recovery independent of a held private publication", async () => {
+  const f = await dispatchProducerFixture("owned", "dispatch-stage", "private");
+  const restarted = f.fresh();
+  const recovery = restarted as unknown as RecoveryInternals;
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const publisher = vi.spyOn(recovery, "publishTaskDispatch").mockReturnValue(held);
+  try {
+    await restarted.initializeTaskDispatch(f.authority);
+    expect(publisher).toHaveBeenCalledOnce();
+    expect(readSession(f.dataDir, f.current.id)).toBeNull();
+    const {
+      taskDispatchReceipt: _receipt,
+      triggerBirthKey: _birth,
+      triggerBirthRequest: _request,
+      ...record
+    } = f.current;
+    const legacy = { ...record, id: "ordinary-spawn", tmuxSession: "ordinary-spawn" };
+    writeSession(f.dataDir, legacy);
+    recovery.protectDurableSpawns([legacy]);
+    const recovered = { placeholder: legacy };
+    vi.spyOn(recovery, "prepareRecoveredSpawn").mockResolvedValue(recovered);
+    const start = vi.spyOn(recovery, "startBackgroundSpawn").mockResolvedValue(undefined);
+    await recovery.recoverDurableSpawns();
+    expect(start).toHaveBeenCalledExactlyOnceWith(recovered);
+    expect(publisher).toHaveBeenCalledOnce();
+  } finally {
+    release();
+    await restarted.settleBackgroundSpawns();
+  }
+});
+
 it.each([true, false])(
   "commits the dispatcher birth atomically when epoch is current=%s",
   async (currentEpoch) => {
@@ -824,8 +859,13 @@ it("restarts an acknowledged join only on its original checkout", async () => {
       .run(`worktree:${homeId}`);
     insertTaskDispatchPublication(tx, publication);
   });
-  vi.spyOn(f.internal, "prepareRecoveredSpawn").mockRejectedValue(new Error("fixture crash"));
-  await expect(f.internal.publishTaskDispatch(publication)).rejects.toThrow("fixture crash");
+  publishTaskDispatchSession(f.dataDir, candidate, () => undefined);
+  await withWorkspaceGitLock(f.dir, async () => {
+    await expect(f.internal.publishTaskDispatch(publication)).rejects.toThrow(
+      "Workspace Git metadata is busy",
+    );
+    expect(f.outbox()).toBeNull();
+  });
   expect(f.outbox()).toBeNull();
   const missing = join(f.dir, "moved-checkout");
   renameSync(worktreePath, missing);
