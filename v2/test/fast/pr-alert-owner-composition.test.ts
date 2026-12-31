@@ -21,8 +21,12 @@ import { existsSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type * as metadataModule from "../../src/metadata.js";
 import type * as workspaceModule from "../../src/workspace.js";
-import type { ReviewEventData, SessionRecord, SessionView } from "../../src/types.js";
-import { DELIVERY_MAX_ATTEMPTS } from "../../src/types.js";
+import {
+  DELIVERY_MAX_ATTEMPTS,
+  type ReviewEventData,
+  type SessionRecord,
+  type SessionView,
+} from "../../src/types.js";
 
 beforeEach(() => resetSessionServiceHarness(() => []));
 afterEach(() => disposeSessionServiceHarness());
