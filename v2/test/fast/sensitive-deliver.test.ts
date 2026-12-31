@@ -132,7 +132,7 @@ describe("SessionService sensitive deliver", () => {
     service.dispose();
   });
 
-  it.each(["lost Enter response", "failed acknowledgement"] as const)(
+  it.each(["lost Enter response", "rejected Enter", "failed acknowledgement"] as const)(
     "surfaces a %s even after the delivery guard changes",
     async (failure) => {
       const { sessions, service } = await setup();
@@ -140,14 +140,14 @@ describe("SessionService sensitive deliver", () => {
       let allowed = true;
       const observeDelivery = vi.fn();
       const error =
-        failure === "lost Enter response"
+        failure !== "failed acknowledgement"
           ? new SensitiveTmuxTransportError({
               code: "SIGTERM",
-              operation: "submit-key",
+              operation: failure === "rejected Enter" ? "submit-key-rejected" : "submit-key",
               sessionName: "api-1",
             })
           : new Error(failure);
-      if (failure === "lost Enter response") {
+      if (failure !== "failed acknowledgement") {
         sendSensitiveMessageToTmuxMock.mockImplementationOnce(async () => {
           allowed = false;
           throw error;

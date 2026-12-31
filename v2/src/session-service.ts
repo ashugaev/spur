@@ -482,6 +482,7 @@ import {
   sendInterruptKeysToTmux,
   sendMessageToTmux,
   sendSensitiveMessageToTmux,
+  isSensitiveSubmitRejected,
   isSensitiveSubmitUnknown,
   tmuxPaneDead,
   tmuxPaneDeadStatus,
@@ -27464,7 +27465,10 @@ export class SessionService {
       if (
         initialSession &&
         !observation.sensitiveWriteObserved &&
-        !(options.sensitive && isSensitiveSubmitUnknown(error)) &&
+        !(
+          options.sensitive &&
+          (isSensitiveSubmitUnknown(error) || isSensitiveSubmitRejected(error))
+        ) &&
         options.allowDelivery?.() === false
       ) {
         return this.enrich(readSession(this.config.dataDir, sessionId) ?? initialSession);

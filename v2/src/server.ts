@@ -4336,8 +4336,11 @@ export async function startServer(
         runtimeLogs?.stop();
         const triggerController = triggers;
         if (triggerController) {
-          await stopBounded(triggerController, remainingBudgetMs(), "triggers.stop", (message) =>
-            logEvent("daemon.shutdown.stop_timeout", { level: "warn", message }),
+          await stopBounded(
+            { stop: () => triggerController.stop({ drainAdmissions: true }) },
+            remainingBudgetMs(),
+            "triggers.stop",
+            (message) => logEvent("daemon.shutdown.stop_timeout", { level: "warn", message }),
           );
         }
         if (sendAdmissions.size > 0) {

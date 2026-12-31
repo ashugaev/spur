@@ -1708,8 +1708,24 @@ describe("runtime-tmux", () => {
   it.each([
     {
       scenario: "absent server",
-      stderr: "error connecting to /tmp/tmux-test (No such file or directory)\n",
+      stderr: "error connecting to /tmp/tmux test/socket (No such file or directory)\n",
       definite: true,
+    },
+    {
+      scenario: "no server running",
+      stderr: "no server running on /tmp/tmux test/socket\n",
+      definite: true,
+    },
+    {
+      scenario: "extra absence line",
+      stderr: "no server running on /tmp/tmux test/socket\n\n",
+      definite: false,
+    },
+    {
+      scenario: "killed absence",
+      stderr: "error connecting to /tmp/tmux test/socket (No such file or directory)\n",
+      killed: true,
+      definite: false,
     },
     { scenario: "absent session", stderr: "can't find session: api-1\n", definite: true },
     { scenario: "other session", stderr: "can't find session: other\n", definite: false },

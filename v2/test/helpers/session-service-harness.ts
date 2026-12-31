@@ -1157,6 +1157,7 @@ vi.mock("../../src/runtime-tmux.js", async (importOriginal) => {
     TmuxProbeUnknownError: actual.TmuxProbeUnknownError,
     SensitiveTmuxTransportError: actual.SensitiveTmuxTransportError,
     isSensitiveSubmitUnknown: actual.isSensitiveSubmitUnknown,
+    isSensitiveSubmitRejected: actual.isSensitiveSubmitRejected,
     isHistoricalPsProbeDiagnostic: actual.isHistoricalPsProbeDiagnostic,
     captureTmuxPane: captureTmuxPaneMock,
     captureTmuxPaneWithCursor: captureTmuxPaneWithCursorMock,

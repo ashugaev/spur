@@ -156,8 +156,8 @@ function cleanTmuxRejection(error: unknown): string | null {
 
 function isKnownAbsentTmuxServer(error: unknown): boolean {
   const rejection = cleanTmuxRejection(error);
-  if (rejection === null) return false;
-  return /^(?:no server running on \S+|error connecting to \S+ \(No such file or directory\))$/.test(
+  if (rejection === null || /[\r\n\u2028\u2029]/.test(rejection)) return false;
+  return /^(?:no server running on .+|error connecting to .+ \(No such file or directory\))$/.test(
     rejection,
   );
 }
@@ -646,6 +646,10 @@ export class SensitiveTmuxTransportError extends Error {
 
 export function isSensitiveSubmitUnknown(error: unknown): boolean {
   return error instanceof SensitiveTmuxTransportError && error.operation === "submit-key";
+}
+
+export function isSensitiveSubmitRejected(error: unknown): error is SensitiveTmuxTransportError {
+  return error instanceof SensitiveTmuxTransportError && error.operation === "submit-key-rejected";
 }
 
 export class SensitiveTmuxCleanupError extends Error {

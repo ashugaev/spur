@@ -1205,6 +1205,136 @@ describe("startConfiguredTriggers", () => {
       expect(pending()).toBeUndefined();
     });
 
+    it.each(["read", "CAS false", "CAS throw"] as const)(
+      "retains a definite rejection after settlement %s failure",
+      async (failure) => {
+        await queueAndStop();
+        await start();
+        setState("waiting");
+        const { SensitiveTmuxTransportError } = await import("../../src/runtime-tmux.js");
+        const queueFile = join(dataDir, "pending-send-batches.json");
+        let original: string | undefined;
+        deliver.mockImplementationOnce(async () => {
+          if (failure === "read") {
+            original = readFileSync(queueFile, "utf8");
+            writeFileSync(queueFile, "{");
+          } else {
+            updatePendingSendBatchConditionalMock.mockImplementationOnce(() => {
+              if (failure === "CAS throw") throw new Error("temporary write failure");
+              return false;
+            });
+          }
+          throw new SensitiveTmuxTransportError({
+            code: "sensitive_tmux_submit_failed",
+            operation: "submit-key-rejected",
+            sessionName: "api-1",
+          });
+        });
+        await vi.advanceTimersByTimeAsync(30_000);
+        const retryAt = Date.now() + 10_000;
+        if (original !== undefined) {
+          expect(readFileSync(queueFile, "utf8")).toBe("{");
+          writeFileSync(queueFile, original);
+        }
+        expect(pending()?.claim?.submission?.phase).toBe("submitting");
+        expect(deliver).toHaveBeenCalledTimes(1);
+
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(pending()?.claim).toBeUndefined();
+        expect(pending()?.retryAccounting?.[0]).toMatchObject({
+          deliveryAttempts: 1,
+          nextAttemptAt: retryAt,
+        });
+        expect(deliver).toHaveBeenCalledTimes(1);
+        expect(dropped("delivery_unknown")).toHaveLength(0);
+        expect(
+          logSpurEventMock.mock.calls.filter(([, log]) => log.event === "trigger.send.failed"),
+        ).toHaveLength(1);
+
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(deliver).toHaveBeenCalledTimes(2);
+        expect(pending()).toBeUndefined();
+      },
+    );
+
+    it("keeps the current rejection receipt when a retired generation rejects later", async () => {
+      const unclaimed = await queueAndStop();
+      const { startConfiguredTriggers } = await loadTriggersModule();
+      const { SensitiveTmuxTransportError } = await import("../../src/runtime-tmux.js");
+      const policy = new AutoPingService(dataDir);
+      autoPing = policy;
+      const deps = {
+        config: { ...config(), dataDir } as never,
+        bus: new EventBus(),
+        autoPing: policy,
+        sessionService: { get, deliver } as never,
+        logger: { warn: vi.fn() },
+      };
+      const first = startConfiguredTriggers(deps);
+      controller = first;
+      const rejection = new SensitiveTmuxTransportError({
+        code: "sensitive_tmux_submit_failed",
+        operation: "submit-key-rejected",
+        sessionName: "api-1",
+      });
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const queueFile = join(dataDir, "pending-send-batches.json");
+      let original: string | undefined;
+      deliver
+        .mockImplementationOnce(async () => {
+          await held;
+          throw rejection;
+        })
+        .mockImplementationOnce(async () => {
+          original = readFileSync(queueFile, "utf8");
+          writeFileSync(queueFile, "{");
+          throw rejection;
+        });
+      try {
+        setState("waiting");
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(deliver).toHaveBeenCalledTimes(1);
+        const firstDrain = first.stop();
+        metadata.recordPendingSendBatch(dataDir, { ...unclaimed, workId: "replacement-work" });
+        const nextBus = new EventBus();
+        controller = startConfiguredTriggers({ ...deps, bus: nextBus });
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(deliver).toHaveBeenCalledTimes(2);
+        if (original === undefined) throw new Error("Missing replacement submission");
+        release();
+        await firstDrain;
+
+        writeFileSync(queueFile, original);
+        setState("working");
+        readGitHubSourceSnapshotMock.mockReturnValue(
+          storedSnapshot([...event.data.signals, ...fresh.data.signals]),
+        );
+        nextBus.emit(fresh);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(pending()?.workId).toBe("replacement-work");
+        expect(pending()?.claim).toBeUndefined();
+        expect(pending()?.retryAccounting?.map((item) => item.deliveryAttempts)).toEqual([1, 0]);
+        expect(dropped("delivery_unknown")).toHaveLength(0);
+
+        setState("waiting");
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(deliver).toHaveBeenCalledTimes(3);
+        expect(deliver.mock.calls[2]?.[1]).toContain("Fresh staged comment.");
+        expect(deliver.mock.calls[2]?.[1]).not.toContain("A new comment arrived.");
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(deliver).toHaveBeenCalledTimes(4);
+        expect(deliver.mock.calls[3]?.[1]).toContain("A new comment arrived.");
+        expect(deliver.mock.calls[3]?.[1]).not.toContain("Fresh staged comment.");
+        expect(pending()).toBeUndefined();
+      } finally {
+        release();
+        await first.stop();
+      }
+    });
+
     it.each(["grant write", "submission CAS"] as const)(
       "keeps a %s failure in preparation with no native call",
       async (failure) => {
@@ -1225,7 +1355,9 @@ describe("startConfiguredTriggers", () => {
         }
         await vi.advanceTimersByTimeAsync(30_000);
         expect(deliver).not.toHaveBeenCalled();
-        expect(pending()?.claim?.submission?.phase).toBe("preparing");
+        expect(pending()?.claim?.submission?.phase).toBe(
+          failure === "grant write" ? undefined : "preparing",
+        );
         expect(dropped("delivery_unknown")).toHaveLength(0);
 
         await stop();
@@ -1234,6 +1366,64 @@ describe("startConfiguredTriggers", () => {
         expect(deliver).toHaveBeenCalledTimes(1);
         expect(pending()).toBeUndefined();
         expect(dropped("delivery_unknown")).toHaveLength(0);
+      },
+    );
+
+    it.each([false, true])(
+      "charges non-comment grant failures across restart (repair before exhaustion: %s)",
+      async (repair) => {
+        const signal = {
+          key: "changes_requested",
+          kind: "changes_requested" as const,
+          text: "Review requires changes.",
+        };
+        readGitHubSourceSnapshotMock.mockReturnValue(storedSnapshot([signal]));
+        await start();
+        if (!autoPing) throw new Error("Missing route policy");
+        const failGrant = () => {
+          throw new Error("grant write blocked");
+        };
+        const grant = vi.spyOn(autoPing, "createGrant").mockImplementation(failGrant);
+        setState("waiting");
+        bus.emit({ ...event, data: { ...event.data, signals: [signal] } });
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(grant).toHaveBeenCalledTimes(1);
+        expect(pending()?.retryAccounting?.[0]).toMatchObject({
+          deliveryAttempts: 1,
+          nextAttemptAt: Date.now() + 10_000,
+        });
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(grant).toHaveBeenCalledTimes(1);
+        // Reach a persisted backoff longer than the restored send window.
+        await vi.advanceTimersByTimeAsync(65_000);
+        expect(grant).toHaveBeenCalledTimes(4);
+        const retryAt = pending()?.retryAccounting?.[0]?.nextAttemptAt;
+        if (retryAt === undefined) throw new Error("Missing retry time");
+        expect(retryAt).toBe(Date.now() + 80_000);
+        expect(deliver).not.toHaveBeenCalled();
+        await stop();
+        await start();
+        if (!autoPing) throw new Error("Missing restored route policy");
+        const restored = vi.spyOn(autoPing, "createGrant");
+        if (!repair) restored.mockImplementation(failGrant);
+        await vi.advanceTimersByTimeAsync(75_000);
+        expect(restored).not.toHaveBeenCalled();
+        expect(pending()?.retryAccounting?.[0]).toMatchObject({
+          deliveryAttempts: 4,
+          nextAttemptAt: retryAt,
+        });
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(restored).toHaveBeenCalledTimes(1);
+        if (!repair) {
+          for (let attempt = 5; attempt < DELIVERY_MAX_ATTEMPTS; attempt += 1) {
+            await vi.advanceTimersByTimeAsync(10_000 * 2 ** (attempt - 1));
+            expect(restored).toHaveBeenCalledTimes(attempt - 3);
+          }
+        }
+        expect(deliver).toHaveBeenCalledTimes(repair ? 1 : 0);
+        expect(dropped("retry_exhausted")).toHaveLength(repair ? 0 : 1);
+        expect(dropped("delivery_unknown")).toHaveLength(0);
+        expect(pending()).toBeUndefined();
       },
     );
 
@@ -1527,6 +1717,66 @@ describe("startConfiguredTriggers", () => {
         expect(readPendingSendBatchesMock).toHaveBeenCalledTimes(reads);
       },
     );
+
+    it.each([false, true])(
+      "honors the first stop mode with staged arrivals behind a lock (shutdown first: %s)",
+      async (shutdownFirst) => {
+        const admissions: TriggerSendAdmissions = new Map();
+        await start(true, admissions);
+        if (!autoPing || !controller) throw new Error("Missing original controller");
+        const lock = await holdRoute(autoPing);
+        let draining: Promise<void> | undefined;
+        try {
+          readGitHubSourceSnapshotMock.mockReturnValue(
+            storedSnapshot([...event.data.signals, ...fresh.data.signals]),
+          );
+          bus.emit(event);
+          bus.emit(fresh);
+          await vi.advanceTimersByTimeAsync(1);
+          expect(admissions.get(queueKey)).toHaveLength(2);
+          draining = controller.stop(shutdownFirst ? { drainAdmissions: true } : undefined);
+          expect(controller.stop(shutdownFirst ? undefined : { drainAdmissions: true })).toBe(
+            draining,
+          );
+          expect(pending()).toBeUndefined();
+        } finally {
+          lock.release();
+          await lock.held;
+          await draining;
+        }
+        expect(deliver).not.toHaveBeenCalled();
+        if (!shutdownFirst) {
+          expect(admissions.get(queueKey)).toHaveLength(2);
+          expect(pending()).toBeUndefined();
+          return;
+        }
+        expect(admissions.size).toBe(0);
+        expect(pending()?.retryAccounting).toHaveLength(2);
+        await stop();
+        await start();
+        setState("waiting");
+        await advanceSendWindow();
+        expect(deliver).toHaveBeenCalledTimes(1);
+        expect(deliver.mock.calls[0]?.[1]).toContain("A new comment arrived.");
+        expect(deliver.mock.calls[0]?.[1]).toContain("Fresh staged comment.");
+        expect(pending()).toBeUndefined();
+      },
+    );
+
+    it("keeps unreadable storage byte-identical during shutdown admission drain", async () => {
+      const admissions: TriggerSendAdmissions = new Map();
+      await start(true, admissions);
+      if (!controller) throw new Error("Missing original controller");
+      const queueFile = join(dataDir, "pending-send-batches.json");
+      writeFileSync(queueFile, "{ unreadable");
+      bus.emit(event);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(admissions.get(queueKey)).toHaveLength(1);
+      await controller.stop({ drainAdmissions: true });
+      expect(admissions.get(queueKey)).toHaveLength(1);
+      expect(readFileSync(queueFile, "utf8")).toBe("{ unreadable");
+      expect(deliver).not.toHaveBeenCalled();
+    });
   });
 
   it.each([
