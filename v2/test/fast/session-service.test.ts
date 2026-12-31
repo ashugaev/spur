@@ -64,6 +64,7 @@ import {
   hasPendingTelegramSendMock,
   pendingTriggerSendWorkIdsMock,
   listServiceInstancesForSessionMock,
+  listActiveServiceProblemsMock,
   readServiceInstanceMock,
   writeServiceInstanceMock,
   serviceRecords,
@@ -339,6 +340,7 @@ import {
   type SendMessageRequest,
   type SessionMemoryRecord,
   type SessionRecord,
+  type ServiceInstanceRecord,
   type SessionSidecarView,
   type SessionState,
   type SessionStateTransition,
@@ -44378,6 +44380,455 @@ describe("SessionService", () => {
     } finally {
       service.dispose();
     }
+  });
+
+  describe("tmux deadline P2", () => {
+    async function setup(overrides: Partial<SessionRecord> = {}) {
+      loadConfigMock.mockReturnValue({
+        ...baseConfig(),
+        staleAfterMinutes: 60,
+        projects: {
+          api: {
+            ...baseConfig().projects.api,
+            sidecars: { dev: { command: "pnpm dev", autoStart: false } },
+            sources: {
+              web: {
+                type: "service",
+                service: "web",
+                intervalMs: 2_000,
+                tailLines: 200,
+                runOnStart: false,
+                rules: {},
+              },
+            },
+          },
+        },
+      });
+      const record = runningSession({
+        agentLaunchId: "p2-launch",
+        agentSessionId: "session-uuid",
+        updatedAt: "2026-03-18T09:00:00.000Z",
+        ...overrides,
+      });
+      mockClaudeJsonlState("waiting", { lastMtimeMs: Date.parse(record.updatedAt) });
+      getTmuxSessionActivityMock.mockResolvedValue(new Date(record.updatedAt));
+      const service = await createDisposedSessionService();
+      const sessions = createSessionStore(record);
+      sidecarTmuxAliveMock.mockResolvedValue(true);
+      return { record, sessions, service, internals: sessionServiceInternals(service) };
+    }
+
+    function seedService(overrides: Partial<ServiceInstanceRecord> = {}) {
+      const record: ServiceInstanceRecord = {
+        sessionId: "api-1",
+        project: "api",
+        serviceId: "web",
+        command: "pnpm dev",
+        cwd: "/repo/api",
+        tmuxSession: "api-1--svc--web",
+        status: "running",
+        createdAt: "2026-03-18T09:00:00.000Z",
+        updatedAt: "2026-03-18T09:00:00.000Z",
+        ...overrides,
+      };
+      serviceRecords.set(serviceKey(record.sessionId, record.serviceId), record);
+      return record;
+    }
+
+    async function unreadableResources(probe: "list-windows" | "list-panes", deadline = true) {
+      const { TmuxProbeUnknownError } = await import("../../src/runtime-tmux.js");
+      const failure = () =>
+        new TmuxProbeUnknownError(`tmux ${probe} failed: The operation was aborted`, deadline);
+      if (probe === "list-windows") {
+        tmuxSessionExistsMock.mockImplementation(async (name: string) => {
+          if (name === "api-1--svc--web") throw failure();
+          return true;
+        });
+        sidecarTmuxAliveMock.mockRejectedValue(failure());
+      } else {
+        tmuxPaneDeadMock.mockImplementation(async (name: string) => {
+          if (name !== "api-1") throw failure();
+          return false;
+        });
+      }
+    }
+
+    it.each([
+      ["budget", "list-windows", true],
+      ["budget", "list-panes", true],
+      ["park", "list-windows", true],
+      ["park", "list-panes", true],
+      ["budget", "list-windows", false],
+      ["park", "list-panes", false],
+    ] as const)(
+      "%s fresh %s unknown refuses effects (deadline=%s)",
+      async (boundary, probe, deadline) => {
+        const { record, sessions, service, internals } = await setup();
+        const diagnostic = `tmux ${probe} failed: The operation was aborted`;
+        if (probe === "list-windows") {
+          getTmuxSessionPresenceMock.mockImplementation(async (_id, options) =>
+            options?.fresh
+              ? { present: false, unresponsive: deadline, diagnostic }
+              : { present: true, unresponsive: false },
+          );
+        } else {
+          getTmuxPanePresenceMock.mockImplementation(async (_id, options) =>
+            options?.fresh
+              ? { dead: true, unresponsive: deadline, diagnostic }
+              : { dead: false, unresponsive: false },
+          );
+        }
+        try {
+          writeSessionMock.mockClear();
+          if (boundary === "budget") expect(await internals.stopForTokenBudget(record)).toBe(false);
+          else await internals.parkStaleSession(record);
+          const producer =
+            probe === "list-windows" ? getTmuxSessionPresenceMock : getTmuxPanePresenceMock;
+          expect(producer).toHaveBeenCalledWith(record.tmuxSession, { fresh: true });
+          if (deadline) {
+            expect(sessions.get(record.id)).toEqual(record);
+            expect(writeSessionMock).not.toHaveBeenCalled();
+          } else {
+            expect(sessions.get(record.id)).toMatchObject({
+              error: `Session status detection failed: ${diagnostic}`,
+              errorSource: "runtime_probe",
+            });
+          }
+          expect(killTmuxSessionMock).not.toHaveBeenCalled();
+          expect(removeWorktreeMock).not.toHaveBeenCalled();
+          expect(removeSessionSlotToolMock).not.toHaveBeenCalled();
+          expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+        } finally {
+          service.dispose();
+        }
+      },
+    );
+
+    it.each([
+      ["send", "list-windows", true],
+      ["send", "list-panes", true],
+      ["flush", "list-windows", true],
+      ["flush", "list-panes", true],
+      ["queued", "list-windows", true],
+      ["queued", "list-panes", true],
+      ["send", "list-windows", false],
+    ] as const)(
+      "%s retains typed %s provenance through its outer catch (%s)",
+      async (entry, probe, deadline) => {
+        const queuedMessages = { messages: ["held input"], awaitingPrompt: false };
+        const { record, sessions, service, internals } = await setup({ queuedMessages });
+        const diagnostic = mockTmuxObservation(probe, deadline);
+        const retain = vi.spyOn(internals, "retainDetectionError");
+        try {
+          writeSessionMock.mockClear();
+          if (entry === "queued")
+            expect(await internals.tryDeliverQueuedMessage(record.id)).toBe(true);
+          else if (entry === "flush")
+            await expect(service.flushQueuedMessage(record.id, "held input")).rejects.toThrow(
+              diagnostic,
+            );
+          else
+            await expect(service.send(record.id, { message: "now", queue: false })).rejects.toThrow(
+              diagnostic,
+            );
+          expect(retain).toHaveBeenCalledWith(
+            expect.objectContaining({ id: record.id }),
+            diagnostic,
+            "runtime_probe",
+            expect.any(Number),
+            undefined,
+            { deadline },
+          );
+          if (deadline) {
+            expect(sessions.get(record.id)).toEqual(record);
+            expect(writeSessionMock).not.toHaveBeenCalled();
+          } else expect(sessions.get(record.id)?.error).toContain(diagnostic);
+          expect(sessions.get(record.id)?.queuedMessages).toEqual(queuedMessages);
+          expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+          expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+          expect(createTmuxSessionMock).not.toHaveBeenCalled();
+          expect(killTmuxSessionMock).not.toHaveBeenCalled();
+        } finally {
+          service.dispose();
+        }
+      },
+    );
+
+    it.each([
+      ["list-windows", true],
+      ["list-panes", true],
+      ["list-windows", false],
+      ["list-panes", false],
+    ] as const)(
+      "omits warm and cold %s resource unknowns without parent issues (warm=%s)",
+      async (probe, warm) => {
+        const { record, sessions, service, internals } = await setup({ sidecarNames: ["dev"] });
+        const savedService = seedService();
+        try {
+          if (warm) {
+            expect(await service.listServices(record.id)).toHaveLength(1);
+            expect((await service.get(record.id)).sidecars).toHaveLength(1);
+          }
+          await unreadableResources(probe);
+          writeSessionMock.mockClear();
+          expect(await service.listServices(record.id)).toEqual([]);
+          const detail = await service.get(record.id);
+          expect(detail).toMatchObject({ state: "waiting", services: [], sidecars: [] });
+          expect(detail.error).toBeUndefined();
+          expect(detail).not.toMatchObject({ hasServiceIssues: true });
+          const dashboard = await internals.enrichDashboard(record);
+          expect(dashboard).toMatchObject({ state: "waiting" });
+          expect(dashboard.error).toBeUndefined();
+          expect(dashboard).not.toMatchObject({ hasServiceIssues: true });
+          expect(sessions.get(record.id)).toEqual(record);
+          expect(serviceRecords.get(serviceKey(record.id, "web"))).toEqual(savedService);
+          expect(writeSessionMock).not.toHaveBeenCalled();
+          expect(killTmuxSessionMock).not.toHaveBeenCalled();
+          expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+        } finally {
+          service.dispose();
+        }
+      },
+    );
+
+    it.each(["running", "stopped"] as const)(
+      "keeps scalar compatibility and no writes for %s parents",
+      async (status) => {
+        const { record, sessions, service } = await setup({ status });
+        const saved = seedService();
+        await unreadableResources("list-windows");
+        try {
+          writeSessionMock.mockClear();
+          expect(await service.listServices(record.id)).toEqual([]);
+          expect(await service.getService(record.id, "web")).toMatchObject({
+            status: "running",
+            state: "error",
+            runtimeAlive: false,
+            error: expect.stringContaining("list-windows"),
+          });
+          expect(sessions.get(record.id)).toEqual(record);
+          expect(serviceRecords.get(serviceKey(record.id, "web"))).toEqual(saved);
+          expect(writeSessionMock).not.toHaveBeenCalled();
+          expect(writeServiceInstanceMock).not.toHaveBeenCalled();
+          expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+        } finally {
+          service.dispose();
+        }
+      },
+    );
+
+    it.each(["status", "stopped", "error", "problem"] as const)(
+      "retains independent service %s evidence despite timeout",
+      async (failure) => {
+        const { record, service, internals } = await setup();
+        seedService({
+          ...(failure === "status" ? { status: "errored" } : {}),
+          ...(failure === "stopped" ? { status: "stopped" } : {}),
+          ...(failure === "error" ? { error: "saved service failure" } : {}),
+        });
+        if (failure === "problem") listActiveServiceProblemsMock.mockReturnValue(["crash"]);
+        await unreadableResources("list-panes");
+        try {
+          expect(await service.listServices(record.id)).toHaveLength(1);
+          expect((await service.get(record.id)).services).toHaveLength(1);
+          expect(await internals.enrichDashboard(record)).toMatchObject({ hasServiceIssues: true });
+        } finally {
+          service.dispose();
+        }
+      },
+    );
+
+    it.each(["list-windows", "list-panes"] as const)(
+      "keeps an independent workspace failure over a fresh budget %s deadline",
+      async (probe) => {
+        const { record, sessions, service, internals } = await setup();
+        const diagnostic = `tmux ${probe} failed: The operation was aborted`;
+        const workspaceFailure = () => {
+          probeWorkspaceMock.mockReturnValue({
+            exists: false,
+            missing: false,
+            diagnostic: "workspace stat denied",
+          });
+        };
+        if (probe === "list-windows") {
+          getTmuxSessionPresenceMock.mockImplementation(async (_id, options) => {
+            if (!options?.fresh) return { present: true, unresponsive: false };
+            workspaceFailure();
+            return { present: false, unresponsive: true, diagnostic };
+          });
+        } else {
+          getTmuxPanePresenceMock.mockImplementation(async (_id, options) => {
+            if (!options?.fresh) return { dead: false, unresponsive: false };
+            workspaceFailure();
+            return { dead: true, unresponsive: true, diagnostic };
+          });
+        }
+        try {
+          expect(await internals.stopForTokenBudget(record)).toBe(false);
+          expect(sessions.get(record.id)).toMatchObject({
+            status: "running",
+            error: "Session status detection failed: workspace stat denied",
+            errorSource: "other",
+          });
+          expect(killTmuxSessionMock).not.toHaveBeenCalled();
+          expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+        } finally {
+          service.dispose();
+        }
+      },
+    );
+
+    it.each([
+      ["list-windows", true],
+      ["list-panes", true],
+      ["list-windows", false],
+    ] as const)(
+      "clears only the resource hold before %s reprobe without new deadline error (%s)",
+      async (probe, deadline) => {
+        const { record, sessions, service, internals } = await setup({
+          error: "Session status detection failed: Resource readout api-1--dev: old failure",
+          errorSource: "other",
+          queuedMessages: { messages: ["held"], awaitingPrompt: false },
+        });
+        mockTmuxObservation(probe, deadline);
+        try {
+          writeSessionMock.mockClear();
+          expect(
+            await internals.readReportingPaneState("api-1--dev", record, async () => false),
+          ).toMatchObject({ exists: false, paneDead: false });
+          if (deadline) {
+            expect(sessions.get(record.id)?.error).toBeUndefined();
+            expect(sessions.get(record.id)?.errorSource).toBeUndefined();
+            expect(writeSessionMock).toHaveBeenCalledTimes(1);
+          } else {
+            expect(sessions.get(record.id)?.error).toContain(`tmux ${probe} failed`);
+            expect(sessions.get(record.id)?.errorSource).toBe("runtime_probe");
+          }
+          expect(internals.deliveryRuns.has(record.id)).toBe(false);
+          expect(sessions.get(record.id)?.queuedMessages?.messages).toEqual(["held"]);
+          expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+          expect(killTmuxSessionMock).not.toHaveBeenCalled();
+        } finally {
+          service.dispose();
+        }
+      },
+    );
+
+    it("does not borrow a resource row or taint a replacement after a deferred deadline", async () => {
+      const { record, sessions, service, internals } = await setup();
+      seedService();
+      expect(await service.listServices(record.id)).toHaveLength(1);
+      const { TmuxProbeUnknownError } = await import("../../src/runtime-tmux.js");
+      let enter: () => void = () => {};
+      let release: () => void = () => {};
+      const entered = new Promise<void>((resolve) => {
+        enter = resolve;
+      });
+      const blocked = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      tmuxSessionExistsMock.mockImplementationOnce(async () => {
+        enter();
+        await blocked;
+        throw new TmuxProbeUnknownError(
+          "tmux list-windows failed: The operation was aborted",
+          true,
+        );
+      });
+      const pending = service.listServices(record.id);
+      await entered;
+      const replacement = {
+        ...record,
+        agentLaunchId: "replacement-launch",
+        error: "keep replacement error",
+      };
+      sessions.set(record.id, replacement);
+      writeSessionMock.mockClear();
+      try {
+        release();
+        expect(await pending).toEqual([]);
+        expect(sessions.get(record.id)).toEqual(replacement);
+        expect(writeSessionMock).not.toHaveBeenCalled();
+        expect(internals.deliveryRuns.has(record.id)).toBe(false);
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+        expect(killTmuxSessionMock).not.toHaveBeenCalled();
+      } finally {
+        release();
+        await pending;
+        service.dispose();
+      }
+    });
+
+    it("keeps ordinary identical-text resource diagnostics visible", async () => {
+      const { record, service } = await setup({ sidecarNames: ["dev"] });
+      seedService();
+      await unreadableResources("list-windows", false);
+      try {
+        const detail = await service.get(record.id);
+        expect(detail.state).toBe("error");
+        expect(detail.error).toContain("Resource readout");
+        expect(detail.services).toHaveLength(1);
+        expect(detail.sidecars).toHaveLength(1);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("resource-only deadlines cannot arm future queued delivery", async () => {
+      const { record, sessions, service, internals } = await setup({
+        queuedMessages: { messages: ["held"], awaitingPrompt: false },
+      });
+      seedService();
+      await unreadableResources("list-windows");
+      try {
+        await service.listServices(record.id);
+        tmuxSessionExistsMock.mockResolvedValue(true);
+        sidecarTmuxAliveMock.mockResolvedValue(true);
+        await service.get(record.id);
+        expect(internals.deliveryRuns.has(record.id)).toBe(false);
+        expect(sessions.get(record.id)?.queuedMessages?.messages).toEqual(["held"]);
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it.each([false, true])(
+      "preserves post-start and actual-failure projection (start fails=%s)",
+      async (fails) => {
+        const cwd = resolve(".");
+        const { record, service, sessions } = await setup({ worktreePath: cwd });
+        await unreadableResources("list-windows");
+        if (fails) {
+          createTmuxCommandSessionMock.mockRejectedValueOnce(new Error("actual launch failure"));
+          getTmuxPanePidMock.mockResolvedValue(null);
+        }
+        try {
+          const view = await service.runService(record.id, "web", { command: "pnpm dev", cwd });
+          expect(view).toMatchObject({
+            status: fails ? "errored" : "running",
+            state: "error",
+            runtimeAlive: false,
+            error: fails ? "actual launch failure" : expect.stringContaining("list-windows"),
+          });
+          expect(createTmuxCommandSessionMock).toHaveBeenCalledTimes(1);
+          expect(writeServiceInstanceMock).toHaveBeenCalledTimes(1);
+          expect(serviceRecords.get(serviceKey(record.id, "web"))?.status).toBe(
+            fails ? "errored" : "running",
+          );
+          const events = logSpurEventMock.mock.calls.map(([, entry]) => entry.event);
+          expect(events).toContain(fails ? "service.run.failed" : "service.run.completed");
+          expect(events).not.toContain(fails ? "service.run.completed" : "service.run.failed");
+          if (!fails) {
+            expect(killTmuxSessionMock).not.toHaveBeenCalled();
+            expect(terminateAgentProcessesMock).not.toHaveBeenCalled();
+          }
+          expect(sessions.get(record.id)).toEqual(record);
+        } finally {
+          service.dispose();
+        }
+      },
+    );
   });
 
   it("AC4: a timeout-killed ps fork with healthy tmux legs reads probeUnresponsive:true", async () => {

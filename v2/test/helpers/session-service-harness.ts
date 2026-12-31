@@ -1701,6 +1701,17 @@ type SessionServiceInternals = {
   runDeliveryLoop(sessionId: string): Promise<void>;
   tokenBudgetActivationError(session: SessionRecord): string | undefined;
   stopForTokenBudget(view: Pick<SessionRecord, "id">): Promise<boolean>;
+  parkStaleSession(view: Pick<SessionView, "id">): Promise<void>;
+  readReportingPaneState(
+    tmuxSession: string,
+    session: SessionRecord,
+    readExists?: () => Promise<boolean>,
+  ): Promise<{
+    exists: boolean;
+    paneDead: boolean;
+    diagnostic?: string;
+    observationDeadline?: true;
+  }>;
   queueDeliveryInFlight: Set<string>;
   tryDeliverQueuedMessage(sessionId: string): Promise<boolean>;
   deliverPrepared(
@@ -2549,6 +2560,7 @@ export {
   hasPendingTelegramSendMock,
   pendingTriggerSendWorkIdsMock,
   listServiceInstancesForSessionMock,
+  listActiveServiceProblemsMock,
   readServiceInstanceMock,
   writeServiceInstanceMock,
   serviceRecords,

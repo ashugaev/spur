@@ -831,6 +831,35 @@ describe("runtime-tmux shared probe cache", () => {
     await expect(tmuxPaneDead("api-1")).rejects.toThrow("list-panes failed");
   });
 
+  it.each([
+    ["list-windows", true],
+    ["list-panes", true],
+    ["list-windows", false],
+    ["list-panes", false],
+  ] as const)(
+    "tmux deadline P2 producer %s preserves positive timeout provenance only (%s)",
+    async (command, classified) => {
+      execFileAsyncMock.mockImplementation(async (_file, args) => {
+        if (args.includes(command)) {
+          const error = new Error("The operation was aborted");
+          throw classified ? Object.assign(error, { killed: true, signal: "SIGTERM" }) : error;
+        }
+        throw new Error(`unexpected exec: ${args.join(" ")}`);
+      });
+      const { tmuxSessionExists, tmuxPaneDead, TmuxProbeUnknownError } =
+        await import("../../src/runtime-tmux.js");
+      const read = command === "list-windows" ? tmuxSessionExists : tmuxPaneDead;
+      await expect(read("api-1")).rejects.toMatchObject({
+        name: "TmuxProbeUnknownError",
+        observationDeadline: classified,
+        message: `tmux ${command} failed: The operation was aborted`,
+      });
+      expect(
+        new TmuxProbeUnknownError(`tmux ${command} failed: The operation was aborted`),
+      ).toHaveProperty("observationDeadline", false);
+    },
+  );
+
   // AC11 (rewritten, DELTA 1): a getTmuxSessionPresence/getTmuxPanePresence
   // read costs no additional tmux fork beyond the ONE that
   // tmuxSessionExists/tmuxPaneDead already pay for the same fleet snapshot —

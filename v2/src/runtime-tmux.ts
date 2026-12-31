@@ -39,7 +39,10 @@ const SENSITIVE_TMUX_CLOSE_WAIT_MS = 1_000;
 const SENSITIVE_TMUX_CLEANUP_ATTEMPTS = 3;
 
 export class TmuxProbeUnknownError extends Error {
-  constructor(diagnostic: string) {
+  constructor(
+    diagnostic: string,
+    readonly observationDeadline = false,
+  ) {
     super(diagnostic);
     this.name = "TmuxProbeUnknownError";
   }
@@ -306,7 +309,7 @@ export async function tmuxSessionExists(
   options?: { fresh?: boolean },
 ): Promise<boolean> {
   const result = await getTmuxSessionPresence(sessionName, options);
-  if (result.diagnostic) throw new TmuxProbeUnknownError(result.diagnostic);
+  if (result.diagnostic) throw new TmuxProbeUnknownError(result.diagnostic, result.unresponsive);
   return result.present;
 }
 
@@ -473,7 +476,7 @@ export async function tmuxPaneDead(
   options?: { fresh?: boolean },
 ): Promise<boolean> {
   const result = await getTmuxPanePresence(sessionName, options);
-  if (result.diagnostic) throw new TmuxProbeUnknownError(result.diagnostic);
+  if (result.diagnostic) throw new TmuxProbeUnknownError(result.diagnostic, result.unresponsive);
   return result.dead;
 }
 

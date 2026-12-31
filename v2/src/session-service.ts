@@ -3291,6 +3291,10 @@ class AgentProcessProbeUnknownError extends TmuxProbeUnknownError {
 
 class PsDeadlineProbeUnknownError extends AgentProcessProbeUnknownError {}
 
+function isObservationDeadlineError(error: TmuxProbeUnknownError): boolean {
+  return error instanceof PsDeadlineProbeUnknownError || error.observationDeadline;
+}
+
 function submitProbeFailure(diagnostic: string, unresponsive: boolean): TmuxProbeUnknownError {
   return unresponsive && diagnostic === PS_ABORT_DIAGNOSTIC
     ? new PsDeadlineProbeUnknownError(diagnostic)
@@ -11383,9 +11387,9 @@ export class SessionService {
           if (!latest) return undefined;
           const workspace = probeWorkspace(latest.worktreePath);
           if (runtime.probeUnresponsive || runtime.diagnostic || workspace.diagnostic) {
-            const psDeadline = isLivePsDeadline(current, runtime);
+            const deadline = isLiveObservationDeadline(current, runtime);
             const runtimeDiagnostic =
-              psDeadline && workspace.diagnostic ? undefined : runtime.diagnostic;
+              deadline && workspace.diagnostic ? undefined : runtime.diagnostic;
             this.retainDetectionError(
               current,
               runtimeDiagnostic ?? workspace.diagnostic ?? "runtime state unknown",
@@ -11394,7 +11398,7 @@ export class SessionService {
                 : "other",
               probeRevision,
               undefined,
-              { deadline: psDeadline && !workspace.diagnostic },
+              { deadline: deadline && !workspace.diagnostic },
             );
             return undefined;
           }
@@ -11569,7 +11573,7 @@ export class SessionService {
           "runtime_probe",
           probeRevision,
           undefined,
-          { deadline: isLivePsDeadline(current, confirmed) },
+          { deadline: isLiveObservationDeadline(current, confirmed) },
         );
         return;
       }
@@ -17166,12 +17170,13 @@ export class SessionService {
         this.lifecycle.snapshot(session.id).revision === reportingRevision
           ? current
           : session;
-      const { exists, paneDead } = await this.sidecarPaneState(
+      const { exists, paneDead, observationDeadline } = await this.sidecarPaneState(
         owner.id,
         name,
         reportingSession,
         heldFailures,
       );
+      if (observationDeadline) continue;
       const view: SessionSidecarView = {
         name,
         alive: exists && !paneDead,
@@ -19132,7 +19137,8 @@ export class SessionService {
     const services = listServiceInstancesForSession(this.config.dataDir, sessionId);
     const views: ServiceInstanceView[] = [];
     for (const service of services) {
-      views.push(await this.enrichService(service));
+      const result = await this.enrichService(service);
+      if (!result.observationDeadline) views.push(result.view);
     }
     return views;
   }
@@ -19146,7 +19152,7 @@ export class SessionService {
     if (!service) {
       throw new Error(`Service not found: ${sessionId}/${serviceId}`);
     }
-    return this.enrichService(service);
+    return (await this.enrichService(service)).view;
   }
 
   async runService(
@@ -19276,7 +19282,7 @@ export class SessionService {
           tmuxSession,
         },
       });
-      return await this.enrichService(record);
+      return (await this.enrichService(record)).view;
     } catch (error) {
       await signalSidecarPane(tmuxSession);
       const message = error instanceof Error ? error.message : String(error);
@@ -19303,7 +19309,7 @@ export class SessionService {
           serviceId,
         },
       });
-      return this.enrichService(record);
+      return (await this.enrichService(record)).view;
     }
   }
 
@@ -27177,7 +27183,7 @@ export class SessionService {
           "runtime_probe",
           probeRevision,
           undefined,
-          { deadline: error instanceof PsDeadlineProbeUnknownError },
+          { deadline: isObservationDeadlineError(error) },
         );
       }
       throw error;
@@ -28565,7 +28571,7 @@ export class SessionService {
           "runtime_probe",
           probeRevision,
           undefined,
-          { deadline: error instanceof PsDeadlineProbeUnknownError },
+          { deadline: isObservationDeadlineError(error) },
         );
       }
       if (
@@ -32949,6 +32955,8 @@ export class SessionService {
       const diagnostic =
         runtime.diagnostic ?? "runtime probe (tmux or ps) timed out; runtime state unknown";
       if (isLivePsDeadline(session, runtime)) throw new PsDeadlineProbeUnknownError(diagnostic);
+      if (isLiveObservationDeadline(session, runtime))
+        throw new TmuxProbeUnknownError(diagnostic, true);
       this.retainDetectionError(session, diagnostic, "runtime_probe", probeRevision);
       throw new TmuxProbeUnknownError(diagnostic);
     }
@@ -36947,7 +36955,7 @@ export class SessionService {
             "runtime_probe",
             probeRevision,
             undefined,
-            { deadline: error instanceof PsDeadlineProbeUnknownError },
+            { deadline: isObservationDeadlineError(error) },
           );
         }
         const failure = error instanceof Error ? error.message : String(error);
@@ -37875,11 +37883,12 @@ export class SessionService {
   private async enrichService(
     service: ServiceInstanceRecord,
     heldFailures?: HeldObservationFailure[],
-  ): Promise<ServiceInstanceView> {
+  ): Promise<{ view: ServiceInstanceView; observationDeadline: boolean }> {
     const {
       exists: runtimeAlive,
       paneDead,
       diagnostic,
+      observationDeadline,
     } = await this.readReportingPaneState(
       service.tmuxSession,
       readSession(this.config.dataDir, service.sessionId) ?? undefined,
@@ -37908,12 +37917,19 @@ export class SessionService {
     }
 
     return {
-      ...service,
-      ...(diagnostic && !service.error ? { error: diagnostic } : {}),
-      runtimeAlive,
-      state,
-      lastActivityAt,
-      problemRuleIds,
+      observationDeadline:
+        observationDeadline === true &&
+        service.status === "running" &&
+        !service.error &&
+        problemRuleIds.length === 0,
+      view: {
+        ...service,
+        ...(diagnostic && !service.error ? { error: diagnostic } : {}),
+        runtimeAlive,
+        state,
+        lastActivityAt,
+        problemRuleIds,
+      },
     };
   }
 
@@ -39116,7 +39132,7 @@ export class SessionService {
       session.status === "stopped" ? this.lifecycle.snapshot(session.id).revision : undefined;
     let hasIssue = false;
     for (const service of listServiceInstancesForSession(this.config.dataDir, session.id)) {
-      if (service.status !== "running") {
+      if (service.status !== "running" || service.error) {
         hasIssue = true;
       } else {
         const runtime = await this.readReportingPaneState(
@@ -39126,8 +39142,7 @@ export class SessionService {
           heldFailures,
         );
         hasIssue ||=
-          Boolean(runtime.diagnostic) ||
-          !runtime.exists ||
+          (!runtime.observationDeadline && (Boolean(runtime.diagnostic) || !runtime.exists)) ||
           listActiveServiceProblems(
             this.config.dataDir,
             session.project,
@@ -41510,7 +41525,12 @@ export class SessionService {
     sidecarName: string,
     session: SessionRecord,
     heldFailures: HeldObservationFailure[],
-  ): Promise<{ exists: boolean; paneDead: boolean; diagnostic?: string }> {
+  ): Promise<{
+    exists: boolean;
+    paneDead: boolean;
+    diagnostic?: string;
+    observationDeadline?: true;
+  }> {
     return this.readReportingPaneState(
       sidecarTmuxSession(ownerId, sidecarName),
       session,
@@ -41524,7 +41544,12 @@ export class SessionService {
     session?: SessionRecord,
     readExists: () => Promise<boolean> = () => tmuxSessionExists(tmuxSession),
     heldFailures?: HeldObservationFailure[],
-  ): Promise<{ exists: boolean; paneDead: boolean; diagnostic?: string }> {
+  ): Promise<{
+    exists: boolean;
+    paneDead: boolean;
+    diagnostic?: string;
+    observationDeadline?: true;
+  }> {
     const probeRevision = session && this.lifecycle.snapshot(session.id).revision;
     let exists: boolean;
     let paneDead: boolean;
@@ -41536,7 +41561,7 @@ export class SessionService {
       paneDead = exists && (await tmuxPaneDead(tmuxSession));
     } catch (error) {
       if (!(error instanceof TmuxProbeUnknownError)) throw error;
-      if (session && probeRevision !== undefined)
+      if (!isObservationDeadlineError(error) && session && probeRevision !== undefined)
         this.retainDetectionError(
           session,
           `Resource readout ${tmuxSession}: ${error.message}`,
@@ -41545,7 +41570,12 @@ export class SessionService {
           "strict",
           { heldFailures },
         );
-      return { exists: false, paneDead: false, diagnostic: error.message };
+      return {
+        exists: false,
+        paneDead: false,
+        diagnostic: error.message,
+        ...(isObservationDeadlineError(error) ? { observationDeadline: true } : {}),
+      };
     }
     if (session && probeRevision !== undefined) {
       const latest = readSession(this.config.dataDir, session.id);
@@ -41583,17 +41613,17 @@ export class SessionService {
           }
           const workspace = probeWorkspace(cleared.worktreePath);
           if (runtime.probeUnresponsive || workspace.diagnostic) {
-            const psDeadline = isLivePsDeadline(cleared, runtime);
+            const deadline = isLiveObservationDeadline(cleared, runtime);
             this.retainDetectionError(
               cleared,
-              (psDeadline ? workspace.diagnostic : undefined) ??
+              (deadline ? workspace.diagnostic : undefined) ??
                 runtime.diagnostic ??
                 workspace.diagnostic ??
                 "runtime state unknown",
-              psDeadline && workspace.diagnostic ? "other" : "runtime_probe",
+              deadline && workspace.diagnostic ? "other" : "runtime_probe",
               probeRevision,
               undefined,
-              { deadline: psDeadline && !workspace.diagnostic },
+              { deadline: deadline && !workspace.diagnostic },
             );
           } else if (
             workspace.exists &&
@@ -41773,7 +41803,8 @@ export class SessionService {
     const heldFailures = classified.heldFailures ?? [];
     const services: ServiceInstanceView[] = [];
     for (const service of listServiceInstancesForSession(this.config.dataDir, session.id)) {
-      services.push(await this.enrichService(service, heldFailures));
+      const result = await this.enrichService(service, heldFailures);
+      if (!result.observationDeadline) services.push(result.view);
     }
 
     const project = this.resolveProjectForSession(session);
