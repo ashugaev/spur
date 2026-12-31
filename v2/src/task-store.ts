@@ -6,6 +6,7 @@ import { MAX_TASK_ID, TASK_ID_PATTERN } from "./task-id.js";
 import { AGENT_NAMES, type AgentName } from "./types.js";
 
 export type TaskPriority = "low" | "normal" | "high" | "urgent";
+export type TaskAssignee = { kind: "agent" | "member"; id: string };
 export type TaskSource = { kind: "manual" } | { kind: "linear"; externalId: string; url: string };
 export type TaskLink =
   | { kind: "ticket" | "pr" | "url"; url: string }
@@ -44,6 +45,7 @@ export interface Task extends TaskInput {
   revision: number;
   createdAt: string;
   updatedAt: string;
+  assignedMember?: string;
 }
 
 export interface OnDoneRule {
@@ -214,6 +216,7 @@ interface TaskRow {
   source: BlobColumn;
   links: BlobColumn;
   assignedAgent: BlobColumn | null;
+  assignedMember: BlobColumn | null;
   dependsOn: BlobColumn;
   paused: number;
   createdAt: BlobColumn;
@@ -388,6 +391,103 @@ const MIGRATIONS: readonly ((db: DatabaseSync) => void)[] = [
       CREATE INDEX task_runs_session ON task_runs (project_id, session_id);
     `);
   },
+  (db) => {
+    db.exec(`
+      ALTER TABLE tasks ADD COLUMN assigned_member TEXT;
+      CREATE TABLE task_queue_projects (
+        project_id TEXT PRIMARY KEY,
+        protected INTEGER NOT NULL DEFAULT 0,
+        rank_revision INTEGER NOT NULL DEFAULT 0,
+        epoch INTEGER NOT NULL DEFAULT 0,
+        policy TEXT,
+        preview TEXT,
+        activation TEXT
+      );
+      CREATE TABLE task_queue_tasks (
+        project_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        enrolled INTEGER NOT NULL DEFAULT 0,
+        status_generation INTEGER NOT NULL DEFAULT 0,
+        verified_generation INTEGER,
+        promotion INTEGER,
+        PRIMARY KEY (project_id, task_id)
+      );
+      CREATE TABLE task_queue_slots (
+        project_id TEXT NOT NULL,
+        phase TEXT NOT NULL CHECK (phase IN ('shadow', 'live')),
+        generation INTEGER NOT NULL,
+        rule_id TEXT NOT NULL,
+        due_at INTEGER NOT NULL,
+        observed_at INTEGER NOT NULL,
+        observation TEXT,
+        PRIMARY KEY (project_id, phase, generation, rule_id)
+      );
+      CREATE TABLE task_queue_occurrences (
+        id INTEGER PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        phase TEXT NOT NULL CHECK (phase IN ('shadow', 'live')),
+        generation INTEGER NOT NULL,
+        rule_id TEXT NOT NULL,
+        edge TEXT NOT NULL,
+        status_generation INTEGER NOT NULL,
+        due_at INTEGER NOT NULL,
+        root TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('pending', 'observed', 'overlap', 'retired', 'taken', 'budget')),
+        UNIQUE (project_id, task_id, phase, generation, rule_id, edge)
+      );
+      CREATE INDEX task_queue_occurrences_pending
+        ON task_queue_occurrences (project_id, task_id, generation, due_at, rule_id)
+        WHERE phase = 'live' AND state = 'pending';
+      CREATE TABLE task_queue_attempts (
+        run_id TEXT PRIMARY KEY,
+        occurrence_id INTEGER NOT NULL REFERENCES task_queue_occurrences(id),
+        project_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        epoch INTEGER NOT NULL,
+        rule_id TEXT NOT NULL,
+        root TEXT NOT NULL,
+        task_status TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        owner TEXT NOT NULL,
+        request TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('prepared', 'owned', 'finished', 'refunded')),
+        session_id TEXT,
+        grant_verifier TEXT,
+        grant_launch TEXT
+      );
+      CREATE UNIQUE INDEX task_queue_attempts_active
+        ON task_queue_attempts (project_id, task_id) WHERE state IN ('prepared', 'owned');
+      CREATE INDEX task_queue_attempts_root ON task_queue_attempts (project_id, root);
+      CREATE INDEX task_queue_attempts_agent ON task_queue_attempts (project_id, agent_id);
+
+      CREATE TRIGGER task_queue_rank_insert AFTER INSERT ON tasks BEGIN
+        INSERT INTO task_queue_projects (project_id, rank_revision) VALUES (NEW.project_id, 1)
+          ON CONFLICT (project_id) DO UPDATE SET rank_revision = rank_revision + 1;
+      END;
+      CREATE TRIGGER task_queue_rank_update AFTER UPDATE OF priority, status ON tasks
+        WHEN OLD.priority != NEW.priority OR OLD.status != NEW.status
+      BEGIN
+        INSERT INTO task_queue_projects (project_id, rank_revision) VALUES (NEW.project_id, 1)
+          ON CONFLICT (project_id) DO UPDATE SET rank_revision = rank_revision + 1;
+      END;
+      CREATE TRIGGER task_queue_status_generation AFTER UPDATE OF status ON tasks
+        WHEN OLD.status != NEW.status
+      BEGIN
+        INSERT INTO task_queue_tasks (project_id, task_id, status_generation)
+          VALUES (NEW.project_id, NEW.id, 1)
+          ON CONFLICT (project_id, task_id) DO UPDATE SET status_generation = status_generation + 1;
+      END;
+      CREATE TRIGGER task_queue_status_set_insert AFTER INSERT ON task_status_sets BEGIN
+        INSERT INTO task_queue_projects (project_id, rank_revision) VALUES (NEW.project_id, 1)
+          ON CONFLICT (project_id) DO UPDATE SET rank_revision = rank_revision + 1;
+      END;
+      CREATE TRIGGER task_queue_status_set_update AFTER UPDATE ON task_status_sets BEGIN
+        INSERT INTO task_queue_projects (project_id, rank_revision) VALUES (NEW.project_id, 1)
+          ON CONFLICT (project_id) DO UPDATE SET rank_revision = rank_revision + 1;
+      END;
+    `);
+  },
 ];
 
 // Node 22 truncates TEXT results at embedded NULs. Read the complete UTF-8 bytes.
@@ -395,7 +495,8 @@ const TASK_COLUMNS = `CAST(project_id AS BLOB) AS projectId, CAST(id AS BLOB) AS
   CAST(title AS BLOB) AS title, CAST(description AS BLOB) AS description,
   CAST(status AS BLOB) AS status, CAST(priority AS BLOB) AS priority,
   CAST(source AS BLOB) AS source, CAST(links AS BLOB) AS links,
-  CAST(assigned_agent AS BLOB) AS assignedAgent, CAST(depends_on AS BLOB) AS dependsOn,
+  CAST(assigned_agent AS BLOB) AS assignedAgent, CAST(assigned_member AS BLOB) AS assignedMember,
+  CAST(depends_on AS BLOB) AS dependsOn,
   paused, CAST(created_at AS BLOB) AS createdAt, CAST(updated_at AS BLOB) AS updatedAt`;
 const STATUS_SET_COLUMNS = `revision, CAST(statuses AS BLOB) AS statuses,
   CAST(initial_status AS BLOB) AS initialStatus, CAST(final_statuses AS BLOB) AS finalStatuses,
@@ -499,6 +600,7 @@ function rowToTask(row: TaskRow): Task {
       where,
     ),
     assignedAgent: row.assignedAgent === null ? null : text(row.assignedAgent),
+    ...(row.assignedMember === null ? {} : { assignedMember: text(row.assignedMember) }),
     dependsOn: parseJson(row.dependsOn, isStringArray, "dependsOn", where),
     paused: row.paused !== 0,
     createdAt: text(row.createdAt),
