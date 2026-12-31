@@ -221,6 +221,7 @@ import {
   type HandoffSessionRequest,
   type HandoffSessionResponse,
   type TodoMutationRequest,
+  type TodoWaitTarget,
   type TodoProjection,
   type CloseoutEntry,
   type CloseoutManifestView,
@@ -4622,9 +4623,19 @@ export function createProgram(cliEntrypoint: string): Command {
     .requiredOption("--session <id>", "Session id")
     .requiredOption("--reason <reason>", "Hold reason")
     .option("--human-action <action>", "Required human action")
+    .option("--wait-pr <url>", "Wake this session once when the GitHub PR merges or closes")
+    .option("--wait-session <id>", "Wake this session once when the session ends")
     .option("--json", "Print raw JSON")
     .action(async (itemId: string, options, command) => {
       const humanAction = options.humanAction as string | undefined;
+      const waitPr = options.waitPr as string | undefined;
+      const waitSession = options.waitSession as string | undefined;
+      if (humanAction && (waitPr || waitSession))
+        throw new Error("--wait-pr and --wait-session cannot combine with --human-action");
+      const waitFor: TodoWaitTarget[] = [
+        ...(waitPr ? [{ kind: "pr" as const, url: waitPr }] : []),
+        ...(waitSession ? [{ kind: "session" as const, sessionId: waitSession }] : []),
+      ];
       await runTodo({
         session: options.session as string,
         json: Boolean(options.json),
@@ -4634,6 +4645,7 @@ export function createProgram(cliEntrypoint: string): Command {
           reason: options.reason as string,
           blocker: humanAction ? "human" : "external",
           ...(humanAction ? { requiredHumanAction: humanAction } : {}),
+          ...(waitFor.length > 0 ? { waitFor } : {}),
         },
         configPath: prepareInstanceConfig(command.parent?.parent as Command).configPath,
       });

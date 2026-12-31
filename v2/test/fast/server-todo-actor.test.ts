@@ -177,6 +177,79 @@ describe("ToDo actor identity", () => {
     });
   }
 
+  it("rejects invalid waitFor", async () => {
+    const { session, url } = await fixture();
+    const post = (body: unknown) =>
+      fetch(`${url}/${session.id}/todo`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-spur-origin": "cli" },
+        body: JSON.stringify(body),
+      });
+    const added = (await (
+      await post({ action: "add", text: "Wait", reason: "r" })
+    ).json()) as TodoProjection;
+    const itemId = added.items[0]?.id;
+    const hold = { action: "hold", itemId, reason: "r" };
+    const bad: unknown[] = [
+      { ...hold, blocker: "external", waitFor: [] },
+      { ...hold, blocker: "external", waitFor: [{ kind: "pr", url: "not a url" }] },
+      { ...hold, blocker: "external", waitFor: [{ kind: "pr", url: "https://example.com/x" }] },
+      { ...hold, blocker: "external", waitFor: [{ kind: "session", sessionId: " " }] },
+      { ...hold, blocker: "external", waitFor: [{ kind: "session", sessionId: "a", extra: 1 }] },
+      {
+        ...hold,
+        blocker: "external",
+        waitFor: [
+          { kind: "session", sessionId: "a" },
+          { kind: "session", sessionId: "b" },
+        ],
+      },
+      {
+        ...hold,
+        blocker: "human",
+        requiredHumanAction: "ok",
+        waitFor: [{ kind: "session", sessionId: "a" }],
+      },
+    ];
+    for (const body of bad) {
+      const response = await post(body);
+      expect(response.status).toBe(400);
+      expect(((await response.json()) as { code: string }).code).toBe("invalid_todo_request");
+    }
+  });
+
+  it("accepts a session waitFor", async () => {
+    const { dataDir, session, url } = await fixture();
+    writeSession(dataDir, {
+      ...session,
+      id: "test-target",
+      tmuxSession: "test-target",
+      status: "running",
+    });
+    const post = (body: unknown) =>
+      fetch(`${url}/${session.id}/todo`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-spur-origin": "cli" },
+        body: JSON.stringify(body),
+      });
+    const added = (await (
+      await post({ action: "add", text: "Wait", reason: "r" })
+    ).json()) as TodoProjection;
+    const response = await post({
+      action: "hold",
+      itemId: added.items[0]?.id,
+      reason: "r",
+      blocker: "external",
+      waitFor: [{ kind: "session", sessionId: " test-target " }],
+    });
+    expect(response.status).toBe(200);
+    const held = (await response.json()) as TodoProjection;
+    expect(held.items[0]?.latestTransition?.blocker).toEqual({
+      kind: "external",
+      waitFor: [{ kind: "session", sessionId: "test-target" }],
+    });
+  });
+
   for (const asynchronous of [false, true]) {
     it(`accepts ${asynchronous ? "asynchronous" : "synchronous"} identity lookup`, async () => {
       const identity = { id: "test-actor", agent: "codex" as const };

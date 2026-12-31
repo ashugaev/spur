@@ -108,7 +108,7 @@ Project is a configured project id, the Shepherd project, a page project or an u
 - `POST /sessions/:id/respawn` — `reasoningEffort`: omitted carries same-agent override, agent switch drops it, `null` uses project default; abandoned handoff successor `409 session_not_restorable`, recover its predecessor; `v2/src/session-service.ts`.
 - `POST /sessions/:id/switch-auth` — next-request managed account or Auto; `v2/src/server.ts`.
 - `GET /sessions/:id/todo` — own items; archived too; `404` without a ledger
-- `POST /sessions/:id/todo` — own items; `409 todo_ledger_empty|todo_open_work|todo_transition_conflict`. See [todo](commands.md#todo-snapshot)
+- `POST /sessions/:id/todo` — own items; `hold` takes optional `waitFor` (external only, one `{kind:"pr",url}` and/or one `{kind:"session",sessionId}`), `400 invalid_todo_request` for an invalid or unwakeable target; `409 todo_ledger_empty|todo_open_work|todo_transition_conflict`. See [todo](commands.md#todo-snapshot)
 - `GET /sessions/:id/snapshots` — metadata; `order=asc|desc` (default asc), `limit` 1..100, exclusive `before`/`after` versions; a session with `taskDataVersion: 1` lists published snapshots of its task; archived too; `400 invalid_snapshot_request|404|500 snapshot_corrupt`; `v2/src/snapshots.ts`
 - `POST /sessions/:id/snapshots` — `{content, final?}`; caller header, when set, must equal `:id`; `400|404|409 snapshot_conflict|413 snapshot_too_large`. See [snapshot](commands.md#todo-snapshot)
 - `GET /sessions/:id/snapshots/:version` — positive integer or `latest` published version; valid unfinished versions return `404`; adds `freshness`; `includeDone=1` adds `done`; archived too, no wake; `400|404|500 snapshot_corrupt|500 todo_ledger_corrupt`. See [snapshots](snapshots.md#read)

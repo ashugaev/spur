@@ -1350,6 +1350,15 @@ export interface SessionQueuedMessagesState {
 export interface TodoResumeWakeOrigin {
   itemId: string;
   eventId: string;
+  /** "wait": daemon wake or reminder bound to the item_held event `eventId`. */
+  kind?: "wait";
+}
+
+/** Per held item: free-text reminder budget and the one dependency wake of the current hold. */
+export interface TodoHoldWakeState {
+  itemId: string;
+  reminders?: { count: number; at: string };
+  wake?: { holdEventId: string; attempts: number; at: string; delivered?: true };
 }
 
 export interface ColdQueuedInput {
@@ -1629,6 +1638,7 @@ export interface SessionRecord {
     clarified?: true;
     escalated?: true;
   };
+  todoHoldWakes?: TodoHoldWakeState[];
   stateSubscriptions?: SessionStateSubscription[];
   error?: string;
   /** Internal provenance for a retained session error; absent on legacy records. */
@@ -1775,6 +1785,7 @@ export interface SessionView extends Omit<
   | "terminalSlotsCaptured"
   | "snapshotNudge"
   | "taskReminder"
+  | "todoHoldWakes"
   | "authChangePing"
   | "pipeline"
 > {
@@ -1868,6 +1879,7 @@ export type DashboardOmittedField =
   | "terminalSlotsCaptured"
   | "snapshotNudge"
   | "taskReminder"
+  | "todoHoldWakes"
   | "authChangePing";
 
 export interface DashboardSessionView extends Omit<SessionRecord, DashboardOmittedField> {
@@ -2215,7 +2227,11 @@ export type TodoActor =
   | { kind: "human"; origin: "cli" | "ui" | "mcp" | "telegram" }
   | { kind: "system"; source: "spawn" | "legacy_migration" | "handoff" };
 
-export type TodoBlocker = { kind: "external" } | { kind: "human"; requiredAction: string };
+export type TodoWaitTarget = { kind: "pr"; url: string } | { kind: "session"; sessionId: string };
+
+export type TodoBlocker =
+  | { kind: "external"; waitFor?: TodoWaitTarget[] }
+  | { kind: "human"; requiredAction: string };
 
 export interface TodoHandoffRef {
   sessionId: string;
@@ -2321,6 +2337,7 @@ export type TodoMutationRequest =
       reason: string;
       blocker: "external" | "human";
       requiredHumanAction?: string;
+      waitFor?: TodoWaitTarget[];
     }
   | { action: "resume"; itemId: string };
 
