@@ -104,8 +104,11 @@ import {
   readBranchPushUrl,
   readBranchDestination,
   readCurrentBranch,
+  readGitWorkspaceIdentity,
   readDoctorBranchHint,
+  readInPlaceCheckout,
   readRemoteUrls,
+  renameWorkspaceBranch,
   resolveDoctorRepoRoot,
   resolveRepoPathFromWorktree,
   workspaceExists,
@@ -220,6 +223,87 @@ beforeEach(() => {
   mockRealpathSync.mockImplementation((path) => mockRealpathValue(path));
 });
 
+describe("branch binding:", () => {
+  it("reads canonical checkout and common Git directory", async () => {
+    mockGitSuccess("/repo/checkout");
+    mockGitSuccess("../shared.git");
+    mockGitSuccess("refs/heads/feature/before");
+    expect(await readGitWorkspaceIdentity("/repo/checkout")).toEqual({
+      root: "/repo/checkout",
+      commonDir: "/repo/shared.git",
+      branch: "feature/before",
+    });
+    expect(mockExecFileAsync).toHaveBeenCalledWith(
+      "git",
+      ["rev-parse", "--show-toplevel"],
+      gitProbeOpts("/repo/checkout"),
+    );
+    expect(mockExecFileAsync).toHaveBeenCalledWith(
+      "git",
+      ["rev-parse", "--git-common-dir"],
+      gitProbeOpts("/repo/checkout"),
+    );
+    expect(mockExecFileAsync).toHaveBeenCalledWith(
+      "git",
+      ["symbolic-ref", "--quiet", "HEAD"],
+      gitProbeOpts("/repo/checkout"),
+    );
+  });
+
+  it("keeps a checkout and common directory distinct from siblings without trailing space", async () => {
+    const repo = "/repo/checkout\u00a0";
+    const commonDir = "/repo/shared.git\u00a0";
+    const existingPaths = new Set([repo, commonDir, repo.trimEnd(), commonDir.trimEnd()]);
+    mockRealpathSync.mockImplementation((path) => {
+      if (typeof path === "string" && existingPaths.has(path)) return path;
+      throw fsError("ENOENT");
+    });
+    mockGitSuccess(repo);
+    mockGitSuccess(commonDir);
+    mockGitSuccess("refs/heads/feature/before");
+    await expect(readGitWorkspaceIdentity(repo)).resolves.toEqual({
+      root: repo,
+      commonDir,
+      branch: "feature/before",
+    });
+    mockGitSuccess(repo);
+    mockGitSuccess(repo);
+    mockGitSuccess(commonDir);
+    mockGitSuccess("refs/heads/feature/before");
+    mockGitSuccess("refs/heads/feature/before commit");
+    await expect(readInPlaceCheckout(repo)).resolves.toEqual({
+      cwd: repo,
+      root: repo,
+      branch: "feature/before",
+    });
+  });
+
+  it("reports detached HEAD without accepting a non-branch symbolic ref", async () => {
+    mockGitSuccess("/repo/checkout");
+    mockGitSuccess(".git");
+    mockGitFailure("not a symbolic ref");
+    await expect(readGitWorkspaceIdentity("/repo/checkout")).resolves.toMatchObject({
+      branch: "HEAD",
+    });
+    mockGitSuccess("/repo/checkout");
+    mockGitSuccess(".git");
+    mockGitSuccess("refs/tags/feature/before");
+    await expect(readGitWorkspaceIdentity("/repo/checkout")).rejects.toThrow(
+      "HEAD does not reference a local branch",
+    );
+  });
+
+  it("renames only the explicit old branch with bounded Git execution", async () => {
+    mockGitSuccess();
+    await renameWorkspaceBranch("/repo/checkout", "feature/before", "feature/after");
+    expect(mockExecFileAsync).toHaveBeenCalledWith(
+      "git",
+      ["branch", "-m", "--", "feature/before", "feature/after"],
+      gitOpts("/repo/checkout"),
+    );
+  });
+});
+
 describe("createWorktree", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -260,7 +344,15 @@ describe("createWorktree", () => {
     );
     expect(mockExecFileAsync).toHaveBeenCalledWith(
       "git",
-      ["worktree", "add", "-b", "api-1", "/tmp/spur-worktrees/api/api-1", "origin/main"],
+      [
+        "worktree",
+        "add",
+        "--no-track",
+        "-b",
+        "api-1",
+        "/tmp/spur-worktrees/api/api-1",
+        "origin/main",
+      ],
       gitOpts("/repo/api"),
     );
   });
@@ -285,7 +377,15 @@ describe("createWorktree", () => {
 
     expect(mockExecFileAsync).toHaveBeenCalledWith(
       "git",
-      ["worktree", "add", "-b", "api-1", "/tmp/spur-worktrees/api/api-1", "origin/main"],
+      [
+        "worktree",
+        "add",
+        "--no-track",
+        "-b",
+        "api-1",
+        "/tmp/spur-worktrees/api/api-1",
+        "origin/main",
+      ],
       gitOpts("/repo/api"),
     );
     expect(mockExecFileAsync).not.toHaveBeenCalledWith(
@@ -321,7 +421,7 @@ describe("createWorktree", () => {
     );
     expect(mockExecFileAsync).toHaveBeenCalledWith(
       "git",
-      ["worktree", "add", "-b", "api-1", "/tmp/spur-worktrees/api/api-1", "main"],
+      ["worktree", "add", "--no-track", "-b", "api-1", "/tmp/spur-worktrees/api/api-1", "main"],
       gitOpts("/repo/api"),
     );
   });
@@ -462,7 +562,7 @@ describe("createWorktree", () => {
     );
     expect(mockExecFileAsync).toHaveBeenCalledWith(
       "git",
-      ["worktree", "add", "-b", "api-1", "/tmp/spur-worktrees/api/api-1", "main"],
+      ["worktree", "add", "--no-track", "-b", "api-1", "/tmp/spur-worktrees/api/api-1", "main"],
       gitOpts("/repo/api"),
     );
   });
@@ -998,6 +1098,7 @@ describe("checkProjectWorkspace", () => {
     path: "/repo/api",
     defaultBranch: "main",
     worktree: true,
+    sharedSessionIds: [] as string[],
   };
 
   it("D1: reports a single failing check for a missing path and never touches git", async () => {
@@ -1032,15 +1133,25 @@ describe("checkProjectWorkspace", () => {
     mockGitSuccess(); // isGitWorktree: git rev-parse --git-dir
     mockGitFailure("missing local"); // branchRefsExist: refs/heads/main
     mockGitSuccess(); // branchRefsExist: refs/remotes/origin/main
+    mockGitSuccess("refs/heads/main"); // D4: readAttachedBranch
+    mockGitSuccess(); // D4: status --short -- .
 
     const checks = await checkProjectWorkspace(baseProjectInput);
 
     expect(checks.find((check) => check.id === "project-default-branch-resolves:api")).toEqual(
       expect.objectContaining({ ok: true, severity: "error" }),
     );
-    // D3 must be lock-free and read-only: exactly the 3 calls above (no
+    expect(checks.find((check) => check.id === "project-checkout-current:api")).toEqual(
+      expect.objectContaining({ ok: true, severity: "warn" }),
+    );
+    // D3/D4 must be lock-free and read-only: exactly the 5 calls above (no
     // workspace-lock resolution, no `git worktree prune`, no `worktree list`).
-    expect(mockExecFileAsync).toHaveBeenCalledTimes(3);
+    expect(mockExecFileAsync).toHaveBeenCalledTimes(5);
+    expect(mockExecFileAsync).toHaveBeenLastCalledWith(
+      "git",
+      ["--no-optional-locks", "status", "--short", "--untracked-files=normal", "--", "."],
+      gitOpts("/repo/api"),
+    );
   });
 
   it("D3: reports a default branch resolvable neither locally nor remotely as an error, without touching the workspace lock or worktree prune", async () => {

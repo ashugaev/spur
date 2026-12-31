@@ -10,6 +10,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -404,6 +405,33 @@ describe("runtime-tmux", () => {
       }
     }
   });
+
+  it.each(["5 1 1 0", "5 1 0 0", "5 1 1 1", "unreadable"])(
+    "captures only a visible ordinary pane cursor (%s)",
+    async (position) => {
+      execFileAsyncMock.mockResolvedValue({ stdout: `${position}\n\n  ┃\n`, stderr: "" });
+      const { captureTmuxPaneWithCursor } = await import("../../src/runtime-tmux.js");
+      await expect(captureTmuxPaneWithCursor("api-1")).resolves.toEqual(
+        position === "5 1 1 0" ? { x: 5, y: 1, lines: ["", "  ┃"] } : null,
+      );
+      expect(execFileAsyncMock).toHaveBeenCalledExactlyOnceWith(
+        "tmux",
+        [
+          "display-message",
+          "-t",
+          "=api-1:",
+          "-p",
+          "#{cursor_x} #{cursor_y} #{cursor_flag} #{pane_in_mode}",
+          ";",
+          "capture-pane",
+          "-t",
+          "=api-1:",
+          "-p",
+        ],
+        { signal: expect.any(AbortSignal) },
+      );
+    },
+  );
 
   // AC2: a capture-pane killed by its own timeout must never surface as a
   // thrown error out of captureTmuxPane — the sweep continues to the next
@@ -1678,6 +1706,121 @@ describe("runtime-tmux", () => {
     expect(spawnCalls).toHaveLength(2);
   });
 
+  const sensitiveSocketName = "fixture socket";
+  const namedSocket = join(
+    realpathSync(TEST_TMP_DIR),
+    `tmux-${process.getuid?.()}`,
+    sensitiveSocketName,
+  );
+  const inheritedSocket = join(TEST_TMP_DIR, "inherited socket");
+
+  it.each([
+    {
+      scenario: "absent server",
+      stderr: `error connecting to ${namedSocket} (No such file or directory)\n`,
+      definite: true,
+    },
+    {
+      scenario: "no server running",
+      stderr: `no server running on ${namedSocket}\n`,
+      definite: true,
+    },
+    {
+      scenario: "inherited socket",
+      stderr: `no server running on ${inheritedSocket}\n`,
+      inherited: true,
+      definite: true,
+    },
+    {
+      scenario: "inherited diagnostic with explicit socket name",
+      stderr: `no server running on ${inheritedSocket}\n`,
+      definite: false,
+    },
+    {
+      scenario: "extra text after the selected socket",
+      stderr: `no server running on ${namedSocket} extra text\n`,
+      definite: false,
+    },
+    {
+      scenario: "extra absence line",
+      stderr: `no server running on ${namedSocket}\n\n`,
+      definite: false,
+    },
+    {
+      scenario: "killed absence",
+      stderr: `error connecting to ${namedSocket} (No such file or directory)\n`,
+      killed: true,
+      definite: false,
+    },
+    { scenario: "absent session", stderr: "can't find session: api-1\n", definite: true },
+    { scenario: "other session", stderr: "can't find session: other\n", definite: false },
+    {
+      scenario: "extra output",
+      stderr: "can't find session: api-1\nother error\n",
+      definite: false,
+    },
+    { scenario: "timeout", stderr: "can't find session: api-1\n", killed: true, definite: false },
+    {
+      scenario: "missing Enter binary",
+      spawn: { code: "ENOENT", syscall: "spawn tmux", path: "tmux", stdout: "", stderr: "" },
+      definite: true,
+    },
+    { scenario: "bare ENOENT", spawn: { code: "ENOENT" }, definite: false },
+    {
+      scenario: "different spawn target",
+      spawn: { code: "ENOENT", syscall: "spawn tmux", path: "other", stdout: "", stderr: "" },
+      definite: false,
+    },
+    {
+      scenario: "non-spawn ENOENT",
+      spawn: { code: "ENOENT", syscall: "open", path: "tmux", stdout: "", stderr: "" },
+      definite: false,
+    },
+    {
+      scenario: "ENOENT with client output",
+      spawn: { code: "ENOENT", syscall: "spawn tmux", path: "tmux", stdout: "output", stderr: "" },
+      definite: false,
+    },
+    { scenario: "unstructured", definite: false },
+  ])(
+    "classifies the sensitive Enter result for $scenario without retry or text leak",
+    async ({ stderr, killed, spawn, inherited, definite }) => {
+      const sentinel = "ap1_submit_failure_secret";
+      execFileAsyncMock.mockImplementation(async (_file, args) => {
+        if (args.at(-1) === "Enter") {
+          if (spawn) throw Object.assign(new Error(sentinel), spawn);
+          if (stderr === undefined) throw new Error("can't find session: api-1");
+          throw Object.assign(new Error(sentinel), {
+            code: 1,
+            killed: killed ?? false,
+            signal: killed ? "SIGTERM" : null,
+            stdout: "",
+            stderr,
+          });
+        }
+        return { stdout: "", stderr: "" };
+      });
+      const { sendSensitiveMessageToTmux, setTmuxSocketName } =
+        await import("../../src/runtime-tmux.js");
+      setTmuxSocketName(inherited ? undefined : sensitiveSocketName);
+      vi.stubEnv("TMUX_TMPDIR", TEST_TMP_DIR);
+      vi.stubEnv("TMUX", `${inheritedSocket},1,0`);
+
+      const failure = sendSensitiveMessageToTmux("api-1", sentinel, { agent: "claude" }).finally(
+        () => vi.unstubAllEnvs(),
+      );
+      await expect(failure).rejects.toMatchObject({
+        name: "SensitiveTmuxTransportError",
+        operation: definite ? "submit-key-rejected" : "submit-key",
+      });
+      await expect(failure).rejects.not.toHaveProperty("cause");
+      await expect(failure).rejects.not.toThrow(sentinel);
+      const commands = execFileAsyncMock.mock.calls.map(([, args]) => args);
+      expect(commands.filter((args) => args.at(-1) === "Enter")).toHaveLength(1);
+      expect(commands).not.toEqual(expect.arrayContaining([expect.arrayContaining([sentinel])]));
+    },
+  );
+
   it("waits for sensitive load close before paste on success", async () => {
     const sentinel = "ap1_success_wait_secret";
     const originalLoad = new FakeSpawnChild({ autoClose: false });
@@ -2400,7 +2543,7 @@ describe("runtime-tmux", () => {
     ]);
   });
 
-  it("auto-confirms the Cursor workspace trust prompt before reporting ready", async () => {
+  it.each([false, true])("checks Cursor trust in readOnly=%s mode", async (readOnly) => {
     let captureCount = 0;
     execFileAsyncMock.mockImplementation(async (_file, args) => {
       if (args[0] === "capture-pane") {
@@ -2418,13 +2561,16 @@ describe("runtime-tmux", () => {
 
     const { waitForTmuxReady } = await import("../../src/runtime-tmux.js");
 
-    await waitForTmuxReady("api-1", ["Cursor Agent", "Composer"], 5_000, { agent: "cursor" });
+    await waitForTmuxReady("api-1", ["Cursor Agent", "Composer"], 5_000, {
+      agent: "cursor",
+      readOnly,
+    });
 
     expect(
       execFileAsyncMock.mock.calls.some(
         ([, args]) => args[0] === "send-keys" && args.includes("Enter"),
       ),
-    ).toBe(true);
+    ).toBe(!readOnly);
     expect(sleepMock).toHaveBeenCalledWith(1_000);
   });
 

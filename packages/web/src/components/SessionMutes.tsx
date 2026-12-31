@@ -2,6 +2,9 @@
 
 import { useCallback, useState } from "react";
 import { useAnchoredMenu } from "@/hooks/useAnchoredMenu";
+import { SESSION_MENU_ITEM_CLASS } from "@/components/SessionHeaderMenu";
+import { SessionHeaderIcon } from "@/components/icons/SessionHeaderIcons";
+import { cn } from "@/lib/cn";
 import { usePoll } from "@/hooks/usePoll";
 import type { PollOutcome } from "@/lib/poller";
 import { HARD_WRAP_TEXT_CLASS } from "@/design/classes";
@@ -81,9 +84,8 @@ function MuteSection({ title, mutes }: { title: string; mutes: AutoPingMute[] })
   );
 }
 
-// Agent-page header chip: active auto-ping mutes of this session, with the
-// session's mute history in the popover. Renders nothing until a mute exists.
-export function SessionMutes({ sessionId }: { sessionId: string }) {
+// Session action for active and past auto-ping mutes.
+export function SessionMutes({ sessionId, disabled }: { sessionId: string; disabled?: boolean }) {
   const [projection, setProjection] = useState<AutoPingMuteProjection | null>(null);
   const [open, setOpen] = useState(false);
 
@@ -124,21 +126,33 @@ export function SessionMutes({ sessionId }: { sessionId: string }) {
   const hasActive = active.length > 0;
 
   return (
-    <div className="relative inline-flex items-center" ref={containerRef}>
+    <div
+      className="relative"
+      onKeyDown={(event) => {
+        if (open && event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          setOpen(false);
+          buttonRef.current?.focus();
+        }
+      }}
+      ref={containerRef}
+    >
       <button
         aria-expanded={open}
         aria-haspopup="dialog"
         aria-label={hasActive ? `Muted pings ${active.length}` : "Mute history"}
-        className={
-          hasActive
-            ? "inline-flex h-5 items-center border border-[var(--color-status-attention-border)] px-1.5 text-label font-bold uppercase tracking-meta text-[var(--color-status-attention)] transition hover:bg-[var(--color-hover-overlay)]"
-            : "inline-flex h-5 items-center border border-[var(--color-border-subtle)] px-1.5 text-label uppercase tracking-meta text-[var(--color-text-tertiary)] transition hover:border-[var(--color-border-default)] hover:text-[var(--color-text-secondary)]"
-        }
+        className={cn(SESSION_MENU_ITEM_CLASS, hasActive && "text-[var(--color-status-attention)]")}
+        disabled={disabled}
         onClick={() => setOpen((value) => !value)}
         ref={buttonRef}
+        role="menuitem"
         type="button"
       >
-        {hasActive ? `Muted ${active.length}` : "Mutes"}
+        <SessionHeaderIcon>
+          <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9m4.3 13a1.9 1.9 0 0 0 3.4 0" />
+        </SessionHeaderIcon>
+        {hasActive ? `Muted notifications · ${active.length}` : "Mute history"}
       </button>
       {open ? (
         <div

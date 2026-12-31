@@ -1,8 +1,10 @@
 import {
+  act,
   fireEvent,
   render as rtlRender,
   screen,
   waitFor,
+  within,
   type RenderOptions,
 } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -96,6 +98,34 @@ describe("Dashboard tag filter", () => {
     window.localStorage.clear();
     window.history.replaceState(null, "", "/");
     mockFetch();
+  });
+
+  it("updates row dots, tag counts and filter membership while the edit is pending", async () => {
+    const post = Promise.withResolvers<Response>();
+    const fetch = vi.mocked(globalThis.fetch);
+    const read = fetch.getMockImplementation();
+    fetch.mockImplementation((input, init) => {
+      if (input === "/api/sessions/api-plain/tags" && init?.method === "POST") return post.promise;
+      return read!(input, init);
+    });
+    render(<Dashboard />);
+    const plain = await screen.findByRole("link", { name: "Plain session" });
+    const row = within(plain.closest<HTMLElement>(".data-row")!);
+    fireEvent.click(row.getByRole("button", { name: "Manage tags" }));
+    fireEvent.click(screen.getByText("A defect"));
+    expect(row.getByTitle("bug")).toBeInTheDocument();
+    expect(row.getByRole("button", { name: "Manage tags" })).toBeDisabled();
+
+    openFilters();
+    expect(tagChip("bug")).toHaveAccessibleName("bug: 2");
+    fireEvent.click(tagChip("bug"));
+    expect(screen.getByText("Plain session")).toBeInTheDocument();
+    expect(screen.queryByText("Docs session")).not.toBeInTheDocument();
+
+    await act(async () => post.resolve(Response.json({ error: "Tag refused" }, { status: 409 })));
+    expect(tagChip("bug")).toHaveAccessibleName("bug: 1");
+    expect(screen.queryByText("Plain session")).not.toBeInTheDocument();
+    expect(screen.getByText(/Tag refused/)).toBeInTheDocument();
   });
 
   it("keeps sessions carrying any selected tag (OR) and persists the array", async () => {

@@ -42,8 +42,6 @@ export interface InterfaceConsent {
   manifestArtifact?: string;
   /** Artifact ids of images shown with the request. */
   images?: string[];
-  /** Local Telegram delivery proof. Missing legacy state is unknown, never retryable. */
-  telegramDelivery?: "unattempted" | "unknown" | "delivered";
 }
 
 export type ConsentRejectReason =
@@ -102,7 +100,6 @@ export function proposeConsent(
     | "decision"
     | "outbox"
     | "authority"
-    | "telegramDelivery"
   > & { authority?: string },
   previous: InterfaceConsent | null,
   now = Date.now(),
@@ -133,7 +130,6 @@ export function proposeConsent(
     expiresAt: new Date(now + CONSENT_TTL_MS).toISOString(),
     decision: "pending",
     outbox: "pending",
-    telegramDelivery: "unattempted",
   };
 }
 
@@ -265,11 +261,7 @@ export function parseConsent(value: unknown): InterfaceConsent {
       (typeof data.manifestArtifact !== "string" || !data.manifestArtifact)) ||
     (data.images !== undefined &&
       (!Array.isArray(data.images) ||
-        !data.images.every((id) => typeof id === "string" && id.length > 0))) ||
-    (data.telegramDelivery !== undefined &&
-      data.telegramDelivery !== "unattempted" &&
-      data.telegramDelivery !== "unknown" &&
-      data.telegramDelivery !== "delivered")
+        !data.images.every((id) => typeof id === "string" && id.length > 0)))
   )
     throw new Error("Invalid interface consent record");
   if (data.boundPr !== undefined) {

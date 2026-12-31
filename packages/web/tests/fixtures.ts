@@ -256,17 +256,36 @@ export async function mockSessions(
   projects?: ProjectInfo[] | (() => ProjectInfo[]),
   backlog?: AvailableBacklogItem[] | (() => AvailableBacklogItem[]),
 ): Promise<void> {
+  const readProjects = () =>
+    (typeof projects === "function" ? projects() : (projects ?? [])).map(normalizeProject);
+  const readBacklog = () => (typeof backlog === "function" ? backlog() : (backlog ?? []));
+
+  await page.route("/api/projects", (route) => {
+    if (route.request().method() !== "GET") return route.fallback();
+    return route.fulfill({ json: readProjects() });
+  });
+  await page.route(
+    (url) => url.pathname === "/api/backlog",
+    (route) => {
+      if (route.request().method() !== "GET") return route.fallback();
+      const project = new URL(route.request().url()).searchParams.get("project");
+      const items = readBacklog();
+      return route.fulfill({
+        json: project ? items.filter((item) => item.projectId === project) : items,
+      });
+    },
+  );
+
   // Match /api/sessions but not /api/sessions/<id>
   await page.route(/\/api\/sessions(\?.*)?$/, (route) => {
-    const rawProjects = typeof projects === "function" ? projects() : (projects ?? []);
     void route.fulfill({
       status: 200,
       contentType: "application/json",
       body: JSON.stringify({
         lifecycleInstanceId: "test-instance",
         sessions: typeof sessions === "function" ? sessions() : sessions,
-        projects: rawProjects.map(normalizeProject),
-        backlog: typeof backlog === "function" ? backlog() : (backlog ?? []),
+        projects: readProjects(),
+        backlog: readBacklog(),
       }),
     });
   });
@@ -576,6 +595,10 @@ export const test = base.extend<{ unmockedApiRequests: string[] }>({
     { auto: true },
   ],
 });
+
+export async function selectSessionChat(page: Page) {
+  await page.getByRole("tab", { name: "Chat", exact: true }).click();
+}
 
 /**
  * Navigate to the given path after setting up mocks and wait until the
