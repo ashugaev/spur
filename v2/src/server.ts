@@ -1381,13 +1381,19 @@ export async function startServer(
   ): Promise<boolean> => {
     try {
       const preview = service.previewConfigReload(configPath);
-      // An unattended reload must not drop the file's projects: a config that no longer loads
-      // keeps the active config and counts as a failed reload. A cron edit stays as it was.
-      const invalid =
-        action === "fast-forward"
-          ? preview.invalidConfigs.find((entry) => entry.configPath === configPath)
-          : undefined;
-      if (invalid) throw new Error(invalid.message);
+      // An unattended reload must not shrink the registry: a config that no longer loads, or a
+      // preview that drops an active project or registration, keeps the active config and counts
+      // as a failed reload. A cron edit and connect stay as they were.
+      if (action === "fast-forward") {
+        const dropped = [
+          ...Object.keys(service.config.projects).filter((id) => !(id in preview.config.projects)),
+          ...service.getRegistryPaths().filter((path) => !preview.registryPaths.includes(path)),
+        ];
+        const reason = preview.invalidConfigs[0]?.message ?? `would drop ${dropped.join(", ")}`;
+        if (preview.invalidConfigs.length > 0 || dropped.length > 0) {
+          throw new Error(`${reason}; run \`spur connect ${configPath}\` to apply`);
+        }
+      }
       await reloadAutomation(preview, configPath, action);
       return true;
     } catch (error) {

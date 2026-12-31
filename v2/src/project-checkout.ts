@@ -153,7 +153,7 @@ export class ProjectCheckoutAlerts {
             event: "daemon.project.checkout_drift",
             level: "warn",
             projectId: observation.projectId,
-            message: `Project checkout ${observation.path} ${driftCauses(observation).join(" and ")}; spawn will not update its working tree`,
+            message: `Project checkout ${observation.path} ${driftCauses(observation).join(" and ")}`,
             details,
           }),
         );

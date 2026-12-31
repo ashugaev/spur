@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type * as EventSources from "../../src/event-sources/index.js";
@@ -87,6 +87,23 @@ function yaml(port: number, root: string, extraTrigger: boolean): string {
           "          prompt: extra sessions",
         ]
       : []),
+  ].join("\n");
+}
+
+function projectYaml(root: string, projectId: string): string {
+  return [
+    "projects:",
+    `  ${projectId}:`,
+    `    path: ${join(root, "repo")}`,
+    "    sources:",
+    "      nightly: {type: cron, schedule: '0 3 * * *', runOnStart: false}",
+    "    triggers:",
+    "      audit:",
+    "        source: nightly",
+    "        event: cron:tick",
+    "        spawn:",
+    "          prompt: other prompt",
+    "",
   ].join("\n");
 }
 
@@ -197,6 +214,92 @@ describe("registered spur.yaml changed by a fast-forward", () => {
       expect(await reloadMessages(dataDir)).toEqual([]);
       const log = await readFile(join(dataDir, "events.jsonl"), "utf8");
       expect(log).toContain("Fast-forward reload failed; previous config restored");
+    } finally {
+      await server.stop();
+    }
+  });
+
+  async function connectProject(
+    root: string,
+    port: number,
+    dir: string,
+    projectId: string,
+  ): Promise<string> {
+    const configPath = join(root, dir, "spur.yaml");
+    await mkdir(join(root, dir), { recursive: true });
+    await writeFile(configPath, projectYaml(root, projectId), "utf8");
+    const connected = await fetch(`http://127.0.0.1:${port}/projects/connect`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ configPath }),
+    });
+    expect(connected.status).toBe(200);
+    return configPath;
+  }
+
+  async function hasProject(port: number, projectId: string): Promise<boolean> {
+    const response = await fetch(`http://127.0.0.1:${port}/projects/cron?project=${projectId}`);
+    if (response.status !== 200) return false;
+    return ((await response.json()) as CronJobsResponse).projects.some(
+      (project) => project.projectId === projectId,
+    );
+  }
+
+  async function emitAndAck(
+    server: Awaited<ReturnType<typeof boot>>["server"],
+    projectId: string,
+    configPath: string,
+  ): Promise<boolean> {
+    const acknowledged: boolean[] = [];
+    server.projectConfigChanges.emit({
+      projectId,
+      configPath,
+      acknowledge: (reloaded) => acknowledged.push(reloaded),
+    });
+    await until(async () => acknowledged.length === 1);
+    return acknowledged[0]!;
+  }
+
+  it("refuses a reload that would drop an active registration whose directory is gone", async () => {
+    const { root, port, dataDir, server } = await boot();
+    try {
+      const otherPath = await connectProject(root, port, "other", "other");
+      await rm(join(root, "other"), { recursive: true });
+      expect(await emitAndAck(server, "other", otherPath)).toBe(false);
+      expect(await hasProject(port, "other")).toBe(true);
+      const log = await readFile(join(dataDir, "events.jsonl"), "utf8");
+      expect(log).toContain("Fast-forward reload failed; previous config restored");
+      expect(log).toContain("spur connect");
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("refuses a reload when a conflict marks another registration invalid", async () => {
+    const { root, port, server } = await boot();
+    try {
+      const first = await connectProject(root, port, "first", "first");
+      await connectProject(root, port, "second", "second");
+      await writeFile(first, projectYaml(root, "second"), "utf8");
+      expect(await emitAndAck(server, "first", first)).toBe(false);
+      expect(await hasProject(port, "first")).toBe(true);
+      expect(await hasProject(port, "second")).toBe(true);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("still reloads a registered config change that keeps every project", async () => {
+    const { root, port, server } = await boot();
+    try {
+      const otherPath = await connectProject(root, port, "other", "other");
+      await writeFile(
+        otherPath,
+        projectYaml(root, "other").replace("other prompt", "edited prompt"),
+        "utf8",
+      );
+      expect(await emitAndAck(server, "other", otherPath)).toBe(true);
+      expect(await hasProject(port, "other")).toBe(true);
     } finally {
       await server.stop();
     }

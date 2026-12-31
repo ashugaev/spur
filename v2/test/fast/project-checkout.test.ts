@@ -269,7 +269,12 @@ describe("ProjectCheckoutAlerts", () => {
   });
 
   it.each([
-    ["dirty on defaultBranch", { uncommittedChanges: true }, ["uncommitted changes"], ["is on"]],
+    [
+      "dirty on defaultBranch",
+      { uncommittedChanges: true },
+      ["has uncommitted changes"],
+      ["is on", "spawn will"],
+    ],
     ["off defaultBranch", { branch: "feature/x" }, ["is on feature/x, not main"], ["uncommitted"]],
     ["detached HEAD", { branch: null }, ["is on detached HEAD, not main"], ["uncommitted"]],
     [

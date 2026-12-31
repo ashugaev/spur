@@ -203,6 +203,19 @@ describe("config change during worktree creation", () => {
     expect(gaveUp()).toHaveLength(1);
   });
 
+  it("keeps a pending reload when a tick runs before anything subscribes", async () => {
+    const f = await fixture("main");
+    const service = f.start();
+    fastForwardWrites(f, () => "v: 2\n");
+    await create(service, f);
+
+    await tick(service);
+    await tick(service);
+    const changes = listen(service);
+    await tick(service);
+    expect(changes).toHaveLength(1);
+  });
+
   it("stops retrying after an acknowledged reload", async () => {
     const f = await fixture("main");
     const service = f.start();

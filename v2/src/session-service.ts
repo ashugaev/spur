@@ -12455,8 +12455,10 @@ export class SessionService {
     if (this.projectCheckoutTickRunning || this.admissionStopped) return;
     this.projectCheckoutTickRunning = true;
     try {
+      // No listener yet (boot, before the server subscribes) or none left (shutdown): the entry
+      // stays pending for a later tick instead of being marked in flight with nobody to ack it.
       for (const [configPath, entry] of this.pendingConfigChanges) {
-        if (entry.inFlight) continue;
+        if (entry.inFlight || !this.projectConfigChanges.hasListeners()) continue;
         entry.inFlight = true;
         this.projectConfigChanges.emit({
           projectId: entry.projectId,
