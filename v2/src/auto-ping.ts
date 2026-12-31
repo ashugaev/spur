@@ -444,7 +444,12 @@ export class AutoPingService {
       items: input.items,
       untilChange: input.untilChange,
     });
-    this.persist();
+    try {
+      this.persist();
+    } catch (error) {
+      this.state.grants.pop();
+      throw error;
+    }
     return { handle, handleHash };
   }
 
@@ -801,7 +806,6 @@ export class AutoPingService {
     });
     chmodSync(tmpPath, 0o600);
     renameSync(tmpPath, this.path);
-    chmodSync(this.path, 0o600);
   }
 }
 

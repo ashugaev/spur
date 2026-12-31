@@ -1,3 +1,6 @@
+# Instance only; reference an existing inline or registered Telegram forum source.
+# telegram:
+#   defaultSource: {projectId: reference-project, sourceId: telegram}
 projects:
   reference-project:
     name: "Reference Project"
@@ -44,6 +47,7 @@ projects:
             start: 4400
             end: 4409
         idleTtlMinutes: 30
+        stopCommand: ./scripts/dev-api-down.sh
       web:
         command: ./scripts/dev-web.sh
         autoStart: true

@@ -33,6 +33,8 @@ export function runtimeRecoveryVerdict(
   const recovery = record.runtimeRecovery;
   if (
     !recovery ||
+    !recovery.lostLaunchId?.trim() ||
+    record.agentLaunchId !== recovery.lostLaunchId ||
     record.status !== "stopped" ||
     record.stopReason !== "runtime_lost" ||
     isPageProjectId(record.project) ||
@@ -45,6 +47,7 @@ export function runtimeRecoveryVerdict(
   const lostAtMs = Date.parse(recovery.lostAt);
   if (
     !(lostAtMs >= context.daemonStartedAtMs) ||
+    lostAtMs > context.nowMs ||
     context.nowMs - lostAtMs >= RUNTIME_RECOVERY_WINDOW_MS
   ) {
     return "ineligible";

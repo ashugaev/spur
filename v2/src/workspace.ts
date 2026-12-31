@@ -3,7 +3,9 @@ import { randomUUID } from "node:crypto";
 import {
   existsSync,
   linkSync,
+  lstatSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -73,6 +75,18 @@ const DEFAULT_BRANCH_HINT = "main";
 async function runGit(cwd: string, args: string[], timeoutMs: number): Promise<string> {
   const { stdout } = await execFileAsync("git", args, { cwd, timeout: timeoutMs });
   return stdout.trimEnd();
+}
+
+function removeGitLineEnding(stdout: string): string {
+  return stdout.endsWith("\n") ? stdout.slice(0, -1) : stdout;
+}
+
+async function readGitPath(cwd: string, flag: "--show-toplevel" | "--git-common-dir") {
+  const { stdout } = await execFileAsync("git", ["rev-parse", flag], {
+    cwd,
+    timeout: GIT_READ_TIMEOUT_MS,
+  });
+  return removeGitLineEnding(stdout);
 }
 
 async function git(cwd: string, ...args: string[]): Promise<string> {
@@ -211,7 +225,7 @@ async function resolveWorkspaceLockPath(repoPath: string): Promise<string> {
   return join(realpathSync(gitCommonDir), WORKSPACE_LOCK_FILE);
 }
 
-async function withWorkspaceGitLock<T>(repoPath: string, run: () => Promise<T>): Promise<T> {
+export async function withWorkspaceGitLock<T>(repoPath: string, run: () => Promise<T>): Promise<T> {
   const queueKey = realpathSync(repoPath);
   const previous = workspaceGitLockTails.get(queueKey) ?? Promise.resolve();
   let release: () => void = () => {};
@@ -299,6 +313,124 @@ function parseWorktreeList(output: string): GitWorktreeEntry[] {
 
 export async function readCurrentBranch(repoPath: string): Promise<string> {
   return runGit(repoPath, ["rev-parse", "--abbrev-ref", "HEAD"], GIT_READ_TIMEOUT_MS);
+}
+
+export async function readGitWorkspaceRoot(cwd: string): Promise<string> {
+  return realpathSync(await readGitPath(cwd, "--show-toplevel"));
+}
+
+export async function readAttachedBranch(cwd: string): Promise<string | null> {
+  const result = await execFileAsync("git", ["symbolic-ref", "--quiet", "HEAD"], {
+    cwd,
+    timeout: GIT_READ_TIMEOUT_MS,
+  }).catch((error) => {
+    if (errorExitCode(error) === 1) return null;
+    throw error;
+  });
+  if (result === null) return null;
+  const ref = result.stdout.replace(/\r?\n$/, "");
+  const heads = "refs/heads/";
+  if (!ref.startsWith(heads) || ref.length === heads.length)
+    throw new Error("HEAD does not reference a local branch");
+  return ref.slice(heads.length);
+}
+
+export async function readAttachedBranchAtCommit(cwd: string): Promise<string | null> {
+  const branch = await readAttachedBranch(cwd);
+  if (branch === null) return null;
+  const ref = `refs/heads/${branch}`;
+  const { stdout } = await readLocalBranchRef(cwd, ref);
+  return stdout.trimEnd() === `${ref} commit` ? branch : null;
+}
+
+function readLocalBranchRef(cwd: string, ref: string) {
+  return execFileAsync(
+    "git",
+    ["for-each-ref", "--count=1", "--format=%(refname) %(objecttype)", ref],
+    { cwd, timeout: GIT_READ_TIMEOUT_MS },
+  );
+}
+
+export async function readGitWorkspaceIdentity(
+  cwd: string,
+): Promise<{ root: string; commonDir: string; branch: string }> {
+  const [root, commonDir, branch] = await Promise.all([
+    readGitWorkspaceRoot(cwd),
+    readGitPath(cwd, "--git-common-dir"),
+    readAttachedBranch(cwd),
+  ]);
+  return {
+    root,
+    commonDir: realpathSync(resolve(cwd, commonDir)),
+    branch: branch ?? "HEAD",
+  };
+}
+
+export async function renameWorkspaceBranch(
+  cwd: string,
+  previous: string,
+  name: string,
+): Promise<void> {
+  await git(cwd, "branch", "-m", "--", previous, name);
+}
+
+export function canonicalPathIfPresent(path: string): string | null {
+  try {
+    return realpathSync(path);
+  } catch (error) {
+    if (["ENOENT", "ENOTDIR"].includes(errorCode(error) ?? "")) return null;
+    throw error;
+  }
+}
+
+export async function readInPlaceCheckout(
+  path: string,
+): Promise<{ cwd: string; root: null } | { cwd: string; root: string; branch: string | null }> {
+  const cwd = realpathSync(path);
+  let topLevel: string;
+  try {
+    const { stdout } = await execFileAsync("git", ["rev-parse", "--show-toplevel"], {
+      cwd,
+      timeout: GIT_READ_TIMEOUT_MS,
+      env: { ...process.env, LC_ALL: "C" },
+    });
+    topLevel = realpathSync(removeGitLineEnding(stdout));
+  } catch (error) {
+    if (
+      errorExitCode(error) !== 128 ||
+      !objectRecord(error) ||
+      typeof error.stderr !== "string" ||
+      error.stderr.trim() !==
+        "fatal: not a git repository (or any of the parent directories): .git" ||
+      ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CEILING_DIRECTORIES"].some(
+        (name) => process.env[name] !== undefined,
+      )
+    )
+      throw error;
+    for (let directory = cwd; ; directory = dirname(directory)) {
+      let hasGitEntry = true;
+      try {
+        lstatSync(join(directory, ".git"));
+      } catch (probeError) {
+        if (errorCode(probeError) !== "ENOENT") throw probeError;
+        hasGitEntry = false;
+      }
+      if (hasGitEntry) throw error;
+      if (directory === dirname(directory)) return { cwd, root: null };
+    }
+  }
+  const identity = await readGitWorkspaceIdentity(cwd);
+  if (identity.root !== topLevel) throw new Error("In-place checkout changed during branch read");
+  const { root, branch } = identity;
+  if (branch === "HEAD") return { cwd, root, branch };
+  const ref = `refs/heads/${branch}`;
+  const { stdout, stderr } = await readLocalBranchRef(cwd, ref);
+  const tip = stdout.trimEnd();
+  if (!stderr.trim()) {
+    if (tip === `${ref} commit`) return { cwd, root, branch };
+    if (!tip || tip.startsWith(`${ref}/`)) return { cwd, root, branch: null };
+  }
+  throw new Error("Cannot verify the in-place checkout branch");
 }
 
 export interface WorktreeHead {
@@ -395,8 +527,38 @@ export interface BranchDestination {
   branch: string;
 }
 
+interface ReflogEntry {
+  sha: string;
+  time: number;
+  subject: string;
+}
+
+// Only a clean ENOENT means "absent"; any other fs error propagates so the caller withholds.
+function readIfPresent<T>(read: () => T): T | undefined {
+  try {
+    return read();
+  } catch (error) {
+    if ((error as { code?: unknown }).code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+// Parses `log -g --date=unix --format=%H%x09%gd%x09%gs`, newest entry first.
+function parseReflog(output: string): ReflogEntry[] {
+  return output.split("\n").flatMap((line) => {
+    const [sha, selector, ...subject] = line.split("\t");
+    const time = /@\{(\d+)\}$/.exec(selector ?? "")?.[1];
+    return sha && time ? [{ sha, time: Number(time), subject: subject.join("\t") }] : [];
+  });
+}
+
 export type BranchDestinationContext =
-  | { status: "known"; push: BranchDestination | null; upstream: BranchDestination | null }
+  | {
+      status: "known";
+      push: BranchDestination | null;
+      upstream: BranchDestination | null;
+      pushed: BranchDestination | null;
+    }
   | { status: "unknown" };
 
 export async function readBranchDestination(
@@ -506,18 +668,17 @@ export async function readBranchDestination(
       pushSpecs.length === 0
     )
       return { status: "unknown" };
+    const canonicalFetch = (remote: string): boolean => {
+      const fetches = config.get(`remote.${remote}.fetch`) ?? [];
+      const canonical = `refs/heads/*:refs/remotes/${remote}/*`;
+      return fetches.length === 1 && (fetches[0] === canonical || fetches[0] === `+${canonical}`);
+    };
     const location = async (
       remote: string,
       remoteBranch: string,
       pushing: boolean,
     ): Promise<BranchDestination> => {
-      const fetches = config.get(`remote.${remote}.fetch`) ?? [];
-      const canonical = `refs/heads/*:refs/remotes/${remote}/*`;
-      if (
-        !remoteBranch ||
-        fetches.length !== 1 ||
-        (fetches[0] !== canonical && fetches[0] !== `+${canonical}`)
-      )
+      if (!remoteBranch || !canonicalFetch(remote))
         throw new Error("Unproven remote fetch mapping");
       const urls = await runGit(
         repoPath,
@@ -529,14 +690,110 @@ export async function readBranchDestination(
       if (!url) throw new Error("Ambiguous remote URL");
       return { url, branch: remoteBranch };
     };
-    return {
-      status: "known",
-      push: pushRemote && pushBranch ? await location(pushRemote, pushBranch, true) : null,
-      upstream:
-        trackedRemote && trackedRef
-          ? await location(trackedRemote, trackedRef.slice(11), false)
-          : null,
+    const push = pushRemote && pushBranch ? await location(pushRemote, pushBranch, true) : null;
+    const upstream =
+      trackedRemote && trackedRef
+        ? await location(trackedRemote, trackedRef.slice(11), false)
+        : null;
+    // An explicit `git push <remote> <branch>` leaves no configured push ref; the remote-tracking
+    // reflog is the only proof of where it went.
+    const readPushed = async (): Promise<BranchDestination | null> => {
+      try {
+        // Another remote whose fetch refspec writes into refs/remotes/<remote>/ also records
+        // "update by push" there, so the tracking ref no longer names its own remote.
+        // Includes url-less remotes (e.g. pushurl only): they can still be pushed to.
+        const fetchRemotes = [...config.keys()].flatMap((key) => {
+          const match = /^remote\.(.+)\.fetch$/.exec(key);
+          return match?.[1] ? [match[1]] : [];
+        });
+        const exclusive = (remote: string): boolean => {
+          const base = `refs/remotes/${remote}/`;
+          return fetchRemotes.every(
+            (other) =>
+              other === remote ||
+              (config.get(`remote.${other}.fetch`) ?? []).every((spec) => {
+                const destination = (spec.startsWith("+") ? spec.slice(1) : spec).split(":")[1];
+                if (!destination) return true;
+                const [head = "", ...glob] = destination.split("*");
+                return glob.length > 0
+                  ? !head.startsWith(base) && !base.startsWith(head)
+                  : !destination.startsWith(base);
+              }),
+          );
+        };
+        const candidates = remoteNames.filter(
+          (remote) => canonicalFetch(remote) && exclusive(remote),
+        );
+        if (candidates.length === 0) return null;
+        // `git remote` lists config remotes only. A name with no parsed `remote.<name>.*` key was
+        // mangled by the config parse, so its fetch map is unproven.
+        const configured = new Set(
+          [...config.keys()].flatMap((key) => {
+            const match = /^remote\.(.+)\.[^.]+$/.exec(key);
+            return match?.[1] ? [match[1]] : [];
+          }),
+        );
+        const listed = (await runGit(repoPath, ["remote"], GIT_READ_TIMEOUT_MS))
+          .split("\n")
+          .filter(Boolean);
+        if (listed.some((name) => !configured.has(name))) return null;
+        const gitDir = resolve(
+          repoPath,
+          await runGit(repoPath, ["rev-parse", "--git-common-dir"], GIT_READ_TIMEOUT_MS),
+        );
+        // Git still honors $GIT_DIR/remotes and $GIT_DIR/branches files, which `git remote` omits.
+        const hasLegacyRemotes = (dir: string): boolean =>
+          (readIfPresent(() => readdirSync(join(gitDir, dir))) ?? []).length > 0;
+        if (hasLegacyRemotes("remotes") || hasLegacyRemotes("branches")) return null;
+        const reflog = async (refName: string): Promise<ReflogEntry[]> =>
+          parseReflog(
+            await runGit(
+              repoPath,
+              ["log", "-g", "--date=unix", "--format=%H%x09%gd%x09%gs", refName, "--"],
+              GIT_READ_TIMEOUT_MS,
+            ),
+          );
+        let branchLog: ReflogEntry[] | undefined;
+        const proven: string[] = [];
+        for (const remote of candidates) {
+          const trackingRef = `refs/remotes/${remote}/${branch}`;
+          // for-each-ref and `reflog exists` both hide a broken ref, so test the reflog file.
+          if (readIfPresent(() => statSync(join(gitDir, "logs", trackingRef))) === undefined)
+            continue;
+          const pushEntry = (await reflog(trackingRef)).find(
+            (entry) => entry.subject === "update by push",
+          );
+          if (!pushEntry) continue;
+          // The branch itself must have pointed at the pushed commit when the push happened.
+          branchLog ??= await reflog(ref);
+          // Reflog times have 1s resolution: any entry in the push's second may precede it.
+          const before = branchLog.find((entry) => entry.time < pushEntry.time);
+          if (
+            !branchLog.some(
+              (entry) =>
+                entry.sha === pushEntry.sha && (entry === before || entry.time === pushEntry.time),
+            )
+          )
+            continue;
+          try {
+            await runGit(
+              repoPath,
+              ["merge-base", "--is-ancestor", pushEntry.sha, ref],
+              GIT_READ_TIMEOUT_MS,
+            );
+          } catch (error) {
+            if ((error as { code?: unknown }).code === 1) continue;
+            throw error;
+          }
+          proven.push(remote);
+        }
+        const [only] = proven;
+        return proven.length === 1 && only ? await location(only, branch, true) : null;
+      } catch {
+        return null;
+      }
     };
+    return { status: "known", push, upstream, pushed: push ? null : await readPushed() };
   } catch {
     return { status: "unknown" };
   }
@@ -544,7 +801,12 @@ export async function readBranchDestination(
 
 export async function readBranchPushUrl(repoPath: string, branch: string): Promise<string | null> {
   const context = await readBranchDestination(repoPath, branch);
-  return context.status === "known" && context.push?.branch === branch ? context.push.url : null;
+  if (context.status !== "known") return null;
+  return context.push
+    ? context.push.branch === branch
+      ? context.push.url
+      : null
+    : (context.pushed?.url ?? null);
 }
 
 function normalizeBranchHint(value: string | undefined): string | undefined {
@@ -772,7 +1034,18 @@ export async function createWorktree(input: CreateWorktreeInput): Promise<string
           `defaultBranch "${input.defaultBranch}" does not exist in ${input.repoPath} (project ${input.projectId}): spawn with --worktree <branch>, or fix projects.${input.projectId}.defaultBranch (an isolated stand regenerates it on restart)`,
         );
       }
-      await git(input.repoPath, "worktree", "add", "-b", input.branch, worktreePath, baseRef);
+      const tracking =
+        baseIsDefaultBranch && input.branch !== input.defaultBranch ? ["--no-track"] : [];
+      await git(
+        input.repoPath,
+        "worktree",
+        "add",
+        ...tracking,
+        "-b",
+        input.branch,
+        worktreePath,
+        baseRef,
+      );
     }
   });
 
@@ -793,27 +1066,24 @@ export async function removeWorktree(
   worktreePath: string,
   guard?: () => Promise<void> | void,
 ): Promise<void> {
-  const guardState = { failed: false };
-  try {
-    await withWorkspaceGitLock(repoPath, async () => {
-      guardState.failed = true;
-      await guard?.();
-      guardState.failed = false;
+  // The fallback stays under the lock: a join that binds meanwhile (any process) waits, then
+  // finds the checkout gone. No lock, no deletion.
+  await withWorkspaceGitLock(repoPath, async () => {
+    await guard?.();
+    try {
       await git(repoPath, "worktree", "remove", "--force", worktreePath);
-    });
-    return;
-  } catch (error) {
-    if (guardState.failed) throw error;
-    // Fall back to direct removal below.
-  }
-
-  await guard?.();
-  try {
-    rmSync(worktreePath, { recursive: true, force: true });
-  } catch {
-    // Root-owned files (e.g. from Docker) block rmSync; escalate via sudo.
-    execFileSync("sudo", ["rm", "-rf", worktreePath]);
-  }
+      return;
+    } catch {
+      // Fall back to direct removal below.
+    }
+    await guard?.();
+    try {
+      rmSync(worktreePath, { recursive: true, force: true });
+    } catch {
+      // Root-owned files (e.g. from Docker) block rmSync; escalate via sudo.
+      execFileSync("sudo", ["rm", "-rf", worktreePath]);
+    }
+  });
 }
 
 export async function resolveRepoPathFromWorktree(

@@ -1,7 +1,7 @@
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, symlinkSync, writeFileSync } from "node:fs";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { loadConfig } from "../../src/config.js";
 import { listSessions, writeSession } from "../../src/metadata.js";
 import {
@@ -11,7 +11,8 @@ import {
   type GcOpenPrIndex,
   type SessionGcExecutorDeps,
 } from "../../src/session-gc.js";
-import { workspaceExists } from "../../src/workspace.js";
+import { SessionTaskBinder } from "../../src/session-tasks.js";
+import { removeWorktree, withWorkspaceGitLock, workspaceExists } from "../../src/workspace.js";
 import type { AppConfig, SessionRecord } from "../../src/types.js";
 import { createTempDir, execFileAsync } from "../helpers/common.js";
 
@@ -171,6 +172,176 @@ describe("session gc against a real git worktree", () => {
     await rejection;
 
     expect(existsSync(fixture.worktreePath)).toBe(true);
+  });
+
+  it("rechecks for a peer recorded under a symlink of the checkout after waiting for the lock", async () => {
+    const fixture = await createFixture();
+    const group = planFor(fixture.config).groups[0];
+    if (!group) throw new Error("fixture has no GC group");
+    const alias = join(fixture.worktreePath, "..", "alias-of-api-1");
+    symlinkSync(fixture.worktreePath, alias);
+    const lockPath = join(fixture.repoPath, ".git", "spur-workspace.lock");
+    writeFileSync(lockPath, `${process.pid}:test`);
+    const ownerProbe = vi.spyOn(process, "kill");
+    const removal = createGcDeps(fixture.config).removeWorktree(group, [fixture.session]);
+    const rejection = expect(removal).rejects.toThrow("Session GC blocked: changed_during_run");
+    try {
+      await vi.waitFor(() => expect(ownerProbe).toHaveBeenCalledWith(process.pid, 0));
+    } finally {
+      ownerProbe.mockRestore();
+    }
+    writeSession(fixture.config.dataDir, {
+      ...fixture.session,
+      id: "api-2",
+      workspaceId: "api-2",
+      status: "running",
+      tmuxSession: "api-2",
+      worktreePath: alias,
+    });
+    await rm(lockPath);
+    await rejection;
+
+    expect(existsSync(fixture.worktreePath)).toBe(true);
+  });
+
+  it("rechecks task holds after waiting for the workspace lock", async () => {
+    const fixture = await createFixture();
+    const group = planFor(fixture.config).groups[0];
+    if (!group) throw new Error("fixture has no GC group");
+    const binder = new SessionTaskBinder(() => fixture.config.dataDir, vi.fn());
+    onTestFinished(() => binder.closeSessionJournalScan());
+    await binder.ready();
+    const taskId = binder.bindPlaceholder({ ...fixture.session, id: "api-task" }, {});
+    const lockPath = join(fixture.repoPath, ".git", "spur-workspace.lock");
+    writeFileSync(lockPath, `${process.pid}:test`);
+    const ownerProbe = vi.spyOn(process, "kill");
+    const removal = createGcDeps(fixture.config).removeWorktree(group, [fixture.session]);
+    const rejection = expect(removal).rejects.toThrow("Session GC blocked: task_worktree");
+    try {
+      await vi.waitFor(() => expect(ownerProbe).toHaveBeenCalledWith(process.pid, 0));
+    } finally {
+      ownerProbe.mockRestore();
+    }
+    binder.bindPlaceholder(fixture.session, {
+      taskId,
+      worktree: { observed: null, home: fixture.session.id },
+    });
+    await rm(lockPath);
+    await rejection;
+
+    expect(existsSync(fixture.worktreePath)).toBe(true);
+  });
+
+  it("reports a task hold that appears under the workspace lock as blocked, not reclaimed", async () => {
+    const fixture = await createFixture();
+    const plan = planFor(fixture.config);
+    const binder = new SessionTaskBinder(() => fixture.config.dataDir, vi.fn());
+    onTestFinished(() => binder.closeSessionJournalScan());
+    await binder.ready();
+    const taskId = binder.bindPlaceholder({ ...fixture.session, id: "api-task" }, {});
+    const lockPath = join(fixture.repoPath, ".git", "spur-workspace.lock");
+    writeFileSync(lockPath, `${process.pid}:test`);
+    const ownerProbe = vi.spyOn(process, "kill");
+    const execution = executeSessionGc(plan, depsWithoutGh(fixture.config, NO_OPEN_PRS), {
+      dryRun: false,
+      sizes: false,
+    });
+    try {
+      await vi.waitFor(() => expect(ownerProbe).toHaveBeenCalledWith(process.pid, 0));
+    } finally {
+      ownerProbe.mockRestore();
+    }
+    binder.bindPlaceholder(fixture.session, {
+      taskId,
+      worktree: { observed: null, home: fixture.session.id },
+    });
+    await rm(lockPath);
+    const report = await execution;
+
+    expect(report.groups[0]).toMatchObject({
+      action: "blocked",
+      blockReasons: ["task_worktree"],
+      heldByTask: { project: "api", taskId },
+      removed: false,
+      archived: false,
+      archiveSessionIds: [],
+    });
+    expect(report.totals.worktreesRemoved).toBe(0);
+    expect(existsSync(fixture.worktreePath)).toBe(true);
+    expect(listSessions(fixture.config.dataDir)).toHaveLength(1);
+  });
+
+  it("holds the workspace lock a task join binds under until Git has removed the checkout", async () => {
+    const fixture = await createFixture();
+    let releaseGuard = (): void => {};
+    const guardHeld = new Promise<void>((resolve) => (releaseGuard = resolve));
+    let guardEntered = (): void => {};
+    const entered = new Promise<void>((resolve) => (guardEntered = resolve));
+    const removal = removeWorktree(fixture.repoPath, fixture.worktreePath, async () => {
+      guardEntered();
+      await guardHeld;
+    });
+    await entered;
+
+    // The join bind: takes the same lock, then rechecks the checkout.
+    let binding: "waiting" | "ran" = "waiting";
+    let checkoutSeenByJoin: boolean | null = null;
+    const join = withWorkspaceGitLock(fixture.repoPath, async () => {
+      binding = "ran";
+      checkoutSeenByJoin = workspaceExists(fixture.worktreePath);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(binding).toBe("waiting");
+
+    releaseGuard();
+    await removal;
+    await join;
+    expect(checkoutSeenByJoin).toBe(false);
+    expect(existsSync(fixture.worktreePath)).toBe(false);
+  });
+
+  it("keeps the workspace lock through the direct-removal fallback", async () => {
+    const fixture = await createFixture();
+    // Not a registered worktree: `git worktree remove` fails and the fallback deletes it.
+    const plain = join(fixture.repoPath, "..", "plain-checkout");
+    await mkdir(plain, { recursive: true });
+    let calls = 0;
+    let fallbackEntered = (): void => {};
+    const entered = new Promise<void>((resolve) => (fallbackEntered = resolve));
+    let releaseFallback = (): void => {};
+    const held = new Promise<void>((resolve) => (releaseFallback = resolve));
+    const removal = removeWorktree(fixture.repoPath, plain, async () => {
+      calls += 1;
+      if (calls === 2) {
+        fallbackEntered();
+        await held;
+      }
+    });
+    await entered;
+
+    let binding: "waiting" | "ran" = "waiting";
+    let checkoutSeenByJoin: boolean | null = null;
+    const joined = withWorkspaceGitLock(fixture.repoPath, async () => {
+      binding = "ran";
+      checkoutSeenByJoin = workspaceExists(plain);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(binding).toBe("waiting");
+
+    releaseFallback();
+    await removal;
+    await joined;
+    expect(checkoutSeenByJoin).toBe(false);
+  });
+
+  it("refuses to delete when the workspace lock cannot be taken", async () => {
+    const fixture = await createFixture();
+    const notARepo = join(fixture.repoPath, "..", "not-a-repo");
+    await mkdir(notARepo, { recursive: true });
+    const checkout = join(notARepo, "checkout");
+    await mkdir(checkout, { recursive: true });
+    await expect(removeWorktree(notARepo, checkout)).rejects.toThrow();
+    expect(existsSync(checkout)).toBe(true);
   });
 
   it("removes the worktree through git, prunes the repo, archives the record, and reports freed bytes", async () => {

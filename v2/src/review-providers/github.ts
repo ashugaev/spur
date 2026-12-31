@@ -23,6 +23,9 @@ import {
   type PrLookupOutcome,
 } from "../pr-lookup.js";
 import { PR_LOOKUP_LIVE_CAP_MS, type PrRepoSlug } from "../pr-lookup-cache.js";
+import { logSpurEvent } from "../event-log.js";
+import { REVIEW_APP_HOST, reviewLaneActor } from "../review-app.js";
+import { isStateBody, readStateBody, type LaneState } from "../review-state.js";
 import { readBranchPushUrl, readCurrentBranch } from "../workspace.js";
 import type {
   GitHubCheck,
@@ -72,13 +75,15 @@ const GITHUB_REVIEW_BATCH_MAX_TARGETS = 50;
 const GITHUB_GRAPHQL_NODE_LIMIT = 500_000;
 const GITHUB_REVIEW_THREAD_COUNT = 100;
 const GITHUB_REVIEW_REQUEST_COUNT = 20;
+const GITHUB_LABEL_EVENT_COUNT = 50;
 const GITHUB_CONNECTION_PAGE_SIZE = 100;
 const GITHUB_BOUND_PR_NODE_BUDGET =
   1 +
   GITHUB_CONNECTION_PAGE_SIZE +
   GITHUB_REVIEW_THREAD_COUNT * (1 + GITHUB_CONNECTION_PAGE_SIZE) +
   GITHUB_CONNECTION_PAGE_SIZE * 3 +
-  GITHUB_REVIEW_REQUEST_COUNT;
+  GITHUB_REVIEW_REQUEST_COUNT +
+  GITHUB_LABEL_EVENT_COUNT;
 const GITHUB_UNBOUND_PR_CANDIDATES = 5;
 const GITHUB_UNBOUND_TARGET_NODE_BUDGET =
   GITHUB_UNBOUND_PR_CANDIDATES * (1 + GITHUB_BOUND_PR_NODE_BUDGET);
@@ -265,6 +270,7 @@ type IssueComment = {
   id: number;
   body: string;
   user?: { login?: string | null } | null;
+  laneState?: LaneState;
 };
 
 type PullRequestReviewComment = {
@@ -316,6 +322,26 @@ export type GitHubSignalBatchResult =
   | { status: "ok"; collected: GitHubCollectedSignals | null }
   | { status: "skipped"; reason: "budget" | "cached" | "capacity" | "repo_unresolved" }
   | { status: "error"; error: unknown };
+
+/**
+ * Persisted state a batch derives while collecting. Held in memory until the caller
+ * commits it: the event source must not persist after its poll was aborted, and an abort
+ * can land at any await inside the batch.
+ */
+export interface GitHubStagedState {
+  /** Latest full cursor map; null when no group completed a clean pagination pass. */
+  pagination: Map<string, string> | null;
+  ignoredFeedback: { sessionId: string; prNumber: number; ids: string[] }[];
+}
+
+export type GitHubStagedBatch = {
+  results: Map<string, GitHubSignalBatchResult>;
+  /**
+   * Writes the staged cursors and ignored-feedback keys. Synchronous. A failed ignored write
+   * replaces that session's entry in `results` with an error; a failed cursor write throws.
+   */
+  commit: () => void;
+};
 
 interface GitHubBatchTarget {
   session: SessionRecord;
@@ -531,7 +557,8 @@ const GITHUB_REVIEW_BATCH_PR_FIELDS = `id number title url headRefName headRefOi
   reviews(last:100){nodes{databaseId state body author{login}} pageInfo{hasPreviousPage startCursor}}
   latestOpinionatedReviews(last:100){nodes{databaseId state body author{login}} pageInfo{hasPreviousPage}}
   comments(last:100){nodes{databaseId body author{__typename login}} pageInfo{hasPreviousPage startCursor}}
-  reviewRequests(last:${GITHUB_REVIEW_REQUEST_COUNT}){nodes{requestedReviewer{... on User{login}}}}`;
+  reviewRequests(last:${GITHUB_REVIEW_REQUEST_COUNT}){nodes{requestedReviewer{... on User{login}}}}
+  timelineItems(last:${GITHUB_LABEL_EVENT_COUNT},itemTypes:[LABELED_EVENT,UNLABELED_EVENT]){nodes{__typename ... on LabeledEvent{id label{name}} ... on UnlabeledEvent{id label{name}}}}`;
 
 function reviewBatchTargetLimit(bound: boolean): number {
   const nodesPerTarget = bound ? GITHUB_BOUND_PR_NODE_BUDGET : GITHUB_UNBOUND_TARGET_NODE_BUDGET;
@@ -666,18 +693,105 @@ function reviewsFromPrNode(value: Record<string, unknown>): ReviewEntry[] {
   });
 }
 
-function issueCommentsFromPrNode(value: Record<string, unknown>): IssueComment[] {
-  return connectionNodes(value.comments).flatMap((raw): IssueComment[] => {
-    if (!isRecord(raw)) return [];
+function botLaneState(body: string): LaneState | null {
+  if (!isStateBody(body)) return null;
+  try {
+    return readStateBody(body);
+  } catch {
+    return null;
+  }
+}
+
+function hasBotLaneState(node: Record<string, unknown>): boolean {
+  return connectionNodes(node.comments).some(
+    (raw) =>
+      isRecord(raw) &&
+      isRecord(raw.author) &&
+      raw.author.__typename === "Bot" &&
+      typeof raw.body === "string" &&
+      isStateBody(raw.body),
+  );
+}
+
+type LaneActors = Partial<Record<LaneState["lane"], string>>;
+const REVIEW_LANES: readonly LaneState["lane"][] = ["code", "browser"];
+let laneActorsFailureLogged = false;
+// Fail closed per lane: a lane without its App, another host, or a repo outside the App
+// config ignores that lane's states. Logs once per failure streak.
+async function resolveLaneActors(
+  host: string,
+  repo: string,
+  dataDir: string,
+  projectId: string,
+  sourceId: string,
+): Promise<LaneActors> {
+  if (host.toLowerCase() !== REVIEW_APP_HOST) return {};
+  const actors: LaneActors = {};
+  const failures: string[] = [];
+  const settled = await Promise.allSettled(REVIEW_LANES.map((lane) => reviewLaneActor(lane, repo)));
+  settled.forEach((result, index) => {
+    const lane = REVIEW_LANES[index];
+    if (!lane) return;
+    if (result.status === "rejected") {
+      const reason: unknown = result.reason;
+      failures.push(`${lane}: ${reason instanceof Error ? reason.message : String(reason)}`);
+    } else if (result.value) actors[lane] = result.value;
+  });
+  if (failures.length === 0) laneActorsFailureLogged = false;
+  else if (!laneActorsFailureLogged) {
+    laneActorsFailureLogged = true;
+    logSpurEvent(dataDir, {
+      event: "source.review_lanes.unavailable",
+      level: "warn",
+      projectId,
+      sourceId,
+      message: `Review lane Apps unavailable; their lane BLOCKED verdicts ignored: ${failures.join("; ")}`,
+    });
+  }
+  return actors;
+}
+
+const LANE_VERDICT_PREFIX = "lane-verdict:";
+/** Snapshot/batch key of a review lane BLOCKED verdict; delivered to the PR owner only. */
+export function isLaneVerdictKey(key: string): boolean {
+  return key.startsWith(LANE_VERDICT_PREFIX);
+}
+
+function issueCommentsFromPrNode(
+  value: Record<string, unknown>,
+  acceptsLaneState: (state: LaneState, author: string | null) => boolean,
+): IssueComment[] {
+  const comments: IssueComment[] = [];
+  // Per lane: first comment of the trailing run of equal verdicts. A rerun that
+  // republishes the same verdict keeps that comment, so it never re-wakes.
+  const laneRuns = new Map<LaneState["lane"], { verdict: string; comment: IssueComment }>();
+  const nodes = connectionNodes(value.comments)
+    .filter(isRecord)
+    .sort((a, b) => (readNumber(a.databaseId) ?? 0) - (readNumber(b.databaseId) ?? 0));
+  for (const raw of nodes) {
     const id = readNumber(raw.databaseId);
     const body = readString(raw.body);
-    if (id === null || body === null) return [];
-    // GitHub App and Actions posts (`__typename: "Bot"`) are status chatter, not
-    // PR feedback; dropping them here keeps them from waking the bound session.
-    if (isRecord(raw.author) && raw.author.__typename === "Bot") return [];
+    if (id === null || body === null) continue;
     const author = isRecord(raw.author) ? readString(raw.author.login) : null;
-    return [{ id, body, user: { login: author } }];
-  });
+    const comment = { id, body, user: { login: author } };
+    // GitHub App and Actions posts (`__typename: "Bot"`) are status chatter, not
+    // PR feedback; dropping them keeps them from waking the bound session. Only a
+    // review lane BLOCKED verdict has no native review and must reach the owner.
+    if (isRecord(raw.author) && raw.author.__typename === "Bot") {
+      const state = botLaneState(body);
+      // PENDING opens every rerun; only final verdicts form runs.
+      if (!state || state.status === "PENDING" || !acceptsLaneState(state, author)) continue;
+      const verdict = JSON.stringify([state.H, state.B, state.status, state.feedback ?? null]);
+      if (laneRuns.get(state.lane)?.verdict !== verdict)
+        laneRuns.set(state.lane, { verdict, comment: { ...comment, laneState: state } });
+      continue;
+    }
+    comments.push(comment);
+  }
+  for (const run of laneRuns.values()) {
+    if (run.comment.laneState?.status === "BLOCKED") comments.push(run.comment);
+  }
+  return comments;
 }
 
 // Logins with a PENDING review request on the PR, lowercased for comparison.
@@ -692,6 +806,34 @@ function requestedReviewerLoginsFromPrNode(value: Record<string, unknown>): Set<
     if (login) logins.add(login.toLowerCase());
   }
   return logins;
+}
+
+// One signal per timeline label event, keyed by the event id: presence would
+// miss a remove plus re-add inside one poll window.
+function labelSignalsFromPrNode(value: Record<string, unknown>): ReviewSignal[] {
+  const signals: ReviewSignal[] = [];
+  for (const raw of connectionNodes(value.timelineItems)) {
+    if (!isRecord(raw)) continue;
+    const kind =
+      raw.__typename === "LabeledEvent"
+        ? "label_added"
+        : raw.__typename === "UnlabeledEvent"
+          ? "label_removed"
+          : null;
+    const id = readString(raw.id);
+    const label = isRecord(raw.label) ? readString(raw.label.name) : "";
+    if (!kind || !id || !label) continue;
+    const key = `${kind}:${id}`;
+    signals.push({
+      key,
+      kind,
+      label,
+      text: `Label ${label} ${kind === "label_added" ? "added" : "removed"}.`,
+      changeKey: id,
+      revision: id,
+    });
+  }
+  return signals;
 }
 
 function summaryAndNode(
@@ -944,11 +1086,15 @@ function issueCommentSignalsFromComments(
   // snapshot, so the trigger's retry prune() discarded it whenever the worker was busy
   // at first delivery — silently losing the comment. Mirror the inline-comment path.
   return comments
-    .filter((comment) => !isOwnFeedback(`comment:${String(comment.id)}`, comment.body))
-    .map((comment) => {
+    .map((comment) => ({
+      comment,
+      key: `${comment.laneState ? LANE_VERDICT_PREFIX : "comment:"}${String(comment.id)}`,
+    }))
+    .filter(({ comment, key }) => !isOwnFeedback(key, comment.body))
+    .map(({ comment, key }) => {
       const author = comment.user?.login ?? "unknown";
       return {
-        key: `comment:${String(comment.id)}`,
+        key,
         kind: "comment",
         text: `New PR comment from ${author}: "${shortText(comment.body)}"`,
       };
@@ -963,7 +1109,8 @@ function parseSignalId(signal: ReviewSignal, prefix: string): string | null {
 
 function refreshableCommentSignal(signal: ReviewSignal): RefreshableCommentSignal | null {
   if (signal.kind !== "comment") return null;
-  const issueCommentId = parseSignalId(signal, "comment:");
+  const issueCommentId =
+    parseSignalId(signal, "comment:") ?? parseSignalId(signal, LANE_VERDICT_PREFIX);
   if (issueCommentId) return { kind: "issue-comment", id: issueCommentId, signal };
   const reviewCommentId = parseSignalId(signal, "review-comment:");
   if (reviewCommentId) return { kind: "review-comment", id: reviewCommentId, signal };
@@ -1142,7 +1289,9 @@ function collectSignalsFromNode(
   dataDir: string,
   projectId: string,
   sourceId: string,
+  staged: GitHubStagedState,
   viewerLogin: string | null,
+  laneActors: LaneActors,
   selfMarker?: string,
   ignoreChecks?: readonly string[],
 ): GitHubCollectedSignals {
@@ -1181,18 +1330,6 @@ function collectSignalsFromNode(
     sourceId,
     isOwnFeedback,
   );
-  const commentSignals = issueCommentSignalsFromComments(
-    issueCommentsFromPrNode(node),
-    isOwnFeedback,
-  );
-  const approvalSignals =
-    pr.state === "MERGED" || pr.state === "CLOSED"
-      ? []
-      : reviewSummarySignalsFromReviews(reviews, isOwnFeedback);
-  const ciText =
-    normalizeReviewState(pr.statusCheckRollupState) === "SUCCESS"
-      ? null
-      : summarizeFailingCi(checks, ignoreChecks);
   const headRepository = isRecord(node.headRepository)
     ? readString(node.headRepository.nameWithOwner)
     : null;
@@ -1205,6 +1342,24 @@ function collectSignalsFromNode(
     headParts[0]?.toLowerCase() === expectedHead.owner.toLowerCase() &&
     headParts[1]?.toLowerCase() === expectedHead.name.toLowerCase();
   const ownsPr = !session.pr || matchingHead;
+  // A lane verdict counts only from its designated lane App, for this PR at the
+  // current head, on the head-branch session. B is not matched: the polled base
+  // is the live base tip, which moves with main.
+  const issueComments = issueCommentsFromPrNode(node, (state, author) => {
+    if (!ownsPr || state.session === session.id || state.H !== pr.headRefOid) return false;
+    if (state.repo.toLowerCase() !== pr.repo.toLowerCase() || state.pr !== pr.number) return false;
+    // GraphQL reports an App author as its bare slug.
+    return author !== null && laneActors[state.lane] === `${author}[bot]`;
+  });
+  const commentSignals = issueCommentSignalsFromComments(issueComments, isOwnFeedback);
+  const approvalSignals =
+    pr.state === "MERGED" || pr.state === "CLOSED"
+      ? []
+      : reviewSummarySignalsFromReviews(reviews, isOwnFeedback);
+  const ciText =
+    normalizeReviewState(pr.statusCheckRollupState) === "SUCCESS"
+      ? null
+      : summarizeFailingCi(checks, ignoreChecks);
   const currentChangeRequests = currentReviews
     .filter((review) => normalizeReviewState(review.state) === "CHANGES_REQUESTED")
     .map((review) =>
@@ -1213,7 +1368,9 @@ function collectSignalsFromNode(
         review.body ?? "",
       ),
     );
-  recordIgnoredGitHubFeedback(dataDir, projectId, sourceId, session.id, pr.number, newlyIgnored);
+  if (newlyIgnored.length > 0) {
+    staged.ignoredFeedback.push({ sessionId: session.id, prNumber: pr.number, ids: newlyIgnored });
+  }
   const snapshot = new Map<string, ReviewSignal>();
   // Terminal PRs are excluded for the same reason approvals are: closing a PR
   // does not clear its pending review requests, and a review on a dead PR is
@@ -1229,6 +1386,9 @@ function collectSignalsFromNode(
       kind: "review_requested",
       text: `Review requested from ${viewerLogin} on this PR.`,
     });
+  }
+  if (pr.state === "OPEN") {
+    for (const signal of labelSignalsFromPrNode(node)) snapshot.set(signal.key, signal);
   }
   if (
     ownsPr &&
@@ -1294,7 +1454,14 @@ function collectSignalsFromNode(
   for (const signal of [...reviewSignals, ...commentSignals, ...approvalSignals]) {
     snapshot.set(signal.key, signal);
   }
-  annotateChangeKeys(snapshot, pr, node, failingCiChecks(checks, ignoreChecks), reviews);
+  annotateChangeKeys(
+    snapshot,
+    pr,
+    node,
+    failingCiChecks(checks, ignoreChecks),
+    reviews,
+    issueComments,
+  );
 
   return {
     data: {
@@ -1334,11 +1501,12 @@ function annotateChangeKeys(
   node: Record<string, unknown>,
   failing: GitHubRunCheck[],
   reviews: ReviewEntry[],
+  issueComments: IssueComment[],
 ): void {
   const head = pr.headRefOid;
   const base = pr.baseRefOid;
   const threadKeys = reviewThreadChangeKeys(node);
-  const issueCommentIds = issueCommentsFromPrNode(node).map((comment) => comment.id);
+  const issueCommentIds = issueComments.map((comment) => comment.id);
   const reviewIds = reviews.flatMap((review) => (typeof review.id === "number" ? [review.id] : []));
   // Issue comment and review ids are separate id spaces: track each maximum.
   const latestCommentKey =
@@ -1370,6 +1538,8 @@ function annotateChangeKeys(
           ? threadKeys.get(target.threadId)
           : latestCommentKey;
       if (changeKey !== undefined) annotated = { ...signal, changeKey };
+    } else if (signal.kind === "label_added" || signal.kind === "label_removed") {
+      // Keeps the event id set at collection: a new label event lifts any until-change mute.
     } else if (signal.kind !== "merged" && signal.kind !== "closed" && head) {
       annotated = { ...signal, changeKey: head };
     }
@@ -1918,6 +2088,7 @@ async function runReviewRepoBatch(
   sourceId: string,
   maxTargets: number,
   expectedHeads: Map<string, Promise<PrRepoSlug | null>>,
+  staged: GitHubStagedState,
   selfMarker?: string,
   ignoreChecks?: readonly string[],
 ): Promise<Map<string, GitHubSignalBatchResult>> {
@@ -1935,7 +2106,7 @@ async function runReviewRepoBatch(
     // Fails closed rather than throwing: a throw here would escape to
     // `void pollCycle(false)` with no unhandledRejection handler anywhere in
     // v2/src, terminating the daemon. Unreachable today — byRepo's sole insertion
-    // point (collectGitHubSignalsBatch) keys every group off each target's own
+    // point (stageGitHubSignalsBatch) keys every group off each target's own
     // slug — but this stays a defense-in-depth guard against a future caller bug.
     const batchKey = `${slug.host}/${slug.owner}/${slug.name}`;
     const bound = targets[0]?.number !== null;
@@ -2039,7 +2210,11 @@ async function runReviewRepoBatch(
       .map(({ alias }) => alias),
   );
   if (invalidAliases.size === 0) {
-    const cursors = readGitHubReviewPagination(dataDir, projectId, sourceId);
+    // Copy: a failed pass must not taint the staged map; a later group in this batch reads
+    // the earlier group's staged cursors, as it would have read them from disk.
+    const cursors = new Map(
+      staged.pagination ?? readGitHubReviewPagination(dataDir, projectId, sourceId),
+    );
     const paginationFailures = new Map<string, string>();
     await paginateReviewThreads(targets, aliases, repository, cursors, paginationFailures, cwd);
     await paginateReviewThreadComments(
@@ -2068,7 +2243,7 @@ async function runReviewRepoBatch(
     // write on any thrown error, preserved here even though the three paginate*
     // functions no longer throw.
     if (paginationFailures.size === 0) {
-      writeGitHubReviewPagination(dataDir, projectId, sourceId, cursors);
+      staged.pagination = cursors;
     } else {
       const idToAlias = new Map<string, string>();
       for (const { alias, target } of aliases) {
@@ -2148,6 +2323,9 @@ async function runReviewRepoBatch(
     const summary: GitHubPrStatusSummary = recheckCwd
       ? { ...selected.summary, ...(await recheckUnknownMergeable(recheckCwd, selected.summary)) }
       : selected.summary;
+    const laneActors = hasBotLaneState(selected.node)
+      ? await resolveLaneActors(target.slug.host, summary.repo, dataDir, projectId, sourceId)
+      : {};
     for (const matching of matchingTargets) {
       const session = matching.session;
       let expectedHead: PrRepoSlug | null = null;
@@ -2174,7 +2352,9 @@ async function runReviewRepoBatch(
             dataDir,
             projectId,
             sourceId,
+            staged,
             viewerLogin,
+            laneActors,
             selfMarker,
             ignoreChecks,
           ),
@@ -2187,7 +2367,11 @@ async function runReviewRepoBatch(
   return results;
 }
 
-export async function collectGitHubSignalsBatch(
+/**
+ * Collects without persisting cursors or ignored-feedback keys: the caller calls `commit`
+ * once it knows the batch still owns that state.
+ */
+export async function stageGitHubSignalsBatch(
   sessions: SessionRecord[],
   dataDir: string,
   projectId: string,
@@ -2195,7 +2379,8 @@ export async function collectGitHubSignalsBatch(
   maxTargets?: number,
   selfMarker?: string,
   ignoreChecks?: readonly string[],
-): Promise<Map<string, GitHubSignalBatchResult>> {
+): Promise<GitHubStagedBatch> {
+  const staged: GitHubStagedState = { pagination: null, ignoredFeedback: [] };
   const results = new Map<string, GitHubSignalBatchResult>();
   const expectedHeads = new Map<string, Promise<PrRepoSlug | null>>();
   const byRepo = new Map<string, GitHubBatchTarget[]>();
@@ -2293,6 +2478,7 @@ export async function collectGitHubSignalsBatch(
             sourceId,
             limit,
             expectedHeads,
+            staged,
             selfMarker,
             ignoreChecks,
           ),
@@ -2323,6 +2509,31 @@ export async function collectGitHubSignalsBatch(
       }
     }
   }
+  return {
+    results,
+    commit: () => {
+      // Cursors first, as on main: a failed cursor write throws and fails the whole poll before
+      // any ignored write; a failed ignored write turns only that session's result into an error.
+      if (staged.pagination) {
+        writeGitHubReviewPagination(dataDir, projectId, sourceId, staged.pagination);
+      }
+      for (const { sessionId, prNumber, ids } of staged.ignoredFeedback) {
+        try {
+          recordIgnoredGitHubFeedback(dataDir, projectId, sourceId, sessionId, prNumber, ids);
+        } catch (error) {
+          results.set(sessionId, { status: "error", error });
+        }
+      }
+    },
+  };
+}
+
+/** Stages a batch and commits it at once, for callers with no abort to fence against. */
+export async function collectGitHubSignalsBatch(
+  ...args: Parameters<typeof stageGitHubSignalsBatch>
+): Promise<Map<string, GitHubSignalBatchResult>> {
+  const { results, commit } = await stageGitHubSignalsBatch(...args);
+  commit();
   return results;
 }
 

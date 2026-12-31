@@ -17,7 +17,8 @@ async function mockVersionMenu(
   page: Page,
   versions: VersionsFixture,
   options?: {
-    onAutoUpdate?: (body: unknown) => void;
+    onAutoUpdate?: (request: { method: string; body: unknown }) => void;
+    autoUpdateGate?: Promise<void>;
     autoUpdateResponse?: { status: number; body: unknown };
   },
 ): Promise<void> {
@@ -42,11 +43,13 @@ async function mockVersionMenu(
       body: JSON.stringify({ accepted: true, version: versions.available[0]?.tag ?? "" }),
     });
   });
-  await page.route("**/api/runtime/auto-update", (route) => {
-    const body: unknown = route.request().postDataJSON();
-    options?.onAutoUpdate?.(body);
+  await page.route("**/api/runtime/auto-update", async (route) => {
+    const request = route.request();
+    const body: unknown = request.postDataJSON();
+    options?.onAutoUpdate?.({ method: request.method(), body });
+    if (options?.autoUpdateGate) await options.autoUpdateGate;
     const response = options?.autoUpdateResponse ?? { status: 200, body: { autoUpdate: true } };
-    void route.fulfill({
+    await route.fulfill({
       status: response.status,
       contentType: "application/json",
       body: JSON.stringify(response.body),
@@ -256,6 +259,10 @@ test.describe("Version menu Auto checkbox", () => {
 
   test("toggling posts enabled to the daemon and the box ends checked", async ({ page }) => {
     const autoUpdateCalls: unknown[] = [];
+    let releaseAutoUpdate = () => {};
+    const autoUpdateGate = new Promise<void>((resolve) => {
+      releaseAutoUpdate = resolve;
+    });
     await mockSessions(page, [], DEFAULT_PROJECTS);
     await mockVersionMenu(
       page,
@@ -265,7 +272,8 @@ test.describe("Version menu Auto checkbox", () => {
         available: [{ tag: "1.4.2", publishedAt: "2026-05-30T00:00:00.000Z" }],
       },
       {
-        onAutoUpdate: (body) => autoUpdateCalls.push(body),
+        onAutoUpdate: (request) => autoUpdateCalls.push(request),
+        autoUpdateGate,
         autoUpdateResponse: { status: 200, body: { autoUpdate: true } },
       },
     );
@@ -274,10 +282,19 @@ test.describe("Version menu Auto checkbox", () => {
     await page.getByRole("button", { name: /Show Spur version information/ }).click();
 
     const checkbox = page.getByRole("checkbox", { name: "Auto update" });
-    await checkbox.click();
+    const expectedRequests = [{ method: "POST", body: { enabled: true } }];
+    try {
+      await checkbox.click();
+      await expect.poll(() => autoUpdateCalls).toEqual(expectedRequests);
+      await expect(checkbox).toBeVisible();
+      await expect(checkbox).toHaveAttribute("aria-disabled", "true");
+    } finally {
+      releaseAutoUpdate();
+    }
 
+    await expect(checkbox).toBeEnabled();
     await expect(checkbox).toBeChecked();
-    expect(autoUpdateCalls).toEqual([{ enabled: true }]);
+    expect(autoUpdateCalls).toEqual(expectedRequests);
   });
 
   test("version list markup is unchanged: Switch button still renders per non-current row", async ({
@@ -473,6 +490,11 @@ test.describe("Version menu Auto checkbox", () => {
   });
 
   test("a refused Auto write says why instead of silently snapping back", async ({ page }) => {
+    const autoUpdateCalls: unknown[] = [];
+    let releaseAutoUpdate = () => {};
+    const autoUpdateGate = new Promise<void>((resolve) => {
+      releaseAutoUpdate = resolve;
+    });
     await mockSessions(page, [], DEFAULT_PROJECTS);
     await mockVersionMenu(
       page,
@@ -482,18 +504,55 @@ test.describe("Version menu Auto checkbox", () => {
         available: [{ tag: "1.4.2", publishedAt: "2026-05-30T00:00:00.000Z" }],
         updateFailure: { version: "1.5.0", failureKind: "rolled_back", initiator: "auto" },
       },
-      { autoUpdateResponse: { status: 409, body: { error: "config changed on disk" } } },
+      {
+        onAutoUpdate: (request) => autoUpdateCalls.push(request),
+        autoUpdateGate,
+        autoUpdateResponse: { status: 409, body: { error: "config changed on disk" } },
+      },
     );
 
     await page.goto("/");
-    await page.getByRole("button", { name: /Show Spur version information/ }).click();
-    await page.getByRole("checkbox", { name: "Auto update" }).click();
-
-    await expect(page.getByTestId("version-auto-update-error")).toHaveText(
-      "config changed on disk",
+    const trigger = page.getByRole("button", {
+      name: "Show Spur version information, update failed, auto-update is suspended",
+      exact: true,
+    });
+    await trigger.click();
+    const rollbackNotice = page.getByTestId("version-update-failure");
+    await expect(rollbackNotice).toBeVisible();
+    const checkbox = page.getByRole("checkbox", { name: "Auto update", exact: true });
+    await expect(checkbox).not.toBeChecked();
+    const expectedRequests = [{ method: "POST", body: { enabled: true } }];
+    const response = page.waitForResponse(
+      (result) =>
+        new URL(result.url()).pathname === "/api/runtime/auto-update" &&
+        result.request().method() === "POST",
     );
-    await expect(page.getByTestId("version-update-failure")).toBeVisible();
-    await expect(page.getByRole("checkbox", { name: "Auto update" })).not.toBeChecked();
+    try {
+      await checkbox.focus();
+      await expect(checkbox).toBeFocused();
+      await checkbox.press("Space");
+      await expect.poll(() => autoUpdateCalls).toEqual(expectedRequests);
+      await expect(checkbox).toBeVisible();
+      await expect(checkbox).toHaveAttribute("aria-disabled", "true");
+      await expect(checkbox).toBeFocused();
+      const bounds = await checkbox.boundingBox();
+      if (!bounds) throw new Error("Pending Auto update checkbox has no bounds");
+      await page.mouse.click(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+      await expect(checkbox).toBeFocused();
+    } finally {
+      releaseAutoUpdate();
+    }
+
+    const refusal = await response;
+    expect(refusal.status()).toBe(409);
+    expect(refusal.request().postDataJSON()).toEqual({ enabled: true });
+    const error = page.getByTestId("version-auto-update-error");
+    await expect(error).toBeVisible();
+    await expect(error).toHaveText("config changed on disk");
+    await expect(rollbackNotice).toBeVisible();
+    await expect(checkbox).toBeEnabled();
+    await expect(checkbox).not.toBeChecked();
+    expect(autoUpdateCalls).toEqual(expectedRequests);
   });
 
   test("after a confirmed switch disarms auto-update, the reloaded page reopens with the box unchecked", async ({

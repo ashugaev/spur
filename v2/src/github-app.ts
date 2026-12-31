@@ -138,10 +138,16 @@ export class GitHubApp {
     }
   }
 
+  /** The App's bot login (`<slug>[bot]`), checked against the configured App id. */
+  async actor(jwt?: string): Promise<string> {
+    const app = object(await this.http("/app", jwt ?? (await this.jwt())));
+    if (integer(app.id) !== this.credentials.appId) throw new ReviewAppError("app-mismatch");
+    return `${string(app.slug)}[bot]`;
+  }
+
   async authenticate(): Promise<AppAccess> {
     const jwt = await this.jwt();
-    const app = object(await this.http("/app", jwt));
-    if (integer(app.id) !== this.credentials.appId) throw new ReviewAppError("app-mismatch");
+    const actor = await this.actor(jwt);
     const installation = object(await this.http(`/repos/${this.repo}/installation`, jwt));
     const installationId = integer(installation.id);
     if (
@@ -167,7 +173,7 @@ export class GitHubApp {
       throw new ReviewAppError("repository-mismatch");
     const access: AppAccess = {
       appId: this.credentials.appId,
-      actor: `${string(app.slug)}[bot]`,
+      actor,
       installationId,
       repositoryId: integer(repository.id),
       permissions: { pull_requests: "write", metadata: "read" },
@@ -195,6 +201,11 @@ export class GitHubApp {
       await this.authenticate();
       return this.http(path, this.token, method, body);
     }
+  }
+
+  async submitOnce(path: string, body: unknown): Promise<unknown> {
+    if (!this.access || Date.now() >= this.expires) throw new ReviewAppError("token-expiry");
+    return this.http(path, this.token, "POST", body);
   }
 
   async history(path: string): Promise<unknown[]> {

@@ -44,6 +44,7 @@ Capabilities loaded by description match. Source: .agents/skills/
   design              .agents/skills/design/SKILL.md              Prepare proposed UI screenshots and approval handoff
   code-simplifier     .agents/skills/code-simplifier/SKILL.md     Reduce diff overhead before review
   github              .agents/skills/github/SKILL.md              Use gh CLI for PRs, issues, checks, or releases
+  linear              .agents/skills/linear/SKILL.md              Connect Linear or read/write Linear issues and comments on request
   shallow-scoring     .agents/skills/shallow-scoring/SKILL.md     Route a task to a deliberation tier by ambiguity × blast radius
   self-verify         .agents/skills/self-verify/SKILL.md         Final close-out gate validation
   telegram            .agents/skills/telegram/SKILL.md            Send Telegram notification
@@ -91,6 +92,9 @@ ALWAYS-ON RULES
   Never modify code with scripts (`sed`, `awk`, codemods, `find -exec`, mass replace). Edit files one at a time, by hand, after reading the file's context.
   Do not write speculative hooks, placeholder branches, fallback flows, or future-only code. Delete code that is not part of current behavior.
   Keep one path per feature. Do not duplicate types, helpers, validation, constants, or cleanup logic.
+  HIGH PRIORITY: applicable UI mutations require optimistic feedback across shared views/cache, synchronous duplicate prevention, authoritative reconciliation, and definite-failure rollback with actionable error.
+  Fence optimistic state by request identity and generation; stale polls/events must not resurrect consumed actions or hide new requests. UNKNOWN delivery never triggers automatic replay or claims server acceptance.
+  Reviewers verify optimistic behavior and regressions. Document concrete exceptions when resulting UI state cannot be predicted safely; show immediate pending feedback and prevent duplicates in those cases.
   Sources (Telegram, Slack, web UI, CLI): optional adapters. Ask, answer and approve flows work with no source configured. Every source answers through one daemon path, same semantics. Never gate a decision on one source.
   Apply defaults at the boundary. Fail fast in core logic. Limit fallback handling to cleanup around external tools and teardown paths.
   Do not write `catch (error) { throw error }` or other no-op wrappers.
@@ -105,12 +109,12 @@ ALWAYS-ON RULES
   Absolute local filesystem paths in docs and comments are an antipattern. Use relative paths or `~/`-style placeholders.
   Never publish operator environment detail to GitHub — issue and PR titles, bodies, comments, commit messages, CI logs. Banned: IP addresses, hostnames, VM and machine names, OS usernames, internal URLs and ports, tokens, absolute home paths, names of the operator's personal skills, agents, or unrelated projects and repos. Say `the host`, `a dev box`, `a local daemon` instead. Real names stay in session artifacts and local notes. Redact before posting, never after.
   Run only named test files for changed modules/direct callers, plus the required named checks below, locally; GitHub CI owns full suites, package/repo build, typecheck, lint and e2e. Enforce for workers, reviewers and testers; consume automatic CI notifications.
-  Change to a file listed in `reviewedFingerprints` (`v2/test/fast/mcp-contracts.test.ts`): that test is a required named check. Review `v2/src/daemon-contracts.ts` against the change, never regenerate blindly, re-pin each changed hash in the same push. Moved listed file: update its key. Deleted: remove its key.
-  Start reviewers immediately on available diff; never inspect, query or wait for CI in review lanes. Owner alone checks required green CI at authorized merge gate. Require live/browser proof only for actual runtime/UI-flow changes.
+  Change to a file listed in `reviewedFingerprints` (`v2/test/fast/mcp-contracts.test.ts`): run that named check. Pins cover public declarations and referenced local DTOs; implementation-only edits need no re-pin. Review `v2/src/daemon-contracts.ts` before re-pinning changed surfaces in the same push; never regenerate blindly. Moved listed file: update its key. Deleted: remove its key.
+  Start reviewers immediately on available diff; never inspect, query or wait for CI in review lanes. Owner alone checks required green CI at authorized merge gate: one-shot read on Spur trigger or explicit user merge request, never wait loop. Require live/browser proof only for actual runtime/UI-flow changes.
   For every code change, write or update tests at the cheapest tier that crosses the changed boundary.
   Branch names: `feature/<short-description>` (1-4 lowercase hyphen-separated words).
   Commit messages: conventional commits for semantic-release on `main`. Format: `type(scope): subject`. `fix:` patch (`0.1.1` → `0.1.2`), `feat:` minor (`0.1.1` → `0.2.0`), `feat!:` or footer `BREAKING CHANGE:` major. `chore:`, `docs:`, `refactor:`, `test:`, `ci:` do not publish a new npm version. Squash-merge PR titles use the same prefix. No `wip` on merged commits.
-  Default close-out: push existing PR branch or create open PR for human merge. Auto-merge stays OFF unless separate user authorization, admin configuration and activation proof satisfy agent-protocol.md. Never merge with failing CI; pre-existing failures remain your responsibility.
+  Default close-out: push existing PR branch or create open PR; enable native auto-merge once base-branch agent-protocol.md MERGE AUTHORITY conditions hold; disarm it before any push. Never merge with failing CI; pre-existing failures remain your responsibility.
   Query CI status or review comments only on explicit user request or bounded verification in a user-authorized review workflow; approval/completion wakes resume that authority, never grant it. Other Spur notifications do not authorize queries.
   Use `Spur` in code, config, docs, and CLI surfaces.
   Never hardcode a model version in source. A per-agent default model is a version-free alias (`opus`, `auto`) declared with its agent and registered in the one per-agent default map. Pin a version in config.

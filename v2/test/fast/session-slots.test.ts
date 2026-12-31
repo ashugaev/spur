@@ -301,9 +301,13 @@ describe("session slots", () => {
     expect(prompt).toContain("Use `spur service logs` to inspect service and sidecar logs");
     expect(prompt).toContain("spur agent-issue log");
     expect(prompt).toContain("SPUR_STATUS_COMMAND");
-    expect(prompt).toContain("--revision <retained-revision>");
+    expect(prompt).toContain('"$SPUR_STATUS_COMMAND" completed --revision <retained-revision>');
+    expect(prompt).toContain("Waiting for automation or CI stays waiting.");
     expect(prompt).toContain(
-      '"$SPUR_STATUS_COMMAND" needs_input --revision <retained-revision> --question "Deploy now?" --option "Yes=deploy"',
+      "explain what blocks progress and ask for the specific answer or decision needed",
+    );
+    expect(prompt).toContain(
+      '"$SPUR_STATUS_COMMAND" needs_input --revision <retained-revision> --question "Deployment needs your approval. Deploy to production now?" --option "Yes=deploy"',
     );
     expect(prompt).toContain("--request-interface-approval <manifest.json>");
     expect(prompt).toContain(
@@ -312,6 +316,12 @@ describe("session slots", () => {
     expect(prompt).toContain(
       "Each --option, --option-desc, --multi and --image binds to the preceding --question. The answers arrive together as one user message after the last.",
     );
+    expect(withSessionSlotInstructions(prompt)).toBe(prompt);
+  });
+
+  it("injects task status guidance when the prompt already mentions its command", () => {
+    const prompt = withSessionSlotInstructions('Ask questions with "$SPUR_STATUS_COMMAND".');
+    expect(prompt).toContain("explain what blocks progress and ask for the specific answer");
     expect(withSessionSlotInstructions(prompt)).toBe(prompt);
   });
 
@@ -434,6 +444,37 @@ describe("session slots", () => {
     expect(bad.stderr).toContain("Usage: spur-snapshot");
   });
 
+  it("self-destruct helper takes no arguments and never forwards --help", async () => {
+    const dataDir = await createTempDir("spur-slots-fast-");
+    tempDirs.push(dataDir);
+    const toolDir = ensureSessionSlotTool({
+      dataDir,
+      sessionId: "api-1",
+      configPath: "/tmp/spur.yaml",
+    });
+    const wrapper = join(toolDir, SELF_DESTRUCT_TOOL_NAME);
+    writeFileSync(join(toolDir, "spur"), '#!/usr/bin/env bash\nprintf "%s\\n" "$@"\n', {
+      mode: 0o755,
+    });
+    for (const flag of ["--help", "-h"]) {
+      const help = spawnSync(wrapper, [flag], { encoding: "utf8" });
+      expect(help.status).toBe(0);
+      expect(help.stdout).toContain("Usage: spur-self-destruct");
+      expect(help.stdout).not.toContain("self-destruct\napi-1");
+    }
+    for (const bad of [["--force"], ["extra"], ["--help", "extra"]]) {
+      const res = spawnSync(wrapper, bad, { encoding: "utf8" });
+      expect(res.status).toBe(2);
+      expect(res.stderr).toContain("Usage: spur-self-destruct");
+      expect(res.stdout).toBe("");
+    }
+    expect(execFileSync(wrapper, [], { encoding: "utf8" }).trim().split("\n")).toEqual([
+      "self-destruct",
+      "api-1",
+      "--json",
+    ]);
+  });
+
   it("rewrites tool wrappers atomically via rename", async () => {
     const dataDir = await createTempDir("spur-slots-fast-");
     tempDirs.push(dataDir);
@@ -509,6 +550,43 @@ describe("session slots", () => {
     const gitWrapper = readFileSync(join(toolDir, "git"), "utf8");
     expect(gitWrapper).toContain('if [[ "$git_command" == "push" ]]');
     expect(gitWrapper).toContain('"$SCRIPT_DIR/spur-branch" check "$branch"');
+  });
+
+  it("branch binding: helper pins rename session and refuses flag overrides", async () => {
+    const dataDir = await createTempDir("spur-slots-fast-");
+    tempDirs.push(dataDir);
+    const toolDir = ensureSessionSlotTool({
+      dataDir,
+      sessionId: "own's-session",
+      configPath: "/tmp/spur.yaml",
+      projectId: "own's-project",
+      branchNamingRegex: ".*",
+    });
+    writeFileSync(join(toolDir, "spur"), '#!/usr/bin/env bash\nprintf "%s\\n" "$@"\n', {
+      mode: 0o755,
+    });
+    const helper = join(toolDir, "spur-branch");
+    expect(
+      execFileSync(helper, ["rename", "feature/after"], { encoding: "utf8" }).trim().split("\n"),
+    ).toEqual([
+      "branch",
+      "rename",
+      "--project",
+      "own's-project",
+      "--session",
+      "own's-session",
+      "--",
+      "feature/after",
+    ]);
+    for (const args of [
+      ["rename", "feature/after", "--session", "other"],
+      ["rename", "feature/after", "--project", "other"],
+      ["rename"],
+    ])
+      expect(spawnSync(helper, args).status).toBe(2);
+    expect(
+      execFileSync(helper, ["check", "feature/after"], { encoding: "utf8" }).trim().split("\n"),
+    ).toEqual(["branch", "check", "--project", "own's-project", "feature/after"]);
   });
 
   it("writes spur-sidecar wrapper directly to the parent CLI", async () => {
@@ -1444,8 +1522,9 @@ describe("snapshot hook tool", () => {
   });
 
   it("writes a no-op hook tool when snapshots are disabled", async () => {
-    const { dataDir, toolDir } = await setup({ snapshotAgoMs: stale });
+    const { dataDir, toolDir, claimPath } = await setup({ snapshotAgoMs: stale });
     expect(runHook(toolDir, { hook_event_name: "Stop" })).not.toBe("");
+    writeFileSync(claimPath(-1), "");
     ensureSessionSlotTool({
       dataDir,
       sessionId: "api-1",
@@ -1453,8 +1532,29 @@ describe("snapshot hook tool", () => {
       agent: "claude",
       snapshotHook: { enabled: false },
     });
+    const readState = () =>
+      readdirSync(dataDir, { recursive: true, encoding: "utf8" })
+        .sort()
+        .map((entry) => {
+          const path = join(dataDir, entry);
+          return [entry, statSync(path).isDirectory() ? null : readFileSync(path)];
+        });
+    const state = readState();
     expect(runHook(toolDir, { hook_event_name: "Stop" })).toBe("");
     expect(runHook(toolDir, { hook_event_name: "PostToolUse", tool_name: "Edit" })).toBe("");
+    const result = spawnSync(join(toolDir, SNAPSHOT_HOOK_TOOL_NAME), {
+      input: JSON.stringify({
+        hook_event_name: "UserPromptSubmit",
+        prompt: "x".repeat(1024 * 1024),
+      }),
+      encoding: "utf8",
+      timeout: 5_000,
+    });
+    expect(result.error).toBeUndefined();
+    expect(result.status).toBe(0);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toBe("");
+    expect(readState()).toEqual(state);
   });
 
   it("exits 0 silently on malformed input or unreadable snapshots", async () => {

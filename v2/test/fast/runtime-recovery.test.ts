@@ -27,10 +27,16 @@ function lostRecord(overrides: Partial<SessionRecord> = {}): SessionRecord {
   return {
     id: "api-1",
     project: "api",
+    agentLaunchId: "launch-1",
     status: "stopped",
     stopReason: "runtime_lost",
-    runtimeRecovery: { lostAt: LOST_AT, lostLaunchId: "launch-1", attempts: 0 },
     ...overrides,
+    runtimeRecovery: {
+      lostAt: LOST_AT,
+      lostLaunchId: "launch-1",
+      attempts: 0,
+      ...overrides.runtimeRecovery,
+    },
   } as SessionRecord;
 }
 
@@ -71,6 +77,10 @@ describe("runtimeRecoveryVerdict", () => {
     ["lost 6h ago", lostRecord(), context(LOST_MS + RUNTIME_RECOVERY_WINDOW_MS)],
     ["no runtimeRecovery", withoutRecovery(), context(LOST_MS + 1)],
     ["manual_pause", lostRecord({ stopReason: "manual_pause" }), context(LOST_MS + 1)],
+    ["missing launch", lostRecord({ agentLaunchId: undefined }), context(LOST_MS + 1)],
+    ["empty launch", lostRecord({ agentLaunchId: "" }), context(LOST_MS + 1)],
+    ["different launch", lostRecord({ agentLaunchId: "launch-2" }), context(LOST_MS + 1)],
+    ["future loss", lostRecord(), context(LOST_MS - 1)],
     ["stale_timeout", lostRecord({ stopReason: "stale_timeout" }), context(LOST_MS + 1)],
     ["memory_shed", lostRecord({ stopReason: "memory_shed" }), context(LOST_MS + 1)],
     ["token_budget", lostRecord({ stopReason: "token_budget" }), context(LOST_MS + 1)],

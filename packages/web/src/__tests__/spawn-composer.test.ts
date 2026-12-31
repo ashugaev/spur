@@ -19,10 +19,10 @@ function composer(overrides: Partial<SpawnPayloadFields>): SpawnPayloadFields {
     prompt: "  Fix auth  ",
     selfDestruct: false,
     selfDestructConditions: "",
-    startupAttachmentIds: [],
     steps: [],
     trackerUrl: null,
     workspaceMode: "worktree",
+    preflightBatchId: null,
     authAccountId: null,
     ...overrides,
   };
@@ -33,7 +33,7 @@ describe("spawn composer payload builders", () => {
     expect(
       buildSpawnSessionPayload(
         composer({
-          branch: "!!!",
+          branch: "?*:",
           model: null,
           steps: [{ id: 1, value: " " }],
         }),
@@ -77,13 +77,21 @@ describe("spawn composer payload builders", () => {
       mode: "manager",
       authAccountId: "acc-work",
       attachments: [{ name: "bad_name.png", data: "abc" }],
-      branch: "feature-auth",
+      branch: "Feature-Auth!",
       planMode: true,
       selfDestruct: { enabled: true, conditions: "after tests" },
-      steps: ["research"],
       slots: { links: [{ label: "tracker", url: "https://example.com/issues/42" }] },
       overrides: { worktree: true, defaultBranch: "main" },
     });
+  });
+
+  it("keeps a git-valid branch verbatim in the spawn payload", () => {
+    expect(buildSpawnSessionPayload(composer({ branch: "claude-PROJ-5542" })).branch).toBe(
+      "claude-PROJ-5542",
+    );
+    expect(buildSpawnSessionPayload(composer({ branch: "feature/PROJ_123" })).branch).toBe(
+      "feature/PROJ_123",
+    );
   });
 
   it("builds respawn payload without agent unless changed", () => {
@@ -131,7 +139,29 @@ describe("spawn composer payload builders", () => {
       overrides: { worktree: true },
       branch: "helper/auth",
       planMode: true,
-      steps: ["test"],
     });
   });
+
+  it.each([
+    { planMode: false, prompt: "Draft", expectedSteps: ["first", "last"] },
+    { planMode: false, prompt: "  ", expectedSteps: undefined },
+    { planMode: true, prompt: "Draft", expectedSteps: undefined },
+  ])(
+    "gates ordered follow-ups for fresh and Desk spawn when plan is $planMode and task is '$prompt'",
+    ({ planMode, prompt, expectedSteps }) => {
+      const drafts = composer({
+        planMode,
+        prompt,
+        steps: [
+          { id: 10, value: " first " },
+          { id: 5, value: "  " },
+          { id: 4, value: "last" },
+        ],
+      });
+      expect(buildSpawnSessionPayload(drafts).steps).toEqual(expectedSteps);
+      expect(
+        buildDeskSpawnPayload(drafts, { id: "source", projectId: "api", worktree: true }).steps,
+      ).toEqual(expectedSteps);
+    },
+  );
 });

@@ -2,11 +2,48 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type * as EventSources from "../../src/event-sources/index.js";
+import { withTimeout } from "../../src/promise-timeout.js";
 import { startServer } from "../../src/server.js";
+import type * as Triggers from "../../src/triggers.js";
 import type { CronJobEditDraft, CronJobsResponse } from "../../src/types.js";
 import { cleanupTrackedTempDirs, createTempDir, findFreePort } from "../helpers/common.js";
 
 const sourceStarts = vi.hoisted(() => ({ calls: 0, failOn: new Set<number>() }));
+
+// Wraps every started controller's stop(); the armed target is read at stop() call time so
+// controllers started at boot are covered. Armed: the real stop runs, then hangs until release.
+const teardownBlock = vi.hoisted(() => {
+  const state = {
+    targets: new Set<"sources" | "triggers">(),
+    entered: Promise.resolve(),
+    hold: Promise.resolve(),
+    markEntered: () => {},
+    release: () => {},
+  };
+  return {
+    arm(...targets: ("sources" | "triggers")[]): void {
+      state.targets = new Set(targets);
+      state.entered = new Promise<void>((resolve) => {
+        state.markEntered = resolve;
+      });
+      state.hold = new Promise<void>((resolve) => {
+        state.release = resolve;
+      });
+    },
+    get entered(): Promise<void> {
+      return state.entered;
+    },
+    release(): void {
+      state.release();
+      state.targets.clear();
+    },
+    stop(target: "sources" | "triggers", realStop: () => void | Promise<void>): Promise<void> {
+      if (!state.targets.delete(target)) return Promise.resolve(realStop());
+      state.markEntered();
+      return Promise.resolve(realStop()).then(() => state.hold);
+    },
+  };
+});
 
 vi.mock("../../src/event-sources/index.js", async (importOriginal) => {
   const actual = await importOriginal<typeof EventSources>();
@@ -19,12 +56,27 @@ vi.mock("../../src/event-sources/index.js", async (importOriginal) => {
       if (sourceStarts.failOn.has(sourceStarts.calls)) {
         throw new Error(`injected source start failure #${sourceStarts.calls}`);
       }
-      return actual.startConfiguredSources(...args);
+      const controller = await actual.startConfiguredSources(...args);
+      return { ...controller, stop: () => teardownBlock.stop("sources", controller.stop) };
+    },
+  };
+});
+
+vi.mock("../../src/triggers.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof Triggers>();
+  return {
+    ...actual,
+    startConfiguredTriggers: (
+      ...args: Parameters<typeof actual.startConfiguredTriggers>
+    ): ReturnType<typeof actual.startConfiguredTriggers> => {
+      const controller = actual.startConfiguredTriggers(...args);
+      return { ...controller, stop: () => teardownBlock.stop("triggers", controller.stop) };
     },
   };
 });
 
 afterEach(async () => {
+  teardownBlock.release();
   sourceStarts.calls = 0;
   sourceStarts.failOn.clear();
   await cleanupTrackedTempDirs();
@@ -151,4 +203,80 @@ describe("PATCH /projects/cron/edit reload failure", () => {
       await stop();
     }
   });
+});
+
+async function expectBlockedTeardownBounded(
+  targets: ("sources" | "triggers")[],
+  events: string[],
+  clockStepBackMs = 0,
+): Promise<void> {
+  const { port, dataDir, stop } = await boot();
+  let patchPromise: Promise<Response> | undefined;
+  try {
+    const url = editUrl(port);
+    const draft = (await (await fetch(url)).json()) as CronJobEditDraft;
+    teardownBlock.arm(...targets);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
+    patchPromise = fetch(url, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        revision: draft.revision,
+        schedule: draft.schedule,
+        blocks: [{ ...draft.blocks[0], prompt: "edited prompt" }],
+      }),
+    });
+    await teardownBlock.entered;
+    expect((await fetch(`http://127.0.0.1:${port}/info`)).status).toBe(503);
+    // One shared 180s deadline: the source bound expires at 180s, leaving the trigger stop
+    // a 0ms budget whose timer is armed only after that advance settles, so advance 1ms
+    // (not runOnlyPendingTimers: it fires a second full 180s stop timer too).
+    if (clockStepBackMs > 0) {
+      await vi.advanceTimersByTimeAsync(60_000);
+      vi.setSystemTime(Date.now() - clockStepBackMs);
+      await vi.advanceTimersByTimeAsync(120_000);
+    } else {
+      await vi.advanceTimersByTimeAsync(180_000);
+    }
+    await vi.advanceTimersByTimeAsync(1);
+    vi.useRealTimers();
+    const response = await withTimeout(patchPromise, 5_000, "reload did not settle");
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ saved: true, activation: "applied" });
+    expect((await fetch(`http://127.0.0.1:${port}/info`)).status).toBe(200);
+    expect((await runningSource(port)).prompt).toBe("edited prompt");
+    const log = await readFile(join(dataDir, "events.jsonl"), "utf8");
+    for (const event of events) expect(log).toContain(`"${event}"`);
+  } finally {
+    vi.useRealTimers();
+    teardownBlock.release();
+    if (patchPromise) {
+      await withTimeout(patchPromise, 5_000, "patch did not settle").catch(() => undefined);
+    }
+    await stop();
+  }
+}
+
+describe("PATCH /projects/cron/edit with blocked teardown", () => {
+  it("returns applied and restores readiness when old source stop never settles", async () => {
+    await expectBlockedTeardownBounded(["sources"], ["daemon.reload.sources_stop_timeout"]);
+  });
+
+  it("returns applied and restores readiness when old trigger stop never settles", async () => {
+    await expectBlockedTeardownBounded(["triggers"], ["daemon.reload.stop_timeout"]);
+  });
+
+  it.each([
+    { name: "without a clock step", stepBackMs: 0 },
+    { name: "across a backward wall-clock step", stepBackMs: 100_000 },
+  ])(
+    "shares one 180s teardown deadline when both stops never settle, $name",
+    async ({ stepBackMs }) => {
+      await expectBlockedTeardownBounded(
+        ["sources", "triggers"],
+        ["daemon.reload.sources_stop_timeout", "daemon.reload.stop_timeout"],
+        stepBackMs,
+      );
+    },
+  );
 });

@@ -30,6 +30,7 @@ vi.mock("../../src/runtime-tmux.js", async (importOriginal) => ({
   getTmuxPanePresence: vi.fn(async () => ({ dead: false })),
   sidecarTmuxAlive: vi.fn(async () => false),
   tmuxPaneDead: vi.fn(async () => false),
+  tmuxPaneDeadStatus: vi.fn(async () => null),
 }));
 
 vi.mock("../../src/port-probe.js", async (importOriginal) => ({
@@ -140,6 +141,8 @@ function fixture(): {
     registryPaths: [],
     sidecarPortLock: Promise.resolve(),
     sidecarStartupVerdicts: new Map(),
+    sidecarEndpoints: new Map(),
+    sidecarExitLogged: new Map(),
     pruneLegacySidecarLinks: (record: SessionRecord) => record,
     invalidateSidecarEndpoint: vi.fn(),
     allowSidecarEndpoint: vi.fn(),

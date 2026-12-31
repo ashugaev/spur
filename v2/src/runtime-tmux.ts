@@ -2,6 +2,7 @@ import { execFile, spawn } from "node:child_process";
 import type { RestoreOperationContext } from "./session-lifecycle.js";
 import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -38,13 +39,9 @@ const SENSITIVE_TMUX_CLOSE_WAIT_MS = 1_000;
 const SENSITIVE_TMUX_CLEANUP_ATTEMPTS = 3;
 
 export class TmuxProbeUnknownError extends Error {
-  // True when the probe hit its deadline: the runtime may still be alive.
-  readonly timedOut: boolean;
-
-  constructor(diagnostic: string, options?: { timedOut?: boolean }) {
+  constructor(diagnostic: string) {
     super(diagnostic);
     this.name = "TmuxProbeUnknownError";
-    this.timedOut = options?.timedOut ?? false;
   }
 }
 
@@ -140,8 +137,8 @@ interface FleetSessionSnapshot {
 const fleetSessionCache = new Map<string, ProbeCacheEntry<FleetSessionSnapshot>>();
 const FLEET_SESSION_CACHE_KEY = "sessions";
 
-function isKnownAbsentTmuxServer(error: unknown): boolean {
-  if (typeof error !== "object" || error === null) return false;
+function cleanTmuxRejection(error: unknown): string | null {
+  if (typeof error !== "object" || error === null) return null;
   if (
     !("code" in error) ||
     error.code !== 1 ||
@@ -154,9 +151,64 @@ function isKnownAbsentTmuxServer(error: unknown): boolean {
     !("stderr" in error) ||
     typeof error.stderr !== "string"
   )
-    return false;
-  return /^(?:no server running on \S+|error connecting to \S+ \(No such file or directory\))$/.test(
-    error.stderr.trim(),
+    return null;
+  return error.stderr.replace(/\r?\n$/, "");
+}
+
+function absentTmuxSocket(error: unknown): string | undefined {
+  const rejection = cleanTmuxRejection(error);
+  if (rejection === null || /[\r\n\u2028\u2029]/.test(rejection)) return undefined;
+  const match =
+    /^(?:no server running on (.+)|error connecting to (.+) \(No such file or directory\))$/.exec(
+      rejection,
+    );
+  return match?.[1] ?? match?.[2];
+}
+
+function isKnownAbsentTmuxServer(error: unknown): boolean {
+  const socket = absentTmuxSocket(error);
+  return socket !== undefined && !/\s/.test(socket);
+}
+
+async function expectedTmuxSocket(
+  name: string | null,
+  tmuxEnv: string | undefined,
+  tmuxTmpDir: string | undefined,
+): Promise<string | undefined> {
+  const inherited = name === null ? tmuxEnv?.split(",")[0] : undefined;
+  if (inherited) return inherited;
+
+  const uid = process.getuid?.();
+  if (uid === undefined) return undefined;
+  // -L overrides the inherited socket. tmux resolves TMUX_TMPDIR and
+  // falls back to /tmp when that directory cannot be resolved.
+  for (const root of [tmuxTmpDir, "/tmp"]) {
+    if (!root) continue;
+    try {
+      return (await realpath(root)) + "/tmux-" + uid + "/" + (name ?? "default");
+    } catch {
+      // Try the default socket directory.
+    }
+  }
+  return undefined;
+}
+
+function didTmuxSpawnFail(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    error.code === "ENOENT" &&
+    "syscall" in error &&
+    error.syscall === "spawn tmux" &&
+    "path" in error &&
+    error.path === "tmux" &&
+    "stdout" in error &&
+    error.stdout === "" &&
+    "stderr" in error &&
+    error.stderr === "" &&
+    (!("killed" in error) || error.killed === false) &&
+    (!("signal" in error) || error.signal === null)
   );
 }
 
@@ -234,9 +286,14 @@ export async function listTmuxSessionNames(): Promise<Set<string>> {
 // N foreign reservations for staleness), never N independent `{fresh:
 // true}` calls, which would each discard the previous call's still-fresh
 // entry and re-fork.
-export async function refreshTmuxFleetSnapshot(): Promise<void> {
+export async function readFreshTmuxFleetNames(): Promise<ReadonlySet<string> | null> {
   fleetSessionCache.delete(FLEET_SESSION_CACHE_KEY);
-  await getFleetSessionSnapshot();
+  const { names, readable } = await getFleetSessionSnapshot();
+  return readable ? names : null;
+}
+
+export async function refreshTmuxFleetSnapshot(): Promise<void> {
+  await readFreshTmuxFleetNames();
 }
 
 // `fresh` busts the shared fleet-existence cache before reading, forcing one
@@ -249,9 +306,7 @@ export async function tmuxSessionExists(
   options?: { fresh?: boolean },
 ): Promise<boolean> {
   const result = await getTmuxSessionPresence(sessionName, options);
-  if (result.diagnostic) {
-    throw new TmuxProbeUnknownError(result.diagnostic, { timedOut: result.unresponsive });
-  }
+  if (result.diagnostic) throw new TmuxProbeUnknownError(result.diagnostic);
   return result.present;
 }
 
@@ -263,14 +318,22 @@ export async function tmuxSessionExists(
 // both fields from it has no such gap.
 export async function getTmuxSessionPresence(
   sessionName: string,
-  options?: { fresh?: boolean },
-): Promise<{ present: boolean; unresponsive: boolean; diagnostic?: string }> {
+  options?: { fresh?: boolean; alongside?: string },
+): Promise<{
+  present: boolean;
+  alongsidePresent?: boolean;
+  unresponsive: boolean;
+  diagnostic?: string;
+}> {
   if (options?.fresh) {
     fleetSessionCache.delete(FLEET_SESSION_CACHE_KEY);
   }
   const snapshot = await getFleetSessionSnapshot();
   return {
     present: snapshot.names.has(sessionName),
+    ...(options?.alongside === undefined
+      ? {}
+      : { alongsidePresent: snapshot.names.has(options.alongside) }),
     // unresponsive is only ever set true alongside readable:false in the
     // snapshot's own catch block, never otherwise — no `!snapshot.readable`
     // guard needed here.
@@ -289,6 +352,8 @@ interface FleetPaneEntry {
   // what `=name:` with no window/pane index resolves to, i.e. what
   // tmuxPaneDead/getTmuxPanePid targeted per-session before batching.
   activePaneDead: boolean;
+  // Exit status of a dead active pane; null when alive or killed by a signal.
+  activePaneDeadStatus: number | null;
   activePanePid: number | null;
   // Every pane's tty across the whole session (what `=name` with no window
   // targeted before batching) — isProcessRunningInTmux needs all of them
@@ -336,12 +401,19 @@ function getFleetPaneSnapshot(): Promise<FleetPaneSnapshot> {
         "list-panes",
         "-a",
         "-F",
-        "#{session_name} #{window_active} #{pane_active} #{pane_dead} #{pane_pid} #{pane_tty}",
+        "#{session_name} #{window_active} #{pane_active} #{pane_dead} #{pane_pid} #{pane_tty} #{pane_dead_status}",
       );
       for (const line of out.trim().split("\n")) {
-        const [sessionName, windowActive, paneActive, paneDead, panePid, paneTty, extra] = line
-          .trim()
-          .split(/\s+/);
+        const [
+          sessionName,
+          windowActive,
+          paneActive,
+          paneDead,
+          panePid,
+          paneTty,
+          deadStatus,
+          extra,
+        ] = line.trim().split(/\s+/);
         if (!sessionName) {
           continue;
         }
@@ -349,12 +421,14 @@ function getFleetPaneSnapshot(): Promise<FleetPaneSnapshot> {
           ![windowActive, paneActive, paneDead].every((value) => value === "0" || value === "1") ||
           !/^[1-9]\d*$/.test(panePid ?? "") ||
           !paneTty ||
+          (deadStatus !== undefined && (paneDead !== "1" || !/^\d+$/.test(deadStatus))) ||
           extra !== undefined
         ) {
           throw new Error("malformed list-panes output");
         }
         const entry = panes.get(sessionName) ?? {
           activePaneDead: true,
+          activePaneDeadStatus: null,
           activePanePid: null,
           allTtys: [],
           allPanePids: [],
@@ -376,6 +450,7 @@ function getFleetPaneSnapshot(): Promise<FleetPaneSnapshot> {
         // no-window/no-pane target (`=name:`) resolves to.
         if (windowActive === "1" && paneActive === "1") {
           entry.activePaneDead = paneDead === "1";
+          entry.activePaneDeadStatus = deadStatus === undefined ? null : Number(deadStatus);
           entry.activePanePid = panePidValue;
         }
         panes.set(sessionName, entry);
@@ -398,10 +473,15 @@ export async function tmuxPaneDead(
   options?: { fresh?: boolean },
 ): Promise<boolean> {
   const result = await getTmuxPanePresence(sessionName, options);
-  if (result.diagnostic) {
-    throw new TmuxProbeUnknownError(result.diagnostic, { timedOut: result.unresponsive });
-  }
+  if (result.diagnostic) throw new TmuxProbeUnknownError(result.diagnostic);
   return result.dead;
+}
+
+// Exit status of a dead pane off the shared fleet snapshot; null when the pane
+// is alive, was killed by a signal, or is unknown.
+export async function tmuxPaneDeadStatus(sessionName: string): Promise<number | null> {
+  const snapshot = await getFleetPaneSnapshot();
+  return snapshot.panes.get(sessionName)?.activePaneDeadStatus ?? null;
 }
 
 // Combined pane-dead+unresponsiveness read off ONE fleet-pane-snapshot fetch —
@@ -597,6 +677,8 @@ async function mutateTmux(
 export type SensitiveTmuxOperation =
   | "load-buffer"
   | "paste-buffer"
+  | "submit-key"
+  | "submit-key-rejected"
   | "scrub-buffer"
   | "delete-buffer"
   | "prove-buffer-absent";
@@ -615,6 +697,14 @@ export class SensitiveTmuxTransportError extends Error {
     this.operation = args.operation;
     this.sessionName = args.sessionName;
   }
+}
+
+export function isSensitiveSubmitUnknown(error: unknown): boolean {
+  return error instanceof SensitiveTmuxTransportError && error.operation === "submit-key";
+}
+
+export function isSensitiveSubmitRejected(error: unknown): error is SensitiveTmuxTransportError {
+  return error instanceof SensitiveTmuxTransportError && error.operation === "submit-key-rejected";
 }
 
 export class SensitiveTmuxCleanupError extends Error {
@@ -892,6 +982,36 @@ export function captureTmuxPane(
     const target = exactPaneTarget(sessionName);
     return tmuxRead("capture-pane", "-t", target, "-p", "-J", "-S", `-${lines}`);
   }).catch(() => null);
+}
+
+export async function captureTmuxPaneWithCursor(
+  sessionName: string,
+): Promise<{ lines: string[]; x: number; y: number } | null> {
+  const target = exactPaneTarget(sessionName);
+  try {
+    // Cursor coordinates are relative to visible, physical rows, without scrollback.
+    const [position = "", ...lines] = (
+      await tmuxRead(
+        "display-message",
+        "-t",
+        target,
+        "-p",
+        "#{cursor_x} #{cursor_y} #{cursor_flag} #{pane_in_mode}",
+        ";",
+        "capture-pane",
+        "-t",
+        target,
+        "-p",
+      )
+    ).split("\n");
+    const match = position.match(/^(\d+) (\d+) 1 0$/);
+    if (!match) return null;
+    const x = Number(match[1]);
+    const y = Number(match[2]);
+    return y < lines.length ? { lines, x, y } : null;
+  } catch {
+    return null;
+  }
 }
 
 // Display-only convenience: collapses "could not look" into "", the same
@@ -1302,9 +1422,7 @@ export async function isProcessRunningInTmux(
   options?: { fresh?: boolean; paneChildFallback?: boolean },
 ): Promise<boolean> {
   const result = await probeTmuxProcessMatch(sessionName, processMatchers, options);
-  if (result.diagnostic) {
-    throw new TmuxProbeUnknownError(result.diagnostic, { timedOut: result.unresponsive });
-  }
+  if (result.diagnostic) throw new TmuxProbeUnknownError(result.diagnostic);
   return result.alive;
 }
 
@@ -1427,6 +1545,15 @@ export function buildCommandSessionShellCommand(launchCommand: string): string {
   // first token as a binary and a builtin-led command like `cd front && ...`
   // dies instantly with "exec: cd: not found".
   return `env ${unsetFlags.join(" ")} sh -lc ${shellEscape(launchCommand)}`;
+}
+
+// The env a non-agent command pane ends up with: buildPaneEnv minus the keys
+// buildCommandSessionShellCommand strips with `env -u`.
+export function buildCommandSessionEnv(env?: Record<string, string>): Record<string, string> {
+  const stripped: ReadonlySet<string> = new Set(NPM_PIN_SANITIZE_ENV_KEYS);
+  return Object.fromEntries(
+    Object.entries(buildPaneEnv(env)).filter(([key]) => !stripped.has(key)),
+  );
 }
 
 export async function createTmuxCommandSession(input: {
@@ -1727,7 +1854,26 @@ export async function sendSensitiveMessageToTmux(
     if (!useBracketedPaste) {
       await sleep(DEFAULT_SUBMIT_DELAY_MS);
     }
-    await tmux("send-keys", "-t", target, "Enter");
+    const socketName = activeTmuxSocketName;
+    const tmuxEnv = process.env["TMUX"];
+    const tmuxTmpDir = process.env["TMUX_TMPDIR"];
+    try {
+      await tmux("send-keys", "-t", target, "Enter");
+    } catch (error) {
+      // The server can process Enter before the tmux client fails to reply.
+      const absentSocket = absentTmuxSocket(error);
+      throw makeSensitiveTransportError(
+        sessionName,
+        didTmuxSpawnFail(error) ||
+          (absentSocket !== undefined &&
+            (!/\s/.test(absentSocket) ||
+              absentSocket === (await expectedTmuxSocket(socketName, tmuxEnv, tmuxTmpDir)))) ||
+          cleanTmuxRejection(error) === `can't find session: ${sessionName}`
+          ? "submit-key-rejected"
+          : "submit-key",
+        sensitiveErrorCode(error, "sensitive_tmux_submit_failed"),
+      );
+    }
   } catch (error) {
     if (error instanceof SensitiveTmuxTransportError && error.operation === "load-buffer") {
       await cleanupSensitiveTmuxBuffer(sessionName, bufferName, error);
@@ -2011,6 +2157,7 @@ export async function waitForTmuxReady(
     agent?: AgentName;
     operation?: RestoreOperationContext;
     claudeRegistration?: ClaudeLaunchRegistration;
+    readOnly?: boolean;
   },
 ): Promise<void> {
   const wait = <T>(promise: Promise<T>): Promise<T> => options?.operation?.wait(promise) ?? promise;
@@ -2103,6 +2250,7 @@ export async function waitForTmuxReady(
     }
     if (
       options?.agent === "cursor" &&
+      !options.readOnly &&
       cursorShowsWorkspaceTrustPrompt(capture) &&
       cursorTrustConfirmAttempts < CURSOR_TRUST_CONFIRM_MAX_ATTEMPTS &&
       Date.now() - lastCursorTrustConfirmAt >= CURSOR_TRUST_CONFIRM_DELAY_MS

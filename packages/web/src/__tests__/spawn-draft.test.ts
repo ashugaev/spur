@@ -24,6 +24,7 @@ const draft: SpawnDraft = {
   selfDestructConditions: "After CI passes",
   steps: ["Implement", "Test"],
   trackerUrl: "https://example.com/issues/1",
+  trackerProjectId: "api",
   sessionMode: "manager",
   preflightBatchId: "00000000-0000-4000-8000-000000000001",
   preflightBatchProjectId: "api",
@@ -39,6 +40,18 @@ describe("spawn draft storage", () => {
 
     expect(readSpawnDraft(window.localStorage, NOW)).toEqual(draft);
     expect(window.localStorage.getItem(SPAWN_DRAFT_STORAGE_KEY)).toContain('"version":5');
+  });
+
+  it("restores the Take receipt and its tracker label with the automatic model's project", () => {
+    const committedTake = {
+      ...draft,
+      takeSessionId: "api-42",
+      trackerLabel: "TASK-17",
+      automaticModelProjectId: "api",
+    };
+    writeSpawnDraft(committedTake, window.localStorage, NOW);
+
+    expect(readSpawnDraft(window.localStorage, NOW)).toEqual(committedTake);
   });
 
   it.each([
@@ -69,7 +82,12 @@ describe("spawn draft storage", () => {
   });
 
   it("migrates a v3 draft without claiming a pre-flight batch", () => {
-    const { preflightBatchId: _batchId, preflightBatchProjectId: _projectId, ...legacy } = draft;
+    const {
+      preflightBatchId: _batchId,
+      preflightBatchProjectId: _projectId,
+      trackerProjectId: _trackerProjectId,
+      ...legacy
+    } = draft;
     window.localStorage.setItem(
       SPAWN_DRAFT_STORAGE_KEY,
       JSON.stringify({ ...legacy, version: 3, savedAt: NOW }),

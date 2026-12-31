@@ -77,6 +77,82 @@ afterEach(async () => {
 });
 
 describe("full-view list cache", () => {
+  it.each([
+    ["manual_pause", "stopped"],
+    ["memory_shed", "stopped"],
+    ["token_budget", "error"],
+    ["stale_timeout", "stale"],
+    ["runtime_lost", "error"],
+  ] as const)(
+    "preserves %s lifecycle and historical diagnostics in cached lists",
+    async (stopReason, state) => {
+      const session = stopped("parked", {
+        stopReason,
+        error: "Session status detection failed: tmux probe aborted",
+        errorSource: "runtime_probe",
+      });
+      metadata.writeSession(TEST_DATA_DIR, session);
+      vi.spyOn(sessionServiceInternals(service), "readRuntimeSnapshot").mockResolvedValue({
+        runtimeAlive: false,
+        paneUsable: false,
+        processAlive: false,
+        probeUnresponsive: false,
+      });
+      for (const view of ["full", "dashboard", "full", "dashboard"] as const) {
+        if (view === "dashboard") await sessionServiceInternals(service).runDashboardCacheTick();
+        const rows = await service.list({ view });
+        expect(
+          rows.find((row) => row.id === session.id),
+          view,
+        ).toMatchObject({
+          status: stopReason === "token_budget" ? "budget_limited" : "stopped",
+          state,
+          stateSource: "status",
+          error: session.error,
+        });
+        expect(metadata.readSession(TEST_DATA_DIR, session.id)).toMatchObject({
+          error: session.error,
+          errorSource: session.errorSource,
+        });
+      }
+    },
+  );
+
+  it.each(["manual_pause", "stale_timeout"] as const)(
+    "keeps fresh workspace failure on a deliberately stopped dead session in full and dashboard lists: %s",
+    async (stopReason) => {
+      const session = stopped("parked", {
+        stopReason,
+        error: "Session status detection failed: tmux probe aborted",
+        errorSource: "runtime_probe",
+      });
+      metadata.writeSession(TEST_DATA_DIR, session);
+      vi.spyOn(sessionServiceInternals(service), "readRuntimeSnapshot").mockResolvedValue({
+        runtimeAlive: false,
+        paneUsable: false,
+        processAlive: false,
+        probeUnresponsive: false,
+      });
+      probeWorkspaceMock.mockReturnValue({
+        exists: false,
+        missing: false,
+        diagnostic: "workspace stat failed: permission denied",
+      });
+      for (const view of ["full", "dashboard", "full", "dashboard"] as const) {
+        if (view === "dashboard") await sessionServiceInternals(service).runDashboardCacheTick();
+        const rows = await service.list({ view });
+        const result = rows.find((row) => row.id === session.id);
+        const error = "Session status detection failed: workspace stat failed: permission denied";
+        expect(result).toMatchObject({ state: "error", error });
+        expect(result).not.toHaveProperty("workspaceDiagnostic");
+        expect(metadata.readSession(TEST_DATA_DIR, session.id)).toMatchObject({
+          error,
+          errorSource: "other",
+        });
+      }
+    },
+  );
+
   it("serves unchanged non-running rows from the full-view cache and enriches running rows per request", async () => {
     const runningIds = writeFleet(450, 50);
     const first = await service.list();
@@ -637,31 +713,18 @@ describe("full-view list cache", () => {
     expect(enrich.ids).toContain("idle");
   });
 
-  it("keeps a running row's last known state on one probe failure and reports an error row on the third", async () => {
+  it("reports a running row's probe failure as an error row", async () => {
     metadata.writeSession(TEST_DATA_DIR, record({ id: "run" }));
     metadata.writeSession(TEST_DATA_DIR, stopped("idle"));
     const internals = sessionServiceInternals(service);
     const original = internals.readRuntimeSnapshot.bind(internals);
-    const read = vi
-      .spyOn(internals, "readRuntimeSnapshot")
-      .mockImplementation((session, ...rest) => {
-        if (session.id === "run") return Promise.reject(new Error("tmux unavailable"));
-        return original(session, ...rest);
-      });
-    const runRow = async () => (await service.list()).find((view) => view.id === "run");
-    const runReads = () => read.mock.calls.filter(([session]) => session.id === "run").length;
-    const first = await runRow();
-    expect(first?.state).not.toBe("error");
-    expect(first?.error).toBeUndefined();
-    expect(runReads()).toBe(1);
-    vi.advanceTimersByTime(2_000);
-    expect((await runRow())?.state).not.toBe("error");
-    expect(runReads()).toBe(2);
-    vi.advanceTimersByTime(4_000);
-    const third = await runRow();
-    expect(runReads()).toBe(3);
-    expect(third).toMatchObject({ state: "error" });
-    expect(third?.error).toMatch(/^Session status detection failed: tmux unavailable/);
+    vi.spyOn(internals, "readRuntimeSnapshot").mockImplementation((session, ...rest) => {
+      if (session.id === "run") return Promise.reject(new Error("tmux unavailable"));
+      return original(session, ...rest);
+    });
+    const run = (await service.list()).find((view) => view.id === "run");
+    expect(run).toMatchObject({ state: "error" });
+    expect(run?.error).toMatch(/^Session status detection failed: /);
     expect(internals.fullViewCache.has("run")).toBe(false);
   });
 

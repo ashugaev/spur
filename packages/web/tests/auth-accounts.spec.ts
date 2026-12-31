@@ -7,6 +7,7 @@ import {
   mockTagCatalog,
 } from "./fixtures.js";
 import type { AuthAccountSummary, AuthAccountsResponse } from "../src/lib/types";
+import { chooseSpawnProject, openSpawnModelMenu } from "./fixtures/spawn-controls.js";
 
 const PROJECTS = [{ id: "my-project", name: "my-project" }];
 
@@ -352,6 +353,18 @@ test.describe("Agent accounts menu", () => {
 });
 
 test.describe("Spawn account picker", () => {
+  async function openAccountChoices(page: Page) {
+    await page.getByRole("button", { name: /spawn session/i }).click();
+    await chooseSpawnProject(page, "my-project");
+    const model = await openSpawnModelMenu(page);
+    await model.getByRole("button", { name: "Agent and account", exact: true }).click();
+    const choices = model.getByRole("menu", { name: "Agent and account choices" });
+    await expect(choices).toBeVisible();
+    await expect(choices.getByRole("status", { name: "Loading accounts" })).toHaveCount(0);
+    await expect(choices.getByText(/^Accounts unavailable/)).toHaveCount(0);
+    return choices;
+  }
+
   test("sends the picked account and offers limited accounts", async ({ page }) => {
     await mockSessions(page, [], PROJECTS);
     await mockAccounts(page);
@@ -372,18 +385,26 @@ test.describe("Spawn account picker", () => {
       });
     });
     await page.goto("/");
-    await page.getByRole("button", { name: /spawn session/i }).click();
-    await page.getByRole("combobox", { name: "Spawn project" }).selectOption("my-project");
+    const choices = await openAccountChoices(page);
+    const claude = choices.getByRole("group", { name: "Claude", exact: true });
+    await expect(claude.getByRole("menuitemradio", { name: /alek@x\.com Default/ })).toBeVisible();
+    const home = claude.getByRole("menuitemradio", { name: /^home@x\.com/ });
+    await expect(home).toBeEnabled();
+    await home.click();
+    const menu = page.getByRole("dialog", { name: "Agent, account and model" });
+    await expect(menu.getByRole("button", { name: "Agent and account" })).toContainText(
+      "home@x.com",
+    );
+    await page.keyboard.press("Escape");
+    await expect(menu).toBeHidden();
 
-    const picker = page.getByRole("combobox", { name: "Spawn account" });
-    await expect(
-      picker.getByRole("option", { name: "Account · Auto (now alek@x.com)" }),
-    ).toBeAttached();
-    await expect(picker.getByRole("option", { name: "Account · home@x.com" })).toBeEnabled();
-    await picker.selectOption("claude-home");
-
-    const textarea = page.locator("textarea").last();
+    const textarea = page.getByRole("textbox", { name: "Prompt...", exact: true });
     await textarea.fill("Pick an account");
+    await expect(
+      page
+        .getByRole("dialog", { name: "Spawn Session", exact: true })
+        .getByRole("button", { name: "Spawn", exact: true }),
+    ).toBeEnabled();
     await textarea.press("Meta+Enter");
 
     await expect.poll(() => spawnBody?.authAccountId).toBe("claude-home");
@@ -396,10 +417,15 @@ test.describe("Spawn account picker", () => {
       body: { accounts: [], pools: {} },
     }));
     await page.goto("/");
-    await page.getByRole("button", { name: /spawn session/i }).click();
-    await page.getByRole("combobox", { name: "Spawn project" }).selectOption("my-project");
-
-    await expect(page.getByRole("combobox", { name: "Spawn account" })).toHaveCount(0);
+    const choices = await openAccountChoices(page);
+    const cursor = choices.getByRole("menuitemradio", { name: "Cursor No accounts", exact: true });
+    await expect(cursor).toBeVisible();
+    await cursor.click();
+    const menu = page.getByRole("dialog", { name: "Agent, account and model" });
+    await expect(menu.getByRole("button", { name: "Agent and account" })).toHaveText("Cursor");
+    await menu.getByRole("button", { name: "Agent and account" }).click();
+    await expect(cursor).toBeChecked();
+    await expect(cursor.getByText("No accounts")).toBeVisible();
   });
 
   test("never offers an account without an identity", async ({ page }) => {
@@ -420,11 +446,13 @@ test.describe("Spawn account picker", () => {
       },
     }));
     await page.goto("/");
-    await page.getByRole("button", { name: /spawn session/i }).click();
-    await page.getByRole("combobox", { name: "Spawn project" }).selectOption("my-project");
-
-    await expect(page.getByRole("combobox", { name: "Spawn account" })).toHaveCount(0);
-    await expect(page.getByText("New Codex account")).toHaveCount(0);
+    const choices = await openAccountChoices(page);
+    const codex = choices.getByRole("group", { name: "Codex", exact: true });
+    await expect(
+      codex.getByRole("menuitemradio", { name: "Codex Default", exact: true }),
+    ).toBeVisible();
+    await expect(codex.getByRole("menuitemradio")).toHaveCount(1);
+    await expect(choices.getByText("New Codex account")).toHaveCount(0);
   });
 });
 
@@ -461,7 +489,7 @@ test.describe("Session switch account", () => {
     });
     await page.goto(`/sessions/${session.id}`);
 
-    await page.getByRole("button", { name: "More session actions" }).click();
+    await page.getByRole("button", { name: "Agent actions" }).click();
     await page.getByRole("menuitem", { name: "Switch account" }).click();
     const dialog = page.getByRole("dialog", { name: "Switch Claude account" });
     const group = dialog.getByRole("radiogroup", { name: "Switch Claude account" });

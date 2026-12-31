@@ -3,14 +3,24 @@ import * as hostMemory from "../../src/host-memory.js";
 import * as configuredSources from "../../src/event-sources/index.js";
 import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { parseDocument } from "yaml";
 import { logSpurEvent, readEventLog, resetEventLogCollapse } from "../../src/event-log.js";
 import { AutoPingService, autoPingRouteFingerprint } from "../../src/auto-ping.js";
 import { _resetGhPathCacheForTests } from "../../src/gh.js";
-import { writeSession } from "../../src/metadata.js";
+import { loadConfig } from "../../src/config.js";
+import {
+  archiveSessions,
+  readArchivedSession,
+  readAvailableBacklogItems,
+  replaceAvailableBacklogItems,
+  writeSession,
+} from "../../src/metadata.js";
 import { sessionArtifactsDir } from "../../src/session-artifacts.js";
-import { startServer, type StartedServer } from "../../src/server.js";
+import { createGcDeps } from "../../src/session-gc.js";
+import { createSourceWorkbench, startServer, type StartedServer } from "../../src/server.js";
+import type { SessionSummaryPage } from "../../src/session-summary.js";
 import { AgentModelError, AgentReasoningEffortError } from "../../src/agents/models.js";
 import { AuthProxy } from "../../src/auth-proxy.js";
 import { PrAlertOwnerRequestError } from "../../src/pr-alert-owner.js";
@@ -39,6 +49,7 @@ import {
 import { RequestSupersededError, type RequestAnswer } from "../../src/session-request.js";
 import { ConsentRejectedError } from "../../src/review-interface-consent.js";
 import type {
+  AvailableBacklogItem,
   SessionRecord,
   SessionView,
   SidecarStopView,
@@ -49,23 +60,268 @@ import {
   readConfigRegistryFile,
   writeConfigRegistryFile,
 } from "../../src/registry.js";
-import { findFreePort, startOnFreePort } from "../helpers/common.js";
+import { deleteWorkspaceState, writeWorkspaceState } from "../../src/workspace-store.js";
+import { startOnFreePort } from "../helpers/common.js";
+
+async function startFixtureServer(
+  configPath: string,
+  logger?: Parameters<typeof startServer>[1],
+  options: {
+    testOverrides?: Parameters<typeof startServer>[2];
+    // Registry and event-log setup can run before the HTTP bind fails.
+    prepareAttempt?: () => Promise<void>;
+  } = {},
+) {
+  const config = parseDocument(await readFile(configPath, "utf8"));
+  const [parseError] = config.errors;
+  if (parseError) throw parseError;
+  config.setIn(["tmux", "socketName"], basename(dirname(configPath)));
+  return startOnFreePort(
+    (_port, path) => startServer(path, logger, options.testOverrides),
+    async (port) => {
+      await options.prepareAttempt?.();
+      config.setIn(["server", "port"], port);
+      await writeFile(configPath, config.toString());
+      return configPath;
+    },
+  );
+}
 
 describe("startServer", () => {
-  it("refuses agent rate-limit clear before mutation and accepts headerless force", async () => {
-    const root = await mkdtemp(join(tmpdir(), "spur-rate-limit-clear-server-"));
-    const port = await findFreePort();
+  it("pages scoped session summaries before enrichment and keeps legacy lists and detail", async () => {
+    const root = await mkdtemp(join(tmpdir(), "spur-summary-server-"));
+    const dataDir = join(root, "data");
     const configPath = join(root, "config.yaml");
     await writeFile(
       configPath,
-      `server: {host: 127.0.0.1, port: ${port}}\ndataDir: ${join(root, "data")}\nworktreeDir: ${join(root, "worktrees")}\n`,
+      `server: {host: 127.0.0.1}\ndataDir: ${dataDir}\nworktreeDir: ${join(root, "worktrees")}\n`,
+    );
+    const task = ` ${"😀".repeat(160_000)} unique-tail`;
+    const stamp = "2026-12-21T00:00:00.000Z";
+    const seed = (
+      id: string,
+      project: string,
+      status: SessionRecord["status"],
+      retainInList?: true,
+      title = "A".repeat(50_000) + " title-tail",
+      links: NonNullable<SessionRecord["slots"]>["links"] = [],
+    ) =>
+      writeSession(dataDir, {
+        id,
+        project,
+        agent: "codex",
+        prompt: task,
+        originalTaskPrompt: task,
+        branch: id,
+        worktree: false,
+        worktreePath: root,
+        tmuxSession: id,
+        launchCommand: "codex",
+        createdAt: stamp,
+        updatedAt: stamp,
+        status,
+        ...(status === "stopped" ? { stopReason: "manual_pause" } : {}),
+        ...(retainInList ? { retainInList } : {}),
+        slots: { title, links },
+      });
+    seed("api-01", "api", "stopped", undefined, undefined, [
+      ...Array.from({ length: 24 }, (_, index) => ({
+        label: `custom-${index}`,
+        url: `https://example.com/${index}`,
+      })),
+      { label: "pr", url: "https://github.com/example/project/pull/7" },
+    ]);
+    seed("api-02", "api", "stopped");
+    seed("api-03", "api", "completed");
+    seed("api-04", "api", "killed");
+    seed("api-05", "api", "killed", true);
+    seed("web-01", "web", "stopped");
+    const { server, port } = await startFixtureServer(configPath, { info() {}, warn() {} });
+    const url = `http://127.0.0.1:${port}/sessions`;
+    const readSummary = async (response: Response) => (await response.json()) as SessionSummaryPage;
+    try {
+      const query = `${url}?view=summary&project=api&limit=1&search=unique-tail`;
+      const response = await fetch(query);
+      expect(response.status).toBe(200);
+      const text = await response.clone().text();
+      expect(Buffer.byteLength(text)).toBeLessThan(8192);
+      const first = await readSummary(response);
+      expect(first.sessions).toMatchObject([
+        {
+          id: "api-01",
+          status: "stopped",
+          state: "stopped",
+          taskMatches: true,
+          lifecycle: { instanceId: response.headers.get("x-spur-lifecycle-instance-id") },
+        },
+      ]);
+      const [firstRow] = first.sessions;
+      expect(firstRow).not.toHaveProperty("originalTaskPrompt");
+      expect(firstRow?.slots?.title).toHaveLength(257);
+      expect(firstRow?.slots?.links).toContainEqual({
+        label: "pr",
+        url: "https://github.com/example/project/pull/7",
+      });
+      expect(firstRow?.slots?.links).toHaveLength(24);
+      expect(first.nextCursor).toEqual(expect.any(String));
+      const byTitle = await readSummary(
+        await fetch(`${url}?view=summary&project=api&limit=1&search=title-tail`),
+      );
+      expect(byTitle.sessions[0]?.taskMatches).toBe(true);
+      const next = await readSummary(await fetch(`${query}&cursor=${first.nextCursor}`));
+      expect(next.sessions.map((row) => row.id)).toEqual(["api-02"]);
+      expect(next.nextCursor).toBeNull();
+
+      const states = await readSummary(
+        await fetch(`${url}?view=summary&project=api&project=web&state=stopped`),
+      );
+      expect(states.sessions.map((row) => row.id)).toEqual(["api-01", "api-02", "web-01"]);
+      const history = await readSummary(
+        await fetch(`${url}?view=summary&scope=history&project=api`),
+      );
+      expect(history.sessions.map((row) => row.id)).toEqual(["api-03", "api-05"]);
+
+      const historyCheck = `${url}?view=summary&project=api&checkHistory=1`;
+      const previousRevision = (await readSummary(await fetch(historyCheck))).historyRevision;
+      const opened = await fetch(`${url}/api-03/opened`, { method: "POST" });
+      expect(opened.status).toBe(200);
+      const openedHistory = await readSummary(
+        await fetch(`${url}?view=summary&scope=history&project=api`),
+      );
+      expect(openedHistory.sessions[0]).toMatchObject({
+        id: "api-03",
+        updatedAt: stamp,
+        lastOpenedAt: expect.any(String),
+        lifecycle: { revision: history.sessions[0]?.lifecycle.revision },
+      });
+      const version = (await readSummary(await fetch(historyCheck))).historyRevision;
+      expect(version).not.toBe(previousRevision);
+      expect(version).toEqual(expect.any(String));
+      seed("web-02", "web", "completed");
+      expect((await readSummary(await fetch(historyCheck))).historyRevision).toBe(version);
+      seed("api-06", "api", "completed");
+      const completedVersion = (await readSummary(await fetch(historyCheck))).historyRevision;
+      expect(completedVersion).not.toBe(version);
+      seed("api-06", "api", "completed", undefined, "Updated title");
+      expect((await readSummary(await fetch(historyCheck))).historyRevision).not.toBe(
+        completedVersion,
+      );
+
+      const detail = await (await fetch(`${url}/api-03`)).json();
+      expect(detail).toMatchObject({ prompt: task });
+      const legacy = await (await fetch(`${url}?view=dashboard&includeCompleted=1`)).json();
+      expect(legacy).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: "api-03", prompt: task, originalTaskPrompt: task }),
+          expect.objectContaining({ id: "web-01" }),
+        ]),
+      );
+      expect((await fetch(`${query}&cursor=bad`)).status).toBe(400);
+      expect((await fetch(`${url}?view=summary&limit=101`)).status).toBe(400);
+    } finally {
+      await server.stop();
+      await rm(root, { force: true, recursive: true });
+    }
+  });
+
+  it("uses current workspace links for cached siblings across summary pages", async () => {
+    const root = await mkdtemp(join(tmpdir(), "spur-summary-links-"));
+    const dataDir = join(root, "data");
+    const configPath = join(root, "config.yaml");
+    await writeFile(
+      configPath,
+      `server: {host: 127.0.0.1}\ndataDir: ${dataDir}\nworktreeDir: ${join(root, "worktrees")}\n`,
+    );
+    const stamp = "2026-12-21T00:00:00.000Z";
+    const oldLink = { label: "tracker", url: "https://example.com/tasks/old" };
+    const newLink = { label: "tracker", url: "https://example.com/tasks/new" };
+    for (const id of ["api-owner", "api-sibling"]) {
+      writeSession(dataDir, {
+        id,
+        project: "api",
+        agent: "codex",
+        prompt: "Synthetic task",
+        branch: id,
+        worktree: false,
+        worktreePath: root,
+        workspaceId: "api-owner",
+        tmuxSession: id,
+        launchCommand: "codex",
+        createdAt: stamp,
+        updatedAt: stamp,
+        status: "stopped",
+        stopReason: "manual_pause",
+      });
+    }
+    writeWorkspaceState(dataDir, "api-owner", { slots: { links: [oldLink] } });
+    // Keep the initial dashboard snapshot warm while the workspace owner changes.
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      const { server, port } = await startFixtureServer(configPath, { info() {}, warn() {} });
+      const url = `http://127.0.0.1:${port}/sessions`;
+      const readPage = async (link: typeof oldLink, cursor?: string) => {
+        const params = new URLSearchParams({
+          view: "summary",
+          project: "api",
+          state: "stopped",
+          link: `${link.label}=${link.url}`,
+          limit: "1",
+        });
+        if (cursor !== undefined) params.set("cursor", cursor);
+        const response = await fetch(`${url}?${params}`);
+        expect(response.status).toBe(200);
+        return (await response.json()) as SessionSummaryPage;
+      };
+      try {
+        const dashboard = await fetch(`${url}?view=dashboard`);
+        expect(dashboard.status).toBe(200);
+        expect(await dashboard.json()).toMatchObject(
+          expect.arrayContaining([
+            expect.objectContaining({ id: "api-sibling", slots: { links: [oldLink] } }),
+          ]),
+        );
+        const siblingPath = join(dataDir, "sessions", "api", "api-sibling.json");
+        const siblingBefore = await readFile(siblingPath, "utf8");
+        const update = await fetch(`${url}/api-owner/slots`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ links: [newLink] }),
+        });
+        expect(update.status).toBe(200);
+        expect(await readFile(siblingPath, "utf8")).toBe(siblingBefore);
+
+        const first = await readPage(newLink);
+        expect(first.sessions).toMatchObject([{ id: "api-owner", slots: { links: [newLink] } }]);
+        expect(first.nextCursor).toEqual(expect.any(String));
+        const second = await readPage(newLink, first.nextCursor ?? undefined);
+        expect(second.sessions).toMatchObject([{ id: "api-sibling", slots: { links: [newLink] } }]);
+        expect(second.nextCursor).toBeNull();
+        expect(await readPage(oldLink)).toEqual({ sessions: [], nextCursor: null });
+      } finally {
+        await server.stop();
+      }
+    } finally {
+      vi.useRealTimers();
+      await rm(root, { force: true, recursive: true });
+    }
+  });
+
+  it("refuses agent rate-limit clear before mutation and accepts headerless force", async () => {
+    const root = await mkdtemp(join(tmpdir(), "spur-rate-limit-clear-server-"));
+    const configPath = join(root, "config.yaml");
+    await writeFile(
+      configPath,
+      `server: {host: 127.0.0.1}\ndataDir: ${join(root, "data")}\nworktreeDir: ${join(root, "worktrees")}\n`,
     );
     const clear = vi.spyOn(SessionService.prototype, "clearRateLimit").mockResolvedValue({
       sessionId: "api-1",
       state: "waiting",
       deliveryScheduled: false,
     });
-    const server = await startServer(configPath, { info: () => undefined, warn: () => undefined });
+    const { server, port } = await startFixtureServer(configPath, {
+      info: () => undefined,
+      warn: () => undefined,
+    });
     try {
       const url = `http://127.0.0.1:${port}/sessions/api-1/rate-limit/clear`;
       const denied = await fetch(url, {
@@ -123,7 +379,6 @@ describe("startServer", () => {
     "PR alert ownership HTTP $status at $path preserves native intent and error payload",
     async ({ method, path, kind, status }) => {
       const root = await mkdtemp(join(tmpdir(), "spur-pr-alert-http-"));
-      const port = await findFreePort();
       const configPath = join(root, "spur.yaml");
       await mkdir(join(root, "repo"));
       await writeFile(
@@ -131,7 +386,6 @@ describe("startServer", () => {
         [
           "server:",
           "  host: 127.0.0.1",
-          `  port: ${port}`,
           `dataDir: ${join(root, "data")}`,
           `worktreeDir: ${join(root, "worktrees")}`,
           "projects:",
@@ -143,7 +397,9 @@ describe("startServer", () => {
       const spawn = vi.spyOn(SessionService.prototype, method).mockRejectedValue(error);
       let server: StartedServer | undefined;
       try {
-        server = await startServer(configPath);
+        const started = await startFixtureServer(configPath);
+        server = started.server;
+        const { port } = started;
         const response = await fetch(`http://127.0.0.1:${port}${path}`, {
           method: "POST",
           headers: { "content-type": "application/json" },
@@ -164,11 +420,10 @@ describe("startServer", () => {
   );
   it("wires source attachment preparation to the requested session", async () => {
     const root = await mkdtemp(join(tmpdir(), "spur-source-preparation-"));
-    const port = await findFreePort();
     const configPath = join(root, "config.yaml");
     await writeFile(
       configPath,
-      `server: {host: 127.0.0.1, port: ${port}}\ndataDir: ${join(root, "data")}\nworktreeDir: ${join(root, "worktrees")}\n`,
+      `server: {host: 127.0.0.1}\ndataDir: ${join(root, "data")}\nworktreeDir: ${join(root, "worktrees")}\n`,
     );
     const sources = vi.spyOn(configuredSources, "startConfiguredSources").mockResolvedValue({
       stop: vi.fn(),
@@ -179,7 +434,10 @@ describe("startServer", () => {
       .spyOn(SessionService.prototype, "prepareSourceMessage")
       .mockReturnValue("saved refs");
     const send = vi.spyOn(SessionService.prototype, "send");
-    const server = await startServer(configPath, { info: () => undefined, warn: () => undefined });
+    const { server } = await startFixtureServer(configPath, {
+      info: () => undefined,
+      warn: () => undefined,
+    });
     try {
       const callback = sources.mock.calls[0]?.[0].prepareSessionMessage;
       expect(callback).toBeDefined();
@@ -198,11 +456,10 @@ describe("startServer", () => {
 
   it("GET source-info returns association, absence, and unknown-session 404", async () => {
     const root = await mkdtemp(join(tmpdir(), "spur-source-info-server-"));
-    const port = await findFreePort();
     const configPath = join(root, "config.yaml");
     await writeFile(
       configPath,
-      `server: {host: 127.0.0.1, port: ${port}}\ndataDir: ${join(root, "data")}\nworktreeDir: ${join(root, "worktrees")}\n`,
+      `server: {host: 127.0.0.1}\ndataDir: ${join(root, "data")}\nworktreeDir: ${join(root, "worktrees")}\n`,
     );
     const sourceInfo = vi
       .spyOn(SessionService.prototype, "sourceInfo")
@@ -219,7 +476,10 @@ describe("startServer", () => {
       .mockImplementationOnce(() => {
         throw new SessionResourceNotFoundError("Session not found: missing");
       });
-    const server = await startServer(configPath, { info: () => undefined, warn: () => undefined });
+    const { server, port } = await startFixtureServer(configPath, {
+      info: () => undefined,
+      warn: () => undefined,
+    });
     try {
       const associated = await fetch(`http://127.0.0.1:${port}/sessions/api-1/source-info`);
       expect(associated.status).toBe(200);
@@ -248,11 +508,10 @@ describe("startServer", () => {
 
   it("accepts a source-reply body over 1 MB for images", async () => {
     const root = await mkdtemp(join(tmpdir(), "spur-source-reply-server-"));
-    const port = await findFreePort();
     const configPath = join(root, "config.yaml");
     await writeFile(
       configPath,
-      `server: {host: 127.0.0.1, port: ${port}}\ndataDir: ${join(root, "data")}\nworktreeDir: ${join(root, "worktrees")}\n`,
+      `server: {host: 127.0.0.1}\ndataDir: ${join(root, "data")}\nworktreeDir: ${join(root, "worktrees")}\n`,
     );
     const reply = vi.spyOn(SessionService.prototype, "replyToSource").mockResolvedValue({
       ok: true,
@@ -263,7 +522,10 @@ describe("startServer", () => {
       chatId: -1001,
       images: 1,
     });
-    const server = await startServer(configPath, { info: () => undefined, warn: () => undefined });
+    const { server, port } = await startFixtureServer(configPath, {
+      info: () => undefined,
+      warn: () => undefined,
+    });
     try {
       const data = "A".repeat(2_000_000);
       const response = await fetch(`http://127.0.0.1:${port}/sessions/api-1/source-reply`, {
@@ -289,14 +551,12 @@ describe("startServer", () => {
       const root = await mkdtemp(join(tmpdir(), "spur-server-effort-"));
       const repoDir = join(root, "repo");
       await mkdir(repoDir);
-      const port = await findFreePort();
       const configPath = join(root, "spur.yaml");
       await writeFile(
         configPath,
         [
           "server:",
           "  host: 127.0.0.1",
-          `  port: ${port}`,
           `dataDir: ${join(root, "data")}`,
           `worktreeDir: ${join(root, "worktrees")}`,
           "projects:",
@@ -309,7 +569,7 @@ describe("startServer", () => {
         .mockRejectedValue(
           new AgentReasoningEffortError("reasoningEffort unsupported for selected model"),
         );
-      const server = await startServer(configPath, {
+      const { server, port } = await startFixtureServer(configPath, {
         info: () => undefined,
         warn: () => undefined,
       });
@@ -349,14 +609,12 @@ describe("startServer", () => {
       const root = await mkdtemp(join(tmpdir(), "spur-server-model-"));
       const repoDir = join(root, "repo");
       await mkdir(repoDir);
-      const port = await findFreePort();
       const configPath = join(root, "spur.yaml");
       await writeFile(
         configPath,
         [
           "server:",
           "  host: 127.0.0.1",
-          `  port: ${port}`,
           `dataDir: ${join(root, "data")}`,
           `worktreeDir: ${join(root, "worktrees")}`,
           "projects:",
@@ -368,7 +626,7 @@ describe("startServer", () => {
       const serviceSpy = vi
         .spyOn(SessionService.prototype, operation)
         .mockRejectedValue(new AgentModelError(message));
-      const server = await startServer(configPath, {
+      const { server, port } = await startFixtureServer(configPath, {
         info: () => undefined,
         warn: () => undefined,
       });
@@ -408,7 +666,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -416,7 +673,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -491,7 +747,7 @@ describe("startServer", () => {
       untilChange: false,
     });
     policy.dispose();
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -594,7 +850,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -602,7 +857,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -622,11 +876,13 @@ describe("startServer", () => {
     const cgroupSpy = vi.spyOn(hostMemory, "readCgroupMemorySnapshot").mockReturnValue(null);
     const pressureSpy = vi.spyOn(hostMemory, "readCgroupPressure").mockReturnValue(null);
     let server: StartedServer | undefined;
+    let port: number;
     try {
-      server = await startServer(configPath, {
-        info: () => undefined,
-        warn: () => undefined,
-      });
+      ({ server, port } = await startFixtureServer(
+        configPath,
+        { info: () => undefined, warn: () => undefined },
+        { prepareAttempt: () => rm(dataDir, { recursive: true, force: true }) },
+      ));
       const response = await fetch(`http://127.0.0.1:${port}/info`);
       expect(response.status).toBe(200);
       const info = (await response.json()) as { port: number; version?: unknown };
@@ -683,7 +939,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -691,7 +946,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -708,10 +962,14 @@ describe("startServer", () => {
     // snapshot seam B4 added for the doctor check (collectHostInstallChecks)
     // here too, via startServer's test-only override, instead of masking
     // the symptom by stripping a volatile field from the comparison.
-    const server = await startServer(
+    const { server, port } = await startFixtureServer(
       configPath,
       { info: () => undefined, warn: () => undefined },
-      { sidecarSnapshot: async () => ({ ok: true, byPid: new Map(), byPgid: new Map() }) },
+      {
+        testOverrides: {
+          sidecarSnapshot: async () => ({ ok: true, byPid: new Map(), byPgid: new Map() }),
+        },
+      },
     );
 
     try {
@@ -751,7 +1009,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -759,7 +1016,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -776,7 +1032,7 @@ describe("startServer", () => {
     });
     const stderrSpy = vi.spyOn(process.stderr, "write").mockReturnValue(true);
 
-    const server = await startServer(configPath, {
+    const { server } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -816,7 +1072,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -824,7 +1079,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -834,7 +1088,7 @@ describe("startServer", () => {
       "utf8",
     );
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -895,7 +1149,6 @@ describe("startServer", () => {
     async ({ enabled, status }) => {
       const root = await mkdtemp(join(tmpdir(), "spur-server-test-"));
       const repoDir = join(root, "repo");
-      const port = await findFreePort();
       await mkdir(repoDir, { recursive: true });
       const configPath = join(root, "spur.yaml");
       await writeFile(
@@ -903,7 +1156,6 @@ describe("startServer", () => {
         [
           "server:",
           "  host: 127.0.0.1",
-          `  port: ${port}`,
           `dataDir: ${join(root, "data")}`,
           `worktreeDir: ${join(root, "worktrees")}`,
           ...(enabled ? ["authRotation:", "  switchAuth: true"] : []),
@@ -914,7 +1166,7 @@ describe("startServer", () => {
         "utf8",
       );
 
-      const server = await startServer(configPath, {
+      const { server, port } = await startFixtureServer(configPath, {
         info: () => undefined,
         warn: () => undefined,
       });
@@ -944,7 +1196,6 @@ describe("startServer", () => {
       const repoDir = join(root, "repo");
       const dataDir = join(root, "data");
       const worktreeDir = join(root, "worktrees");
-      const port = await findFreePort();
       await mkdir(repoDir, { recursive: true });
       const configPath = join(root, "spur.yaml");
       await writeFile(
@@ -952,7 +1203,6 @@ describe("startServer", () => {
         [
           "server:",
           "  host: 127.0.0.1",
-          `  port: ${port}`,
           `dataDir: ${dataDir}`,
           `worktreeDir: ${worktreeDir}`,
           "admission:",
@@ -981,10 +1231,12 @@ describe("startServer", () => {
       const pressureSpy = vi.spyOn(hostMemory, "readCgroupPressure").mockReturnValue(null);
       let server: StartedServer | undefined;
       try {
-        server = await startServer(configPath, {
+        const started = await startFixtureServer(configPath, {
           info: () => undefined,
           warn: () => undefined,
         });
+        server = started.server;
+        const { port } = started;
         if (pressure === "cap") {
           writeSession(dataDir, {
             id: "demo-occupied",
@@ -1071,7 +1323,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -1079,7 +1330,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -1089,7 +1339,7 @@ describe("startServer", () => {
       "utf8",
     );
 
-    const server = await startServer(configPath, {
+    const { server } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -1128,7 +1378,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -1136,7 +1385,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -1156,7 +1404,7 @@ describe("startServer", () => {
       return await new Promise<SessionView[]>(() => undefined);
     };
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -1188,7 +1436,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -1196,7 +1443,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -1206,7 +1452,7 @@ describe("startServer", () => {
       "utf8",
     );
 
-    const server = await startServer(configPath, {
+    const { server } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -1222,7 +1468,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -1230,7 +1475,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -1240,7 +1484,7 @@ describe("startServer", () => {
       "utf8",
     );
 
-    const server = await startServer(configPath, {
+    const { server } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -1272,7 +1516,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -1280,7 +1523,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -1291,7 +1533,7 @@ describe("startServer", () => {
     );
 
     const beforeStartCount = process.listenerCount("SIGTERM");
-    const server = await startServer(configPath, {
+    const { server } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -1320,7 +1562,6 @@ describe("startServer", () => {
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
     const emptyBinDir = join(root, "empty-bin");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     await mkdir(emptyBinDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
@@ -1329,7 +1570,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -1343,7 +1583,7 @@ describe("startServer", () => {
     const warnings: string[] = [];
     process.env.PATH = emptyBinDir;
     _resetGhPathCacheForTests();
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: (message) => warnings.push(message),
     });
@@ -1366,7 +1606,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -1374,7 +1613,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -1411,7 +1649,7 @@ describe("startServer", () => {
       ];
     };
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -1443,15 +1681,36 @@ describe("startServer", () => {
         );
         expect(invalidResponse.status).toBe(400);
       }
+      await expect(createSourceWorkbench(server).listSessions()).resolves.toMatchObject([
+        { id: "demo-done" },
+      ]);
     } finally {
       SessionService.prototype.list = originalList;
       await server.stop();
     }
 
     expect(calls).toEqual([
-      { includeCompleted: false, view: "full", links: [], signal: expect.any(AbortSignal) },
-      { includeCompleted: true, view: "full", links: [], signal: expect.any(AbortSignal) },
-      { includeCompleted: false, view: "dashboard", links: [], signal: expect.any(AbortSignal) },
+      {
+        includeCompleted: false,
+        view: "full",
+        links: [],
+        signal: expect.any(AbortSignal),
+        refuseSupersededRecovery: true,
+      },
+      {
+        includeCompleted: true,
+        view: "full",
+        links: [],
+        signal: expect.any(AbortSignal),
+        refuseSupersededRecovery: true,
+      },
+      {
+        includeCompleted: false,
+        view: "dashboard",
+        links: [],
+        signal: expect.any(AbortSignal),
+        refuseSupersededRecovery: true,
+      },
       {
         includeCompleted: true,
         view: "full",
@@ -1460,7 +1719,9 @@ describe("startServer", () => {
           { label: "board-role" },
         ],
         signal: expect.any(AbortSignal),
+        refuseSupersededRecovery: true,
       },
+      { includeCompleted: true, view: "dashboard" },
     ]);
   });
 
@@ -1469,7 +1730,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -1477,7 +1737,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -1506,7 +1765,7 @@ describe("startServer", () => {
     await mkdir(artifactsDir, { recursive: true });
     await writeFile(join(artifactsDir, "shot.png"), "fake-png", "utf8");
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -1532,7 +1791,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -1540,7 +1798,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -1550,7 +1807,10 @@ describe("startServer", () => {
       "utf8",
     );
 
-    const server = await startServer(configPath, { info: () => undefined, warn: () => undefined });
+    const { server, port } = await startFixtureServer(configPath, {
+      info: () => undefined,
+      warn: () => undefined,
+    });
     try {
       const response = await fetch(`http://127.0.0.1:${port}/info`);
       const body = await response.text();
@@ -1570,7 +1830,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -1578,7 +1837,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -1620,7 +1878,7 @@ describe("startServer", () => {
       } satisfies SessionView;
     };
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -1644,7 +1902,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -1652,7 +1909,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -1676,7 +1932,7 @@ describe("startServer", () => {
       ]);
     };
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -1713,7 +1969,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -1721,7 +1976,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -1736,7 +1990,7 @@ describe("startServer", () => {
       throw new SidecarProbeUnresponsiveError("Service web tmux state is unreadable");
     };
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -1760,7 +2014,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -1768,7 +2021,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -1783,7 +2035,7 @@ describe("startServer", () => {
       throw new SidecarProbeUnresponsiveError("Sidecar dev tmux state is unreadable");
     };
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -1806,7 +2058,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -1814,7 +2065,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -1851,7 +2101,7 @@ describe("startServer", () => {
       } satisfies SidecarStopView;
     };
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -1880,7 +2130,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -1888,7 +2137,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -1908,7 +2156,7 @@ describe("startServer", () => {
       };
     };
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -1944,7 +2192,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -1952,7 +2199,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -1973,7 +2219,7 @@ describe("startServer", () => {
       });
     };
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -2013,7 +2259,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -2021,7 +2266,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -2039,7 +2283,7 @@ describe("startServer", () => {
       ]);
     };
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -2066,7 +2310,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -2074,7 +2317,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -2096,7 +2338,7 @@ describe("startServer", () => {
       return { id: sessionId, status: "running" } as SessionView;
     };
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -2145,6 +2387,7 @@ describe("startServer", () => {
             "server:",
             "  host: 127.0.0.1",
             `  port: ${port}`,
+            `tmux: {socketName: ${basename(root)}}`,
             `dataDir: ${dataDir}`,
             `worktreeDir: ${worktreeDir}`,
             "projects:",
@@ -2198,6 +2441,7 @@ describe("startServer", () => {
             "server:",
             "  host: 127.0.0.1",
             `  port: ${port}`,
+            `tmux: {socketName: ${basename(root)}}`,
             `dataDir: ${dataDir}`,
             `worktreeDir: ${worktreeDir}`,
             "projects:",
@@ -2266,6 +2510,7 @@ describe("startServer", () => {
             "server:",
             "  host: 127.0.0.1",
             `  port: ${port}`,
+            `tmux: {socketName: ${basename(root)}}`,
             `dataDir: ${dataDir}`,
             `worktreeDir: ${worktreeDir}`,
             "projects:",
@@ -2332,6 +2577,7 @@ describe("startServer", () => {
     const originalAnswer = SessionService.prototype.answerQuestion;
     const originalRequest = SessionService.prototype.answerRequest;
     const answers: unknown[] = [];
+    const answerOrigins: unknown[] = [];
     const sendOptions: unknown[] = [];
     SessionService.prototype.send = async function mockSend(sessionId, _request, options) {
       sendOptions.push(options);
@@ -2343,8 +2589,10 @@ describe("startServer", () => {
     SessionService.prototype.answerRequest = async function mockRequest(
       _id,
       answer: RequestAnswer,
+      origin,
     ) {
       answers.push(answer);
+      answerOrigins.push(origin);
       if (answer.kind === "text")
         throw new RequestSupersededError("Question 2/2 is current", "index");
       if (answer.kind === "consent_decision")
@@ -2363,6 +2611,7 @@ describe("startServer", () => {
             "server:",
             "  host: 127.0.0.1",
             `  port: ${port}`,
+            `tmux: {socketName: ${basename(root)}}`,
             `dataDir: ${join(root, "data")}`,
             `worktreeDir: ${join(root, "worktrees")}`,
             "projects:",
@@ -2384,18 +2633,18 @@ describe("startServer", () => {
       expect((await post("/sessions/demo-1/answer", { optionIndex: 1 })).status).toBe(200);
       expect(
         (
-          await post("/sessions/demo-1/answer", {
-            requestId: "r1",
-            questionIndex: 0,
-            values: ["web", "cli"],
-          })
+          await post(
+            "/sessions/demo-1/answer",
+            { requestId: "r1", questionIndex: 0, values: ["web", "cli"] },
+            { "x-spur-origin": "ui" },
+          )
         ).status,
       ).toBe(200);
-      const stale = await post("/sessions/demo-1/answer", {
-        requestId: "r1",
-        questionIndex: 0,
-        text: "late",
-      });
+      const stale = await post(
+        "/sessions/demo-1/answer",
+        { requestId: "r1", questionIndex: 0, text: "late" },
+        { "x-spur-origin": "cli" },
+      );
       expect(stale.status).toBe(409);
       await expect(stale.json()).resolves.toMatchObject({
         code: "request_superseded",
@@ -2431,6 +2680,7 @@ describe("startServer", () => {
         { kind: "consent_decision", challenge: "c-decided", decision: "approved" },
         { kind: "consent_decision", challenge: "c-policy", decision: "approved" },
       ]);
+      expect(answerOrigins).toEqual(["ui", undefined, undefined, undefined]);
 
       const human = await post(
         "/sessions/demo-1/send",
@@ -2459,7 +2709,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -2467,7 +2716,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -2492,7 +2740,7 @@ describe("startServer", () => {
       throw new Error(`unexpected message: ${message}`);
     };
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -2537,7 +2785,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -2545,7 +2792,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -2568,7 +2814,7 @@ describe("startServer", () => {
       return { id: "demo-1" } as unknown as SessionView;
     };
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -2608,7 +2854,6 @@ describe("startServer", () => {
     const root = await mkdtemp(join(tmpdir(), "spur-server-test-"));
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -2616,7 +2861,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${join(root, "worktrees")}`,
         "projects:",
@@ -2634,7 +2878,11 @@ describe("startServer", () => {
         spawnArgs.push(args);
         throw new Error("stop after capture");
       };
-      server = await startServer(configPath, { info: () => undefined, warn: () => undefined });
+      const { server: startedServer, port } = await startFixtureServer(configPath, {
+        info: () => undefined,
+        warn: () => undefined,
+      });
+      server = startedServer;
 
       await fetch(`http://127.0.0.1:${port}/sessions`, {
         method: "POST",
@@ -2657,7 +2905,6 @@ describe("startServer", () => {
   it("resource spawn queue HTTP: healthy foreground waits for its launched result", async () => {
     const root = await mkdtemp(join(tmpdir(), "spur-server-test-"));
     const repoDir = join(root, "repo");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -2665,7 +2912,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${join(root, "data")}`,
         `worktreeDir: ${join(root, "worktrees")}`,
         "projects:",
@@ -2682,7 +2928,11 @@ describe("startServer", () => {
     const backgroundSpy = vi.spyOn(SessionService.prototype, "spawnInBackground");
     let server: StartedServer | undefined;
     try {
-      server = await startServer(configPath, { info: () => undefined, warn: () => undefined });
+      const { server: startedServer, port } = await startFixtureServer(configPath, {
+        info: () => undefined,
+        warn: () => undefined,
+      });
+      server = startedServer;
       let acknowledged = false;
       const response = fetch(`http://127.0.0.1:${port}/sessions`, {
         method: "POST",
@@ -2718,7 +2968,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -2726,7 +2975,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -2762,7 +3010,7 @@ describe("startServer", () => {
       };
     };
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -2789,7 +3037,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -2797,7 +3044,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -2812,7 +3058,7 @@ describe("startServer", () => {
       throw new SpawnBatchConflictError("spawn_committed", "demo-3");
     };
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -2844,7 +3090,6 @@ describe("startServer", () => {
     async (route, delivery) => {
       const root = await mkdtemp(join(tmpdir(), "spur-server-test-"));
       const repoDir = join(root, "repo");
-      const port = await findFreePort();
       await mkdir(repoDir, { recursive: true });
       const configPath = join(root, "spur.yaml");
       await writeFile(
@@ -2852,7 +3097,6 @@ describe("startServer", () => {
         [
           "server:",
           "  host: 127.0.0.1",
-          `  port: ${port}`,
           `dataDir: ${join(root, "data")}`,
           `worktreeDir: ${join(root, "worktrees")}`,
           "projects:",
@@ -2866,7 +3110,7 @@ describe("startServer", () => {
         .mockResolvedValueOnce({ id: "demo-1", replayed: true } as SpawnSessionResponse)
         .mockRejectedValueOnce(new IdempotencyKeyConflictError("different request", "demo-1"))
         .mockRejectedValueOnce(new InvalidIdempotencyKeyError("bad key"));
-      const server = await startServer(configPath, {
+      const { server, port } = await startFixtureServer(configPath, {
         info: () => undefined,
         warn: () => undefined,
       });
@@ -2905,7 +3149,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -2913,7 +3156,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -2940,7 +3182,7 @@ describe("startServer", () => {
       ];
     };
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -2955,12 +3197,213 @@ describe("startServer", () => {
     }
   });
 
+  it("keeps explicitly linked Jira issues out of opted-in backlogs after archive and restart", async () => {
+    const root = await mkdtemp(join(tmpdir(), "spur-jira-backlog-"));
+    const configPath = join(root, "spur.yaml");
+    const dataDir = join(root, "data");
+    const repoDir = join(root, "repo");
+    const fetchedAt = "2026-06-16T12:00:00.000Z";
+    await mkdir(repoDir);
+    await writeFile(
+      configPath,
+      `server: {host: 127.0.0.1}
+dataDir: ${dataDir}
+worktreeDir: ${join(root, "worktrees")}
+projects:
+  demo:
+    path: ${repoDir}
+    sources:
+      jira: {type: jira, baseUrl: "https://jira.example.com", email: "bot@example.com", token: "fixture"}
+    backlog:
+      retained: {source: jira, query: "ORDER BY Rank ASC", hideLinkedTasksAfterClose: true}
+      default: {source: jira, query: "ORDER BY Rank ASC"}
+  other:
+    path: ${repoDir}
+`,
+    );
+    const url = (key: string) => `https://jira.example.com/browse/${key}`;
+    const item = (key: string, position: number, backlogId = "retained"): AvailableBacklogItem => ({
+      provider: "jira",
+      projectId: "demo",
+      backlogId,
+      externalId: key,
+      key,
+      title: key,
+      url: url(key),
+      fetchedAt,
+      position,
+    });
+    const ranked = [
+      "WEB-B",
+      "WEB-PORT",
+      "WEB-PROMPT",
+      "WEB-A",
+      "WEB-FAILED",
+      "WEB-C",
+      "WEB-RUNNING",
+      "WEB-OTHER",
+      "WEB-LABEL",
+      "WEB-LEGACY",
+      "WEB-ERROR",
+      "WEB-SPAWNING",
+      "WEB-CASE",
+      "WEB-HOST",
+      "WEB-UNLINK",
+    ].map((key, position) => item(key, position));
+    const siblingItem = item("WEB-A", 0, "default");
+    replaceAvailableBacklogItems(dataDir, "demo", "default", [siblingItem]);
+    const makeSession = (id: string, overrides: Partial<SessionRecord> = {}): SessionRecord => ({
+      id,
+      project: "demo",
+      agent: "claude",
+      prompt: "Work",
+      branch: "main",
+      worktree: false,
+      worktreePath: repoDir,
+      tmuxSession: id,
+      launchCommand: "claude",
+      status: "stopped",
+      createdAt: fetchedAt,
+      updatedAt: fetchedAt,
+      ...overrides,
+    });
+    const tracker = (link: string) => ({ links: [{ label: "tracker", url: link }] });
+    const anchor = makeSession("demo-anchor", {
+      status: "completed",
+      terminalSlotsCaptured: true,
+      slots: tracker(url("WEB-A")),
+    });
+    const sibling = makeSession("demo-sibling", {
+      workspaceId: anchor.id,
+      terminalSlotsCaptured: true,
+    });
+    const legacy = makeSession("demo-legacy");
+    const unlink = makeSession("demo-unlink", { slots: tracker(url("WEB-UNLINK")) });
+    const otherTask = makeSession("other-task", {
+      project: "other",
+      slots: tracker(url("WEB-OTHER")),
+    });
+    const spawning = makeSession("demo-spawning", {
+      status: "spawning",
+      slots: tracker(url("WEB-SPAWNING")),
+    });
+    const siblingSlots = {
+      links: [{ label: "jira", url: "http://JIRA.EXAMPLE.COM:80/browse/WEB-B/?x=1#top" }],
+    };
+    const gc = createGcDeps(loadConfig(configPath));
+    const logger = { info: () => undefined, warn: () => undefined };
+    let fixture: Awaited<ReturnType<typeof startFixtureServer>> | undefined;
+    const available = async (port: number) => {
+      const response = await fetch(`http://127.0.0.1:${port}/backlog/available`);
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+    const remainingKeys = [
+      "WEB-PORT",
+      "WEB-PROMPT",
+      "WEB-FAILED",
+      "WEB-C",
+      "WEB-OTHER",
+      "WEB-LABEL",
+      "WEB-SPAWNING",
+      "WEB-CASE",
+      "WEB-HOST",
+      "WEB-UNLINK",
+    ];
+    try {
+      fixture = await startFixtureServer(configPath, logger);
+      const liveTrap = join(dataDir, "sessions", "demo", "unreadable.json");
+      const archiveTrap = join(dataDir, "sessions-archive", "demo", "unreadable.json");
+      await mkdir(liveTrap, { recursive: true });
+      await mkdir(archiveTrap, { recursive: true });
+      expect(await available(fixture.port)).toEqual([siblingItem]);
+      await rm(liveTrap, { recursive: true });
+      await rm(archiveTrap, { recursive: true });
+      replaceAvailableBacklogItems(dataDir, "demo", "retained", [...ranked].reverse());
+      expect(await available(fixture.port)).toEqual([...ranked, siblingItem]);
+      for (const session of [
+        anchor,
+        sibling,
+        legacy,
+        unlink,
+        makeSession("demo-running", {
+          status: "running",
+          slots: tracker(url("WEB-RUNNING")),
+        }),
+        makeSession("demo-error", { status: "errored", slots: tracker(url("WEB-ERROR")) }),
+        spawning,
+        makeSession("demo-failed", {
+          status: "errored",
+          launchCommand: "",
+          slots: tracker(url("WEB-FAILED")),
+        }),
+        makeSession("demo-prompt", {
+          stopReason: "stale_timeout",
+          prompt: `${"Task context ".repeat(90)}Fix ${url("WEB-PROMPT")}`,
+        }),
+        makeSession("demo-label", { slots: { links: [{ label: "docs", url: url("WEB-LABEL") }] } }),
+        makeSession("demo-different-urls", {
+          slots: {
+            links: [
+              { label: "jira", url: "https://jira.example.com:8443/browse/WEB-PORT" },
+              { label: "jira", url: "https://jira.example.com/browse/web-case" },
+              { label: "jira", url: "https://other.example.com/browse/WEB-HOST" },
+            ],
+          },
+        }),
+        otherTask,
+      ]) {
+        writeSession(dataDir, session);
+      }
+      writeWorkspaceState(dataDir, anchor.id, { slots: siblingSlots });
+      writeWorkspaceState(dataDir, legacy.id, { slots: tracker(url("WEB-LEGACY")) });
+      writeWorkspaceState(dataDir, otherTask.id, { slots: tracker(url("WEB-C")) });
+      expect(await available(fixture.port)).toEqual([
+        ...ranked.filter(({ key }) => remainingKeys.includes(key) && key !== "WEB-UNLINK"),
+        siblingItem,
+      ]);
+      const scoped = await fetch(`http://127.0.0.1:${fixture.port}/backlog/available?project=demo`);
+      expect(scoped.status).toBe(200);
+      const scopedItems = (await scoped.json()) as AvailableBacklogItem[];
+      expect(scopedItems.some(({ key }) => key === "WEB-PROMPT")).toBe(false);
+      expect(scopedItems.some(({ key }) => key === "WEB-LABEL")).toBe(true);
+      writeWorkspaceState(dataDir, unlink.id, {});
+      archiveSessions(dataDir, [legacy]);
+      const remaining = [...ranked.filter(({ key }) => remainingKeys.includes(key)), siblingItem];
+      expect(await available(fixture.port)).toEqual(remaining);
+      expect(gc.archiveGroup([anchor, sibling, otherTask, unlink]).archivedIds).toEqual([
+        anchor.id,
+        sibling.id,
+        otherTask.id,
+        unlink.id,
+      ]);
+      expect(readArchivedSession(dataDir, anchor.id)?.slots).toEqual(anchor.slots);
+      expect(readArchivedSession(dataDir, sibling.id)).toMatchObject({
+        terminalSlotsCaptured: true,
+        slots: siblingSlots,
+      });
+      expect(readArchivedSession(dataDir, otherTask.id)?.slots).toEqual(otherTask.slots);
+      expect(readArchivedSession(dataDir, unlink.id)?.terminalSlotsCaptured).toBe(true);
+      expect(readArchivedSession(dataDir, unlink.id)?.slots).toBeUndefined();
+      writeSession(dataDir, { ...spawning, status: "errored", launchCommand: "" });
+      deleteWorkspaceState(dataDir, anchor.id);
+      deleteWorkspaceState(dataDir, unlink.id);
+      await fixture.server.stop();
+      fixture = undefined;
+      fixture = await startFixtureServer(configPath, logger);
+      expect(await available(fixture.port)).toEqual(remaining);
+      expect(readAvailableBacklogItems(dataDir, "demo", "retained")).toEqual(ranked);
+    } finally {
+      await fixture?.server.stop();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("routes recurring wake scheduling and cancellation", async () => {
     const root = await mkdtemp(join(tmpdir(), "spur-server-test-"));
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -2968,7 +3411,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -3043,7 +3485,7 @@ describe("startServer", () => {
       };
     };
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -3115,7 +3557,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -3123,7 +3564,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -3146,7 +3586,7 @@ describe("startServer", () => {
       };
     };
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -3179,7 +3619,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -3187,7 +3626,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -3234,7 +3672,7 @@ describe("startServer", () => {
       };
     };
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -3285,7 +3723,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -3293,7 +3730,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -3337,7 +3773,7 @@ describe("startServer", () => {
       };
     };
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -3375,7 +3811,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -3383,7 +3818,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -3430,7 +3864,7 @@ describe("startServer", () => {
       };
     };
 
-    const completeServer = await startServer(configPath, {
+    const { server: completeServer, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -3472,7 +3906,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -3480,7 +3913,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -3497,10 +3929,11 @@ describe("startServer", () => {
 
     let server: StartedServer | undefined;
     try {
-      server = await startServer(configPath, {
+      const { server: startedServer, port } = await startFixtureServer(configPath, {
         info: () => undefined,
         warn: () => undefined,
       });
+      server = startedServer;
 
       const response = await fetch(`http://127.0.0.1:${port}/sessions/demo-1/complete`, {
         method: "POST",
@@ -3526,7 +3959,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -3534,7 +3966,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -3551,10 +3982,11 @@ describe("startServer", () => {
 
     let server: StartedServer | undefined;
     try {
-      server = await startServer(configPath, {
+      const { server: startedServer, port } = await startFixtureServer(configPath, {
         info: () => undefined,
         warn: () => undefined,
       });
+      server = startedServer;
 
       const response = await fetch(`http://127.0.0.1:${port}/sessions/demo-1/complete`, {
         method: "POST",
@@ -3581,7 +4013,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     const artifactPath = join(root, "shot.png");
@@ -3591,7 +4022,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -3616,7 +4046,7 @@ describe("startServer", () => {
       };
     };
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -3639,7 +4069,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -3647,7 +4076,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -3676,7 +4104,7 @@ describe("startServer", () => {
     await mkdir(join(artifactsDir, "design"), { recursive: true });
     await writeFile(join(artifactsDir, "design", "design-spec.md"), "# Spec", "utf8");
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -3698,7 +4126,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -3706,7 +4133,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -3733,7 +4159,7 @@ describe("startServer", () => {
     writeSession(dataDir, session);
     await mkdir(sessionArtifactsDir(dataDir, session.id), { recursive: true });
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -3761,7 +4187,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -3769,7 +4194,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -3801,7 +4225,7 @@ describe("startServer", () => {
     await writeFile(join(outsideDir, "secret.txt"), "top secret", "utf8");
     await symlink(join(outsideDir, "secret.txt"), join(artifactsDir, "evil"), "file");
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -3823,7 +4247,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -3831,7 +4254,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -3858,7 +4280,7 @@ describe("startServer", () => {
     writeSession(dataDir, session);
     await mkdir(sessionArtifactsDir(dataDir, session.id), { recursive: true });
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -3901,7 +4323,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     const artifactPath = join(root, "chart.svg");
@@ -3911,7 +4332,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -3936,7 +4356,7 @@ describe("startServer", () => {
       };
     };
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -3958,7 +4378,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     const artifactPath = join(root, "report.html");
@@ -3968,7 +4387,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -3993,7 +4411,7 @@ describe("startServer", () => {
       };
     };
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -4020,7 +4438,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -4028,7 +4445,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -4038,7 +4454,7 @@ describe("startServer", () => {
       "utf8",
     );
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -4063,7 +4479,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -4071,7 +4486,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -4107,7 +4521,7 @@ describe("startServer", () => {
       } satisfies SessionView;
     };
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -4132,7 +4546,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -4140,7 +4553,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -4150,7 +4562,7 @@ describe("startServer", () => {
       "utf8",
     );
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -4243,7 +4655,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -4251,7 +4662,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -4261,7 +4671,7 @@ describe("startServer", () => {
       "utf8",
     );
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -4360,7 +4770,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -4368,7 +4777,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -4381,7 +4789,7 @@ describe("startServer", () => {
     const state = vi
       .spyOn(AuthProxy.prototype, "getState")
       .mockResolvedValue({ accounts: [], sessions: [] });
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -4424,7 +4832,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -4432,7 +4839,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -4447,7 +4853,7 @@ describe("startServer", () => {
     const startLoginSpy = vi
       .spyOn(SessionService.prototype, "startAccountLogin")
       .mockResolvedValue({ loginTmuxSession: "claude-login-test" });
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -4483,7 +4889,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -4491,7 +4896,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -4501,7 +4905,7 @@ describe("startServer", () => {
       "utf8",
     );
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -4593,7 +4997,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -4601,7 +5004,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -4613,7 +5015,7 @@ describe("startServer", () => {
 
     const spawnSpy = vi.spyOn(SessionService.prototype, "spawn");
     const spawnInBackgroundSpy = vi.spyOn(SessionService.prototype, "spawnInBackground");
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -4698,7 +5100,6 @@ describe("startServer", () => {
     const projectDir = join(root, "demo-app");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     await mkdir(projectDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
@@ -4707,7 +5108,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -4717,7 +5117,7 @@ describe("startServer", () => {
       "utf8",
     );
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -4782,7 +5182,6 @@ describe("startServer", () => {
     const plainRepoDir = join(root, "plain-repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     await mkdir(plainRepoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
@@ -4791,7 +5190,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -4807,7 +5205,7 @@ describe("startServer", () => {
       "utf8",
     );
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -4832,7 +5230,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const missingPath = join(root, "missing", "child");
     const configPath = join(root, "spur.yaml");
@@ -4841,7 +5238,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -4851,7 +5247,7 @@ describe("startServer", () => {
       "utf8",
     );
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -4876,7 +5272,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const missingPath = join(root, "missing", "child");
     const configPath = join(root, "spur.yaml");
@@ -4885,7 +5280,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -4895,7 +5289,7 @@ describe("startServer", () => {
       "utf8",
     );
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -4930,7 +5324,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const filePath = join(root, "not-a-dir.txt");
     await writeFile(filePath, "hello", "utf8");
@@ -4940,7 +5333,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -4950,7 +5342,7 @@ describe("startServer", () => {
       "utf8",
     );
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -4980,7 +5372,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -4988,7 +5379,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -4998,7 +5388,7 @@ describe("startServer", () => {
       "utf8",
     );
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -5028,7 +5418,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -5036,7 +5425,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projectsRoot: ./custom-root",
@@ -5047,7 +5435,7 @@ describe("startServer", () => {
       "utf8",
     );
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -5077,7 +5465,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -5085,7 +5472,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -5095,7 +5481,7 @@ describe("startServer", () => {
       "utf8",
     );
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -5119,7 +5505,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -5127,7 +5512,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -5137,7 +5521,7 @@ describe("startServer", () => {
       "utf8",
     );
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -5161,7 +5545,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -5169,7 +5552,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -5179,7 +5561,7 @@ describe("startServer", () => {
       "utf8",
     );
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -5209,7 +5591,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -5217,7 +5598,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -5227,7 +5607,7 @@ describe("startServer", () => {
       "utf8",
     );
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -5247,7 +5627,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -5255,7 +5634,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -5274,7 +5652,7 @@ describe("startServer", () => {
       return { agent: "codex", commands: [], skills: [], agents: [] };
     };
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -5303,7 +5681,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     const configPath = join(root, "spur.yaml");
     await writeFile(
@@ -5311,7 +5688,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -5324,7 +5700,7 @@ describe("startServer", () => {
       "utf8",
     );
 
-    const server = await startServer(configPath, {
+    const { server, port } = await startFixtureServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -5372,7 +5748,6 @@ describe("startServer", () => {
     const oldDir = join(root, "old");
     const freshDir = join(root, "fresh");
     const aliasDir = join(root, "alias");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     await mkdir(oldDir, { recursive: true });
     await mkdir(freshDir, { recursive: true });
@@ -5383,7 +5758,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -5408,7 +5782,7 @@ describe("startServer", () => {
     fs.symlinkSync(oldDir, aliasDir, "dir");
     const aliasConfigPath = join(aliasDir, "spur.yaml");
 
-    const server = await startServer(bootstrapConfigPath, {
+    const { server, port } = await startFixtureServer(bootstrapConfigPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -5460,7 +5834,6 @@ describe("startServer", () => {
     const projectDir = join(root, "project");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     await mkdir(projectDir, { recursive: true });
 
@@ -5470,7 +5843,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -5493,7 +5865,7 @@ describe("startServer", () => {
     const originalBytes = await readFile(projectConfigPath);
     const originalMtimeMs = fs.statSync(projectConfigPath).mtimeMs;
 
-    const server = await startServer(bootstrapConfigPath, {
+    const { server, port } = await startFixtureServer(bootstrapConfigPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -5532,7 +5904,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
 
     const bootstrapConfigPath = join(root, "spur.yaml");
@@ -5541,7 +5912,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -5561,7 +5931,7 @@ describe("startServer", () => {
       "utf8",
     );
 
-    const server = await startServer(bootstrapConfigPath, {
+    const { server, port } = await startFixtureServer(bootstrapConfigPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -5584,7 +5954,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
 
     const bootstrapConfigPath = join(root, "spur.yaml");
@@ -5593,7 +5962,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -5619,15 +5987,19 @@ describe("startServer", () => {
       "utf8",
     );
 
-    writeConfigRegistryFile(dataDir, {
-      configPaths: [extraProjectDir, extraConfigPath],
-      unconfiguredProjects: [],
-    });
-
-    const server = await startServer(bootstrapConfigPath, {
-      info: () => undefined,
-      warn: () => undefined,
-    });
+    const { server, port } = await startFixtureServer(
+      bootstrapConfigPath,
+      { info: () => undefined, warn: () => undefined },
+      {
+        prepareAttempt: async () => {
+          await rm(dataDir, { recursive: true, force: true });
+          writeConfigRegistryFile(dataDir, {
+            configPaths: [extraProjectDir, extraConfigPath],
+            unconfiguredProjects: [],
+          });
+        },
+      },
+    );
 
     try {
       const bootRegistry = readConfigRegistryFile(dataDir);
@@ -5653,7 +6025,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
 
     const bootstrapConfigPath = join(root, "spur.yaml");
@@ -5662,7 +6033,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -5673,7 +6043,7 @@ describe("startServer", () => {
       "utf8",
     );
 
-    const server = await startServer(bootstrapConfigPath, {
+    const { server, port } = await startFixtureServer(bootstrapConfigPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -5700,7 +6070,6 @@ describe("startServer", () => {
     const projectDir = join(root, "xyz-project");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
     await mkdir(projectDir, { recursive: true });
     await mkdir(dataDir, { recursive: true });
@@ -5711,7 +6080,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -5738,7 +6106,7 @@ describe("startServer", () => {
     };
     writeConfigRegistryFile(dataDir, seededRegistry);
 
-    const server = await startServer(bootstrapConfigPath, {
+    const { server, port } = await startFixtureServer(bootstrapConfigPath, {
       info: () => undefined,
       warn: () => undefined,
     });
@@ -5825,7 +6193,6 @@ describe("startServer", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
     await mkdir(repoDir, { recursive: true });
 
     const bootstrapConfigPath = join(root, "spur.yaml");
@@ -5834,7 +6201,6 @@ describe("startServer", () => {
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${worktreeDir}`,
         "projects:",
@@ -5853,11 +6219,6 @@ describe("startServer", () => {
     await rm(orphanDir, { recursive: true, force: true });
     const missingParentAlivePath = join(root, "temporarily-missing.yaml");
 
-    writeConfigRegistryFile(dataDir, {
-      configPaths: [orphanConfigPath, missingParentAlivePath],
-      unconfiguredProjects: [],
-    });
-
     // Duplicate: this config conflicts with the bootstrap "demo" project id.
     const duplicateProjectDir = join(root, "dup-project");
     const duplicateConfigPath = join(duplicateProjectDir, "spur.yaml");
@@ -5874,10 +6235,20 @@ describe("startServer", () => {
       "utf8",
     );
 
-    const server = await startServer(bootstrapConfigPath, {
-      info: () => undefined,
-      warn: () => undefined,
-    });
+    const { server, port } = await startFixtureServer(
+      bootstrapConfigPath,
+      { info: () => undefined, warn: () => undefined },
+      {
+        prepareAttempt: async () => {
+          await rm(dataDir, { recursive: true, force: true });
+          resetEventLogCollapse();
+          writeConfigRegistryFile(dataDir, {
+            configPaths: [orphanConfigPath, missingParentAlivePath],
+            unconfiguredProjects: [],
+          });
+        },
+      },
+    );
 
     try {
       const bootRegistry = readConfigRegistryFile(dataDir);
@@ -5918,14 +6289,12 @@ describe("GET /sessions abort", () => {
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
     await mkdir(repoDir);
-    const port = await findFreePort();
     const configPath = join(root, "spur.yaml");
     await writeFile(
       configPath,
       [
         "server:",
         "  host: 127.0.0.1",
-        `  port: ${port}`,
         `dataDir: ${dataDir}`,
         `worktreeDir: ${join(root, "worktrees")}`,
         "projects:",
@@ -5933,7 +6302,10 @@ describe("GET /sessions abort", () => {
         `    path: ${repoDir}`,
       ].join("\n"),
     );
-    const server = await startServer(configPath, { info: () => undefined, warn: () => undefined });
+    const { server, port } = await startFixtureServer(configPath, {
+      info: () => undefined,
+      warn: () => undefined,
+    });
     return { server, port, dataDir, root };
   }
 

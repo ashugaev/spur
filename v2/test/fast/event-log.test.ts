@@ -282,6 +282,26 @@ describe("readSessionEventLog", () => {
     ).toEqual([expect.objectContaining({ event: "sidecar.output", message: "BROWSER_READY" })]);
   });
 
+  it("returns sidecar exit rows in runtime and sidecar scopes", () => {
+    const dataDir = makeTempDir();
+    appendEventLog(dataDir, {
+      event: "session.sidecar.exited",
+      level: "info",
+      sessionId: "api-1",
+      message: "Sidecar web exited",
+      details: { sidecarName: "web", tmuxSession: "api-1--web", exitStatus: null },
+    });
+
+    const exitRow = expect.objectContaining({ event: "session.sidecar.exited" });
+    expect(readSessionEventLog(dataDir, "api-1", { scope: "runtime" })).toEqual([exitRow]);
+    expect(readSessionEventLog(dataDir, "api-1", { scope: "sidecar" })).toEqual([exitRow]);
+    expect(readSessionEventLog(dataDir, "api-1", { scope: "sidecar", name: "web" })).toEqual([
+      exitRow,
+    ]);
+    expect(readSessionEventLog(dataDir, "api-1", { scope: "sidecar", name: "other" })).toEqual([]);
+    expect(readSessionEventLog(dataDir, "api-1", { scope: "service" })).toEqual([]);
+  });
+
   it("tolerates logs larger than the single-string limit via chunked reads", () => {
     const dataDir = makeTempDir();
     const logFile = eventLogPath(dataDir);
