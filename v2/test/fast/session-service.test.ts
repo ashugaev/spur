@@ -12670,13 +12670,14 @@ describe("SessionService", () => {
     expect(result.planMode).toBe(true);
   });
 
-  it("uses project reasoning effort for a fresh launch", async () => {
+  it("uses registered project reasoning effort and permissions for a fresh Codex launch", async () => {
     loadConfigMock.mockReturnValue({
       ...baseConfig(),
       projects: {
         api: {
           ...baseConfig().projects.api,
           reasoningEffort: { codex: "high" },
+          codexAllowFullAccess: true,
         },
       },
     });
@@ -12698,7 +12699,7 @@ describe("SessionService", () => {
     expect(buildAgentLaunchPlanMock).toHaveBeenCalledWith(
       "codex",
       `slot-instructions\nhello\n\n${TODO_PROMPT}`,
-      { reasoningEffort: "high" },
+      { reasoningEffort: "high", codexAllowFullAccess: true },
     );
     expect(writeSessionMock.mock.calls[0]?.[1]).not.toHaveProperty("reasoningEffort");
   });
@@ -59776,7 +59777,7 @@ describe("SessionService", () => {
     },
   );
 
-  it("restores Codex from the stored native session id without newest-session discovery", async () => {
+  it("uses current project permissions when restoring the stored Codex session", async () => {
     const nativeSessionId = "codex-main-thread";
     createSessionStore(
       runningSession({
@@ -59808,7 +59809,7 @@ describe("SessionService", () => {
       "codex",
       nativeSessionId,
       "CODEX_HOME='/tmp/spur-tools/api-1/codex-home' codex --enable hooks --dangerously-bypass-approvals-and-sandbox",
-      expect.any(Object),
+      expect.not.objectContaining({ codexAllowFullAccess: true }),
     );
     expect(findAgentSessionIdMock).not.toHaveBeenCalled();
     expect(createTmuxSessionMock).toHaveBeenCalledWith(
@@ -71307,6 +71308,12 @@ describe("SessionService", () => {
     });
 
     it("honors the requested target agent instead of hardcoding claude", async () => {
+      loadConfigMock.mockReturnValue({
+        ...baseConfig(),
+        projects: {
+          api: { ...baseConfig().projects.api, codexAllowFullAccess: true },
+        },
+      });
       mockClaudeJsonlState("waiting");
       const sessions = createSessionStore();
       sessions.set(
@@ -71316,6 +71323,7 @@ describe("SessionService", () => {
           agent: "claude",
           model: "sonnet",
           prompt: "ORIGINAL USER TASK: build the export endpoint",
+          restrictWrites: true,
         }),
       );
       reserveNextSessionIdMock.mockReset().mockResolvedValue("api-2");
@@ -71326,6 +71334,11 @@ describe("SessionService", () => {
 
       expect(spawned.agent).toBe("codex");
       expect(spawned.model).toBeUndefined();
+      expect(buildAgentLaunchPlanMock).toHaveBeenLastCalledWith(
+        "codex",
+        expect.any(String),
+        expect.objectContaining({ codexAllowFullAccess: true, restrictWrites: true }),
+      );
       service.dispose();
     });
 

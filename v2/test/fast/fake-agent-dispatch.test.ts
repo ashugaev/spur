@@ -26,7 +26,7 @@ async function withCodexPreflight(
       exec: async (prompt) => {
         await writeFile(outputPath, "output must be truncated");
         const args = ["exec", "--output-last-message", outputPath, prompt];
-        const result = await execFileAsync(scriptPath, args, {
+        const result = await execFileAsync(scriptPath, ["--ask-for-approval", "never", ...args], {
           cwd: tempDir,
           env: {
             ...process.env,

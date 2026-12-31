@@ -77,6 +77,7 @@ interface AgentPlanOptions {
   claudeConfigDir?: string;
   codexHomePath?: string;
   codexArgs?: string[];
+  codexAllowFullAccess?: boolean;
   reasoningEffort?: ProviderReasoningEffort;
   reasoningVariantNames?: string[];
   cursorConfigDir?: string;
@@ -308,6 +309,7 @@ function claudePlanOptions(options?: AgentPlanOptions): {
 function codexPlanOptions(options?: AgentPlanOptions): {
   codexHomePath?: string;
   codexArgs?: string[];
+  codexAllowFullAccess?: boolean;
   startupImagePaths?: string[];
   restrictWrites?: boolean;
   model?: string;
@@ -316,6 +318,7 @@ function codexPlanOptions(options?: AgentPlanOptions): {
   return {
     ...(options?.codexHomePath ? { codexHomePath: options.codexHomePath } : {}),
     ...(options?.codexArgs ? { codexArgs: options.codexArgs } : {}),
+    ...(options?.codexAllowFullAccess === true ? { codexAllowFullAccess: true } : {}),
     ...(options?.startupImagePaths ? { startupImagePaths: options.startupImagePaths } : {}),
     ...(options?.restrictWrites ? { restrictWrites: true } : {}),
     ...(options?.model ? { model: options.model } : {}),
