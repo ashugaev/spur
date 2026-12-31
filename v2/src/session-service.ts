@@ -32170,7 +32170,7 @@ export class SessionService {
     await this.ensureKillDirtyWorktreeAllowed(session, request.force === true);
 
     let terminalSlots: SessionSlots | undefined;
-    let requiresExitProof = false;
+    let requiresExitProof: boolean;
 
     try {
       if (session.status !== "killed" && !request.skipPrCheck) {
