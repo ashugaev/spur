@@ -434,6 +434,7 @@ import {
   readSession,
   decodeTaskDispatchEnvelope,
   publishTaskDispatchSession,
+  inspectTaskDispatchSession,
   sessionRecordExists,
   readInterfaceConsent,
   writeInterfaceConsent,
@@ -590,9 +591,17 @@ import {
   queueTaskState,
   TASK_DISPATCH_BIRTH_PREFIX,
   taskDispatchPublication,
+  ownedPrelaunchOccurrence,
+  updateTaskDispatchAuthorization,
   type QueueAttempt,
+  type TaskDispatchAuthorization,
+  type TaskDispatchAuthRoute,
   type TaskDispatchPublication,
 } from "./task-queue-store.js";
+import {
+  advanceTaskDispatchAuthorization,
+  type TaskDispatchAuthObservation,
+} from "./task-dispatch-authorization.js";
 import type { StoredAgentDefinition, Task, TaskTransaction } from "./task-store.js";
 import { effectiveStatusSet, TaskError } from "./tasks.js";
 import {
@@ -1958,8 +1967,10 @@ type ManualStatusAction = "complete" | "pause" | "self_destruct" | "desk_complet
 type AuthorizationSelection = Parameters<AuthProxy["registerSession"]>[0];
 type SessionAuthorizationScope = {
   lease: AuthLease | undefined;
-  beforeRegister?: (selection: AuthorizationSelection) => Promise<void>;
 };
+type PrivateTaskAuthorizationResult =
+  | { route: TaskDispatchAuthRoute; registration: AuthRegistration }
+  | { route: TaskDispatchAuthRoute; retryAt: number };
 type RestoreAuthorizationPlan = {
   selection: AuthorizationSelection | undefined;
   checkedCodexResumeId: string | null | undefined;
@@ -5654,7 +5665,12 @@ export class SessionService {
   );
   private taskAuthority?: TaskAuthority;
   private taskGrantsReady = false;
-  private readonly taskDispatchPublicationsInFlight = new Set<string>();
+  private readonly taskDispatchPublicationsInFlight = new Map<string, Promise<void>>();
+  private readonly taskDispatchAuthorizationInFlight = new Set<string>();
+  private readonly taskDispatchAuthorizationResults = new Map<
+    string,
+    PrivateTaskAuthorizationResult
+  >();
   private readonly taskGrantRetirements = new Map<
     string,
     { dataDir: string; retirement: TaskGrantRetirement; persisted: boolean }
@@ -6114,6 +6130,7 @@ export class SessionService {
     this.admissionStopped = true;
     this.startupReceiptAbort.abort();
     this.durableSpawnIds.clear();
+    this.taskDispatchAuthorizationResults.clear();
     void this.trackBackgroundLoop(this.taskBinder.closeSessionJournalScan());
     for (const waiter of this.spawnAdmissionWaiters) {
       this.cancelSpawnAdmission(waiter, "disposed");
@@ -10349,7 +10366,6 @@ export class SessionService {
     );
     if (!selection) return undefined;
     const binding = { ...selection, sessionId };
-    if (leaseScope?.beforeRegister) await leaseScope.beforeRegister(binding);
     return this.registerAuthorization(
       binding,
       managedBinding,
@@ -10796,17 +10812,16 @@ export class SessionService {
   private async registerWithQuotaGate(
     selection: AuthorizationSelection,
     forceQuota: boolean,
+    register: AuthProxy["registerSession"] = this.authProxy.registerSession.bind(this.authProxy),
   ): Promise<AuthRegistration> {
     if (forceQuota) {
-      const registration = await this.authProxy.registerSession(selection, true);
+      const registration = await register(selection, true);
       this.recordForcedQuotaBypass(registration.sessionId, registration.effectiveAccountId);
       return registration;
     }
     return this.withQuotaGate(selection.provider, selection.accountId, () => {
       const quotaPreference = this.autoQuotaPreference(selection);
-      return this.authProxy.registerSession(
-        quotaPreference ? { ...selection, quotaPreference } : selection,
-      );
+      return register(quotaPreference ? { ...selection, quotaPreference } : selection);
     });
   }
 
@@ -22984,7 +22999,19 @@ export class SessionService {
         throw new SpawnAdmissionCancelledError("killed");
       prepared.placeholder = current;
       const saved = current.auth;
+      const runId = dispatchRunId(current);
+      if (!runId) throw new Error("Published joined Session has no TaskRun");
+      const key = `${dataDir}\0${runId}`;
+      const privateResult = this.taskDispatchAuthorizationResults.get(key);
+      this.taskDispatchAuthorizationResults.delete(key);
+      this.authProxy.forgetPrivateSessionRegistration(sessionId);
       if (!saved) return undefined;
+      if (
+        privateResult &&
+        "registration" in privateResult &&
+        isDeepStrictEqual(publicAuthSession(privateResult.registration), saved)
+      )
+        return privateResult.registration;
       const lease = saved.leaseUrl === undefined ? undefined : this.authLeaseFor(saved.leaseUrl);
       if (!lease && dataDir !== this.authProxyDataDir)
         throw new AuthorizationError("Saved local authorization data directory changed");
@@ -23953,9 +23980,14 @@ export class SessionService {
     );
   }
 
-  taskDispatchLifecycle(attempt: QueueAttempt): "queued" | "running" | "operator" | "unknown" {
+  taskDispatchLifecycle(
+    attempt: QueueAttempt,
+  ): "binding" | "queued" | "running" | "operator" | "unknown" {
     const root = attempt.sessionId ? readSession(this.config.dataDir, attempt.sessionId) : null;
-    if (!root) return "unknown";
+    if (!root) {
+      const key = `${this.config.dataDir}\0${attempt.runId}`;
+      return this.taskDispatchAuthorizationInFlight.has(key) ? "binding" : "unknown";
+    }
     const sessions = listSessions(this.config.dataDir, [attempt.project]);
     let current = root;
     const seen = new Set([root.id]);
@@ -24105,18 +24137,20 @@ export class SessionService {
       }
       return;
     }
-    for (const publication of pending) {
-      const key = `${dataDir}\0${publication.runId}`;
-      if (this.taskDispatchPublicationsInFlight.has(key)) continue;
-      this.taskDispatchPublicationsInFlight.add(key);
-      void this.trackBackgroundLoop(
-        this.publishTaskDispatch(publication)
-          .catch((error: unknown) => this.logTaskDispatchRecovery(publication.runId, error))
-          .finally(() => {
-            this.taskDispatchPublicationsInFlight.delete(key);
-          }),
-      );
-    }
+    for (const publication of pending) this.startTaskDispatchPublication(publication, dataDir);
+  }
+
+  private startTaskDispatchPublication(
+    publication: TaskDispatchPublication,
+    dataDir: string,
+  ): void {
+    const key = `${dataDir}\0${publication.runId}`;
+    if (this.taskDispatchPublicationsInFlight.has(key)) return;
+    void this.trackBackgroundLoop(
+      this.publishTaskDispatch(publication).catch((error: unknown) =>
+        this.logTaskDispatchRecovery(publication.runId, error),
+      ),
+    );
   }
 
   private async acceptTaskDispatch(
@@ -24249,13 +24283,17 @@ export class SessionService {
       ...(agent.mode === undefined ? {} : { mode: agent.mode }),
       ...(agent.readOnly ? { restrictWrites: true } : {}),
     };
+    const publishAccepted = async (publication: TaskDispatchPublication) => {
+      if (publication.fresh) await this.publishTaskDispatch(publication);
+      else this.startTaskDispatchPublication(publication, dataDir);
+    };
     try {
       const prior = this.taskBinder.dispatchTransaction((tx) => ({
         publication: taskDispatchPublication(tx, attempt.runId),
         attempt: queueAttempt(tx, attempt.runId),
       }));
       if (prior.publication) {
-        await this.publishTaskDispatch(prior.publication);
+        await publishAccepted(prior.publication);
       } else if (prior.attempt?.state === "owned" || prior.attempt?.state === "finished") {
         return { status: "owned" };
       } else if (samePreparedTaskDispatch(prior.attempt, attempt)) {
@@ -24269,7 +24307,7 @@ export class SessionService {
         const publication = this.taskBinder.dispatchTransaction((tx) =>
           taskDispatchPublication(tx, attempt.runId),
         );
-        if (publication) await this.publishTaskDispatch(publication);
+        if (publication) await publishAccepted(publication);
       } else {
         return { status: "rejected", reason: "launch_rejected" };
       }
@@ -24389,12 +24427,17 @@ export class SessionService {
   private decodeTaskDispatchPublication(publication: TaskDispatchPublication) {
     const candidate = decodeTaskDispatchEnvelope(publication.envelope);
     const receipt = candidate.taskDispatchReceipt;
+    const authorization = publication.authorization;
+    const binding = authorization?.kind === "retiring" ? authorization.binding : authorization;
     if (
       receipt?.runId !== publication.runId ||
       receipt.project !== publication.project ||
       receipt.taskId !== publication.taskId ||
       receipt.sessionId !== publication.sessionId ||
-      (receipt.plan.kind === "fresh") !== publication.fresh
+      (receipt.plan.kind === "fresh") !== publication.fresh ||
+      (receipt.plan.kind === "join" && candidate.auth !== undefined) ||
+      ((binding?.kind === "binding" || binding?.kind === "managed") &&
+        binding.route.provider !== candidate.agent)
     )
       throw new Error("Task dispatch outbox identity mismatch");
     return { candidate, receipt };
@@ -24440,9 +24483,240 @@ export class SessionService {
     });
   }
 
-  private async publishTaskDispatch(publication: TaskDispatchPublication): Promise<void> {
+  private markTaskDispatchRetiring(
+    publication: TaskDispatchPublication,
+    candidate: SessionRecord,
+    reason: string,
+  ): TaskDispatchPublication | null {
+    const current = publication.authorization;
+    if (current?.kind === "retiring") return publication;
+    return this.taskBinder.dispatchTransaction((tx) => {
+      this.requireTaskDispatchOwner(tx, candidate);
+      return updateTaskDispatchAuthorization(tx, publication, {
+        kind: "retiring",
+        binding: current?.kind === "binding" || current?.kind === "managed" ? current : null,
+        reason,
+      });
+    });
+  }
+
+  private async resolvePrivateTaskDispatchAuthorization(
+    publication: TaskDispatchPublication,
+    candidate: SessionRecord,
+    dataDir: string,
+  ): Promise<TaskDispatchPublication | null> {
+    const generation = this.configGeneration;
+    const key = `${dataDir}\0${publication.runId}`;
+    const proxy = this.authProxy;
+    const request = candidate.spawnIntent?.request;
+    const receipt = candidate.taskDispatchReceipt;
+    if (!request || receipt?.plan.kind !== "join")
+      throw new Error("Private task dispatch has no joined startup request");
+    const isCurrent = () =>
+      this.isTaskDispatchCurrent(dataDir) && this.configGeneration === generation;
+    const lock = <T>(run: () => Promise<T>) =>
+      this.withSessionLifecycleLocks(this.dispatchLifecycleIds(candidate), run);
+    const isPrivate = (current: TaskDispatchPublication) => {
+      if (!isCurrent() || inspectTaskDispatchSession(dataDir, candidate)) return false;
+      return this.taskBinder.dispatchTransaction((tx) => {
+        if (!isDeepStrictEqual(taskDispatchPublication(tx, current.runId), current)) return false;
+        this.requireTaskDispatchOwner(tx, candidate);
+        return true;
+      });
+    };
+    const assertHome = () => {
+      const owned = this.taskBinder.dispatchTransaction((tx) =>
+        this.taskBinder.ownsWorktreeClaim(tx, receipt.project, receipt.taskId, receipt.plan.homeId),
+      );
+      if (!owned) throw new Error("Task dispatch accepted home changed before authorization");
+      this.assertTokenBudgetAllowsActivation(candidate);
+    };
+    const capturedLease = (route: NonNullable<TaskDispatchAuthRoute["lease"]>) => {
+      const lease = this.authLeaseFor(route.url);
+      if (lease.leaseIdFor(candidate.id) !== route.id)
+        throw new Error("Private task dispatch authorization lease identity changed");
+      return lease;
+    };
+    const initial = await lock(async () => {
+      if (!isPrivate(publication)) return null;
+      if (publication.authorization?.kind === "retiring") return publication;
+      const occurrence = this.taskBinder.dispatchTransaction((tx) =>
+        ownedPrelaunchOccurrence(tx, publication.runId, publication.sessionId),
+      );
+      if (!occurrence) return null;
+      if (!publication.authorization && (occurrence.retryAfter ?? 0) > Date.now()) return null;
+      return this.withVerifiedDispatchCheckout(candidate, (invalid) => {
+        if (!isCurrent()) return null;
+        if (invalid instanceof TaskDispatchCheckoutReplacedError)
+          return this.markTaskDispatchRetiring(publication, candidate, invalid.message);
+        if (invalid) throw invalid;
+        assertHome();
+        return publication;
+      });
+    });
+    if (!initial) return null;
+
+    const persist = (
+      current: TaskDispatchPublication,
+      next: TaskDispatchAuthorization | undefined,
+      retryAt?: number,
+    ) =>
+      lock(async () => {
+        if (!isPrivate(current)) return null;
+        const update = () =>
+          this.taskBinder.dispatchTransaction((tx) =>
+            updateTaskDispatchAuthorization(tx, current, next, retryAt),
+          );
+        if (next?.kind !== "binding") return update();
+        return this.withVerifiedDispatchCheckout(candidate, (invalid) => {
+          if (!isCurrent()) return null;
+          if (invalid instanceof TaskDispatchCheckoutReplacedError) {
+            this.markTaskDispatchRetiring(current, candidate, invalid.message);
+            return null;
+          }
+          if (invalid) throw invalid;
+          assertHome();
+          return update();
+        });
+      });
+
+    return advanceTaskDispatchAuthorization(initial, {
+      select: async () => {
+        const agent = candidate.agent;
+        const lease = agent === "codex" ? this.authLease : undefined;
+        const selection = await this.selectSessionAuthorization(
+          agent,
+          this.getProject(candidate.project),
+          requestedAuthAccount(request, agent),
+          false,
+          undefined,
+          { lease },
+        );
+        if (!selection) return undefined;
+        if (lease) {
+          return {
+            ...selection,
+            lease: {
+              url: lease.leaseUrl,
+              id: lease.leaseIdFor(candidate.id),
+              ownerDir: lease.ownerDir(),
+            },
+          };
+        }
+        if (!isCurrent() || dataDir !== this.authProxyDataDir)
+          throw new SpawnAdmissionCancelledError("disposed");
+        if ((await proxy.getState()).sessions.some(({ sessionId }) => sessionId === candidate.id))
+          throw new Error("Private task dispatch already has an authorization binding");
+        return selection;
+      },
+      register: async (route) => {
+        if (!isCurrent()) throw new SpawnAdmissionCancelledError("disposed");
+        this.taskDispatchAuthorizationInFlight.add(key);
+        try {
+          const registration = route.lease
+            ? await capturedLease(route.lease).register(candidate.id, {
+                capturedOwnerDir: route.lease.ownerDir,
+                capturedLeaseId: route.lease.id,
+                preserveCooldown: true,
+                durableCleanup: true,
+              })
+            : await this.registerWithQuotaGate(
+                { sessionId: candidate.id, provider: route.provider, accountId: route.accountId },
+                request.forceQuota === true,
+                (selection, force) => {
+                  if (!isCurrent()) throw new SpawnAdmissionCancelledError("disposed");
+                  return proxy.registerPrivateSession(selection, force);
+                },
+              );
+          if (this.isTaskDispatchCurrent(dataDir))
+            this.taskDispatchAuthorizationResults.set(key, { route, registration });
+          return { kind: "registered", auth: publicAuthSession(registration) };
+        } catch (error) {
+          if (!(error instanceof AuthorizationCooldownError)) throw error;
+          const now = Date.now();
+          const cooldownUntil = Date.parse(error.cooldownUntil ?? "");
+          const retryAt = cooldownUntil > now ? cooldownUntil : now + 5_000;
+          if (this.isTaskDispatchCurrent(dataDir))
+            this.taskDispatchAuthorizationResults.set(key, { route, retryAt });
+          return { kind: "cooldown", retryAt };
+        } finally {
+          this.taskDispatchAuthorizationInFlight.delete(key);
+        }
+      },
+      observe: async (route): Promise<TaskDispatchAuthObservation> => {
+        if (!isCurrent()) return { kind: "unresolved" };
+        const saved = this.taskDispatchAuthorizationResults.get(key);
+        if (saved && isDeepStrictEqual(saved.route, route)) {
+          return "registration" in saved
+            ? { kind: "registered", auth: publicAuthSession(saved.registration) }
+            : { kind: "cooldown", retryAt: saved.retryAt };
+        }
+        // A hosted lender cannot prove ordering for a prior POST. Neither another
+        // bind nor a release can settle its delivery.
+        if (route.lease || dataDir !== this.authProxyDataDir) return { kind: "unresolved" };
+        const binding = await proxy.readPrivateSessionRegistration(candidate.id);
+        if (binding === null) return { kind: "absent" };
+        if (
+          binding?.provider === route.provider &&
+          binding.accountId === route.accountId &&
+          binding.generation === 1
+        )
+          return { kind: "registered", auth: binding };
+        return { kind: "unresolved" };
+      },
+      persist,
+      forget: () => {
+        this.taskDispatchAuthorizationResults.delete(key);
+        proxy.forgetPrivateSessionRegistration(candidate.id);
+      },
+      revoke: async (current, route) => {
+        if (!(await lock(async () => isPrivate(current)))) return false;
+        if (!isCurrent()) return false;
+        if (route.lease) await capturedLease(route.lease).revoke(candidate.id, route.lease.id);
+        else {
+          if (dataDir !== this.authProxyDataDir) return false;
+          await proxy.revokeSession(candidate.id);
+        }
+        return true;
+      },
+      finish: (current) =>
+        lock(async () => {
+          if (!isPrivate(current)) return false;
+          this.retireReplacedTaskDispatch(current, candidate);
+          return true;
+        }),
+    });
+  }
+
+  private publishTaskDispatch(publication: TaskDispatchPublication): Promise<void> {
     const dataDir = this.config.dataDir;
+    const key = `${dataDir}\0${publication.runId}`;
+    const active = this.taskDispatchPublicationsInFlight.get(key);
+    if (active) return active;
+    const pending = this.publishTaskDispatchOnce(publication, dataDir).finally(() => {
+      this.taskDispatchPublicationsInFlight.delete(key);
+    });
+    this.taskDispatchPublicationsInFlight.set(key, pending);
+    return pending;
+  }
+
+  private async publishTaskDispatchOnce(
+    publication: TaskDispatchPublication,
+    dataDir: string,
+  ): Promise<void> {
     const { candidate, receipt } = this.decodeTaskDispatchPublication(publication);
+    if (!publication.fresh && !inspectTaskDispatchSession(dataDir, candidate)) {
+      const resolved = await this.resolvePrivateTaskDispatchAuthorization(
+        publication,
+        candidate,
+        dataDir,
+      );
+      if (!resolved) return;
+      publication = resolved;
+    }
+    const authorization = publication.authorization;
+    const resolvedCandidate =
+      authorization?.kind === "managed" ? { ...candidate, auth: authorization.auth } : candidate;
     await this.withSessionLifecycleLocks(this.dispatchLifecycleIds(candidate), async () => {
       if (this.admissionStopped || this.config.dataDir !== dataDir) return;
       const current = this.taskBinder.dispatchTransaction((tx) =>
@@ -24452,14 +24726,21 @@ export class SessionService {
       if (!isDeepStrictEqual(current, publication))
         throw new Error("Task dispatch outbox entry changed");
       const publish = (invalid?: Error) =>
-        publishTaskDispatchSession(dataDir, candidate, (): false | undefined => {
+        publishTaskDispatchSession(dataDir, resolvedCandidate, (): false | undefined => {
           if (!this.isTaskDispatchCurrent(dataDir))
             throw new SpawnAdmissionCancelledError("disposed");
           if (invalid instanceof TaskDispatchCheckoutReplacedError) {
-            this.retireReplacedTaskDispatch(publication, candidate);
+            if (publication.fresh) this.retireReplacedTaskDispatch(publication, candidate);
+            else this.markTaskDispatchRetiring(publication, candidate, invalid.message);
             return false;
           }
           if (invalid) throw invalid;
+          if (
+            !publication.fresh &&
+            authorization?.kind !== "direct" &&
+            authorization?.kind !== "managed"
+          )
+            return false;
           this.taskBinder.dispatchTransaction((tx) => {
             this.requireTaskDispatchOwner(tx, candidate);
             if (!isDeepStrictEqual(taskDispatchPublication(tx, receipt.runId), publication))
@@ -24477,22 +24758,27 @@ export class SessionService {
           return undefined;
         });
       const outcome =
-        publishTaskDispatchSession(dataDir, candidate) ??
+        publishTaskDispatchSession(dataDir, resolvedCandidate) ??
         (await this.withVerifiedDispatchCheckout(candidate, publish));
       if (!outcome || !this.isTaskDispatchCurrent(dataDir)) return;
       const record = outcome.record;
       if (outcome.kind === "created") this.logTaskDispatchPublication(record);
       if (this.config.dataDir !== dataDir) return;
       this.taskBinder.cachedHomeIndex()?.finishPublication(receipt.plan.homeId);
-      if (outcome.kind !== "archived") this.registerDurableSpawn(record);
       this.taskBinder.dispatchTransaction((tx) => {
         this.requireTaskDispatchOwner(
           tx,
           record,
           outcome.kind === "archived" || isTerminalSessionStatus(record.status),
         );
-        ackTaskDispatchPublication(tx, publication);
+        if (!ackTaskDispatchPublication(tx, publication))
+          throw new Error("Task dispatch outbox entry changed before acknowledgement");
       });
+      if (record.status !== "spawning" || !record.spawnIntent) {
+        this.taskDispatchAuthorizationResults.delete(`${dataDir}\0${publication.runId}`);
+        this.authProxy.forgetPrivateSessionRegistration(record.id);
+      }
+      if (outcome.kind !== "archived") this.registerDurableSpawn(record);
       if (
         outcome.kind !== "archived" &&
         record.status === "spawning" &&
@@ -25133,6 +25419,11 @@ export class SessionService {
         : record;
     const { spawnIntent: _intent, ...settled } = completed;
     writeSession(this.config.dataDir, settled);
+    const runId = dispatchRunId(record);
+    if (runId) {
+      this.taskDispatchAuthorizationResults.delete(`${this.config.dataDir}\0${runId}`);
+      this.authProxy.forgetPrivateSessionRegistration(record.id);
+    }
     this.durableSpawnIds.delete(record.id);
     this.pendingSpawnIds.delete(record.id);
     this.spawnsInFlight.delete(record.id);
