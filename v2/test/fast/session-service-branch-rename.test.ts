@@ -360,6 +360,32 @@ it.each(["running", "stopped", "completed", "killed"] as const)(
   },
 );
 
+it.each(["running", "stopped", "completed"] as const)(
+  "branch binding: a %s restricted task joiner on the same checkout blocks Git rename",
+  async (status) => {
+    const f = await fixture(true);
+    const joiner = {
+      ...f.record,
+      id: "joiner",
+      workspaceId: "joiner",
+      worktreePath: f.repo,
+      restrictWrites: true,
+      closeoutOwner: false,
+      taskId: "task-1",
+      status,
+    };
+    metadata.writeSession(f.dataDir, joiner);
+    const before = f.bytes(joiner.id);
+    const renameGit = vi.spyOn(workspace, "renameWorkspaceBranch");
+    await expect(f.rename("feature/after")).rejects.toMatchObject({
+      statusCode: 409,
+      message: "Another workspace reserves this checkout",
+    });
+    expect(renameGit).not.toHaveBeenCalled();
+    expect(f.bytes(joiner.id)).toEqual(before);
+  },
+);
+
 it.each(["missing", "unreadable"] as const)(
   "branch binding: distinguishes a %s nested peer checkout",
   async (state) => {

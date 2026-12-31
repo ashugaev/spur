@@ -272,8 +272,17 @@ describe("published interface contracts", () => {
       "POST /tasks/:project/:taskId/status",
     ])
       expect(daemonApi).toContain(`\`${route}\``);
-    for (const code of ["task_store_busy", "statuses_in_use", "revision_conflict"])
+    for (const code of [
+      "task_store_busy",
+      "statuses_in_use",
+      "revision_conflict",
+      "task_writer_busy",
+      "task_worktree_conflict",
+    ])
       expect(daemonApi).toContain(code);
+    for (const code of ["task_writer_busy", "task_worktree_conflict"])
+      expect(commands).toContain(code);
+    expect(configuration).toContain("session.task.hold_check_failed");
     expect(daemonApi).toContain("`cursor`");
     expect(daemonApi).toContain("`limit`");
     for (const text of [
