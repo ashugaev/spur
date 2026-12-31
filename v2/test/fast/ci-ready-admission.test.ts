@@ -1022,6 +1022,7 @@ test("required jobs retain independent admission, hosted runners and readonly pe
       (id) => present(ci.jobs[id]).name,
     ),
   ).toEqual(["Quality", "Playwright E2E", "Runtime Integration", "Real-Agent Smoke"]);
+  expect(present(ci.jobs.playwright)["timeout-minutes"]).toBe(20);
   for (const name of ["release.yml"])
     expect(JSON.stringify(await workflow(name))).not.toContain("ci-ready-admission");
 });

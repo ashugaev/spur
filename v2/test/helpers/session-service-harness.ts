@@ -1400,6 +1400,7 @@ function baseConfig() {
       idleTtlMinutes: 120,
       maxAgeWarnMinutes: 360,
     },
+    runtimeRecovery: { enabled: false },
     diskBudget: {
       enabled: false,
       intervalMinutes: 360,
@@ -1674,7 +1675,7 @@ type SessionServiceInternals = {
   classifySessionRecord(
     session: SessionRecord,
     options?: { scanPane?: boolean },
-  ): Promise<{ state: SessionState; session: SessionRecord }>;
+  ): Promise<Parameters<SessionServiceInternals["trackRuntimeRecoverySurvival"]>[0]>;
   classifySessionState(session: SessionRecord): Promise<SessionState>;
   codexMcpDialogOverrides: Map<string, number>;
   claudeCompactingOverrides: Map<string, number>;
@@ -1751,6 +1752,42 @@ type SessionServiceInternals = {
   requeueTypedMessageAtHead(sessionId: string, message: string): void;
   withPaneWriteLock<T>(paneKey: string, task: () => Promise<T>): Promise<T>;
   lifecycle: SessionLifecycleRegister;
+  runRuntimeRecoveryTick(): Promise<void>;
+  readHostLoadPerCpu(): number;
+  runtimeRecoveryInFlight: Set<string>;
+  runtimeRecoveryStarts: number[];
+  runtimeObservedAlive: Map<string, SessionRecord>;
+  runtimeRecoveryWorkingSeen: Map<string, SessionRecord>;
+  claimRuntimeRecovery(record: SessionRecord): Promise<void>;
+  trackRuntimeRecoverySurvival(classified: {
+    session: SessionRecord;
+    runtime: {
+      runtimeAlive: boolean;
+      paneUsable: boolean;
+      processAlive: boolean;
+      probeUnresponsive: boolean;
+    };
+    state: SessionState;
+    source: string;
+    agentActivityAt: Date | null;
+    codexRefusal?: boolean;
+  }): Promise<void>;
+  reportRuntimeRecoveryExhausted(
+    record: SessionRecord,
+    reason: "max_attempts" | "restore_failed",
+  ): Promise<void>;
+  refundRuntimeRecovery(
+    record: SessionRecord,
+    claim: {
+      before: NonNullable<SessionRecord["runtimeRecovery"]>;
+      after: NonNullable<SessionRecord["runtimeRecovery"]>;
+    },
+  ): Promise<void>;
+  hasColdInputRequest(record: SessionRecord): boolean;
+  sessionGcRunning: boolean;
+  runSessionGcSweep(): Promise<void>;
+  lastSessionGcSweepAt: number;
+  memoryHold: { engaged: boolean };
 };
 
 function sessionServiceInternals(service: unknown): SessionServiceInternals {

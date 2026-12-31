@@ -95,6 +95,75 @@ import { createTempDir } from "../helpers/common.js";
 
 const tempDirs: string[] = [];
 
+describe("runtime recovery metadata", () => {
+  const at = "2026-03-18T10:00:00.000Z";
+  function record(recovery: unknown): SessionRecord {
+    return {
+      id: "api-1",
+      project: "api",
+      agent: "claude",
+      agentLaunchId: "launch-1",
+      prompt: "hello",
+      branch: "api-1",
+      worktree: true,
+      worktreePath: "/tmp/worktree",
+      tmuxSession: "api-1",
+      launchCommand: "claude",
+      status: "stopped",
+      stopReason: "runtime_lost",
+      createdAt: at,
+      updatedAt: at,
+      runtimeRecovery: recovery,
+    } as SessionRecord;
+  }
+  it.each([
+    { lostAt: at, lostLaunchId: "launch-1", attempts: 0 },
+    { lostAt: at, lostLaunchId: "launch-1", attempts: 1, lastAttemptAt: at, contextSentAt: at },
+    { lostAt: at, lostLaunchId: "launch-1", attempts: 0, lastAttemptAt: at, refundedAt: at },
+    {
+      lostAt: at,
+      lostLaunchId: "launch-1",
+      attempts: 1,
+      lastAttemptAt: at,
+      contextSentAt: at,
+      refundedAt: at,
+    },
+  ])("retains complete attempt/refund ledger %#", async (runtimeRecovery) => {
+    const dir = await newDataDir();
+    writeSession(dir, record(runtimeRecovery));
+    expect(readSession(dir, "api-1")?.runtimeRecovery).toEqual(runtimeRecovery);
+  });
+  it.each([
+    { lostAt: at, attempts: 1 },
+    { lostAt: at, attempts: 1, lastAttemptAt: at },
+    { lostAt: at, attempts: 1, contextSentAt: at },
+    { lostAt: at, attempts: 0, lastAttemptAt: at },
+    { lostAt: at, attempts: 0, refundedAt: at },
+    { lostAt: at, attempts: 0, exhaustedAt: at },
+    { lostAt: "bad", attempts: 0 },
+    { lostAt: at, attempts: 4 },
+    { lostAt: at, attempts: -1 },
+    { lostAt: at, attempts: 0, lostLaunchId: "" },
+  ])(
+    "drops partial or malformed episode without inventing budget or prompt authority %#",
+    async (runtimeRecovery) => {
+      const dir = await newDataDir();
+      writeSession(dir, record(runtimeRecovery));
+      const normalized = readSession(dir, "api-1");
+      expect(normalized?.runtimeRecovery).toBeUndefined();
+      const { runtimeRecoveryVerdict } = await import("../../src/runtime-recovery.js");
+      expect(
+        runtimeRecoveryVerdict(normalized!, {
+          nowMs: Date.parse(at),
+          daemonStartedAtMs: Date.parse(at),
+          workspacePresent: true,
+          blockingError: false,
+        }),
+      ).toBe("ineligible");
+    },
+  );
+});
+
 it("reconciles positive topic creation evidence against all durable bindings", async () => {
   const dataDir = await newDataDir();
   const topic = {
