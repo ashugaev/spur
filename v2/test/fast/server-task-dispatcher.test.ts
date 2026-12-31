@@ -6,6 +6,7 @@ import { TaskAuthority, taskTokenVerifier } from "../../src/task-authority.js";
 import { TASK_DISPATCH_BIRTH_PREFIX } from "../../src/task-queue-store.js";
 import { TaskStore } from "../../src/task-store.js";
 import { TaskService } from "../../src/tasks.js";
+import type { HandoffIdempotencyReceipt } from "../../src/types.js";
 import { createTempDir, findFreePort } from "../helpers/common.js";
 
 const op = "fixture-project-operator-token-00000001";
@@ -26,6 +27,7 @@ it("fences a verified writing worker to its own task, current launch and narrow 
   let agentLaunchId = "launch-first";
   let phase: "workspace_ready" | "launching" = "workspace_ready";
   let status: "spawning" | "stopped" = "spawning";
+  let handoffIdempotency: HandoffIdempotencyReceipt | undefined;
   const authority = new TaskAuthority(
     () => dataDir,
     (id) =>
@@ -37,6 +39,7 @@ it("fences a verified writing worker to its own task, current launch and narrow 
             agentLaunchId,
             triggerBirthKey: `${TASK_DISPATCH_BIRTH_PREFIX}${runId}`,
             spawnIntent: { phase },
+            ...(handoffIdempotency ? { handoffIdempotency } : {}),
           }
         : null,
   );
@@ -113,6 +116,16 @@ it("fences a verified writing worker to its own task, current launch and narrow 
     service.changeStatus("api", "1", { expectedRevision: 3, status: "done" }, header),
   ).rejects.toMatchObject({ statusCode: 403 });
   status = "spawning";
+  handoffIdempotency = {
+    key: "fixture-handoff",
+    request: { agent: "claude" },
+    successorId: "successor",
+    movedTodoItems: 0,
+  };
+  await expect(
+    service.changeStatus("api", "1", { expectedRevision: 3, status: "done" }, header),
+  ).rejects.toMatchObject({ statusCode: 403 });
+  handoffIdempotency = undefined;
   agentLaunchId = "launch-replacement";
   await expect(
     service.changeStatus("api", "1", { expectedRevision: 3, status: "done" }, header),

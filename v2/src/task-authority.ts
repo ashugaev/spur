@@ -56,7 +56,7 @@ export type TaskActor =
 
 type TaskGrantSession = Pick<
   SessionRecord,
-  "project" | "taskId" | "status" | "agentLaunchId" | "handoffSuccessorId" | "triggerBirthKey"
+  "project" | "taskId" | "status" | "agentLaunchId" | "handoffIdempotency" | "triggerBirthKey"
 > & { spawnIntent?: Pick<NonNullable<SessionRecord["spawnIntent"]>, "phase"> };
 
 export function taskTokenVerifier(token: string): string {
@@ -198,7 +198,7 @@ export class TaskAuthority {
         !(session.status === "spawning" && session.spawnIntent?.phase === "launching")) ||
       session.triggerBirthKey !== `${TASK_DISPATCH_BIRTH_PREFIX}${runId}` ||
       session.agentLaunchId !== attempt.grantLaunch ||
-      session.handoffSuccessorId !== undefined
+      session.handoffIdempotency !== undefined
     )
       return null;
     const snapshot = queueSpawnSnapshot(tx, runId);
