@@ -207,12 +207,7 @@ export function AuthTerminalDialog({
               {identityLine}
             </h2>
           </div>
-          <IconCloseButton
-            disabled={closing}
-            idleTextClass="text-[var(--color-text-secondary)]"
-            label="Close terminal sign-in"
-            onClick={close}
-          />
+          <IconCloseButton disabled={closing} label="Close terminal sign-in" onClick={close} />
         </div>
 
         {running && login ? (

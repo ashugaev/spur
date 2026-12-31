@@ -6,7 +6,7 @@ import {
   createSendBatchParser,
   restoreSendBatch,
 } from "../../src/send-batches.js";
-import type { GitHubSignal, ReviewSnapshot } from "../../src/types.js";
+import type { GitHubPrLabelKind, GitHubSignal, ReviewSnapshot } from "../../src/types.js";
 import type * as ghModule from "../../src/gh.js";
 const { ghMock } = vi.hoisted(() => ({ ghMock: vi.fn() }));
 vi.mock("../../src/gh.js", async (importOriginal) => ({
@@ -500,6 +500,206 @@ describe("GitHub batch", () => {
     const batch = makeBatch();
     batch.prune("/data");
     expect(batch.isEmpty()).toBe(true);
+  });
+
+  describe("label events", () => {
+    const labelSignal = (id: string, label: string, kind: GitHubPrLabelKind = "label_added") => ({
+      key: `${kind}:${id}`,
+      kind,
+      label,
+      text: `Label ${label} ${kind === "label_added" ? "added" : "removed"}.`,
+      changeKey: id,
+      revision: id,
+    });
+    const PR_URL = "https://github.com/acme/api/pull/42";
+    const BINDING = { number: 42, repo: "acme/api", url: PR_URL };
+    const labelSnapshot = (
+      signals: GitHubSignal[],
+      identity = "github.com/acme/api#42",
+      prNumber = 42,
+    ): ReviewSnapshot => ({ ...storedSnapshot(signals, prNumber), labelEventsBaselined: identity });
+    const filtered = (labels: string[], signals: unknown[]) =>
+      createSendBatchParser(
+        "github",
+        "proj",
+        "src-1",
+        undefined,
+        labels,
+      )(githubEventData({ signals, prUrl: PR_URL }));
+
+    it("label filter keeps matching signals", () => {
+      const batch = requireBatch(
+        filtered(
+          ["Review:Requested"],
+          [labelSignal("LE_1", "review:requested"), labelSignal("LE_2", "review:done")],
+        ),
+        "expected label batch",
+      );
+      expect(batch.retryItems().map((item) => item.key)).toEqual(["label_added:LE_1"]);
+      expect(batch.format()).toContain("label review:requested was added.");
+    });
+
+    it("label filter drops non-matching to null", () => {
+      expect(filtered(["review:requested"], [labelSignal("LE_2", "review:done")])).toBeNull();
+      expect(
+        filtered(["review:requested"], [{ key: "comment:1", kind: "comment", text: "c" }]),
+      ).toBeNull();
+    });
+
+    it("label signal changeKey is the timeline event id", () => {
+      const batch = requireBatch(
+        filtered(["review:requested"], [labelSignal("LE_9", "review:requested")]),
+        "expected label batch",
+      );
+      expect(batch.muteGrant()).toEqual({
+        items: [expect.objectContaining({ kind: "label_added", changeKey: "LE_9" })],
+        untilChange: true,
+      });
+    });
+
+    it("deferred label send survives a later UnlabeledEvent and a second LabeledEvent", async () => {
+      const { readGitHubSourceSnapshot } = await import("../../src/metadata.js");
+      const batch = requireBatch(
+        filtered(["review:requested"], [labelSignal("LE_1", "review:requested")]),
+        "expected label batch",
+      );
+      // Another lane (or the worker) removed and re-added the label before this batch flushed.
+      vi.mocked(readGitHubSourceSnapshot).mockReturnValue(
+        storedSnapshot([
+          labelSignal("LE_1", "review:requested"),
+          labelSignal("UNLE_2", "review:requested", "label_removed"),
+          labelSignal("LE_3", "review:requested"),
+        ]),
+      );
+
+      batch.prune("/data", BINDING);
+
+      expect(batch.isEmpty()).toBe(false);
+      expect(batch.retryItems().map((item) => item.key)).toEqual(["label_added:LE_1"]);
+    });
+
+    it("pending label item survives 50 later label events evicting its key", async () => {
+      const { readGitHubSourceSnapshot } = await import("../../src/metadata.js");
+      const batch = requireBatch(
+        filtered(["review:requested"], [labelSignal("LE_1", "review:requested")]),
+        "expected label batch",
+      );
+      vi.mocked(readGitHubSourceSnapshot).mockReturnValue(
+        labelSnapshot(
+          Array.from({ length: 50 }, (_, index) => labelSignal(`LE_${index + 2}`, "review:done")),
+        ),
+      );
+
+      batch.prune("/data", BINDING);
+
+      expect(batch.retryItems().map((item) => item.key)).toEqual(["label_added:LE_1"]);
+    });
+
+    it("pending label item is dropped when the session is rebound before the next poll", async () => {
+      const { readGitHubSourceSnapshot } = await import("../../src/metadata.js");
+      // Stale snapshot of the previous PR still holds the key and the old identity.
+      vi.mocked(readGitHubSourceSnapshot).mockReturnValue(
+        labelSnapshot([labelSignal("LE_1", "review:requested")]),
+      );
+      for (const binding of [
+        { number: 43, repo: "acme/api", url: "https://github.com/acme/api/pull/43" },
+        { number: 42, repo: "other/api", url: "https://github.com/other/api/pull/42" },
+        undefined,
+      ]) {
+        const batch = requireBatch(
+          filtered(["review:requested"], [labelSignal("LE_1", "review:requested")]),
+          "expected label batch",
+        );
+        batch.prune("/data", binding);
+        expect(batch.isEmpty()).toBe(true);
+      }
+    });
+
+    it("pending label item survives a binding url with a path suffix or fragment", async () => {
+      const { readGitHubSourceSnapshot } = await import("../../src/metadata.js");
+      vi.mocked(readGitHubSourceSnapshot).mockReturnValue(
+        labelSnapshot([labelSignal("LE_1", "review:requested")]),
+      );
+      for (const suffix of ["/", "/files", "#discussion_r1", "/files?w=1#diff"]) {
+        const batch = requireBatch(
+          filtered(["review:requested"], [labelSignal("LE_1", "review:requested")]),
+          "expected label batch",
+        );
+        batch.prune("/data", { ...BINDING, url: `${PR_URL}${suffix}` });
+        expect(
+          batch.retryItems().map((item) => item.key),
+          suffix,
+        ).toEqual(["label_added:LE_1"]);
+      }
+    });
+
+    it("pending label item is dropped for another host with the same repo and number", async () => {
+      const { readGitHubSourceSnapshot } = await import("../../src/metadata.js");
+      vi.mocked(readGitHubSourceSnapshot).mockReturnValue(
+        labelSnapshot([labelSignal("LE_1", "review:requested")]),
+      );
+      const batch = requireBatch(
+        filtered(["review:requested"], [labelSignal("LE_1", "review:requested")]),
+        "expected label batch",
+      );
+      batch.prune("/data", { ...BINDING, url: "https://git.example.com/acme/api/pull/42" });
+      expect(batch.isEmpty()).toBe(true);
+    });
+
+    it("rejects a persisted signal whose label is not a string", () => {
+      const stored = requireBatch(
+        filtered(["review:requested"], [labelSignal("LE_1", "review:requested")]),
+        "expected label batch",
+      ).serialize();
+      for (const label of [null, 7]) {
+        const bad = {
+          ...stored,
+          signals: [{ ...labelSignal("LE_1", "review:requested"), label }],
+        };
+        expect(() => restoreSendBatch(bad, ["review:requested"])).not.toThrow();
+        expect(restoreSendBatch(bad, ["review:requested"])).toBeNull();
+        expect(restoreSendBatch(bad)).toBeNull();
+      }
+    });
+
+    it("pending label item is dropped when the PR is terminal, rebound or unknown", async () => {
+      const { readGitHubSourceSnapshot } = await import("../../src/metadata.js");
+      const make = () =>
+        requireBatch(
+          filtered(["review:requested"], [labelSignal("LE_1", "review:requested")]),
+          "expected label batch",
+        );
+      const terminal = { key: "merged:42", kind: "merged", text: "merged" } as const;
+      for (const snapshot of [
+        labelSnapshot([terminal]),
+        labelSnapshot([], "github.com/acme/api#43", 43),
+        labelSnapshot([], "github.com/other/api#42"),
+        storedSnapshot([]),
+        null,
+      ]) {
+        vi.mocked(readGitHubSourceSnapshot).mockReturnValue(snapshot);
+        const batch = make();
+        batch.prune("/data", BINDING);
+        expect(batch.isEmpty()).toBe(true);
+      }
+    });
+
+    it("restoreSendBatch applies the current label filter", () => {
+      const stored = requireBatch(
+        filtered(
+          ["review:requested", "review:done"],
+          [labelSignal("LE_1", "review:requested"), labelSignal("LE_2", "review:done")],
+        ),
+        "expected label batch",
+      ).serialize();
+      expect(restoreSendBatch(stored)?.retryItems()).toHaveLength(2);
+      expect(
+        restoreSendBatch(stored, ["Review:Done"])
+          ?.retryItems()
+          .map((item) => item.key),
+      ).toEqual(["label_added:LE_2"]);
+      expect(restoreSendBatch(stored, ["other"])).toBeNull();
+    });
   });
 
   it("isEmpty() returns true after prune with no remaining signals", async () => {

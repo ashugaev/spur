@@ -81,7 +81,7 @@ describe("Sheet", () => {
     expect(dialog.className).toContain("pb-6");
     expect(screen.getByRole("heading", { name: "More" })).toBeInTheDocument();
     const close = screen.getByRole("button", { name: "Close more" });
-    expect(close.className).toContain("h-8 w-8");
+    expect(close).toHaveClass("size-8");
     expect(document.activeElement).toBe(close);
   });
 

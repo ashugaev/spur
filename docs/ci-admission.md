@@ -1,11 +1,11 @@
 # CI runner admission
 
-New pull-request stages pass through a GitHub-hosted admission job before entering the self-hosted queue.
+Pull-request test stages pass through admission before requesting GitHub-hosted runners.
 Existing queued or running jobs keep their GitHub scheduling order.
 Admission reserves no runner and promises no FIFO ordering.
 
-After Quality succeeds, Playwright E2E, Runtime Integration, Real-Agent Smoke, and Install Candidate run independently.
-Each test stage retains its own admission job.
+Quality, Playwright E2E, Runtime Integration, and Real-Agent Smoke run independently after their own admission jobs.
+Install Candidate shares Quality admission and builds the exact PR head independently.
 
 ## Scheduling classes
 
@@ -24,13 +24,13 @@ Main, tags, and release publishing receive no admission hold.
 - Security: 300 seconds before each scan; 600 seconds total allocation.
 - Onboarding: 600 seconds.
 - Source loading, metadata requests, and polling consume the stage allocation.
-- Initial stages use run creation time; post-Quality CI stages use Quality's successful completion in the same attempt.
+- All stages use run creation time; delayed starts consume the same deadline.
 - Retrying an admission job cannot reset its immutable deadline.
 - Each stage makes at most 96 read requests, reads at most eight pages per collection, considers 20 candidate PRs, and polls no faster than 30 seconds.
 
 Expiry, missing policy, unavailable trusted source, restricted tokens, malformed evidence, and read failures release ordinary work with a reason.
 Admission success never replaces the four real required CI results.
-Upstream failure or workflow cancellation prevents dependent stages from running.
+Failed admission or workflow cancellation prevents its dependent stages from running.
 
 ## Trusted source and activation
 

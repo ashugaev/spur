@@ -185,7 +185,7 @@ function methodAlternatives(expression: ts.Expression): string[] {
       ts.isStringLiteral(expression.right)
     ) {
       const method = expression.right.text;
-      if (!["GET", "POST", "PATCH", "DELETE"].includes(method))
+      if (!["GET", "POST", "PUT", "PATCH", "DELETE"].includes(method))
         throw new Error(`Unknown HTTP method: ${method}`);
       return [method];
     }

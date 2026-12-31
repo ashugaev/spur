@@ -22,6 +22,9 @@ import {
   readTelegramTopicGcClock,
   writeTelegramTopicGcClock,
   readTelegramTopicGcFailures,
+  readTelegramAllocation,
+  writeTelegramAllocation,
+  deleteTelegramAllocation,
   writeTelegramTopicGcFailures,
   deletePendingSendBatch,
   deletePendingSendBatchConditional,
@@ -47,6 +50,7 @@ import {
   writeGitHubPollDisabled,
   readPendingSendBatches,
   readPendingSendBatch,
+  readPendingSendBatchByQueueKey,
   readReviewSourceSnapshot,
   writeReviewSourceSnapshot,
   readTelegramBindings,
@@ -166,9 +170,12 @@ it("migrates legacy Telegram reply history without deleting a colliding binding 
   expect(listUnboundManagedTelegramTopics(dataDir)).toEqual([
     { projectId: "api", sourceId: "tg", sessionId: "api-1", chatId: -123, messageThreadId: 22 },
   ]);
-  writeTelegramReplyTarget(dataDir, { ...target, topicName: "Updated" });
+  writeTelegramReplyTarget(dataDir, { ...target, topicName: "Updated", pendingTopicName: "Next" });
   expect(existsSync(path)).toBe(false);
-  expect(readTelegramReplyTarget(dataDir, target.sessionId)?.topicName).toBe("Updated");
+  expect(readTelegramReplyTarget(dataDir, target.sessionId)).toMatchObject({
+    topicName: "Updated",
+    pendingTopicName: "Next",
+  });
   writeFileSync(path, JSON.stringify(target));
   deleteTelegramReplyTarget(dataDir, target.sessionId);
   expect(readTelegramReplyTarget(dataDir, target.sessionId)).toBeNull();
@@ -387,6 +394,28 @@ describe("final question answer metadata", () => {
     return { session, binding };
   }
 
+  it("keeps durable held-send stamps after the matching queue binding drains", async () => {
+    const dataDir = await newDataDir();
+    const { session } = fixture(dataDir);
+    writeSession(dataDir, session);
+    expect(readSession(dataDir, session.id)?.heldSendStamps).toBeUndefined();
+
+    const heldSendStamps = [{ keyDigest: "1".repeat(64), messageDigest: "2".repeat(64) }];
+    const queuedMessages = {
+      messages: ["review receipt"],
+      awaitingPrompt: false,
+      consentHeld: ["review receipt"],
+    };
+    writeSession(dataDir, { ...session, heldSendStamps, queuedMessages });
+    expect(readSession(dataDir, session.id)).toMatchObject({ queuedMessages, heldSendStamps });
+    writeSession(dataDir, { ...session, heldSendStamps });
+    expect(readSession(dataDir, session.id)?.queuedMessages).toBeUndefined();
+    expect(readSession(dataDir, session.id)?.heldSendStamps).toEqual(heldSendStamps);
+
+    writeSession(dataDir, { ...session, heldSendStamps: [...heldSendStamps, ...heldSendStamps] });
+    expect(readSession(dataDir, session.id)?.heldSendStamps).toBeNull();
+  });
+
   it("round-trips final-answer fences through queue, typed, failed and retry records", async () => {
     const dataDir = await newDataDir();
     const { session, binding } = fixture(dataDir);
@@ -474,6 +503,68 @@ describe("final question answer metadata", () => {
   });
 });
 
+describe("Telegram allocation journal", () => {
+  it("retains UNKNOWN across reads and indexes journal-only sessions for cleanup", async () => {
+    const dataDir = await newDataDir();
+    const allocation = {
+      sessionId: "shp-1",
+      attemptId: "attempt",
+      phase: "unknown" as const,
+      route: {
+        projectId: "registered",
+        sourceId: "bot",
+        chatId: -1001,
+        credentialHash: "a".repeat(64),
+        provenance: "default" as const,
+      },
+    };
+    writeTelegramAllocation(dataDir, allocation);
+    expect(readTelegramAllocation(dataDir, "shp-1")).toEqual(allocation);
+    expect(listTelegramTopicSessionIds(dataDir, [])).toContain("shp-1");
+    const path = join(dataDir, "source-state", "telegram-topic-allocations", "shp-1.json");
+    expect(statSync(path).mode & 0o777).toBe(0o600);
+    writeFileSync(path, "{broken");
+    expect(() => readTelegramAllocation(dataDir, "shp-1")).toThrow("reconcile retained attempt");
+    deleteTelegramAllocation(dataDir, "shp-1");
+    expect(readTelegramAllocation(dataDir, "shp-1")).toBeNull();
+  });
+
+  const route = {
+    projectId: "registered",
+    sourceId: "bot",
+    chatId: -1001,
+    credentialHash: "a".repeat(64),
+    provenance: "default" as const,
+  };
+
+  it("round-trips fallbackNotices for unknown and creating journals", async () => {
+    const dataDir = await newDataDir();
+    for (const phase of ["unknown", "creating"] as const) {
+      const allocation = {
+        sessionId: `shp-${phase}`,
+        attemptId: "attempt",
+        phase,
+        route,
+        fallbackNotices: ["q:req-1:0", "menu:req-2"],
+      };
+      writeTelegramAllocation(dataDir, allocation);
+      expect(readTelegramAllocation(dataDir, allocation.sessionId)).toEqual(allocation);
+    }
+  });
+
+  it("rejects a journal whose fallbackNotices holds a non-string entry", async () => {
+    const dataDir = await newDataDir();
+    writeTelegramAllocation(dataDir, {
+      sessionId: "shp-bad",
+      attemptId: "attempt",
+      phase: "unknown",
+      route,
+      fallbackNotices: ["ok", 7 as unknown as string],
+    });
+    expect(() => readTelegramAllocation(dataDir, "shp-bad")).toThrow("Invalid Telegram allocation");
+  });
+});
+
 describe("work-item registry", () => {
   it("round-trips PR alert rollback source observation IDs and rejects malformed IDs", async () => {
     const dataDir = await newDataDir();
@@ -489,6 +580,26 @@ describe("work-item registry", () => {
     expect(() => readReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1")).toThrow(
       "Invalid PR alert rollback identifier",
     );
+  });
+
+  it("round-trips the label event baseline flag", async () => {
+    const dataDir = await newDataDir();
+    const snapshot = {
+      prNumber: 42,
+      signals: new Map(),
+      labelEventsBaselined: "https://github.com/acme/api/pull/42",
+    };
+    writeReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1", snapshot);
+    expect(readReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1")).toEqual(
+      snapshot,
+    );
+    writeReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1", {
+      prNumber: 42,
+      signals: new Map(),
+    });
+    expect(
+      readReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1")?.labelEventsBaselined,
+    ).toBeUndefined();
   });
 
   it("round-trips confirmed conflict clear IDs and rejects malformed IDs", async () => {
@@ -1409,6 +1520,53 @@ function telegramPendingBatch(
 }
 
 describe("pending send batches", () => {
+  it("preserves submission custody while isolating malformed neighboring rows", async () => {
+    const dataDir = await newDataDir();
+    const path = join(dataDir, "pending-send-batches.json");
+    const claimed = {
+      ...reviewPendingBatch({ workId: "claimed", revision: 1 }),
+      claim: {
+        controllerId: "previous",
+        routeLeaseId: "previous-lease",
+        claimId: "claim",
+        claimedAt: "2026-12-29T00:00:00Z",
+        submission: { phase: "preparing" as const },
+      },
+    };
+    const malformed = {
+      ...claimed,
+      queueKey: "legacy",
+      workId: "legacy-work",
+      claim: { ...claimed.claim, submission: { phase: "submitting", items: [] } },
+    };
+    const quarantined = { ...telegramPendingBatch(), batch: { kind: "telegram" } };
+    writeFileSync(path, JSON.stringify({ records: [claimed, malformed, quarantined] }));
+
+    const restored = readPendingSendBatches(dataDir, { strict: true, quarantine: true });
+    expect(restored.get(claimed.queueKey)).toEqual(claimed);
+    expect(restored.has(quarantined.queueKey)).toBe(false);
+    expect(readPendingSendBatchByQueueKey(dataDir, claimed.queueKey)).toEqual(claimed);
+    expect(readPendingSendBatch(dataDir, malformed.workId)?.claim).toMatchObject({
+      claimId: "claim",
+    });
+    expect(readPendingSendBatch(dataDir, malformed.workId)?.claim).not.toHaveProperty("submission");
+    expect(() => readPendingSendBatchByQueueKey(dataDir, quarantined.queueKey)).toThrow(
+      "unverified custody",
+    );
+    const next = { ...claimed, revision: 2 };
+    expect(
+      updatePendingSendBatchConditional(
+        dataDir,
+        { ...claimed, claimId: "claim", workId: "claimed" },
+        next,
+      ),
+    ).toBe(true);
+    expect(readPendingSendBatch(dataDir, "claimed")).toEqual(next);
+    expect(JSON.parse(readFileSync(path, "utf8")).records).toEqual(
+      expect.arrayContaining([malformed, quarantined]),
+    );
+  });
+
   it.each(["append", "update", "delete", "delete by key"])(
     "preserves an unreadable started Telegram receipt during unrelated %s",
     async (operation) => {
@@ -1624,6 +1782,25 @@ describe("pending send batches", () => {
     expect(readPendingSendBatches(dataDir).size).toBe(0);
   });
 
+  it("leaves an unreadable pending queue untouched by every writer", async () => {
+    const dataDir = await newDataDir();
+    const file = join(dataDir, "pending-send-batches.json");
+    await mkdir(dataDir, { recursive: true });
+    await writeFile(file, "{ unreadable", "utf8");
+    const record = reviewPendingBatch({ workId: "work-1", revision: 1 });
+    const expected = { workId: "work-1", revision: 1 };
+
+    for (const write of [
+      () => recordPendingSendBatch(dataDir, record),
+      () => updatePendingSendBatchConditional(dataDir, expected, record),
+      () => deletePendingSendBatch(dataDir, record.queueKey),
+      () => deletePendingSendBatchConditional(dataDir, expected),
+    ]) {
+      expect(write).toThrow("Unreadable pending send state");
+      expect(readFileSync(file, "utf8")).toBe("{ unreadable");
+    }
+  });
+
   it("skips records with an invalid shape", async () => {
     const dataDir = await newDataDir();
     await mkdir(dataDir, { recursive: true });
@@ -1798,6 +1975,38 @@ describe("durable spawn metadata", () => {
     };
   }
 
+  it.each(["deferred", "applied", "native_default"] as const)(
+    "round-trips the internal Claude effort state %s",
+    async (state) => {
+      const dataDir = await newDataDir();
+      const { spawnIntent, ...record } = acceptedSession();
+      const claudeEffort = { state, effort: "high" } as const;
+      writeSession(dataDir, {
+        ...record,
+        ...(state === "deferred" ? { spawnIntent } : { status: "running" as const }),
+        claudeEffort,
+      });
+      expect(readSession(dataDir, record.id)?.claudeEffort).toEqual(claudeEffort);
+    },
+  );
+
+  it.each([
+    { state: "unknown", effort: "high" },
+    { state: "deferred", effort: "invalid" },
+    { state: "native_default", effort: "high", extra: true },
+  ])("rejects a malformed stored Claude effort %j", async (claudeEffort) => {
+    const dataDir = await newDataDir();
+    const session = acceptedSession();
+    writeSession(dataDir, session);
+    writeFileSync(
+      join(dataDir, "sessions", "api", "api-1.json"),
+      JSON.stringify({ ...session, claudeEffort }),
+    );
+    expect(() => readSession(dataDir, session.id)).toThrow(
+      "Invalid durable spawn metadata: Claude effort",
+    );
+  });
+
   it.each(["queued", "workspace_ready", "launching", "submitted"] as const)(
     "round-trips the %s checkpoint and replay behavior",
     async (phase) => {
@@ -1839,6 +2048,24 @@ describe("durable spawn metadata", () => {
     },
   );
 
+  it.each([true, false])(
+    "round-trips a queued preflight authorization policy of %s",
+    async (keep) => {
+      const dataDir = await newDataDir();
+      const session = acceptedSession();
+      delete session.claudeAccountId;
+      delete session.spawnIntent.request.claudeAccountId;
+      delete session.spawnIntent.request.branch;
+      delete session.spawnIntent.request.reuseWorkspaceSessionId;
+      session.spawnIntent.keepClaudePreflightAuthorization = keep;
+
+      writeSession(dataDir, session);
+      expect(readSession(dataDir, session.id)).toMatchObject(session);
+      expect(listSessions(dataDir)[0]?.spawnIntent).toEqual(session.spawnIntent);
+      expect(readSession(dataDir, session.id)).not.toHaveProperty("auth");
+    },
+  );
+
   it("round-trips the guarded backlog URL on a queued spawn", async () => {
     const dataDir = await newDataDir();
     const session = acceptedSession();
@@ -1847,6 +2074,47 @@ describe("durable spawn metadata", () => {
     session.spawnIntent.request.slots = { links: [{ label: "tracker", url }] };
     writeSession(dataDir, session);
     expect(listSessions(dataDir)[0]?.spawnIntent?.request.backlogUrl).toBe(url);
+  });
+
+  it("persists the session taskId and the spawn request taskId", async () => {
+    const dataDir = await newDataDir();
+    const session = acceptedSession();
+    session.taskId = "7";
+    session.spawnIntent.request.taskId = "7";
+    writeSession(dataDir, session);
+    const stored = readSession(dataDir, session.id);
+    expect(stored?.taskId).toBe("7");
+    expect(stored?.spawnIntent?.request.taskId).toBe("7");
+  });
+
+  it("drops a non-string or empty session taskId and refuses a non-string request taskId", async () => {
+    const dataDir = await newDataDir();
+    const session = acceptedSession();
+    Object.assign(session, { taskId: 7 });
+    writeSession(dataDir, session);
+    expect(readSession(dataDir, session.id)).not.toHaveProperty("taskId");
+    session.taskId = "";
+    writeSession(dataDir, session);
+    expect(readSession(dataDir, session.id)).not.toHaveProperty("taskId");
+
+    Object.assign(session.spawnIntent.request, { taskId: 7 });
+    expect(() => writeSession(dataDir, session)).toThrow(
+      "Invalid durable spawn metadata: request taskId",
+    );
+  });
+
+  it("keeps the task data marker only when it is exactly 1", async () => {
+    const dataDir = await newDataDir();
+    const session = acceptedSession();
+    session.taskId = "7";
+    session.taskDataVersion = 1;
+    writeSession(dataDir, session);
+    expect(readSession(dataDir, session.id)?.taskDataVersion).toBe(1);
+    for (const bad of [2, "1", 0, null, true]) {
+      Object.assign(session, { taskDataVersion: bad });
+      writeSession(dataDir, session);
+      expect(readSession(dataDir, session.id)).not.toHaveProperty("taskDataVersion");
+    }
   });
 
   it.each(["selected", null, undefined])(
@@ -1941,6 +2209,11 @@ describe("durable spawn metadata", () => {
   it.each([
     { label: "version", patch: { version: 2 } },
     { label: "phase", patch: { phase: "unknown" } },
+    {
+      label: "preflight authorization marker",
+      patch: { keepClaudePreflightAuthorization: "host" },
+    },
+    { label: "preflight authorization scope", patch: { keepClaudePreflightAuthorization: true } },
     {
       label: "attachment traversal",
       patch: { startupAttachments: [{ id: "../other/file", name: "file" }] },
@@ -2308,6 +2581,94 @@ describe("session workspaceId normalization", () => {
     expect(readSession(dataDir, "api-3")?.snapshotNudge).toBeUndefined();
   });
 
+  it("round-trips Waiting automation and drops invalid counters and timestamps", async () => {
+    const dataDir = await newDataDir();
+    const taskReminder = {
+      revision: 2,
+      attempts: 3,
+      attemptedAt: "2026-11-01T00:00:00.000Z",
+      clarified: true,
+      escalated: true,
+    } as const;
+    const record = { ...legacyBase, id: "api-2", tmuxSession: "api-2", taskReminder };
+    writeSession(dataDir, record);
+    expect(readSession(dataDir, record.id)?.taskReminder).toEqual(taskReminder);
+    for (const malformed of [
+      { ...taskReminder, revision: -1 },
+      { ...taskReminder, revision: Number.MAX_SAFE_INTEGER + 1 },
+      { ...taskReminder, attempts: 0 },
+      { ...taskReminder, attempts: 4 },
+      { ...taskReminder, attempts: 1.5 },
+      { ...taskReminder, attemptedAt: "not a date" },
+    ]) {
+      writeSession(dataDir, { ...record, taskReminder: malformed });
+      expect(readSession(dataDir, record.id)?.taskReminder).toBeUndefined();
+    }
+  });
+
+  it("normalizes todoHoldWakes", async () => {
+    const dataDir = await newDataDir();
+    const at = "2026-11-01T00:00:00.000Z";
+    const good = {
+      itemId: "i1",
+      reminders: { count: 3, at },
+      wake: { holdEventId: "e1", attempts: 2, at, delivered: true as const },
+    };
+    const record = { ...legacyBase, id: "api-2", tmuxSession: "api-2" };
+    writeSession(dataDir, { ...record, todoHoldWakes: [good] });
+    expect(readSession(dataDir, record.id)?.todoHoldWakes).toEqual([good]);
+    writeSession(dataDir, {
+      ...record,
+      todoHoldWakes: [
+        good,
+        { ...good },
+        { itemId: "i2", reminders: { count: 4, at } },
+        { itemId: "i3", reminders: { count: 0, at } },
+        { itemId: "i4", wake: { holdEventId: "e", attempts: 4, at } },
+        { itemId: "i5", wake: { holdEventId: "", attempts: 1, at } },
+        { itemId: "i6", reminders: { count: 1, at: "nope" } },
+        { itemId: "i7", wake: { holdEventId: "e", attempts: 0, at, delivered: false } },
+      ] as never,
+    });
+    expect(readSession(dataDir, record.id)?.todoHoldWakes).toEqual([
+      good,
+      { itemId: "i7", wake: { holdEventId: "e", attempts: 0, at } },
+    ]);
+    writeSession(dataDir, { ...record, todoHoldWakes: "x" as never });
+    expect(readSession(dataDir, record.id)?.todoHoldWakes).toBeUndefined();
+  });
+
+  it("keeps a wait resume-wake origin", async () => {
+    const dataDir = await newDataDir();
+    const message = "Spur ToDo wait resolved";
+    const origin = { itemId: "i1", eventId: "e1", kind: "wait" as const };
+    const record: SessionRecord = {
+      ...legacyBase,
+      id: "api-2",
+      tmuxSession: "api-2",
+      queuedMessages: {
+        messages: [message],
+        awaitingPrompt: true,
+        todoResumeWakes: [{ message, origin }],
+      },
+    };
+    writeSession(dataDir, record);
+    expect(readSession(dataDir, record.id)?.queuedMessages?.todoResumeWakes).toEqual([
+      { message, origin },
+    ]);
+    writeSession(dataDir, {
+      ...record,
+      queuedMessages: {
+        messages: [message],
+        awaitingPrompt: true,
+        todoResumeWakes: [{ message, origin: { ...origin, kind: "other" } as never }],
+      },
+    });
+    expect(readSession(dataDir, record.id)?.queuedMessages?.todoResumeWakes).toEqual([
+      { message, origin: { itemId: "i1", eventId: "e1" } },
+    ]);
+  });
+
   it("round-trips authChangePing and drops malformed claims", async () => {
     const dataDir = await newDataDir();
     const claim = { key: "2:backup", attempts: 2, pinged: false };
@@ -2417,6 +2778,46 @@ describe("task-status persistence", () => {
     });
     expect(readSession(dataDir, base.id)?.taskStatus).toBeUndefined();
     expect(readSession(dataDir, base.id)?.taskStatusRevision).toBeUndefined();
+  });
+  it("round-trips notifiedDeclaration and drops non-strings", async () => {
+    const dataDir = await newDataDir();
+    writeSession(dataDir, { ...base, notifiedDeclaration: "launch-a:0:2026-11-15T00:00:00Z:bare" });
+    expect(readSession(dataDir, base.id)?.notifiedDeclaration).toBe(
+      "launch-a:0:2026-11-15T00:00:00Z:bare",
+    );
+    writeSession(dataDir, { ...base, notifiedDeclaration: 7 as unknown as string });
+    expect(readSession(dataDir, base.id)?.notifiedDeclaration).toBeUndefined();
+  });
+  it("round-trips taskStatusWriteSeq and drops invalid values", async () => {
+    const dataDir = await newDataDir();
+    writeSession(dataDir, { ...base, taskStatusWriteSeq: 3 });
+    expect(readSession(dataDir, base.id)?.taskStatusWriteSeq).toBe(3);
+    writeSession(dataDir, { ...base, taskStatusWriteSeq: -1 });
+    expect(readSession(dataDir, base.id)?.taskStatusWriteSeq).toBeUndefined();
+  });
+  it("round-trips lastDeliveredDeclaration and drops non-strings", async () => {
+    const dataDir = await newDataDir();
+    const subscription = {
+      id: "sub-1",
+      targetSessionId: "api-2",
+      states: ["needs_input" as const],
+      createdAt: "2026-11-15T00:00:00Z",
+      updatedAt: "2026-11-15T00:00:00Z",
+    };
+    writeSession(dataDir, {
+      ...base,
+      stateSubscriptions: [{ ...subscription, lastDeliveredDeclaration: "key-1" }],
+    });
+    expect(readSession(dataDir, base.id)?.stateSubscriptions?.[0]?.lastDeliveredDeclaration).toBe(
+      "key-1",
+    );
+    writeSession(dataDir, {
+      ...base,
+      stateSubscriptions: [{ ...subscription, lastDeliveredDeclaration: 5 as unknown as string }],
+    });
+    expect(
+      readSession(dataDir, base.id)?.stateSubscriptions?.[0]?.lastDeliveredDeclaration,
+    ).toBeUndefined();
   });
 });
 
@@ -3502,6 +3903,49 @@ describe("session metadata PR migration", () => {
     const { queuedMessageTyped: _cleared, ...acked } = first;
     writeSession(dataDir, acked);
     expect(readSession(dataDir, "api-1")?.queuedMessageTyped).toBeUndefined();
+  });
+
+  it("persists ToDo wake origin throughout the queued, typed and failed records", async () => {
+    const dataDir = await newDataDir();
+    const message = "Continue after Resume";
+    const origin = { itemId: "work", eventId: "release" };
+    const at = "2026-03-18T10:00:30.000Z";
+    const queued: SessionRecord = {
+      id: "api-1",
+      project: "api",
+      agent: "codex",
+      prompt: "ship it",
+      branch: "api-1",
+      worktree: true,
+      worktreePath: "/tmp/spur-worktrees/api/api-1",
+      tmuxSession: "api-1",
+      launchCommand: "codex",
+      status: "running",
+      createdAt: at,
+      updatedAt: at,
+      queuedMessages: {
+        messages: [message],
+        awaitingPrompt: true,
+        todoResumeWakes: [
+          { message, origin },
+          { message: "Removed wake", origin },
+        ],
+      },
+    };
+    writeSession(dataDir, queued);
+    const stored = readSession(dataDir, queued.id);
+    expect(stored?.queuedMessages?.todoResumeWakes).toEqual([{ message, origin }]);
+    if (!stored) throw new Error("Missing persisted fixture");
+    const { queuedMessages: _queue, ...base } = stored;
+
+    const typed = { message, typedAt: at, todoResumeWake: origin };
+    writeSession(dataDir, { ...base, queuedMessageTyped: typed, submitUnconfirmedAt: at });
+    expect(readSession(dataDir, queued.id)?.queuedMessageTyped).toEqual(typed);
+
+    const failed = { message, at, todoResumeWake: origin };
+    writeSession(dataDir, { ...base, submitFailedMessage: failed });
+    expect(readSession(dataDir, queued.id)?.submitFailedMessage).toEqual(failed);
+    expect(listSessions(dataDir)[0]?.submitFailedMessage).toEqual(failed);
   });
 
   it.each([undefined, "expanded-command"] as const)(
