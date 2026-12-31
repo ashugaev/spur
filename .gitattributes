@@ -1,0 +1,4 @@
+# Keep the upstream Rust attribution file byte-for-byte.
+v2/licenses/codex-startup-jpeg/rust/COPYRIGHT-library.html -whitespace
+# Keep the upstream quick-error license byte-for-byte.
+v2/licenses/codex-startup-jpeg/quick-error/LICENSE-APACHE -whitespace

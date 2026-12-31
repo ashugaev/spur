@@ -1,5 +1,5 @@
 import { accessSync, constants, statSync } from "node:fs";
-import { delimiter, isAbsolute, join } from "node:path";
+import { delimiter, isAbsolute, normalize, sep } from "node:path";
 import type { AgentName } from "../types.js";
 
 interface AgentExecutableSpec {
@@ -30,11 +30,17 @@ function isExecutable(path: string): boolean {
   }
 }
 
+export function* executablePathCandidates(command: string, path: string): Iterable<string | null> {
+  for (const directory of path.split(delimiter)) {
+    yield directory ? `${directory}${sep}${command}` : null;
+  }
+}
+
 export function findExecutableOnPath(command: string): string | null {
-  for (const directory of (process.env["PATH"] ?? "").split(delimiter)) {
-    if (!directory) continue;
-    const candidate = join(directory, command);
-    if (isExecutable(candidate)) return candidate;
+  for (const candidate of executablePathCandidates(command, process.env["PATH"] ?? "")) {
+    if (!candidate) continue;
+    const path = normalize(candidate);
+    if (isExecutable(path)) return path;
   }
   return null;
 }

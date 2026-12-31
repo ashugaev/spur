@@ -31,7 +31,7 @@ afterEach(() => {
 let clock = Date.parse("2026-01-01T00:00:00.000Z");
 
 type RecoveryInternals = {
-  durableSpawnIds: Set<string>;
+  durableSpawnIds: Map<string, object>;
   protectDurableSpawns(records: readonly SessionRecord[]): void;
   recoverDurableSpawns(): Promise<void>;
   recoverDurableRuntime(record: SessionRecord): Promise<void>;
@@ -358,7 +358,7 @@ it.each(["staged", "mismatched", "unreadable", "owned"] as const)(
       f.internal.protectDurableSpawns([f.current]);
       expect(f.internal.durableSpawnIds.has(f.current.id)).toBe(variant === "owned");
       // Even a stale in-memory registration must independently recheck before runtime recovery.
-      f.internal.durableSpawnIds.add(f.current.id);
+      f.internal.durableSpawnIds.set(f.current.id, {});
       await f.internal.recoverDurableSpawns();
       if (variant === "owned") {
         expect(prepare).toHaveBeenCalledExactlyOnceWith(
