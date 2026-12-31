@@ -286,9 +286,14 @@ export async function listTmuxSessionNames(): Promise<Set<string>> {
 // N foreign reservations for staleness), never N independent `{fresh:
 // true}` calls, which would each discard the previous call's still-fresh
 // entry and re-fork.
-export async function refreshTmuxFleetSnapshot(): Promise<void> {
+export async function readFreshTmuxFleetNames(): Promise<ReadonlySet<string> | null> {
   fleetSessionCache.delete(FLEET_SESSION_CACHE_KEY);
-  await getFleetSessionSnapshot();
+  const { names, readable } = await getFleetSessionSnapshot();
+  return readable ? names : null;
+}
+
+export async function refreshTmuxFleetSnapshot(): Promise<void> {
+  await readFreshTmuxFleetNames();
 }
 
 // `fresh` busts the shared fleet-existence cache before reading, forcing one
