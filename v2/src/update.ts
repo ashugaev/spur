@@ -398,14 +398,15 @@ export async function waitForNpmReadiness(
 ): Promise<void> {
   const deadline = performance.now() + timeoutMs;
   const controller = new AbortController();
+  const remainingTime = () => (controller.signal.aborted ? 0 : deadline - performance.now());
   const deps = makeDeps(controller.signal);
   let lastSample: PollSample | undefined;
   let pending = services;
   const poll = async (): Promise<boolean> => {
-    while (!controller.signal.aborted && performance.now() < deadline) {
+    while (remainingTime() > 0) {
       const sample = await buildSample(deps, performance.now(), services);
-      const remaining = deadline - performance.now();
-      if (controller.signal.aborted || remaining <= 0) break;
+      const remaining = remainingTime();
+      if (remaining <= 0) break;
       lastSample = sample;
       pending = services.filter((id) => sample.units[id] !== "active" || !sample.health[id]?.ok);
       if (!pending.length) return true;
@@ -416,7 +417,7 @@ export async function waitForNpmReadiness(
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const timeout = new Promise<false>((resolve) => {
-      timer = setTimeout(() => resolve(false), Math.max(0, deadline - performance.now()));
+      timer = setTimeout(() => resolve(false), Math.max(0, remainingTime()));
     });
     if (await Promise.race([timeout, poll()])) return;
   } finally {
