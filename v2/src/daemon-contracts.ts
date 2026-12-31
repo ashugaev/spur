@@ -1365,6 +1365,27 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     },
   ),
   operation(
+    "send_held_message",
+    "POST",
+    "/sessions/{sessionId}/send-held",
+    "Durably queue plain text without interrupting a pending interface consent request.",
+    {
+      agentHidden: true,
+      body: body("HeldSendRequest", [
+        field("message", "string", "Nonblank text; slash commands are refused.", true),
+        field(
+          "holdForConsent",
+          "string",
+          "Per-destination retry key, 1–128 characters without control characters.",
+          true,
+        ),
+      ]),
+      response:
+        "{sessionId,queued:true,holdForConsent} after durable acceptance. Identical retries return the receipt after drain; changed text with the same key returns 409.",
+      examples: [],
+    },
+  ),
+  operation(
     "remove_queued_message",
     "POST",
     "/sessions/{sessionId}/queue/remove",
@@ -1443,7 +1464,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "submit_launch",
     "POST",
     "/sessions/{sessionId}/launch/submit",
-    "Submit pending launch prompt.",
+    "Submit a pending prompt; held text returns 409 while interface consent awaits a decision.",
   ),
   operation(
     "retry_submit",

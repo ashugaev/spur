@@ -393,6 +393,28 @@ describe("final question answer metadata", () => {
     return { session, binding };
   }
 
+  it("keeps durable held-send stamps after the matching queue binding drains", async () => {
+    const dataDir = await newDataDir();
+    const { session } = fixture(dataDir);
+    writeSession(dataDir, session);
+    expect(readSession(dataDir, session.id)?.heldSendStamps).toBeUndefined();
+
+    const heldSendStamps = [{ keyDigest: "1".repeat(64), messageDigest: "2".repeat(64) }];
+    const queuedMessages = {
+      messages: ["review receipt"],
+      awaitingPrompt: false,
+      consentHeld: ["review receipt"],
+    };
+    writeSession(dataDir, { ...session, heldSendStamps, queuedMessages });
+    expect(readSession(dataDir, session.id)).toMatchObject({ queuedMessages, heldSendStamps });
+    writeSession(dataDir, { ...session, heldSendStamps });
+    expect(readSession(dataDir, session.id)?.queuedMessages).toBeUndefined();
+    expect(readSession(dataDir, session.id)?.heldSendStamps).toEqual(heldSendStamps);
+
+    writeSession(dataDir, { ...session, heldSendStamps: [...heldSendStamps, ...heldSendStamps] });
+    expect(readSession(dataDir, session.id)?.heldSendStamps).toBeNull();
+  });
+
   it("round-trips final-answer fences through queue, typed, failed and retry records", async () => {
     const dataDir = await newDataDir();
     const { session, binding } = fixture(dataDir);

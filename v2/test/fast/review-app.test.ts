@@ -31,7 +31,7 @@ import {
   nativeReviewBody,
   replyThread,
 } from "../../src/review-app.js";
-import { publishLaneState, stateBody } from "../../src/review-state.js";
+import { publishLaneState, readStateBody, stateBody } from "../../src/review-state.js";
 import { execFileAsync } from "../helpers/common.js";
 import { object, readJson } from "../../src/github-app.js";
 import { plan, capability, defect } from "./review-feedback.fixture.js";
@@ -330,6 +330,7 @@ async function lifecycleFixture(ci: "pending" | "failure" = "pending") {
     user: { login: string };
   }
   const history: Review[] = [];
+  const comments: { id: number; body: string; user: { login: string } }[] = [];
   const endpoints: string[] = [];
   const payloads: {
     body: string;
@@ -394,6 +395,17 @@ async function lifecycleFixture(ci: "pending" | "failure" = "pending") {
     if (path.endsWith("/reviews")) return Response.json(history);
     if (/^\/repos\/owner\/repo\/pulls\/4\/reviews\/\d+$/.test(path))
       return Response.json(history.find((review) => String(review.id) === path.split("/").at(-1)));
+    if (path === "/repos/owner/repo/issues/4/comments") {
+      if (options?.method !== "POST") return Response.json(comments);
+      const { body } = JSON.parse(String(options.body)) as { body: string };
+      const comment = { id: comments.length + 1, body, user: { login: "code[bot]" } };
+      comments.push(comment);
+      return Response.json(comment);
+    }
+    if (/^\/repos\/owner\/repo\/issues\/comments\/\d+$/.test(path))
+      return Response.json(
+        comments.find((comment) => String(comment.id) === path.split("/").at(-1)),
+      );
     throw new Error(`unexpected endpoint: ${path}`);
   };
   return {
@@ -401,6 +413,7 @@ async function lifecycleFixture(ci: "pending" | "failure" = "pending") {
     config,
     request,
     history,
+    comments,
     endpoints,
     payloads,
     transport,
@@ -655,6 +668,76 @@ test("same-attempt payload conflict preserves state and issues no second POST", 
   }
   expect(await readFile(f.request.receipt, "utf8")).toBe(saved);
   expect(f.posts()).toBe(1);
+});
+
+test("fresh attempt publishes revised attestation at the same head and base", async () => {
+  const f = await lifecycleFixture();
+  const reviewState = await vi.importActual<typeof ReviewState>("../../src/review-state.js");
+  vi.mocked(publishLaneState).mockImplementation(reviewState.publishLaneState);
+  expect(await publishReview(f.config, f.request, draft.session, f.transport)).toMatchObject({
+    status: "APPROVED",
+    reviewId: 1,
+    feedbackPublication: { status: "confirmed" },
+  });
+  const states = () => f.comments.map(({ body }) => readStateBody(body));
+  expect(states().at(-1)).toMatchObject({
+    H: draft.H,
+    B: draft.B,
+    reviewId: 1,
+    assessment: { status: "N/A" },
+  });
+
+  const revised = parseRequest({
+    ...f.request,
+    attempt: "attempt-2",
+    assessment: {
+      status: "required",
+      manifest: {
+        ...draft.assessment.manifest,
+        surfaces: [
+          {
+            kind: "workflow",
+            id: "owner-notification",
+            before: ["Finish after review"],
+            after: ["Finish after owner queue receipt"],
+            constraints: [],
+          },
+        ],
+      },
+      dispositions: [],
+    },
+  });
+  await expect(
+    publishReview(f.config, { ...revised, attempt: draft.attempt }, draft.session, f.transport),
+  ).rejects.toThrow("attempt-conflict");
+  const prepare = () => prepareReview(f.config, revised, draft.session, f.transport);
+  const publish = () => publishReview(f.config, revised, draft.session, f.transport);
+  await prepare();
+  expect(states().at(-1)).toMatchObject({ status: "PENDING", assessment: null });
+  expect(await publish()).toMatchObject({
+    status: "APPROVED",
+    reviewId: 2,
+    feedbackPublication: { status: "confirmed" },
+  });
+  expect(await readJson(revised.receipt)).toMatchObject({
+    attempt: revised.attempt,
+    H: draft.H,
+    B: draft.B,
+    reviewId: 2,
+  });
+  expect(states().at(-1)).toMatchObject({
+    attempt: revised.attempt,
+    H: draft.H,
+    B: draft.B,
+    reviewId: 2,
+    assessment: revised.assessment,
+  });
+  expect(f.comments.at(-1)?.user.login).toBe("code[bot]");
+  const commentCount = f.comments.length;
+  await prepare();
+  expect(await publish()).toMatchObject({ status: "APPROVED", reviewId: 2 });
+  expect(f.posts()).toBe(2);
+  expect(f.comments).toHaveLength(commentCount);
 });
 
 test("current native verdict supersedes historical exact approval even without newer local attempt", async () => {

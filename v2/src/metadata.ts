@@ -1304,6 +1304,9 @@ function normalizeQueuedMessagesState(
   queuedMessages: SessionQueuedMessagesState,
 ): SessionQueuedMessagesState {
   const cold = queuedMessages.coldInput;
+  const consentHeld = Array.isArray(queuedMessages.consentHeld)
+    ? queuedMessages.messages.filter((message) => queuedMessages.consentHeld?.includes(message))
+    : [];
   const todoResumeWakes: NonNullable<SessionQueuedMessagesState["todoResumeWakes"]> = [];
   if (Array.isArray(queuedMessages.todoResumeWakes)) {
     for (const entry of queuedMessages.todoResumeWakes as unknown[]) {
@@ -1321,6 +1324,7 @@ function normalizeQueuedMessagesState(
   return {
     messages: queuedMessages.messages,
     awaitingPrompt: queuedMessages.awaitingPrompt,
+    ...(consentHeld.length ? { consentHeld } : {}),
     ...(todoResumeWakes.length ? { todoResumeWakes } : {}),
     ...(cold &&
     typeof cold.agentSessionId === "string" &&
@@ -1347,6 +1351,28 @@ function normalizeQueuedMessagesState(
         }
       : {}),
   };
+}
+
+function normalizeHeldSendStamps(value: unknown): SessionRecord["heldSendStamps"] {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) return null;
+  const sha256 = /^[0-9a-f]{64}$/;
+  const stamps: NonNullable<SessionRecord["heldSendStamps"]> = [];
+  const keys = new Set<string>();
+  for (const entry of value as unknown[]) {
+    if (
+      !isRecord(entry) ||
+      typeof entry.keyDigest !== "string" ||
+      !sha256.test(entry.keyDigest) ||
+      typeof entry.messageDigest !== "string" ||
+      !sha256.test(entry.messageDigest) ||
+      keys.has(entry.keyDigest)
+    )
+      return null;
+    keys.add(entry.keyDigest);
+    stamps.push({ keyDigest: entry.keyDigest, messageDigest: entry.messageDigest });
+  }
+  return stamps;
 }
 
 function normalizeTodoResumeWakeOrigin(
@@ -1476,6 +1502,7 @@ function normalizeQueuedMessageTyped(
     typedAt: typed.typedAt,
     ...(ackBaseline ? { ackBaseline } : {}),
     ...(todoResumeWake ? { todoResumeWake } : {}),
+    ...(typed.consentHeld === true ? { consentHeld: true as const } : {}),
   };
 }
 
@@ -2122,6 +2149,7 @@ function normalizeClaudeStatusOwner(value: unknown): SessionRecord["claudeStatus
 function normalizeSessionRecord(session: SessionRecord): SessionRecord {
   validateDurableSpawnFields(session);
   const normalizedSession = normalizeSessionPrBinding(session);
+  const heldSendStamps = normalizeHeldSendStamps(normalizedSession.heldSendStamps);
   // The request is an equality fingerprint, never replayed as executable input.
   const birthRequest = normalizedSession.triggerBirthRequest;
   const triggerBirth =
@@ -2354,6 +2382,7 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     ...(normalizedSession.queuedMessages
       ? { queuedMessages: normalizeQueuedMessagesState(normalizedSession.queuedMessages) }
       : {}),
+    ...(heldSendStamps !== undefined ? { heldSendStamps } : {}),
     ...(finalQuestionAnswers !== undefined ? { finalQuestionAnswers } : {}),
     ...(submitUnconfirmedAt ? { submitUnconfirmedAt } : {}),
     ...(typeof normalizedSession.submitRequeuedMessage === "string"
@@ -2367,6 +2396,9 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
             message: normalizedSession.submitFailedMessage.message,
             at: normalizedSession.submitFailedMessage.at,
             ...(failedWake ? { todoResumeWake: failedWake } : {}),
+            ...(normalizedSession.submitFailedMessage.consentHeld === true
+              ? { consentHeld: true as const }
+              : {}),
           },
         }
       : {}),
