@@ -64,7 +64,7 @@ it("leaves the claim schema absent on receipt reads and rejects unknown claim ve
       ).toBeUndefined();
       migrateTaskIssueClaims(tx);
       migrateTaskIssueClaims(tx);
-      expect(tx.db.prepare("PRAGMA user_version").get()?.user_version).toBe(1);
+      expect(tx.db.prepare("PRAGMA user_version").get()?.user_version).toBe(8);
       tx.db.prepare("UPDATE task_issue_claim_schema SET version = 2").run();
     });
     expect(() => store.transaction(migrateTaskIssueClaims)).toThrow(
@@ -237,7 +237,28 @@ it("rolls back an inserted Task and claim together and leaves no orphan on claim
   });
 });
 
-it("reopens with shipped T1, keeps user_version and Task columns, and retains the receipt", async () => {
+it("reads a null receipt without creating the claim table, then the first claim commits", async () => {
+  const directory = await createTempDir("spur-task-issue-claims-");
+  withStore(directory, (store) => {
+    store.transaction((tx) => createTask(tx));
+  });
+  withStore(directory, (store) => {
+    const claimTables = () =>
+      store.transaction((tx) =>
+        tx.db.prepare("SELECT name FROM sqlite_schema WHERE name LIKE 'task_issue_claim%'").all(),
+      );
+    expect(store.transaction((tx) => readTaskIssueReceipt(tx, scope, issueId))).toBeNull();
+    expect(claimTables()).toEqual([]);
+    const link = { action: "link", taskId: "1" } as const;
+    expect(store.transaction((tx) => claimTaskIssue(tx, scope, issueId, link))).toEqual({
+      status: "claimed",
+      receipt: link,
+    });
+    expect(claimTables().length).toBeGreaterThan(0);
+  });
+});
+
+it("reopens with the plain TaskStore, keeps user_version and Task columns, and retains the receipt", async () => {
   const directory = await createTempDir("spur-task-issue-claims-");
   const originalColumns = withStore(directory, (store) =>
     store.transaction((tx) => tx.db.prepare("PRAGMA table_info(tasks)").all()),
@@ -250,10 +271,10 @@ it("reopens with shipped T1, keeps user_version and Task columns, and retains th
     ),
   ).toEqual({ status: "claimed", receipt });
 
-  // Reopen through the unchanged T1 constructor and Task APIs alone.
+  // Reopen through the plain TaskStore constructor and Task APIs alone.
   withStore(directory, (store) => {
     store.transaction((tx) => {
-      expect(tx.db.prepare("PRAGMA user_version").get()?.user_version).toBe(1);
+      expect(tx.db.prepare("PRAGMA user_version").get()?.user_version).toBe(8);
       expect(tx.db.prepare("PRAGMA table_info(tasks)").all()).toEqual(originalColumns);
       expect(tx.get(scope.projectId, receipt.taskId)).toMatchObject({
         source: { kind: "linear", externalId: issueId, url },
