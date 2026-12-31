@@ -590,6 +590,7 @@ const sendTelegramReplyMock: Mock = vi.fn();
 const sendTelegramChatActionMock: Mock = vi.fn();
 const editTelegramTopicMock: Mock = vi.fn();
 const closeTelegramTopicMock: Mock = vi.fn();
+const deleteTelegramMessageMock: Mock = vi.fn();
 const deleteTelegramTopicMock: Mock = vi.fn();
 const createTelegramTopicMock: Mock = vi.fn();
 const writeTelegramBindingsMock: Mock = vi.fn();
@@ -890,6 +891,7 @@ vi.mock("../../src/desktop-notify.js", () => ({
 
 vi.mock("../../src/telegram-source-state.js", async (importOriginal) => ({
   ...(await importOriginal<typeof telegramSourceStateModule>()),
+  deleteTelegramMessage: deleteTelegramMessageMock,
   deleteTelegramTopic: deleteTelegramTopicMock,
   createTelegramTopic: createTelegramTopicMock,
   sendTelegramReply: sendTelegramReplyMock,
@@ -985,6 +987,7 @@ vi.mock("../../src/metadata.js", async (importOriginal) => {
     readTelegramTopicGcFailures: readTelegramTopicGcFailuresMock,
     writeTelegramTopicGcFailures: writeTelegramTopicGcFailuresMock,
     recordTelegramMessages: recordTelegramMessagesMock,
+    findTelegramQuestionMessages: actual.findTelegramQuestionMessages,
     requestGitHubMergeConflictRestoreReplay: requestGitHubMergeConflictRestoreReplayMock,
     writeTelegramBindings: writeTelegramBindingsMock,
     writeTelegramReplyTarget: writeTelegramReplyTargetMock,
@@ -2104,6 +2107,7 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
     .mockImplementation(async (input: { beforeLaunch?: () => void }) => {
       input?.beforeLaunch?.();
     });
+  deleteTelegramMessageMock.mockReset().mockResolvedValue(undefined);
   deleteTelegramTopicMock.mockReset().mockResolvedValue("deleted");
   createTelegramTopicMock.mockReset().mockResolvedValue(55);
   timerPromisesImmediateMock.mockReset().mockResolvedValue(undefined);
@@ -2688,6 +2692,7 @@ export {
   sendTelegramChatActionMock,
   editTelegramTopicMock,
   closeTelegramTopicMock,
+  deleteTelegramMessageMock,
   deleteTelegramTopicMock,
   createTelegramTopicMock,
   timerPromisesImmediateMock,
