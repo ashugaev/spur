@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer";
+import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { PROJECT_ID_PATTERN } from "./config.js";
 import { logSpurEvent } from "./event-log.js";
@@ -9,10 +10,21 @@ import {
   type TaskKnowledge,
 } from "./task-data.js";
 import { TASK_ID_PATTERN } from "./task-id.js";
+import type { TaskActor, TaskAuthority } from "./task-authority.js";
+import {
+  protectTaskProject,
+  putQueueAssignee,
+  queueStatusReferences,
+  recordQueueEdge,
+  setQueueEnrollment,
+  taskAssignee,
+  verifyQueueStatus,
+} from "./task-queue-store.js";
 import type * as TaskStoreModule from "./task-store.js";
 import type {
   StoredStatusSet,
   Task,
+  TaskAssignee,
   TaskInput,
   TaskJournalEntry,
   TaskLink,
@@ -43,6 +55,7 @@ export type TaskErrorPayload =
   | { code: "dependency_cycle"; cycle: string[]; error: string }
   | { code: "revision_conflict"; revision: number; error: string }
   | { code: "task_store_busy"; error: string }
+  | { code: "task_forbidden" | "queue_conflict"; error: string }
   | { code: "task_writer_busy"; project: string; taskId: string; holder: string; error: string }
   | { code: "task_worktree_conflict"; project: string; taskId: string; error: string }
   | { code: "agent_not_found"; project: string; agentId: string; error: string }
@@ -61,7 +74,7 @@ export type TaskErrorPayload =
     }
   | { code: "run_key_conflict"; runId: string; error: string };
 
-const TASK_ERROR_STATUS: Partial<Record<TaskErrorPayload["code"], 404 | 409 | 503>> = {
+const TASK_ERROR_STATUS: Partial<Record<TaskErrorPayload["code"], 403 | 404 | 409 | 503>> = {
   project_not_found: 404,
   task_not_found: 404,
   knowledge_not_found: 404,
@@ -75,10 +88,12 @@ const TASK_ERROR_STATUS: Partial<Record<TaskErrorPayload["code"], 404 | 409 | 50
   task_writer_busy: 409,
   task_worktree_conflict: 409,
   task_store_busy: 503,
+  task_forbidden: 403,
+  queue_conflict: 409,
 };
 
 export class TaskError extends Error {
-  readonly statusCode: 400 | 404 | 409 | 503;
+  readonly statusCode: 400 | 403 | 404 | 409 | 503;
   readonly payload: TaskErrorPayload;
 
   constructor(payload: TaskErrorPayload) {
@@ -101,6 +116,7 @@ export interface TaskView {
   source: TaskSource;
   links: TaskLink[];
   assignedAgent: string | null;
+  assignee: TaskAssignee | null;
   dependsOn: string[];
   paused: boolean;
   createdAt: string;
@@ -359,6 +375,7 @@ function taskView(task: Task, set: TaskStatusSetInput): TaskView {
     source: task.source,
     links: task.links,
     assignedAgent: task.assignedAgent,
+    assignee: taskAssignee(task),
     dependsOn: task.dependsOn,
     paused: task.paused,
     createdAt: task.createdAt,
@@ -522,7 +539,10 @@ export async function transactTasks<T>(
 export class TaskService {
   private readonly deps: TaskServiceDeps;
 
-  constructor(deps: TaskServiceDeps) {
+  constructor(
+    deps: TaskServiceDeps,
+    private readonly authority?: TaskAuthority,
+  ) {
     this.deps = deps;
   }
 
@@ -563,7 +583,7 @@ export class TaskService {
     return found;
   }
 
-  async create(body: unknown): Promise<{ task: TaskView }> {
+  async create(body: unknown, authorization?: string): Promise<{ task: TaskView }> {
     const request = parseBody(createSchema, body, "invalid_task");
     const project = request.project;
     this.assertProject(project);
@@ -571,6 +591,13 @@ export class TaskService {
     const now = new Date().toISOString();
     const result = await this.write((tx): { task: TaskView } => {
       const set = effectiveStatusSet(tx, project);
+      const actor = this.authority?.resolve(tx, project, undefined, authorization);
+      if (
+        fields.assignedAgent !== undefined &&
+        this.authority?.protected(tx, project) &&
+        actor?.kind !== "operator"
+      )
+        this.forbidden();
       const dependsOn = fields.dependsOn ?? [];
       this.assertDependenciesExist(tx, project, dependsOn);
       const task = tx.create(
@@ -588,13 +615,23 @@ export class TaskService {
         },
         now,
       );
+      if (actor?.kind === "operator") {
+        protectTaskProject(tx, project);
+        setQueueEnrollment(tx, task, true);
+      }
+      recordQueueEdge(tx, task, "create", now, actor?.kind === "operator" ? randomUUID() : null);
       return { task: taskView(task, set) };
     });
     logTaskCreated(this.deps.getDataDir(), project, result.task);
     return result;
   }
 
-  async update(project: string, taskId: string, body: unknown): Promise<{ task: TaskView }> {
+  async update(
+    project: string,
+    taskId: string,
+    body: unknown,
+    authorization?: string,
+  ): Promise<{ task: TaskView }> {
     this.assertProject(project);
     const request = parseBody(updateSchema, body, "invalid_task");
     const fields = definedFields(request);
@@ -608,12 +645,29 @@ export class TaskService {
     const outcome = await this.write((tx): Outcome<{ task: TaskView }> => {
       const set = effectiveStatusSet(tx, project);
       const current = this.requireTask(tx, project, taskId);
+      this.writeActor(
+        tx,
+        project,
+        taskId,
+        authorization,
+        Object.keys(fields).length === 1 && fields.assignedAgent !== undefined,
+      );
       this.assertRevision(current, request.expectedRevision);
       if (fields.dependsOn) this.assertDependencies(tx, project, taskId, fields.dependsOn);
       const changed = (Object.keys(fields) as (keyof Editable)[])
-        .filter((key) => JSON.stringify(current[key]) !== JSON.stringify(fields[key]))
+        .filter(
+          (key) =>
+            (key === "assignedAgent" && current.assignedMember !== undefined) ||
+            JSON.stringify(current[key]) !== JSON.stringify(fields[key]),
+        )
         .sort();
       if (changed.length === 0) return { result: { task: taskView(current, set) } };
+      const { assignedAgent } = fields;
+      if (assignedAgent !== undefined && current.assignedMember !== undefined) {
+        tx.db
+          .prepare("UPDATE tasks SET assigned_member = NULL WHERE project_id = ? AND id = ?")
+          .run(project, taskId);
+      }
       const written = tx.update(project, taskId, current.revision, fields, now);
       if (written.status === "conflict") throw this.conflict(tx, project, taskId);
       return {
@@ -627,13 +681,19 @@ export class TaskService {
     return this.finish(project, outcome);
   }
 
-  async changeStatus(project: string, taskId: string, body: unknown): Promise<{ task: TaskView }> {
+  async changeStatus(
+    project: string,
+    taskId: string,
+    body: unknown,
+    authorization?: string,
+  ): Promise<{ task: TaskView }> {
     this.assertProject(project);
     const request = parseBody(statusChangeSchema, body, "invalid_task");
     const now = new Date().toISOString();
     const outcome = await this.write((tx): Outcome<{ task: TaskView }> => {
       const set = effectiveStatusSet(tx, project);
       const current = this.requireTask(tx, project, taskId);
+      const actor = this.writeActor(tx, project, taskId, authorization, true);
       const allowed = set.statuses.map((status) => status.id);
       if (!allowed.includes(request.status)) {
         throw new TaskError({
@@ -660,6 +720,15 @@ export class TaskService {
         final: set.finalStatuses.includes(request.status),
       };
       tx.appendJournal(project, taskId, { kind: "status_changed", sessionId: null, details }, now);
+      if (actor?.kind === "operator" || actor?.kind === "worker")
+        verifyQueueStatus(tx, written.task);
+      recordQueueEdge(
+        tx,
+        written.task,
+        "status_entry",
+        now,
+        actor?.kind === "operator" ? randomUUID() : actor?.kind === "worker" ? actor.root : null,
+      );
       return {
         result: { task: taskView(written.task, set) },
         event: {
@@ -671,16 +740,69 @@ export class TaskService {
     return this.finish(project, outcome);
   }
 
+  async assign(
+    project: string,
+    taskId: string,
+    body: unknown,
+    authorization?: string,
+  ): Promise<{ task: TaskView }> {
+    this.assertProject(project);
+    const schema = z
+      .object({
+        expectedRevision: revisionSchema,
+        assignee: z
+          .object({ kind: z.enum(["agent", "member"]), id: idSchema })
+          .strict()
+          .nullable(),
+      })
+      .strict();
+    const { expectedRevision, assignee } = parseBody(schema, body, "invalid_task");
+    const now = new Date().toISOString();
+    const outcome = await this.write((tx): Outcome<{ task: TaskView }> => {
+      const current = this.requireTask(tx, project, taskId);
+      const actor = this.writeActor(tx, project, taskId, authorization, true);
+      if (actor?.kind !== "operator" && actor?.kind !== "worker") this.forbidden();
+      this.assertRevision(current, expectedRevision);
+      if (assignee?.kind === "member" && !this.authority?.isMember(project, assignee.id))
+        throw new TaskError({
+          code: "invalid_task",
+          error: "Assignee is not a member of this project",
+        });
+      if (assignee?.kind === "agent" && !tx.getAgent(project, assignee.id))
+        throw new TaskError({
+          code: "agent_not_found",
+          project,
+          agentId: assignee.id,
+          error: "Assignee agent definition not found",
+        });
+      protectTaskProject(tx, project);
+      const set = effectiveStatusSet(tx, project);
+      if (JSON.stringify(taskAssignee(current)) === JSON.stringify(assignee))
+        return { result: { task: taskView(current, set) } };
+      const written = putQueueAssignee(tx, current, assignee, now);
+      return {
+        result: { task: taskView(written, set) },
+        event: {
+          event: "task.updated",
+          details: { taskId, revision: written.revision, fields: ["assignee"] },
+        },
+      };
+    });
+    return this.finish(project, outcome);
+  }
+
   async updateRetention(
     project: string,
     taskId: string,
     body: unknown,
+    authorization?: string,
   ): Promise<{ task: TaskView }> {
     this.assertProject(project);
     const request = parseBody(retentionSchema, body, "invalid_task");
     const outcome = await this.write((tx): Outcome<{ task: TaskView }> => {
       const set = effectiveStatusSet(tx, project);
       const current = this.requireTask(tx, project, taskId);
+      this.writeActor(tx, project, taskId, authorization, false);
       this.assertRevision(current, request.expectedRevision);
       if (request.archived === true && !set.finalStatuses.includes(current.status)) {
         throw new TaskError({
@@ -717,6 +839,56 @@ export class TaskService {
       };
     });
     return this.finish(project, outcome);
+  }
+
+  async assignedToMe(
+    project: string,
+    params: URLSearchParams,
+    authorization?: string,
+  ): Promise<{ tasks: TaskView[]; nextCursor?: string }> {
+    this.assertProject(project);
+    const limit = parseLimit(params.get("limit"));
+    const cursor = params.get("cursor");
+    const beforeId = cursor === null ? undefined : decodeCursor(cursor);
+    return this.write((tx) => {
+      const actor = this.authority?.resolve(tx, project, undefined, authorization);
+      if (actor?.kind !== "operator" && actor?.kind !== "member") this.forbidden();
+      const rows = tx.listAssignedMember(project, actor.id, {
+        limit: limit + 1,
+        ...(beforeId === undefined ? {} : { beforeId }),
+      });
+      const page = rows.slice(0, limit);
+      const last = page.at(-1);
+      const set = effectiveStatusSet(tx, project);
+      return {
+        tasks: page.map((task) => taskView(task, set)),
+        ...(rows.length > limit && last ? { nextCursor: encodeCursor(last.id) } : {}),
+      };
+    });
+  }
+
+  private writeActor(
+    tx: TaskTransaction,
+    project: string,
+    taskId: string,
+    header: string | undefined,
+    workerAllowed: boolean,
+  ): TaskActor | null {
+    const actor = this.authority?.resolve(tx, project, taskId, header) ?? null;
+    if (
+      this.authority?.protected(tx, project) &&
+      actor?.kind !== "operator" &&
+      !(workerAllowed && actor?.kind === "worker")
+    )
+      this.forbidden();
+    return actor;
+  }
+
+  private forbidden(): never {
+    throw new TaskError({
+      code: "task_forbidden",
+      error: "This task write requires verified project authority",
+    });
   }
 
   async listJournal(
@@ -830,6 +1002,12 @@ export class TaskService {
             .filter((status) => !kept.has(status))
             .map((status) => ({ agent: agent.id, status })),
         );
+      const queueReferences = queueStatusReferences(tx, project, kept);
+      if (queueReferences.length > 0)
+        throw new TaskError({
+          code: "queue_conflict",
+          error: `Statuses referenced by queue rules: ${queueReferences.map(({ rule, status }) => `${status} (${rule})`).join(", ")}`,
+        });
       if (references.length > 0) {
         throw new TaskError({
           code: "statuses_referenced",

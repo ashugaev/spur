@@ -27423,10 +27423,11 @@ describe("SessionService", () => {
           createSessionStore();
           ownerAliveMock.mockResolvedValue("unknown");
           const service = await createDisposedSessionService();
-          await expect(service.leaseAuthorization("codex", LEASE_A, "/owner")).rejects.toThrow(
-            "Lease owner not running",
-          );
+          await expect(
+            service.leaseAuthorization("codex", LEASE_A, "/owner"),
+          ).rejects.toMatchObject({ statusCode: 400, message: "Lease owner not running" });
           expect(authProxyRegisterSessionMock).not.toHaveBeenCalled();
+          expect(readAuthLeaseStore(TEST_DATA_DIR)).toBeNull();
           service.dispose();
         });
 
@@ -27435,7 +27436,7 @@ describe("SessionService", () => {
           const service = await createDisposedSessionService();
           await expect(
             service.leaseAuthorization("codex", LEASE_A, "/owner"),
-          ).rejects.toMatchObject({ statusCode: 409 });
+          ).rejects.toMatchObject({ statusCode: 409, message: "No ready codex account to lease" });
           expect(authProxyRegisterSessionMock).not.toHaveBeenCalled();
           expect(readAuthLeaseStore(TEST_DATA_DIR)).toBeNull();
           service.dispose();
@@ -27472,6 +27473,29 @@ describe("SessionService", () => {
           service.dispose();
         });
 
+        it.each([false, true])(
+          "keeps only an existing lease after a cooldown refusal (existing=%s)",
+          async (existing) => {
+            const { AuthorizationCooldownError } = await import("../../src/auth-accounts.js");
+            seedManagedAccounts("codex");
+            createSessionStore();
+            if (existing) seedLeases({ [LEASE_A]: "/owner" });
+            bindings(...(existing ? [LEASE_A] : []));
+            const previous = readAuthLeaseStore(TEST_DATA_DIR)?.leases[LEASE_A];
+            const refusal = new AuthorizationCooldownError("Cooling down");
+            authProxyRegisterSessionMock.mockRejectedValueOnce(refusal);
+            const service = await createDisposedSessionService();
+            await expect(service.leaseAuthorization("codex", LEASE_A, "/owner")).rejects.toBe(
+              refusal,
+            );
+            expect(readAuthLeaseStore(TEST_DATA_DIR)?.leases[LEASE_A]).toEqual(previous);
+            await service.releaseAuthorization(LEASE_A);
+            expect(authProxyRevokeSessionMock.mock.calls).toEqual(existing ? [[LEASE_A]] : []);
+            expect(readAuthLeaseStore(TEST_DATA_DIR)?.leases).toEqual({});
+            service.dispose();
+          },
+        );
+
         it("caps live leases at 32", async () => {
           seedManagedAccounts("codex");
           createSessionStore();
@@ -27484,10 +27508,11 @@ describe("SessionService", () => {
             ),
           );
           const service = await createDisposedSessionService();
-          await expect(service.leaseAuthorization("codex", LEASE_A, "/owner")).rejects.toThrow(
-            "At most 32 authorization leases",
-          );
+          await expect(
+            service.leaseAuthorization("codex", LEASE_A, "/owner"),
+          ).rejects.toMatchObject({ statusCode: 409, message: "At most 32 authorization leases" });
           expect(authProxyRegisterSessionMock).not.toHaveBeenCalled();
+          expect(Object.keys(readAuthLeaseStore(TEST_DATA_DIR)?.leases ?? {})).toHaveLength(32);
           service.dispose();
         });
 

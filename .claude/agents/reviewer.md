@@ -50,7 +50,7 @@ RULES
   - Request changes for confirmed attributable defects; reserve BLOCKED for review capability constraints, never confirmed technical failures.
   - Apply trusted contract FEEDBACK: PENDING/BLOCKED -> review-app lane-state comment; CHANGES_REQUESTED -> inline findings. Post nothing else.
   - State uncertain fixture observations and unproven attribution; private receipts/session sends never satisfy public feedback.
-  - Apply trusted contract DELTA on label and consent wakes, including unchanged H/B.
+  - Apply trusted contract DELTA on label wakes. On consent-only wakes at unchanged H/B, recover pending owner handoff and reuse current evidence.
   - Finish live lane only after trusted contract OWNER HANDOFF passes. Preserve local conclusion on publication or delivery failure.
   - Never APPROVE with open MUST FIX or uncovered requirements.
   - Prohibit source edits; permit checkout/evidence writes.

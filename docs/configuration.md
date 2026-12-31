@@ -11,8 +11,10 @@ Session-state subscriptions accept `completed` for retained task completion; lif
 `mcp.port` (instance-only, `1..65535`, loopback, default first port from `4311` distinct from daemon/UI): `v2/src/config.ts`, `v2/src/ports.ts`; [MCP](mcp.md).
 `SPUR_MCP_TUNNEL_PROFILE`, `CONTROL_PLANE_API_KEY`, `SPUR_MCP_TUNNEL_ENV_FILE`: `v2/src/mcp-tunnel.ts`; [tunnel setup](mcp.md#connect-openai-products).
 Reviewer App JSON `repositories`, `receiptRoot`, `code|browser.{appId,keyPath}`: caller-owned `--app-config` file; `v2/src/review-app.ts`.
-`SPUR_REVIEW_APP_CONFIG`: daemon-side reviewer App JSON; `repositories` allowlist required for interface requests/answers; full App config required for publication and for [lane BLOCKED wakes](#events) — `v2/src/review-interface-consent.ts`, `v2/src/review-app.ts`.
+`SPUR_REVIEW_APP_CONFIG`: daemon-side reviewer App JSON; `repositories` allowlist required for interface requests/answers; full App config required to publish consent for the union of required lane scopes and for [lane BLOCKED wakes](#events) — `v2/src/review-interface-consent.ts`, `v2/src/review-app.ts`.
 Admission variables `SPUR_CODE_REVIEW_ACTOR`, `SPUR_BROWSER_REVIEW_ACTOR`: distinct bot actor IDs; `.github/workflows/ci-ready-admission.yml`.
+`dataDir/task-principals.json` stores the daemon-owner-only registry `{principals:[{id,verifier,projects:{<project>:member|project-operator}}]}` with a lowercase SHA-256 hex `verifier` for each out-of-band bearer token (atomic replacement followed by daemon restart) — `v2/src/task-authority.ts`.
+`SPUR_TASK_ACCESS_TOKEN` supplies the private bearer for [task commands](commands.md#task) over loopback (direct API over loopback or protected TLS termination, live activation on a trusted host with a confined legacy control plane) — `v2/src/client.ts`, `v2/src/task-authority.ts`.
 
 ## Config registry
 
@@ -85,9 +87,6 @@ Generated Telegram launch instructions require source `chatId<0` and a permitted
 ## Field reference
 
 - `telegram.defaultSource.{projectId,sourceId}` (instance only, optional): existing inline or registered Telegram forum source; omitted selects the sole eligible source, several require explicit selection, none disables unbound routing; valid bindings take precedence — `v2/src/config.ts`, `v2/src/telegram-routing.ts`.
-
-Type/constraint/default per key; full validation source `v2/src/config.ts`.
-
 - `server.host` (`127.0.0.1`), `server.port` (`4310`, non-default config path refuses to bind it — [`daemon`](commands.md#daemon)).
 - `dataDir` (`~/.spur`), `worktreeDir` (`~/.spur/worktrees`), `projectsRoot` (`<dataDir>/projects`).
 - `defaultAgent` (`claude|codex|cursor|opencode`, default `claude`).
@@ -221,7 +220,7 @@ Event names by source:
 - `github:comment`: skips PR issue comments authored by a GitHub App or Actions bot, except a review lane BLOCKED state comment for the current head posted by that lane's `SPUR_REVIEW_APP_CONFIG` App (github.com, repo in `repositories`), delivered as `lane-verdict:<id>` to one head-branch session: the [PR alert owner](#pr-alert-ownership), else the workspace founder or its handoff successor, while its workspace stays bound to that PR; rechecked at delivery, where a lost recipient drops only the verdict (`trigger.send.dropped` reason `lane_verdict_owner_changed`; a recipient lost during delivery and back retries the verdict on its own attempt budget, other items uncharged; budget spent drops the verdict alone with reason `lane_verdict_retry_exhausted`); lane App unavailable: that lane ignored, retried after 10 min, logs `source.review_lanes.unavailable` once per failure streak — `v2/src/review-providers/github.ts`, `v2/src/pr-alert-owner.ts`.
 - `github:out_of_date`: session-owned open PR, `mergeStateStatus` `BEHIND`, mergeability known; `merge_conflict` wins — `v2/src/review-providers/github.ts`.
 - `github:label_added`, `github:label_removed`: one per PR timeline label event (last 50), label name in the signal, sent to every bound session incl. the owner; open PRs only; first observation of a PR is silent — `v2/src/review-providers/github.ts`, `v2/src/event-sources/github.ts`.
-- `github:approved`: per-login signals; initial lifecycle suppression — `v2/src/review-providers/github.ts`, `v2/src/event-sources/github.ts`.
+- `github:approved`: per-login signals; initial lifecycle suppression — `v2/src/review-providers/github.ts`, `v2/src/event-sources/github.ts`; Spur project merge workflow — `spur.yaml`.
 - `github-ci`: `github-ci:run.completed`.
 - `gitlab`: `gitlab:changes_requested`, `ci_failed`, `comment`, `merge_conflict`.
 - `jira`: `jira:work_item.new` (with `query`; else connection-only, backs `projects.<id>.backlog`). Template: `{{key}}` plus inherited `{{url}} {{number}} {{title}} {{repo}} {{externalId}}`.

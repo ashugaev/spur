@@ -56,6 +56,14 @@ const question = {
   answers: [],
   current: 0,
 };
+const consent = {
+  kind: "consent",
+  id: "chal-1",
+  summary: "Adds answer",
+  surfaces: ["CLI spur answer"],
+  manifestArtifact: "interface-manifest-g1.md",
+  images: [],
+};
 
 describe("answer CLI", () => {
   beforeEach(() => {
@@ -148,17 +156,7 @@ describe("answer CLI", () => {
   });
 
   it("approves or rejects interface consent like any other source", async () => {
-    getJsonMock.mockResolvedValue({
-      id: "api-1",
-      request: {
-        kind: "consent",
-        id: "chal-1",
-        summary: "Adds answer",
-        surfaces: ["CLI spur answer"],
-        manifestArtifact: "interface-manifest-g1.md",
-        images: [],
-      },
-    });
+    getJsonMock.mockResolvedValue({ id: "api-1", request: consent });
     postJsonMock.mockResolvedValue({ ok: true });
     await run("--session", "api-1", "--option", "approved");
     expect(postJsonMock).toHaveBeenCalledWith(
@@ -170,6 +168,60 @@ describe("answer CLI", () => {
     await expect(run("--session", "api-1", "--option", "revoked")).rejects.toThrow(
       "approved or --option rejected",
     );
+  });
+
+  it("posts the approved decision with the supplied reviewed challenge", async () => {
+    getJsonMock.mockResolvedValue({ id: "api-1", request: consent });
+    postJsonMock.mockResolvedValue({ ok: true });
+    await run("--session", "api-1", "--option", "approved", "--challenge", "chal-1");
+    expect(postJsonMock).toHaveBeenCalledExactlyOnceWith(
+      "/tmp/dist/cli.js",
+      "/sessions/api-1/answer",
+      { challenge: "chal-1", decision: "approved" },
+      "/tmp/answer.yaml",
+    );
+    expect(stdout).toHaveBeenCalledWith("Answered consent for api-1\n");
+  });
+
+  it.each([
+    ["replacement consent", { ...consent, id: "chal-2" }],
+    ["no request", undefined],
+    ["question with the same id", { ...question, id: "chal-1" }],
+    ["menu with the same id", { kind: "menu", id: "chal-1", options: [] }],
+  ])("refuses a reviewed challenge against %s without posting", async (_label, request) => {
+    getJsonMock.mockResolvedValue({ id: "api-1", request });
+    await expect(
+      run("--session", "api-1", "--option", "approved", "--challenge", "chal-1"),
+    ).rejects.toThrow("No pending interface approval for api-1 matches --challenge");
+    expect(postJsonMock).not.toHaveBeenCalled();
+    expect(stdout).not.toHaveBeenCalled();
+  });
+
+  it.each(["", " "])("refuses an empty challenge %j without looking up a request", async (id) => {
+    await expect(
+      run("--session", "api-1", "--option", "approved", "--challenge", id),
+    ).rejects.toThrow("--challenge requires a nonempty interface approval challenge");
+    expect(getJsonMock).not.toHaveBeenCalled();
+    expect(postJsonMock).not.toHaveBeenCalled();
+  });
+
+  it("reports a daemon conflict after lookup without retrying or acknowledging approval", async () => {
+    getJsonMock.mockResolvedValue({ id: "api-1", request: consent });
+    const superseded = Object.assign(new Error("Interface approval challenge was superseded"), {
+      statusCode: 409,
+    });
+    postJsonMock.mockRejectedValue(superseded);
+    await expect(
+      run("--session", "api-1", "--option", "approved", "--challenge", "chal-1"),
+    ).rejects.toBe(superseded);
+    expect(getJsonMock).toHaveBeenCalledTimes(1);
+    expect(postJsonMock).toHaveBeenCalledExactlyOnceWith(
+      "/tmp/dist/cli.js",
+      "/sessions/api-1/answer",
+      { challenge: "chal-1", decision: "approved" },
+      "/tmp/answer.yaml",
+    );
+    expect(stdout).not.toHaveBeenCalled();
   });
 
   it("requires exactly one of text or --option", async () => {
