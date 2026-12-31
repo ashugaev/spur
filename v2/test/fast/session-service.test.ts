@@ -2811,7 +2811,11 @@ describe("SessionService", () => {
 
       await service.complete("api-1");
 
-      expect(removeWorktreeMock).toHaveBeenCalledWith("/repo/api", oldWorktreePath);
+      expect(removeWorktreeMock).toHaveBeenCalledWith(
+        "/repo/api",
+        oldWorktreePath,
+        expect.any(Function),
+      );
       expect(service.getRegistryPaths()).not.toContain(oldWorktreeConfigPath);
       const registryFilePath = join(TEST_DATA_DIR, "config-registry.json");
       const persisted = JSON.parse(readFileSync(registryFilePath, "utf8")) as {
@@ -47609,7 +47613,11 @@ describe("SessionService", () => {
     const result = await service.complete("api-1");
 
     expect(killTmuxSessionMock).toHaveBeenCalledWith("api-1");
-    expect(removeWorktreeMock).toHaveBeenCalledWith("/repo/api", "/tmp/spur-worktrees/api/api-1");
+    expect(removeWorktreeMock).toHaveBeenCalledWith(
+      "/repo/api",
+      "/tmp/spur-worktrees/api/api-1",
+      expect.any(Function),
+    );
     expect(deleteAgentHookStateMock).toHaveBeenCalledWith(TEST_DATA_DIR, "api-1");
     // A Claude session has no Codex rollouts to trim to.
     expect(removeSessionSlotToolMock.mock.calls).toEqual([
@@ -48975,7 +48983,11 @@ describe("SessionService", () => {
 
     const result = await service.complete("api-1");
 
-    expect(removeWorktreeMock).toHaveBeenCalledWith("/repo/api", "/tmp/spur-worktrees/api/api-1");
+    expect(removeWorktreeMock).toHaveBeenCalledWith(
+      "/repo/api",
+      "/tmp/spur-worktrees/api/api-1",
+      expect.any(Function),
+    );
     expect(result.status).toBe("completed");
   });
 
@@ -49011,7 +49023,11 @@ describe("SessionService", () => {
     // first member from the store and removes the shared worktree once.
     await service.complete("api-2");
     expect(removeWorktreeMock).toHaveBeenCalledTimes(1);
-    expect(removeWorktreeMock).toHaveBeenCalledWith("/repo/api", "/tmp/spur-worktrees/api/api-1");
+    expect(removeWorktreeMock).toHaveBeenCalledWith(
+      "/repo/api",
+      "/tmp/spur-worktrees/api/api-1",
+      expect.any(Function),
+    );
   });
 
   it("keeps the shared artifacts dir and anchor tool dir when completing a desk member with a live sibling", async () => {
@@ -51003,7 +51019,11 @@ describe("SessionService", () => {
     const result = await service.complete("api-1");
 
     expect(resolveRepoPathFromWorktreeMock).toHaveBeenCalledWith("/tmp/spur-worktrees/api/api-1");
-    expect(removeWorktreeMock).toHaveBeenCalledWith("/repo/api", "/tmp/spur-worktrees/api/api-1");
+    expect(removeWorktreeMock).toHaveBeenCalledWith(
+      "/repo/api",
+      "/tmp/spur-worktrees/api/api-1",
+      expect.any(Function),
+    );
     expect(result.status).toBe("completed");
   });
 
@@ -53589,7 +53609,11 @@ describe("SessionService", () => {
     expect(killTmuxSessionMock).toHaveBeenCalledWith("api-1");
     expect(deleteAgentHookStateMock).toHaveBeenCalledWith(TEST_DATA_DIR, "api-1");
     expect(removeSessionSlotToolMock).toHaveBeenCalledWith(TEST_DATA_DIR, "api-1", []);
-    expect(removeWorktreeMock).toHaveBeenCalledWith("/repo/api", "/tmp/spur-worktrees/api/api-1");
+    expect(removeWorktreeMock).toHaveBeenCalledWith(
+      "/repo/api",
+      "/tmp/spur-worktrees/api/api-1",
+      expect.any(Function),
+    );
     expect(writeSessionMock.mock.calls.at(-1)?.[1]).toMatchObject({
       id: "api-1",
       status: "errored",
@@ -57274,7 +57298,11 @@ describe("SessionService", () => {
       ".env",
       ".claude",
     ]);
-    expect(removeWorktreeMock).toHaveBeenCalledWith("/repo/api", "/tmp/spur-worktrees/api/api-1");
+    expect(removeWorktreeMock).toHaveBeenCalledWith(
+      "/repo/api",
+      "/tmp/spur-worktrees/api/api-1",
+      expect.any(Function),
+    );
     expect(result.status).toBe("killed");
   });
 
@@ -57300,7 +57328,11 @@ describe("SessionService", () => {
 
     const result = await service.kill("api-1");
 
-    expect(removeWorktreeMock).toHaveBeenCalledWith("/repo/api", "/tmp/spur-worktrees/api/api-1");
+    expect(removeWorktreeMock).toHaveBeenCalledWith(
+      "/repo/api",
+      "/tmp/spur-worktrees/api/api-1",
+      expect.any(Function),
+    );
     expect(result.status).toBe("killed");
     expect(logSpurEventMock).toHaveBeenCalledWith(
       TEST_DATA_DIR,
@@ -57374,7 +57406,11 @@ describe("SessionService", () => {
 
     const result = await service.kill("api-1");
 
-    expect(removeWorktreeMock).toHaveBeenCalledWith("/repo/api", "/tmp/spur-worktrees/api/api-1");
+    expect(removeWorktreeMock).toHaveBeenCalledWith(
+      "/repo/api",
+      "/tmp/spur-worktrees/api/api-1",
+      expect.any(Function),
+    );
     expect(result.status).toBe("killed");
   });
 
@@ -57746,7 +57782,11 @@ describe("SessionService", () => {
     const result = await service.kill("api-1", { force: true });
 
     expect(killTmuxSessionMock).toHaveBeenCalledWith("api-1");
-    expect(removeWorktreeMock).toHaveBeenCalledWith("/repo/api", "/tmp/spur-worktrees/api/api-1");
+    expect(removeWorktreeMock).toHaveBeenCalledWith(
+      "/repo/api",
+      "/tmp/spur-worktrees/api/api-1",
+      expect.any(Function),
+    );
     expect(deleteAgentHookStateMock).toHaveBeenCalledWith(TEST_DATA_DIR, "api-1");
     expect(result.status).toBe("killed");
   });
@@ -66617,7 +66657,11 @@ describe("SessionService", () => {
 
     expect(result.status).toBe("completed");
     expect(killTmuxSessionMock).toHaveBeenCalledWith("api-1");
-    expect(removeWorktreeMock).toHaveBeenCalledWith("/repo/api", "/tmp/spur-worktrees/api/api-1");
+    expect(removeWorktreeMock).toHaveBeenCalledWith(
+      "/repo/api",
+      "/tmp/spur-worktrees/api/api-1",
+      expect.any(Function),
+    );
     expect(sessions.get("api-1")?.status).toBe("completed");
   });
 
@@ -66646,7 +66690,11 @@ describe("SessionService", () => {
 
     expect(result.status).toBe("completed");
     expect(killTmuxSessionMock).toHaveBeenCalledWith("api-1");
-    expect(removeWorktreeMock).toHaveBeenCalledWith("/repo/api", "/tmp/spur-worktrees/api/api-1");
+    expect(removeWorktreeMock).toHaveBeenCalledWith(
+      "/repo/api",
+      "/tmp/spur-worktrees/api/api-1",
+      expect.any(Function),
+    );
     expect(sessions.get("api-1")?.status).toBe("completed");
   });
 
@@ -66689,7 +66737,11 @@ describe("SessionService", () => {
     expect(result.status).toBe("completed");
     expect(ghMock).not.toHaveBeenCalledWith("/tmp/spur-worktrees/api/api-1", "pr", "close", "42");
     expect(killTmuxSessionMock).toHaveBeenCalledWith("api-1");
-    expect(removeWorktreeMock).toHaveBeenCalledWith("/repo/api", "/tmp/spur-worktrees/api/api-1");
+    expect(removeWorktreeMock).toHaveBeenCalledWith(
+      "/repo/api",
+      "/tmp/spur-worktrees/api/api-1",
+      expect.any(Function),
+    );
     expect(sessions.get("api-1")?.status).toBe("completed");
   });
 
@@ -67294,7 +67346,11 @@ describe("SessionService", () => {
       expect(result.closeoutOwner).toBe(true);
       expect(sessions.get("api-1")?.closeoutOwner).toBe(false);
       expect(killTmuxSessionMock).toHaveBeenCalledWith("api-1");
-      expect(removeWorktreeMock).toHaveBeenCalledWith("/repo/api", "/tmp/spur-worktrees/api/api-1");
+      expect(removeWorktreeMock).toHaveBeenCalledWith(
+        "/repo/api",
+        "/tmp/spur-worktrees/api/api-1",
+        expect.any(Function),
+      );
     });
 
     it("leaves an open pull request open when killing an errored respawn source", async () => {
@@ -67338,7 +67394,11 @@ describe("SessionService", () => {
       expect(result.status).toBe("running");
       expect(ghMock).not.toHaveBeenCalledWith("/tmp/spur-worktrees/api/api-1", "pr", "close", "42");
       expect(killTmuxSessionMock).toHaveBeenCalledWith("api-1");
-      expect(removeWorktreeMock).toHaveBeenCalledWith("/repo/api", "/tmp/spur-worktrees/api/api-1");
+      expect(removeWorktreeMock).toHaveBeenCalledWith(
+        "/repo/api",
+        "/tmp/spur-worktrees/api/api-1",
+        expect.any(Function),
+      );
     });
 
     it("tears down a completed respawn source's still-live pane before spawning its replacement", async () => {

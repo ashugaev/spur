@@ -133,10 +133,10 @@ vi.mock("../../src/session-service.js", async (importOriginal) => {
 
 // Review metadata before re-pinning declarations/DTOs; implementation-only edits keep pins.
 const reviewedFingerprints = {
-  "server.ts": "9fe6b5e357230006bbd90ffb7c9772817dd6f7398f9e22fe6f458058c26cdee5",
+  "server.ts": "293376b47cc8357a1ef8d87d2cf8f5df02d099cf3b27cdb9422134dcad571033",
   "types.ts": "02dc09e5a0d491e8d0ea04fd9d1ca837391f8b487b731f30343a81749c1013fa",
   "cron-job-editor.ts": "7d0ce6ce37a635d5f035bc7cd06987be06fbb669f086dfaa480fb9bc856a1a1e",
-  "session-service.ts": "708f55928da9539932e0ab0b93bab2a3b6ce1bb45112305b6cb4a2110db8fe40",
+  "session-service.ts": "75001b23f1b444cd88354feb9dd99f64ac9b5aeae8bd023d670351063f978ccf",
   "session-summary.ts": "c0c049c81066939e7c3c4012fe67bb4f7366f4d5f01f7ede60bf351dc7291a5b",
   "session-transitions.ts": "78f5b8d6022a83ffa694c9cbcd829ee8967ef57c5ccc026fb09b84624ea8a0fc",
   "session-slots.ts": "d1d1ad7724c3e4467368bb709b378b64528892b458e336eb9e774c641bcba93f",
