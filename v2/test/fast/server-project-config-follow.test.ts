@@ -315,6 +315,31 @@ describe("registered spur.yaml changed by a fast-forward", () => {
     }
   });
 
+  it("names the dropped project, not an unrelated broken registration, when a removal is refused", async () => {
+    const { root, port, dataDir, server } = await boot();
+    try {
+      const brokenPath = join(root, "broken", "spur.yaml");
+      await mkdir(join(root, "broken"), { recursive: true });
+      await writeFile(brokenPath, "projects: [unclosed\n", "utf8");
+      await fetch(`http://127.0.0.1:${port}/projects/connect`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ configPath: brokenPath }),
+      });
+      const healthyPath = await connectProject(root, port, "healthy", "healthy");
+      await writeFile(healthyPath, projectYaml(root, "renamed"), "utf8");
+      expect(await emitAndAck(server, "healthy", healthyPath)).toBe(false);
+      const log = await readFile(join(dataDir, "events.jsonl"), "utf8");
+      expect(log).toContain("would drop healthy");
+      expect(log).not.toContain(
+        `Fast-forward reload failed; previous config restored: ${brokenPath}`,
+      );
+      expect(log).not.toMatch(/Fast-forward reload failed[^"]*broken\/spur\.yaml/);
+    } finally {
+      await server.stop();
+    }
+  });
+
   it("still reloads a registered config change that keeps every project", async () => {
     const { root, port, server } = await boot();
     try {

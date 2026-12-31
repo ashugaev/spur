@@ -1390,9 +1390,7 @@ export async function startServer(
           ...service.getRegistryPaths().filter((path) => !preview.registryPaths.includes(path)),
         ];
         if (dropped.length > 0) {
-          const invalid =
-            preview.invalidConfigs.find((entry) => entry.configPath === configPath) ??
-            preview.invalidConfigs[0];
+          const invalid = preview.invalidConfigs.find((entry) => entry.configPath === configPath);
           const reason = invalid?.message ?? `would drop ${dropped.join(", ")}`;
           throw new Error(`${reason}; run \`spur connect ${configPath}\` to apply`);
         }
