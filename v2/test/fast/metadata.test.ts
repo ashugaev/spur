@@ -1524,7 +1524,9 @@ describe("pending send batches", () => {
     const dataDir = await newDataDir();
     const path = join(dataDir, "pending-send-batches.json");
     const claimed = {
-      ...reviewPendingBatch({ workId: "claimed", revision: 1 }),
+      ...reviewPendingBatch(),
+      workId: "claimed",
+      revision: 1,
       claim: {
         controllerId: "previous",
         routeLeaseId: "previous-lease",
@@ -1557,7 +1559,7 @@ describe("pending send batches", () => {
     expect(
       updatePendingSendBatchConditional(
         dataDir,
-        { ...claimed, claimId: "claim", workId: "claimed" },
+        { workId: claimed.workId, revision: claimed.revision, claimId: claimed.claim.claimId },
         next,
       ),
     ).toBe(true);
