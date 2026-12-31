@@ -80,7 +80,8 @@ import {
 } from "./session-transitions.js";
 import { ACTIONS_COLLECTION, StoreError, StoreService, type StoreQuery } from "./stores.js";
 import { TaskAgentService } from "./task-agents.js";
-import { decodeTaskSegment, TaskError, TaskService } from "./tasks.js";
+import { taskCleanupSchema } from "./task-retention.js";
+import { decodeTaskSegment, parseBody, TaskError, TaskService } from "./tasks.js";
 import { SseHub, acceptsEventStream } from "./sse.js";
 import { StoreAgent, parseAgentMessage } from "./store-agent.js";
 import { StoreActions } from "./store-actions.js";
@@ -887,6 +888,13 @@ function isAgentCaller(
   callerHeader: string | string[] | undefined,
 ): boolean {
   return origin === "mcp" || callerHeader !== undefined;
+}
+
+function isTaskRetentionOperator(
+  origin: UserActionOrigin,
+  callerHeader: string | string[] | undefined,
+): boolean {
+  return (origin === "cli" || origin === "ui") && !isAgentCaller(origin, callerHeader);
 }
 
 const AGENT_QUOTA_OVERRIDE_ERROR = "Agent session cannot override a usage limit";
@@ -3609,6 +3617,46 @@ export async function startServer(
           return;
         }
         sendArtifact(response, await service.getTaskArtifact(project, taskId, deskId, artifactId));
+        return;
+      }
+      const taskRetentionMatch = path.match(/^\/tasks\/([^/]+)\/([^/]+)\/retention$/);
+      if (method === "PATCH" && taskRetentionMatch?.[1] && taskRetentionMatch[2]) {
+        if (!isTaskRetentionOperator(origin, request.headers["x-spur-caller-session"])) {
+          sendError(
+            response,
+            403,
+            "Task retention writes require CLI or UI origin without an agent caller",
+          );
+          return;
+        }
+        const project = decodeTaskSegment(taskRetentionMatch[1]);
+        const taskId = decodeTaskSegment(taskRetentionMatch[2]);
+        const body = await readJsonBody<unknown>(request);
+        sendJson(response, 200, await tasks.updateRetention(project, taskId, body));
+        return;
+      }
+      const taskCleanupMatch = path.match(/^\/tasks\/([^/]+)\/([^/]+)\/cleanup$/);
+      if (method === "POST" && taskCleanupMatch?.[1] && taskCleanupMatch[2]) {
+        const body = parseBody(
+          taskCleanupSchema,
+          await readJsonBody<unknown>(request),
+          "invalid_task",
+        );
+        if (
+          body.apply !== undefined &&
+          !isTaskRetentionOperator(origin, request.headers["x-spur-caller-session"])
+        ) {
+          sendError(
+            response,
+            403,
+            "Applying task cleanup requires CLI or UI origin without an agent caller",
+          );
+          return;
+        }
+        const project = decodeTaskSegment(taskCleanupMatch[1]);
+        const taskId = decodeTaskSegment(taskCleanupMatch[2]);
+        await tasks.get(project, taskId);
+        sendJson(response, 200, await service.cleanupTaskArtifacts(project, taskId, body.apply));
         return;
       }
       const taskMatch = path.match(/^\/tasks\/([^/]+)\/([^/]+)$/);

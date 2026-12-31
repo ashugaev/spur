@@ -45,6 +45,7 @@ import { TASK_ID_PATTERN } from "./task-id.js";
 import { parseTaskStatusRequest } from "./task-status.js";
 import type { AgentDefinitionView, TaskRunResult } from "./task-agents.js";
 import type { OnDoneRule, TaskJournalEntry, TaskLink, TaskStatusDef } from "./task-store.js";
+import type { TaskCleanupPreview, TaskCleanupReport } from "./task-retention.js";
 import type { StatusSetView, TaskView } from "./tasks.js";
 import { currentQuestion, type RequestQuestion } from "./session-request.js";
 import { parseSourceInfoDiagnostics } from "./source-info-diagnostics.js";
@@ -4755,6 +4756,14 @@ export function createProgram(cliEntrypoint: string): Command {
   };
   const renderTaskLine = ({ task }: { task: TaskView }): string =>
     `${task.project}/${task.id} ${task.status} rev ${task.revision}`;
+  const renderTaskRetention = ({ task }: { task: TaskView }): string =>
+    [
+      renderTaskLine({ task }),
+      task.archivedAt ? `Archived: ${task.archivedAt}` : "Unarchived",
+      task.retentionDays
+        ? `Automatic history expiry: ${task.retentionDays} days`
+        : "Automatic history expiry off",
+    ].join("\n");
   const renderStatusSet = (set: StatusSetView): string =>
     [
       set.custom ? "custom" : "default",
@@ -5018,7 +5027,108 @@ export function createProgram(cliEntrypoint: string): Command {
         options,
         "loading task",
         () => getJson<{ task: TaskView }>(cliEntrypoint, taskPath(project, taskId), configPath),
-        renderTaskLine,
+        renderTaskRetention,
+      );
+    });
+  const taskRetentionCommand = (
+    name: string,
+    description: string,
+    fields: (options: { days?: string; keep?: boolean }) => {
+      archived?: boolean;
+      retentionDays?: number | null;
+    },
+  ): Command =>
+    taskCommand
+      .command(name)
+      .argument("<taskId>", "Task id")
+      .option(projectOption, projectDescription)
+      .option("--revision <n>", revisionDescription)
+      .option("--json", "Print raw JSON")
+      .description(description)
+      .action(async (taskId: string, options, command) => {
+        const configPath = taskConfigPath(command);
+        const path = taskPath(taskProject(options), taskId);
+        const revision = parseTaskRevision(options.revision as string | undefined);
+        const change = fields(options);
+        await runTask(
+          options,
+          "updating task retention",
+          async () =>
+            patchJson<{ task: TaskView }>(
+              cliEntrypoint,
+              `${path}/retention`,
+              {
+                expectedRevision:
+                  revision ??
+                  (await getJson<{ task: TaskView }>(cliEntrypoint, path, configPath)).task
+                    .revision,
+                ...change,
+              },
+              configPath,
+            ),
+          renderTaskRetention,
+        );
+      });
+  taskRetentionCommand("archive", "Archive a final task.", () => ({ archived: true }));
+  taskRetentionCommand("unarchive", "Clear a task's archive.", () => ({ archived: false }));
+  taskRetentionCommand(
+    "retention",
+    "Set or clear automatic history expiry based on archive and file age.",
+    (options) => {
+      if (options.keep && options.days === undefined) return { retentionDays: null };
+      const days = Number(options.days);
+      if (
+        options.keep ||
+        !/^\d+$/.test(options.days ?? "") ||
+        !Number.isSafeInteger(days) ||
+        days < 1
+      ) {
+        throw new Error("Pass --days with a positive integer or --keep");
+      }
+      return { retentionDays: days };
+    },
+  )
+    .option("--days <n>", "Retention days")
+    .option("--keep", "Disable automatic task expiry");
+  taskCommand
+    .command("cleanup")
+    .argument("<taskId>", "Task id")
+    .option(projectOption, projectDescription)
+    .option("--apply <preview-token>", "Delete the selected history from this preview")
+    .option("--json", "Print raw JSON")
+    .description("Preview cleanup of an archived task's automatic agent history.")
+    .action(async (taskId: string, options, command) => {
+      const configPath = taskConfigPath(command);
+      const path = taskPath(taskProject(options), taskId, "/cleanup");
+      await runTask(
+        options,
+        "cleaning task history",
+        () =>
+          postJson<TaskCleanupPreview | TaskCleanupReport>(
+            cliEntrypoint,
+            path,
+            options.apply === undefined ? {} : { apply: options.apply },
+            configPath,
+          ),
+        (result) =>
+          [
+            ...("token" in result
+              ? [
+                  `${result.candidates.length} selected, ${result.candidateBytes} bytes`,
+                  ...result.candidates.map(
+                    (file) => `${file.deskId}/${file.artifactId} ${file.bytes} bytes`,
+                  ),
+                  `Apply: --apply ${result.token}`,
+                ]
+              : [
+                  `${result.removed.length} removed, ${result.removedBytes} bytes`,
+                  ...result.errors.map((issue) => `Error ${issue.deskId}: ${issue.reason}`),
+                ]),
+            ...result.skipped.map((issue) => `Skipped ${issue.deskId}: ${issue.reason}`),
+            ...(result.more
+              ? ["More eligible history remains. Preview again after applying."]
+              : []),
+          ].join("\n"),
       );
     });
   taskCommand
