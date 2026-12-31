@@ -151,6 +151,57 @@ describe("registered spur.yaml changed by a fast-forward", () => {
     }
   });
 
+  it("keeps the active projects and acknowledges failure when the registered config turns invalid", async () => {
+    const { root, port, dataDir, server } = await boot();
+    try {
+      const otherPath = join(root, "other", "spur.yaml");
+      await mkdir(join(root, "other"), { recursive: true });
+      const valid = [
+        "projects:",
+        "  other:",
+        `    path: ${join(root, "repo")}`,
+        "    sources:",
+        "      nightly: {type: cron, schedule: '0 3 * * *', runOnStart: false}",
+        "    triggers:",
+        "      audit:",
+        "        source: nightly",
+        "        event: cron:tick",
+        "        spawn:",
+        "          prompt: other prompt",
+        "",
+      ].join("\n");
+      await writeFile(otherPath, valid, "utf8");
+      const connected = await fetch(`http://127.0.0.1:${port}/projects/connect`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ configPath: otherPath }),
+      });
+      expect(connected.status).toBe(200);
+      const listed = async () =>
+        (
+          (await (
+            await fetch(`http://127.0.0.1:${port}/projects/cron?project=other`)
+          ).json()) as CronJobsResponse
+        ).projects.map((project) => project.projectId);
+
+      await writeFile(otherPath, "projects: [unclosed\n", "utf8");
+      const acknowledged: boolean[] = [];
+      server.projectConfigChanges.emit({
+        projectId: "other",
+        configPath: otherPath,
+        acknowledge: (reloaded) => acknowledged.push(reloaded),
+      });
+      await until(async () => acknowledged.length === 1);
+      expect(acknowledged).toEqual([false]);
+      expect(await listed()).toEqual(["other"]);
+      expect(await reloadMessages(dataDir)).toEqual([]);
+      const log = await readFile(join(dataDir, "events.jsonl"), "utf8");
+      expect(log).toContain("Fast-forward reload failed; previous config restored");
+    } finally {
+      await server.stop();
+    }
+  });
+
   it("runs no reload after stop()", async () => {
     const { root, port, configPath, dataDir, server } = await boot();
     await server.stop();

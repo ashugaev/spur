@@ -632,6 +632,7 @@ import {
   removeConfigRegistryPath,
   removeUnconfiguredProject,
   upsertConfigRegistryPath,
+  type RegistryDiagnostic,
   type RegistryScanResult,
   type UnconfiguredProjectEntry,
 } from "./registry.js";
@@ -8722,6 +8723,7 @@ export class SessionService {
     registryPaths: string[];
     changed: boolean;
     unconfiguredToRemove: string[];
+    invalidConfigs: RegistryDiagnostic[];
   } {
     this.registryScanner.invalidatePath(changedPath);
     return this.previewRegistryPaths(this.registryPaths);
@@ -8745,6 +8747,7 @@ export class SessionService {
     registryPaths: string[];
     changed: boolean;
     unconfiguredToRemove: string[];
+    invalidConfigs: RegistryDiagnostic[];
   } {
     const paths = dropWorktreeInternalPaths(nextRegistryPaths, this.config.worktreeDir);
     const scan = this.registryScanner.scan({
@@ -8769,6 +8772,7 @@ export class SessionService {
         scan.configPaths.some((path, index) => path !== this.registryPaths[index]) ||
         unconfiguredToRemove.length > 0,
       unconfiguredToRemove,
+      invalidConfigs: scan.invalidConfigs,
     };
   }
 

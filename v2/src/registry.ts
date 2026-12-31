@@ -361,6 +361,8 @@ export interface RegistryScanResult {
   config: AppConfig;
   configPaths: string[];
   newDiagnostics: RegistryDiagnostic[];
+  /** Every registered config that contributed no projects to this scan: unreadable, invalid or conflicting. */
+  invalidConfigs: RegistryDiagnostic[];
 }
 
 type FileStamp = { mtimeMs: number; size: number; isFile: boolean };
@@ -432,6 +434,7 @@ export class ConfigRegistryScanner {
   scan(options: RegistryScanOptions): RegistryScanResult {
     const parentStates = new Map<string, ParentState>();
     const newDiagnostics: RegistryDiagnostic[] = [];
+    const invalidConfigs: RegistryDiagnostic[] = [];
     const bootstrapPath = this.canonicalizePath(
       options.bootstrapConfigPath ?? loadConfig(undefined).configPath,
     );
@@ -494,6 +497,7 @@ export class ConfigRegistryScanner {
 
       keptPaths.push(canonicalPath);
       if (load.kind !== "loaded") {
+        invalidConfigs.push(load.diagnostic);
         this.reportOnce(load.diagnostic, newDiagnostics);
         continue;
       }
@@ -502,13 +506,12 @@ export class ConfigRegistryScanner {
         mergeProjects(base, [...mergedConfigs, load.config]);
         mergedConfigs.push(load.config);
       } catch (error) {
-        this.reportOnce(
-          {
-            configPath: canonicalPath,
-            message: `Skipping registered config ${canonicalPath}: ${error instanceof Error ? error.message : String(error)}`,
-          },
-          newDiagnostics,
-        );
+        const diagnostic = {
+          configPath: canonicalPath,
+          message: `Skipping registered config ${canonicalPath}: ${error instanceof Error ? error.message : String(error)}`,
+        };
+        invalidConfigs.push(diagnostic);
+        this.reportOnce(diagnostic, newDiagnostics);
       }
     }
 
@@ -516,6 +519,7 @@ export class ConfigRegistryScanner {
       config: mergeProjects(base, mergedConfigs),
       configPaths: keptPaths,
       newDiagnostics,
+      invalidConfigs,
     };
   }
 

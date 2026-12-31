@@ -46,7 +46,7 @@ interface CreateWorktreeInput {
   defaultBranch: string;
   branch: string;
   symlinks: string[];
-  /** Wraps the one git step that rewrites the checkout's working tree: `merge --ff-only`. */
+  /** Wraps the defaultBranch `merge --ff-only` in the project checkout; session branches are not wrapped. */
   aroundFastForward?: AroundFastForward;
 }
 
@@ -1027,24 +1027,20 @@ export async function createWorktree(input: CreateWorktreeInput): Promise<string
     await fetchOrigin(input.repoPath);
     const defaultBranchRef = await resolveFreshBranchRef(input.repoPath, input.defaultBranch, {
       useRemoteWhenCheckedOutDirty: true,
-      aroundFastForward: input.aroundFastForward,
+      ...(input.aroundFastForward ? { aroundFastForward: input.aroundFastForward } : {}),
     });
     const branchExistsLocally = await refExists(input.repoPath, `refs/heads/${input.branch}`);
 
     if (branchExistsLocally) {
       if (input.branch !== input.defaultBranch) {
-        await resolveFreshBranchRef(input.repoPath, input.branch, {
-          aroundFastForward: input.aroundFastForward,
-        });
+        await resolveFreshBranchRef(input.repoPath, input.branch);
       }
       await git(input.repoPath, "worktree", "add", worktreePath, input.branch);
     } else {
       let baseRef = defaultBranchRef;
       let baseIsDefaultBranch = true;
       if (input.branch !== input.defaultBranch) {
-        const branchRef = await resolveFreshBranchRef(input.repoPath, input.branch, {
-          aroundFastForward: input.aroundFastForward,
-        });
+        const branchRef = await resolveFreshBranchRef(input.repoPath, input.branch);
         if (branchRef !== input.branch) {
           baseRef = branchRef;
           baseIsDefaultBranch = false;

@@ -199,11 +199,11 @@ describe("sharedCheckoutSessionIds", () => {
     expect(
       sharedCheckoutSessionIds(
         [
-          { ...base, id: "live", status: "working" },
+          { ...base, id: "live", status: "running" },
           { ...base, id: "done", status: "completed" },
-          { ...base, id: "wt", status: "working", worktree: true },
-          { ...base, id: "elsewhere", status: "working", worktreePath: repo.root },
-          { ...base, id: "other-project", status: "working", project: "web" },
+          { ...base, id: "wt", status: "running", worktree: true },
+          { ...base, id: "elsewhere", status: "running", worktreePath: repo.root },
+          { ...base, id: "other-project", status: "running", project: "web" },
         ],
         "api",
         repo.checkout,
@@ -267,6 +267,30 @@ describe("ProjectCheckoutAlerts", () => {
     await new ProjectCheckoutAlerts({ dataDir }).evaluate([drifted()], new Date());
     expect(lines(dataDir)).toEqual(["daemon.project.checkout_drift"]);
   });
+
+  it.each([
+    ["dirty on defaultBranch", { uncommittedChanges: true }, ["uncommitted changes"], ["is on"]],
+    ["off defaultBranch", { branch: "feature/x" }, ["is on feature/x, not main"], ["uncommitted"]],
+    ["detached HEAD", { branch: null }, ["is on detached HEAD, not main"], ["uncommitted"]],
+    [
+      "both",
+      { branch: "feature/x", uncommittedChanges: true },
+      ["is on feature/x, not main", "and has uncommitted changes"],
+      [],
+    ],
+  ] as const)(
+    "drift message names only the actual cause: %s",
+    async (_label, overrides, present, absent) => {
+      const dataDir = await createTempDir("spur-checkout-alerts-");
+      await new ProjectCheckoutAlerts({ dataDir }).evaluate(
+        [drifted("api", { branch: "main", ...overrides } as Partial<CheckoutObservation>)],
+        new Date(),
+      );
+      const message = readEventLog(dataDir)[0]?.message ?? "";
+      for (const text of present) expect(message).toContain(text);
+      for (const text of absent) expect(message).not.toContain(text);
+    },
+  );
 
   it("logs a drift line for an untracked file alone on defaultBranch, once", async () => {
     const repo = await makeRepo();
@@ -408,6 +432,30 @@ describe("followProjectConfig", () => {
     });
     expect(changed).toEqual([]);
     expect(readFileSync(configPath, "utf8")).toBe("v: 1\n");
+  });
+
+  it("does not wrap a session-branch fast-forward", async () => {
+    const repo = await makeRepo();
+    const configPath = join(repo.checkout, "spur.yaml");
+    const live = join(repo.root, "live");
+    await execFileAsync("git", ["clone", "-b", "main", repo.origin, live]);
+    await git(live, "config", "core.hooksPath", "/dev/null");
+    await git(live, "checkout", "-b", "feature/live");
+    await git(repo.origin, "fetch", live, "feature/live:feature/live");
+    await git(repo.checkout, "fetch", "origin");
+    await git(repo.checkout, "checkout", "-b", "feature/live", "origin/feature/live");
+    writeFileSync(join(live, "spur.yaml"), "v: live\n");
+    await git(live, "commit", "-am", "live config");
+    await git(repo.origin, "fetch", live, "feature/live:feature/live");
+    const changed: string[] = [];
+    // The branch is checked out in the project checkout, so worktree add fails after the merge.
+    await createWorktree({
+      ...input(repo, "live"),
+      branch: "feature/live",
+      aroundFastForward: followProjectConfig([configPath], (p) => changed.push(p)),
+    }).catch(() => undefined);
+    expect(readFileSync(configPath, "utf8")).toBe("v: live\n");
+    expect(changed).toEqual([]);
   });
 
   it("reports a change made before the fast-forward throws", async () => {

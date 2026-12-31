@@ -74,6 +74,20 @@ export async function observeProjectCheckouts(
 const entrySchema = z.object({ id: z.string(), since: z.string() });
 type CheckoutEntry = z.infer<typeof entrySchema>;
 
+/** Each actual cause of a drift: wrong branch, uncommitted changes, or both. */
+function driftCauses(observation: {
+  branch: string | null;
+  defaultBranch: string;
+  uncommittedChanges: boolean;
+}): string[] {
+  return [
+    ...(observation.branch === observation.defaultBranch
+      ? []
+      : [`is on ${observation.branch ?? "detached HEAD"}, not ${observation.defaultBranch}`]),
+    ...(observation.uncommittedChanges ? ["has uncommitted changes"] : []),
+  ];
+}
+
 export interface ProjectCheckoutAlertsDeps {
   dataDir: string;
   write?: (path: string, content: string) => void;
@@ -139,7 +153,7 @@ export class ProjectCheckoutAlerts {
             event: "daemon.project.checkout_drift",
             level: "warn",
             projectId: observation.projectId,
-            message: `Project checkout ${observation.path} is off ${observation.defaultBranch}; spawn will not update its working tree`,
+            message: `Project checkout ${observation.path} ${driftCauses(observation).join(" and ")}; spawn will not update its working tree`,
             details,
           }),
         );

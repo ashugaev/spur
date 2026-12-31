@@ -1380,7 +1380,15 @@ export async function startServer(
     action: "reload" | "fast-forward",
   ): Promise<boolean> => {
     try {
-      await reloadAutomation(service.previewConfigReload(configPath), configPath, action);
+      const preview = service.previewConfigReload(configPath);
+      // An unattended reload must not drop the file's projects: a config that no longer loads
+      // keeps the active config and counts as a failed reload. A cron edit stays as it was.
+      const invalid =
+        action === "fast-forward"
+          ? preview.invalidConfigs.find((entry) => entry.configPath === configPath)
+          : undefined;
+      if (invalid) throw new Error(invalid.message);
+      await reloadAutomation(preview, configPath, action);
       return true;
     } catch (error) {
       // sources === null: rollback failed, onRollbackFailed already logged.
