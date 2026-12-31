@@ -3795,18 +3795,15 @@ function retainNewerSessionAuthorization(
   target: SessionRecord,
   current: SessionRecord | null,
 ): SessionRecord {
-  const saved = current?.auth;
-  const auth = target.auth;
   if (
-    !saved ||
-    !auth ||
-    auth.sessionId !== saved.sessionId ||
-    auth.provider !== saved.provider ||
-    auth.leaseUrl !== saved.leaseUrl ||
-    auth.generation >= saved.generation
+    !current?.auth ||
+    target.taskDispatchReceipt?.plan.kind !== "join" ||
+    !isDeepStrictEqual(target.taskDispatchReceipt, current.taskDispatchReceipt) ||
+    (target.auth && target.auth.generation > current.auth.generation)
   )
     return target;
-  return { ...target, auth: saved };
+  // Automatic account rotation can update the saved binding without advancing its generation.
+  return { ...target, auth: current.auth };
 }
 
 function retainSidecarOwnerState(

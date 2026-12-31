@@ -1283,15 +1283,18 @@ it("reacquires published managed launch authorization from the saved lender", as
   expect(readSession(f.dataDir, record.id)?.auth).toEqual(record.auth);
 });
 
-it("keeps a newer joined authorization generation when startup advances the checkpoint", async () => {
-  const f = await joinedDispatchFixture();
-  publishTaskDispatchSession(f.dataDir, f.candidate, () => undefined);
-  const { endpoint: _endpoint, token: _token, ...auth } = joinedAuthorization(f.candidate.id);
-  const switched = { ...auth, generation: 2, effectiveAccountId: "other-fixture-account" };
-  writeSession(f.dataDir, { ...f.candidate, auth: switched });
-  expect(f.internal.writeSpawnRecord({ ...f.candidate, auth })).toMatchObject({ auth: switched });
-  expect(readSession(f.dataDir, f.candidate.id)?.auth).toEqual(switched);
-});
+it.each([1, 2])(
+  "keeps a rotated joined authorization at generation %s when startup advances the checkpoint",
+  async (generation) => {
+    const f = await joinedDispatchFixture();
+    publishTaskDispatchSession(f.dataDir, f.candidate, () => undefined);
+    const { endpoint: _endpoint, token: _token, ...auth } = joinedAuthorization(f.candidate.id);
+    const switched = { ...auth, generation, effectiveAccountId: "other-fixture-account" };
+    writeSession(f.dataDir, { ...f.candidate, auth: switched });
+    expect(f.internal.writeSpawnRecord({ ...f.candidate, auth })).toMatchObject({ auth: switched });
+    expect(readSession(f.dataDir, f.candidate.id)?.auth).toEqual(switched);
+  },
+);
 
 it("holds a missing unpublished join and retires it once when the checkout is replaced", async () => {
   const f = await joinedDispatchFixture();
