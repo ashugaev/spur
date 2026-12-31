@@ -500,7 +500,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 type PendingSendSubmission =
   | { phase: "preparing" }
-  | { phase: "submitting"; items: Pick<SendBatchRetryEntry, "itemKey" | "fingerprint">[] };
+  | {
+      phase: "submitting";
+      items: Pick<SendBatchRetryEntry, "itemKey" | "fingerprint">[];
+      confirmed?: true;
+    };
 
 export type StoredPendingSendBatch = PersistedPendingBatch & {
   claim?: { submission?: PendingSendSubmission };
@@ -509,7 +513,9 @@ export type StoredPendingSendBatch = PersistedPendingBatch & {
 function isPendingSendSubmission(value: unknown): value is PendingSendSubmission {
   if (!isRecord(value)) return false;
   const items = value["items"];
-  if (value["phase"] === "preparing") return items === undefined;
+  const confirmed = value["confirmed"];
+  if (value["phase"] === "preparing") return items === undefined && confirmed === undefined;
+  if (confirmed !== undefined && confirmed !== true) return false;
   if (value["phase"] !== "submitting" || !Array.isArray(items) || items.length === 0) {
     return false;
   }
@@ -1251,7 +1257,6 @@ function writePrivateJsonFile(path: string, value: unknown): void {
   });
   chmodSync(tmpPath, 0o600);
   renameSync(tmpPath, path);
-  chmodSync(path, 0o600);
 }
 
 // Discriminates the current envelope (`{prNumber, signals}`) from the legacy
@@ -3725,7 +3730,7 @@ export function pendingTriggerSendWorkIds(dataDir: string, sessionId: string): s
 }
 
 export function recordPendingSendBatch(dataDir: string, record: StoredPendingSendBatch): void {
-  const records = readPendingSendBatches(dataDir);
+  const records = readPendingSendBatches(dataDir, { strict: true });
   records.set(record.queueKey, record);
   writePrivateJsonFile(pendingSendBatchesFilePath(dataDir), {
     records: [...records.values()].sort((left, right) =>
@@ -3735,7 +3740,7 @@ export function recordPendingSendBatch(dataDir: string, record: StoredPendingSen
 }
 
 export function deletePendingSendBatch(dataDir: string, queueKey: string): void {
-  const records = readPendingSendBatches(dataDir);
+  const records = readPendingSendBatches(dataDir, { strict: true });
   if (!records.delete(queueKey)) return;
   writePrivateJsonFile(pendingSendBatchesFilePath(dataDir), {
     records: [...records.values()].sort((left, right) =>
@@ -3758,7 +3763,7 @@ export function updatePendingSendBatchConditional(
   expected: { workId: string; revision: number; claimId?: string },
   next: StoredPendingSendBatch,
 ): boolean {
-  const records = readPendingSendBatches(dataDir);
+  const records = readPendingSendBatches(dataDir, { strict: true });
   const current = [...records.values()].find((record) => record.workId === expected.workId);
   if (
     !current ||
@@ -3785,7 +3790,7 @@ export function deletePendingSendBatchConditional(
   dataDir: string,
   expected: { workId: string; revision?: number; claimId?: string },
 ): boolean {
-  const records = readPendingSendBatches(dataDir);
+  const records = readPendingSendBatches(dataDir, { strict: true });
   const current = [...records.values()].find((record) => record.workId === expected.workId);
   if (
     !current ||

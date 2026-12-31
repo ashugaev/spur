@@ -136,8 +136,8 @@ interface FleetSessionSnapshot {
 const fleetSessionCache = new Map<string, ProbeCacheEntry<FleetSessionSnapshot>>();
 const FLEET_SESSION_CACHE_KEY = "sessions";
 
-function isKnownAbsentTmuxServer(error: unknown): boolean {
-  if (typeof error !== "object" || error === null) return false;
+function cleanTmuxRejection(error: unknown): string | null {
+  if (typeof error !== "object" || error === null) return null;
   if (
     !("code" in error) ||
     error.code !== 1 ||
@@ -150,9 +150,15 @@ function isKnownAbsentTmuxServer(error: unknown): boolean {
     !("stderr" in error) ||
     typeof error.stderr !== "string"
   )
-    return false;
+    return null;
+  return error.stderr.replace(/\r?\n$/, "");
+}
+
+function isKnownAbsentTmuxServer(error: unknown): boolean {
+  const rejection = cleanTmuxRejection(error);
+  if (rejection === null) return false;
   return /^(?:no server running on \S+|error connecting to \S+ \(No such file or directory\))$/.test(
-    error.stderr.trim(),
+    rejection,
   );
 }
 
@@ -617,6 +623,7 @@ export type SensitiveTmuxOperation =
   | "load-buffer"
   | "paste-buffer"
   | "submit-key"
+  | "submit-key-rejected"
   | "scrub-buffer"
   | "delete-buffer"
   | "prove-buffer-absent";
@@ -1794,7 +1801,10 @@ export async function sendSensitiveMessageToTmux(
       // The server can process Enter before the tmux client fails to reply.
       throw makeSensitiveTransportError(
         sessionName,
-        "submit-key",
+        isKnownAbsentTmuxServer(error) ||
+          cleanTmuxRejection(error) === `can't find session: ${sessionName}`
+          ? "submit-key-rejected"
+          : "submit-key",
         sensitiveErrorCode(error, "sensitive_tmux_submit_failed"),
       );
     }

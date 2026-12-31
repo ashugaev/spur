@@ -1705,27 +1705,52 @@ describe("runtime-tmux", () => {
     expect(spawnCalls).toHaveLength(2);
   });
 
-  it("reports a lost sensitive Enter response without retrying or leaking the text", async () => {
-    const sentinel = "ap1_submit_failure_secret";
-    execFileAsyncMock.mockImplementation(async (_file, args) => {
-      if (args.at(-1) === "Enter") {
-        throw Object.assign(new Error(sentinel), { signal: "SIGTERM" });
-      }
-      return { stdout: "", stderr: "" };
-    });
-    const { sendSensitiveMessageToTmux } = await import("../../src/runtime-tmux.js");
+  it.each([
+    {
+      scenario: "absent server",
+      stderr: "error connecting to /tmp/tmux-test (No such file or directory)\n",
+      definite: true,
+    },
+    { scenario: "absent session", stderr: "can't find session: api-1\n", definite: true },
+    { scenario: "other session", stderr: "can't find session: other\n", definite: false },
+    {
+      scenario: "extra output",
+      stderr: "can't find session: api-1\nother error\n",
+      definite: false,
+    },
+    { scenario: "timeout", stderr: "can't find session: api-1\n", killed: true, definite: false },
+    { scenario: "unstructured", definite: false },
+  ])(
+    "classifies the sensitive Enter result for $scenario without retry or text leak",
+    async ({ stderr, killed, definite }) => {
+      const sentinel = "ap1_submit_failure_secret";
+      execFileAsyncMock.mockImplementation(async (_file, args) => {
+        if (args.at(-1) === "Enter") {
+          if (stderr === undefined) throw new Error("can't find session: api-1");
+          throw Object.assign(new Error(sentinel), {
+            code: 1,
+            killed: killed ?? false,
+            signal: killed ? "SIGTERM" : null,
+            stdout: "",
+            stderr,
+          });
+        }
+        return { stdout: "", stderr: "" };
+      });
+      const { sendSensitiveMessageToTmux } = await import("../../src/runtime-tmux.js");
 
-    const failure = sendSensitiveMessageToTmux("api-1", sentinel, { agent: "claude" });
-    await expect(failure).rejects.toMatchObject({
-      name: "SensitiveTmuxTransportError",
-      operation: "submit-key",
-    });
-    await expect(failure).rejects.not.toHaveProperty("cause");
-    await expect(failure).rejects.not.toThrow(sentinel);
-    const commands = execFileAsyncMock.mock.calls.map(([, args]) => args);
-    expect(commands.filter((args) => args.at(-1) === "Enter")).toHaveLength(1);
-    expect(commands).not.toEqual(expect.arrayContaining([expect.arrayContaining([sentinel])]));
-  });
+      const failure = sendSensitiveMessageToTmux("api-1", sentinel, { agent: "claude" });
+      await expect(failure).rejects.toMatchObject({
+        name: "SensitiveTmuxTransportError",
+        operation: definite ? "submit-key-rejected" : "submit-key",
+      });
+      await expect(failure).rejects.not.toHaveProperty("cause");
+      await expect(failure).rejects.not.toThrow(sentinel);
+      const commands = execFileAsyncMock.mock.calls.map(([, args]) => args);
+      expect(commands.filter((args) => args.at(-1) === "Enter")).toHaveLength(1);
+      expect(commands).not.toEqual(expect.arrayContaining([expect.arrayContaining([sentinel])]));
+    },
+  );
 
   it("waits for sensitive load close before paste on success", async () => {
     const sentinel = "ap1_success_wait_secret";

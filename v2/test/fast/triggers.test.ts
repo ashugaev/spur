@@ -15,7 +15,7 @@ import { EventBus } from "../../src/event-bus.js";
 import type { SessionService } from "../../src/session-service.js";
 import { normalizeSlotLinks } from "../../src/session-slots.js";
 import { projectTaskStatus } from "../../src/task-status.js";
-import type { TriggerGroupController } from "../../src/triggers.js";
+import type { TriggerGroupController, TriggerSendAdmissions } from "../../src/triggers.js";
 import {
   DELIVERY_MAX_ATTEMPTS,
   type AutoPingRouteDescriptor,
@@ -893,6 +893,19 @@ describe("startConfiguredTriggers", () => {
   describe("trigger queue daemon restart", () => {
     const queueKey = "api:send:api-1";
     const event = githubEvent();
+    const fresh = githubEvent("comment:2");
+    fresh.data.signals[0] = { key: "comment:2", kind: "comment", text: "Fresh staged comment." };
+    const routeFingerprint = autoPingRouteFingerprint({
+      version: 1,
+      projectId: "api",
+      triggerId: "send",
+      sourceId: "pr-watch",
+      sourceType: "github",
+      eventName: "github:comment",
+      actionKind: "send",
+      destination: { kind: "session", sessionId: "api-1" },
+      spawnDeskGroup: false,
+    });
     let dataDir: string;
     let metadata: typeof metadataModule;
     let controller: TriggerGroupController | undefined;
@@ -916,17 +929,38 @@ describe("startConfiguredTriggers", () => {
         pr: { ...pr, number: 42 },
       });
     };
-    const start = async (interrupt = false) => {
+    const start = async (
+      interrupt = false,
+      sendAdmissions?: TriggerSendAdmissions,
+      policy?: AutoPingService,
+    ) => {
       const { startConfiguredTriggers } = await loadTriggersModule();
       bus = new EventBus();
-      autoPing = new AutoPingService(dataDir);
+      autoPing = policy ?? new AutoPingService(dataDir);
       controller = startConfiguredTriggers({
         config: { ...config({ interrupt }), dataDir } as never,
         bus,
         autoPing,
+        ...(sendAdmissions ? { sendAdmissions } : {}),
         sessionService: { get, deliver } as never,
         logger: { warn: vi.fn() },
       });
+    };
+    const holdRoute = async (policy: AutoPingService) => {
+      let release!: () => void;
+      const wait = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let enter!: () => void;
+      const entered = new Promise<void>((resolve) => {
+        enter = resolve;
+      });
+      const held = policy.withRouteLock(routeFingerprint, async () => {
+        enter();
+        await wait;
+      });
+      await entered;
+      return { release, held };
     };
     const stop = async () => {
       await controller?.stop();
@@ -1146,6 +1180,63 @@ describe("startConfiguredTriggers", () => {
       expect(pending()).toBeUndefined();
     });
 
+    it("retries a definite Enter rejection through the persisted budget", async () => {
+      await queueAndStop();
+      await start();
+      setState("waiting");
+      const { SensitiveTmuxTransportError } = await import("../../src/runtime-tmux.js");
+      deliver.mockRejectedValueOnce(
+        new SensitiveTmuxTransportError({
+          code: "sensitive_tmux_submit_failed",
+          operation: "submit-key-rejected",
+          sessionName: "api-1",
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(deliver).toHaveBeenCalledTimes(1);
+      expect(pending()?.retryAccounting?.[0]?.deliveryAttempts).toBe(1);
+      expect(pending()?.claim).toBeUndefined();
+      expect(dropped("delivery_unknown")).toHaveLength(0);
+
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(deliver).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(deliver).toHaveBeenCalledTimes(2);
+      expect(pending()).toBeUndefined();
+    });
+
+    it.each(["grant write", "submission CAS"] as const)(
+      "keeps a %s failure in preparation with no native call",
+      async (failure) => {
+        await queueAndStop();
+        await start();
+        setState("waiting");
+        if (!autoPing) throw new Error("Missing route policy");
+        if (failure === "grant write") {
+          vi.spyOn(autoPing, "createGrant").mockImplementationOnce(() => {
+            expect(pending()?.claim?.submission?.phase).toBe("preparing");
+            throw new Error("temporary grant write failure");
+          });
+        } else {
+          updatePendingSendBatchConditionalMock.mockImplementationOnce(
+            metadata.updatePendingSendBatchConditional,
+          );
+          updatePendingSendBatchConditionalMock.mockImplementationOnce(() => false);
+        }
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(deliver).not.toHaveBeenCalled();
+        expect(pending()?.claim?.submission?.phase).toBe("preparing");
+        expect(dropped("delivery_unknown")).toHaveLength(0);
+
+        await stop();
+        await start();
+        await advanceSendWindow();
+        expect(deliver).toHaveBeenCalledTimes(1);
+        expect(pending()).toBeUndefined();
+        expect(dropped("delivery_unknown")).toHaveLength(0);
+      },
+    );
+
     it("reconciles a failed unknown settlement after its attempt releases ownership", async () => {
       await queueAndStop();
       await start();
@@ -1169,7 +1260,7 @@ describe("startConfiguredTriggers", () => {
       expect(dropped("delivery_unknown")).toHaveLength(1);
     });
 
-    it("keeps the flush scheduled when a persisted queue read is inconclusive", async () => {
+    it("delivers one source arrival retained during an unreadable queue", async () => {
       await queueAndStop();
       await start();
       await advanceSendWindow();
@@ -1178,16 +1269,264 @@ describe("startConfiguredTriggers", () => {
       const original = readFileSync(queueFile, "utf8");
       writeFileSync(queueFile, "{");
 
-      bus.emit(githubEvent("comment:2"));
+      readGitHubSourceSnapshotMock.mockReturnValue(
+        storedSnapshot([...event.data.signals, ...fresh.data.signals]),
+      );
+      bus.emit(fresh);
       await vi.advanceTimersByTimeAsync(5_000);
       expect(readFileSync(queueFile, "utf8")).toBe("{");
       expect(deliver).not.toHaveBeenCalled();
 
       writeFileSync(queueFile, original);
-      await vi.advanceTimersByTimeAsync(5_000);
+      await vi.advanceTimersByTimeAsync(10_000);
       expect(deliver).toHaveBeenCalledTimes(1);
+      expect(deliver.mock.calls[0]?.[1]).toContain("A new comment arrived.");
+      expect(deliver.mock.calls[0]?.[1]).toContain("Fresh staged comment.");
       expect(pending()).toBeUndefined();
     });
+
+    it("restores old work before admitting staged source events across reload", async () => {
+      const old = await queueAndStop();
+      const queueFile = join(dataDir, "pending-send-batches.json");
+      const admissions: TriggerSendAdmissions = new Map();
+      writeFileSync(queueFile, "{");
+      await start(false, admissions);
+      if (!autoPing || !controller) throw new Error("Missing original controller");
+      const policy = autoPing;
+      const unaffectedLease = policy.registerRoute("unaffected-fixture");
+      const { routeFingerprint: _route, ...restored } = old;
+      const unaffected = {
+        ...restored,
+        queueKey: "api:send:api-2",
+        workId: "other-work",
+        batch: { ...old.batch, sessionId: "api-2" },
+        claim: {
+          controllerId: unaffectedLease,
+          routeLeaseId: unaffectedLease,
+          claimId: "active-other-claim",
+          claimedAt: new Date().toISOString(),
+          submission: { phase: "preparing" as const },
+        },
+      };
+      bus.emit(fresh);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(admissions.get(queueKey)).toHaveLength(1);
+      await controller.stop();
+
+      await start(false, admissions, policy);
+      const latest = {
+        key: "comment:2",
+        kind: "comment" as const,
+        text: "Edited while unreadable.",
+      };
+      bus.emit({ ...fresh, occurrenceId: "edited", data: { ...fresh.data, signals: [latest] } });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(admissions.get(queueKey)).toHaveLength(2);
+      expect(readFileSync(queueFile, "utf8")).toBe("{");
+      expect(deliver).not.toHaveBeenCalled();
+      readGitHubSourceSnapshotMock.mockReturnValue(storedSnapshot([...event.data.signals, latest]));
+
+      writeFileSync(queueFile, JSON.stringify({ records: [old, unaffected] }));
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(admissions.size).toBe(0);
+      expect(pending()?.workId).toBe(old.workId);
+      expect(pending()?.retryAccounting?.map((item) => item.deliveryAttempts)).toEqual([0, 0]);
+      setState("waiting");
+      await advanceSendWindow();
+      expect(deliver).toHaveBeenCalledTimes(1);
+      expect(deliver.mock.calls[0]?.[1]).toContain("A new comment arrived.");
+      expect(deliver.mock.calls[0]?.[1]).toContain(latest.text);
+      expect(deliver.mock.calls[0]?.[1]).not.toContain("Fresh staged comment.");
+      expect(pending()).toBeUndefined();
+      expect(metadata.readPendingSendBatches(dataDir).get(unaffected.queueKey)).toEqual(unaffected);
+    });
+
+    it.each(["unreadable queue", "held tick"] as const)(
+      "coalesces later duplicates under the orphan fence after a %s",
+      async (hold) => {
+        orphan(await queueAndStop(), "submitting");
+        await start();
+        if (!autoPing) throw new Error("Missing route policy");
+        const queueFile = join(dataDir, "pending-send-batches.json");
+        const original = readFileSync(queueFile, "utf8");
+        const lock = hold === "held tick" ? await holdRoute(autoPing) : undefined;
+        if (!lock) writeFileSync(queueFile, "{");
+        try {
+          await vi.advanceTimersByTimeAsync(5_000);
+          readGitHubSourceSnapshotMock.mockReturnValue(
+            storedSnapshot([...event.data.signals, ...fresh.data.signals]),
+          );
+          bus.emit(fresh);
+          bus.emit(event);
+          await vi.advanceTimersByTimeAsync(1);
+          expect(dropped("delivery_unknown")).toHaveLength(0);
+          expect(deliver).not.toHaveBeenCalled();
+        } finally {
+          if (lock) {
+            lock.release();
+            await lock.held;
+          } else {
+            writeFileSync(queueFile, original);
+          }
+        }
+        setState("waiting");
+        await advanceSendWindow();
+        expect(deliver).toHaveBeenCalledTimes(1);
+        expect(deliver.mock.calls[0]?.[1]).toContain("Fresh staged comment.");
+        expect(deliver.mock.calls[0]?.[1]).not.toContain("A new comment arrived.");
+        expect(dropped("delivery_unknown")).toHaveLength(1);
+        expect(pending()).toBeUndefined();
+      },
+    );
+
+    it.each([false, true])(
+      "retains a live attempt's cohort until staged arrivals merge (rejected: %s)",
+      async (reject) => {
+        await queueAndStop();
+        const admissions: TriggerSendAdmissions = new Map();
+        await start(false, admissions);
+        setState("waiting");
+        let release!: () => void;
+        const hold = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        deliver.mockImplementationOnce(async (_, __, options) => {
+          options?.observeDelivery?.("accepted");
+          await hold;
+          if (reject) throw new Error("lost acknowledgement");
+          return get();
+        });
+        try {
+          await vi.advanceTimersByTimeAsync(30_000);
+          expect(deliver).toHaveBeenCalledTimes(1);
+          expect(pending()?.claim?.submission?.phase).toBe("submitting");
+          const queueFile = join(dataDir, "pending-send-batches.json");
+          const original = readFileSync(queueFile, "utf8");
+          writeFileSync(queueFile, "{");
+          readGitHubSourceSnapshotMock.mockReturnValue(
+            storedSnapshot([...event.data.signals, ...fresh.data.signals]),
+          );
+          bus.emit(fresh);
+          bus.emit(event);
+          await vi.advanceTimersByTimeAsync(1);
+          expect(admissions.get(queueKey)).toHaveLength(2);
+          writeFileSync(queueFile, original);
+          release();
+          await vi.advanceTimersByTimeAsync(1);
+          expect(pending()?.claim?.submission).toMatchObject(
+            reject ? { phase: "submitting" } : { phase: "submitting", confirmed: true },
+          );
+          expect(dropped("delivery_unknown")).toHaveLength(0);
+        } finally {
+          release();
+        }
+        await advanceSendWindow();
+        expect(deliver).toHaveBeenCalledTimes(2);
+        expect(deliver.mock.calls[1]?.[1]).toContain("Fresh staged comment.");
+        expect(deliver.mock.calls[1]?.[1]).not.toContain("A new comment arrived.");
+        expect(dropped("delivery_unknown")).toHaveLength(reject ? 1 : 0);
+        expect(
+          logSpurEventMock.mock.calls.filter(([, log]) => log.event === "trigger.send.delivered"),
+        ).toHaveLength(reject ? 1 : 2);
+        expect(pending()).toBeUndefined();
+      },
+    );
+
+    it.each(["session lookup", "feedback refresh"] as const)(
+      "leaves durable work for the replacement when stopped during %s",
+      async (phase) => {
+        await queueAndStop();
+        await start();
+        if (!autoPing || !controller) throw new Error("Missing original controller");
+        const policy = autoPing;
+        let release!: () => void;
+        const hold = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        let entered = false;
+        if (phase === "session lookup") {
+          get.mockImplementationOnce(async () => {
+            entered = true;
+            await hold;
+            throw new Error("obsolete session lookup");
+          });
+        } else {
+          refreshSignalsMock.mockImplementationOnce(async (input) => {
+            entered = true;
+            await hold;
+            return input.signals.map((signal) => ({ status: "live", key: signal.key, signal }));
+          });
+        }
+        setState("waiting");
+        let draining: Promise<void> | undefined;
+        try {
+          await vi.advanceTimersByTimeAsync(30_000);
+          expect(entered).toBe(true);
+          if (phase === "feedback refresh") {
+            expect(pending()?.claim?.submission?.phase).toBe("preparing");
+          }
+          draining = controller.stop();
+          await start(false, undefined, policy);
+        } finally {
+          release();
+          await draining;
+        }
+        expect(deliver).not.toHaveBeenCalled();
+        expect(pending()?.batch.sessionId).toBe("api-1");
+        await advanceSendWindow();
+        expect(deliver).toHaveBeenCalledTimes(1);
+        expect(pending()).toBeUndefined();
+      },
+    );
+
+    it.each([false, true])(
+      "fences a stopped controller queued on the route lock (replacement route enabled: %s)",
+      async (enabled) => {
+        const admissions: TriggerSendAdmissions = new Map();
+        const { startConfiguredTriggers } = await loadTriggersModule();
+        await start(true, admissions);
+        if (!autoPing || !controller) throw new Error("Missing original controller");
+        const lock = await holdRoute(autoPing);
+        let draining: Promise<void> | undefined;
+        try {
+          bus.emit(event);
+          await vi.advanceTimersByTimeAsync(1);
+          expect(admissions.get(queueKey)).toHaveLength(1);
+          draining = controller.stop();
+          const nextConfig = config();
+          controller = startConfiguredTriggers({
+            config: {
+              ...nextConfig,
+              dataDir,
+              projects: enabled
+                ? nextConfig.projects
+                : { api: { ...nextConfig.projects.api, triggers: {} } },
+            } as never,
+            bus,
+            autoPing,
+            sendAdmissions: admissions,
+            sessionService: { get, deliver } as never,
+          });
+          expect(admissions.get(queueKey)).toHaveLength(1);
+          expect(pending()).toBeUndefined();
+        } finally {
+          lock.release();
+          await lock.held;
+          await draining;
+        }
+        await vi.advanceTimersByTimeAsync(1);
+        expect(admissions.size).toBe(0);
+        expect(recordPendingSendBatchMock).toHaveBeenCalledTimes(enabled ? 1 : 0);
+        expect(deliver).not.toHaveBeenCalled();
+        setState("waiting");
+        await advanceSendWindow();
+        expect(deliver).toHaveBeenCalledTimes(enabled ? 1 : 0);
+        expect(pending()).toBeUndefined();
+        const reads = readPendingSendBatchesMock.mock.calls.length;
+        await advanceSendWindow();
+        expect(readPendingSendBatchesMock).toHaveBeenCalledTimes(reads);
+      },
+    );
   });
 
   it.each([

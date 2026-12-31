@@ -39363,15 +39363,23 @@ export class SessionService {
                 "sessions",
               )
             : undefined;
-        const statusResult = await readClaudeSessionStatus(
+        const managedBound = managedStatusDir !== undefined && session.agentSessionId !== undefined;
+        let statusResult = await readClaudeSessionStatus(
           session.worktreePath,
           session.agentSessionId,
           managedStatusDir,
           {
             ...(panePid !== null ? { panePid } : {}),
-            ...(managedStatusDir && !session.agentSessionId
-              ? { requireUniquePaneInteractive: true }
-              : {}),
+            ...(managedBound
+              ? {
+                  boundInteractive: {
+                    canRotate: (owner: { pid: number; procStart?: string }) =>
+                      claudeStatusOwnerMatches(session, owner),
+                  },
+                }
+              : managedStatusDir
+                ? { requireUniquePaneInteractive: true }
+                : {}),
           },
         );
         let rotated: SessionRecord | undefined;
@@ -39408,6 +39416,9 @@ export class SessionService {
               probeRevision,
             );
           }
+        }
+        if (managedBound && statusResult?.sessionId !== session.agentSessionId && !rotated) {
+          statusResult = null;
         }
         if (rotated) {
           effectiveSession = rotated;
