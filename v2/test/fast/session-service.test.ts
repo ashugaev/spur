@@ -27423,10 +27423,11 @@ describe("SessionService", () => {
           createSessionStore();
           ownerAliveMock.mockResolvedValue("unknown");
           const service = await createDisposedSessionService();
-          await expect(service.leaseAuthorization("codex", LEASE_A, "/owner")).rejects.toThrow(
-            "Lease owner not running",
-          );
+          await expect(
+            service.leaseAuthorization("codex", LEASE_A, "/owner"),
+          ).rejects.toMatchObject({ statusCode: 400, message: "Lease owner not running" });
           expect(authProxyRegisterSessionMock).not.toHaveBeenCalled();
+          expect(readAuthLeaseStore(TEST_DATA_DIR)).toBeNull();
           service.dispose();
         });
 
@@ -27435,7 +27436,7 @@ describe("SessionService", () => {
           const service = await createDisposedSessionService();
           await expect(
             service.leaseAuthorization("codex", LEASE_A, "/owner"),
-          ).rejects.toMatchObject({ statusCode: 409 });
+          ).rejects.toMatchObject({ statusCode: 409, message: "No ready codex account to lease" });
           expect(authProxyRegisterSessionMock).not.toHaveBeenCalled();
           expect(readAuthLeaseStore(TEST_DATA_DIR)).toBeNull();
           service.dispose();
@@ -27507,10 +27508,11 @@ describe("SessionService", () => {
             ),
           );
           const service = await createDisposedSessionService();
-          await expect(service.leaseAuthorization("codex", LEASE_A, "/owner")).rejects.toThrow(
-            "At most 32 authorization leases",
-          );
+          await expect(
+            service.leaseAuthorization("codex", LEASE_A, "/owner"),
+          ).rejects.toMatchObject({ statusCode: 409, message: "At most 32 authorization leases" });
           expect(authProxyRegisterSessionMock).not.toHaveBeenCalled();
+          expect(Object.keys(readAuthLeaseStore(TEST_DATA_DIR)?.leases ?? {})).toHaveLength(32);
           service.dispose();
         });
 

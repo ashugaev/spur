@@ -87,7 +87,9 @@ import {
   type AuthQuotaAccount,
 } from "./auth-quota.js";
 import {
+  AUTH_LEASE_CAPACITY_REFUSAL,
   AUTH_LEASE_ID_PATTERN,
+  AUTH_LEASE_OWNER_NOT_RUNNING,
   AuthLease,
   MAX_AUTH_LEASES,
   NO_READY_CODEX_LEASE_ACCOUNT,
@@ -10634,11 +10636,11 @@ export class SessionService {
     return this.withAuthLeaseLock(async () => {
       await this.sweepAuthLeasesLocked();
       if ((await ownerAlive(ownerDir)) !== "alive") {
-        throw new AuthorizationError("Lease owner not running", 400);
+        throw new AuthorizationError(AUTH_LEASE_OWNER_NOT_RUNNING, 400);
       }
       const store = readAuthLeaseStore(this.config.dataDir) ?? { schema: 1, leases: {} };
       if (!store.leases[leaseId] && Object.keys(store.leases).length >= MAX_AUTH_LEASES) {
-        throw new AuthorizationError(`At most ${MAX_AUTH_LEASES} authorization leases`, 409);
+        throw new AuthorizationError(AUTH_LEASE_CAPACITY_REFUSAL, 409);
       }
       const accounts = this.authAccounts.read();
       const ready =

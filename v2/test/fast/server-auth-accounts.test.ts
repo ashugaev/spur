@@ -2,7 +2,11 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AuthAccounts, AuthorizationCooldownError } from "../../src/auth-accounts.js";
+import {
+  AuthAccounts,
+  AuthorizationCooldownError,
+  AuthorizationError,
+} from "../../src/auth-accounts.js";
 import { AuthLease } from "../../src/auth-lease.js";
 import { AuthProxy } from "../../src/auth-proxy.js";
 import { startServer, type StartedServer } from "../../src/server.js";
@@ -316,9 +320,12 @@ describe("managed authorization HTTP boundary", () => {
     expect(release).toHaveBeenCalledExactlyOnceWith(leaseId);
   });
 
-  it("passes a lender cooldown through the HTTP server and the opted-in lease client", async () => {
-    const deadline = "2026-12-08T00:00:00.000Z";
-    const refusal = new AuthorizationCooldownError("Cooling down", "codex", deadline);
+  it.each([
+    new AuthorizationCooldownError("Cooling down", "codex", "2026-12-08T00:00:00.000Z"),
+    new AuthorizationError("At most 32 authorization leases", 409),
+    new AuthorizationError("No ready codex account to lease", 409),
+    new AuthorizationError("Lease owner not running", 400),
+  ])("round-trips lender refusal $message", async (refusal) => {
     const issue = vi
       .spyOn(SessionService.prototype, "leaseAuthorization")
       .mockRejectedValue(refusal);
@@ -332,13 +339,17 @@ describe("managed authorization HTTP boundary", () => {
       leaseId,
       ownerDir: directory,
     });
-    expect(response.status).toBe(409);
-    expect(await response.json()).toEqual(refusal.payload);
+    expect(response.status).toBe(refusal.statusCode);
+    const typed = refusal instanceof AuthorizationCooldownError;
+    expect(await response.json()).toEqual(typed ? refusal.payload : { error: refusal.message });
     const decoded = await lease
       .register("fixture-session", { preserveCooldown: true })
       .catch((error: unknown) => error);
     expect(decoded).toBeInstanceOf(AuthorizationCooldownError);
-    expect(decoded).toMatchObject({ provider: "codex", cooldownUntil: deadline });
+    expect(decoded).toMatchObject({
+      provider: "codex",
+      cooldownUntil: typed ? refusal.cooldownUntil : null,
+    });
     expect(issue.mock.calls).toEqual([
       ["codex", leaseId, directory],
       ["codex", leaseId, directory],
