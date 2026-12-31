@@ -3,8 +3,16 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { eventLogPath } from "../../src/event-log.js";
-import { listSessions, readSession, sessionFilePath, writeSession } from "../../src/metadata.js";
 import {
+  archiveSessions,
+  listSessions,
+  readArchivedSession,
+  readSession,
+  sessionFilePath,
+  writeSession,
+} from "../../src/metadata.js";
+import {
+  readTaskHolds,
   SessionTaskBinder,
   TASK_BACKFILL_BATCH_DESKS,
   type BinderLogEvent,
@@ -32,6 +40,7 @@ vi.mock("../../src/metadata.js", async (importOriginal) => {
   return {
     ...actual,
     readSession: vi.fn(actual.readSession),
+    readArchivedSession: vi.fn(actual.readArchivedSession),
     writeSession: vi.fn(actual.writeSession),
   };
 });
@@ -588,6 +597,135 @@ it("B8d seed derivation and post-commit write errors propagate; the committed ro
   const bound = restarted.bindRecords(listSessions(dataDir));
   expect(bound.map((record) => record.taskId)).toEqual(["1", "1"]);
   expect(tasks()).toHaveLength(1);
+});
+
+async function homeSetup() {
+  const ctx = await setup();
+  const taskId = ctx.binder.bindPlaceholder(rec("demo-task"), {});
+  const worktrees = await createTempDir("spur-session-tasks-wt-");
+  const checkout = (name: string): string => {
+    const path = join(worktrees, name);
+    mkdirSync(path);
+    return path;
+  };
+  const claim = (id: string, observed: string | null, home = id) =>
+    ctx.binder.bindPlaceholder(rec(id), { taskId, worktree: { observed, home } });
+  const worktreeRows = () => ctx.bindings().filter((row) => row.includes("/worktree:"));
+  return { ...ctx, taskId, checkout, claim, worktreeRows };
+}
+
+it("claims a task home with compare-and-set and rebinds it", async () => {
+  const { binder, taskId, claim, worktreeRows } = await homeSetup();
+  const index = await binder.homeIndex();
+  expect(index.isEmpty).toBe(true);
+
+  claim("demo-home1", null);
+  expect(worktreeRows()).toEqual([`demo/worktree:demo-home1=${taskId}`]);
+  expect(index.homeIdOf("demo", taskId)).toBe("demo-home1");
+
+  expect(() => claim("demo-late", null)).toThrow(
+    expect.objectContaining({
+      statusCode: 409,
+      payload: expect.objectContaining({ code: "task_worktree_conflict" }),
+    }),
+  );
+  expect(worktreeRows()).toEqual([`demo/worktree:demo-home1=${taskId}`]);
+
+  claim("demo-home2", "demo-home1");
+  expect(worktreeRows()).toEqual([`demo/worktree:demo-home2=${taskId}`]);
+  expect(index.homeIdOf("demo", taskId)).toBe("demo-home2");
+  expect(index.homeOf("demo-home1")).toBeUndefined();
+
+  claim("demo-join", "demo-home2", "demo-home2");
+  expect(worktreeRows()).toEqual([`demo/worktree:demo-home2=${taskId}`]);
+});
+
+it("task desks list excludes worktree bindings", async () => {
+  const { binder, taskId, claim } = await homeSetup();
+  claim("demo-home1", null);
+  expect(binder.taskDesks("demo", taskId)).toEqual(["demo-home1", "demo-task"]);
+  expect(binder.taskDesks("demo", taskId)).not.toContain("worktree:demo-home1");
+});
+
+it("homeIndex retries after a load failure and logs once per streak", async () => {
+  const { dataDir, binder, log } = await homeSetup();
+  const store = join(dataDir, "tasks.sqlite");
+  renameSync(store, `${store}.keep`);
+  writeFileSync(store, "not a database".repeat(400));
+  await expect(binder.homeIndex()).rejects.toThrow();
+  await expect(binder.homeIndex()).rejects.toThrow();
+  expect(await binder.holdsWorktree("/unknown")).toBe(true);
+  const failures = log.mock.calls.filter(([event]) => event === "session.task.hold_check_failed");
+  expect(failures).toHaveLength(1);
+
+  renameSync(`${store}.keep`, store);
+  expect((await binder.homeIndex()).isEmpty).toBe(true);
+});
+
+it("caches a missing home as gone after one archive scan and tolerates a bad archive", async () => {
+  const { dataDir, binder, taskId, claim, write, checkout } = await homeSetup();
+  const home = rec("demo-home1", { worktree: true, worktreePath: checkout("home1") });
+  write(home);
+  claim("demo-home1", null);
+  const index = await binder.homeIndex();
+  expect(index.pathOf("demo-home1")).toBe(home.worktreePath);
+
+  archiveSessions(dataDir, [home]);
+  vi.mocked(readArchivedSession).mockClear();
+  expect(index.pathOf("demo-home1")).toBe(home.worktreePath);
+  expect(readArchivedSession).not.toHaveBeenCalled();
+
+  const missing = rec("demo-home2", { worktree: true, worktreePath: join(dataDir, "absent") });
+  write(missing);
+  claim("demo-home2", "demo-home1");
+  archiveSessions(dataDir, [missing]);
+  vi.mocked(readArchivedSession).mockClear();
+  for (let i = 0; i < 3; i++) expect(index.pathOf("demo-home2")).toBeNull();
+  expect(readArchivedSession).toHaveBeenCalledTimes(1);
+  expect(index.homeAtPath(join(dataDir, "absent"))).toBeUndefined();
+
+  vi.mocked(readArchivedSession).mockImplementationOnce(() => {
+    throw new Error("invalid archive file");
+  });
+  claim("demo-home3", "demo-home2");
+  expect(index.pathOf("demo-home3")).toBeNull();
+  expect(index.pathOf("demo-home3")).toBeNull();
+  expect(taskId).toBeTruthy();
+});
+
+it("holds a home checkout until the task is final and keeps it when status is unreadable", async () => {
+  const { dataDir, binder, taskId, claim, write, checkout, log } = await homeSetup();
+  const path = checkout("home1");
+  write(rec("demo-home1", { worktree: true, worktreePath: path }));
+  claim("demo-home1", null);
+  expect(await binder.holdsWorktree(path)).toBe(true);
+  expect(await binder.holdsWorktree(checkout("other"))).toBe(false);
+  expect((await readTaskHolds(dataDir)).holdOf(path)).toEqual({ project: "demo", taskId });
+
+  const spy = vi.spyOn(taskStore.TaskStore, "readWorktreeHomeRows");
+  spy.mockImplementationOnce(() => {
+    throw new Error("status unreadable");
+  });
+  expect(await binder.holdsWorktree(path)).toBe(true);
+  expect(log).toHaveBeenCalledWith(
+    "session.task.hold_check_failed",
+    expect.objectContaining({ details: expect.objectContaining({ path }) }),
+  );
+  spy.mockRestore();
+
+  runTaskTransaction(taskStore, dataDir, (tx) =>
+    tx.db.prepare("UPDATE tasks SET status = 'done' WHERE id = ?").run(taskId),
+  );
+  expect(await binder.holdsWorktree(path)).toBe(false);
+  expect((await readTaskHolds(dataDir)).holdOf(path)).toBeUndefined();
+});
+
+it("readTaskHolds throws on a corrupt store and returns no holds without one", async () => {
+  const dataDir = await createTempDir("spur-session-tasks-");
+  expect((await readTaskHolds(dataDir)).holdOf("/x")).toBeUndefined();
+  expect(existsSync(join(dataDir, "tasks.sqlite"))).toBe(false);
+  writeFileSync(join(dataDir, "tasks.sqlite"), "not a database".repeat(400));
+  await expect(readTaskHolds(dataDir)).rejects.toThrow();
 });
 
 async function runSetup() {
