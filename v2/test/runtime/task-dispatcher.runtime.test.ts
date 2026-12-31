@@ -1,5 +1,6 @@
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { expect, it } from "vitest";
 import { taskTokenVerifier } from "../../src/task-authority.js";
 import type { TaskQueueView } from "../../src/task-dispatcher.js";
@@ -31,7 +32,6 @@ it("continues a scheduled task on its task home and carries T3 knowledge across 
 if [ -n "$SPUR_TASK" ] && [ -n "$SPUR_SESSION" ] && [ -n "$SPUR_AGENT_LAUNCH_ID" ]; then
   node --input-type=module -e '
     const { writeFile } = await import("node:fs/promises");
-    const { setTimeout: wait } = await import("node:timers/promises");
     const task = process.env.SPUR_TASK;
     const tasks = ${JSON.stringify(root)} + "/tasks/api/";
     const url = tasks + task + "/knowledge";
@@ -49,11 +49,7 @@ if [ -n "$SPUR_TASK" ] && [ -n "$SPUR_SESSION" ] && [ -n "$SPUR_AGENT_LAUNCH_ID"
           authorization:"Bearer " + process.env.SPUR_TASK_ACCESS_TOKEN},
         body:JSON.stringify({expectedRevision:1,assignee:{kind:"member",id:"operator"}}),
       });
-      for (let poll = 0; poll < 60; poll += 1) {
-        assignment = (await assign(task)).status;
-        if (assignment !== 403) break;
-        await wait(250);
-      }
+      assignment = (await assign(task)).status;
       wrongTask = (await assign("2")).status;
     }
     await writeFile(process.env.SPUR_FAKE_AGENT_LOG_DIR + "/" + process.env.SPUR_SESSION + ".task.json",
@@ -138,19 +134,17 @@ projects:
       }
     };
     const selectOwned = async (after?: string): Promise<string | undefined> => {
-      const store = new TaskStore(context.dataDir);
+      const db = new DatabaseSync(join(context.dataDir, "tasks.sqlite"), { readOnly: true });
       try {
-        return store.transaction((tx) => {
-          const value = tx.db
-            .prepare(
-              `SELECT session_id AS id FROM task_queue_attempts
+        const value = db
+          .prepare(
+            `SELECT session_id AS id FROM task_queue_attempts
             WHERE state = 'owned' AND project_id = ? AND session_id != ?`,
-            )
-            .get(project, after ?? "")?.id;
-          return typeof value === "string" ? value : undefined;
-        });
+          )
+          .get(project, after ?? "")?.id;
+        return typeof value === "string" ? value : undefined;
       } finally {
-        store.close();
+        db.close();
       }
     };
     const crossInterval = () => {

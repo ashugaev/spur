@@ -7,7 +7,8 @@ import * as hostMemory from "../../src/host-memory.js";
 import { listSessions, sessionFilePath, writeSession } from "../../src/metadata.js";
 import { IdempotencyKeyConflictError, SessionService } from "../../src/session-service.js";
 import { parseSessionSummaryQuery } from "../../src/session-summary.js";
-import { TaskAuthority } from "../../src/task-authority.js";
+import { TaskAuthority, taskGrantDirectory, taskTokenVerifier } from "../../src/task-authority.js";
+import { queueAttempt } from "../../src/task-queue-store.js";
 import * as taskStore from "../../src/task-store.js";
 import { runTaskTransaction, TaskError } from "../../src/tasks.js";
 import type * as MetadataModule from "../../src/metadata.js";
@@ -33,6 +34,13 @@ type RecoveryInternals = {
   durableSpawnIds: Set<string>;
   protectDurableSpawns(records: readonly SessionRecord[]): void;
   recoverDurableSpawns(): Promise<void>;
+  recoverDurableRuntime(record: SessionRecord): Promise<void>;
+  observeDurableRuntime(
+    record: SessionRecord,
+  ): Promise<{ state: "absent" | "unknown"; reason?: string }>;
+  prepareOriginalTaskLaunch(record: SessionRecord): { issue(): void } | undefined;
+  restoreWithPaneLock(sessionId: string): Promise<unknown>;
+  assertNoHeldCloseoutTake(sessionId: string): void;
   prepareRecoveredSpawn(record: SessionRecord): Promise<unknown>;
   startBackgroundSpawn(prepared: unknown): Promise<unknown>;
   holdBudgetLimitedLaunch(record: SessionRecord): SessionRecord | undefined;
@@ -141,19 +149,31 @@ async function dispatchProducerFixture(state: "prepared" | "owned", sessionId: s
   const service = f.fresh();
   const internal = service as unknown as RecoveryInternals;
   f.seedTasks(1);
-  await service.initializeTaskDispatch(
-    new TaskAuthority(
-      () => f.dataDir,
-      () => null,
-    ),
+  writeFileSync(
+    join(f.dataDir, "task-principals.json"),
+    JSON.stringify({
+      principals: [
+        {
+          id: "owner",
+          projects: { test: "project-operator" },
+          verifier: taskTokenVerifier("fixture-task-dispatch-operator-key-000001"),
+        },
+      ],
+    }),
+    { mode: 0o600 },
   );
+  const authority = new TaskAuthority(
+    () => f.dataDir,
+    (id) => service.taskGrantSession(id),
+  );
+  await service.initializeTaskDispatch(authority);
   const runId = "7bdb96c1-7346-47b5-ae35-587c9266ef7f";
-  const request: SpawnSessionRequest = {
+  const request = {
     project: "test",
     taskId: "1",
     agent: "claude",
     prompt: "fixture dispatch",
-  };
+  } satisfies SpawnSessionRequest;
   const current = f.legacy("dispatch-stage", {
     taskId: "1",
     triggerBirthKey: `task-dispatch:${runId}`,
@@ -173,6 +193,21 @@ async function dispatchProducerFixture(state: "prepared" | "owned", sessionId: s
     spawnReceipt: { version: 1, acceptedAt: new Date(clock).toISOString() },
   });
   runTaskTransaction(taskStore, f.dataDir, (tx) => {
+    const agent = tx.putAgent(
+      "test",
+      "agent",
+      0,
+      {
+        name: "Worker",
+        runtime: "claude",
+        prompt: request.prompt,
+        readOnly: false,
+        maxCopies: 1,
+        onDone: [],
+      },
+      current.createdAt,
+    );
+    if (agent.status !== "ok") throw new Error("Missing test agent definition");
     tx.insertRun({
       projectId: "test",
       taskId: "1",
@@ -198,13 +233,115 @@ async function dispatchProducerFixture(state: "prepared" | "owned", sessionId: s
         `INSERT INTO task_queue_attempts
       (run_id, occurrence_id, project_id, task_id, epoch, rule_id, root, task_status,
         agent_id, owner, request, state, session_id)
-      VALUES (?, 1, 'test', '1', 1, 'rule', 'root', 'backlog', 'agent', 'owner', '{}', ?, ?)`,
+      VALUES (?, 1, 'test', '1', 1, 'rule', 'root', 'backlog', 'agent', 'owner', ?, ?, ?)`,
       )
-      .run(runId, state, sessionId);
+      .run(runId, JSON.stringify({ agent: agent.agent, prompt: request.prompt }), state, sessionId);
   });
   writeSession(f.dataDir, current);
-  return { ...f, internal, current, service, runId };
+  const attempt = () => runTaskTransaction(taskStore, f.dataDir, (tx) => queueAttempt(tx, runId));
+  return { ...f, internal, current, service, runId, authority, attempt };
 }
+
+it.each(["unconsumed", "consumed", "unknown", "stale"] as const)(
+  "reconciles a %s task launch without reissuing authority to an unproven replacement",
+  async (variant) => {
+    const f = await dispatchProducerFixture("owned", "dispatch-stage");
+    const launch = "a".repeat(32);
+    const intent = f.current.spawnIntent;
+    if (!intent) throw new Error("Missing test spawn intent");
+    const record: SessionRecord = {
+      ...f.current,
+      worktree: true,
+      launchCommand: "claude",
+      agentLaunchId: launch,
+      spawnIntent: { ...intent, phase: "launching" },
+    };
+    writeSession(f.dataDir, record);
+    const first = f.internal.prepareOriginalTaskLaunch(record);
+    expect(f.attempt()?.originalLaunch).toBeNull();
+    if (!first) throw new Error("Missing test launch");
+    first.issue();
+    expect(f.attempt()).toMatchObject({ originalLaunch: launch, grantLaunch: launch });
+    if (variant !== "consumed") {
+      const fileLaunch = variant === "stale" ? "c".repeat(32) : launch;
+      writeFileSync(join(taskGrantDirectory(f.dataDir), `${f.runId}.${fileLaunch}`), "", {
+        mode: 0o600,
+      });
+    }
+    await f.service.initializeTaskDispatch(f.authority);
+    const reclaimed = variant === "unconsumed" || variant === "unknown";
+    expect(f.attempt()?.originalLaunch).toBe(reclaimed ? null : launch);
+    vi.spyOn(f.internal, "observeDurableRuntime").mockResolvedValue(
+      variant === "unknown"
+        ? { state: "unknown", reason: "probe unavailable" }
+        : { state: "absent" },
+    );
+    const prepare = vi.spyOn(f.internal, "prepareRecoveredSpawn").mockResolvedValue(undefined);
+    const start = vi.spyOn(f.internal, "startBackgroundSpawn").mockResolvedValue(undefined);
+    if (variant !== "unconsumed") {
+      await expect(f.internal.recoverDurableRuntime(record)).rejects.toThrow();
+      expect(prepare).not.toHaveBeenCalled();
+      expect(start).not.toHaveBeenCalled();
+      return;
+    }
+    await f.internal.recoverDurableRuntime(record);
+    expect(start).toHaveBeenCalledOnce();
+    expect(f.raw("test", record.id)).toMatchObject({
+      status: "spawning",
+      spawnIntent: { phase: "workspace_ready" },
+    });
+    const retry = f.internal.prepareOriginalTaskLaunch({
+      ...record,
+      agentLaunchId: "b".repeat(32),
+    });
+    if (!retry) throw new Error("Missing retry launch");
+    retry.issue();
+    expect(f.attempt()).toMatchObject({
+      originalLaunch: "b".repeat(32),
+      grantLaunch: "b".repeat(32),
+    });
+  },
+);
+
+it("keeps the original worker grant after rejected restore and handoff", async () => {
+  const f = await dispatchProducerFixture("owned", "dispatch-stage");
+  const launch = "a".repeat(32);
+  const verifier = "b".repeat(64);
+  const running: SessionRecord = {
+    ...f.current,
+    status: "running",
+    agentLaunchId: launch,
+    launchCommand: "claude",
+  };
+  writeSession(f.dataDir, running);
+  runTaskTransaction(taskStore, f.dataDir, (tx) =>
+    tx.db
+      .prepare(
+        `UPDATE task_queue_attempts SET original_launch = ?, grant_launch = ?, grant_verifier = ?
+         WHERE run_id = ?`,
+      )
+      .run(launch, launch, verifier, f.runId),
+  );
+  vi.spyOn(f.internal, "restoreWithPaneLock").mockRejectedValue(new Error("restore rejected"));
+  await expect(f.service.restore(running.id)).rejects.toThrow("restore rejected");
+  vi.spyOn(f.internal, "assertNoHeldCloseoutTake")
+    .mockImplementationOnce(() => undefined)
+    .mockImplementationOnce(() => {
+      throw new Error("closeout take landed before handoff");
+    });
+  await expect(
+    f.service.handoff(
+      running.id,
+      { agent: "claude" },
+      { todoActor: { kind: "human", origin: "cli" } },
+    ),
+  ).rejects.toThrow("closeout take landed before handoff");
+  expect(f.attempt()).toMatchObject({
+    originalLaunch: launch,
+    grantLaunch: launch,
+    grantVerifier: verifier,
+  });
+});
 
 it.each(["staged", "mismatched", "unreadable", "owned"] as const)(
   "checks the exact %s dispatch marker before registration or runtime recovery",

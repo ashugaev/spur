@@ -14,8 +14,14 @@ import {
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { queueAttempt, queueProject, queueSpawnSnapshot } from "./task-queue-store.js";
+import {
+  queueAttempt,
+  queueProject,
+  queueSpawnSnapshot,
+  TASK_DISPATCH_BIRTH_PREFIX,
+} from "./task-queue-store.js";
 import type { TaskTransaction } from "./task-store.js";
+import type { SessionRecord } from "./types.js";
 
 const id = z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/);
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
@@ -48,13 +54,10 @@ export type TaskActor =
   | { kind: "member"; id: string }
   | { kind: "worker"; runId: string; root: string };
 
-export interface TaskGrantSession {
-  project: string;
-  taskId?: string;
-  status: string;
-  agentLaunchId?: string;
-  handoffSuccessorId?: string;
-}
+type TaskGrantSession = Pick<
+  SessionRecord,
+  "project" | "taskId" | "status" | "agentLaunchId" | "handoffSuccessorId" | "triggerBirthKey"
+> & { spawnIntent?: Pick<NonNullable<SessionRecord["spawnIntent"]>, "phase"> };
 
 export function taskTokenVerifier(token: string): string {
   return createHash("sha256").update(token).digest("hex");
@@ -77,8 +80,13 @@ export function recoverTaskGrantFiles(
   for (const name of readdirSync(directory)) {
     const parsed = grantFile.exec(name);
     if (!parsed?.[1] || !parsed[2]) continue;
+    try {
+      unlinkSync(join(directory, name));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw error;
+    }
     revoke(parsed[1], parsed[2]);
-    unlinkSync(join(directory, name));
   }
 }
 
@@ -177,6 +185,7 @@ export class TaskAuthority {
       attempt.taskId !== taskId ||
       !attempt.sessionId ||
       !attempt.grantLaunch ||
+      attempt.originalLaunch !== attempt.grantLaunch ||
       !attempt.grantVerifier ||
       !matchesVerifier(token, attempt.grantVerifier)
     )
@@ -185,7 +194,9 @@ export class TaskAuthority {
     if (
       session?.project !== project ||
       session.taskId !== taskId ||
-      session.status !== "running" ||
+      (session.status !== "running" &&
+        !(session.status === "spawning" && session.spawnIntent?.phase === "launching")) ||
+      session.triggerBirthKey !== `${TASK_DISPATCH_BIRTH_PREFIX}${runId}` ||
       session.agentLaunchId !== attempt.grantLaunch ||
       session.handoffSuccessorId !== undefined
     )

@@ -568,6 +568,7 @@ import {
   queueProject,
   queueSpawnSnapshot,
   queueTaskState,
+  TASK_DISPATCH_BIRTH_PREFIX,
   type QueueAttempt,
 } from "./task-queue-store.js";
 import type { StoredAgentDefinition, Task } from "./task-store.js";
@@ -4146,8 +4147,6 @@ export const _sessionEnvBaseForTests = sessionEnvBase;
 function newAgentLaunchId(): string {
   return randomBytes(16).toString("hex");
 }
-
-const TASK_DISPATCH_BIRTH_PREFIX = "task-dispatch:";
 
 function dispatchRunId(record: Pick<SessionRecord, "triggerBirthKey">): string | undefined {
   const key = record.triggerBirthKey;
@@ -22883,25 +22882,20 @@ export class SessionService {
         this.assertSpawnNotKilled(sessionId);
         this.assertTelegramHandoffRoute(runningRecord, telegramRoute);
         launchCandidate = runningRecord;
-        const taskAccess = this.originalTaskGrant(runningRecord);
-        try {
-          await createTmuxSession({
-            sessionName: launchSessionId,
-            cwd: workspacePath,
-            launchCommand: launchPlan.launchCommand,
-            launchScriptDir: sessionToolDir,
-            env: sessionEnv,
-            ...(taskAccess ? { taskAccess } : {}),
-            beforeLaunch: () => {
-              this.assertSpawnNotKilled(launchSessionId);
-              this.assertTelegramHandoffRoute(runningRecord, telegramRoute);
-            },
-          });
-        } catch (error) {
-          const runId = dispatchRunId(runningRecord);
-          if (taskAccess && runId) this.revokeTaskGrant(runId, agentLaunchId);
-          throw error;
-        }
+        const taskLaunch = this.prepareOriginalTaskLaunch(runningRecord);
+        await createTmuxSession({
+          sessionName: launchSessionId,
+          cwd: workspacePath,
+          launchCommand: launchPlan.launchCommand,
+          launchScriptDir: sessionToolDir,
+          env: sessionEnv,
+          ...(taskLaunch?.access ? { taskAccess: taskLaunch.access } : {}),
+          beforeLaunch: () => {
+            this.assertSpawnNotKilled(launchSessionId);
+            this.assertTelegramHandoffRoute(runningRecord, telegramRoute);
+            taskLaunch?.issue();
+          },
+        });
         this.assertSpawnNotKilled(launchSessionId);
         const current = readSession(this.config.dataDir, runningRecord.id);
         if (current && hasQueuedMessages(current)) {
@@ -23116,7 +23110,10 @@ export class SessionService {
       if (interrupted?.spawnIntent?.phase === "launching") {
         const evidence = await this.observeDurableRuntime(interrupted);
         launchProvenAbsent =
-          evidence.state === "absent" && interrupted.spawnIntent.submission.state === "pending";
+          evidence.state === "absent" &&
+          (dispatchRunId(interrupted)
+            ? !launchedRecord && this.taskDispatchLaunchCanRetry(interrupted)
+            : interrupted.spawnIntent.submission.state === "pending");
         if (!launchProvenAbsent) {
           this.holdDurableSpawn(sessionId, error instanceof Error ? error.message : String(error));
           return "completed";
@@ -23274,7 +23271,7 @@ export class SessionService {
     this.taskAuthority = authority;
     try {
       recoverTaskGrantFiles(this.config.dataDir, (runId, launchId) =>
-        this.revokeTaskGrant(runId, launchId),
+        this.retireUnusedTaskLaunch(runId, launchId),
       );
       this.taskGrantsReady = true;
     } catch {
@@ -23614,14 +23611,69 @@ export class SessionService {
     this.retireDurableSpawn({ ...record, status: "killed", updatedAt: nowIso() });
   }
 
-  private revokeTaskGrant(runId: string, launchId?: string): void {
+  private revokeTaskGrant(record: Pick<SessionRecord, "triggerBirthKey" | "agentLaunchId">): void {
+    const runId = dispatchRunId(record);
+    const launchId = record.agentLaunchId;
+    if (!runId || !launchId) return;
     this.taskBinder.dispatchTransaction((tx) => {
       tx.db
         .prepare(
           `UPDATE task_queue_attempts SET grant_verifier = NULL, grant_launch = NULL
-        WHERE run_id = ? AND (? IS NULL OR grant_launch = ?)`,
+        WHERE run_id = ? AND grant_launch = ?`,
         )
-        .run(runId, launchId ?? null, launchId ?? null);
+        .run(runId, launchId);
+    });
+  }
+
+  private taskDispatchLaunchCanRetry(record: SessionRecord): boolean {
+    const runId = dispatchRunId(record);
+    if (!runId) return true;
+    if (record.status !== "spawning" || record.spawnIntent?.pane) return false;
+    return this.taskBinder.dispatchTransaction((tx) => {
+      const attempt = queueAttempt(tx, runId);
+      return (
+        attempt?.state === "owned" &&
+        attempt.project === record.project &&
+        attempt.taskId === record.taskId &&
+        attempt.sessionId === record.id &&
+        tx.getRun(record.project, runId)?.sessionId === record.id &&
+        attempt.originalLaunch === null
+      );
+    });
+  }
+
+  /** The daemon won the private file's unlink race, so the pane cannot consume it. */
+  private retireUnusedTaskLaunch(runId: string, launchId: string): void {
+    this.taskBinder.dispatchTransaction((tx) => {
+      const attempt = queueAttempt(tx, runId);
+      const record = attempt?.sessionId && readSession(this.config.dataDir, attempt.sessionId);
+      if (
+        attempt?.state === "owned" &&
+        record &&
+        record.status === "spawning" &&
+        record.spawnIntent?.phase === "launching" &&
+        !record.spawnIntent.pane &&
+        record.project === attempt.project &&
+        record.taskId === attempt.taskId &&
+        dispatchRunId(record) === runId &&
+        record.agentLaunchId === launchId &&
+        tx.getRun(record.project, runId)?.sessionId === record.id
+      ) {
+        tx.db
+          .prepare(
+            `UPDATE task_queue_attempts SET original_launch = NULL,
+           grant_verifier = NULL, grant_launch = NULL
+         WHERE run_id = ? AND state = 'owned' AND session_id = ? AND original_launch = ?`,
+          )
+          .run(runId, record.id, launchId);
+      } else {
+        tx.db
+          .prepare(
+            `UPDATE task_queue_attempts SET grant_verifier = NULL, grant_launch = NULL
+           WHERE run_id = ? AND grant_launch = ?`,
+          )
+          .run(runId, launchId);
+      }
     });
   }
 
@@ -23653,13 +23705,14 @@ export class SessionService {
     });
   }
 
-  private originalTaskGrant(
-    record: SessionRecord,
-  ): { token: string; directory: string; filename: string } | undefined {
+  private prepareOriginalTaskLaunch(record: SessionRecord) {
     const runId = dispatchRunId(record);
+    if (!runId) return undefined;
     const launch = record.agentLaunchId;
-    if (!runId || !launch || !this.taskAuthority || !this.taskGrantsReady) return undefined;
-    return this.taskBinder.dispatchTransaction((tx) => {
+    const taskId = record.taskId;
+    if (!launch || !taskId || !this.taskAuthority)
+      throw new Error("Task dispatcher cannot issue a private launch");
+    const token = this.taskBinder.dispatchTransaction((tx) => {
       const attempt = queueAttempt(tx, runId);
       const run = tx.getRun(record.project, runId);
       if (
@@ -23670,13 +23723,14 @@ export class SessionService {
         run?.sessionId !== record.id ||
         attempt.originalLaunch !== null
       )
-        return undefined;
+        throw new Error("Task dispatcher launch ownership changed");
       const snapshot = queueSpawnSnapshot(tx, runId);
       const current = tx.getAgent(record.project, attempt.agentId);
       const owner = tx.db
         .prepare("SELECT owner FROM task_queue_attempts WHERE run_id = ?")
         .get(runId)?.owner;
       const canWrite =
+        this.taskGrantsReady &&
         snapshot &&
         !snapshot.agent.readOnly &&
         !record.restrictWrites &&
@@ -23685,18 +23739,43 @@ export class SessionService {
         isDeepStrictEqual(snapshot.agent, current) &&
         typeof owner === "string" &&
         this.taskAuthority?.isOperator(record.project, owner);
-      const token = canWrite
-        ? `task-worker.${runId}.${randomBytes(32).toString("base64url")}`
-        : undefined;
-      const directory = token ? taskGrantDirectory(this.config.dataDir) : undefined;
-      tx.db
-        .prepare(
-          `UPDATE task_queue_attempts SET original_launch = ?, grant_launch = ?, grant_verifier = ?
-        WHERE run_id = ? AND state = 'owned' AND original_launch IS NULL`,
-        )
-        .run(launch, token ? launch : null, token ? taskTokenVerifier(token) : null, runId);
-      return token && directory ? { token, directory, filename: `${runId}.${launch}` } : undefined;
+      return canWrite ? `task-worker.${runId}.${randomBytes(32).toString("base64url")}` : undefined;
     });
+    let issued = false;
+    return {
+      access: this.taskGrantsReady
+        ? {
+            token,
+            directory: taskGrantDirectory(this.config.dataDir),
+            filename: `${runId}.${launch}`,
+            onUnconsumed: () => this.retireUnusedTaskLaunch(runId, launch),
+          }
+        : undefined,
+      issue: () => {
+        if (issued) return;
+        this.taskBinder.dispatchTransaction((tx) => {
+          const bound = tx.db
+            .prepare(
+              `UPDATE task_queue_attempts SET original_launch = ?, grant_launch = ?, grant_verifier = ?
+             WHERE run_id = ? AND state = 'owned' AND original_launch IS NULL
+               AND session_id = ? AND project_id = ? AND task_id = ?
+             RETURNING run_id`,
+            )
+            .get(
+              launch,
+              token ? launch : null,
+              token ? taskTokenVerifier(token) : null,
+              runId,
+              record.id,
+              record.project,
+              taskId,
+            );
+          if (!bound || tx.getRun(record.project, runId)?.sessionId !== record.id)
+            throw new Error("Task dispatcher launch ownership changed");
+        });
+        issued = true;
+      },
+    };
   }
 
   private async acceptBackgroundSpawn(
@@ -24109,7 +24188,8 @@ export class SessionService {
     const intent = record.spawnIntent;
     if (!intent) return;
     const fenceStartupReceipt = hasRunningCodexStartupCheckpoint(record);
-    if (record.agent === "opencode" && !record.agentSessionId) {
+    const openCodeIdentityMissing = record.agent === "opencode" && !record.agentSessionId;
+    if (openCodeIdentityMissing && !dispatchRunId(record)) {
       throw new Error(`OpenCode native launch identity remains uncertain for ${record.id}`);
     }
     const evidence = await this.observeDurableRuntime(record);
@@ -24130,7 +24210,11 @@ export class SessionService {
         )
           return;
         const submission = current.spawnIntent.submission;
-        if (submission.state !== "pending") {
+        const dispatch = dispatchRunId(current);
+        const dispatchCanRetry = dispatch !== undefined && this.taskDispatchLaunchCanRetry(current);
+        if (openCodeIdentityMissing && !dispatchCanRetry)
+          throw new Error(`OpenCode native launch identity remains uncertain for ${record.id}`);
+        if (submission.state !== "pending" && !dispatchCanRetry) {
           const binding = submission.ackBaseline
             ? await resumeAgentSubmitAckBinding(
                 current.agent,
@@ -24168,6 +24252,8 @@ export class SessionService {
           }
           throw new Error(startupRecoveryMessage("uncertainSubmission", record.id));
         }
+        if (dispatch && !dispatchCanRetry)
+          throw new Error(startupRecoveryMessage("uncertainOwner", record.id));
         if (!current.worktree && !current.spawnIntent.request.reuseWorkspaceSessionId) {
           const request = current.spawnIntent.request;
           const project = request.bootstrap
@@ -24195,6 +24281,8 @@ export class SessionService {
       });
       return;
     }
+    if (openCodeIdentityMissing)
+      throw new Error(`OpenCode native launch identity remains uncertain for ${record.id}`);
     const { generation } = evidence;
     const verifyAgentLiveness = async (current: SessionRecord) => {
       if (current.agentLaunchId !== record.agentLaunchId) return false;
@@ -31650,7 +31738,7 @@ export class SessionService {
   private async killAgentPaneAndConfirmExit(
     session: Pick<
       SessionRecord,
-      "id" | "tmuxSession" | "agent" | "launchCommand" | "agentLaunchId"
+      "id" | "tmuxSession" | "agent" | "launchCommand" | "agentLaunchId" | "triggerBirthKey"
     >,
     options: {
       failOnSurvivors: boolean;
@@ -31761,18 +31849,19 @@ export class SessionService {
       // Exit is confirmed only when the pane lookup and process capture could
       // see the agent and tmux now reports no live pane for the session
       // (killTmuxSession hides kill failures).
-      if (!options.confirmExit) return { exitConfirmed: false };
+      const dispatch = dispatchRunId(session);
+      if (!options.confirmExit && !dispatch) return { exitConfirmed: false };
       const remaining = await wait(
         this.lookupSessionPanePidsQuietly(session.tmuxSession, { fresh: true }),
       );
       assertActive();
-      return {
-        exitConfirmed:
-          paneLookup.status === "ok" &&
-          capture.status === "ok" &&
-          remaining.status === "ok" &&
-          remaining.panePids.length === 0,
-      };
+      const exitConfirmed =
+        paneLookup.status === "ok" &&
+        capture.status === "ok" &&
+        remaining.status === "ok" &&
+        remaining.panePids.length === 0;
+      if (exitConfirmed && dispatch) this.revokeTaskGrant(session);
+      return { exitConfirmed };
     }
     this.logEvent("session.agent_process.survivors", {
       level: "error",
@@ -33781,8 +33870,6 @@ export class SessionService {
     const owner = this.lifecycle.begin("restore", [sessionId], request.operationId);
     const operation = createRestoreOperation(options?.signal, () => this.lifecycle.owns(owner));
     try {
-      const runId = dispatchRunId(current);
-      if (runId) this.revokeTaskGrant(runId);
       const result = await operation.wait(this.restoreWithPaneLock(sessionId, request, operation));
       operation.assertActive();
       const settled = this.settleLifecycle(owner, true);
@@ -35858,8 +35945,6 @@ export class SessionService {
         throw new Error(`Handoff already in flight for ${sessionId}`);
       }
       const { session } = this.validateHandoffSource(sessionId, options);
-      const dispatch = dispatchRunId(session);
-      if (dispatch) this.revokeTaskGrant(dispatch);
       // A take may have landed while this call waited on the lock.
       this.assertNoHeldCloseoutTake(sessionId);
       if (this.prAlertTransferFrom(session, "handoff")?.kind === "owner")
@@ -36577,6 +36662,7 @@ export class SessionService {
           retainInList: true,
         };
         writeSession(this.config.dataDir, stopped);
+        this.revokeTaskGrant(stopped);
         this.stateCache.delete(sessionId);
         await this.killAgentPaneAndConfirmExit(session, { failOnSurvivors: false });
         // The forced stop skips the transition capture: take the tail since the last one.

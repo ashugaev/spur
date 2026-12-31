@@ -84,6 +84,8 @@ export interface QueueOccurrence {
   root: string;
 }
 
+export const TASK_DISPATCH_BIRTH_PREFIX = "task-dispatch:";
+
 export interface QueueAttempt {
   runId: string;
   occurrenceId: number;

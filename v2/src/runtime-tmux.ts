@@ -1456,7 +1456,12 @@ export async function createTmuxSession(input: {
   /** Session tool dir; holds the launch script, removed with the session. */
   launchScriptDir: string;
   env?: Record<string, string>;
-  taskAccess?: { token: string; directory: string; filename: string };
+  taskAccess?: {
+    token: string | undefined;
+    directory: string;
+    filename: string;
+    onUnconsumed: () => void;
+  };
   operation?: RestoreOperationContext;
   beforeLaunch?: () => void;
 }): Promise<void> {
@@ -1466,7 +1471,7 @@ export async function createTmuxSession(input: {
   // Env file lives in the session tool dir, so it goes away with the session
   // if the pane never starts; the pane deletes it on start otherwise.
   const access = input.taskAccess;
-  if (access) paneEnv[TASK_ACCESS_ENV] = access.token;
+  if (access?.token) paneEnv[TASK_ACCESS_ENV] = access.token;
   const envFile = writePaneEnvFile(
     access?.directory ?? input.launchScriptDir,
     paneEnv,
@@ -1491,7 +1496,13 @@ export async function createTmuxSession(input: {
     );
   } catch (error) {
     try {
-      rmSync(envFile, { force: true });
+      if (access) {
+        // The pane must win this same unlink before it can export or start.
+        unlinkSync(envFile);
+        access.onUnconsumed();
+      } else {
+        rmSync(envFile, { force: true });
+      }
     } catch {
       // Preserve the launch/authorization failure when local cleanup also fails.
     }

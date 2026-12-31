@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { expect, it } from "vitest";
 import { startServer } from "../../src/server.js";
 import { TaskAuthority, taskTokenVerifier } from "../../src/task-authority.js";
+import { TASK_DISPATCH_BIRTH_PREFIX } from "../../src/task-queue-store.js";
 import { TaskStore } from "../../src/task-store.js";
 import { TaskService } from "../../src/tasks.js";
 import { createTempDir, findFreePort } from "../helpers/common.js";
@@ -21,11 +22,23 @@ it("fences a verified writing worker to its own task, current launch and narrow 
     }),
     { mode: 0o600 },
   );
+  const runId = "24ba26e0-5471-401a-858a-a7fa32fde6e5";
   let agentLaunchId = "launch-first";
+  let phase: "workspace_ready" | "launching" = "workspace_ready";
+  let status: "spawning" | "stopped" = "spawning";
   const authority = new TaskAuthority(
     () => dataDir,
     (id) =>
-      id === "worker" ? { project: "api", taskId: "1", status: "running", agentLaunchId } : null,
+      id === "worker"
+        ? {
+            project: "api",
+            taskId: "1",
+            status,
+            agentLaunchId,
+            triggerBirthKey: `${TASK_DISPATCH_BIRTH_PREFIX}${runId}`,
+            spawnIntent: { phase },
+          }
+        : null,
   );
   const service = new TaskService(
     { hasProject: (id) => id === "api", getDataDir: () => dataDir },
@@ -33,7 +46,6 @@ it("fences a verified writing worker to its own task, current launch and narrow 
   );
   await service.create({ project: "api", title: "Worker task" }, `Bearer ${op}`);
   await service.create({ project: "api", title: "Another task" });
-  const runId = "24ba26e0-5471-401a-858a-a7fa32fde6e5";
   const token = `task-worker.${runId}.${"x".repeat(43)}`;
   const header = `Bearer ${token}`;
   const now = new Date().toISOString();
@@ -80,6 +92,10 @@ it("fences a verified writing worker to its own task, current launch and narrow 
     store.close();
   }
   const assign = { expectedRevision: 1, assignee: { kind: "member", id: "owner" } };
+  await expect(service.assign("api", "1", assign, header)).rejects.toMatchObject({
+    statusCode: 403,
+  });
+  phase = "launching";
   await expect(service.assign("api", "2", assign, header)).rejects.toMatchObject({
     statusCode: 403,
   });
@@ -92,6 +108,11 @@ it("fences a verified writing worker to its own task, current launch and narrow 
   expect(
     await service.changeStatus("api", "1", { expectedRevision: 2, status: "todo" }, header),
   ).toMatchObject({ task: { status: "todo", revision: 3 } });
+  status = "stopped";
+  await expect(
+    service.changeStatus("api", "1", { expectedRevision: 3, status: "done" }, header),
+  ).rejects.toMatchObject({ statusCode: 403 });
+  status = "spawning";
   agentLaunchId = "launch-replacement";
   await expect(
     service.changeStatus("api", "1", { expectedRevision: 3, status: "done" }, header),
