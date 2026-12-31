@@ -433,7 +433,6 @@ import {
   readServiceInstance,
   readSession,
   decodeTaskDispatchEnvelope,
-  inspectTaskDispatchSession,
   publishTaskDispatchSession,
   sessionRecordExists,
   readInterfaceConsent,
@@ -22480,15 +22479,19 @@ export class SessionService {
         project.sessionPrefix,
       );
       this.spawnsPreparing.add(sessionId);
-      authRegistration = await this.prepareSessionAuthorization(
-        sessionId,
-        agent,
-        project,
-        requestedAuthAccount(request, agent),
-        false,
-        request.forceQuota === true,
-        dispatch !== undefined,
-      );
+      // A joined dispatch has no preflight, and its unpublished checkout may be retired.
+      const defersDispatchAuthorization = dispatch !== undefined && Boolean(taskPlan?.join);
+      if (!defersDispatchAuthorization) {
+        authRegistration = await this.prepareSessionAuthorization(
+          sessionId,
+          agent,
+          project,
+          requestedAuthAccount(request, agent),
+          false,
+          request.forceQuota === true,
+          dispatch !== undefined,
+        );
+      }
       const preflightBatchId = await this.preflightUsageStore.resolve(
         request.project,
         request.preflightBatchId,
@@ -22584,8 +22587,9 @@ export class SessionService {
           : {}),
       });
       const keepClaudePreflightAuthorization =
-        agent === "claude" && !checkout && !request.branch && worktree
-          ? project.preflight !== undefined && prompt.length > 0
+        agent === "claude" &&
+        (defersDispatchAuthorization || (!checkout && !request.branch && worktree))
+          ? !defersDispatchAuthorization && project.preflight !== undefined && prompt.length > 0
           : undefined;
       const { deferredClaudeEffort, ...acceptedLaunchSelection } = launchSelection;
       launchSelection = acceptedLaunchSelection;
@@ -24341,18 +24345,6 @@ export class SessionService {
           details: { status: "spawn_failed" },
         },
         nowIso(),
-      );
-    });
-  }
-
-  private blocksTaskDispatchJoinRename(project: string, checkout: string): boolean {
-    if (!this.taskAuthority) return false;
-    return this.taskBinder.readDispatchPublications({ project, checkout }).some((publication) => {
-      const { candidate, receipt } = this.decodeTaskDispatchPublication(publication);
-      return (
-        receipt.plan.kind === "join" &&
-        receipt.plan.workspacePath === checkout &&
-        inspectTaskDispatchSession(this.config.dataDir, candidate) === null
       );
     });
   }
@@ -31847,13 +31839,6 @@ export class SessionService {
         )
           return conflict("Git checkout changed before branch rename");
         assertBindings(readMembers());
-        let dispatchJoin: boolean;
-        try {
-          dispatchJoin = this.blocksTaskDispatchJoinRename(initial.project, identity.root);
-        } catch {
-          return conflict("Cannot verify pending task worktree ownership");
-        }
-        if (dispatchJoin) return conflict("Workspace lifecycle operation is in progress");
         try {
           await renameWorkspaceBranch(identity.root, identity.branch, request.name);
         } catch (error) {

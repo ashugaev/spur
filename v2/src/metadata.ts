@@ -2782,21 +2782,6 @@ function readTaskDispatchPublication(path: string): TaskDispatchPublicationFile 
   }
 }
 
-function readTaskDispatchPublicationLocked(
-  path: string,
-  archivePath: string,
-  candidate: SessionRecord,
-): { kind: "live" | "archived"; publication: TaskDispatchPublicationFile } | null {
-  const live = readTaskDispatchPublication(path);
-  const archived = readTaskDispatchPublication(archivePath);
-  if (live && archived) throw new Error("Task dispatch session exists both live and archived");
-  const publication = live ?? archived;
-  if (!publication) return null;
-  if (!isDeepStrictEqual(publication.record.taskDispatchReceipt, candidate.taskDispatchReceipt))
-    throw new Error("Task dispatch session receipt mismatch");
-  return { kind: live ? "live" : "archived", publication };
-}
-
 function syncTaskDispatchEntry(
   path: string,
   directory: boolean,
@@ -2844,21 +2829,6 @@ function syncTaskDispatchPublication(
   syncTaskDispatchEntry(dataDir, true);
 }
 
-/** Inspect an exact receipt without confirming durability for outbox acknowledgment. */
-export function inspectTaskDispatchSession(
-  dataDir: string,
-  candidate: SessionRecord,
-): { kind: "live" | "archived"; record: SessionRecord } | null {
-  const normalized = normalizeTaskDispatchEnvelope(candidate);
-  const dataRoot = realpathSync(dataDir);
-  const path = sessionFilePath(dataRoot, normalized.project, normalized.id);
-  const archivePath = archivedSessionFilePath(dataRoot, normalized.project, normalized.id);
-  return withSessionRecordLock(dataRoot, normalized, SESSION_RECORD_WRITE_WAIT_MS, () => {
-    const existing = readTaskDispatchPublicationLocked(path, archivePath, normalized);
-    return existing && { kind: existing.kind, record: existing.publication.record };
-  });
-}
-
 /** Publish the owned outbox record once without rewriting a live or archived successor state. */
 export function publishTaskDispatchSession(
   dataDir: string,
@@ -2887,16 +2857,20 @@ export function publishTaskDispatchSession(
   const path = sessionFilePath(dataRoot, normalized.project, normalized.id);
   const archivePath = archivedSessionFilePath(dataRoot, normalized.project, normalized.id);
   const result = withSessionRecordLock(dataRoot, normalized, SESSION_RECORD_WRITE_WAIT_MS, () => {
-    const existing = readTaskDispatchPublicationLocked(path, archivePath, normalized);
+    const live = readTaskDispatchPublication(path);
+    const archived = readTaskDispatchPublication(archivePath);
+    if (live && archived) throw new Error("Task dispatch session exists both live and archived");
+    const existing = live ?? archived;
     if (existing) {
-      const live = existing.kind === "live";
+      if (!isDeepStrictEqual(existing.record.taskDispatchReceipt, normalized.taskDispatchReceipt))
+        throw new Error("Task dispatch session receipt mismatch");
       syncTaskDispatchPublication(
         dataRoot,
         live ? path : archivePath,
-        existing.publication,
+        existing,
         live ? undefined : path,
       );
-      return { kind: existing.kind, record: existing.publication.record };
+      return { kind: live ? ("live" as const) : ("archived" as const), record: existing.record };
     }
     if (!beforeCreate || beforeCreate() === false) return null;
     const queuedEdge = writeSessionRecordLocked(dataRoot, path, null, normalized, true);

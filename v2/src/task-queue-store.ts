@@ -153,29 +153,10 @@ export function taskDispatchPublication(
   return row ? publicationRowSchema.parse(row) : null;
 }
 
-/** Rename checks the checkout across projects and fails closed for malformed local reservations. */
-export function readTaskDispatchPublicationRows(
-  db: DatabaseSync,
-  join?: { project: string; checkout: string },
-): TaskDispatchPublication[] {
-  const checkoutPath = "$.taskDispatchReceipt.plan.workspacePath";
-  const joinedFilter = `WHERE p.fresh = 0 AND CASE
-    WHEN NOT json_valid(p.envelope) THEN p.project_id = ?1
-    WHEN json_type(p.envelope, '${checkoutPath}') IS NOT 'text' THEN p.project_id = ?1
-    ELSE json_extract(p.envelope, '${checkoutPath}') = ?2
-  END AND EXISTS (
-    SELECT 1 FROM task_queue_attempts a
-    JOIN task_runs r ON r.project_id = a.project_id AND r.run_id = a.run_id
-      AND r.task_id = a.task_id AND r.session_id = a.session_id AND r.agent_id = a.agent_id
-    WHERE a.run_id = p.run_id AND a.project_id = p.project_id
-      AND a.task_id = p.task_id AND a.session_id = p.session_id AND a.state = 'owned'
-  )`;
+export function readTaskDispatchPublicationRows(db: DatabaseSync): TaskDispatchPublication[] {
   return db
-    .prepare(
-      `SELECT ${publicationColumns} FROM task_dispatch_publications p
-       ${join ? joinedFilter : ""} ORDER BY rowid`,
-    )
-    .all(...(join ? [join.project, join.checkout] : []))
+    .prepare(`SELECT ${publicationColumns} FROM task_dispatch_publications ORDER BY rowid`)
+    .all()
     .map((row) => publicationRowSchema.parse(row));
 }
 
