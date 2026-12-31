@@ -616,6 +616,7 @@ async function mutateTmux(
 export type SensitiveTmuxOperation =
   | "load-buffer"
   | "paste-buffer"
+  | "submit-key"
   | "scrub-buffer"
   | "delete-buffer"
   | "prove-buffer-absent";
@@ -634,6 +635,10 @@ export class SensitiveTmuxTransportError extends Error {
     this.operation = args.operation;
     this.sessionName = args.sessionName;
   }
+}
+
+export function isSensitiveSubmitUnknown(error: unknown): boolean {
+  return error instanceof SensitiveTmuxTransportError && error.operation === "submit-key";
 }
 
 export class SensitiveTmuxCleanupError extends Error {
@@ -1783,7 +1788,16 @@ export async function sendSensitiveMessageToTmux(
     if (!useBracketedPaste) {
       await sleep(DEFAULT_SUBMIT_DELAY_MS);
     }
-    await tmux("send-keys", "-t", target, "Enter");
+    try {
+      await tmux("send-keys", "-t", target, "Enter");
+    } catch (error) {
+      // The server can process Enter before the tmux client fails to reply.
+      throw makeSensitiveTransportError(
+        sessionName,
+        "submit-key",
+        sensitiveErrorCode(error, "sensitive_tmux_submit_failed"),
+      );
+    }
   } catch (error) {
     if (error instanceof SensitiveTmuxTransportError && error.operation === "load-buffer") {
       await cleanupSensitiveTmuxBuffer(sessionName, bufferName, error);

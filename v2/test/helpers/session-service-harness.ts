@@ -1152,6 +1152,8 @@ vi.mock("../../src/runtime-tmux.js", async (importOriginal) => {
     PasteNotInComposerError: actual.PasteNotInComposerError,
     ClaudeStartupDialogError: actual.ClaudeStartupDialogError,
     TmuxProbeUnknownError: actual.TmuxProbeUnknownError,
+    SensitiveTmuxTransportError: actual.SensitiveTmuxTransportError,
+    isSensitiveSubmitUnknown: actual.isSensitiveSubmitUnknown,
     isHistoricalPsProbeDiagnostic: actual.isHistoricalPsProbeDiagnostic,
     captureTmuxPane: captureTmuxPaneMock,
     captureTmuxPaneWithCursor: captureTmuxPaneWithCursorMock,

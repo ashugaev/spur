@@ -4,6 +4,7 @@ import { writeStderr } from "./io.js";
 import { allowsPrAlertBatch, isOwnerGatedBatch, isPrAlertEvent } from "./pr-alert-owner.js";
 import { isLaneVerdictKey } from "./review-providers/github.js";
 import { resolveWorkspaceState } from "./workspace-store.js";
+import { isSensitiveSubmitUnknown } from "./runtime-tmux.js";
 import { renderSpawnPrompt } from "./prompt-template.js";
 import { logSpurEvent, logUserInputEvent, type SpurLogEntry } from "./event-log.js";
 import {
@@ -20,13 +21,13 @@ import {
   writePendingSpawnWork,
   deletePendingSpawnWork,
   deletePendingSendBatchConditional,
-  readPendingSendBatch,
   deleteWorkItemLifecycle,
   readPendingSendBatches,
   readWorkItemLifecycles,
   recordPendingSendBatch,
   updatePendingSendBatchConditional,
   recordWorkItemLifecycle,
+  type StoredPendingSendBatch,
 } from "./metadata.js";
 import {
   isStaleParked,
@@ -42,7 +43,6 @@ import {
   type TriggerSpawnBlockConfig,
   type SpawnTriggerConfig,
   type WorkItemEventData,
-  type PersistedPendingBatch,
   type PersistedSpawnWork,
 } from "./types.js";
 import type { EventBus } from "./event-bus.js";
@@ -825,6 +825,16 @@ function reconcileRetryAccounting(
   return [...entries.values()];
 }
 
+function isChargedSubmission(
+  entry: SendBatchRetryEntry,
+  submitted: ReadonlyMap<string, { fingerprint: string }>,
+): boolean {
+  // A PR replacement can reuse an item key and fingerprint with a fresh budget.
+  return (
+    entry.deliveryAttempts > 0 && submitted.get(entry.itemKey)?.fingerprint === entry.fingerprint
+  );
+}
+
 function exhausted(entry: SendBatchRetryEntry): boolean {
   return entry.deliveryAttempts >= DELIVERY_MAX_ATTEMPTS;
 }
@@ -887,6 +897,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
   const serialByKey = new Map<string, Promise<void>>();
   const tickFlushQueued = new Set<string>();
   const routeLeases = new Map<string, string>();
+  const activeClaims = new Set<string>();
   const loggedSuppressions = new Map<string, Set<string>>();
   const autoCloseChecks: Array<() => void> = [];
   let flushTimer: NodeJS.Timeout | null = null;
@@ -937,6 +948,121 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       flushTimer = null;
     }
     return true;
+  };
+
+  const syncBatch = (batch: PendingBatch, persisted: StoredPendingSendBatch): boolean => {
+    const restored = restoreSendBatch(persisted.batch);
+    if (!restored || restored.sessionId !== batch.batch.sessionId) return false;
+    batch.batch = restored;
+    batch.revision = persisted.revision ?? 0;
+    batch.retryAccounting = reconcileRetryAccounting(restored, persisted.retryAccounting ?? []);
+    batch.admissionCapRetryAt = persisted.admissionCapRetryAt;
+    batch.admissionCapDenials = persisted.admissionCapDenials;
+    return true;
+  };
+
+  const claimIsActive = (
+    routeFingerprint: string,
+    claim: NonNullable<StoredPendingSendBatch["claim"]>,
+  ): boolean =>
+    claim.routeLeaseId === routeLeases.get(routeFingerprint)
+      ? activeClaims.has(claim.claimId)
+      : autoPing.isRouteLeaseActive(claim.routeLeaseId);
+
+  const readTriggerQueue = (queueKey: string): Map<string, StoredPendingSendBatch> | undefined => {
+    try {
+      return readPendingSendBatches(deps.config.dataDir, { strict: true });
+    } catch {
+      logger.warn(`[trigger] failed to read persisted queue for ${queueKey}`);
+      return undefined;
+    }
+  };
+
+  const readQueuedBatch = (
+    queueKey: string,
+    workId: string,
+  ): StoredPendingSendBatch | null | undefined => {
+    const queue = readTriggerQueue(queueKey);
+    if (!queue) return undefined;
+    const record = queue.get(queueKey);
+    return record?.workId === workId ? record : null;
+  };
+
+  // Caller holds the route lock. An active owner can call this after a known
+  // transport ambiguity. Otherwise only an inactive lease can be reconciled.
+  const settleClaim = (
+    record: StoredPendingSendBatch,
+  ): StoredPendingSendBatch | null | undefined => {
+    const { claim, ...pending } = record;
+    if (!claim) return record;
+    if (record.workId === undefined || record.revision === undefined) return undefined;
+    const expected = {
+      workId: record.workId,
+      revision: record.revision,
+      claimId: claim.claimId,
+    };
+    const next = { ...pending, revision: expected.revision + 1 };
+    const submission = claim.submission;
+    const preparing = submission?.phase === "preparing";
+    const remaining = submission?.phase === "submitting" ? restoreSendBatch(record.batch) : null;
+    if (remaining && submission?.phase === "submitting") {
+      const attempted = new Map(submission.items.map((item) => [item.itemKey, item]));
+      const retired = new Set(
+        (record.retryAccounting ?? [])
+          .filter((entry) => isChargedSubmission(entry, attempted))
+          .map((entry) => entry.itemKey),
+      );
+      remaining.filterItems(
+        (item) =>
+          !retired.has(item.itemKey) ||
+          attempted.get(item.itemKey)?.fingerprint !== item.fingerprint,
+      );
+      next.batch = remaining.serialize();
+      next.retryAccounting = (record.retryAccounting ?? []).filter(
+        (entry) => !retired.has(entry.itemKey),
+      );
+    }
+    const keep = preparing || (remaining !== null && !remaining.isEmpty());
+    try {
+      const settled = keep
+        ? updatePendingSendBatchConditional(deps.config.dataDir, expected, next)
+        : deletePendingSendBatchConditional(deps.config.dataDir, expected);
+      if (!settled) return undefined;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.warn(
+        `[trigger:${record.projectId}/${record.triggerId}] failed to settle claim ${record.queueKey}: ${message}`,
+      );
+      return undefined;
+    }
+    if (preparing) return next;
+
+    logTriggerEvent(deps.config.dataDir, "trigger.send.dropped", {
+      level: "warn",
+      sessionId: record.batch.sessionId,
+      projectId: record.projectId,
+      sourceId: record.sourceId,
+      triggerId: record.triggerId,
+      message: `Trigger delivery to ${record.batch.sessionId} is unknown; skipped replay`,
+      details: {
+        reason: "delivery_unknown",
+        queueKey: record.queueKey,
+        ...(submission?.phase === "submitting"
+          ? { items: submission.items.length }
+          : { legacyClaim: true }),
+      },
+    });
+    return keep ? next : null;
+  };
+
+  const readReadyBatch = (queueKey: string, batch: PendingBatch): StoredPendingSendBatch | null => {
+    if (pendingBatches.get(queueKey)?.workId !== batch.workId) return null;
+    const persisted = readQueuedBatch(queueKey, batch.workId);
+    if (persisted === undefined) return null;
+    if (persisted?.claim && claimIsActive(batch.routeFingerprint, persisted.claim)) return null;
+    const ready = persisted ? settleClaim(persisted) : null;
+    if (ready === null) clearBatch(queueKey, batch, { deletePersisted: false });
+    return ready && syncBatch(batch, ready) ? ready : null;
   };
 
   const dropWrongPrAlertTarget = (
@@ -1038,19 +1164,10 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
     interrupt: boolean,
     session: SessionView,
   ): Promise<DeliveryOutcome> => {
-    const prepared = await autoPing.withRouteLock(batch.routeFingerprint, async () => {
-      const persisted = readPendingSendBatch(deps.config.dataDir, batch.workId);
+    let activeClaimId: string | undefined;
+    const preparing = autoPing.withRouteLock(batch.routeFingerprint, async () => {
+      const persisted = readReadyBatch(queueKey, batch);
       if (!persisted) return { outcome: { status: "suppressed" } as DeliveryOutcome };
-      if (persisted.claim && autoPing.isRouteLeaseActive(persisted.claim.routeLeaseId)) {
-        return { outcome: { status: "suppressed" } as DeliveryOutcome };
-      }
-      const authoritativeBatch = restoreSendBatch(persisted.batch);
-      if (!authoritativeBatch || authoritativeBatch.sessionId !== batch.batch.sessionId) {
-        return { outcome: { status: "suppressed" } as DeliveryOutcome };
-      }
-      batch.batch = authoritativeBatch;
-      batch.admissionCapRetryAt = persisted.admissionCapRetryAt;
-      batch.admissionCapDenials = persisted.admissionCapDenials;
       const now = Date.now();
       if (batch.admissionCapRetryAt !== undefined && now < batch.admissionCapRetryAt) {
         return { outcome: { status: "suppressed" } as DeliveryOutcome };
@@ -1062,11 +1179,6 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       );
       const snapshotPruned = batch.batch.isEmpty();
       let livePruned = false;
-      batch.revision = persisted.revision ?? 0;
-      batch.retryAccounting = reconcileRetryAccounting(
-        batch.batch,
-        persisted.retryAccounting ?? [],
-      );
       filterMutedItems(batch, batch.batch);
       stripForeignLaneVerdicts(batch, batch.batch, session);
       const beforeAttempt = batch.retryAccounting.map((entry) => ({ ...entry }));
@@ -1153,8 +1265,16 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         if (selectedComments.has(item.itemKey)) charge(item);
       }
       const claimId = randomUUID();
+      activeClaims.add(claimId);
+      activeClaimId = claimId;
+      const claimOwner = {
+        controllerId: batch.routeLeaseId,
+        routeLeaseId: batch.routeLeaseId,
+        claimId,
+        claimedAt: new Date().toISOString(),
+      };
       let claimedRevision = (persisted.revision ?? 0) + 1;
-      let claimed: PersistedPendingBatch = {
+      let claimed: StoredPendingSendBatch = {
         ...persisted,
         admissionCapRetryAt: batch.admissionCapRetryAt,
         admissionCapDenials: batch.admissionCapDenials,
@@ -1162,10 +1282,8 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         retryAccounting: batch.retryAccounting,
         revision: claimedRevision,
         claim: {
-          controllerId: batch.routeLeaseId,
-          routeLeaseId: batch.routeLeaseId,
-          claimId,
-          claimedAt: new Date().toISOString(),
+          ...claimOwner,
+          submission: { phase: "preparing" },
         },
       };
       if (
@@ -1283,11 +1401,21 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
           charge(item);
         }
       }
-      const updatedClaim = {
+      const updatedClaim: StoredPendingSendBatch & { revision: number } = {
         ...claimed,
         revision: claimedRevision + 1,
         batch: batch.batch.serialize(),
         retryAccounting: batch.retryAccounting,
+        claim: {
+          ...claimOwner,
+          submission: {
+            phase: "submitting",
+            items: [...submitted.values()].map(({ itemKey, fingerprint }) => ({
+              itemKey,
+              fingerprint,
+            })),
+          },
+        },
       };
       if (
         !updatePendingSendBatchConditional(
@@ -1305,7 +1433,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       const refundSubmitted = (): void => {
         const original = new Map(beforeAttempt.map((entry) => [entry.itemKey, entry]));
         batch.retryAccounting = batch.retryAccounting.map((entry) =>
-          submitted.get(entry.itemKey)?.fingerprint === entry.fingerprint
+          isChargedSubmission(entry, submitted)
             ? { ...(original.get(entry.itemKey) ?? entry), fingerprint: entry.fingerprint }
             : entry,
         );
@@ -1315,8 +1443,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       const refundAttemptsExcept = (charged: ReadonlySet<string>): void => {
         const original = new Map(beforeAttempt.map((entry) => [entry.itemKey, entry]));
         batch.retryAccounting = batch.retryAccounting.map((entry) =>
-          !charged.has(entry.itemKey) &&
-          submitted.get(entry.itemKey)?.fingerprint === entry.fingerprint
+          !charged.has(entry.itemKey) && isChargedSubmission(entry, submitted)
             ? {
                 ...entry,
                 deliveryAttempts:
@@ -1361,14 +1488,10 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         ...(batch.batch.interactive && dismissesNativePrompt(session)
           ? { dismissNativePrompt: true as const }
           : {}),
-        ...(guarded
-          ? {
-              allowDelivery,
-              observeDelivery: (stage: "input-started" | "accepted") => {
-                if (stage === "accepted") accepted = true;
-              },
-            }
-          : {}),
+        ...(guarded ? { allowDelivery } : {}),
+        observeDelivery: (stage) => {
+          if (stage === "accepted") accepted = true;
+        },
       });
       return {
         run: async (): Promise<DeliveryOutcome> => {
@@ -1376,23 +1499,17 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
             try {
               await delivery;
             } catch (error) {
-              if (!guarded || !denied) throw error;
+              if (accepted || isSensitiveSubmitUnknown(error) || !guarded || !denied) throw error;
             }
             if (guarded && !accepted && (!allowDelivery() || denied)) {
               return await autoPing.withRouteLock(batch.routeFingerprint, async () => {
-                const latest = readPendingSendBatch(deps.config.dataDir, batch.workId);
+                const latest = readQueuedBatch(queueKey, batch.workId);
                 if (latest?.claim?.claimId !== claimId) return { status: "suppressed" };
                 if (conflictClaims.length > 0) autoPing.refundMergeConflict(batch.routeFingerprint);
                 const moved = latest.revision !== claimedRevision;
                 if (moved) {
                   // Items merged under this claim: continue on the merged batch.
-                  const latestBatch = restoreSendBatch(latest.batch);
-                  if (!latestBatch) return { status: "suppressed" };
-                  batch.batch = latestBatch;
-                  batch.retryAccounting = reconcileRetryAccounting(
-                    latestBatch,
-                    latest.retryAccounting ?? [],
-                  );
+                  if (!syncBatch(batch, latest)) return { status: "suppressed" };
                   claimed = { ...latest, claim: latest.claim };
                   claimedRevision = latest.revision ?? 0;
                 }
@@ -1450,17 +1567,9 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
               });
             }
             return await autoPing.withRouteLock(batch.routeFingerprint, async () => {
-              const latest = readPendingSendBatch(deps.config.dataDir, batch.workId);
+              const latest = readQueuedBatch(queueKey, batch.workId);
               if (latest?.claim?.claimId !== claimId) return { status: "suppressed" };
-              const latestBatch = restoreSendBatch(latest.batch);
-              if (!latestBatch) return { status: "suppressed" };
-              batch.batch = latestBatch;
-              batch.retryAccounting = reconcileRetryAccounting(
-                latestBatch,
-                latest.retryAccounting ?? [],
-              );
-              batch.admissionCapRetryAt = latest.admissionCapRetryAt;
-              batch.admissionCapDenials = latest.admissionCapDenials;
+              if (!syncBatch(batch, latest)) return { status: "suppressed" };
               claimed = { ...latest, claim: latest.claim };
               claimedRevision = latest.revision ?? 0;
               batch.admissionCapRetryAt = undefined;
@@ -1506,11 +1615,14 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
                     `${item.itemKey}:${item.fingerprint}`,
                   );
               }
-              batch.batch.filterItems(
-                (item) => submitted.get(item.itemKey)?.fingerprint !== item.fingerprint,
+              const deliveredItems = new Set(
+                batch.retryAccounting
+                  .filter((entry) => isChargedSubmission(entry, submitted))
+                  .map((entry) => entry.itemKey),
               );
+              batch.batch.filterItems((item) => !deliveredItems.has(item.itemKey));
               batch.retryAccounting = batch.retryAccounting.filter(
-                (entry) => submitted.get(entry.itemKey)?.fingerprint !== entry.fingerprint,
+                (entry) => !deliveredItems.has(entry.itemKey),
               );
               if (allTerminal()) dropTerminal({ revision: claimedRevision, claimId });
               else persistResult();
@@ -1518,21 +1630,19 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
             });
           } catch (error) {
             return autoPing.withRouteLock(batch.routeFingerprint, async () => {
-              const latest = readPendingSendBatch(deps.config.dataDir, batch.workId);
+              const latest = readQueuedBatch(queueKey, batch.workId);
               if (latest?.claim?.claimId !== claimId) return { status: "suppressed" };
-              const latestBatch = restoreSendBatch(latest.batch);
-              if (!latestBatch) return { status: "suppressed" };
-              batch.batch = latestBatch;
-              batch.retryAccounting = reconcileRetryAccounting(
-                latestBatch,
-                latest.retryAccounting ?? [],
-              );
-              batch.admissionCapRetryAt = latest.admissionCapRetryAt;
-              batch.admissionCapDenials = latest.admissionCapDenials;
+              if (accepted || isSensitiveSubmitUnknown(error)) {
+                const remaining = settleClaim(latest);
+                if (remaining === null) clearBatch(queueKey, batch, { deletePersisted: false });
+                if (remaining && syncBatch(batch, remaining)) pendingBatches.set(queueKey, batch);
+                return { status: "suppressed" };
+              }
+              if (!syncBatch(batch, latest)) return { status: "suppressed" };
               claimed = { ...latest, claim: latest.claim };
               claimedRevision = latest.revision ?? 0;
               for (const entry of batch.retryAccounting) {
-                if (submitted.get(entry.itemKey)?.fingerprint !== entry.fingerprint) continue;
+                if (!isChargedSubmission(entry, submitted)) continue;
                 const charged = accounting.get(entry.itemKey);
                 if (!charged) continue;
                 entry.deliveryAttempts = charged.deliveryAttempts;
@@ -1635,8 +1745,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
               const current = await loadSessionOrClear(queueKey, batch);
               if (current && isClosedState(current.state)) {
                 for (const entry of batch.retryAccounting) {
-                  if (submitted.get(entry.itemKey)?.fingerprint === entry.fingerprint)
-                    entry.nextAttemptAt = 0;
+                  if (isChargedSubmission(entry, submitted)) entry.nextAttemptAt = 0;
                 }
               }
               if (allTerminal()) dropTerminal({ revision: claimedRevision, claimId });
@@ -1647,8 +1756,11 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         },
       };
     });
-    if ("outcome" in prepared) return prepared.outcome;
-    return prepared.run();
+    return preparing
+      .then((prepared) => ("outcome" in prepared ? prepared.outcome : prepared.run()))
+      .finally(() => {
+        if (activeClaimId) activeClaims.delete(activeClaimId);
+      });
   };
 
   const scheduleFlushLoop = (): void => {
@@ -1865,7 +1977,10 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
   };
 
   const flushPending = async (queueKey: string, batch: PendingBatch): Promise<void> => {
-    if (!pendingBatches.has(queueKey)) return;
+    const ready = await autoPing.withRouteLock(batch.routeFingerprint, async () =>
+      readReadyBatch(queueKey, batch),
+    );
+    if (!ready) return;
 
     const session = await loadSessionOrClear(queueKey, batch);
     if (!session) return;
@@ -1969,13 +2084,14 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
     const activeClaim = Boolean(
       await autoPing.withRouteLock(routeFingerprint, async () => {
         const cached = pendingBatches.get(queueKey);
-        const persisted = readPendingSendBatches(deps.config.dataDir).get(queueKey);
+        const queue = readTriggerQueue(queueKey);
+        if (!queue) return;
+        let persisted = queue.get(queueKey);
         if (cached && !persisted) {
           clearBatch(queueKey, cached, { deletePersisted: false });
         } else if (persisted && (!cached || persisted.workId !== cached.workId)) {
           return;
         }
-        merged = pendingBatches.has(queueKey);
         sendBatch.filterMuted(
           (item) => autoPing.matchMute(routeFingerprint, destination, item),
           (itemKey, match) => {
@@ -1996,6 +2112,17 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
           },
         );
         if (sendBatch.isEmpty()) return;
+        const ownedClaim = persisted?.claim && claimIsActive(routeFingerprint, persisted.claim);
+        // A legacy claim can only be retired as a whole. Preserve the new
+        // event by settling the old generation before merging into it.
+        if (persisted?.claim && !ownedClaim && persisted.claim.submission?.phase !== "submitting") {
+          const recovered = settleClaim(persisted);
+          if (recovered === undefined) return;
+          if (recovered === null && cached)
+            clearBatch(queueKey, cached, { deletePersisted: false });
+          persisted = recovered ?? undefined;
+        }
+        merged = pendingBatches.has(queueKey);
         const prior = pendingBatches.get(queueKey);
         const authoritativeBatch = persisted ? restoreSendBatch(persisted.batch) : null;
         if (merged && (!prior || !authoritativeBatch)) return;
@@ -2059,11 +2186,16 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         } else {
           recordPendingSendBatch(deps.config.dataDir, record);
         }
-        batch = candidate;
         pendingBatches.set(queueKey, candidate);
-        return Boolean(
-          persisted?.claim && autoPing.isRouteLeaseActive(persisted.claim.routeLeaseId),
-        );
+        // Coalesce duplicate items into a valid submitting claim before
+        // retiring its attempted cohort. New fingerprints keep their budgets.
+        if (record.claim && !ownedClaim) {
+          const recovered = settleClaim(record);
+          if (recovered === null) clearBatch(queueKey, candidate, { deletePersisted: false });
+          if (!recovered || !syncBatch(candidate, recovered)) return;
+        }
+        batch = candidate;
+        return ownedClaim;
       }),
     );
     if (!batch) return;
@@ -2230,7 +2362,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       }
       const routeLeaseId = leaseForRoute(routeFingerprint, route);
       // `autoPing` is a retired field that held plaintext handles; rewrite the file without it.
-      const { autoPing: _legacyAutoPing, ...current } = record as PersistedPendingBatch & {
+      const { autoPing: _legacyAutoPing, ...current } = record as StoredPendingSendBatch & {
         autoPing?: unknown;
       };
       const needsMigration =

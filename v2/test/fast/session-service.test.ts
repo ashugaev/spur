@@ -40555,6 +40555,51 @@ describe("SessionService", () => {
     );
   });
 
+  it("reads native idle status from the managed Claude home without a recorded native id", async () => {
+    readSessionMock.mockReturnValue(
+      runningSession({
+        auth: {
+          sessionId: "api-1",
+          provider: "claude",
+          mode: "auto",
+          accountId: null,
+          effectiveAccountId: "primary",
+          generation: 1,
+        },
+      }),
+    );
+    getTmuxPanePidMock.mockResolvedValue(4242);
+    const sessionsDir = join(
+      TEST_DATA_DIR,
+      "session-tools",
+      "api-1",
+      "managed-claude-home",
+      "sessions",
+    );
+    readClaudeSessionStatusMock.mockImplementation(async (_, __, directory) =>
+      directory === sessionsDir
+        ? {
+            state: "waiting",
+            status: "idle",
+            filePath: join(sessionsDir, "4242.json"),
+            updatedMs: Date.now(),
+            pid: 4242,
+            kind: "interactive",
+            paneOwned: true,
+          }
+        : null,
+    );
+    const service = await createDisposedSessionService();
+
+    expect((await service.get("api-1")).state).toBe("waiting");
+    expect(readClaudeSessionStatusMock).toHaveBeenCalledWith(
+      "/tmp/spur-worktrees/api/api-1",
+      undefined,
+      sessionsDir,
+      { panePid: 4242, requireUniquePaneInteractive: true },
+    );
+  });
+
   it("passes the tmux pane pid to the status reader for process-tree binding", async () => {
     readSessionMock.mockReturnValue(runningSession());
     mockClaudeSessionStatus("waiting", "idle");

@@ -243,6 +243,42 @@ describe("readClaudeSessionStatus", () => {
     ).resolves.toBeNull();
   });
 
+  it("requires exactly one owned interactive registration for an unbound managed Claude", async () => {
+    const sessionsDir = await makeSessionsDir();
+    const record = { cwd: "/tmp/shared", status: "busy", kind: "interactive" };
+    await writeStatus(sessionsDir, "interactive.json", {
+      ...record,
+      pid: 200,
+      status: "idle",
+      updatedAt: 1,
+    });
+    await writeStatus(sessionsDir, "headless.json", {
+      ...record,
+      pid: 201,
+      kind: "headless",
+      updatedAt: 2,
+    });
+    await writeStatus(sessionsDir, "foreign.json", { ...record, pid: 900, updatedAt: 3 });
+    const readPpid = async (pid: number) =>
+      pid === 100 ? 50 : pid === 900 ? 1 : pid >= 200 && pid <= 202 ? 100 : null;
+    const options = { panePid: 100, readPpid, requireUniquePaneInteractive: true } as const;
+
+    await expect(
+      readClaudeSessionStatus("/tmp/shared", undefined, sessionsDir, options),
+    ).resolves.toMatchObject({ pid: 200, paneOwned: true, state: "waiting" });
+    await expect(
+      readClaudeSessionStatus("/tmp/shared", undefined, sessionsDir, {
+        ...options,
+        readPpid: async () => null,
+      }),
+    ).resolves.toBeNull();
+
+    await writeStatus(sessionsDir, "duplicate.json", { ...record, pid: 202, updatedAt: 4 });
+    await expect(
+      readClaudeSessionStatus("/tmp/shared", undefined, sessionsDir, options),
+    ).resolves.toBeNull();
+  });
+
   it("keeps a pid-less own status file as fallback while still dropping a confirmed stranger", async () => {
     const sessionsDir = await makeSessionsDir();
     // Own status file written without a pid (older/alternate writer).

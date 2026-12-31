@@ -29,6 +29,7 @@ export interface ReadClaudeSessionStatusOptions {
   // tree are trusted — this is the sole key unique to the tracked process.
   panePid?: number;
   readPpid?: PpidReader;
+  requireUniquePaneInteractive?: true;
 }
 
 type ClaudeSessionStatusCandidate = Omit<ClaudeSessionStatusRecord, "state">;
@@ -223,6 +224,12 @@ export async function readClaudeSessionStatus(
   // owned by the pane's own process tree — the one key that is unique.
   candidates = await filterByPaneTree(candidates, options);
 
+  if (options.requireUniquePaneInteractive) {
+    candidates = candidates.filter(
+      (candidate) => candidate.paneOwned === true && candidate.kind === "interactive",
+    );
+    if (candidates.length !== 1) return null;
+  }
   candidates.sort((left, right) => right.updatedMs - left.updatedMs);
 
   const latest = candidates[0];
