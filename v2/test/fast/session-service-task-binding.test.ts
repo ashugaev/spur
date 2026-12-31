@@ -1052,25 +1052,43 @@ it("keeps a timed-out hosted POST private and never replays or revokes it after 
   }
 });
 
-it.each(["structured", "legacy"] as const)(
-  "holds a private %s hosted cooldown through restart and publishes after its deadline",
-  async (response) => {
+it.each([
+  { response: "structured cooldown", status: 409, waitMs: 60_000, body: null },
+  {
+    response: "legacy no-account refusal",
+    status: 409,
+    waitMs: 5_000,
+    body: { error: "No ready codex account to lease" },
+  },
+  {
+    response: "capacity refusal",
+    status: 409,
+    waitMs: 5_000,
+    body: { error: "At most 32 authorization leases" },
+  },
+  {
+    response: "owner-readiness refusal",
+    status: 400,
+    waitMs: 5_000,
+    body: { error: "Lease owner not running" },
+  },
+])(
+  "holds private hosted $response through restart and publishes after its deadline",
+  async ({ status, waitMs, body }) => {
     const f = await joinedDispatchFixture("codex");
     vi.spyOn(codexAgent, "readCodexUserConfig").mockResolvedValue("");
     const now = Date.now();
     const clock = vi.spyOn(Date, "now").mockReturnValue(now);
-    const deadline = now + (response === "legacy" ? 5_000 : 60_000);
+    const deadline = now + waitMs;
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
       Response.json(
-        response === "legacy"
-          ? { error: "No ready codex account to lease" }
-          : {
-              code: "account_cooldown",
-              provider: "codex",
-              cooldownUntil: new Date(deadline).toISOString(),
-              error: "Cooling down",
-            },
-        { status: 409 },
+        body ?? {
+          code: "account_cooldown",
+          provider: "codex",
+          cooldownUntil: new Date(deadline).toISOString(),
+          error: "Cooling down",
+        },
+        { status },
       ),
     );
     const lease = mockHostedLease(f.service, fetchMock);
@@ -1094,7 +1112,7 @@ it.each(["structured", "legacy"] as const)(
       { taskId: "1", state: "waiting_for_agent", reason: "rate_limit", nextAt: deadline },
     ]);
 
-    const returned = {
+    const returned: AuthRegistration = {
       ...joinedAuthorization(lease.leaseIdFor(f.candidate.id)),
       provider: "codex",
     };
@@ -1124,25 +1142,31 @@ it.each(["structured", "legacy"] as const)(
   },
 );
 
-it.each([false, true])(
-  "rebinds published joined startup at its saved lender deadline (SQLite busy=%s)",
-  async (busy) => {
+it.each([
+  { response: "structured cooldown", busy: false },
+  { response: "structured cooldown", busy: true },
+  { response: "capacity refusal", busy: false },
+])(
+  "rebinds published joined startup after $response (SQLite busy=$busy)",
+  async ({ response, busy }) => {
     const f = await joinedDispatchFixture("codex");
     const { spawnIntent } = f.candidate;
     if (!spawnIntent) throw new Error("Missing fixture spawn intent");
     const now = Date.now();
     const clock = vi.spyOn(Date, "now").mockReturnValue(now);
-    const deadline = now + 60_000;
+    const deadline = now + (response === "capacity refusal" ? 5_000 : 60_000);
     let release: (() => void) | undefined;
     const fetchMock = vi.fn<typeof fetch>().mockImplementationOnce(async () => {
       if (busy) release = f.holdLock();
       return Response.json(
-        {
-          code: "account_cooldown",
-          provider: "codex",
-          cooldownUntil: new Date(deadline).toISOString(),
-          error: "Cooling down",
-        },
+        response === "capacity refusal"
+          ? { error: "At most 32 authorization leases" }
+          : {
+              code: "account_cooldown",
+              provider: "codex",
+              cooldownUntil: new Date(deadline).toISOString(),
+              error: "Cooling down",
+            },
         { status: 409 },
       );
     });
