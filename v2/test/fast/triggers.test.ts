@@ -12,6 +12,7 @@ import type {
   ReviewSignalRefreshResult,
 } from "../../src/review-providers/types.js";
 import { EventBus } from "../../src/event-bus.js";
+import type { SessionService } from "../../src/session-service.js";
 import { normalizeSlotLinks } from "../../src/session-slots.js";
 import { projectTaskStatus } from "../../src/task-status.js";
 import type { TriggerGroupController } from "../../src/triggers.js";
@@ -898,7 +899,7 @@ describe("startConfiguredTriggers", () => {
     let autoPing: AutoPingService | undefined;
     let bus: EventBus;
     const get = vi.fn();
-    const deliver = vi.fn<import("../../src/session-service.js").SessionService["deliver"]>();
+    const deliver = vi.fn<SessionService["deliver"]>();
 
     const pending = () => metadata.readPendingSendBatches(dataDir).get(queueKey);
     const dropped = (reason: string) =>

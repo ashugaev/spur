@@ -1188,7 +1188,9 @@ function readPendingSendBatchesFile(
   } catch (error) {
     if (isRecord(error) && error["code"] === "ENOENT") return new Map();
     if (strict)
-      throw new Error("Unreadable pending send state; repair it before reconciling topics");
+      throw new Error("Unreadable pending send state; repair it before reconciling topics", {
+        cause: error,
+      });
     return new Map();
   }
 }

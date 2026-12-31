@@ -27363,7 +27363,7 @@ export class SessionService {
     const interactive = options.entryPoint !== "deliver";
     const initialSession = readSession(this.config.dataDir, sessionId);
     const probeRevision = this.lifecycle.snapshot(sessionId).revision;
-    let sensitiveWriteObserved = false;
+    const observation = { sensitiveWriteObserved: false };
     try {
       if (!initialSession)
         throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
@@ -27403,7 +27403,7 @@ export class SessionService {
           ...(options.sensitive
             ? {
                 observeDelivery: (stage: "input-started" | "accepted") => {
-                  if (stage === "accepted") sensitiveWriteObserved = true;
+                  if (stage === "accepted") observation.sensitiveWriteObserved = true;
                   options.observeDelivery?.(stage);
                 },
               }
@@ -27463,7 +27463,7 @@ export class SessionService {
       if (options.wakeClaim && !this.scheduledWakeClaimCurrent(options.wakeClaim)) throw error;
       if (
         initialSession &&
-        !sensitiveWriteObserved &&
+        !observation.sensitiveWriteObserved &&
         !(options.sensitive && isSensitiveSubmitUnknown(error)) &&
         options.allowDelivery?.() === false
       ) {
