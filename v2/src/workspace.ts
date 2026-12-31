@@ -931,7 +931,10 @@ async function hasOriginRemote(repoPath: string): Promise<boolean> {
 export interface ProjectCheckoutState {
   /** Attached local branch, or null for a detached HEAD. */
   branch: string | null;
-  /** Same reading as the spawn fast-forward gate: staged, unstaged or untracked, scoped to `path`. */
+  /**
+   * Matches the spawn fast-forward gate (`status --short -- .`, scoped to `path`), except it always
+   * counts untracked files; the gate follows `status.showUntrackedFiles`.
+   */
   uncommittedChanges: boolean;
 }
 
