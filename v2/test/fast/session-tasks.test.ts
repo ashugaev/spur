@@ -19,6 +19,12 @@ import {
 } from "../../src/session-tasks.js";
 import { acknowledgeSessionJournalEdge } from "../../src/session-journal-edges.js";
 import { TaskAgentService } from "../../src/task-agents.js";
+import {
+  ackTaskDispatchPublication,
+  insertTaskDispatchPublication,
+  taskDispatchPublication,
+  taskDispatchPublications,
+} from "../../src/task-queue-store.js";
 import * as taskStore from "../../src/task-store.js";
 import { runTaskTransaction, TaskError, TaskService } from "../../src/tasks.js";
 import type { SessionRecord, SpawnSessionRequest, SpawnSessionResponse } from "../../src/types.js";
@@ -638,6 +644,125 @@ it("claims a task home with compare-and-set and rebinds it", async () => {
 
   claim("demo-join", "demo-home2", "demo-home2");
   expect(worktreeRows()).toEqual([`demo/worktree:demo-home2=${taskId}`]);
+});
+
+it("commits a private home reservation with the exact accepted run and protects it after restart", async () => {
+  const { binder, taskId, dataDir, claim, write, checkout, worktreeRows } = await homeSetup();
+  claim("demo-prior", null);
+  const index = await binder.homeIndex();
+  const worker = rec("demo-private", {
+    taskId,
+    status: "spawning",
+    worktree: true,
+    worktreePath: "",
+  });
+  const worktree = { observed: "demo-prior", home: worker.id };
+  const publication = {
+    runId: "run",
+    project: worker.project,
+    taskId,
+    sessionId: worker.id,
+    fresh: true,
+    envelope: JSON.stringify(worker),
+  };
+  binder.dispatchTransaction((tx) => {
+    const occurrence = tx.db
+      .prepare(
+        `INSERT INTO task_queue_occurrences
+         (project_id, task_id, phase, generation, rule_id, edge, status_generation, due_at, root, state)
+         VALUES (?, ?, 'live', 1, 'rule', 'create:0', 0, 0, 'root', 'taken')`,
+      )
+      .run(worker.project, taskId);
+    tx.insertRun({
+      projectId: worker.project,
+      runId: publication.runId,
+      taskId,
+      agentId: "dev",
+      agentRevision: 1,
+      fromStatus: "backlog",
+      onDoneTo: null,
+      requestKey: null,
+      sessionId: null,
+      createdAt: worker.createdAt,
+      onDoneConsumedAt: null,
+    });
+    tx.db
+      .prepare(
+        `INSERT INTO task_queue_attempts
+         (run_id, occurrence_id, project_id, task_id, epoch, rule_id, root, task_status,
+          agent_id, owner, request, state)
+         VALUES (?, ?, ?, ?, 1, 'rule', 'root', 'backlog', 'dev', 'operator', '{}', 'prepared')`,
+      )
+      .run(publication.runId, occurrence.lastInsertRowid, worker.project, taskId);
+  });
+  expect(() =>
+    binder.dispatchTransaction((tx) => insertTaskDispatchPublication(tx, publication)),
+  ).toThrow("Task dispatch publication has no accepted owner");
+  const accept = (tx: taskStore.TaskTransaction) => {
+    binder.bindExistingPlaceholder(tx, worker, taskId, worktree);
+    expect(tx.setRunSession(worker.project, publication.runId, worker.id)).toBe(true);
+    tx.db
+      .prepare("UPDATE task_queue_attempts SET state = 'owned', session_id = ? WHERE run_id = ?")
+      .run(worker.id, publication.runId);
+    insertTaskDispatchPublication(tx, publication);
+  };
+  expect(() =>
+    binder.dispatchTransaction((tx) => {
+      accept(tx);
+      throw new Error("rollback");
+    }),
+  ).toThrow("rollback");
+  expect(worktreeRows()).toEqual([`demo/worktree:demo-prior=${taskId}`]);
+  binder.dispatchTransaction((tx) => {
+    expect(taskDispatchPublications(tx)).toEqual([]);
+    expect(tx.getRun(worker.project, publication.runId)?.sessionId).toBeNull();
+    expect(tx.listJournal(worker.project, taskId, { after: 0, limit: 10 })).toHaveLength(2);
+    accept(tx);
+  });
+  expect(index.homeIdOf(worker.project, taskId)).toBe("demo-prior");
+  binder.rememberPlaceholderBinding(worker, taskId, worktree, true);
+  expect(index.hasPendingPublication(worker.id)).toBe(true);
+  expect(index.pathOf(worker.id)).toBeNull();
+  expect(readSession(dataDir, worker.id)).toBeNull();
+
+  const restarted = new SessionTaskBinder(() => dataDir, vi.fn());
+  const restartedIndex = await restarted.homeIndex();
+  expect(restartedIndex.homeIdOf(worker.project, taskId)).toBe(worker.id);
+  expect(restartedIndex.hasPendingPublication(worker.id)).toBe(true);
+  expect(restartedIndex.pathOf(worker.id)).toBeNull();
+  expect(() =>
+    restarted.bindPlaceholder(rec("demo-other"), {
+      taskId,
+      worktree: { observed: worker.id, home: "demo-other" },
+    }),
+  ).toThrow(
+    expect.objectContaining({
+      payload: expect.objectContaining({ code: "task_worktree_conflict" }),
+    }),
+  );
+  binder.dispatchTransaction((tx) => {
+    expect(binder.ownsWorktreeClaim(tx, worker.project, taskId, worker.id)).toBe(true);
+    expect(taskDispatchPublication(tx, publication.runId)).toEqual(publication);
+    expect(ackTaskDispatchPublication(tx, { ...publication, envelope: "different" })).toBe(false);
+    expect(taskDispatchPublications(tx)).toEqual([publication]);
+    expect(tx.listJournal(worker.project, taskId, { after: 0, limit: 10 })).toHaveLength(3);
+  });
+
+  const path = checkout("published");
+  write({ ...worker, worktreePath: path, status: "completed" });
+  binder.dispatchTransaction((tx) => {
+    expect(ackTaskDispatchPublication(tx, publication)).toBe(true);
+    expect(ackTaskDispatchPublication(tx, publication)).toBe(false);
+    expect(taskDispatchPublication(tx, publication.runId)).toBeNull();
+    expect(tx.getRun(worker.project, publication.runId)?.sessionId).toBe(worker.id);
+  });
+  restartedIndex.finishPublication(worker.id);
+  expect(restartedIndex.hasPendingPublication(worker.id)).toBe(false);
+  expect(restartedIndex.pathOf(worker.id)).toBe(path);
+  const publishedIndex = await new SessionTaskBinder(() => dataDir, vi.fn()).homeIndex();
+  expect(publishedIndex.hasPendingPublication(worker.id)).toBe(false);
+  claim("demo-after-publication", worker.id);
+  expect(worktreeRows()).toEqual([`demo/worktree:demo-after-publication=${taskId}`]);
 });
 
 it("task desks list excludes worktree bindings", async () => {

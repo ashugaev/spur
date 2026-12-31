@@ -212,6 +212,7 @@ export interface WorktreeHomeRow {
   homeId: string;
   status: string;
   statusSet: StoredStatusSet | null;
+  pendingPublication?: true;
 }
 
 interface TaskRow {
@@ -524,7 +525,21 @@ const MIGRATIONS: readonly ((db: DatabaseSync) => void)[] = [
       END;
     `);
   },
+  (db) => {
+    db.exec(`
+      CREATE TABLE task_dispatch_publications (
+        run_id TEXT NOT NULL PRIMARY KEY REFERENCES task_queue_attempts(run_id),
+        project_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        session_id TEXT NOT NULL UNIQUE,
+        fresh INTEGER NOT NULL CHECK (fresh IN (0, 1)),
+        envelope TEXT NOT NULL
+      );
+    `);
+  },
 ];
+
+const TASK_DISPATCH_PUBLICATIONS_VERSION = 7;
 
 // Node 22 truncates TEXT results at embedded NULs. Read the complete UTF-8 bytes.
 const TASK_COLUMNS = `CAST(project_id AS BLOB) AS projectId, CAST(id AS BLOB) AS id, revision,
@@ -1237,13 +1252,21 @@ export class TaskStore {
     const db = new DatabaseSync(join(dataDir, "tasks.sqlite"), { readOnly: true });
     try {
       db.exec("PRAGMA busy_timeout = 0");
-      if (userVersion(db) < 2) return [];
+      const version = userVersion(db);
+      if (version < 2) return [];
+      const pendingPublication =
+        version >= TASK_DISPATCH_PUBLICATIONS_VERSION
+          ? `EXISTS (SELECT 1 FROM task_dispatch_publications p
+               WHERE p.project_id = b.project_id AND p.task_id = b.task_id
+                 AND p.fresh = 1 AND b.binding_key = '${WORKTREE_KEY_PREFIX}' || p.session_id)`
+          : "0";
       const rows = withBusyError(
         () =>
           db
             .prepare(
               `SELECT CAST(b.project_id AS BLOB) AS projectId, CAST(b.task_id AS BLOB) AS taskId,
-                 CAST(b.binding_key AS BLOB) AS key, CAST(t.status AS BLOB) AS status
+                 CAST(b.binding_key AS BLOB) AS key, CAST(t.status AS BLOB) AS status,
+                 ${pendingPublication} AS pendingPublication
                FROM task_bindings b
                JOIN tasks t ON t.project_id = b.project_id AND t.id = b.task_id
                WHERE b.binding_key >= ? AND b.binding_key < ?`,
@@ -1253,6 +1276,7 @@ export class TaskStore {
             taskId: BlobColumn;
             key: BlobColumn;
             status: BlobColumn;
+            pendingPublication: number;
           }[],
       );
       const statusSets = new Map<string, StoredStatusSet | null>();
@@ -1270,6 +1294,7 @@ export class TaskStore {
           homeId: text(row.key).slice(WORKTREE_KEY_PREFIX.length),
           status: text(row.status),
           statusSet: statusSets.get(projectId) ?? null,
+          ...(row.pendingPublication === 1 ? { pendingPublication: true as const } : {}),
         };
       });
     } finally {

@@ -221,6 +221,24 @@ export interface WorktreeClaim {
   home: string;
 }
 
+function worktreeBindingKeys(
+  store: StoreModule,
+  tx: TaskTransaction,
+  project: string,
+  taskId: string,
+): string[] {
+  const { WORKTREE_KEY_PREFIX, WORKTREE_KEY_END } = store;
+  const rows = tx.db
+    .prepare(
+      `SELECT CAST(binding_key AS BLOB) AS key FROM task_bindings
+       WHERE project_id = ? AND task_id = ? AND binding_key >= ? AND binding_key < ? LIMIT 2`,
+    )
+    .all(project, taskId, WORKTREE_KEY_PREFIX, WORKTREE_KEY_END) as unknown as {
+    key: Uint8Array;
+  }[];
+  return rows.map(({ key }) => Buffer.from(key).toString("utf8"));
+}
+
 function claimWorktree(
   store: StoreModule,
   tx: TaskTransaction,
@@ -230,17 +248,20 @@ function claimWorktree(
   now: string,
 ): void {
   const { WORKTREE_KEY_PREFIX, WORKTREE_KEY_END } = store;
-  const current = tx.db
-    .prepare(
-      `SELECT CAST(binding_key AS BLOB) AS key FROM task_bindings
-       WHERE project_id = ? AND task_id = ? AND binding_key >= ? AND binding_key < ?`,
-    )
-    .all(project, taskId, WORKTREE_KEY_PREFIX, WORKTREE_KEY_END) as unknown as {
-    key: Uint8Array;
-  }[];
-  const homeKey = current[0] ? Buffer.from(current[0].key).toString("utf8") : null;
+  const current = worktreeBindingKeys(store, tx, project, taskId);
+  const homeKey = current[0] ?? null;
   const observedKey = claim.observed === null ? null : `${WORKTREE_KEY_PREFIX}${claim.observed}`;
-  if (homeKey !== observedKey) {
+  // A stale planner may have mistaken a privately reserved home for a missing checkout.
+  const replacingPendingPublication =
+    claim.observed !== null &&
+    claim.home !== claim.observed &&
+    tx.db
+      .prepare(
+        `SELECT 1 FROM task_dispatch_publications
+         WHERE project_id = ? AND task_id = ? AND session_id = ? AND fresh = 1`,
+      )
+      .get(project, taskId, claim.observed) !== undefined;
+  if (current.length > 1 || homeKey !== observedKey || replacingPendingPublication) {
     throw new TaskError({
       code: "task_worktree_conflict",
       project,
@@ -259,6 +280,25 @@ function claimWorktree(
       "INSERT INTO task_bindings (project_id, binding_key, task_id, created_at) VALUES (?, ?, ?, ?)",
     )
     .run(project, `${WORKTREE_KEY_PREFIX}${claim.home}`, taskId, now);
+}
+
+function appendSpawnJoin(
+  tx: TaskTransaction,
+  record: SessionRecord,
+  taskId: string,
+  workspaceId: string,
+  now: string,
+): void {
+  tx.appendJournal(
+    record.project,
+    taskId,
+    {
+      kind: "session_joined",
+      sessionId: record.id,
+      details: { workspaceId, reason: "spawn" },
+    },
+    now,
+  );
 }
 
 function assertTaskIdShape(
@@ -361,12 +401,14 @@ export interface TaskHome {
 export class TaskHomeIndex {
   private readonly byTask = new Map<string, TaskHome>();
   private readonly byHome = new Map<string, TaskHome>();
+  private readonly pendingPublications = new Set<string>();
   private readonly paths: HomePaths;
 
   constructor(dataDir: string, rows: readonly WorktreeHomeRow[]) {
     this.paths = new HomePaths(dataDir);
     for (const row of rows) {
       this.add({ project: row.projectId, taskId: row.taskId, homeId: row.homeId });
+      if (row.pendingPublication) this.pendingPublications.add(row.homeId);
     }
   }
 
@@ -397,14 +439,24 @@ export class TaskHomeIndex {
     return this.paths.resolve(homeId);
   }
 
-  rebind(project: string, taskId: string, homeId: string): void {
+  hasPendingPublication(homeId: string): boolean {
+    return this.pendingPublications.has(homeId);
+  }
+
+  finishPublication(homeId: string): void {
+    if (this.pendingPublications.delete(homeId)) this.paths.forget(homeId);
+  }
+
+  rebind(project: string, taskId: string, homeId: string, pendingPublication = false): void {
     const previous = this.byTask.get(`${project}\0${taskId}`);
     if (previous) {
       this.byHome.delete(previous.homeId);
       this.paths.forget(previous.homeId);
+      this.pendingPublications.delete(previous.homeId);
     }
     this.paths.forget(homeId);
     this.add({ project, taskId, homeId });
+    if (pendingPublication) this.pendingPublications.add(homeId);
   }
 
   private add(home: TaskHome): void {
@@ -538,6 +590,43 @@ export class SessionTaskBinder {
     if (!found) throw taskNotFoundError(request.project, taskId);
   }
 
+  /** Recheck the accepted home against the authoritative binding in a caller-owned transaction. */
+  ownsWorktreeClaim(tx: TaskTransaction, project: string, taskId: string, homeId: string): boolean {
+    const store = this.store();
+    const keys = worktreeBindingKeys(store, tx, project, taskId);
+    return keys.length === 1 && keys[0] === `${store.WORKTREE_KEY_PREFIX}${homeId}`;
+  }
+
+  /** Bind an explicit spawn in the same transaction as its dispatch acceptance, if any. */
+  bindExistingPlaceholder(
+    tx: TaskTransaction,
+    record: SessionRecord,
+    taskId: string,
+    worktree?: WorktreeClaim,
+  ): void {
+    const { project } = record;
+    const workspaceId = workspaceIdOf(record);
+    const now = new Date().toISOString();
+    if (!tx.get(project, taskId)) throw taskNotFoundError(project, taskId);
+    if (worktree) claimWorktree(this.store(), tx, project, taskId, worktree, now);
+    insertBinding(tx, project, workspaceId, taskId, now, true);
+    appendSpawnJoin(tx, record, taskId, workspaceId, now);
+  }
+
+  /** Refresh only after the binding transaction commits. */
+  rememberPlaceholderBinding(
+    record: SessionRecord,
+    taskId: string,
+    worktree?: WorktreeClaim,
+    pendingPublication = false,
+  ): void {
+    const dataDir = resolve(this.getDataDir());
+    this.cache.set(this.cacheKey(dataDir, record.project, workspaceIdOf(record)), taskId);
+    if (worktree && worktree.home !== worktree.observed && this.homes?.dataDir === dataDir) {
+      this.homes.index?.rebind(record.project, taskId, worktree.home, pendingPublication);
+    }
+  }
+
   /** Binds a spawn's placeholder before its first write; returns the task id. */
   bindPlaceholder(
     record: SessionRecord,
@@ -558,24 +647,13 @@ export class SessionTaskBinder {
       dataDir,
       (tx): { taskId: string; created?: Task } => {
         const joinTask = (taskId: string, created?: Task) => {
-          tx.appendJournal(
-            project,
-            taskId,
-            {
-              kind: "session_joined",
-              sessionId: record.id,
-              details: { workspaceId, reason: "spawn" },
-            },
-            now,
-          );
+          appendSpawnJoin(tx, record, taskId, workspaceId, now);
           return created ? { taskId, created } : { taskId };
         };
         const requested = request.taskId;
         if (requested !== undefined) {
-          if (!tx.get(project, requested)) throw taskNotFoundError(project, requested);
-          if (request.worktree) claimWorktree(store, tx, project, requested, request.worktree, now);
-          insertBinding(tx, project, workspaceId, requested, now, true);
-          return joinTask(requested);
+          this.bindExistingPlaceholder(tx, record, requested, request.worktree);
+          return { taskId: requested };
         }
         if (joinsDesk) {
           const existing = selectBinding(tx, project, workspaceId);
@@ -591,11 +669,7 @@ export class SessionTaskBinder {
       },
     );
     if (created) logTaskCreated(dataDir, project, created);
-    this.cache.set(this.cacheKey(dataDir, project, workspaceId), taskId);
-    const claim = request.worktree;
-    if (claim && claim.home !== claim.observed && this.homes?.dataDir === dataDir) {
-      this.homes.index?.rebind(project, taskId, claim.home);
-    }
+    this.rememberPlaceholderBinding(record, taskId, request.worktree);
     return taskId;
   }
 

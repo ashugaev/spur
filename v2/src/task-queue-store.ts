@@ -102,6 +102,79 @@ export interface QueueAttempt {
   grantLaunch: string | null;
 }
 
+export interface TaskDispatchPublication {
+  runId: string;
+  project: string;
+  taskId: string;
+  sessionId: string;
+  fresh: boolean;
+  envelope: string;
+}
+
+const publicationColumns = `run_id AS runId, project_id AS project, task_id AS taskId,
+  session_id AS sessionId, fresh, envelope`;
+
+const publicationRowSchema = z.object({
+  runId: z.string().min(1),
+  project: z.string().min(1),
+  taskId: z.string().min(1),
+  sessionId: z.string().min(1),
+  fresh: z.union([z.literal(0), z.literal(1)]).transform((value) => value === 1),
+  envelope: z.string().min(1),
+});
+
+/** The caller binds the run and accepts its attempt in this transaction before adding the outbox row. */
+export function insertTaskDispatchPublication(
+  tx: TaskTransaction,
+  row: TaskDispatchPublication,
+): void {
+  const result = tx.db
+    .prepare(
+      `INSERT INTO task_dispatch_publications (run_id, project_id, task_id, session_id, fresh, envelope)
+       SELECT a.run_id, a.project_id, a.task_id, a.session_id, ?, ?
+       FROM task_queue_attempts a
+       JOIN task_runs r ON r.project_id = a.project_id AND r.run_id = a.run_id
+         AND r.task_id = a.task_id AND r.session_id = a.session_id
+       WHERE a.run_id = ? AND a.project_id = ? AND a.task_id = ? AND a.session_id = ?
+         AND a.state = 'owned'`,
+    )
+    .run(row.fresh ? 1 : 0, row.envelope, row.runId, row.project, row.taskId, row.sessionId);
+  if (result.changes !== 1) throw new Error("Task dispatch publication has no accepted owner");
+}
+
+export function taskDispatchPublication(
+  tx: TaskTransaction,
+  runId: string,
+): TaskDispatchPublication | null {
+  const row = tx.db
+    .prepare(`SELECT ${publicationColumns} FROM task_dispatch_publications WHERE run_id = ?`)
+    .get(runId);
+  return row ? publicationRowSchema.parse(row) : null;
+}
+
+export function taskDispatchPublications(tx: TaskTransaction): TaskDispatchPublication[] {
+  return tx.db
+    .prepare(`SELECT ${publicationColumns} FROM task_dispatch_publications ORDER BY rowid`)
+    .all()
+    .map((row) => publicationRowSchema.parse(row));
+}
+
+export function ackTaskDispatchPublication(
+  tx: TaskTransaction,
+  row: TaskDispatchPublication,
+): boolean {
+  return (
+    tx.db
+      .prepare(
+        `DELETE FROM task_dispatch_publications
+       WHERE run_id = ? AND project_id = ? AND task_id = ? AND session_id = ?
+         AND fresh = ? AND envelope = ?`,
+      )
+      .run(row.runId, row.project, row.taskId, row.sessionId, row.fresh ? 1 : 0, row.envelope)
+      .changes === 1
+  );
+}
+
 const attemptColumns = `run_id AS runId, occurrence_id AS occurrenceId,
   project_id AS project, task_id AS taskId, epoch, rule_id AS ruleId, root, agent_id AS agentId,
   state, session_id AS sessionId, original_launch AS originalLaunch,
