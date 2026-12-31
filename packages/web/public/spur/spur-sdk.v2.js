@@ -860,6 +860,16 @@
   const pendingSends = new Map();
   const UNKNOWN_SEND = "Delivery unconfirmed. Check the agent before sending this message again.";
 
+  function sendDraftKey(message) {
+    return JSON.stringify([agentGeneration, message.trim()]);
+  }
+
+  function refreshChatSendState(key) {
+    chats.forEach(function (chat) {
+      if (sendDraftKey(chat._input.value) === key) chat._renderStatus(agentStatus);
+    });
+  }
+
   function readAgent(op, args, accept) {
     const sequence = ++agentSequence;
     return transport.agent(op, args).then(function (response) {
@@ -891,12 +901,12 @@
     return null;
   }
 
-  function sendMessage(text, trusted) {
+  function sendMessage(text, trusted, claim) {
     const message = String(text || "").trim();
     if (!message) return Promise.resolve({ ok: false, reason: "invalid_payload" });
     if (!transport.connected()) return Promise.resolve({ ok: false, reason: "not_connected" });
     const generation = agentGeneration;
-    const key = JSON.stringify([generation, message]);
+    const key = sendDraftKey(message);
     const previous = pendingSends.get(key);
     if (previous)
       return Promise.resolve(
@@ -911,6 +921,8 @@
       );
     const current = { unknown: false };
     pendingSends.set(key, current);
+    if (claim) claim(current);
+    refreshChatSendState(key);
     return transport
       .agent("send", { message: message, userGesture: trusted === true })
       .catch(function () {
@@ -941,6 +953,7 @@
             (!outcome && !response.ok && (response.status === 0 || response.status >= 500)))
         ) {
           current.unknown = true;
+          refreshChatSendState(key);
           return {
             ok: false,
             reason: "session_unavailable",
@@ -948,7 +961,10 @@
             sendOutcome: { kind: "unknown" },
           };
         }
-        if (pendingSends.get(key) === current) pendingSends.delete(key);
+        if (pendingSends.get(key) === current) {
+          pendingSends.delete(key);
+          refreshChatSendState(key);
+        }
         return response.ok || outcome
           ? {
               ok: true,
@@ -2002,7 +2018,6 @@
           this._feedback = feedback;
           this._status = status;
           let chatAgentGeneration = agentGeneration;
-          let chatConnectionGeneration = this._connectionGeneration;
           let activeSend = null;
           const render = (message) => {
             const node = el("div", "spur-chat-msg");
@@ -2014,30 +2029,28 @@
             log.scrollTop = log.scrollHeight;
           };
           this._renderMessage = render;
+          this._detachSend = () => {
+            const attempt = activeSend;
+            activeSend = null;
+            if (attempt?.receipt && pendingSends.get(attempt.key) === attempt.receipt) {
+              attempt.receipt.unknown = true;
+              refreshChatSendState(attempt.key);
+            }
+          };
           this._renderStatus = (next) => {
-            if (
-              chatAgentGeneration !== agentGeneration ||
-              chatConnectionGeneration !== this._connectionGeneration
-            ) {
-              if (chatAgentGeneration === agentGeneration) {
-                const pending = pendingSends.get(
-                  JSON.stringify([agentGeneration, input.value.trim()]),
-                );
-                if (pending) pending.unknown = true;
-              }
+            if (chatAgentGeneration !== agentGeneration) {
               chatAgentGeneration = agentGeneration;
-              chatConnectionGeneration = this._connectionGeneration;
               activeSend = null;
-              send.disabled = false;
-              input.disabled = false;
             }
-            const pending = pendingSends.get(JSON.stringify([agentGeneration, input.value.trim()]));
-            if (pending && pending.unknown) {
-              send.disabled = true;
-              status.textContent = UNKNOWN_SEND;
-              return;
-            }
-            status.textContent = AGENT_LABELS[next.state] || next.state;
+            const pending = pendingSends.get(sendDraftKey(input.value));
+            input.disabled = Boolean(activeSend);
+            send.disabled = Boolean(activeSend || pending);
+            const sending = activeSend || pending?.unknown === false;
+            status.textContent = sending
+              ? "Sending…"
+              : pending?.unknown
+                ? UNKNOWN_SEND
+                : AGENT_LABELS[next.state] || next.state;
             status.removeAttribute("data-tone");
           };
           messagePoll.messages.forEach(render);
@@ -2048,8 +2061,6 @@
           let draftGeneration = 0;
           input.addEventListener("input", () => {
             draftGeneration += 1;
-            const pending = pendingSends.get(JSON.stringify([agentGeneration, input.value.trim()]));
-            send.disabled = Boolean(pending && pending.unknown);
             input.removeAttribute("aria-invalid");
             this._renderStatus(agentStatus);
           });
@@ -2061,16 +2072,16 @@
               this._voiceError("Message exceeds 20,000 characters");
               return;
             }
-            send.disabled = true;
-            input.disabled = true;
-            status.removeAttribute("data-tone");
-            status.textContent = "Sending…";
             const submittedGeneration = draftGeneration;
             const submittedAgentGeneration = agentGeneration;
             const submittedConnectionGeneration = this._connectionGeneration;
-            const attempt = {};
+            const attempt = { key: sendDraftKey(text), receipt: null };
             activeSend = attempt;
-            sendMessage(text, clickEvent.isTrusted).then((result) => {
+            this._renderStatus(agentStatus);
+            const delivery = sendMessage(text, clickEvent.isTrusted, (receipt) => {
+              attempt.receipt = receipt;
+            });
+            delivery.then((result) => {
               if (
                 activeSend !== attempt ||
                 submittedAgentGeneration !== agentGeneration ||
@@ -2079,19 +2090,17 @@
               )
                 return;
               activeSend = null;
-              send.disabled = false;
-              input.disabled = false;
-              if (draftGeneration !== submittedGeneration || input.value.trim() !== text) return;
-              input.focus();
+              if (draftGeneration !== submittedGeneration || input.value.trim() !== text) {
+                this._renderStatus(agentStatus);
+                return;
+              }
               if (result.ok) {
                 input.value = "";
                 input.removeAttribute("aria-invalid");
-                status.textContent = AGENT_LABELS[agentStatus.state] || agentStatus.state;
-              } else if (result.sendOutcome && result.sendOutcome.kind === "unknown") {
-                send.disabled = true;
-                status.removeAttribute("data-tone");
-                status.textContent = UNKNOWN_SEND;
-              } else {
+              }
+              this._renderStatus(agentStatus);
+              input.focus();
+              if (!result.ok && result.sendOutcome?.kind !== "unknown") {
                 input.setAttribute("aria-invalid", "true");
                 status.setAttribute("data-tone", "error");
                 status.textContent = result.error || REJECTION_TEXT[result.reason] || "Not sent";
@@ -2217,6 +2226,7 @@
       disconnectedCallback() {
         this.setVoiceActive(false);
         chats.delete(this._chatId);
+        this._detachSend?.();
         watchChatLayout();
         if (this._offMessage) this._offMessage();
         if (this._offAgent) this._offAgent();

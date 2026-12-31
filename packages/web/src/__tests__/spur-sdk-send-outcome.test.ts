@@ -138,35 +138,42 @@ describe("SDK send outcome", () => {
     expect(input.disabled).toBe(false);
   });
 
-  it("chat reconnect keeps its unchanged draft fenced after a late accepted response and status poll", async () => {
-    const r = await portRig("<spur-chat></spur-chat>", { booted: false });
-    r.connect({ agentStatus: { state: "idle", sessionId: "same-owner" } });
-    await flush();
-    const chat = r.doc.querySelector("spur-chat")!;
-    const input = chat.querySelector("textarea")!;
-    const send = chat.querySelector(".spur-chat-form button") as HTMLButtonElement;
-    input.value = "once";
-    send.click();
-    const request = r.ofType("agent").find((entry) => entry.op === "send")!;
-    chat.remove();
-    r.doc.body.appendChild(chat);
-    await flush();
-    r.fromHost({
-      type: "agent",
-      callId: request.callId,
-      ok: true,
-      status: 200,
-      body: { sessionId: "same-owner", sendOutcome: { kind: "queued" } },
-    });
-    await flush();
-    r.fromHost({ type: "agent-event", status: { state: "idle", sessionId: "same-owner" } });
-    expect(input.value).toBe("once");
-    expect(input.disabled).toBe(false);
-    expect(send.disabled).toBe(true);
-    expect(chat.querySelector(".spur-chat-status")?.textContent).toContain("Delivery unconfirmed");
-    send.click();
-    expect(r.ofType("agent").filter((entry) => entry.op === "send")).toHaveLength(1);
-  });
+  it.each(["detached", "reattached"] as const)(
+    "chat reconnect keeps its unchanged draft fenced when acceptance arrives while %s",
+    async (connection) => {
+      const r = await portRig("<spur-chat></spur-chat>", { booted: false });
+      r.connect({ agentStatus: { state: "idle", sessionId: "same-owner" } });
+      await flush();
+      const chat = r.doc.querySelector("spur-chat")!;
+      const input = chat.querySelector("textarea")!;
+      const send = chat.querySelector(".spur-chat-form button") as HTMLButtonElement;
+      input.value = "once";
+      send.click();
+      const request = r.ofType("agent").find((entry) => entry.op === "send")!;
+      chat.remove();
+      if (connection === "reattached") r.doc.body.appendChild(chat);
+      await flush();
+      r.fromHost({
+        type: "agent",
+        callId: request.callId,
+        ok: true,
+        status: 200,
+        body: { sessionId: "same-owner", sendOutcome: { kind: "queued" } },
+      });
+      await flush();
+      if (connection === "detached") r.doc.body.appendChild(chat);
+      await flush();
+      r.fromHost({ type: "agent-event", status: { state: "idle", sessionId: "same-owner" } });
+      expect(input.value).toBe("once");
+      expect(input.disabled).toBe(false);
+      expect(send.disabled).toBe(true);
+      expect(chat.querySelector(".spur-chat-status")?.textContent).toContain(
+        "Delivery unconfirmed",
+      );
+      send.click();
+      expect(r.ofType("agent").filter((entry) => entry.op === "send")).toHaveLength(1);
+    },
+  );
 
   it.each([false, true])(
     "releases a provisional reconnect hold only with pre-dispatch proof (%s)",
@@ -197,15 +204,62 @@ describe("SDK send outcome", () => {
       });
       await flush();
 
-      const retry = r.win.spur.agent.send("once");
-      expect(sends()).toHaveLength(beforeDispatch ? 2 : 1);
-      if (beforeDispatch)
-        r.reply("agent", { ok: true, status: 200, body: { sessionId: "same-owner" } });
-      expect(await retry).toMatchObject(
-        beforeDispatch ? { ok: true } : { ok: false, sendOutcome: { kind: "unknown" } },
+      expect(input.value).toBe("once");
+      expect(send.disabled).toBe(!beforeDispatch);
+      expect(chat.querySelector(".spur-chat-status")?.textContent).toBe(
+        beforeDispatch
+          ? "Agent idle"
+          : "Delivery unconfirmed. Check the agent before sending this message again.",
       );
+      send.click();
+      send.click();
+      expect(sends()).toHaveLength(beforeDispatch ? 2 : 1);
+      if (beforeDispatch) {
+        r.reply("agent", { ok: true, status: 200, body: { sessionId: "same-owner" } });
+        await flush();
+        expect(input.value).toBe("");
+        expect(r.doc.activeElement).toBe(input);
+      }
     },
   );
+
+  it("a late refusal leaves a newer active draft locked until its own reply", async () => {
+    const r = await portRig("<spur-chat></spur-chat>");
+    const chat = r.doc.querySelector("spur-chat")!;
+    const input = chat.querySelector("textarea")!;
+    const send = chat.querySelector(".spur-chat-form button") as HTMLButtonElement;
+    const sends = () => r.ofType("agent").filter((entry) => entry.op === "send");
+    input.value = "old";
+    send.click();
+    const old = sends()[0]!;
+    chat.remove();
+    r.doc.body.appendChild(chat);
+    await flush();
+    input.value = "new";
+    input.dispatchEvent(new r.win.Event("input"));
+    send.click();
+    expect(sends()).toHaveLength(2);
+
+    r.fromHost({
+      type: "agent",
+      callId: old.callId,
+      ok: false,
+      status: 409,
+      beforeDispatch: true,
+      body: { error: "busy" },
+    });
+    await flush();
+    expect(input.value).toBe("new");
+    expect(input.disabled).toBe(true);
+    expect(send.disabled).toBe(true);
+    expect(chat.querySelector(".spur-chat-status")?.textContent).toBe("Sending…");
+    send.click();
+    expect(sends()).toHaveLength(2);
+    r.reply("agent", { ok: true, status: 200, body: { sessionId: "same-owner" } });
+    await flush();
+    expect(input.value).toBe("");
+    expect(input.disabled).toBe(false);
+  });
 
   it("chat ignores an old-owner result and permits the successor's draft", async () => {
     const r = await portRig("<spur-chat></spur-chat>", { booted: false });
