@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
-import { closeSync, mkdirSync, openSync, readFileSync, realpathSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -60,6 +60,8 @@ const MONITOR_UNIT = "spur-update-monitor.service";
 const PACKAGE_SPEC = "@shugaev/spur";
 const VERIFY_ATTEMPTS = 5;
 const VERIFY_INTERVAL_MS = 3_000;
+const NPM_READINESS_TIMEOUT_MS = 300_000;
+const NPM_READINESS_INTERVAL_MS = 1_000;
 
 export interface RunUpdateOptions {
   configPath?: string;
@@ -276,6 +278,7 @@ export function createRealUpdateDeps(
   cliEntrypoint: string,
   statePath: string = defaultRollbackStatePath(),
   configPath?: string,
+  readinessSignal?: AbortSignal,
 ): UpdateDeps {
   const scope = resolveSystemdScope(homedir());
   const installPrefix = resolveInstallPrefix(cliEntrypoint);
@@ -293,7 +296,7 @@ export function createRealUpdateDeps(
       target.id === "daemon"
         ? probeDaemonIdentity(target, {
             version: readInstalledVersion(cliEntrypoint),
-            pid: await unitMainPidWith(scope, SERVICE_UNITS.daemon),
+            pid: await unitMainPidWith(scope, SERVICE_UNITS.daemon, readinessSignal),
             ...(instanceConfig.status === "ok"
               ? { buildId: computeBuildId(), configPath: instanceConfig.config.configPath }
               : {}),
@@ -303,9 +306,10 @@ export function createRealUpdateDeps(
               target,
               scope,
               instanceConfig.status === "ok" ? instanceConfig.config.configPath : configPath,
+              readinessSignal,
             )
-          : probe(target),
-    unitState: (unit) => unitStateWith(scope, unit),
+          : probe(target, readinessSignal !== undefined),
+    unitState: (unit) => unitStateWith(scope, unit, readinessSignal),
     installVersion: (target) => {
       const args = ["install", "-g"];
       if (installPrefix) {
@@ -358,7 +362,16 @@ export function createRealUpdateDeps(
   };
 }
 
-async function buildSample(deps: UpdateDeps, atMs: number): Promise<PollSample> {
+type SamplingDeps = Pick<
+  UpdateDeps,
+  "readDaemonPort" | "readWebPort" | "readMcpPort" | "probe" | "unitState"
+>;
+
+async function buildSample(
+  deps: SamplingDeps,
+  atMs: number,
+  services: readonly ServiceId[],
+): Promise<PollSample> {
   const targets = makeTargets({
     daemon: deps.readDaemonPort(),
     web: deps.readWebPort(),
@@ -366,7 +379,7 @@ async function buildSample(deps: UpdateDeps, atMs: number): Promise<PollSample> 
   });
   const sample: PollSample = { atMs, health: {}, units: {} };
   await Promise.all(
-    deps.requiredServices().map(async (id) => {
+    services.map(async (id) => {
       const [health, unit] = await Promise.all([
         deps.probe(targets[id]),
         deps.unitState(SERVICE_UNITS[id]),
@@ -376,6 +389,72 @@ async function buildSample(deps: UpdateDeps, atMs: number): Promise<PollSample> 
     }),
   );
   return sample;
+}
+
+export async function waitForNpmReadiness(
+  services: readonly ServiceId[],
+  makeDeps: (signal: AbortSignal) => SamplingDeps & Pick<UpdateDeps, "sleep">,
+  timeoutMs = NPM_READINESS_TIMEOUT_MS,
+): Promise<void> {
+  const deadline = performance.now() + timeoutMs;
+  const controller = new AbortController();
+  const deps = makeDeps(controller.signal);
+  let lastSample: PollSample | undefined;
+  let pending = services;
+  const poll = async (): Promise<boolean> => {
+    while (!controller.signal.aborted && performance.now() < deadline) {
+      const sample = await buildSample(deps, performance.now(), services);
+      const remaining = deadline - performance.now();
+      if (controller.signal.aborted || remaining <= 0) break;
+      lastSample = sample;
+      pending = services.filter((id) => sample.units[id] !== "active" || !sample.health[id]?.ok);
+      if (!pending.length) return true;
+      await deps.sleep(Math.min(remaining, NPM_READINESS_INTERVAL_MS));
+    }
+    return false;
+  };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const timeout = new Promise<false>((resolve) => {
+      timer = setTimeout(() => resolve(false), Math.max(0, deadline - performance.now()));
+    });
+    if (await Promise.race([timeout, poll()])) return;
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
+  const failures = pending.map((id) => {
+    const state = lastSample?.units[id] ?? "unknown";
+    const health = lastSample?.health[id];
+    const unit = SERVICE_UNITS[id];
+    const readiness = health?.ok ? "ok" : (health?.reason ?? "unknown");
+    return `${unit}: ActiveState=${state}, readiness=${readiness}; check: journalctl --user -u ${unit} -n 40 --no-pager`;
+  });
+  throw new Error(`required units not ready after ${timeoutMs / 1_000}s:\n${failures.join("\n")}`);
+}
+
+// Called only by the npm initializer's dedicated readiness process.
+export async function runNpmReadiness(
+  cliEntrypoint: string,
+  configPath: string,
+  units: readonly string[],
+  timeoutMs?: number,
+): Promise<void> {
+  try {
+    const services = (Object.keys(SERVICE_UNITS) as ServiceId[]).filter((id) =>
+      units.includes(SERVICE_UNITS[id]),
+    );
+    if (services.length !== units.length) throw new Error("invalid readiness unit list");
+    await waitForNpmReadiness(
+      services,
+      (signal) => createRealUpdateDeps(cliEntrypoint, undefined, configPath, signal),
+      timeoutMs,
+    );
+  } catch (error) {
+    // Pending HTTP I/O must not keep the initializer alive after its deadline.
+    writeSync(2, `npm-init: ${error instanceof Error ? error.message : String(error)}\n`);
+    process.exit(1);
+  }
 }
 
 function assertNotSourceCheckout(): void {
@@ -426,7 +505,7 @@ export async function runUpdate(
       }
     }
 
-    const preflight = await buildSample(deps, deps.now());
+    const preflight = await buildSample(deps, deps.now(), deps.requiredServices());
     const allHealthy = Object.values(preflight.health).every((result) => result.ok);
     if (!allHealthy && !force) {
       const failing = deps
@@ -587,7 +666,7 @@ async function verifyRollback(deps: UpdateDeps, cfg: DecisionConfig): Promise<vo
     await deps.sleep(
       cfg.pollMs > 0 ? Math.min(cfg.pollMs, VERIFY_INTERVAL_MS) : VERIFY_INTERVAL_MS,
     );
-    const sample = await buildSample(deps, deps.now());
+    const sample = await buildSample(deps, deps.now(), deps.requiredServices());
     if (Object.values(sample.health).every((result) => result.ok)) {
       deps.log("Rollback verified healthy.");
       return;
@@ -611,7 +690,7 @@ export async function runUpdateMonitor(
   let decisionState = initialDecisionState(deps.now());
   for (;;) {
     await deps.sleep(cfg.pollMs);
-    const sample = await buildSample(deps, deps.now());
+    const sample = await buildSample(deps, deps.now(), deps.requiredServices());
     const { decision, next } = evaluate(decisionState, sample, cfg);
     decisionState = next;
 
