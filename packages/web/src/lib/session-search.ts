@@ -19,10 +19,13 @@ export function matchesSessionSearch(session: DashboardSession, query: string): 
     session.title ?? "",
     session.projectName,
     session.branch ?? "",
-    isGeneratedBootstrapPrompt(task) ? "" : task,
+    session.bootstrapTask || isGeneratedBootstrapPrompt(task) ? "" : task,
     ...session.tags,
     ...workItemIds,
   ];
 
-  return corpus.some((value) => value.toLowerCase().includes(normalizedQuery));
+  return (
+    (session.taskMatchQuery === normalizedQuery && session.taskMatches === true) ||
+    corpus.some((value) => value.toLowerCase().includes(normalizedQuery))
+  );
 }

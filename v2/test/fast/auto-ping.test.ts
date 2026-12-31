@@ -1,4 +1,13 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -244,6 +253,27 @@ describe("AutoPingService mute", () => {
     expect(text).not.toContain(handle);
     expect(statSync(path).mode & 0o777).toBe(0o600);
     service.dispose();
+  });
+
+  it("rolls back only the grant whose private file replacement fails", () => {
+    const { dir, service, grant } = setup();
+    const path = join(dir, "auto-ping.json");
+    const saved = join(dir, "saved-auto-ping.json");
+    try {
+      const first = grant([ciItem()]);
+      renameSync(path, saved);
+      mkdirSync(path);
+      expect(() => grant([ciItem("failed")])).toThrow();
+      rmSync(path, { recursive: true });
+      renameSync(saved, path);
+      const second = grant([commentItem()]);
+
+      expect(JSON.parse(readFileSync(path, "utf8"))).toMatchObject({
+        grants: [{ handleHash: first.handleHash }, { handleHash: second.handleHash }],
+      });
+    } finally {
+      service.dispose();
+    }
   });
 
   it("keeps active mutes across restart and drops them with their route", async () => {

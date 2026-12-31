@@ -103,12 +103,7 @@ export function SwitchAuthDialog({
               Applies from this session&apos;s next request.
             </span>
           </div>
-          <IconCloseButton
-            disabled={pending}
-            idleTextClass="text-[var(--color-text-secondary)]"
-            label="Close"
-            onClick={onCancel}
-          />
+          <IconCloseButton disabled={pending} label="Close" onClick={onCancel} />
         </div>
         <div
           aria-labelledby="switch-auth-dialog-title"

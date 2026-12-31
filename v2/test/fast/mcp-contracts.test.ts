@@ -9,6 +9,7 @@ import type * as SessionServiceModule from "../../src/session-service.js";
 import type * as Version from "../../src/version.js";
 import type * as AgentExecutable from "../../src/agents/executable.js";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -19,11 +20,11 @@ import {
   type DaemonOperationSummary,
 } from "../../src/daemon-contracts.js";
 import {
-  contractFingerprint,
+  contractFingerprints,
   interfaceFields,
   inventoryDaemonRoutes,
 } from "../helpers/daemon-contract-coverage.js";
-import { createTempDir, findFreePort } from "../helpers/common.js";
+import { createTempDir, execFileAsync, findFreePort } from "../helpers/common.js";
 import { writeSession } from "../../src/metadata.js";
 import { PageSourceSync } from "../../src/page-source.js";
 import { startServer } from "../../src/server.js";
@@ -37,6 +38,7 @@ import {
 import { parseTaskStatusRequest } from "../../src/task-status.js";
 
 const source = (name: string) => readFile(new URL(`../../src/${name}`, import.meta.url), "utf8");
+const sourceRoot = fileURLToPath(new URL("../../src/", import.meta.url));
 
 const externalEffects = vi.hoisted(() => ({
   calls: [] as string[],
@@ -113,7 +115,7 @@ vi.mock("../../src/session-service.js", async (importOriginal) => {
       // Installed before startup; restoreAllMocks cannot remove this delivery boundary.
       Object.defineProperty(this, "sendWithAttempt", {
         value: async (_id: string, _request: SendMessageRequest): Promise<never> => {
-          throw new Error("Router contract has no agent delivery");
+          return externalEffects.block("sendWithAttempt");
         },
       });
     }
@@ -123,31 +125,34 @@ vi.mock("../../src/session-service.js", async (importOriginal) => {
     override async spawn(
       ..._args: Parameters<typeof actual.SessionService.prototype.spawn>
     ): Promise<SessionView> {
-      throw new Error("Router contract has no agent launches");
+      return externalEffects.block("spawn");
     }
   }
   return { ...actual, SessionService: ContractSessionService };
 });
 
-// Review contract metadata when these parser/DTO implementations change; never regenerate blindly.
+// Review metadata before re-pinning declarations/DTOs; implementation-only edits keep pins.
 const reviewedFingerprints = {
-  "server.ts": "ffacc6712241153e0d6d0c1c9b902bf41b45b47650f4ce31564819e4adff93fd",
-  "types.ts": "4b9f9ef83c4b95baca39ce1c994ce6f061c3aa76f3f51fd361e58e5cc73ff20f",
-  "cron-job-editor.ts": "5c4c9719a205b9529c3f79826ac5aee7b868012a0080a4c1135421b7b6aac14e",
-  "session-service.ts": "9970442511c7b23a43af64daa6ae521b4f8b1767a91f91fd56541ef7cebc0257",
-  "session-transitions.ts": "6ccce3dc70632e5fc8069e584a799e8b1e85f2b282318919fa77cb9f88de81e3",
-  "session-slots.ts": "bd9d1602625a2efbefb780519fe73839feee3aad96a27dbbd9e433e71827657a",
-  "task-status.ts": "dfb57d1f2815d093e27988133f140b1d398bd39cc70fd4dbbadb3a6ddb0371ab",
-  "session-lifecycle.ts": "11ed4e84c26d589f92627e9d09fc89141f273ae99199a0263d6c2a3b49acb72c",
-  "session-memory.ts": "1d06c2d904fa46b95ef8bed971c5767fad76663482f22822f9a541b345f161ff",
-  "shared-memory.ts": "f5804ebc0592f40c37cf30a1545d88b37075cd6e7e63b3c9e1817bf42c93de67",
-  "wake-schedule.ts": "9362828bd94ab5d691118c8ec3539cd1c0c96c97def38a3a7de4ac495deed0e8",
-  "agents/models.ts": "0ea72b5d8bfe02bb9f1cebb5d816091acdfa4ee579c9f441d1bda73c35bf8480",
-  "todo.ts": "b54a89a63ef91ba0d98c190d2c7253cb28e5b9bd66df35a56ce7e7f62fce3f81",
-  "auto-ping.ts": "11ce2c85526d9fad940a4d15cd6564982b2ae34d25ff26bb9138cd81b1f65ccf",
-  "review-interface.ts": "3cd868f605946f29e66e96b0721adddebd9b2783a9101924d8ec489a1e37122b",
-  "review-interface-consent.ts": "67ca49850496ab67c9068edbcc44a6746bda1c08f97124619ffb3b5d98d09144",
+  "server.ts": "d08db6c93103f20379b3e630f0047b56dba6c1af1ebed97cac90ce06358738a5",
+  "types.ts": "43a4a74cdc976424f05bcf2250f027076fe0ccf8c43435e481664cad2929ec83",
+  "cron-job-editor.ts": "3034ccd46ad8db7f337eefeea015312c0f01a8251705a87d562a8efe07868a76",
+  "session-service.ts": "06b0d53a4850b8e46cc998c4fb160a3b895bc279984ec3623f83c92603dcf13d",
+  "session-summary.ts": "a28aae29ed678803af58ecb78d8adbd25c8dc2722a97e0402bf126330e731383",
+  "session-transitions.ts": "dfdd8c556d1a1201594bdc34dcef86892420f1210c7e100d49a28d48e8b81670",
+  "session-slots.ts": "f19e701bf6815af605d372bb247f8d4c9a7fd8ea7e373d0d8d980a24d1f2d025",
+  "task-status.ts": "7e32990ee091a3c6ecedcc22a4c944c1ad6cf664d246d06526e1f36554906386",
+  "session-lifecycle.ts": "61eb59161d7c86cd24e34a01afa6341dd80ec982f2c07fa8250eea560c301348",
+  "session-memory.ts": "472a1fe7037f00f9efb3976ac29c879e1c3c1eb0720595edf614c8150e511b30",
+  "shared-memory.ts": "5fe167bd58d1eb4f8c0f270163c28b6cd563e59a690aa9f927745f33c36e624e",
+  "wake-schedule.ts": "003b784810cde4eb8867082a93515a70a205c368832777c66c32fea27d302581",
+  "agents/models.ts": "40481e71e619599f0eee1170a6bf61a64fec9b5a9452b5e1cbefb61bfe588c8c",
+  "todo.ts": "97b707a7245018a44f40371bd393c34a30356178aa8ff6a340f254c420709ef3",
+  "auto-ping.ts": "bb32bda2005be8c9d0702d97d7e032c268758943ca6bdc07ce1a07a470826c99",
+  "review-interface.ts": "bd1fbc16cd1c59898374a7f95c3d9f9d9816c5df06739f9795bbfc9922d33127",
+  "review-interface-consent.ts": "46de249d06d62280a9d596776097b5cc34c002d248a957dfe3544cbb8bbe81ae",
 };
+// Keep the same ordered review batch for baseline and source overrides.
+const fingerprints = contractFingerprints(sourceRoot, Object.keys(reviewedFingerprints));
 
 // Holds PageSourceSync.attempt on the bound source's lstat, after it publishes "syncing".
 const sourceGate = vi.hoisted(() => ({
@@ -181,16 +186,22 @@ describe("daemon MCP operation contracts", () => {
       (entry) =>
         `${entry.method} ${entry.path.replace(/\{([^}]+)\}/g, (_match, name: string) => (entry.catchAllPathParams?.includes(name) ? "{*}" : "{}"))}`,
     ).sort();
-    expect(routes).toHaveLength(129);
+    expect(routes).toHaveLength(154);
     expect(contracts).toEqual(routes);
-    expect(new Set(DAEMON_OPERATIONS.map((entry) => entry.operationId)).size).toBe(129);
+    expect(new Set(DAEMON_OPERATIONS.map((entry) => entry.operationId)).size).toBe(154);
     expect(getDaemonOperation("issue_auth_lease")).toBeUndefined();
     expect(getDaemonOperation("release_auth_lease")).toBeUndefined();
     expect(
       DAEMON_OPERATIONS.filter((entry) => entry.agentHidden)
         .map((entry) => entry.operationId)
         .sort(),
-    ).toEqual(["issue_auth_lease", "release_auth_lease"]);
+    ).toEqual([
+      "issue_auth_lease",
+      "release_auth_lease",
+      "rename_session_branch",
+      "send_held_message",
+      "update_task_retention",
+    ]);
     expect(getDaemonOperation("get_latest_snapshots_by_link")?.query).toContainEqual(
       expect.objectContaining({ name: "link", type: "string[]", required: true }),
     );
@@ -208,6 +219,15 @@ describe("daemon MCP operation contracts", () => {
     );
     expect(getDaemonOperation("list_session_transitions")?.path).toBe("/sessions/transitions");
     expect(getDaemonOperation("spawn_background_session")?.path).toBe("/sessions/background");
+    const backlogField = expect.objectContaining({
+      name: "backlogUrl",
+      type: "string",
+      required: false,
+    });
+    expect(getDaemonOperation("spawn_background_session")?.body?.fields).toContainEqual(
+      backlogField,
+    );
+    expect(getDaemonOperation("spawn_session")?.body?.fields).not.toContainEqual(backlogField);
     expect(getDaemonOperation("missing")).toBeUndefined();
     expect(getDaemonOperation("get_source_info")?.query).toContainEqual(
       expect.objectContaining({ name: "diagnostics", type: '"1"', required: false }),
@@ -217,17 +237,28 @@ describe("daemon MCP operation contracts", () => {
     );
   });
 
+  it("branch binding: rename stays CLI-only", () => {
+    expect(AGENT_OPERATIONS.some((entry) => entry.operationId === "rename_session_branch")).toBe(
+      false,
+    );
+    expect(getDaemonOperation("rename_session_branch")).toBeUndefined();
+    expect(() => describeDaemonOperations({ operationId: "rename_session_branch" })).toThrow();
+    expect(
+      DAEMON_OPERATIONS.find((entry) => entry.operationId === "rename_session_branch")?.examples,
+    ).toEqual([]);
+  });
+
   it.each(Object.entries(reviewedFingerprints))(
-    "pins reviewed parser and referenced DTO AST: %s",
-    async (name, fingerprint) => {
+    "pins reviewed public declarations and referenced DTOs: %s",
+    (name, fingerprint) => {
       expect(
-        contractFingerprint(await source(name)),
+        fingerprints[name],
         `Review daemon-contracts.ts against ${name} before updating this fingerprint`,
       ).toBe(fingerprint);
     },
   );
 
-  it("exposes optional state provenance through session detail and list contracts", async () => {
+  it("exposes optional state provenance and recovery restrictions in session views", async () => {
     const types = await source("types.ts");
     const parsed = ts.createSourceFile("types.ts", types, ts.ScriptTarget.Latest, true);
     for (const dto of ["SessionView", "DashboardSessionView"]) {
@@ -241,17 +272,33 @@ describe("daemon MCP operation contracts", () => {
       );
       expect(provenance?.questionToken, dto).toBeDefined();
       expect(provenance?.type?.getText(parsed), dto).toBe("StateSource");
+      const recovery = declaration?.members.find(
+        (member): member is ts.PropertySignature =>
+          ts.isPropertySignature(member) && member.name.getText(parsed) === "recoveryRestriction",
+      );
+      expect(recovery?.questionToken, dto).toBeDefined();
+      expect(recovery?.type?.getText(parsed), dto).toBe("SessionNotRestorablePayload");
     }
-    expect(getDaemonOperation("get_session")?.responses[0]?.description).toBe("SessionView");
-    expect(getDaemonOperation("list_sessions")?.responses[0]?.description).toBe(
-      "SessionListView[]; x-spur-lifecycle-instance-id header",
+    expect(getDaemonOperation("get_session")?.responses[0]?.description).toContain("SessionView");
+    expect(getDaemonOperation("get_session")?.responses[0]?.description).toContain(
+      "recoveryRestriction",
+    );
+    expect(getDaemonOperation("list_sessions")?.responses[0]?.description).toContain(
+      "SessionListView[] or { sessions, nextCursor } for summary; x-spur-lifecycle-instance-id header",
+    );
+    expect(getDaemonOperation("list_sessions")?.responses[0]?.description).toContain(
+      "recoveryRestriction",
     );
     expect(getDaemonOperation("list_sessions")?.query).toContainEqual(
-      expect.objectContaining({ name: "view", type: '"full"|"dashboard"', required: false }),
+      expect.objectContaining({
+        name: "view",
+        type: '"full"|"dashboard"|"summary"',
+        required: false,
+      }),
     );
   });
 
-  it("detects route additions, DTO additions and parser behavior changes", async () => {
+  it("detects route additions and requires review of actual MCP DTO changes", async () => {
     const server = await source("server.ts");
     const routeMutation = server.replace(
       'if (method === "GET" && path === "/info")',
@@ -259,23 +306,73 @@ describe("daemon MCP operation contracts", () => {
     );
     expect(inventoryDaemonRoutes(routeMutation)).not.toEqual(inventoryDaemonRoutes(server));
     const types = await source("types.ts");
+    expect(fingerprints["types.ts"]).toBe(reviewedFingerprints["types.ts"]);
     const dtoMutation = types.replace(
       "export interface SpawnSessionRequest {",
       "export interface SpawnSessionRequest { newField?: string;",
     );
-    expect(contractFingerprint(dtoMutation)).not.toBe(contractFingerprint(types));
+    expect(dtoMutation).not.toBe(types);
+    const changed = contractFingerprints(sourceRoot, Object.keys(reviewedFingerprints), {
+      "types.ts": dtoMutation,
+    });
+    expect(changed["types.ts"]).not.toBe(reviewedFingerprints["types.ts"]);
+    expect(() => expect(changed["types.ts"]).toBe(reviewedFingerprints["types.ts"])).toThrow();
     expect(interfaceFields(dtoMutation, "SpawnSessionRequest")).toContainEqual({
       name: "newField",
       required: false,
     });
-    const parserMutation = server.replace(
-      'throw new Error("Unsupported ToDo action")',
-      'throw new Error("Changed ToDo policy")',
+  }, 300_000);
+
+  it("merges independent session-service internals with unchanged, passing review pins", async () => {
+    const original = await source("session-service.ts");
+    const left = original.replace(
+      "return Number.isFinite(raw) && raw >= 0 ? raw : IDLE_WAIT_BEFORE_FLUSH_MS;",
+      "return raw >= 0 && Number.isFinite(raw) ? raw : IDLE_WAIT_BEFORE_FLUSH_MS;",
     );
-    expect(parserMutation).not.toBe(server);
-    expect(contractFingerprint(parserMutation)).not.toBe(contractFingerprint(server));
-    expect(contractFingerprint(`// comment\n${server}`)).toBe(contractFingerprint(server));
-  });
+    const right = original.replace("value.length > 128 ||", "128 < value.length ||");
+    expect(left).not.toBe(original);
+    expect(right).not.toBe(original);
+    const directory = await createTempDir("mcp-review-merge");
+    const git = (...args: string[]) =>
+      execFileAsync(
+        "git",
+        [
+          "-c",
+          "core.hooksPath=/dev/null",
+          "-c",
+          "user.name=Contract Test",
+          "-c",
+          "user.email=contract@example.invalid",
+          "-c",
+          "commit.gpgsign=false",
+          ...args,
+        ],
+        { cwd: directory },
+      );
+    const file = join(directory, "session-service.ts");
+    const pin = `${reviewedFingerprints["session-service.ts"]}\n`;
+    await git("init", "-b", "left");
+    await writeFile(file, original);
+    await writeFile(join(directory, "reviewed.pin"), pin);
+    await git("add", ".");
+    await git("commit", "-m", "base");
+    await git("branch", "right");
+    await writeFile(file, left);
+    await git("commit", "-am", "left internal edit");
+    await git("checkout", "right");
+    await writeFile(file, right);
+    await git("commit", "-am", "right internal edit");
+    await git("merge", "left", "--no-edit");
+    const merged = await readFile(file, "utf8");
+    expect(merged).toContain("return raw >= 0 && Number.isFinite(raw)");
+    expect(merged).toContain("128 < value.length ||");
+    expect(await readFile(join(directory, "reviewed.pin"), "utf8")).toBe(pin);
+    expect(
+      contractFingerprints(sourceRoot, Object.keys(reviewedFingerprints), {
+        "session-service.ts": merged,
+      })["session-service.ts"],
+    ).toBe(reviewedFingerprints["session-service.ts"]);
+  }, 300_000);
 
   it("describes the task-status boundary without granting an MCP agent identity", async () => {
     const read = getDaemonOperation("get_task_status");
@@ -303,7 +400,13 @@ describe("daemon MCP operation contracts", () => {
         `"${state}"`,
       );
       for (const revision of [0, Number.MAX_SAFE_INTEGER]) {
-        const body = { state, revision, agentLaunchId: "current-launch-id" };
+        const questions = [{ question: "Approval needed. Deploy now?", options: [], images: [] }];
+        const body = {
+          state,
+          revision,
+          agentLaunchId: "current-launch-id",
+          ...(state === "needs_input" ? { questions } : {}),
+        };
         expect(parseTaskStatusRequest(body)).toEqual(body);
       }
     }
@@ -469,6 +572,7 @@ describe("daemon MCP operation contracts", () => {
       ["set_task_status", "TaskStatusRequest"],
     ] as const;
     for (const [id, dto] of mappings) {
+      const expected = interfaceFields(types, dto);
       const actual = getDaemonOperation(id)?.body?.fields.map(({ name, required }) => ({
         name,
         required,
@@ -476,7 +580,11 @@ describe("daemon MCP operation contracts", () => {
       expect(
         actual?.sort((a, b) => a.name.localeCompare(b.name)),
         id,
-      ).toEqual(interfaceFields(types, dto).sort((a, b) => a.name.localeCompare(b.name)));
+      ).toEqual(
+        expected
+          .filter(({ name }) => id !== "spawn_session" || name !== "backlogUrl")
+          .sort((a, b) => a.name.localeCompare(b.name)),
+      );
     }
     for (const id of [
       "spawn_session",
@@ -610,7 +718,7 @@ describe("daemon MCP operation contracts", () => {
         nextOffset?: number;
       } = describeDaemonOperations({ offset, limit: 7 });
       ids.push(...page.operations.map((entry) => entry.operationId));
-      expect(page.total).toBe(127);
+      expect(page.total).toBe(149);
       expect(
         page.operations.every(
           (entry) => Object.keys(entry).sort().join(",") === "method,operationId,path,summary",
@@ -686,10 +794,13 @@ describe("catalog examples at the real daemon router", () => {
   it("keeps agent delivery blocked after restoring spies", async () => {
     const { server } = await fixture();
     try {
+      expect(externalEffects.calls).toEqual([]);
       vi.restoreAllMocks();
       await expect(
         server.send("test-contract", { message: "Must not reach an agent", queue: false }),
-      ).rejects.toThrow("Router contract has no agent delivery");
+      ).rejects.toThrow("Router contract attempted external effect: sendWithAttempt");
+      expect(externalEffects.calls).toEqual(["sendWithAttempt"]);
+      externalEffects.calls.length = 0;
     } finally {
       await server.stop();
     }
@@ -833,6 +944,24 @@ describe("catalog examples at the real daemon router", () => {
       expect(response.status).toBe(403);
       expect(await response.json()).toMatchObject({
         error: "Agent session cannot clear a rate limit",
+      });
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("settle_source_allocation is a human-only operation denied through the MCP catalog", async () => {
+    expect(getDaemonOperation("settle_source_allocation")).toMatchObject({
+      method: "POST",
+      path: "/sessions/{sessionId}/source-settle",
+    });
+    expect(getDaemonOperation("settle_source_allocation")?.agentHidden).not.toBe(true);
+    const { server, request } = await fixture();
+    try {
+      const response = await request("settle_source_allocation", {}, { sessionId: "any" });
+      expect(response.status).toBe(403);
+      expect(await response.json()).toMatchObject({
+        error: "Agent session cannot settle a Telegram allocation",
       });
     } finally {
       await server.stop();
@@ -1218,7 +1347,8 @@ describe("catalog examples at the real daemon router", () => {
           method: "preflight",
           body: {
             prompt: "Inspect",
-            agent: "codex",
+            agent: "claude",
+            authAccountId: null,
             overrides: { worktree: false },
             preflightBatchId: "batch",
           },

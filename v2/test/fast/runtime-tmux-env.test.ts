@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { _buildPaneEnvForTests as buildPaneEnv } from "../../src/runtime-tmux.js";
+import {
+  _buildPaneEnvForTests as buildPaneEnv,
+  buildCommandSessionEnv,
+} from "../../src/runtime-tmux.js";
+import { NPM_PIN_SANITIZE_ENV_KEYS } from "../../src/npm-prefix.js";
 
 // Regression guard for the PR #622 review finding (comment 3671205297): a
 // caller-supplied env (e.g. agents.*.env / extraEnv config) must not be able
@@ -76,5 +80,29 @@ describe("buildPaneEnv", () => {
   it("throws on a NUL value naming the key, never the value", () => {
     expect(() => buildPaneEnv({ NUL_VAR: "secret\0tail" })).toThrow(/NUL_VAR/);
     expect(() => buildPaneEnv({ NUL_VAR: "secret\0tail" })).not.toThrow(/secret/);
+  });
+});
+
+describe("buildCommandSessionEnv", () => {
+  it("strips every npm pin key from the call env and the process env", () => {
+    const saved = process.env["NPM_CONFIG_PREFIX"];
+    process.env["NPM_CONFIG_PREFIX"] = "/inherited";
+    try {
+      const env = buildCommandSessionEnv({
+        ...Object.fromEntries(NPM_PIN_SANITIZE_ENV_KEYS.map((key) => [key, "pinned"])),
+        KEPT: "yes",
+      });
+
+      for (const key of NPM_PIN_SANITIZE_ENV_KEYS) expect(Object.keys(env)).not.toContain(key);
+      expect(env["NPM_CONFIG_PREFIX"]).toBeUndefined();
+      expect(env["KEPT"]).toBe("yes");
+    } finally {
+      if (saved === undefined) delete process.env["NPM_CONFIG_PREFIX"];
+      else process.env["NPM_CONFIG_PREFIX"] = saved;
+    }
+  });
+
+  it("inherits the buildPaneEnv rules", () => {
+    expect(Object.keys(buildCommandSessionEnv({ CLAUDECODE: "1" }))).not.toContain("CLAUDECODE");
   });
 });

@@ -1,5 +1,6 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { SessionSheet } from "@/components/SessionContext";
 import { TokenCount } from "@/components/TokenCount";
 import type { SpurSessionView } from "@/lib/types";
 
@@ -402,7 +403,33 @@ describe("TokenCount", () => {
     expect(count).toHaveTextContent("—");
   });
 
-  it("left alignment anchors the card at left-0", () => {
+  it("dismisses the token tooltip before the Runtime sheet without moving focus", () => {
+    const close = vi.fn();
+    render(
+      <SessionSheet title="Runtime" opener={null} onClose={close}>
+        <TokenCount
+          sidebar
+          session={{
+            status: "running",
+            tokenBudgetView: { knownTotalTokens: 800, exhausted: false, enforced: true },
+          }}
+        />
+      </SessionSheet>,
+    );
+    const count = screen.getByLabelText("Tokens: 800");
+    fireEvent.mouseEnter(count.parentElement!);
+    act(() => count.focus());
+    expect(screen.getByRole("tooltip")).toBeVisible();
+    fireEvent.keyDown(count, { key: "Escape" });
+    expect(close).not.toHaveBeenCalled();
+    expect(count).toHaveFocus();
+    expect(count).not.toHaveAttribute("aria-describedby");
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    fireEvent.keyDown(count, { key: "Escape" });
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it("anchors the card inside the viewport when its scroll container moves or resizes", () => {
     render(
       <TokenCount
         align="left"
@@ -413,9 +440,19 @@ describe("TokenCount", () => {
         }}
       />,
     );
-    fireEvent.focus(screen.getByLabelText("Tokens: 800"));
+    const count = screen.getByLabelText("Tokens: 800");
+    const anchor = vi.spyOn(count.parentElement!, "getBoundingClientRect");
+    anchor.mockReturnValue(new DOMRect(60, 50, 30, 18));
+    fireEvent.focus(count);
     const card = screen.getByRole("tooltip");
-    expect(card.className).toContain("left-0");
-    expect(card.className).not.toContain("right-0");
+    expect(card).toHaveClass("fixed");
+    expect(card).toHaveStyle({ left: "60px", top: "68px" });
+    vi.spyOn(card, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 288, 200));
+    anchor.mockReturnValue(new DOMRect(5, window.innerHeight - 50, 30, 18));
+    fireEvent.scroll(count.parentElement!);
+    expect(card).toHaveStyle({ left: "8px", top: `${window.innerHeight - 250}px` });
+    anchor.mockReturnValue(new DOMRect(window.innerWidth - 60, 0, 30, 18));
+    fireEvent.resize(window);
+    expect(card).toHaveStyle({ left: `${window.innerWidth - 296}px`, top: "18px" });
   });
 });

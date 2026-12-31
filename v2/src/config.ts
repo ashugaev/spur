@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from
 import { homedir, totalmem } from "node:os";
 import { isIP } from "node:net";
 import { basename, dirname, join, resolve } from "node:path";
-import { parse as parseYaml } from "yaml";
+import { parse as parseYaml, parseDocument } from "yaml";
 import { Cron } from "croner";
 import { deriveMinimumIntervalMs } from "./event-sources/cron.js";
 import { CLOSEOUT_ROOTS } from "./closeout-archive.js";
@@ -10,6 +10,7 @@ import { MAX_SNAPSHOT_BYTES_CEILING } from "./snapshots.js";
 import {
   GITHUB_CI_RUN_COMPLETED_EVENT,
   GITHUB_PR_LIFECYCLE_KINDS,
+  GITHUB_PR_LABEL_KINDS,
   GITHUB_PR_OCCURRENCE_KINDS,
   GITHUB_PR_STATE_KINDS,
   JIRA_WORK_ITEM_NEW_EVENT,
@@ -102,6 +103,7 @@ const MISSING_ENV_SENTINEL = "__SPUR_MISSING_ENV__";
 type ConfigMode = "instance" | "project";
 
 interface ConfigDefaults {
+  telegram?: AppConfig["telegram"];
   serverHost: string;
   serverPort: number;
   dataDir: string;
@@ -720,6 +722,7 @@ function expectedEventsForSource(source: SourceConfig): string[] {
   if (source.type === "github") {
     for (const kind of GITHUB_PR_LIFECYCLE_KINDS) events.push(`github:${kind}`);
     for (const kind of GITHUB_PR_OCCURRENCE_KINDS) events.push(`github:${kind}`);
+    for (const kind of GITHUB_PR_LABEL_KINDS) events.push(`github:${kind}`);
     for (const kind of GITHUB_PR_STATE_KINDS) events.push(`github:${kind}`);
     if (source.query !== undefined) {
       events.push("github:work_item.new");
@@ -1001,6 +1004,9 @@ function parseBacklog(
     query: asString(raw["query"], `${label}.query`),
     intervalMs: asOptionalNumber(raw["intervalMs"], `${label}.intervalMs`) ?? 60_000,
     runOnStart: asOptionalBoolean(raw["runOnStart"], `${label}.runOnStart`) ?? false,
+    hideLinkedTasksAfterClose:
+      asOptionalBoolean(raw["hideLinkedTasksAfterClose"], `${label}.hideLinkedTasksAfterClose`) ??
+      false,
   };
 }
 
@@ -1123,14 +1129,18 @@ function telegramIdToken(value: string, label: string): number {
   return parsed;
 }
 
+/** A telegram source whose env references do not resolve is disabled, not a config error. */
+class TelegramEnvUnresolvedError extends Error {}
+
 function resolveTelegramEnvValue(
   raw: string,
   label: string,
   projectEnv: Record<string, string>,
-): string {
+  missing: string[],
+): string | undefined {
   const resolved = resolveEnvVars(raw, projectEnv);
   if (resolved === undefined) {
-    throw new Error(`${label} could not be resolved from the environment`);
+    missing.push(label);
   }
   return resolved;
 }
@@ -1140,11 +1150,13 @@ function parseTelegramChatId(
   raw: unknown,
   label: string,
   projectEnv: Record<string, string>,
+  missing: string[],
 ): number | undefined {
   if (typeof raw !== "string") {
     return asOptionalInteger(raw, label);
   }
-  return telegramIdToken(resolveTelegramEnvValue(raw, label, projectEnv), label);
+  const resolved = resolveTelegramEnvValue(raw, label, projectEnv, missing);
+  return resolved === undefined ? undefined : telegramIdToken(resolved, label);
 }
 
 /**
@@ -1155,11 +1167,16 @@ function parseTelegramIdList(
   raw: unknown,
   label: string,
   projectEnv: Record<string, string>,
+  missing: string[],
 ): number[] | undefined {
   if (typeof raw !== "string") {
     return asOptionalIntegerArray(raw, label);
   }
-  const ids = resolveTelegramEnvValue(raw, label, projectEnv)
+  const resolved = resolveTelegramEnvValue(raw, label, projectEnv, missing);
+  if (resolved === undefined) {
+    return undefined;
+  }
+  const ids = resolved
     .split(",")
     .map((entry) => entry.trim())
     .filter((entry) => entry.length > 0)
@@ -1178,31 +1195,40 @@ function parseTelegramSource(
 ): TelegramSourceConfig {
   const label = `projects.${projectId}.sources.${sourceId}`;
   const tokenRaw = asString(raw["token"], `${label}.token`);
+  const missing: string[] = [];
   const token = resolveEnvVars(tokenRaw, projectEnv);
   if (token === undefined) {
-    throw new Error(`${label}.token could not be resolved from the environment`);
+    missing.push(`${label}.token`);
   }
   const allowedUsers = parseTelegramIdList(
     raw["allowedUsers"],
     `${label}.allowedUsers`,
     projectEnv,
+    missing,
   );
   const allowedChats = parseTelegramIdList(
     raw["allowedChats"],
     `${label}.allowedChats`,
     projectEnv,
+    missing,
   );
-  const chatId = parseTelegramChatId(raw["chatId"], `${label}.chatId`, projectEnv);
+  const chatId = parseTelegramChatId(raw["chatId"], `${label}.chatId`, projectEnv, missing);
   if (chatId !== undefined && allowedChats !== undefined && !allowedChats.includes(chatId)) {
     throw new Error(`${label}.chatId must be listed in ${label}.allowedChats`);
   }
-  if ((allowedUsers?.length ?? 0) === 0) {
+  if ((allowedUsers?.length ?? 0) === 0 && !missing.includes(`${label}.allowedUsers`)) {
     throw new Error(`${label} must define allowedUsers`);
   }
   const autoSpawn = parseTelegramAutoSpawn(raw["autoSpawn"], label);
+  const runOnStart = asOptionalBoolean(raw["runOnStart"], `${label}.runOnStart`) ?? false;
+  if (token === undefined || missing.length > 0) {
+    throw new TelegramEnvUnresolvedError(
+      `${label} disabled: ${missing.join(", ")} could not be resolved from the environment`,
+    );
+  }
   return {
     type: "telegram",
-    runOnStart: asOptionalBoolean(raw["runOnStart"], `${label}.runOnStart`) ?? false,
+    runOnStart,
     token,
     ...(allowedUsers !== undefined ? { allowedUsers } : {}),
     ...(allowedChats !== undefined ? { allowedChats } : {}),
@@ -1306,6 +1332,27 @@ function parseSource(
   }
 
   throw new Error(`${label}.type uses unsupported source type "${type}"`);
+}
+
+function parseInstanceTelegram(value: unknown): AppConfig["telegram"] {
+  if (value === undefined) return undefined;
+  const telegram = asObject(value, "telegram");
+  for (const key of Object.keys(telegram)) {
+    if (key !== "defaultSource") throw new Error(`telegram.${key} is not supported`);
+  }
+  if (telegram["defaultSource"] === undefined) return undefined;
+  const reference = asObject(telegram["defaultSource"], "telegram.defaultSource");
+  for (const key of Object.keys(reference)) {
+    if (key !== "projectId" && key !== "sourceId") {
+      throw new Error(`telegram.defaultSource.${key} is not supported`);
+    }
+  }
+  return {
+    defaultSource: {
+      projectId: asString(reference["projectId"], "telegram.defaultSource.projectId"),
+      sourceId: asString(reference["sourceId"], "telegram.defaultSource.sourceId"),
+    },
+  };
 }
 
 function validateTelegramBotTokens(projects: Record<string, ProjectConfig>): void {
@@ -1698,6 +1745,7 @@ function parseSidecars(
       entryRaw["idleTtlMinutes"],
       `${entryLabel}.idleTtlMinutes`,
     );
+    const stopCommand = asOptionalString(entryRaw["stopCommand"], `${entryLabel}.stopCommand`);
     result[name] = {
       command,
       autoStart,
@@ -1705,6 +1753,7 @@ function parseSidecars(
       ...(env ? { env } : {}),
       ...(ports ? { ports } : {}),
       ...(idleTtlMinutes !== undefined ? { idleTtlMinutes } : {}),
+      ...(stopCommand !== undefined ? { stopCommand } : {}),
     };
   }
   validateSidecarDependencies(label, result);
@@ -1839,7 +1888,8 @@ function parseTrigger(
   triggerId: string,
   value: unknown,
   sources: Record<string, SourceConfig>,
-): TriggerConfig {
+  disabledSourceIds: ReadonlySet<string>,
+): TriggerConfig | undefined {
   if (!VALID_ID_RE.test(triggerId)) {
     throw new Error(
       `projects.${projectId}.triggers.${triggerId} is invalid: trigger ids must match ${VALID_ID_RE.source}`,
@@ -1851,6 +1901,9 @@ function parseTrigger(
   const source = asString(raw["source"], `${label}.source`);
   const event = asString(raw["event"], `${label}.event`);
 
+  if (disabledSourceIds.has(source)) {
+    return undefined;
+  }
   const sourceConfig = sources[source];
   if (!sourceConfig) {
     throw new Error(`${label}.source references unknown source "${source}"`);
@@ -1868,6 +1921,20 @@ function parseTrigger(
     throw new Error(`${label} must define exactly one of "spawn" or "send"`);
   }
   const spawnDeskGroup = asOptionalBoolean(raw["spawnDeskGroup"], `${label}.spawnDeskGroup`);
+  const labels = asOptionalStringArray(raw["labels"], `${label}.labels`);
+  if (labels !== undefined) {
+    if (!hasSend) {
+      throw new Error(`${label}.labels is only supported on send triggers`);
+    }
+    if (!(GITHUB_PR_LABEL_KINDS as readonly string[]).some((kind) => event === `github:${kind}`)) {
+      throw new Error(
+        `${label}.labels is only supported on ${GITHUB_PR_LABEL_KINDS.map((kind) => `github:${kind}`).join(" or ")}`,
+      );
+    }
+    if (labels.length === 0) {
+      throw new Error(`${label}.labels must list at least one label`);
+    }
+  }
 
   if (hasSend) {
     if (sourceConfig.type === "script") {
@@ -1879,7 +1946,12 @@ function parseTrigger(
     if (sourceConfig.type === "webhook") {
       throw new Error(`${label}.send is not supported for webhook sources; use spawn`);
     }
-    return { source, event, send: parseSendConfig(projectId, triggerId, raw) };
+    return {
+      source,
+      event,
+      ...(labels !== undefined ? { labels } : {}),
+      send: parseSendConfig(projectId, triggerId, raw),
+    };
   }
 
   const spawn = parseTriggerSpawn(raw["spawn"], `${label}.spawn`);
@@ -1998,8 +2070,17 @@ function parseProject(configDir: string, projectId: string, value: unknown): Pro
   const modes = parseModes(projectId, raw["modes"]);
   const sourcesRaw = raw["sources"] ? asObject(raw["sources"], `${label}.sources`) : {};
   const sources: Record<string, SourceConfig> = {};
+  const disabledSourceIds = new Set<string>();
   for (const [sourceId, sourceValue] of Object.entries(sourcesRaw)) {
-    sources[sourceId] = parseSource(projectId, sourceId, sourceValue, projectEnv, path);
+    try {
+      sources[sourceId] = parseSource(projectId, sourceId, sourceValue, projectEnv, path);
+    } catch (error) {
+      if (!(error instanceof TelegramEnvUnresolvedError)) {
+        throw error;
+      }
+      disabledSourceIds.add(sourceId);
+      process.stderr.write(`Spur: ${error.message}; triggers on this source are skipped\n`);
+    }
   }
   // Every github source polls every session of the project and filters with its own
   // selfMarker, so a signing source's marker must be the one all marker sources match.
@@ -2024,9 +2105,21 @@ function parseProject(configDir: string, projectId: string, value: unknown): Pro
   }
   const triggersRaw = raw["triggers"] ? asObject(raw["triggers"], `${label}.triggers`) : {};
   const triggers: Record<string, TriggerConfig> = {};
+  const skippedTriggerIds = new Set<string>();
   for (const [triggerId, triggerValue] of Object.entries(triggersRaw)) {
-    triggers[triggerId] = parseTrigger(projectId, triggerId, triggerValue, sources);
-    const trigger = triggers[triggerId];
+    const parsedTrigger = parseTrigger(
+      projectId,
+      triggerId,
+      triggerValue,
+      sources,
+      disabledSourceIds,
+    );
+    if (parsedTrigger === undefined) {
+      skippedTriggerIds.add(triggerId);
+      continue;
+    }
+    triggers[triggerId] = parsedTrigger;
+    const trigger = parsedTrigger;
     if ("spawn" in trigger) {
       const spawnDeskGroupWorktree = trigger.spawn.blocks[0]?.overrides?.worktree ?? worktree;
       const spawnDeskGroupDefaultBranch =
@@ -2074,7 +2167,7 @@ function parseProject(configDir: string, projectId: string, value: unknown): Pro
       continue;
     }
     for (const allowedTriggerId of allowedTriggers) {
-      if (!triggers[allowedTriggerId]) {
+      if (!triggers[allowedTriggerId] && !skippedTriggerIds.has(allowedTriggerId)) {
         throw new Error(
           `projects.${projectId}.triggers.${triggerId}.spawn.allowedTriggers references unknown trigger "${allowedTriggerId}"`,
         );
@@ -2354,6 +2447,21 @@ function parseSidecarGc(value: unknown): AppConfig["sidecarGc"] {
   };
 }
 
+export const DEFAULT_RUNTIME_RECOVERY: AppConfig["runtimeRecovery"] = { enabled: true };
+
+// Instance-only like sidecarGc: a per-project runtimeRecovery block is ignored.
+function parseRuntimeRecovery(value: unknown): AppConfig["runtimeRecovery"] {
+  if (value === undefined) {
+    return DEFAULT_RUNTIME_RECOVERY;
+  }
+  const root = asObject(value, "runtimeRecovery");
+  return {
+    enabled:
+      asOptionalBoolean(root["enabled"], "runtimeRecovery.enabled") ??
+      DEFAULT_RUNTIME_RECOVERY.enabled,
+  };
+}
+
 // Destructive (T2 profile/revision dirs, T3 build caches, npm per-key clean)
 // like sessionGc, so it ships off — installing this change changes no host
 // behavior until an operator opts in.
@@ -2590,8 +2698,28 @@ function parseConfigFile(
   configPath: string,
   mode: ConfigMode,
   defaults?: ConfigDefaults,
+  sessionScoped = false,
 ): AppConfig {
-  return parseConfigDocument(configPath, readFileSync(configPath, "utf-8"), mode, defaults);
+  return parseConfigDocument(
+    configPath,
+    readFileSync(configPath, "utf-8"),
+    mode,
+    defaults,
+    sessionScoped,
+  );
+}
+
+// A session-scoped load reports YAML errors by position only: the library message embeds file lines.
+function parseSessionScopedYaml(text: string): unknown {
+  const document = parseDocument(text);
+  const error = document.errors[0];
+  if (error) {
+    const position = error.linePos?.[0];
+    throw new Error(
+      `invalid YAML${position ? ` at line ${position.line}, column ${position.col}` : ""} (${error.code})`,
+    );
+  }
+  return document.toJS() as unknown;
 }
 
 function parseConfigDocument(
@@ -2599,12 +2727,15 @@ function parseConfigDocument(
   text: string,
   mode: ConfigMode,
   defaults?: ConfigDefaults,
+  sessionScoped = false,
 ): AppConfig {
   const configDir = dirname(configPath);
-  const raw = parseYaml(text) as unknown;
+  const raw = sessionScoped ? parseSessionScopedYaml(text) : (parseYaml(text) as unknown);
   const root = asObject(raw, "config");
 
   const resolvedDefaults = defaults ?? defaultConfigDefaults(configDir);
+  const telegram =
+    mode === "instance" ? parseInstanceTelegram(root["telegram"]) : resolvedDefaults.telegram;
   const tmux = root["tmux"] ? asObject(root["tmux"], "tmux") : {};
   const models = mode === "instance" && root["models"] ? asObject(root["models"], "models") : {};
   const voice = root["voice"] ? asObject(root["voice"], "voice") : {};
@@ -2624,7 +2755,18 @@ function parseConfigDocument(
   const normalizedProjects: Record<string, ProjectConfig> = {};
   const prefixOwners = new Map<string, string>();
   for (const [projectId, projectValue] of Object.entries(projectsRaw ?? {})) {
-    const parsedProject = parseProject(configDir, projectId, projectValue);
+    // Session worktrees never read these sections; their unresolved ${VAR} tokens must not reject the file.
+    const parsedProject = parseProject(
+      configDir,
+      projectId,
+      sessionScoped && projectValue && typeof projectValue === "object"
+        ? Object.fromEntries(
+            Object.entries(projectValue).filter(
+              ([key]) => key !== "sources" && key !== "triggers" && key !== "backlog",
+            ),
+          )
+        : projectValue,
+    );
     const existingOwner = prefixOwners.get(parsedProject.sessionPrefix);
     if (existingOwner) {
       throw new Error(
@@ -2659,6 +2801,7 @@ function parseConfigDocument(
 
   return {
     ...connection,
+    ...(telegram ? { telegram } : {}),
     worktreeDir:
       mode === "instance"
         ? resolveFrom(
@@ -2832,6 +2975,10 @@ function parseConfigDocument(
         ? parseArtifactRetention(root["artifactRetention"])
         : DEFAULT_ARTIFACT_RETENTION,
     sidecarGc: mode === "instance" ? parseSidecarGc(root["sidecarGc"]) : DEFAULT_SIDECAR_GC,
+    runtimeRecovery:
+      mode === "instance"
+        ? parseRuntimeRecovery(root["runtimeRecovery"])
+        : DEFAULT_RUNTIME_RECOVERY,
     diskBudget: mode === "instance" ? parseDiskBudget(root["diskBudget"]) : DEFAULT_DISK_BUDGET,
     admission: parseAdmission(root["admission"], mode),
     staleAfterMinutes:
@@ -3089,12 +3236,17 @@ export function resolveConfigPath(input?: string): string {
   );
 }
 
-export function loadProjectConfig(input?: string, defaults?: AppConfig): AppConfig {
+export function loadProjectConfig(
+  input?: string,
+  defaults?: AppConfig,
+  options?: { sessionScoped?: boolean },
+): AppConfig {
   const configPath = resolveConfigPath(input);
   return parseConfigFile(
     configPath,
     "project",
     defaults ? projectConfigDefaults(defaults) : undefined,
+    options?.sessionScoped === true,
   );
 }
 
@@ -3114,6 +3266,7 @@ export function parseConfigText(
 
 function projectConfigDefaults(defaults: AppConfig): ConfigDefaults {
   return {
+    ...(defaults.telegram ? { telegram: defaults.telegram } : {}),
     serverHost: defaults.server.host,
     serverPort: defaults.server.port,
     dataDir: defaults.dataDir,

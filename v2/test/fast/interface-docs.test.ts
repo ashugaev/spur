@@ -10,6 +10,21 @@ async function readRepoFile(path: string): Promise<string> {
 }
 
 describe("published interface contracts", () => {
+  it("branch binding: documents session rename and repair surfaces", async () => {
+    const [commands, api, skill, mirror] = await Promise.all([
+      readRepoFile("docs/commands.md"),
+      readRepoFile("docs/daemon-api.md"),
+      readRepoFile(".agents/skills/spur/SKILL.md"),
+      readRepoFile(".claude/skills/spur/SKILL.md"),
+    ]);
+    expect(commands).toContain("spur branch rename");
+    expect(commands).toContain("--session");
+    expect(commands).toContain("spur-branch rename");
+    expect(api).toContain("POST /sessions/:id/branch/rename");
+    expect(skill).toContain("docs/commands.md#session-tools-and-environment");
+    expect(skill).toBe(mirror);
+  });
+
   it("links native Telegram call workflow and source-free launcher opt-out", async () => {
     expect(await readRepoFile("README.md")).toContain("docs/telegram-calls.md");
     expect(await readRepoFile("docs/commands.md")).toContain("SPUR_ISOLATED_WITHOUT_TELEGRAM");
@@ -229,5 +244,173 @@ describe("published interface contracts", () => {
     expect(agentSkill).toContain("Modes and resume: `docs/commands.md#auto-ping`");
     expect(agentSkill).toContain("API: `docs/daemon-api.md`");
     expect(claudeSkill).toBe(agentSkill);
+  });
+  it("documents sidecar stopCommand", async () => {
+    const configuration = await readRepoFile("docs/configuration.md");
+    expect(configuration).toContain("stopCommand");
+    expect(configuration).toContain("session.sidecar.stop_command");
+    expect(configuration).toContain("safe to repeat");
+    expect(configuration).toContain("--clear-port");
+    expect(await readRepoFile("docs/commands.md")).toContain("stopCommand");
+    expect(await readRepoFile(".agents/skills/spur/SKILL.md")).toContain("stopCommand");
+  });
+  it("documents the task surface", async () => {
+    const [commands, configuration, daemonApi, claudeSkill, agentSkill] = await Promise.all([
+      readRepoFile("docs/commands.md"),
+      readRepoFile("docs/configuration.md"),
+      readRepoFile("docs/daemon-api.md"),
+      readRepoFile(".claude/skills/spur/SKILL.md"),
+      readRepoFile(".agents/skills/spur/SKILL.md"),
+    ]);
+    for (const route of [
+      "GET /tasks",
+      "POST /tasks",
+      "GET /tasks/:project/statuses",
+      "POST /tasks/:project/statuses",
+      "GET /tasks/:project/:taskId",
+      "PATCH /tasks/:project/:taskId",
+      "POST /tasks/:project/:taskId/status",
+      "PATCH /tasks/:project/:taskId/retention",
+      "POST /tasks/:project/:taskId/cleanup",
+    ])
+      expect(daemonApi).toContain(`\`${route}\``);
+    for (const code of [
+      "task_store_busy",
+      "statuses_in_use",
+      "revision_conflict",
+      "task_writer_busy",
+      "task_worktree_conflict",
+    ])
+      expect(daemonApi).toContain(code);
+    for (const code of ["task_writer_busy", "task_worktree_conflict"])
+      expect(commands).toContain(code);
+    expect(configuration).toContain("session.task.hold_check_failed");
+    expect(daemonApi).toContain("`cursor`");
+    expect(daemonApi).toContain("`limit`");
+    const taskCommands = commands.split("\n## task\n")[1]?.split("\n## ")[0] ?? "";
+    for (const text of [
+      "spur task create",
+      "`list`",
+      "show <taskId>",
+      "status <taskId> <statusId>",
+      "update <taskId>",
+      "spur task archive <taskId>",
+      "unarchive <taskId>",
+      "retention <taskId> (--days <n> | --keep)",
+      "cleanup <taskId> [--apply <preview-token>]",
+      "statuses list",
+      "statuses set",
+      "SPUR_PROJECT",
+    ])
+      expect(taskCommands).toContain(text);
+    expect(commands).toContain("spur task-status");
+    for (const event of ["created", "updated", "status_changed", "statuses_changed"])
+      expect(configuration).toContain(event);
+    expect(configuration).toContain("task.{created,updated,status_changed,statuses_changed}");
+    expect(claudeSkill).toContain("`docs/commands.md#task`");
+    expect(claudeSkill).toContain("`docs/daemon-api.md#task-routes`");
+    expect(claudeSkill).toBe(agentSkill);
+  });
+  it("documents session task binding", async () => {
+    const [commands, configuration, daemonApi, claudeSkill, agentSkill] = await Promise.all([
+      readRepoFile("docs/commands.md"),
+      readRepoFile("docs/configuration.md"),
+      readRepoFile("docs/daemon-api.md"),
+      readRepoFile(".claude/skills/spur/SKILL.md"),
+      readRepoFile(".agents/skills/spur/SKILL.md"),
+    ]);
+    expect(commands).toContain("$SPUR_TASK");
+    expect(commands).toContain("--task <id>");
+    expect(daemonApi).toContain("`taskId`");
+    expect(daemonApi).toContain("task_not_found");
+    expect(configuration).toContain("session.task.bind_failed");
+    expect(claudeSkill).toContain("$SPUR_TASK");
+    expect(claudeSkill).toBe(agentSkill);
+  });
+  it("documents task-owned session data", async () => {
+    const [commands, configuration, daemonApi, snapshots, agentSkill, claudeSkill] =
+      await Promise.all([
+        readRepoFile("docs/commands.md"),
+        readRepoFile("docs/configuration.md"),
+        readRepoFile("docs/daemon-api.md"),
+        readRepoFile("docs/snapshots.md"),
+        readRepoFile(".agents/skills/spur/SKILL.md"),
+        readRepoFile(".claude/skills/spur/SKILL.md"),
+      ]);
+    for (const route of [
+      "GET /tasks/:project/:taskId/snapshots",
+      "GET /tasks/:project/:taskId/todo",
+      "GET /tasks/:project/:taskId/journal",
+      "POST /tasks/:project/:taskId/journal",
+      "GET /tasks/:project/:taskId/knowledge",
+      "PUT /tasks/:project/:taskId/knowledge",
+      "GET /tasks/:project/:taskId/artifacts",
+      "GET /tasks/:project/:taskId/artifacts/:deskId/:path",
+    ])
+      expect(daemonApi).toContain(`\`${route}\``);
+    for (const text of ["taskDataVersion", 'source: "task"', "truncated"])
+      expect(daemonApi).toContain(text);
+    expect(commands).toContain("taskDataVersion: 1");
+    expect(snapshots).toContain("taskDataVersion: 1");
+    expect(configuration).toContain("task.todo.torn_tail_truncated");
+    expect(configuration).toContain("task.journal.append_failed");
+    expect(commands).toContain("spur task note");
+    expect(commands).toContain("knowledge set --file");
+    expect(agentSkill).toBe(claudeSkill);
+  });
+
+  it("documents ToDo wait flags", async () => {
+    const [commands, configuration, daemonApi, claudeSkill, agentSkill] = await Promise.all([
+      readRepoFile("docs/commands.md"),
+      readRepoFile("docs/configuration.md"),
+      readRepoFile("docs/daemon-api.md"),
+      readRepoFile(".claude/skills/spur/SKILL.md"),
+      readRepoFile(".agents/skills/spur/SKILL.md"),
+    ]);
+    for (const text of ["--wait-pr", "--wait-session"]) {
+      expect(commands).toContain(text);
+      expect(claudeSkill).toContain(text);
+    }
+    expect(daemonApi).toContain("waitFor");
+    for (const event of [
+      "wait_wake_sent",
+      "wait_wake_skipped",
+      "wait_wake_failed",
+      "wait_check_failed",
+    ])
+      expect(configuration).toContain(event);
+    expect(agentSkill).toBe(claudeSkill);
+  });
+
+  it("documents task agent definitions, manual runs and their events", async () => {
+    const [commands, configuration, daemonApi] = await Promise.all([
+      readRepoFile("docs/commands.md"),
+      readRepoFile("docs/configuration.md"),
+      readRepoFile("docs/daemon-api.md"),
+    ]);
+    for (const route of [
+      "GET /tasks/:project/agents",
+      "GET /tasks/:project/agents/:agentId",
+      "PUT /tasks/:project/agents/:agentId",
+      "DELETE /tasks/:project/agents/:agentId",
+      "POST /tasks/:project/:taskId/runs",
+    ])
+      expect(daemonApi).toContain(`\`${route}\``);
+    for (const code of [
+      "copy_limit_reached",
+      "run_key_conflict",
+      "statuses_referenced",
+      "agent_not_found",
+      "invalid_agent",
+    ])
+      expect(daemonApi).toContain(code);
+    for (const text of [
+      "spur task agents list",
+      "spur task run <taskId> --agent <id>",
+      "--on-done",
+    ])
+      expect(commands).toContain(text);
+    for (const event of ["task.agent.{saved,deleted}", "task.run.{started,on_done_skipped}"])
+      expect(configuration).toContain(event);
   });
 });

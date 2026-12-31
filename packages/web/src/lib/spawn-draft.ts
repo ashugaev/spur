@@ -10,6 +10,7 @@ export interface SpawnDraft {
   prompt: string;
   agent: AgentName;
   model: string | null;
+  automaticModelProjectId?: string;
   reasoningIntent?: Extract<ReasoningIntent, { kind: "default-new" | "explicit" }>;
   branch: string;
   branchIsExplicit: boolean;
@@ -31,6 +32,9 @@ export interface SpawnDraft {
   selfDestructConditions: string;
   steps: string[];
   trackerUrl: string | null;
+  trackerLabel?: string;
+  trackerProjectId?: string | null;
+  takeSessionId?: string | null;
   sessionMode: string | null;
   preflightBatchId?: string | null;
   preflightBatchProjectId?: string | null;
@@ -80,6 +84,8 @@ function isStoredSpawnDraft(value: unknown, now: number): value is StoredSpawnDr
     typeof draft.prompt === "string" &&
     isAgentName(draft.agent) &&
     (draft.model === null || typeof draft.model === "string") &&
+    (draft.automaticModelProjectId === undefined ||
+      typeof draft.automaticModelProjectId === "string") &&
     typeof draft.branch === "string" &&
     typeof draft.branchIsExplicit === "boolean" &&
     isWorkspaceMode(draft.workspaceMode) &&
@@ -92,6 +98,13 @@ function isStoredSpawnDraft(value: unknown, now: number): value is StoredSpawnDr
     Array.isArray(draft.steps) &&
     draft.steps.every((step) => typeof step === "string") &&
     (draft.trackerUrl === null || typeof draft.trackerUrl === "string") &&
+    (draft.trackerLabel === undefined || typeof draft.trackerLabel === "string") &&
+    (draft.trackerProjectId === undefined ||
+      draft.trackerProjectId === null ||
+      typeof draft.trackerProjectId === "string") &&
+    (draft.takeSessionId === undefined ||
+      draft.takeSessionId === null ||
+      typeof draft.takeSessionId === "string") &&
     (draft.sessionMode === null || typeof draft.sessionMode === "string") &&
     (draft.version === 3 ||
       ((draft.preflightBatchId === null || typeof draft.preflightBatchId === "string") &&

@@ -1,6 +1,11 @@
+import { mkdirSync } from "node:fs";
+import { mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type * as AgentProcessesModule from "../../src/agent-processes.js";
 import type * as ConfigModule from "../../src/config.js";
+import type * as MetadataModule from "../../src/metadata.js";
 import type * as WorkspaceModule from "../../src/workspace.js";
 
 const {
@@ -8,25 +13,52 @@ const {
   collectHostInstallChecksMock,
   writeStdoutMock,
   findProjectConfigPathInDirectoryMock,
+  loadProjectConfigMock,
+  listSessionsMock,
+  checkProjectWorkspaceMock,
 } = vi.hoisted(() => ({
   loadInstanceConfigReadOnlyMock: vi.fn(),
   collectHostInstallChecksMock: vi.fn(),
   writeStdoutMock: vi.fn(),
   findProjectConfigPathInDirectoryMock: vi.fn<(dir: string) => string | undefined>(),
+  loadProjectConfigMock: vi.fn(),
+  listSessionsMock: vi.fn(),
+  checkProjectWorkspaceMock: vi.fn(),
 }));
 
 vi.mock("../../src/config.js", async () => {
   const actual = await vi.importActual<typeof ConfigModule>("../../src/config.js");
+  loadProjectConfigMock.mockImplementation(actual.loadProjectConfig);
   return {
     ...actual,
     loadInstanceConfigReadOnly: loadInstanceConfigReadOnlyMock,
+    loadProjectConfig: loadProjectConfigMock,
     findProjectConfigPathInDirectory: findProjectConfigPathInDirectoryMock,
     createProjectConfigScaffold: vi.fn(),
     writeProjectConfigScaffold: vi.fn(),
   };
 });
 
+vi.mock("../../src/agent-processes.js", async () => {
+  const actual = await vi.importActual<typeof AgentProcessesModule>("../../src/agent-processes.js");
+  return {
+    ...actual,
+    checkAgentProcessOwnership: vi.fn(async () => ({
+      id: "agent-process-ownership",
+      ok: true,
+      severity: "warn",
+      detail: "mocked",
+    })),
+  };
+});
+
 vi.mock("../../src/host-install.js", () => ({
+  checkGitHubPollDisabled: vi.fn(() => ({
+    id: "github-poll-disabled",
+    ok: true,
+    severity: "warn",
+    detail: "mocked",
+  })),
   collectHostInstallChecks: collectHostInstallChecksMock,
   hasErrorSeverity: vi.fn(() => false),
   renderHostInstallChecks: vi.fn(() => ""),
@@ -35,7 +67,18 @@ vi.mock("../../src/host-install.js", () => ({
 
 vi.mock("../../src/workspace.js", async () => {
   const actual = await vi.importActual<typeof WorkspaceModule>("../../src/workspace.js");
-  return { ...actual, resolveDoctorRepoRoot: vi.fn(async (cwd: string) => cwd) };
+  checkProjectWorkspaceMock.mockImplementation(actual.checkProjectWorkspace);
+  return {
+    ...actual,
+    checkProjectWorkspace: checkProjectWorkspaceMock,
+    resolveDoctorRepoRoot: vi.fn(async (cwd: string) => cwd),
+  };
+});
+
+vi.mock("../../src/metadata.js", async () => {
+  const actual = await vi.importActual<typeof MetadataModule>("../../src/metadata.js");
+  listSessionsMock.mockImplementation(actual.listSessions);
+  return { ...actual, listSessions: listSessionsMock };
 });
 
 vi.mock("../../src/io.js", () => ({
@@ -111,4 +154,66 @@ describe("spur doctor CLI --config forwarding", () => {
     expect(output).toContain(hint);
     expect(output).not.toContain("connect --config");
   });
+});
+
+describe("spur doctor project checkout input", () => {
+  const projectConfigPath = path.join(process.cwd(), "spur.yaml");
+  const projectPath = path.join(tmpdir(), `spur-doctor-checkout-${process.pid}`, "api");
+
+  beforeEach(() => {
+    vi.resetModules();
+    loadInstanceConfigReadOnlyMock.mockReset();
+    collectHostInstallChecksMock.mockReset();
+    writeStdoutMock.mockReset();
+    checkProjectWorkspaceMock.mockClear();
+    listSessionsMock.mockClear();
+    findProjectConfigPathInDirectoryMock.mockReset();
+    findProjectConfigPathInDirectoryMock.mockReturnValue(projectConfigPath);
+    collectHostInstallChecksMock.mockResolvedValue([]);
+    checkProjectWorkspaceMock.mockResolvedValue([]);
+    loadProjectConfigMock.mockReturnValueOnce({
+      projects: { api: { path: projectPath, defaultBranch: "main", worktree: true } },
+    });
+  });
+
+  it("forwards the shared session ids found under the selected instance dataDir", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "spur-doctor-"));
+    const configPath = path.join(dir, "spur.yaml");
+    await writeFile(configPath, `dataDir: ${dir}/data\nworktreeDir: ${dir}/wt\n`);
+    loadInstanceConfigReadOnlyMock.mockReturnValue({
+      status: "ok",
+      config: { dataDir: `${dir}/data`, configPath },
+    });
+    mkdirSync(projectPath, { recursive: true });
+    listSessionsMock.mockReturnValue([
+      {
+        id: "api-1",
+        project: "api",
+        status: "working",
+        worktree: false,
+        worktreePath: projectPath,
+      },
+      {
+        id: "api-2",
+        project: "api",
+        status: "working",
+        worktree: true,
+        worktreePath: `${dir}/wt/api/api-2`,
+      },
+    ]);
+    await parseDoctor([]);
+    expect(listSessionsMock).toHaveBeenCalledWith(`${dir}/data`);
+    expect(checkProjectWorkspaceMock).toHaveBeenCalledWith(
+      expect.objectContaining({ projectId: "api", sharedSessionIds: ["api-1"] }),
+    );
+  }, 15_000);
+
+  it("forwards an empty list without reading sessions when the instance config is absent", async () => {
+    loadInstanceConfigReadOnlyMock.mockReturnValue({ status: "absent" });
+    await parseDoctor([]);
+    expect(listSessionsMock).not.toHaveBeenCalled();
+    expect(checkProjectWorkspaceMock).toHaveBeenCalledWith(
+      expect.objectContaining({ projectId: "api", sharedSessionIds: [] }),
+    );
+  }, 15_000);
 });

@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { pathToFileURL } from "node:url";
 import { shellEscape } from "./shell-escape.js";
 import { createConcurrencyGate } from "../concurrency-gate.js";
+import type { RestoreOperationContext } from "../session-lifecycle.js";
 import { resolveTempDir } from "../temp-dir.js";
 import type { AgentLaunchPlan, AgentResumePlan } from "./types.js";
 import type { ProviderReasoningEffort, SidecarMcpBinding, TranscriptEntry } from "../types.js";
@@ -199,6 +200,37 @@ export function opencodeCommand(): string {
   return agentExecutableCommand("opencode");
 }
 
+export function openCodeComposerFocused(pane: { lines: string[]; x: number; y: number }): boolean {
+  const { lines, x, y } = pane;
+  const picker = / {2,}Select model {2,}esc(?: {2,}|$)/.exec(lines[y - 2] ?? "");
+  if (picker) {
+    const start = picker.index + picker[0].indexOf("Select model");
+    const end = picker.index + picker[0].indexOf("esc");
+    if (
+      x >= start &&
+      x < end &&
+      lines.slice(y + 1).some((line) => /^View all providers\s+ctrl\+a\b/.test(line.slice(start)))
+    )
+      return false;
+  }
+  const edge = lines[y]?.match(/^( *)┃/)?.[1]?.length;
+  if (edge === undefined || x < edge + 3) return false;
+  let bottom = y + 1;
+  while (lines[bottom]?.[edge] === "┃") bottom += 1;
+  const border = /^( *)╹▀+(?= |$)/.exec(lines[bottom] ?? "");
+  if (!border || border[1]?.length !== edge || x >= border[0].length) return false;
+  const width = border[0].length;
+  const footer = lines[bottom + 1]?.slice(0, width) ?? "";
+  const commandsColumn = /(?:(?<=agents)|\b)ctrl\+p\s*$/.exec(footer)?.index;
+  const commandsVisible =
+    /\bcommands\b/.test(footer) ||
+    (commandsColumn !== undefined &&
+      /^commands(?:\s|$)/.test(lines[bottom + 2]?.slice(commandsColumn, width) ?? ""));
+  // A picker can leave the original border and footer visible. Its search
+  // cursor must not match the input rows above the composer model row.
+  return bottom >= y + 2 && commandsVisible;
+}
+
 function modelArg(model?: string): string {
   return model ? ` --model ${shellEscape(model)}` : "";
 }
@@ -295,6 +327,7 @@ const launchIdentityTails = new Map<string, Promise<void>>();
 export async function withOpenCodeLaunchIdentityLock<T>(
   worktreePath: string,
   task: () => Promise<T>,
+  operation?: RestoreOperationContext,
 ): Promise<T> {
   const previous = launchIdentityTails.get(worktreePath) ?? Promise.resolve();
   let release: () => void = () => {};
@@ -303,14 +336,17 @@ export async function withOpenCodeLaunchIdentityLock<T>(
   });
   const tail = previous.then(() => current);
   launchIdentityTails.set(worktreePath, tail);
-  await previous;
   try {
+    await (operation?.wait(previous) ?? previous);
+    operation?.assertActive();
     return await task();
   } finally {
     release();
-    if (launchIdentityTails.get(worktreePath) === tail) {
-      launchIdentityTails.delete(worktreePath);
-    }
+    void tail.then(() => {
+      if (launchIdentityTails.get(worktreePath) === tail) {
+        launchIdentityTails.delete(worktreePath);
+      }
+    });
   }
 }
 
@@ -814,8 +850,9 @@ export async function scanOpenCodeForTypedMessage(
   baseline: OpenCodeSubmitBaseline,
   typed: string,
   cwd: string,
+  options?: { exact: true },
 ): Promise<boolean> {
-  if (typed.trimStart().startsWith("/")) {
+  if (!options?.exact && typed.trimStart().startsWith("/")) {
     return scanOpenCodeForNewUserMessage(baseline, cwd);
   }
   const target = normalizeTypedText(typed);
@@ -828,6 +865,10 @@ export async function scanOpenCodeForTypedMessage(
         await exportOpenCodeSession(baseline.sessionId, cwd),
         baseline.after,
       );
+    }
+    if (options?.exact) {
+      const normalizeLineEndings = (value: string) => value.replace(/\r\n?/g, "\n").trim();
+      return texts.some((text) => normalizeLineEndings(text) === normalizeLineEndings(typed));
     }
     return texts.some((text) => normalizeTypedText(text).includes(target));
   } catch {

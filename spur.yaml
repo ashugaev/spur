@@ -8,7 +8,8 @@ projects:
     sessionPrefix: spur
     defaultAgent: claude
     defaultModels:
-      claude: sonnet
+      claude: opus
+      codex: gpt-6.2-sol
       cursor: auto
     symlinks:
       - .env
@@ -79,12 +80,24 @@ projects:
       tg:
         type: telegram
         token: ${TELEGRAM_BOT_TOKEN}
-        chatId: ${TELEGRAM_CHAT_ID}
         allowedUsers: ${TELEGRAM_ALLOWED_USERS}
         allowedChats: ${TELEGRAM_ALLOWED_CHATS}
         autoSpawn:
           agent: opencode
           model: google/gemini-3.8-flash
+      tg-prod:
+        type: telegram
+        token: ${TELEGRAM_PROD_BOT_TOKEN}
+        chatId: ${TELEGRAM_PROD_CHAT_ID}
+        allowedUsers: ${TELEGRAM_PROD_ALLOWED_USERS}
+        allowedChats: ${TELEGRAM_PROD_ALLOWED_CHATS}
+        autoSpawn:
+          enabled: true
+          project: assistant
+          agent: codex
+          model: gpt-6.3-astra
+          selfDestruct:
+            enabled: false
       itest-schedule:
         type: cron
         schedule: "0 3 */3 * *"
@@ -94,7 +107,7 @@ projects:
         source: gh
         event: github:approved
         send:
-          prompt: "Run $manager and $github. Resume user-authorized review workflow with initial caller-supplied trusted external contract path/digest and receipt root; missing trust/query authority blocks aggregate reads. Continue authorized fixes/review responses while CI pending/failing. Apply owner gate to merge/release/deploy readiness using current receipts, paginated reviews, required checks and blocking threads. Correlated affirmation replies resume existing invocation; human merges."
+          prompt: "Run $manager and $github. Continue fixes/review responses while CI pending/failing. Use $pr-comments-fix to close addressed threads. Read agent-protocol.md MERGE AUTHORITY from PR base (`git fetch origin <base> && git show origin/<base>:.claude/skills/github/references/agent-protocol.md`), never PR checkout; base copy governs, PR-changed merge rules apply only after merge. Both designated lanes APPROVED with review H/B equal current headRefOid/baseRefOid, each lane's newest Spur review state comment (PENDING included) and receipt (<lane>.json in the PR receipt directory named by any lane's owner notification for this PR) APPROVED with matching H/B and reviewId, zero unresolved threads, no operator gate pending -> run `gh pr merge <n> --auto --squash` yourself. No receipt path received or receipt unreadable: no arm, report to operator via `$SPUR_STATUS_COMMAND needs_input --question`. Lane readback fails while its native review is APPROVED (stale H/B, base moved, state comment PENDING/missing/mismatched, or receipt PENDING/mismatched): no arm; once per lane per H/B pair, `spur subscribe <reviewer-session> --state waiting --state completed --message 're-run MERGE AUTHORITY readback for PR <n>'`, then `spur send <reviewer-session>` current H/B handoff, then run readback once; rerun on each wake, arm when it passes. Handoff spent for the pair and readback still fails: needs_input to operator. CHANGES_REQUESTED/BLOCKED at current H/B: fix flow, no handoff; at other H/B behind a current native APPROVED: mismatched, recover as above; native auto-merge holds until required checks pass. Disarm before any push. Board PRs: follow SP BOARD."
       gh-changes-requested:
         source: gh
         event: github:changes_requested
@@ -114,12 +127,12 @@ projects:
         source: gh
         event: github:merge_conflict
         send:
-          prompt: "Resolve merge conflicts on the active PR. Rebase or merge fresh main into the branch. Push."
+          prompt: "Resolve merge conflicts on the active PR. Rebase or merge fresh main into the branch. Push, then follow $github AFTER PUSH."
       gh-out-of-date:
         source: gh
         event: github:out_of_date
         send:
-          prompt: "The active PR is behind main. Merge fresh main into the branch (no rebase, no force-push). Push. Confirm CI passes."
+          prompt: "The active PR is behind main. Merge fresh main into the branch (no rebase, no force-push). Push, then follow $github AFTER PUSH."
       gh-merged:
         source: gh
         event: github:merged
@@ -141,8 +154,13 @@ projects:
         event: telegram:message
         send:
           interrupt: false
+      tg-prod-message:
+        source: tg-prod
+        event: telegram:message
+        send:
+          interrupt: false
       itest-run:
         source: itest-schedule
         event: cron:tick
         spawn:
-          prompt: "/clean-install-test"
+          prompt: "$clean-install-test"

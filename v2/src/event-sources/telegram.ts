@@ -1,9 +1,12 @@
+import { randomUUID } from "node:crypto";
 import { run, type RunnerHandle } from "@grammyjs/runner";
 import { Bot, type Context } from "grammy";
 import { logSpurEvent } from "../event-log.js";
 import {
   readSession,
+  readTelegramAllocation,
   readTelegramBindings,
+  readTelegramHandoffForSuccessor,
   readTelegramLastUpdateId,
   findTelegramChoice,
   findTelegramMessageQuestion,
@@ -14,10 +17,12 @@ import {
   takeTelegramChoice,
   telegramBindingKey,
   writeTelegramBindings,
+  writeTelegramOffer,
   writeTelegramReplyTarget,
 } from "../metadata.js";
 import {
   TELEGRAM_CHOICE_CALLBACK_PREFIX,
+  TELEGRAM_CHOICE_TTL_MS,
   TELEGRAM_MESSAGE_EVENT,
   MAX_ATTACHMENT_BYTES,
   MAX_ATTACHMENTS,
@@ -38,7 +43,12 @@ import type {
   SourceSessionListItem,
   SourceStartDeps,
 } from "./types.js";
-import { formatTelegramSessionLabel, telegramTopicIsDeleting } from "../telegram-source-state.js";
+import {
+  formatTelegramSessionLabel,
+  telegramErrorDetail,
+  telegramTopicIsDeleting,
+} from "../telegram-source-state.js";
+import { SESSION_ID_PATTERN } from "../session-memory.js";
 import { telegramStatusEmoji } from "../telegram-status-emoji.js";
 import { ConsentRejectedError, type ConsentRejectReason } from "../review-interface-consent.js";
 import {
@@ -114,19 +124,32 @@ interface TelegramTextMessage {
   };
   reply_to_message?: {
     message_id: number;
+    text?: string;
+    from?: { id: number };
   };
   voice?: TelegramFile & { duration: number };
 }
 
 interface TelegramTextContext {
-  me?: { username?: string };
+  me?: { id?: number; username?: string };
   update?: {
     update_id?: number;
   };
   message?: TelegramTextMessage;
   reply(text: string, options?: unknown): Promise<TelegramSentMessage | undefined>;
   api?: {
-    editMessageText(chatId: number, messageId: number, text: string): Promise<unknown>;
+    editMessageText(
+      chatId: number,
+      messageId: number,
+      text: string,
+      other?: { reply_markup?: TelegramInlineMarkup },
+    ): Promise<unknown>;
+    sendMessage(
+      chatId: number,
+      text: string,
+      other?: { message_thread_id?: number; reply_markup?: TelegramInlineMarkup },
+    ): Promise<TelegramSentMessage>;
+    getFile(fileId: string, signal?: AbortSignal): Promise<{ file_path?: string }>;
     editMessageReplyMarkup(
       chatId: number,
       messageId: number,
@@ -183,6 +206,8 @@ interface TelegramRuntime {
   mediaAbort: AbortController;
   mediaGroups: Map<string, TelegramMediaGroup>;
   closedMediaGroups: Map<string, { expiresAt: number; messageIds: Set<number> }>;
+  /** Voice-retry tokens whose click is still downloading or transcribing. */
+  voiceRetriesInFlight: Set<string>;
   workbench: TelegramWorkbench;
   persistBindings(): Promise<void>;
   drainWrites(): Promise<void>;
@@ -669,20 +694,23 @@ export function wrapTelegramSpawnPrompt(taskText: string): string {
 }
 
 async function editOrReply(
-  ctx: TelegramTextContext,
+  ctx: Pick<TelegramTextContext, "reply" | "api">,
   chatId: number,
   statusMessageId: number | undefined,
   text: string,
+  markup?: TelegramInlineMarkup,
 ): Promise<number | undefined> {
+  const other = markup ? { reply_markup: markup } : undefined;
   if (statusMessageId !== undefined && ctx.api) {
     try {
-      await ctx.api.editMessageText(chatId, statusMessageId, text);
+      if (other) await ctx.api.editMessageText(chatId, statusMessageId, text, other);
+      else await ctx.api.editMessageText(chatId, statusMessageId, text);
       return statusMessageId;
     } catch {
       // fall through to reply
     }
   }
-  return extractMessageId(await ctx.reply(text));
+  return extractMessageId(await (other ? ctx.reply(text, other) : ctx.reply(text)));
 }
 
 type TelegramSpawnOutcome =
@@ -801,7 +829,10 @@ function recordTelegramReplyTarget(
 ): void {
   const previous = readTelegramReplyTarget(deps.dataDir, target.sessionId);
   const sameTarget =
-    previous !== null && isSameTelegramTarget(previous, target.chatId, target.messageThreadId);
+    previous !== null &&
+    previous.projectId === deps.projectId &&
+    previous.sourceId === deps.sourceId &&
+    isSameTelegramTarget(previous, target.chatId, target.messageThreadId);
   const carriedStatus = sameTarget ? previous.statusMessageId : undefined;
   const lastInboundAt = new Date().toISOString();
   const keepsNewStatus =
@@ -816,8 +847,14 @@ function recordTelegramReplyTarget(
     ...(target.messageThreadId !== undefined ? { messageThreadId: target.messageThreadId } : {}),
     ...(statusMessageId !== undefined ? { statusMessageId } : {}),
     ...(sameTarget && previous.topicName !== undefined ? { topicName: previous.topicName } : {}),
+    ...(sameTarget && previous.pendingTopicName !== undefined
+      ? { pendingTopicName: previous.pendingTopicName }
+      : {}),
     ...(sameTarget && previous.lastPostedQuestion !== undefined
       ? { lastPostedQuestion: previous.lastPostedQuestion }
+      : {}),
+    ...(sameTarget && previous.attemptedNotices !== undefined
+      ? { attemptedNotices: previous.attemptedNotices }
       : {}),
     ...(previous?.lastReplyAt !== undefined ? { lastReplyAt: previous.lastReplyAt } : {}),
     lastInboundAt,
@@ -1643,11 +1680,18 @@ async function handleAgentChoiceCallback(
     await reject(choiceRejection("inactive"));
     return;
   }
+  if (pending.voiceRetry && runtime.voiceRetriesInFlight.has(token)) {
+    await answerChoice(ctx, deps, "Retry already running.");
+    return;
+  }
   if (message.reply_markup)
     sending = await editChoiceMarkup(
       ctx,
       deps,
-      singleChoiceButton(`Sending: ${pending.text}…`, callbackData),
+      singleChoiceButton(
+        pending.voiceRetry ? "Retrying…" : `Sending: ${pending.text}…`,
+        callbackData,
+      ),
     );
   let session: SourceSessionListItem | null;
   try {
@@ -1657,6 +1701,9 @@ async function handleAgentChoiceCallback(
     return;
   }
   if (!session) {
+    // A voice retry cannot outlive its session.
+    if (pending.voiceRetry)
+      takeTelegramChoice(deps.dataDir, deps.projectId, deps.sourceId, token, chatId);
     await reject(choiceRejection("session-missing"), pending);
     return;
   }
@@ -1682,12 +1729,32 @@ async function handleAgentChoiceCallback(
     return;
   }
   if (session.inactive) {
+    if (pending.voiceRetry)
+      takeTelegramChoice(deps.dataDir, deps.projectId, deps.sourceId, token, chatId);
     await reject(
       {
         reason: "session-inactive",
         alert: `${formatTelegramSessionLabel(session.id, session.title?.trim() || undefined)} is not active.`,
       },
       pending,
+    );
+    return;
+  }
+  if (pending.voiceRetry) {
+    const api = ctx.api;
+    if (!api) {
+      await reject(choiceRejection("internal"), pending);
+      return;
+    }
+    runtime.voiceRetriesInFlight.add(token);
+    await answerChoice(ctx, deps, "Retrying voice message…");
+    detachMediaTask(
+      runtime,
+      retryVoiceNote(runtime, api, pending, pending.voiceRetry, token, {
+        messageId: message.message_id,
+        threadId: inputThreadId,
+        from,
+      }).finally(() => runtime.voiceRetriesInFlight.delete(token)),
     );
     return;
   }
@@ -1780,6 +1847,144 @@ async function claimAgentChoice(
   // Lost the race with a sibling click.
   if (!choice) return choiceRejection("retired");
   return choice;
+}
+
+/**
+ * One Повторить click: download, transcribe, deliver through the routed-prompt
+ * path. A transient failure keeps the offer and its button; a permanent one
+ * retires both. The offer retires right before delivery, so a delivered voice
+ * note is never offered again.
+ */
+async function retryVoiceNote(
+  runtime: TelegramRuntime,
+  api: NonNullable<TelegramTextContext["api"]>,
+  choice: TelegramChoice,
+  voice: TelegramVoiceRetry,
+  token: string,
+  click: {
+    messageId: number | undefined;
+    threadId: number | undefined;
+    from: { id: number; username?: string };
+  },
+): Promise<void> {
+  const deps = runtime.deps;
+  const { chatId } = choice;
+  const thread = click.threadId !== undefined ? { message_thread_id: click.threadId } : {};
+  // Replies on this path carry at most a reply_markup option (editOrReply).
+  const ctx: Pick<TelegramTextContext, "reply" | "api"> = {
+    reply(text: string, options?: { reply_markup?: TelegramInlineMarkup }) {
+      return api.sendMessage(chatId, text, { ...thread, ...options });
+    },
+    api,
+  };
+  const retire = (): void => {
+    takeTelegramChoice(deps.dataDir, deps.projectId, deps.sourceId, token, chatId);
+  };
+  const show = (text: string, markup?: TelegramInlineMarkup) =>
+    editOrReply(ctx, chatId, click.messageId, text, markup);
+  const fail = async (error: unknown): Promise<void> => {
+    deps.logger.warn?.(
+      `[source:${deps.projectId}/${deps.sourceId}] telegram voice retry failed: ${loggedErrorText(deps, error)}`,
+    );
+    if (mediaIsAborted(runtime)) return;
+    if (isTransientFailure(error)) {
+      await show(voiceFailureText(deps, voice.stage, error, true), voiceRetryMarkup(token));
+      return;
+    }
+    retire();
+    await show(
+      `Voice message can no longer be retried: ${redactedErrorText(deps, error)}. Send it again.`,
+    );
+  };
+
+  let bytes: Uint8Array<ArrayBuffer>;
+  try {
+    bytes = await downloadTelegramMedia(runtime, voice.fileSize, (signal) =>
+      api.getFile(voice.fileId, signal),
+    );
+  } catch (error) {
+    await fail(error);
+    return;
+  }
+  let transcript = "";
+  let untranscribed: { error: unknown } | undefined;
+  try {
+    const webBaseUrl = await deps.resolveWebBaseUrl();
+    if (webBaseUrl === null)
+      throw new Error("Voice transcription is disabled for this Spur instance");
+    transcript = (
+      await transcribeTelegramVoice(bytes, deps, webBaseUrl, runtime.mediaAbort.signal)
+    ).trim();
+    if (!transcript) throw new Error("Empty voice transcript");
+  } catch (error) {
+    if (voice.stage === "transcription") {
+      await fail(error);
+      return;
+    }
+    deps.logger.warn?.(
+      `[source:${deps.projectId}/${deps.sourceId}] telegram voice transcription failed: ${loggedErrorText(deps, error)}`,
+    );
+    untranscribed = { error };
+  }
+  if (mediaIsAborted(runtime)) return;
+  const session = await findSession(deps, choice.sessionId);
+  if (!session) {
+    retire();
+    await show(
+      "Voice message can no longer be retried: Session is no longer active. Send it again.",
+    );
+    return;
+  }
+  // A download-stage retry still owes the session the audio itself.
+  const attachments =
+    voice.stage === "download"
+      ? [{ name: `telegram-${voice.messageId}.ogg`, data: Buffer.from(bytes).toString("base64") }]
+      : undefined;
+  const delivered = await deliverRoutedPrompt(
+    runtime,
+    ctx,
+    {
+      message_id: voice.messageId,
+      ...thread,
+      chat: { id: chatId },
+      from: click.from,
+    },
+    session,
+    transcript || "Inspect the attached files.",
+    undefined,
+    attachments,
+    undefined,
+    retire,
+  );
+  if (mediaIsAborted(runtime)) return;
+  if (!delivered) {
+    // Delivery already told the user why; the button stays only while its offer does.
+    const live = findTelegramChoice(deps.dataDir, deps.projectId, deps.sourceId, token, chatId);
+    if (click.messageId !== undefined)
+      await api
+        .editMessageReplyMarkup(chatId, click.messageId, {
+          reply_markup: live ? voiceRetryMarkup(token) : { inline_keyboard: [] },
+        })
+        .catch((error: unknown) =>
+          deps.logger.warn?.(
+            `[source:${deps.projectId}/${deps.sourceId}] telegram choice keyboard edit failed: ${redactedErrorText(deps, error)}`,
+          ),
+        );
+    return;
+  }
+  if (!untranscribed) {
+    await show(`Heard: "${transcript}"`);
+    return;
+  }
+  await noticeVoiceFailure(
+    runtime,
+    ctx,
+    click.messageId,
+    { sessionId: choice.sessionId, chatId, messageThreadId: click.threadId },
+    { ...voice, stage: "transcription" },
+    untranscribed.error,
+    true,
+  );
 }
 
 const NUMBERED_REPLY = /^\s*\d+(\s*[,\s]\s*\d+)*\s*$/;
@@ -2017,7 +2222,7 @@ async function handleTelegramText(
  */
 async function routeTelegramPrompt(
   runtime: TelegramRuntime,
-  ctx: Pick<TelegramTextContext, "reply" | "api">,
+  ctx: Pick<TelegramTextContext, "reply" | "api" | "me">,
   message: TelegramTextMessage,
   from: { id: number; username?: string },
   text: string,
@@ -2025,6 +2230,25 @@ async function routeTelegramPrompt(
 ): Promise<void> {
   const deps = runtime.deps;
   const key = telegramBindingKey(message.chat.id, message.message_thread_id);
+
+  const replyOwner = telegramReplyOwner(deps, ctx.me?.id, message);
+  const routeToReplyOwner = async (owner: NonNullable<typeof replyOwner>): Promise<void> => {
+    if (owner.foreign) {
+      await ctx.reply("Message not delivered.");
+      return;
+    }
+    const session = await findSession(deps, owner.id);
+    if (!session) {
+      await ctx.reply(`Spur session ${owner.id} is gone. Message not delivered.`);
+      return;
+    }
+    await deliverRoutedPrompt(runtime, ctx, message, session, text, undefined, attachments);
+  };
+  // A reply to a General fallback post never touches a pending /spawn.
+  if (replyOwner?.viaFooter) {
+    await routeToReplyOwner(replyOwner);
+    return;
+  }
 
   const peekedSpawn = peekPendingSpawn(
     runtime,
@@ -2055,14 +2279,8 @@ async function routeTelegramPrompt(
 
   // Private/group-main bot-message replies reach their sender without
   // changing bindings or auto-spawning.
-  const ownerId = telegramReplyOwner(deps, message);
-  if (ownerId !== null) {
-    const owner = await findSession(deps, ownerId);
-    if (!owner) {
-      await ctx.reply(`Spur session ${ownerId} is gone. Message not delivered.`);
-      return;
-    }
-    await deliverRoutedPrompt(runtime, ctx, message, owner, text, undefined, attachments);
+  if (replyOwner !== null) {
+    await routeToReplyOwner(replyOwner);
     return;
   }
 
@@ -2180,18 +2398,57 @@ async function postDeliveryAck(
 
 function telegramReplyOwner(
   deps: SourceStartDeps<TelegramSourceConfig>,
+  botId: number | undefined,
   message: TelegramTextMessage,
-): string | null {
-  const repliedTo = message.reply_to_message?.message_id;
-  return repliedTo === undefined || (message.chat.id < 0 && message.message_thread_id !== undefined)
+): { id: string; foreign: boolean; viaFooter: boolean } | null {
+  const replied = message.reply_to_message;
+  if (!replied || (message.chat.id < 0 && message.message_thread_id !== undefined)) return null;
+  const recorded = findTelegramMessageSession(
+    deps.dataDir,
+    deps.projectId,
+    deps.sourceId,
+    message.chat.id,
+    replied.message_id,
+  );
+  // Fallback posts are identified by their footer whether or not ownership was recorded.
+  const named = telegramFallbackPostSession(botId, replied);
+  if (recorded !== null) return { id: recorded, foreign: false, viaFooter: named !== null };
+  return named === null
     ? null
-    : findTelegramMessageSession(
-        deps.dataDir,
-        deps.projectId,
-        deps.sourceId,
-        message.chat.id,
-        repliedTo,
-      );
+    : { id: named, foreign: !fallbackSessionInScope(deps, named), viaFooter: true };
+}
+
+// Session ids keep config's id grammar, so a prefix may start with `_` or `-`.
+const FALLBACK_FOOTER_RE = new RegExp(
+  `If no stray topic exists: spur source settle --session (${SESSION_ID_PATTERN.source.replace(/^\^|\$$/gu, "")})\\.\\s*$`,
+  "u",
+);
+
+/**
+ * A General fallback post ends with its session's settle hint. Recognised from
+ * this bot's own text by that trailing footer, so a reply never auto-spawns when
+ * the send ack was lost before the message ids were recorded.
+ */
+function telegramFallbackPostSession(
+  botId: number | undefined,
+  replied: NonNullable<TelegramTextMessage["reply_to_message"]>,
+): string | null {
+  if (botId === undefined || replied.from?.id !== botId) return null;
+  return replied.text?.match(FALLBACK_FOOTER_RE)?.[1] ?? null;
+}
+
+/** A named session that exists must belong to this source: its target or unresolved route, else its project. */
+function fallbackSessionInScope(
+  deps: SourceStartDeps<TelegramSourceConfig>,
+  sessionId: string,
+): boolean {
+  const session = readSession(deps.dataDir, sessionId);
+  if (!session) return true;
+  const target = readTelegramReplyTarget(deps.dataDir, sessionId);
+  const route = readTelegramAllocation(deps.dataDir, sessionId)?.route;
+  const same = (entry?: { projectId: string; sourceId: string }): boolean =>
+    entry?.projectId === deps.projectId && entry.sourceId === deps.sourceId;
+  return same(target ?? undefined) || same(route) || session.project === deps.projectId;
 }
 
 /**
@@ -2212,6 +2469,8 @@ function placeholderText(label: string, state: string): string {
  * Hands a routed prompt to one live session: posts the thinking placeholder,
  * records it as the reply target, then emits. A session that would drop the
  * message gets a notice instead, so the user never waits on a dead agent.
+ * Resolves true once the text reached the session (as a message or as the
+ * answer to its pending request); `beforeDeliver` runs right before that.
  */
 async function deliverRoutedPrompt(
   runtime: TelegramRuntime,
@@ -2222,12 +2481,13 @@ async function deliverRoutedPrompt(
   ackMessageId?: number | undefined,
   attachments?: SendMessageAttachment[],
   stillCurrent?: () => boolean,
-): Promise<void> {
+  beforeDeliver?: () => void,
+): Promise<boolean> {
   const deps = runtime.deps;
   const current = (): boolean => !mediaIsAborted(runtime) && (!stillCurrent || stillCurrent());
-  if (!current()) return;
+  if (!current()) return false;
   const conversation = await guardAgentInput(runtime, ctx, message, session.id);
-  if (!conversation || !current()) return;
+  if (!conversation || !current()) return false;
   const label = formatTelegramSessionLabel(session.id, session.title?.trim() || undefined);
   if (session.inactive) {
     await editOrReply(
@@ -2236,32 +2496,32 @@ async function deliverRoutedPrompt(
       ackMessageId,
       `${label} is not active. Message not delivered.`,
     );
-    return;
+    return false;
   }
   if (attachments?.length) {
     if (!deps.prepareSessionMessage) {
       await ctx.reply("Attachment delivery is unavailable. Message not delivered.");
-      return;
+      return false;
     }
     const target = await findSession(deps, session.id);
-    if (!current() || !conversationIsCurrent(deps, session.id, conversation)) return;
+    if (!current() || !conversationIsCurrent(deps, session.id, conversation)) return false;
     if (!target || target.inactive) {
       await ctx.reply("Agent is not active. Message not delivered.");
-      return;
+      return false;
     }
     try {
       text = await deps.prepareSessionMessage(session.id, { message: text, attachments });
     } catch (error) {
       if (current())
         await ctx.reply(`Attachment delivery failed: ${redactedErrorText(deps, error)}`);
-      return;
+      return false;
     }
-    if (!current() || !conversationIsCurrent(deps, session.id, conversation)) return;
+    if (!current() || !conversationIsCurrent(deps, session.id, conversation)) return false;
     const preparedTarget = await findSession(deps, session.id);
-    if (!current() || !conversationIsCurrent(deps, session.id, conversation)) return;
+    if (!current() || !conversationIsCurrent(deps, session.id, conversation)) return false;
     if (!preparedTarget || preparedTarget.inactive) {
       await ctx.reply("Agent is not active. Message not delivered.");
-      return;
+      return false;
     }
   }
   // A typed reply to a pending question answers its current question, through
@@ -2297,9 +2557,10 @@ async function deliverRoutedPrompt(
           ackMessageId,
           `Answer Question ${request.questionIndex + 1}/${request.questionCount}`,
         );
-      return;
+      return false;
     }
     let answered = false;
+    beforeDeliver?.();
     try {
       await deps.answerRequest(session.id, typedRequestAnswer(session.request, answerText));
       answered = true;
@@ -2307,7 +2568,7 @@ async function deliverRoutedPrompt(
       if (!(error instanceof RequestSupersededError)) {
         if (current())
           await ctx.reply(`Answer failed: ${redactedErrorText(deps, error)}. Send it again.`);
-        return;
+        return false;
       }
       if (error.reason === "index") {
         const moved = (await findSession(deps, session.id))?.request;
@@ -2319,7 +2580,7 @@ async function deliverRoutedPrompt(
               ackMessageId,
               `Answer Question ${moved.questionIndex + 1}/${moved.questionCount}`,
             );
-          return;
+          return false;
         }
       }
     }
@@ -2351,7 +2612,7 @@ async function deliverRoutedPrompt(
             `[source:${deps.projectId}/${deps.sourceId}] telegram answer ack failed: ${redactedErrorText(deps, error)}`,
           ),
         );
-      return;
+      return true;
     }
   }
   let statusMessageId: number | undefined;
@@ -2375,7 +2636,7 @@ async function deliverRoutedPrompt(
     !conversationIsCurrent(deps, session.id, conversation)
   ) {
     if (current()) await ctx.reply("Agent conversation changed. Message not delivered.");
-    return;
+    return false;
   }
   // Read and replaced in one synchronous step: a reply that claimed the old
   // placeholder before this point is not superseded, and one that starts after
@@ -2391,6 +2652,7 @@ async function deliverRoutedPrompt(
     ...(statusMessageId !== undefined ? { statusMessageId } : {}),
   });
   rememberSent(deps, session.id, message.chat.id, statusMessageId);
+  beforeDeliver?.();
   deps.emit(TELEGRAM_MESSAGE_EVENT, eventData(message, session.id, text));
   if (superseded !== undefined && ctx.api) {
     // Best-effort: the superseded placeholder stops claiming the agent is thinking.
@@ -2400,6 +2662,7 @@ async function deliverRoutedPrompt(
       // Already edited or deleted: nothing left to clear.
     }
   }
+  return true;
 }
 
 /** The unconsumed placeholder in this chat and thread, if the session has one. */
@@ -2463,6 +2726,137 @@ function redactedErrorText(deps: SourceStartDeps<TelegramSourceConfig>, error: u
   return redactTelegramToken(deps, errorText(error));
 }
 
+/**
+ * Log form: the message plus the underlying code, e.g. undici's
+ * UND_ERR_CONNECT_TIMEOUT behind "fetch failed" (`cause`) or behind grammy's
+ * "Network request for 'getFile' failed!" (`error`).
+ */
+function loggedErrorText(deps: SourceStartDeps<TelegramSourceConfig>, error: unknown): string {
+  return telegramErrorDetail(error, deps.config.token);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+const MEDIA_RETRY_DELAYS_MS = [1_000, 4_000] as const;
+const MEDIA_ATTEMPT_TIMEOUT_MS = 30_000;
+const MAX_RETRY_AFTER_MS = 10_000;
+
+/** A non-2xx Telegram file download; 429 carries its Retry-After. */
+class TelegramFileStatusError extends Error {
+  constructor(
+    readonly status: number,
+    readonly retryAfterMs?: number,
+  ) {
+    super(`Telegram file download failed with status ${status}`);
+  }
+}
+
+/** false: fail now. Otherwise retry, after `afterMs` when the server named a wait. */
+type RetryVerdict = false | { afterMs?: number };
+
+/** Errors a retry loop gave up on while they were still transient. */
+const transientFailures = new WeakSet<object>();
+
+function isTransientFailure(error: unknown): boolean {
+  return isRecord(error) && transientFailures.has(error);
+}
+
+/**
+ * Classified by shape, not class: grammy's GrammyError carries a numeric
+ * `error_code`, its HttpError a "Network request for '<method>' failed!"
+ * message; undici rejects with TypeError("fetch failed").
+ */
+function telegramDownloadRetry(error: unknown): RetryVerdict {
+  if (error instanceof TypeError) return {};
+  if (error instanceof TelegramFileStatusError)
+    return error.status === 429
+      ? error.retryAfterMs !== undefined
+        ? { afterMs: error.retryAfterMs }
+        : {}
+      : error.status >= 500 && {};
+  if (
+    error instanceof Error &&
+    (error.name === "TimeoutError" || error.message.startsWith("Network request for '"))
+  )
+    return {};
+  if (!isRecord(error)) return false;
+  const code = error.error_code;
+  const parameters = error.parameters;
+  if (typeof code !== "number" || (code < 500 && code !== 429)) return false;
+  const retryAfter = isRecord(parameters) ? parameters.retry_after : undefined;
+  return code === 429 && typeof retryAfter === "number" ? { afterMs: retryAfter * 1_000 } : {};
+}
+
+/** undici codes raised before a request is sent: lookup or connect never succeeded. */
+const CONNECT_FAILURE_CODES = new Set([
+  "ECONNREFUSED",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+]);
+
+function isConnectFailure(error: unknown): boolean {
+  if (!(error instanceof TypeError)) return false;
+  const cause = error.cause;
+  const code = isRecord(cause) ? cause.code : undefined;
+  return typeof code === "string" && CONNECT_FAILURE_CODES.has(code);
+}
+
+function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
+ * Runs `run` up to 1 + MEDIA_RETRY_DELAYS_MS.length times while `retry`
+ * classifies the failure as transient; `stop` ends the loop at once.
+ */
+async function retryTransient<T>(
+  run: (signal: AbortSignal) => Promise<T>,
+  stop: AbortSignal,
+  retry: (error: unknown) => RetryVerdict,
+  attemptTimeoutMs?: number,
+): Promise<T> {
+  for (let attempt = 0; ; attempt += 1) {
+    const signal =
+      attemptTimeoutMs === undefined
+        ? stop
+        : AbortSignal.any([stop, AbortSignal.timeout(attemptTimeoutMs)]);
+    try {
+      return await run(signal);
+    } catch (error) {
+      if (stop.aborted) throw error;
+      const verdict = retry(error);
+      if (verdict === false) throw error;
+      const delay = verdict.afterMs ?? MEDIA_RETRY_DELAYS_MS[attempt];
+      if (
+        attempt >= MEDIA_RETRY_DELAYS_MS.length ||
+        delay === undefined ||
+        delay > MAX_RETRY_AFTER_MS
+      ) {
+        if (isRecord(error)) transientFailures.add(error);
+        throw error;
+      }
+      await abortableDelay(delay, stop);
+    }
+  }
+}
+
 function extractMessageId(message: TelegramSentMessage | undefined): number | undefined {
   return message && typeof message.message_id === "number" ? message.message_id : undefined;
 }
@@ -2497,11 +2891,15 @@ async function transcribeTelegramVoice(
   ]);
   const form = new FormData();
   form.set("audio", new File([audio], "voice.ogg", { type: "audio/ogg" }));
-  const transcribeResponse = await fetch(`${webBaseUrl}/api/runtime/voice/transcribe`, {
-    method: "POST",
-    body: form,
+  // Only an unreachable Spur web is retried: any HTTP status comes after Spur
+  // web already retried the transcription provider, and a failure after the
+  // request went out could repeat a billed transcription.
+  const transcribeResponse = await retryTransient(
+    () =>
+      fetch(`${webBaseUrl}/api/runtime/voice/transcribe`, { method: "POST", body: form, signal }),
     signal,
-  });
+    (error) => isConnectFailure(error) && {},
+  );
   if (!transcribeResponse.ok) {
     throw new Error(`Voice transcription request failed with status ${transcribeResponse.status}`);
   }
@@ -2512,6 +2910,81 @@ async function transcribeTelegramVoice(
     throw new Error("Voice transcription response did not include text");
   }
   return text;
+}
+
+function voiceTooLargeText(bytes: number): string {
+  const limit = MAX_ATTACHMENT_BYTES / 1024 / 1024;
+  return `Voice message is too large (${(bytes / 1024 / 1024).toFixed(1)} MB, limit ${limit} MB). Send a shorter one.`;
+}
+
+const VOICE_RETRY_LABEL = "Повторить";
+
+type TelegramVoiceRetry = NonNullable<TelegramChoice["voiceRetry"]>;
+type VoiceFailureStage = TelegramVoiceRetry["stage"];
+
+function voiceFailureText(
+  deps: SourceStartDeps<TelegramSourceConfig>,
+  stage: VoiceFailureStage,
+  error: unknown,
+  delivered: boolean,
+): string {
+  const reason = redactedErrorText(deps, error);
+  if (stage === "download")
+    return `Voice message not delivered: could not download it from Telegram (${reason}).`;
+  return delivered
+    ? `Voice transcription failed: ${reason}. Original file sent.`
+    : `Voice transcription failed: ${reason}.`;
+}
+
+function voiceRetryMarkup(token: string): TelegramInlineMarkup {
+  return singleChoiceButton(VOICE_RETRY_LABEL, `${TELEGRAM_CHOICE_CALLBACK_PREFIX}${token}`);
+}
+
+/** Stores a one-button voice-retry offer; resolves its token. */
+function writeVoiceRetryOffer(
+  deps: SourceStartDeps<TelegramSourceConfig>,
+  target: { sessionId: string; chatId: number; messageThreadId?: number | undefined },
+  voiceRetry: TelegramVoiceRetry,
+): string {
+  const offerId = randomUUID();
+  const token = offerId.replaceAll("-", "").slice(0, 16);
+  writeTelegramOffer(deps.dataDir, deps.projectId, deps.sourceId, [
+    {
+      token,
+      offerId,
+      sessionId: target.sessionId,
+      chatId: target.chatId,
+      ...(target.messageThreadId !== undefined ? { messageThreadId: target.messageThreadId } : {}),
+      text: VOICE_RETRY_LABEL,
+      value: "",
+      expiresAt: new Date(Date.now() + TELEGRAM_CHOICE_TTL_MS).toISOString(),
+      voiceRetry,
+    },
+  ]);
+  return token;
+}
+
+/**
+ * Turns the voice status message into the failure notice. A failure that
+ * outlasted every retry gets a Повторить button backed by a stored offer; a
+ * permanent one shows its reason only.
+ */
+async function noticeVoiceFailure(
+  runtime: TelegramRuntime,
+  ctx: Pick<TelegramTextContext, "reply" | "api">,
+  statusMessageId: number | undefined,
+  target: { sessionId: string; chatId: number; messageThreadId?: number | undefined },
+  voiceRetry: TelegramVoiceRetry,
+  error: unknown,
+  delivered: boolean,
+): Promise<void> {
+  const deps = runtime.deps;
+  const text = voiceFailureText(deps, voiceRetry.stage, error, delivered);
+  const offered =
+    isTransientFailure(error) && (voiceRetry.stage === "download" || delivered)
+      ? voiceRetryMarkup(writeVoiceRetryOffer(deps, target, voiceRetry))
+      : undefined;
+  await editOrReply(ctx, target.chatId, statusMessageId, text, offered);
 }
 
 type TelegramIntake =
@@ -2563,14 +3036,26 @@ async function captureMediaIntake(
   const binding = readTelegramBindings(deps.dataDir, deps.projectId, deps.sourceId).get(
     telegramBindingKey(message.chat.id, message.message_thread_id),
   )?.sessionId;
-  const replyOwner = telegramReplyOwner(deps, message);
-  const pending = peekPendingSpawn(runtime, message.chat.id, message.message_thread_id, from.id);
+  const owned = telegramReplyOwner(deps, ctx.me?.id, message);
+  const replyOwner = owned && !owned.foreign ? owned.id : null;
+  // A reply to a General fallback post never touches a pending /spawn.
+  if (owned?.viaFooter && owned.foreign) {
+    await ctx.reply("Message not delivered.");
+    return null;
+  }
+  const pending = owned?.viaFooter
+    ? null
+    : peekPendingSpawn(runtime, message.chat.id, message.message_thread_id, from.id);
   if (pending === "expired") {
     clearPendingSpawn(runtime, message.chat.id, message.message_thread_id, from.id);
     await ctx.reply(SPAWN_EXPIRED_TEXT);
     return null;
   }
   if (pending?.project !== undefined) return { kind: "spawn", binding, pending };
+  if (owned?.foreign) {
+    await ctx.reply("Message not delivered.");
+    return null;
+  }
   if (replyOwner !== null || binding !== undefined) {
     const sessionId = replyOwner ?? binding;
     if (sessionId === undefined) return null;
@@ -2690,25 +3175,45 @@ function telegramMediaMember(
   return null;
 }
 
+type TelegramFileResolver = (signal: AbortSignal) => Promise<{ file_path?: string }>;
+
+/**
+ * getFile plus the file GET form one attempt, retried on transient failure: a
+ * fresh file_path per attempt, each attempt bounded by its own timeout.
+ */
 async function downloadTelegramMedia(
   runtime: TelegramRuntime,
-  member: TelegramMediaMember,
+  fileSize: number | undefined,
+  getFile: TelegramFileResolver | undefined,
 ): Promise<Uint8Array<ArrayBuffer>> {
-  if ((member.file.file_size ?? 0) > MAX_ATTACHMENT_BYTES)
-    throw new Error("Attachment exceeds 5MB");
-  if (!member.ctx.getFile) throw new Error("Telegram file API unavailable");
-  const signal = AbortSignal.any([
-    runtime.deps.signal,
-    runtime.mediaAbort.signal,
-    AbortSignal.timeout(60_000),
-  ]);
-  const file = await member.ctx.getFile(signal);
+  if ((fileSize ?? 0) > MAX_ATTACHMENT_BYTES) throw new Error("Attachment exceeds 5MB");
+  if (!getFile) throw new Error("Telegram file API unavailable");
+  return retryTransient(
+    (signal) => downloadTelegramFile(runtime, getFile, signal),
+    AbortSignal.any([runtime.deps.signal, runtime.mediaAbort.signal]),
+    telegramDownloadRetry,
+    MEDIA_ATTEMPT_TIMEOUT_MS,
+  );
+}
+
+async function downloadTelegramFile(
+  runtime: TelegramRuntime,
+  getFile: TelegramFileResolver,
+  signal: AbortSignal,
+): Promise<Uint8Array<ArrayBuffer>> {
+  const file = await getFile(signal);
   if (!file.file_path) throw new Error("Telegram returned no file path for this attachment");
   const response = await fetch(
     `https://api.telegram.org/file/bot${runtime.deps.config.token}/${file.file_path}`,
     { signal },
   );
-  if (!response.ok) throw new Error(`Telegram file download failed with status ${response.status}`);
+  if (!response.ok) {
+    const retryAfter = Number(response.headers.get("retry-after") ?? NaN);
+    throw new TelegramFileStatusError(
+      response.status,
+      Number.isFinite(retryAfter) && retryAfter >= 0 ? retryAfter * 1_000 : undefined,
+    );
+  }
   if (!response.body) throw new Error("Telegram returned an empty attachment");
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -2750,6 +3255,19 @@ async function runMediaTask(
         throw new Error("Agent conversation changed. Message not delivered.");
     }
   };
+  const target =
+    intake.kind === "agent"
+      ? {
+          sessionId: intake.sessionId,
+          chatId: message.chat.id,
+          messageThreadId: message.message_thread_id,
+        }
+      : undefined;
+  // The voice being downloaded, and the voice whose transcription failed.
+  let downloading: { statusMessageId: number | undefined; voice: TelegramVoiceRetry } | undefined;
+  let untranscribed:
+    | { statusMessageId: number | undefined; voice: TelegramVoiceRetry; error: unknown }
+    | undefined;
   try {
     const attachments: SendMessageAttachment[] = [];
     const captions: string[] = [];
@@ -2765,14 +3283,38 @@ async function runMediaTask(
           );
         }
         await requireCurrent();
+        if ((member.file.file_size ?? 0) > MAX_ATTACHMENT_BYTES) {
+          await editOrReply(
+            ctx,
+            message.chat.id,
+            statusMessageId,
+            voiceTooLargeText(member.file.file_size ?? 0),
+          );
+          return;
+        }
       }
-      const bytes = await downloadTelegramMedia(runtime, member);
+      const voice: TelegramVoiceRetry | undefined =
+        member.kind === "voice"
+          ? {
+              stage: "download",
+              fileId: member.file.file_id,
+              messageId: member.message.message_id,
+              ...(member.file.file_size !== undefined ? { fileSize: member.file.file_size } : {}),
+            }
+          : undefined;
+      downloading = voice && { statusMessageId, voice };
+      const bytes = await downloadTelegramMedia(
+        runtime,
+        member.file.file_size,
+        member.ctx.getFile?.bind(member.ctx),
+      );
+      downloading = undefined;
       await requireCurrent();
       attachments.push({ name: member.name, data: Buffer.from(bytes).toString("base64") });
       if (member.message.caption?.trim()) captions.push(member.message.caption.trim());
-      if (member.kind === "voice") {
+      if (voice) {
         let transcript = "";
-        let notice: string;
+        let notice: string | undefined;
         try {
           const webBaseUrl = await deps.resolveWebBaseUrl();
           await requireCurrent();
@@ -2792,13 +3334,18 @@ async function runMediaTask(
           }
         } catch (error) {
           deps.logger.warn?.(
-            `[source:${deps.projectId}/${deps.sourceId}] telegram voice transcription failed: ${redactedErrorText(deps, error)}`,
+            `[source:${deps.projectId}/${deps.sourceId}] telegram voice transcription failed: ${loggedErrorText(deps, error)}`,
           );
           await requireCurrent();
-          notice = `Voice transcription failed: ${redactedErrorText(deps, error)}. Sending original file.`;
+          // An agent hears about it once the original file is delivered.
+          if (target)
+            untranscribed = { statusMessageId, voice: { ...voice, stage: "transcription" }, error };
+          else
+            notice = `Voice transcription failed: ${redactedErrorText(deps, error)}. Sending original file.`;
         }
         try {
-          await editOrReply(ctx, message.chat.id, statusMessageId, notice);
+          if (notice !== undefined)
+            await editOrReply(ctx, message.chat.id, statusMessageId, notice);
         } catch (error) {
           deps.logger.warn?.(
             `[source:${deps.projectId}/${deps.sourceId}] telegram voice echo failed: ${redactedErrorText(deps, error)}`,
@@ -2813,8 +3360,9 @@ async function runMediaTask(
     if (intake.kind === "agent") {
       const session = await findSession(deps, intake.sessionId);
       await requireCurrent();
-      if (session)
-        await deliverRoutedPrompt(
+      const delivered =
+        session !== null &&
+        (await deliverRoutedPrompt(
           runtime,
           ctx,
           message,
@@ -2823,7 +3371,23 @@ async function runMediaTask(
           undefined,
           attachments,
           current,
+        ));
+      if (untranscribed && target && !mediaIsAborted(runtime)) {
+        const failed = untranscribed;
+        await noticeVoiceFailure(
+          runtime,
+          ctx,
+          failed.statusMessageId,
+          target,
+          failed.voice,
+          failed.error,
+          delivered,
+        ).catch((error: unknown) =>
+          deps.logger.warn?.(
+            `[source:${deps.projectId}/${deps.sourceId}] telegram voice echo failed: ${redactedErrorText(deps, error)}`,
+          ),
         );
+      }
       return;
     }
     if (intake.pending !== null) {
@@ -2868,10 +3432,20 @@ async function runMediaTask(
     }
   } catch (error) {
     deps.logger.warn?.(
-      `[source:${deps.projectId}/${deps.sourceId}] telegram attachment failed: ${redactedErrorText(deps, error)}`,
+      `[source:${deps.projectId}/${deps.sourceId}] telegram attachment failed: ${loggedErrorText(deps, error)}`,
     );
-    if (!mediaIsAborted(runtime))
-      await ctx.reply(`Attachment task failed: ${redactedErrorText(deps, error)}`);
+    if (mediaIsAborted(runtime)) return;
+    if (downloading && target)
+      await noticeVoiceFailure(
+        runtime,
+        ctx,
+        downloading.statusMessageId,
+        target,
+        downloading.voice,
+        error,
+        false,
+      );
+    else await ctx.reply(`Attachment task failed: ${redactedErrorText(deps, error)}`);
   }
 }
 
@@ -2998,6 +3572,7 @@ async function startTelegramSource(
     mediaAbort: new AbortController(),
     mediaGroups: new Map(),
     closedMediaGroups: new Map(),
+    voiceRetriesInFlight: new Set(),
     workbench: new TelegramWorkbench(),
     persistBindings(): Promise<void> {
       const next = writeQueue.then(() => {
@@ -3008,19 +3583,30 @@ async function startTelegramSource(
         }
         for (const [key, binding] of bindings) {
           const record = readSession(deps.dataDir, binding.sessionId);
-          if (
+          const dropping =
             record?.status === "completed" ||
             record?.status === "killed" ||
-            telegramTopicIsDeleting(deps.dataDir, binding.chatId, binding.messageThreadId)
-          ) {
-            bindings.delete(key);
-          }
+            telegramTopicIsDeleting(deps.dataDir, binding.chatId, binding.messageThreadId);
+          if (!dropping) continue;
+          bindings.delete(key);
+          // Hide a retiring topic from routing without discarding its durable owner.
+          if (readTelegramHandoffForSuccessor(deps.dataDir, binding.sessionId)) continue;
+          const allocation = readTelegramAllocation(deps.dataDir, binding.sessionId);
+          if (
+            (allocation?.phase === "allocated" || allocation?.phase === "cleanup_pending") &&
+            allocation.route.projectId === deps.projectId &&
+            allocation.route.sourceId === deps.sourceId &&
+            allocation.route.chatId === binding.chatId &&
+            allocation.messageThreadId === binding.messageThreadId
+          )
+            continue;
+          persisted.delete(key);
         }
         return writeTelegramBindings(
           deps.dataDir,
           deps.projectId,
           deps.sourceId,
-          bindings.values(),
+          persisted.values(),
           {
             ...(runtime.lastUpdateId !== undefined ? { lastUpdateId: runtime.lastUpdateId } : {}),
           },
@@ -3081,7 +3667,7 @@ async function startTelegramSource(
         await handleTelegramMedia(ctx as TelegramTextContext, runtime);
       } catch (error) {
         deps.logger.warn?.(
-          `[source:${deps.projectId}/${deps.sourceId}] telegram attachment failed: ${redactedErrorText(deps, error)}`,
+          `[source:${deps.projectId}/${deps.sourceId}] telegram attachment failed: ${loggedErrorText(deps, error)}`,
         );
         if (!mediaIsAborted(runtime)) await noticeUndelivered(deps, ctx as TelegramTextContext);
       }

@@ -2,16 +2,43 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   claimTelegramTopicDeletion,
   createTelegramTopic,
+  telegramCreateNeverSent,
+  telegramCreateWasRejected,
+  telegramErrorDetail,
   deleteTelegramTopic,
   editTelegramTopic,
   sendTelegramChatAction,
   sendTelegramReply,
   type TelegramPhoto,
+  TelegramReplyPartialError,
   telegramTopicIsDeleting,
 } from "../../src/telegram-source-state.js";
 import { presentConsent, proposeConsent } from "../../src/review-interface-consent.js";
 
 describe("terminal Telegram cleanup transport", () => {
+  it.each([400, 401, 403, 429, 500])(
+    "classifies only definite Telegram create rejection %s",
+    async (status) => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue(
+          new Response(JSON.stringify({ ok: false, description: "fixture rejection" }), {
+            status,
+          }),
+        ),
+      );
+      const failure: unknown = await createTelegramTopic(
+        { token: "fixture" },
+        -1001,
+        "fixture",
+      ).then(
+        () => null,
+        (error: unknown) => error,
+      );
+      expect(failure).toBeInstanceOf(Error);
+      expect(telegramCreateWasRejected(failure)).toBe(status < 500);
+    },
+  );
   beforeEach(() => {
     vi.stubGlobal("fetch", vi.fn());
   });
@@ -107,7 +134,7 @@ describe("terminal Telegram cleanup transport", () => {
     ).rejects.toThrow();
     await vi.runAllTimersAsync();
     await result;
-    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(fetch).toHaveBeenCalledTimes(1);
     expect(signals.every((signal) => signal.aborted)).toBe(true);
     expect(vi.getTimerCount()).toBe(0);
   });
@@ -231,6 +258,7 @@ describe("sendTelegramReply", () => {
             ok: false,
             description: "Bad Request: message to edit not found",
           }),
+          { status: 400 },
         ),
       )
       .mockResolvedValueOnce(
@@ -269,7 +297,9 @@ describe("sendTelegramReply", () => {
 
     fetchMock
       .mockResolvedValueOnce(
-        new Response(JSON.stringify({ ok: false, description: "message to edit not found" })),
+        new Response(JSON.stringify({ ok: false, description: "message to edit not found" }), {
+          status: 400,
+        }),
       )
       .mockResolvedValueOnce(okId(90))
       .mockResolvedValueOnce(okId(91));
@@ -603,13 +633,14 @@ describe("sendTelegramReply images", () => {
         }),
       );
 
-    await expect(
-      sendTelegramReply(config, { chatId: -1001, messageThreadId: 7 }, "done", {
-        images: [png("a.png"), png("b.png")],
-      }),
-    ).rejects.toThrow(
-      "Telegram reply failed after 2 photo(s) were sent; resend the text only: Telegram reply failed: Bad Request: chat not found",
+    const sent = sendTelegramReply(config, { chatId: -1001, messageThreadId: 7 }, "done", {
+      images: [png("a.png"), png("b.png")],
+    });
+    await expect(sent).rejects.toThrow(
+      "Telegram reply failed after 2 photo(s) were sent (message ids: 10, 11); later text may have been accepted; nothing resent: Telegram reply failed: Bad Request: chat not found",
     );
+    await expect(sent).rejects.toBeInstanceOf(TelegramReplyPartialError);
+    await expect(sent).rejects.toMatchObject({ messageIds: [10, 11] });
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
@@ -626,6 +657,191 @@ describe("sendTelegramReply images", () => {
       }),
     ).rejects.toThrow("Telegram reply failed: Bad Request: PHOTO_INVALID");
     expect(fetch).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("Telegram message acceptance uncertainty", () => {
+  const config = { token: "synthetic-token" };
+  const photo: TelegramPhoto = {
+    name: "fixture.png",
+    contentType: "image/png",
+    data: new Uint8Array([1]),
+  };
+
+  beforeEach(() => vi.stubGlobal("fetch", vi.fn()));
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it.each([
+    { method: "sendMessage", images: [], lifecycle: false },
+    { method: "sendMessage", images: [], lifecycle: true },
+    { method: "sendPhoto", images: [photo], lifecycle: false },
+    { method: "sendMediaGroup", images: [photo, photo], lifecycle: false },
+  ])(
+    "does not resend accepted messages after response loss: $method lifecycle=$lifecycle",
+    async ({ method, images, lifecycle }) => {
+      const accepted: string[] = [];
+      vi.mocked(fetch).mockImplementation(async (url) => {
+        accepted.push(String(url).split("/").at(-1) as string);
+        throw new Error("synthetic accepted send; response lost");
+      });
+      await expect(
+        sendTelegramReply(config, { chatId: -1001, messageThreadId: 7 }, "x".repeat(5000), {
+          images,
+          lifecycle,
+        }),
+      ).rejects.toThrow("response lost");
+      expect(accepted).toEqual([method]);
+      expect(fetch).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(["server error", "malformed success", "missing message id"])(
+    "does not resend an uncertain message after %s",
+    async (outcome) => {
+      vi.mocked(fetch).mockResolvedValue(
+        new Response(
+          JSON.stringify(
+            outcome === "server error"
+              ? { ok: false }
+              : outcome === "missing message id"
+                ? { ok: true, result: {} }
+                : { ok: true },
+          ),
+          { status: outcome === "server error" ? 500 : 200 },
+        ),
+      );
+      await expect(sendTelegramReply(config, { chatId: 123 }, "done")).rejects.toThrow();
+      expect(fetch).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("does not replace an uncertain placeholder edit with a fresh message", async () => {
+    vi.mocked(fetch).mockRejectedValue(new Error("accepted edit; response lost"));
+    await expect(
+      sendTelegramReply(config, { chatId: 123, statusMessageId: 77 }, "x".repeat(5000)),
+    ).rejects.toThrow("response lost");
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(fetch).mock.calls[0]?.[0]).toContain("/editMessageText");
+  });
+
+  it.each([400, 500])(
+    "accepts only definite not-modified edit evidence: status=%s",
+    async (status) => {
+      vi.mocked(fetch).mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            ok: false,
+            description: "Bad Request: message is not modified",
+          }),
+          { status },
+        ),
+      );
+      const result = sendTelegramReply(config, { chatId: 123, statusMessageId: 77 }, "done");
+      if (status === 400) await expect(result).resolves.toMatchObject({ messageIds: [77] });
+      else await expect(result).rejects.toThrow();
+      expect(fetch).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("retains known album evidence when accepted text loses its response", async () => {
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ ok: true, result: [{ message_id: 10 }, { message_id: 11 }] }),
+        ),
+      )
+      .mockRejectedValue(new Error("accepted text; response lost"));
+    await expect(
+      sendTelegramReply(config, { chatId: -1001, messageThreadId: 7 }, "x".repeat(5000), {
+        images: [photo, photo],
+      }),
+    ).rejects.toThrow("message ids: 10, 11");
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(fetch).mock.calls.map(([url]) => String(url).split("/").at(-1))).toEqual([
+      "sendMediaGroup",
+      "sendMessage",
+    ]);
+  });
+
+  it.each([
+    { outcome: "incomplete", result: [{ message_id: 10 }] },
+    { outcome: "mixed validity", result: [{ message_id: 10 }, { message_id: "invalid" }] },
+  ])("retains known IDs from $outcome album without later text or replay", async ({ result }) => {
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify({ ok: true, result })));
+    const sent = sendTelegramReply(config, { chatId: -1001, messageThreadId: 7 }, "later text", {
+      images: [photo, photo],
+    });
+    await expect(sent).rejects.toThrow("known message ids: 10");
+    await expect(sent).rejects.toMatchObject({ messageIds: [10] });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(fetch).mock.calls.map(([url]) => String(url).split("/").at(-1))).toEqual([
+      "sendMediaGroup",
+    ]);
+  });
+
+  it.each([false, true])(
+    "retains known chunk evidence before uncertain later text: placeholder=%s",
+    async (placeholder) => {
+      vi.mocked(fetch)
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ ok: true, result: { message_id: 77 } })),
+        )
+        .mockRejectedValue(new Error("accepted later chunk; response lost"));
+      const sent = sendTelegramReply(
+        config,
+        { chatId: 123, ...(placeholder ? { statusMessageId: 77 } : {}) },
+        "x".repeat(9000),
+      );
+      await expect(sent).rejects.toThrow("message ids: 77");
+      await expect(sent).rejects.toMatchObject({ messageIds: [77] });
+      expect(fetch).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it("bounds repeated definite rate-limit rejections without another mutation", async () => {
+    vi.mocked(fetch).mockImplementation(
+      async () =>
+        new Response(
+          JSON.stringify({
+            ok: false,
+            parameters: { retry_after: 0 },
+            description: "Too Many Requests",
+          }),
+          { status: 429 },
+        ),
+    );
+    await expect(sendTelegramReply(config, { chatId: 123 }, "done")).rejects.toThrow(
+      "Too Many Requests",
+    );
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it("keeps a delivered placeholder edit when the continuation retires", async () => {
+    vi.mocked(fetch).mockResolvedValue(Response.json({ ok: true, result: { message_id: 77 } }));
+    let allowed = true;
+    const startRequest = vi.fn(async (start: () => Promise<Response>) => {
+      if (!allowed) return null;
+      allowed = false;
+      return { request: start() };
+    });
+    await expect(
+      sendTelegramReply(
+        config,
+        { chatId: -1001, messageThreadId: 7, statusMessageId: 77 },
+        "x".repeat(6000),
+        {
+          startRequest,
+        },
+      ),
+    ).resolves.toEqual({ statusMessageIdConsumed: true, messageIds: [77] });
+    expect(startRequest).toHaveBeenCalledTimes(2);
+    expect(fetch).toHaveBeenCalledExactlyOnceWith(
+      expect.stringMatching(/\/editMessageText$/),
+      expect.anything(),
+    );
   });
 });
 
@@ -992,6 +1208,26 @@ describe("editTelegramTopic", () => {
     ).resolves.toBe(false);
   });
 
+  it("does not hold a lifecycle operation for a long edit rate-limit window", async () => {
+    const fetchMock = vi.mocked(fetch);
+    fetchMock.mockImplementation(
+      async () =>
+        new Response(JSON.stringify({ ok: false, parameters: { retry_after: 60 } }), {
+          status: 429,
+        }),
+    );
+    vi.useFakeTimers();
+    try {
+      const edit = editTelegramTopic({ token: "token-123" }, -1001, 22, "New title");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(0);
+      await expect(edit).resolves.toBe(false);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("counts an already-applied name as success", async () => {
     const fetchMock = vi.mocked(fetch);
     fetchMock.mockResolvedValueOnce(
@@ -1055,5 +1291,96 @@ describe("sendTelegramChatAction", () => {
 
     await expect(sendTelegramChatAction({ token: "token-123" }, 123)).resolves.toEqual({});
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+function fetchFailure(cause: unknown): TypeError {
+  return new TypeError("fetch failed", { cause });
+}
+
+function sysError(code: string, syscall?: string): Error {
+  return Object.assign(new Error(code), { code, ...(syscall ? { syscall } : {}) });
+}
+
+describe("telegram create classification", () => {
+  it.each([
+    ["ECONNREFUSED", "connect"],
+    ["EHOSTUNREACH", "connect"],
+    ["ENETUNREACH", "connect"],
+    ["ENOTFOUND", "getaddrinfo"],
+    ["EAI_AGAIN", "getaddrinfo"],
+    ["EAI_NONAME", "getaddrinfo"],
+  ])("classifies only proven pre-send create failures as never sent: %s", (code, syscall) => {
+    expect(telegramCreateNeverSent(fetchFailure(sysError(code, syscall)))).toBe(true);
+    expect(
+      telegramCreateNeverSent(
+        fetchFailure(
+          new AggregateError([sysError(code, syscall), sysError(code, syscall)], "all refused"),
+        ),
+      ),
+    ).toBe(true);
+  });
+
+  it.each([
+    ["ECONNRESET", fetchFailure(sysError("ECONNRESET", "read"))],
+    ["UND_ERR_SOCKET", fetchFailure(sysError("UND_ERR_SOCKET"))],
+    ["EHOSTUNREACH write", fetchFailure(sysError("EHOSTUNREACH", "write"))],
+    ["EHOSTUNREACH read", fetchFailure(sysError("EHOSTUNREACH", "read"))],
+    ["ECONNREFUSED no syscall", fetchFailure(sysError("ECONNREFUSED"))],
+    ["ENOTFOUND connect", fetchFailure(sysError("ENOTFOUND", "connect"))],
+    ["CERT_HAS_EXPIRED", fetchFailure(sysError("CERT_HAS_EXPIRED"))],
+    ["UND_ERR_CONNECT_TIMEOUT", fetchFailure(sysError("UND_ERR_CONNECT_TIMEOUT"))],
+    ["AbortError", new DOMException("aborted", "AbortError")],
+    ["cause-less TypeError", new TypeError("fetch failed")],
+    ["plain Error", Object.assign(new Error("x"), { cause: sysError("ECONNREFUSED", "connect") })],
+    [
+      "mixed AggregateError",
+      fetchFailure(
+        new AggregateError([sysError("ECONNREFUSED", "connect"), sysError("ECONNREFUSED")], "mix"),
+      ),
+    ],
+    ["empty AggregateError", fetchFailure(new AggregateError([], "none"))],
+  ])("keeps ambiguous create failure unknown: %s", (_name, error) => {
+    expect(telegramCreateNeverSent(error)).toBe(false);
+  });
+
+  it("keeps a 5xx API response unknown", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValue(
+          new Response(JSON.stringify({ ok: false, description: "boom" }), { status: 500 }),
+        ),
+    );
+    const failure: unknown = await createTelegramTopic({ token: "fixture" }, -1001, "x").catch(
+      (error: unknown) => error,
+    );
+    expect(telegramCreateNeverSent(failure)).toBe(false);
+    vi.unstubAllGlobals();
+  });
+
+  it("telegramErrorDetail names code and status and redacts token", async () => {
+    expect(telegramErrorDetail(fetchFailure(sysError("ECONNREFUSED", "connect")), "tok-123")).toBe(
+      "fetch failed (cause ECONNREFUSED)",
+    );
+    expect(telegramErrorDetail(new Error("bad tok-123 url"), "tok-123")).toBe(
+      "bad <telegram-token> url",
+    );
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValue(
+          new Response(JSON.stringify({ ok: false, description: "no tok-123" }), { status: 403 }),
+        ),
+    );
+    const failure: unknown = await createTelegramTopic({ token: "tok-123" }, -1001, "x").catch(
+      (error: unknown) => error,
+    );
+    vi.unstubAllGlobals();
+    const detail = telegramErrorDetail(failure, "tok-123");
+    expect(detail).toContain("status 403");
+    expect(detail).not.toContain("tok-123");
   });
 });

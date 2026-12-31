@@ -1,12 +1,13 @@
 import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { EventEmitter } from "node:events";
 import type * as ChildProcess from "node:child_process";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
+import { parseDocument } from "yaml";
 import { readEventLog, resetEventLogCollapse } from "../../src/event-log.js";
 import { __resetReleasesCacheForTest } from "../../src/releases-cache.js";
-import { findFreePort } from "../helpers/common.js";
+import { startOnFreePort } from "../helpers/common.js";
 
 interface DeploySwitchSuccess {
   accepted: true;
@@ -71,7 +72,7 @@ vi.mock("../../src/version.js", () => ({
   getVersion: () => currentVersion,
 }));
 
-async function setupConfig(port: number, autoUpdate?: boolean): Promise<string> {
+async function setupConfig(autoUpdate?: boolean): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), "spur-deploy-switch-"));
   const repoDir = join(root, "repo");
   const dataDir = join(root, "data");
@@ -83,7 +84,8 @@ async function setupConfig(port: number, autoUpdate?: boolean): Promise<string> 
     [
       "server:",
       "  host: 127.0.0.1",
-      `  port: ${port}`,
+      "  port: 1",
+      `tmux: {socketName: ${basename(root)}}`,
       `dataDir: ${dataDir}`,
       `worktreeDir: ${worktreeDir}`,
       ...(autoUpdate === undefined ? [] : [`autoUpdate: ${autoUpdate}`]),
@@ -94,6 +96,21 @@ async function setupConfig(port: number, autoUpdate?: boolean): Promise<string> 
     "utf8",
   );
   return configPath;
+}
+
+async function startDeployServer(configPath: string) {
+  const { startServer } = await import("../../src/server.js");
+  return startOnFreePort(
+    (_port, path) => startServer(path, { info: () => undefined, warn: () => undefined }),
+    async (port) => {
+      const document = parseDocument(await readFile(configPath, "utf8"));
+      const [parseError] = document.errors;
+      if (parseError) throw parseError;
+      document.setIn(["server", "port"], port);
+      await writeFile(configPath, document.toString(), "utf8");
+      return configPath;
+    },
+  );
 }
 
 function dataDir(configPath: string): string {
@@ -134,10 +151,8 @@ describe("POST /deploy/switch", () => {
 
   it("rejects malformed version body with 400", async () => {
     process.env["SPUR_DEPLOY_SWITCH_FORCE"] = "1";
-    const { startServer } = await import("../../src/server.js");
-    const port = await findFreePort();
-    const configPath = await setupConfig(port);
-    const server = await startServer(configPath, { info: () => undefined, warn: () => undefined });
+    const configPath = await setupConfig();
+    const { server, port } = await startDeployServer(configPath);
     try {
       const realFetch = originalFetch.bind(globalThis);
       const response = await realFetch(`http://127.0.0.1:${port}/deploy/switch`, {
@@ -158,10 +173,8 @@ describe("POST /deploy/switch", () => {
 
   it("returns 409 when running from a source checkout", async () => {
     fetchSpy.mockResolvedValueOnce(registryResponse(["0.2.0", "0.1.0"]));
-    const { startServer } = await import("../../src/server.js");
-    const port = await findFreePort();
-    const configPath = await setupConfig(port);
-    const server = await startServer(configPath, { info: () => undefined, warn: () => undefined });
+    const configPath = await setupConfig();
+    const { server, port } = await startDeployServer(configPath);
     try {
       const realFetch = originalFetch.bind(globalThis);
       const response = await realFetch(`http://127.0.0.1:${port}/deploy/switch`, {
@@ -183,10 +196,8 @@ describe("POST /deploy/switch", () => {
   it("rejects an unknown version with 400 when forced", async () => {
     process.env["SPUR_DEPLOY_SWITCH_FORCE"] = "1";
     fetchSpy.mockResolvedValueOnce(registryResponse(["0.2.0", "0.1.0"]));
-    const { startServer } = await import("../../src/server.js");
-    const port = await findFreePort();
-    const configPath = await setupConfig(port);
-    const server = await startServer(configPath, { info: () => undefined, warn: () => undefined });
+    const configPath = await setupConfig();
+    const { server, port } = await startDeployServer(configPath);
     try {
       const realFetch = originalFetch.bind(globalThis);
       const response = await realFetch(`http://127.0.0.1:${port}/deploy/switch`, {
@@ -208,10 +219,8 @@ describe("POST /deploy/switch", () => {
   it("returns 503 when the registry is unreachable with a cold cache", async () => {
     process.env["SPUR_DEPLOY_SWITCH_FORCE"] = "1";
     fetchSpy.mockRejectedValueOnce(new Error("network down"));
-    const { startServer } = await import("../../src/server.js");
-    const port = await findFreePort();
-    const configPath = await setupConfig(port);
-    const server = await startServer(configPath, { info: () => undefined, warn: () => undefined });
+    const configPath = await setupConfig();
+    const { server, port } = await startDeployServer(configPath);
     try {
       const realFetch = originalFetch.bind(globalThis);
       const response = await realFetch(`http://127.0.0.1:${port}/deploy/switch`, {
@@ -233,10 +242,8 @@ describe("POST /deploy/switch", () => {
   it("spawns the helper detached, disarms autoUpdate, and returns 202 on a valid version", async () => {
     process.env["SPUR_DEPLOY_SWITCH_FORCE"] = "1";
     fetchSpy.mockResolvedValueOnce(registryResponse(["0.2.0", "0.1.0"]));
-    const { startServer } = await import("../../src/server.js");
-    const port = await findFreePort();
-    const configPath = await setupConfig(port, true);
-    const server = await startServer(configPath, { info: () => undefined, warn: () => undefined });
+    const configPath = await setupConfig(true);
+    const { server, port } = await startDeployServer(configPath);
     try {
       const realFetch = originalFetch.bind(globalThis);
       const response = await realFetch(`http://127.0.0.1:${port}/deploy/switch`, {
@@ -279,10 +286,8 @@ describe("POST /deploy/switch", () => {
     process.env["SPUR_DEPLOY_SWITCH_FORCE"] = "1";
     currentVersion = "0.2.0";
     fetchSpy.mockResolvedValueOnce(registryResponse(["0.2.0", "0.1.0"]));
-    const { startServer } = await import("../../src/server.js");
-    const port = await findFreePort();
-    const configPath = await setupConfig(port, true);
-    const server = await startServer(configPath, { info: () => undefined, warn: () => undefined });
+    const configPath = await setupConfig(true);
+    const { server, port } = await startDeployServer(configPath);
     try {
       const realFetch = originalFetch.bind(globalThis);
       const response = await realFetch(`http://127.0.0.1:${port}/deploy/switch`, {
@@ -312,9 +317,7 @@ describe("POST /deploy/switch", () => {
     process.env["SPUR_DEPLOY_SWITCH_FORCE"] = "1";
     currentVersion = "0.2.0";
     fetchSpy.mockResolvedValueOnce(registryResponse(["0.2.0", "0.1.0"]));
-    const { startServer } = await import("../../src/server.js");
-    const port = await findFreePort();
-    const configPath = await setupConfig(port, true);
+    const configPath = await setupConfig(true);
     await mkdir(dataDir(configPath), { recursive: true });
     const statePath = join(dataDir(configPath), "deploy-switch.json");
     await writeFile(
@@ -331,7 +334,7 @@ describe("POST /deploy/switch", () => {
       })}\n`,
       "utf8",
     );
-    const server = await startServer(configPath, { info: () => undefined, warn: () => undefined });
+    const { server, port } = await startDeployServer(configPath);
     try {
       const realFetch = originalFetch.bind(globalThis);
       const response = await realFetch(`http://127.0.0.1:${port}/deploy/switch`, {
@@ -350,16 +353,11 @@ describe("POST /deploy/switch", () => {
   });
 
   it("leaves autoUpdate untouched on a 400/409/503 rejection", async () => {
-    const port = await findFreePort();
-    const configPath = await setupConfig(port, true);
+    const configPath = await setupConfig(true);
 
     // 400: malformed version, no SPUR_DEPLOY_SWITCH_FORCE needed.
     {
-      const { startServer } = await import("../../src/server.js");
-      const server = await startServer(configPath, {
-        info: () => undefined,
-        warn: () => undefined,
-      });
+      const { server, port } = await startDeployServer(configPath);
       try {
         const realFetch = originalFetch.bind(globalThis);
         const response = await realFetch(`http://127.0.0.1:${port}/deploy/switch`, {
@@ -378,11 +376,7 @@ describe("POST /deploy/switch", () => {
     // 409: source checkout guard rejects before ever calling the registry
     // (no SPUR_DEPLOY_SWITCH_FORCE, no fetch mock queued).
     {
-      const { startServer } = await import("../../src/server.js");
-      const server = await startServer(configPath, {
-        info: () => undefined,
-        warn: () => undefined,
-      });
+      const { server, port } = await startDeployServer(configPath);
       try {
         const realFetch = originalFetch.bind(globalThis);
         const response = await realFetch(`http://127.0.0.1:${port}/deploy/switch`, {
@@ -402,11 +396,7 @@ describe("POST /deploy/switch", () => {
     {
       process.env["SPUR_DEPLOY_SWITCH_FORCE"] = "1";
       fetchSpy.mockRejectedValueOnce(new Error("network down"));
-      const { startServer } = await import("../../src/server.js");
-      const server = await startServer(configPath, {
-        info: () => undefined,
-        warn: () => undefined,
-      });
+      const { server, port } = await startDeployServer(configPath);
       try {
         const realFetch = originalFetch.bind(globalThis);
         const response = await realFetch(`http://127.0.0.1:${port}/deploy/switch`, {
@@ -426,10 +416,8 @@ describe("POST /deploy/switch", () => {
   it("rejects an overlapping switch while the helper is still running", async () => {
     process.env["SPUR_DEPLOY_SWITCH_FORCE"] = "1";
     fetchSpy.mockResolvedValue(registryResponse(["0.3.0", "0.2.0", "0.1.0"]));
-    const { startServer } = await import("../../src/server.js");
-    const port = await findFreePort();
-    const configPath = await setupConfig(port);
-    const server = await startServer(configPath, { info: () => undefined, warn: () => undefined });
+    const configPath = await setupConfig();
+    const { server, port } = await startDeployServer(configPath);
     try {
       const realFetch = originalFetch.bind(globalThis);
       const first = await realFetch(`http://127.0.0.1:${port}/deploy/switch`, {
@@ -467,10 +455,8 @@ describe("POST /deploy/switch", () => {
   it("retains the active target across a daemon restart and exposes terminal status", async () => {
     process.env["SPUR_DEPLOY_SWITCH_FORCE"] = "1";
     fetchSpy.mockResolvedValue(registryResponse(["0.2.0", "0.1.0"]));
-    const { startServer } = await import("../../src/server.js");
-    const port = await findFreePort();
-    const configPath = await setupConfig(port);
-    let server = await startServer(configPath, { info: () => undefined, warn: () => undefined });
+    const configPath = await setupConfig();
+    let { server, port } = await startDeployServer(configPath);
     const realFetch = originalFetch.bind(globalThis);
     try {
       const first = await realFetch(`http://127.0.0.1:${port}/deploy/switch`, {
@@ -481,7 +467,7 @@ describe("POST /deploy/switch", () => {
       expect(first.status).toBe(202);
       await server.stop();
 
-      server = await startServer(configPath, { info: () => undefined, warn: () => undefined });
+      ({ server, port } = await startDeployServer(configPath));
       const overlap = await realFetch(`http://127.0.0.1:${port}/deploy/switch`, {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -510,10 +496,8 @@ describe("POST /deploy/switch", () => {
   it("logs daemon.deploy_switch.started with initiator manual", async () => {
     process.env["SPUR_DEPLOY_SWITCH_FORCE"] = "1";
     fetchSpy.mockResolvedValue(registryResponse(["0.2.0", "0.1.0"]));
-    const { startServer } = await import("../../src/server.js");
-    const port = await findFreePort();
-    const configPath = await setupConfig(port);
-    const server = await startServer(configPath, { info: () => undefined, warn: () => undefined });
+    const configPath = await setupConfig();
+    const { server, port } = await startDeployServer(configPath);
     try {
       const realFetch = originalFetch.bind(globalThis);
       const accepted = await realFetch(`http://127.0.0.1:${port}/deploy/switch`, {
@@ -542,10 +526,8 @@ describe("POST /deploy/switch", () => {
     // warn events are collapse-keyed on level+event only, not on dataDir, so
     // an earlier rejection in this file would swallow this one.
     resetEventLogCollapse();
-    const { startServer } = await import("../../src/server.js");
-    const port = await findFreePort();
-    const configPath = await setupConfig(port);
-    const server = await startServer(configPath, { info: () => undefined, warn: () => undefined });
+    const configPath = await setupConfig();
+    const { server, port } = await startDeployServer(configPath);
     try {
       const realFetch = originalFetch.bind(globalThis);
       const rejected = await realFetch(`http://127.0.0.1:${port}/deploy/switch`, {
@@ -573,10 +555,8 @@ describe("POST /deploy/switch", () => {
   it("keeps the helper's failureKind after the daemon observes the child exit", async () => {
     process.env["SPUR_DEPLOY_SWITCH_FORCE"] = "1";
     fetchSpy.mockResolvedValue(registryResponse(["0.2.0", "0.1.0"]));
-    const { startServer } = await import("../../src/server.js");
-    const port = await findFreePort();
-    const configPath = await setupConfig(port);
-    const server = await startServer(configPath, { info: () => undefined, warn: () => undefined });
+    const configPath = await setupConfig();
+    const { server, port } = await startDeployServer(configPath);
     const realFetch = originalFetch.bind(globalThis);
     try {
       const accepted = await realFetch(`http://127.0.0.1:${port}/deploy/switch`, {
@@ -623,10 +603,8 @@ describe("POST /deploy/switch", () => {
   it("writes its own terminal record with no failureKind when the helper wrote nothing", async () => {
     process.env["SPUR_DEPLOY_SWITCH_FORCE"] = "1";
     fetchSpy.mockResolvedValue(registryResponse(["0.2.0", "0.1.0"]));
-    const { startServer } = await import("../../src/server.js");
-    const port = await findFreePort();
-    const configPath = await setupConfig(port);
-    const server = await startServer(configPath, { info: () => undefined, warn: () => undefined });
+    const configPath = await setupConfig();
+    const { server, port } = await startDeployServer(configPath);
     const realFetch = originalFetch.bind(globalThis);
     try {
       const accepted = await realFetch(`http://127.0.0.1:${port}/deploy/switch`, {

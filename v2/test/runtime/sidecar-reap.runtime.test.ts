@@ -1,7 +1,8 @@
 import { chmod, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import type { SessionView } from "../../src/types.js";
+import { readSessionEventLog } from "../../src/event-log.js";
+import type { DashboardSessionView, SessionView } from "../../src/types.js";
 import { execFileAsync, findFreePort, pollUntil } from "../helpers/common.js";
 import {
   createRuntimeTestContext,
@@ -303,9 +304,8 @@ exec tail -f /dev/null
       );
       await chmod(sidecarPath, 0o755);
 
-      // idleTtlMinutes: 1 keeps this test's real-wall-clock wait bounded;
-      // the sidecar declares no ports, so connections resolve to "none"
-      // without any `ss` probe.
+      // With no declared ports, connections resolve to "none" without an `ss` probe.
+      const idleTtlMinutes = 1;
       const configPath = await context.writeConfig(
         "sidecar-idle-reap.yaml",
         `server:
@@ -316,7 +316,7 @@ worktreeDir: ${context.worktreeDir}
 defaultAgent: claude
 sidecarGc:
   enabled: true
-  idleTtlMinutes: 1
+  idleTtlMinutes: ${idleTtlMinutes}
   maxAgeWarnMinutes: 360
 projects:
   api:
@@ -365,16 +365,24 @@ projects:
       expect(await processAlive(instance.scriptPid)).toBe(true);
       expect(await processAlive(instance.grandchildPid)).toBe(true);
 
-      // Real wall-clock wait past the 1-minute idleTtlMinutes: no further
-      // activity on this session after spawn, so its dashboard/updatedAt
-      // clock genuinely ages past the TTL — no fake-timer shortcut exists
-      // for a real daemon subprocess.
-      await new Promise((resolve) => setTimeout(resolve, 70_000));
-
-      // Restart the daemon process (tmux and the sidecar tree are
-      // untouched by this — only the daemon's own process exits) to drive
-      // the boot-time plan/execute pass without waiting a further 5
-      // minutes for the interval tick.
+      // Wait for the same activity clock that the reaper reads. The tmux pane
+      // and sidecar tree stay alive through the restart.
+      await pollUntil(
+        async () => {
+          const sessions = await context.fetchJson<DashboardSessionView[]>(
+            "/sessions?view=dashboard",
+            { signal: AbortSignal.timeout(5_000) },
+          );
+          const owner = sessions.find((session) => session.id === spawned.id);
+          return owner ? Date.now() - Date.parse(owner.lastActivityAt) : 0;
+        },
+        {
+          timeoutMs: 70_000,
+          intervalMs: 2_000,
+          accept: (idleMs) => idleMs >= idleTtlMinutes * 60_000,
+          label: "session idle TTL",
+        },
+      );
       await stopDaemonByPid(active.daemonPid);
       daemon = await context.startDaemon(configPath);
       active.daemonPid = daemon.info.pid;
@@ -385,6 +393,16 @@ projects:
       });
       expect(await processAlive(instance.scriptPid)).toBe(false);
       expect(await processAlive(instance.grandchildPid)).toBe(false);
+
+      const reap = await pollUntil(
+        async () =>
+          readSessionEventLog(context.dataDir, spawned.id).find(
+            (entry) =>
+              entry.event === "session.sidecar.reaped" && entry.details?.sidecarName === "idlereap",
+          ),
+        { timeoutMs: 10_000, label: "idle sidecar reap event" },
+      );
+      expect(reap?.details?.reason).toBe("idle_ttl");
 
       const snapshotAfter = await psSnapshot();
       const markerRows = snapshotAfter.filter((row) => row.args.includes(instance.marker));

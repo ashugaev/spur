@@ -71,7 +71,9 @@ type Internals = {
     toAccountId: string;
     provider: "claude";
   }): Promise<void>;
-  classifySessionRecord(session: SessionRecord): Promise<{ state: string }>;
+  classifySessionRecord(
+    session: SessionRecord,
+  ): Promise<{ state: string; session?: SessionRecord; runtime?: { runtimeAlive: boolean } }>;
   stateHistory: Map<string, { state: string; at: string; source: string }[]>;
   settleBackgroundSpawns(): Promise<void>;
   refreshDashboardCacheEntry(record: SessionRecord): Promise<void>;
@@ -1406,7 +1408,11 @@ describe("usage limit gates and automatic release", () => {
         );
         const { service: created, internals, send, clear } = await service();
         clear.mockRestore();
-        vi.spyOn(internals, "classifySessionRecord").mockResolvedValue({ state: "waiting" });
+        vi.spyOn(internals, "classifySessionRecord").mockImplementation(async (session) => ({
+          state: "waiting",
+          session,
+          runtime: { runtimeAlive: true },
+        }));
         await internals.runQuotaRecheckTick();
         expect(sessions.get("api-1")?.rateLimitProbe).toMatchObject({ resetAt: reset });
         await created.clearRateLimit("api-1", true, "cli");

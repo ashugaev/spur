@@ -31,7 +31,7 @@ import {
   nativeReviewBody,
   replyThread,
 } from "../../src/review-app.js";
-import { publishLaneState, stateBody } from "../../src/review-state.js";
+import { publishLaneState, readStateBody, stateBody } from "../../src/review-state.js";
 import { execFileAsync } from "../helpers/common.js";
 import { object, readJson } from "../../src/github-app.js";
 import { plan, capability, defect } from "./review-feedback.fixture.js";
@@ -330,6 +330,7 @@ async function lifecycleFixture(ci: "pending" | "failure" = "pending") {
     user: { login: string };
   }
   const history: Review[] = [];
+  const comments: { id: number; body: string; user: { login: string } }[] = [];
   const endpoints: string[] = [];
   const payloads: {
     body: string;
@@ -394,6 +395,17 @@ async function lifecycleFixture(ci: "pending" | "failure" = "pending") {
     if (path.endsWith("/reviews")) return Response.json(history);
     if (/^\/repos\/owner\/repo\/pulls\/4\/reviews\/\d+$/.test(path))
       return Response.json(history.find((review) => String(review.id) === path.split("/").at(-1)));
+    if (path === "/repos/owner/repo/issues/4/comments") {
+      if (options?.method !== "POST") return Response.json(comments);
+      const { body } = JSON.parse(String(options.body)) as { body: string };
+      const comment = { id: comments.length + 1, body, user: { login: "code[bot]" } };
+      comments.push(comment);
+      return Response.json(comment);
+    }
+    if (/^\/repos\/owner\/repo\/issues\/comments\/\d+$/.test(path))
+      return Response.json(
+        comments.find((comment) => String(comment.id) === path.split("/").at(-1)),
+      );
     throw new Error(`unexpected endpoint: ${path}`);
   };
   return {
@@ -401,6 +413,7 @@ async function lifecycleFixture(ci: "pending" | "failure" = "pending") {
     config,
     request,
     history,
+    comments,
     endpoints,
     payloads,
     transport,
@@ -655,6 +668,76 @@ test("same-attempt payload conflict preserves state and issues no second POST", 
   }
   expect(await readFile(f.request.receipt, "utf8")).toBe(saved);
   expect(f.posts()).toBe(1);
+});
+
+test("fresh attempt publishes revised attestation at the same head and base", async () => {
+  const f = await lifecycleFixture();
+  const reviewState = await vi.importActual<typeof ReviewState>("../../src/review-state.js");
+  vi.mocked(publishLaneState).mockImplementation(reviewState.publishLaneState);
+  expect(await publishReview(f.config, f.request, draft.session, f.transport)).toMatchObject({
+    status: "APPROVED",
+    reviewId: 1,
+    feedbackPublication: { status: "confirmed" },
+  });
+  const states = () => f.comments.map(({ body }) => readStateBody(body));
+  expect(states().at(-1)).toMatchObject({
+    H: draft.H,
+    B: draft.B,
+    reviewId: 1,
+    assessment: { status: "N/A" },
+  });
+
+  const revised = parseRequest({
+    ...f.request,
+    attempt: "attempt-2",
+    assessment: {
+      status: "required",
+      manifest: {
+        ...draft.assessment.manifest,
+        surfaces: [
+          {
+            kind: "workflow",
+            id: "owner-notification",
+            before: ["Finish after review"],
+            after: ["Finish after owner queue receipt"],
+            constraints: [],
+          },
+        ],
+      },
+      dispositions: [],
+    },
+  });
+  await expect(
+    publishReview(f.config, { ...revised, attempt: draft.attempt }, draft.session, f.transport),
+  ).rejects.toThrow("attempt-conflict");
+  const prepare = () => prepareReview(f.config, revised, draft.session, f.transport);
+  const publish = () => publishReview(f.config, revised, draft.session, f.transport);
+  await prepare();
+  expect(states().at(-1)).toMatchObject({ status: "PENDING", assessment: null });
+  expect(await publish()).toMatchObject({
+    status: "APPROVED",
+    reviewId: 2,
+    feedbackPublication: { status: "confirmed" },
+  });
+  expect(await readJson(revised.receipt)).toMatchObject({
+    attempt: revised.attempt,
+    H: draft.H,
+    B: draft.B,
+    reviewId: 2,
+  });
+  expect(states().at(-1)).toMatchObject({
+    attempt: revised.attempt,
+    H: draft.H,
+    B: draft.B,
+    reviewId: 2,
+    assessment: revised.assessment,
+  });
+  expect(f.comments.at(-1)?.user.login).toBe("code[bot]");
+  const commentCount = f.comments.length;
+  await prepare();
+  expect(await publish()).toMatchObject({ status: "APPROVED", reviewId: 2 });
+  expect(f.posts()).toBe(2);
+  expect(f.comments).toHaveLength(commentCount);
 });
 
 test("current native verdict supersedes historical exact approval even without newer local attempt", async () => {
@@ -2696,9 +2779,12 @@ async function replyFixture(
     owner?: string;
     existing?: boolean;
     graphql?: unknown;
+    missing?: boolean;
+    resolveResponse?: () => Response;
     inReplyTo?: number;
     pullUrl?: string;
     resolved?: boolean;
+    malformedThread?: Record<string, unknown>;
     paged?: boolean;
   } = {},
 ) {
@@ -2762,9 +2848,12 @@ async function replyFixture(
       const query = String((body as { query: string }).query);
       if (options.graphql !== undefined) return Response.json(options.graphql);
       if (query.startsWith("mutation"))
-        return Response.json({
-          data: { resolveReviewThread: { thread: { id: "T1", isResolved: true } } },
-        });
+        return (
+          options.resolveResponse?.() ??
+          Response.json({
+            data: { resolveReviewThread: { thread: { id: "T1", isResolved: true } } },
+          })
+        );
       const cursor = (body as { variables: { cursor: string | null } }).variables.cursor;
       const page1 = options.paged === true && cursor === null;
       return Response.json({
@@ -2775,16 +2864,18 @@ async function replyFixture(
                 pageInfo: page1
                   ? { hasNextPage: true, endCursor: "C1" }
                   : { hasNextPage: false, endCursor: null },
-                nodes: page1
-                  ? [{ id: "T0", isResolved: false, comments: { nodes: [{ databaseId: 1 }] } }]
-                  : [
-                      { id: "T0", isResolved: false, comments: { nodes: [{ databaseId: 1 }] } },
-                      {
-                        id: "T1",
-                        isResolved: options.resolved === true,
-                        comments: { nodes: [{ databaseId: 77 }] },
-                      },
-                    ],
+                nodes:
+                  page1 || options.missing
+                    ? [{ id: "T0", isResolved: false, comments: { nodes: [{ databaseId: 1 }] } }]
+                    : [
+                        { id: "T0", isResolved: false, comments: { nodes: [{ databaseId: 1 }] } },
+                        {
+                          id: "T1",
+                          isResolved: options.resolved === true,
+                          comments: { nodes: [{ databaseId: 77 }] },
+                          ...options.malformedThread,
+                        },
+                      ],
               },
             },
           },
@@ -2794,7 +2885,7 @@ async function replyFixture(
     throw new Error(`unexpected endpoint: ${method} ${path}`);
   };
   const posts = () => calls.filter((call) => call.method === "POST" && call.path !== "/graphql");
-  return { config, request, transport, calls, posts, footed };
+  return { dir, config, request, transport, calls, posts, footed };
 }
 
 test("reply posts a footed answer and resolves own thread", async () => {
@@ -2853,11 +2944,139 @@ test("reply with an identical existing answer does not post again but still reso
   expect(f.calls.filter((call) => call.path === "/graphql")).toHaveLength(2);
 });
 
-test("reply surfaces GraphQL errors as thread-resolve-failed", async () => {
-  const f = await replyFixture({ graphql: { data: null, errors: [{ message: "denied" }] } });
-  await expect(
-    replyThread(f.config, f.request, f.request.session, f.transport),
-  ).rejects.toMatchObject({ category: "thread-resolve-failed" });
+test.each([
+  {
+    options: { graphql: { data: null, errors: [{ message: "private provider detail" }] } },
+    diagnostic: { reason: "graphql-errors", errorCount: 1 },
+  },
+  { options: { missing: true }, diagnostic: { reason: "not-found" } },
+  {
+    options: { malformedThread: { isResolved: null } },
+    diagnostic: { reason: "invalid-response" },
+  },
+  {
+    options: { malformedThread: { id: "/private/key" } },
+    diagnostic: { reason: "invalid-response" },
+  },
+])(
+  "reply preserves the existing reply and submits no mutation after lookup failure # %#: $diagnostic.reason",
+  async ({ options, diagnostic }) => {
+    const f = await replyFixture({ ...options, existing: true });
+    expect(await replyThread(f.config, f.request, f.request.session, f.transport)).toEqual({
+      status: "PARTIAL",
+      replyId: 88,
+      threadId: null,
+      resolution: { stage: "thread-lookup", outcome: "not-submitted", ...diagnostic },
+    });
+    expect(f.posts()).toHaveLength(0);
+    expect(f.calls.filter((call) => call.path === "/graphql")).toHaveLength(1);
+  },
+);
+
+test.each([
+  {
+    label: "lost response",
+    response: () => {
+      throw new Error("private provider detail");
+    },
+    diagnostic: { reason: "transport-unknown", outcome: "unknown" },
+  },
+  {
+    label: "HTTP response",
+    response: () => new Response("private provider detail", { status: 503 }),
+    diagnostic: { reason: "http-error", httpStatus: 503, outcome: "unknown" },
+  },
+  {
+    label: "GraphQL errors",
+    response: () =>
+      Response.json({
+        errors: Array.from({ length: 24 }, (_, index) => ({
+          type: index === 0 ? "FORBIDDEN" : "private provider detail",
+          message: "private provider detail",
+        })),
+      }),
+    diagnostic: {
+      reason: "graphql-errors",
+      errorCount: 20,
+      errorKinds: ["FORBIDDEN"],
+      outcome: "unknown",
+    },
+  },
+  {
+    label: "different thread",
+    response: () =>
+      Response.json({ data: { resolveReviewThread: { thread: { id: "T2", isResolved: true } } } }),
+    diagnostic: { reason: "invalid-response", outcome: "unknown" },
+  },
+  {
+    label: "explicitly unresolved thread",
+    response: () =>
+      Response.json({ data: { resolveReviewThread: { thread: { id: "T1", isResolved: false } } } }),
+    diagnostic: { reason: "still-unresolved", outcome: "unresolved" },
+  },
+])(
+  "reply reports partial success after $label without replay",
+  async ({ response, diagnostic }) => {
+    const f = await replyFixture({ resolveResponse: response });
+    expect(await replyThread(f.config, f.request, f.request.session, f.transport)).toEqual({
+      status: "PARTIAL",
+      replyId: 99,
+      threadId: "T1",
+      resolution: { stage: "thread-resolve", ...diagnostic },
+    });
+    expect(f.posts()).toHaveLength(1);
+    expect(f.calls.filter((call) => call.path === "/graphql")).toHaveLength(2);
+  },
+);
+
+test("reply CLI emits sanitized partial JSON and exits nonzero", async () => {
+  const f = await replyFixture({ graphql: { errors: [{ message: "private provider detail" }] } });
+  const config = join(f.dir, "config.json");
+  const request = join(f.dir, "request.json");
+  await writeFile(config, JSON.stringify(f.config));
+  await writeFile(request, JSON.stringify(f.request));
+  const previousExit = process.exitCode;
+  const previousSession = process.env["SPUR_SESSION"];
+  const output = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+  const network = vi.spyOn(globalThis, "fetch").mockImplementation(f.transport);
+  try {
+    process.env["SPUR_SESSION"] = f.request.session;
+    process.exitCode = undefined;
+    const program = new Command();
+    registerReviewApp(program);
+    await program.parseAsync([
+      "node",
+      "spur",
+      "review-app",
+      "reply",
+      "--app-config",
+      config,
+      "--request",
+      request,
+      "--json",
+    ]);
+    expect(process.exitCode).toBe(1);
+    expect(output.mock.calls).toHaveLength(1);
+    expect(JSON.parse(String(output.mock.calls[0]?.[0]))).toEqual({
+      status: "PARTIAL",
+      replyId: 99,
+      threadId: null,
+      resolution: {
+        stage: "thread-lookup",
+        outcome: "not-submitted",
+        reason: "graphql-errors",
+        errorCount: 1,
+      },
+    });
+    expect(f.posts()).toHaveLength(1);
+    expect(f.calls.filter((call) => call.path === "/graphql")).toHaveLength(1);
+  } finally {
+    network.mockRestore();
+    output.mockRestore();
+    process.exitCode = previousExit;
+    if (previousSession === undefined) delete process.env["SPUR_SESSION"];
+    else process.env["SPUR_SESSION"] = previousSession;
+  }
 });
 
 test("reply refuses a root that is itself a reply and sends nothing", async () => {

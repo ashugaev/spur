@@ -94,7 +94,12 @@ export interface DeskSpawnPayload {
   steps?: string[];
 }
 
-function filteredSteps(steps: readonly SpawnStep[]): string[] {
+function filteredSteps(
+  fields: Pick<DeskSpawnPayloadFields, "planMode" | "steps">,
+  prompt: string,
+): string[] {
+  if (fields.planMode || !prompt) return [];
+  const { steps } = fields;
   return steps.map((step) => step.value.trim()).filter((step) => step.length > 0);
 }
 
@@ -141,7 +146,7 @@ export function buildSpawnSessionPayload(fields: SpawnPayloadFields): SpawnSessi
     payload.selfDestruct = conditions ? { enabled: true, conditions } : { enabled: true };
   }
 
-  const steps = filteredSteps(fields.steps);
+  const steps = filteredSteps(fields, payload.prompt);
   if (steps.length > 0) payload.steps = steps;
   if (fields.trackerUrl) {
     payload.slots = { links: [{ label: "tracker", url: fields.trackerUrl }] };
@@ -188,7 +193,7 @@ export function buildDeskSpawnPayload(
   const branch = fields.branch.trim();
   if (branch) payload.branch = branch;
   if (fields.planMode) payload.planMode = true;
-  const steps = filteredSteps(fields.steps);
+  const steps = filteredSteps(fields, payload.prompt);
   if (steps.length > 0) payload.steps = steps;
   return payload;
 }

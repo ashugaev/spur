@@ -190,8 +190,14 @@ export async function probeWith(fetchLike: FetchLike, target: ProbeTarget): Prom
 
 const realFetch: FetchLike = (url, init) => fetch(url, init);
 
-export function probe(target: ProbeTarget): Promise<ProbeResult> {
-  return probeWith(realFetch, target);
+const fetchDirect200: FetchLike = async (url, init) => {
+  const response = await fetch(url, { ...init, redirect: "manual" });
+  void response.body?.cancel().catch(() => undefined);
+  return { ok: response.status === 200 };
+};
+
+export function probe(target: ProbeTarget, direct200 = false): Promise<ProbeResult> {
+  return probeWith(direct200 ? fetchDirect200 : realFetch, target);
 }
 
 export type JsonFetchLike = (
@@ -286,6 +292,7 @@ export async function probeMcpIdentity(
   target: ProbeTarget,
   scope: SystemdScope,
   configPath?: string,
+  signal?: AbortSignal,
 ): Promise<ProbeResult> {
   const loaded = loadInstanceConnectionConfigReadOnly(configPath);
   if (loaded.status !== "ok") return { ok: false, reason: "identity-mismatch" };
@@ -295,7 +302,7 @@ export async function probeMcpIdentity(
       scope.kind === "system" ? "/etc/spur/mcp-tunnel.env" : mcpTunnelEnvPath(),
     );
     if (!result.ready) return { ok: false, reason: "http-error" };
-    const pid = await unitMainPidWith(scope, SERVICE_UNITS.tunnel);
+    const pid = await unitMainPidWith(scope, SERVICE_UNITS.tunnel, signal);
     return result.configured && pid && result.pid === pid
       ? { ok: true }
       : { ok: false, reason: "identity-mismatch" };
@@ -307,8 +314,8 @@ export async function probeMcpIdentity(
     timeoutMs: PROBE_TIMEOUT_MS,
   });
   if (!result.ok) return { ok: false, reason: "http-error" };
-  const pid = await unitMainPidWith(scope, SERVICE_UNITS.mcp);
-  const daemonPid = await unitMainPidWith(scope, SERVICE_UNITS.daemon);
+  const pid = await unitMainPidWith(scope, SERVICE_UNITS.mcp, signal);
+  const daemonPid = await unitMainPidWith(scope, SERVICE_UNITS.daemon, signal);
   if (
     !pid ||
     result.pid !== pid ||
@@ -375,43 +382,39 @@ function parseUnitState(raw: string): UnitState {
   return "unknown";
 }
 
-// Real systemd seam: `systemctl [--user] show <unit> -p ActiveState --value`.
-// Any failure (missing systemctl, unknown unit) resolves to `unknown` rather
-// than throwing, the same defensive posture as port-probe.ts.
-export async function unitStateWith(scope: SystemdScope, unit: string): Promise<UnitState> {
+async function readUnitProperty(
+  scope: SystemdScope,
+  unit: string,
+  property: "ActiveState" | "MainPID",
+  signal?: AbortSignal,
+): Promise<string | undefined> {
   const [, ...scopeArgs] = scope.ctl;
   try {
-    const { stdout } = await execFileAsync("systemctl", [
-      ...scopeArgs,
-      "show",
-      unit,
-      "-p",
-      "ActiveState",
-      "--value",
-    ]);
-    return parseUnitState(stdout.toString());
+    signal?.throwIfAborted();
+    const { stdout } = await execFileAsync(
+      "systemctl",
+      [...scopeArgs, "show", unit, "-p", property, "--value"],
+      { timeout: PROBE_TIMEOUT_MS, killSignal: "SIGKILL", ...(signal ? { signal } : {}) },
+    );
+    return stdout;
   } catch {
-    return "unknown";
+    return undefined;
   }
+}
+
+export async function unitStateWith(
+  scope: SystemdScope,
+  unit: string,
+  signal?: AbortSignal,
+): Promise<UnitState> {
+  return parseUnitState((await readUnitProperty(scope, unit, "ActiveState", signal)) ?? "");
 }
 
 export async function unitMainPidWith(
   scope: SystemdScope,
   unit: string,
+  signal?: AbortSignal,
 ): Promise<number | undefined> {
-  const [, ...scopeArgs] = scope.ctl;
-  try {
-    const { stdout } = await execFileAsync("systemctl", [
-      ...scopeArgs,
-      "show",
-      unit,
-      "-p",
-      "MainPID",
-      "--value",
-    ]);
-    const pid = Number(stdout.toString().trim());
-    return Number.isInteger(pid) && pid > 0 ? pid : undefined;
-  } catch {
-    return undefined;
-  }
+  const pid = Number(await readUnitProperty(scope, unit, "MainPID", signal));
+  return Number.isInteger(pid) && pid > 0 ? pid : undefined;
 }

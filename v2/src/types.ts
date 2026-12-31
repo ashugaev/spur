@@ -3,7 +3,8 @@ import type { CursorPersistedSubmitBaseline } from "./agents/cursor-submit-ack.j
 import type { AuthSession } from "./auth-proxy.js";
 import type { QuestionRequest, RequestQuestion, SessionRequestView } from "./session-request.js";
 
-export type AgentName = "claude" | "codex" | "cursor" | "opencode";
+export const AGENT_NAMES = ["claude", "codex", "cursor", "opencode"] as const;
+export type AgentName = (typeof AGENT_NAMES)[number];
 export const SPUR_DAEMON_API_VERSION = 3;
 export const AUTOMATIC_REMINDER_MAX_ATTEMPTS = 3;
 export const AUTH_CHANGE_PING_MAX_ATTEMPTS = 2;
@@ -258,6 +259,11 @@ export type ReviewSignalKind = (typeof REVIEW_SIGNAL_KINDS)[number];
 export const GITHUB_PR_OCCURRENCE_KINDS = ["review_requested"] as const;
 export type GitHubPrOccurrenceKind = (typeof GITHUB_PR_OCCURRENCE_KINDS)[number];
 
+// GitHub-only signal kinds, one per PR timeline label event. Event id is the
+// identity, so a remove plus re-add inside one poll window still emits twice.
+export const GITHUB_PR_LABEL_KINDS = ["label_added", "label_removed"] as const;
+export type GitHubPrLabelKind = (typeof GITHUB_PR_LABEL_KINDS)[number];
+
 // GitHub-only signal kinds that report a PR state, not a lifecycle transition.
 export const GITHUB_PR_STATE_KINDS = ["out_of_date"] as const;
 export type GitHubPrStateKind = (typeof GITHUB_PR_STATE_KINDS)[number];
@@ -276,6 +282,8 @@ export const TELEGRAM_MESSAGE_EVENT = "telegram:message" as const;
 export const WEBHOOK_RECEIVED_EVENT = "webhook:received" as const;
 /** Callback-data prefix for an agent-offered inline button. */
 export const TELEGRAM_CHOICE_CALLBACK_PREFIX = "spur_choice:" as const;
+/** Lifetime of a plain (not request-bound) inline-button offer: agent `--button`, voice retry. */
+export const TELEGRAM_CHOICE_TTL_MS = 30 * 24 * 60 * 60_000;
 export const GITHUB_CI_RUN_COMPLETED_EVENT = "github-ci:run.completed" as const;
 export const JIRA_WORK_ITEM_NEW_EVENT = "jira:work_item.new" as const;
 export const SCRIPT_ITEM_NEW_EVENT = "script:item.new" as const;
@@ -450,6 +458,7 @@ export interface BacklogConfig {
   query: string;
   intervalMs: number;
   runOnStart: boolean;
+  hideLinkedTasksAfterClose?: boolean;
 }
 
 export interface GitHubCiSourceConfig extends BaseSourceConfig {
@@ -518,7 +527,7 @@ export interface TelegramChoice {
   text: string;
   value: string;
   expiresAt: string;
-  /** At most one of interfaceConsent, requestId, menu binds the choice to a request. */
+  /** At most one of interfaceConsent, requestId, menu, voiceRetry binds the choice. */
   interfaceConsent?: { challenge: string; decision: "approved" | "rejected" | "revoked" };
   /** Declared request id; a click answers question `questionIndex` with `value`. */
   requestId?: string;
@@ -526,6 +535,16 @@ export interface TelegramChoice {
   questionIndex?: number;
   /** Claude menu; a click selects `optionIndex`. */
   menu?: { id: string; optionIndex: number };
+  /**
+   * Telegram voice note whose delivery failed after retries; a click re-runs
+   * it. `stage` "transcription": the original audio already reached the session.
+   */
+  voiceRetry?: {
+    stage: "download" | "transcription";
+    fileId: string;
+    messageId: number;
+    fileSize?: number;
+  };
 }
 
 /** A bot message and the session that sent it, so a user reply routes back there. */
@@ -535,16 +554,27 @@ export interface TelegramMessageOwner {
   sessionId: string;
   /** "<requestId>:<questionIndex>" when the message posted a declared question. */
   question?: string;
+  /** Original route of a question posted in General before its topic was settled. */
+  generalRoute?: TelegramRouteSnapshot;
+}
+
+export interface TelegramNoticeAttempt {
+  kind: "menu" | "consent";
+  id: string;
 }
 
 export interface TelegramReplyTarget extends TelegramBinding {
   projectId: string;
   sourceId: string;
   statusMessageId?: number;
-  /** Last forum-topic name applied for this session; a rename happens only when the computed name differs. */
+  /** Last confirmed forum-topic name. */
   topicName?: string;
+  /** Requested forum-topic name awaiting confirmation. Retried only by explicit title edits. */
+  pendingTopicName?: string;
   /** "<requestId>:<questionIndex>" of the last declared question posted; claimed before the send. */
   lastPostedQuestion?: string;
+  /** Automatic request identities claimed before transport; retained after uncertain sends. */
+  attemptedNotices?: TelegramNoticeAttempt[];
   lastInboundAt?: string;
   lastReplyAt?: string;
   updatedAt: string;
@@ -553,6 +583,27 @@ export interface TelegramReplyTarget extends TelegramBinding {
 export type TelegramConversation =
   | { kind: "disabled" }
   | { kind: "topic"; projectId: string; sourceId: string; chatId: number; messageThreadId: number };
+
+/** Routing custody, independent of inbound Telegram context. */
+export interface TelegramRouteSnapshot {
+  projectId: string;
+  sourceId: string;
+  chatId: number;
+  credentialHash: string;
+  provenance: "retained" | "default";
+}
+
+export type TelegramTopicAllocation = {
+  sessionId: string;
+  attemptId: string;
+  handoffSourceId?: string;
+  route: TelegramRouteSnapshot;
+} & (
+  | { phase: "creating"; fallbackNotices?: string[] }
+  | { phase: "unknown"; fallbackNotices?: string[] }
+  | { phase: "allocated"; messageThreadId: number; topicName: string }
+  | { phase: "cleanup_pending"; messageThreadId: number; topicName: string }
+);
 
 export type SourceConfig =
   | CronSourceConfig
@@ -605,6 +656,8 @@ export interface SidecarConfig {
   mcp?: SidecarMcpConfig;
   /** Overrides sidecarGc.idleTtlMinutes for this sidecar only. */
   idleTtlMinutes?: number;
+  /** Shell command run before Spur signals this sidecar's pane on stop, reap and session teardown. */
+  stopCommand?: string;
 }
 
 export interface SidecarPortConfig {
@@ -684,6 +737,8 @@ export interface SpawnTriggerConfig {
 export interface SendTriggerConfig {
   source: string;
   event: string;
+  /** Label events only: deliver just the listed label names (case-insensitive). */
+  labels?: string[];
   send: TriggerSendConfig;
 }
 
@@ -691,8 +746,15 @@ export type TriggerConfig = SpawnTriggerConfig | SendTriggerConfig;
 
 export interface ReviewSignal {
   key: string;
-  kind: ReviewSignalKind | GitHubLifecycleKind | GitHubPrOccurrenceKind | GitHubPrStateKind;
+  kind:
+    | ReviewSignalKind
+    | GitHubLifecycleKind
+    | GitHubPrOccurrenceKind
+    | GitHubPrLabelKind
+    | GitHubPrStateKind;
   text: string;
+  /** Label name of a label_added / label_removed signal. */
+  label?: string;
   providerThreadTarget?: AutoPingThreadTarget;
   /** Until-change mute key: a different value means the subject changed. */
   changeKey?: string;
@@ -782,6 +844,12 @@ export interface ReviewSnapshot {
   signals: Map<string, ReviewSignal>;
   mergeConflictClearId?: string;
   ownerRollbackId?: string;
+  /**
+   * Canonical PR identity (`reviewPrIdentity`: host, owner/repo, number) whose label history the
+   * snapshot covers; set on every written snapshot. Absent or for another PR, the next diff stays
+   * silent for label kinds.
+   */
+  labelEventsBaselined?: string;
 }
 
 // The baseline to diff the next poll's signals against: the stored snapshot's
@@ -1139,6 +1207,9 @@ export interface HeadroomReport {
 
 export interface AppConfig {
   configPath: string;
+  telegram?: {
+    defaultSource?: Pick<TelegramSpawnOrigin, "projectId" | "sourceId">;
+  };
   server: {
     host: string;
     port: number;
@@ -1234,6 +1305,7 @@ export interface AppConfig {
     idleTtlMinutes: number;
     maxAgeWarnMinutes: number;
   };
+  runtimeRecovery: { enabled: boolean };
   diskBudget: {
     enabled: boolean;
     intervalMinutes: number;
@@ -1280,19 +1352,56 @@ export interface SessionPipelineState {
 export interface SessionQueuedMessagesState {
   messages: string[];
   awaitingPrompt: boolean;
+  consentHeld?: string[];
+  coldInput?: ColdQueuedInput;
+  todoResumeWakes?: Array<{ message: string; origin: TodoResumeWakeOrigin }>;
+}
+
+export interface TodoResumeWakeOrigin {
+  itemId: string;
+  eventId: string;
+  /** "wait": daemon wake or reminder bound to the item_held event `eventId`. */
+  kind?: "wait";
+}
+
+/** Per held item: free-text reminder budget and the one dependency wake of the current hold. */
+export interface TodoHoldWakeState {
+  itemId: string;
+  reminders?: { count: number; at: string };
+  wake?: { holdEventId: string; attempts: number; at: string; delivered?: true };
+}
+
+export interface ColdQueuedInput {
+  agentSessionId: string;
+  messages: string[];
+  restoreAttempted?: true;
+  attempt?: NonNullable<SessionRecord["queuedMessageTyped"]> & { queueMessage?: string };
+}
+
+/** Ownership of one accepted final-question bundle, through queue/submit/ack. */
+export interface FinalQuestionAnswerBinding {
+  message: string;
+  requestId: string;
+  revision: number;
+  owner: Pick<
+    SessionRecord,
+    "id" | "agent" | "agentSessionId" | "tmuxSession" | "launchCommand" | "worktreePath" | "project"
+  > & { workspaceId: string; agentLaunchId: string };
 }
 
 // View-only shape: `messages` carries only real queued entries (the ones a
 // remove/flush control can act on), `pipelineMessages` carries derived future
 // pipeline step text separately and is omitted when empty. Kept distinct
 // from SessionQueuedMessagesState (the persisted record shape, whitelisted
-// to exactly two fields by metadata.ts's normalizeQueuedMessagesState) so a
+// by metadata.ts's normalizeQueuedMessagesState) so a
 // pipeline-derived string can never be mistaken for a real queued message at
 // the type level.
 export interface SessionQueuedMessagesView {
   messages: string[];
   awaitingPrompt: boolean;
   pipelineMessages?: string[];
+  coldInputPending?: true;
+  coldInputUnconfirmed?: true;
 }
 
 export interface SessionScheduledWakeState {
@@ -1323,6 +1432,8 @@ export interface SessionStateSubscription {
   createdAt: string;
   updatedAt: string;
   lastDeliveredTransitionId?: string;
+  /** declarationKey of the target's needs_input declaration last pinged: one ping per declaration. */
+  lastDeliveredDeclaration?: string;
   lastDeliveredAt?: string;
 }
 
@@ -1364,6 +1475,16 @@ export interface ClaudeStatusOwner {
   procStart?: string;
 }
 
+export interface RuntimeRecoveryRecord {
+  lostAt: string;
+  lostLaunchId?: string;
+  attempts: number;
+  lastAttemptAt?: string;
+  contextSentAt?: string;
+  exhaustedAt?: string;
+  refundedAt?: string;
+}
+
 export interface SessionRecord {
   id: string;
   project: string;
@@ -1372,6 +1493,12 @@ export interface SessionRecord {
   triggerBirthRequest?: SpawnSessionRequest;
   /** Internal: last keyed handoff of this source. */
   handoffIdempotency?: HandoffIdempotencyReceipt;
+  /** Internal: exact Telegram successor whose handoff completed with this source. */
+  telegramHandoffCompletion?: Pick<TelegramTopicAllocation, "sessionId" | "attemptId">;
+  /** Internal: source session of the handoff that created this one; set at placeholder write. */
+  handoffSourceId?: string;
+  /** Internal: a successor may have launched, but the handoff did not commit. */
+  handoffLaunchUnconfirmed?: true;
   // The id of the workspace (shared git worktree) this session lives in.
   // Equals the session's own id for a session that does not share a
   // workspace; otherwise the id of the session whose workspace it joined
@@ -1387,9 +1514,17 @@ export interface SessionRecord {
   // for back-compat by normalizeSessionRecord/workspaceIdOf; no longer
   // written by any code path.
   deskId?: string;
+  /** Id of the task, in tasks.sqlite under this session's project, the session works on. */
+  taskId?: string;
+  taskDataVersion?: 1;
   agent: AgentName;
   model?: string;
   reasoningEffort?: ProviderReasoningEffort;
+  /** Effective effort held for deferred validation, or the resulting launch outcome. */
+  claudeEffort?: {
+    state: "deferred" | "applied" | "native_default";
+    effort: ProviderReasoningEffort;
+  };
   mode?: string;
   planMode?: boolean;
   restrictWrites?: boolean;
@@ -1408,7 +1543,7 @@ export interface SessionRecord {
   prompt: string;
   originalTaskPrompt?: string;
   startupAttachmentIds?: string[];
-  spawnIntent?: DurableSpawnIntent;
+  spawnIntent?: DurableSpawnIntent & { keepClaudePreflightAuthorization?: boolean };
   spawnReceipt?: DurableSpawnReceipt;
   branch: string;
   branchSource?: BranchSource;
@@ -1421,6 +1556,10 @@ export interface SessionRecord {
   agentLaunchId?: string;
   taskStatusRevision?: number;
   taskStatus?: TaskStatusDeclaration;
+  /** declarationKey of the needs_input declaration whose attention was last notified. */
+  notifiedDeclaration?: string;
+  /** Count of real task-status writes; keys a declaration even when two writes share a timestamp. */
+  taskStatusWriteSeq?: number;
   status: SessionStatus;
   /** "memory_shed" is written only by the critical memory shed's session stop. */
   stopReason?: "manual_pause" | "stale_timeout" | "memory_shed" | "token_budget" | "runtime_lost";
@@ -1452,6 +1591,10 @@ export interface SessionRecord {
   sidecarLaunches?: Record<string, string>;
   pipeline?: SessionPipelineState;
   queuedMessages?: SessionQueuedMessagesState;
+  /** Durable held-send retry stamps. Null prevents replay of unreadable stamps. */
+  heldSendStamps?: Array<{ keyDigest: string; messageDigest: string }> | null;
+  /** Internal final-answer fences; null retains malformed metadata fail-closed. */
+  finalQuestionAnswers?: FinalQuestionAnswerBinding[] | null;
   /**
    * ISO time of a launch or send whose submit never confirmed. Every typed
    * send holds while set. A launch hold clears on the first transcript
@@ -1464,12 +1607,17 @@ export interface SessionRecord {
   /**
    * A message already typed into the pane (and so off the queue) whose
    * submit ack is still pending, or never came (with `submitUnconfirmedAt`).
-   * `ackBaseline` is the ack scan's pre-send transcript position, absent when
-   * the send had no ack scan. A daemon restart with this set, no hold, and no
-   * ack past that position (or no position at all) puts the message back at
-   * the head.
+   * `ackBaseline` is the ack scan's pre-send transcript position. Restart can
+   * requeue an ordinary message without a hold or positive ack. A ToDo resume
+   * wake holds for reconciliation and never requeues automatically.
    */
-  queuedMessageTyped?: { message: string; typedAt: string; ackBaseline?: SubmitAckBaseline };
+  queuedMessageTyped?: {
+    message: string;
+    typedAt: string;
+    ackBaseline?: SubmitAckBaseline;
+    todoResumeWake?: TodoResumeWakeOrigin;
+    consentHeld?: true;
+  };
   /**
    * Text an unconfirmed send already put back at the queue head once. Its
    * next unconfirmed submit releases the hold instead of re-queuing it again.
@@ -1479,7 +1627,12 @@ export interface SessionRecord {
    * A send the agent never acked, after its one re-queue or past the hold
    * ceiling: the hold is released, the text shown with Retry and Dismiss until the user acts.
    */
-  submitFailedMessage?: { message: string; at: string };
+  submitFailedMessage?: {
+    message: string;
+    at: string;
+    todoResumeWake?: TodoResumeWakeOrigin;
+    consentHeld?: true;
+  };
   scheduledWake?: SessionScheduledWakeState;
   intervalWake?: SessionIntervalWakeState;
   dailyWake?: SessionDailyWakeState;
@@ -1529,6 +1682,17 @@ export interface SessionRecord {
   serverErrorReactivationAttempts?: number;
   todoNudge?: { fingerprint: string; attempts: number };
   snapshotNudge?: { fingerprint: string; attempts: number };
+  /** Internal automatic restore budget for this loss episode. */
+  runtimeRecovery?: RuntimeRecoveryRecord;
+  /** Daemon Waiting automation for one task revision. */
+  taskReminder?: {
+    revision: number;
+    attempts: number;
+    attemptedAt: string;
+    clarified?: true;
+    escalated?: true;
+  };
+  todoHoldWakes?: TodoHoldWakeState[];
   stateSubscriptions?: SessionStateSubscription[];
   error?: string;
   /** Internal provenance for a retained session error; absent on legacy records. */
@@ -1647,14 +1811,24 @@ export interface SessionSidecarView {
 export interface SessionView extends Omit<
   SessionRecord,
   | "queuedMessages"
+  | "heldSendStamps"
+  | "queuedMessageTyped"
+  | "submitFailedMessage"
+  | "finalQuestionAnswers"
   | "prAlertTransfer"
   | "agentLaunchId"
+  | "claudeEffort"
   | "claudeStatusOwner"
   | "taskStatusRevision"
   | "taskStatus"
+  | "notifiedDeclaration"
+  | "taskStatusWriteSeq"
   | "triggerBirthKey"
   | "triggerBirthRequest"
   | "handoffIdempotency"
+  | "telegramHandoffCompletion"
+  | "handoffSourceId"
+  | "handoffLaunchUnconfirmed"
   | "blockedTriggerNotices"
   | "spawnIntent"
   | "sidecarLaunches"
@@ -1666,20 +1840,33 @@ export interface SessionView extends Omit<
   | "errorSource"
   | "terminalSlotsCaptured"
   | "snapshotNudge"
+  | "runtimeRecovery"
+  | "taskReminder"
+  | "todoHoldWakes"
   | "authChangePing"
   | "rateLimitProbe"
   | "pipeline"
 > {
+  queuedMessageTyped?: Omit<
+    NonNullable<SessionRecord["queuedMessageTyped"]>,
+    "todoResumeWake" | "consentHeld"
+  >;
+  submitFailedMessage?: Omit<
+    NonNullable<SessionRecord["submitFailedMessage"]>,
+    "todoResumeWake" | "consentHeld"
+  >;
   authChangePing?: Omit<
     NonNullable<SessionRecord["authChangePing"]>,
     "clearPending" | "releaseAttempt" | "unknownAttempt" | "releasedAt"
   >;
-  spawnIntent?: Omit<DurableSpawnIntent, "closeoutTakenFrom">;
+  spawnIntent?: Omit<DurableSpawnIntent, "closeoutTakenFrom" | "telegramRoute">;
   /** The stored pipeline without its retry bookkeeping (`stepNotLanded`). */
   pipeline?: Omit<SessionPipelineState, "stepNotLanded">;
   lifecycle: SessionLifecycleSnapshot;
   runtimeAlive: boolean;
+  coldPromptAvailable?: true;
   workspaceExists: boolean;
+  recoveryRestriction?: SessionNotRestorablePayload;
   state: SessionState;
   stateSource?: StateSource;
   /** Pending question, Claude menu or interface consent the session waits on. */
@@ -1723,6 +1910,10 @@ export interface SessionView extends Omit<
  */
 export type DashboardOmittedField =
   | "queuedMessages"
+  | "heldSendStamps"
+  | "queuedMessageTyped"
+  | "submitFailedMessage"
+  | "finalQuestionAnswers"
   | "prAlertTransfer"
   | "cursorRestoreBoundary"
   | "codexRestoreStartedAt"
@@ -1735,12 +1926,18 @@ export type DashboardOmittedField =
   | "allowedTriggers"
   | "agentSessionId"
   | "agentLaunchId"
+  | "claudeEffort"
   | "claudeStatusOwner"
   | "taskStatusRevision"
   | "taskStatus"
+  | "notifiedDeclaration"
+  | "taskStatusWriteSeq"
   | "triggerBirthKey"
   | "triggerBirthRequest"
   | "handoffIdempotency"
+  | "telegramHandoffCompletion"
+  | "handoffSourceId"
+  | "handoffLaunchUnconfirmed"
   | "blockedTriggerNotices"
   | "spawnIntent"
   | "sidecarLaunches"
@@ -1750,15 +1947,21 @@ export type DashboardOmittedField =
   | "errorSource"
   | "terminalSlotsCaptured"
   | "snapshotNudge"
+  | "runtimeRecovery"
+  | "taskReminder"
+  | "todoHoldWakes"
   | "authChangePing"
   | "rateLimitProbe";
 
 export interface DashboardSessionView extends Omit<SessionRecord, DashboardOmittedField> {
+  queuedMessageTyped?: SessionView["queuedMessageTyped"];
+  submitFailedMessage?: SessionView["submitFailedMessage"];
   authChangePing?: SessionView["authChangePing"];
   spawnIntent?: SessionView["spawnIntent"];
   lifecycle: SessionLifecycleSnapshot;
   runtimeAlive: boolean;
   workspaceExists: boolean;
+  recoveryRestriction?: SessionNotRestorablePayload;
   state: SessionState;
   stateSource?: StateSource;
   request?: SessionRequestView;
@@ -1781,6 +1984,10 @@ export type SidecarStopReport =
   | { outcome: "nothing-to-stop" };
 
 export type SidecarStopView = SessionView & { sidecarStop: SidecarStopReport };
+
+export type SidecarStartView = SessionView & {
+  configRejected?: { path: string; error: string };
+};
 
 // Dropped from the list projection because they are the byte-heavy or
 // filesystem-walk-backed fields: `artifacts`/`artifactsTruncated` require a
@@ -1822,6 +2029,7 @@ export interface PreflightRequest {
   project: string;
   prompt: string;
   agent?: AgentName;
+  authAccountId?: string | null;
   overrides?: SpawnOverrides;
   preflightBatchId?: string;
 }
@@ -1854,11 +2062,15 @@ export interface SpawnSessionRequest {
   branch?: string;
   overrides?: SpawnOverrides;
   reuseWorkspaceSessionId?: string;
+  /** Existing task id in the same project; default: a new task, or the joined desk's task. */
+  taskId?: string;
   originalTaskPrompt?: string;
   bareSpawnMessage?: boolean;
   configPath?: string;
   preflightBatchId?: string;
   slots?: { links?: SessionLink[] };
+  /** Background spawn only: require this tracker item to be unworked in the selected project. */
+  backlogUrl?: string;
   selfDestruct?: SelfDestructConfig;
   bootstrap?: boolean;
   /** Saved provider account; omitted or null selects the managed Auto pool. */
@@ -1901,6 +2113,7 @@ export interface DurableSpawnIntent {
   };
   pane?: { pid: number; starttime: number };
   telegramOrigin?: TelegramSpawnOrigin;
+  telegramRoute?: TelegramRouteSnapshot;
   /** Closeout owners this launch took; given back if the launch finally fails. */
   closeoutTakenFrom?: string[];
 }
@@ -1929,6 +2142,17 @@ export interface SendMessageRequest {
   interrupt?: boolean;
   /** Human override: clear the session usage limit before delivery. */
   forceQuota?: boolean;
+  /** Operator plain-text input that can be accepted before native resume. */
+  wakeIfStopped?: boolean;
+}
+
+export interface ColdPromptReceipt {
+  sessionId: string;
+  queued: true;
+}
+
+export interface HeldSendReceipt extends ColdPromptReceipt {
+  holdForConsent: string;
 }
 
 export interface TelegramBotIdentity {
@@ -1996,6 +2220,12 @@ export interface SourceReplyResponse {
   messageThreadId?: number;
   buttons?: number;
   images?: number;
+}
+
+export interface SourceSettleResponse {
+  ok: true;
+  sessionId: string;
+  settled: boolean;
 }
 
 export interface SourcePollEnableResponse {
@@ -2072,7 +2302,11 @@ export type TodoActor =
   | { kind: "human"; origin: "cli" | "ui" | "mcp" | "telegram" }
   | { kind: "system"; source: "spawn" | "legacy_migration" | "handoff" };
 
-export type TodoBlocker = { kind: "external" } | { kind: "human"; requiredAction: string };
+export type TodoWaitTarget = { kind: "pr"; url: string } | { kind: "session"; sessionId: string };
+
+export type TodoBlocker =
+  | { kind: "external"; waitFor?: TodoWaitTarget[] }
+  | { kind: "human"; requiredAction: string };
 
 export interface TodoHandoffRef {
   sessionId: string;
@@ -2153,6 +2387,21 @@ export interface TodoProjection {
   finishOverrides: TodoEvent[];
 }
 
+/** One ledger behind a task ToDo view: the shared task ledger per session, or a pre-task session's. */
+export interface TaskTodoSource {
+  sessionId: string;
+  kind: "task" | "session";
+  /** Last event id of the session's own events; null when its ledger is unreadable. */
+  revision: string | null;
+}
+
+export interface TaskTodoView {
+  project: string;
+  taskId: string;
+  sources: TaskTodoSource[];
+  items: Array<TodoItemProjection & { sessionId: string }>;
+}
+
 export type TodoMutationRequest =
   | { action: "add"; text: string; reason: string }
   | { action: "complete"; itemId: string; reason: string }
@@ -2163,6 +2412,7 @@ export type TodoMutationRequest =
       reason: string;
       blocker: "external" | "human";
       requiredHumanAction?: string;
+      waitFor?: TodoWaitTarget[];
     }
   | { action: "resume"; itemId: string };
 
@@ -2172,6 +2422,7 @@ export interface WorkSnapshotMeta {
   version: number;
   at: string;
   sessionId: string;
+  taskId?: string;
   project: string;
   agent: AgentName;
   model: string | null;
@@ -2319,6 +2570,12 @@ export interface HandoffIdempotencyReceipt {
 export interface HandoffSessionResponse extends SessionView {
   movedTodoItems: number;
   replayed?: true;
+}
+
+export interface SessionBranchRenameRequest {
+  name: string;
+  project: string;
+  cwdRoot: string;
 }
 
 export interface UpdateSessionSlotsRequest {

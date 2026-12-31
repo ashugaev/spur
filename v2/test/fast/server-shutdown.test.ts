@@ -1,6 +1,6 @@
 import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { createServer } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type * as EventSourcesModule from "../../src/event-sources/index.js";
@@ -22,10 +22,13 @@ import {
 } from "../../src/server.js";
 import { SessionService } from "../../src/session-service.js";
 import { readDaemonLogs } from "../../src/mcp-daemon-logs.js";
-import { findFreePort } from "../helpers/common.js";
+import { startOnFreePort } from "../helpers/common.js";
 
 const hangingSourcesStop = vi.hoisted(() => ({ enabled: false }));
-const hangingTriggersStop = vi.hoisted(() => ({ enabled: false }));
+const hangingTriggersStop = vi.hoisted(() => ({
+  enabled: false,
+  options: undefined as Parameters<TriggersModule.TriggerGroupController["stop"]>[0],
+}));
 // Delays sources.stop() by a real tick without hanging it, so a fire-and-forget
 // runGhPollCycle task in flight at shutdown gets a real chance to settle and write
 // into pollCycleRuns strictly after dispose() but before a later teardown step throws.
@@ -85,17 +88,20 @@ vi.mock("../../src/triggers.js", async (importOriginal) => {
     startConfiguredTriggers: (deps: Parameters<typeof actual.startConfiguredTriggers>[0]) => {
       const controller = actual.startConfiguredTriggers(deps);
       if (!hangingTriggersStop.enabled) return controller;
-      return { stop: () => new Promise<void>(() => undefined) };
+      return {
+        stop: (options?: Parameters<TriggersModule.TriggerGroupController["stop"]>[0]) => {
+          hangingTriggersStop.options = options;
+          return new Promise<void>(() => undefined);
+        },
+      };
     },
   };
 });
 
-async function writeDaemonConfig(): Promise<{ configPath: string; dataDir: string }> {
-  const root = await mkdtemp(join(tmpdir(), "spur-shutdown-test-"));
+async function writeDaemonConfig(root: string, port: number): Promise<string> {
   const repoDir = join(root, "repo");
   const dataDir = join(root, "data");
   const worktreeDir = join(root, "worktrees");
-  const port = await findFreePort();
   await mkdir(repoDir, { recursive: true });
   const configPath = join(root, "spur.yaml");
   await writeFile(
@@ -104,6 +110,7 @@ async function writeDaemonConfig(): Promise<{ configPath: string; dataDir: strin
       "server:",
       "  host: 127.0.0.1",
       `  port: ${port}`,
+      `tmux: {socketName: ${basename(root)}}`,
       `dataDir: ${dataDir}`,
       `worktreeDir: ${worktreeDir}`,
       "projects:",
@@ -112,14 +119,22 @@ async function writeDaemonConfig(): Promise<{ configPath: string; dataDir: strin
     ].join("\n"),
     "utf8",
   );
-  return { configPath, dataDir };
+  return configPath;
+}
+
+async function startDaemon(warn: (message: string) => void = () => undefined) {
+  const root = await mkdtemp(join(tmpdir(), "spur-shutdown-test-"));
+  const { server } = await startOnFreePort(
+    (_port, configPath) => startServer(configPath, { info: () => undefined, warn }),
+    (port) => writeDaemonConfig(root, port),
+  );
+  return { server, dataDir: join(root, "data") };
 }
 
 describe("summarizeActiveResources", () => {
   it("retains distinct runtime warning callbacks within the same collapse window", async () => {
-    const { configPath, dataDir } = await writeDaemonConfig();
     const warn = vi.fn();
-    const server = await startServer(configPath, { info: () => undefined, warn });
+    const { server, dataDir } = await startDaemon(warn);
     const messages = ["owned warning A", "owned warning B", "owned warning C"];
     try {
       const logger = capturedSourceDeps.deps?.logger;
@@ -136,14 +151,18 @@ describe("summarizeActiveResources", () => {
   });
 
   it("disposes daemon resources when its port is already occupied", async () => {
-    const { configPath } = await writeDaemonConfig();
-    const { loadConfig } = await import("../../src/config.js");
-    const config = loadConfig(configPath);
     const listener = createServer();
-    await new Promise<void>((resolve) => listener.listen(config.server.port, "127.0.0.1", resolve));
+    await new Promise<void>((resolve, reject) => {
+      listener.once("error", reject);
+      listener.listen(0, "127.0.0.1", resolve);
+    });
     const disposeService = vi.spyOn(SessionService.prototype, "dispose");
     const disposeAutoPing = vi.spyOn(AutoPingService.prototype, "dispose");
     try {
+      const address = listener.address();
+      if (!address || typeof address === "string") throw new Error("Missing listener port");
+      const root = await mkdtemp(join(tmpdir(), "spur-shutdown-test-"));
+      const configPath = await writeDaemonConfig(root, address.port);
       await expect(
         startServer(configPath, { info: () => undefined, warn: () => undefined }),
       ).rejects.toMatchObject({ code: "EADDRINUSE" });
@@ -174,13 +193,8 @@ describe("armShutdownBackstop", () => {
   });
 
   it("disposes the server-owned auto-ping timer once", async () => {
-    const { configPath } = await writeDaemonConfig();
+    const { server } = await startDaemon();
     const dispose = vi.spyOn(AutoPingService.prototype, "dispose");
-    const { startServer } = await import("../../src/server.js");
-    const server = await startServer(configPath, {
-      info: () => undefined,
-      warn: () => undefined,
-    });
 
     await server.stop();
 
@@ -270,12 +284,7 @@ describe("forceShutdownExit", () => {
 
 describe("startServer source wiring", () => {
   it("hands sources a by-id session lookup that returns null for a missing session", async () => {
-    const { configPath } = await writeDaemonConfig();
-    const { startServer } = await import("../../src/server.js");
-    const server = await startServer(configPath, {
-      info: () => undefined,
-      warn: () => undefined,
-    });
+    const { server } = await startDaemon();
     try {
       await expect(capturedSourceDeps.deps?.getSession("missing-1")).resolves.toBeNull();
     } finally {
@@ -289,19 +298,15 @@ describe("startServer shutdown budget", () => {
     vi.useRealTimers();
     hangingSourcesStop.enabled = false;
     hangingTriggersStop.enabled = false;
+    hangingTriggersStop.options = undefined;
     delayedSourcesStop.enabled = false;
     throwingRuntimeLogsStop.enabled = false;
     _resetGhUsageForTests();
   });
 
   it("abandons a source group whose stop() never settles and still finishes teardown", async () => {
-    const { configPath, dataDir } = await writeDaemonConfig();
     hangingSourcesStop.enabled = true;
-    const { startServer } = await import("../../src/server.js");
-    const server = await startServer(configPath, {
-      info: () => undefined,
-      warn: () => undefined,
-    });
+    const { server, dataDir } = await startDaemon();
 
     vi.useFakeTimers();
     try {
@@ -323,13 +328,8 @@ describe("startServer shutdown budget", () => {
   }, 20_000);
 
   it("bounds a blocked trigger drain by the shutdown budget, not the reload timeout", async () => {
-    const { configPath, dataDir } = await writeDaemonConfig();
     hangingTriggersStop.enabled = true;
-    const { startServer } = await import("../../src/server.js");
-    const server = await startServer(configPath, {
-      info: () => undefined,
-      warn: () => undefined,
-    });
+    const { server, dataDir } = await startDaemon();
 
     vi.useFakeTimers();
     try {
@@ -346,16 +346,12 @@ describe("startServer shutdown budget", () => {
 
     const events = readEventLog(dataDir).map((entry) => entry.event);
     expect(events).toContain("daemon.shutdown.stop_timeout");
+    expect(hangingTriggersStop.options).toEqual({ drainAdmissions: true });
     expect(events).toContain("daemon.stopped");
   }, 20_000);
 
   it("still flushes an open gh poll-cycle window when dispose() throws", async () => {
-    const { configPath, dataDir } = await writeDaemonConfig();
-    const { startServer } = await import("../../src/server.js");
-    const server = await startServer(configPath, {
-      info: () => undefined,
-      warn: () => undefined,
-    });
+    const { server, dataDir } = await startDaemon();
 
     // Seed a paying, still-open poll-cycle window across two cycles: the first
     // only opens the run, the second is the one that actually accumulates cost
@@ -397,14 +393,9 @@ describe("startServer shutdown budget", () => {
   }, 20_000);
 
   it("still flushes a window an in-flight cycle writes after dispose(), when a later step throws", async () => {
-    const { configPath, dataDir } = await writeDaemonConfig();
     delayedSourcesStop.enabled = true;
     throwingRuntimeLogsStop.enabled = true;
-    const { startServer } = await import("../../src/server.js");
-    const server = await startServer(configPath, {
-      info: () => undefined,
-      warn: () => undefined,
-    });
+    const { server, dataDir } = await startDaemon();
 
     // Opens the run before shutdown starts, same as the dispose()-throw test above.
     const seedInput = { kind: "attention" as const, sourceId: "test-in-flight-after-dispose" };

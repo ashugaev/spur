@@ -504,7 +504,7 @@ export async function resolveSessionPrBinding(session: SessionRecord): Promise<{
   const context = await readBranchDestination(session.worktreePath, localBranch);
   if (context.status !== "known") throw new Error("PR ownership context is unavailable");
   const locations = new Map<string, BranchDestination>();
-  for (const destination of [context.push, context.upstream]) {
+  for (const destination of [context.push, context.upstream, context.pushed]) {
     if (!destination) continue;
     const repo = parseRepoSlugFromRemoteUrl(destination.url);
     const identity = repo

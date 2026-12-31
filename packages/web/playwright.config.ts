@@ -27,6 +27,7 @@ export default defineConfig({
   // Self-hosted CI runners are shared; a cold `next start` render can exceed the
   // 30s default under load. 60s headroom keeps render-heavy specs from flaking.
   timeout: 60_000,
+  globalTimeout: 15 * 60_000,
   reporter: "line",
   ...(target ? { globalTeardown: "./tests/harness/global-teardown.ts" } : {}),
   ...(target
