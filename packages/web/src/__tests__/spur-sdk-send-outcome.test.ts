@@ -41,12 +41,13 @@ describe("SDK send outcome", () => {
   );
 
   it.each([
-    { error: "declined", explicitUnknown: false, retry: true },
-    { error: "network error", explicitUnknown: false, retry: false },
-    { error: "declined", explicitUnknown: true, retry: false },
+    { status: 409, error: "declined", explicitUnknown: false, retry: true },
+    { status: 409, error: "busy", explicitUnknown: false, retry: true },
+    { status: 0, error: "network error", explicitUnknown: false, retry: false },
+    { status: 409, error: "busy", explicitUnknown: true, retry: false },
   ])(
     "keeps the embedded draft and allows retry ($retry) for $error, explicit unknown $explicitUnknown",
-    async ({ error, explicitUnknown, retry }) => {
+    async ({ error, status, explicitUnknown, retry }) => {
       const r = await portRig("<spur-chat></spur-chat>");
       const input = r.doc.querySelector("textarea")!;
       const send = r.doc.querySelector(".spur-chat-form button") as HTMLButtonElement;
@@ -55,7 +56,8 @@ describe("SDK send outcome", () => {
       send.click();
       r.reply("agent", {
         ok: false,
-        status: 0,
+        status,
+        ...(status === 409 ? { beforeDispatch: true } : {}),
         body: { error, ...(explicitUnknown ? { sendOutcome: { kind: "unknown" } } : {}) },
       });
       await flush();
@@ -165,6 +167,45 @@ describe("SDK send outcome", () => {
     send.click();
     expect(r.ofType("agent").filter((entry) => entry.op === "send")).toHaveLength(1);
   });
+
+  it.each([false, true])(
+    "releases a provisional reconnect hold only with pre-dispatch proof (%s)",
+    async (beforeDispatch) => {
+      const r = await portRig("<spur-chat></spur-chat>", { booted: false });
+      r.connect({ agentStatus: { state: "idle", sessionId: "same-owner" } });
+      await flush();
+      const chat = r.doc.querySelector("spur-chat")!;
+      const input = chat.querySelector("textarea")!;
+      const send = chat.querySelector(".spur-chat-form button") as HTMLButtonElement;
+      const sends = () => r.ofType("agent").filter((entry) => entry.op === "send");
+      input.value = "once";
+      send.click();
+      chat.remove();
+      r.doc.body.appendChild(chat);
+      await flush();
+      expect(send.disabled).toBe(true);
+      expect(await r.win.spur.agent.send("once")).toMatchObject({
+        ok: false,
+        sendOutcome: { kind: "unknown" },
+      });
+      expect(sends()).toHaveLength(1);
+      r.reply("agent", {
+        ok: false,
+        status: 409,
+        ...(beforeDispatch ? { beforeDispatch: true } : {}),
+        body: { error: "busy" },
+      });
+      await flush();
+
+      const retry = r.win.spur.agent.send("once");
+      expect(sends()).toHaveLength(beforeDispatch ? 2 : 1);
+      if (beforeDispatch)
+        r.reply("agent", { ok: true, status: 200, body: { sessionId: "same-owner" } });
+      expect(await retry).toMatchObject(
+        beforeDispatch ? { ok: true } : { ok: false, sendOutcome: { kind: "unknown" } },
+      );
+    },
+  );
 
   it("chat ignores an old-owner result and permits the successor's draft", async () => {
     const r = await portRig("<spur-chat></spur-chat>", { booted: false });

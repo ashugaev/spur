@@ -458,8 +458,23 @@ export function createSnippetHost(
     postToSnippet({ type: SNIPPET_TO_FRAME.invokeResult, callId, ...result });
   }
 
-  function replyAgent(callId: string, response: StoreResponse): void {
-    postToSnippet({ type: SNIPPET_TO_HOST.agent, callId, ...response });
+  function replyAgent(
+    callId: string,
+    { ok, status, body }: StoreResponse,
+    beforeDispatch?: true,
+  ): void {
+    postToSnippet({
+      type: SNIPPET_TO_HOST.agent,
+      callId,
+      ok,
+      status,
+      body,
+      ...(beforeDispatch ? { beforeDispatch } : {}),
+    });
+  }
+
+  function rejectAgentSend(callId: string, reason: SnippetInvokeRejection): void {
+    replyAgent(callId, { ok: false, status: 409, body: { error: reason } }, true);
   }
 
   function publishAction(action: SnippetAction | null): void {
@@ -582,7 +597,7 @@ export function createSnippetHost(
     confirmCallId = null;
     if (callId === null || !state.confirm) return;
     if (state.confirm.kind === "invoke") replyInvoke(callId, { ok: false, reason });
-    else replyAgent(callId, { ok: false, status: 0, body: { error: reason } });
+    else rejectAgentSend(callId, reason);
   }
 
   // A pending confirm belongs to one document in one session state. Any change
@@ -927,7 +942,7 @@ export function createSnippetHost(
       gates: readGates(),
     });
     if (decision.kind === "reject") {
-      replyAgent(callId, { ok: false, status: 0, body: { error: decision.reason } });
+      rejectAgentSend(callId, decision.reason);
       return;
     }
     if (decision.kind === "confirm") {

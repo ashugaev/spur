@@ -643,7 +643,8 @@ describe("gates", () => {
     h.host.confirmDiscard(true);
     expect(port.reply("agent", "c1")).toMatchObject({
       ok: false,
-      status: 0,
+      status: 409,
+      beforeDispatch: true,
       body: { error: "declined" },
     });
     expect(h.daemon.posts("/agent/send")).toHaveLength(0);
@@ -652,6 +653,34 @@ describe("gates", () => {
     h.host.confirmSend(true);
     await flush();
     expect(port.reply("agent", "c2")).toMatchObject({ ok: true, status: 200 });
+    expect(h.daemon.posts("/agent/send")).toHaveLength(1);
+  });
+
+  it("rejects a send during another confirmation and permits confirming the same text later", async () => {
+    const h = harness();
+    await flush();
+    const port = await h.connect();
+    h.invoke("go", { note: "a" }, "c1");
+    expect(h.host.getState().confirm?.kind).toBe("invoke");
+    const send = (callId: string) =>
+      port.emit({ type: "agent", op: "send", callId, message: "once" });
+
+    send("c2");
+    expect(port.reply("agent", "c2")).toMatchObject({
+      ok: false,
+      status: 409,
+      beforeDispatch: true,
+      body: { error: "busy" },
+    });
+    expect(h.host.getState().confirm?.kind).toBe("invoke");
+    expect(h.daemon.posts("/agent/send")).toHaveLength(0);
+
+    h.host.confirmDiscard(true);
+    send("c3");
+    expect(h.host.getState().confirm).toMatchObject({ kind: "send", message: "once" });
+    h.host.confirmSend(true);
+    await flush();
+    expect(port.reply("agent", "c3")).toMatchObject({ ok: true, status: 200 });
     expect(h.daemon.posts("/agent/send")).toHaveLength(1);
   });
 

@@ -927,15 +927,15 @@
           };
         }
         const outcome = sendOutcome(response.body);
-        // The embedded host emits this refusal before dispatching the send.
-        const declinedBeforeDispatch =
+        // The embedded host can prove a refusal happened before dispatch.
+        const rejectedBeforeDispatch =
           !outcome &&
           transport.kind === "port" &&
           !response.ok &&
-          response.status === 0 &&
-          response.body?.error === "declined";
+          response.status === 409 &&
+          response.beforeDispatch === true;
         if (
-          !declinedBeforeDispatch &&
+          !rejectedBeforeDispatch &&
           (current.unknown ||
             outcome?.kind === "unknown" ||
             (!outcome && !response.ok && (response.status === 0 || response.status >= 500)))
