@@ -363,6 +363,8 @@ export interface RegistryScanResult {
   newDiagnostics: RegistryDiagnostic[];
   /** Every registered config that contributed no projects to this scan: unreadable, invalid or conflicting. */
   invalidConfigs: RegistryDiagnostic[];
+  /** Project id -> path of the config that supplies it in this scan. */
+  projectOwners: Record<string, string>;
 }
 
 type FileStamp = { mtimeMs: number; size: number; isFile: boolean };
@@ -520,6 +522,11 @@ export class ConfigRegistryScanner {
       configPaths: keptPaths,
       newDiagnostics,
       invalidConfigs,
+      projectOwners: Object.fromEntries(
+        mergedConfigs.flatMap((config) =>
+          Object.keys(config.projects).map((projectId) => [projectId, config.configPath]),
+        ),
+      ),
     };
   }
 

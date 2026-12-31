@@ -269,7 +269,39 @@ describe("registered spur.yaml changed by a fast-forward", () => {
       expect(await hasProject(port, "other")).toBe(true);
       const log = await readFile(join(dataDir, "events.jsonl"), "utf8");
       expect(log).toContain("Fast-forward reload failed; previous config restored");
-      expect(log).toContain("spur connect");
+      expect(log).toContain("spur disconnect");
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("suggests restore or disconnect, not connect, when the config file became a directory", async () => {
+    const { root, port, dataDir, server } = await boot();
+    try {
+      const otherPath = await connectProject(root, port, "other", "other");
+      await rm(otherPath);
+      await mkdir(otherPath);
+      expect(await emitAndAck(server, "other", otherPath)).toBe(false);
+      expect(await hasProject(port, "other")).toBe(true);
+      const log = await readFile(join(dataDir, "events.jsonl"), "utf8");
+      expect(log).toContain("is not a config file; restore it");
+      expect(log).toContain(`spur disconnect ${otherPath}`);
+      expect(log).not.toContain(`spur connect ${otherPath}`);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("refuses dropping a project whose id is an inherited object key", async () => {
+    const { root, port, dataDir, server } = await boot();
+    try {
+      const otherPath = await connectProject(root, port, "other", "constructor");
+      expect(Object.hasOwn(server.config.projects, "constructor")).toBe(true);
+      await writeFile(otherPath, projectYaml(root, "renamed"), "utf8");
+      expect(await emitAndAck(server, "constructor", otherPath)).toBe(false);
+      expect(Object.hasOwn(server.config.projects, "constructor")).toBe(true);
+      const log = await readFile(join(dataDir, "events.jsonl"), "utf8");
+      expect(log).toContain("would drop constructor");
     } finally {
       await server.stop();
     }
@@ -335,6 +367,36 @@ describe("registered spur.yaml changed by a fast-forward", () => {
         `Fast-forward reload failed; previous config restored: ${brokenPath}`,
       );
       expect(log).not.toMatch(/Fast-forward reload failed[^"]*broken\/spur\.yaml/);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("refuses a reload that would hand an active project to a duplicate registration", async () => {
+    const { root, port, dataDir, server } = await boot();
+    try {
+      const ownerPath = await connectProject(root, port, "owner", "shared");
+      const duplicatePath = join(root, "duplicate", "spur.yaml");
+      await mkdir(join(root, "duplicate"), { recursive: true });
+      await writeFile(
+        duplicatePath,
+        projectYaml(root, "shared").replace("audit:", "takeover:"),
+        "utf8",
+      );
+      const connected = await fetch(`http://127.0.0.1:${port}/projects/connect`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ configPath: duplicatePath }),
+      });
+      expect(connected.status).toBe(200);
+      expect(server.getProjectOwners()["shared"]).toBe(ownerPath);
+      await writeFile(ownerPath, "projects: [unclosed\n", "utf8");
+      expect(await emitAndAck(server, "shared", ownerPath)).toBe(false);
+      expect(server.getProjectOwners()["shared"]).toBe(ownerPath);
+      expect(server.config.projects["shared"]).toBeDefined();
+      const log = await readFile(join(dataDir, "events.jsonl"), "utf8");
+      expect(log).toContain("Fast-forward reload failed; previous config restored");
+      expect(log).toContain("spur connect");
     } finally {
       await server.stop();
     }

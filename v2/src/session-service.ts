@@ -5192,6 +5192,7 @@ export class SessionService {
   readonly startedAt: string;
   config: AppConfig;
   private registryPaths: string[];
+  private projectOwners: Record<string, string> = {};
   // Shared by boot and later rescans. Keeps path-local loads hot and bounds
   // registry warnings to one per canonical path for this daemon process.
   private readonly registryScanner = new ConfigRegistryScanner();
@@ -5896,7 +5897,7 @@ export class SessionService {
       join(this.config.dataDir, CURSOR_TURN_ENDED_STORE_FILE),
       resolveCursorBuild(resolveAgentExecutable("cursor").path),
     );
-    this.applyConfig(scan.config, scan.configPaths);
+    this.applyConfig(scan.config, scan.configPaths, { projectOwners: scan.projectOwners });
     if (!options.deferBackgroundLoops) this.startBackgroundLoops();
   }
 
@@ -8713,6 +8714,7 @@ export class SessionService {
     registryPaths: string[];
     changed: boolean;
     unconfiguredToRemove: string[];
+    projectOwners: Record<string, string>;
   } {
     if (!isAbsolute(configPath)) {
       throw new InvalidConfigPathError(`configPath must be absolute: ${configPath}`);
@@ -8744,6 +8746,7 @@ export class SessionService {
     changed: boolean;
     unconfiguredToRemove: string[];
     invalidConfigs: RegistryDiagnostic[];
+    projectOwners: Record<string, string>;
   } {
     this.registryScanner.invalidatePath(changedPath);
     return this.previewRegistryPaths(this.registryPaths);
@@ -8754,6 +8757,7 @@ export class SessionService {
     registryPaths: string[];
     changed: boolean;
     unconfiguredToRemove: string[];
+    projectOwners: Record<string, string>;
   } {
     if (!isAbsolute(configPath)) {
       throw new InvalidConfigPathError(`configPath must be absolute: ${configPath}`);
@@ -8768,6 +8772,7 @@ export class SessionService {
     changed: boolean;
     unconfiguredToRemove: string[];
     invalidConfigs: RegistryDiagnostic[];
+    projectOwners: Record<string, string>;
   } {
     const paths = dropWorktreeInternalPaths(nextRegistryPaths, this.config.worktreeDir);
     const scan = this.registryScanner.scan({
@@ -8793,6 +8798,7 @@ export class SessionService {
         unconfiguredToRemove.length > 0,
       unconfiguredToRemove,
       invalidConfigs: scan.invalidConfigs,
+      projectOwners: scan.projectOwners,
     };
   }
 
@@ -8809,8 +8815,9 @@ export class SessionService {
   applyConfig(
     config: AppConfig,
     registryPaths: string[],
-    options: { unconfiguredToRemove?: string[] } = {},
+    options: { unconfiguredToRemove?: string[]; projectOwners?: Record<string, string> } = {},
   ): void {
+    if (options.projectOwners) this.projectOwners = options.projectOwners;
     const nextRegistryPaths = [...new Set(registryPaths)];
     this.registryScanner.invalidateRemovedPaths(this.registryPaths, nextRegistryPaths);
     this.config = config;
@@ -8943,6 +8950,11 @@ export class SessionService {
       if (!this.admissionStopped) void this.trackBackgroundLoop(this.recoverHandoffTodo(sessions));
     });
     this.resumeSessionDelivery();
+  }
+
+  /** Project id -> config path that supplied it when the active config was applied. */
+  getProjectOwners(): Record<string, string> {
+    return { ...this.projectOwners };
   }
 
   getRegistryPaths(): string[] {
