@@ -923,6 +923,7 @@ vi.mock("../../src/metadata.js", async (importOriginal) => {
     deleteWorkItemLifecycle: actual.deleteWorkItemLifecycle,
     readGitHubSourceSnapshot: actual.readGitHubSourceSnapshot,
     readPendingSendBatch: actual.readPendingSendBatch,
+    readPendingSendBatchByQueueKey: actual.readPendingSendBatchByQueueKey,
     readPendingSendBatches: actual.readPendingSendBatches,
     readPendingSpawnWork: actual.readPendingSpawnWork,
     readReviewSourceSnapshot: actual.readReviewSourceSnapshot,

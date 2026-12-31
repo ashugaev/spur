@@ -550,6 +550,31 @@ function isPersistedPendingBatch(value: unknown): value is StoredPendingSendBatc
   }
   const batch = value["batch"];
   if (!isRecord(batch)) return false;
+  const stoppedText = value["stoppedTelegramText"];
+  if (stoppedText !== undefined) {
+    if (
+      batch["kind"] !== "telegram" ||
+      !Array.isArray(batch["messages"]) ||
+      batch["messages"].length !== 1 ||
+      !isRecord(stoppedText) ||
+      typeof stoppedText["updateId"] !== "number" ||
+      !Number.isSafeInteger(stoppedText["updateId"]) ||
+      (stoppedText["agentSessionId"] !== null && typeof stoppedText["agentSessionId"] !== "string")
+    )
+      return false;
+    const attempt = stoppedText["attempt"];
+    if (
+      attempt !== undefined &&
+      (!isRecord(attempt) ||
+        typeof attempt["launchId"] !== "string" ||
+        typeof attempt["digest"] !== "string" ||
+        !/^[a-f0-9]{64}$/.test(attempt["digest"]) ||
+        typeof attempt["length"] !== "number" ||
+        !Number.isSafeInteger(attempt["length"]) ||
+        attempt["length"] <= 0)
+    )
+      return false;
+  }
   const claim = value["claim"];
   if (
     claim !== undefined &&
@@ -1159,51 +1184,87 @@ function isWorkItemLifecycleState(value: unknown): value is WorkItemLifecycleSta
   return value === "pending" || value === "running" || value === "failed" || value === "completed";
 }
 
+function readPendingSendBatchRows(path: string): unknown[] {
+  const parsed = JSON.parse(readFileSync(path, "utf-8")) as unknown;
+  const records = isRecord(parsed) ? parsed["records"] : undefined;
+  if (!Array.isArray(records)) throw new Error("Invalid pending send batches");
+  return records;
+}
+
+function hasPendingSendBatchOwner(record: PersistedPendingBatch): boolean {
+  return record.batch.kind !== "telegram" || hasPendingSendSessionId(record.batch.sessionId);
+}
+
+function hasPendingSendSessionId(value: unknown): boolean {
+  return typeof value === "string" && Boolean(value.trim());
+}
+
+type PendingSendIdentity = "queueKey" | "workId";
+
+export class PendingSendCustodyError extends Error {
+  constructor() {
+    super("Cannot change pending send batch with unverified custody");
+    this.name = "PendingSendCustodyError";
+  }
+}
+
+function duplicatePendingSendIdentities(
+  rows: readonly unknown[],
+  field: PendingSendIdentity,
+): ReadonlySet<string> {
+  const seen = new Set<string>();
+  const duplicates = new Set<string>();
+  for (const row of rows) {
+    const id = isRecord(row) ? row[field] : undefined;
+    if (typeof id !== "string") continue;
+    if (seen.has(id)) duplicates.add(id);
+    seen.add(id);
+  }
+  return duplicates;
+}
+
 function readPendingSendBatchesFile(
   path: string,
-  strict = false,
+  options?: { strict?: true; quarantine?: true },
 ): Map<string, StoredPendingSendBatch> {
   try {
-    const parsed = JSON.parse(readFileSync(path, "utf-8")) as unknown;
-    const records = isRecord(parsed) ? parsed["records"] : undefined;
-    if (!Array.isArray(records)) {
-      if (strict) throw new Error("Invalid pending send batches");
-      return new Map();
-    }
+    const records = readPendingSendBatchRows(path);
+    const duplicateKeys = duplicatePendingSendIdentities(records, "queueKey");
+    const duplicateWork = duplicatePendingSendIdentities(records, "workId");
     const result = new Map<string, StoredPendingSendBatch>();
     for (const record of records) {
-      if (!isPersistedPendingBatch(record)) {
-        if (strict) throw new Error("Invalid pending send batch");
+      if (
+        !isPersistedPendingBatch(record) ||
+        !hasPendingSendBatchOwner(record) ||
+        duplicateKeys.has(record.queueKey) ||
+        (record.workId !== undefined && duplicateWork.has(record.workId))
+      ) {
+        if (options?.strict && !options.quarantine) throw new PendingSendCustodyError();
         continue;
       }
-      if (strict && result.has(record.queueKey)) {
-        throw new Error("Duplicate pending send batch key");
-      }
-      if (
-        strict &&
-        record.batch.kind === "telegram" &&
-        (typeof record.batch.sessionId !== "string" || !record.batch.sessionId.trim())
-      ) {
-        throw new Error("Pending Telegram input has no session owner");
-      }
-      if (record.admissionCapRetryAt !== undefined && record.admissionCapDenials === undefined) {
-        record.admissionCapDenials = 1;
-      }
-      if (record.claim && !isPendingSendSubmission(record.claim.submission)) {
-        // Keep ownership even when an older or malformed marker says nothing about the write.
-        delete record.claim.submission;
-      }
-      result.set(record.queueKey, record);
+      result.set(record.queueKey, normalizePendingSendBatch(record));
     }
     return result;
   } catch (error) {
     if (isRecord(error) && error["code"] === "ENOENT") return new Map();
-    if (strict)
+    if (options?.strict)
       throw new Error("Unreadable pending send state; repair it before reconciling topics", {
         cause: error,
       });
     return new Map();
   }
+}
+
+function normalizePendingSendBatch(record: StoredPendingSendBatch): StoredPendingSendBatch {
+  const normalized = { ...record };
+  if (normalized.admissionCapRetryAt !== undefined && normalized.admissionCapDenials === undefined)
+    normalized.admissionCapDenials = 1;
+  if (record.claim && !isPendingSendSubmission(record.claim.submission)) {
+    // A malformed submission marker leaves the claim's ownership intact.
+    const { submission: _submission, ...claim } = record.claim;
+    normalized.claim = claim;
+  }
+  return normalized;
 }
 
 function findSessionFilePath(dataDir: string, sessionId: string): string | null {
@@ -3669,11 +3730,11 @@ export function deleteWorkItemLifecycle(
 
 export function readPendingSendBatches(
   dataDir: string,
-  options?: { strict?: true },
+  options?: { strict?: true; quarantine?: true },
 ): Map<string, StoredPendingSendBatch> {
   const path = pendingSendBatchesFilePath(dataDir);
   return options?.strict || existsSync(path)
-    ? readPendingSendBatchesFile(path, options?.strict)
+    ? readPendingSendBatchesFile(path, options)
     : new Map();
 }
 
@@ -3794,12 +3855,18 @@ export function hasPendingTelegramSend(
   sessionId: string,
   options: { unclaimedOnly?: true; strict?: true } = {},
 ): boolean {
-  for (const record of readPendingSendBatches(dataDir, options).values()) {
-    if (record.batch.kind !== "telegram" || record.batch.sessionId !== sessionId) continue;
-    if (options.unclaimedOnly && record.claim) continue;
-    return true;
+  const owns = (row: unknown) =>
+    isRecord(row) &&
+    isRecord(row.batch) &&
+    row.batch.kind === "telegram" &&
+    row.batch.sessionId === sessionId &&
+    !(options.unclaimedOnly && row.claim);
+  if (options.strict) return [...readPendingSendBatches(dataDir, options).values()].some(owns);
+  try {
+    return readCurrentPendingSendRows(dataDir).some(owns);
+  } catch {
+    return false;
   }
-  return false;
 }
 
 /**
@@ -3815,23 +3882,109 @@ export function pendingTriggerSendWorkIds(dataDir: string, sessionId: string): s
   return workIds;
 }
 
-export function recordPendingSendBatch(dataDir: string, record: StoredPendingSendBatch): void {
-  const records = readPendingSendBatches(dataDir, { strict: true });
-  records.set(record.queueKey, record);
-  writePrivateJsonFile(pendingSendBatchesFilePath(dataDir), {
-    records: [...records.values()].sort((left, right) =>
-      left.queueKey.localeCompare(right.queueKey),
+function pendingSendBatchQueueKey(row: unknown): string {
+  return isRecord(row) && typeof row.queueKey === "string" ? row.queueKey : "";
+}
+
+function findPendingSendBatchRow(
+  rows: unknown[],
+  field: PendingSendIdentity,
+  id: string,
+): { index: number; record: StoredPendingSendBatch } | null {
+  const matches = (row: unknown) => isRecord(row) && row[field] === id;
+  const index = rows.findIndex(matches);
+  if (index < 0) return null;
+  const record = rows[index];
+  if (
+    !isPersistedPendingBatch(record) ||
+    !hasPendingSendBatchOwner(record) ||
+    rows.some(
+      (row, position) =>
+        position !== index &&
+        isRecord(row) &&
+        (row.queueKey === record.queueKey ||
+          (record.workId !== undefined && row.workId === record.workId)),
+    )
+  ) {
+    throw new PendingSendCustodyError();
+  }
+  return { index, record };
+}
+
+export function readPendingSendBatchByQueueKey(
+  dataDir: string,
+  queueKey: string,
+): StoredPendingSendBatch | null {
+  const match = findPendingSendBatchRow(readCurrentPendingSendRows(dataDir), "queueKey", queueKey);
+  return match ? normalizePendingSendBatch(match.record) : null;
+}
+
+function readCurrentPendingSendRows(dataDir: string): unknown[] {
+  try {
+    return (
+      readUnlessVanished(() => readPendingSendBatchRows(pendingSendBatchesFilePath(dataDir))) ?? []
+    );
+  } catch (error) {
+    throw new Error("Unreadable pending send state; repair it before reconciling topics", {
+      cause: error,
+    });
+  }
+}
+
+export function hasHeldStoppedTelegramText(
+  dataDir: string,
+  sessionId: string,
+  agentSessionId: string | undefined,
+): boolean {
+  return readCurrentPendingSendRows(dataDir).some(
+    (row) =>
+      isRecord(row) &&
+      isRecord(row.batch) &&
+      isRecord(row.stoppedTelegramText) &&
+      (row.batch.sessionId === sessionId ||
+        (!hasPendingSendSessionId(row.batch.sessionId) && Boolean(agentSessionId))) &&
+      row.stoppedTelegramText.agentSessionId === agentSessionId,
+  );
+}
+
+export function hasStartedTelegramSend(dataDir: string, launchId: string): boolean {
+  // Quarantined receipts can still establish that input started on this launch.
+  return readCurrentPendingSendRows(dataDir).some((row) => {
+    if (!isRecord(row) || !isRecord(row.stoppedTelegramText)) return false;
+    const { attempt } = row.stoppedTelegramText;
+    return isRecord(attempt) && attempt.launchId === launchId;
+  });
+}
+
+function editPendingSendBatchRows(dataDir: string, edit: (rows: unknown[]) => boolean): boolean {
+  const path = pendingSendBatchesFilePath(dataDir);
+  // Lenient queue reads are a delivery view. A rewrite must retain every
+  // untouched row, including evidence that prevents strict ownership checks.
+  const rows = readCurrentPendingSendRows(dataDir);
+  if (!edit(rows)) return false;
+  writePrivateJsonFile(path, {
+    records: rows.sort((left, right) =>
+      pendingSendBatchQueueKey(left).localeCompare(pendingSendBatchQueueKey(right)),
     ),
+  });
+  return true;
+}
+
+export function recordPendingSendBatch(dataDir: string, record: StoredPendingSendBatch): void {
+  editPendingSendBatchRows(dataDir, (rows) => {
+    const existing = findPendingSendBatchRow(rows, "queueKey", record.queueKey);
+    if (existing) rows[existing.index] = record;
+    else rows.push(record);
+    return true;
   });
 }
 
 export function deletePendingSendBatch(dataDir: string, queueKey: string): void {
-  const records = readPendingSendBatches(dataDir, { strict: true });
-  if (!records.delete(queueKey)) return;
-  writePrivateJsonFile(pendingSendBatchesFilePath(dataDir), {
-    records: [...records.values()].sort((left, right) =>
-      left.queueKey.localeCompare(right.queueKey),
-    ),
+  editPendingSendBatchRows(dataDir, (rows) => {
+    const current = findPendingSendBatchRow(rows, "queueKey", queueKey);
+    if (!current) return false;
+    rows.splice(current.index, 1);
+    return true;
   });
 }
 
@@ -3839,9 +3992,8 @@ export function readPendingSendBatch(
   dataDir: string,
   workId: string,
 ): StoredPendingSendBatch | null {
-  return (
-    [...readPendingSendBatches(dataDir).values()].find((record) => record.workId === workId) ?? null
-  );
+  const match = findPendingSendBatchRow(readCurrentPendingSendRows(dataDir), "workId", workId);
+  return match ? normalizePendingSendBatch(match.record) : null;
 }
 
 export function updatePendingSendBatchConditional(
@@ -3849,23 +4001,21 @@ export function updatePendingSendBatchConditional(
   expected: { workId: string; revision: number; claimId?: string },
   next: StoredPendingSendBatch,
 ): boolean {
-  const records = readPendingSendBatches(dataDir, { strict: true });
-  const current = [...records.values()].find((record) => record.workId === expected.workId);
-  if (
-    !current ||
-    current.revision !== expected.revision ||
-    (expected.claimId !== undefined && current.claim?.claimId !== expected.claimId)
-  ) {
-    return false;
-  }
-  records.delete(current.queueKey);
-  records.set(next.queueKey, next);
-  writePrivateJsonFile(pendingSendBatchesFilePath(dataDir), {
-    records: [...records.values()].sort((left, right) =>
-      left.queueKey.localeCompare(right.queueKey),
-    ),
+  return editPendingSendBatchRows(dataDir, (rows) => {
+    const current = findPendingSendBatchRow(rows, "workId", expected.workId);
+    if (
+      !current ||
+      current.record.revision !== expected.revision ||
+      (expected.claimId !== undefined && current.record.claim?.claimId !== expected.claimId)
+    ) {
+      return false;
+    }
+    const destination = findPendingSendBatchRow(rows, "queueKey", next.queueKey);
+    if (destination) rows[destination.index] = next;
+    else rows.push(next);
+    if (destination?.index !== current.index) rows.splice(current.index, 1);
+    return true;
   });
-  return true;
 }
 
 // Deletes the record owning `workId`, never the record sitting at a queue key.
@@ -3876,22 +4026,18 @@ export function deletePendingSendBatchConditional(
   dataDir: string,
   expected: { workId: string; revision?: number; claimId?: string },
 ): boolean {
-  const records = readPendingSendBatches(dataDir, { strict: true });
-  const current = [...records.values()].find((record) => record.workId === expected.workId);
-  if (
-    !current ||
-    (expected.revision !== undefined && current.revision !== expected.revision) ||
-    (expected.claimId !== undefined && current.claim?.claimId !== expected.claimId)
-  ) {
-    return false;
-  }
-  records.delete(current.queueKey);
-  writePrivateJsonFile(pendingSendBatchesFilePath(dataDir), {
-    records: [...records.values()].sort((left, right) =>
-      left.queueKey.localeCompare(right.queueKey),
-    ),
+  return editPendingSendBatchRows(dataDir, (rows) => {
+    const current = findPendingSendBatchRow(rows, "workId", expected.workId);
+    if (
+      !current ||
+      (expected.revision !== undefined && current.record.revision !== expected.revision) ||
+      (expected.claimId !== undefined && current.record.claim?.claimId !== expected.claimId)
+    ) {
+      return false;
+    }
+    rows.splice(current.index, 1);
+    return true;
   });
-  return true;
 }
 
 export function readServiceSourceState(
@@ -3929,11 +4075,18 @@ export function readTelegramBindings(
   dataDir: string,
   projectId: string,
   sourceId: string,
+  options?: { strict: true },
 ): Map<string, TelegramBinding> {
   const path = telegramBindingFilePath(dataDir, projectId, sourceId);
   if (!existsSync(path)) return new Map();
   try {
     const parsed = readTelegramStateFile(path);
+    if (
+      options?.strict &&
+      (!Array.isArray(parsed.bindings) || !parsed.bindings.every(isTelegramBinding))
+    ) {
+      throw new Error("Invalid Telegram bindings");
+    }
     const values = Array.isArray(parsed.bindings) ? parsed.bindings : [];
     return new Map(
       values
@@ -3941,6 +4094,7 @@ export function readTelegramBindings(
         .map((binding) => [telegramBindingKey(binding.chatId, binding.messageThreadId), binding]),
     );
   } catch {
+    if (options?.strict) throw new Error("Unreadable Telegram binding state");
     return new Map();
   }
 }
@@ -3960,6 +4114,21 @@ export function readTelegramLastUpdateId(
   } catch {
     return undefined;
   }
+}
+
+export function checkpointTelegramUpdate(
+  dataDir: string,
+  projectId: string,
+  sourceId: string,
+  updateId: number,
+): void {
+  const path = telegramBindingFilePath(dataDir, projectId, sourceId);
+  const state = readTelegramStateFile(path);
+  if (!Array.isArray(state.bindings) || !state.bindings.every(isTelegramBinding)) {
+    throw new Error("Cannot checkpoint input with invalid Telegram binding state");
+  }
+  if (typeof state.lastUpdateId === "number" && state.lastUpdateId >= updateId) return;
+  writeJsonFile(path, { ...state, lastUpdateId: updateId });
 }
 
 export function writeTelegramBindings(
@@ -3984,17 +4153,17 @@ export function writeTelegramBindings(
     existing.set(telegramBindingKey(binding.chatId, binding.messageThreadId), binding);
   }
   const existingLastUpdateId = readTelegramLastUpdateId(dataDir, projectId, sourceId);
+  const lastUpdateId =
+    options.lastUpdateId === undefined
+      ? existingLastUpdateId
+      : Math.max(existingLastUpdateId ?? options.lastUpdateId, options.lastUpdateId);
   writeJsonFile(telegramBindingFilePath(dataDir, projectId, sourceId), {
     bindings: [...existing.values()].sort((left, right) => {
       const chatOrder = left.chatId - right.chatId;
       if (chatOrder !== 0) return chatOrder;
       return (left.messageThreadId ?? 0) - (right.messageThreadId ?? 0);
     }),
-    ...(options.lastUpdateId !== undefined
-      ? { lastUpdateId: options.lastUpdateId }
-      : existingLastUpdateId !== undefined
-        ? { lastUpdateId: existingLastUpdateId }
-        : {}),
+    ...(lastUpdateId === undefined ? {} : { lastUpdateId }),
   });
 }
 
