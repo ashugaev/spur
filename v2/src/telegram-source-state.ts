@@ -21,6 +21,16 @@ export interface TelegramReplySendResult {
   messageIds: number[];
 }
 
+export class TelegramReplyPartialError extends Error {
+  constructor(
+    message: string,
+    readonly messageIds: number[],
+    options?: ErrorOptions,
+  ) {
+    super(message, options);
+  }
+}
+
 /** First line of every agent-authored Telegram message: `<id> — <title>`, or `<id>` alone. */
 export function formatTelegramSessionLabel(id: string, title?: string): string {
   return title ? `${id} — ${title}` : id;
@@ -464,28 +474,27 @@ async function sendTelegramPhotos(
       })
     : [];
   if (!Array.isArray(sent) || sent.length !== photos.length || ids.length !== sent.length) {
-    throw new Error(
+    throw new TelegramReplyPartialError(
       `Telegram album outcome unknown: incomplete message ids (known message ids: ${ids.join(", ") || "none"}); not resent`,
+      ids,
     );
   }
   return ids;
 }
 
-async function deleteTelegramMessage(
+export async function deleteTelegramMessage(
   config: Pick<TelegramSourceConfig, "token">,
   chatId: number,
   messageId: number,
 ): Promise<void> {
-  try {
-    await callTelegram(
+  await lifecycleTransport((transport) =>
+    callTelegram(
       config,
       "deleteMessage",
       { chat_id: chatId, message_id: messageId },
-      { retry: false },
-    );
-  } catch {
-    // Cleanup only; a leftover placeholder never fails a delivered reply.
-  }
+      { retry: false, transport },
+    ),
+  );
 }
 
 /**
@@ -703,13 +712,15 @@ async function sendTelegramReplyWithTransport(
   const images = options.images ?? [];
   const settlePlaceholder = async (): Promise<TelegramReplySendResult> => {
     if (target.statusMessageId === undefined) return { messageIds };
-    await deleteTelegramMessage(config, target.chatId, target.statusMessageId);
+    // A leftover placeholder never fails a delivered reply.
+    await deleteTelegramMessage(config, target.chatId, target.statusMessageId).catch(() => {});
     return { statusMessageIdConsumed: true, messageIds };
   };
   const partialFailure = (error: unknown): Error => {
     const cause = error instanceof Error ? error.message : String(error);
-    return new Error(
+    return new TelegramReplyPartialError(
       `Telegram reply failed after ${images.length} photo(s) were sent (message ids: ${messageIds.join(", ")}); later text may have been accepted; nothing resent: ${cause}`,
+      messageIds,
       { cause: error },
     );
   };

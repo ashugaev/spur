@@ -838,7 +838,8 @@ function isTelegramMessageOwner(value: unknown): value is TelegramMessageOwner {
     Number.isInteger(owner.messageId) &&
     typeof owner.sessionId === "string" &&
     owner.sessionId.length > 0 &&
-    (owner.question === undefined || typeof owner.question === "string")
+    (owner.question === undefined || typeof owner.question === "string") &&
+    (owner.generalRoute === undefined || isTelegramRouteSnapshot(owner.generalRoute))
   );
 }
 
@@ -3897,22 +3898,56 @@ export function writeTelegramBindings(
   });
 }
 
+function readTelegramMessageLedger(path: string, requireReadable = false): { messages: unknown[] } {
+  if (!requireReadable && !existsSync(path)) return { messages: [] };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(path, "utf-8"));
+  } catch (error) {
+    if (requireReadable && !isEnoent(error)) throw error;
+    return { messages: [] };
+  }
+  if (isRecord(parsed) && Array.isArray(parsed["messages"]))
+    return { ...parsed, messages: parsed["messages"] };
+  if (requireReadable) throw new Error("Invalid Telegram message ownership ledger");
+  return { messages: [] };
+}
+
 function readTelegramMessages(
   dataDir: string,
   projectId: string,
   sourceId: string,
 ): TelegramMessageOwner[] {
+  return readTelegramMessageLedger(
+    telegramMessageFilePath(dataDir, projectId, sourceId),
+  ).messages.filter(isTelegramMessageOwner);
+}
+
+/** Retains legacy General post routes before an operator clears their allocation journal. */
+export function retainTelegramGeneralQuestionRoutes(
+  dataDir: string,
+  allocation: Extract<TelegramTopicAllocation, { phase: "creating" | "unknown" }>,
+): void {
+  const { route, sessionId, fallbackNotices } = allocation;
+  const keys = new Set(fallbackNotices?.filter((key) => key.startsWith("q:")));
+  if (keys.size === 0) return;
+  const { projectId, sourceId, chatId } = route;
   const path = telegramMessageFilePath(dataDir, projectId, sourceId);
-  if (!existsSync(path)) return [];
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(readFileSync(path, "utf-8"));
-  } catch {
-    return [];
-  }
-  if (!parsed || typeof parsed !== "object") return [];
-  const messages = (parsed as { messages?: unknown }).messages;
-  return Array.isArray(messages) ? messages.filter(isTelegramMessageOwner) : [];
+  const ledger = readTelegramMessageLedger(path, true);
+  const messages = ledger.messages.map((owner) => {
+    if (
+      !isTelegramMessageOwner(owner) ||
+      owner.sessionId !== sessionId ||
+      owner.chatId !== chatId ||
+      owner.generalRoute !== undefined ||
+      owner.question === undefined ||
+      !keys.has(`q:${owner.question}`)
+    )
+      return owner;
+    return { ...owner, generalRoute: route };
+  });
+  if (messages.some((message, index) => message !== ledger.messages[index]))
+    writeJsonFile(path, { ...ledger, messages });
 }
 
 /** Records bot messages a session sent, upserting by chat and message id. Empty ids write nothing. */
@@ -3920,7 +3955,7 @@ export function recordTelegramMessages(
   dataDir: string,
   projectId: string,
   sourceId: string,
-  owner: { sessionId: string; chatId: number; question?: string },
+  owner: Omit<TelegramMessageOwner, "messageId">,
   messageIds: number[],
 ): void {
   if (messageIds.length === 0) return;
@@ -3929,10 +3964,8 @@ export function recordTelegramMessages(
     (message) => message.chatId !== owner.chatId || !recorded.has(message.messageId),
   );
   const added = [...recorded].map((messageId) => ({
-    chatId: owner.chatId,
+    ...owner,
     messageId,
-    sessionId: owner.sessionId,
-    ...(owner.question !== undefined ? { question: owner.question } : {}),
   }));
   writeJsonFile(telegramMessageFilePath(dataDir, projectId, sourceId), {
     messages: [...kept, ...added].slice(-MAX_TELEGRAM_MESSAGES),
@@ -3974,9 +4007,15 @@ export function findTelegramQuestionMessages(
   sourceId: string,
   chatId: number,
   question: string,
+  matchesOwner?: (owner: TelegramMessageOwner) => boolean,
 ): number[] {
   return readTelegramMessages(dataDir, projectId, sourceId)
-    .filter((message) => message.chatId === chatId && message.question === question)
+    .filter(
+      (message) =>
+        message.chatId === chatId &&
+        message.question === question &&
+        (matchesOwner === undefined || matchesOwner(message)),
+    )
     .map((message) => message.messageId);
 }
 
