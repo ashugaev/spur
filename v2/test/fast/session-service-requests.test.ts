@@ -3878,9 +3878,17 @@ describe("SessionService requests", () => {
     });
 
     it("serializes held receipt admission with a consent declaration that awaits policy", async () => {
+      function deferred<T>() {
+        let resolve!: (value: T | PromiseLike<T>) => void;
+        const promise = new Promise<T>((complete) => {
+          resolve = complete;
+        });
+        return { promise, resolve };
+      }
+
       const f = await queuedConsentFixture();
-      const checkingPolicy = Promise.withResolvers<undefined>();
-      const allowPolicy = Promise.withResolvers<{ repositories: string[] }>();
+      const checkingPolicy = deferred<undefined>();
+      const allowPolicy = deferred<{ repositories: string[] }>();
       consentPolicyMock.mockImplementationOnce(() => {
         checkingPolicy.resolve(undefined);
         return allowPolicy.promise;
