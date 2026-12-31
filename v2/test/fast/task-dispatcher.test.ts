@@ -27,6 +27,14 @@ const schedule = {
   trigger: { kind: "interval", intervalSeconds: 60 },
 };
 
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
 async function fixture() {
   const dataDir = await createTempDir("spur-task-dispatcher-");
   const deps = { hasProject: (id: string) => id === project, getDataDir: () => dataDir };
@@ -166,10 +174,10 @@ it.each(["manual", "dispatch"] as const)(
     );
     await activate(dispatcher, 1);
     context.advance(60);
-    const entered = Promise.withResolvers<undefined>();
-    const birth = Promise.withResolvers<undefined>();
+    const entered = deferred();
+    const birth = deferred();
     const stallBirth = async () => {
-      entered.resolve(undefined);
+      entered.resolve();
       await birth.promise;
     };
     context.hooks.beforeManualBirth = first === "manual" ? stallBirth : async () => undefined;
@@ -184,7 +192,7 @@ it.each(["manual", "dispatch"] as const)(
             () => "started",
             (error: unknown) => error,
           );
-    birth.resolve(undefined);
+    birth.resolve();
     await leading;
     const outcome = await following;
     if (first === "manual") {
@@ -268,10 +276,10 @@ it("retires pending and prepared work on archive without requeueing it on unarch
   const dispatcher = context.makeDispatcher();
   await dispatcher.setPolicy(project, { expectedRevision: 0, rules: [schedule] }, authorization);
   await activate(dispatcher, 1);
-  const entered = Promise.withResolvers<undefined>();
-  const birth = Promise.withResolvers<undefined>();
+  const entered = deferred();
+  const birth = deferred();
   context.hooks.beforeDispatchBirth = async () => {
-    entered.resolve(undefined);
+    entered.resolve();
     await birth.promise;
   };
   context.advance(60);
@@ -332,7 +340,7 @@ it("retires pending and prepared work on archive without requeueing it on unarch
       authorization,
     );
   } finally {
-    birth.resolve(undefined);
+    birth.resolve();
     await tick;
   }
   expect((await dispatcher.list(project, new URLSearchParams())).occurrences).toEqual(
