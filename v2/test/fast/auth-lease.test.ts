@@ -15,6 +15,8 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AuthorizationCooldownError, AuthorizationError } from "../../src/auth-accounts.js";
 import {
+  AUTH_LEASE_CAPACITY_REFUSAL,
+  AUTH_LEASE_OWNER_NOT_RUNNING,
   AuthLease,
   NO_READY_CODEX_LEASE_ACCOUNT,
   ownerAlive,
@@ -195,11 +197,13 @@ describe("AuthLease client", () => {
     },
   );
 
-  it("preserves the exact legacy no-ready-account conflict only for opted-in binds", async () => {
+  it.each([
+    [409, NO_READY_CODEX_LEASE_ACCOUNT],
+    [409, AUTH_LEASE_CAPACITY_REFUSAL],
+    [400, AUTH_LEASE_OWNER_NOT_RUNNING],
+  ])("preserves exact legacy refusal %s %s only for opted-in binds", async (status, error) => {
     const { dataDir, configPath } = fixture();
-    const fetchMock = vi.fn<typeof fetch>(async () =>
-      json(409, { error: NO_READY_CODEX_LEASE_ACCOUNT }),
-    );
+    const fetchMock = vi.fn<typeof fetch>(async () => json(status, { error }));
     const lease = new AuthLease("http://127.0.0.1:4320", dataDir, configPath, fetchMock);
     const cooldown = await lease
       .register("sp-1", { preserveCooldown: true, durableCleanup: true })
@@ -211,9 +215,10 @@ describe("AuthLease client", () => {
     expect(ordinary).not.toBeInstanceOf(AuthorizationCooldownError);
     expect(ordinary).toHaveProperty(
       "message",
-      `Host authorization lease refused: HTTP 409: ${NO_READY_CODEX_LEASE_ACCOUNT}`,
+      `Host authorization lease refused: HTTP ${status}: ${error}`,
     );
     expect(fetchMock.mock.calls.map(([, init]) => init?.method)).toEqual(["POST", "POST"]);
+    expect(fetchMock.mock.calls.map(([, init]) => init?.redirect)).toEqual(["error", undefined]);
   });
 
   it.each([
@@ -222,6 +227,12 @@ describe("AuthLease client", () => {
     [409, { error: `${NO_READY_CODEX_LEASE_ACCOUNT}.` }],
     [409, { error: NO_READY_CODEX_LEASE_ACCOUNT, retryable: true }],
     [409, [NO_READY_CODEX_LEASE_ACCOUNT]],
+    [400, { error: AUTH_LEASE_CAPACITY_REFUSAL }],
+    [409, { error: AUTH_LEASE_OWNER_NOT_RUNNING }],
+    [500, { error: AUTH_LEASE_CAPACITY_REFUSAL }],
+    [400, { error: "Lease owner not running yet" }],
+    [400, { error: AUTH_LEASE_OWNER_NOT_RUNNING, retryable: true }],
+    [400, { error: "Owner directory is malformed" }],
   ])("keeps near-match legacy refusals generic (%s %j)", async (status, body) => {
     const { dataDir, configPath } = fixture();
     const fetchMock = vi.fn<typeof fetch>(async () => json(status, body));

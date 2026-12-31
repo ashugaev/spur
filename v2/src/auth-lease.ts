@@ -18,6 +18,8 @@ import { registrationSchema, type AuthRegistration } from "./auth-proxy.js";
 export const AUTH_LEASE_ID_PATTERN = /^lease_[0-9a-f]{32}$/;
 export const MAX_AUTH_LEASES = 32;
 export const NO_READY_CODEX_LEASE_ACCOUNT = "No ready codex account to lease";
+export const AUTH_LEASE_CAPACITY_REFUSAL = `At most ${MAX_AUTH_LEASES} authorization leases`;
+export const AUTH_LEASE_OWNER_NOT_RUNNING = "Lease owner not running";
 const REQUEST_TIMEOUT_MS = 10_000;
 const RELEASE_TIMEOUT_MS = 2_000;
 const OWNER_PROBE_TIMEOUT_MS = 1_000;
@@ -29,7 +31,15 @@ const cooldownSchema = z.object({
   provider: z.literal("codex").nullish(),
   cooldownUntil: z.iso.datetime({ offset: true }).nullish(),
 });
-const legacyNoReadySchema = z.object({ error: z.literal(NO_READY_CODEX_LEASE_ACCOUNT) }).strict();
+const legacyRefusalSchema = z
+  .object({
+    error: z.enum([
+      NO_READY_CODEX_LEASE_ACCOUNT,
+      AUTH_LEASE_CAPACITY_REFUSAL,
+      AUTH_LEASE_OWNER_NOT_RUNNING,
+    ]),
+  })
+  .strict();
 
 const storeSchema = z
   .object({
@@ -167,6 +177,7 @@ export class AuthLease {
       response = await this.fetchImpl(new URL("/auth-leases", this.leaseUrl), {
         method: "POST",
         headers: { "content-type": "application/json" },
+        ...(preserveCooldown ? { redirect: "error" as const } : {}),
         body: JSON.stringify({
           provider: "codex",
           leaseId,
@@ -196,7 +207,13 @@ export class AuthLease {
             cooldown.data.provider ?? null,
             cooldown.data.cooldownUntil ?? null,
           );
-        if (legacyNoReadySchema.safeParse(body).success)
+      }
+      if (preserveCooldown) {
+        const legacy = legacyRefusalSchema.safeParse(body);
+        if (
+          legacy.success &&
+          response.status === (legacy.data.error === AUTH_LEASE_OWNER_NOT_RUNNING ? 400 : 409)
+        )
           throw new AuthorizationCooldownError(message, "codex");
       }
       throw new AuthorizationError(message);
