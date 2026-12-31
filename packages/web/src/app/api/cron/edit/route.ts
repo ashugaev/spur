@@ -6,7 +6,8 @@ import type { CronJobEditDraft, CronJobEditResult } from "@/lib/types";
 function daemonPath(request: NextRequest): string {
   const query = new URLSearchParams();
   for (const name of ["project", "source", "trigger"]) {
-    query.set(name, request.nextUrl.searchParams.get(name)?.trim() ?? "");
+    const value = request.nextUrl.searchParams.get(name);
+    if (value !== null) query.set(name, value.trim());
   }
   return `/projects/cron/edit?${query}`;
 }

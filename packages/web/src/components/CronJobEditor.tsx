@@ -3,7 +3,8 @@
 import { useEffect, useRef, useState, type MutableRefObject } from "react";
 import { BusyContent } from "@/components/BusyContent";
 import { Spinner } from "@/components/icons/Spinner";
-import { INPUT_CLASS } from "@/design/classes";
+import { IconCloseButton } from "@/components/IconCloseButton";
+import { CHECKBOX_CLASS, INPUT_CLASS } from "@/design/classes";
 import { AGENT_OPTIONS } from "@/lib/agents";
 import {
   CronJobEditRequestError,
@@ -52,7 +53,12 @@ const BUTTON_CLASS =
 const LABEL_CLASS = "flex min-w-0 flex-col gap-1.5 text-[var(--color-text-secondary)]";
 
 function editableValues(draft: CronJobEditDraft): CronJobEditUpdate {
-  return { revision: draft.revision, schedule: draft.schedule, blocks: draft.blocks };
+  return {
+    revision: draft.revision,
+    schedule: draft.schedule,
+    blocks: draft.blocks,
+    enabled: draft.enabled,
+  };
 }
 
 export function CronJobEditor({
@@ -208,16 +214,10 @@ export function CronJobEditor({
           className="min-w-0 flex-1 truncate font-bold text-[var(--color-text-primary)]"
           id="cron-modal-title"
         >
-          <span className="uppercase tracking-label">Cron</span> / {identity.triggerId}
+          <span className="uppercase tracking-label">Cron</span> /{" "}
+          {identity.triggerId ?? identity.sourceId}
         </h2>
-        <button
-          aria-label="Close cron editor"
-          className="uppercase text-[var(--color-text-secondary)] focus-visible:text-[var(--color-accent)]"
-          onClick={requestBack}
-          type="button"
-        >
-          esc
-        </button>
+        <IconCloseButton label="Close cron editor" onClick={requestBack} escapeHint />
       </div>
       {loading ? (
         <div
@@ -287,10 +287,27 @@ export function CronJobEditor({
                 value={state.values.schedule}
               />
             </label>
-            <p className="text-[var(--color-text-secondary)]">
-              Source {identity.sourceId} · schedule affects:{" "}
-              {state.original.sourceTriggerIds.join(", ")}
-            </p>
+            <label className="flex min-h-11 w-fit items-center gap-2 font-bold uppercase tracking-label text-[var(--color-text-primary)]">
+              <input
+                aria-describedby={
+                  state.original.sourceTriggerIds.length > 0 ? "cron-source-triggers" : undefined
+                }
+                checked={state.values.enabled}
+                className={CHECKBOX_CLASS}
+                onChange={(event) => change({ ...state.values, enabled: event.target.checked })}
+                type="checkbox"
+              />
+              Schedule enabled
+            </label>
+            {state.original.sourceTriggerIds.length > 0 ? (
+              <p
+                className="break-words text-[var(--color-text-secondary)]"
+                id="cron-source-triggers"
+              >
+                Source {identity.sourceId} · schedule and state affect:{" "}
+                {state.original.sourceTriggerIds.join(", ")}
+              </p>
+            ) : null}
             {state.values.blocks.map((block, index) => (
               <div
                 className="flex min-w-0 flex-col gap-3 border-t border-[var(--color-border-subtle)] pt-3"
@@ -376,9 +393,7 @@ export function CronJobEditor({
               </div>
             ))}
           </fieldset>
-          <p className="text-[var(--color-text-secondary)]">
-            Saving applies the change from the next scheduled run.
-          </p>
+          <p className="text-[var(--color-text-secondary)]">Saving reloads the schedule.</p>
           <div className="flex justify-end gap-2">
             <button
               className={BUTTON_CLASS}

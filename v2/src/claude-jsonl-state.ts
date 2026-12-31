@@ -2,6 +2,7 @@ import { open, readFile, stat } from "node:fs/promises";
 import { createHash, type Hash } from "node:crypto";
 import { SCAN_CHUNK_BYTES, scanJsonlLines } from "./jsonl-scan.js";
 import { isSpurToolCommand } from "./snapshots.js";
+import { menuOptionDescription } from "./session-request.js";
 import type { SessionState, TranscriptEntry } from "./types.js";
 import type { ProviderTokenUsageSample } from "./token-usage.js";
 import { findLatestSessionFile, sessionFileForId } from "./agents/claude.js";
@@ -37,6 +38,8 @@ export interface ParsedRecord {
   hasToolUse?: boolean;
   /** True when a tool_use payload is explicitly asking the human a question. */
   requestsUserInput?: boolean;
+  /** Set when that question is one single-select AskUserQuestion with 1-8 options. */
+  pendingMenu?: ClaudePendingMenu;
   /** True when the record is Claude's synthetic "[Request interrupted by user…]" turn. */
   interrupted?: boolean;
   /** True when the record is a synthetic `error: "rate_limit"` API error. */
@@ -436,13 +439,52 @@ function extractClaudeTokenUsage(usage: Record<string, unknown>): ClaudeMessageT
     : null;
 }
 
+/** One single-select AskUserQuestion the agent waits on, answerable by option index. */
+export interface ClaudePendingMenu {
+  /** The AskUserQuestion tool_use id. */
+  id: string;
+  question: string;
+  options: { text: string; index: number; description?: string }[];
+}
+
+const MAX_MENU_OPTIONS = 8;
+
+function pendingMenuOf(tool: Record<string, unknown>): ClaudePendingMenu | undefined {
+  const questions = extractAskUserQuestions(tool["input"]);
+  const [only] = questions;
+  const id = tool["id"];
+  if (typeof id !== "string" || !id || questions.length !== 1 || !only) return undefined;
+  if (only.multiSelect === true || !only.options) return undefined;
+  if (only.options.length === 0 || only.options.length > MAX_MENU_OPTIONS) return undefined;
+  if (only.options.some((option) => !option.label.trim())) return undefined;
+  const question = only.prompt.trim() || only.header.trim();
+  if (!question) return undefined;
+  return {
+    id,
+    question,
+    options: only.options.map((option) => ({
+      text: option.label.trim(),
+      index: option.index,
+      ...(option.description ? { description: option.description } : {}),
+    })),
+  };
+}
+
+/** The single-select menu the trailing assistant record waits on, if any. */
+export function pendingClaudeMenu(records: ParsedRecord[]): ClaudePendingMenu | undefined {
+  const last = records.at(-1);
+  return last?.type === "assistant" && last.requestsUserInput ? last.pendingMenu : undefined;
+}
+
 /** Detect tool_use blocks and whether any explicitly asks the human a question. */
 function extractToolUseHints(blocks: unknown[]): {
   hasToolUse: boolean;
   requestsUserInput: boolean;
+  pendingMenu?: ClaudePendingMenu;
 } {
   let hasToolUse = false;
   let requestsUserInput = false;
+  let pendingMenu: ClaudePendingMenu | undefined;
   for (const block of blocks) {
     if (
       typeof block !== "object" ||
@@ -459,9 +501,10 @@ function extractToolUseHints(blocks: unknown[]): {
     const inp = input as Record<string, unknown>;
     if (Array.isArray(inp["questions"]) && inp["questions"].length > 0) {
       requestsUserInput = true;
+      pendingMenu = pendingMenuOf(tool);
     }
   }
-  return { hasToolUse, requestsUserInput };
+  return { hasToolUse, requestsUserInput, ...(pendingMenu ? { pendingMenu } : {}) };
 }
 
 export function extractTextContent(message: Record<string, unknown>): string {
@@ -570,6 +613,7 @@ export function parseJsonlRecord(line: string, timestampMs: number): ParsedRecor
       ...(stopReason ? { stopReason } : {}),
       hasToolUse: toolUseHints.hasToolUse,
       ...(toolUseHints.requestsUserInput ? { requestsUserInput: true } : {}),
+      ...(toolUseHints.pendingMenu ? { pendingMenu: toolUseHints.pendingMenu } : {}),
       ...(isRateLimit ? { rateLimited: true } : {}),
       ...(limitFingerprint ? { limitFingerprint } : {}),
       ...(rateLimitResetAtMs !== undefined ? { rateLimitResetAtMs } : {}),
@@ -938,6 +982,7 @@ export async function readClaudeJsonlState(
 interface ClaudeQuestionOption {
   label: string;
   index: number;
+  description?: string;
 }
 
 interface ClaudeQuestion {
@@ -960,15 +1005,18 @@ function extractAskUserQuestions(input: unknown): ClaudeQuestion[] {
     const prompt = typeof q["question"] === "string" ? q["question"] : "";
     const optionsValue = q["options"];
     const options = Array.isArray(optionsValue)
-      ? optionsValue.map((option, index) => ({
-          label:
-            typeof option === "object" &&
-            option !== null &&
-            typeof (option as Record<string, unknown>)["label"] === "string"
-              ? ((option as Record<string, unknown>)["label"] as string)
-              : "",
-          index,
-        }))
+      ? optionsValue.map((option, index) => {
+          const record =
+            typeof option === "object" && option !== null
+              ? (option as Record<string, unknown>)
+              : {};
+          const description = menuOptionDescription(record["description"]);
+          return {
+            label: typeof record["label"] === "string" ? record["label"] : "",
+            index,
+            ...(description ? { description } : {}),
+          };
+        })
       : undefined;
     const multiSelect = typeof q["multiSelect"] === "boolean" ? q["multiSelect"] : undefined;
     questions.push({
@@ -1015,6 +1063,10 @@ export function parseConversationBatch(
     const message = unwrapMessage(parsed);
     const role = extractRole(parsed, message);
     if (role !== "user" && role !== "assistant") continue;
+    // A typed record other than the turn itself (Claude Code's api-request-blob echoes
+    // the prompt with its <system-reminder> context blocks) is no conversation turn.
+    const type = parsed["type"];
+    if (typeof type === "string" && type !== role) continue;
 
     const timestampMs = extractTimestampMs(parsed, message, nowMs);
 

@@ -238,6 +238,61 @@ describe("session-pr", () => {
     expect(result.binding).toEqual(case_.own ? binding : null);
   });
 
+  it("push evidence: owns a bound PR proven only by push evidence", async () => {
+    readBranchDestinationMock.mockResolvedValue({
+      status: "known",
+      push: null,
+      upstream: null,
+      pushed: { url: "git@github.com:acme/api.git", branch: "feature/native-pr-binding" },
+    });
+    readRemoteUrlsMock.mockResolvedValue(new Map());
+    const binding = {
+      number: 42,
+      repo: "acme/api",
+      url: "https://github.com/acme/api/pull/42",
+    };
+    ghMock.mockResolvedValueOnce(headMetadata("feature/native-pr-binding", "acme/api"));
+    const result = await resolveSessionPrBinding(makeSession({ pr: binding }));
+    expect(result.binding).toEqual(binding);
+  });
+
+  it("push evidence: rejects a same-name fork PR despite push evidence", async () => {
+    readBranchDestinationMock.mockResolvedValue({
+      status: "known",
+      push: null,
+      upstream: null,
+      pushed: { url: "git@github.com:acme/api.git", branch: "feature/native-pr-binding" },
+    });
+    readRemoteUrlsMock.mockResolvedValue(new Map());
+    ghMock
+      .mockResolvedValueOnce(headMetadata("feature/native-pr-binding", "other/api"))
+      .mockResolvedValueOnce("[]");
+    const result = await resolveSessionPrBinding(
+      makeSession({
+        pr: { number: 42, repo: "acme/api", url: "https://github.com/acme/api/pull/42" },
+      }),
+    );
+    expect(result.binding).toBeNull();
+  });
+
+  it("push evidence: owns a bound PR on a branch tracking origin main", async () => {
+    readBranchDestinationMock.mockResolvedValue({
+      status: "known",
+      push: null,
+      upstream: { url: "git@github.com:acme/api.git", branch: "main" },
+      pushed: { url: "git@github.com:acme/api.git", branch: "feature/native-pr-binding" },
+    });
+    readRemoteUrlsMock.mockResolvedValue(new Map());
+    const binding = {
+      number: 42,
+      repo: "acme/api",
+      url: "https://github.com/acme/api/pull/42",
+    };
+    ghMock.mockResolvedValueOnce(headMetadata("feature/native-pr-binding", "acme/api"));
+    const result = await resolveSessionPrBinding(makeSession({ pr: binding }));
+    expect(result.binding).toEqual(binding);
+  });
+
   it("checks a known unpushed branch's foreign reference before requiring ownership", async () => {
     readBranchDestinationMock.mockResolvedValue({ status: "known", push: null, upstream: null });
     readRemoteUrlsMock.mockResolvedValue(new Map());

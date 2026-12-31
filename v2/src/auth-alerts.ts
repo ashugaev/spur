@@ -1,9 +1,8 @@
-import { randomUUID } from "node:crypto";
-import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { z } from "zod";
 import { authProviderSchema, type AuthProvider } from "./auth-accounts.js";
 import { logSpurEventUncollapsed } from "./event-log.js";
+import { readPersistedEntries, writePersistedEntries } from "./persisted-alerts.js";
 import { isTerminalSessionStatus, type SessionRecord } from "./types.js";
 import type { QuotaSourceResult } from "./usage-report.js";
 
@@ -23,7 +22,6 @@ const entrySchema = z.object({
   provider: authProviderSchema,
   since: z.string(),
 });
-const fileSchema = z.object({ schema: z.literal(1), entries: z.array(entrySchema) });
 export type AlertEntry = z.infer<typeof entrySchema>;
 
 export interface ManagedBreakage {
@@ -94,14 +92,6 @@ function entryKey(entry: AlertEntry): string {
   return `${entry.id}@${entry.since}`;
 }
 
-function atomicWrite(path: string, content: string): void {
-  mkdirSync(dirname(path), { recursive: true });
-  const temporary = `${path}.tmp.${process.pid}.${randomUUID()}`;
-  writeFileSync(temporary, content, { mode: 0o600 });
-  renameSync(temporary, path);
-  chmodSync(path, 0o600);
-}
-
 export interface AuthAlertsDeps {
   dataDir: string;
   /** Called once per newly opened breakage, only after the alert file holds it. */
@@ -131,24 +121,8 @@ export class AuthAlerts {
     return run;
   }
 
-  private readStored(): AlertEntry[] {
-    let raw: string;
-    try {
-      raw = readFileSync(this.path, "utf8");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-      throw error;
-    }
-    try {
-      const parsed = fileSchema.safeParse(JSON.parse(raw));
-      return parsed.success ? parsed.data.entries : [];
-    } catch {
-      return [];
-    }
-  }
-
   private evaluateNow(input: AlertEvaluationInput, now: Date): AlertEvaluation {
-    const stored = this.readStored();
+    const stored = readPersistedEntries(this.path, entrySchema);
     const labels = new Map<string, string>();
     const next: AlertEntry[] = [];
 
@@ -183,10 +157,9 @@ export class AuthAlerts {
     const opened = next.filter((entry) => !storedKeys.has(entryKey(entry)));
     const changed = opened.length > 0 || stored.length !== next.length;
     if (changed) {
-      const write = this.deps.write ?? atomicWrite;
       let written = true;
       try {
-        write(this.path, `${JSON.stringify({ schema: 1, entries: next }, null, 2)}\n`);
+        writePersistedEntries(this.path, next, this.deps.write);
       } catch {
         written = false;
       }

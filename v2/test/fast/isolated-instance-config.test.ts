@@ -46,12 +46,54 @@ describe("isolated instance config", () => {
       userConfigPath: join(tmp, "does-not-exist.yaml"),
       basePath,
       outputPath,
+      hostAuth: false,
     });
 
     const parsed = parsedMap(readFileSync(outputPath, "utf8"));
     expect(parsed.server).toEqual({ host: "127.0.0.1", port: 4321 });
     expect(parsed.dataDir).toBe("/tmp/spur-iso/data");
     expect(parsed.voice).toBeUndefined();
+    expect(parsed.authRotation).toBeUndefined();
+  });
+
+  it("points hostAuth at the host daemon on loopback, 4310 without user config", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "spur-iso-instance-"));
+    cleanupPaths.push(tmp);
+    const basePath = join(tmp, "config.yaml");
+    const outputPath = join(tmp, "out.yaml");
+    writeFileSync(basePath, baseYaml, "utf8");
+
+    writeIsolatedInstanceConfig({
+      userConfigPath: join(tmp, "does-not-exist.yaml"),
+      basePath,
+      outputPath,
+      hostAuth: true,
+    });
+
+    const parsed = parsedMap(readFileSync(outputPath, "utf8"));
+    expect(parsed.authRotation).toEqual({ leaseUrl: "http://127.0.0.1:4310" });
+    expect(parsed.server).toEqual({ host: "127.0.0.1", port: 4321 });
+  });
+
+  it.each([
+    ["server:\n  port: 4400\n", "http://127.0.0.1:4400"],
+    ["server:\n  host: 100.1.2.3\n  port: 4400\n", "http://127.0.0.1:4400"],
+    ["server:\n  port: 0\n", "http://127.0.0.1:4310"],
+    [
+      "authRotation:\n  cooldownMinutes: 5\n  leaseUrl: http://127.0.0.1:1\n",
+      "http://127.0.0.1:4310",
+    ],
+  ])("derives hostAuth leaseUrl from %j", (userYaml, leaseUrl) => {
+    const input = {
+      baseYaml,
+      userYaml,
+      userConfigDir: "/home/user/.spur",
+      userConfigPath: "/home/user/.spur/config.yaml",
+    };
+    expect(
+      parsedMap(buildIsolatedInstanceConfig({ ...input, hostAuth: true })).authRotation,
+    ).toEqual({ leaseUrl });
+    expect(parsedMap(buildIsolatedInstanceConfig(input)).authRotation).toBeUndefined();
   });
 
   it("merges voice block when user config has it", () => {

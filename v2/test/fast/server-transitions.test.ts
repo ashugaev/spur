@@ -96,10 +96,10 @@ describe("GET /sessions/transitions", () => {
   });
 
   it("writes one http.request.slow event for a request above the threshold", async () => {
-    const realNow = performance.now.bind(performance);
-    const clock = vi.spyOn(performance, "now");
+    let now = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
     vi.spyOn(SessionService.prototype, "listSessionTransitions").mockImplementation(async () => {
-      clock.mockImplementation(() => realNow() + 5_000);
+      now = 5_000;
       return { entries: [], nextCursor: "opaque.1", hasMore: false };
     });
     const { base, dataDir } = await setup();

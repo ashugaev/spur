@@ -15,6 +15,9 @@ import { resolveWorkspaceState } from "./workspace-store.js";
 import { workspaceIdOf } from "./session-desk.js";
 
 export type ConsentDecision = "approved" | "rejected" | "revoked";
+export const MAX_CONSENT_SUMMARY = 300;
+/** A proposal expires this long after it is made. */
+export const CONSENT_TTL_MS = 24 * 60 * 60_000;
 export interface InterfaceConsent {
   version: 1;
   session: string;
@@ -23,9 +26,6 @@ export interface InterfaceConsent {
   branch: string;
   baseBranch: string;
   projectId: string;
-  sourceId: string;
-  chatId: number;
-  approverUserId: number;
   manifest: InterfaceManifest;
   manifestDigest: string;
   baselineDigest: string;
@@ -33,25 +33,28 @@ export interface InterfaceConsent {
   generation: number;
   expiresAt: string;
   decision: "pending" | ConsentDecision;
-  delivery: "pending" | "sent" | "failed";
   decidedAt?: string;
   outbox: "pending" | "published";
   boundPr?: { number: number; headRepository: string };
+  /** Agent summary shown with the request, at most 300 characters. Local only, never published. */
+  summary?: string;
+  /** Artifact id of the full manifest text. */
+  manifestArtifact?: string;
+  /** Artifact ids of images shown with the request. */
+  images?: string[];
 }
 
 export type ConsentRejectReason =
-  | "not-delivered"
   | "decided"
   | "expired"
   | "binding-mismatch"
-  | "not-approver"
   | "superseded"
   | "policy-unavailable"
   | "policy-changed"
   | "task-changed"
   | "retired";
 
-/** A refused approval click; `reason` picks the text shown to the clicker. */
+/** A refused approval answer; `reason` picks the text shown to the answerer. */
 export class ConsentRejectedError extends Error {
   constructor(
     readonly reason: ConsentRejectReason,
@@ -62,21 +65,16 @@ export class ConsentRejectedError extends Error {
   }
 }
 
-export async function consentPolicy(
-  allowedUsers: number[] | undefined,
-): Promise<{ repositories: string[]; approverUserId: number }> {
+export async function consentPolicy(): Promise<{ repositories: string[] }> {
   const path = process.env.SPUR_REVIEW_APP_CONFIG;
   if (!path) throw new Error("Interface approval requires SPUR_REVIEW_APP_CONFIG");
   const config = object(await readJson(path));
-  const approverUserId = integer(object(config.consent).approverUserId);
-  if (!allowedUsers?.includes(approverUserId))
-    throw new Error("Designated interface approver is not allowed by this source");
   if (
     !Array.isArray(config.repositories) ||
     !config.repositories.every((repo): repo is string => typeof repo === "string")
   )
     throw new Error("Invalid review repository policy");
-  return { repositories: config.repositories, approverUserId };
+  return { repositories: config.repositories };
 }
 
 export async function repositoryOf(worktree: string): Promise<string> {
@@ -100,7 +98,6 @@ export function proposeConsent(
     | "generation"
     | "expiresAt"
     | "decision"
-    | "delivery"
     | "outbox"
     | "authority"
   > & { authority?: string },
@@ -130,49 +127,46 @@ export function proposeConsent(
     baselineDigest: baselineDigest(manifest),
     challenge: randomUUID(),
     generation: (previous?.generation ?? 0) + 1,
-    expiresAt: new Date(now + 24 * 60 * 60_000).toISOString(),
+    expiresAt: new Date(now + CONSENT_TTL_MS).toISOString(),
     decision: "pending",
-    delivery: "pending",
     outbox: "pending",
   };
 }
 
+/** True when `previous` is a live pending request for the same manifest on the same branch. */
+export function consentStillPending(
+  previous: InterfaceConsent | null,
+  next: Pick<InterfaceConsent, "branch" | "baseBranch" | "manifest">,
+  now = Date.now(),
+): previous is InterfaceConsent {
+  return (
+    previous?.decision === "pending" &&
+    Date.parse(previous.expiresAt) > now &&
+    previous.branch === next.branch &&
+    previous.baseBranch === next.baseBranch &&
+    previous.manifestDigest === manifestDigest(parseManifest(next.manifest))
+  );
+}
+
+/** Every source answers the same way: the session and its current challenge decide. */
 export function decideConsent(
   record: InterfaceConsent,
   input: {
     session: string;
-    sourceId: string;
     projectId: string;
-    chatId: number;
-    actor: number;
     challenge: string;
     decision: ConsentDecision;
   },
   now = Date.now(),
 ): InterfaceConsent {
-  if (record.delivery !== "sent")
-    throw new ConsentRejectedError(
-      "not-delivered",
-      "Interface approval challenge was not delivered",
-    );
   if (record.decision !== "pending")
     throw new ConsentRejectedError("decided", "Interface approval challenge is already decided");
   if (Date.parse(record.expiresAt) <= now)
     throw new ConsentRejectedError("expired", "Interface approval challenge expired");
-  if (
-    input.session !== record.session ||
-    input.sourceId !== record.sourceId ||
-    input.projectId !== record.projectId ||
-    input.chatId !== record.chatId
-  )
+  if (input.session !== record.session || input.projectId !== record.projectId)
     throw new ConsentRejectedError(
       "binding-mismatch",
-      "Interface approval challenge belongs to another session/source/chat",
-    );
-  if (input.actor !== record.approverUserId)
-    throw new ConsentRejectedError(
-      "not-approver",
-      "Interface approval challenge belongs to another actor",
+      "Interface approval challenge belongs to another session",
     );
   if (input.challenge !== record.challenge)
     throw new ConsentRejectedError("superseded", "Interface approval challenge was superseded");
@@ -182,6 +176,33 @@ export function decideConsent(
     decidedAt: new Date(now).toISOString(),
     outbox: "pending",
   };
+}
+
+/** "<kind> <id>" per manifest surface, in manifest order. */
+export function consentSurfaceNames(record: Pick<InterfaceConsent, "manifest">): string[] {
+  return record.manifest.surfaces.map((surface) => `${surface.kind} ${surface.id}`);
+}
+
+/** Short approval request text: summary, surface names, manifest artifact name. */
+export function presentConsentRequest(
+  summary: string,
+  surfaces: string[],
+  manifestArtifact: string,
+): string {
+  return [
+    summary,
+    "",
+    `Surfaces: ${surfaces.join(", ")}`,
+    `Full manifest: session artifact ${manifestArtifact}`,
+  ].join("\n");
+}
+
+/** Summary capped at MAX_CONSENT_SUMMARY characters, ellipsis on cut. */
+export function consentSummary(text: string): string {
+  const trimmed = text.trim();
+  return trimmed.length > MAX_CONSENT_SUMMARY
+    ? `${trimmed.slice(0, MAX_CONSENT_SUMMARY - 1)}…`
+    : trimmed;
 }
 
 /** Markdown approval text: bold header, one block per surface, empty clause lists omitted. */
@@ -215,7 +236,6 @@ export function parseConsent(value: unknown): InterfaceConsent {
     "branch",
     "baseBranch",
     "projectId",
-    "sourceId",
     "challenge",
     "expiresAt",
   ] as const)
@@ -223,13 +243,9 @@ export function parseConsent(value: unknown): InterfaceConsent {
       throw new Error("Invalid interface consent record");
   if (
     data.version !== 1 ||
-    !Number.isSafeInteger(data.chatId) ||
-    !Number.isSafeInteger(data.approverUserId) ||
-    Number(data.approverUserId) <= 0 ||
     !Number.isSafeInteger(data.generation) ||
     Number(data.generation) < 1 ||
     !["pending", "approved", "rejected", "revoked"].includes(String(data.decision)) ||
-    !["pending", "sent", "failed"].includes(String(data.delivery)) ||
     !["pending", "published"].includes(String(data.outbox)) ||
     !Number.isFinite(Date.parse(String(data.expiresAt))) ||
     data.manifestDigest !== manifestDigest(manifest) ||
@@ -238,7 +254,14 @@ export function parseConsent(value: unknown): InterfaceConsent {
     data.baseBranch !== manifest.baseBranch ||
     (data.decision !== "pending" &&
       (typeof data.decidedAt !== "string" || !Number.isFinite(Date.parse(data.decidedAt)))) ||
-    (data.decision === "pending" && data.outbox === "published")
+    (data.decision === "pending" && data.outbox === "published") ||
+    (data.summary !== undefined &&
+      (typeof data.summary !== "string" || data.summary.length > MAX_CONSENT_SUMMARY)) ||
+    (data.manifestArtifact !== undefined &&
+      (typeof data.manifestArtifact !== "string" || !data.manifestArtifact)) ||
+    (data.images !== undefined &&
+      (!Array.isArray(data.images) ||
+        !data.images.every((id) => typeof id === "string" && id.length > 0)))
   )
     throw new Error("Invalid interface consent record");
   if (data.boundPr !== undefined) {
@@ -277,10 +300,7 @@ export async function reconcileInterfaceConsent(dataDir: string, sessionId: stri
     throw new Error("Interface consent PR/task mismatch");
   const configPath = process.env.SPUR_REVIEW_APP_CONFIG;
   if (!configPath) throw new Error("Interface consent publication requires App config");
-  const raw = await readJson(configPath);
-  if (integer(object(object(raw).consent).approverUserId) !== record.approverUserId)
-    throw new Error("Interface approver policy changed");
-  const config = parseConfig(raw);
+  const config = parseConfig(await readJson(configPath));
   if (!config.repositories.includes(record.repository))
     throw new Error("Interface repository is not allowed");
   const code = new GitHubApp(config.code, record.repository);

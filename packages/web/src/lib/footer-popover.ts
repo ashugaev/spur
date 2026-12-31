@@ -3,7 +3,8 @@
 import { type FocusEvent, useEffect, useRef, useState } from "react";
 
 const HOVER_OPEN_DELAY_MS = 100;
-const TOUCH_POINTER_QUERY = "(hover: none) and (pointer: coarse)";
+// Byte-equal to the `touch` custom variant in app/globals.css.
+export const TOUCH_POINTER_QUERY = "(hover: none) and (pointer: coarse)";
 
 export interface FooterPopover<T extends HTMLElement = HTMLDivElement> {
   containerRef: React.MutableRefObject<T | null>;
@@ -12,6 +13,8 @@ export interface FooterPopover<T extends HTMLElement = HTMLDivElement> {
   onMouseEnter(): void;
   onMouseLeave(): void;
   toggle(): void;
+  /** Opens and holds open until a close path runs; mouseleave no longer closes it. */
+  pin(): void;
   dismiss(): void;
 }
 
@@ -23,12 +26,15 @@ export function isTouchPointer(): boolean {
 // pointer crossing a gap between trigger and card does not close it.
 // popoverRef: the popover node when it is rendered outside containerRef (a
 // portal); a touch tap on it counts as inside.
+// hover: false turns mouseenter/mouseleave into no-ops (phone sheets open on tap only).
 export function useFooterPopover<T extends HTMLElement = HTMLDivElement>({
   closeDelayMs = 0,
   popoverRef,
+  hover = true,
 }: {
   closeDelayMs?: number;
   popoverRef?: React.MutableRefObject<HTMLElement | null>;
+  hover?: boolean;
 } = {}): FooterPopover<T> {
   const [hovered, setHovered] = useState(false);
   const [pinned, setPinned] = useState(false);
@@ -92,6 +98,7 @@ export function useFooterPopover<T extends HTMLElement = HTMLDivElement>({
       }
     },
     onMouseEnter() {
+      if (!hover) return;
       setDismissed(false);
       clearHoverTimer();
       clearCloseTimer();
@@ -101,6 +108,7 @@ export function useFooterPopover<T extends HTMLElement = HTMLDivElement>({
       }, HOVER_OPEN_DELAY_MS);
     },
     onMouseLeave() {
+      if (!hover) return;
       clearHoverTimer();
       setDismissed(false);
       if (closeDelayMs <= 0) {
@@ -116,6 +124,12 @@ export function useFooterPopover<T extends HTMLElement = HTMLDivElement>({
     toggle() {
       setDismissed(false);
       setPinned((current) => !current);
+    },
+    pin() {
+      clearHoverTimer();
+      clearCloseTimer();
+      setDismissed(false);
+      setPinned(true);
     },
     dismiss: close,
   };

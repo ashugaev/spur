@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { homedir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
+import { AuthorizationCooldownError } from "./auth-accounts.js";
 import { isDefaultInstanceConfigPath, loadConfig, loadInstanceConfigReadOnly } from "./config.js";
 import { resolveSystemdScope } from "./host-install.js";
 import { SPUR_SIDECAR_NAME_ENV } from "./sidecar-runtime.js";
@@ -16,6 +17,8 @@ import {
   type GithubPrCheckUnavailablePayload,
   type OpenPrActionRequiredPayload,
   type SessionNotRestorablePayload,
+  type AccountCooldownPayload,
+  type SessionRateLimitedPayload,
   type SidecarPortConflictPayload,
 } from "./types.js";
 
@@ -142,6 +145,8 @@ async function requestWith<T>(
   const { response, payload } = result;
   if (!response.ok) {
     const message = formatDaemonError(response.status, payload, path);
+    if (isQuotaBlockedPayload(payload) && payload.code === "account_cooldown")
+      throw new AuthorizationCooldownError(message);
     throw new Error(message);
   }
 
@@ -192,6 +197,17 @@ function isSessionNotRestorablePayload(payload: unknown): payload is SessionNotR
   );
 }
 
+function isQuotaBlockedPayload(
+  payload: unknown,
+): payload is AccountCooldownPayload | SessionRateLimitedPayload {
+  if (!payload || typeof payload !== "object") return false;
+  const record = payload as Partial<AccountCooldownPayload | SessionRateLimitedPayload>;
+  return (
+    (record.code === "account_cooldown" || record.code === "session_rate_limited") &&
+    typeof record.error === "string"
+  );
+}
+
 function openPrActionCommand(path: string, sessionId: string): string | null {
   const action = path.match(/^\/sessions\/[^/]+\/(complete|kill)$/)?.[1];
   if (!action) return null;
@@ -229,6 +245,11 @@ function formatDaemonError(status: number, payload: unknown, path: string): stri
         : `\`spur respawn ${payload.sessionId}\` to start a fresh session`,
     );
     return `${payload.reason}. Try ${hints.join(" or ")}.`;
+  }
+  if (isQuotaBlockedPayload(payload)) {
+    return payload.code === "account_cooldown"
+      ? `${payload.error}. Retry with --force-quota or spur auth clear-limit <accountId>.`
+      : `${payload.error}. Retry with --force-quota.`;
   }
   if (typeof payload === "object" && payload !== null && "error" in payload) {
     const error = payload.error;
@@ -666,6 +687,20 @@ export async function patchJson<T>(
   const baseUrl = await ensureServer(cliEntrypoint, configPath);
   return requestJson<T>(baseUrl, path, {
     method: "PATCH",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+export async function putJson<T>(
+  cliEntrypoint: string,
+  path: string,
+  body: unknown,
+  configPath?: string,
+): Promise<T> {
+  const baseUrl = await ensureServer(cliEntrypoint, configPath);
+  return requestJson<T>(baseUrl, path, {
+    method: "PUT",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
   });

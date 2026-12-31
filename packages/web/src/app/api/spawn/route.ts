@@ -1,6 +1,10 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { spurJsonInit, spurRequestJson } from "@/lib/spur-daemon";
-import { spawnBatchConflictResponse, spurErrorResponse } from "@/lib/spur-error-response";
+import {
+  quotaBlockedResponse,
+  spawnBatchConflictResponse,
+  spurErrorResponse,
+} from "@/lib/spur-error-response";
 import type { AgentName } from "@/lib/agents";
 import type { SpawnOverrides, SpurSessionView } from "@/lib/types";
 
@@ -20,8 +24,10 @@ interface SpawnBody {
   reuseWorkspaceSessionId?: string;
   bootstrap?: boolean;
   slots?: { links?: Array<{ label: string; url: string }> };
+  backlogUrl?: string;
   preflightBatchId?: string;
   authAccountId?: string;
+  forceQuota?: boolean;
 }
 
 export async function POST(request: NextRequest) {
@@ -50,6 +56,7 @@ export async function POST(request: NextRequest) {
       body.overrides && Object.keys(body.overrides).length > 0 ? body.overrides : undefined;
 
     const payload: Record<string, unknown> = { project, prompt };
+    if (body.backlogUrl !== undefined) payload.backlogUrl = body.backlogUrl;
     if (Array.isArray(body.attachments) && body.attachments.length > 0) {
       payload.attachments = body.attachments;
     }
@@ -61,6 +68,7 @@ export async function POST(request: NextRequest) {
     if (body.authAccountId?.trim()) payload.authAccountId = body.authAccountId.trim();
     if (body.branch?.trim()) payload.branch = body.branch.trim();
     if (body.planMode === true) payload.planMode = true;
+    if (body.forceQuota === true) payload.forceQuota = true;
     if (body.selfDestruct) payload.selfDestruct = body.selfDestruct;
     if (filteredSteps && filteredSteps.length > 0) payload.steps = filteredSteps;
     if (overrides) payload.overrides = overrides;
@@ -79,7 +87,9 @@ export async function POST(request: NextRequest) {
     return NextResponse.json(session, { status: 201 });
   } catch (error) {
     return (
-      spawnBatchConflictResponse(error) ?? spurErrorResponse(error, "Failed to spawn Spur session")
+      spawnBatchConflictResponse(error) ??
+      quotaBlockedResponse(error) ??
+      spurErrorResponse(error, "Failed to spawn Spur session")
     );
   }
 }

@@ -21,6 +21,7 @@ export interface CronRow {
   name: string;
   subtitle: string | null;
   disk: CronDiskState;
+  paused: boolean;
   source: CronSourceView;
   trigger: CronTriggerView | null;
   lastTick: string | null;
@@ -51,11 +52,12 @@ export class CronJobEditRequestError extends Error {
 }
 
 function editUrl(identity: CronJobEditIdentity): string {
-  return `/api/cron/edit?${new URLSearchParams({
+  const params = new URLSearchParams({
     project: identity.projectId,
     source: identity.sourceId,
-    trigger: identity.triggerId,
-  })}`;
+  });
+  if (identity.triggerId !== undefined) params.set("trigger", identity.triggerId);
+  return `/api/cron/edit?${params}`;
 }
 
 async function editResponse<T>(response: Response): Promise<T> {
@@ -124,6 +126,7 @@ export function buildCronRows(response: CronJobsResponse, allProjects: boolean):
           name,
           subtitle: subtitle || null,
           disk: trigger && trigger.disk !== "same" ? trigger.disk : source.disk,
+          paused: source.disk !== "added" && source.enabled === false,
           source,
           trigger,
           lastTick: source.recentTicks[0] ?? null,

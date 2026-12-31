@@ -1,7 +1,8 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { parseDocument } from "yaml";
 import { SessionService } from "../../src/session-service.js";
 import { startServer } from "../../src/server.js";
 import type { CronJobEditDraft, CronJobsResponse, SessionView } from "../../src/types.js";
@@ -30,7 +31,28 @@ afterEach(async () => {
   await cleanupTrackedTempDirs();
 });
 
-async function bootServer(options: { runOnStart?: boolean; prompt?: string } = {}): Promise<{
+async function startCronServer(configPath: string) {
+  return startOnFreePort(
+    (_port, path) => startServer(path, { info: () => undefined, warn: () => undefined }),
+    async (port) => {
+      const document = parseDocument(await readFile(configPath, "utf8"));
+      const [parseError] = document.errors;
+      if (parseError) throw parseError;
+      document.setIn(["server", "port"], port);
+      document.setIn(["projects", "demo", "sources", "hook", "port"], await findFreePort());
+      await writeFile(configPath, document.toString(), "utf8");
+      return configPath;
+    },
+  );
+}
+
+async function bootServer(
+  options: {
+    runOnStart?: boolean;
+    prompt?: string;
+    sibling?: boolean;
+  } = {},
+): Promise<{
   port: number;
   configPath: string;
   dataDir: string;
@@ -42,6 +64,47 @@ async function bootServer(options: { runOnStart?: boolean; prompt?: string } = {
   await mkdir(repoDir, { recursive: true });
   await mkdir(dataDir, { recursive: true });
   const configPath = join(root, "spur.yaml");
+  await writeFile(
+    configPath,
+    [
+      "server:",
+      "  host: 127.0.0.1",
+      "  port: 1",
+      `tmux: {socketName: ${basename(root)}}`,
+      `dataDir: ${dataDir}`,
+      `worktreeDir: ${join(root, "worktrees")}`,
+      "projects:",
+      "  demo:",
+      `    path: ${repoDir}`,
+      "    sources:",
+      `      nightly: {type: cron, schedule: '0 3 * * *', runOnStart: ${options.runOnStart === true}}`,
+      "      hook:",
+      "        type: webhook",
+      "        host: 127.0.0.1",
+      "        port: 1",
+      "        path: /hook",
+      "        secret: webhook-secret-x",
+      "    triggers:",
+      "      audit:",
+      "        source: nightly",
+      "        event: cron:tick",
+      "        spawn:",
+      `          prompt: ${options.prompt ?? "audit sessions"}`,
+      "          overrides: {worktree: true}",
+      ...(options.sibling
+        ? [
+            "      sibling:",
+            "        source: nightly",
+            "        event: cron:tick",
+            "        send: {prompt: sibling report}",
+          ]
+        : []),
+      "  plain:",
+      `    path: ${repoDir}`,
+      "    sessionPrefix: plain",
+    ].join("\n"),
+    "utf8",
+  );
   await writeFile(
     join(dataDir, "events.jsonl"),
     [
@@ -68,47 +131,7 @@ async function bootServer(options: { runOnStart?: boolean; prompt?: string } = {
       .concat("\n"),
     "utf8",
   );
-  // Both the daemon port and the webhook port are released before the bind, so
-  // each retry re-picks both.
-  const { server, port } = await startOnFreePort(
-    (_port, path) => startServer(path, { info: () => undefined, warn: () => undefined }),
-    async (port) => {
-      const webhookPort = await findFreePort();
-      await writeFile(
-        configPath,
-        [
-          "server:",
-          "  host: 127.0.0.1",
-          `  port: ${port}`,
-          `dataDir: ${dataDir}`,
-          `worktreeDir: ${join(root, "worktrees")}`,
-          "projects:",
-          "  demo:",
-          `    path: ${repoDir}`,
-          "    sources:",
-          `      nightly: {type: cron, schedule: '0 3 * * *', runOnStart: ${options.runOnStart === true}}`,
-          "      hook:",
-          "        type: webhook",
-          "        host: 127.0.0.1",
-          `        port: ${webhookPort}`,
-          "        path: /hook",
-          "        secret: webhook-secret-x",
-          "    triggers:",
-          "      audit:",
-          "        source: nightly",
-          "        event: cron:tick",
-          "        spawn:",
-          `          prompt: ${options.prompt ?? "audit sessions"}`,
-          "          overrides: {worktree: true}",
-          "  plain:",
-          `    path: ${repoDir}`,
-          "    sessionPrefix: plain",
-        ].join("\n"),
-        "utf8",
-      );
-      return configPath;
-    },
-  );
+  const { server, port } = await startCronServer(configPath);
   return { port, configPath, dataDir, stop: () => server.stop() };
 }
 
@@ -119,20 +142,8 @@ describe("GET /projects/cron", () => {
     const repoDir = join(root, "repo");
     await mkdir(dataDir);
     await mkdir(repoDir);
-    const port = await findFreePort();
     const bootstrapPath = join(root, "instance.yaml");
     const ownerPath = join(repoDir, "spur.yaml");
-    await writeFile(
-      bootstrapPath,
-      [
-        "server:",
-        "  host: 127.0.0.1",
-        `  port: ${port}`,
-        `dataDir: ${dataDir}`,
-        `worktreeDir: ${join(root, "worktrees")}`,
-        "projects: {}",
-      ].join("\n"),
-    );
     await writeFile(
       ownerPath,
       [
@@ -147,10 +158,24 @@ describe("GET /projects/cron", () => {
       join(dataDir, "config-registry.json"),
       JSON.stringify({ configPaths: [ownerPath], unconfiguredProjects: [] }),
     );
-    const server = await startServer(bootstrapPath, {
-      info: () => undefined,
-      warn: () => undefined,
-    });
+    const { server, port } = await startOnFreePort(
+      (_port, path) => startServer(path, { info: () => undefined, warn: () => undefined }),
+      async (port) => {
+        await writeFile(
+          bootstrapPath,
+          [
+            "server:",
+            "  host: 127.0.0.1",
+            `  port: ${port}`,
+            `tmux: {socketName: ${basename(root)}}`,
+            `dataDir: ${dataDir}`,
+            `worktreeDir: ${join(root, "worktrees")}`,
+            "projects: {}",
+          ].join("\n"),
+        );
+        return bootstrapPath;
+      },
+    );
     try {
       const response = await fetch(`http://127.0.0.1:${port}/projects/cron?project=registered`);
       expect(response.status).toBe(200);
@@ -323,10 +348,7 @@ describe("GET/PATCH /projects/cron/edit", () => {
       await stop();
     }
     spy.mockClear();
-    const restarted = await startServer(configPath, {
-      info: () => undefined,
-      warn: () => undefined,
-    });
+    const { server: restarted } = await startCronServer(configPath);
     try {
       await vi.waitFor(() => expect(spawnedPrompts(spy)).toEqual(["$mail"]));
     } finally {
@@ -345,6 +367,58 @@ describe("GET/PATCH /projects/cron/edit", () => {
       await vi.waitFor(() => expect(spawnedPrompts(spy)).toEqual(["first", "second", "third"]));
     } finally {
       await stop();
+    }
+  });
+
+  it("pauses a shared source across reload and restart, then resumes its startup tick", async () => {
+    const spy = spawnSpy();
+    const fixture = await bootServer({ runOnStart: true, sibling: true });
+    const { configPath, stop } = fixture;
+    let port = fixture.port;
+    const url = () => editUrl(port).replace("&trigger=audit", "");
+    const readDraft = async () => (await (await fetch(url())).json()) as CronJobEditDraft;
+    const readSource = async () => {
+      const response = await fetch(`http://127.0.0.1:${port}/projects/cron?project=demo`);
+      expect(response.status).toBe(200);
+      return ((await response.json()) as CronJobsResponse).projects[0]!.sources[0]!;
+    };
+    const setEnabled = async (enabled: boolean) => {
+      const { revision, schedule, blocks } = await readDraft();
+      const response = await fetch(url(), {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ revision, schedule, blocks, enabled }),
+      });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ enabled, activation: "applied" });
+    };
+    let ticks: string[];
+    try {
+      await vi.waitFor(() => expect(spy).toHaveBeenCalledTimes(1));
+      ticks = (await readSource()).recentTicks;
+      await setEnabled(false);
+      expect(await readFile(configPath, "utf8")).toContain("enabled: false");
+      expect(await readDraft()).toMatchObject({ enabled: false, blocks: [] });
+      expect(await readSource()).toMatchObject({
+        enabled: false,
+        recentTicks: ticks,
+        triggers: [{ triggerId: "audit" }, { triggerId: "sibling" }],
+      });
+    } finally {
+      await stop();
+    }
+    const { server: restarted, port: restartedPort } = await startCronServer(configPath);
+    port = restartedPort;
+    try {
+      expect(await readSource()).toMatchObject({ enabled: false, recentTicks: ticks });
+      expect(spy).toHaveBeenCalledTimes(1);
+      await setEnabled(true);
+      await vi.waitFor(() => expect(spy).toHaveBeenCalledTimes(2));
+      const resumed = await readSource();
+      expect(resumed.enabled).toBe(true);
+      expect(resumed.recentTicks.slice(1)).toEqual(ticks);
+    } finally {
+      await restarted.stop();
     }
   });
 

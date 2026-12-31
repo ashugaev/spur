@@ -3,11 +3,14 @@ import {
   expect,
   makeStoppedSession,
   makeWorkingSession,
-  mockGitHubStatus,
-  mockGitLabStatus,
   mockSessions,
   gotoMocked,
 } from "./fixtures.js";
+import {
+  chooseSpawnProject,
+  closeSpawnPanel,
+  openSpawnOptions,
+} from "./fixtures/spawn-controls.js";
 
 // Header controls share one row but not one exact pixel — the 17px brand
 // glyph sits inside a row of 28px (h-7) controls, so `items-center` offsets
@@ -77,7 +80,7 @@ test.describe("R1: Mobile viewport", () => {
     });
     await page.goto("/");
     await page.getByRole("button", { name: /spawn session/i }).click();
-    await page.getByRole("combobox", { name: "Spawn project" }).selectOption("my-project");
+    await chooseSpawnProject(page, "my-project");
     const idleButton = page.getByRole("button", { name: /^spawn$/i });
     const idleBox = await idleButton.boundingBox();
 
@@ -106,26 +109,33 @@ test.describe("R1: Mobile viewport", () => {
     await page.goto("/");
 
     await page.getByRole("button", { name: /spawn session/i }).click();
-    await page.getByRole("combobox", { name: "Spawn project" }).selectOption("my-project");
-    await page.getByPlaceholder("Prompt...").fill("Keep mobile draft");
-    await page.getByLabel("branch name").fill("feature/mobile-draft");
-    await page.getByLabel("Plan").check();
+    await chooseSpawnProject(page, "my-project");
+    const prompt = page.getByRole("textbox", { name: "Prompt..." });
+    await prompt.fill("Keep mobile draft");
+    const options = await openSpawnOptions(page);
+    const branch = options.getByRole("textbox", { name: "branch name" });
+    await branch.fill("feature/mobile-draft");
+    await options.getByRole("checkbox", { name: "Plan" }).check();
     await expect.poll(() => settledPreflights).toBe(1);
-    await expect(page.getByLabel("branch name")).toHaveValue("feature/mobile-draft");
+    await expect(branch).toHaveValue("feature/mobile-draft");
+    await closeSpawnPanel(page, options);
     await page.getByRole("button", { name: "Close" }).click();
 
     await page.getByRole("button", { name: /spawn session/i }).click();
     await expect.poll(() => settledPreflights).toBe(1);
-    await expect(page.getByPlaceholder("Prompt...")).toHaveValue("Keep mobile draft");
-    await expect(page.getByLabel("branch name")).toHaveValue("feature/mobile-draft");
+    await expect(prompt).toHaveValue("Keep mobile draft");
+    await openSpawnOptions(page);
+    await expect(branch).toHaveValue("feature/mobile-draft");
+    await closeSpawnPanel(page, options);
     await page.getByRole("button", { name: "Close" }).click();
 
     await page.reload();
     await page.getByRole("button", { name: /spawn session/i }).click();
     await expect.poll(() => settledPreflights).toBe(2);
-    await expect(page.getByPlaceholder("Prompt...")).toHaveValue("Keep mobile draft");
-    await expect(page.getByLabel("branch name")).toHaveValue("feature/mobile-draft");
-    await expect(page.getByLabel("Plan")).toBeChecked();
+    await expect(prompt).toHaveValue("Keep mobile draft");
+    await openSpawnOptions(page);
+    await expect(branch).toHaveValue("feature/mobile-draft");
+    await expect(options.getByRole("checkbox", { name: "Plan" })).toBeChecked();
   });
 
   // Design acceptance criteria 1-3: the header collapses to a single row at
@@ -194,22 +204,27 @@ test.describe("R1: Mobile viewport", () => {
     });
     expect(padding.left).toBeGreaterThanOrEqual(8);
     expect(padding.right).toBeGreaterThanOrEqual(8);
-    expect(padding.bottom).toBe(4);
+    expect(padding.bottom).toBe(0);
   });
 
-  for (const width of [320, 375, 393]) {
+  const LONG_VERSION = "10.10.10-beta.1-build-2026";
+  for (const width of [320, 375, 390, 744, 1440]) {
     for (const safeBottom of [0, 34]) {
       test(`footer stays on one row at ${width}px with ${safeBottom}px bottom inset`, async ({
         page,
       }) => {
         await page.setViewportSize({ width, height: 800 });
         await mockSessions(page, [makeWorkingSession({ id: `mob-row-${width}-${safeBottom}` })]);
-        // Both providers configured: the widest footer the dashboard renders.
-        const configured = { ok: true, requestedAt: "2026-04-28T10:00:00.000Z", configured: true };
-        await page.unroute("/api/github-status");
-        await page.unroute("/api/gitlab-status");
-        await mockGitHubStatus(page, configured);
-        await mockGitLabStatus(page, configured);
+        if (width === 320) {
+          // A 24-char version label must truncate, never push ⋮ off screen.
+          await page.route("**/api/runtime/info", (route) =>
+            route.fulfill({
+              status: 200,
+              contentType: "application/json",
+              body: JSON.stringify({ version: LONG_VERSION }),
+            }),
+          );
+        }
         await page.goto("/");
         // Browsers report env() insets as 0; override the token the footer reads.
         await page.evaluate((inset) => {
@@ -218,25 +233,28 @@ test.describe("R1: Mobile viewport", () => {
 
         const footer = page.getByRole("contentinfo");
         await expect(footer).toBeVisible();
-        await expect(footer).toHaveCSS("padding-left", `${Math.max(8, safeBottom)}px`);
-        await expect(footer).toHaveCSS("padding-right", `${Math.max(8, safeBottom)}px`);
-        await expect(footer.getByTestId("status-bar-version")).toBeHidden();
+        // Design: 16px from sm (StatusBar --safe-gap-min); 20px below sm (pending A2, design-recommended interim).
+        const floor = width >= 640 ? 16 : 20;
+        await expect(footer).toHaveCSS("padding-left", `${Math.max(floor, safeBottom)}px`);
+        await expect(footer).toHaveCSS("padding-right", `${Math.max(floor, safeBottom)}px`);
+        await expect(footer).toHaveCSS("height", "24px");
+        await expect(footer.getByTestId("status-bar-version")).toBeVisible();
+        if (width === 320) {
+          await expect(footer.getByTestId("version-slot")).toContainText(LONG_VERSION);
+        }
 
-        // System, GitHub, GitLab, Cron, Usage, Theme, accounts.
+        // Status, quota, version, ⋮.
         const buttons = footer.getByRole("button");
-        await expect.poll(() => buttons.count()).toBeGreaterThanOrEqual(7);
+        await expect(buttons).toHaveCount(4);
         const boxes = await buttons.evaluateAll((nodes) =>
           nodes.map((node) => {
             const rect = node.getBoundingClientRect();
-            return { y: rect.top + rect.height / 2, right: rect.right };
+            return { top: rect.top, right: rect.right };
           }),
         );
-        expect(boxes.length).toBeGreaterThanOrEqual(7);
-        const ys = boxes.map((box) => box.y);
-        expect(Math.max(...ys) - Math.min(...ys)).toBeLessThanOrEqual(1);
-        expect(Math.max(...boxes.map((box) => box.right))).toBeLessThanOrEqual(
-          width - Math.max(8, safeBottom) + 6,
-        );
+        const tops = boxes.map((box) => box.top);
+        expect(Math.max(...tops) - Math.min(...tops)).toBeLessThanOrEqual(0.5);
+        expect(boxes.at(-1)!.right).toBeLessThanOrEqual(width - Math.max(floor, safeBottom) + 0.5);
       });
     }
   }
@@ -342,6 +360,9 @@ test.describe("R1: Mobile viewport", () => {
 
   test("spawn slash suggestions stay within the viewport on mobile", async ({ page }) => {
     await mockSessions(page, [], [{ id: "my-project", name: "my-project" }]);
+    await page.route("**/api/preflight", (route) =>
+      route.fulfill({ json: { branch: "feature/slash-fixture" } }),
+    );
     const longLabel = "/very-long-command-name-that-keeps-going-for-mobile-bounds";
     const longDetail =
       "Use a detailed slash command description that should expand the popup until the viewport limit";
@@ -377,10 +398,10 @@ test.describe("R1: Mobile viewport", () => {
     await page.goto("/");
 
     await page.getByRole("button", { name: /spawn session/i }).click();
-    await page.getByRole("combobox", { name: "Spawn project" }).selectOption("my-project");
-    await page.getByRole("button", { name: "Slash", exact: true }).click();
+    await chooseSpawnProject(page, "my-project");
+    await page.getByRole("textbox", { name: "Prompt..." }).fill("/");
 
-    const menu = page.getByRole("menu", { name: "Slash suggestions" });
+    const menu = page.getByRole("listbox", { name: "Slash suggestions" });
     await expect(menu).toBeVisible();
     const bounds = await menu.boundingBox();
     expect(bounds).not.toBeNull();
@@ -395,7 +416,7 @@ test.describe("R1: Mobile viewport", () => {
       .toBe(true);
     await expect(menu.getByText(longLabel)).toHaveAttribute("title", longLabel);
     await expect(menu.getByText(longDetail)).toHaveAttribute("title", longDetail);
-    await expect(menu.locator('span[title="built-in"]').first()).toBeVisible();
+    await expect(menu.getByRole("img", { name: "built-in" }).first()).toBeVisible();
   });
 
   test("low-height mobile landscape spawn modal stays in viewport and scrolls to Spawn", async ({
@@ -406,11 +427,11 @@ test.describe("R1: Mobile viewport", () => {
     await page.goto("/");
 
     await page.getByRole("button", { name: /spawn session/i }).click();
-    await page.getByRole("combobox", { name: "Spawn project" }).selectOption("my-project");
+    await chooseSpawnProject(page, "my-project");
 
     const modal = page
-      .getByRole("heading", { name: "Spawn Session" })
-      .locator("xpath=ancestor::div[contains(@class, 'max-h')][1]");
+      .getByRole("dialog", { name: "Spawn Session" })
+      .locator("[data-spawn-surface]");
     await expect(modal).toBeVisible();
 
     const before = await modal.boundingBox();
@@ -441,8 +462,8 @@ test.describe("R1: Mobile viewport", () => {
     await page.getByRole("button", { name: /spawn session/i }).click();
 
     const modal = page
-      .getByRole("heading", { name: "Spawn Session" })
-      .locator("xpath=ancestor::div[contains(@class, 'max-h')][1]");
+      .getByRole("dialog", { name: "Spawn Session" })
+      .locator("[data-spawn-surface]");
     await expect(modal).toBeVisible();
 
     const box = await modal.boundingBox();

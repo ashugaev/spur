@@ -6,6 +6,7 @@ import type * as ModelsModule from "../../src/agents/models.js";
 import type * as OpenCodeModule from "../../src/agents/opencode.js";
 import { PREFLIGHT_DEFER_SENTINEL } from "../../src/preflight-contract.js";
 import type { ProjectConfig } from "../../src/types.js";
+import { createTempDir } from "../helpers/common.js";
 
 const { mockExecFileAsync, mockStdinEnd } = vi.hoisted(() => ({
   mockExecFileAsync: vi.fn(),
@@ -96,7 +97,9 @@ vi.mock("../../src/agents/opencode.js", async (importOriginal) => {
 });
 
 import {
+  ClaudePreflightLoginExpiredError,
   PreflightBranchValidationError,
+  PreflightQuotaError,
   parseClaudePreflightOutput,
   parseCodexPreflightUsage,
   parseCursorPreflightOutput,
@@ -318,6 +321,7 @@ describe("runSpawnPreflight", () => {
 
   afterEach(() => {
     delete process.env.CLAUDECODE;
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
   });
 
@@ -358,6 +362,58 @@ describe("runSpawnPreflight", () => {
         env: expect.objectContaining({ CLAUDECODE: "" }),
         timeout: 60_000,
       }),
+    );
+  });
+
+  it("uses the managed Claude environment in a disposable preflight home", async () => {
+    vi.stubEnv("HOME", await createTempDir("spur-preflight-home-"));
+    vi.stubEnv("CLAUDE_CONFIG_DIR", "/synthetic/host-home");
+    vi.stubEnv("ANTHROPIC_API_KEY", "synthetic-host-key");
+    vi.stubEnv("CLAUDE_CODE_USE_BEDROCK", "1");
+    mockRm.mockImplementationOnce(
+      (await vi.importActual<typeof FsPromises>("node:fs/promises")).rm,
+    );
+    mockExecFileAsync.mockResolvedValueOnce({ stdout: "feature/selected-login", stderr: "" });
+    const endpoint = "http://127.0.0.1:9999";
+
+    await expect(
+      runSpawnPreflight({
+        agent: "claude",
+        projectId: "api",
+        project: PROJECT,
+        baseBranch: "main",
+        worktree: true,
+        prompt: "Use the selected login",
+        claudeAuthorization: {
+          provider: "claude",
+          sessionId: "api-1",
+          mode: "pinned",
+          accountId: "selected",
+          effectiveAccountId: "selected",
+          generation: 1,
+          endpoint,
+          token: "synthetic-routing-key",
+        },
+      }),
+    ).resolves.toEqual({ branch: "feature/selected-login" });
+    expect(mockExecFileAsync).toHaveBeenCalledExactlyOnceWith(
+      "/mock/bin/claude",
+      expect.any(Array),
+      expect.objectContaining({
+        env: expect.objectContaining({
+          CLAUDE_CONFIG_DIR: expect.stringMatching(
+            /spur-preflight-claude-[^/]+\/managed-claude-home$/,
+          ),
+          ANTHROPIC_BASE_URL: endpoint,
+          ANTHROPIC_AUTH_TOKEN: "synthetic-routing-key",
+          ANTHROPIC_API_KEY: "",
+          CLAUDE_CODE_USE_BEDROCK: "",
+        }),
+      }),
+    );
+    expect(mockRm).toHaveBeenCalledWith(
+      expect.stringMatching(/spur-preflight-claude-[^/]+$/),
+      expect.objectContaining({ recursive: true, force: true }),
     );
   });
 
@@ -1003,6 +1059,112 @@ describe("runSpawnPreflight", () => {
         prompt: "Fix login rate limiting for PR #42",
       }),
     ).rejects.toThrow(/claude preflight failed \(command not found: .*\): no output/);
+  });
+
+  it.each(["stdout", "stderr", "both", "stderr without usage"] as const)(
+    "accounts for expired Claude login on %s without exposing the provider envelope",
+    async (stream) => {
+      const envelope = JSON.stringify({
+        type: "result",
+        subtype: "success",
+        is_error: true,
+        terminal_reason: "api_error",
+        result:
+          "Failed to authenticate: this login reached its time limit and cannot be renewed. Run claude auth login to sign in again",
+        duration_api_ms: 0,
+        ...(stream === "stderr without usage"
+          ? {}
+          : { usage: { input_tokens: 2, cache_read_input_tokens: 0, output_tokens: 1 } }),
+        session_id: "synthetic-private-id",
+      });
+      const stdout =
+        stream === "stderr" || stream === "stderr without usage"
+          ? JSON.stringify({
+              type: "result",
+              is_error: false,
+              result: "unrelated",
+              usage: { input_tokens: 12, cache_read_input_tokens: 0, output_tokens: 1 },
+            })
+          : envelope;
+      mockExecFileAsync.mockRejectedValueOnce(
+        Object.assign(new Error("Command failed: synthetic private prompt"), {
+          code: 1,
+          stdout,
+          stderr: stream === "stdout" ? "Synthetic warning" : envelope,
+        }),
+      );
+
+      const error = runSpawnPreflight({
+        agent: "claude",
+        projectId: "api",
+        project: PROJECT,
+        baseBranch: "main",
+        worktree: true,
+        prompt: "synthetic private prompt",
+      });
+      await expect(error).rejects.toBeInstanceOf(ClaudePreflightLoginExpiredError);
+      await expect(error).rejects.toMatchObject({
+        message: "Claude login expired. Run `claude auth login` and retry.",
+        usage: { totalTokens: stream === "stderr without usage" ? 13 : 3 },
+      });
+      await expect(error).rejects.not.toHaveProperty("cause");
+    },
+  );
+
+  it.each([
+    {
+      agent: "codex" as const,
+      stdout:
+        '{"type":"thread.started","thread_id":"trace"}\n{"type":"turn.failed","error":{"code":"usage_limit_exceeded"}}',
+      stderr: "A warning unrelated to quota",
+    },
+    {
+      agent: "claude" as const,
+      stdout: JSON.stringify({
+        type: "result",
+        is_error: true,
+        errors: ['API Error: 429 {"type":"error","error":{"type":"rate_limit_error"}}'],
+      }),
+      stderr: "",
+    },
+    { agent: "claude" as const, stdout: "", stderr: "You've hit your 5-hour limit" },
+  ])("classifies a $agent preflight provider quota refusal", async ({ agent, stdout, stderr }) => {
+    mockExecFileAsync.mockRejectedValueOnce(
+      Object.assign(new Error("Command failed"), { code: 1, stdout, stderr }),
+    );
+
+    await expect(
+      runSpawnPreflight({
+        agent,
+        projectId: "api",
+        project: PROJECT,
+        baseBranch: "main",
+        worktree: true,
+        prompt: "Fix runtime regression",
+      }),
+    ).rejects.toBeInstanceOf(PreflightQuotaError);
+  });
+
+  it("keeps a generic nonzero exit even when Codex output mentions quota", async () => {
+    mockExecFileAsync.mockRejectedValueOnce(
+      Object.assign(new Error("Command failed: usage_limit_exceeded"), {
+        code: 1,
+        stderr: "Configuration error: increase limits for file descriptors",
+        stdout:
+          '{"type":"item.completed","item":{"type":"agent_message","text":"usage_limit_exceeded"}}',
+      }),
+    );
+
+    const error = runSpawnPreflight({
+      agent: "codex",
+      projectId: "api",
+      project: PROJECT,
+      baseBranch: "main",
+      worktree: true,
+      prompt: "Fix the usage_limit_exceeded message",
+    });
+    await expect(error).rejects.not.toBeInstanceOf(PreflightQuotaError);
+    await expect(error).rejects.toThrow("exit code 1");
   });
 
   it("normalizes a codex Buffer stderr into the failure message", async () => {

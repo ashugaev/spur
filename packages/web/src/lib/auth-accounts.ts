@@ -103,10 +103,12 @@ export function accountIdentityLine(account: AccountLinesInput): string {
 }
 
 export interface QuotaText {
-  /** "62% left" or "0% left". */
+  /** "62% left", "0% left", or "Limited" for a cooldown over fresh quota. */
   left: string;
-  /** "resets 16:20"; only while the account is out of quota. */
+  /** "resets 16:20" while out of quota; "until 14:38" for a cooldown over fresh quota. */
   resets?: string;
+  /** Set when left is "Limited". */
+  limited?: true;
   /** One line per window. */
   title: string;
 }
@@ -132,6 +134,16 @@ export function quotaText(
         }`,
     )
     .join("\n");
+  if (account.limited && (quota?.leftPercent ?? 0) > 0) {
+    return {
+      left: "Limited",
+      ...(account.cooldownUntil
+        ? { resets: `until ${formatClockTime(account.cooldownUntil)}` }
+        : {}),
+      limited: true,
+      title,
+    };
+  }
   if (account.limited || quota?.leftPercent === 0) {
     const resetsAt = quota?.resetsAt ?? account.cooldownUntil;
     return {

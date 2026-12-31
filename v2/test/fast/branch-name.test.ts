@@ -50,17 +50,39 @@ describe("isPlausibleGitRef", () => {
 
 describe("normalizeBranchName", () => {
   const cases: [string, string][] = [
-    ["Test 2", "test-2"],
-    ["feature/X Y Z", "feature/x-y-z"],
-    ["My---Branch__name", "my-branch-name"],
+    ["claude-PROJ-5542", "claude-PROJ-5542"],
+    ["PROJ-5542", "PROJ-5542"],
+    ["feature/PROJ_123", "feature/PROJ_123"],
+    ["a+b@c", "a+b@c"],
+    ["Test 2", "Test-2"],
+    ["feature/X Y Z", "feature/X-Y-Z"],
+    ["My---Branch__name", "My---Branch__name"],
+    ["Feature: Auth!", "Feature-Auth!"],
     [".foo", "foo"],
     ["bar.lock", "bar"],
-    ["WEBDEV-4321 fix login", "webdev-4321-fix-login"],
+    ["WEBDEV-4321 fix login", "WEBDEV-4321-fix-login"],
     ["", ""],
-    ["!!!", ""],
+    ["!!!", "!!!"],
     ["feature/already-good", "feature/already-good"],
-    ["café", "cafe"],
-    ["Тест", ""],
+    ["café", "café"],
+    ["Тест", "Тест"],
+    ["a - b", "a-b"],
+    ["a@{b", "a-b"],
+    ["a\\b", "a-b"],
+    ["a[b", "a-b"],
+    ["a~b^c", "a-b-c"],
+    [`feat${String.fromCharCode(9)}b`, "feat-b"],
+    ["?*:", ""],
+    [`?${String.fromCharCode(160)}ab`, "ab"],
+    ["- ab", "ab"],
+    ["-x", "x"],
+    ["@", ""],
+    ["HEAD", ""],
+    ["-HEAD", ""],
+    ["x/HEAD", "x/HEAD"],
+    ["a.lock.", "a"],
+    ["x.", "x"],
+    ["Fix-", "Fix-"],
     ["foo..bar", "foo.bar"],
     ["a...b", "a.b"],
     ["x.lock.lock", "x"],
@@ -78,6 +100,37 @@ describe("normalizeBranchName", () => {
       expect(normalizeBranchName(input)).toBe(expected);
     });
   }
+
+  it("keeps every git-valid branch name unchanged", () => {
+    const valid = [
+      "claude-PROJ-5542",
+      "PROJ-5542",
+      "feature/PROJ_123",
+      "a+b@c",
+      "Feature-Auth!",
+      "!!!",
+      "My---Branch__name",
+      "café",
+      "Fix-",
+      "feature/-x",
+      "#1-fix",
+      "feature/login-rate-limit",
+      "main",
+      "release/v1.2.3",
+      "fix_bug-42",
+      "user/123/topic",
+    ];
+    for (const name of valid) {
+      expect(normalizeBranchName(name)).toBe(name);
+    }
+  });
+
+  it("is idempotent on every case-table output", () => {
+    for (const [input] of cases) {
+      const once = normalizeBranchName(input);
+      expect(normalizeBranchName(once)).toBe(once);
+    }
+  });
 
   // normalizeBranchName is hand-mirrored in packages/web/src/lib/branch-name.ts
   // (web cannot import from v2). The "will create" preview and the

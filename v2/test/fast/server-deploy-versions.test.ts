@@ -1,11 +1,12 @@
 import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { __resetReleasesCacheForTest } from "../../src/releases-cache.js";
-import { startServer } from "../../src/server.js";
+import { startServer, type StartedServer } from "../../src/server.js";
 import { getVersion } from "../../src/version.js";
-import { findFreePort } from "../helpers/common.js";
+import { startOnFreePort } from "../helpers/common.js";
 
 interface DeployVersionsResponse {
   current: string;
@@ -24,8 +25,36 @@ function isDeployVersionsResponse(value: unknown): value is DeployVersionsRespon
   );
 }
 
-async function setupConfig(port: number, autoUpdate?: boolean): Promise<string> {
-  return (await setupInstance(port, autoUpdate)).configPath;
+// Boots a daemon on a fresh port, retrying through startOnFreePort when the
+// picked port is taken before listen. beforeStart seeds dataDir per attempt.
+// configPort and onStartError exist for the stolen-port regression only.
+async function startInstance(
+  options: {
+    autoUpdate?: boolean;
+    beforeStart?: (port: number, dataDir: string) => Promise<void>;
+    configPort?: (pickedPort: number) => number;
+    onStartError?: (error: unknown) => void;
+  } = {},
+): Promise<{ server: StartedServer; port: number; dataDir: string }> {
+  let dataDir = "";
+  const { server, port } = await startOnFreePort(
+    async (_port, configPath) => {
+      try {
+        return await startServer(configPath, { info: () => undefined, warn: () => undefined });
+      } catch (error) {
+        options.onStartError?.(error);
+        throw error;
+      }
+    },
+    async (pickedPort) => {
+      const port = options.configPort?.(pickedPort) ?? pickedPort;
+      const instance = await setupInstance(port, options.autoUpdate);
+      dataDir = instance.dataDir;
+      await options.beforeStart?.(port, dataDir);
+      return instance.configPath;
+    },
+  );
+  return { server, port, dataDir };
 }
 
 async function setupInstance(
@@ -87,9 +116,7 @@ describe("GET /deploy/versions", () => {
       }),
     );
 
-    const port = await findFreePort();
-    const configPath = await setupConfig(port);
-    const server = await startServer(configPath, { info: () => undefined, warn: () => undefined });
+    const { server, port } = await startInstance();
 
     try {
       // Use the real network fetch to talk to the local daemon by temporarily
@@ -121,9 +148,7 @@ describe("GET /deploy/versions", () => {
       }),
     );
 
-    const port = await findFreePort();
-    const configPath = await setupConfig(port, true);
-    const server = await startServer(configPath, { info: () => undefined, warn: () => undefined });
+    const { server, port } = await startInstance({ autoUpdate: true });
 
     try {
       const realFetch = originalFetch.bind(globalThis);
@@ -141,9 +166,7 @@ describe("GET /deploy/versions", () => {
   it("returns 200 with empty available and registryError on registry failure", async () => {
     fetchSpy.mockRejectedValueOnce(new Error("network down"));
 
-    const port = await findFreePort();
-    const configPath = await setupConfig(port);
-    const server = await startServer(configPath, { info: () => undefined, warn: () => undefined });
+    const { server, port } = await startInstance();
 
     try {
       const realFetch = originalFetch.bind(globalThis);
@@ -156,6 +179,58 @@ describe("GET /deploy/versions", () => {
       expect(body.registryError).toBe("network down");
     } finally {
       await server.stop();
+    }
+  });
+
+  it("boots on a fresh port when the picked port is taken before listen", async () => {
+    fetchSpy.mockResolvedValueOnce(
+      new Response(JSON.stringify({ versions: {}, time: {} }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    // An owned listener holds an OS-assigned port for the whole test, and the
+    // first attempt's config binds it: the CI case of a port taken before listen.
+    const squatter: Server = createServer();
+    await new Promise<void>((resolve, reject) => {
+      squatter.once("error", reject);
+      squatter.listen(0, "127.0.0.1", () => {
+        squatter.off("error", reject);
+        resolve();
+      });
+    });
+    const address = squatter.address();
+    if (!address || typeof address === "string") throw new Error("squatter has no port");
+    const squattedPort = address.port;
+    const configPorts: number[] = [];
+    const startErrors: unknown[] = [];
+    try {
+      const { server, port } = await startInstance({
+        configPort: (pickedPort) => {
+          const configPort = configPorts.length === 0 ? squattedPort : pickedPort;
+          configPorts.push(configPort);
+          return configPort;
+        },
+        onStartError: (error) => startErrors.push(error),
+      });
+      try {
+        expect(configPorts[0]).toBe(squattedPort);
+        expect(startErrors[0]).toMatchObject({ code: "EADDRINUSE" });
+        expect(configPorts.length).toBe(startErrors.length + 1);
+        expect(port).toBe(configPorts.at(-1));
+        expect(port).not.toBe(squattedPort);
+        const realFetch = originalFetch.bind(globalThis);
+        const response = await realFetch(`http://127.0.0.1:${port}/deploy/versions`);
+        expect(response.status).toBe(200);
+        const body: unknown = await response.json();
+        expect(isDeployVersionsResponse(body)).toBe(true);
+      } finally {
+        await server.stop();
+      }
+    } finally {
+      if (squatter.listening) {
+        await new Promise<void>((resolve) => squatter.close(() => resolve()));
+      }
     }
   });
 
@@ -178,16 +253,17 @@ describe("GET /deploy/versions", () => {
           headers: { "content-type": "application/json" },
         }),
       );
-      const port = await findFreePort();
-      const { configPath, dataDir } = await setupInstance(port);
-      await mkdir(dataDir, { recursive: true });
-      const statePath = join(dataDir, "deploy-switch.json");
-      if (record !== null) {
-        await writeFile(statePath, `${JSON.stringify(record)}\n`, "utf8");
-      }
-      const server = await startServer(configPath, {
-        info: () => undefined,
-        warn: () => undefined,
+      const { server, port } = await startInstance({
+        beforeStart: async (_port, dataDir) => {
+          await mkdir(dataDir, { recursive: true });
+          if (record !== null) {
+            await writeFile(
+              join(dataDir, "deploy-switch.json"),
+              `${JSON.stringify(record)}\n`,
+              "utf8",
+            );
+          }
+        },
       });
       try {
         const realFetch = originalFetch.bind(globalThis);
@@ -304,10 +380,6 @@ describe("GET /deploy/versions", () => {
           headers: { "content-type": "application/json" },
         }),
       );
-      const port = await findFreePort();
-      const { configPath, dataDir } = await setupInstance(port);
-      await mkdir(dataDir, { recursive: true });
-      const statePath = join(dataDir, "deploy-switch.json");
       // A dead process identity: `reconcileDeploySwitchState` would rewrite
       // this to `failed` on read, so an unchanged file proves the route reads
       // and never reconciles.
@@ -320,11 +392,13 @@ describe("GET /deploy/versions", () => {
         initiator: "auto",
       };
       const onDisk = `${JSON.stringify(running)}\n`;
-      await writeFile(statePath, onDisk, "utf8");
-      const server = await startServer(configPath, {
-        info: () => undefined,
-        warn: () => undefined,
+      const { server, port, dataDir } = await startInstance({
+        beforeStart: async (_port, dir) => {
+          await mkdir(dir, { recursive: true });
+          await writeFile(join(dir, "deploy-switch.json"), onDisk, "utf8");
+        },
       });
+      const statePath = join(dataDir, "deploy-switch.json");
       try {
         const realFetch = originalFetch.bind(globalThis);
         const response = await realFetch(`http://127.0.0.1:${port}/deploy/versions`);

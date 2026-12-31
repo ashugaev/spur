@@ -21,6 +21,12 @@ case "$ISOLATED_TELEGRAM" in
   *) echo "SPUR_ISOLATED_TELEGRAM must be test or off" >&2; exit 1 ;;
 esac
 
+ISOLATED_AUTH="${SPUR_ISOLATED_AUTH-local}"
+case "$ISOLATED_AUTH" in
+  local|host) ;;
+  *) echo "SPUR_ISOLATED_AUTH must be local or host" >&2; exit 1 ;;
+esac
+
 TOOL_DIR="${SPUR_SESSION_TOOL_DIR:?SPUR_SESSION_TOOL_DIR not set}"
 : "${SPUR_PROJECT:?SPUR_PROJECT not set}"
 case "${SPUR_ISOLATED_WITHOUT_TELEGRAM:-0}" in
@@ -321,10 +327,15 @@ if ! "$NODE_BIN" "$CLI_PATH" --version >/dev/null; then
   exit 1
 fi
 
-"$NODE_BIN" "$WRITE_INSTANCE_CONFIG_PATH" \
-  --user-config "$USER_CONFIG_PATH" \
-  --base "$CONFIG_DIR/config.yaml" \
+WRITE_INSTANCE_ARGS=(
+  --user-config "$USER_CONFIG_PATH"
+  --base "$CONFIG_DIR/config.yaml"
   --output "$CONFIG_DIR/config.yaml"
+)
+if [[ "$ISOLATED_AUTH" == host ]]; then
+  WRITE_INSTANCE_ARGS+=(--host-auth)
+fi
+"$NODE_BIN" "$WRITE_INSTANCE_CONFIG_PATH" "${WRITE_INSTANCE_ARGS[@]}"
 
 # Hold the bot lock across both execs for the daemon's lifetime.
 if [[ "${SPUR_ISOLATED_WITHOUT_TELEGRAM:-0}" == 1 ]]; then

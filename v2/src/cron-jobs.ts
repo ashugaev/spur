@@ -383,6 +383,7 @@ export function buildCronJobsView(input: {
     ): CronSourceView => ({
       sourceId,
       schedule: source.schedule,
+      enabled: source.enabled,
       runOnStart: source.runOnStart,
       disk,
       recentTicks: newestFirst(ticks.get(`${projectId}\0${sourceId}`)),

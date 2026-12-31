@@ -34,6 +34,7 @@ interface StartConfiguredSourcesDeps {
   getSession(sessionId: string): Promise<SourceSessionListItem | null>;
   spawnSession?(request: SourceSpawnSessionRequest): Promise<SourceSessionListItem>;
   prepareSessionMessage?: SourceStartDeps["prepareSessionMessage"];
+  answerRequest?: SourceStartDeps["answerRequest"];
   listProjects?(): Promise<SourceProjectListItem[]>;
   workbench?: SourceWorkbench;
   telegramConversations?: SourceStartDeps["telegramConversations"];
@@ -78,14 +79,13 @@ function isConnectionOnlySource(source: SourceConfig): boolean {
 }
 
 async function stopAll(sources: StartedSource[]): Promise<void> {
-  for (const source of [...sources].reverse()) {
-    try {
+  // Abort and start every stop before awaiting any: a hung handle must not leave siblings running.
+  await Promise.allSettled(
+    [...sources].reverse().map(async (source) => {
       source.abortController.abort();
       await source.handle.stop();
-    } catch {
-      // Best effort only.
-    }
-  }
+    }),
+  );
 }
 
 function extractSessionId(data: unknown): string | undefined {
@@ -131,6 +131,7 @@ export async function startConfiguredSources(
       }
       for (const [sourceId, source] of Object.entries(project.sources)) {
         if (isConnectionOnlySource(source)) continue;
+        if (source.type === "cron" && source.enabled === false) continue;
         const module = SOURCE_MODULES[source.type] as SourceModule;
         const abortController = new AbortController();
         const handle = await module.start({
@@ -149,6 +150,7 @@ export async function startConfiguredSources(
           ...(deps.prepareSessionMessage
             ? { prepareSessionMessage: deps.prepareSessionMessage }
             : {}),
+          ...(deps.answerRequest ? { answerRequest: deps.answerRequest } : {}),
           ...(deps.listProjects ? { listProjects: deps.listProjects } : {}),
           emit(name: string, data?: unknown): void {
             const sessionId = extractSessionId(data);

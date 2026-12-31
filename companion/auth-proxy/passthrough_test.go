@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy"
 )
 
 // headerUpstream wraps the provider fake and answers inference requests with rate-limit headers plus
@@ -117,6 +120,150 @@ func TestErrorResponseStripsUpstreamHeaders(t *testing.T) {
 		t.Fatalf("status %d, want an error: %s", resp.StatusCode, body)
 	}
 	assertHeaders(t, resp)
+}
+
+func TestSharedQuotaResetAndForceRestoreRouting(t *testing.T) {
+	var mu sync.Mutex
+	calls := map[string]int{}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		mu.Lock()
+		calls[r.URL.Path]++
+		call := calls[r.URL.Path]
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if call == 1 || call == 3 {
+			w.Header().Set("Retry-After", "3600")
+			w.WriteHeader(http.StatusTooManyRequests)
+			if r.URL.Path == "/v1/messages" {
+				_, _ = io.WriteString(w, `{"type":"error","error":{"type":"rate_limit_error","message":"fixture quota exhausted"}}`)
+			} else {
+				_, _ = io.WriteString(w, `{"error":{"type":"usage_limit_reached","message":"fixture quota exhausted","resets_in_seconds":3600}}`)
+			}
+			return
+		}
+		if r.URL.Path == "/v1/messages" {
+			_, _ = io.WriteString(w, `{"id":"msg_fixture","type":"message","role":"assistant","content":[],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`)
+		} else {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, completedSSE)
+		}
+	}))
+	t.Cleanup(upstream.Close)
+
+	registry := cliproxy.GlobalModelRegistry()
+	dir := seedVerified(t, t.TempDir(), "key-claude", "key-codex")
+	for _, id := range []string{"key-claude", "key-codex"} {
+		registry.UnregisterClient(authFileID(id))
+		t.Cleanup(func() { registry.UnregisterClient(authFileID(id)) })
+	}
+	f := startCompanionFixture(t, dir)
+	configureAccounts(t, f)
+	for _, p := range []provider{claude, codex} {
+		id := "key-" + string(p)
+		record := buildAPIKeyRecord(id, p, "fixture-key-"+string(p))
+		record.Metadata["base_url"] = upstream.URL
+		record.Attributes = nil
+		if _, err := tokenStore(dir).Save(context.Background(), record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	poll := 100
+	waitFor(t, "both credentials ready", func() bool {
+		poll++
+		state := accountStatuses(t, f, poll)
+		return state["key-claude"].Status == "ready" && state["key-codex"].Status == "ready"
+	})
+
+	for _, tc := range []struct {
+		p          provider
+		path, body string
+	}{
+		{claude, "/v1/messages", `{"model":%q,"max_tokens":8,"messages":[{"role":"user","content":"fixture"}]}`},
+		{codex, "/v1/responses", `{"model":%q,"input":"fixture"}`},
+	} {
+		t.Run(string(tc.p), func(t *testing.T) {
+			id := "key-" + string(tc.p)
+			models := registry.GetModelsForClient(authFileID(id))
+			if len(models) == 0 {
+				t.Fatal("ready account has no models")
+			}
+			register := func(session string, force bool) controlResponse {
+				t.Helper()
+				poll++
+				return f.request(t, fmt.Sprintf(`{"id":%d,"method":"registerSession","params":{"sessionId":%q,"provider":%q,"accountId":%q,"force":%t}}`, poll, session, tc.p, id, force))
+			}
+			post := func(reg controlResponse, wantStatus int, upstreamMarker string) {
+				t.Helper()
+				if !reg.OK {
+					t.Fatalf("register: %+v", reg.Error)
+				}
+				var binding registration
+				if err := json.Unmarshal(reg.Result, &binding); err != nil {
+					t.Fatal(err)
+				}
+				if binding.EffectiveAccountID != id {
+					t.Fatalf("account %s, want %s", binding.EffectiveAccountID, id)
+				}
+				req, err := http.NewRequest(http.MethodPost, f.endpoint+tc.path, strings.NewReader(fmt.Sprintf(tc.body, models[0].ID)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Authorization", "Bearer "+binding.Token)
+				resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer resp.Body.Close()
+				body, err := io.ReadAll(resp.Body)
+				if err != nil || resp.StatusCode != wantStatus || !strings.Contains(string(body), upstreamMarker) {
+					t.Fatalf("post status %d, body %q, read %v; want %d with %q", resp.StatusCode, body, err, wantStatus, upstreamMarker)
+				}
+			}
+			clear := func(at time.Time, want clearCooldownResult) {
+				t.Helper()
+				poll++
+				reply := f.request(t, fmt.Sprintf(`{"id":%d,"method":"clearCooldown","params":{"accountId":%q,"observedAt":%q}}`, poll, id, at.Format(time.RFC3339Nano)))
+				var got clearCooldownResult
+				if err := json.Unmarshal(reply.Result, &got); !reply.OK || err != nil || got != want {
+					t.Fatalf("clearCooldown: %+v (decode %v), want %+v", reply, err, want)
+				}
+			}
+			blocked := func() {
+				t.Helper()
+				if reg := register(id+"-next", false); reg.OK || reg.Error == nil || reg.Error.Code != "account_cooldown" {
+					t.Fatalf("ordinary admission did not report cooldown: %+v", reg)
+				}
+			}
+			marker := "resp_1"
+			if tc.p == claude {
+				marker = "msg_fixture"
+			}
+			before := time.Now()
+			first := register(id+"-first", false)
+			post(first, http.StatusTooManyRequests, "fixture quota exhausted")
+			blocked()
+			post(first, http.StatusTooManyRequests, "")
+			select {
+			case raw := <-f.messages:
+				var event cooldownBlocked
+				if err := json.Unmarshal(raw, &event); err != nil || event.Event != "cooldownBlocked" || event.AccountID != id {
+					t.Fatalf("cooldownBlocked: %s (%v)", raw, err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("no cooldownBlocked event")
+			}
+			clear(before, clearCooldownResult{Active: true})
+			clear(time.Now(), clearCooldownResult{Cleared: true})
+
+			restored := register(id+"-next", false)
+			post(restored, http.StatusOK, marker)
+			post(restored, http.StatusTooManyRequests, "fixture quota exhausted")
+			blocked()
+			post(register(id+"-next", true), http.StatusOK, marker)
+		})
+	}
 }
 
 // A flush before any write commits the headers; the cookie must not survive it.

@@ -314,3 +314,88 @@ test.describe("Sign-in at 390px", () => {
     expect(bounds && bounds.x >= 0 && bounds.x + bounds.width <= 390).toBe(true);
   });
 });
+
+test.describe("Sign in from the Usage popover", () => {
+  const expired = (provider: "claude" | "codex", source: string, label: string) => ({
+    provider,
+    source,
+    label,
+    fetchedAt: "2026-01-01T00:00:00.000Z",
+    status: "error",
+    error: "expired",
+    message: "login expired",
+    httpStatus: 401,
+  });
+
+  test.beforeEach(async ({ page }) => {
+    await mockSessions(page, []);
+    await page.route("/api/auth-accounts", (route) =>
+      route.fulfill(
+        json({
+          accounts: [
+            {
+              id: "claude-work",
+              provider: "claude",
+              displayName: "alek@x.com",
+              identity: { email: "alek@x.com" },
+              createdAt: "2026-01-01T00:00:00.000Z",
+              authenticated: false,
+              status: "sign_in_required",
+              limited: false,
+              credential: "oauth",
+            },
+          ],
+          pools: {},
+        }),
+      ),
+    );
+    await page.route("**/api/usage", (route) =>
+      route.fulfill(
+        json({
+          generatedAt: "2026-01-01T00:00:00.000Z",
+          quotas: [
+            expired("claude", "claude-work", "alek@x.com"),
+            expired("codex", "codex", "Codex host"),
+          ],
+          tokens: [],
+        }),
+      ),
+    );
+  });
+
+  test("a managed source opens its account sign-in", async ({ page }) => {
+    await page.route("/api/auth-accounts/claude-work/login-input", (route) =>
+      route.fulfill(json({ accountId: "claude-work", status: "sign-in-required" })),
+    );
+    await page.goto("/");
+    await page.getByRole("button", { name: /^Usage: quota/ }).click();
+    await page
+      .getByRole("dialog", { name: "Usage" })
+      .getByRole("button", { name: "Sign in alek@x.com" })
+      .click();
+    await expect(page.getByRole("dialog", { name: "Sign in Claude · alek@x.com" })).toBeVisible();
+  });
+
+  test("a host source opens the host terminal", async ({ page }) => {
+    const terminalPosts: unknown[] = [];
+    await page.route("/api/auth-terminal-logins", (route) => {
+      terminalPosts.push(route.request().postDataJSON());
+      return route.fulfill(json(terminalLogin("running")));
+    });
+    await page.route(`/api/auth-terminal-logins/${TERMINAL_ID}`, (route) =>
+      route.fulfill(
+        route.request().method() === "DELETE"
+          ? json({ stopped: TERMINAL_ID })
+          : json(terminalLogin("running")),
+      ),
+    );
+    await page.goto("/");
+    await page.getByRole("button", { name: /^Usage: quota/ }).click();
+    await page
+      .getByRole("dialog", { name: "Usage" })
+      .getByRole("button", { name: "Sign in Codex host" })
+      .click();
+    await expect(page.getByRole("dialog", { name: "Codex host" })).toBeVisible();
+    expect(terminalPosts).toEqual([{ host: "codex" }]);
+  });
+});

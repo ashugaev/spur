@@ -343,8 +343,8 @@ ${lines}`;
 }
 
 export function withSessionSlotInstructions(prompt: string, tags: TagDefinition[] = []): string {
-  if (!prompt.includes("SPUR_STATUS_COMMAND")) {
-    prompt += `\n\nTask status:\n- At task start, run \`"$SPUR_STATUS_COMMAND" --json\` once and retain its revision; clear any previous outcome with \`"$SPUR_STATUS_COMMAND" clear --revision <retained-revision>\`.\n- Before your final response, declare \`completed\` with the retained revision after the task and Spur ToDo are resolved, or \`needs_input\` when a human reply is required. Use \`"$SPUR_STATUS_COMMAND" <state> --revision <retained-revision>\`. Waiting for automation or CI stays waiting.\n- A stale revision means newer work arrived: never fetch a fresh revision to force an old outcome through. Completed keeps this session and its artifacts; closing the session is separate.`;
+  if (!prompt.includes("\nTask status:\n- At task start, run ")) {
+    prompt += `\n\nTask status:\n- At task start, run \`"$SPUR_STATUS_COMMAND" --json\` once and retain its revision; clear any previous outcome with \`"$SPUR_STATUS_COMMAND" clear --revision <retained-revision>\`.\n- After the task and Spur ToDo are resolved, run \`"$SPUR_STATUS_COMMAND" completed --revision <retained-revision>\` before your final response. Waiting for automation or CI stays waiting.\n- When a human reply blocks progress, declare \`needs_input\` with a question. In each \`--question\`, explain what blocks progress and ask for the specific answer or decision needed. Example: \`"$SPUR_STATUS_COMMAND" needs_input --revision <retained-revision> --question "Deployment needs your approval. Deploy to production now?" --option "Yes=deploy" --option "Later"\`. Add \`--image <file under $SPUR_SESSION_ARTIFACTS_DIR>\` for screenshots. Put every open question in one request (repeat --question). Never use native question tools such as Claude AskUserQuestion or Codex request_user_input; use $SPUR_STATUS_COMMAND needs_input. Each --option, --option-desc, --multi and --image binds to the preceding --question. The answers arrive together as one user message after the last. Request interface approval with \`--question "<summary>" --request-interface-approval <manifest.json>\`.\n- A stale revision means newer work arrived: never fetch a fresh revision to force an old outcome through. Completed keeps this session and its artifacts; closing the session is separate.`;
   }
   if (prompt.includes("SPUR_SLOT_COMMAND") || prompt.includes(SLOT_TOOL_NAME)) {
     return prompt;
@@ -563,6 +563,16 @@ exec "$SCRIPT_DIR/${SPUR_WRAPPER_NAME}" slots --session ${shellEscape(args.sessi
     `#!/usr/bin/env bash
 set -euo pipefail
 SCRIPT_DIR=$(cd "$(dirname "\${BASH_SOURCE[0]}")" && pwd)
+if [ "$#" -gt 0 ]; then
+  if [ "$#" -eq 1 ] && { [ "\${1-}" = "--help" ] || [ "\${1-}" = "-h" ]; }; then
+    echo "Usage: ${SELF_DESTRUCT_TOOL_NAME}"
+    echo "Completes this session. Takes no arguments."
+    exit 0
+  fi
+  echo "Usage: ${SELF_DESTRUCT_TOOL_NAME}" >&2
+  echo "Completes this session. Takes no arguments." >&2
+  exit 2
+fi
 exec "$SCRIPT_DIR/${SPUR_WRAPPER_NAME}" self-destruct ${shellEscape(args.sessionId)} --json
 `,
     { encoding: "utf8", mode: 0o755 },
@@ -616,6 +626,13 @@ case "$action" in
     exit 2
     ;;
 esac
+if [ "$action" = "rename" ]; then
+  if [ "$#" -ne 1 ]; then
+    echo "Usage: ${BRANCH_TOOL_NAME} rename <branch>" >&2
+    exit 2
+  fi
+  exec "$SCRIPT_DIR/${SPUR_WRAPPER_NAME}" branch rename --project ${shellEscape(args.projectId)} --session ${shellEscape(args.sessionId)} -- "$1"
+fi
 exec "$SCRIPT_DIR/${SPUR_WRAPPER_NAME}" branch "$action" --project ${shellEscape(args.projectId)} "$@"
 `,
       { encoding: "utf8", mode: 0o755 },
@@ -832,10 +849,14 @@ exec ${shellEscape(process.execPath)} ${shellEscape(join(toolDir, AGENT_STATE_UP
     );
   }
   if (args.snapshotHook?.enabled === false) {
-    writeToolFileAtomic(join(toolDir, SNAPSHOT_HOOK_TOOL_NAME), "#!/usr/bin/env bash\nexit 0\n", {
-      encoding: "utf8",
-      mode: 0o755,
-    });
+    writeToolFileAtomic(
+      join(toolDir, SNAPSHOT_HOOK_TOOL_NAME),
+      "#!/usr/bin/env bash\ncat >/dev/null\nexit 0\n",
+      {
+        encoding: "utf8",
+        mode: 0o755,
+      },
+    );
   } else if (args.snapshotHook) {
     writeToolFileAtomic(
       join(toolDir, SNAPSHOT_HOOK_SCRIPT_NAME),
@@ -868,20 +889,66 @@ exec ${shellEscape(process.execPath)} ${shellEscape(CLI_ENTRYPOINT)} --config ${
   return toolDir;
 }
 
+// Paths to delete so only the `keep` subtrees (relative, "/"-separated) remain.
+// Never descends into a kept subtree. Whole dir when no kept path exists.
+function slotToolRemovals(toolDir: string, keep: readonly string[]): string[] {
+  if (!existsSync(toolDir)) {
+    return [];
+  }
+  const remove: string[] = [];
+  // Returns whether anything under `dir` is kept.
+  const walk = (dir: string, paths: readonly (readonly string[])[]): boolean => {
+    let kept = false;
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const matching = paths.filter((path) => path[0] === entry.name);
+      if (matching.length === 0) {
+        remove.push(join(dir, entry.name));
+      } else if (matching.some((path) => path.length === 1)) {
+        kept = true;
+      } else if (entry.isDirectory()) {
+        kept =
+          walk(
+            join(dir, entry.name),
+            matching.map((path) => path.slice(1)),
+          ) || kept;
+      } else {
+        remove.push(join(dir, entry.name));
+      }
+    }
+    return kept;
+  };
+  const kept = walk(
+    toolDir,
+    keep.map((path) => path.split("/")),
+  );
+  return kept ? remove : [toolDir];
+}
+
 export function removeSessionSlotTool(
   dataDir: string,
   sessionId: string,
   keep: readonly string[],
 ): void {
-  const toolDir = slotToolDir(dataDir, sessionId);
-  const entries = existsSync(toolDir) ? readdirSync(toolDir) : [];
-  if (!entries.some((name) => keep.includes(name))) {
-    rmSync(toolDir, { recursive: true, force: true });
-    return;
+  for (const path of slotToolRemovals(slotToolDir(dataDir, sessionId), keep)) {
+    rmSync(path, { recursive: true, force: true });
   }
-  for (const name of entries) {
-    if (!keep.includes(name)) {
-      rmSync(join(toolDir, name), { recursive: true, force: true });
-    }
+}
+
+// True when removeSessionSlotTool with the same keep list would delete something.
+export function sessionSlotToolPrunable(
+  dataDir: string,
+  sessionId: string,
+  keep: readonly string[],
+): boolean {
+  return slotToolRemovals(slotToolDir(dataDir, sessionId), keep).length > 0;
+}
+
+export function listSessionSlotToolDirs(dataDir: string): string[] {
+  const root = join(dataDir, SLOT_TOOL_DIR);
+  if (!existsSync(root)) {
+    return [];
   }
+  return readdirSync(root, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name);
 }

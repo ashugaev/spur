@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { logSpurEvent } from "../event-log.js";
 import { extractGithubErrorText, gh, isGitHubRateLimitError, runGhPollCycle } from "../gh.js";
 import {
+  GITHUB_PR_LABEL_KINDS,
   GITHUB_PR_LIFECYCLE_KINDS,
   GITHUB_WORK_ITEM_NEW_EVENT,
   reviewSnapshotBaseline,
@@ -43,14 +44,20 @@ import {
 } from "../metadata.js";
 import { hasRecentSessionUserAction } from "../user-action-log.js";
 import {
-  collectGitHubSignalsBatch,
   GitHubReviewBatchError,
   hasTerminalSignal,
+  isLaneVerdictKey,
+  stageGitHubSignalsBatch,
 } from "../review-providers/github.js";
-import { reviewSignalChanged } from "../review-providers/shared.js";
+import { reviewPrIdentity, reviewSignalChanged } from "../review-providers/shared.js";
 import { readPrAlertOwnership, resolveWorkspaceState } from "../workspace-store.js";
 import { workspaceIdOf } from "../session-desk.js";
-import { allowsPrAlertIdentity, isPrAlertEvent, PR_ALERT_KINDS } from "../pr-alert-owner.js";
+import {
+  allowsLaneVerdict,
+  allowsPrAlertIdentity,
+  isPrAlertEvent,
+  PR_ALERT_KINDS,
+} from "../pr-alert-owner.js";
 import { emitWorkItemBacklog } from "./work-item-backlog.js";
 
 export {
@@ -66,6 +73,7 @@ export {
 export type { GitHubCheck, GitHubPrSummary };
 
 const LIFECYCLE_KINDS = new Set<string>(GITHUB_PR_LIFECYCLE_KINDS);
+const LABEL_KINDS = new Set<string>(GITHUB_PR_LABEL_KINDS);
 const RATE_LIMIT_BACKOFF_BASE_MS = 5 * 60 * 1000;
 const RATE_LIMIT_BACKOFF_MAX_MS = 60 * 60 * 1000;
 // Must exceed the configured eventLog.collapseWindowMs (default 60_000, user-settable
@@ -135,7 +143,7 @@ function isGitHubBadCredentialsError(text: string): boolean {
 // name several PR numbers or a PR number belonging to a different session, so this
 // predicate must stay this narrow or a healthy co-batched session could be mistaken
 // for a dead one.
-function isGitHubPermanentNotFoundError(text: string, prNumber: number): boolean {
+export function isGitHubPermanentNotFoundError(text: string, prNumber: number): boolean {
   const lower = text.toLowerCase();
   if (!lower.includes("could not resolve to a") || !lower.includes("pullrequest")) return false;
   if (isGitHubRateLimitError(text) || isGitHubBadCredentialsError(text)) return false;
@@ -290,6 +298,9 @@ async function pollWorkItems(
     "--limit",
     "100",
   );
+  // An abandoned generation must not write the registry or emit: its replacement polls
+  // the same query and would emit the same work item again.
+  if (deps.signal.aborted) return;
   const items = parseGitHubSearchPrItems(raw);
   const candidates = items.map((item) => {
     const repo = item.repository.nameWithOwner;
@@ -645,6 +656,8 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
     return true;
   };
 
+  const isSourceAborted = (): boolean => deps.signal.aborted;
+
   const pollSignals = async (emitInitial: boolean): Promise<void> => {
     if (stopped || deps.signal.aborted || polling || shouldSkipGitHubCalls()) return;
     polling = true;
@@ -686,15 +699,25 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
         pollableSessions.push(session);
       }
 
-      const collectedBySession = await collectGitHubSignalsBatch(
-        pollableSessions,
-        deps.dataDir,
-        deps.projectId,
-        deps.sourceId,
-        deps.config.maxReviewBatchTargets,
-        deps.config.selfMarker,
-        deps.config.ignoreChecks,
-      );
+      const { results: collectedBySession, commit: commitReviewState } =
+        await stageGitHubSignalsBatch(
+          pollableSessions,
+          deps.dataDir,
+          deps.projectId,
+          deps.sourceId,
+          deps.config.maxReviewBatchTargets,
+          deps.config.selfMarker,
+          deps.config.ignoreChecks,
+        );
+      // The code below is synchronous, so this is its only abort point. An abandoned
+      // poll must neither emit nor persist: a replacement generation may already hold a
+      // newer baseline, and the next poll recomputes from the last persisted one.
+      // (Read through a call: TS keeps the entry guard's `aborted === false` narrowing
+      // across the await otherwise.)
+      if (isSourceAborted()) return;
+      // Cursors advance with the emit below: committed earlier, an abort between would skip
+      // pages no generation delivered.
+      commitReviewState();
       for (const session of pollableSessions) {
         try {
           const restoreReplayId = readGitHubMergeConflictRestoreReplay(
@@ -801,6 +824,10 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
           if (!alertReady) {
             for (const kind of PR_ALERT_KINDS) next.delete(kind);
           }
+          const verdictKeys = [...next.keys()].filter(isLaneVerdictKey);
+          if (verdictKeys.length > 0 && !allowsLaneVerdict(deps.dataDir, session, collected.data)) {
+            for (const key of verdictKeys) next.delete(key);
+          }
           const firstCi = next.get("ci_failed");
           if (
             firstCi &&
@@ -824,9 +851,11 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
             !next.has("merge_conflict") && (!priorClearId || previous?.has("merge_conflict"))
               ? randomUUID()
               : priorClearId;
+          const prIdentity = reviewPrIdentity(collected.data);
           const nextSnapshot: ReviewSnapshot = {
             prNumber: collected.data.prNumber,
             signals: next,
+            labelEventsBaselined: prIdentity,
             ...(mergeConflictClearId !== undefined ? { mergeConflictClearId } : {}),
             ...(observedRollbackId !== undefined ? { ownerRollbackId: observedRollbackId } : {}),
           };
@@ -852,7 +881,11 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
             );
             lifecycleBaselined.add(session.id);
           }
-          const candidates = previous ? changed : emitInitial ? [...next.values()] : [];
+          const candidates = previous
+            ? changed
+            : emitInitial
+              ? [...next.values()].filter((signal) => !signal.resolvedThread)
+              : [];
           if (recheckRollback) {
             for (const key of PR_ALERT_KINDS) {
               const active = next.get(key);
@@ -872,9 +905,15 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
               if (first && !candidates.includes(first)) candidates.push(first);
             }
           }
-          const toEmit = baselined
-            ? candidates
-            : candidates.filter((signal) => !LIFECYCLE_KINDS.has(signal.kind));
+          // Label history on first observation, rebind, or a pre-upgrade snapshot is recorded silently.
+          const labelsBaselined =
+            priorSnapshot?.prNumber === collected.data.prNumber &&
+            priorSnapshot.labelEventsBaselined === prIdentity;
+          const toEmit = candidates.filter(
+            (signal) =>
+              (baselined || !LIFECYCLE_KINDS.has(signal.kind)) &&
+              (labelsBaselined || !LABEL_KINDS.has(signal.kind)),
+          );
           if (restoreReplayId) {
             const mergeConflictSignal = next.get("merge_conflict");
             if (mergeConflictSignal) {

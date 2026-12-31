@@ -1,6 +1,9 @@
 @import "tailwindcss";
 @import "../design/tokens.css";
 
+/* touch: hover-less coarse pointer. Query byte-equal to TOUCH_POINTER_QUERY (lib/footer-popover.ts). */
+@custom-variant touch (@media (hover: none) and (pointer: coarse));
+
 /* ── Base styles ─────────────────────────────────────────────────────── */
 
 body {

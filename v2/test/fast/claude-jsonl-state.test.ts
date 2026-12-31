@@ -20,6 +20,7 @@ import {
   MAX_RETAINED_CONVERSATION_ENTRIES,
   parseConversationBatch,
   parseJsonlRecord,
+  pendingClaudeMenu,
   readClaudeConversationTail,
   readClaudeJsonlState,
   readClaudeTranscriptEntries,
@@ -563,6 +564,78 @@ describe("Claude authentication", () => {
     } finally {
       await rm(tempDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("pendingClaudeMenu", () => {
+  const TS = 1_700_000_000_000;
+  const ask = (question: Record<string, unknown>, questions = [question]) =>
+    parseJsonlRecord(
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "tool_use", id: "toolu_menu", name: "AskUserQuestion", input: { questions } },
+          ],
+        },
+      }),
+      TS,
+    ) as ParsedRecord;
+  const single = {
+    header: "Deploy",
+    question: "Deploy now?",
+    options: [{ label: "Yes" }, { label: "Later" }],
+  };
+
+  it("returns the single-select menu the trailing record waits on", () => {
+    expect(pendingClaudeMenu([ask(single)])).toEqual({
+      id: "toolu_menu",
+      question: "Deploy now?",
+      options: [
+        { text: "Yes", index: 0 },
+        { text: "Later", index: 1 },
+      ],
+    });
+  });
+
+  it("carries trimmed option descriptions capped at 120 characters", () => {
+    const menu = pendingClaudeMenu([
+      ask({
+        ...single,
+        options: [
+          { label: "Yes", description: "  ship it  " },
+          { label: "Later", description: "x".repeat(130) },
+          { label: "No", description: "   " },
+        ],
+      }),
+    ]);
+    expect(menu?.options).toEqual([
+      { text: "Yes", index: 0, description: "ship it" },
+      { text: "Later", index: 1, description: "x".repeat(120) },
+      { text: "No", index: 2 },
+    ]);
+  });
+
+  it("offers no menu for multi-select, two questions, or nine options", () => {
+    expect(pendingClaudeMenu([ask({ ...single, multiSelect: true })])).toBeUndefined();
+    expect(pendingClaudeMenu([ask(single, [single, single])])).toBeUndefined();
+    const nine = Array.from({ length: 9 }, (_, index) => ({ label: `o${index}` }));
+    expect(pendingClaudeMenu([ask({ ...single, options: nine })])).toBeUndefined();
+  });
+
+  it("offers no menu once a later record follows", () => {
+    const answered = parseJsonlRecord(
+      JSON.stringify({
+        type: "user",
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "toolu_menu", content: "Yes" }],
+        },
+      }),
+      TS,
+    ) as ParsedRecord;
+    expect(pendingClaudeMenu([ask(single), answered])).toBeUndefined();
   });
 });
 
@@ -1207,6 +1280,37 @@ describe("parseConversationBatch", () => {
     expect(messages).toHaveLength(2);
     expect(messages[0]).toMatchObject({ role: "user", text: "hello" });
     expect(messages[1]).toMatchObject({ role: "assistant", text: "hi" });
+  });
+
+  it("drops the api-request-blob echo of a prompt with its system-reminder context", () => {
+    const prompt = "Roll out the checkout v2 flag. Wait for instructions.";
+    const lines = jsonl(
+      { type: "user", message: { role: "user", content: prompt } },
+      {
+        type: "api-request-blob",
+        sessionId: "s-1",
+        hash: "b8d2",
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text: "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# gitStatus\nThis is the git status at the start of the conversation. Note that this status is a snapshot in time, and will not update during the conversation.\n\nCurrent branch: feature-x\n\nMain branch (you will usually use this for PRs): main\n\nStatus:\n(clean)\n\nRecent commits:\n7a94413 init\n\nClaude Code attached this context automatically; it isn't part of the user's message. It describes the user's own account and workspace, so they don't need it reported back.\n</system-reminder>",
+            },
+            {
+              type: "text",
+              text: "<system-reminder>\nAttribution for git commits and pull requests you create from here on (this replaces Claude Code's own earlier attribution guidance, such as a previous copy of this reminder; the user's own instructions about these lines, such as a CLAUDE.md or memory rule, take precedence over this reminder, but do not add attribution lines this reminder leaves out):\n- End git commit messages with:\nCo-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>\n</system-reminder>\n",
+            },
+            { type: "text", text: prompt },
+          ],
+        },
+      },
+      { type: "api-request-blob", message: { role: "system", content: "system prompt" } },
+    );
+
+    const messages = messagesOf(parseConversationBatch(lines, NOW).entries);
+
+    expect(messages).toEqual([expect.objectContaining({ role: "user", text: prompt })]);
   });
 
   it("flags Bash calls that touch Spur session tools without keeping the input", () => {

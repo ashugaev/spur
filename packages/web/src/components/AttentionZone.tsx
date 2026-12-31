@@ -21,6 +21,7 @@ interface AttentionZoneProps {
   onCompleteSession: (session: DashboardSession) => Promise<unknown>;
   onRestoreSession: (session: DashboardSession) => Promise<void>;
   onSessionAction: (session: DashboardSession, action: SessionRowAction) => Promise<unknown>;
+  onOpenRequest?: (session: DashboardSession) => void;
 }
 
 export function AttentionZone({
@@ -33,6 +34,7 @@ export function AttentionZone({
   onCompleteSession,
   onRestoreSession,
   onSessionAction,
+  onOpenRequest,
 }: AttentionZoneProps) {
   const config = ATTENTION_LANE_META[level];
 
@@ -46,6 +48,7 @@ export function AttentionZone({
       onCompleteSession={onCompleteSession}
       onRestoreSession={onRestoreSession}
       onSessionAction={onSessionAction}
+      onOpenRequest={onOpenRequest}
     />
   ));
 

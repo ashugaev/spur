@@ -24,12 +24,13 @@ import {
 import { execFileSync } from "node:child_process";
 import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { readJson } from "./github-app.js";
-import { basename, join, relative, resolve } from "node:path";
+import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { emitKeypressEvents } from "node:readline";
 import { createInterface as createPromptInterface } from "node:readline/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { AuthLogin } from "./auth-proxy.js";
 import {
+  AuthorizationCooldownError,
   authProviderSchema,
   type AuthAccountSummary,
   type AuthPool,
@@ -39,8 +40,14 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { cancel, isCancel, log, text } from "@clack/prompts";
 import { Command, Option, type Help } from "commander";
 import { registerReviewApp } from "./review-app.js";
-import { registerReviewGate } from "./review-gate.js";
+import type { TaskKnowledge } from "./task-data.js";
+import { TASK_ID_PATTERN } from "./task-id.js";
 import { parseTaskStatusRequest } from "./task-status.js";
+import type { AgentDefinitionView, TaskRunResult } from "./task-agents.js";
+import type { OnDoneRule, TaskJournalEntry, TaskLink, TaskStatusDef } from "./task-store.js";
+import type { TaskCleanupPreview, TaskCleanupReport } from "./task-retention.js";
+import type { StatusSetView, TaskView } from "./tasks.js";
+import { currentQuestion, type RequestQuestion } from "./session-request.js";
 import { parseSourceInfoDiagnostics } from "./source-info-diagnostics.js";
 import {
   connectProjectConfig,
@@ -53,6 +60,7 @@ import {
   patchJson,
   postJson,
   postPreflight,
+  putJson,
   restartDaemonIfRunning,
   stopDaemonIfRunning,
   type RestartDaemonResult,
@@ -103,8 +111,10 @@ import {
   isForeignAgentProcessMessage,
   isKillConfirmationRequiredMessage,
   isRestorableSession,
+  overdueLaunchHoldMinutes,
 } from "./session-service.js";
 import { normalizeSlotLinks } from "./session-slots.js";
+import { writeFileAtomic } from "./session-memory.js";
 import { sidecarCallerContextFromEnv, startSidecarRequestFromEnv } from "./sidecar-runtime.js";
 import type { SidecarSweepResult } from "./sidecars/reap.js";
 import { setTmuxSocketName, withTmuxSocketArgs } from "./runtime-tmux.js";
@@ -149,6 +159,7 @@ import {
 } from "./disk-gc.js";
 import { findBuildCacheDirs } from "./build-cache-scan.js";
 import { snapshotProcesses } from "./process-tree.js";
+import { sharedCheckoutSessionIds } from "./project-checkout.js";
 import {
   readdir as readdirAsync,
   lstat as lstatAsync,
@@ -191,12 +202,14 @@ import {
   type ServiceInstanceView,
   type SessionListItemView,
   type SessionView,
+  type SidecarStartView,
   type SidecarStopView,
   type SharedMemoryEntryResponse,
   type SharedMemoryListResponse,
   type SharedMemoryRemoveResponse,
   type SharedMemoryScope,
   type SourcePollEnableResponse,
+  type SourceSettleResponse,
   type SourceInfoResponse,
   type SourceReplyButton,
   type SourceReplyRequest,
@@ -211,6 +224,7 @@ import {
   type HandoffSessionRequest,
   type HandoffSessionResponse,
   type TodoMutationRequest,
+  type TodoWaitTarget,
   type TodoProjection,
   type CloseoutEntry,
   type CloseoutManifestView,
@@ -220,11 +234,13 @@ import {
   type WorkSnapshotRead,
   type WriteSnapshotRequest,
   type TaskStatusView,
+  AGENT_NAMES,
 } from "./types.js";
 import { getVersion } from "./version.js";
 import {
   checkProjectWorkspace,
   readDoctorBranchHint,
+  readGitWorkspaceIdentity,
   resolveDoctorRepoRoot,
   workspaceExists,
 } from "./workspace.js";
@@ -243,15 +259,23 @@ const SESSION_LOG_EVENT_LIMIT = 16;
 const SESSION_LOG_LOCAL_LIMIT = 8;
 const RUNTIME_LOGS_UNAVAILABLE = "(runtime log capture unavailable)";
 
-/** LEFT column of `auth accounts`: "" without quota, "62%", or "0% HH:MM" (local) when limited or empty. */
+/**
+ * LEFT column of `auth accounts`: "" without quota, "62%", "limited HH:MM" (local, cooldown end)
+ * when limited with quota left, or "0% HH:MM" when limited or empty.
+ */
 function authQuotaLeft(account: AuthAccountSummary): string {
+  const pad = (value: number): string => String(value).padStart(2, "0");
+  const clock = (iso: string | null | undefined): string => {
+    const at = iso ? new Date(iso) : undefined;
+    return at && !Number.isNaN(at.getTime())
+      ? ` ${pad(at.getHours())}:${pad(at.getMinutes())}`
+      : "";
+  };
+  if (account.limited && (account.quota?.leftPercent ?? 0) > 0)
+    return `limited${clock(account.cooldownUntil)}`;
   const exhausted = account.limited || account.quota?.leftPercent === 0;
   if (!exhausted) return account.quota ? `${Math.round(account.quota.leftPercent)}%` : "";
-  const resetsAt = account.quota?.resetsAt ?? account.cooldownUntil;
-  const reset = resetsAt ? new Date(resetsAt) : undefined;
-  if (!reset || Number.isNaN(reset.getTime())) return "0%";
-  const pad = (value: number): string => String(value).padStart(2, "0");
-  return `0% ${pad(reset.getHours())}:${pad(reset.getMinutes())}`;
+  return `0%${clock(account.quota?.resetsAt ?? account.cooldownUntil)}`;
 }
 
 function enableTmuxMouse(sessionName: string): void {
@@ -426,14 +450,34 @@ function renderSessionMemoryRecord(record: SessionMemoryRecord): string {
   return lines.join("\n");
 }
 
+function submitHoldLine(session: SessionView): string | undefined {
+  const heldAt = session.submitUnconfirmedAt;
+  if (!heldAt) {
+    return undefined;
+  }
+  const overdueMinutes =
+    session.state === "needs_input" ? overdueLaunchHoldMinutes(session, Date.now()) : undefined;
+  const hold =
+    session.queuedMessageTyped?.typedAt === heldAt
+      ? `Held behind an unconfirmed message typed at ${heldAt}`
+      : overdueMinutes !== undefined
+        ? `Held behind the unconfirmed launch prompt sent at ${heldAt}, unconfirmed for ${overdueMinutes} min; the session shows needs_input`
+        : `Held behind the unconfirmed launch prompt sent at ${heldAt}`;
+  return session.runtimeAlive
+    ? `${hold}; press Submit prompt in the web view to submit it.`
+    : `${hold}.`;
+}
+
 // 1-based numbered queue: real entries only (the ones remove/flush can act
 // on); pipeline steps render separately, unnumbered, since they are not a
 // valid remove/flush target.
 function renderQueuedMessages(sessionId: string, session: SessionView): string {
+  const holdLine = submitHoldLine(session);
+  const withHold = (body: string): string => (holdLine ? `${holdLine}\n${body}` : body);
   const messages = session.queuedMessages?.messages ?? [];
   const pipelineMessages = session.queuedMessages?.pipelineMessages ?? [];
   if (messages.length === 0 && pipelineMessages.length === 0) {
-    return dimText(`No queued messages for ${sessionId}.`);
+    return withHold(dimText(`No queued messages for ${sessionId}.`));
   }
   const lines: string[] = [];
   messages.forEach((message, index) => {
@@ -448,7 +492,7 @@ function renderQueuedMessages(sessionId: string, session: SessionView): string {
       lines.push(dimText(`- ${stepMessage}`));
     }
   }
-  return lines.join("\n");
+  return withHold(lines.join("\n"));
 }
 
 function resolveQueuedMessageByIndex(
@@ -540,17 +584,80 @@ function renderSourceReplyResponse(response: SourceReplyResponse): string {
 }
 
 /** `<label>` or `<label>=<value>`; the value defaults to the label. */
-function parseButtonOption(
-  raw: string,
-  previous: SourceReplyButton[] | undefined,
-): SourceReplyButton[] {
+function parseChoiceFlag(flag: "--button" | "--option", raw: string): SourceReplyButton {
   const separator = raw.indexOf("=");
   const text = (separator === -1 ? raw : raw.slice(0, separator)).trim();
   const value = (separator === -1 ? raw : raw.slice(separator + 1)).trim();
   if (!text || !value) {
-    throw new Error("--button takes <label> or <label>=<value>");
+    throw new Error(`${flag} takes <label> or <label>=<value>`);
   }
-  return [...(previous ?? []), { text, value }];
+  return { text, value };
+}
+
+function choiceFlag(
+  flag: "--button" | "--option",
+): (raw: string, previous: SourceReplyButton[] | undefined) => SourceReplyButton[] {
+  return (raw, previous) => [...(previous ?? []), parseChoiceFlag(flag, raw)];
+}
+
+/**
+ * Repeatable --question groups: commander runs option parsers in argv order,
+ * so each --option, --option-desc, --image and --multi binds to the nearest
+ * preceding --question (and --option-desc to its nearest --option).
+ */
+function questionFlags(): {
+  questions: RequestQuestion[];
+  question: (raw: string) => true;
+  option: (raw: string) => true;
+  optionDesc: (raw: string) => true;
+  image: (raw: string) => true;
+  multi: () => true;
+} {
+  const questions: RequestQuestion[] = [];
+  const last = (flag: string): RequestQuestion => {
+    const current = questions.at(-1);
+    if (!current) throw new Error(`${flag} follows a --question`);
+    return current;
+  };
+  return {
+    questions,
+    question: (raw) => {
+      questions.push({ question: raw, options: [], images: [] });
+      return true;
+    },
+    option: (raw) => {
+      last("--option").options.push(parseChoiceFlag("--option", raw));
+      return true;
+    },
+    optionDesc: (raw) => {
+      const options = last("--option-desc").options;
+      const option = options.at(-1);
+      if (!option) throw new Error("--option-desc follows an --option of the same --question");
+      if (option.description !== undefined)
+        throw new Error("--option-desc is given once per --option");
+      options[options.length - 1] = { ...option, description: raw };
+      return true;
+    },
+    image: (raw) => {
+      last("--image").images.push(raw);
+      return true;
+    },
+    multi: () => {
+      const current = last("--multi");
+      questions[questions.length - 1] = { ...current, multiSelect: true };
+      return true;
+    },
+  };
+}
+
+/** An image path under $SPUR_SESSION_ARTIFACTS_DIR as an artifact-relative id. */
+function requestImageId(path: string): string {
+  const root = process.env["SPUR_SESSION_ARTIFACTS_DIR"]?.trim();
+  if (!root) throw new Error("--image requires SPUR_SESSION_ARTIFACTS_DIR");
+  const id = relative(resolve(root), resolve(path));
+  if (!id || id.startsWith("..") || isAbsolute(id))
+    throw new Error(`--image must be under $SPUR_SESSION_ARTIFACTS_DIR: ${path}`);
+  return id.split(sep).join("/");
 }
 
 function renderSourcePollEnableResponse(response: SourcePollEnableResponse): string {
@@ -560,6 +667,12 @@ function renderSourcePollEnableResponse(response: SourcePollEnableResponse): str
   return response.cleared
     .map((entry) => `${entry.sourceId}: re-enabled polling for PR #${entry.prNumber}`)
     .join("\n");
+}
+
+function renderSourceSettleResponse(response: SourceSettleResponse): string {
+  return response.settled
+    ? `Settled Telegram topic allocation for ${response.sessionId}`
+    : `No unresolved Telegram topic allocation for ${response.sessionId}`;
 }
 
 function renderStateSubscription(record: SessionStateSubscription): string {
@@ -820,6 +933,19 @@ function postSessionAction<T extends SessionView = SessionView>(
   body: object = {},
 ): Promise<T> {
   return postJson<T>(cliEntrypoint, `/sessions/${sessionId}/${action}`, body, configPath);
+}
+
+const FORCE_QUOTA_HELP =
+  "Start or deliver past a usage limit: clears the account cooldown or session limit";
+
+type SessionActionOptions = { force?: boolean; forceQuota?: boolean; json?: boolean };
+
+/** Restore and reopen body: --force and --force-quota stay separate overrides. */
+function sessionActionBody(options: SessionActionOptions): { force?: true; forceQuota?: true } {
+  return {
+    ...(options.force ? { force: true } : {}),
+    ...(options.forceQuota ? { forceQuota: true } : {}),
+  };
 }
 
 function resolveAutoPingSessionId(explicitSession: string | undefined): string {
@@ -1476,6 +1602,18 @@ function renderSidecarSweepResult(result: SidecarSweepResult): string {
 // without spinning up a live CLI command or the daemon route it calls.
 export const _renderSidecarSweepResultForTests = renderSidecarSweepResult;
 
+// `sidecar start`'s success text; a rejected session spur.yaml adds a second line.
+function renderSidecarStartMessage(name: string, session: SidecarStartView): string {
+  const started = `Started sidecar ${name} for ${session.id}.`;
+  const { configRejected } = session;
+  return configRejected
+    ? `${started}\nConfig ${configRejected.path}: ${configRejected.error}. Daemon project config is in effect.`
+    : started;
+}
+
+// Test-only: exercises the start message without a live CLI command or the daemon route it calls.
+export const _renderSidecarStartMessageForTests = renderSidecarStartMessage;
+
 // `sidecar stop`'s success line, per real outcome — never claims a reap that
 // did not happen (`sidecarStop.outcome`, session-service.ts's stopSidecar).
 function renderSidecarStopMessage(name: string, session: SidecarStopView): string {
@@ -1556,6 +1694,11 @@ export function renderSessionGcResult(report: GcReport): string {
       `  ${accent(group.action.padEnd(7))}  ${records.padEnd(10)}  ${`${group.ageDays}d`.padEnd(5)}  ${formatBytes(group.sizeBytes).padEnd(9)}  ${detail}`,
     );
     lines.push(dimText(`           ${group.sessionIds.join(" ")}`));
+    if (group.heldByTask) {
+      lines.push(
+        dimText(`           held by task ${group.heldByTask.project}/${group.heldByTask.taskId}`),
+      );
+    }
   }
   lines.push("");
   lines.push(
@@ -1810,6 +1953,36 @@ function collectOptionValue(value: string, previous: string[] = []): string[] {
   return [...previous, value];
 }
 
+function parseTaskLink(value: string): TaskLink {
+  const index = value.indexOf("=");
+  const kind = value.slice(0, index);
+  const target = value.slice(index + 1);
+  if (index < 1 || !target) throw new Error(`--link must be <kind>=<value>, got "${value}"`);
+  if (kind === "branch") return { kind, name: target };
+  if (kind === "ticket" || kind === "pr" || kind === "url") return { kind, url: target };
+  throw new Error(`--link kind must be ticket, pr, url or branch, got "${kind}"`);
+}
+
+/** `<id>=<name>[,#rrggbb]`; order comes from flag position. */
+function parseStatusFlag(value: string, position: number): TaskStatusDef {
+  const index = value.indexOf("=");
+  const id = value.slice(0, index);
+  const rest = value.slice(index + 1);
+  if (index < 1 || !rest) throw new Error(`--status must be <id>=<name>[,#rrggbb], got "${value}"`);
+  const color = rest.match(/,(#[0-9a-fA-F]{6})$/)?.[1];
+  const name = color ? rest.slice(0, -(color.length + 1)) : rest;
+  return { id, name, ...(color ? { color } : {}), order: position + 1 };
+}
+
+/** `<from>=<to>` ON DONE rule. */
+function parseOnDoneFlag(value: string): OnDoneRule {
+  const index = value.indexOf("=");
+  const from = value.slice(0, index);
+  const to = value.slice(index + 1);
+  if (index < 1 || !to) throw new Error(`--on-done must be <from>=<to>, got "${value}"`);
+  return { from, to };
+}
+
 function parseSlotLink(value: string): SessionLink {
   const index = value.indexOf("=");
   if (index <= 0 || index === value.length - 1) {
@@ -1966,14 +2139,14 @@ function helpNotes(command: Command): string[] {
     return [
       "Dry run by default: prints every group with its age, size, and the action it would take. Nothing is touched without `--execute`.",
       "Never collects a group with uncommitted changes, unpushed commits, an open PR, or any non-terminal member; blocked groups list their reason.",
-      "Worktrees go through `git worktree remove` plus a repo prune; records move to `sessions-archive/` and leave the daemon's 2s tick.",
-      "A collected `stopped` session can no longer be restored — `mv` its record back out of `sessions-archive/` to undo.",
+      "Worktrees go through `git worktree remove` plus a repo prune; records move to `sessions-archive/` and leave the daemon's 2s tick; the daemon's hourly sweep deletes their `session-tools/<id>` once the dir's mtime is over 24h old.",
+      "A collected `stopped` session can no longer be restored — `mv` its record back out of `sessions-archive/` to undo (Codex: only before its tool dir is deleted).",
     ];
   }
   if (command.name() === "disk") {
     return [
       "Read-only: reports every Spur-attributable store plus host caches and worktree build caches, and writes `<dataDir>/disk-budget.json` for the daemon's warn sweep.",
-      "`reclaimedBy` names which command owns each root's deletion: `spur cache` owns ~/.npm/*, `disk-gc` owns playwright MCP profiles and worktree build caches, `artifacts-gc` owns `session-artifacts`, `spur gc` owns worktrees, `none` is never reclaimed by this host.",
+      "`reclaimedBy` names which command owns each root's deletion: `spur cache` owns ~/.npm/*, `disk-gc` owns playwright MCP profiles and worktree build caches, `artifacts-gc` owns `session-artifacts`, `spur gc` owns worktrees, `daemon` owns `session-tools` (its hourly sweep deletes a dir with no session record once the dir's mtime is over 24h old, not 24h after the record went; completed sessions keep only Codex conversation files; where process environments cannot be read, e.g. off Linux, nothing is trimmed or deleted), `none` is never reclaimed by this host.",
     ];
   }
   if (command.name() === "disk-gc") {
@@ -2873,7 +3046,6 @@ async function ensureCliSpawnSubscriptionTargetsExist(
 export function createProgram(cliEntrypoint: string): Command {
   const program = new Command();
   registerReviewApp(program);
-  registerReviewGate(program);
 
   program
     .name("spur")
@@ -3046,6 +3218,8 @@ export function createProgram(cliEntrypoint: string): Command {
               // defines, config-conditional by construction (never fires on a
               // bare host with no project config, since this whole branch is
               // already gated on `existingProjectConfigPath`).
+              const sessions =
+                instanceConfig.status === "ok" ? listSessions(instanceConfig.config.dataDir) : [];
               for (const [projectId, project] of Object.entries(projectConfig.projects)) {
                 hostChecks.push(
                   ...(await checkProjectWorkspace({
@@ -3053,6 +3227,7 @@ export function createProgram(cliEntrypoint: string): Command {
                     path: project.path,
                     defaultBranch: project.defaultBranch,
                     worktree: project.worktree,
+                    sharedSessionIds: sharedCheckoutSessionIds(sessions, projectId, project.path),
                   })),
                 );
               }
@@ -3170,6 +3345,9 @@ export function createProgram(cliEntrypoint: string): Command {
         json: Boolean(options.json),
         label: dryRun ? "planning session gc" : "running session gc",
         action: async () => {
+          const deps = createGcDeps(config);
+          // An unreadable task store fails the command before anything is planned or removed.
+          const holds = await deps.readTaskHolds();
           const plan = planSessionGc({
             sessions: listSessions(config.dataDir),
             worktreeDir: config.worktreeDir,
@@ -3179,8 +3357,9 @@ export function createProgram(cliEntrypoint: string): Command {
             limit,
             ...(projectFilter ? { projectFilter } : {}),
             pathExists: (path) => workspaceExists(path),
+            taskHoldOf: holds.holdOf,
           });
-          return executeSessionGc(plan, createGcDeps(config), { dryRun, sizes });
+          return executeSessionGc(plan, deps, { dryRun, sizes });
         },
         render: renderSessionGcResult,
         exitCode: (report) => (report.totals.errors > 0 ? 1 : undefined),
@@ -3559,6 +3738,27 @@ export function createProgram(cliEntrypoint: string): Command {
           `${sessionId}\t${session.auth?.mode ?? "direct"}\t${session.auth?.effectiveAccountId ?? "host"}`,
         );
     });
+  auth
+    .command("clear-limit")
+    .description("Clear a managed profile's usage-limit cooldown by hand.")
+    .argument("<accountId>")
+    .option("--json", "Print raw JSON")
+    .action(async (accountId: string, options, command) => {
+      const configPath = prepareInstanceConfig(command.parent?.parent as Command).configPath;
+      const result = await postJson<{ accountId: string; cleared: boolean }>(
+        cliEntrypoint,
+        `/auth-accounts/${encodeURIComponent(accountId)}/clear-limit`,
+        {},
+        configPath,
+      );
+      if (options.json) printJson(result);
+      else
+        writeStdout(
+          result.cleared
+            ? `Cleared usage limit of ${accountId}`
+            : `${accountId} had no usage limit`,
+        );
+    });
 
   async function runAuthLogin(
     accountId: string,
@@ -3667,10 +3867,13 @@ export function createProgram(cliEntrypoint: string): Command {
       [],
     )
     .option("--prompt-file <path|->", "Read the task prompt from a file, or stdin with -")
+    .option("--task <id>", "Start the session on an existing task of the project")
     .option(
       "--idempotency-key <key>",
       "Retry-safe key: a repeat with the same key and request returns the existing session",
     )
+    .option("--force", FORCE_QUOTA_HELP)
+    .option("--force-quota", FORCE_QUOTA_HELP)
     .option("--json", "Print raw JSON")
     .action(async (project: string, promptParts: string[] | undefined, options, command) => {
       const parentProgram = command.parent as Command;
@@ -3717,12 +3920,15 @@ export function createProgram(cliEntrypoint: string): Command {
       await ensureCliSpawnSubscriptionTargetsExist(cliEntrypoint, configPath, subscriptions);
 
       let branch: string | undefined = options.branch;
+      const forceQuota = Boolean(options.force || options.forceQuota);
 
       // Interactive branch confirmation: TTY, no --json, no explicit --branch
       // A model-generated branch would differ between retries of one idempotency key.
+      // --task spawns keep the task worktree's branch: a confirmed suggestion would be refused.
       const interactive =
         !options.json &&
         !branch &&
+        options.task === undefined &&
         idempotencyKey === undefined &&
         process.stdin.isTTY &&
         process.stdout.isTTY;
@@ -3731,9 +3937,17 @@ export function createProgram(cliEntrypoint: string): Command {
           postPreflight(
             cliEntrypoint,
             project,
-            { prompt, agent: options.agent, ...(overrides !== undefined ? { overrides } : {}) },
+            {
+              prompt,
+              agent: options.agent,
+              authAccountId: (options.authAccount as string | undefined) ?? null,
+              ...(overrides !== undefined ? { overrides } : {}),
+            },
             configPath,
-          ),
+          ).catch((error: unknown) => {
+            if (forceQuota && error instanceof AuthorizationCooldownError) return { branch: null };
+            throw error;
+          }),
         );
         if (preflight.branch) {
           const confirmed = await text({
@@ -3768,7 +3982,9 @@ export function createProgram(cliEntrypoint: string): Command {
         ...(overrides !== undefined ? { overrides } : {}),
         ...(subscriptions ? { subscriptions } : {}),
         ...(links.length > 0 ? { slots: { links } } : {}),
+        ...(options.task !== undefined ? { taskId: options.task as string } : {}),
         ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
+        ...(forceQuota ? { forceQuota: true } : {}),
       };
       await outputResult({
         json: Boolean(options.json),
@@ -4037,14 +4253,60 @@ export function createProgram(cliEntrypoint: string): Command {
     .argument("<sessionId>", "Session id")
     .argument("<message...>", "Message to send")
     .option("--interrupt", "Interrupt active work; kills the tool call in flight")
+    .option("--force-quota", FORCE_QUOTA_HELP)
+    .option("--hold-for-consent <key>", "Queue plain text during pending consent with a retry key")
+    .option("--receipt-file <path>", "Write the held send receipt atomically after acceptance")
     .option("--json", "Print raw JSON")
     .action(async (sessionId: string, messageParts: string[], options, command) => {
       const configPath = prepareInstanceConfig(command.parent as Command).configPath;
       const payload: SendMessageRequest = { message: messageParts.join(" ") };
+      const holdForConsent: string | undefined = options.holdForConsent;
+      const receiptFile: string | undefined = options.receiptFile;
+      if (receiptFile !== undefined && holdForConsent === undefined)
+        throw new Error("--receipt-file requires --hold-for-consent");
+      if (holdForConsent !== undefined) {
+        if (options.interrupt || options.forceQuota)
+          throw new Error(
+            "--hold-for-consent cannot be combined with --interrupt or --force-quota",
+          );
+        const message = payload.message.trim();
+        await outputResult({
+          json: Boolean(options.json),
+          label: "queueing message",
+          action: async () => {
+            const response = await postJson<unknown>(
+              cliEntrypoint,
+              `/sessions/${sessionId}/send-held`,
+              { message, holdForConsent },
+              configPath,
+            );
+            if (
+              typeof response !== "object" ||
+              response === null ||
+              !("sessionId" in response) ||
+              response.sessionId !== sessionId ||
+              !("queued" in response) ||
+              response.queued !== true ||
+              !("holdForConsent" in response) ||
+              response.holdForConsent !== holdForConsent
+            )
+              throw new Error(
+                `Held send receipt did not match ${sessionId}; retry with the same key`,
+              );
+            const receipt = { sessionId, queued: true as const, holdForConsent };
+            if (receiptFile !== undefined)
+              writeFileAtomic(receiptFile, `${JSON.stringify({ ...receipt, message })}\n`);
+            return receipt;
+          },
+          render: () => `Queued message for ${sessionId}.`,
+        });
+        return;
+      }
       if (options.interrupt) {
         payload.queue = false;
         payload.interrupt = true;
       }
+      if (options.forceQuota) payload.forceQuota = true;
       await outputResult({
         json: Boolean(options.json),
         label: "sending message",
@@ -4070,9 +4332,15 @@ export function createProgram(cliEntrypoint: string): Command {
                     ? `Sent message to ${session.id}; the agent has not confirmed it yet.`
                     : `Delivered message to ${session.id}.`;
           const failed = session.submitFailedMessage;
-          return failed
-            ? `${line}\nAgent did not confirm: "${failed.message}". Retry or dismiss it in the web view.`
-            : line;
+          return [
+            line,
+            submitHoldLine(session),
+            failed
+              ? `Agent did not confirm: "${failed.message}". Retry or dismiss it in the web view.`
+              : undefined,
+          ]
+            .filter((part) => part !== undefined)
+            .join("\n");
         },
         render: renderSessionCard,
       });
@@ -4213,16 +4481,49 @@ export function createProgram(cliEntrypoint: string): Command {
       });
     });
 
+  const questionFlag = questionFlags();
   program
     .command("task-status")
     .description("Read or declare the current task outcome without closing its session.")
     .argument("[state]", "Task outcome: completed, needs_input, or clear")
     .requiredOption("--session <id>", "Session id")
     .option("--revision <integer>", "Revision retained at task start")
+    .option(
+      "--question <text>",
+      "Required for needs_input: explain the blocker and ask for specific input; repeat to batch questions",
+      questionFlag.question,
+    )
+    .option(
+      "--option <label[=value]>",
+      "Answer option of the preceding --question; repeatable. The value defaults to the label.",
+      questionFlag.option,
+    )
+    .option(
+      "--option-desc <text>",
+      "Description of the preceding --option, up to 120 characters",
+      questionFlag.optionDesc,
+    )
+    .option("--multi", "The preceding --question accepts several options", questionFlag.multi)
+    .option(
+      "--image <path>",
+      "Image under $SPUR_SESSION_ARTIFACTS_DIR shown with the preceding --question; repeatable",
+      questionFlag.image,
+    )
+    .option(
+      "--request-interface-approval <manifest-file>",
+      "With one --question as summary: ask for Approve/Reject of an interface manifest",
+    )
     .option("--json", "Print raw JSON")
     .action(async (state: string | undefined, options, command) => {
       const configPath = prepareInstanceConfig(command.parent as Command).configPath;
       const path = `/sessions/${encodeURIComponent(options.session as string)}/task-status`;
+      const questions = questionFlag.questions.map((question) => ({
+        ...question,
+        images: question.images.map(requestImageId),
+      }));
+      const manifestFile = options.requestInterfaceApproval as string | undefined;
+      const interfaceManifest =
+        manifestFile === undefined ? undefined : await readJson(manifestFile);
       const view =
         state === undefined
           ? await getJson<TaskStatusView>(cliEntrypoint, path, configPath)
@@ -4233,12 +4534,84 @@ export function createProgram(cliEntrypoint: string): Command {
                 state,
                 revision: options.revision === undefined ? undefined : Number(options.revision),
                 agentLaunchId: process.env["SPUR_AGENT_LAUNCH_ID"],
+                ...(questions.length > 0 ? { questions } : {}),
+                ...(interfaceManifest !== undefined ? { interfaceManifest } : {}),
               }),
               configPath,
             );
       if (options.json) printJson(view);
-      else writeStdout(`revision ${view.revision}${view.state ? ` ${view.state}` : ""}\n`);
+      else
+        writeStdout(
+          `revision ${view.revision}${view.state ? ` ${view.state}` : ""}${view.request ? ` request ${view.request.id}` : ""}\n`,
+        );
     });
+
+  program
+    .command("answer")
+    .description("Answer the session's pending question, Claude menu or interface approval.")
+    .argument("[text...]", "Free-text answer to a question")
+    .option("--session <id>", "Session id; defaults to SPUR_SESSION")
+    .option(
+      "--option <value>",
+      "Option value of the current question (repeat on a multi-select question), menu option label, or approved/rejected for interface approval",
+      (value: string, previous: string[] | undefined) => [...(previous ?? []), value],
+    )
+    .option("--json", "Print raw JSON")
+    .action(
+      async (
+        words: string[],
+        options: { session?: string; option?: string[]; json?: boolean },
+        command: Command,
+      ) => {
+        const configPath = prepareInstanceConfig(command.parent as Command).configPath;
+        const sessionId = options.session?.trim() || process.env["SPUR_SESSION"]?.trim();
+        if (!sessionId) throw new Error("answer requires --session or SPUR_SESSION");
+        const text = words.join(" ").trim();
+        if ((options.option === undefined) === !text)
+          throw new Error("answer takes either text or --option <value>");
+        const path = `/sessions/${encodeURIComponent(sessionId)}`;
+        const { request } = await getJson<SessionView>(cliEntrypoint, path, configPath);
+        if (!request) throw new Error(`No pending question for ${sessionId}`);
+        const picked = options.option ?? [];
+        const question = request.kind === "question" ? currentQuestion(request) : undefined;
+        if (!question?.multiSelect && picked.length > 1)
+          throw new Error("--option repeats only on a multi-select question");
+        const [option] = picked;
+        let body: Record<string, string | number | string[]>;
+        if (request.kind === "question") {
+          const target = { requestId: request.id, questionIndex: request.current };
+          body =
+            option === undefined
+              ? { ...target, text }
+              : question?.multiSelect
+                ? { ...target, values: picked }
+                : { ...target, value: option };
+        } else if (option === undefined) {
+          throw new Error(`${sessionId} waits on a ${request.kind}; answer with --option`);
+        } else if (request.kind === "menu") {
+          const match = request.options.find((entry) => entry.text === option);
+          if (!match) throw new Error(`No menu option labeled ${option}`);
+          body = { menuId: request.id, optionIndex: match.index };
+        } else {
+          if (option !== "approved" && option !== "rejected")
+            throw new Error("Interface approval takes --option approved or --option rejected");
+          body = { challenge: request.id, decision: option };
+        }
+        const result = await postJson<{ ok: true }>(
+          cliEntrypoint,
+          `${path}/answer`,
+          body,
+          configPath,
+        );
+        if (options.json) printJson(result);
+        else
+          writeStdout(
+            request.kind === "question" && request.questions.length > 1
+              ? `Answered question ${request.current + 1}/${request.questions.length} for ${sessionId}\n`
+              : `Answered ${request.kind} for ${sessionId}\n`,
+          );
+      },
+    );
 
   const todoCommand = program
     .command("todo")
@@ -4311,9 +4684,19 @@ export function createProgram(cliEntrypoint: string): Command {
     .requiredOption("--session <id>", "Session id")
     .requiredOption("--reason <reason>", "Hold reason")
     .option("--human-action <action>", "Required human action")
+    .option("--wait-pr <url>", "Wake this session once when the GitHub PR merges or closes")
+    .option("--wait-session <id>", "Wake this session once when the session ends")
     .option("--json", "Print raw JSON")
     .action(async (itemId: string, options, command) => {
       const humanAction = options.humanAction as string | undefined;
+      const waitPr = options.waitPr as string | undefined;
+      const waitSession = options.waitSession as string | undefined;
+      if (humanAction && (waitPr || waitSession))
+        throw new Error("--wait-pr and --wait-session cannot combine with --human-action");
+      const waitFor: TodoWaitTarget[] = [
+        ...(waitPr ? [{ kind: "pr" as const, url: waitPr }] : []),
+        ...(waitSession ? [{ kind: "session" as const, sessionId: waitSession }] : []),
+      ];
       await runTodo({
         session: options.session as string,
         json: Boolean(options.json),
@@ -4323,6 +4706,7 @@ export function createProgram(cliEntrypoint: string): Command {
           reason: options.reason as string,
           blocker: humanAction ? "human" : "external",
           ...(humanAction ? { requiredHumanAction: humanAction } : {}),
+          ...(waitFor.length > 0 ? { waitFor } : {}),
         },
         configPath: prepareInstanceConfig(command.parent?.parent as Command).configPath,
       });
@@ -4339,6 +4723,786 @@ export function createProgram(cliEntrypoint: string): Command {
         request: { action: "resume", itemId },
         configPath: prepareInstanceConfig(command.parent?.parent as Command).configPath,
       });
+    });
+
+  const taskCommand = program
+    .command("task")
+    .description(
+      "Create, read and update project tasks and their statuses. Not `spur task-status`, which declares a session outcome.",
+    );
+  const taskConfigPath = (command: Command): string => {
+    let root = command;
+    while (root.parent) root = root.parent;
+    return prepareInstanceConfig(root).configPath;
+  };
+  const taskProject = (options: { project?: string }): string => {
+    const project = options.project?.trim() || process.env["SPUR_PROJECT"]?.trim();
+    if (!project)
+      throw new Error("Pass --project <id> or run inside a Spur session ($SPUR_PROJECT)");
+    return project;
+  };
+  const taskPath = (project: string, taskId: string, suffix = ""): string => {
+    if (!TASK_ID_PATTERN.test(taskId)) throw new Error(`Invalid task id: ${taskId}`);
+    return `/tasks/${encodeURIComponent(project)}/${taskId}${suffix}`;
+  };
+  const statusesPath = (project: string): string =>
+    `/tasks/${encodeURIComponent(project)}/statuses`;
+  const parseTaskRevision = (value: string | undefined): number | undefined => {
+    if (value === undefined) return undefined;
+    if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) {
+      throw new Error("--revision must be a non-negative integer");
+    }
+    return Number(value);
+  };
+  const renderTaskLine = ({ task }: { task: TaskView }): string =>
+    `${task.project}/${task.id} ${task.status} rev ${task.revision}`;
+  const renderTaskRetention = ({ task }: { task: TaskView }): string =>
+    [
+      renderTaskLine({ task }),
+      task.archivedAt ? `Archived: ${task.archivedAt}` : "Unarchived",
+      task.retentionDays
+        ? `Automatic history expiry: ${task.retentionDays} days`
+        : "Automatic history expiry off",
+    ].join("\n");
+  const renderStatusSet = (set: StatusSetView): string =>
+    [
+      set.custom ? "custom" : "default",
+      ...set.statuses.map(
+        (status) =>
+          `${status.order} ${status.id} ${status.name}${status.color ? ` ${status.color}` : ""}${
+            status.id === set.initialStatus ? " initial" : ""
+          }${set.finalStatuses.includes(status.id) ? " final" : ""}`,
+      ),
+    ].join("\n");
+  const runTask = async <T>(
+    options: { json?: boolean },
+    label: string,
+    action: () => Promise<T>,
+    render: (value: T) => string,
+  ): Promise<void> => {
+    await outputResult({ json: Boolean(options.json), label, action, render });
+  };
+  const linkOption = [
+    "--link <kind=value>",
+    "Link as ticket=<url>, pr=<url>, url=<url> or branch=<name>; repeatable",
+    collectOptionValue,
+  ] as const;
+  const dependsOption = [
+    "--depends-on <taskId>",
+    "Task id this task depends on; repeatable",
+    collectOptionValue,
+  ] as const;
+  const priorityOption = (description: string): Option =>
+    new Option("--priority <priority>", description).choices(["low", "normal", "high", "urgent"]);
+  const projectOption = "--project <id>";
+  const projectDescription = "Project id; default $SPUR_PROJECT";
+  const revisionDescription = "Expected revision; default the current revision";
+  const taskDataPath = (options: { project?: string; task?: string }, suffix = ""): string => {
+    const taskId = options.task?.trim() || process.env["SPUR_TASK"]?.trim();
+    if (!taskId)
+      throw new Error("Pass --task <id> or run inside a task-bound Spur session ($SPUR_TASK)");
+    return taskPath(taskProject(options), taskId, suffix);
+  };
+  const taskDataOptions = (command: Command): Command =>
+    command
+      .option(projectOption, projectDescription)
+      .option("--task <id>", "Task id; default $SPUR_TASK")
+      .option("--json", "Print raw JSON");
+  const journalAuthor = (): { sessionId?: string } => {
+    const sessionId = process.env["SPUR_SESSION"]?.trim();
+    return sessionId ? { sessionId } : {};
+  };
+
+  taskDataOptions(taskCommand.command("note"))
+    .argument("<text...>", "Note for the task journal")
+    .description("Append a note to the task journal.")
+    .action(async (words: string[], options, command) => {
+      const path = taskDataPath(options, "/journal");
+      const configPath = taskConfigPath(command);
+      await runTask(
+        options,
+        "adding task note",
+        () =>
+          postJson<{ entry: TaskJournalEntry }>(
+            cliEntrypoint,
+            path,
+            {
+              text: words.join(" "),
+              ...journalAuthor(),
+            },
+            configPath,
+          ),
+        ({ entry }) => `${taskDataPath(options).slice("/tasks/".length)} journal #${entry.seq}`,
+      );
+    });
+
+  taskDataOptions(taskCommand.command("journal"))
+    .option("--after <seq>", "Exclusive lower sequence bound")
+    .option("--limit <n>", "Page size 1..200; default 100")
+    .description("Read the task journal, oldest first.")
+    .action(async (options, command) => {
+      const path = taskDataPath(options, "/journal");
+      const configPath = taskConfigPath(command);
+      const query = new URLSearchParams();
+      if (options.after !== undefined) query.set("after", options.after as string);
+      if (options.limit !== undefined) query.set("limit", options.limit as string);
+      await runTask(
+        options,
+        "reading task journal",
+        () =>
+          getJson<{ entries: TaskJournalEntry[]; nextAfter?: number }>(
+            cliEntrypoint,
+            query.size ? `${path}?${query}` : path,
+            configPath,
+          ),
+        ({ entries, nextAfter }) =>
+          [
+            ...entries.map(
+              (entry) =>
+                `${entry.seq} ${entry.at} ${entry.kind} ${entry.sessionId ?? "-"} ${JSON.stringify(entry.details)}`,
+            ),
+            ...(nextAfter === undefined ? [] : [`next: ${nextAfter}`]),
+          ].join("\n"),
+      );
+    });
+
+  const taskKnowledge = taskCommand
+    .command("knowledge")
+    .description("Read or replace a task's revisioned knowledge.");
+  taskDataOptions(taskKnowledge.command("get"))
+    .option("--revision <n>", "Read this revision; default latest")
+    .action(async (options, command) => {
+      const path = taskDataPath(options, "/knowledge");
+      const revision = parseTaskRevision(options.revision as string | undefined);
+      const result = await getJson<TaskKnowledge>(
+        cliEntrypoint,
+        revision === undefined ? path : `${path}?revision=${revision}`,
+        taskConfigPath(command),
+      );
+      if (options.json) printJson(result);
+      else {
+        process.stdout.write(result.content);
+        writeStderr(`rev ${result.revision}`);
+      }
+    });
+  taskDataOptions(taskKnowledge.command("set"))
+    .requiredOption("--file <path|->", "Knowledge content file or - for stdin")
+    .option("--revision <n>", revisionDescription)
+    .action(async (options, command) => {
+      const path = taskDataPath(options, "/knowledge");
+      const configPath = taskConfigPath(command);
+      const revision = parseTaskRevision(options.revision as string | undefined);
+      const file = options.file as string;
+      const content = readFileSync(file === "-" ? 0 : file, "utf8");
+      await runTask(
+        options,
+        "writing task knowledge",
+        async () => {
+          const expectedRevision =
+            revision ?? (await getJson<TaskKnowledge>(cliEntrypoint, path, configPath)).revision;
+          return putJson<TaskKnowledge>(
+            cliEntrypoint,
+            path,
+            { expectedRevision, content, ...journalAuthor() },
+            configPath,
+          );
+        },
+        (result) => `${result.project}/${result.taskId} knowledge rev ${result.revision}`,
+      );
+    });
+
+  taskDataOptions(taskCommand.command("done"))
+    .option("--to <status>", "Final status id")
+    .option("--revision <n>", revisionDescription)
+    .description("Move a task to a final status.")
+    .action(async (options, command) => {
+      const path = taskDataPath(options);
+      const project = taskProject(options);
+      const configPath = taskConfigPath(command);
+      const revision = parseTaskRevision(options.revision as string | undefined);
+      await runTask(
+        options,
+        "finishing task",
+        async () => {
+          const { finalStatuses } = await getJson<StatusSetView>(
+            cliEntrypoint,
+            statusesPath(project),
+            configPath,
+          );
+          const status = (options.to as string | undefined) ?? finalStatuses[0];
+          if (options.to === undefined && finalStatuses.length !== 1) {
+            throw new Error(`Several final statuses: ${finalStatuses.join(", ")}; pass --to`);
+          }
+          if (status === undefined || !finalStatuses.includes(status)) {
+            throw new Error(`Status ${status} is not final; final: ${finalStatuses.join(", ")}`);
+          }
+          const expectedRevision =
+            revision ??
+            (await getJson<{ task: TaskView }>(cliEntrypoint, path, configPath)).task.revision;
+          return postJson<{ task: TaskView }>(
+            cliEntrypoint,
+            `${path}/status`,
+            { expectedRevision, status },
+            configPath,
+          );
+        },
+        renderTaskLine,
+      );
+    });
+
+  taskCommand
+    .command("create")
+    .requiredOption("--title <text>", "Task title")
+    .option(projectOption, projectDescription)
+    .option("--description <text>", "Task description")
+    .addOption(priorityOption("Task priority; default normal"))
+    .option(...linkOption)
+    .option("--assign <agent>", "Assigned agent id")
+    .option(...dependsOption)
+    .option("--paused", "Create the task paused")
+    .option("--json", "Print raw JSON")
+    .description("Create a task in the project's initial status.")
+    .action(async (options, command) => {
+      const configPath = taskConfigPath(command);
+      const request = {
+        project: taskProject(options),
+        title: options.title as string,
+        ...(options.description !== undefined
+          ? { description: options.description as string }
+          : {}),
+        ...(options.priority ? { priority: options.priority as string } : {}),
+        ...(options.link ? { links: (options.link as string[]).map(parseTaskLink) } : {}),
+        ...(options.assign !== undefined ? { assignedAgent: options.assign as string } : {}),
+        ...(options.dependsOn ? { dependsOn: options.dependsOn as string[] } : {}),
+        ...(options.paused ? { paused: true } : {}),
+      };
+      await runTask(
+        options,
+        "creating task",
+        () => postJson<{ task: TaskView }>(cliEntrypoint, "/tasks", request, configPath),
+        renderTaskLine,
+      );
+    });
+  taskCommand
+    .command("list")
+    .option(projectOption, projectDescription)
+    .option("--limit <n>", "Page size 1..100; default 50")
+    .option("--cursor <cursor>", "nextCursor of the previous page")
+    .option("--json", "Print raw JSON")
+    .description("List a project's tasks, newest first.")
+    .action(async (options, command) => {
+      const configPath = taskConfigPath(command);
+      const query = new URLSearchParams({ project: taskProject(options) });
+      if (options.limit !== undefined) query.set("limit", options.limit as string);
+      if (options.cursor !== undefined) query.set("cursor", options.cursor as string);
+      await runTask(
+        options,
+        "loading tasks",
+        () =>
+          getJson<{ tasks: TaskView[]; nextCursor?: string }>(
+            cliEntrypoint,
+            `/tasks?${query.toString()}`,
+            configPath,
+          ),
+        (page) =>
+          [
+            ...page.tasks.map(
+              (task) =>
+                `${task.id}  ${task.status}  ${task.priority}${task.paused ? "  paused" : ""}  ${task.title}`,
+            ),
+            ...(page.nextCursor ? [`next: ${page.nextCursor}`] : []),
+          ].join("\n") || "No tasks.",
+      );
+    });
+  taskCommand
+    .command("show")
+    .argument("<taskId>", "Task id")
+    .option(projectOption, projectDescription)
+    .option("--json", "Print raw JSON")
+    .description("Show one task.")
+    .action(async (taskId: string, options, command) => {
+      const configPath = taskConfigPath(command);
+      const project = taskProject(options);
+      await runTask(
+        options,
+        "loading task",
+        () => getJson<{ task: TaskView }>(cliEntrypoint, taskPath(project, taskId), configPath),
+        renderTaskRetention,
+      );
+    });
+  const taskRetentionCommand = (
+    name: string,
+    description: string,
+    fields: (options: { days?: string; keep?: boolean }) => {
+      archived?: boolean;
+      retentionDays?: number | null;
+    },
+  ): Command =>
+    taskCommand
+      .command(name)
+      .argument("<taskId>", "Task id")
+      .option(projectOption, projectDescription)
+      .option("--revision <n>", revisionDescription)
+      .option("--json", "Print raw JSON")
+      .description(description)
+      .action(async (taskId: string, options, command) => {
+        const configPath = taskConfigPath(command);
+        const path = taskPath(taskProject(options), taskId);
+        const revision = parseTaskRevision(options.revision as string | undefined);
+        const change = fields(options);
+        await runTask(
+          options,
+          "updating task retention",
+          async () =>
+            patchJson<{ task: TaskView }>(
+              cliEntrypoint,
+              `${path}/retention`,
+              {
+                expectedRevision:
+                  revision ??
+                  (await getJson<{ task: TaskView }>(cliEntrypoint, path, configPath)).task
+                    .revision,
+                ...change,
+              },
+              configPath,
+            ),
+          renderTaskRetention,
+        );
+      });
+  taskRetentionCommand("archive", "Archive a final task.", () => ({ archived: true }));
+  taskRetentionCommand("unarchive", "Clear a task's archive.", () => ({ archived: false }));
+  taskRetentionCommand(
+    "retention",
+    "Set or clear automatic history expiry based on archive and file age.",
+    (options) => {
+      if (options.keep && options.days === undefined) return { retentionDays: null };
+      const days = Number(options.days);
+      if (
+        options.keep ||
+        !/^\d+$/.test(options.days ?? "") ||
+        !Number.isSafeInteger(days) ||
+        days < 1
+      ) {
+        throw new Error("Pass --days with a positive integer or --keep");
+      }
+      return { retentionDays: days };
+    },
+  )
+    .option("--days <n>", "Retention days")
+    .option("--keep", "Disable automatic task expiry");
+  taskCommand
+    .command("cleanup")
+    .argument("<taskId>", "Task id")
+    .option(projectOption, projectDescription)
+    .option("--apply <preview-token>", "Delete the selected history from this preview")
+    .option("--json", "Print raw JSON")
+    .description("Preview cleanup of an archived task's automatic agent history.")
+    .action(async (taskId: string, options, command) => {
+      const configPath = taskConfigPath(command);
+      const path = taskPath(taskProject(options), taskId, "/cleanup");
+      await runTask(
+        options,
+        "cleaning task history",
+        () =>
+          postJson<TaskCleanupPreview | TaskCleanupReport>(
+            cliEntrypoint,
+            path,
+            options.apply === undefined ? {} : { apply: options.apply },
+            configPath,
+          ),
+        (result) =>
+          [
+            ...("token" in result
+              ? [
+                  `${result.candidates.length} selected, ${result.candidateBytes} bytes`,
+                  ...result.candidates.map(
+                    (file) => `${file.deskId}/${file.artifactId} ${file.bytes} bytes`,
+                  ),
+                  `Apply: --apply ${result.token}`,
+                ]
+              : [
+                  `${result.removed.length} removed, ${result.removedBytes} bytes`,
+                  ...result.errors.map((issue) => `Error ${issue.deskId}: ${issue.reason}`),
+                ]),
+            ...result.skipped.map((issue) => `Skipped ${issue.deskId}: ${issue.reason}`),
+            ...(result.more
+              ? ["More eligible history remains. Preview again after applying."]
+              : []),
+          ].join("\n"),
+      );
+    });
+  taskCommand
+    .command("status")
+    .argument("<taskId>", "Task id")
+    .argument("<statusId>", "Status id in the project's status set")
+    .option(projectOption, projectDescription)
+    .option("--revision <n>", revisionDescription)
+    .option("--json", "Print raw JSON")
+    .description("Move a task to any status of the project's status set.")
+    .action(async (taskId: string, statusId: string, options, command) => {
+      const configPath = taskConfigPath(command);
+      const project = taskProject(options);
+      const expectedRevision = parseTaskRevision(options.revision as string | undefined);
+      await runTask(
+        options,
+        "changing task status",
+        async () =>
+          postJson<{ task: TaskView }>(
+            cliEntrypoint,
+            taskPath(project, taskId, "/status"),
+            {
+              expectedRevision:
+                expectedRevision ??
+                (
+                  await getJson<{ task: TaskView }>(
+                    cliEntrypoint,
+                    taskPath(project, taskId),
+                    configPath,
+                  )
+                ).task.revision,
+              status: statusId,
+            },
+            configPath,
+          ),
+        renderTaskLine,
+      );
+    });
+  taskCommand
+    .command("update")
+    .argument("<taskId>", "Task id")
+    .option(projectOption, projectDescription)
+    .option("--revision <n>", revisionDescription)
+    .option("--title <text>", "New title")
+    .option("--description <text>", "New description")
+    .addOption(priorityOption("New priority"))
+    .option(...linkOption)
+    .option("--clear-links", "Remove all links")
+    .option("--assign <agent>", "Assigned agent id")
+    .option("--unassign", "Clear the assigned agent")
+    .option(...dependsOption)
+    .option("--clear-depends-on", "Remove all dependencies")
+    .option("--pause", "Set the pause flag")
+    .option("--resume", "Clear the pause flag")
+    .option("--json", "Print raw JSON")
+    .description("Edit task fields under a revision check.")
+    .action(async (taskId: string, options, command) => {
+      const configPath = taskConfigPath(command);
+      const project = taskProject(options);
+      const exclusive: [string, string][] = [
+        ["link", "clearLinks"],
+        ["assign", "unassign"],
+        ["dependsOn", "clearDependsOn"],
+        ["pause", "resume"],
+      ];
+      const flag = (name: string): string =>
+        `--${name.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`;
+      for (const [first, second] of exclusive) {
+        if (options[first] !== undefined && options[second] !== undefined) {
+          throw new Error(`${flag(first)} and ${flag(second)} cannot be used together`);
+        }
+      }
+      const fields = {
+        ...(options.title !== undefined ? { title: options.title as string } : {}),
+        ...(options.description !== undefined
+          ? { description: options.description as string }
+          : {}),
+        ...(options.priority ? { priority: options.priority as string } : {}),
+        ...(options.link ? { links: (options.link as string[]).map(parseTaskLink) } : {}),
+        ...(options.clearLinks ? { links: [] } : {}),
+        ...(options.assign !== undefined ? { assignedAgent: options.assign as string } : {}),
+        ...(options.unassign ? { assignedAgent: null } : {}),
+        ...(options.dependsOn ? { dependsOn: options.dependsOn as string[] } : {}),
+        ...(options.clearDependsOn ? { dependsOn: [] } : {}),
+        ...(options.pause ? { paused: true } : {}),
+        ...(options.resume ? { paused: false } : {}),
+      };
+      if (Object.keys(fields).length === 0) {
+        throw new Error("Pass at least one field flag, for example --title");
+      }
+      const expectedRevision = parseTaskRevision(options.revision as string | undefined);
+      await runTask(
+        options,
+        "updating task",
+        async () =>
+          patchJson<{ task: TaskView }>(
+            cliEntrypoint,
+            taskPath(project, taskId),
+            {
+              expectedRevision:
+                expectedRevision ??
+                (
+                  await getJson<{ task: TaskView }>(
+                    cliEntrypoint,
+                    taskPath(project, taskId),
+                    configPath,
+                  )
+                ).task.revision,
+              ...fields,
+            },
+            configPath,
+          ),
+        renderTaskLine,
+      );
+    });
+
+  const taskStatusesCommand = taskCommand
+    .command("statuses")
+    .description("Read or replace a project's task status set.");
+  taskStatusesCommand
+    .command("list")
+    .option(projectOption, projectDescription)
+    .option("--json", "Print raw JSON")
+    .description("Show the effective status set: custom if stored, else the default.")
+    .action(async (options, command) => {
+      const configPath = taskConfigPath(command);
+      const project = taskProject(options);
+      await runTask(
+        options,
+        "loading statuses",
+        () => getJson<StatusSetView>(cliEntrypoint, statusesPath(project), configPath),
+        renderStatusSet,
+      );
+    });
+  taskStatusesCommand
+    .command("set")
+    .requiredOption(
+      "--status <id=name[,#rrggbb]>",
+      "Status; repeatable, order is flag position",
+      collectOptionValue,
+    )
+    .requiredOption("--initial <id>", "Status id for new tasks")
+    .requiredOption("--final <id>", "Final status id; repeatable", collectOptionValue)
+    .option(projectOption, projectDescription)
+    .option("--revision <n>", "Expected revision; default the current revision (0 when default)")
+    .option("--json", "Print raw JSON")
+    .description("Replace the status set; rejected while a task uses a removed status.")
+    .action(async (options, command) => {
+      const configPath = taskConfigPath(command);
+      const project = taskProject(options);
+      const statuses = (options.status as string[]).map(parseStatusFlag);
+      const expectedRevision = parseTaskRevision(options.revision as string | undefined);
+      await runTask(
+        options,
+        "replacing statuses",
+        async () =>
+          postJson<StatusSetView>(
+            cliEntrypoint,
+            statusesPath(project),
+            {
+              expectedRevision:
+                expectedRevision ??
+                (await getJson<StatusSetView>(cliEntrypoint, statusesPath(project), configPath))
+                  .revision,
+              statuses,
+              initialStatus: options.initial as string,
+              finalStatuses: options.final as string[],
+            },
+            configPath,
+          ),
+        renderStatusSet,
+      );
+    });
+
+  const agentsPath = (project: string, agentId?: string): string =>
+    `/tasks/${encodeURIComponent(project)}/agents${
+      agentId === undefined ? "" : `/${encodeURIComponent(agentId)}`
+    }`;
+  const renderAgent = (agent: AgentDefinitionView): string =>
+    [
+      `${agent.project}/${agent.id} rev ${agent.revision} ${agent.name}`,
+      `runtime ${agent.runtime}${agent.model ? ` model ${agent.model}` : ""}${
+        agent.mode ? ` mode ${agent.mode}` : ""
+      }`,
+      `copies ${agent.maxCopies}${agent.readOnly ? " read-only" : ""}`,
+      ...agent.onDone.map((rule) => `on done ${rule.from} -> ${rule.to}`),
+      "",
+      agent.prompt,
+    ].join("\n");
+  const taskAgentsCommand = taskCommand
+    .command("agents")
+    .description("Manage a project's agent definitions for task runs.");
+  taskAgentsCommand
+    .command("list")
+    .option(projectOption, projectDescription)
+    .option("--json", "Print raw JSON")
+    .description("List agent definitions by id.")
+    .action(async (options, command) => {
+      const configPath = taskConfigPath(command);
+      const project = taskProject(options);
+      await runTask(
+        options,
+        "loading agents",
+        () =>
+          getJson<{ project: string; agents: AgentDefinitionView[] }>(
+            cliEntrypoint,
+            agentsPath(project),
+            configPath,
+          ),
+        ({ agents }) =>
+          agents
+            .map(
+              (agent) =>
+                `${agent.id}  ${agent.runtime}  copies ${agent.maxCopies}${agent.readOnly ? "  read-only" : ""}  ${agent.name}`,
+            )
+            .join("\n") || "No agents.",
+      );
+    });
+  taskAgentsCommand
+    .command("show")
+    .argument("<agentId>", "Agent definition id")
+    .option(projectOption, projectDescription)
+    .option("--json", "Print raw JSON")
+    .description("Show one agent definition.")
+    .action(async (agentId: string, options, command) => {
+      const configPath = taskConfigPath(command);
+      const project = taskProject(options);
+      await runTask(
+        options,
+        "loading agent",
+        () =>
+          getJson<{ agent: AgentDefinitionView }>(
+            cliEntrypoint,
+            agentsPath(project, agentId),
+            configPath,
+          ),
+        ({ agent }) => renderAgent(agent),
+      );
+    });
+  const currentAgentRevision = async (
+    project: string,
+    agentId: string,
+    configPath: string,
+  ): Promise<number> =>
+    (
+      await getJson<{ agents: AgentDefinitionView[] }>(
+        cliEntrypoint,
+        agentsPath(project),
+        configPath,
+      )
+    ).agents.find((agent) => agent.id === agentId)?.revision ?? 0;
+  taskAgentsCommand
+    .command("set")
+    .argument("<agentId>", "Agent definition id, ^[a-zA-Z0-9_-]{1,64}$")
+    .addOption(
+      new Option("--runtime <runtime>", "Session agent runtime")
+        .choices(AGENT_NAMES)
+        .makeOptionMandatory(),
+    )
+    .option("--prompt <text>", "Session prompt; placeholders in docs/commands.md")
+    .option("--prompt-file <path|->", "Prompt file or - for stdin")
+    .option("--name <text>", "Display name; default the agent id")
+    .option("--model <id>", "Model id")
+    .option("--mode <name>", "Session mode")
+    .option("--read-only", "Spawn sessions with write restriction")
+    .option("--max-copies <n>", "Live copies across the project, 1..50; default 1")
+    .option("--on-done <from=to>", "ON DONE rule; repeatable", collectOptionValue)
+    .option(projectOption, projectDescription)
+    .option("--revision <n>", "Expected revision; default the current revision (0 when absent)")
+    .option("--json", "Print raw JSON")
+    .description("Create or replace an agent definition; replaces every field.")
+    .action(async (agentId: string, options, command) => {
+      const configPath = taskConfigPath(command);
+      const project = taskProject(options);
+      const promptFile = options.promptFile as string | undefined;
+      if ((options.prompt === undefined) === (promptFile === undefined)) {
+        throw new Error("Pass exactly one of --prompt or --prompt-file");
+      }
+      const prompt =
+        promptFile === undefined
+          ? (options.prompt as string)
+          : readFileSync(promptFile === "-" ? 0 : promptFile, "utf8");
+      const maxCopies = options.maxCopies as string | undefined;
+      if (maxCopies !== undefined && !/^\d+$/.test(maxCopies)) {
+        throw new Error("--max-copies must be a positive integer");
+      }
+      const revision = parseTaskRevision(options.revision as string | undefined);
+      const definition = {
+        name: (options.name as string | undefined) ?? agentId,
+        runtime: options.runtime as string,
+        ...(options.model !== undefined ? { model: options.model as string } : {}),
+        ...(options.mode !== undefined ? { mode: options.mode as string } : {}),
+        prompt,
+        readOnly: options.readOnly === true,
+        ...(maxCopies !== undefined ? { maxCopies: Number(maxCopies) } : {}),
+        onDone: ((options.onDone as string[] | undefined) ?? []).map(parseOnDoneFlag),
+      };
+      await runTask(
+        options,
+        "saving agent",
+        async () =>
+          putJson<{ agent: AgentDefinitionView }>(
+            cliEntrypoint,
+            agentsPath(project, agentId),
+            {
+              expectedRevision:
+                revision ?? (await currentAgentRevision(project, agentId, configPath)),
+              ...definition,
+            },
+            configPath,
+          ),
+        ({ agent }) => `${agent.project}/${agent.id} rev ${agent.revision}`,
+      );
+    });
+  taskAgentsCommand
+    .command("delete")
+    .argument("<agentId>", "Agent definition id")
+    .option(projectOption, projectDescription)
+    .option("--revision <n>", revisionDescription)
+    .option("--json", "Print raw JSON")
+    .description("Delete an agent definition; started runs keep their snapshot.")
+    .action(async (agentId: string, options, command) => {
+      const configPath = taskConfigPath(command);
+      const project = taskProject(options);
+      const revision = parseTaskRevision(options.revision as string | undefined);
+      await runTask(
+        options,
+        "deleting agent",
+        async () => {
+          const expectedRevision =
+            revision ??
+            (
+              await getJson<{ agent: AgentDefinitionView }>(
+                cliEntrypoint,
+                agentsPath(project, agentId),
+                configPath,
+              )
+            ).agent.revision;
+          return deleteJson<{ project: string; id: string; deleted: true }>(
+            cliEntrypoint,
+            `${agentsPath(project, agentId)}?expectedRevision=${expectedRevision}`,
+            configPath,
+          );
+        },
+        (result) => `${result.project}/${result.id} deleted`,
+      );
+    });
+  taskCommand
+    .command("run")
+    .argument("<taskId>", "Task id")
+    .requiredOption("--agent <id>", "Agent definition id")
+    .option("--idempotency-key <key>", "Replay key: a repeat returns the same run and session")
+    .option(projectOption, projectDescription)
+    .option("--json", "Print raw JSON")
+    .description("Start a background session for the task from an agent definition.")
+    .action(async (taskId: string, options, command) => {
+      const configPath = taskConfigPath(command);
+      const project = taskProject(options);
+      const key = options.idempotencyKey as string | undefined;
+      await runTask(
+        options,
+        "starting task run",
+        () =>
+          postJson<TaskRunResult>(
+            cliEntrypoint,
+            taskPath(project, taskId, "/runs"),
+            {
+              agent: options.agent as string,
+              ...(key !== undefined ? { idempotencyKey: key } : {}),
+            },
+            configPath,
+          ),
+        ({ run, session }) => `${run.project}/${run.taskId} run ${run.runId} session ${session.id}`,
+      );
     });
 
   const snapshotCommand = program
@@ -4682,6 +5846,7 @@ export function createProgram(cliEntrypoint: string): Command {
     .argument("<sessionId>", "Session id")
     .addOption(reasoningEffortOption())
     .option("--force", "Replace respawn source even with dirty worktree or unpushed commits")
+    .option("--force-quota", FORCE_QUOTA_HELP)
     .option("--json", "Print raw JSON")
     .action(async (sessionId: string, options, command) => {
       const configPath = prepareInstanceConfig(command.parent as Command).configPath;
@@ -4697,6 +5862,7 @@ export function createProgram(cliEntrypoint: string): Command {
               ...(options.reasoningEffort !== undefined
                 ? { reasoningEffort: options.reasoningEffort as ProviderReasoningEffort }
                 : {}),
+              ...(options.forceQuota ? { forceQuota: true } : {}),
             },
             configPath,
           ),
@@ -4714,13 +5880,11 @@ export function createProgram(cliEntrypoint: string): Command {
       "--force",
       "Restore even if a live agent process for this session id already exists outside its pane",
     )
+    .option("--force-quota", FORCE_QUOTA_HELP)
     .option("--json", "Print raw JSON")
-    .action(async (sessionId: string, options: { force?: boolean; json?: boolean }, command) => {
+    .action(async (sessionId: string, options: SessionActionOptions, command) => {
       const configPath = prepareInstanceConfig(command.parent as Command).configPath;
-      const body: { force?: true } = {};
-      if (options.force) {
-        body.force = true;
-      }
+      const body = sessionActionBody(options);
       await outputResult({
         json: Boolean(options.json),
         label: "restoring session",
@@ -4738,13 +5902,11 @@ export function createProgram(cliEntrypoint: string): Command {
       "--force",
       "Reopen even if a live agent process for this session id already exists outside its pane",
     )
+    .option("--force-quota", FORCE_QUOTA_HELP)
     .option("--json", "Print raw JSON")
-    .action(async (sessionId: string, options: { force?: boolean; json?: boolean }, command) => {
+    .action(async (sessionId: string, options: SessionActionOptions, command) => {
       const configPath = prepareInstanceConfig(command.parent as Command).configPath;
-      const body: { force?: true } = {};
-      if (options.force) {
-        body.force = true;
-      }
+      const body = sessionActionBody(options);
       await outputResult({
         json: Boolean(options.json),
         label: "reopening session",
@@ -5654,13 +6816,13 @@ export function createProgram(cliEntrypoint: string): Command {
         json: Boolean(options.json),
         label: "starting sidecar",
         action: () =>
-          postJson<SessionView>(
+          postJson<SidecarStartView>(
             cliEntrypoint,
             `/sessions/${options.session as string}/sidecars/${options.name as string}/start`,
             startSidecarRequest(clearPort),
             configPath,
           ),
-        success: (session) => `Started sidecar ${options.name as string} for ${session.id}.`,
+        success: (session) => renderSidecarStartMessage(options.name as string, session),
         render: renderSessionCard,
       });
     });
@@ -5785,16 +6947,36 @@ export function createProgram(cliEntrypoint: string): Command {
   branch
     .command("rename")
     .requiredOption("--project <id>", "Project id")
+    .option("--session <id>", "Session id; defaults to SPUR_SESSION")
     .argument("<name>", "Branch name")
-    .action((name: string, options, command) => {
+    .action(async (name: string, options: { project: string; session?: string }, command) => {
+      const explicitSession = options.session?.trim();
+      if (options.session !== undefined && !explicitSession)
+        throw new Error("branch rename --session must be non-empty");
+      const ambientSession = process.env["SPUR_SESSION"];
+      if (ambientSession !== undefined && ambientSession.length > 0 && !ambientSession.trim())
+        throw new Error("branch rename SPUR_SESSION must not be whitespace-only");
       const configPath = prepareInstanceConfig(
         (command.parent as Command).parent as Command,
       ).configPath;
-      assertBranchAllowed(configPath, options.project as string, name);
-      execFileSync("git", ["branch", "-m", name], { stdio: "inherit" });
+      assertBranchAllowed(configPath, options.project, name);
+      const sessionId = explicitSession ?? ambientSession?.trim();
+      if (!sessionId) {
+        execFileSync("git", ["branch", "-m", name], { stdio: "inherit" });
+        return;
+      }
+      const { root: cwdRoot } = await readGitWorkspaceIdentity(process.cwd());
+      await postJson<SessionView>(
+        cliEntrypoint,
+        `/sessions/${encodeURIComponent(sessionId)}/branch/rename`,
+        { name, project: options.project, cwdRoot },
+        configPath,
+      );
     });
 
-  const source = program.command("source").description("Work with source-bound session messages.");
+  const source = program
+    .command("source")
+    .description("Read source routing and send through configured Telegram.");
 
   source
     .command("info")
@@ -5839,17 +7021,13 @@ export function createProgram(cliEntrypoint: string): Command {
 
   source
     .command("reply")
-    .description("Reply to the latest source message for a session.")
+    .description("Send in the session-owned Telegram topic using its binding or instance default.")
     .argument("<message...>", "Message to send")
     .option("--session <id>", "Session id; defaults to SPUR_SESSION")
     .option(
-      "--request-interface-approval <manifest-file>",
-      "Request designated human approval of a semantic interface manifest",
-    )
-    .option(
       "--button <label[=value]>",
       "Inline choice button; repeatable. A click arrives as a user message carrying the value.",
-      parseButtonOption,
+      choiceFlag("--button"),
     )
     .option(
       "--image <path>",
@@ -5865,7 +7043,6 @@ export function createProgram(cliEntrypoint: string): Command {
           json?: boolean;
           button?: SourceReplyButton[];
           image?: string[];
-          requestInterfaceApproval?: string;
         },
         command: Command,
       ) => {
@@ -5886,9 +7063,6 @@ export function createProgram(cliEntrypoint: string): Command {
         const payload: SourceReplyRequest = {
           message: messageParts.join(" "),
           ...(buttons.length > 0 ? { buttons } : {}),
-          ...(options.requestInterfaceApproval
-            ? { requestInterfaceApproval: await readJson(options.requestInterfaceApproval) }
-            : {}),
           ...(images.length > 0 ? { images } : {}),
         };
         await outputResult({
@@ -5930,6 +7104,33 @@ export function createProgram(cliEntrypoint: string): Command {
             configPath,
           ),
         render: renderSourcePollEnableResponse,
+      });
+    });
+
+  source
+    .command("settle")
+    .description(
+      "Human only: clear an unknown Telegram topic create so the next notice creates one topic.",
+    )
+    .requiredOption("--session <id>", "Session id")
+    .option("--json", "Print raw JSON")
+    .action(async (options: { session: string; json?: boolean }, command: Command) => {
+      const configPath = prepareInstanceConfig(
+        (command.parent as Command).parent as Command,
+      ).configPath;
+      const sessionId = options.session.trim();
+      if (!sessionId) throw new Error("source settle requires --session");
+      await outputResult({
+        json: Boolean(options.json),
+        label: "settling Telegram topic allocation",
+        action: () =>
+          postJson<SourceSettleResponse>(
+            cliEntrypoint,
+            `/sessions/${encodeURIComponent(sessionId)}/source-settle`,
+            {},
+            configPath,
+          ),
+        render: renderSourceSettleResponse,
       });
     });
 

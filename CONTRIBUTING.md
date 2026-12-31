@@ -16,7 +16,7 @@ Bootstrap details live in [SETUP.md](SETUP.md).
 
 Run from source without a global install: `node v2/dist/cli.js <cmd>` after `pnpm --dir v2 build`. `pnpm --dir v2 build` never touches a daemon by default. Set `SPUR_BUILD_RESTART=1` to opt a build into restarting the daemon at the resolved instance config — it still refuses and exits 0 when that config is the host default path (a maintainer reloads that daemon with `spur daemon restart` instead).
 
-For a throwaway verification daemon instead of pointing `--config` at an ad hoc path with prod-shaped `port`/`dataDir`, use `scripts/spur-isolated-daemon.sh`. `isolated-daemon` and `isolated-ui` project sidecars start an isolated Spur daemon and the web UI against it; new isolated worktrees inherit the current `spur.yaml`, agent instructions, and `.env` via the config overlay plus symlinks, and `isolated-ui` uses its own Next `distDir` so its cache stays isolated from normal `packages/web` runs. Session tool wrappers, including `spur-isolated`, are documented in [commands.md](docs/commands.md#session-tools-and-environment).
+For a throwaway verification daemon instead of pointing `--config` at an ad hoc path with prod-shaped `port`/`dataDir`, use `scripts/spur-isolated-daemon.sh`. Its account pool starts empty; `SPUR_ISOLATED_AUTH=host` leases Codex accounts from the host daemon pool instead ([configuration](docs/configuration.md#field-reference)). `isolated-daemon` and `isolated-ui` project sidecars start an isolated Spur daemon and the web UI against it; new isolated worktrees inherit the current `spur.yaml`, agent instructions, and `.env` via the config overlay plus symlinks, and `isolated-ui` uses its own Next `distDir` so its cache stays isolated from normal `packages/web` runs. Session tool wrappers, including `spur-isolated`, are documented in [commands.md](docs/commands.md#session-tools-and-environment).
 
 First start of either sidecar in a fresh worktree pays a full cold `pnpm install --frozen-lockfile`: it replaces the worktree's symlinked `node_modules` trees with a real install.
 
@@ -27,6 +27,8 @@ Start `isolated` for the voice-capable dev stand; stop existing standalone UI/da
 Setting `PLAYWRIGHT_BASE_URL`, or running inside a Spur session with an `isolated-ui` sidecar, switches to the external-server path: that URL is used as is and no Next is started. Under `CI` only `PLAYWRIGHT_BASE_URL` switches it — a runner that carries `SPUR_SESSION` from a co-hosted Spur fleet still gets the harness.
 
 Specs import `test`, `expect`, and `devices` from `./fixtures.js`, never `playwright/test` — ESLint enforces it, type-only imports excepted. The extended `test` aborts and records any `/api` request no spec mocked, then fails the test at teardown; app-shell routes (`runtime/*`, `tags`, `todo`, `conversation`, ...) carry neutral defaults a spec can override.
+
+Manual footer screenshots: set `FOOTER_CAPTURE=1` and `SPUR_SESSION_ARTIFACTS_DIR` with `renderer.json` per [capture spec](packages/web/tests/footer.capture.spec.ts). Normal discovery skips captures; explicit capture rejects missing or invalid receipts.
 
 ## PR Checks
 

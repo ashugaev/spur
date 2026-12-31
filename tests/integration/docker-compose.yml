@@ -1,5 +1,6 @@
 services:
   onboarding-test:
+    network_mode: bridge
     build:
       context: ../..
       dockerfile: tests/integration/Dockerfile

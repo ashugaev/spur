@@ -9,6 +9,7 @@ import {
   sendSensitiveMessageToTmuxMock,
   mockTimerPromisesSleepWithFakeTimers,
   loadSessionServiceModule,
+  logSpurEventMock,
   createSessionStore,
   mockClaudeJsonlState,
   mockClaudeSessionStatus,
@@ -130,6 +131,62 @@ describe("SessionService sensitive deliver", () => {
     expect(sessions.get("api-1")?.queuedMessages?.messages ?? []).toEqual([]);
     service.dispose();
   });
+
+  it.each(["lost Enter response", "rejected Enter", "failed acknowledgement"] as const)(
+    "surfaces a %s even after the delivery guard changes",
+    async (failure) => {
+      const { sessions, service } = await setup();
+      const { SensitiveTmuxTransportError } = await import("../../src/runtime-tmux.js");
+      let allowed = true;
+      const observeDelivery = vi.fn();
+      const error =
+        failure !== "failed acknowledgement"
+          ? new SensitiveTmuxTransportError({
+              code: "SIGTERM",
+              operation: failure === "rejected Enter" ? "submit-key-rejected" : "submit-key",
+              sessionName: "api-1",
+            })
+          : new Error(failure);
+      if (failure !== "failed acknowledgement") {
+        sendSensitiveMessageToTmuxMock.mockImplementationOnce(async () => {
+          allowed = false;
+          throw error;
+        });
+      } else {
+        createAgentSubmitAckBindingMock.mockResolvedValue({
+          scan: vi.fn().mockResolvedValue({ found: false, lastScannedFile: null }),
+        });
+        vi.spyOn(sessionServiceInternals(service), "waitForSubmitAck").mockImplementationOnce(
+          async () => {
+            allowed = false;
+            throw error;
+          },
+        );
+      }
+      try {
+        await expect(
+          service.deliver("api-1", MESSAGE, {
+            sensitive: true,
+            allowDelivery: () => allowed,
+            observeDelivery,
+          }),
+        ).rejects.toBe(error);
+        expect(sendSensitiveMessageToTmuxMock).toHaveBeenCalledTimes(1);
+        expect(observeDelivery.mock.calls.filter(([stage]) => stage === "accepted")).toHaveLength(
+          failure === "failed acknowledgement" ? 1 : 0,
+        );
+        expect(storedText(sessions)).not.toContain("ap1_");
+        expect(sessions.get("api-1")?.queuedMessageTyped).toBeUndefined();
+        expect(sessions.get("api-1")?.queuedMessages?.messages ?? []).toEqual([]);
+        expect(logSpurEventMock).not.toHaveBeenCalledWith(
+          expect.anything(),
+          expect.objectContaining({ event: "session.message.delivery_recovered" }),
+        );
+      } finally {
+        service.dispose();
+      }
+    },
+  );
 
   it("refuses a sensitive message on an interactive or queued path", async () => {
     const { service } = await setup();
