@@ -178,6 +178,15 @@ describe("runtime-tmux shared probe cache", () => {
     });
   });
 
+  it("does not prefix-match a sibling sidecar session as present", async () => {
+    execFileAsyncMock.mockResolvedValue({
+      stdout: "api-1--svc--web 1700000000",
+      stderr: "",
+    });
+    const { getTmuxSessionPresence } = await import("../../src/runtime-tmux.js");
+    expect(await getTmuxSessionPresence("api-1")).toEqual({ present: false, unresponsive: false });
+  });
+
   it("bounds a fleet-wide dashboard tick to a small constant fork count, not O(N)", async () => {
     installFleetTmuxMock();
 
