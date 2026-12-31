@@ -100,6 +100,7 @@ import {
 } from "./auth-lease.js";
 import {
   AuthProxy,
+  PrivateAuthorizationNotSubmittedError,
   authProxyBinaryPath,
   newPreflightAuthorizationId,
   type AuthRegistration,
@@ -4802,10 +4803,10 @@ class TaskDispatchCheckoutChangedError extends Error {}
 class TaskDispatchCheckoutReplacedError extends TaskDispatchCheckoutChangedError {}
 class TaskDispatchAuthorizationDeferredError extends Error {}
 
-function taskDispatchAuthorizationRetryAt(error: AuthorizationCooldownError): number {
+function taskDispatchAuthorizationRetryAt(cooldownUntil: string | null): number {
   const now = Date.now();
-  const cooldownUntil = Date.parse(error.cooldownUntil ?? "");
-  return cooldownUntil > now ? cooldownUntil : now + 5_000;
+  const deadline = Date.parse(cooldownUntil ?? "");
+  return deadline > now ? deadline : now + 5_000;
 }
 
 interface PreparedSpawn {
@@ -23448,7 +23449,7 @@ export class SessionService {
           throw new SpawnAdmissionCancelledError("disposed");
         if (!(error instanceof AuthorizationCooldownError)) throw error;
         this.taskDispatchAuthorizationResults.set(key, {
-          publishedRetryAt: taskDispatchAuthorizationRetryAt(error),
+          publishedRetryAt: taskDispatchAuthorizationRetryAt(error.cooldownUntil),
         });
         try {
           this.assertTaskDispatchRuntimeOwner(current);
@@ -25093,8 +25094,14 @@ export class SessionService {
             this.taskDispatchAuthorizationResults.set(key, { route, registration });
           return { kind: "registered", auth: publicAuthSession(registration) };
         } catch (error) {
-          if (!(error instanceof AuthorizationCooldownError)) throw error;
-          const retryAt = taskDispatchAuthorizationRetryAt(error);
+          if (
+            !(error instanceof AuthorizationCooldownError) &&
+            (route.lease || !(error instanceof PrivateAuthorizationNotSubmittedError))
+          )
+            throw error;
+          const retryAt = taskDispatchAuthorizationRetryAt(
+            error instanceof AuthorizationCooldownError ? error.cooldownUntil : null,
+          );
           if (this.isTaskDispatchCurrent(dataDir))
             this.taskDispatchAuthorizationResults.set(key, { route, retryAt });
           return { kind: "cooldown", retryAt };
