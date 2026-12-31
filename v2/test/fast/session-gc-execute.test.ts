@@ -46,6 +46,7 @@ function makeDeps(overrides: Partial<SessionGcExecutorDeps> = {}): SessionGcExec
     readGroupMembers: (ids) => ids.map((id) => makeSession({ id })),
     checkGroupLiveness: vi.fn<SessionGcExecutorDeps["checkGroupLiveness"]>(() => "inactive"),
     listSessionRecords: () => [],
+    readTaskHolds: async () => ({ holdOf: () => undefined }),
     probeGuards: vi.fn(async () => []),
     openPrIndex: vi.fn(
       async (): Promise<GcOpenPrIndex> => ({ numbers: new Set(), branches: new Set() }),
@@ -59,6 +60,51 @@ function makeDeps(overrides: Partial<SessionGcExecutorDeps> = {}): SessionGcExec
     ...overrides,
   };
 }
+
+describe("executeSessionGc task holds", () => {
+  it("blocks the reclaim when the task hold appears after planning", async () => {
+    const record = makeSession({ id: "api-1" });
+    const hold = { project: "api", taskId: "T-1" };
+    const deps = makeDeps({
+      readGroupMembers: (ids) => ids.map(() => record),
+      readTaskHolds: async () => ({ holdOf: () => hold }),
+    });
+
+    const report = await executeSessionGc(planOne(record), deps, { dryRun: false, sizes: false });
+
+    expect(deps.removeWorktree).not.toHaveBeenCalled();
+    expect(deps.archiveGroup).not.toHaveBeenCalled();
+    expect(report.groups[0]?.action).toBe("blocked");
+    expect(report.groups[0]?.blockReasons).toEqual(["task_worktree"]);
+    expect(report.groups[0]?.heldByTask).toEqual(hold);
+  });
+
+  it("blocks the reclaim when holds cannot be read", async () => {
+    const record = makeSession({ id: "api-1" });
+    const deps = makeDeps({
+      readGroupMembers: (ids) => ids.map(() => record),
+      readTaskHolds: async () => {
+        throw new Error("tasks.sqlite unreadable");
+      },
+    });
+
+    const report = await executeSessionGc(planOne(record), deps, { dryRun: false, sizes: false });
+
+    expect(deps.removeWorktree).not.toHaveBeenCalled();
+    expect(report.groups[0]?.blockReasons).toEqual(["task_hold_check_failed"]);
+  });
+
+  it("reclaims when the task is not holding the path", async () => {
+    const record = makeSession({ id: "api-1" });
+    const deps = makeDeps({ readGroupMembers: (ids) => ids.map(() => record) });
+
+    const report = await executeSessionGc(planOne(record), deps, { dryRun: false, sizes: false });
+
+    expect(deps.removeWorktree).toHaveBeenCalledTimes(1);
+    expect(report.groups[0]?.removed).toBe(true);
+    expect(report.groups[0]).not.toHaveProperty("heldByTask");
+  });
+});
 
 describe("executeSessionGc", () => {
   it.each(["guards", "pr"] as const)(

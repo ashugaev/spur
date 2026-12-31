@@ -10,11 +10,13 @@ import {
   type ReactNode,
 } from "react";
 import { CheckIcon } from "@/components/icons/CheckIcon";
-import { CloseIcon } from "@/components/icons/CloseIcon";
+import { IconCloseButton } from "@/components/IconCloseButton";
 import { SendIcon } from "@/components/icons/SendIcon";
 import { Spinner } from "@/components/icons/Spinner";
 import { LoadingBar } from "@/components/LoadingBar";
 import { ChatVoiceView } from "@/components/ChatVoiceControls";
+import { useShowShortcutHints } from "@/components/ShortcutHints";
+import { ICON_BUTTON_CLASS } from "@/design/classes";
 import { useVoiceInput, type UseVoiceInput } from "@/hooks/useVoiceInput";
 import { placeVoiceSlots } from "@/lib/snippets/snippet-voice-layout";
 import { formatRelativeTime } from "@/lib/format";
@@ -142,7 +144,7 @@ function randomNonce(): string {
 const FOCUS_RING =
   "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-accent)]";
 const SECONDARY_BUTTON = `border border-[var(--color-border-strong)] px-3 py-1.5 text-label font-bold uppercase tracking-label text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)] ${FOCUS_RING}`;
-const ICON_BUTTON = `inline-flex h-[26px] w-[26px] shrink-0 items-center justify-center border border-[var(--color-border-strong)] text-[var(--color-text-secondary)] transition hover:bg-[var(--color-hover-overlay)] hover:text-[var(--color-text-primary)] ${FOCUS_RING}`;
+const ICON_BUTTON = `${ICON_BUTTON_CLASS} relative size-[26px] text-[var(--color-text-secondary)] max-[744px]:after:absolute max-[744px]:after:-inset-[10px]`;
 
 const CHIP_ERROR =
   "border border-[var(--color-status-error-border)] bg-[var(--color-status-error-bg)] px-2 py-0.5 text-label font-bold uppercase tracking-label text-[var(--color-status-error)]";
@@ -162,7 +164,7 @@ function PanelHeader({
     <div className="flex items-center justify-between gap-3 border-b border-[var(--color-border-subtle)] px-3 py-2">
       <div className="min-w-0">
         <div
-          className="truncate font-bold uppercase tracking-label text-[var(--color-text-primary)]"
+          className="font-bold uppercase tracking-label text-[var(--color-text-primary)] min-[744px]:truncate max-[744px]:[overflow-wrap:anywhere]"
           id={titleId}
         >
           {title}
@@ -394,6 +396,7 @@ export interface SnippetPanelProps {
   html: string;
   updatedAt?: string;
   session: SnippetSessionUpdate;
+  visible?: boolean;
   // Bridge seam: tests replace the browser-backed deps (channel, request, poller, storage, clocks).
   bridge?: Partial<SnippetHostDeps>;
   // Outcome of each file handed to the controller (a lower revision is refused there).
@@ -406,9 +409,11 @@ export function SnippetPanel({
   html,
   updatedAt,
   session,
+  visible = true,
   bridge,
   onApplyResult,
 }: SnippetPanelProps) {
+  const showShortcutHints = useShowShortcutHints();
   const onApplyResultRef = useRef(onApplyResult);
   useEffect(() => {
     onApplyResultRef.current = onApplyResult;
@@ -530,12 +535,17 @@ export function SnippetPanel({
   const fullscreen = state?.fullscreen ?? false;
   useEffect(() => {
     if (!fullscreen) return;
+    // A native modal stays in the top layer even when rotation hides its pane.
+    if (!visible) {
+      closeFullscreen();
+      return;
+    }
     const previous = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     return () => {
       document.body.style.overflow = previous;
     };
-  }, [fullscreen]);
+  }, [fullscreen, visible]);
 
   const running = state?.phase === "connecting" || state?.phase === "connected";
   const srcDoc = useMemo(
@@ -641,21 +651,14 @@ export function SnippetPanel({
         }}
         ref={attachDialog}
       >
-        <div className="snippet-fs-header flex items-center gap-3 border-b border-[var(--color-border-subtle)] px-3 py-2">
-          <button
-            aria-label="Exit fullscreen"
-            className={ICON_BUTTON}
-            onClick={closeFullscreen}
-            ref={closeRef}
-            type="button"
-          >
-            <CloseIcon className="h-3 w-3" />
-          </button>
+        <div className="snippet-fs-header flex items-center gap-3 border-b border-[var(--color-border-subtle)] px-3 py-2 max-[744px]:min-h-11">
+          <IconCloseButton label="Exit fullscreen" onClick={closeFullscreen} ref={closeRef} />
           <span className="min-w-0 truncate font-bold uppercase tracking-label text-[var(--color-text-primary)]">
             {state.manifest.title}
           </span>
           <span className="hidden truncate text-label uppercase tracking-label text-[var(--color-text-tertiary)] sm:inline">
-            {state.manifest.snippetId} · r{state.manifest.revision} · Esc to exit
+            {state.manifest.snippetId} · r{state.manifest.revision}
+            {showShortcutHints ? " · Esc to exit" : null}
           </span>
         </div>
         <div className="snippet-frame-region relative min-h-0 overflow-hidden" ref={regionRef}>

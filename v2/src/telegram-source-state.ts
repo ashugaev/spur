@@ -21,6 +21,16 @@ export interface TelegramReplySendResult {
   messageIds: number[];
 }
 
+export class TelegramReplyPartialError extends Error {
+  constructor(
+    message: string,
+    readonly messageIds: number[],
+    options?: ErrorOptions,
+  ) {
+    super(message, options);
+  }
+}
+
 /** First line of every agent-authored Telegram message: `<id> — <title>`, or `<id>` alone. */
 export function formatTelegramSessionLabel(id: string, title?: string): string {
   return title ? `${id} — ${title}` : id;
@@ -46,7 +56,7 @@ function inlineKeyboard(buttons: TelegramInlineButton[]): TelegramInlineKeyboard
   };
 }
 
-const TELEGRAM_MESSAGE_LIMIT = 4096;
+export const TELEGRAM_MESSAGE_LIMIT = 4096;
 const TELEGRAM_RETRY_DELAYS_MS = [250, 1_000] as const;
 const topicDeletions = new Set<string>();
 
@@ -71,9 +81,16 @@ export function claimTelegramTopicDeletion(
   };
 }
 
+type TelegramRequestStart = (
+  start: () => Promise<Response>,
+) => Promise<{ request: Promise<Response> } | null>;
+
 interface TelegramTransport {
-  signal: AbortSignal;
+  signal?: AbortSignal;
+  startRequest?: TelegramRequestStart;
 }
+
+class TelegramNoticeRetired extends Error {}
 
 async function lifecycleTransport<T>(
   task: (transport: TelegramTransport) => Promise<T>,
@@ -101,9 +118,76 @@ class TelegramApiError extends Error {
     readonly description: string,
     readonly status?: number,
     readonly retryAfterMs?: number,
+    readonly rejected = false,
   ) {
     super(`Telegram reply failed: ${description}`);
   }
+}
+
+export function telegramCreateWasRejected(error: unknown): boolean {
+  return telegramMutationWasRejected(error);
+}
+
+const CONNECT_SYSCALL_CODES: ReadonlySet<string> = new Set([
+  "ECONNREFUSED",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+]);
+const RESOLVE_SYSCALL_CODES: ReadonlySet<string> = new Set([
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EAI_NONAME",
+]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function provenPreSendCause(cause: unknown): boolean {
+  if (!isRecord(cause)) return false;
+  const { code, syscall } = cause;
+  return (
+    (typeof code === "string" && syscall === "connect" && CONNECT_SYSCALL_CODES.has(code)) ||
+    (typeof code === "string" && syscall === "getaddrinfo" && RESOLVE_SYSCALL_CODES.has(code))
+  );
+}
+
+/** True only when the fetch failed in the resolve or connect phase, before any request byte was sent. */
+export function telegramCreateNeverSent(error: unknown): boolean {
+  if (!(error instanceof TypeError)) return false;
+  const cause: unknown = error.cause;
+  if (cause instanceof AggregateError) {
+    return cause.errors.length > 0 && cause.errors.every(provenPreSendCause);
+  }
+  return provenPreSendCause(cause);
+}
+
+/** Log form: message, underlying code or message, and API status, token redacted. */
+export function telegramErrorDetail(error: unknown, token: string): string {
+  const message = error instanceof Error ? error.message : String(error);
+  const inner = isRecord(error) ? (error.cause ?? error.error) : undefined;
+  const code = isRecord(inner) ? inner.code : undefined;
+  const cause =
+    typeof code === "string" ? code : inner instanceof Error ? inner.message : undefined;
+  const parts = [
+    ...(cause ? [`cause ${cause}`] : []),
+    ...(error instanceof TelegramApiError && error.status !== undefined
+      ? [`status ${error.status}`]
+      : []),
+  ];
+  const text = parts.length > 0 ? `${message} (${parts.join(", ")})` : message;
+  return token ? text.split(token).join("<telegram-token>") : text;
+}
+
+function telegramMutationWasRejected(error: unknown): boolean {
+  return (
+    error instanceof TelegramApiError &&
+    error.rejected &&
+    error.status !== undefined &&
+    error.status >= 400 &&
+    error.status < 500 &&
+    error.status !== 408
+  );
 }
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -138,31 +222,41 @@ async function callTelegram<T>(
   config: Pick<TelegramSourceConfig, "token">,
   method: string,
   body: Record<string, unknown> | FormData,
-  options: { retry?: false; transport?: TelegramTransport | undefined; create?: true } = {},
+  options: {
+    retry?: false;
+    transport?: TelegramTransport | undefined;
+    rejectionOnlyRetry?: true;
+  } = {},
 ): Promise<T> {
+  const lifecycleSignal = options.transport?.signal;
   for (let attempt = 0; ; attempt += 1) {
-    const controller = options.transport ? new AbortController() : undefined;
+    const controller = lifecycleSignal ? new AbortController() : undefined;
     const timer = controller ? setTimeout(() => controller.abort(), 10_000) : undefined;
     const signal =
-      controller && options.transport
-        ? AbortSignal.any([controller.signal, options.transport.signal])
+      controller && lifecycleSignal
+        ? AbortSignal.any([controller.signal, lifecycleSignal])
         : undefined;
     try {
-      const request = fetch(
-        `https://api.telegram.org/bot${config.token}/${method}`,
-        body instanceof FormData
-          ? {
-              method: "POST",
-              body,
-              ...(signal ? { signal } : {}),
-            }
-          : {
-              method: "POST",
-              headers: { "content-type": "application/json" },
-              body: JSON.stringify(body),
-              ...(signal ? { signal } : {}),
-            },
-      );
+      const start = () =>
+        fetch(
+          `https://api.telegram.org/bot${config.token}/${method}`,
+          body instanceof FormData
+            ? {
+                method: "POST",
+                body,
+                ...(signal ? { signal } : {}),
+              }
+            : {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify(body),
+                ...(signal ? { signal } : {}),
+              },
+        );
+      const request = options.transport?.startRequest
+        ? (await options.transport.startRequest(start))?.request
+        : start();
+      if (!request) throw new TelegramNoticeRetired();
       const response = await (signal ? abortable(request, signal) : request);
       let payload: TelegramApiResponse<T> | null = null;
       try {
@@ -172,7 +266,7 @@ async function callTelegram<T>(
         signal?.throwIfAborted();
         // Use status text below.
       }
-      if (response.ok && payload?.ok !== false && payload && "result" in payload) {
+      if (response.ok && payload?.ok === true && "result" in payload) {
         return payload.result;
       }
       throw new TelegramApiError(
@@ -181,18 +275,23 @@ async function callTelegram<T>(
         typeof payload?.parameters?.retry_after === "number"
           ? payload.parameters.retry_after * 1_000
           : undefined,
+        payload?.ok === false,
       );
     } catch (error) {
-      options.transport?.signal.throwIfAborted();
+      lifecycleSignal?.throwIfAborted();
       const delayMs =
         options.retry === false ||
-        (options.transport && attempt >= 2) ||
-        (options.create && !(error instanceof TelegramApiError && error.status === 429))
+        error instanceof TelegramNoticeRetired ||
+        (lifecycleSignal && attempt >= 2) ||
+        (options.rejectionOnlyRetry &&
+          (attempt >= 2 ||
+            !telegramMutationWasRejected(error) ||
+            !(error instanceof TelegramApiError && error.status === 429)))
           ? null
           : retryDelay(error, attempt);
-      if (options.transport && delayMs !== null && delayMs > 5_000) throw error;
+      if (lifecycleSignal && delayMs !== null && delayMs > 5_000) throw error;
       if (delayMs === null) throw error;
-      await sleep(delayMs, options.transport?.signal);
+      await sleep(delayMs, lifecycleSignal);
     } finally {
       if (timer !== undefined) clearTimeout(timer);
     }
@@ -242,7 +341,7 @@ export async function createTelegramTopic(
         chat_id: chatId,
         name,
       },
-      { transport, create: true },
+      { transport, rejectionOnlyRetry: true },
     );
     if (!topic || !Number.isInteger(topic.message_thread_id) || topic.message_thread_id <= 1) {
       throw new Error("Telegram topic creation returned no valid topic id");
@@ -257,40 +356,51 @@ export async function editTelegramTopic(
   messageThreadId: number,
   name: string,
 ): Promise<boolean> {
-  try {
-    await callTelegram(config, "editForumTopic", {
-      chat_id: chatId,
-      message_thread_id: messageThreadId,
-      name,
-    });
-    return true;
-  } catch (error) {
-    // The topic already carries this name: as good as applied.
-    return error instanceof TelegramApiError && error.description.includes("TOPIC_NOT_MODIFIED");
-  }
+  return lifecycleTransport(async (transport) => {
+    try {
+      await callTelegram(
+        config,
+        "editForumTopic",
+        {
+          chat_id: chatId,
+          message_thread_id: messageThreadId,
+          name,
+        },
+        { transport },
+      );
+      return true;
+    } catch (error) {
+      // The topic already carries this name: as good as applied.
+      return error instanceof TelegramApiError && error.description.includes("TOPIC_NOT_MODIFIED");
+    }
+  });
 }
 
 export async function deleteTelegramTopic(
   config: Pick<TelegramSourceConfig, "token">,
   chatId: number,
   messageThreadId: number,
+  retry?: false,
 ): Promise<"deleted" | "already_absent"> {
   return lifecycleTransport(async (transport) => {
     try {
-      await callTelegram(
+      const deleted = await callTelegram<boolean>(
         config,
         "deleteForumTopic",
         {
           chat_id: chatId,
           message_thread_id: messageThreadId,
         },
-        { transport },
+        { transport, ...(retry === false ? { retry } : {}) },
       );
+      if (retry === false && deleted !== true)
+        throw new Error("Telegram topic deletion outcome unknown");
       return "deleted";
     } catch (error) {
       if (
         error instanceof TelegramApiError &&
         error.status === 400 &&
+        (retry !== false || error.rejected) &&
         /(?:TOPIC_DELETED|MESSAGE_THREAD_NOT_FOUND|message thread not found)/i.test(
           error.description,
         )
@@ -320,43 +430,71 @@ async function sendTelegramPhotos(
   chatId: number,
   messageThreadId: number | undefined,
   photos: TelegramPhoto[],
+  transport?: TelegramTransport,
 ): Promise<number[]> {
   const form = new FormData();
   form.set("chat_id", String(chatId));
   if (messageThreadId !== undefined) form.set("message_thread_id", String(messageThreadId));
   const file = (photo: TelegramPhoto): File =>
     new File([Buffer.from(photo.data)], photo.name, { type: photo.contentType });
-  const messageId = (sent: { message_id?: unknown } | undefined): number[] =>
-    Number.isInteger(sent?.message_id) ? [sent?.message_id as number] : [];
+  const messageId = (sent: unknown): number | undefined => {
+    const id =
+      typeof sent === "object" && sent !== null && "message_id" in sent
+        ? sent.message_id
+        : undefined;
+    return typeof id === "number" && Number.isInteger(id) && id > 0 ? id : undefined;
+  };
   const [only] = photos;
   if (only && photos.length === 1) {
     form.set("photo", file(only));
-    return messageId(await callTelegram<{ message_id?: unknown }>(config, "sendPhoto", form));
+    const id = messageId(
+      await callTelegram<unknown>(config, "sendPhoto", form, {
+        transport,
+        rejectionOnlyRetry: true,
+      }),
+    );
+    if (id === undefined) {
+      throw new Error("Telegram photo outcome unknown: no valid message id; not resent");
+    }
+    return [id];
   }
   form.set(
     "media",
     JSON.stringify(photos.map((_, index) => ({ type: "photo", media: `attach://p${index}` }))),
   );
   for (const [index, photo] of photos.entries()) form.set(`p${index}`, file(photo));
-  const sent = await callTelegram<{ message_id?: unknown }[]>(config, "sendMediaGroup", form);
-  return Array.isArray(sent) ? sent.flatMap(messageId) : [];
+  const sent = await callTelegram<unknown>(config, "sendMediaGroup", form, {
+    transport,
+    rejectionOnlyRetry: true,
+  });
+  const ids = Array.isArray(sent)
+    ? sent.flatMap((message: unknown) => {
+        const id = messageId(message);
+        return id === undefined ? [] : [id];
+      })
+    : [];
+  if (!Array.isArray(sent) || sent.length !== photos.length || ids.length !== sent.length) {
+    throw new TelegramReplyPartialError(
+      `Telegram album outcome unknown: incomplete message ids (known message ids: ${ids.join(", ") || "none"}); not resent`,
+      ids,
+    );
+  }
+  return ids;
 }
 
-async function deleteTelegramMessage(
+export async function deleteTelegramMessage(
   config: Pick<TelegramSourceConfig, "token">,
   chatId: number,
   messageId: number,
 ): Promise<void> {
-  try {
-    await callTelegram(
+  await lifecycleTransport((transport) =>
+    callTelegram(
       config,
       "deleteMessage",
       { chat_id: chatId, message_id: messageId },
-      { retry: false },
-    );
-  } catch {
-    // Cleanup only; a leftover placeholder never fails a delivered reply.
-  }
+      { retry: false, transport },
+    ),
+  );
 }
 
 /**
@@ -394,6 +532,7 @@ interface OutgoingChunk {
 function isParseError(error: unknown): boolean {
   return (
     error instanceof TelegramApiError &&
+    telegramMutationWasRejected(error) &&
     error.status === 400 &&
     error.description.toLowerCase().includes("can't parse entities")
   );
@@ -402,6 +541,8 @@ function isParseError(error: unknown): boolean {
 function isNotModifiedError(error: unknown): boolean {
   return (
     error instanceof TelegramApiError &&
+    telegramMutationWasRejected(error) &&
+    error.status === 400 &&
     error.description.toLowerCase().includes("message is not modified")
   );
 }
@@ -425,9 +566,12 @@ async function sendPlainTelegramMessage(
       ...(messageThreadId !== undefined ? { message_thread_id: messageThreadId } : {}),
       ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
     },
-    { transport },
+    { transport, rejectionOnlyRetry: true },
   );
-  return Number.isInteger(sent?.message_id) ? (sent?.message_id as number) : undefined;
+  if (!Number.isInteger(sent?.message_id) || (sent?.message_id as number) <= 0) {
+    throw new Error("Telegram message outcome unknown: no valid message id; not resent");
+  }
+  return sent?.message_id as number;
 }
 
 /** Sends the HTML form; a parse rejection resends the raw text once. */
@@ -472,8 +616,8 @@ async function editTelegramMessage(
   replyMarkup?: TelegramInlineKeyboard,
   transport?: TelegramTransport,
 ): Promise<void> {
-  const edit = (text: string, parseMode?: "HTML"): Promise<unknown> =>
-    callTelegram(
+  const edit = async (text: string, parseMode?: "HTML"): Promise<void> => {
+    const result = await callTelegram<true | { message_id?: unknown } | null>(
       config,
       "editMessageText",
       {
@@ -483,8 +627,12 @@ async function editTelegramMessage(
         ...(parseMode ? { parse_mode: parseMode } : {}),
         ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
       },
-      { transport },
+      { transport, rejectionOnlyRetry: true },
     );
+    if (result !== true && result?.message_id !== messageId) {
+      throw new Error("Telegram edit outcome unknown: no valid result; not resent");
+    }
+  };
   try {
     await edit(chunk.html, "HTML");
   } catch (error) {
@@ -498,6 +646,9 @@ interface TelegramReplyOptions {
   sessionLabel?: string;
   lifecycle?: boolean;
   images?: TelegramPhoto[];
+  startRequest?: TelegramRequestStart;
+  /** Send the body as escaped text: no Markdown rendering of the content. */
+  plainText?: true;
 }
 
 export async function sendTelegramReply(
@@ -508,9 +659,18 @@ export async function sendTelegramReply(
 ): Promise<TelegramReplySendResult> {
   return options.lifecycle
     ? lifecycleTransport((transport) =>
-        sendTelegramReplyWithTransport(config, target, text, options, transport),
+        sendTelegramReplyWithTransport(config, target, text, options, {
+          ...transport,
+          ...(options.startRequest ? { startRequest: options.startRequest } : {}),
+        }),
       )
-    : sendTelegramReplyWithTransport(config, target, text, options);
+    : sendTelegramReplyWithTransport(
+        config,
+        target,
+        text,
+        options,
+        options.startRequest ? { startRequest: options.startRequest } : undefined,
+      );
 }
 
 async function sendTelegramReplyWithTransport(
@@ -528,9 +688,12 @@ async function sendTelegramReplyWithTransport(
   const rawChunks = splitTelegramText(prefix + body, prefix.length);
   const labelLength = (offset: number, plain: string): number =>
     Math.max(0, Math.min(label.length - offset, plain.length));
-  const htmlChunks = renderTelegramHtml(
-    rawChunks.map(({ text: plain, offset }) => plain.slice(labelLength(offset, plain))),
+  const bodies = rawChunks.map(({ text: plain, offset }) =>
+    plain.slice(labelLength(offset, plain)),
   );
+  const htmlChunks = options.plainText
+    ? bodies.map(escapeTelegramHtml)
+    : renderTelegramHtml(bodies);
   const chunks: OutgoingChunk[] = rawChunks.map(({ text: plain, offset }, index) => {
     const length = labelLength(offset, plain);
     const signature = length ? `<b>${escapeTelegramHtml(plain.slice(0, length))}</b>` : "";
@@ -547,7 +710,22 @@ async function sendTelegramReplyWithTransport(
     if (id !== undefined) messageIds.push(id);
   };
   const images = options.images ?? [];
+  const settlePlaceholder = async (): Promise<TelegramReplySendResult> => {
+    if (target.statusMessageId === undefined) return { messageIds };
+    // A leftover placeholder never fails a delivered reply.
+    await deleteTelegramMessage(config, target.chatId, target.statusMessageId).catch(() => {});
+    return { statusMessageIdConsumed: true, messageIds };
+  };
+  const partialFailure = (error: unknown): Error => {
+    const cause = error instanceof Error ? error.message : String(error);
+    return new TelegramReplyPartialError(
+      `Telegram reply failed after ${images.length} photo(s) were sent (message ids: ${messageIds.join(", ")}); later text may have been accepted; nothing resent: ${cause}`,
+      messageIds,
+      { cause: error },
+    );
+  };
   if (target.statusMessageId !== undefined && images.length === 0) {
+    let placeholderEdited = false;
     try {
       await editTelegramMessage(
         config,
@@ -558,35 +736,52 @@ async function sendTelegramReplyWithTransport(
         transport,
       );
       messageIds.push(target.statusMessageId);
+      placeholderEdited = true;
     } catch (error) {
+      if (error instanceof TelegramNoticeRetired) return settlePlaceholder();
       if (isNotModifiedError(error)) {
         messageIds.push(target.statusMessageId);
+        placeholderEdited = true;
       } else {
+        if (!telegramMutationWasRejected(error)) throw error;
         // The edit failed for good: send new, as plain text (no second HTML attempt).
+        try {
+          collect(
+            await sendPlainTelegramMessage(
+              config,
+              target.chatId,
+              firstChunk.plain,
+              target.messageThreadId,
+              firstChunkMarkup,
+              undefined,
+              transport,
+            ),
+          );
+        } catch (fallbackError) {
+          if (fallbackError instanceof TelegramNoticeRetired) return settlePlaceholder();
+          throw fallbackError;
+        }
+      }
+    }
+    try {
+      for (const [index, chunk] of chunks.slice(1).entries()) {
         collect(
-          await sendPlainTelegramMessage(
+          await sendTelegramMessage(
             config,
             target.chatId,
-            firstChunk.plain,
+            chunk,
             target.messageThreadId,
-            firstChunkMarkup,
-            undefined,
+            chunkMarkup(index + 1),
             transport,
           ),
         );
       }
-    }
-    for (const [index, chunk] of chunks.slice(1).entries()) {
-      collect(
-        await sendTelegramMessage(
-          config,
-          target.chatId,
-          chunk,
-          target.messageThreadId,
-          chunkMarkup(index + 1),
-          transport,
-        ),
-      );
+    } catch (error) {
+      if (error instanceof TelegramNoticeRetired)
+        return placeholderEdited
+          ? { statusMessageIdConsumed: true, messageIds }
+          : settlePlaceholder();
+      throw partialFailure(error);
     }
     return { statusMessageIdConsumed: true, messageIds };
   }
@@ -594,7 +789,20 @@ async function sendTelegramReplyWithTransport(
   // Photos go first, the text below them in the same thread. A placeholder
   // would stay above the photos, so it is deleted after the text, not edited.
   if (images.length > 0) {
-    messageIds.push(...(await sendTelegramPhotos(config, target.chatId, messageThreadId, images)));
+    try {
+      messageIds.push(
+        ...(await sendTelegramPhotos(
+          config,
+          target.chatId,
+          messageThreadId,
+          images,
+          transport?.startRequest ? { startRequest: transport.startRequest } : undefined,
+        )),
+      );
+    } catch (error) {
+      if (error instanceof TelegramNoticeRetired) return settlePlaceholder();
+      throw error;
+    }
   }
   try {
     for (const [index, chunk] of chunks.entries()) {
@@ -610,16 +818,10 @@ async function sendTelegramReplyWithTransport(
       );
     }
   } catch (error) {
-    if (images.length === 0) throw error;
-    const cause = error instanceof Error ? error.message : String(error);
-    throw new Error(
-      `Telegram reply failed after ${images.length} photo(s) were sent; resend the text only: ${cause}`,
-      { cause: error },
-    );
+    if (error instanceof TelegramNoticeRetired) return settlePlaceholder();
+    if (images.length === 0 && messageIds.length === 0) throw error;
+    throw partialFailure(error);
   }
-  if (target.statusMessageId !== undefined) {
-    await deleteTelegramMessage(config, target.chatId, target.statusMessageId);
-    return { statusMessageIdConsumed: true, messageIds };
-  }
+  if (target.statusMessageId !== undefined) return settlePlaceholder();
   return messageThreadId !== undefined ? { messageThreadId, messageIds } : { messageIds };
 }

@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, type CSSProperties, type ReactNode } from "react";
+import { IconCloseButton } from "@/components/IconCloseButton";
 import { getAgentDisplayName, type AgentName } from "@/lib/agents";
 import { tagChipStyle } from "@/design/tag";
 import type { AttentionLevel } from "@/lib/types";
@@ -242,14 +243,7 @@ export function FiltersModal({
           >
             Filters
           </h2>
-          <button
-            aria-label="Close filters"
-            className="uppercase text-[var(--color-text-tertiary)] transition hover:text-[var(--color-text-primary)]"
-            onClick={onClose}
-            type="button"
-          >
-            esc
-          </button>
+          <IconCloseButton label="Close filters" onClick={onClose} escapeHint />
         </div>
 
         <div className="flex flex-1 flex-col gap-4 overflow-y-auto p-[13px]">

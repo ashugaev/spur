@@ -21,6 +21,8 @@ describe("RecoverActionDialog", () => {
       <RecoverActionDialog
         payload={payload({ availableActions: ["force_kill"] })}
         canForceKill
+        canRespawn={false}
+        respawnDisabled={false}
         onForceKill={vi.fn()}
         onRespawn={vi.fn()}
         onCancel={vi.fn()}
@@ -29,31 +31,26 @@ describe("RecoverActionDialog", () => {
 
     expect(screen.getByText("Session api-1 is not restorable")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Force Kill" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Respawn" })).not.toBeInTheDocument();
   });
 
-  it("renders Respawn regardless of availableActions", () => {
-    const forceKillOnly = render(
-      <RecoverActionDialog
-        payload={payload({ availableActions: ["force_kill"] })}
-        canForceKill
-        onForceKill={vi.fn()}
-        onRespawn={vi.fn()}
-        onCancel={vi.fn()}
-      />,
-    );
-    expect(screen.getByRole("button", { name: "Respawn" })).toBeInTheDocument();
-    forceKillOnly.unmount();
-
+  it("disables Respawn when its prerequisite is unavailable", () => {
+    const onRespawn = vi.fn();
     render(
       <RecoverActionDialog
         payload={payload({ availableActions: ["respawn"] })}
-        canForceKill
+        canForceKill={false}
+        canRespawn
+        respawnDisabled
         onForceKill={vi.fn()}
-        onRespawn={vi.fn()}
+        onRespawn={onRespawn}
         onCancel={vi.fn()}
       />,
     );
-    expect(screen.getByRole("button", { name: "Respawn" })).toBeInTheDocument();
+    const respawn = screen.getByRole("button", { name: "Respawn" });
+    expect(respawn).toBeDisabled();
+    fireEvent.click(respawn);
+    expect(onRespawn).not.toHaveBeenCalled();
   });
 
   it("hides Force Kill while keeping Respawn and Cancel when canForceKill is false", () => {
@@ -61,6 +58,8 @@ describe("RecoverActionDialog", () => {
       <RecoverActionDialog
         payload={payload()}
         canForceKill={false}
+        canRespawn
+        respawnDisabled={false}
         onForceKill={vi.fn()}
         onRespawn={vi.fn()}
         onCancel={vi.fn()}
@@ -81,6 +80,8 @@ describe("RecoverActionDialog", () => {
       <RecoverActionDialog
         payload={payload()}
         canForceKill
+        canRespawn
+        respawnDisabled={false}
         onForceKill={onForceKill}
         onRespawn={onRespawn}
         onCancel={onCancel}
@@ -103,6 +104,8 @@ describe("RecoverActionDialog", () => {
       <RecoverActionDialog
         payload={payload()}
         canForceKill
+        canRespawn
+        respawnDisabled={false}
         busy
         onForceKill={onForceKill}
         onRespawn={vi.fn()}
@@ -112,6 +115,8 @@ describe("RecoverActionDialog", () => {
 
     const forceKill = screen.getByRole("button", { name: "Force Kill" });
     expect(forceKill).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Respawn" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
     fireEvent.click(forceKill);
     expect(onForceKill).not.toHaveBeenCalled();
   });

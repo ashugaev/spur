@@ -46,7 +46,11 @@ interface CreateWorktreeInput {
   defaultBranch: string;
   branch: string;
   symlinks: string[];
+  /** Wraps the defaultBranch `merge --ff-only` in the project checkout; session branches are not wrapped. */
+  aroundFastForward?: AroundFastForward;
 }
+
+type AroundFastForward = <T>(fastForward: () => Promise<T>) => Promise<T>;
 
 interface GitWorktreeEntry {
   path: string;
@@ -225,7 +229,7 @@ async function resolveWorkspaceLockPath(repoPath: string): Promise<string> {
   return join(realpathSync(gitCommonDir), WORKSPACE_LOCK_FILE);
 }
 
-async function withWorkspaceGitLock<T>(repoPath: string, run: () => Promise<T>): Promise<T> {
+export async function withWorkspaceGitLock<T>(repoPath: string, run: () => Promise<T>): Promise<T> {
   const queueKey = realpathSync(repoPath);
   const previous = workspaceGitLockTails.get(queueKey) ?? Promise.resolve();
   let release: () => void = () => {};
@@ -924,6 +928,25 @@ async function hasOriginRemote(repoPath: string): Promise<boolean> {
   return (await gitExitCode(repoPath, "remote", "get-url", "origin")) === 0;
 }
 
+export interface ProjectCheckoutState {
+  /** Attached local branch, or null for a detached HEAD. */
+  branch: string | null;
+  /**
+   * Matches the spawn fast-forward gate (`status --short -- .`, scoped to `path`), except it always
+   * counts untracked files; the gate follows `status.showUntrackedFiles`.
+   */
+  uncommittedChanges: boolean;
+}
+
+/** Read-only probe: no optional index lock, no fetch, no workspace lock. */
+export async function inspectProjectCheckout(path: string): Promise<ProjectCheckoutState> {
+  const [branch, uncommittedChanges] = await Promise.all([
+    readAttachedBranch(path),
+    hasUncommittedChanges(path, [], { readOnly: true }),
+  ]);
+  return { branch, uncommittedChanges };
+}
+
 async function fetchOrigin(repoPath: string): Promise<void> {
   if (!(await hasOriginRemote(repoPath))) {
     return;
@@ -937,6 +960,7 @@ async function fetchOrigin(repoPath: string): Promise<void> {
 
 interface ResolveFreshBranchRefOptions {
   useRemoteWhenCheckedOutDirty?: boolean;
+  aroundFastForward?: AroundFastForward;
 }
 
 async function resolveFreshBranchRef(
@@ -965,7 +989,8 @@ async function resolveFreshBranchRef(
       if (options?.useRemoteWhenCheckedOutDirty && (await hasUncommittedChanges(repoPath))) {
         return remoteBranch;
       }
-      await git(repoPath, "merge", "--ff-only", remoteBranch);
+      const fastForward = () => git(repoPath, "merge", "--ff-only", remoteBranch);
+      await (options?.aroundFastForward ? options.aroundFastForward(fastForward) : fastForward());
       return branch;
     }
     await git(repoPath, "branch", "-f", branch, remoteBranch);
@@ -1002,6 +1027,7 @@ export async function createWorktree(input: CreateWorktreeInput): Promise<string
     await fetchOrigin(input.repoPath);
     const defaultBranchRef = await resolveFreshBranchRef(input.repoPath, input.defaultBranch, {
       useRemoteWhenCheckedOutDirty: true,
+      ...(input.aroundFastForward ? { aroundFastForward: input.aroundFastForward } : {}),
     });
     const branchExistsLocally = await refExists(input.repoPath, `refs/heads/${input.branch}`);
 
@@ -1066,27 +1092,24 @@ export async function removeWorktree(
   worktreePath: string,
   guard?: () => Promise<void> | void,
 ): Promise<void> {
-  const guardState = { failed: false };
-  try {
-    await withWorkspaceGitLock(repoPath, async () => {
-      guardState.failed = true;
-      await guard?.();
-      guardState.failed = false;
+  // The fallback stays under the lock: a join that binds meanwhile (any process) waits, then
+  // finds the checkout gone. No lock, no deletion.
+  await withWorkspaceGitLock(repoPath, async () => {
+    await guard?.();
+    try {
       await git(repoPath, "worktree", "remove", "--force", worktreePath);
-    });
-    return;
-  } catch (error) {
-    if (guardState.failed) throw error;
-    // Fall back to direct removal below.
-  }
-
-  await guard?.();
-  try {
-    rmSync(worktreePath, { recursive: true, force: true });
-  } catch {
-    // Root-owned files (e.g. from Docker) block rmSync; escalate via sudo.
-    execFileSync("sudo", ["rm", "-rf", worktreePath]);
-  }
+      return;
+    } catch {
+      // Fall back to direct removal below.
+    }
+    await guard?.();
+    try {
+      rmSync(worktreePath, { recursive: true, force: true });
+    } catch {
+      // Root-owned files (e.g. from Docker) block rmSync; escalate via sudo.
+      execFileSync("sudo", ["rm", "-rf", worktreePath]);
+    }
+  });
 }
 
 export async function resolveRepoPathFromWorktree(
@@ -1146,6 +1169,8 @@ export interface ProjectWorkspaceCheckInput {
   path: string;
   defaultBranch: string;
   worktree: boolean;
+  /** Non-terminal --shared sessions working in `path`; named in the D4 detail. */
+  sharedSessionIds: string[];
 }
 
 // D1-D3: doctor's per-project path/git/branch validation, composed from the
@@ -1240,17 +1265,68 @@ export async function checkProjectWorkspace(
       ? {}
       : { fix: `fix projects.${projectId}.defaultBranch or push/create the branch` }),
   });
+  if (!resolvable) {
+    return checks;
+  }
+
+  // D4: the checkout spawn fast-forwards defaultBranch in. Off defaultBranch or
+  // dirty, spawn updates only the ref and a merged spur.yaml never reaches disk.
+  let checkout: ProjectCheckoutState;
+  try {
+    checkout = await withTimeout(
+      inspectProjectCheckout(path),
+      PROJECT_GIT_CHECK_TIMEOUT_MS,
+      `checkout inspection timed out for ${path}`,
+    );
+  } catch (error) {
+    checks.push({
+      id: `project-checkout-current:${projectId}`,
+      ok: false,
+      severity: "warn",
+      detail: `could not determine the checkout state of ${path}: ${errorMessage(error)}`,
+    });
+    return checks;
+  }
+  const onDefaultBranch = checkout.branch === defaultBranch;
+  const current = onDefaultBranch && !checkout.uncommittedChanges;
+  const problems = [
+    ...(onDefaultBranch
+      ? []
+      : [
+          `${path} is on ${checkout.branch ?? "detached HEAD"}, not defaultBranch "${defaultBranch}"`,
+        ]),
+    ...(checkout.uncommittedChanges ? ["uncommitted changes present"] : []),
+    ...(!current && input.sharedSessionIds.length > 0
+      ? [`shared sessions: ${input.sharedSessionIds.join(", ")}`]
+      : []),
+  ];
+  checks.push({
+    id: `project-checkout-current:${projectId}`,
+    ok: current,
+    severity: "warn",
+    detail: current ? `${path} is on defaultBranch "${defaultBranch}", clean` : problems.join("; "),
+    ...(current
+      ? {}
+      : {
+          fix: `commit work on its own branch, end shared sessions, check out ${defaultBranch} in ${path}`,
+        }),
+  });
   return checks;
 }
 
+/** `readOnly` adds --no-optional-locks so a doctor read never writes .git. */
 export async function hasUncommittedChanges(
   worktreePath: string,
   ignoredPaths: string[] = [],
+  options: { readOnly?: boolean } = {},
 ): Promise<boolean> {
   const output = await git(
     worktreePath,
+    ...(options.readOnly ? ["--no-optional-locks"] : []),
     "status",
     "--short",
+    // The probe names untracked files itself: `status.showUntrackedFiles=no` must not hide them.
+    ...(options.readOnly ? ["--untracked-files=normal"] : []),
     "--",
     ".",
     ...ignoredPaths.map((path) => `:(exclude)${path}`),

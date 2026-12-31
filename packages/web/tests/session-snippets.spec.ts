@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { PHONE_QUERY } from "../src/hooks/useMediaQuery.js";
+import { SESSION_PHONE_QUERY } from "../src/hooks/useMediaQuery.js";
 import { test, expect, makeWorkingSession, mockSessions, type Page } from "./fixtures.js";
 
 // Real-browser proof for interactive snippets: sandbox and CSP, focus and
@@ -278,11 +278,18 @@ async function install(page: Page, rig: Rig): Promise<void> {
   });
 }
 
-async function open(page: Page, rig: Rig): Promise<void> {
+async function open(page: Page, rig: Rig, pane: "Widgets" | "Chat" = "Widgets"): Promise<void> {
   await install(page, rig);
   await page.goto(`/sessions/${SESSION_ID}`);
-  const phone = await page.evaluate((query) => matchMedia(query).matches, PHONE_QUERY);
-  if (!phone) await page.getByRole("tab", { name: /^Widgets/ }).click();
+  const phone = await page.evaluate((query) => matchMedia(query).matches, SESSION_PHONE_QUERY);
+  const name = pane === "Widgets" ? /^Widgets/ : "Chat";
+  if (!phone) {
+    await page.getByRole("tab", { name }).click();
+    return;
+  }
+  const views = page.getByRole("navigation", { name: "Agent views" });
+  await views.getByRole("button", { name }).click();
+  await expect(page.getByRole("dialog", { name: pane, exact: true })).toBeVisible();
 }
 
 test("host-owned chat voice preserves the draft on denial and explicit Send works in the sandbox", async ({
@@ -1208,13 +1215,25 @@ test.describe("snippets: light theme and mobile", () => {
       expect(widths.scroll).toBeLessThanOrEqual(widths.client);
     }
 
-    test("one idle snippet fits the viewport", async ({ page }) => {
+    test("one idle snippet fits the viewport and keeps its draft through Back", async ({
+      page,
+    }) => {
       const rig = new Rig();
       rig.publishFixture("candidate-picker", { instance: PICKER_INSTANCE });
       await open(page, rig);
       await expect(frameOf(page, PICKER_TITLE).locator("spur-choice")).toHaveCount(10);
       await noHorizontalScroll(page);
       await shot(page, "S1-mobile-dark");
+      const draft = frameOf(page, PICKER_TITLE).locator("textarea");
+      await draft.fill("Phone draft");
+      const widgets = page.getByRole("dialog", { name: "Widgets", exact: true });
+      await widgets.getByRole("button", { name: "Back", exact: true }).click();
+      const opener = page.getByRole("button", { name: "Widgets 1", exact: true });
+      await expect(opener).toBeFocused();
+      await expect(iframeLocator(page, PICKER_TITLE)).toBeHidden();
+      await opener.click();
+      await expect(widgets).toBeVisible();
+      await expect(draft).toHaveValue("Phone draft");
     });
 
     test("idle panel, confirm strip and fullscreen fit the viewport", async ({ page }) => {
@@ -1249,6 +1268,12 @@ test.describe("snippets: light theme and mobile", () => {
       expect(statusBox!.y + statusBox!.height).toBeLessThanOrEqual(viewport!.height);
       expect(stripBox!.x + stripBox!.width).toBeLessThanOrEqual(viewport!.width);
       await noHorizontalScroll(page);
+      await dialog.getByRole("button", { name: "Exit fullscreen" }).click();
+      await expect.poll(() => dialog.evaluate((node) => node.matches(":modal"))).toBe(false);
+      await expect(page.getByRole("dialog", { name: "Widgets", exact: true })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Open Auto invoke fullscreen" })).toBeFocused();
+      await expect(strip).toBeVisible();
+      expect(rig.posts).toHaveLength(0);
     });
 
     test("compact summary fits the viewport", async ({ page }) => {
@@ -1262,8 +1287,13 @@ test.describe("snippets: light theme and mobile", () => {
       const rig = new Rig();
       rig.queued = [prompt];
       rig.messages = [{ role: "user", text: prompt, timestampMs: 1 }];
-      await open(page, rig);
-      await expect(page.locator("[data-spur-action-summary]")).toHaveCount(2);
+      await open(page, rig, "Chat");
+      const chat = page.getByRole("dialog", { name: "Chat", exact: true });
+      const summaries = chat.locator("[data-spur-action-summary]");
+      await expect(summaries).toHaveCount(2);
+      await expect(summaries.first()).toBeVisible();
+      const queue = chat.getByRole("list", { name: "Queued messages list" });
+      await expect(queue.locator("[data-spur-action-summary]")).toBeVisible();
       await noHorizontalScroll(page);
       await shot(page, "S10-mobile-dark");
     });

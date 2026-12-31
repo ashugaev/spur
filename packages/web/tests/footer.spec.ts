@@ -533,7 +533,9 @@ test.describe("footer on a touch tablet", () => {
     expect(await page.evaluate((query) => matchMedia(query).matches, TOUCH_QUERY)).toBe(true);
   }
 
-  test("touch tablet popovers: 40px hit areas, 46px offset, X 40 in Usage", async ({ page }) => {
+  test("touch tablet popovers: 40px hit areas, 46px offset, shared Usage close", async ({
+    page,
+  }) => {
     await mockFooter(page);
     await page.goto("/");
     await expectTouchMedia(page);
@@ -553,8 +555,11 @@ test.describe("footer on a touch tablet", () => {
     const close = usage.getByRole("button", { name: "Close usage" });
     await expect(close).not.toHaveText("esc");
     const closeRect = await box(close);
-    expect(closeRect.width).toBe(40);
-    expect(closeRect.height).toBe(40);
+    expect(closeRect.width).toBe(32);
+    expect(closeRect.height).toBe(32);
+    const target = await hitArea(close);
+    expect(parseFloat(target.width)).toBeGreaterThanOrEqual(40);
+    expect(parseFloat(target.height)).toBeGreaterThanOrEqual(40);
     await close.tap();
     await expect(usage).toBeHidden();
 

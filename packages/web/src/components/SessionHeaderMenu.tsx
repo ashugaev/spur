@@ -1,9 +1,17 @@
 "use client";
 
-import { useCallback, useEffect, useState, type KeyboardEvent, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useState,
+  type KeyboardEvent,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import { useAnchoredMenu } from "@/hooks/useAnchoredMenu";
 import { FOCUS_RING_CLASS } from "@/design/classes";
 import { BusyContent } from "@/components/BusyContent";
+import { useShowShortcutHints } from "@/components/ShortcutHints";
 import { cn } from "@/lib/cn";
 import styles from "./SessionHeader.module.css";
 
@@ -30,8 +38,10 @@ interface HeaderMenuProps {
   trigger: ReactNode;
   className: string;
   triggerClassName: string;
+  triggerRef?: RefObject<HTMLButtonElement | null>;
   disabled?: boolean;
   anchorToSelectedTab?: boolean;
+  phoneMenu?: "task" | "agent";
   children: (close: () => void, restoreFocus: () => void) => ReactNode;
 }
 
@@ -46,8 +56,10 @@ export function SessionHeaderMenu({
   trigger,
   className,
   triggerClassName,
+  triggerRef,
   disabled,
   anchorToSelectedTab = false,
+  phoneMenu,
   children,
 }: HeaderMenuProps) {
   const [open, setOpen] = useState(false);
@@ -148,7 +160,10 @@ export function SessionHeaderMenu({
             else setOpen(true);
           }
         }}
-        ref={buttonRef}
+        ref={(button) => {
+          buttonRef.current = button;
+          if (triggerRef) triggerRef.current = button;
+        }}
         type="button"
       >
         {trigger}
@@ -159,11 +174,14 @@ export function SessionHeaderMenu({
           className={cn(
             styles.menu,
             "fixed z-40 max-h-[calc(100dvh-1rem)] w-max min-w-48 max-w-[calc(100vw-1rem)] overflow-y-auto border border-[var(--color-border-strong)] bg-[var(--color-bg-elevated)] p-1 shadow-overlay",
+            phoneMenu && styles.phoneMenu,
+            phoneMenu === "task" && styles.phoneTaskMenu,
+            phoneMenu === "agent" && styles.phoneAgentMenu,
           )}
           onKeyDown={onKeyDown}
           ref={menuRef}
           role="menu"
-          style={menuStyle}
+          style={phoneMenu ? { top: menuStyle?.top } : menuStyle}
         >
           {children(
             () => setOpen(false),
@@ -196,6 +214,7 @@ export function SessionHeaderMenuItem({
   title,
   shortcut,
 }: MenuItemProps) {
+  const showShortcutHints = useShowShortcutHints();
   return (
     <button
       aria-busy={busyLabel ? true : undefined}
@@ -210,7 +229,7 @@ export function SessionHeaderMenuItem({
     >
       {icon}
       <BusyContent busy={Boolean(busyLabel)}>{children}</BusyContent>
-      {shortcut ? (
+      {showShortcutHints && shortcut ? (
         <kbd aria-hidden="true" className="ml-auto text-[var(--color-text-tertiary)]">
           {shortcut === "Shift+K" ? "⇧K" : shortcut.toUpperCase()}
         </kbd>

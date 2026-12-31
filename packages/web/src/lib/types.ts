@@ -824,6 +824,7 @@ export interface SessionLifecycleSnapshot {
 export interface SpurSessionView {
   lifecycle: SessionLifecycleSnapshot;
   lifecyclePending?: SessionTransition;
+  recoveryRestriction?: SessionNotRestorablePayload;
   id: string;
   project: string;
   agent: AgentName;
@@ -1290,6 +1291,7 @@ export interface DashboardRunningSidecar {
 export interface DashboardSession {
   lifecycle?: SessionLifecycleSnapshot;
   lifecyclePending?: SessionTransition;
+  recoveryRestriction?: SessionNotRestorablePayload;
   id: string;
   projectId: string;
   projectName: string;
@@ -1362,6 +1364,10 @@ export interface SpawnOverrides {
 
 export type WorkspaceMode = "worktree" | "shared";
 
+export function sessionDeskKey(session: Pick<SpurSessionView, "workspaceId" | "deskId" | "id">) {
+  return session.workspaceId?.trim() || session.deskId?.trim() || session.id;
+}
+
 export function toDashboardSession(
   session: SpurSessionView,
   projectName = session.project,
@@ -1399,6 +1405,7 @@ export function toDashboardSession(
     id: session.id,
     lifecycle: session.lifecycle,
     lifecyclePending: session.lifecyclePending,
+    ...(session.recoveryRestriction ? { recoveryRestriction: session.recoveryRestriction } : {}),
     projectId: session.project,
     projectName,
     agent: session.agent,
@@ -1444,7 +1451,7 @@ export function toDashboardSession(
     workspaceAccess: session.workspaceAccess,
     // `workspaceId` is the daemon's own name for the group; `deskId` is the
     // legacy alias it still sends for one release.
-    deskKey: session.workspaceId?.trim() || session.deskId?.trim() || session.id,
+    deskKey: sessionDeskKey(session),
     deskId: session.deskId,
     deskGroupMembers: session.deskGroupMembers,
     ...(session.auth ? { auth: session.auth } : {}),
@@ -1483,7 +1490,7 @@ export function hasSessionErrorEvidence(
   );
 }
 
-export function isTerminalSession(session: Pick<DashboardSession, "status">): boolean {
+export function isTerminalSession(session: { status: string }): boolean {
   return session.status === "completed" || session.status === "killed";
 }
 

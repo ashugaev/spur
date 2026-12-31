@@ -25,7 +25,10 @@
     "deploy",
     "skills",
     "bin/auth-proxy",
+    "bin/codex-startup-jpeg/worker.mjs",
+    "bin/codex-startup-jpeg/codec.wasm",
     "licenses/auth-proxy",
+    "licenses/codex-startup-jpeg",
     "scripts/install-and-restart.sh",
     "scripts/npm-init.sh",
     "scripts/verify-package-files.sh",
@@ -58,6 +61,7 @@
     "croner": "^10.0.1",
     "grammy": "1.44.0",
     "minimatch": "11.0.8",
+    "sharp": "0.35.5",
     "yaml": "^2.8.3",
     "zod": "^4.6.6"
   },

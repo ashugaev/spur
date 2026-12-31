@@ -1,8 +1,19 @@
 PR EVIDENCE
 
-  Own inventory, provenance and publication custody here; presentation: .agents/skills/github/assets/pr-body.md.
-  Visible packages/web changes require complete BEFORE / DESIGN / AFTER evidence; tester captures, designer compares, publisher uploads.
-  No visible change: replace evidence table and conformance fields with explicit N/A bullets; no images or deviation placeholders.
+  Visible packages/web changes require three-way evidence. Tester captures, designer compares, publisher uploads.
+  Nonvisual PR: explicit N/A bullets in both evidence blocks. No images or deviation placeholders.
+
+ITERATIONS
+
+  - First publication: all affected states in assets/pr-body.md format. Count unnumbered original as iteration 1.
+  - Group UI feedback since last publication into one numbered PR comment per assets/pr-iteration.md. Unpublished retakes and internal retries stay in same batch.
+  - Repeat state heading and three-column table per comparison. Keep state and revisions above images.
+  - Show only requested changes and every state they affect, including shared surfaces. Keep full PR validation and interface consent bound to B/H.
+  - Pin P to published head user reviewed. Reuse matching AFTER images as BEFORE or capture missing states at P. Never substitute branch base or current UI.
+  - Preserve published screenshot blocks, links and conformance history byte-for-byte. Update facts and latest iteration links outside them after readback. No visible delta: no new gallery.
+  - Serialize publication per PR. Read body and all comment pages before sending or retrying. Match batch key across all numbers.
+  - New batch: freeze next number (highest recorded + 1) and unique public-safe key in handoff and comment marker.
+  - Existing batch: verify prepared payload against published content and reuse permalink. Retry confirmed non-delivery once with same number, key and payload. Collision, missing history or uncertain delivery: stop and report.
 
 VERIFICATION
 
@@ -14,7 +25,7 @@ INVENTORY
 
   - Inventory every affected component state: union of actual used design and current source, including undrawn states and unchanged branches affected by shared styles/layout.
   - Record state ID, semantic state, viewport, theme, input and interaction steps per row; capture-harness coverage never proves completeness.
-  - Bind BEFORE to base B, AFTER to final head H; record repository, target branch/PR and fixture/environment per run.
+  - Bind BEFORE to B initially, P for feedback. Bind AFTER to final head H. Record repository, target branch/PR and fixture/environment per run.
   - Bind DESIGN to actual screenshot used: source receipt, immutable version, date, image SHA-256, approval message and approved scope. Publish that snapshot in DESIGN column.
   - Preserve original reference bytes; label newly rendered projections as new, never historical designs used by earlier agents.
   - Mark undrawn states DESIGN NOT DRAWN; bind approved behavior basis or request design/decision. Never claim pixel parity for undrawn states.
@@ -24,7 +35,7 @@ INVENTORY
 CAPTURE
 
   - Assert the intended surface and state before capture; a passing capture test alone is not state proof.
-  - Capture B and H in separate authorized isolated checkouts/sidecars; never restore, stash or delete files in operator checkout.
+  - Capture baseline and H in separate authorized isolated checkouts/sidecars. Never restore, stash or delete files in operator checkout.
   - Match browser steps, viewport, theme, input and fixture data; locate changed elements by role/name.
   - Settle/freeze capture clock and motion; move pointer away except intentional hover.
   - Disable development indicators through supported test configuration; never hide error overlays.
@@ -45,16 +56,17 @@ DESIGN CONFORMANCE
 PUBLICATION HANDOFF
 
   - Every publisher/body rewrite loads TARGET PROJECT template and this contract, independent of publisher cwd; never substitute another project's format.
-  - Prepare immutable body artifact plus SHA-256; bind repository, target branch/PR, B/H, template revision, inventory, design hashes/approvals, deviations and attachment manifest.
+  - Prepare immutable body or comment plus SHA-256. Bind repository, target branch/PR, B/H, template revision, inventory, design hashes/approvals, deviations and attachment manifest. For feedback include request, P and prior publication receipt.
   - Attachment manifest binds local path/hash, state/column and uploaded URL; keep local custody fields out of public prose.
-  - Verify target/H/template and complete attachments before upload; publish prepared body, never reconstruct a prose recap. Revalidate each rewrite.
-  - Read published body/head back; verify required blocks, rows, deviations and images survived upload unchanged. Record uploaded-body receipt beside prepared artifact.
+  - Verify target/H/template and complete attachments before upload. Publish prepared payload. Revalidate each rewrite.
+  - Read back body, comment and head as applicable. Verify rows, deviations, image URLs and historical block hashes. Save permalink and published payload hash beside prepared artifact.
 
 UPLOAD
 
   - Public-repository attachment uploads are public and irreversible.
   - Read every image back before public upload, including DESIGN; reject operator names, host/path details, real sessions and unrelated project identities. Use fixture data.
   - Retake unsafe captures or disclose privacy-filtered reference copies; preserve originals and compared UI pixels.
-  - Attach each inventory image through gh pr create/edit --attach, gh 2.103+; resolve body image refs relative to prepared body. Published images use uploaded URLs only.
-  - gh exits nonzero -> retry gh pr edit once with same --body-file and complete attachment manifest; still failing -> report.
+  - Publish body via gh pr create/edit, feedback via gh pr comment. Use --body-file. Add --attach only for new images. Resolve local refs relative to prepared file.
+  - Publish GitHub URLs only. Reuse verified URLs for identical hashes.
+  - Preflight upload limits. Only on overflow split between rows into Part i/n comments under same iteration. Suffix marker key with :i, link every part and resume only missing parts. Keep individual images.
   - Never commit images, never external image host.
