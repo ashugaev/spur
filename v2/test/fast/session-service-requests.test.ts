@@ -5311,5 +5311,42 @@ describe("SessionService requests", () => {
         service.dispose();
       }
     });
+
+    it.each(["capture", "cancel"] as const)(
+      "stops guarded delivery when permission changes during dialog %s",
+      async (phase) => {
+        createSessionStore(codexSession());
+        mockTimerPromisesSleepWithFakeTimers();
+        const service = await createService();
+        let allowed = true;
+        const observeDelivery = vi.fn();
+        captureTmuxPaneOrEmptyMock
+          .mockImplementationOnce(async () => {
+            if (phase === "capture") allowed = false;
+            return CODEX_DIALOG;
+          })
+          .mockResolvedValue(CODEX_DIALOG);
+        sendMenuSelectionKeysMock.mockImplementationOnce(async () => {
+          allowed = false;
+        });
+        try {
+          await service.deliver("api-1", "guarded trigger text", {
+            dismissNativePrompt: true,
+            allowDelivery: () => allowed,
+            sensitive: true,
+            human: true,
+            observeDelivery,
+          });
+
+          expect(allowed).toBe(false);
+          expect(sendMenuSelectionKeysMock).toHaveBeenCalledTimes(phase === "capture" ? 0 : 1);
+          expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+          expect(sendSensitiveMessageToTmuxMock).not.toHaveBeenCalled();
+          expect(observeDelivery).not.toHaveBeenCalled();
+        } finally {
+          service.dispose();
+        }
+      },
+    );
   });
 });

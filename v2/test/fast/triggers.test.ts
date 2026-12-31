@@ -9805,6 +9805,63 @@ describe("startConfiguredTriggers", () => {
       }
     });
 
+    it("drops a revoked interactive trigger at the dialog cancellation guard", async () => {
+      const get = vi.fn().mockResolvedValue({
+        ...waitingSession(staleActivity(), "needs_input"),
+        stateSource: "pane",
+        nativePrompt: "codex_mcp_permission",
+      });
+      let allowed = true;
+      const deliver = vi.fn(
+        async (
+          _id: string,
+          _text: string,
+          options: { dismissNativePrompt?: true; allowDelivery: () => boolean },
+        ) => {
+          expect(options.dismissNativePrompt).toBe(true);
+          allowed = false;
+          expect(options.allowDelivery()).toBe(false);
+          allowed = true;
+        },
+      );
+      const notice = vi.fn();
+      const { startConfiguredTriggers } = await loadTriggersModule();
+      const bus = new EventBus();
+      const policyDir = mkdtempSync(join(tmpdir(), "spur-trigger-prompt-guard-"));
+      const autoPing = new AutoPingService(policyDir);
+      const controller = startConfiguredTriggers({
+        config: telegramConfig() as never,
+        bus,
+        autoPing,
+        sessionService: { get, deliver } as never,
+        isTriggerSendAllowed: () => allowed,
+        noticePrOwnerBlockedTrigger: notice,
+        logger: { warn: vi.fn() },
+      });
+      try {
+        bus.emit(telegramEvent(1, "hello there"));
+        await vi.advanceTimersByTimeAsync(12_000);
+        expect(deliver).toHaveBeenCalledOnce();
+        expect(readPendingSendBatchesMock().size).toBe(0);
+        expect(notice).toHaveBeenCalledExactlyOnceWith(
+          "api-1",
+          "chat",
+          expect.objectContaining({ kind: "telegram" }),
+        );
+        expect(logSpurEventMock).toHaveBeenCalledWith(
+          DATA_DIR,
+          expect.objectContaining({
+            event: "trigger.send.dropped",
+            details: { reason: "trigger_not_allowed" },
+          }),
+        );
+      } finally {
+        await controller.stop();
+        autoPing.dispose();
+        rmSync(policyDir, { recursive: true, force: true });
+      }
+    });
+
     it("bounds Codex dialog cancel attempts by the delivery retry budget", async () => {
       const getMock = vi.fn().mockResolvedValue({
         ...waitingSession(staleActivity(), "needs_input"),

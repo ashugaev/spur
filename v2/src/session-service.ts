@@ -26171,7 +26171,7 @@ export class SessionService {
       if (
         session?.status === "running" &&
         !session.queuedMessages?.coldInput &&
-        (await this.dismissCodexMcpPrompt(session, true))
+        (await this.dismissCodexMcpPrompt(session, { queuedSend: true })) === true
       ) {
         return (
           await this.sendWithAttempt(
@@ -26941,12 +26941,13 @@ export class SessionService {
    * Cancels a live Codex MCP permission dialog (option 4, Cancel) so typed
    * text lands as a user turn. No dialog on a fresh capture: no key. Dialog
    * still up after the window: throws NativePromptActiveError, nothing typed.
-   * Resolves true when a dialog was cancelled.
+   * Resolves true when a dialog was cancelled, or "denied" when delivery
+   * lost permission during dismissal.
    */
   private async dismissCodexMcpPrompt(
     session: SessionRecord,
-    queuedSend = false,
-  ): Promise<boolean> {
+    options?: { queuedSend?: true; allowDelivery?: () => boolean },
+  ): Promise<boolean | "denied"> {
     if (session.agent !== "codex") return false;
     const dialogShown = async () =>
       detectCodexMcpPermissionDialog(
@@ -26955,7 +26956,7 @@ export class SessionService {
     if (!(await dialogShown())) return false;
     const cancel = async () => {
       const current = readSession(this.config.dataDir, session.id);
-      if (queuedSend) {
+      if (options?.queuedSend) {
         if (!current) return false;
         this.assertQueueConsent(current);
         if (
@@ -26966,12 +26967,13 @@ export class SessionService {
           return false;
       }
       if (current?.queuedMessages?.coldInput) return false;
+      if (options?.allowDelivery?.() === false) return "denied" as const;
       const writeStartedAt = Date.now();
       await sendMenuSelectionKeys(session.tmuxSession, CODEX_MCP_DIALOG_CANCEL_INDEX);
       this.recordPaneWrite(session, writeStartedAt);
       return true;
     };
-    const generation = queuedSend ? await this.capturePaneGeneration(session) : null;
+    const generation = options?.queuedSend ? await this.capturePaneGeneration(session) : null;
     const cancelled = generation
       ? await this.withPaneWriteLock(session.tmuxSession, () =>
           this.withWorkspaceLifecycleLocks(session.id, async () => {
@@ -26981,13 +26983,15 @@ export class SessionService {
           }),
         )
       : await cancel();
-    if (!cancelled) return false;
+    if (cancelled !== true) return cancelled;
     const deadline = Date.now() + NATIVE_PROMPT_DISMISS_TIMEOUT_MS;
-    while (Date.now() < deadline) {
+    for (;;) {
+      if (options?.allowDelivery?.() === false) return "denied";
+      if (Date.now() >= deadline) break;
       await sleep(NATIVE_PROMPT_DISMISS_POLL_MS);
       if (!(await dialogShown())) {
         this.codexMcpDialogOverrides.delete(session.id);
-        return true;
+        return options?.allowDelivery?.() === false ? "denied" : true;
       }
     }
     throw new NativePromptActiveError(session.id);
@@ -27228,7 +27232,11 @@ export class SessionService {
     if (!isRestorableStatus(session.status)) {
       throw new Error(`Session is not running: ${sessionId}`);
     }
-    if (options?.dismissNativePrompt) await this.dismissCodexMcpPrompt(session);
+    if (
+      options?.dismissNativePrompt &&
+      (await this.dismissCodexMcpPrompt(session, options)) === "denied"
+    )
+      return this.enrich(readSession(this.config.dataDir, sessionId) ?? session);
 
     return this.deliverPrepared(sessionId, message, {
       ...(options?.interrupt !== undefined ? { interrupt: options.interrupt } : {}),
