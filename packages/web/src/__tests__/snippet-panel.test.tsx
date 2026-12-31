@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ThemeProvider, useTheme } from "@/lib/theme-context";
 import { SnippetPanel, type SnippetPanelProps } from "@/components/snippets/SnippetPanel";
+import { ShortcutHints } from "@/components/ShortcutHints";
 import type { SnippetChannel } from "@/lib/snippets/snippet-host";
 import {
   SNIPPET_CONFIRM_REASON_TEXT,
@@ -343,6 +344,25 @@ describe("projected per-input voice", () => {
 });
 
 describe("SnippetPanel structure", () => {
+  it("hides the fullscreen Escape hint on a phone without replacing the live frame", async () => {
+    const s = setup();
+    const panel = (phone: boolean) => (
+      <ShortcutHints phone={phone}>
+        <SnippetPanel {...s.props} />
+      </ShortcutHints>
+    );
+    const { rerender } = render(panel(false));
+    const frame = await screen.findByTitle("Picker");
+    fireEvent.click(screen.getByRole("button", { name: "Open Picker fullscreen" }));
+    const meta = screen.getByText(/ · Esc to exit$/);
+    const revision = `${s.props.manifest.snippetId} · r${s.props.manifest.revision}`;
+    rerender(panel(true));
+    expect(meta.textContent).toBe(revision);
+    expect(screen.getByTitle("Picker")).toBe(frame);
+    fireEvent.click(screen.getByRole("button", { name: "Exit fullscreen" }));
+    expect(dialog.exitFullscreen).toHaveBeenCalledOnce();
+  });
+
   it("renders iframe, confirm strip and status line in that order inside the panel element", async () => {
     const s = setup();
     const { port } = await mount(s);
@@ -389,7 +409,13 @@ describe("SnippetPanel structure", () => {
     const s = setup();
     await mount(s);
     expect(dialog.setInline).toHaveBeenCalledWith(document.querySelector("dialog"));
-    fireEvent.click(screen.getByRole("button", { name: "Open Picker fullscreen" }));
+    const expand = screen.getByRole("button", { name: "Open Picker fullscreen" });
+    expect(expand).toHaveClass("max-[744px]:after:-inset-[10px]");
+    expect(screen.getAllByText("Picker")[0]).toHaveClass(
+      "max-[744px]:[overflow-wrap:anywhere]",
+      "min-[744px]:truncate",
+    );
+    fireEvent.click(expand);
     expect(dialog.enterFullscreen).toHaveBeenCalledTimes(1);
     const [dlg, frame, close] = dialog.enterFullscreen.mock.calls[0] as [
       HTMLElement,
@@ -399,12 +425,27 @@ describe("SnippetPanel structure", () => {
     expect(dlg.tagName).toBe("DIALOG");
     expect(frame.tagName).toBe("IFRAME");
     expect(close).toBe(screen.getByRole("button", { name: "Exit fullscreen" }));
+    expect(close).toHaveClass("size-8");
     expect(dlg.firstElementChild).toContainElement(close);
     fireEvent.click(close);
     expect(dialog.exitFullscreen).toHaveBeenCalledTimes(1);
     expect(dialog.exitFullscreen.mock.calls[0]?.[1]).toBe(
       screen.getByRole("button", { name: "Open Picker fullscreen" }),
     );
+  });
+
+  it("leaves the native modal when the widget pane hides without reloading the frame", async () => {
+    const s = setup();
+    const { rerender } = render(<SnippetPanel {...s.props} />);
+    const frame = await screen.findByTitle("Picker");
+    const overflow = document.body.style.overflow;
+    fireEvent.click(screen.getByRole("button", { name: "Open Picker fullscreen" }));
+    expect(document.body.style.overflow).toBe("hidden");
+    rerender(<SnippetPanel {...s.props} visible={false} />);
+    expect(dialog.exitFullscreen).toHaveBeenCalledTimes(1);
+    expect(document.body.style.overflow).toBe(overflow);
+    rerender(<SnippetPanel {...s.props} />);
+    expect(screen.getByTitle("Picker")).toBe(frame);
   });
 
   it("never renders open or autofocus on the dialog or close button", async () => {

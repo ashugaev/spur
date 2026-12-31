@@ -1,12 +1,15 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import {
+  SpawnVoiceControls,
+  SpawnVoiceRecovery,
   VoiceButton,
   VoiceConfirmModal,
   VoiceControls,
   VoiceStatusHint,
 } from "@/components/VoiceInput";
 import type { UseVoiceInput } from "@/hooks/useVoiceInput";
+import { ShortcutHints } from "@/components/ShortcutHints";
 
 function createVoice(overrides?: Partial<UseVoiceInput>): UseVoiceInput {
   const voice = {
@@ -37,6 +40,39 @@ function createVoice(overrides?: Partial<UseVoiceInput>): UseVoiceInput {
 }
 
 describe("VoiceInput", () => {
+  it("uses the Spawn mic slot for Stop, with a distinct discard action and no phone shortcuts", () => {
+    const voice = createVoice({ recording: true });
+    render(
+      <ShortcutHints phone>
+        <SpawnVoiceControls voice={voice} />
+      </ShortcutHints>,
+    );
+    const stop = screen.getByRole("button", { name: "Stop recording, keep the text" });
+    expect(stop).toHaveAttribute("title", "Stop recording, keep the text");
+    expect(stop).not.toHaveAttribute("aria-keyshortcuts");
+    fireEvent.click(stop);
+    fireEvent.click(screen.getByRole("button", { name: "Discard this dictation" }));
+    expect(voice.toggleRecording).toHaveBeenCalledOnce();
+    expect(voice.cancelRecording).toHaveBeenCalledOnce();
+    expect(screen.getAllByRole("button")).toHaveLength(2);
+  });
+
+  it("keeps retained take recovery separate from the Spawn mic slot", () => {
+    const voice = createVoice({ hasRetainedTake: true });
+    render(
+      <>
+        <SpawnVoiceControls voice={voice} />
+        <SpawnVoiceRecovery voice={voice} />
+      </>,
+    );
+    expect(screen.getByRole("button", { name: "Start voice recording" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Play" }));
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    fireEvent.click(screen.getByRole("button", { name: "Discard take" }));
+    expect(voice.playRetainedTake).toHaveBeenCalledOnce();
+    expect(voice.retryRetainedTake).toHaveBeenCalledOnce();
+    expect(voice.discardRetainedTake).toHaveBeenCalledOnce();
+  });
   it("hides the idle status line when voice is available", () => {
     const { container } = render(
       <VoiceStatusHint voice={createVoice({ voiceModalOpen: false })} />,
@@ -74,6 +110,30 @@ describe("VoiceInput", () => {
     expect(onInsert).toHaveBeenCalledWith("terminal hotkey insert");
   });
 
+  it("hides mobile voice shortcuts in dialog text, tooltip, placeholder and metadata", () => {
+    const voice = createVoice();
+    const onInsert = vi.fn();
+    render(
+      <ShortcutHints phone>
+        <VoiceButton voice={voice} />
+        <VoiceStatusHint voice={createVoice({ recording: true })} />
+        <VoiceConfirmModal onInsert={onInsert} voice={voice} />
+      </ShortcutHints>,
+    );
+    const dialog = screen.getByRole("dialog", { name: "Confirm voice input" });
+    const mic = screen.getAllByRole("button", { name: "Start voice recording" })[0];
+    expect(mic).toHaveAttribute("title", "Start voice recording");
+    expect(mic).not.toHaveAttribute("aria-keyshortcuts");
+    expect(screen.getByText("Recording")).toBeVisible();
+    expect(within(dialog).getByRole("textbox")).toHaveAttribute(
+      "placeholder",
+      "Edit transcription...",
+    );
+    expect(dialog).not.toHaveTextContent("⌘");
+    fireEvent.keyDown(dialog, { key: "Enter", metaKey: true });
+    expect(onInsert).toHaveBeenCalledWith("terminal hotkey insert");
+  });
+
   it("shows a spinner and disables Insert/Queue/Cancel while a send is in flight", () => {
     const voice = createVoice({ voiceBusy: "sending" });
 
@@ -91,6 +151,17 @@ describe("VoiceInput", () => {
     expect(queueButton.querySelector(".voice-spinner")).not.toBeNull();
     expect(queueButton).toBeDisabled();
     expect(cancelButton).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Close voice draft" })).toBeDisabled();
+  });
+
+  it("dismisses the voice draft from its header", () => {
+    const voice = createVoice();
+    const onDismiss = vi.fn();
+    render(<VoiceConfirmModal onDismiss={onDismiss} onInsert={vi.fn()} voice={voice} />);
+    fireEvent.click(screen.getByRole("button", { name: "Close voice draft" }));
+    expect(onDismiss).toHaveBeenCalledOnce();
+    expect(voice.dismissModal).toHaveBeenCalledOnce();
+    expect(voice.cancelRecording).not.toHaveBeenCalled();
   });
 
   it("keeps Tab and Shift+Tab inside the voice confirmation", () => {

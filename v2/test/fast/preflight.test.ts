@@ -6,6 +6,7 @@ import type * as ModelsModule from "../../src/agents/models.js";
 import type * as OpenCodeModule from "../../src/agents/opencode.js";
 import { PREFLIGHT_DEFER_SENTINEL } from "../../src/preflight-contract.js";
 import type { ProjectConfig } from "../../src/types.js";
+import { createTempDir } from "../helpers/common.js";
 
 const { mockExecFileAsync, mockStdinEnd } = vi.hoisted(() => ({
   mockExecFileAsync: vi.fn(),
@@ -96,6 +97,7 @@ vi.mock("../../src/agents/opencode.js", async (importOriginal) => {
 });
 
 import {
+  ClaudePreflightLoginExpiredError,
   PreflightBranchValidationError,
   PreflightQuotaError,
   parseClaudePreflightOutput,
@@ -319,6 +321,7 @@ describe("runSpawnPreflight", () => {
 
   afterEach(() => {
     delete process.env.CLAUDECODE;
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
   });
 
@@ -359,6 +362,58 @@ describe("runSpawnPreflight", () => {
         env: expect.objectContaining({ CLAUDECODE: "" }),
         timeout: 60_000,
       }),
+    );
+  });
+
+  it("uses the managed Claude environment in a disposable preflight home", async () => {
+    vi.stubEnv("HOME", await createTempDir("spur-preflight-home-"));
+    vi.stubEnv("CLAUDE_CONFIG_DIR", "/synthetic/host-home");
+    vi.stubEnv("ANTHROPIC_API_KEY", "synthetic-host-key");
+    vi.stubEnv("CLAUDE_CODE_USE_BEDROCK", "1");
+    mockRm.mockImplementationOnce(
+      (await vi.importActual<typeof FsPromises>("node:fs/promises")).rm,
+    );
+    mockExecFileAsync.mockResolvedValueOnce({ stdout: "feature/selected-login", stderr: "" });
+    const endpoint = "http://127.0.0.1:9999";
+
+    await expect(
+      runSpawnPreflight({
+        agent: "claude",
+        projectId: "api",
+        project: PROJECT,
+        baseBranch: "main",
+        worktree: true,
+        prompt: "Use the selected login",
+        claudeAuthorization: {
+          provider: "claude",
+          sessionId: "api-1",
+          mode: "pinned",
+          accountId: "selected",
+          effectiveAccountId: "selected",
+          generation: 1,
+          endpoint,
+          token: "synthetic-routing-key",
+        },
+      }),
+    ).resolves.toEqual({ branch: "feature/selected-login" });
+    expect(mockExecFileAsync).toHaveBeenCalledExactlyOnceWith(
+      "/mock/bin/claude",
+      expect.any(Array),
+      expect.objectContaining({
+        env: expect.objectContaining({
+          CLAUDE_CONFIG_DIR: expect.stringMatching(
+            /spur-preflight-claude-[^/]+\/managed-claude-home$/,
+          ),
+          ANTHROPIC_BASE_URL: endpoint,
+          ANTHROPIC_AUTH_TOKEN: "synthetic-routing-key",
+          ANTHROPIC_API_KEY: "",
+          CLAUDE_CODE_USE_BEDROCK: "",
+        }),
+      }),
+    );
+    expect(mockRm).toHaveBeenCalledWith(
+      expect.stringMatching(/spur-preflight-claude-[^/]+$/),
+      expect.objectContaining({ recursive: true, force: true }),
     );
   });
 
@@ -1005,6 +1060,56 @@ describe("runSpawnPreflight", () => {
       }),
     ).rejects.toThrow(/claude preflight failed \(command not found: .*\): no output/);
   });
+
+  it.each(["stdout", "stderr", "both", "stderr without usage"] as const)(
+    "accounts for expired Claude login on %s without exposing the provider envelope",
+    async (stream) => {
+      const envelope = JSON.stringify({
+        type: "result",
+        subtype: "success",
+        is_error: true,
+        terminal_reason: "api_error",
+        result:
+          "Failed to authenticate: this login reached its time limit and cannot be renewed. Run claude auth login to sign in again",
+        duration_api_ms: 0,
+        ...(stream === "stderr without usage"
+          ? {}
+          : { usage: { input_tokens: 2, cache_read_input_tokens: 0, output_tokens: 1 } }),
+        session_id: "synthetic-private-id",
+      });
+      const stdout =
+        stream === "stderr" || stream === "stderr without usage"
+          ? JSON.stringify({
+              type: "result",
+              is_error: false,
+              result: "unrelated",
+              usage: { input_tokens: 12, cache_read_input_tokens: 0, output_tokens: 1 },
+            })
+          : envelope;
+      mockExecFileAsync.mockRejectedValueOnce(
+        Object.assign(new Error("Command failed: synthetic private prompt"), {
+          code: 1,
+          stdout,
+          stderr: stream === "stdout" ? "Synthetic warning" : envelope,
+        }),
+      );
+
+      const error = runSpawnPreflight({
+        agent: "claude",
+        projectId: "api",
+        project: PROJECT,
+        baseBranch: "main",
+        worktree: true,
+        prompt: "synthetic private prompt",
+      });
+      await expect(error).rejects.toBeInstanceOf(ClaudePreflightLoginExpiredError);
+      await expect(error).rejects.toMatchObject({
+        message: "Claude login expired. Run `claude auth login` and retry.",
+        usage: { totalTokens: stream === "stderr without usage" ? 13 : 3 },
+      });
+      await expect(error).rejects.not.toHaveProperty("cause");
+    },
+  );
 
   it.each([
     {

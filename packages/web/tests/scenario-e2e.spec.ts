@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { PHONE_QUERY } from "../src/hooks/useMediaQuery.js";
+import { SESSION_PHONE_QUERY } from "../src/hooks/useMediaQuery.js";
 import {
   devices,
   test,
@@ -9,8 +9,10 @@ import {
   makeWorkingSession,
   mockSessions,
   installApiRouteGuardsOnContext,
+  selectSessionChat,
   type ProjectInfo,
 } from "./fixtures.js";
+import { chooseSpawnProject } from "./fixtures/spawn-controls.js";
 
 type WorkingSession = ReturnType<typeof makeWorkingSession>;
 
@@ -19,12 +21,13 @@ const DEFAULT_PROJECTS: ProjectInfo[] = [{ id: "my-project", name: "my-project" 
 async function openSpawnModal(page: Page) {
   const session = makeWorkingSession({ id: "scenario-spawn-base", project: "my-project" });
   await mockSessions(page, [session], DEFAULT_PROJECTS);
+  await page.route("**/api/preflight", (route) =>
+    route.fulfill({ json: { branch: "feature/voice-fixture" } }),
+  );
   await page.goto("/");
   await page.getByRole("button", { name: "Spawn Session" }).click();
   await expect(page.getByRole("heading", { name: /spawn session/i })).toBeVisible();
-  const projectSelect = page.getByRole("combobox", { name: "Spawn project" });
-  await expect(projectSelect.locator("option[value='my-project']")).toHaveCount(1);
-  await projectSelect.selectOption("my-project");
+  await chooseSpawnProject(page, "my-project");
 }
 
 function spawnModal(page: Page) {
@@ -239,7 +242,7 @@ async function openTerminal(page: Page, session: WorkingSession) {
 }
 
 async function openTerminalPresentation(page: Page, sessionId: string) {
-  const phone = await page.evaluate((query) => matchMedia(query).matches, PHONE_QUERY);
+  const phone = await page.evaluate((query) => matchMedia(query).matches, SESSION_PHONE_QUERY);
   await page.getByRole(phone ? "button" : "tab", { name: "Terminal", exact: true }).click();
   const terminal = phone
     ? page.getByRole("dialog", { name: `Terminal ${sessionId}`, exact: true })
@@ -335,12 +338,14 @@ test.describe("scenario migration E2E: spawn voice", () => {
     const modal = spawnModal(page);
 
     await modal.getByRole("button", { name: /start voice recording/i }).click();
-    await expect(modal.getByRole("button", { name: /stop voice recording/i })).toBeVisible();
-    await expect(modal.getByRole("button", { name: /cancel voice recording/i })).toBeVisible();
-    await modal.getByRole("button", { name: /cancel voice recording/i }).click();
+    await expect(
+      modal.getByRole("button", { name: "Stop recording, keep the text" }),
+    ).toBeVisible();
+    await expect(modal.getByRole("button", { name: "Discard this dictation" })).toBeVisible();
+    await modal.getByRole("button", { name: "Discard this dictation" }).click();
 
     await expect(modal.getByRole("button", { name: /start voice recording/i })).toBeVisible();
-    await expect(page.getByPlaceholder("Prompt... Voice ⌘ + .")).toHaveValue("");
+    await expect(modal.getByRole("textbox", { name: "Prompt..." })).toHaveValue("");
     expect(transcribeCalls).toBe(0);
   });
 
@@ -354,9 +359,9 @@ test.describe("scenario migration E2E: spawn voice", () => {
     const modal = spawnModal(page);
 
     await modal.getByRole("button", { name: /start voice recording/i }).click();
-    await modal.getByRole("button", { name: /stop voice recording/i }).click();
+    await modal.getByRole("button", { name: "Stop recording, keep the text" }).click();
 
-    await expect(page.getByPlaceholder("Prompt... Voice ⌘ + .")).toHaveValue(
+    await expect(modal.getByRole("textbox", { name: "Prompt..." })).toHaveValue(
       "Spawn prompt from voice",
     );
     await expect(page.getByRole("dialog", { name: /confirm voice input/i })).toHaveCount(0);
@@ -369,10 +374,12 @@ test.describe("scenario migration E2E: spawn voice", () => {
     await openSpawnModal(page);
     const modal = spawnModal(page);
 
-    const textarea = page.getByLabel("Prompt...");
+    const textarea = modal.getByRole("textbox", { name: "Prompt..." });
     await textarea.focus();
     await textarea.press("Meta+.");
-    await expect(modal.getByRole("button", { name: /stop voice recording/i })).toBeVisible();
+    await expect(
+      modal.getByRole("button", { name: "Stop recording, keep the text" }),
+    ).toBeVisible();
     await textarea.press("Meta+.");
 
     await expect(textarea).toHaveValue("Spawn hotkey transcript");
@@ -386,27 +393,23 @@ test.describe("scenario migration E2E: spawn voice", () => {
     const modal = spawnModal(page);
 
     await modal.getByRole("button", { name: /start voice recording/i }).click();
-    await modal.getByRole("button", { name: /stop voice recording/i }).click();
+    await modal.getByRole("button", { name: "Stop recording, keep the text" }).click();
 
     await expect(modal.getByText(/Failed to transcribe audio after 3 attempts/i)).toBeVisible();
-    await expect(modal.getByRole("button", { name: /play failed voice recording/i })).toBeVisible();
-    await expect(
-      modal.getByRole("button", { name: /retry failed voice recording/i }),
-    ).toBeVisible();
-    await expect(
-      modal.getByRole("button", { name: /discard failed voice recording/i }),
-    ).toBeVisible();
+    await expect(modal.getByRole("button", { name: "Play", exact: true })).toBeVisible();
+    await expect(modal.getByRole("button", { name: "Retry", exact: true })).toBeVisible();
+    await expect(modal.getByRole("button", { name: "Discard take", exact: true })).toBeVisible();
 
     await page.reload();
     await page.getByRole("button", { name: /spawn session/i }).click();
-    await page.getByRole("combobox", { name: "Spawn project" }).selectOption("my-project");
     const reopenedModal = spawnModal(page);
-    await expect(
-      reopenedModal.getByRole("button", { name: /retry failed voice recording/i }),
-    ).toBeVisible();
-    await reopenedModal.getByRole("button", { name: /retry failed voice recording/i }).click();
+    await expect(reopenedModal.getByRole("button", { name: "Spawn project" })).toHaveText(
+      "my-project",
+    );
+    await expect(reopenedModal.getByRole("button", { name: "Retry", exact: true })).toBeVisible();
+    await reopenedModal.getByRole("button", { name: "Retry", exact: true }).click();
 
-    await expect(page.getByPlaceholder("Prompt... Voice ⌘ + .")).toHaveValue(
+    await expect(reopenedModal.getByRole("textbox", { name: "Prompt..." })).toHaveValue(
       "Recovered spawn recording",
     );
   });
@@ -419,18 +422,14 @@ test.describe("scenario migration E2E: spawn voice", () => {
     const modal = spawnModal(page);
 
     await modal.getByRole("button", { name: /start voice recording/i }).click();
-    await modal.getByRole("button", { name: /stop voice recording/i }).click();
-    await expect(
-      modal.getByRole("button", { name: /discard failed voice recording/i }),
-    ).toBeVisible();
+    await modal.getByRole("button", { name: "Stop recording, keep the text" }).click();
+    await expect(modal.getByRole("button", { name: "Discard take", exact: true })).toBeVisible();
 
-    await modal.getByRole("button", { name: /discard failed voice recording/i }).click();
+    await modal.getByRole("button", { name: "Discard take", exact: true }).click();
 
     await expect(modal.getByRole("button", { name: /start voice recording/i })).toBeVisible();
-    await expect(modal.getByRole("button", { name: /retry failed voice recording/i })).toHaveCount(
-      0,
-    );
-    await expect(page.getByPlaceholder("Prompt... Voice ⌘ + .")).toHaveValue("");
+    await expect(modal.getByRole("button", { name: "Retry", exact: true })).toHaveCount(0);
+    await expect(modal.getByRole("textbox", { name: "Prompt..." })).toHaveValue("");
   });
 });
 
@@ -445,6 +444,7 @@ test.describe("scenario migration E2E: session composer voice", () => {
     await mockVoiceTranscribe(page, "Message voice transcript");
 
     await page.goto(`/sessions/${session.id}`);
+    await selectSessionChat(page);
     await page.getByRole("button", { name: /start voice recording/i }).click();
     await page.getByRole("button", { name: /stop voice recording/i }).click();
 
@@ -465,6 +465,7 @@ test.describe("scenario migration E2E: session composer voice", () => {
     await mockVoiceTranscribe(page, "unused", { onRequest: () => (transcribeCalls += 1) });
 
     await page.goto(`/sessions/${session.id}`);
+    await selectSessionChat(page);
     await page.getByRole("button", { name: /start voice recording/i }).click();
     await page.getByRole("button", { name: /cancel voice recording/i }).click();
 
@@ -483,11 +484,13 @@ test.describe("scenario migration E2E: session composer voice", () => {
     await mockVoiceTranscribe(page, "Recovered message recording", { failFirstAttempts: 3 });
 
     await page.goto(`/sessions/${session.id}`);
+    await selectSessionChat(page);
     await page.getByRole("button", { name: /start voice recording/i }).click();
     await page.getByRole("button", { name: /stop voice recording/i }).click();
 
     await expect(page.getByText(/Failed to transcribe audio after 3 attempts/i)).toBeVisible();
     await page.reload();
+    await selectSessionChat(page);
     await expect(page.getByRole("button", { name: /retry failed voice recording/i })).toBeVisible();
     await page.getByRole("button", { name: /retry failed voice recording/i }).click();
 
@@ -503,6 +506,7 @@ test.describe("scenario migration E2E: session composer voice", () => {
     await mockVoiceStatus(page);
 
     await page.goto(`/sessions/${session.id}`);
+    await selectSessionChat(page);
     await page.getByRole("button", { name: /start voice recording/i }).click();
 
     await expect(
@@ -519,8 +523,9 @@ test.describe("scenario migration E2E: session composer voice", () => {
     await mockVoiceTranscribe(page, "Message hotkey transcript");
 
     await page.goto(`/sessions/${session.id}`);
-    await expect(page.getByPlaceholder("Message... Voice ⌘ + .")).toBeVisible();
-    const textarea = page.locator("textarea").first();
+    await selectSessionChat(page);
+    const textarea = page.getByRole("tabpanel", { name: "Chat", exact: true }).getByRole("textbox");
+    await expect(textarea).toBeVisible();
     await textarea.focus();
     await textarea.press("Meta+.");
     await expect(page.getByRole("button", { name: /stop voice recording/i })).toBeVisible();

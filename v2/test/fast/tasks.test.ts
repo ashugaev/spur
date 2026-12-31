@@ -7,17 +7,21 @@ import {
   DEFAULT_TASK_STATUSES,
   TaskError,
   TaskService,
+  runTaskTransaction,
   type TaskErrorPayload,
   type TaskView,
 } from "../../src/tasks.js";
+import { TaskAgentService } from "../../src/task-agents.js";
 import { TaskStore } from "../../src/task-store.js";
-import type { AppConfig } from "../../src/types.js";
 import { createTempDir } from "../helpers/common.js";
 
 async function setup() {
   const dataDir = await createTempDir("spur-tasks-");
-  const config = { projects: { api: {}, web: {} } } as unknown as AppConfig;
-  const service = new TaskService({ getConfig: () => config, getDataDir: () => dataDir });
+  const projects = ["api", "web"];
+  const service = new TaskService({
+    hasProject: (project) => projects.includes(project),
+    getDataDir: () => dataDir,
+  });
   const files = () => readdirSync(dataDir).filter((name) => name.startsWith("tasks.sqlite"));
   const events = () => {
     try {
@@ -64,6 +68,57 @@ const customSet = {
   initialStatus: "todo",
   finalStatuses: ["done"],
 };
+
+it("archives final tasks and invalidates the archive when their status stops being final", async () => {
+  const { service, events } = await setup();
+  const created = await service.create({ project: "api", title: "Ship" });
+  const { id } = created.task;
+  expect(created.task).toMatchObject({ archivedAt: null, retentionDays: null });
+  await expect(
+    service.updateRetention("api", id, { expectedRevision: 1, archived: true }),
+  ).rejects.toMatchObject({ statusCode: 409, payload: { code: "task_not_final" } });
+  const { task: policy } = await service.updateRetention("api", id, {
+    expectedRevision: 1,
+    retentionDays: 30,
+  });
+  expect(policy).toMatchObject({ archivedAt: null, retentionDays: 30, revision: 2 });
+  await service.changeStatus("api", id, { expectedRevision: 2, status: "done" });
+  const archived = await service.updateRetention("api", id, {
+    expectedRevision: 3,
+    archived: true,
+  });
+  expect(archived.task).toMatchObject({ archivedAt: expect.any(String), revision: 4 });
+  await expect(
+    service.updateRetention("api", id, { expectedRevision: 3, archived: true }),
+  ).rejects.toMatchObject({ payload: { code: "revision_conflict", revision: 4 } });
+  expect(await service.updateRetention("api", id, { expectedRevision: 4, archived: true })).toEqual(
+    archived,
+  );
+  expect(events().at(-1)?.details).toEqual({ taskId: id, revision: 4, fields: ["archivedAt"] });
+
+  await service.setStatuses("api", {
+    ...DEFAULT_TASK_STATUSES,
+    expectedRevision: 0,
+    finalStatuses: ["done", "review"],
+  });
+  const review = await service.changeStatus("api", id, { expectedRevision: 4, status: "review" });
+  expect(review.task.archivedAt).toBe(archived.task.archivedAt);
+  await service.setStatuses("api", { ...DEFAULT_TASK_STATUSES, expectedRevision: 1 });
+  expect((await service.get("api", id)).task).toMatchObject({
+    archivedAt: null,
+    retentionDays: 30,
+    revision: 6,
+  });
+  await service.setStatuses("api", {
+    ...DEFAULT_TASK_STATUSES,
+    expectedRevision: 2,
+    finalStatuses: ["done", "review"],
+  });
+  expect((await service.get("api", id)).task.archivedAt).toBeNull();
+  await service.updateRetention("api", id, { expectedRevision: 6, archived: true });
+  const reopened = await service.changeStatus("api", id, { expectedRevision: 7, status: "todo" });
+  expect(reopened.task).toMatchObject({ archivedAt: null, retentionDays: 30, revision: 8 });
+});
 
 it("returns 404 for unconfigured and prototype project names without touching the store", async () => {
   const { service, files } = await setup();
@@ -427,6 +482,47 @@ it("rejects removing an in-use status and writes nothing", async () => {
   expect(events().length).toBe(before);
 });
 
+it("rejects removing a status an agent ON DONE rule names and writes nothing", async () => {
+  const { service, dataDir, events } = await setup();
+  const agents = new TaskAgentService({
+    hasProject: (project) => project === "api",
+    getDataDir: () => dataDir,
+    spawn: () => Promise.reject(new Error("no spawn")),
+    findSpawn: () => undefined,
+    getSession: () => Promise.reject(new Error("no session")),
+  });
+  await agents.put("api", "dev", {
+    expectedRevision: 0,
+    name: "Dev",
+    runtime: "claude",
+    prompt: "Work",
+    onDone: [{ from: "in_progress", to: "review" }],
+  });
+  const before = events().length;
+  const keepsTodo = {
+    ...customSet,
+    statuses: [
+      { id: "backlog", name: "Backlog", order: 1 },
+      { id: "review", name: "Review", order: 2 },
+      { id: "done", name: "Done", order: 3 },
+    ],
+    initialStatus: "backlog",
+  };
+
+  await expectError(service.setStatuses("api", keepsTodo), 400, {
+    code: "statuses_referenced",
+    references: [{ agent: "dev", status: "in_progress" }],
+    error: "Statuses named by agent ON DONE rules: in_progress (dev)",
+  });
+  expect((await service.getStatuses("api")).custom).toBe(false);
+  expect(events().length).toBe(before);
+  const withInProgress = {
+    ...keepsTodo,
+    statuses: [...keepsTodo.statuses, { id: "in_progress", name: "Doing", order: 4 }],
+  };
+  expect(await service.setStatuses("api", withInProgress)).toMatchObject({ revision: 1 });
+});
+
 it("rejects invalid status sets with a reason", async () => {
   const { service, files } = await setup();
   const status = (id: string, order: number, extra = {}) => ({ id, name: id, order, ...extra });
@@ -551,4 +647,67 @@ it("serves migrated caller-chosen v0 ids: paging, lookup, dependencies, other pr
   const created = await service.create({ project: "web", title: "next", dependsOn: ["1"] });
   expect(created.task).toMatchObject({ id: "2", dependsOn: ["1"] });
   await service.update("api", "4", { expectedRevision: 1, dependsOn: ["1", "2"] });
+});
+
+it("runTaskTransaction maps a locked store to task_store_busy and closes after success and throw", async () => {
+  const dataDir = await createTempDir("spur-tasks-");
+  const storeModule = await import("../../src/task-store.js");
+  const created = runTaskTransaction(storeModule, dataDir, (tx) =>
+    tx.create(
+      "api",
+      {
+        title: "t",
+        description: "",
+        status: "backlog",
+        priority: "normal",
+        source: { kind: "manual" },
+        links: [],
+        assignedAgent: null,
+        dependsOn: [],
+        paused: false,
+      },
+      new Date().toISOString(),
+    ),
+  );
+  expect(created.id).toBe("1");
+  expect(() =>
+    runTaskTransaction(storeModule, dataDir, () => {
+      throw new Error("boom");
+    }),
+  ).toThrow("boom");
+
+  const holder = new DatabaseSync(join(dataDir, "tasks.sqlite"));
+  onTestFinished(() => holder.close());
+  holder.exec("BEGIN IMMEDIATE");
+  let busy: unknown;
+  try {
+    runTaskTransaction(storeModule, dataDir, () => undefined);
+  } catch (error) {
+    busy = error;
+  }
+  expect(busy).toBeInstanceOf(TaskError);
+  expect((busy as TaskError).statusCode).toBe(503);
+  expect((busy as TaskError).payload.code).toBe("task_store_busy");
+  holder.exec("ROLLBACK");
+
+  // Closed after success and after throw: a raw writer takes the lock at once.
+  holder.exec("BEGIN IMMEDIATE");
+  holder.exec("ROLLBACK");
+});
+
+it("maps the task worktree codes to 409", () => {
+  const busy = new TaskError({
+    code: "task_writer_busy",
+    project: "p",
+    taskId: "1",
+    holder: "p-aaaa",
+    error: "busy",
+  });
+  const conflict = new TaskError({
+    code: "task_worktree_conflict",
+    project: "p",
+    taskId: "1",
+    error: "retry",
+  });
+  expect([busy.statusCode, conflict.statusCode]).toEqual([409, 409]);
 });

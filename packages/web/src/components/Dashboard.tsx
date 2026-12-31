@@ -11,7 +11,7 @@ import {
 } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRequestAnswers } from "@/hooks/useRequestAnswers";
-import { requestAnswers } from "@/lib/request-answers";
+import { canOpenRequest, requestAnswers } from "@/lib/request-answers";
 import { AttentionZone } from "@/components/AttentionZone";
 import { AuthAlertsBanner } from "@/components/AuthAlertsBanner";
 import type { SessionRowAction } from "@/components/SessionRow";
@@ -22,19 +22,22 @@ import { BrandGlyph } from "@/components/BrandGlyph";
 import { DataRow, RowIconButton } from "@/components/DataRow";
 import { Zone } from "@/components/Zone";
 import { StatusBar } from "@/components/StatusBar";
+import { ShortcutHints } from "@/components/ShortcutHints";
 import { EmptyState } from "@/components/EmptyState";
+import { IconCloseButton } from "@/components/IconCloseButton";
 import { ChatIcon } from "@/components/icons/ChatIcon";
 import { CloseIcon } from "@/components/icons/CloseIcon";
+import { IconSliders } from "@/components/icons/IconSliders";
 import { FiltersModal } from "@/components/FiltersModal";
 import { NeedsInputDialog } from "@/components/NeedsInputDialog";
 import { GithubRateLimitDialog } from "@/components/GithubRateLimitDialog";
 import { QUOTA_OVERRIDE_VERBS, QuotaOverrideDialog } from "@/components/QuotaOverrideDialog";
 import { OpenPrActionDialog } from "@/components/OpenPrActionDialog";
-import { SpawnModal } from "@/components/SpawnModal";
+import { SpawnModal, type SpawnModalProps } from "@/components/SpawnModal";
 import { TerminalModal } from "@/components/TerminalModal";
 import { ToastViewport } from "@/components/Toast";
 import { VoiceControls, VoiceStatusHint, voicePlaceholder } from "@/components/VoiceInput";
-import { INPUT_CLASS } from "@/design/classes";
+import { FOCUS_RING_CLASS, INPUT_CLASS, SECONDARY_BUTTON_CLASS } from "@/design/classes";
 import { toneColor } from "@/design/tone";
 import { useFooterPopover } from "@/lib/footer-popover";
 import { useInputHistory } from "@/hooks/useInputHistory";
@@ -42,25 +45,26 @@ import { MOBILE_BREAKPOINT, useMediaQuery } from "@/hooks/useMediaQuery";
 import { buildSpawnOverrides, buildSpawnSessionPayload } from "@/lib/spawn-payload";
 import { initialReasoningIntent, type ReasoningIntent } from "@/lib/reasoning-effort";
 import { useToasts } from "@/hooks/useToasts";
+import { useSpawnAttachments } from "@/hooks/useSpawnAttachments";
 import { useVoiceInput } from "@/hooks/useVoiceInput";
 import { errorMessage, readResponsePayload, responseErrorMessage } from "@/lib/json-payload";
-import {
-  fileAttachmentsFromFiles,
-  mergeAttachmentsWithinLimit,
-  type FileAttachment,
-} from "@/lib/file-attachments";
 import { JiraIcon, isReviewLinkLabel, usePrReadyUrls } from "@/lib/link-icons";
 import { matchesSessionSearch } from "@/lib/session-search";
 import {
+  findLastUsedModel,
   mergeDashboardRows,
   readDashboardResource,
   readDashboardSession,
   readDashboardSessions,
+  readLastUsedModel,
 } from "@/lib/dashboard-sessions";
 import { nextPollDelayMs } from "@/lib/poller";
-import { getTerminalQuerySessionId, withTerminalQuery } from "@/lib/project-routes";
+import {
+  buildSessionPath,
+  getTerminalQuerySessionId,
+  withTerminalQuery,
+} from "@/lib/project-routes";
 import { normalizeBranchName } from "@/lib/branch-name";
-import { DEFAULT_SELF_DESTRUCT_CONDITION } from "@/lib/self-destruct";
 import {
   clearSpawnDraft,
   readSpawnDraft,
@@ -108,7 +112,7 @@ import {
   type QuotaBlockedPayload,
   isQuotaBlockedPayload,
 } from "@/lib/types";
-import { TagsContext, type TagChange } from "@/components/TagsContext";
+import { TagsContext, useSessionTags, type TagsContextValue } from "@/components/TagsContext";
 import { useBackendConnection } from "@/lib/backend-connection-context";
 import { useVersionSwitch } from "@/lib/version-switch-context";
 import { tagCatalogQueryKey, useTagCatalog } from "@/hooks/useTagCatalog";
@@ -442,27 +446,6 @@ function IconStop() {
       strokeLinejoin="round"
     >
       <rect x="5" y="5" width="14" height="14" />
-    </svg>
-  );
-}
-
-function IconSliders() {
-  return (
-    <svg
-      aria-hidden="true"
-      className="h-[13px] w-[13px]"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.7"
-      strokeLinecap="round"
-    >
-      <line x1="4" y1="6" x2="20" y2="6" />
-      <line x1="4" y1="12" x2="20" y2="12" />
-      <line x1="4" y1="18" x2="20" y2="18" />
-      <circle cx="9" cy="6" r="2" fill="var(--color-bg-base)" />
-      <circle cx="16" cy="12" r="2" fill="var(--color-bg-base)" />
-      <circle cx="11" cy="18" r="2" fill="var(--color-bg-base)" />
     </svg>
   );
 }
@@ -826,13 +809,7 @@ function NewProjectModal({
           <h2 className="text-title font-bold uppercase tracking-label text-[var(--color-text-primary)]">
             New project
           </h2>
-          <button
-            className="text-[var(--color-text-tertiary)] transition hover:text-[var(--color-text-primary)]"
-            onClick={onClose}
-            type="button"
-          >
-            ✕
-          </button>
+          <IconCloseButton label="Close new project" onClick={onClose} />
         </div>
         <label className="mb-3 flex flex-col gap-1">
           <span className="text-[var(--color-text-secondary)]">Display name</span>
@@ -986,13 +963,7 @@ function EditProjectModal({
           >
             Project settings
           </h2>
-          <button
-            className="text-[var(--color-text-tertiary)] transition hover:text-[var(--color-text-primary)]"
-            onClick={onClose}
-            type="button"
-          >
-            ✕
-          </button>
+          <IconCloseButton label="Close project settings" onClick={onClose} />
         </div>
         <label className="mb-3 flex flex-col gap-1">
           <span className="text-[var(--color-text-secondary)]">Display name</span>
@@ -1153,6 +1124,7 @@ export function Dashboard() {
   const [spawnAgent, setSpawnAgent] = useState<AgentName>("claude");
   const [spawnAuthAccountId, setSpawnAuthAccountId] = useState<string | null>(null);
   const [spawnModel, setSpawnModel] = useState<string | null>(null);
+  const [spawnModelExplicit, setSpawnModelExplicit] = useState(false);
   const [spawnReasoningIntent, setSpawnReasoningIntent] = useState<ReasoningIntent>(
     initialReasoningIntent(false),
   );
@@ -1160,15 +1132,25 @@ export function Dashboard() {
   // gates on this, not on `spawnModel === null` — a settled-empty catalog
   // also has a null model but is a valid, submittable state.
   const [spawnModelResolved, setSpawnModelResolved] = useState(false);
+  const spawnModelResolvedRef = useRef(false);
   // The model catalog's own fetch error (distinct from spawnDefaults.error
   // below); ModelSelect keeps `resolved` false while this is set, same as an
   // unresolved workspace-mode default, and this surfaces in the same banner.
   const [spawnModelError, setSpawnModelError] = useState<string | null>(null);
+  const [dismissedSpawnModelError, setDismissedSpawnModelError] = useState<string | null>(null);
+  function updateSpawnModelResolution(resolved: boolean, error: string | null) {
+    spawnModelResolvedRef.current = resolved;
+    setSpawnModelResolved(resolved);
+    setSpawnModelError(error);
+  }
   const [spawnSessionMode, setSpawnSessionMode] = useState<string | null>(null);
   const [spawnBranch, setSpawnBranch] = useState("");
   const [spawnPreflightBatchId, setSpawnPreflightBatchId] = useState<string | null>(null);
   const spawnPreflightBatchIdRef = useRef<string | null>(null);
   const spawnPreflightOwnerRef = useRef({ project: "", queue: Promise.resolve() });
+  const spawnPreviewAccountGenerationRef = useRef(0);
+  const spawnPreviewDeferredRef = useRef(false);
+  const [spawnPreviewResume, setSpawnPreviewResume] = useState(0);
   const [spawnPreflightUsage, setSpawnPreflightUsage] =
     useState<SpurPreflightTokenUsageView | null>(null);
   const [spawnPreflightStatus, setSpawnPreflightStatus] = useState<"idle" | "pending" | "error">(
@@ -1178,42 +1160,36 @@ export function Dashboard() {
     spawnPreflightBatchIdRef.current = spawnPreflightBatchId;
   }, [spawnPreflightBatchId]);
   const spawnBranchExplicitRef = useRef(false);
-  const [branchExists, setBranchExists] = useState<BranchExistsResponse | null>(null);
+  const [spawnBranchStatus, setSpawnBranchStatus] = useState<{
+    projectId: string;
+    branch: string;
+    status: BranchExistsResponse;
+  } | null>(null);
+  const spawnBranchStatusRef = useRef(spawnBranchStatus);
   const [spawnPlanMode, setSpawnPlanMode] = useState(false);
   const [spawnSelfDestruct, setSpawnSelfDestruct] = useState(false);
   const [spawnSelfDestructConditions, setSpawnSelfDestructConditions] = useState("");
   const [spawnSteps, setSpawnSteps] = useState<{ id: number; value: string }[]>([]);
-  const [spawnWorkspaceMode, setSpawnWorkspaceMode] = useState<WorkspaceMode>("worktree");
-  // The project id spawnWorkspaceMode was last explicitly confirmed for (a
-  // manual select pick or an error-banner "Use worktree/shared" click), or
-  // null if it has never been explicitly confirmed. A confirmation belongs
-  // to exactly one project; it never carries over to a different one, so
-  // "auto" below is derived by comparing against the CURRENT project rather
-  // than stored as its own flag — a project switch re-derives it for free,
-  // with nothing to keep in sync by hand.
-  const [spawnWorkspaceModeConfirmedFor, setSpawnWorkspaceModeConfirmedFor] = useState<
-    string | null
-  >(null);
-  const spawnWorkspaceModeAuto = spawnWorkspaceModeConfirmedFor !== spawnProjectId;
+  const [spawnWorkspaceChoice, setSpawnWorkspaceChoice] = useState<{
+    projectId: string;
+    mode: WorkspaceMode;
+  } | null>(null);
+  const spawnWorkspaceModeAuto = spawnWorkspaceChoice?.projectId !== spawnProjectId;
   const [spawnDefaultBranch, setSpawnDefaultBranch] = useState("");
-  const [spawnAttachments, setSpawnAttachments] = useState<FileAttachment[]>([]);
-  const spawnAttachmentsRef = useRef<FileAttachment[]>([]);
-  const spawnAttachmentReadsRef = useRef({ pending: 0 });
-  const [spawnAttachmentsPending, setSpawnAttachmentsPending] = useState(false);
   const [spawnError, setSpawnError] = useState<string | null>(null);
-  /** The spawnError text of an account_cooldown refusal; that error offers Create anyway. */
+  /** The spawnError text of an account_cooldown refusal eligible for forced retry. */
   const [spawnQuotaError, setSpawnQuotaError] = useState<string | null>(null);
   const [spawnForcing, setSpawnForcing] = useState(false);
-  const resetSpawnAttachments = useCallback(() => {
-    spawnAttachmentReadsRef.current = { pending: 0 };
-    spawnAttachmentsRef.current = [];
-    setSpawnAttachments([]);
-    setSpawnAttachmentsPending(false);
-    setSpawnError(null);
-  }, []);
+  const spawnFiles = useSpawnAttachments(setSpawnError);
+  const resetSpawnAttachments = spawnFiles.reset;
   const [spawning, setSpawning] = useState(false);
   const spawningRef = useRef(false);
   const [spawnTrackerUrl, setSpawnTrackerUrl] = useState<string | null>(null);
+  const [spawnTrackerLabel, setSpawnTrackerLabel] = useState<string>();
+  const [spawnTakeSessionId, setSpawnTakeSessionId] = useState<string | null>(null);
+  const spawnTakeSessionIdRef = useRef<string | null>(null);
+  const [spawnTakeReceiptDismissed, setSpawnTakeReceiptDismissed] = useState(false);
+  const [spawnDraftRestored, setSpawnDraftRestored] = useState(false);
   const [spawnRestoredTake, setSpawnRestoredTake] = useState(false);
   const canClearRestoredTake = spawnRestoredTake && spawnTrackerUrl !== null;
   const [spawnOpen, setSpawnOpen] = useState(false);
@@ -1221,6 +1197,7 @@ export function Dashboard() {
   const spawnHistory = useInputHistory(SPAWN_PROMPT_HISTORY_STORAGE_KEY);
   const voice = useVoiceInput({
     contextKey: "spawn",
+    inline: true,
     onTranscribed: (text) => {
       if (!spawningRef.current) {
         setSpawnPrompt((current) => (current.trim() ? `${current}\n${text}` : text));
@@ -1353,6 +1330,8 @@ export function Dashboard() {
   );
 
   const queryClient = useQueryClient();
+  const [tags, tagVersion] = useSessionTags(queryClient);
+  useEffect(() => tags.subscribeToErrors(showErrorToast), [tags, showErrorToast]);
   const answerVersion = useRequestAnswers();
   const showHistory = activeStatFilter === "done";
   const [searchForRead, setSearchForRead] = useState("");
@@ -1410,6 +1389,7 @@ export function Dashboard() {
     structuralSharing: false,
     queryFn: async ({ signal }) => {
       const startedAt = Date.now();
+      const tagRead = tags.beginRead();
       let read = lifecycleRef.current.beginRead();
       let superseded = false;
       const previous = queryClient.getQueryData<DashboardSessionsSnapshot>(sessionsQueryKey);
@@ -1426,8 +1406,13 @@ export function Dashboard() {
         }
         if (read.generation !== consumer.generation) read = consumer.beginRead();
         publishTransitions();
+        tags.observe(
+          result.lifecycleInstanceId,
+          rows.filter((row, index) => row === result.sessions[index]),
+          tagRead,
+        );
         for (const row of rows) requestAnswers.observe(row);
-        return rows.map((row) => requestAnswers.project(row));
+        return rows.map((row) => tags.projectSnapshot(requestAnswers.project(row)));
       };
       const historyScope = [...CLOSED_SESSIONS_QUERY_KEY, projectId, searchForRead] as const;
       const readClosedBoard = async (
@@ -1578,7 +1563,12 @@ export function Dashboard() {
   });
   const facetQuery = useQuery({
     queryKey: ["dashboard-project-facets", searchForRead],
-    queryFn: ({ signal }) => readDashboardSessions("", searchForRead, "active", signal),
+    queryFn: async ({ signal }) => {
+      const read = tags.beginRead();
+      const snapshot = await readDashboardSessions("", searchForRead, "active", signal);
+      tags.observe(snapshot.lifecycleInstanceId, snapshot.sessions, read);
+      return { ...snapshot, sessions: snapshot.sessions.map((row) => tags.projectSnapshot(row)) };
+    },
     enabled: filtersOpen && !!projectId,
   });
   useEffect(
@@ -1601,8 +1591,11 @@ export function Dashboard() {
   }, [lifecycleVersion, showErrorToast]);
   const rawSessions = data?.sessions ?? [];
   const effectiveRawSessions = useMemo(
-    () => lifecycleRef.current.project(rawSessions).map((row) => requestAnswers.project(row)),
-    [answerVersion, lifecycleVersion, rawSessions],
+    () =>
+      lifecycleRef.current
+        .project(rawSessions)
+        .map((row) => tags.projectSnapshot(requestAnswers.project(row))),
+    [answerVersion, lifecycleVersion, rawSessions, tags, tagVersion],
   );
   const readingSessionPages = sessionsFetching && !!data?.nextCursor;
   const backlogOwners = useMemo(
@@ -1887,7 +1880,10 @@ export function Dashboard() {
             .project(facetRows)
             .filter((row) => row.project !== projectId)
             .map((row) =>
-              toDashboardSession(requestAnswers.project(row), projectNameMap.get(row.project)),
+              toDashboardSession(
+                tags.projectSnapshot(requestAnswers.project(row)),
+                projectNameMap.get(row.project),
+              ),
             ),
           ...projectSessions,
         ]
@@ -1901,6 +1897,8 @@ export function Dashboard() {
     data?.lifecycleInstanceId,
     projectNameMap,
     projectSessions,
+    tags,
+    tagVersion,
   ]);
 
   const allProjectsCount = useMemo(
@@ -1983,10 +1981,49 @@ export function Dashboard() {
     () => filterProjectOptions.filter((project) => project.configured),
     [filterProjectOptions],
   );
+  const spawnProjectOptions = useMemo(() => {
+    if (!spawnOpen) return [];
+    const hasSessionList = data && !isPlaceholderData && !data.nextCursor && !searchForRead;
+    const projectActivity = new Map<string, { running: number; recentAt: string }>();
+    if (hasSessionList) {
+      for (const session of allSessions) {
+        if (projectId && projectId !== session.projectId) continue;
+        const activity = projectActivity.get(session.projectId) ?? { running: 0, recentAt: "" };
+        if (session.runtimeAlive) activity.running++;
+        if (session.createdAt > activity.recentAt) activity.recentAt = session.createdAt;
+        projectActivity.set(session.projectId, activity);
+      }
+    }
+    return [...configuredProjectOptions]
+      .sort((left, right) =>
+        (projectActivity.get(right.id)?.recentAt ?? "").localeCompare(
+          projectActivity.get(left.id)?.recentAt ?? "",
+        ),
+      )
+      .map((project) => {
+        const runningCount = projectActivity.get(project.id)?.running ?? 0;
+        return {
+          id: project.id,
+          label: projectOptionLabel(project),
+          ...(hasSessionList && (!projectId || projectId === project.id)
+            ? { detail: runningCount ? `${runningCount} running` : "Idle" }
+            : {}),
+        };
+      });
+  }, [
+    allSessions,
+    configuredProjectOptions,
+    data,
+    isPlaceholderData,
+    projectId,
+    searchForRead,
+    spawnOpen,
+  ]);
 
-  const selectedSpawnProjectModes = filterProjectOptions.find(
+  const selectedSpawnProject = filterProjectOptions.find(
     (project) => project.id === spawnProjectId,
-  )?.modes;
+  );
+  const selectedSpawnProjectModes = selectedSpawnProject?.modes;
   const effectiveSessionMode = reconcileSessionMode(selectedSpawnProjectModes, spawnSessionMode);
   const spawnModeOptions = sessionModeOptions(selectedSpawnProjectModes);
 
@@ -1997,6 +2034,46 @@ export function Dashboard() {
     spawnTrackerUrl !== null && (!projectsKnown || !isValidSpawnProject(spawnProjectId));
   const spawnTakeProjectBound = spawnTrackerUrl !== null && spawnProjectId.trim().length > 0;
   const spawnTargetProjectId = spawnTakeNeedsProject ? "" : spawnProjectId.trim();
+  const completeSpawnModelHistory =
+    spawnOpen &&
+    !isPlaceholderData &&
+    !searchForRead &&
+    (!projectId || projectId === spawnTargetProjectId) &&
+    data?.completeHistory
+      ? data.sessions
+      : null;
+  const spawnModelHistoryProject =
+    spawnOpen && completeSpawnModelHistory === null ? spawnTargetProjectId : "";
+  const spawnModelHistory = useQuery({
+    queryKey: ["spawn-last-used-model", spawnModelHistoryProject, spawnAgent],
+    enabled: Boolean(spawnModelHistoryProject),
+    queryFn: ({ signal }) =>
+      readLastUsedModel(
+        spawnModelHistoryProject,
+        spawnAgent,
+        AbortSignal.any([signal, AbortSignal.timeout(8_000)]),
+      ),
+    gcTime: 0,
+    networkMode: "always",
+    refetchOnReconnect: false,
+    refetchOnWindowFocus: false,
+    retry: false,
+    staleTime: 0,
+  });
+  const boardLastUsedSpawnModel = useMemo(
+    () =>
+      completeSpawnModelHistory
+        ? findLastUsedModel(completeSpawnModelHistory, spawnTargetProjectId, spawnAgent)
+        : undefined,
+    [completeSpawnModelHistory, spawnTargetProjectId, spawnAgent],
+  );
+  const lastUsedSpawnModel = completeSpawnModelHistory
+    ? boardLastUsedSpawnModel
+    : spawnModelHistory.isSuccess && !spawnModelHistory.isFetching
+      ? (spawnModelHistory.data ?? undefined)
+      : undefined;
+  const spawnModelHistoryPending =
+    !spawnModelExplicit && Boolean(spawnModelHistoryProject) && spawnModelHistory.isFetching;
   const spawnProjectPlaceholder = spawnTakeNeedsProject
     ? spawnTakeProjectBound
       ? `${spawnProjectId} (${projectsKnown ? "unavailable" : "checking"})`
@@ -2022,35 +2099,74 @@ export function Dashboard() {
     return configuredProjectOptions[0]?.id ?? "";
   };
 
-  const applySpawnDraft = (nextProjectId: string, draft: SpawnDraft | null, ordinary = false) => {
+  const resetSpawnBranchStatus = useCallback(() => {
+    spawnBranchStatusRef.current = null;
+    setSpawnBranchStatus(null);
+  }, []);
+
+  const applySpawnDraft = (nextProjectId: string, draft: SpawnDraft | null) => {
     const trackerUrl = draft?.trackerUrl ?? null;
-    setSpawnRestoredTake(ordinary && trackerUrl !== null);
+    const agent = draft?.agent ?? "claude";
+    spawnPreviewAccountGenerationRef.current++;
+    const takeSessionId = trackerUrl ? (draft?.takeSessionId ?? null) : null;
+    spawnTakeSessionIdRef.current = takeSessionId;
+    setSpawnTakeSessionId(takeSessionId);
+    setSpawnTakeReceiptDismissed(false);
+    setSpawnDraftRestored(
+      Boolean(
+        draft &&
+        (draft.prompt ||
+          draft.trackerUrl ||
+          draft.branchIsExplicit ||
+          draft.planMode ||
+          draft.selfDestruct ||
+          draft.selfDestructConditions ||
+          draft.steps.length ||
+          draft.workspaceModeConfirmedFor ||
+          draft.defaultBranch ||
+          draft.sessionMode ||
+          (draft.model && !draft.automaticModelProjectId) ||
+          draft.reasoningIntent?.kind === "explicit"),
+      ),
+    );
+    setSpawnRestoredTake(Boolean(draft && trackerUrl));
     setSpawnProjectId(nextProjectId);
     setSpawnPrompt(draft?.prompt ?? "");
-    setSpawnAgent(draft?.agent ?? "claude");
+    setSpawnAgent(agent);
     setSpawnAuthAccountId(null);
-    setSpawnModel(draft?.model ?? null);
+    const draftModel = draft?.automaticModelProjectId ? null : (draft?.model ?? null);
+    setSpawnModel(draftModel);
+    setSpawnModelExplicit(draftModel !== null);
+    if (
+      !spawnOpen ||
+      nextProjectId !== spawnProjectId ||
+      agent !== spawnAgent ||
+      draftModel !== spawnModel
+    ) {
+      updateSpawnModelResolution(false, null);
+    }
+    setDismissedSpawnModelError(null);
+    setDismissedSpawnDefaultsError(null);
     setSpawnReasoningIntent(draft?.reasoningIntent ?? initialReasoningIntent(false));
     setSpawnSessionMode(draft?.sessionMode ?? null);
-    setSpawnBranch(draft?.branch ?? "");
+    setSpawnBranch(agent === "claude" && !draft?.branchIsExplicit ? "" : (draft?.branch ?? ""));
     spawnBranchExplicitRef.current = draft?.branchIsExplicit ?? false;
     setSpawnPlanMode(draft?.planMode ?? false);
     setSpawnSelfDestruct(draft?.selfDestruct ?? false);
     setSpawnSelfDestructConditions(draft?.selfDestructConditions ?? "");
     setSpawnSteps(draft?.steps.map((value, index) => ({ id: -(index + 1), value })) ?? []);
-    // A draft is a single storage key shared by every project, so a stored
-    // workspaceMode is usually the auto-derived default for whatever
-    // project it was last saved against, not a confirmation for
-    // nextProjectId. Restoring the project the confirmation actually
-    // belongs to (rather than a bare yes/no flag) means the "auto" derived
-    // above naturally comes out false only when nextProjectId matches it.
-    setSpawnWorkspaceModeConfirmedFor(draft?.workspaceModeConfirmedFor ?? null);
-    setSpawnWorkspaceMode(draft?.workspaceMode ?? "worktree");
+    setSpawnWorkspaceChoice(
+      draft?.workspaceModeConfirmedFor
+        ? { projectId: draft.workspaceModeConfirmedFor, mode: draft.workspaceMode }
+        : null,
+    );
     setSpawnDefaultBranch(draft?.defaultBranch ?? "");
     setSpawnTrackerUrl(trackerUrl);
+    setSpawnTrackerLabel(draft?.trackerLabel);
     const restoresPreflight = draft?.preflightBatchProjectId === nextProjectId;
     const restoredBatchId = restoresPreflight ? (draft.preflightBatchId ?? null) : null;
     if (
+      !draft ||
       spawnPreflightOwnerRef.current.project !== nextProjectId ||
       restoredBatchId !== spawnPreflightBatchIdRef.current
     ) {
@@ -2060,7 +2176,9 @@ export function Dashboard() {
     setSpawnPreflightBatchId(restoredBatchId);
     setSpawnPreflightUsage(null);
     setSpawnPreflightStatus("idle");
+    resetSpawnBranchStatus();
     resetSpawnAttachments();
+    setSpawnQuotaError(null);
   };
 
   useEffect(() => {
@@ -2083,12 +2201,14 @@ export function Dashboard() {
     if (nextProjectId !== spawnProjectId) {
       setSpawnProjectId(nextProjectId);
       resetSpawnPreflightBatch(nextProjectId);
+      if (spawnProjectId && !spawnModelExplicit) setSpawnModel(null);
     }
   }, [
     projectsKnown,
     projectId,
     spawnProjectId,
     spawnPinnedProjectId,
+    spawnModelExplicit,
     configuredProjectOptions,
     spawnTrackerUrl,
   ]);
@@ -2112,10 +2232,41 @@ export function Dashboard() {
     if (!spawningRef.current) setSpawnPrompt(next);
   }
 
+  function invalidateSpawnAccountPreview() {
+    spawnPreviewAccountGenerationRef.current++;
+    if (!spawnBranchExplicitRef.current) setSpawnBranch("");
+    setSpawnPreflightStatus("idle");
+  }
+
+  function clearSpawnPrompt() {
+    if (spawningRef.current) return;
+    setSpawnPrompt("");
+  }
+
+  function clearRestoredSpawnDraft() {
+    if (spawningRef.current) return;
+    const project =
+      spawnPinnedProjectId ??
+      (isValidSpawnProject(spawnProjectId) ? spawnProjectId : resolvePreferredSpawnProjectId());
+    applySpawnDraft(project, null);
+    clearSpawnDraft();
+  }
+
+  function clearSpawnQuotaRefusal() {
+    if (spawnError === spawnQuotaError) setSpawnError(null);
+    setSpawnQuotaError(null);
+  }
+
   function clearRestoredTake() {
     if (spawningRef.current) return;
     setSpawnPrompt("");
     setSpawnTrackerUrl(null);
+    setSpawnTrackerLabel(undefined);
+    setSpawnRestoredTake(false);
+    setSpawnDraftRestored(false);
+    setSpawnTakeSessionId(null);
+    setSpawnTakeReceiptDismissed(false);
+    spawnTakeSessionIdRef.current = null;
     resetSpawnPreflightBatch(spawnProjectId);
     setSpawnError(null);
   }
@@ -2124,8 +2275,14 @@ export function Dashboard() {
   const handleSpawnBatchConflict = (project: string, status: number, failure: unknown) => {
     const conflict = status === 409 ? readSpawnBatchConflict(failure) : null;
     if (!conflict) return null;
-    if (spawnTrackerUrl && conflict.code === "spawn_committed")
-      return `Session ${conflict.sessionId} was already created from this Take. To start separate work, reopen with Spawn Session and use Clear prompt and leave Take.`;
+    if (spawnTrackerUrl && conflict.code === "spawn_committed") {
+      spawnTakeSessionIdRef.current = conflict.sessionId;
+      setSpawnTakeSessionId(conflict.sessionId);
+      setSpawnTakeReceiptDismissed(false);
+      setSpawnError(null);
+      writeSpawnDraft({ ...spawnDraftRef.current, takeSessionId: conflict.sessionId });
+      return `Session ${conflict.sessionId} was already created from this Take.`;
+    }
     if (conflict.code !== "spawn_in_progress") resetSpawnPreflightBatch(project);
     return responseErrorMessage(failure, "This spawn submission already has a session.");
   };
@@ -2147,14 +2304,11 @@ export function Dashboard() {
     setSpawnProjectId(normalizedProjectId);
     if (normalizedProjectId !== spawnProjectId) {
       resetSpawnPreflightBatch(normalizedProjectId);
+      setSpawnDefaultBranch("");
       setSpawnError(null);
+      setSpawnQuotaError(null);
+      if (!spawnModelExplicit) setSpawnModel(null);
     }
-    // No explicit reset needed here: spawnWorkspaceModeAuto is derived from
-    // spawnWorkspaceModeConfirmedFor !== spawnProjectId, so switching the
-    // project alone re-derives it — a confirmation made for the previous
-    // project stops applying the instant the project changes, and one made
-    // for THIS project (from before an earlier switch away) re-applies for
-    // free once the project matches again.
     if (typeof window === "undefined") return;
     if (normalizedProjectId) {
       window.localStorage.setItem(LAST_SPAWN_PROJECT_STORAGE_KEY, normalizedProjectId);
@@ -2169,10 +2323,18 @@ export function Dashboard() {
   // read the same settle. projectId is empty while the owning modal is
   // closed, so no request fires until it is actually open.
   const spawnDefaults = useResolvedSpawnDefaults(spawnOpen ? spawnTargetProjectId : "", spawnAgent);
-  useEffect(() => {
-    if (!spawnWorkspaceModeAuto || spawnDefaults.worktree === null) return;
-    setSpawnWorkspaceMode(spawnDefaults.worktree ? "worktree" : "shared");
-  }, [spawnWorkspaceModeAuto, spawnDefaults.worktree]);
+  const [dismissedSpawnDefaultsError, setDismissedSpawnDefaultsError] = useState<
+    typeof spawnDefaults | null
+  >(null);
+  const spawnWorkspaceMode =
+    spawnWorkspaceChoice?.projectId === spawnProjectId
+      ? spawnWorkspaceChoice.mode
+      : spawnDefaults.worktree === false
+        ? "shared"
+        : "worktree";
+  const confirmSpawnWorkspaceMode = (mode: WorkspaceMode) => {
+    if (!spawningRef.current) setSpawnWorkspaceChoice({ projectId: spawnProjectId, mode });
+  };
   // While still on the auto-derived workspace mode, an in-flight or failed
   // spawn-defaults request means the true project default is unknown; block
   // submit rather than silently spawning against the "worktree" fallback
@@ -2184,20 +2346,22 @@ export function Dashboard() {
     return {
       prompt: spawnPrompt,
       agent: spawnAgent,
-      model: spawnModel,
+      model: spawnModelExplicit ? spawnModel : null,
       reasoningIntent:
         spawnReasoningIntent.kind === "explicit" ? spawnReasoningIntent : { kind: "default-new" },
       branch: spawnBranch,
       branchIsExplicit: spawnBranchExplicitRef.current,
-      workspaceMode: spawnWorkspaceMode,
-      workspaceModeConfirmedFor: spawnWorkspaceModeConfirmedFor,
+      workspaceMode: spawnWorkspaceChoice?.mode ?? spawnWorkspaceMode,
+      workspaceModeConfirmedFor: spawnWorkspaceChoice?.projectId ?? null,
       defaultBranch: spawnDefaultBranch,
       planMode: spawnPlanMode,
       selfDestruct: spawnSelfDestruct,
       selfDestructConditions: spawnSelfDestructConditions,
       steps: spawnSteps.map((step) => step.value),
       trackerUrl: spawnTrackerUrl,
+      ...(spawnTrackerLabel ? { trackerLabel: spawnTrackerLabel } : {}),
       trackerProjectId: spawnTrackerUrl && spawnProjectId ? spawnProjectId : null,
+      ...(spawnTakeSessionId ? { takeSessionId: spawnTakeSessionId } : {}),
       sessionMode: spawnSessionMode,
       preflightBatchId: spawnPreflightBatchId,
       preflightBatchProjectId: spawnPreflightBatchId ? spawnProjectId : null,
@@ -2207,6 +2371,7 @@ export function Dashboard() {
     spawnBranch,
     spawnDefaultBranch,
     spawnModel,
+    spawnModelExplicit,
     spawnReasoningIntent,
     spawnPlanMode,
     spawnPrompt,
@@ -2215,8 +2380,10 @@ export function Dashboard() {
     spawnSessionMode,
     spawnSteps,
     spawnTrackerUrl,
+    spawnTrackerLabel,
     spawnWorkspaceMode,
-    spawnWorkspaceModeConfirmedFor,
+    spawnWorkspaceChoice,
+    spawnTakeSessionId,
     spawnPreflightBatchId,
     spawnProjectId,
   ]);
@@ -2233,20 +2400,9 @@ export function Dashboard() {
     if (spawningRef.current) return;
     writeSpawnDraft(spawnDraftRef.current);
     resetSpawnAttachments();
+    resetSpawnBranchStatus();
     setSpawnOpen(false);
-  }, [resetSpawnAttachments]);
-
-  useEffect(() => {
-    if (!spawnOpen) return;
-    const handler = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        closeSpawnModal();
-      }
-    };
-    window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
-  }, [closeSpawnModal, spawnOpen]);
+  }, [resetSpawnAttachments, resetSpawnBranchStatus]);
 
   const syncProjectFilter = (nextProjectId: string) => {
     setProjectId(nextProjectId);
@@ -2303,8 +2459,10 @@ export function Dashboard() {
     [queryClient, sessionsQueryKey],
   );
 
+  const nextSpawnStepId = useRef(0);
   const addStep = () => {
-    setSpawnSteps((prev) => [...prev, { id: Date.now(), value: "" }]);
+    const id = ++nextSpawnStepId.current;
+    setSpawnSteps((prev) => [...prev, { id, value: "" }]);
   };
   const removeStep = (id: number) => {
     setSpawnSteps((prev) => prev.filter((s) => s.id !== id));
@@ -2313,10 +2471,12 @@ export function Dashboard() {
     setSpawnSteps((prev) => prev.map((s) => (s.id === id ? { ...s, value } : s)));
   };
 
+  const spawnPreviewAccountId = spawnAgent === "claude" ? spawnAuthAccountId : undefined;
+
   useEffect(() => {
     const project = spawnTargetProjectId;
     const prompt = spawnPrompt.trim();
-    if (!project || !prompt || (!spawnOpen && spawnTrackerUrl)) {
+    if (!spawnOpen || !project || !prompt || spawnTakeSessionId) {
       setSpawnPreflightStatus("idle");
       return;
     }
@@ -2331,11 +2491,23 @@ export function Dashboard() {
     }
 
     setSpawnPreflightStatus("pending");
+    const generation = spawnPreviewAccountGenerationRef.current;
     let cancelled = false;
     const timer = setTimeout(() => {
       const owner = spawnPreflightOwnerRef.current;
+      const isCurrent = () =>
+        !cancelled &&
+        owner === spawnPreflightOwnerRef.current &&
+        generation === spawnPreviewAccountGenerationRef.current;
+      const canRequestPreview = () => {
+        if (!isCurrent()) return false;
+        if (!spawningRef.current) return true;
+        spawnPreviewDeferredRef.current = true;
+        setSpawnPreflightStatus("idle");
+        return false;
+      };
       owner.queue = owner.queue.then(async () => {
-        if (cancelled || owner !== spawnPreflightOwnerRef.current || spawningRef.current) return;
+        if (!canRequestPreview()) return;
         try {
           let batchId = spawnPreflightBatchIdRef.current;
           if (!batchId) {
@@ -2344,12 +2516,15 @@ export function Dashboard() {
             batchId = allocated;
             persistSpawnPreflightBatch(project, batchId);
           }
-          if (cancelled || owner !== spawnPreflightOwnerRef.current || spawningRef.current) return;
+          if (!canRequestPreview()) return;
           const overrides = buildSpawnOverrides(spawnWorkspaceMode, spawnDefaultBranch);
           const payload: Record<string, unknown> = {
             projectId: project,
             prompt,
             agent: spawnAgent,
+            ...(spawnPreviewAccountId !== undefined
+              ? { authAccountId: spawnPreviewAccountId }
+              : {}),
             overrides,
             preflightBatchId: batchId,
           };
@@ -2370,21 +2545,29 @@ export function Dashboard() {
               } | null,
             }))
             .then(({ ok, status, result }) => {
-              if (owner !== spawnPreflightOwnerRef.current) return;
+              if (
+                owner !== spawnPreflightOwnerRef.current ||
+                batchId !== spawnPreflightBatchIdRef.current
+              )
+                return;
               if (!result) {
-                if (!cancelled) setSpawnPreflightStatus("error");
+                if (isCurrent()) setSpawnPreflightStatus("error");
                 return;
               }
               // An in-flight submit owns the batch: its own 409 rotates it and
               // shows the error, so rotating here would spawn a duplicate.
               if (spawningRef.current && status === 409 && readSpawnBatchConflict(result)) {
-                if (!cancelled) setSpawnPreflightStatus("idle");
+                if (isCurrent()) setSpawnPreflightStatus("idle");
                 return;
               }
-              const conflictMessage = handleSpawnBatchConflict(project, status, result);
+              const conflictMessage = isCurrent()
+                ? handleSpawnBatchConflict(project, status, result)
+                : null;
               if (conflictMessage) {
-                setSpawnError(conflictMessage);
-                if (!cancelled) setSpawnPreflightStatus("idle");
+                if (!spawnTakeSessionIdRef.current) setSpawnError(conflictMessage);
+                if (spawnTrackerUrl)
+                  void queryClient.invalidateQueries({ queryKey: [...BACKLOG_QUERY_KEY, project] });
+                setSpawnPreflightStatus("idle");
                 return;
               }
               const batchChanged =
@@ -2400,14 +2583,13 @@ export function Dashboard() {
                   current && current.attemptCount > usage.attemptCount ? current : usage,
                 );
               }
-              if (cancelled) return;
+              if (!isCurrent()) return;
               setSpawnPreflightStatus(ok && !result.error ? "idle" : "error");
               if (ok && !result.error && result.branch && !spawnBranchExplicitRef.current)
                 setSpawnBranch(result.branch);
             });
         } catch {
-          if (!cancelled && owner === spawnPreflightOwnerRef.current)
-            setSpawnPreflightStatus("error");
+          if (isCurrent()) setSpawnPreflightStatus("error");
         }
       });
     }, 500);
@@ -2420,21 +2602,22 @@ export function Dashboard() {
     spawnTargetProjectId,
     spawnPrompt,
     spawnAgent,
+    spawnPreviewAccountId,
+    spawnPreviewResume,
     spawnWorkspaceMode,
     spawnDefaultBranch,
     spawnWorkspaceModeUnresolved,
     spawnTrackerUrl,
+    spawnTakeSessionId,
     spawnOpen,
   ]);
 
   const normalizedBranchPreview = useMemo(() => normalizeBranchName(spawnBranch), [spawnBranch]);
 
   useEffect(() => {
-    // Clear any prior result immediately so a stale hint never lingers against
-    // a different name while the debounce + request for the new name is pending.
-    setBranchExists(null);
+    resetSpawnBranchStatus();
     const project = spawnTargetProjectId;
-    if (!project || !normalizedBranchPreview) {
+    if (!spawnOpen || !project || !normalizedBranchPreview) {
       return;
     }
 
@@ -2446,7 +2629,10 @@ export function Dashboard() {
       )
         .then((r) => (r.ok ? r.json() : null))
         .then((result: BranchExistsResponse | null) => {
-          if (result) setBranchExists(result);
+          if (!result || controller.signal.aborted) return;
+          const response = { projectId: project, branch: normalizedBranchPreview, status: result };
+          spawnBranchStatusRef.current = response;
+          setSpawnBranchStatus(response);
         })
         .catch(() => {});
     }, 300);
@@ -2455,12 +2641,110 @@ export function Dashboard() {
       controller.abort();
       clearTimeout(timer);
     };
-  }, [spawnTargetProjectId, normalizedBranchPreview]);
+  }, [spawnOpen, spawnTargetProjectId, normalizedBranchPreview, resetSpawnBranchStatus]);
+
+  const currentBranchStatus = (check: typeof spawnBranchStatus) =>
+    check?.projectId === spawnTargetProjectId && check.branch === normalizedBranchPreview
+      ? check.status
+      : null;
+  const hasBranchConflict = (status: BranchExistsResponse | null) =>
+    spawnWorkspaceMode === "worktree" && Boolean(status?.checkedOutAt);
+  const branchExists = currentBranchStatus(spawnBranchStatus);
+  const spawnBranchConflict = hasBranchConflict(branchExists);
+  // Git can report a canonical checkout path when the configured project path is a symlink.
+  const branchCheckoutPath = branchExists?.checkedOutAt?.replace(/\/+$/, "");
+  const spawnProjectPath = selectedSpawnProject?.path.replace(/\/+$/, "");
+  const showSharedCheckoutAdvisory =
+    spawnWorkspaceMode === "shared" &&
+    branchCheckoutPath !== undefined &&
+    spawnProjectPath !== branchCheckoutPath &&
+    !spawnProjectPath?.startsWith(`${branchCheckoutPath}/`);
+  const spawnBlocked =
+    !spawnTargetProjectId ||
+    !spawnModelResolved ||
+    spawnModelHistoryPending ||
+    spawnWorkspaceModeUnresolved ||
+    spawnBranchConflict ||
+    Boolean(spawnTakeSessionId);
+  let spawnBanner: SpawnModalProps["error"];
+  if (spawnTakeSessionId && !spawnTakeReceiptDismissed) {
+    spawnBanner = {
+      message: `Session ${spawnTakeSessionId} was already created from this Take.`,
+      detail: (
+        <>
+          <a
+            className={`underline ${FOCUS_RING_CLASS}`}
+            href={buildSessionPath(spawnTakeSessionId, spawnProjectId)}
+          >
+            Open session
+          </a>
+          {" · Leave the Take to start separate work."}
+        </>
+      ),
+      onDismiss: () => setSpawnTakeReceiptDismissed(true),
+    };
+  } else if (spawnError) {
+    spawnBanner = {
+      message: spawnError,
+      onDismiss: () => setSpawnError(null),
+      ...(spawnError === spawnQuotaError
+        ? {
+            action: {
+              label: "Spawn anyway",
+              onClick: () => void handleSpawn(true),
+              busy: spawnForcing,
+              disabled: spawnBlocked || spawnFiles.reading,
+            },
+          }
+        : {}),
+    };
+  } else if (
+    spawnWorkspaceModeAuto &&
+    spawnDefaults.error &&
+    dismissedSpawnDefaultsError !== spawnDefaults
+  ) {
+    spawnBanner = {
+      message: `Couldn't resolve this project's workspace default: ${spawnDefaults.error}`,
+      onDismiss: () => setDismissedSpawnDefaultsError(spawnDefaults),
+      detail: (
+        <span className="flex flex-wrap gap-2">
+          <button
+            className={SECONDARY_BUTTON_CLASS}
+            onClick={() => confirmSpawnWorkspaceMode("worktree")}
+            type="button"
+          >
+            Use worktree
+          </button>
+          <button
+            className={SECONDARY_BUTTON_CLASS}
+            onClick={() => confirmSpawnWorkspaceMode("shared")}
+            type="button"
+          >
+            Use shared
+          </button>
+        </span>
+      ),
+    };
+  } else if (spawnModelError && spawnModelError !== dismissedSpawnModelError) {
+    spawnBanner = {
+      message: `Couldn't load the model catalog: ${spawnModelError}`,
+      onDismiss: () => setDismissedSpawnModelError(spawnModelError),
+    };
+  }
 
   const handleSpawn = async (forceQuota = false) => {
     const nextProjectId = spawnTargetProjectId;
     const nextPrompt = spawnPrompt.trim();
-    if (!nextProjectId || spawningRef.current || spawnAttachmentReadsRef.current.pending > 0)
+    if (
+      spawnBlocked ||
+      spawnTakeSessionIdRef.current ||
+      spawningRef.current ||
+      !spawnModelResolvedRef.current ||
+      voice.hasRetainedTake ||
+      spawnFiles.isReading() ||
+      hasBranchConflict(currentBranchStatus(spawnBranchStatusRef.current)) ||
+      (forceQuota && (!spawnError || spawnError !== spawnQuotaError))
+    )
       return;
 
     spawningRef.current = true;
@@ -2478,6 +2762,7 @@ export function Dashboard() {
         if (owner !== spawnPreflightOwnerRef.current) return;
         persistSpawnPreflightBatch(nextProjectId, batchId);
       }
+      if (hasBranchConflict(currentBranchStatus(spawnBranchStatusRef.current))) return;
       const payload = buildSpawnSessionPayload({
         projectId: nextProjectId,
         prompt: nextPrompt,
@@ -2485,7 +2770,7 @@ export function Dashboard() {
         model: spawnModel,
         reasoningIntent: spawnReasoningIntent,
         mode: effectiveSessionMode,
-        attachments: spawnAttachmentsRef.current,
+        attachments: spawnFiles.getAttachments(),
         branch: spawnBranch,
         planMode: spawnPlanMode,
         selfDestruct: spawnSelfDestruct,
@@ -2516,8 +2801,11 @@ export function Dashboard() {
         const message =
           conflictMessage ?? responseErrorMessage(failure, "Failed to spawn Spur session");
         setSpawnQuotaError(
-          isQuotaBlockedPayload(failure) && failure.code === "account_cooldown" ? message : null,
+          !forceQuota && isQuotaBlockedPayload(failure) && failure.code === "account_cooldown"
+            ? message
+            : null,
         );
+        if (spawnTakeSessionIdRef.current) return;
         throw new Error(message);
       }
       spawnHistory.saveEntry(nextPrompt);
@@ -2556,6 +2844,7 @@ export function Dashboard() {
       void queryClient.invalidateQueries({ queryKey: backlogKey });
       setSpawnPrompt("");
       setSpawnModel(null);
+      setSpawnModelExplicit(false);
       setSpawnReasoningIntent(initialReasoningIntent(false));
       setSpawnSessionMode(null);
       setSpawnBranch("");
@@ -2565,12 +2854,12 @@ export function Dashboard() {
       setSpawnSelfDestruct(false);
       setSpawnSelfDestructConditions("");
       setSpawnSteps([]);
-      setSpawnWorkspaceModeConfirmedFor(null);
-      setSpawnWorkspaceMode("worktree");
+      setSpawnWorkspaceChoice(null);
       setSpawnDefaultBranch("");
       resetSpawnAttachments();
       setSpawnPinnedProjectId(null);
       setSpawnTrackerUrl(null);
+      setSpawnTrackerLabel(undefined);
       setSpawnOpen(false);
       syncSpawnProject(nextProjectId);
     } catch (spawnError) {
@@ -2578,6 +2867,10 @@ export function Dashboard() {
     } finally {
       spawningRef.current = false;
       setSpawning(false);
+      if (spawnPreviewDeferredRef.current) {
+        spawnPreviewDeferredRef.current = false;
+        setSpawnPreviewResume((current) => current + 1);
+      }
       setSpawnForcing(false);
     }
   };
@@ -2767,29 +3060,16 @@ export function Dashboard() {
     setEditProjectDeleting(false);
   };
 
-  const handleApplyTags = useCallback(
-    async (sessionId: string, change: TagChange) => {
-      try {
-        const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/tags`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(change),
-        });
-        if (!response.ok) {
-          const payload = (await response.json().catch(() => null)) as { error?: string } | null;
-          throw new Error(payload?.error ?? `Failed to update tags (${response.status})`);
-        }
-        await queryClient.invalidateQueries({ queryKey: ["sessions"] });
-      } catch (tagError) {
-        showErrorToast(errorMessage(tagError, "Failed to update tags"));
-      }
-    },
-    [queryClient, sessionsQueryKey, showErrorToast],
-  );
-
-  const tagsContextValue = useMemo(
-    () => ({ catalog: tagCatalog, applyTags: handleApplyTags }),
-    [tagCatalog, handleApplyTags],
+  const tagsContextValue = useMemo<TagsContextValue>(
+    () => ({
+      catalog: tagCatalog,
+      isPending: tags.isPending,
+      isToggleBlocked: tags.isToggleBlocked,
+      applyTags: (session, intent) => {
+        void tags.apply(session, intent);
+      },
+    }),
+    [tagCatalog, tags, tagVersion],
   );
 
   const reserveTransitions = (sessions: readonly SpurSessionView[], action: SessionTransition) => {
@@ -2964,6 +3244,7 @@ export function Dashboard() {
     handleSessionTransition(session, "kill", { ...body, force: true });
 
   const actionDialogs = useSessionActionDialogs({
+    showShortcutHints: !isMobile,
     resolve: (id) => allSessions.find((candidate) => candidate.id === id) ?? null,
     showErrorToast,
     onCreated: () => void queryClient.invalidateQueries({ queryKey: sessionsQueryKey }),
@@ -3171,7 +3452,7 @@ export function Dashboard() {
     const nextProject = draft?.trackerUrl
       ? (draft.trackerProjectId ?? batchProject)
       : preferredProject;
-    applySpawnDraft(nextProject, draft, true);
+    applySpawnDraft(nextProject, draft);
     setSpawnOpen(true);
   };
 
@@ -3193,72 +3474,41 @@ export function Dashboard() {
       setSpawnPrompt(`Work on ${item.key}: ${item.title}\n\n${item.url}`);
       setSpawnTrackerUrl(item.url);
     }
+    setSpawnTrackerLabel(item.key);
     setSpawnOpen(true);
   };
 
-  const addSpawnFiles = useCallback((files: FileList | File[] | null) => {
-    if (!files?.length) return;
-    const reads = spawnAttachmentReadsRef.current;
-    reads.pending += 1;
-    setSpawnAttachmentsPending(true);
-    setSpawnError(null);
-    void fileAttachmentsFromFiles(files)
-      .then((attachments) => {
-        if (reads !== spawnAttachmentReadsRef.current || attachments.length === 0) return;
-        const result = mergeAttachmentsWithinLimit(spawnAttachmentsRef.current, attachments);
-        spawnAttachmentsRef.current = result.attachments;
-        setSpawnAttachments(result.attachments);
-        if (result.rejectedMessage) setSpawnError(result.rejectedMessage);
-      })
-      .catch((error: unknown) => {
-        if (reads === spawnAttachmentReadsRef.current) {
-          setSpawnError(errorMessage(error, "Failed to read attachment"));
-        }
-      })
-      .finally(() => {
-        if (reads !== spawnAttachmentReadsRef.current) return;
-        reads.pending -= 1;
-        setSpawnAttachmentsPending(reads.pending > 0);
-      });
-  }, []);
-
-  const [askSession, setAskSession] = useState<DashboardSession | null>(null);
-  const askReadPending = useRef(false);
-  const openRequest = async (session: DashboardSession) => {
-    if (askReadPending.current) return;
-    if (!session.requestNeedsDetail) {
-      setAskSession(session);
-      return;
-    }
-    askReadPending.current = true;
-    const read = lifecycleRef.current.beginRead();
-    try {
-      const source = await readDashboardSession(session.id, AbortSignal.timeout(10_000));
-      const accepted = source && lifecycleRef.current.acceptUpdate(source, read);
-      if (!accepted?.request) throw new Error("Question changed. Refresh before answering.");
-      requestAnswers.observe(accepted);
-      setAskSession(toDashboardSession(requestAnswers.project(accepted), session.projectName));
-    } catch (error) {
-      showErrorToast(errorMessage(error, "Failed to load the question"));
-    } finally {
-      askReadPending.current = false;
-    }
-  };
-
   const listedTerminal = allSessions.find((entry) => entry.id === requestedTerminalSessionId);
-  const terminalRead = useQuery({
-    queryKey: ["dashboard-terminal", requestedTerminalSessionId],
-    enabled: !!requestedTerminalSessionId && !listedTerminal,
-    queryFn: ({ signal }) => readDashboardSession(requestedTerminalSessionId ?? "", signal),
+  const instanceId = data?.lifecycleInstanceId ?? lifecycleRef.current.instanceId;
+  const terminalQueryKey = ["dashboard-terminal", requestedTerminalSessionId, instanceId];
+  const terminalRead = useQuery<SpurSessionView | null>({
+    queryKey: terminalQueryKey,
+    enabled: (query) =>
+      !!requestedTerminalSessionId &&
+      !!data &&
+      (!listedTerminal || (!!listedTerminal.requestNeedsDetail && !!query.state.data)),
+    queryFn: async ({ signal }) => {
+      const row = await readDashboardSession(requestedTerminalSessionId ?? "", signal);
+      if (row && !signal.aborted && row.lifecycle.instanceId === instanceId)
+        requestAnswers.observe(row);
+      return row;
+    },
     refetchInterval: SESSIONS_POLL_INTERVAL_MS,
   });
+  const terminalDetail =
+    terminalRead.data && terminalRead.data.lifecycle.instanceId === instanceId
+      ? toDashboardSession(
+          requestAnswers.project(terminalRead.data),
+          projectNameMap.get(terminalRead.data.project),
+        )
+      : null;
   const terminalCandidate =
-    listedTerminal ??
-    (terminalRead.data &&
-    terminalRead.data.lifecycle.instanceId ===
-      (data?.lifecycleInstanceId ?? lifecycleRef.current.instanceId)
-      ? toDashboardSession(terminalRead.data, projectNameMap.get(terminalRead.data.project))
-      : null);
+    listedTerminal?.requestNeedsDetail &&
+    terminalDetail &&
+    terminalDetail.lifecycle?.revision === listedTerminal.lifecycle?.revision &&
+    terminalDetail.updatedAt >= listedTerminal.updatedAt
+      ? terminalDetail
+      : (listedTerminal ?? terminalDetail);
   const terminalSession =
     terminalCandidate?.runtimeAlive &&
     !isTerminalSession(terminalCandidate) &&
@@ -3266,6 +3516,65 @@ export function Dashboard() {
       ? terminalCandidate
       : null;
   const terminalKnown = !!terminalCandidate || terminalRead.data === null;
+
+  const [askSession, setAskSession] = useState<DashboardSession | null>(null);
+  const [overlayContainer, setOverlayContainer] = useState<HTMLDivElement | null>(null);
+  const [requestPending, setRequestPending] = useState(false);
+  const askRead = useRef<AbortController | null>(null);
+  const terminalKey = JSON.stringify([
+    instanceId,
+    requestedTerminalSessionId,
+    terminalSession?.tmuxSession,
+  ]);
+  useLayoutEffect(() => {
+    setAskSession(null);
+    setRequestPending(false);
+    return () => {
+      askRead.current?.abort();
+      askRead.current = null;
+    };
+  }, [terminalKey]);
+
+  const openRequest = async (session: DashboardSession) => {
+    if (askSession || askRead.current) return;
+    if (terminalSession && (session !== terminalSession || !canOpenRequest(session))) return;
+    if (!session.requestNeedsDetail) {
+      setAskSession(session);
+      return;
+    }
+    const controller = new AbortController();
+    askRead.current = controller;
+    setRequestPending(true);
+    const read = lifecycleRef.current.beginRead();
+    try {
+      const source = await readDashboardSession(
+        session.id,
+        AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]),
+      );
+      if (controller.signal.aborted) return;
+      const accepted = source && lifecycleRef.current.acceptUpdate(source, read);
+      if (!accepted?.request) throw new Error("Question changed. Refresh before answering.");
+      requestAnswers.observe(accepted);
+      publishTransitions();
+      const detail = toDashboardSession(requestAnswers.project(accepted), session.projectName);
+      if (terminalSession) {
+        queryClient.setQueryData(terminalQueryKey, accepted);
+        if (accepted.request.kind === "consent")
+          throw new Error("Review interface consent from the Dashboard session row.");
+      }
+      if (!canOpenRequest(detail)) throw new Error("Question changed. Refresh before answering.");
+      setAskSession(detail);
+    } catch (error) {
+      if (!controller.signal.aborted)
+        showErrorToast(errorMessage(error, "Failed to load the question"));
+    } finally {
+      if (askRead.current === controller) {
+        askRead.current = null;
+        setRequestPending(false);
+      }
+    }
+  };
+  const liveAsk = terminalSession ?? allSessions.find((entry) => entry.id === askSession?.id);
 
   useEffect(() => {
     if (!terminalSession) return;
@@ -3332,7 +3641,7 @@ export function Dashboard() {
     return () => window.removeEventListener("keydown", handler);
   }, [newProjectOpen, openPrAction, prCheckUnavailable, quotaOverride, spawnOpen, terminalSession]);
 
-  return (
+  const dashboard = (
     <TagsContext.Provider value={tagsContextValue}>
       <div className="flex min-h-dvh flex-col">
         <header className="sticky top-0 z-40 border-b border-[var(--color-border-default)] bg-[var(--color-bg-base)]">
@@ -3389,7 +3698,7 @@ export function Dashboard() {
                       searchVoice.toggleRecording();
                     }
                   }}
-                  placeholder={voicePlaceholder("Filter...", searchVoice)}
+                  placeholder={voicePlaceholder("Filter...", searchVoice, !isMobile)}
                   ref={searchInputRef}
                   value={searchQuery}
                 />
@@ -3590,7 +3899,7 @@ export function Dashboard() {
             <SpawnModal
               agent={spawnAgent}
               agentAriaLabel="Spawn agent"
-              attachments={spawnAttachments}
+              attachments={spawnFiles.attachments}
               canClose={!spawning}
               clearLabel={
                 canClearRestoredTake ? "Clear prompt and leave Take" : "Clear spawn prompt"
@@ -3601,31 +3910,43 @@ export function Dashboard() {
               }}
               mode={{
                 kind: "spawn",
+                onClearDraft: spawnDraftRestored ? clearRestoredSpawnDraft : undefined,
+                branchConflict: !spawnTakeSessionId && spawnBranchConflict,
+                trackerUrl: spawnTrackerUrl,
+                trackerLabel: spawnTrackerLabel,
+                onLeaveTake: spawnTrackerUrl ? clearRestoredTake : undefined,
+                takeCanLeave: Boolean(
+                  spawnRestoredTake || spawnTakeNeedsProject || spawnTakeSessionId || spawnError,
+                ),
                 project: {
                   value: spawnTakeNeedsProject ? "" : spawnProjectId,
                   disabled: spawnTakeProjectBound,
+                  loading: !projectsKnown,
                   placeholder: spawnProjectPlaceholder,
                   onChange: (next) => {
                     if (!spawningRef.current) syncSpawnProject(next);
                   },
-                  options: configuredProjectOptions.map((project) => ({
-                    id: project.id,
-                    label: projectOptionLabel(project),
-                  })),
+                  options: spawnProjectOptions,
                 },
                 model: {
                   value: spawnModel,
                   reasoningIntent: spawnReasoningIntent,
                   onReasoningChange: setSpawnReasoningIntent,
                   onChange: (next) => {
+                    if (next === null) setSpawnModelExplicit(false);
                     setSpawnModel(next);
                   },
-                  spawnDefaults,
-                  carry: null,
-                  onResolvedChange: (resolved, error) => {
-                    setSpawnModelResolved(resolved);
-                    setSpawnModelError(error);
+                  onPick: (next) => {
+                    setSpawnModelExplicit(true);
+                    setSpawnModel(next);
                   },
+                  spawnDefaults:
+                    spawnModelHistoryPending && !spawnDefaults.loading
+                      ? { ...spawnDefaults, loading: true }
+                      : spawnDefaults,
+                  carry: null,
+                  lastUsedModel: lastUsedSpawnModel,
+                  onResolvedChange: updateSpawnModelResolution,
                 },
                 ...(spawnModeOptions.length > 0
                   ? {
@@ -3638,7 +3959,15 @@ export function Dashboard() {
                       },
                     }
                   : {}),
-                auth: { value: spawnAuthAccountId, onChange: setSpawnAuthAccountId },
+                auth: {
+                  value: spawnAuthAccountId,
+                  onChange: (next) => {
+                    if (next === spawnAuthAccountId) return;
+                    if (spawnAgent === "claude") invalidateSpawnAccountPreview();
+                    setSpawnAuthAccountId(next);
+                    clearSpawnQuotaRefusal();
+                  },
+                },
                 branch: {
                   value: spawnBranch,
                   onChange: (next) => {
@@ -3647,16 +3976,13 @@ export function Dashboard() {
                   },
                   onBlur: () => {
                     const normalizedBranch = normalizeBranchName(spawnBranch);
-                    spawnBranchExplicitRef.current = normalizedBranch.length > 0;
+                    spawnBranchExplicitRef.current &&= normalizedBranch.length > 0;
                     setSpawnBranch(normalizedBranch);
                   },
                 },
                 workspaceMode: {
                   value: spawnWorkspaceMode,
-                  onChange: (next) => {
-                    setSpawnWorkspaceModeConfirmedFor(spawnProjectId);
-                    setSpawnWorkspaceMode(next);
-                  },
+                  onChange: confirmSpawnWorkspaceMode,
                 },
                 planMode: {
                   value: spawnPlanMode,
@@ -3696,8 +4022,8 @@ export function Dashboard() {
                           </p>
                         ) : null}
                         {spawnPreflightStatus === "error" ? (
-                          <p role="alert" className="text-[var(--color-status-error)]">
-                            Branch preview failed. Token usage may still count.
+                          <p role="status" className="text-[var(--color-text-secondary)]">
+                            No branch preview. Token usage may still count.
                           </p>
                         ) : null}
                       </div>
@@ -3707,136 +4033,66 @@ export function Dashboard() {
                         will create {normalizedBranchPreview}
                       </p>
                     ) : null}
+                    {showSharedCheckoutAdvisory ? (
+                      <p className="text-[var(--color-status-attention)]">
+                        This branch is already checked out. Shared can only use the project’s
+                        current branch.
+                      </p>
+                    ) : null}
                     {branchExists && branchExists.exists && !branchExists.checkedOutAt ? (
                       <p className="text-[var(--color-text-tertiary)]">
                         branch already exists — will attach instead of creating new
                       </p>
-                    ) : null}
-                    {branchExists && branchExists.exists && branchExists.checkedOutAt ? (
-                      <div className="border border-[var(--color-status-error-border)] bg-[var(--color-status-error-bg)] px-2.5 py-1.5 text-[var(--color-status-error)]">
-                        already checked out in another worktree — spawn will fail; pick a different
-                        name
-                      </div>
                     ) : null}
                     {branchExists && !branchExists.exists && branchExists.remote ? (
                       <p className="text-[var(--color-text-tertiary)]">
                         exists on origin — will track it
                       </p>
                     ) : null}
-                    {spawnWorkspaceModeAuto && spawnDefaults.error ? (
-                      <div className="flex flex-wrap items-center gap-2 border border-[var(--color-status-error-border)] bg-[var(--color-status-error-bg)] px-2.5 py-1.5 text-[var(--color-status-error)]">
-                        <span>
-                          couldn&apos;t resolve this project&apos;s workspace default:{" "}
-                          {spawnDefaults.error}
-                        </span>
-                        <span className="flex gap-2">
-                          <button
-                            className="border border-[var(--color-status-error-border)] px-2 py-1 font-bold uppercase text-[var(--color-status-error)] transition hover:bg-[var(--color-status-error-border)]/20"
-                            onClick={() => {
-                              setSpawnWorkspaceModeConfirmedFor(spawnProjectId);
-                              setSpawnWorkspaceMode("worktree");
-                            }}
-                            type="button"
-                          >
-                            Use worktree
-                          </button>
-                          <button
-                            className="border border-[var(--color-status-error-border)] px-2 py-1 font-bold uppercase text-[var(--color-status-error)] transition hover:bg-[var(--color-status-error-border)]/20"
-                            onClick={() => {
-                              setSpawnWorkspaceModeConfirmedFor(spawnProjectId);
-                              setSpawnWorkspaceMode("shared");
-                            }}
-                            type="button"
-                          >
-                            Use shared
-                          </button>
-                        </span>
-                      </div>
-                    ) : null}
-                    {spawnModelError ? (
-                      <div className="border border-[var(--color-status-error-border)] bg-[var(--color-status-error-bg)] px-2.5 py-1.5 text-[var(--color-status-error)]">
-                        couldn&apos;t load the model catalog: {spawnModelError}
-                      </div>
-                    ) : null}
                   </>
                 ),
-                selfDestructSlot: spawnSelfDestruct ? (
-                  <textarea
-                    aria-label="Auto-close conditions"
-                    className={`min-h-20 w-full resize-y [--color-input-border:var(--color-text-secondary)] [--color-text-tertiary:var(--color-text-secondary)] ${INPUT_CLASS}`}
-                    onChange={(event) => {
-                      setSpawnSelfDestructConditions(event.target.value);
-                    }}
-                    placeholder={`Leave empty for default: ${DEFAULT_SELF_DESTRUCT_CONDITION}`}
-                    value={spawnSelfDestructConditions}
-                  />
-                ) : null,
-                baseBranchSlot:
-                  spawnWorkspaceMode === "worktree" ? (
-                    <input
-                      className={`w-full ${INPUT_CLASS}`}
-                      onChange={(event) => {
-                        setSpawnDefaultBranch(event.target.value);
-                      }}
-                      placeholder="Base branch"
-                      value={spawnDefaultBranch}
-                    />
-                  ) : null,
+                conditions: {
+                  value: spawnSelfDestructConditions,
+                  onChange: setSpawnSelfDestructConditions,
+                },
+                baseBranch: {
+                  value: spawnDefaultBranch,
+                  onChange: setSpawnDefaultBranch,
+                },
               }}
-              onAddFiles={addSpawnFiles}
+              filesPending={spawnFiles.reading}
+              onAddFiles={(files) => {
+                if (!spawningRef.current) void spawnFiles.addFiles(files);
+              }}
               onAgentChange={(next) => {
+                if (next === spawnAgent) return;
+                if (spawnAgent === "claude" || next === "claude") invalidateSpawnAccountPreview();
                 setSpawnAgent(next);
+                updateSpawnModelResolution(false, null);
+                setDismissedSpawnModelError(null);
                 setSpawnAuthAccountId(null);
                 setSpawnModel(null);
+                setSpawnModelExplicit(false);
                 setSpawnReasoningIntent(initialReasoningIntent(false));
+                clearSpawnQuotaRefusal();
               }}
               onClose={closeSpawnModal}
               onPromptChange={changeSpawnPrompt}
-              onPromptClear={canClearRestoredTake ? clearRestoredTake : undefined}
-              onRemoveAttachment={(index) => {
-                const attachments = spawnAttachmentsRef.current.filter(
-                  (_, currentIndex) => currentIndex !== index,
-                );
-                spawnAttachmentsRef.current = attachments;
-                setSpawnAttachments(attachments);
-                setSpawnError(null);
-              }}
-              error={
-                spawnError
-                  ? {
-                      message: spawnError,
-                      onDismiss: () => setSpawnError(null),
-                      ...(spawnError === spawnQuotaError
-                        ? {
-                            action: {
-                              label: "Create anyway",
-                              onClick: () => void handleSpawn(true),
-                              busy: spawnForcing,
-                            },
-                          }
-                        : {}),
-                    }
-                  : undefined
-              }
+              onPromptClear={canClearRestoredTake ? clearRestoredTake : clearSpawnPrompt}
+              onRemoveAttachment={spawnFiles.removeAttachment}
+              error={spawnBanner}
               onSubmit={() => void handleSpawn()}
               prompt={spawnPrompt}
               promptAriaLabel="Prompt..."
-              promptPlaceholder="Prompt..."
+              promptPlaceholder="Give the agent something to chew on. / for commands"
               promptRef={spawnPromptRef}
-              showCancel={false}
               slashEndpoint={
                 spawnTargetProjectId
                   ? `/api/projects/${encodeURIComponent(spawnTargetProjectId)}/slash-commands?agent=${encodeURIComponent(spawnAgent)}`
                   : null
               }
               submitBusyAriaLabel="Spawning session"
-              submitDisabled={
-                spawning ||
-                spawnAttachmentsPending ||
-                !spawnTargetProjectId ||
-                !spawnModelResolved ||
-                spawnWorkspaceModeUnresolved
-              }
+              submitDisabled={spawning || spawnFiles.reading || spawnBlocked}
               submitLabel="Spawn"
               submitting={spawning}
               title="Spawn Session"
@@ -3904,19 +4160,28 @@ export function Dashboard() {
           ) : null}
 
           {terminalSession ? (
-            <TerminalModal onClose={() => syncTerminalFilter(null)} session={terminalSession} />
+            <TerminalModal
+              key={terminalKey}
+              onClose={() => syncTerminalFilter(null)}
+              onOpenRequest={openRequest}
+              requestOpen={!!askSession}
+              requestPending={requestPending}
+              session={terminalSession}
+            />
           ) : null}
           {askSession ? (
-            <NeedsInputDialog
-              // Live list entry feeds progress; the opened snapshot keeps the modal up once answered.
-              session={
-                allSessions.find(
-                  (entry) => entry.id === askSession.id && !entry.requestNeedsDetail,
-                ) ?? askSession
-              }
-              onAnswered={() => void queryClient.invalidateQueries({ queryKey: sessionsQueryKey })}
-              onClose={() => setAskSession(null)}
-            />
+            <div className="relative z-[100]" ref={setOverlayContainer}>
+              <NeedsInputDialog
+                overlayContainer={overlayContainer}
+                session={liveAsk && !liveAsk.requestNeedsDetail ? liveAsk : askSession}
+                onAnswered={() => {
+                  void queryClient.invalidateQueries({ queryKey: sessionsQueryKey });
+                  if (terminalSession)
+                    void queryClient.invalidateQueries({ queryKey: terminalQueryKey });
+                }}
+                onClose={() => setAskSession(null)}
+              />
+            </div>
           ) : null}
           {actionDialogs.dialogs}
           {openPrAction ? (
@@ -3946,9 +4211,12 @@ export function Dashboard() {
             />
           ) : null}
         </main>
-        <ToastViewport toasts={toasts} onDismiss={dismissToast} />
+        <div className={terminalSession ? "relative z-[95]" : undefined}>
+          <ToastViewport toasts={toasts} onDismiss={dismissToast} />
+        </div>
         <StatusBar onOpenCron={() => setCronOpen(true)} sessionsKey={sessionsQueryKey} />
       </div>
     </TagsContext.Provider>
   );
+  return <ShortcutHints phone={isMobile}>{dashboard}</ShortcutHints>;
 }

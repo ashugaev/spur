@@ -66,6 +66,59 @@ function makeVoiceInput(overrides: Partial<UseVoiceInput> = {}): UseVoiceInput {
 }
 
 describe("FileAttachmentTextarea", () => {
+  it("keeps compact toolbar, attachment and voice actions next to the draft", () => {
+    const voice = makeVoiceInput();
+    render(
+      <FileAttachmentTextarea
+        attachments={[]}
+        onAddFiles={vi.fn()}
+        onChange={vi.fn()}
+        onRemoveAttachment={vi.fn()}
+        placeholder="Message"
+        toolbar={<button type="button">Queue</button>}
+        value="Draft"
+        voice={voice}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Queue" })).toBeVisible();
+    const clear = screen.getByRole("button", { name: "Clear text" });
+    expect(clear).toHaveClass("size-11");
+    expect(clear).not.toHaveClass("border");
+    expect(clear.firstElementChild).toHaveClass("size-3");
+    expect(screen.getByRole("button", { name: "Attach file" })).toBeVisible();
+    const tools = screen.getByRole("button", { name: "Attach file" }).parentElement;
+    expect(tools).toHaveClass("flex", "justify-between");
+    expect(tools).toContainElement(screen.getByRole("button", { name: "Start voice recording" }));
+    fireEvent.click(screen.getByRole("button", { name: "Start voice recording" }));
+    expect(voice.toggleRecording).toHaveBeenCalledOnce();
+    expect(screen.getByRole("textbox")).toHaveValue("Draft");
+  });
+
+  it.each([
+    { recording: true, label: "Stop voice recording" },
+    { recording: false, label: "Play failed voice recording" },
+  ])("positions $label inside the compact textarea row", ({ recording, label }) => {
+    render(
+      <FileAttachmentTextarea
+        attachments={[]}
+        onAddFiles={vi.fn()}
+        onChange={vi.fn()}
+        onRemoveAttachment={vi.fn()}
+        placeholder="Message"
+        toolbar={<button type="button">Queue</button>}
+        value="Draft"
+        voice={makeVoiceInput({ recording, hasRetainedTake: !recording })}
+      />,
+    );
+    const control = screen.getByRole("button", { name: label });
+    expect(control).toHaveClass("h-8", "w-8", "border", "after:-inset-[7px]");
+    const overlay = control.parentElement;
+    expect(overlay).toHaveClass("absolute", "top-0", recording ? "right-0" : "right-11");
+    expect(overlay?.parentElement).toHaveClass("size-11");
+    expect(overlay?.parentElement).not.toHaveClass("relative");
+    expect(screen.getByRole("textbox")).toHaveClass(recording ? "pr-12" : "pr-44");
+  });
+
   beforeEach(() => {
     filesFromDataTransferMock.mockReset();
   });

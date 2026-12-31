@@ -6,6 +6,63 @@ import { ConversationView } from "@/components/ConversationView";
 import type { TranscriptEntry } from "@/lib/types";
 
 describe("ConversationView", () => {
+  it("groups consecutive phone tool calls, retaining their contents and message authors", () => {
+    render(
+      <ConversationView
+        phone
+        fillAvailableHeight
+        entries={[
+          { kind: "tool", name: "Read", inputSummary: "first", timestampMs: 0 },
+          { kind: "tool", name: "Read", inputSummary: "second", timestampMs: 420_000 },
+          { kind: "message", role: "user", text: "Next" },
+          { kind: "message", role: "assistant", text: "Done" },
+          { kind: "tool", name: "Search" },
+        ]}
+        messages={[]}
+        durationMs={0}
+        isWorking={false}
+        agent="claude"
+        onAnswer={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("first")).not.toBeVisible();
+    expect(screen.getByText("7m")).toBeVisible();
+    fireEvent.click(screen.getByText("2 tool calls"));
+    expect(screen.getByText("second")).toBeVisible();
+    expect(screen.getByText("You")).toBeVisible();
+    expect(screen.getByText("claude")).toBeVisible();
+    expect(screen.getByText("Search")).toBeVisible();
+  });
+
+  it("omits out-of-range phone timestamps without losing messages or valid times", () => {
+    render(
+      <ConversationView
+        phone
+        entries={[
+          { kind: "tool", name: "Read", timestampMs: 0 },
+          { kind: "tool", name: "Write", timestampMs: Number.MAX_VALUE },
+          { kind: "message", role: "user", text: "Next", timestampMs: Number.MAX_VALUE },
+          {
+            kind: "message",
+            role: "assistant",
+            text: "Done",
+            timestampMs: new Date(2026, 0, 1, 9, 15).getTime(),
+          },
+        ]}
+        messages={[]}
+        durationMs={0}
+        isWorking={false}
+        agent="claude"
+        onAnswer={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("You")).toHaveTextContent(/^You$/);
+    expect(screen.getByText("2 tool calls")).toHaveTextContent(/^2 tool calls$/);
+    expect(screen.getByText("Next")).toBeVisible();
+    expect(screen.getByText("Done")).toBeVisible();
+    expect(screen.getByText("09:15")).toBeVisible();
+  });
+
   it("renders nothing when there are no entries or messages", () => {
     const { container } = render(
       <ConversationView
