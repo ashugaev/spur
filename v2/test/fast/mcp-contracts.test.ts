@@ -133,10 +133,10 @@ vi.mock("../../src/session-service.js", async (importOriginal) => {
 
 // Review metadata before re-pinning declarations/DTOs; implementation-only edits keep pins.
 const reviewedFingerprints = {
-  "server.ts": "293376b47cc8357a1ef8d87d2cf8f5df02d099cf3b27cdb9422134dcad571033",
+  "server.ts": "91cf2eeaa994b518455838be90491b59affba49ad19b749533f8c403b39c36cc",
   "types.ts": "02dc09e5a0d491e8d0ea04fd9d1ca837391f8b487b731f30343a81749c1013fa",
   "cron-job-editor.ts": "7d0ce6ce37a635d5f035bc7cd06987be06fbb669f086dfaa480fb9bc856a1a1e",
-  "session-service.ts": "75001b23f1b444cd88354feb9dd99f64ac9b5aeae8bd023d670351063f978ccf",
+  "session-service.ts": "98c3e5dc44cbb8e3435db4ab11ef167a81b15c09720c68454f7b6e751f58ee95",
   "session-summary.ts": "c0c049c81066939e7c3c4012fe67bb4f7366f4d5f01f7ede60bf351dc7291a5b",
   "session-transitions.ts": "78f5b8d6022a83ffa694c9cbcd829ee8967ef57c5ccc026fb09b84624ea8a0fc",
   "session-slots.ts": "d1d1ad7724c3e4467368bb709b378b64528892b458e336eb9e774c641bcba93f",
@@ -186,9 +186,9 @@ describe("daemon MCP operation contracts", () => {
       (entry) =>
         `${entry.method} ${entry.path.replace(/\{([^}]+)\}/g, (_match, name: string) => (entry.catchAllPathParams?.includes(name) ? "{*}" : "{}"))}`,
     ).sort();
-    expect(routes).toHaveLength(152);
+    expect(routes).toHaveLength(154);
     expect(contracts).toEqual(routes);
-    expect(new Set(DAEMON_OPERATIONS.map((entry) => entry.operationId)).size).toBe(152);
+    expect(new Set(DAEMON_OPERATIONS.map((entry) => entry.operationId)).size).toBe(154);
     expect(getDaemonOperation("issue_auth_lease")).toBeUndefined();
     expect(getDaemonOperation("release_auth_lease")).toBeUndefined();
     expect(
@@ -200,6 +200,7 @@ describe("daemon MCP operation contracts", () => {
       "release_auth_lease",
       "rename_session_branch",
       "send_held_message",
+      "update_task_retention",
     ]);
     expect(getDaemonOperation("get_latest_snapshots_by_link")?.query).toContainEqual(
       expect.objectContaining({ name: "link", type: "string[]", required: true }),
@@ -717,7 +718,7 @@ describe("daemon MCP operation contracts", () => {
         nextOffset?: number;
       } = describeDaemonOperations({ offset, limit: 7 });
       ids.push(...page.operations.map((entry) => entry.operationId));
-      expect(page.total).toBe(148);
+      expect(page.total).toBe(149);
       expect(
         page.operations.every(
           (entry) => Object.keys(entry).sort().join(",") === "method,operationId,path,summary",

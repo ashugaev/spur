@@ -63,6 +63,8 @@ Project is a configured project id, the Shepherd project, a page project or an u
 - `GET /tasks/:project/:taskId`
 - `PATCH /tasks/:project/:taskId` — body `expectedRevision` plus editable fields; status excluded.
 - `POST /tasks/:project/:taskId/status` — body `expectedRevision`, `status`.
+- `PATCH /tasks/:project/:taskId/retention` — archive final tasks or set retention days at `expectedRevision`, CLI or UI origin without a session caller, `v2/src/tasks.ts`.
+- `POST /tasks/:project/:taskId/cleanup` — preview archived task history deletion or apply its token with CLI or UI origin without a session caller, `v2/src/task-retention.ts`.
 - `GET /tasks/:project/:taskId/journal` — `after` sequence, `limit` 1..200 (default 100), committed departures and reopens delayed by busy storage appear after recovery, `v2/src/tasks.ts`.
 - `POST /tasks/:project/:taskId/journal` — append a note, `v2/src/tasks.ts`.
 - `GET /tasks/:project/:taskId/knowledge` — latest or `revision`, `404 knowledge_not_found`, `v2/src/tasks.ts`.
