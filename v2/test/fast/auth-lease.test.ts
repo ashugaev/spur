@@ -16,6 +16,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { AuthorizationCooldownError, AuthorizationError } from "../../src/auth-accounts.js";
 import {
   AuthLease,
+  NO_READY_CODEX_LEASE_ACCOUNT,
   ownerAlive,
   readAuthLeaseStore,
   writeAuthLeaseStore,
@@ -193,6 +194,45 @@ describe("AuthLease client", () => {
       expect(fetchMock.mock.calls.map(([, init]) => init?.method)).toEqual(["POST", "POST"]);
     },
   );
+
+  it("preserves the exact legacy no-ready-account conflict only for opted-in binds", async () => {
+    const { dataDir, configPath } = fixture();
+    const fetchMock = vi.fn<typeof fetch>(async () =>
+      json(409, { error: NO_READY_CODEX_LEASE_ACCOUNT }),
+    );
+    const lease = new AuthLease("http://127.0.0.1:4320", dataDir, configPath, fetchMock);
+    const cooldown = await lease
+      .register("sp-1", { preserveCooldown: true, durableCleanup: true })
+      .catch((error: unknown) => error);
+    expect(cooldown).toBeInstanceOf(AuthorizationCooldownError);
+    expect(cooldown).toMatchObject({ provider: "codex", cooldownUntil: null });
+    const ordinary = await lease.register("sp-1").catch((error: unknown) => error);
+    expect(ordinary).toBeInstanceOf(AuthorizationError);
+    expect(ordinary).not.toBeInstanceOf(AuthorizationCooldownError);
+    expect(ordinary).toHaveProperty(
+      "message",
+      `Host authorization lease refused: HTTP 409: ${NO_READY_CODEX_LEASE_ACCOUNT}`,
+    );
+    expect(fetchMock.mock.calls.map(([, init]) => init?.method)).toEqual(["POST", "POST"]);
+  });
+
+  it.each([
+    [404, { error: NO_READY_CODEX_LEASE_ACCOUNT }],
+    [500, { error: NO_READY_CODEX_LEASE_ACCOUNT }],
+    [409, { error: `${NO_READY_CODEX_LEASE_ACCOUNT}.` }],
+    [409, { error: NO_READY_CODEX_LEASE_ACCOUNT, retryable: true }],
+    [409, [NO_READY_CODEX_LEASE_ACCOUNT]],
+  ])("keeps near-match legacy refusals generic (%s %j)", async (status, body) => {
+    const { dataDir, configPath } = fixture();
+    const fetchMock = vi.fn<typeof fetch>(async () => json(status, body));
+    const lease = new AuthLease("http://127.0.0.1:4320", dataDir, configPath, fetchMock);
+    const failure = await lease
+      .register("sp-1", { preserveCooldown: true, durableCleanup: true })
+      .catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(AuthorizationError);
+    expect(failure).not.toBeInstanceOf(AuthorizationCooldownError);
+    expect(fetchMock.mock.calls.map(([, init]) => init?.method)).toEqual(["POST"]);
+  });
 
   it.each([
     [400, "codex", null],

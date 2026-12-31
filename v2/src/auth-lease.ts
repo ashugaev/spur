@@ -17,6 +17,7 @@ import { registrationSchema, type AuthRegistration } from "./auth-proxy.js";
 /** Host-issued companion binding ids; never a session id. */
 export const AUTH_LEASE_ID_PATTERN = /^lease_[0-9a-f]{32}$/;
 export const MAX_AUTH_LEASES = 32;
+export const NO_READY_CODEX_LEASE_ACCOUNT = "No ready codex account to lease";
 const REQUEST_TIMEOUT_MS = 10_000;
 const RELEASE_TIMEOUT_MS = 2_000;
 const OWNER_PROBE_TIMEOUT_MS = 1_000;
@@ -28,6 +29,7 @@ const cooldownSchema = z.object({
   provider: z.literal("codex").nullish(),
   cooldownUntil: z.iso.datetime({ offset: true }).nullish(),
 });
+const legacyNoReadySchema = z.object({ error: z.literal(NO_READY_CODEX_LEASE_ACCOUNT) }).strict();
 
 const storeSchema = z
   .object({
@@ -194,6 +196,8 @@ export class AuthLease {
             cooldown.data.provider ?? null,
             cooldown.data.cooldownUntil ?? null,
           );
+        if (legacyNoReadySchema.safeParse(body).success)
+          throw new AuthorizationCooldownError(message, "codex");
       }
       throw new AuthorizationError(message);
     }
