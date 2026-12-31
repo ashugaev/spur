@@ -2031,6 +2031,7 @@ export async function startServer(
           agent,
           ...(await listAgentModelCatalog(agent, {
             codexHomePath: service.config.models.codexHome,
+            dataDir: service.config.dataDir,
           })),
         });
         return;
