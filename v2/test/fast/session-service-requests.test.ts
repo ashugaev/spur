@@ -10,6 +10,8 @@ import {
   agentInterruptKeysMock,
   createSessionStore,
   createAgentSubmitAckBindingMock,
+  createTelegramTopicMock,
+  deleteTelegramMessageMock,
   disposeSessionServiceHarness,
   ghMock,
   killTmuxSessionMock,
@@ -29,6 +31,7 @@ import {
   readSessionArtifactMock,
   readSessionMock,
   readTelegramReplyTargetMock,
+  recordTelegramMessagesMock,
   resetSessionServiceHarness,
   resumeAgentSubmitAckBindingMock,
   retireTelegramRequestChoicesMock,
@@ -45,13 +48,15 @@ import {
   writeSessionMock,
   writeTelegramOfferMock,
 } from "../helpers/session-service-harness.js";
+import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type * as metadata from "../../src/metadata.js";
 import type * as sessionArtifactsModule from "../../src/session-artifacts.js";
 import type { InterfaceConsent } from "../../src/review-interface-consent.js";
 import type { SessionAttentionEvent } from "../../src/session-request.js";
-import type { TelegramPhoto } from "../../src/telegram-source-state.js";
+import { TelegramReplyPartialError, type TelegramPhoto } from "../../src/telegram-source-state.js";
 import type { SessionRecord, SessionView, TodoWaitTarget } from "../../src/types.js";
 import type { SessionLifecycleRegister } from "../../src/session-lifecycle.js";
 
@@ -2154,11 +2159,11 @@ describe("SessionService requests", () => {
         service.attentionEvents.subscribe((event) => events.push(event));
 
         await expect(
-          service.answerRequest("api-1", { ...at, kind: "option", value: "nope" }),
+          service.answerRequest("api-1", { ...at, kind: "option", value: "nope" }, "ui"),
         ).rejects.toMatchObject({ statusCode: 400, code: "invalid_answer" });
         const answers = await Promise.allSettled([
-          service.answerRequest("api-1", { ...at, kind: "option", value: "deploy" }),
-          service.answerRequest("api-1", { ...at, kind: "text", text: "ship it" }),
+          service.answerRequest("api-1", { ...at, kind: "option", value: "deploy" }, "ui"),
+          service.answerRequest("api-1", { ...at, kind: "text", text: "ship it" }, "ui"),
         ]);
 
         expect(answers.map((answer) => answer.status).sort()).toEqual(["fulfilled", "rejected"]);
@@ -2178,6 +2183,7 @@ describe("SessionService requests", () => {
           },
         ]);
         expect((await service.get("api-1")).request).toBeUndefined();
+        expect(deleteTelegramMessageMock).not.toHaveBeenCalled();
       } finally {
         service.dispose();
       }
@@ -4500,12 +4506,154 @@ describe("SessionService requests", () => {
     const firstPost = ["Question 1/2", "", "Deploy now?", "", "1. Yes", "2. Later"].join("\n");
     const secondPost = ["Question 2/2", "", "Which targets?", "", "1. Web", "2. CLI"].join("\n");
 
+    it.each([false, true])(
+      "deletes only the accepted app question after its pending post settles (partial=%s)",
+      async (partial) => {
+        const { recordTelegramMessages } =
+          await vi.importActual<typeof metadata>("../../src/metadata.js");
+        recordTelegramMessagesMock.mockImplementation(recordTelegramMessages);
+        recordTelegramMessages(
+          TEST_DATA_DIR,
+          "api",
+          "agentChat",
+          { sessionId: "api-1", chatId: -1001 },
+          [90],
+        );
+        const service = await telegramService();
+        holdFinalAnswerDelivery(service);
+        let releaseSend = () => {};
+        const sendHeld = new Promise<void>((resolve) => {
+          releaseSend = resolve;
+        });
+        try {
+          sendTelegramReplyMock
+            .mockImplementationOnce(async () => {
+              await sendHeld;
+              if (partial) throw new TelegramReplyPartialError("Incomplete album", [11, 12]);
+              return { messageIds: [11, 12] };
+            })
+            .mockResolvedValueOnce({ messageIds: [13] });
+          if (partial)
+            deleteTelegramMessageMock.mockRejectedValueOnce(new Error("Delete rejected"));
+          const { request } = await service.writeTaskStatus("api-1", twoQuestions);
+          const post = (
+            service as unknown as { postTelegramQuestion(sessionId: string): Promise<void> }
+          ).postTelegramQuestion.bind(service);
+          const posting = post("api-1");
+          const overlapping = post("api-1");
+          await vi.waitFor(() => expect(sendTelegramReplyMock).toHaveBeenCalledOnce());
+          const answer = {
+            kind: "option" as const,
+            requestId: request?.id ?? "",
+            questionIndex: 0,
+            value: "deploy",
+          };
+          await expect(
+            service.answerRequest("api-1", { ...answer, questionIndex: 1 }, "ui"),
+          ).rejects.toThrow("Question 1/2 is current");
+          await service.answerRequest("api-1", answer, "ui");
+          await expect(service.answerRequest("api-1", answer, "ui")).rejects.toThrow(
+            "Question 2/2 is current",
+          );
+          await vi.waitFor(() => expect(sendTelegramReplyMock).toHaveBeenCalledTimes(2));
+          expect(sendTelegramReplyMock.mock.calls[1]?.[2]).toBe(secondPost);
+          expect(deleteTelegramMessageMock).not.toHaveBeenCalled();
+
+          releaseSend();
+          await Promise.all([posting, overlapping]);
+          await vi.waitFor(() => expect(deleteTelegramMessageMock).toHaveBeenCalledTimes(2));
+          expect(deleteTelegramMessageMock.mock.calls).toEqual([
+            [telegramSource, -1001, 11],
+            [telegramSource, -1001, 12],
+          ]);
+          await service.answerRequest(
+            "api-1",
+            {
+              kind: "options",
+              requestId: answer.requestId,
+              questionIndex: 1,
+              values: ["web"],
+            },
+            "ui",
+          );
+          await vi.waitFor(() => expect(deleteTelegramMessageMock).toHaveBeenCalledTimes(3));
+          expect(deleteTelegramMessageMock).toHaveBeenLastCalledWith(telegramSource, -1001, 13);
+          expect(readSessionMock(TEST_DATA_DIR, "api-1")?.queuedMessages?.messages).toEqual([
+            "Answers to your questions:\n1. Deploy now?\ndeploy\n2. Which targets?\nweb",
+          ]);
+          expect(sendTelegramReplyMock).toHaveBeenCalledTimes(2);
+        } finally {
+          releaseSend();
+          service.dispose();
+        }
+      },
+    );
+
+    it("deletes an app-answered question from General without creating or settling a topic", async () => {
+      const { recordTelegramMessages, writeTelegramAllocation, readTelegramAllocation } =
+        await vi.importActual<typeof metadata>("../../src/metadata.js");
+      recordTelegramMessagesMock.mockImplementation(recordTelegramMessages);
+      const service = await telegramService();
+      holdFinalAnswerDelivery(service);
+      try {
+        readTelegramReplyTargetMock.mockReturnValue(null);
+        writeTelegramAllocation(TEST_DATA_DIR, {
+          sessionId: "api-1",
+          attemptId: "test-attempt",
+          route: {
+            projectId: "api",
+            sourceId: "agentChat",
+            chatId: -1001,
+            credentialHash: createHash("sha256").update(telegramSource.token).digest("hex"),
+            provenance: "retained",
+          },
+          phase: "unknown",
+        });
+        sendTelegramReplyMock.mockResolvedValueOnce({ messageIds: [21] });
+        const { request } = await service.writeTaskStatus("api-1", declaration);
+        await advanceTicks(1);
+        await vi.waitFor(() => expect(recordTelegramMessagesMock).toHaveBeenCalledOnce());
+        expect(sendTelegramReplyMock).toHaveBeenCalledWith(
+          telegramSource,
+          { chatId: -1001 },
+          expect.stringContaining("Topic unavailable"),
+          expect.anything(),
+        );
+        await service.answerRequest(
+          "api-1",
+          {
+            kind: "option",
+            requestId: request?.id ?? "",
+            questionIndex: 0,
+            value: "deploy",
+          },
+          "ui",
+        );
+        await vi.waitFor(() =>
+          expect(deleteTelegramMessageMock).toHaveBeenCalledExactlyOnceWith(
+            telegramSource,
+            -1001,
+            21,
+          ),
+        );
+        expect(readTelegramAllocation(TEST_DATA_DIR, "api-1")?.phase).toBe("unknown");
+        expect(createTelegramTopicMock).not.toHaveBeenCalled();
+      } finally {
+        service.dispose();
+      }
+    });
+
     it("S10/S10d/S10f: posts the current question, the next after an answer, never twice", async () => {
+      const { recordTelegramMessages } =
+        await vi.importActual<typeof metadata>("../../src/metadata.js");
+      recordTelegramMessagesMock.mockImplementation(recordTelegramMessages);
+      sendTelegramReplyMock.mockResolvedValueOnce({ messageIds: [41] });
       const service = await telegramService();
       try {
         const { request } = await service.writeTaskStatus("api-1", twoQuestions);
         await advanceTicks(1);
         await vi.waitFor(() => expect(sendTelegramReplyMock).toHaveBeenCalledTimes(1));
+        await vi.waitFor(() => expect(recordTelegramMessagesMock).toHaveBeenCalledOnce());
         expect(sendTelegramReplyMock.mock.calls[0]?.[2]).toBe(firstPost);
         expect(sendTelegramReplyMock.mock.calls[0]?.[3]).toMatchObject({
           buttons: [
@@ -4540,6 +4688,7 @@ describe("SessionService requests", () => {
           0,
         );
         expect(sendTelegramReplyMock.mock.calls[1]?.[2]).toBe(secondPost);
+        expect(deleteTelegramMessageMock).not.toHaveBeenCalled();
         // A multi-select is answered by typing numbers: no buttons.
         expect(sendTelegramReplyMock.mock.calls[1]?.[3]).not.toHaveProperty("buttons");
 
@@ -4550,7 +4699,11 @@ describe("SessionService requests", () => {
       }
     });
 
-    it("posts the question once across automated delivery and restart", async () => {
+    it("posts the question once across restart and deletes the recorded post on app answer", async () => {
+      const { recordTelegramMessages } =
+        await vi.importActual<typeof metadata>("../../src/metadata.js");
+      recordTelegramMessagesMock.mockImplementation(recordTelegramMessages);
+      sendTelegramReplyMock.mockResolvedValueOnce({ messageIds: [31] });
       const first = await telegramService();
       let recorded: SessionRecord | null | undefined;
       let requestId: string | undefined;
@@ -4583,6 +4736,24 @@ describe("SessionService requests", () => {
         expect((await service.get("api-1")).request).toMatchObject({ id: requestId });
         expect(sendTelegramReplyMock).toHaveBeenCalledTimes(1);
         expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(1);
+        holdFinalAnswerDelivery(service);
+        await service.answerRequest(
+          "api-1",
+          {
+            kind: "option",
+            requestId: requestId ?? "",
+            questionIndex: 0,
+            value: "wait",
+          },
+          "ui",
+        );
+        await vi.waitFor(() =>
+          expect(deleteTelegramMessageMock).toHaveBeenCalledExactlyOnceWith(
+            telegramSource,
+            -1001,
+            31,
+          ),
+        );
       } finally {
         service.dispose();
       }

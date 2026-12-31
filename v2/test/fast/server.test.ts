@@ -2577,6 +2577,7 @@ describe("startServer", () => {
     const originalAnswer = SessionService.prototype.answerQuestion;
     const originalRequest = SessionService.prototype.answerRequest;
     const answers: unknown[] = [];
+    const answerOrigins: unknown[] = [];
     const sendOptions: unknown[] = [];
     SessionService.prototype.send = async function mockSend(sessionId, _request, options) {
       sendOptions.push(options);
@@ -2588,8 +2589,10 @@ describe("startServer", () => {
     SessionService.prototype.answerRequest = async function mockRequest(
       _id,
       answer: RequestAnswer,
+      origin,
     ) {
       answers.push(answer);
+      answerOrigins.push(origin);
       if (answer.kind === "text")
         throw new RequestSupersededError("Question 2/2 is current", "index");
       if (answer.kind === "consent_decision")
@@ -2630,18 +2633,18 @@ describe("startServer", () => {
       expect((await post("/sessions/demo-1/answer", { optionIndex: 1 })).status).toBe(200);
       expect(
         (
-          await post("/sessions/demo-1/answer", {
-            requestId: "r1",
-            questionIndex: 0,
-            values: ["web", "cli"],
-          })
+          await post(
+            "/sessions/demo-1/answer",
+            { requestId: "r1", questionIndex: 0, values: ["web", "cli"] },
+            { "x-spur-origin": "ui" },
+          )
         ).status,
       ).toBe(200);
-      const stale = await post("/sessions/demo-1/answer", {
-        requestId: "r1",
-        questionIndex: 0,
-        text: "late",
-      });
+      const stale = await post(
+        "/sessions/demo-1/answer",
+        { requestId: "r1", questionIndex: 0, text: "late" },
+        { "x-spur-origin": "cli" },
+      );
       expect(stale.status).toBe(409);
       await expect(stale.json()).resolves.toMatchObject({
         code: "request_superseded",
@@ -2677,6 +2680,7 @@ describe("startServer", () => {
         { kind: "consent_decision", challenge: "c-decided", decision: "approved" },
         { kind: "consent_decision", challenge: "c-policy", decision: "approved" },
       ]);
+      expect(answerOrigins).toEqual(["ui", undefined, undefined, undefined]);
 
       const human = await post(
         "/sessions/demo-1/send",
