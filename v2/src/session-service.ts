@@ -1,14 +1,18 @@
 import {
   closeSync,
+  constants,
   existsSync,
   fstatSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
   realpathSync,
   statSync,
   writeFileSync,
+  type Stats,
 } from "node:fs";
+import { open, type FileHandle } from "node:fs/promises";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { getBuildId } from "./build-identity.js";
 import { configuredTelegramDefault, inspectTelegramDefault } from "./telegram-routing.js";
@@ -227,6 +231,8 @@ import {
   readCodexRolloutState,
   readCodexTranscriptEntries,
   readCodexUserConfig,
+  scanCodexStartupReceipt,
+  type CodexStartupProgress,
   type CodexConversationReaderState,
   type CodexRolloutReaderState,
   type CodexRolloutStateRecord,
@@ -2496,6 +2502,15 @@ function sameSessionRuntimeOwner(left: SessionRuntimeOwner, right: SessionRuntim
   );
 }
 
+function codexStartupImageIds(record: SessionRecord): string[] {
+  const intent = record.spawnIntent;
+  return record.agent === "codex" &&
+    ((intent?.phase === "launching" && intent.submission.state === "uncertain") ||
+      (intent?.phase === "submitted" && intent.submission.state === "confirmed"))
+    ? intent.startupAttachments.map(({ id }) => id).filter(isImageArtifactPath)
+    : [];
+}
+
 function hasRunningCodexStartupCheckpoint(record: SessionRecord): boolean {
   return (
     record.agent === "codex" &&
@@ -2504,14 +2519,24 @@ function hasRunningCodexStartupCheckpoint(record: SessionRecord): boolean {
   );
 }
 
+function hasFencedCodexStartupCheckpoint(record: SessionRecord): boolean {
+  return hasRunningCodexStartupCheckpoint(record) || codexStartupImageIds(record).length > 0;
+}
+
 function sameStartupCheckpoint(current: SessionRecord, observed: SessionRecord): boolean {
   return (
     current.status === observed.status &&
     current.agentLaunchId === observed.agentLaunchId &&
     sameSessionRuntimeOwner(current, observed) &&
+    current.deskId === observed.deskId &&
+    isDeepStrictEqual(current.auth, observed.auth) &&
     isDeepStrictEqual(current.spawnReceipt, observed.spawnReceipt) &&
     isDeepStrictEqual(current.spawnIntent, observed.spawnIntent)
   );
+}
+
+function startupArtifactIdentity(stat: Stats): string {
+  return JSON.stringify([stat.dev, stat.ino, stat.mode, stat.size, stat.mtimeMs, stat.ctimeMs]);
 }
 
 const startupRecoveryDiagnostics = {
@@ -5545,7 +5570,7 @@ export class SessionService {
   private taskRetention: TaskRetention;
   private readonly backgroundSpawnRuns = new Set<Promise<void>>();
   private readonly durableSpawnRuns = new Set<string>();
-  private readonly durableSpawnIds = new Set<string>();
+  private readonly durableSpawnIds = new Map<string, { progress?: CodexStartupProgress }>();
   private durableRecoveryBusy = false;
   private readonly spawnCompletions = new Map<
     string,
@@ -5566,6 +5591,7 @@ export class SessionService {
   private readonly spawnAdmissionWaiters = new Set<SpawnAdmissionWaiter>();
   private readonly pendingSpawnIds = new Set<string>();
   private admissionStopped = false;
+  private readonly startupReceiptAbort = new AbortController();
   private readonly foregroundSpawnReceipts = new Map<symbol, ForegroundSpawnReceipt>();
   // Source id -> the keyed handoff running for it, so a same-key retry waits for its result.
   private readonly keyedHandoffsInFlight = new Map<
@@ -5989,6 +6015,8 @@ export class SessionService {
     this.transitionsBinding?.unregister();
     this.transitionsBinding = undefined;
     this.admissionStopped = true;
+    this.startupReceiptAbort.abort();
+    this.durableSpawnIds.clear();
     void this.trackBackgroundLoop(this.taskBinder.closeSessionJournalScan());
     for (const waiter of this.spawnAdmissionWaiters) {
       this.cancelSpawnAdmission(waiter, "disposed");
@@ -9232,7 +9260,7 @@ export class SessionService {
         throw new SessionResourceNotFoundError(`Session not found: ${id}`);
       }
     }
-    const owner = this.lifecycle.begin(action, targetIds, operationId);
+    const owner = this.beginLifecycle(action, targetIds, operationId);
     let settled: SessionLifecycleSnapshot;
     let result: SessionView | { completedIds: string[] };
     try {
@@ -9259,6 +9287,15 @@ export class SessionService {
       annotateLifecycleError(error, settled);
       throw error;
     }
+  }
+
+  private beginLifecycle(action: LifecycleAction, targetIds: string[], operationId?: string) {
+    const owner = this.lifecycle.begin(action, targetIds, operationId);
+    for (const id of targetIds) {
+      const registration = this.durableSpawnIds.get(id);
+      if (registration) delete registration.progress;
+    }
+    return owner;
   }
 
   private settleLifecycle(owner: SessionLifecycleSnapshot, succeeded: boolean) {
@@ -23335,7 +23372,13 @@ export class SessionService {
 
   private registerDurableSpawn(record: SessionRecord): void {
     if (!record.spawnIntent || isTerminalSessionStatus(record.status)) return;
-    this.durableSpawnIds.add(record.id);
+    const registration = this.durableSpawnIds.get(record.id);
+    if (!registration) this.durableSpawnIds.set(record.id, {});
+    else if (
+      !codexStartupImageIds(record).length ||
+      record.spawnIntent.submission.state !== "uncertain"
+    )
+      delete registration.progress;
     this.spawnsInFlight.add(record.id);
     if (record.spawnIntent.phase === "queued" || record.spawnIntent.phase === "workspace_ready") {
       this.pendingSpawnIds.add(record.id);
@@ -23360,7 +23403,7 @@ export class SessionService {
     if (this.admissionStopped) return;
     const current = readSession(this.config.dataDir, sessionId);
     if (!current?.spawnIntent || isTerminalSessionStatus(current.status)) return;
-    if (recovery && hasRunningCodexStartupCheckpoint(recovery)) {
+    if (recovery && hasFencedCodexStartupCheckpoint(recovery)) {
       if (!sameStartupCheckpoint(current, recovery)) return;
       if (
         hasIndependentStartupError(current) &&
@@ -23574,6 +23617,130 @@ export class SessionService {
     };
   }
 
+  private async scanCodexImageStartupReceipt(
+    record: SessionRecord,
+    intent: DurableSpawnIntent,
+    imageIds: string[],
+    lifecycle: SessionLifecycleSnapshot,
+    progress: CodexStartupProgress | undefined,
+  ) {
+    const { ackBaseline, message, uncertainAt } = intent.submission;
+    if (
+      !record.agentSessionId ||
+      !intent.pane ||
+      ackBaseline?.agent !== "codex" ||
+      !message ||
+      !uncertainAt ||
+      imageIds.length > MAX_ATTACHMENTS
+    )
+      return null;
+    const workspace = workspaceIdOf(record);
+    const { submission: _submission, ...launchIntent } = intent;
+    const artifacts: { id: string; path: string; handle: FileHandle; identity: string }[] = [];
+    const handles: FileHandle[] = [];
+    const closeArtifacts = async () => {
+      for (const handle of handles) await handle.close().catch(() => {});
+    };
+    let retained = false;
+    try {
+      const cwd = realpathSync(record.worktreePath);
+      const images = [];
+      for (const id of imageIds) {
+        const artifact = readSessionArtifact(this.config.dataDir, workspace, id);
+        if (!artifact) return null;
+        const handle = await open(
+          artifact.path,
+          constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+        );
+        handles.push(handle);
+        const stat = await handle.stat();
+        const identity = startupArtifactIdentity(stat);
+        if (
+          !stat.isFile() ||
+          stat.size > MAX_ATTACHMENT_BYTES ||
+          startupArtifactIdentity(lstatSync(artifact.path)) !== identity
+        )
+          return null;
+        const bytes = Buffer.allocUnsafe(stat.size + 1);
+        let offset = 0;
+        while (offset < bytes.length) {
+          const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+          if (!bytesRead) break;
+          offset += bytesRead;
+        }
+        if (
+          offset !== stat.size ||
+          startupArtifactIdentity(fstatSync(handle.fd)) !== identity ||
+          startupArtifactIdentity(lstatSync(artifact.path)) !== identity
+        )
+          return null;
+        artifacts.push({ id, path: artifact.path, handle, identity });
+        images.push({ path: artifact.path, bytes: bytes.subarray(0, offset), identity });
+      }
+      const pass = await scanCodexStartupReceipt(
+        this.codexSessionsDir(record.id),
+        {
+          nativeSessionId: record.agentSessionId,
+          worktreePath: cwd,
+          offsets: ackBaseline.offsets,
+          uncertainAt,
+          message,
+          images,
+          attemptIdentity: JSON.stringify([
+            record.id,
+            record.project,
+            workspace,
+            record.deskId,
+            record.status,
+            record.tmuxSession,
+            record.launchCommand,
+            record.agentLaunchId,
+            record.worktreePath,
+            record.spawnReceipt,
+            launchIntent,
+            record.auth,
+            lifecycle.instanceId,
+            lifecycle.revision,
+            imageIds,
+          ]),
+        },
+        this.startupReceiptAbort.signal,
+        progress,
+      );
+      if (!pass) return null;
+      retained = true;
+      return {
+        outcome: pass.outcome,
+        revalidate: pass.revalidate,
+        artifactsUnchanged: () => {
+          try {
+            return (
+              artifacts.every(
+                ({ id, path, handle, identity }) =>
+                  readSessionArtifact(this.config.dataDir, workspace, id)?.path === path &&
+                  startupArtifactIdentity(fstatSync(handle.fd)) === identity &&
+                  startupArtifactIdentity(lstatSync(path)) === identity,
+              ) && realpathSync(record.worktreePath) === cwd
+            );
+          } catch {
+            return false;
+          }
+        },
+        async close(): Promise<void> {
+          try {
+            await pass.close();
+          } finally {
+            await closeArtifacts();
+          }
+        },
+      };
+    } catch {
+      return null;
+    } finally {
+      if (!retained) await closeArtifacts();
+    }
+  }
+
   private readCurrentStartupCheckpoint(observed: SessionRecord): SessionRecord | null {
     if (this.admissionStopped) return null;
     const current = readSession(this.config.dataDir, observed.id);
@@ -23583,17 +23750,23 @@ export class SessionService {
   private async recoverDurableRuntime(record: SessionRecord): Promise<void> {
     const intent = record.spawnIntent;
     if (!intent) return;
-    const fenceStartupReceipt = hasRunningCodexStartupCheckpoint(record);
+    const startupImageIds =
+      intent.submission.state === "uncertain" ? codexStartupImageIds(record) : [];
+    const registration = this.durableSpawnIds.get(record.id);
+    const lifecycle = this.lifecycle.snapshot(record.id);
+    if (startupImageIds.length && this.restoreOwnsRuntimeRecovery(record.id)) return;
     if (record.agent === "opencode" && !record.agentSessionId) {
       throw new Error(`OpenCode native launch identity remains uncertain for ${record.id}`);
     }
     const evidence = await this.observeDurableRuntime(record);
+    if (registration && evidence.state !== "matching") delete registration.progress;
     if (evidence.state === "unknown") throw new Error(evidence.reason);
     const openCodeLaunchConfirmed =
       record.agent === "opencode" &&
       record.agentSessionId !== undefined &&
       (await waitForOpenCodeLaunchMessage(record.agentSessionId, record.worktreePath, 0));
     if (evidence.state === "absent") {
+      const fenceStartupReceipt = hasRunningCodexStartupCheckpoint(record);
       await this.withWorkspaceLifecycleLocks(record.id, async () => {
         let current = readSession(this.config.dataDir, record.id);
         if (
@@ -23681,7 +23854,21 @@ export class SessionService {
         observed.generation.processStarttime === generation.processStarttime
       );
     };
-    if (intent.submission.state !== "confirmed" && !openCodeLaunchConfirmed) {
+    const fenceStartupReceipt = hasFencedCodexStartupCheckpoint(record);
+    const imagePass = startupImageIds.length
+      ? await this.scanCodexImageStartupReceipt(
+          record,
+          intent,
+          startupImageIds,
+          lifecycle,
+          registration?.progress,
+        )
+      : null;
+    if (startupImageIds.length && !imagePass) {
+      if (registration) delete registration.progress;
+      return;
+    }
+    if (!imagePass && intent.submission.state !== "confirmed" && !openCodeLaunchConfirmed) {
       const message = intent.submission.message;
       if (intent.submission.state === "pending" && message !== undefined) {
         if (message.trim()) {
@@ -23748,8 +23935,8 @@ export class SessionService {
           throw new Error(startupRecoveryMessage("uncertainSubmission", record.id));
       }
     }
-    await this.withWorkspaceLifecycleLocks(record.id, async () => {
-      const current = readSession(this.config.dataDir, record.id);
+    const adopt = async () => {
+      let current = readSession(this.config.dataDir, record.id);
       if (
         this.admissionStopped ||
         !current?.spawnIntent ||
@@ -23758,13 +23945,40 @@ export class SessionService {
         (fenceStartupReceipt && !sameStartupCheckpoint(current, record))
       )
         return;
+      const currentSubmission = current.spawnIntent.submission;
+      if (imagePass) {
+        if (!(await verifyAgentLiveness(current).catch(() => false))) return;
+        if (!imagePass.revalidate() || !imagePass.artifactsUnchanged()) return;
+        const verified = this.readCurrentStartupCheckpoint(record);
+        const latestLifecycle = this.lifecycle.snapshot(record.id);
+        if (
+          !verified ||
+          !registration ||
+          registration !== this.durableSpawnIds.get(record.id) ||
+          latestLifecycle.instanceId !== lifecycle.instanceId ||
+          latestLifecycle.revision !== lifecycle.revision ||
+          this.restoreOwnsRuntimeRecovery(record.id)
+        )
+          return;
+        if ("progress" in imagePass.outcome) registration.progress = imagePass.outcome.progress;
+        else delete registration.progress;
+        if (imagePass.outcome.kind !== "confirmed") {
+          this.holdDurableSpawn(
+            record.id,
+            startupRecoveryMessage("uncertainSubmission", record.id),
+            verified,
+          );
+          return;
+        }
+        current = verified;
+      }
       const confirmed = this.checkpointSpawn(current, "submitted", {
-        ...current.spawnIntent.submission,
+        ...currentSubmission,
         state: "confirmed",
       });
-      if (!(await verifyAgentLiveness(confirmed)))
+      if (!imagePass && !(await verifyAgentLiveness(confirmed)))
         throw new Error(startupRecoveryMessage("changedGeneration", record.id));
-      const latest = readSession(this.config.dataDir, record.id);
+      const latest = !imagePass ? readSession(this.config.dataDir, record.id) : confirmed;
       if (
         latest?.spawnIntent?.submission.state !== "confirmed" ||
         isTerminalSessionStatus(latest.status) ||
@@ -23781,6 +23995,7 @@ export class SessionService {
       this.assertSpawnNotKilled(launched.id);
       launched = this.carrySpawnQueue(launched);
       writeSession(this.config.dataDir, launched);
+      const adopted = launched;
       const project = this.getProject(launched.project);
       const recoverySidecar = fenceStartupReceipt ? startupSidecarHold(latest) : undefined;
       const requiredSidecar =
@@ -23813,13 +24028,13 @@ export class SessionService {
         this.holdDurableSpawn(
           record.id,
           startupSidecarRecoveryPrefix(record.id) + error.message,
-          confirmed,
+          adopted,
         );
         return;
       }
       if (retryIncomplete()) return;
       if (fenceStartupReceipt) {
-        const current = this.readCurrentStartupCheckpoint(confirmed);
+        const current = this.readCurrentStartupCheckpoint(adopted);
         if (!current) return;
         launched = current;
       }
@@ -23837,12 +24052,17 @@ export class SessionService {
       if (completion) completion.resolve(await this.enrich(launched));
       this.spawnCompletions.delete(record.id);
       if (this.shouldRunDelivery(launched)) this.scheduleDeliveryRunner(launched.id);
-    });
+    };
+    try {
+      await this.withWorkspaceLifecycleLocks(record.id, adopt);
+    } finally {
+      await imagePass?.close();
+    }
   }
 
   private async recoverDurableSpawns(): Promise<void> {
     if (this.admissionStopped || this.durableRecoveryBusy) return;
-    const ids = [...this.durableSpawnIds].filter((id) => !this.durableSpawnRuns.has(id));
+    const ids = [...this.durableSpawnIds.keys()].filter((id) => !this.durableSpawnRuns.has(id));
     if (ids.length === 0) return;
     const sessionId = ids[this.durableRecoveryCursor++ % ids.length];
     if (!sessionId) return;
@@ -32600,7 +32820,7 @@ export class SessionService {
     let coldRestoreSucceeded = false;
     try {
       if (options?.coldInput) {
-        coldOwner = this.lifecycle.begin("restore", [session.id]);
+        coldOwner = this.beginLifecycle("restore", [session.id]);
         this.coldRestoreOwners.set(session.id, coldOwner);
         if (options.preparedObservation) options.preparedObservation.revision = coldOwner.revision;
       }
@@ -33246,7 +33466,7 @@ export class SessionService {
     if (!readSession(this.config.dataDir, sessionId)) {
       throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
     }
-    const owner = this.lifecycle.begin("restore", [sessionId], request.operationId);
+    const owner = this.beginLifecycle("restore", [sessionId], request.operationId);
     const operation = createRestoreOperation(options?.signal, () => this.lifecycle.owns(owner));
     try {
       const result = await operation.wait(this.restoreWithPaneLock(sessionId, request, operation));
