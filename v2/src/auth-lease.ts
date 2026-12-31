@@ -40,6 +40,7 @@ const legacyRefusalSchema = z
     ]),
   })
   .strict();
+const releaseReceiptSchema = z.object({ released: z.string() }).strict();
 
 const storeSchema = z
   .object({
@@ -235,10 +236,20 @@ export class AuthLease {
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       },
     );
-    await response.body?.cancel();
-    if (capturedLeaseId !== undefined && response.redirected) {
-      throw new Error("Host authorization lease release followed a redirect");
+    if (capturedLeaseId !== undefined) {
+      if (response.redirected || response.status !== 200) {
+        await response.body?.cancel();
+        if (response.redirected)
+          throw new Error("Host authorization lease release followed a redirect");
+        throw new Error(`Host authorization lease release failed: HTTP ${response.status}`);
+      }
+      const body: unknown = await response.json().catch(() => undefined);
+      const receipt = releaseReceiptSchema.safeParse(body);
+      if (!receipt.success || receipt.data.released !== capturedLeaseId)
+        throw new Error("Host authorization lease release returned an invalid receipt");
+      return;
     }
+    await response.body?.cancel();
     if (!response.ok && response.status !== 404) {
       throw new Error(`Host authorization lease release failed: HTTP ${response.status}`);
     }

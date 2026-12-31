@@ -122,7 +122,7 @@ describe("AuthLease client", () => {
     const capturedOwnerDir = initial.ownerDir();
     const capturedLeaseId = initial.leaseIdFor(sessionId);
     const fetchMock = vi.fn<typeof fetch>(async (_url, init) => {
-      if (init?.method === "DELETE") return json(200, {});
+      if (init?.method === "DELETE") return json(200, { released: capturedLeaseId });
       const { leaseId } = JSON.parse(String(init?.body)) as { leaseId: string };
       return json(201, registration(leaseId));
     });
@@ -334,24 +334,44 @@ describe("AuthLease client", () => {
     const { dataDir, configPath } = fixture();
     const fetchMock = vi.fn<typeof fetch>();
     const lease = new AuthLease("http://127.0.0.1:4320", dataDir, configPath, fetchMock);
-    const release = () => lease.revoke("sp-1", lease.leaseIdFor("sp-1"));
+    const leaseId = lease.leaseIdFor("sp-1");
+    const release = () => lease.revoke("sp-1", leaseId);
 
     fetchMock.mockRejectedValueOnce(new Error("Redirect refused"));
     await expect(release()).rejects.toThrow("Redirect refused");
-    const forwarded = json(404, { error: "Not found" });
+    const forwarded = json(200, { released: leaseId });
     Object.defineProperty(forwarded, "redirected", { value: true });
     fetchMock.mockResolvedValueOnce(forwarded);
     await expect(release()).rejects.toThrow("Host authorization lease release followed a redirect");
     fetchMock.mockResolvedValueOnce(json(302, {}));
     await expect(release()).rejects.toThrow("HTTP 302");
     fetchMock.mockResolvedValueOnce(json(404, { error: "Not found" }));
+    await expect(release()).rejects.toThrow("HTTP 404");
+    expect(fetchMock.mock.calls).toHaveLength(4);
+    expect(fetchMock.mock.calls.every(([, init]) => init?.redirect === "error")).toBe(true);
+  });
+
+  it("requires an exact HTTP 200 JSON receipt for the captured lease", async () => {
+    const { dataDir, configPath } = fixture();
+    const fetchMock = vi.fn<typeof fetch>();
+    const lease = new AuthLease("http://127.0.0.1:4320", dataDir, configPath, fetchMock);
+    const leaseId = lease.leaseIdFor("sp-1");
+    const release = () => lease.revoke("sp-1", leaseId);
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await expect(release()).rejects.toThrow("HTTP 204");
+    for (const response of [
+      json(200, {}),
+      json(200, { released: "other" }),
+      json(200, { released: leaseId, details: {} }),
+      new Response("{"),
+    ]) {
+      fetchMock.mockResolvedValueOnce(response);
+      await expect(release()).rejects.toThrow(
+        "Host authorization lease release returned an invalid receipt",
+      );
+    }
+    fetchMock.mockResolvedValueOnce(json(200, { released: leaseId }));
     await expect(release()).resolves.toBeUndefined();
-    expect(fetchMock.mock.calls.map(([, init]) => init?.redirect)).toEqual([
-      "error",
-      "error",
-      "error",
-      "error",
-    ]);
   });
 });
 
