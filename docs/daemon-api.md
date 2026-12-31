@@ -64,11 +64,11 @@ Project is a configured project id, the Shepherd project, a page project or an u
 - `PUT /tasks/:project/:taskId/assignee` — operator or authorized writer sets `assignee: null|{kind: agent|member, id}` at `expectedRevision`; member must belong to project — `v2/src/tasks.ts`.
 - `GET /tasks/:project/assigned-to-me` — verified project member's assignments with task list pagination — `v2/src/tasks.ts`.
 - `GET /tasks/:project/statuses` — effective set: custom if stored, else [default](commands.md#task).
-- `POST /tasks/:project/statuses` — body `expectedRevision` (0 = none yet), `statuses`, `initialStatus`, `finalStatuses`; replaces the set; `400 statuses_referenced {references}` while an agent ON DONE rule names a removed status.
+- `POST /tasks/:project/statuses` — replace set with `expectedRevision` (0 = none yet), `statuses`, `initialStatus`, `finalStatuses`. Removing referenced statuses returns `400 statuses_referenced {references}` for ON DONE rules or `409 queue_conflict` for dispatch rules — `v2/src/tasks.ts`.
 - `GET /tasks/:project/agents` — `{project, agents}` agent definitions by id.
 - `GET /tasks/:project/agents/:agentId` — `{agent}`.
 - `PUT /tasks/:project/agents/:agentId` — body `expectedRevision` (0 creates), `name`, `runtime`, `prompt`, optional `model`, `mode`, `readOnly` (default false), `maxCopies` (1..50, default 1), `onDone` `[{from, to}]`; `201` created, `200` replaced; `400 invalid_agent {reason}`; 100 per project.
-- `DELETE /tasks/:project/agents/:agentId` — query `expectedRevision` (required); started runs keep their snapshot.
+- `DELETE /tasks/:project/agents/:agentId` — required query `expectedRevision`. A dispatch rule or active dispatch claim blocks deletion with `409 queue_conflict`. Started runs retain their snapshot — `v2/src/task-agents.ts`.
 - `POST /tasks/:project/:taskId/runs` — body `agent`, optional `idempotencyKey` (same key replays the run, `replayed: true`); `201 {run, session}` background session bound to the task; `409 copy_limit_reached {agent, limit, sessions}` at `maxCopies` non-terminal copies per project, handoff successors included; `409 run_key_conflict` for a key used by another task or agent, or whose session is archived or deleted; spawn errors as `POST /sessions/background`. The first completion of a run, handoff completions excluded, applies the matching `onDone` rule if the task is still in its start status; later completions of a reopened run never do.
 - `GET /tasks/:project/:taskId` — task view includes `assignee`; `assignedAgent` projects agent assignment.
 - `PATCH /tasks/:project/:taskId` — body `expectedRevision` plus editable fields; status excluded; protected projects require verified write authority.
