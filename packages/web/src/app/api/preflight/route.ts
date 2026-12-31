@@ -1,6 +1,10 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { isSpurDaemonError, spurJsonInit, spurRequestJson } from "@/lib/spur-daemon";
-import { spawnBatchConflictResponse, spurErrorResponse } from "@/lib/spur-error-response";
+import {
+  quotaBlockedResponse,
+  spawnBatchConflictResponse,
+  spurErrorResponse,
+} from "@/lib/spur-error-response";
 import type { AgentName } from "@/lib/agents";
 import type { SpawnOverrides, SpurPreflightTokenUsageView } from "@/lib/types";
 
@@ -8,6 +12,7 @@ interface PreflightBody {
   projectId?: string;
   prompt?: string;
   agent?: AgentName;
+  authAccountId?: string | null;
   overrides?: SpawnOverrides;
   preflightBatchId?: string;
 }
@@ -34,6 +39,7 @@ export async function POST(request: NextRequest) {
 
     const payload: Record<string, unknown> = { project, prompt };
     if (body.agent) payload.agent = body.agent;
+    if (body.authAccountId !== undefined) payload.authAccountId = body.authAccountId;
     if (body.preflightBatchId?.trim()) payload.preflightBatchId = body.preflightBatchId.trim();
     if (body.overrides && Object.keys(body.overrides).length > 0)
       payload.overrides = body.overrides;
@@ -48,6 +54,8 @@ export async function POST(request: NextRequest) {
   } catch (error) {
     const conflict = spawnBatchConflictResponse(error);
     if (conflict) return conflict;
+    const quota = quotaBlockedResponse(error);
+    if (quota) return quota;
     const message = error instanceof Error ? error.message : "Failed to run preflight";
     if (isSpurDaemonError(error)) {
       const payload = error.payload;

@@ -19,7 +19,8 @@ import {
 } from "../../src/metadata.js";
 import { sessionArtifactsDir } from "../../src/session-artifacts.js";
 import { createGcDeps } from "../../src/session-gc.js";
-import { startServer, type StartedServer } from "../../src/server.js";
+import { createSourceWorkbench, startServer, type StartedServer } from "../../src/server.js";
+import type { SessionSummaryPage } from "../../src/session-summary.js";
 import { AgentModelError, AgentReasoningEffortError } from "../../src/agents/models.js";
 import { AuthProxy } from "../../src/auth-proxy.js";
 import { PrAlertOwnerRequestError } from "../../src/pr-alert-owner.js";
@@ -87,6 +88,224 @@ async function startFixtureServer(
 }
 
 describe("startServer", () => {
+  it("pages scoped session summaries before enrichment and keeps legacy lists and detail", async () => {
+    const root = await mkdtemp(join(tmpdir(), "spur-summary-server-"));
+    const dataDir = join(root, "data");
+    const configPath = join(root, "config.yaml");
+    await writeFile(
+      configPath,
+      `server: {host: 127.0.0.1}\ndataDir: ${dataDir}\nworktreeDir: ${join(root, "worktrees")}\n`,
+    );
+    const task = ` ${"😀".repeat(160_000)} unique-tail`;
+    const stamp = "2026-12-21T00:00:00.000Z";
+    const seed = (
+      id: string,
+      project: string,
+      status: SessionRecord["status"],
+      retainInList?: true,
+      title = "A".repeat(50_000) + " title-tail",
+      links: NonNullable<SessionRecord["slots"]>["links"] = [],
+    ) =>
+      writeSession(dataDir, {
+        id,
+        project,
+        agent: "codex",
+        prompt: task,
+        originalTaskPrompt: task,
+        branch: id,
+        worktree: false,
+        worktreePath: root,
+        tmuxSession: id,
+        launchCommand: "codex",
+        createdAt: stamp,
+        updatedAt: stamp,
+        status,
+        ...(status === "stopped" ? { stopReason: "manual_pause" } : {}),
+        ...(retainInList ? { retainInList } : {}),
+        slots: { title, links },
+      });
+    seed("api-01", "api", "stopped", undefined, undefined, [
+      ...Array.from({ length: 24 }, (_, index) => ({
+        label: `custom-${index}`,
+        url: `https://example.com/${index}`,
+      })),
+      { label: "pr", url: "https://github.com/example/project/pull/7" },
+    ]);
+    seed("api-02", "api", "stopped");
+    seed("api-03", "api", "completed");
+    seed("api-04", "api", "killed");
+    seed("api-05", "api", "killed", true);
+    seed("web-01", "web", "stopped");
+    const { server, port } = await startFixtureServer(configPath, { info() {}, warn() {} });
+    const url = `http://127.0.0.1:${port}/sessions`;
+    const readSummary = async (response: Response) => (await response.json()) as SessionSummaryPage;
+    try {
+      const query = `${url}?view=summary&project=api&limit=1&search=unique-tail`;
+      const response = await fetch(query);
+      expect(response.status).toBe(200);
+      const text = await response.clone().text();
+      expect(Buffer.byteLength(text)).toBeLessThan(8192);
+      const first = await readSummary(response);
+      expect(first.sessions).toMatchObject([
+        {
+          id: "api-01",
+          status: "stopped",
+          state: "stopped",
+          taskMatches: true,
+          lifecycle: { instanceId: response.headers.get("x-spur-lifecycle-instance-id") },
+        },
+      ]);
+      const [firstRow] = first.sessions;
+      expect(firstRow).not.toHaveProperty("originalTaskPrompt");
+      expect(firstRow?.slots?.title).toHaveLength(257);
+      expect(firstRow?.slots?.links).toContainEqual({
+        label: "pr",
+        url: "https://github.com/example/project/pull/7",
+      });
+      expect(firstRow?.slots?.links).toHaveLength(24);
+      expect(first.nextCursor).toEqual(expect.any(String));
+      const byTitle = await readSummary(
+        await fetch(`${url}?view=summary&project=api&limit=1&search=title-tail`),
+      );
+      expect(byTitle.sessions[0]?.taskMatches).toBe(true);
+      const next = await readSummary(await fetch(`${query}&cursor=${first.nextCursor}`));
+      expect(next.sessions.map((row) => row.id)).toEqual(["api-02"]);
+      expect(next.nextCursor).toBeNull();
+
+      const states = await readSummary(
+        await fetch(`${url}?view=summary&project=api&project=web&state=stopped`),
+      );
+      expect(states.sessions.map((row) => row.id)).toEqual(["api-01", "api-02", "web-01"]);
+      const history = await readSummary(
+        await fetch(`${url}?view=summary&scope=history&project=api`),
+      );
+      expect(history.sessions.map((row) => row.id)).toEqual(["api-03", "api-05"]);
+
+      const historyCheck = `${url}?view=summary&project=api&checkHistory=1`;
+      const previousRevision = (await readSummary(await fetch(historyCheck))).historyRevision;
+      const opened = await fetch(`${url}/api-03/opened`, { method: "POST" });
+      expect(opened.status).toBe(200);
+      const openedHistory = await readSummary(
+        await fetch(`${url}?view=summary&scope=history&project=api`),
+      );
+      expect(openedHistory.sessions[0]).toMatchObject({
+        id: "api-03",
+        updatedAt: stamp,
+        lastOpenedAt: expect.any(String),
+        lifecycle: { revision: history.sessions[0]?.lifecycle.revision },
+      });
+      const version = (await readSummary(await fetch(historyCheck))).historyRevision;
+      expect(version).not.toBe(previousRevision);
+      expect(version).toEqual(expect.any(String));
+      seed("web-02", "web", "completed");
+      expect((await readSummary(await fetch(historyCheck))).historyRevision).toBe(version);
+      seed("api-06", "api", "completed");
+      const completedVersion = (await readSummary(await fetch(historyCheck))).historyRevision;
+      expect(completedVersion).not.toBe(version);
+      seed("api-06", "api", "completed", undefined, "Updated title");
+      expect((await readSummary(await fetch(historyCheck))).historyRevision).not.toBe(
+        completedVersion,
+      );
+
+      const detail = await (await fetch(`${url}/api-03`)).json();
+      expect(detail).toMatchObject({ prompt: task });
+      const legacy = await (await fetch(`${url}?view=dashboard&includeCompleted=1`)).json();
+      expect(legacy).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: "api-03", prompt: task, originalTaskPrompt: task }),
+          expect.objectContaining({ id: "web-01" }),
+        ]),
+      );
+      expect((await fetch(`${query}&cursor=bad`)).status).toBe(400);
+      expect((await fetch(`${url}?view=summary&limit=101`)).status).toBe(400);
+    } finally {
+      await server.stop();
+      await rm(root, { force: true, recursive: true });
+    }
+  });
+
+  it("uses current workspace links for cached siblings across summary pages", async () => {
+    const root = await mkdtemp(join(tmpdir(), "spur-summary-links-"));
+    const dataDir = join(root, "data");
+    const configPath = join(root, "config.yaml");
+    await writeFile(
+      configPath,
+      `server: {host: 127.0.0.1}\ndataDir: ${dataDir}\nworktreeDir: ${join(root, "worktrees")}\n`,
+    );
+    const stamp = "2026-12-21T00:00:00.000Z";
+    const oldLink = { label: "tracker", url: "https://example.com/tasks/old" };
+    const newLink = { label: "tracker", url: "https://example.com/tasks/new" };
+    for (const id of ["api-owner", "api-sibling"]) {
+      writeSession(dataDir, {
+        id,
+        project: "api",
+        agent: "codex",
+        prompt: "Synthetic task",
+        branch: id,
+        worktree: false,
+        worktreePath: root,
+        workspaceId: "api-owner",
+        tmuxSession: id,
+        launchCommand: "codex",
+        createdAt: stamp,
+        updatedAt: stamp,
+        status: "stopped",
+        stopReason: "manual_pause",
+      });
+    }
+    writeWorkspaceState(dataDir, "api-owner", { slots: { links: [oldLink] } });
+    // Keep the initial dashboard snapshot warm while the workspace owner changes.
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      const { server, port } = await startFixtureServer(configPath, { info() {}, warn() {} });
+      const url = `http://127.0.0.1:${port}/sessions`;
+      const readPage = async (link: typeof oldLink, cursor?: string) => {
+        const params = new URLSearchParams({
+          view: "summary",
+          project: "api",
+          state: "stopped",
+          link: `${link.label}=${link.url}`,
+          limit: "1",
+        });
+        if (cursor !== undefined) params.set("cursor", cursor);
+        const response = await fetch(`${url}?${params}`);
+        expect(response.status).toBe(200);
+        return (await response.json()) as SessionSummaryPage;
+      };
+      try {
+        const dashboard = await fetch(`${url}?view=dashboard`);
+        expect(dashboard.status).toBe(200);
+        expect(await dashboard.json()).toMatchObject(
+          expect.arrayContaining([
+            expect.objectContaining({ id: "api-sibling", slots: { links: [oldLink] } }),
+          ]),
+        );
+        const siblingPath = join(dataDir, "sessions", "api", "api-sibling.json");
+        const siblingBefore = await readFile(siblingPath, "utf8");
+        const update = await fetch(`${url}/api-owner/slots`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ links: [newLink] }),
+        });
+        expect(update.status).toBe(200);
+        expect(await readFile(siblingPath, "utf8")).toBe(siblingBefore);
+
+        const first = await readPage(newLink);
+        expect(first.sessions).toMatchObject([{ id: "api-owner", slots: { links: [newLink] } }]);
+        expect(first.nextCursor).toEqual(expect.any(String));
+        const second = await readPage(newLink, first.nextCursor ?? undefined);
+        expect(second.sessions).toMatchObject([{ id: "api-sibling", slots: { links: [newLink] } }]);
+        expect(second.nextCursor).toBeNull();
+        expect(await readPage(oldLink)).toEqual({ sessions: [], nextCursor: null });
+      } finally {
+        await server.stop();
+      }
+    } finally {
+      vi.useRealTimers();
+      await rm(root, { force: true, recursive: true });
+    }
+  });
+
   it("refuses agent rate-limit clear before mutation and accepts headerless force", async () => {
     const root = await mkdtemp(join(tmpdir(), "spur-rate-limit-clear-server-"));
     const configPath = join(root, "config.yaml");
@@ -1462,15 +1681,36 @@ describe("startServer", () => {
         );
         expect(invalidResponse.status).toBe(400);
       }
+      await expect(createSourceWorkbench(server).listSessions()).resolves.toMatchObject([
+        { id: "demo-done" },
+      ]);
     } finally {
       SessionService.prototype.list = originalList;
       await server.stop();
     }
 
     expect(calls).toEqual([
-      { includeCompleted: false, view: "full", links: [], signal: expect.any(AbortSignal) },
-      { includeCompleted: true, view: "full", links: [], signal: expect.any(AbortSignal) },
-      { includeCompleted: false, view: "dashboard", links: [], signal: expect.any(AbortSignal) },
+      {
+        includeCompleted: false,
+        view: "full",
+        links: [],
+        signal: expect.any(AbortSignal),
+        refuseSupersededRecovery: true,
+      },
+      {
+        includeCompleted: true,
+        view: "full",
+        links: [],
+        signal: expect.any(AbortSignal),
+        refuseSupersededRecovery: true,
+      },
+      {
+        includeCompleted: false,
+        view: "dashboard",
+        links: [],
+        signal: expect.any(AbortSignal),
+        refuseSupersededRecovery: true,
+      },
       {
         includeCompleted: true,
         view: "full",
@@ -1479,7 +1719,9 @@ describe("startServer", () => {
           { label: "board-role" },
         ],
         signal: expect.any(AbortSignal),
+        refuseSupersededRecovery: true,
       },
+      { includeCompleted: true, view: "dashboard" },
     ]);
   });
 
@@ -2335,6 +2577,7 @@ describe("startServer", () => {
     const originalAnswer = SessionService.prototype.answerQuestion;
     const originalRequest = SessionService.prototype.answerRequest;
     const answers: unknown[] = [];
+    const answerOrigins: unknown[] = [];
     const sendOptions: unknown[] = [];
     SessionService.prototype.send = async function mockSend(sessionId, _request, options) {
       sendOptions.push(options);
@@ -2346,8 +2589,10 @@ describe("startServer", () => {
     SessionService.prototype.answerRequest = async function mockRequest(
       _id,
       answer: RequestAnswer,
+      origin,
     ) {
       answers.push(answer);
+      answerOrigins.push(origin);
       if (answer.kind === "text")
         throw new RequestSupersededError("Question 2/2 is current", "index");
       if (answer.kind === "consent_decision")
@@ -2388,18 +2633,18 @@ describe("startServer", () => {
       expect((await post("/sessions/demo-1/answer", { optionIndex: 1 })).status).toBe(200);
       expect(
         (
-          await post("/sessions/demo-1/answer", {
-            requestId: "r1",
-            questionIndex: 0,
-            values: ["web", "cli"],
-          })
+          await post(
+            "/sessions/demo-1/answer",
+            { requestId: "r1", questionIndex: 0, values: ["web", "cli"] },
+            { "x-spur-origin": "ui" },
+          )
         ).status,
       ).toBe(200);
-      const stale = await post("/sessions/demo-1/answer", {
-        requestId: "r1",
-        questionIndex: 0,
-        text: "late",
-      });
+      const stale = await post(
+        "/sessions/demo-1/answer",
+        { requestId: "r1", questionIndex: 0, text: "late" },
+        { "x-spur-origin": "cli" },
+      );
       expect(stale.status).toBe(409);
       await expect(stale.json()).resolves.toMatchObject({
         code: "request_superseded",
@@ -2435,6 +2680,7 @@ describe("startServer", () => {
         { kind: "consent_decision", challenge: "c-decided", decision: "approved" },
         { kind: "consent_decision", challenge: "c-policy", decision: "approved" },
       ]);
+      expect(answerOrigins).toEqual(["ui", undefined, undefined, undefined]);
 
       const human = await post(
         "/sessions/demo-1/send",
@@ -3091,7 +3337,10 @@ projects:
           launchCommand: "",
           slots: tracker(url("WEB-FAILED")),
         }),
-        makeSession("demo-prompt", { prompt: `Fix ${url("WEB-PROMPT")}` }),
+        makeSession("demo-prompt", {
+          stopReason: "stale_timeout",
+          prompt: `${"Task context ".repeat(90)}Fix ${url("WEB-PROMPT")}`,
+        }),
         makeSession("demo-label", { slots: { links: [{ label: "docs", url: url("WEB-LABEL") }] } }),
         makeSession("demo-different-urls", {
           slots: {
@@ -3113,6 +3362,11 @@ projects:
         ...ranked.filter(({ key }) => remainingKeys.includes(key) && key !== "WEB-UNLINK"),
         siblingItem,
       ]);
+      const scoped = await fetch(`http://127.0.0.1:${fixture.port}/backlog/available?project=demo`);
+      expect(scoped.status).toBe(200);
+      const scopedItems = (await scoped.json()) as AvailableBacklogItem[];
+      expect(scopedItems.some(({ key }) => key === "WEB-PROMPT")).toBe(false);
+      expect(scopedItems.some(({ key }) => key === "WEB-LABEL")).toBe(true);
       writeWorkspaceState(dataDir, unlink.id, {});
       archiveSessions(dataDir, [legacy]);
       const remaining = [...ranked.filter(({ key }) => remainingKeys.includes(key)), siblingItem];

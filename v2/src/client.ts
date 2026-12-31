@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { homedir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
+import { AuthorizationCooldownError } from "./auth-accounts.js";
 import { isDefaultInstanceConfigPath, loadConfig, loadInstanceConfigReadOnly } from "./config.js";
 import { resolveSystemdScope } from "./host-install.js";
 import { SPUR_SIDECAR_NAME_ENV } from "./sidecar-runtime.js";
@@ -144,6 +145,8 @@ async function requestWith<T>(
   const { response, payload } = result;
   if (!response.ok) {
     const message = formatDaemonError(response.status, payload, path);
+    if (isQuotaBlockedPayload(payload) && payload.code === "account_cooldown")
+      throw new AuthorizationCooldownError(message);
     throw new Error(message);
   }
 
@@ -684,6 +687,20 @@ export async function patchJson<T>(
   const baseUrl = await ensureServer(cliEntrypoint, configPath);
   return requestJson<T>(baseUrl, path, {
     method: "PATCH",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+export async function putJson<T>(
+  cliEntrypoint: string,
+  path: string,
+  body: unknown,
+  configPath?: string,
+): Promise<T> {
+  const baseUrl = await ensureServer(cliEntrypoint, configPath);
+  return requestJson<T>(baseUrl, path, {
+    method: "PUT",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
   });

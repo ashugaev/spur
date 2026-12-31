@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as ghModule from "../../src/gh.js";
+import { stateBody } from "../../src/review-state.js";
 import type { ReviewSignal, ReviewSnapshot, SessionRecord } from "../../src/types.js";
 
 const ghMock = vi.fn();
@@ -34,6 +35,8 @@ const readBranchPushUrlMock = vi.fn().mockResolvedValue("git@github.com:acme/api
 const hasRecentSessionUserActionMock = vi.fn();
 const resolveWorkspaceStateMock = vi.fn();
 const readPrAlertOwnershipMock = vi.fn();
+const reviewLaneActorMock = vi.fn();
+const readSessionMock = vi.fn();
 
 vi.mock("../../src/workspace-store.js", () => ({
   resolveWorkspaceState: resolveWorkspaceStateMock,
@@ -45,6 +48,10 @@ vi.mock("../../src/gh.js", async (importOriginal) => ({
 }));
 vi.mock("../../src/event-log.js", () => ({
   logSpurEvent: logSpurEventMock,
+}));
+vi.mock("../../src/review-app.js", () => ({
+  REVIEW_APP_HOST: "github.com",
+  reviewLaneActor: reviewLaneActorMock,
 }));
 vi.mock("../../src/metadata.js", () => ({
   clearGitHubMergeConflictRestoreReplay: clearGitHubMergeConflictRestoreReplayMock,
@@ -62,6 +69,7 @@ vi.mock("../../src/metadata.js", () => ({
   readGitHubReviewPagination: readGitHubReviewPaginationMock,
   readLifecycleBaselinedSessions: readLifecycleBaselinedSessionsMock,
   readReviewSourceSnapshots: readReviewSourceSnapshotsMock,
+  readSession: readSessionMock,
   readWorkItemRegistry: readWorkItemRegistryMock,
   recordCommentSeen: recordCommentSeenMock,
   recordGitHubPollDisabledSession: recordGitHubPollDisabledSessionMock,
@@ -276,6 +284,10 @@ describe("github source", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     _resetGhUsageForTests();
+    reviewLaneActorMock.mockImplementation((lane: string) =>
+      Promise.resolve(lane === "code" ? "spur-code-review[bot]" : "spur-ui-tester[bot]"),
+    );
+    readSessionMock.mockReturnValue(null);
     ghTransportMock.mockImplementation(legacyGhAdapter);
     readGitHubMergeConflictRestoreReplayMock.mockReturnValue(undefined);
     readWorkItemRegistryMock.mockReturnValue(new Set());
@@ -308,7 +320,7 @@ describe("github source", () => {
     vi.useRealTimers();
   });
   it.each(["deferred-error", "deferred-success", "runOnStart-error", "runOnStart-success"])(
-    "drains %s query, registry/log effects and accounting before stop",
+    "drains %s query accounting and error log before stop, drops an aborted poll's registry effects",
     async (mode) => {
       setGhEventSink("/tmp/spur-data");
       readReviewSourceSnapshotsMock.mockReturnValue(new Map());
@@ -389,7 +401,8 @@ describe("github source", () => {
       expect(stopped).toBe(true);
       expect(effectsAtStop).toMatchObject({
         accounting: 1,
-        ...(mode.endsWith("error") ? { errors: 1 } : { registry: 1 }),
+        errors: mode.endsWith("error") ? 1 : 0,
+        registry: 0,
       });
       expect(
         logSpurEventMock.mock.calls.filter(([, entry]) => entry.event === "gh.poll_cycle"),
@@ -400,7 +413,7 @@ describe("github source", () => {
             ([, entry]) => entry.event === "source.work_item_poll.error",
           ),
         ).toBe(true);
-      else expect(recordWorkItemMock).toHaveBeenCalled();
+      else expect(recordWorkItemMock).not.toHaveBeenCalled();
       const calls = ghTransportMock.mock.calls.length,
         events = logSpurEventMock.mock.calls.length;
       flushGhPollCycles();
@@ -1075,6 +1088,60 @@ describe("github source", () => {
     // letting the trigger retry prune() discard it on a busy worker. Dedup is the
     // snapshot's job now, so generation must never mark issue comments seen.
     expect(recordCommentSeenMock).not.toHaveBeenCalled();
+    handle.stop();
+  });
+
+  it("drops an in-flight poll's results when the source is aborted: no emit, no snapshot write", async () => {
+    readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", storedSnapshot([])]]));
+    listSessionsMock.mockReturnValue([makeSession()]);
+    trackSeenComments();
+    let openGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      openGate = resolve;
+    });
+    ghMock.mockImplementation(async (_cwd: string, ...args: string[]) => {
+      await gate;
+      if (args[0] === "pr" && args[1] === "view") {
+        return JSON.stringify({
+          number: 42,
+          title: "Fix CI alert",
+          url: "https://github.com/acme/api/pull/42",
+          reviewDecision: null,
+          mergeable: "MERGEABLE",
+          mergeStateStatus: "CLEAN",
+          statusCheckRollup: [{ name: "workflow", conclusion: "SUCCESS" }],
+        });
+      }
+      if (args[1] === "issues/comments") {
+        return JSON.stringify([{ id: 9001, body: "first pass please", user: { login: "alice" } }]);
+      }
+      return "[]";
+    });
+
+    const abort = new AbortController();
+    const emit = vi.fn();
+    const handle = await githubSourceModule.start({
+      sourceId: "pr-watch",
+      projectId: "api",
+      dataDir: "/tmp/spur-data",
+      config: { type: "github", intervalMs: 60_000, runOnStart: true, emitExisting: false },
+      deferInitialSync: true,
+      emit,
+      signal: abort.signal,
+      logger: { info: vi.fn(), warn: vi.fn() },
+      resolveWebBaseUrl: () => Promise.resolve("http://127.0.0.1:5555"),
+    });
+    handle.runOnStart?.();
+    await flushPollCycle();
+    expect(ghMock).toHaveBeenCalled();
+
+    abort.abort();
+    openGate();
+    await flushPollCycle();
+    await flushPollCycle();
+
+    expect(emit).not.toHaveBeenCalled();
+    expect(writeReviewSourceSnapshotMock).not.toHaveBeenCalled();
     handle.stop();
   });
 
@@ -2145,6 +2212,232 @@ describe("github source", () => {
     handle.stop();
   });
 
+  describe("github label events", () => {
+    const LABEL = "review:requested";
+    const timeline = (...events: Array<[string, string, string]>): Record<string, unknown> => ({
+      timelineItems: {
+        nodes: events.map(([__typename, id, name]) => ({ __typename, id, label: { name } })),
+      },
+    });
+    const added = (id: string, name = LABEL): [string, string, string] => [
+      "LabeledEvent",
+      id,
+      name,
+    ];
+    const removed = (id: string, name = LABEL): [string, string, string] => [
+      "UnlabeledEvent",
+      id,
+      name,
+    ];
+    const PR_IDENTITY = "github.com/acme/api#42";
+    const baselined = (
+      signals: ReviewSignal[] = [],
+      identity: string = PR_IDENTITY,
+    ): ReviewSnapshot => ({
+      ...storedSnapshot(signals),
+      labelEventsBaselined: identity,
+    });
+    const lane = (id = "review-lane-1"): SessionRecord =>
+      makeSession({
+        id,
+        workspaceId: id,
+        worktreePath: `/tmp/spur-worktrees/${id}`,
+        branch: "review-aaaa",
+      });
+    const labelEmits = (emit: ReturnType<typeof vi.fn>, name: string): unknown[][] =>
+      emit.mock.calls.filter(([emitted]) => emitted === name);
+    const labelSignals = (emit: ReturnType<typeof vi.fn>, name: string): unknown[] =>
+      labelEmits(emit, name).flatMap(([, data]) => (data as { signals: unknown[] }).signals);
+    const writtenSnapshot = (): ReviewSnapshot =>
+      writeReviewSourceSnapshotMock.mock.calls[0]?.[5] as ReviewSnapshot;
+    const labelSignal = (id: string, name = LABEL): ReviewSignal => ({
+      key: `label_added:${id}`,
+      kind: "label_added",
+      label: name,
+      text: `Label ${name} added.`,
+      changeKey: id,
+      revision: id,
+    });
+
+    it("emits label_added once per lane", async () => {
+      readReviewSourceSnapshotsMock.mockReturnValue(
+        new Map([
+          ["review-lane-1", baselined()],
+          ["review-lane-2", baselined()],
+        ]),
+      );
+      listSessionsMock.mockReturnValue([lane("review-lane-1"), lane("review-lane-2")]);
+      const node = {
+        ...(JSON.parse(prView({ ...timeline(added("LE_1")), headRefOid: "head-1" })) as Record<
+          string,
+          unknown
+        >),
+        commits: { nodes: [] },
+        reviewThreads: { nodes: [] },
+        reviews: { nodes: [] },
+        comments: { nodes: [] },
+      };
+      ghTransportMock.mockReset().mockResolvedValueOnce(
+        JSON.stringify({
+          data: {
+            rateLimit: { cost: 1, remaining: 4_800, resetAt: "2026-06-19T11:00:00.000Z" },
+            r: { a0: node, a1: node },
+          },
+        }),
+      );
+      const emit = vi.fn();
+
+      const handle = await startLifecycle(emit);
+
+      expect(ghTransportMock.mock.calls[0]?.join(" ")).toContain("timelineItems(");
+      const emits = labelEmits(emit, "github:label_added");
+      expect(emits).toHaveLength(2);
+      expect(emits.map(([, data]) => (data as { sessionId: string }).sessionId).sort()).toEqual([
+        "review-lane-1",
+        "review-lane-2",
+      ]);
+      for (const [, data] of emits) {
+        expect((data as { signals: unknown[] }).signals).toEqual([
+          expect.objectContaining({
+            key: "label_added:LE_1",
+            kind: "label_added",
+            label: LABEL,
+            changeKey: "LE_1",
+          }),
+        ]);
+      }
+      handle.stop();
+    });
+
+    it("no re-emit on re-poll", async () => {
+      readReviewSourceSnapshotsMock.mockReturnValue(new Map([["review-lane-1", baselined()]]));
+      listSessionsMock.mockReturnValue([lane()]);
+      mockLifecyclePoll(prView(timeline(added("LE_1"))));
+      mockLifecyclePoll(prView(timeline(added("LE_1"))));
+      const emit = vi.fn();
+
+      const handle = await startRepollable(emit);
+      handle.runOnStart?.();
+      await flushPollCycle();
+      expect(labelEmits(emit, "github:label_added")).toHaveLength(1);
+      handle.runOnStart?.();
+      await flushPollCycle();
+
+      expect(labelEmits(emit, "github:label_added")).toHaveLength(1);
+      handle.stop();
+    });
+
+    it("no re-emit after restart", async () => {
+      readReviewSourceSnapshotsMock.mockReturnValue(
+        new Map([["review-lane-1", baselined([labelSignal("LE_1")])]]),
+      );
+      listSessionsMock.mockReturnValue([lane()]);
+      mockLifecyclePoll(prView(timeline(added("LE_1"))));
+      const emit = vi.fn();
+
+      const handle = await startLifecycle(emit);
+
+      expect(labelEmits(emit, "github:label_added")).toHaveLength(0);
+      handle.stop();
+    });
+
+    it("remove and re-add within one poll emits again", async () => {
+      readReviewSourceSnapshotsMock.mockReturnValue(
+        new Map([["review-lane-1", baselined([labelSignal("LE_1")])]]),
+      );
+      listSessionsMock.mockReturnValue([lane()]);
+      mockLifecyclePoll(prView(timeline(added("LE_1"), removed("UNLE_2"), added("LE_3"))));
+      const emit = vi.fn();
+
+      const handle = await startLifecycle(emit);
+
+      expect(labelSignals(emit, "github:label_added")).toEqual([
+        expect.objectContaining({ key: "label_added:LE_3", label: LABEL }),
+      ]);
+      expect(labelSignals(emit, "github:label_removed")).toEqual([
+        expect.objectContaining({ key: "label_removed:UNLE_2", label: LABEL }),
+      ]);
+      handle.stop();
+    });
+
+    it("first observation is silent", async () => {
+      readReviewSourceSnapshotsMock.mockReturnValue(new Map());
+      listSessionsMock.mockReturnValue([lane()]);
+      mockLifecyclePoll(prView(timeline(added("LE_1"))));
+      const emit = vi.fn();
+
+      const handle = await startLifecycle(emit);
+
+      expect(labelEmits(emit, "github:label_added")).toHaveLength(0);
+      expect(writtenSnapshot().labelEventsBaselined).toBe(PR_IDENTITY);
+      expect(writtenSnapshot().signals.has("label_added:LE_1")).toBe(true);
+      handle.stop();
+    });
+
+    it("same PR number in another repository is silent", async () => {
+      readReviewSourceSnapshotsMock.mockReturnValue(
+        new Map([["review-lane-1", baselined([], "github.com/other/api#42")]]),
+      );
+      listSessionsMock.mockReturnValue([lane()]);
+      mockLifecyclePoll(prView(timeline(added("LE_1"))));
+      const emit = vi.fn();
+
+      const handle = await startLifecycle(emit);
+
+      expect(labelEmits(emit, "github:label_added")).toHaveLength(0);
+      expect(writtenSnapshot().labelEventsBaselined).toBe(PR_IDENTITY);
+      handle.stop();
+    });
+
+    it("snapshot without the baseline flag is silent and gets the flag", async () => {
+      readReviewSourceSnapshotsMock.mockReturnValue(
+        new Map([["review-lane-1", storedSnapshot([])]]),
+      );
+      listSessionsMock.mockReturnValue([lane()]);
+      mockLifecyclePoll(prView(timeline(added("LE_1"))));
+      const emit = vi.fn();
+
+      const handle = await startLifecycle(emit);
+
+      expect(labelEmits(emit, "github:label_added")).toHaveLength(0);
+      expect(writtenSnapshot().labelEventsBaselined).toBe(PR_IDENTITY);
+      handle.stop();
+    });
+
+    it("owner session receives label events", async () => {
+      readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", baselined()]]));
+      listSessionsMock.mockReturnValue([makeSession()]);
+      mockLifecyclePoll(prView(timeline(added("LE_1", "review:done"))));
+      const emit = vi.fn();
+
+      const handle = await startLifecycle(emit);
+
+      expect(labelSignals(emit, "github:label_added")).toEqual([
+        expect.objectContaining({ key: "label_added:LE_1", label: "review:done" }),
+      ]);
+      handle.stop();
+    });
+
+    it("terminal PR has no label signals", async () => {
+      for (const state of ["CLOSED", "MERGED"]) {
+        writeReviewSourceSnapshotMock.mockClear();
+        readReviewSourceSnapshotsMock.mockReturnValue(new Map([["review-lane-1", baselined()]]));
+        listSessionsMock.mockReturnValue([lane()]);
+        mockLifecyclePoll(prView({ ...timeline(added("LE_1")), state }));
+        const emit = vi.fn();
+
+        const handle = await startLifecycle(emit);
+
+        expect(labelEmits(emit, "github:label_added"), state).toHaveLength(0);
+        const written = writeReviewSourceSnapshotMock.mock.calls[0]?.[5] as
+          | ReviewSnapshot
+          | undefined;
+        expect(written?.signals.has("label_added:LE_1") ?? false, state).toBe(false);
+        handle.stop();
+      }
+    });
+  });
+
   it("emits github:review_requested when the viewer is newly requested", async () => {
     readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", storedSnapshot([])]]));
     listSessionsMock.mockReturnValue([makeSession()]);
@@ -2766,6 +3059,307 @@ describe("github source", () => {
       .flatMap(([, payload]) => (payload as { signals: ReviewSignal[] }).signals);
     expect(comments.map((signal) => signal.key)).toEqual(["comment:641"]);
     handle.stop();
+  });
+
+  describe("review lane BLOCKED verdict", () => {
+    const H = "a".repeat(40);
+    const B = "b".repeat(40);
+    const feedback = (reason: string) => ({
+      kind: "capability" as const,
+      reason,
+      check: "check",
+      observed: "observed",
+      expected: "expected",
+      evidence: "evidence",
+      action: "action",
+      actor: "Browser lane reviewer",
+      constraint: "evidence" as const,
+      unproven: "unproven",
+    });
+    const laneComment = (
+      id: number,
+      status: "PENDING" | "BLOCKED",
+      attempt: string,
+      reason = "consent mismatch",
+      { session = "review-1", pr = 42, head = H, login = "spur-ui-tester" } = {},
+    ) => ({
+      id,
+      body: stateBody({
+        version: 1,
+        lane: "browser",
+        repo: "acme/api",
+        pr,
+        session,
+        attempt,
+        H: head,
+        B,
+        status,
+        evidenceDigest: attempt.padEnd(64, "0"),
+        reviewId: null,
+        assessment: null,
+        feedback:
+          status === "PENDING" ? { ...feedback(reason), kind: "plan" as const } : feedback(reason),
+      }),
+      // GraphQL reports an App author as its bare slug.
+      user: { login, type: "Bot" },
+    });
+    const commentKeysBySession = (emit: ReturnType<typeof vi.fn>) => {
+      const keys: Record<string, string[]> = {};
+      for (const [name, payload] of emit.mock.calls) {
+        if (name !== "github:comment") continue;
+        const data = payload as { sessionId: string; signals: ReviewSignal[] };
+        keys[data.sessionId] = [
+          ...(keys[data.sessionId] ?? []),
+          ...data.signals.map((signal) => signal.key),
+        ];
+      }
+      return keys;
+    };
+    const currentPrView = (head = H) => prView({ headRefOid: head });
+    const pollSessions = async (
+      sessions: SessionRecord[],
+      comments: unknown[],
+      view = currentPrView(),
+    ) => {
+      readReviewSourceSnapshotsMock.mockReturnValue(
+        new Map(sessions.map((session) => [session.id, storedSnapshot([])])),
+      );
+      listSessionsMock.mockReturnValue(sessions);
+      ghMock
+        .mockResolvedValueOnce(view)
+        .mockResolvedValueOnce("[]")
+        .mockResolvedValueOnce("[]")
+        .mockResolvedValueOnce(JSON.stringify(comments))
+        .mockResolvedValueOnce("[]");
+      const emit = vi.fn();
+      const handle = await startLifecycle(emit);
+      handle.stop();
+      return commentKeysBySession(emit);
+    };
+    const pollOnce = async (comments: unknown[], head = H) => {
+      readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", storedSnapshot([])]]));
+      listSessionsMock.mockReturnValue([makeSession()]);
+      ghMock
+        .mockResolvedValueOnce(currentPrView(head))
+        .mockResolvedValueOnce("[]")
+        .mockResolvedValueOnce("[]")
+        .mockResolvedValueOnce(JSON.stringify(comments))
+        .mockResolvedValueOnce("[]");
+      const emit = vi.fn();
+      const handle = await startLifecycle(emit);
+      handle.stop();
+      return commentKeysBySession(emit);
+    };
+
+    it("wakes the owner once per verdict across restarts", async () => {
+      const pending = laneComment(900, "PENDING", "1");
+      const blocked = laneComment(901, "BLOCKED", "2");
+      // Rerun announces PENDING, then republishes the same verdict under a new attempt.
+      const pending2 = laneComment(902, "PENDING", "3");
+      const rerun = laneComment(903, "BLOCKED", "3");
+      const changed = laneComment(904, "BLOCKED", "4", "evidence missing");
+      listSessionsMock.mockReturnValue([makeSession()]);
+      const emit = vi.fn();
+      let previous = storedSnapshot([]);
+      const delivered: string[][] = [];
+      for (const comments of [
+        [pending],
+        [pending, blocked],
+        [pending, blocked],
+        [pending, blocked, pending2],
+        [pending, blocked, pending2, rerun],
+        [pending, blocked, pending2, rerun, changed],
+      ]) {
+        emit.mockClear();
+        readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", previous]]));
+        ghMock
+          .mockResolvedValueOnce(currentPrView())
+          .mockResolvedValueOnce("[]")
+          .mockResolvedValueOnce("[]")
+          .mockResolvedValueOnce(JSON.stringify(comments))
+          .mockResolvedValueOnce("[]");
+        const handle = await startLifecycle(emit);
+        previous = writeReviewSourceSnapshotMock.mock.calls.at(-1)?.[5] as ReviewSnapshot;
+        handle.stop();
+        delivered.push(commentKeysBySession(emit)["api-a1b2"] ?? []);
+      }
+      expect(delivered).toEqual([[], ["lane-verdict:901"], [], [], [], ["lane-verdict:904"]]);
+    });
+
+    it("accepts a valid state body only from the designated lane App", async () => {
+      const foreign = laneComment(910, "BLOCKED", "1", "x", { login: "other-app" });
+      // The code lane App posting a browser lane state is not the browser lane App.
+      const wrongLane = laneComment(914, "BLOCKED", "1", "x", { login: "spur-code-review" });
+      expect(await pollOnce([foreign, wrongLane])).toEqual({});
+      expect(await pollOnce([laneComment(915, "BLOCKED", "1")])).toEqual({
+        "api-a1b2": ["lane-verdict:915"],
+      });
+      expect(reviewLaneActorMock).toHaveBeenCalledWith("browser", "acme/api");
+    });
+
+    it("ignores lane states when the lane Apps are unavailable, keeping human comments", async () => {
+      reviewLaneActorMock.mockRejectedValue(new Error("review-app: app-config-missing"));
+      const human = { id: 916, body: "please check", user: { login: "alice", type: "User" } };
+      expect(await pollOnce([laneComment(917, "BLOCKED", "1"), human])).toEqual({
+        "api-a1b2": ["comment:916"],
+      });
+    });
+
+    it("delivers a lane verdict when only the other lane's App fails", async () => {
+      reviewLaneActorMock.mockImplementation((lane: string) =>
+        lane === "code"
+          ? Promise.reject(new Error("review-app: http-503"))
+          : Promise.resolve("spur-ui-tester[bot]"),
+      );
+      expect(await pollOnce([laneComment(919, "BLOCKED", "1")])).toEqual({
+        "api-a1b2": ["lane-verdict:919"],
+      });
+    });
+
+    it("ignores lane states from a repo outside the App config", async () => {
+      reviewLaneActorMock.mockResolvedValue(null);
+      expect(await pollOnce([laneComment(922, "BLOCKED", "1")])).toEqual({});
+    });
+
+    it("ignores lane states on a host other than the App's", async () => {
+      const ghe = makeSession({
+        pr: { number: 42, repo: "acme/api", url: "https://ghe.example/acme/api/pull/42" },
+      });
+      readBranchPushUrlMock.mockResolvedValue("git@ghe.example:acme/api.git");
+      expect(
+        await pollSessions(
+          [ghe],
+          [laneComment(923, "BLOCKED", "1")],
+          prView({ headRefOid: H, url: "https://ghe.example/acme/api/pull/42" }),
+        ),
+      ).toEqual({});
+      expect(reviewLaneActorMock).not.toHaveBeenCalled();
+    });
+
+    it("logs lane App unavailability once per failure streak", async () => {
+      const unavailable = () =>
+        logSpurEventMock.mock.calls.filter(
+          ([, entry]) => (entry as { event: string }).event === "source.review_lanes.unavailable",
+        ).length;
+      const failure = new Error("review-app: http-503");
+      const counts: number[] = [];
+      for (const fails of [false, true, true, false, true]) {
+        if (fails) reviewLaneActorMock.mockRejectedValueOnce(failure);
+        await pollOnce([laneComment(918, "BLOCKED", "1")]);
+        counts.push(unavailable());
+      }
+      expect(counts).toEqual([0, 1, 1, 1, 2]);
+    });
+
+    describe("desk workspace recipient", () => {
+      const human = { id: 931, body: "please check", user: { login: "alice", type: "User" } };
+      const founder = makeSession();
+      const sibling = makeSession({ id: "api-c3d4" });
+
+      it("gives the verdict to the claimed PR alert owner only", async () => {
+        readPrAlertOwnershipMock.mockReturnValue({ state: "owned", sessionId: sibling.id });
+        expect(
+          await pollSessions([founder, sibling], [laneComment(930, "BLOCKED", "1"), human]),
+        ).toEqual({
+          "api-a1b2": ["comment:931"],
+          "api-c3d4": ["comment:931", "lane-verdict:930"],
+        });
+      });
+
+      it("gives the verdict to the workspace founder when no owner is claimed", async () => {
+        expect(
+          await pollSessions([founder, sibling], [laneComment(930, "BLOCKED", "1"), human]),
+        ).toEqual({
+          "api-a1b2": ["comment:931", "lane-verdict:930"],
+          "api-c3d4": ["comment:931"],
+        });
+      });
+
+      it("gives the verdict to nobody when the founder is not on the head branch", async () => {
+        const offHead = makeSession({ branch: "feature/other" });
+        expect(
+          await pollSessions([offHead, sibling], [laneComment(930, "BLOCKED", "1"), human]),
+        ).toEqual({
+          "api-a1b2": ["comment:931"],
+          "api-c3d4": ["comment:931"],
+        });
+      });
+
+      it("gives the verdict to nobody when the founder's workspace moved to another PR", async () => {
+        resolveWorkspaceStateMock.mockReturnValue({
+          pr: { number: 43, repo: "acme/api", url: "https://github.com/acme/api/pull/43" },
+        });
+        expect(
+          await pollSessions([founder, sibling], [laneComment(930, "BLOCKED", "1"), human]),
+        ).toEqual({
+          "api-a1b2": ["comment:931"],
+          "api-c3d4": ["comment:931"],
+        });
+      });
+
+      it("gives the verdict to the founder's handoff successor", async () => {
+        const successor = makeSession({ id: "api-e5f6", handoffSourceId: founder.id });
+        readSessionMock.mockImplementation((_dataDir: string, id: string) =>
+          id === founder.id ? { ...founder, status: "completed" } : null,
+        );
+        expect(
+          await pollSessions([successor, sibling], [laneComment(930, "BLOCKED", "1"), human]),
+        ).toEqual({
+          "api-e5f6": ["comment:931", "lane-verdict:930"],
+          "api-c3d4": ["comment:931"],
+        });
+      });
+    });
+
+    it("ignores a lane state published for another PR", async () => {
+      const other = laneComment(911, "BLOCKED", "1", "x", { pr: 43 });
+      expect(await pollOnce([other])).toEqual({});
+    });
+
+    it("ignores a verdict for a head the PR has moved past", async () => {
+      const moved = "c".repeat(40);
+      const stale = laneComment(912, "BLOCKED", "1");
+      expect(await pollOnce([stale], moved)).toEqual({});
+      const current = laneComment(913, "BLOCKED", "2", "x", { head: moved });
+      expect(await pollOnce([stale, current], moved)).toEqual({
+        "api-a1b2": ["lane-verdict:913"],
+      });
+    });
+
+    it("routes the verdict to the PR owner only; human comments reach every bound session", async () => {
+      const owner = makeSession();
+      // The reviewer shares the head branch here, so only the author check keeps it out.
+      const author = makeSession({ id: "review-1", workspaceId: "review-1" });
+      const bystander = makeSession({ id: "other", workspaceId: "other", branch: "review-y" });
+      listSessionsMock.mockReturnValue([owner, author, bystander]);
+      readReviewSourceSnapshotsMock.mockReturnValue(
+        new Map([
+          ["api-a1b2", storedSnapshot([])],
+          ["review-1", storedSnapshot([])],
+          ["other", storedSnapshot([])],
+        ]),
+      );
+      ghMock
+        .mockResolvedValueOnce(currentPrView())
+        .mockResolvedValueOnce("[]")
+        .mockResolvedValueOnce("[]")
+        .mockResolvedValueOnce(
+          JSON.stringify([
+            laneComment(920, "BLOCKED", "1"),
+            { id: 921, body: "please check", user: { login: "alice", type: "User" } },
+          ]),
+        )
+        .mockResolvedValueOnce("[]");
+      const emit = vi.fn();
+      // A selfMarker replaces footer attribution, so the author check stands alone.
+      const handle = await startLifecycle(emit, "[AI-generated, session: {session}]");
+      handle.stop();
+      expect(commentKeysBySession(emit)).toEqual({
+        "api-a1b2": ["comment:921", "lane-verdict:920"],
+        "review-1": ["comment:921"],
+        other: ["comment:921"],
+      });
+    });
   });
 
   it("passes the source marker to a shared PR batch and isolates corrupt ignored state", async () => {
@@ -3773,6 +4367,57 @@ describe("github source", () => {
       repo: "acme/api",
     });
 
+    handle.stop();
+  });
+
+  it("drops an in-flight work-item search when the source is aborted: no registry write, no emit", async () => {
+    readReviewSourceSnapshotsMock.mockReturnValue(new Map());
+    listSessionsMock.mockReturnValue([]);
+    readWorkItemRegistryMock.mockReturnValue(new Set(["acme/api#1"]));
+    let openGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      openGate = resolve;
+    });
+    ghMock.mockImplementation(async () => {
+      await gate;
+      return JSON.stringify([
+        {
+          number: 7,
+          title: "Work item",
+          url: "https://github.com/acme/api/pull/7",
+          repository: { nameWithOwner: "acme/api" },
+        },
+      ]);
+    });
+    const abort = new AbortController();
+    const emit = vi.fn();
+
+    const starting = githubSourceModule.start({
+      sourceId: "pr-watch",
+      projectId: "api",
+      dataDir: "/tmp/spur-data",
+      config: {
+        type: "github",
+        intervalMs: 60_000,
+        runOnStart: false,
+        emitExisting: false,
+        query: "repo:acme/api",
+      },
+      emit,
+      signal: abort.signal,
+      logger: { info: vi.fn(), warn: vi.fn() },
+      resolveWebBaseUrl: () => Promise.resolve("http://127.0.0.1:5555"),
+    });
+    await flushPollCycle();
+    expect(ghMock).toHaveBeenCalled();
+
+    abort.abort();
+    openGate();
+    const handle = await starting;
+    await flushPollCycle();
+
+    expect(recordWorkItemMock).not.toHaveBeenCalled();
+    expect(emit).not.toHaveBeenCalledWith("github:work_item.new", expect.anything());
     handle.stop();
   });
 

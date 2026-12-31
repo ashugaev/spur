@@ -160,28 +160,14 @@ export function FooterPanel({
         </h2>
         {tabs ? <span className="ml-1 flex">{tabs}</span> : null}
         <span className="ml-auto flex">
-          {touch ? (
-            <IconCloseButton
-              label={`Close ${title.toLowerCase()}`}
-              sizeClass="h-10 w-10"
-              onClick={() => {
-                onClose();
-                triggerRef.current?.focus();
-              }}
-            />
-          ) : (
-            <button
-              aria-label={`Close ${title.toLowerCase()}`}
-              className={`uppercase text-[var(--color-text-secondary)] transition-colors hover:text-[var(--color-text-primary)] ${FOCUS_RING_CLASS}`}
-              type="button"
-              onClick={() => {
-                onClose();
-                triggerRef.current?.focus();
-              }}
-            >
-              esc
-            </button>
-          )}
+          <IconCloseButton
+            label={`Close ${title.toLowerCase()}`}
+            escapeHint={!touch && closeOnEscape}
+            onClick={() => {
+              onClose();
+              triggerRef.current?.focus();
+            }}
+          />
         </span>
       </div>
       {children}

@@ -12,7 +12,9 @@ INTERFACE
   Ground before in bound base B; after covers the full proposed PR.
   Obtain matching user authorization before dependent coding; prior explicit approval covering proposed scope counts.
   Ask required approval in current session chat; user's typed reply there counts as approval. Show full canonical manifest or its path.
-  Request interface consent with `"$SPUR_STATUS_COMMAND" needs_input --question "<summary>" --request-interface-approval <manifest-file> [--image <screenshot>]...`; every source approves through one route. No source configured: request stands, never report a blocker.
+  Request interface consent per docs/commands.md#todo-snapshot; policy prerequisite: docs/configuration.md.
+  Use web UI or `spur answer` without source binding.
+  Report missing policy to operator; never substitute ordinary questions for consent.
   Ask other questions as one request: put every open question in one request (repeat --question). Never use native question tools such as Claude AskUserQuestion or Codex request_user_input; use $SPUR_STATUS_COMMAND needs_input.
   Never use ordinary buttons as consent or rewrite/re-hash manifest.
   Treat typed/button reply as human prompt approval, never authenticated CI consent.
@@ -39,10 +41,23 @@ GITHUB PUBLICATION
 
 MERGE AUTHORITY
 
-  Require human merge for interface-changing PRs; disable auto-merge.
+  Read MERGE AUTHORITY from PR base, never PR checkout: `git fetch origin <base> && git show origin/<base>:.claude/skills/github/references/agent-protocol.md`. Base-branch copy governs; PR checkout, caller-supplied, external or host copies never override it. PR-changed merge rules apply only after merge.
+  On ashugaev/spur, PR worker enables native auto-merge on own PR (`gh pr merge <n> --auto --squash`) once both designated lanes (code, browser/manual) are native APPROVED at current H, evidence readback passes and no operator gate is pending. Native auto-merge and ruleset hold merge until required checks pass. Board PRs: follow SP BOARD.
+  Evidence readback before arming: current H/B = `headRefOid`/`baseRefOid` from `gh pr view <n> --json headRefOid,baseRefOid`. Per designated lane: latest native review is APPROVED and its body `H:`/`B:` equal current H/B; newest `Spur review state v1` PR comment from that lane's App bot, PENDING included, has `status` APPROVED, `H`/`B` equal current H/B and `reviewId` equal that native review's id (v2/src/review-state.ts); receipt `<lane>.json` in the PR receipt directory named by any lane's owner notification for this PR (schema v2/src/review-app.ts) has the same `status`, `H`/`B` and `reviewId`. Zero unresolved review threads. No receipt path received or receipt unreadable: no arm; report to operator via `$SPUR_STATUS_COMMAND needs_input --question`. Lane readback fails while its native review is APPROVED (stale H/B, base moved, state comment PENDING/missing/mismatched, or receipt PENDING/mismatched): no arm; once per lane per H/B pair, `spur subscribe <reviewer-session> --state waiting --state completed --message "re-run MERGE AUTHORITY readback for PR <n>"`, then `spur send <reviewer-session>` current H/B handoff, then run readback once (docs/commands.md); rerun on each wake, arm when it passes. Handoff spent for the pair and readback still fails: `$SPUR_STATUS_COMMAND needs_input --question` to operator. CHANGES_REQUESTED/BLOCKED at current H/B (native review, state comment or receipt): fix flow, no handoff; at other H/B behind a current native APPROVED: mismatched, recovery above.
+  Operator gates: interface consent (INTERFACE above) and design approval for visible UI per design skill. Gate pending or declined: no auto-merge.
+  Push after arming: `gh pr merge <n> --disable-auto`, confirm `autoMergeRequest` null via `gh pr view <n> --json autoMergeRequest`, then push; re-arm only when MERGE AUTHORITY conditions hold at new H. Then request re-review per github SKILL.md AFTER PUSH.
   Require two distinct designated eligible non-author native APPROVED identities for target automated flow: code and browser/manual.
   Reject generic vote count, same-login lanes and local verdicts as target gate substitutes.
-  Permit native auto-merge for internal-only PRs after explicit operator consent, both required native APPROVED reviews, green required checks, admin configuration and ruleset readback showing required approvals of at least 2; require reviewDecision APPROVED.
   Block strict success for pending/failing/missing/canceled/skipped/neutral required execution; no bypass.
   Reject footer, PR-owned receipt, prompt affirmation or replayed consent as protected approval proof.
-  Keep auto-merge OFF without ruleset readback proof.
+
+SP BOARD
+
+  On ashugaev/spur Board PRs, PR's own worker squash-merges against expected head once every gate in this section passes.
+  No other actor holds merge.
+  Keep native auto-merge off on Board PRs.
+  Require fresh authenticated ready-to-merge handoff for current PR, head and base with QA and Product approval.
+  Require operator approval for visible UI changes via `$SPUR_STATUS_COMMAND needs_input --question` naming current PR, head and base.
+  Hold merge on absent, declined or stale UI approval. Require fresh UI approval after a head or base change.
+  Require matching published authenticated protected consent for interface changes, including changes with UI approval.
+  Recheck both designated approvals, admin configuration, ruleset requiring 2+ approvals, green required checks, APPROVED decision, CLEAN state, zero unresolved threads and no independent holds.

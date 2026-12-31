@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { CenteredLoader } from "@/components/CenteredLoader";
 import { SnippetErrorCard, SnippetPanel } from "@/components/snippets/SnippetPanel";
 import { artifactUrl } from "@/components/SessionActionDialogs";
 import { formatRelativeTime } from "@/lib/format";
@@ -38,6 +39,7 @@ export interface SnippetsSectionProps {
   sessionId: string;
   files: readonly OwnedSnippetArtifact[];
   session: SnippetSessionUpdate;
+  visible?: boolean;
 }
 
 const listingKeyOf = ({ artifact }: OwnedSnippetArtifact): string =>
@@ -127,7 +129,12 @@ const PROBLEM_CARD: Record<FileProblem["code"], { chip: string; message: string 
   },
 };
 
-export function SnippetsSection({ sessionId, files, session }: SnippetsSectionProps) {
+export function SnippetsSection({
+  sessionId,
+  files,
+  session,
+  visible = true,
+}: SnippetsSectionProps) {
   const [entries, setEntries] = useState<Record<string, FileEntry>>({});
   // Snippets whose newest file the panel's controller refused as a lower revision.
   const [refused, setRefused] = useState<Record<string, boolean>>({});
@@ -201,6 +208,7 @@ export function SnippetsSection({ sessionId, files, session }: SnippetsSectionPr
           const titleId = `snippet-card-${sessionId}-${snippetId}`;
           const problem: FileProblem | null =
             entry?.problem ?? (refused[snippetId] ? { code: "lower_revision" } : null);
+          const title = mountedTitle[snippetId] ?? entry?.loaded?.manifest.title ?? artifact.name;
           const card = problem ? (
             <SnippetErrorCard
               chip={PROBLEM_CARD[problem.code].chip}
@@ -211,26 +219,23 @@ export function SnippetsSection({ sessionId, files, session }: SnippetsSectionPr
                   : PROBLEM_CARD[problem.code].message
               }
               meta={`${snippetId} · ${artifact.size} B`}
-              title={
-                (problem.code === "lower_revision" ? mountedTitle[snippetId] : undefined) ??
-                entry?.loaded?.manifest.title ??
-                artifact.name
-              }
+              title={title}
               titleId={titleId}
             />
           ) : null;
           return (
-            <div className="space-y-3" key={snippetId}>
+            <div key={snippetId} className="space-y-3">
+              {!entry && visible ? <CenteredLoader label="Loading widget" /> : null}
               {card}
               {entry?.loaded ? (
                 <SnippetPanel
+                  visible={visible}
                   html={entry.loaded.html}
                   manifest={entry.loaded.manifest}
                   onApplyResult={(result) => {
                     const lower = result === "lower_revision";
                     const title = entry.loaded?.manifest.title;
-                    // Only a file the controller mounted (or already holds: "ignored" is the
-                    // first mount's result) names the mounted title; a conflict or a refusal does not.
+                    // Only the mounted file names the panel, even when a newer file is refused.
                     if ((result === "mounted" || result === "ignored") && title) {
                       setMountedTitle((previous) =>
                         previous[snippetId] === title

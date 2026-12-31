@@ -160,6 +160,7 @@ export interface AgentSubmitAckContext {
   cursorConfigDir?: string;
   /** Opt-in historical Codex receipt from its original persisted native file. */
   codexAckScope?: "current-native-baseline";
+  strictOpenCodeText?: true;
   /** claude: ignore entries older than this in a transcript other than the baseline file. */
   ackNotBeforeMs?: number;
 }
@@ -800,7 +801,9 @@ const AGENT_ADAPTERS: Record<AgentName, AgentAdapter> = {
         },
         async scan(text) {
           return {
-            found: await scanOpenCodeForTypedMessage(baseline, text, ctx.worktreePath),
+            found: ctx.strictOpenCodeText
+              ? await scanOpenCodeForTypedMessage(baseline, text, ctx.worktreePath, { exact: true })
+              : await scanOpenCodeForTypedMessage(baseline, text, ctx.worktreePath),
             lastScannedFile: null,
           };
         },

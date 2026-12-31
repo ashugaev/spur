@@ -25,11 +25,17 @@ interface ActivityDotProps {
   size?: number;
 }
 
+export function getActivityConfig(activity: string | null): ActivityConfig {
+  return (
+    (activity !== null && Object.hasOwn(activityConfig, activity) && activityConfig[activity]) || {
+      label: activity ?? "unknown",
+      tone: "inactive",
+    }
+  );
+}
+
 export function ActivityDot({ activity, dotOnly = false, size = 6 }: ActivityDotProps) {
-  const config: ActivityConfig = (activity !== null && activityConfig[activity]) || {
-    label: activity ?? "unknown",
-    tone: "inactive",
-  };
+  const config = getActivityConfig(activity);
   const dot = toneColor(config.tone);
 
   if (dotOnly) {

@@ -24,6 +24,7 @@ interface SpawnBody {
   reuseWorkspaceSessionId?: string;
   bootstrap?: boolean;
   slots?: { links?: Array<{ label: string; url: string }> };
+  backlogUrl?: string;
   preflightBatchId?: string;
   authAccountId?: string;
   forceQuota?: boolean;
@@ -55,6 +56,7 @@ export async function POST(request: NextRequest) {
       body.overrides && Object.keys(body.overrides).length > 0 ? body.overrides : undefined;
 
     const payload: Record<string, unknown> = { project, prompt };
+    if (body.backlogUrl !== undefined) payload.backlogUrl = body.backlogUrl;
     if (Array.isArray(body.attachments) && body.attachments.length > 0) {
       payload.attachments = body.attachments;
     }

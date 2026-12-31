@@ -34,6 +34,22 @@ describe("SessionLinkBadge", () => {
     reviewRequirement: "required",
   };
 
+  it("renders status inside an existing action without another link or popover", () => {
+    render(
+      <button type="button">
+        <SessionLinkBadge
+          displayOnly
+          link={{ label: "pr", url: "https://github.com/org/repo/pull/101" }}
+          prInfo={info}
+        />
+      </button>,
+    );
+    expect(screen.getByText("#101")).toBeVisible();
+    expect(screen.getByLabelText("Approved")).toBeInTheDocument();
+    expect(screen.queryByRole("link")).toBeNull();
+    expect(screen.queryByRole("group")).toBeNull();
+  });
+
   it("shows one red person with approval count and both name groups, preserving the old composite", () => {
     const { container } = render(
       <SessionLinkBadge
