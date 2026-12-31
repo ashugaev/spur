@@ -367,6 +367,7 @@ const TODO_PROMPT = `Spur ToDo:
 - The ledger starts empty unless a handoff moved items to you (listed under Inherited ToDo). You own every item.
 - One step, one item: add it with \`"$SPUR_TODO_COMMAND" add --text <step> --reason <why>\` before you do the step, then complete or cancel it right after. \`--text\` is the concrete imperative step; \`--reason\` is why it exists, what triggered it, or the acceptance signal.
 - Hold an item with a reason when blocked; name the required human action for a human hold. Resume held work before continuing.
+- Waiting on another PR or session: hold with \`--wait-pr <url>\` or \`--wait-session <id>\`; Spur wakes you once when it merges, closes or ends.
 - Cannot finish, self-destruct, or hand off yourself with an empty ledger; cannot finish or self-destruct with open/held work. Handoff moves open/held items to the successor.
 
 Spur snapshot:
@@ -613,8 +614,6 @@ async function createDisposedSessionService(options?: { realPaneGeneration?: boo
   return service;
 }
 
-// Only `revision`, `items[].status` and `items[].latestTransition.blocker` are
-// read by maybeNudgeTodo's human-held branch; the rest is shape filler.
 function heldProjection(revision: string, requiredAction: string): TodoProjection {
   const actor = { kind: "agent", agent: "claude", sessionId: "api-1" } as const;
   return {
@@ -3529,7 +3528,7 @@ describe("SessionService", () => {
         SPUR_PROJECT: "api",
         SPUR_AGENT: "claude",
         SPUR_AGENT_LAUNCH_ID: expect.any(String),
-        SPUR_TASK: "task-1",
+        SPUR_TASK: "1",
         SPUR_CLOSEOUT_OWNER: "1",
         SPUR_SESSION_TOOL_DIR: expect.any(String),
         SPUR_SESSION_ARTIFACTS_DIR: artifactDirForSession("api-1"),
@@ -4503,13 +4502,13 @@ describe("SessionService", () => {
       await internals.maybeNudgeTodo(session);
       expect(todo.ensureTodoLedger).not.toHaveBeenCalled();
       expect(send).not.toHaveBeenCalled();
-      expect(sessions.get(session.id)?.todoNudge).toBeUndefined();
+      expect(sessions.get(session.id)?.taskReminder).toBeUndefined();
 
       vi.setSystemTime(deadline);
       await internals.maybeNudgeTodo(session);
       expect(send).toHaveBeenCalledTimes(1);
       expect(send.mock.calls[0]?.[1]).toContain("Spur ToDo is empty");
-      expect(sessions.get(session.id)?.todoNudge?.attempts).toBe(1);
+      expect(sessions.get(session.id)?.taskReminder?.attempts).toBe(1);
       await internals.maybeNudgeTodo(session);
       expect(send).toHaveBeenCalledTimes(1);
     });
@@ -4527,7 +4526,7 @@ describe("SessionService", () => {
       await internals.maybeNudgeTodo(session);
 
       expect(send).not.toHaveBeenCalled();
-      expect(sessions.get(session.id)?.todoNudge).toBeUndefined();
+      expect(sessions.get(session.id)?.taskReminder).toBeUndefined();
     });
 
     it.each([
@@ -4608,12 +4607,12 @@ describe("SessionService", () => {
       }
       expect(todo.ensureTodoLedger).not.toHaveBeenCalled();
       expect(send).not.toHaveBeenCalled();
-      expect(sessions.get(session.id)?.todoNudge).toBeUndefined();
+      expect(sessions.get(session.id)?.taskReminder).toBeUndefined();
 
       vi.setSystemTime(deadline);
       await internals.maybeNudgeTodo(session);
       expect(send).toHaveBeenCalledTimes(1);
-      expect(sessions.get(session.id)?.todoNudge?.attempts).toBe(1);
+      expect(sessions.get(session.id)?.taskReminder?.attempts).toBe(1);
     });
 
     it("nudges an empty ledger, at most once per 60s", async () => {
@@ -4637,6 +4636,147 @@ describe("SessionService", () => {
       await internals.maybeNudgeTodo(session);
       expect(send).toHaveBeenCalledTimes(2);
       service.dispose();
+    });
+
+    it.each(["resolved", "external"] as const)(
+      "clarifies Waiting with a %s ToDo at the attention sweep",
+      async (kind) => {
+        mockClaudeJsonlState("waiting");
+        const session = runningSession({ agentLaunchId: "launch-a" });
+        const sessions = createSessionStore(session);
+        await useRealTodoLedger();
+        const service = await createDisposedSessionService();
+        const internals = sessionServiceInternals(service);
+        const actor = { kind: "agent", agent: "claude", sessionId: session.id } as const;
+        const { items } = await service.mutateTodo(
+          session.id,
+          { action: "add", text: "Release", reason: "Task" },
+          actor,
+        );
+        const { id: itemId } = requireFixtureValue(items[0]);
+        await service.mutateTodo(
+          session.id,
+          kind === "resolved"
+            ? { action: "complete", itemId, reason: "Released" }
+            : { action: "hold", itemId, blocker: "external", reason: "Waiting for release CI" },
+          actor,
+        );
+
+        (internals as unknown as { deliveryStopped: boolean }).deliveryStopped = false;
+        await internals.pollAttentionStates(false);
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+        const reminder = requireFixtureValue(sendMessageToTmuxMock.mock.calls[0])[1];
+        expect(reminder).toContain(
+          kind === "resolved" ? "Spur ToDo is resolved." : "Release — Waiting for release CI",
+        );
+        expect(reminder).toContain("completed --revision <retained-revision>");
+        expect(reminder).toContain(
+          'needs_input --revision <retained-revision> --question "<question>"',
+        );
+        expect(reminder).toContain("Name the blocker and exact input");
+        expect(reminder).toContain("Keep Waiting for a real external dependency");
+        expect(isSpurReminder(reminder)).toBe(true);
+        expect(sessions.get(session.id)?.taskStatusRevision).toBeUndefined();
+        if (kind === "external") {
+          vi.setSystemTime(Date.now() + 61_000);
+          await internals.maybeNudgeTodo(session);
+          expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+          expect(sendDesktopNotificationMock).not.toHaveBeenCalled();
+          expect(sessions.get(session.id)?.taskReminder?.escalated).toBeUndefined();
+        }
+      },
+    );
+
+    it.each(["completed", "needs_input"] as const)(
+      "suppresses Waiting clarification after a %s declaration",
+      async (state) => {
+        mockClaudeJsonlState("waiting");
+        const session = runningSession({ agentLaunchId: "launch-a" });
+        const sessions = createSessionStore(session);
+        await useRealTodoLedger();
+        const service = await createDisposedSessionService();
+        const actor = { kind: "agent", agent: "claude", sessionId: session.id } as const;
+        if (state === "completed") {
+          const { items } = await service.mutateTodo(
+            session.id,
+            { action: "add", text: "Release", reason: "Task" },
+            actor,
+          );
+          await service.mutateTodo(
+            session.id,
+            { action: "complete", itemId: requireFixtureValue(items[0]).id, reason: "Released" },
+            actor,
+          );
+        }
+        await service.writeTaskStatus(session.id, {
+          state,
+          revision: 0,
+          agentLaunchId: "launch-a",
+          ...(state === "needs_input"
+            ? {
+                questions: [
+                  { question: "Release needs approval. Release now?", options: [], images: [] },
+                ],
+              }
+            : {}),
+        });
+        const internals = sessionServiceInternals(service);
+
+        await internals.pollAttentionStates(false);
+        await vi.advanceTimersByTimeAsync(0);
+        await internals.maybeNudgeTodo(session);
+
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+        expect(sessions.get(session.id)?.taskReminder).toBeUndefined();
+      },
+    );
+
+    it("escalates unresolved Waiting status once after a minute despite ledger changes and restart", async () => {
+      const session = runningSession({ agentLaunchId: "launch-a" });
+      const sessions = createSessionStore(session);
+      await useRealTodoLedger();
+      const service = await createDisposedSessionService();
+      const internals = sessionServiceInternals(service);
+      const actor = { kind: "agent", agent: "claude", sessionId: session.id } as const;
+      const finishWork = async (text: string) => {
+        const { items } = await service.mutateTodo(
+          session.id,
+          { action: "add", text, reason: "Task" },
+          actor,
+        );
+        const { id: itemId } = requireFixtureValue(items.at(-1));
+        await service.mutateTodo(session.id, { action: "complete", itemId, reason: "Done" }, actor);
+      };
+      await finishWork("First step");
+      await internals.maybeNudgeTodo(session);
+      const t0 = Date.now();
+      vi.setSystemTime(t0 + 59_999);
+      await internals.maybeNudgeTodo(session);
+      expect(sendDesktopNotificationMock).not.toHaveBeenCalled();
+      vi.setSystemTime(t0 + 60_000);
+      await internals.maybeNudgeTodo(session);
+
+      expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(1);
+      expect(logSpurEventMock).toHaveBeenCalledWith(
+        TEST_DATA_DIR,
+        expect.objectContaining({ event: "session.todo.nudge_exhausted", level: "warn" }),
+      );
+
+      await finishWork("New step");
+      const restarted = await createDisposedSessionService();
+      await sessionServiceInternals(restarted).maybeNudgeTodo(session);
+
+      expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+      expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(1);
+      expect(sessions.get(session.id)?.taskReminder).toMatchObject({
+        revision: 0,
+        attempts: 1,
+        clarified: true,
+        escalated: true,
+      });
+      expect(sessions.get(session.id)?.taskStatusRevision).toBeUndefined();
     });
 
     it("keeps same-session ToDo responsive while nudge acknowledgement is pending", async () => {
@@ -4703,6 +4843,77 @@ describe("SessionService", () => {
       await nudge;
       expect(internals.lastSuccessfulTodoNudgeAt.has(session.id)).toBe(false);
       service.dispose();
+    });
+
+    it("drops a resolved ToDo reminder when work appears before paste", async () => {
+      const session = runningSession({ agentLaunchId: "launch-a" });
+      const sessions = createSessionStore(session);
+      await useRealTodoLedger();
+      const service = await createDisposedSessionService();
+      const internals = sessionServiceInternals(service);
+      const actor = { kind: "agent", agent: "claude", sessionId: session.id } as const;
+      const { items } = await service.mutateTodo(
+        session.id,
+        { action: "add", text: "First step", reason: "Task" },
+        actor,
+      );
+      await service.mutateTodo(
+        session.id,
+        { action: "complete", itemId: requireFixtureValue(items[0]).id, reason: "Done" },
+        actor,
+      );
+      createAgentSubmitAckBindingMock.mockImplementationOnce(async () => {
+        await service.mutateTodo(
+          session.id,
+          { action: "add", text: "New work", reason: "Task changed" },
+          actor,
+        );
+        return null;
+      });
+
+      await internals.maybeNudgeTodo(session);
+
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      expect(sessions.get(session.id)?.taskReminder).toBeUndefined();
+      expect(internals.todoNudgeBackoff.has(session.id)).toBe(false);
+      expect(logSpurEventMock).not.toHaveBeenCalledWith(
+        TEST_DATA_DIR,
+        expect.objectContaining({ event: "session.todo.nudge_failed" }),
+      );
+
+      await internals.maybeNudgeTodo(requireFixtureValue(sessions.get(session.id)));
+      expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+      expect(sendMessageToTmuxMock.mock.calls[0]?.[1]).toContain("New work");
+    });
+
+    it("keeps an authorized attempt charged when the ledger changes before acknowledgement", async () => {
+      const session = runningSession();
+      const sessions = createSessionStore(session);
+      await useRealTodoLedger();
+      const service = await createDisposedSessionService();
+      const internals = sessionServiceInternals(service);
+      createAgentSubmitAckBindingMock.mockResolvedValue({ scan: vi.fn() });
+      agentEarlySubmitResendAllowedMock.mockResolvedValue(true);
+      vi.spyOn(internals, "waitForSubmitAck")
+        .mockImplementationOnce(async () => {
+          await service.mutateTodo(
+            session.id,
+            { action: "add", text: "New work", reason: "Task changed" },
+            { kind: "agent", agent: "claude", sessionId: session.id },
+          );
+          return { found: false, lastScannedFile: null };
+        })
+        .mockResolvedValue({ found: true, lastScannedFile: null });
+
+      await internals.maybeNudgeTodo(session);
+
+      expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+      expect(agentEarlySubmitResendAllowedMock).not.toHaveBeenCalled();
+      expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+      expect(sessions.get(session.id)?.taskReminder).toMatchObject({
+        attempts: 1,
+        clarified: true,
+      });
     });
 
     it("sends the ToDo reminder with the short interactive ack pacing", async () => {
@@ -4893,7 +5104,8 @@ describe("SessionService", () => {
         expect(send.mock.calls[0]?.[1]).toBe(REQUEST_MESSAGE);
         expect(send.mock.calls[0]?.[1]).not.toContain("Spur ToDo still has open work");
         expect(sessions.get(session.id)?.snapshotNudge?.attempts).toBe(1);
-        expect(sessions.get(session.id)?.todoNudge).toBeUndefined();
+        expect(sessions.get(session.id)?.taskReminder?.attempts).toBe(1);
+        expect(sessions.get(session.id)?.taskReminder?.clarified).toBeUndefined();
         service.dispose();
       });
 
@@ -4928,7 +5140,7 @@ describe("SessionService", () => {
         service.dispose();
       });
 
-      it("falls back to the ToDo reminder after three requests on one snapshot version", async () => {
+      it("reserves a status clarification after two snapshots and caps combined reminders at three", async () => {
         const { sessions, session, service, internals, send } = await snapshotSetup();
         vi.setSystemTime(T0);
         await service.writeSnapshot(session.id, { content: "# One", final: false });
@@ -4941,29 +5153,67 @@ describe("SessionService", () => {
         expect(send.mock.calls.map((call) => call[1] === REQUEST_MESSAGE)).toEqual([
           true,
           true,
-          true,
           false,
         ]);
-        expect(send.mock.calls[3]?.[1]).toContain("Spur ToDo still has open work");
-        expect(sessions.get(session.id)?.snapshotNudge?.attempts).toBe(3);
+        expect(send.mock.calls[2]?.[1]).toContain("completed --revision <retained-revision>");
+        expect(sessions.get(session.id)?.snapshotNudge?.attempts).toBe(2);
+        expect(sessions.get(session.id)?.taskReminder).toMatchObject({
+          revision: 0,
+          attempts: 3,
+          clarified: true,
+          escalated: true,
+        });
+        await service.writeSnapshot(session.id, { content: "# Two", final: false });
+        vi.setSystemTime(Date.now() + minutes(31));
+        await nudgeAt(internals, sessions, session, new Date());
+        expect(send).toHaveBeenCalledTimes(3);
         service.dispose();
       });
 
-      it("leaves the ToDo reminder budget untouched across a snapshot request", async () => {
+      it("charges a snapshot request against the same status clarification budget", async () => {
         const { sessions, session, service, internals, send } = await snapshotSetup();
         vi.setSystemTime(T0);
         await service.writeSnapshot(session.id, { content: "# One", final: false });
         await nudgeAt(internals, sessions, session, null);
-        const todoNudge = sessions.get(session.id)?.todoNudge;
-        expect(todoNudge?.attempts).toBe(1);
+        expect(sessions.get(session.id)?.taskReminder).toMatchObject({
+          attempts: 1,
+          clarified: true,
+        });
 
         vi.setSystemTime(new Date(T0.getTime() + minutes(31)));
         await nudgeAt(internals, sessions, session, new Date());
 
         expect(send).toHaveBeenCalledTimes(2);
         expect(send.mock.calls[1]?.[1]).toBe(REQUEST_MESSAGE);
-        expect(sessions.get(session.id)?.todoNudge).toEqual(todoNudge);
+        expect(sessions.get(session.id)?.taskReminder).toMatchObject({
+          attempts: 2,
+          clarified: true,
+        });
         expect(sessions.get(session.id)?.snapshotNudge?.attempts).toBe(1);
+        service.dispose();
+      });
+
+      it("adopts the bounded sum of legacy snapshot and ToDo attempts across restart", async () => {
+        const { sessions, session, service, internals, send } = await snapshotSetup();
+        sessions.set(session.id, {
+          ...requireFixtureValue(sessions.get(session.id)),
+          todoNudge: { fingerprint: "a".repeat(64), attempts: 2 },
+          snapshotNudge: { fingerprint: "b".repeat(64), attempts: 2 },
+        });
+        await nudgeAt(internals, sessions, session, null);
+        expect(sessions.get(session.id)?.taskReminder).toMatchObject({
+          attempts: 3,
+          clarified: true,
+        });
+        expect(sendDesktopNotificationMock).not.toHaveBeenCalled();
+
+        vi.setSystemTime(Date.now() + 60_000);
+        const restarted = await createDisposedSessionService();
+        await nudgeAt(sessionServiceInternals(restarted), sessions, session, null);
+
+        expect(send).not.toHaveBeenCalled();
+        expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(1);
+        expect(sessions.get(session.id)?.taskReminder?.escalated).toBe(true);
         service.dispose();
       });
 
@@ -5198,19 +5448,22 @@ describe("SessionService", () => {
         service.dispose();
       });
 
-      it("keeps snapshotNudge out of detail, list and dashboard views", async () => {
+      it("keeps private reminder counters out of detail, list and dashboard views", async () => {
         mockClaudeJsonlState("waiting");
         const { sessions, session, service } = await snapshotSetup();
         sessions.set(session.id, {
           ...session,
           snapshotNudge: { fingerprint: "a".repeat(64), attempts: 1 },
+          taskReminder: { revision: 0, attempts: 1, attemptedAt: T0.toISOString() },
         });
 
         expect(await service.get(session.id)).not.toHaveProperty("snapshotNudge");
+        expect(await service.get(session.id)).not.toHaveProperty("taskReminder");
         for (const view of ["dashboard", "full"] as const) {
           const listed = (await service.list({ view })).find((item) => item.id === session.id);
           expect(listed).toBeDefined();
           expect(listed).not.toHaveProperty("snapshotNudge");
+          expect(listed).not.toHaveProperty("taskReminder");
         }
         service.dispose();
       });
@@ -5642,7 +5895,7 @@ describe("SessionService", () => {
       await vi.advanceTimersByTimeAsync(0);
 
       expect(send).not.toHaveBeenCalled();
-      expect(sessions.get(session.id)?.todoNudge).toBeUndefined();
+      expect(sessions.get(session.id)?.taskReminder).toBeUndefined();
     });
 
     it("finishes the attention sweep while a ToDo reminder's ack is outstanding", async () => {
@@ -5700,7 +5953,12 @@ describe("SessionService", () => {
           await Promise.all([internals.maybeNudgeTodo(session), internals.maybeNudgeTodo(session)]);
         }
         expect(send).toHaveBeenCalledTimes(3);
-        expect(sessions.get(session.id)?.todoNudge?.attempts).toBe(3);
+        expect(sessions.get(session.id)?.taskReminder?.attempts).toBe(3);
+        expect(
+          send.mock.calls.filter(([, message]) =>
+            message.includes("completed --revision <retained-revision>"),
+          ),
+        ).toHaveLength(1);
         await service.mutateTodo(
           session.id,
           { action: "add", text: "New actionable task", reason: "New work" },
@@ -5708,12 +5966,24 @@ describe("SessionService", () => {
         );
         vi.setSystemTime(Date.now() + 3_600_000);
         await sessionServiceInternals(service).maybeNudgeTodo(session);
+        expect(send).toHaveBeenCalledTimes(3);
+        const nextTask = {
+          ...requireFixtureValue(sessions.get(session.id)),
+          taskStatusRevision: 1,
+        };
+        sessions.set(session.id, nextTask);
+        vi.setSystemTime(Date.now() + 3_600_000);
+        await sessionServiceInternals(service).maybeNudgeTodo(nextTask);
         expect(send).toHaveBeenCalledTimes(4);
-        expect(sessions.get(session.id)?.todoNudge?.attempts).toBe(1);
+        expect(sessions.get(session.id)?.taskReminder).toMatchObject({
+          revision: 1,
+          attempts: 1,
+          clarified: true,
+        });
       },
     );
 
-    it("preserves the ToDo budget when delivery captured its session before a competing nudge", async () => {
+    it("drops a ToDo observation captured before a competing task message", async () => {
       const sessions = createSessionStore();
       const session = runningSession();
       sessions.set(session.id, session);
@@ -5727,6 +5997,7 @@ describe("SessionService", () => {
       const readySpy = vi.spyOn(internals, "ensureSessionReadyForSend");
       sendMessageToTmuxMock.mockClear();
       for (let round = 0; round < 5; round++) {
+        const observed = requireFixtureValue(sessions.get(session.id));
         let release: (() => void) | undefined;
         const gate = new Promise<void>((resolve) => {
           release = resolve;
@@ -5743,23 +6014,27 @@ describe("SessionService", () => {
         });
         const delivery = service.deliver(session.id, `Manual update ${round}`);
         await reached;
-        const prior = sessions.get(session.id)?.todoNudge;
-        const nudge = internals.maybeNudgeTodo(session);
+        const prior = sessions.get(session.id)?.taskReminder;
+        const nudge = internals.maybeNudgeTodo(observed);
         try {
           await vi.advanceTimersByTimeAsync(0);
-          expect(sessions.get(session.id)?.todoNudge).toEqual(prior);
+          expect(sessions.get(session.id)?.taskReminder).toEqual(prior);
         } finally {
           release?.();
           await Promise.all([delivery, nudge]);
         }
-        expect(sessions.get(session.id)?.todoNudge?.attempts).toBe(Math.min(round + 1, 3));
+        const current = requireFixtureValue(sessions.get(session.id));
+        expect(current.taskStatusRevision).toBeGreaterThan(observed.taskStatusRevision ?? 0);
+        expect(current.taskReminder).toEqual(prior);
+        await internals.maybeNudgeTodo(current);
+        expect(sessions.get(session.id)?.taskReminder?.attempts).toBe(1);
         vi.setSystemTime(Date.now() + 60_001);
       }
       expect(
         sendMessageToTmuxMock.mock.calls.filter(([, message]) =>
           message.includes("Spur ToDo is empty"),
         ),
-      ).toHaveLength(3);
+      ).toHaveLength(5);
       expect(
         sendMessageToTmuxMock.mock.calls.filter(([, message]) =>
           message.startsWith("Manual update"),
@@ -5774,14 +6049,11 @@ describe("SessionService", () => {
       await useRealTodoLedger();
       const { SessionService } = await loadSessionServiceModule();
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
-      const itemId = (
-        await service.mutateTodo(
-          session.id,
-          { action: "add", text: "Ship it", reason: "Session objective" },
-          { kind: "agent", agent: "claude", sessionId: session.id },
-        )
-      ).items[0]?.id;
-      if (!itemId) throw new Error("Expected added ToDo item");
+      await service.mutateTodo(
+        session.id,
+        { action: "add", text: "Ship it", reason: "Session objective" },
+        { kind: "agent", agent: "claude", sessionId: session.id },
+      );
       const internals = sessionServiceInternals(service);
       const send = sendMessageToTmuxMock
         .mockRejectedValueOnce(new Error("pane unavailable"))
@@ -5802,33 +6074,23 @@ describe("SessionService", () => {
       expect(send).toHaveBeenCalledTimes(2);
       expect(send.mock.calls[1]?.[1]).toContain("Spur ToDo still has open work");
 
-      await service.mutateTodo(
-        session.id,
-        {
-          action: "hold",
-          itemId,
-          reason: "Need operator input",
-          blocker: "human",
-          requiredHumanAction: "Choose the release window",
-        },
-        { kind: "agent", agent: "claude", sessionId: session.id },
-      );
       // 10:08:02 — call 5, >60s after the 10:07:01 success: throttle clears.
       vi.setSystemTime(new Date("2026-03-18T10:08:02.000Z"));
       await internals.maybeNudgeTodo(sessions.get(session.id) ?? session);
       expect(send).toHaveBeenCalledTimes(3);
-      expect(send.mock.calls.at(-1)?.[1]).toContain("Choose the release window");
+      expect(send.mock.calls.at(-1)?.[1]).toContain("Spur ToDo still has open work");
+      expect(send.mock.calls.at(-1)?.[1]).not.toContain("completed --revision");
       service.dispose();
     });
 
-    it("skips every refused ToDo reminder resend before authorizing it, and pastes once per nudge", async () => {
+    it("never resends a Waiting reminder when the original paste is unconfirmed", async () => {
       mockClaudeJsonlState("waiting");
       const sessions = createSessionStore();
       const session = runningSession();
       sessions.set(session.id, session);
       listSessionsMock.mockReturnValue([]);
       await useRealTodoLedger();
-      agentEarlySubmitResendAllowedMock.mockResolvedValue(false);
+      agentEarlySubmitResendAllowedMock.mockResolvedValue(true);
       createAgentSubmitAckBindingMock.mockImplementation(async (agent: string) =>
         agent === "claude" ? { scan: vi.fn() } : null,
       );
@@ -5847,27 +6109,6 @@ describe("SessionService", () => {
           windows.push(ms);
           return { found: false, lastScannedFile: "/x.jsonl" };
         });
-        const authorized = vi.fn();
-        const completeAgentMessage = (
-          service as unknown as {
-            completeAgentMessage: (
-              started: unknown,
-              options?: { authorizeResend?: (send: () => Promise<void>) => Promise<boolean> },
-            ) => Promise<unknown>;
-          }
-        ).completeAgentMessage.bind(service);
-        vi.spyOn(
-          service as unknown as { completeAgentMessage: typeof completeAgentMessage },
-          "completeAgentMessage",
-        ).mockImplementation((started, options) =>
-          completeAgentMessage(started, {
-            ...options,
-            authorizeResend: (send) => {
-              authorized();
-              return options?.authorizeResend?.(send) ?? Promise.resolve(false);
-            },
-          }),
-        );
         sendMessageToTmuxMock.mockClear();
         agentEarlySubmitResendAllowedMock.mockClear();
         sendSubmitKeyToTmuxMock.mockClear();
@@ -5875,8 +6116,7 @@ describe("SessionService", () => {
         await internals.maybeNudgeTodo(sessions.get(session.id) ?? session);
 
         expect(windows).toEqual([5_000, 5_000, 5_000, 5_000]);
-        expect(agentEarlySubmitResendAllowedMock).toHaveBeenCalledTimes(3);
-        expect(authorized).not.toHaveBeenCalled();
+        expect(agentEarlySubmitResendAllowedMock).not.toHaveBeenCalled();
         expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
         expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
       } finally {
@@ -6048,14 +6288,12 @@ describe("SessionService", () => {
         await internals.maybeNudgeTodo(sessions.get(session.id) ?? session);
       }
       expect(send).toHaveBeenCalledTimes(3);
-      expect(sessions.get(session.id)?.todoNudge?.attempts).toBe(3);
+      expect(sessions.get(session.id)?.taskReminder?.attempts).toBe(3);
       service.dispose();
     });
 
     it("a transient failure never permanently disables a session — clean-observation clear only", async () => {
-      // Isolates the `!message` clear (:5995). No success ever occurs in this
-      // test, so the success-path clear (:6000) never executes; a mutation
-      // that deletes ONLY :5995 must red this test.
+      // No successful delivery can clear backoff in this test.
       const sessions = createSessionStore();
       const session = runningSession();
       sessions.set(session.id, session);
@@ -6071,15 +6309,10 @@ describe("SessionService", () => {
       await internals.maybeNudgeTodo(sessions.get(session.id) ?? session);
       expect(send).toHaveBeenCalledTimes(1);
 
-      // At the retry boundary, a clean observation (nothing to send) instead
-      // of a failure: this must clear the backoff via the `!message` path.
-      vi.mocked(todo.ensureTodoLedger).mockReturnValueOnce({
-        revision: "fixture-resolved",
-        status: "resolved",
-        counts: { total: 1, open: 0, held: 0, completed: 1, cancelled: 0 },
-        items: [],
-        finishOverrides: [],
-      });
+      // At the retry boundary the human hold has already been nudged.
+      vi.mocked(todo.ensureTodoLedger).mockReturnValueOnce(
+        heldProjection("fixture-held", "Pick a window"),
+      );
       vi.setSystemTime(t0 + 120_000);
       await internals.maybeNudgeTodo(sessions.get(session.id) ?? session);
       expect(send).toHaveBeenCalledTimes(1);
@@ -6135,6 +6368,7 @@ describe("SessionService", () => {
       vi.setSystemTime(secondFailureAt);
       await internals.maybeNudgeTodo(sessions.get(session.id) ?? session);
       expect(send).toHaveBeenCalledTimes(3);
+      expect(internals.todoNudgeBackoff.get(session.id)?.failures).toBe(1);
 
       vi.setSystemTime(secondFailureAt + 119_999);
       await internals.maybeNudgeTodo(sessions.get(session.id) ?? session);
@@ -6143,7 +6377,6 @@ describe("SessionService", () => {
       vi.setSystemTime(secondFailureAt + 120_000);
       await internals.maybeNudgeTodo(sessions.get(session.id) ?? session);
       expect(send).toHaveBeenCalledTimes(3);
-      expect(internals.todoNudgeBackoff.get(session.id)?.failures).toBe(1);
       service.dispose();
     });
 
@@ -6539,7 +6772,7 @@ describe("SessionService", () => {
       service.dispose();
     });
 
-    it("nudges a human-held ledger once per revision", async () => {
+    it("clarifies a human-held ledger once per task revision", async () => {
       const sessions = createSessionStore();
       const session = runningSession();
       sessions.set(session.id, session);
@@ -6556,10 +6789,40 @@ describe("SessionService", () => {
 
       expect(send).toHaveBeenCalledTimes(1);
       expect(send.mock.calls[0]?.[1]).toContain("Choose the release window");
+      expect(send.mock.calls[0]?.[1]).toContain("Need operator input");
       service.dispose();
     });
 
-    it("re-arms the human-held nudge when the ledger revision changes", async () => {
+    it("retries a human-hold reminder for the replacement launch when the first paste is superseded", async () => {
+      const session = runningSession({ agentLaunchId: "launch-a" });
+      const sessions = createSessionStore(session);
+      await mockTodoLedger(heldProjection("r1", "Choose the release window"));
+      const service = await createDisposedSessionService();
+      const internals = sessionServiceInternals(service);
+      createAgentSubmitAckBindingMock.mockImplementationOnce(async () => {
+        const current = requireFixtureValue(sessions.get(session.id));
+        sessions.set(session.id, { ...current, agentLaunchId: "launch-b" });
+        return null;
+      });
+
+      await internals.maybeNudgeTodo(session);
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      expect(sessions.get(session.id)?.taskReminder).toBeUndefined();
+      expect(internals.todoNudgeBackoff.has(session.id)).toBe(false);
+      await internals.maybeNudgeTodo(session);
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+
+      await internals.maybeNudgeTodo(requireFixtureValue(sessions.get(session.id)));
+
+      expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+      expect(sendMessageToTmuxMock.mock.calls[0]?.[1]).toContain("Choose the release window");
+      expect(sessions.get(session.id)?.taskReminder).toMatchObject({
+        attempts: 1,
+        clarified: true,
+      });
+    });
+
+    it("does not re-arm a human-held clarification when only the ledger revision changes", async () => {
       const sessions = createSessionStore();
       const session = runningSession();
       sessions.set(session.id, session);
@@ -6573,7 +6836,7 @@ describe("SessionService", () => {
       await mockTodoLedger(heldProjection("r2", "Choose the release window"));
       await internals.maybeNudgeTodo(sessions.get(session.id) ?? session);
 
-      expect(send).toHaveBeenCalledTimes(2);
+      expect(send).toHaveBeenCalledTimes(1);
       service.dispose();
     });
 
@@ -6614,21 +6877,6 @@ describe("SessionService", () => {
       for (const call of send.mock.calls) {
         expect(call[1]).toContain("Spur ToDo still has open work");
       }
-      service.dispose();
-    });
-
-    it("prunes human-held nudge revisions for dead sessions and keeps live ones", async () => {
-      const service = await createDisposedSessionService();
-      const internals = sessionServiceInternals(service);
-      internals.lastHumanHeldNudgeRevisions.set("api-1", "r1");
-      internals.lastHumanHeldNudgeRevisions.set("api-2", "r2");
-
-      internals.pruneSessionScopedState(new Set(["api-2"]));
-
-      // Both directions: dropping a dead id stops the leak, keeping a live id
-      // is what makes the suppression last past one attention sweep.
-      expect(internals.lastHumanHeldNudgeRevisions.has("api-1")).toBe(false);
-      expect(internals.lastHumanHeldNudgeRevisions.get("api-2")).toBe("r2");
       service.dispose();
     });
   });
@@ -6934,7 +7182,7 @@ describe("SessionService", () => {
     workspaceExistsMock.mockReturnValue(true);
     const predecessor = structuredClone(sessions.get("api-1"));
 
-    const { SessionService } = await loadSessionServiceModule();
+    const { SessionService } = await loadSessionServiceModule({ disableTodoNudgeScheduling: true });
     const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
     // Attachment validation precedes the durable accepted record.
@@ -7945,17 +8193,21 @@ describe("SessionService", () => {
     });
 
     it.each(["spawn", "spawnInBackground"] as const)(
-      "%s gives closeout back when the todo ledger write fails after the take",
+      "%s gives closeout back when a step fails after the take",
       async (path) => {
         const sessions = seedWorkspace();
         reserveNextSessionIdMock.mockResolvedValue("api-3");
         findAgentSessionIdMock.mockResolvedValue("session-uuid");
         mockExitedThenRestoredProcess();
-        const todo = await import("../../src/todo.js");
-        vi.mocked(todo.ensureTodoLedger).mockImplementationOnce(() => {
-          throw new Error("ledger boom");
-        });
         const service = await newService();
+        // Both spawn paths log the prompt after committing the new closeout owner.
+        const logPrompt = vi
+          .spyOn(service as unknown as { logUserInput(sessionId: string): void }, "logUserInput")
+          .mockImplementationOnce((sessionId) => {
+            expect(sessionId).toBe("api-3");
+            expect(ownerIds(sessions)).toEqual(["api-3"]);
+            throw new Error("prompt log failed");
+          });
         const request = {
           project: "api",
           prompt: "continue the task",
@@ -7964,7 +8216,8 @@ describe("SessionService", () => {
 
         await expect(
           path === "spawn" ? service.spawn(request) : service.spawnInBackground(request),
-        ).rejects.toThrow("ledger boom");
+        ).rejects.toThrow("prompt log failed");
+        expect(logPrompt).toHaveBeenCalledTimes(1);
         await expect(service.restore("api-1")).resolves.toBeDefined();
 
         expect(lastLaunchEnv()?.SPUR_CLOSEOUT_OWNER).toBe("1");
@@ -8565,7 +8818,7 @@ describe("SessionService", () => {
       await service.settleBackgroundSpawns();
 
       expect(createTmuxSessionMock).toHaveBeenCalledWith(
-        expect.objectContaining({ env: expect.objectContaining({ SPUR_TASK: "task-1" }) }),
+        expect.objectContaining({ env: expect.objectContaining({ SPUR_TASK: "1" }) }),
       );
       service.dispose();
     });
@@ -12954,7 +13207,7 @@ describe("SessionService", () => {
         SPUR_PROJECT: "api",
         SPUR_AGENT: "claude",
         SPUR_AGENT_LAUNCH_ID: expect.any(String),
-        SPUR_TASK: "task-1",
+        SPUR_TASK: "1",
         SPUR_CLOSEOUT_OWNER: "0",
         SPUR_SESSION_TOOL_DIR: expect.any(String),
         SPUR_SESSION_ARTIFACTS_DIR: artifactDirForSession("api-1"),
@@ -13179,21 +13432,11 @@ describe("SessionService", () => {
           }),
         ).rejects.toThrow("Telegram source is not a configured forum");
         const internals = service as unknown as {
-          pushTelegramNotice(
-            id: string,
-            view: { id: string; agent: "claude"; state: "waiting" },
-            text: string,
-          ): Promise<void>;
+          pushTelegramNotice(id: string, text: string): Promise<void>;
           maybeSendTelegramTyping(id: string): void;
-          syncTelegramTopicName(
-            id: string,
-            view: { id: string; agent: "claude"; state: "waiting" },
-          ): Promise<void>;
         };
-        const view = { id: "api-1", agent: "claude" as const, state: "waiting" as const };
-        await internals.pushTelegramNotice("api-1", view, "waiting");
+        await internals.pushTelegramNotice("api-1", "notice");
         internals.maybeSendTelegramTyping("api-1");
-        await internals.syncTelegramTopicName("api-1", view);
         expect(createTelegramTopicMock).not.toHaveBeenCalled();
         expect(sendTelegramReplyMock).not.toHaveBeenCalled();
         expect(sendTelegramChatActionMock).not.toHaveBeenCalled();
@@ -13213,17 +13456,9 @@ describe("SessionService", () => {
       );
       const reply = service.replyToSource("api-1", { message: "hello" });
       const internals = service as unknown as {
-        pushTelegramNotice(
-          id: string,
-          view: { id: string; agent: "claude"; state: "waiting" },
-          text: string,
-        ): Promise<void>;
+        pushTelegramNotice(id: string, text: string): Promise<void>;
       };
-      const notice = internals.pushTelegramNotice(
-        "api-1",
-        { id: "api-1", agent: "claude", state: "waiting" },
-        "waiting",
-      );
+      const notice = internals.pushTelegramNotice("api-1", "notice");
       await vi.waitFor(() => expect(createTelegramTopicMock).toHaveBeenCalledTimes(1));
       finish?.(55);
       await Promise.all([reply, notice]);
@@ -13433,17 +13668,9 @@ describe("SessionService", () => {
         });
         createTelegramTopicMock.mockReturnValueOnce(pending);
         const internals = service as unknown as {
-          pushTelegramNotice(
-            id: string,
-            view: { id: string; agent: "claude"; state: "waiting" },
-            text: string,
-          ): Promise<void>;
+          pushTelegramNotice(id: string, text: string): Promise<void>;
         };
-        const notice = internals.pushTelegramNotice(
-          "api-1",
-          { id: "api-1", agent: "claude", state: "waiting" },
-          "waiting",
-        );
+        const notice = internals.pushTelegramNotice("api-1", "notice");
         await vi.waitFor(() => expect(createTelegramTopicMock).toHaveBeenCalledTimes(1));
         const terminal = service[action]("api-1", { skipPrCheck: true });
         finishCreation?.();
@@ -13605,8 +13832,9 @@ describe("SessionService", () => {
       expect(stored).not.toHaveProperty("statusMessageId");
     });
 
-    it("renames the forum topic once when its computed name differs, and records the applied name", async () => {
-      let stored: Record<string, unknown> = replyTargetFor({ topicName: "stale name" });
+    it("delivers replies without renaming a topic with a legacy status name", async () => {
+      const legacyName = "🟡 Fix login — api-1 claude";
+      let stored: Record<string, unknown> = replyTargetFor({ topicName: legacyName });
       readTelegramReplyTargetMock.mockImplementation(() => stored);
       writeTelegramReplyTargetMock.mockImplementation((_dir: string, target: object) => {
         stored = { ...target, updatedAt: "2026-03-18T10:06:00.000Z" };
@@ -13616,27 +13844,27 @@ describe("SessionService", () => {
       await service.replyToSource("api-1", { message: "one" });
       await service.replyToSource("api-1", { message: "two" });
 
-      expect(editTelegramTopicMock).toHaveBeenCalledTimes(1);
-      expect(editTelegramTopicMock).toHaveBeenCalledWith(
+      expect(sendTelegramReplyMock).toHaveBeenCalledTimes(2);
+      expect(sendTelegramReplyMock).toHaveBeenLastCalledWith(
         telegramSource,
-        -1001,
-        22,
-        expect.stringContaining("Fix login — api-1 claude"),
+        expect.objectContaining({ chatId: -1001, messageThreadId: 22 }),
+        "two",
+        expect.any(Object),
       );
-      expect(stored["topicName"]).toEqual(expect.stringContaining("Fix login"));
+      expect(editTelegramTopicMock).not.toHaveBeenCalled();
+      expect(stored["topicName"]).toBe(legacyName);
     });
 
-    it.each([undefined, "   ", "Fix login", "x".repeat(108) + "😀" + "y".repeat(30)])(
+    it.each([undefined, "   ", "Fix login", "x".repeat(111) + "😀" + "y".repeat(30)])(
       "keeps topic identity after title within 128 units: %s",
       async (title) => {
-        readTelegramReplyTargetMock.mockReturnValue(replyTargetFor({ topicName: "old" }));
         const { service } = await serviceWithTelegramSession(title);
-        await service.replyToSource("api-1", { message: "hello" });
-        const name = editTelegramTopicMock.mock.calls[0]?.[3] as string;
+        await service.ensureTelegramTopic("api-1");
+        const name = requireFixtureValue(createTelegramTopicMock.mock.calls[0]?.[2]);
         expect(name.length).toBeLessThanOrEqual(128);
         expect(name.endsWith("api-1 claude")).toBe(true);
-        if (!title?.trim()) expect(name).toMatch(/^\S+ api-1 claude$/u);
-        else if (title === "Fix login") expect(name).toMatch(/^\S+ Fix login — api-1 claude$/u);
+        if (!title?.trim()) expect(name).toBe("api-1 claude");
+        else if (title === "Fix login") expect(name).toBe("Fix login — api-1 claude");
         else {
           expect(name).toContain("… — api-1 claude");
           expect(name).not.toMatch(
@@ -13655,13 +13883,10 @@ describe("SessionService", () => {
         if (!session) throw new Error("missing session");
         sessions.delete("api-1");
         sessions.set(id, { ...session, id, tmuxSession: id });
-        readTelegramReplyTargetMock.mockReturnValue(
-          replyTargetFor({ sessionId: id, topicName: "old" }),
-        );
-        await service.replyToSource(id, { message: "hello" });
-        const name = editTelegramTopicMock.mock.calls[0]?.[3] as string;
+        await service.ensureTelegramTopic(id);
+        const name = requireFixtureValue(createTelegramTopicMock.mock.calls[0]?.[2]);
         expect(name.length).toBeLessThanOrEqual(128);
-        expect(name).toMatch(/^\S+ (?:Task title|x)/u);
+        expect(name).toMatch(/^(?:Task title — |x{120})/u);
         expect(name.endsWith("…")).toBe(true);
         expect(name).not.toMatch(
           /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u,
@@ -13771,24 +13996,120 @@ describe("SessionService", () => {
       expect(deleteTelegramTopicMock).not.toHaveBeenCalled();
     });
 
-    it("retries a failed topic rename on the next send and records only a successful one", async () => {
-      let stored: Record<string, unknown> = replyTargetFor({ topicName: "stale name" });
+    it.each([
+      { request: { title: "Fix login" }, name: "Fix login — api-1 claude" },
+      { request: { clearTitle: true }, name: "api-1 claude" },
+    ])("retries unsettled $name on an explicit title edit", async ({ request, name }) => {
+      const previousName = "🟡 Old title — api-1 claude";
+      let stored: Record<string, unknown> = replyTargetFor({ topicName: previousName });
       readTelegramReplyTargetMock.mockImplementation(() => stored);
       writeTelegramReplyTargetMock.mockImplementation((_dir: string, target: object) => {
         stored = { ...target, updatedAt: "2026-03-18T10:06:00.000Z" };
       });
-      editTelegramTopicMock.mockResolvedValueOnce(false).mockResolvedValue(true);
-      const { service } = await serviceWithTelegramSession("Fix login");
+      editTelegramTopicMock.mockImplementationOnce(async () => {
+        expect(stored).toMatchObject({ topicName: previousName, pendingTopicName: name });
+        return false;
+      });
+      const { service } = await serviceWithTelegramSession("Old title");
 
-      await service.replyToSource("api-1", { message: "one" });
-      expect(stored["topicName"]).toBe("stale name");
-      await service.replyToSource("api-1", { message: "two" });
+      await service.updateSlots("api-1", request);
+      expect(stored).toMatchObject({ topicName: previousName, pendingTopicName: name });
+      await service.replyToSource("api-1", { message: "answer" });
+      await service.updateSlots("api-1", {
+        links: [{ label: "ticket", url: "https://example.com" }],
+      });
+      await service.updateSlots("api-1", { title: "Ignored", setTitleIfAbsent: true });
+      expect(editTelegramTopicMock).toHaveBeenCalledTimes(1);
+      expect(stored).toMatchObject({ topicName: previousName, pendingTopicName: name });
 
-      expect(editTelegramTopicMock).toHaveBeenCalledTimes(2);
-      expect(stored["topicName"]).toEqual(expect.stringContaining("Fix login"));
+      editTelegramTopicMock.mockImplementationOnce(async () => {
+        stored = { ...stored, statusMessageId: 77 };
+        return true;
+      });
+      await service.updateSlots("api-1", request);
+
+      expect(stored).toMatchObject({ topicName: name, statusMessageId: 77 });
+      expect(stored).not.toHaveProperty("pendingTopicName");
+      await service.updateSlots("api-1", request);
+      expect(editTelegramTopicMock.mock.calls.map((call) => call[3])).toEqual([name, name]);
     });
 
-    it("renames the topic of every workspace member when the shared title changes", async () => {
+    it("reasserts a confirmed name after an ambiguous rename when explicitly reverting", async () => {
+      const oldName = "Old title — api-1 claude";
+      readTelegramReplyTargetMock.mockReturnValue(replyTargetFor({ topicName: oldName }));
+      editTelegramTopicMock.mockRejectedValueOnce(new Error("response lost"));
+      const { service, telegramSource } = await serviceWithTelegramSession("Old title");
+
+      await service.updateSlots("api-1", { title: "New title", source: "manual" });
+      expect(readTelegramReplyTargetMock()).toMatchObject({
+        topicName: oldName,
+        pendingTopicName: "New title — api-1 claude",
+      });
+      const blocked = await service.updateSlots("api-1", { title: "New title" });
+      expect(blocked.slotUpdate.titleResult).toBe("blocked");
+      expect(editTelegramTopicMock).toHaveBeenCalledTimes(1);
+
+      await service.updateSlots("api-1", { title: "Old title", source: "manual" });
+      expect(editTelegramTopicMock).toHaveBeenLastCalledWith(telegramSource, -1001, 22, oldName);
+      expect(readTelegramReplyTargetMock()).not.toHaveProperty("pendingTopicName");
+    });
+
+    it("does not settle an old rename on a replacement topic", async () => {
+      readTelegramReplyTargetMock.mockReturnValue(replyTargetFor({ topicName: "Old topic" }));
+      const replacement = replyTargetFor({
+        messageThreadId: 23,
+        topicName: "Replacement name",
+        pendingTopicName: "New title — api-1 claude",
+      });
+      editTelegramTopicMock.mockImplementationOnce(async () => {
+        readTelegramReplyTargetMock.mockReturnValue(replacement);
+        return true;
+      });
+      const { service } = await serviceWithTelegramSession();
+
+      await service.updateSlots("api-1", { title: "New title" });
+
+      expect(editTelegramTopicMock).toHaveBeenCalledTimes(1);
+      expect(writeTelegramReplyTargetMock).toHaveBeenCalledTimes(1);
+      expect(readTelegramReplyTargetMock()).toEqual(replacement);
+    });
+
+    it("preserves an unsettled title when recovering the journal of a published topic", async () => {
+      const { service, telegramSource } = await serviceWithTelegramSession("Old title");
+      const metadata = sessionMetadataModule();
+      const writeTarget = writeTelegramReplyTargetMock.getMockImplementation();
+      let allocation: ReturnType<typeof metadata.readTelegramAllocation> = null;
+      writeTelegramReplyTargetMock.mockImplementationOnce((dir, target) => {
+        allocation = metadata.readTelegramAllocation(dir, target.sessionId);
+        writeTarget?.(dir, target);
+      });
+      await service.ensureTelegramTopic("api-1");
+      metadata.writeTelegramAllocation(TEST_DATA_DIR, requireFixtureValue(allocation));
+      editTelegramTopicMock.mockResolvedValueOnce(false);
+
+      await service.updateSlots("api-1", { title: "New title" });
+      await service.replyToSource("api-1", { message: "answer" });
+      expect(metadata.readTelegramAllocation(TEST_DATA_DIR, "api-1")).toBeNull();
+      expect(readTelegramReplyTargetMock()).toMatchObject({
+        topicName: "Old title — api-1 claude",
+        pendingTopicName: "New title — api-1 claude",
+      });
+      expect(editTelegramTopicMock).toHaveBeenCalledTimes(1);
+
+      await service.updateSlots("api-1", { title: "New title" });
+      expect(editTelegramTopicMock).toHaveBeenLastCalledWith(
+        telegramSource,
+        -1001,
+        55,
+        "New title — api-1 claude",
+      );
+      expect(readTelegramReplyTargetMock()).not.toHaveProperty("pendingTopicName");
+    });
+
+    it.each([
+      { request: { title: "Shared title" }, title: "Shared title" },
+      { request: { clearTitle: true }, title: null },
+    ])("retries interrupted desk title $title", async ({ request, title }) => {
       const targets: Record<string, Record<string, unknown>> = {
         "api-1": replyTargetFor({ topicName: "old 1" }),
         "api-2": replyTargetFor({ sessionId: "api-2", messageThreadId: 23, topicName: "old 2" }),
@@ -13805,19 +14126,38 @@ describe("SessionService", () => {
           ]),
         ),
       );
-      applyNormalizedSlotsUpdateMock.mockReturnValueOnce({
-        slots: { title: "Shared title", titleSource: "agent", links: [] },
-        result: { titleResult: "updated" },
-      });
-      const { service, sessions } = await serviceWithTelegramSession();
+      const { service, sessions } = await serviceWithTelegramSession("Old title");
       const anchor = sessions.get("api-1");
       if (!anchor) throw new Error("missing anchor");
       sessions.set("api-2", { ...anchor, id: "api-2", tmuxSession: "api-2", workspaceId: "api-1" });
+      const { readWorkspaceState } = await loadWorkspaceStoreModule();
+      writeSessionMock.mockImplementationOnce(() => {
+        throw new Error("legacy mirror write failed");
+      });
 
-      await service.updateSlots("api-1", { title: "Shared title" });
+      await expect(service.updateSlots("api-1", request)).rejects.toThrow(
+        "legacy mirror write failed",
+      );
+      expect(readWorkspaceState(TEST_DATA_DIR, "api-1")?.telegramTopicTitle).toBe(title);
+      expect(sessions.get("api-1")?.slots?.title).toBe("Old title");
+      expect(writeTelegramReplyTargetMock).not.toHaveBeenCalled();
+      expect(editTelegramTopicMock).not.toHaveBeenCalled();
+      service.dispose();
 
-      const renamedThreads = editTelegramTopicMock.mock.calls.map((call) => call[2]).sort();
-      expect(renamedThreads).toEqual([22, 23]);
+      const restarted = await createDisposedSessionService();
+      await restarted.updateSlots("api-2", {
+        links: [{ label: "ticket", url: "https://example.com" }],
+      });
+      expect(readWorkspaceState(TEST_DATA_DIR, "api-1")?.telegramTopicTitle).toBe(title);
+      expect(editTelegramTopicMock).not.toHaveBeenCalled();
+      await restarted.updateSlots("api-2", request);
+      await restarted.updateSlots("api-2", request);
+
+      const prefix = title ? `${title} — ` : "";
+      expect(editTelegramTopicMock.mock.calls.map((call) => call.slice(2))).toEqual([
+        [22, `${prefix}api-1 claude`],
+        [23, `${prefix}api-2 claude`],
+      ]);
     });
 
     it("renames a forum topic when the session title slot changes", async () => {
@@ -13834,19 +14174,59 @@ describe("SessionService", () => {
         telegramSource,
         -1001,
         22,
-        expect.stringContaining("New title — api-1 claude"),
+        "New title — api-1 claude",
       );
     });
 
-    it("makes no rename call when the topic name is unchanged", async () => {
-      readTelegramReplyTargetMock.mockReturnValue(replyTargetFor());
-      const { service } = await serviceWithTelegramSession();
-      await service.replyToSource("api-1", { message: "probe" });
-      const applied = editTelegramTopicMock.mock.calls[0]?.[3] as string;
-      editTelegramTopicMock.mockClear();
-      readTelegramReplyTargetMock.mockReturnValue(replyTargetFor({ topicName: applied }));
+    it("restores the topic identity when the title is cleared", async () => {
+      readTelegramReplyTargetMock.mockReturnValue(
+        replyTargetFor({ topicName: "🟡 Old title — api-1 claude" }),
+      );
+      applyNormalizedSlotsUpdateMock.mockReturnValueOnce({ result: { titleResult: "cleared" } });
+      const { service, telegramSource } = await serviceWithTelegramSession("Old title");
 
-      await service.replyToSource("api-1", { message: "again" });
+      await service.updateSlots("api-1", { clearTitle: true });
+
+      expect(editTelegramTopicMock).toHaveBeenCalledExactlyOnceWith(
+        telegramSource,
+        -1001,
+        22,
+        "api-1 claude",
+      );
+    });
+
+    it.each([
+      {
+        request: { title: "Same title" },
+        title: "Same title",
+        name: "🟡 Same title — api-1 claude",
+      },
+      { request: { clearTitle: true }, title: undefined, name: "🟡 api-1 claude" },
+    ])("keeps legacy name $name on redundant updates", async ({ request, title, name }) => {
+      readTelegramReplyTargetMock.mockReturnValue(replyTargetFor({ topicName: name }));
+      const { service } = await serviceWithTelegramSession(title);
+
+      await service.updateSlots("api-1", request);
+      await service.updateSlots("api-1", {
+        links: [{ label: "ticket", url: "https://example.com" }],
+      });
+
+      const { readWorkspaceState } = await loadWorkspaceStoreModule();
+      expect(readWorkspaceState(TEST_DATA_DIR, "api-1")).not.toHaveProperty("telegramTopicTitle");
+      expect(editTelegramTopicMock).not.toHaveBeenCalled();
+    });
+
+    it("skips editing a topic whose applied title already matches the new title", async () => {
+      readTelegramReplyTargetMock.mockReturnValue(
+        replyTargetFor({ topicName: "Same topic title — api-1 claude" }),
+      );
+      applyNormalizedSlotsUpdateMock.mockReturnValueOnce({
+        slots: { title: "Same topic title", links: [] },
+        result: { titleResult: "updated" },
+      });
+      const { service } = await serviceWithTelegramSession("Old title");
+
+      await service.updateSlots("api-1", { title: "Same topic title" });
 
       expect(editTelegramTopicMock).not.toHaveBeenCalled();
     });
@@ -13863,7 +14243,7 @@ describe("SessionService", () => {
       await service.replyToSource("api-1", { message: "hello" });
 
       expect(stored["messageThreadId"]).toBe(55);
-      expect(stored["topicName"]).toEqual(expect.stringContaining("New topic — api-1 claude"));
+      expect(stored["topicName"]).toBe("New topic — api-1 claude");
       expect(editTelegramTopicMock).not.toHaveBeenCalled();
     });
 
@@ -13879,6 +14259,64 @@ describe("SessionService", () => {
 
       expect(editTelegramTopicMock).not.toHaveBeenCalled();
       expect(sendTelegramReplyMock).not.toHaveBeenCalled();
+    });
+
+    it("uses the shared title for a new member and applies a title changed during creation", async () => {
+      const { service, telegramSource, sessions } = await serviceWithTelegramSession("Old title");
+      const anchor = requireFixtureValue(sessions.get("api-1"));
+      sessions.set("api-2", {
+        ...anchor,
+        id: "api-2",
+        tmuxSession: "api-2",
+        workspaceId: "api-1",
+        slots: { title: "Stale mirror", links: [] },
+      });
+      writeWorkspaceState(TEST_DATA_DIR, "api-1", {
+        slots: { title: "Shared title", links: [] },
+      });
+      let stored: Record<string, unknown> | null = null;
+      readTelegramReplyTargetMock.mockImplementation((_dir: string, id: string) =>
+        id === "api-2" ? stored : null,
+      );
+      writeTelegramReplyTargetMock.mockImplementation((_dir, target) => {
+        stored = target;
+      });
+      let finishCreation: (() => void) | undefined;
+      createTelegramTopicMock.mockReturnValueOnce(
+        new Promise<number>((resolve) => {
+          finishCreation = () => resolve(55);
+        }),
+      );
+      const creation = service.ensureTelegramTopic("api-2");
+      await vi.waitFor(() =>
+        expect(createTelegramTopicMock).toHaveBeenCalledExactlyOnceWith(
+          { token: "token-123" },
+          -1001,
+          "Shared title — api-2 claude",
+        ),
+      );
+      applyNormalizedSlotsUpdateMock.mockReturnValueOnce({
+        slots: { title: "Renamed task", links: [] },
+        result: { titleResult: "updated" },
+      });
+      let updated = false;
+      const update = service.updateSlots("api-1", { title: "Renamed task" }).then(() => {
+        updated = true;
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sessions.get("api-1")?.slots?.title).toBe("Renamed task");
+      expect(updated).toBe(false);
+      expect(editTelegramTopicMock).not.toHaveBeenCalled();
+      finishCreation?.();
+      await Promise.all([creation, update]);
+
+      expect(editTelegramTopicMock).toHaveBeenCalledExactlyOnceWith(
+        telegramSource,
+        -1001,
+        55,
+        "Renamed task — api-2 claude",
+      );
+      expect(stored).toMatchObject({ topicName: "Renamed task — api-2 claude" });
     });
 
     it("claims the placeholder before the send starts, so a concurrent inbound cannot overwrite the answer", async () => {
@@ -15847,7 +16285,7 @@ describe("SessionService", () => {
   });
 
   describe("issue #907 pane-first delivery transaction", () => {
-    it.each(["slot update", "no edit", "replacement pane"] as const)(
+    it.each(["slot update", "no edit", "replacement pane", "stale Telegram allocation"] as const)(
       "commits from fresh owner metadata after generation lookup: %s (issue #907 AC4)",
       async (scenario) => {
         mockClaudeJsonlState("waiting");
@@ -15863,6 +16301,23 @@ describe("SessionService", () => {
         createAgentSubmitAckBindingMock.mockResolvedValue({ scan: vi.fn() });
         lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: process.pid });
         const service = await createDisposedSessionService({ realPaneGeneration: true });
+        if (scenario === "stale Telegram allocation") {
+          const metadata = sessionMetadataModule();
+          const allocation = {
+            sessionId: "api-1",
+            attemptId: "interrupted-create",
+            phase: "creating",
+            route: {
+              projectId: "api",
+              sourceId: "retired-forum",
+              chatId: -1001,
+              credentialHash: "0".repeat(64),
+              provenance: "default",
+            },
+          } as const;
+          metadata.writeTelegramAllocation(TEST_DATA_DIR, allocation);
+          expect(metadata.readTelegramAllocation(TEST_DATA_DIR, "api-1")).toEqual(allocation);
+        }
         const { readWorkspaceState } = await loadWorkspaceStoreModule();
         const internals = sessionServiceInternals(service);
         let acknowledged = false;
@@ -28315,7 +28770,7 @@ describe("SessionService", () => {
       "replacing the launch behind a staged native Codex prompt",
       "clearing during a staged Claude menu",
       "replacing the launch behind a staged Claude menu",
-      "ToDo clear and redeclare",
+      "ToDo add over a pending question",
       "repeating pending consent",
     ] as const;
     it.each(attentionOwnerChanges)("tracks the attention edge after %s", async (change) => {
@@ -28338,7 +28793,7 @@ describe("SessionService", () => {
       const nativeCodex =
         (stagedNative && !nativeClaude) || change === "clearing during a native Codex prompt";
       const native = nativeClaude || nativeCodex;
-      const todo = change === "ToDo clear and redeclare";
+      const todo = change === "ToDo add over a pending question";
       const consent = change === "repeating pending consent";
       const published = (native && !stagedNative) || todo || change === "clearing a published edge";
       const launch = "original-launch";
@@ -28524,6 +28979,7 @@ describe("SessionService", () => {
         const keepsEdge =
           (native && !replacedNativeLaunch && !replacedMenuLaunch) ||
           consent ||
+          todo ||
           change === "identical status";
         expect(internals.attentionStates.has(anchor.id)).toBe(keepsEdge);
         if (stagedMenu && keepsEdge) {
@@ -32875,7 +33331,7 @@ describe("SessionService", () => {
       rateLimit: null,
     });
 
-    const { SessionService } = await loadSessionServiceModule();
+    const { SessionService } = await loadSessionServiceModule({ disableTodoNudgeScheduling: true });
     const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
     try {
@@ -39085,7 +39541,9 @@ describe("SessionService", () => {
       sessions.set("api-1", runningSession({}));
       readHostMemoryMock.mockReturnValue(denyingMemory());
 
-      const { SessionService } = await loadSessionServiceModule();
+      const { SessionService } = await loadSessionServiceModule({
+        disableTodoNudgeScheduling: true,
+      });
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
       await advanceSeconds(1);
@@ -39116,7 +39574,9 @@ describe("SessionService", () => {
       sessions.set("api-1", runningSession({}));
       readHostMemoryMock.mockReturnValue(denyingMemory());
 
-      const { SessionService } = await loadSessionServiceModule();
+      const { SessionService } = await loadSessionServiceModule({
+        disableTodoNudgeScheduling: true,
+      });
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
       await advanceSeconds(1);
@@ -39196,7 +39656,9 @@ describe("SessionService", () => {
       sessions.set("api-1", runningSession({}));
       readHostMemoryMock.mockReturnValue(denyingMemory());
 
-      const { SessionService } = await loadSessionServiceModule();
+      const { SessionService } = await loadSessionServiceModule({
+        disableTodoNudgeScheduling: true,
+      });
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
       await advanceSeconds(1);
@@ -40090,6 +40552,51 @@ describe("SessionService", () => {
       "native-session-1",
       undefined,
       {},
+    );
+  });
+
+  it("reads native idle status from the managed Claude home without a recorded native id", async () => {
+    readSessionMock.mockReturnValue(
+      runningSession({
+        auth: {
+          sessionId: "api-1",
+          provider: "claude",
+          mode: "auto",
+          accountId: null,
+          effectiveAccountId: "primary",
+          generation: 1,
+        },
+      }),
+    );
+    getTmuxPanePidMock.mockResolvedValue(4242);
+    const sessionsDir = join(
+      TEST_DATA_DIR,
+      "session-tools",
+      "api-1",
+      "managed-claude-home",
+      "sessions",
+    );
+    readClaudeSessionStatusMock.mockImplementation(async (_, __, directory) =>
+      directory === sessionsDir
+        ? {
+            state: "waiting",
+            status: "idle",
+            filePath: join(sessionsDir, "4242.json"),
+            updatedMs: Date.now(),
+            pid: 4242,
+            kind: "interactive",
+            paneOwned: true,
+          }
+        : null,
+    );
+    const service = await createDisposedSessionService();
+
+    expect((await service.get("api-1")).state).toBe("waiting");
+    expect(readClaudeSessionStatusMock).toHaveBeenCalledWith(
+      "/tmp/spur-worktrees/api/api-1",
+      undefined,
+      sessionsDir,
+      { panePid: 4242, requireUniquePaneInteractive: true },
     );
   });
 
@@ -41541,17 +42048,19 @@ describe("SessionService", () => {
       throw new Error("boom: transient tmux probe failure");
     });
     await advanceSeconds(5);
-    expect(waitingTopicRenames()).toHaveLength(0);
+    expect(writeTelegramReplyTargetMock).not.toHaveBeenCalled();
 
     // Next tick: enrich recovers and observes "waiting" again. Without the
     // carry-forward fix, prevRunState reads undefined here (not "working"),
-    // so the working->waiting transition is lost forever — this session's
-    // run state never went through "working" from the monitor's point of
-    // view, so maybeNudgeForgottenReply never fires.
+    // so the monitor never settles typing on the working->waiting edge.
     tmuxSessionExistsMock.mockResolvedValue(true);
     await advanceSeconds(5);
 
-    expect(waitingTopicRenames()).toHaveLength(1);
+    expect(writeTelegramReplyTargetMock).toHaveBeenCalledWith(
+      TEST_DATA_DIR,
+      expect.objectContaining({ lastReplyAt: expect.any(String) }),
+    );
+    expect(editTelegramTopicMock).not.toHaveBeenCalled();
     expect(codexSessions.get("api-1")?.error).toBeUndefined();
     expect(sendTelegramReplyMock).not.toHaveBeenCalled();
     service.dispose();
@@ -41606,11 +42115,6 @@ describe("SessionService", () => {
     service.dispose();
   });
 
-  // The waiting nudge renames the topic to the 🟡 title; it sends no message.
-  function waitingTopicRenames(): unknown[][] {
-    return editTelegramTopicMock.mock.calls.filter((call) => String(call[3]).startsWith("🟡"));
-  }
-
   function telegramProjectConfig() {
     const config = baseConfig();
     const telegramSource = {
@@ -41624,12 +42128,11 @@ describe("SessionService", () => {
     return { config, telegramSource };
   }
 
-  function seedClaudeAttentionSession(slots?: { title?: string; links: [] }) {
+  function seedClaudeAttentionSession() {
     const sessions = createSessionStore();
     sessions.set(
       "api-1",
       clone({
-        ...(slots ? { slots } : {}),
         id: "api-1",
         project: "api",
         agent: "claude",
@@ -41648,10 +42151,10 @@ describe("SessionService", () => {
   }
 
   it.each([
-    { state: "needs_input" as const, emoji: "🔴" },
-    { state: "error" as const, emoji: "🔴" },
-  ])("shows detected $state in the topic title only, no message", async ({ state, emoji }) => {
-    const { config, telegramSource } = telegramProjectConfig();
+    { state: "needs_input" as const, desktopTitle: "Spur needs input [api-1]" },
+    { state: "error" as const, desktopTitle: "Spur error [api-1]" },
+  ])("keeps a legacy topic quiet on detected $state", async ({ state, desktopTitle }) => {
+    const { config } = telegramProjectConfig();
     loadConfigMock.mockReturnValue(config);
     readTelegramReplyTargetMock.mockReturnValue({
       sessionId: "api-1",
@@ -41659,6 +42162,7 @@ describe("SessionService", () => {
       sourceId: "agentChat",
       chatId: -1001,
       messageThreadId: 22,
+      topicName: "🟡 Task — api-1 claude",
       updatedAt: "2026-03-18T10:02:00.000Z",
     });
     seedClaudeAttentionSession();
@@ -41671,54 +42175,63 @@ describe("SessionService", () => {
     mockClaudeJsonlState(state);
     await advanceSeconds(5);
 
-    await vi.waitFor(() =>
-      expect(editTelegramTopicMock).toHaveBeenCalledWith(
-        telegramSource,
-        -1001,
-        22,
-        expect.stringMatching(new RegExp(`^${emoji} `)),
-      ),
+    expect(sendDesktopNotificationMock).toHaveBeenCalledWith(
+      expect.objectContaining({ title: desktopTitle }),
     );
+    expect(editTelegramTopicMock).not.toHaveBeenCalled();
     expect(sendTelegramReplyMock).not.toHaveBeenCalled();
+    expect(createTelegramTopicMock).not.toHaveBeenCalled();
     service.dispose();
   });
 
-  it("shows the agent title in the Telegram topic name", async () => {
+  it("posts a declared approval question without renaming the legacy topic", async () => {
     const { config, telegramSource } = telegramProjectConfig();
     loadConfigMock.mockReturnValue(config);
-    readTelegramReplyTargetMock.mockReturnValue({
+    backReplyTargetWithStore({
       sessionId: "api-1",
       projectId: "api",
       sourceId: "agentChat",
       chatId: -1001,
       messageThreadId: 22,
+      topicName: "🟢 Task — api-1 claude",
       updatedAt: "2026-03-18T10:02:00.000Z",
     });
-    seedClaudeAttentionSession({ title: "Fix telegram notices", links: [] });
+    const sessions = seedClaudeAttentionSession();
+    sessions.set("api-1", {
+      ...requireFixtureValue(sessions.get("api-1")),
+      agentLaunchId: "launch-a",
+    });
     mockClaudeJsonlState("waiting");
-    captureTmuxPaneMock.mockResolvedValue("Please confirm before I proceed.");
 
     const { SessionService } = await loadSessionServiceModule();
     const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
     await vi.advanceTimersByTimeAsync(0);
-    mockClaudeJsonlState("needs_input");
-    await advanceSeconds(5);
+    await service.writeTaskStatus("api-1", {
+      state: "needs_input",
+      revision: 0,
+      agentLaunchId: "launch-a",
+      questions: [{ question: "Deploy?", options: [{ text: "Yes", value: "yes" }], images: [] }],
+    });
+    await advanceSeconds(10);
 
-    await vi.waitFor(() =>
-      expect(editTelegramTopicMock).toHaveBeenCalledWith(
-        telegramSource,
-        -1001,
-        22,
-        "🔴 Fix telegram notices — api-1 claude",
-      ),
+    expect(sendTelegramReplyMock).toHaveBeenCalledExactlyOnceWith(
+      telegramSource,
+      expect.objectContaining({ chatId: -1001, messageThreadId: 22 }),
+      expect.stringContaining("Deploy?"),
+      expect.objectContaining({
+        buttons: [expect.objectContaining({ text: "Yes", callbackData: expect.any(String) })],
+      }),
     );
-    expect(sendTelegramReplyMock).not.toHaveBeenCalled();
+    expect(editTelegramTopicMock).not.toHaveBeenCalled();
+    expect(readTelegramReplyTargetMock()).toMatchObject({
+      topicName: "🟢 Task — api-1 claude",
+    });
     service.dispose();
   });
 
-  it("shows rate_limited in the topic title only, no message", async () => {
-    const { config, telegramSource } = telegramProjectConfig();
+  it("keeps a legacy topic quiet on rate limits", async () => {
+    const { config } = telegramProjectConfig();
     loadConfigMock.mockReturnValue(config);
     readTelegramReplyTargetMock.mockReturnValue({
       sessionId: "api-1",
@@ -41726,6 +42239,7 @@ describe("SessionService", () => {
       sourceId: "agentChat",
       chatId: -1001,
       messageThreadId: 22,
+      topicName: "🟢 Task — api-1 claude",
       updatedAt: "2026-03-18T10:02:00.000Z",
     });
     seedClaudeAttentionSession();
@@ -41748,14 +42262,10 @@ describe("SessionService", () => {
     });
     await advanceSeconds(5);
 
-    await vi.waitFor(() =>
-      expect(editTelegramTopicMock).toHaveBeenCalledWith(
-        telegramSource,
-        -1001,
-        22,
-        expect.stringMatching(/^⏳ /),
-      ),
+    expect(sendDesktopNotificationMock).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "Spur rate limited [api-1]" }),
     );
+    expect(editTelegramTopicMock).not.toHaveBeenCalled();
     expect(sendTelegramReplyMock).not.toHaveBeenCalled();
     service.dispose();
   });
@@ -41812,7 +42322,7 @@ describe("SessionService", () => {
     service.dispose();
   });
 
-  it("keeps the monitor tick alive when a Telegram topic rename throws", async () => {
+  it("settles typing without renaming a legacy topic on working->waiting", async () => {
     const { config } = telegramProjectConfig();
     loadConfigMock.mockReturnValue(config);
     readTelegramReplyTargetMock.mockReturnValue({
@@ -41821,42 +42331,8 @@ describe("SessionService", () => {
       sourceId: "agentChat",
       chatId: -1001,
       messageThreadId: 22,
-      updatedAt: "2026-03-18T10:02:00.000Z",
-    });
-    seedClaudeAttentionSession();
-    mockClaudeJsonlState("waiting");
-    editTelegramTopicMock.mockRejectedValue(new Error("telegram boom"));
-
-    const { SessionService } = await loadSessionServiceModule();
-    const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
-
-    await vi.advanceTimersByTimeAsync(0);
-    mockClaudeJsonlState("needs_input");
-    await expect(advanceSeconds(5)).resolves.toBeUndefined();
-
-    expect(sendDesktopNotificationMock).toHaveBeenCalledWith(
-      expect.objectContaining({ title: "Spur needs input [api-1]" }),
-    );
-    expect(logSpurEventMock).toHaveBeenCalledWith(
-      TEST_DATA_DIR,
-      expect.objectContaining({
-        event: "source.telegram.notify_failed",
-        level: "warn",
-        sessionId: "api-1",
-      }),
-    );
-    service.dispose();
-  });
-
-  it("nudges once on working->waiting when no reply since last inbound", async () => {
-    const { config, telegramSource } = telegramProjectConfig();
-    loadConfigMock.mockReturnValue(config);
-    readTelegramReplyTargetMock.mockReturnValue({
-      sessionId: "api-1",
-      projectId: "api",
-      sourceId: "agentChat",
-      chatId: -1001,
-      messageThreadId: 22,
+      topicName: "🟢 Task — api-1 codex",
+      pendingTopicName: "Task — api-1 codex",
       lastInboundAt: "2026-03-18T10:04:00.000Z",
       updatedAt: "2026-03-18T10:04:00.000Z",
     });
@@ -41891,13 +42367,16 @@ describe("SessionService", () => {
     });
     await advanceSeconds(5);
 
-    expect(waitingTopicRenames()).toEqual([
-      [telegramSource, -1001, 22, expect.stringMatching(/^🟡 .*api-1 codex$/)],
-    ]);
+    expect(editTelegramTopicMock).not.toHaveBeenCalled();
     expect(sendTelegramReplyMock).not.toHaveBeenCalled();
     expect(writeTelegramReplyTargetMock).toHaveBeenCalledWith(
       TEST_DATA_DIR,
-      expect.objectContaining({ sessionId: "api-1", lastReplyAt: expect.any(String) }),
+      expect.objectContaining({
+        sessionId: "api-1",
+        topicName: "🟢 Task — api-1 codex",
+        pendingTopicName: "Task — api-1 codex",
+        lastReplyAt: expect.any(String),
+      }),
     );
     service.dispose();
   });
@@ -41946,7 +42425,7 @@ describe("SessionService", () => {
     await advanceSeconds(5);
   }
 
-  it("the waiting nudge leaves the pending placeholder for the next reply", async () => {
+  it("leaves the pending placeholder for the next reply when typing settles", async () => {
     const { config } = telegramProjectConfig();
     loadConfigMock.mockReturnValue(config);
     backReplyTargetWithStore({
@@ -41966,13 +42445,16 @@ describe("SessionService", () => {
 
     await driveWorkingToWaitingEdge();
 
-    expect(waitingTopicRenames()).toHaveLength(1);
+    expect(editTelegramTopicMock).not.toHaveBeenCalled();
     expect(sendTelegramReplyMock).not.toHaveBeenCalled();
-    expect(readTelegramReplyTargetMock()).toMatchObject({ statusMessageId: 55 });
+    expect(readTelegramReplyTargetMock()).toMatchObject({
+      statusMessageId: 55,
+      lastReplyAt: expect.any(String),
+    });
     service.dispose();
   });
 
-  it("stamps lastReplyAt once even when the waiting topic rename fails", async () => {
+  it("stamps lastReplyAt once across repeated waiting edges for the same inbound", async () => {
     const { config } = telegramProjectConfig();
     loadConfigMock.mockReturnValue(config);
     backReplyTargetWithStore({
@@ -41984,7 +42466,6 @@ describe("SessionService", () => {
       lastInboundAt: "2026-03-18T10:04:00.000Z",
       updatedAt: "2026-03-18T10:04:00.000Z",
     });
-    editTelegramTopicMock.mockRejectedValue(new Error("telegram boom"));
     seedCodexNudgeSession();
     const { SessionService } = await loadSessionServiceModule();
     const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
@@ -42002,8 +42483,8 @@ describe("SessionService", () => {
     });
     await advanceSeconds(5);
 
-    expect(waitingTopicRenames()).toHaveLength(1);
-    expect(writeTelegramReplyTargetMock).toHaveBeenCalledWith(
+    expect(editTelegramTopicMock).not.toHaveBeenCalled();
+    expect(writeTelegramReplyTargetMock).toHaveBeenCalledExactlyOnceWith(
       TEST_DATA_DIR,
       expect.objectContaining({ sessionId: "api-1", lastReplyAt: expect.any(String) }),
     );
@@ -42130,7 +42611,7 @@ describe("SessionService", () => {
     });
   });
 
-  it("skips the waiting nudge while a telegram send for the session is pending", async () => {
+  it("skips typing settlement while a Telegram send for the session is pending", async () => {
     const { config } = telegramProjectConfig();
     loadConfigMock.mockReturnValue(config);
     backReplyTargetWithStore({
@@ -42150,7 +42631,7 @@ describe("SessionService", () => {
 
     await driveWorkingToWaitingEdge();
 
-    expect(waitingTopicRenames()).toHaveLength(0);
+    expect(editTelegramTopicMock).not.toHaveBeenCalled();
     expect(writeTelegramReplyTargetMock).not.toHaveBeenCalledWith(
       TEST_DATA_DIR,
       expect.objectContaining({ lastReplyAt: expect.any(String) }),
@@ -42158,7 +42639,7 @@ describe("SessionService", () => {
     service.dispose();
   });
 
-  it("nudges on the first waiting edge after the pending telegram send clears", async () => {
+  it("settles typing on the first waiting edge after the pending Telegram send clears", async () => {
     const { config } = telegramProjectConfig();
     loadConfigMock.mockReturnValue(config);
     backReplyTargetWithStore({
@@ -42170,11 +42651,11 @@ describe("SessionService", () => {
       lastInboundAt: "2026-03-18T10:04:00.000Z",
       updatedAt: "2026-03-18T10:04:00.000Z",
     });
-    // Pending on the first nudge check only (the ToDo guard calls the mock too).
-    let nudgeChecks = 0;
+    // Pending on the first settlement check only (the ToDo guard calls the mock too).
+    let settlementChecks = 0;
     hasPendingTelegramSendMock.mockImplementation(
       (_dir: string, _id: string, options?: { unclaimedOnly?: true }) =>
-        options?.unclaimedOnly === true && nudgeChecks++ === 0,
+        options?.unclaimedOnly === true && settlementChecks++ === 0,
     );
     seedCodexNudgeSession();
     const { SessionService } = await loadSessionServiceModule();
@@ -42182,7 +42663,7 @@ describe("SessionService", () => {
     await vi.advanceTimersByTimeAsync(0);
 
     await driveWorkingToWaitingEdge();
-    expect(waitingTopicRenames()).toHaveLength(0);
+    expect(readTelegramReplyTargetMock()).not.toHaveProperty("lastReplyAt");
     readAgentHookStateMock.mockReturnValue({
       state: "working",
       updatedAt: "2026-03-18T10:06:00.000Z",
@@ -42194,12 +42675,13 @@ describe("SessionService", () => {
     });
     await advanceSeconds(5);
 
-    expect(waitingTopicRenames()).toHaveLength(1);
+    expect(readTelegramReplyTargetMock()).toHaveProperty("lastReplyAt");
+    expect(editTelegramTopicMock).not.toHaveBeenCalled();
     expect(sendTelegramReplyMock).not.toHaveBeenCalled();
     service.dispose();
   });
 
-  it("a claimed telegram record does not suppress the waiting nudge", async () => {
+  it("settles typing with a claimed Telegram record", async () => {
     const { config } = telegramProjectConfig();
     loadConfigMock.mockReturnValue(config);
     backReplyTargetWithStore({
@@ -42221,14 +42703,15 @@ describe("SessionService", () => {
 
     await driveWorkingToWaitingEdge();
 
-    expect(waitingTopicRenames()).toHaveLength(1);
+    expect(readTelegramReplyTargetMock()).toHaveProperty("lastReplyAt");
+    expect(editTelegramTopicMock).not.toHaveBeenCalled();
     expect(hasPendingTelegramSendMock).toHaveBeenCalledWith(TEST_DATA_DIR, "api-1", {
       unclaimedOnly: true,
     });
     service.dispose();
   });
 
-  it("suppresses the nudge when lastReplyAt is newer than lastInboundAt", async () => {
+  it("keeps lastReplyAt when it is newer than lastInboundAt", async () => {
     const { config } = telegramProjectConfig();
     loadConfigMock.mockReturnValue(config);
     readTelegramReplyTargetMock.mockReturnValue({
@@ -42271,11 +42754,12 @@ describe("SessionService", () => {
     });
     await advanceSeconds(5);
 
-    expect(waitingTopicRenames()).toHaveLength(0);
+    expect(writeTelegramReplyTargetMock).not.toHaveBeenCalled();
+    expect(editTelegramTopicMock).not.toHaveBeenCalled();
     service.dispose();
   });
 
-  it("does not nudge on the baseline run-state pass", async () => {
+  it("does not settle typing on the baseline run-state pass", async () => {
     const { config } = telegramProjectConfig();
     loadConfigMock.mockReturnValue(config);
     readTelegramReplyTargetMock.mockReturnValue({
@@ -42312,7 +42796,8 @@ describe("SessionService", () => {
     await vi.advanceTimersByTimeAsync(0);
     await advanceSeconds(5);
 
-    expect(waitingTopicRenames()).toHaveLength(0);
+    expect(writeTelegramReplyTargetMock).not.toHaveBeenCalled();
+    expect(editTelegramTopicMock).not.toHaveBeenCalled();
     service.dispose();
   });
 
@@ -46329,6 +46814,38 @@ describe("SessionService", () => {
     tmuxSessionExistsMock.mockResolvedValue(true);
     tmuxPaneDeadMock.mockResolvedValue(true);
     isProcessRunningInTmuxMock.mockResolvedValue(true);
+
+    const service = await createDisposedSessionService();
+
+    const result = await service.get("api-1");
+
+    expect(result.status).toBe("errored");
+    expect(result.state).toBe("error");
+    expect(sessions.get("api-1")?.status).toBe("errored");
+    expect(writeSessionMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps a stale errored record errored when the pane is live but the agent process is gone", async () => {
+    const sessions = createSessionStore();
+    sessions.set("api-1", {
+      id: "api-1",
+      project: "api",
+      agent: "claude",
+      prompt: "hello",
+      branch: "api-1",
+      worktree: true,
+      worktreePath: "/tmp/spur-worktrees/api/api-1",
+      tmuxSession: "api-1",
+      launchCommand: "claude --dangerously-skip-permissions",
+      status: "errored",
+      error: "Agent runtime exited unexpectedly.",
+      errorSource: "inferred_runtime_exit",
+      createdAt: "2026-03-18T10:00:00.000Z",
+      updatedAt: "2026-03-18T10:01:00.000Z",
+    });
+    tmuxSessionExistsMock.mockResolvedValue(true);
+    tmuxPaneDeadMock.mockResolvedValue(false);
+    isProcessRunningInTmuxMock.mockResolvedValue(false);
 
     const service = await createDisposedSessionService();
 
@@ -67918,7 +68435,10 @@ describe("SessionService", () => {
         sendMessageToTmuxMock.mockImplementation(async (name: string) => {
           if (name === "api-2" && ledgerAtLaunch === undefined) {
             markerAtLaunch = sessions.get("api-2")?.handoffSourceId;
-            ledgerAtLaunch = actualTodo.readTodoIfPresent(TEST_DATA_DIR, "api-2");
+            ledgerAtLaunch = actualTodo.readTodoIfPresent(
+              TEST_DATA_DIR,
+              sessions.get("api-2") ?? { id: "api-2", project: "api" },
+            );
           }
         });
 
@@ -68397,7 +68917,10 @@ describe("SessionService", () => {
       ): Promise<Seeded> {
         const actualTodo = await vi.importActual<typeof todoModule>("../../src/todo.js");
         const toC = actualTodo.planHandoffTodo(
-          actualTodo.replayTodo(TEST_DATA_DIR, "api-2"),
+          actualTodo.replayTodo(
+            TEST_DATA_DIR,
+            seeded.sessions.get("api-2") ?? { id: "api-2", project: "api" },
+          ),
           "api-2",
         );
         seeded.sessions.set(
@@ -68505,7 +69028,10 @@ describe("SessionService", () => {
           grew = false;
           for (let n = 1; n <= 9; n += 1) {
             const id = `api-${n}`;
-            const ledger = actualTodo.readTodoIfPresent(TEST_DATA_DIR, id);
+            const ledger = actualTodo.readTodoIfPresent(
+              TEST_DATA_DIR,
+              seeded.sessions.get(id) ?? { id, project: "api" },
+            );
             if (!ledger) continue;
             for (const item of ledger.items) {
               const key = `${id}\0${item.id}`;
@@ -68522,7 +69048,7 @@ describe("SessionService", () => {
           const [id, copyId] = key.split("\0");
           const record = seeded.sessions.get(id ?? "");
           const item = actualTodo
-            .readTodoIfPresent(TEST_DATA_DIR, id ?? "")
+            .readTodoIfPresent(TEST_DATA_DIR, record ?? { id: id ?? "", project: "api" })
             ?.items.find((candidate) => candidate.id === copyId);
           const sessionLive =
             record !== undefined &&
@@ -69600,7 +70126,7 @@ describe("SessionService", () => {
           worktreePath: "/tmp/spur-worktrees/api/api-1",
           launchCommand: "codex",
           slots: {
-            title: "Handoff task",
+            title: "Original task",
             links: [],
             tags: ["feature", "unknown-tag"],
           },
@@ -69631,6 +70157,7 @@ describe("SessionService", () => {
         tags: ["feature", "unknown-tag"],
       });
       expect(readWorkspaceState(TEST_DATA_DIR, "api-1")?.slots?.titleSource).toBe("agent");
+      expect(readWorkspaceState(TEST_DATA_DIR, "api-1")?.telegramTopicTitle).toBe("Handoff task");
       expect(result.id).toBe("api-2");
     });
 
@@ -70727,9 +71254,14 @@ describe("SessionService", () => {
       const { SessionService } = await loadSessionServiceModule();
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
-      service.listSharedMemory("api-2", "task");
+      await service.listSharedMemory("api-2", "task");
 
-      expect(listSharedMemoryKeysMock).toHaveBeenCalledWith(TEST_DATA_DIR, "task", "api-1");
+      expect(listSharedMemoryKeysMock).toHaveBeenCalledWith(
+        TEST_DATA_DIR,
+        "task",
+        "api-1",
+        undefined,
+      );
     });
 
     it("resolves task scope to its own id for a desk parent", async () => {
@@ -70737,9 +71269,14 @@ describe("SessionService", () => {
       const { SessionService } = await loadSessionServiceModule();
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
-      service.listSharedMemory("api-1", "task");
+      await service.listSharedMemory("api-1", "task");
 
-      expect(listSharedMemoryKeysMock).toHaveBeenCalledWith(TEST_DATA_DIR, "task", "api-1");
+      expect(listSharedMemoryKeysMock).toHaveBeenCalledWith(
+        TEST_DATA_DIR,
+        "task",
+        "api-1",
+        undefined,
+      );
     });
 
     it("resolves task scope to its own id for a solo session", async () => {
@@ -70747,9 +71284,14 @@ describe("SessionService", () => {
       const { SessionService } = await loadSessionServiceModule();
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
-      service.listSharedMemory("solo-1", "task");
+      await service.listSharedMemory("solo-1", "task");
 
-      expect(listSharedMemoryKeysMock).toHaveBeenCalledWith(TEST_DATA_DIR, "task", "solo-1");
+      expect(listSharedMemoryKeysMock).toHaveBeenCalledWith(
+        TEST_DATA_DIR,
+        "task",
+        "solo-1",
+        undefined,
+      );
     });
 
     it("resolves project scope to session.project", async () => {
@@ -70757,9 +71299,14 @@ describe("SessionService", () => {
       const { SessionService } = await loadSessionServiceModule();
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
-      service.listSharedMemory("api-1", "project");
+      await service.listSharedMemory("api-1", "project");
 
-      expect(listSharedMemoryKeysMock).toHaveBeenCalledWith(TEST_DATA_DIR, "project", "api");
+      expect(listSharedMemoryKeysMock).toHaveBeenCalledWith(
+        TEST_DATA_DIR,
+        "project",
+        "api",
+        undefined,
+      );
     });
 
     it("resolves global scope to the constant store regardless of the session", async () => {
@@ -70769,9 +71316,14 @@ describe("SessionService", () => {
       const { SessionService } = await loadSessionServiceModule();
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
-      service.listSharedMemory("api-1", "global");
+      await service.listSharedMemory("api-1", "global");
 
-      expect(listSharedMemoryKeysMock).toHaveBeenCalledWith(TEST_DATA_DIR, "global", "global");
+      expect(listSharedMemoryKeysMock).toHaveBeenCalledWith(
+        TEST_DATA_DIR,
+        "global",
+        "global",
+        undefined,
+      );
     });
 
     it("never lets the caller session id override the derived store id", async () => {
@@ -70781,9 +71333,14 @@ describe("SessionService", () => {
       const { SessionService } = await loadSessionServiceModule();
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
-      service.listSharedMemory("weird-session-id-that-looks-like-a-store", "task");
+      await service.listSharedMemory("weird-session-id-that-looks-like-a-store", "task");
 
-      expect(listSharedMemoryKeysMock).toHaveBeenCalledWith(TEST_DATA_DIR, "task", "api-1");
+      expect(listSharedMemoryKeysMock).toHaveBeenCalledWith(
+        TEST_DATA_DIR,
+        "task",
+        "api-1",
+        undefined,
+      );
     });
 
     it("lists, gets, sets, and removes entries per scope", async () => {
@@ -70796,21 +71353,21 @@ describe("SessionService", () => {
       const { SessionService } = await loadSessionServiceModule();
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
-      expect(service.listSharedMemory("api-1", "task")).toEqual({
+      await expect(service.listSharedMemory("api-1", "task")).resolves.toEqual({
         scope: "task",
         keys: ["decision.api"],
       });
-      expect(service.getSharedMemory("api-1", "task", "decision.api")).toEqual({
+      await expect(service.getSharedMemory("api-1", "task", "decision.api")).resolves.toEqual({
         scope: "task",
         entry: { key: "decision.api", body: "Use HTTP API" },
       });
-      expect(
+      await expect(
         service.setSharedMemory("api-1", "task", "decision.api", { body: "Use HTTP API" }),
-      ).toEqual({
+      ).resolves.toEqual({
         scope: "task",
         entry: { key: "decision.api", body: "Use HTTP API" },
       });
-      expect(service.removeSharedMemory("api-1", "task", "decision.api")).toEqual({
+      await expect(service.removeSharedMemory("api-1", "task", "decision.api")).resolves.toEqual({
         scope: "task",
         key: "decision.api",
       });
@@ -70821,12 +71378,14 @@ describe("SessionService", () => {
         "api-1",
         "decision.api",
         "Use HTTP API",
+        undefined,
       );
       expect(removeSharedMemoryMock).toHaveBeenCalledWith(
         TEST_DATA_DIR,
         "task",
         "api-1",
         "decision.api",
+        undefined,
       );
     });
 
@@ -70834,10 +71393,10 @@ describe("SessionService", () => {
       const { InvalidSessionMemoryInputError, SessionService } = await loadSessionServiceModule();
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
-      expect(() => service.listSharedMemory("api-1", "bogus")).toThrow(
+      await expect(service.listSharedMemory("api-1", "bogus")).rejects.toThrow(
         InvalidSessionMemoryInputError,
       );
-      expect(() => service.getSharedMemory("api-1", "task", "Bad")).toThrow(
+      await expect(service.getSharedMemory("api-1", "task", "Bad")).rejects.toThrow(
         InvalidSessionMemoryInputError,
       );
       expect(readSessionMock).not.toHaveBeenCalled();
@@ -70851,10 +71410,12 @@ describe("SessionService", () => {
       const { SessionResourceNotFoundError, SessionService } = await loadSessionServiceModule();
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
-      expect(() => service.listSharedMemory("api-1", "task")).toThrow(SessionResourceNotFoundError);
-      expect(() => service.setSharedMemory("api-1", "task", "decision.api", { body: "x" })).toThrow(
+      await expect(service.listSharedMemory("api-1", "task")).rejects.toThrow(
         SessionResourceNotFoundError,
       );
+      await expect(
+        service.setSharedMemory("api-1", "task", "decision.api", { body: "x" }),
+      ).rejects.toThrow(SessionResourceNotFoundError);
       expect(listSharedMemoryKeysMock).not.toHaveBeenCalled();
       expect(setSharedMemoryMock).not.toHaveBeenCalled();
     });
@@ -70867,10 +71428,10 @@ describe("SessionService", () => {
       const { SessionResourceNotFoundError, SessionService } = await loadSessionServiceModule();
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
-      expect(() => service.getSharedMemory("api-1", "task", "missing")).toThrow(
+      await expect(service.getSharedMemory("api-1", "task", "missing")).rejects.toThrow(
         SessionResourceNotFoundError,
       );
-      expect(() => service.removeSharedMemory("api-1", "task", "missing")).toThrow(
+      await expect(service.removeSharedMemory("api-1", "task", "missing")).rejects.toThrow(
         SessionResourceNotFoundError,
       );
     });
@@ -70881,12 +71442,12 @@ describe("SessionService", () => {
       const { InvalidSessionMemoryInputError, SessionService } = await loadSessionServiceModule();
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
-      expect(() => service.setSharedMemory("api-1", "task", "decision.api", {})).toThrow(
+      await expect(service.setSharedMemory("api-1", "task", "decision.api", {})).rejects.toThrow(
         InvalidSessionMemoryInputError,
       );
-      expect(() => service.setSharedMemory("api-1", "task", "decision.api", { body: 5 })).toThrow(
-        InvalidSessionMemoryInputError,
-      );
+      await expect(
+        service.setSharedMemory("api-1", "task", "decision.api", { body: 5 }),
+      ).rejects.toThrow(InvalidSessionMemoryInputError);
     });
 
     it("wires the real shared memory instructions once into the composed spawn message", async () => {
@@ -74704,7 +75265,9 @@ describe("SessionService", () => {
       });
       mockClaudeJsonlState("waiting");
       sendMessageToTmuxMock.mockRejectedValueOnce(new Error("tmux gone"));
-      const { SessionService } = await loadSessionServiceModule();
+      const { SessionService } = await loadSessionServiceModule({
+        disableTodoNudgeScheduling: true,
+      });
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
       await service.scheduleWake("shp-1", {
@@ -74764,7 +75327,9 @@ describe("SessionService", () => {
         updatedAt: "2026-03-18T10:00:00.000Z",
       });
       mockClaudeJsonlState("waiting");
-      const { SessionService } = await loadSessionServiceModule();
+      const { SessionService } = await loadSessionServiceModule({
+        disableTodoNudgeScheduling: true,
+      });
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
       const scheduled = await service.scheduleWake("shp-1", {
@@ -74863,7 +75428,9 @@ describe("SessionService", () => {
             resolveSend = resolve;
           }),
       );
-      const { SessionService } = await loadSessionServiceModule();
+      const { SessionService } = await loadSessionServiceModule({
+        disableTodoNudgeScheduling: true,
+      });
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
       // First tick fires; send stays pending across the following ticks.
@@ -74891,7 +75458,9 @@ describe("SessionService", () => {
         },
       });
       mockClaudeJsonlState("waiting");
-      const { SessionService } = await loadSessionServiceModule();
+      const { SessionService } = await loadSessionServiceModule({
+        disableTodoNudgeScheduling: true,
+      });
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
       // Wake is ~13 intervals overdue; a single tick fires once and skips the
@@ -76802,7 +77371,9 @@ describe("SessionService", () => {
       });
       mockClaudeJsonlState("waiting");
       sendMessageToTmuxMock.mockRejectedValueOnce(new Error("tmux gone"));
-      const { SessionService } = await loadSessionServiceModule();
+      const { SessionService } = await loadSessionServiceModule({
+        disableTodoNudgeScheduling: true,
+      });
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
       await service.scheduleWake("shp-1", {
@@ -77112,7 +77683,9 @@ describe("SessionService", () => {
         },
       });
       mockClaudeJsonlState("waiting");
-      const { SessionService } = await loadSessionServiceModule();
+      const { SessionService } = await loadSessionServiceModule({
+        disableTodoNudgeScheduling: true,
+      });
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
       await advanceSeconds(5);
@@ -77217,7 +77790,9 @@ describe("SessionService", () => {
         },
       });
       mockClaudeJsonlState("waiting");
-      const { SessionService } = await loadSessionServiceModule();
+      const { SessionService } = await loadSessionServiceModule({
+        disableTodoNudgeScheduling: true,
+      });
       const serviceDay1 = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
       // Day 1: claims the due occurrence and bumps nextDueAt 24h out.
@@ -77738,7 +78313,9 @@ describe("SessionService", () => {
       workspaceExistsMock.mockReturnValue(false);
       mockClaudeJsonlState("waiting");
 
-      const { SessionService } = await loadSessionServiceModule();
+      const { SessionService } = await loadSessionServiceModule({
+        disableTodoNudgeScheduling: true,
+      });
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
       await advanceSeconds(1);
@@ -81685,7 +82262,9 @@ describe("SessionService", () => {
         runningSession({ id: "api-3", worktree: false, status: "killed", retainInList: true }),
       );
 
-      const { SessionService } = await loadSessionServiceModule();
+      const { SessionService } = await loadSessionServiceModule({
+        disableTodoNudgeScheduling: true,
+      });
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
       const internals = service as unknown as SessionScopedStateInternals;
       await drainBaselineTicks(internals);
@@ -86522,7 +87101,9 @@ describe("SessionService", () => {
           }),
         );
         tmuxSessionExistsMock.mockImplementation(async (name: string) => name === "occupier");
-        const { SessionService } = await loadSessionServiceModule();
+        const { SessionService } = await loadSessionServiceModule({
+          disableTodoNudgeScheduling: true,
+        });
         const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
         const internals = staleInternals(service);
         let releaseOwner!: () => void;
@@ -86578,7 +87159,9 @@ describe("SessionService", () => {
             await scheduledBarrier;
           }
         });
-        const { SessionService } = await loadSessionServiceModule();
+        const { SessionService } = await loadSessionServiceModule({
+          disableTodoNudgeScheduling: true,
+        });
         const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
         await vi.advanceTimersByTimeAsync(1_000);
@@ -86679,6 +87262,72 @@ describe("SessionService", () => {
         expect(confirmIdx).toBeGreaterThan(createIdx);
         expect(sidecarIdx).toBeGreaterThan(confirmIdx);
         expect(sendIdx).toBeGreaterThan(sidecarIdx);
+      });
+
+      it("restores a stale-parked holder for one wait wake", async () => {
+        mockClaudeJsonlState("waiting");
+        const parked: SessionRecord = {
+          id: "api-1",
+          project: "api",
+          agent: "claude",
+          agentSessionId: "session-uuid",
+          prompt: "hello",
+          branch: "api-1",
+          worktree: true,
+          worktreePath: "/tmp/spur-worktrees/api/api-1",
+          tmuxSession: "api-1",
+          launchCommand: "claude --dangerously-skip-permissions",
+          status: "stopped",
+          stopReason: "stale_timeout",
+          createdAt: "2026-03-18T10:00:00.000Z",
+          updatedAt: "2026-03-18T09:00:00.000Z",
+        };
+        const sessions = createSessionStore(parked, { ...parked, id: "api-2", status: "running" });
+        let relaunched = false;
+        tmuxSessionExistsMock.mockImplementation(async () => relaunched);
+        createTmuxSessionMock.mockImplementation(async () => {
+          relaunched = true;
+        });
+        isProcessRunningInTmuxMock.mockResolvedValue(true);
+        sendMessageToTmuxMock.mockResolvedValue(undefined);
+        const service = await createDisposedSessionService();
+        const actor = { kind: "agent", agent: "claude", sessionId: "api-1" } as const;
+        const added = await service.mutateTodo(
+          "api-1",
+          { action: "add", text: "Ship it", reason: "r" },
+          actor,
+        );
+        const itemId = added.items[0]?.id ?? "";
+        await service.mutateTodo(
+          "api-1",
+          {
+            action: "hold",
+            itemId,
+            blocker: "external",
+            reason: "Waiting",
+            waitFor: [{ kind: "session", sessionId: "api-2" }],
+          },
+          actor,
+        );
+        sessions.set("api-2", { ...parked, id: "api-2", status: "completed" });
+        const sweep = () =>
+          (service as unknown as { processTodoHoldWakes(): Promise<void> }).processTodoHoldWakes();
+
+        await sweep();
+        await vi.advanceTimersByTimeAsync(60_000);
+        await sweep();
+        await vi.advanceTimersByTimeAsync(60_000);
+
+        expect(createTmuxSessionMock).toHaveBeenCalledTimes(1);
+        expect(sessions.get("api-1")).toMatchObject({
+          status: "running",
+          todoHoldWakes: [{ itemId, wake: { delivered: true } }],
+          queuedMessages: {
+            messages: [expect.stringContaining("Spur ToDo wait resolved")],
+            todoResumeWakes: [{ origin: { itemId, kind: "wait" } }],
+          },
+        });
+        expect(sessions.get("api-1")).not.toHaveProperty("stopReason");
       });
 
       it("relaunch clears a cached sidecar-start refusal for every project sidecar (restore's fresh-launch fallback shares this same target)", async () => {
@@ -90635,7 +91284,7 @@ describe("SessionService", () => {
           String(message).includes("Spur ToDo is empty"),
         ),
       ).toHaveLength(0);
-      expect(sessions.get(session.id)?.todoNudge).toBeUndefined();
+      expect(sessions.get(session.id)?.taskReminder).toBeUndefined();
     });
 
     it("holds the next pipeline step while the launch prompt is pending", async () => {
@@ -92503,6 +93152,81 @@ describe("SessionService", () => {
         service.dispose();
       });
 
+      it.each([false, true])(
+        "consumes managed rotation idle evidence only after a fenced rebind (launch replaced: %s)",
+        async (replaceLaunch) => {
+          const sessions = createSessionStore();
+          const session = runningSession({
+            agentSessionId: "ses_1",
+            agentLaunchId: "managed-launch",
+            claudeStatusOwner: {
+              agentLaunchId: "managed-launch",
+              agentSessionId: "ses_1",
+              pid: 4242,
+              procStart: "777",
+            },
+            auth: {
+              sessionId: "api-1",
+              provider: "claude",
+              mode: "auto",
+              accountId: null,
+              effectiveAccountId: "primary",
+              generation: 1,
+            },
+          });
+          sessions.set(session.id, session);
+          getTmuxPanePidMock.mockResolvedValue(4242);
+          mockClaudeJsonlState("working");
+          const entered = deferred<undefined>();
+          const release = deferred<undefined>();
+          readClaudeSessionStatusMock.mockImplementationOnce(async () => {
+            entered.resolve(undefined);
+            await release.promise;
+            return {
+              state: "waiting",
+              status: "idle",
+              filePath: "/s/4242.json",
+              updatedMs: afterHold,
+              sessionId: "ses_2",
+              pid: 4242,
+              procStart: "777",
+              kind: "interactive",
+              paneOwned: true,
+            };
+          });
+          const service = await deferredService();
+          const observed = sessionServiceInternals(service).classifySessionRecord(session);
+          try {
+            await entered.promise;
+            if (replaceLaunch) {
+              sessions.set(session.id, { ...session, agentLaunchId: "replacement-launch" });
+            }
+            release.resolve(undefined);
+            expect((await observed).state).toBe(replaceLaunch ? "working" : "waiting");
+            expect(sessions.get(session.id)?.agentSessionId).toBe(
+              replaceLaunch ? "ses_1" : "ses_2",
+            );
+            expect(eventsNamed("session.agent_session_id.rotated")).toHaveLength(
+              replaceLaunch ? 0 : 1,
+            );
+            expect(readClaudeJsonlStateMock.mock.calls.some((call) => call[2] === "ses_2")).toBe(
+              !replaceLaunch,
+            );
+            expect(readClaudeSessionStatusMock).toHaveBeenCalledWith(
+              session.worktreePath,
+              "ses_1",
+              join(TEST_DATA_DIR, "session-tools", session.id, "managed-claude-home", "sessions"),
+              { panePid: 4242, boundInteractive: { canRotate: expect.any(Function) } },
+            );
+            expect(tmuxTexts()).toEqual([]);
+          } finally {
+            release.resolve(undefined);
+            await observed;
+            service.dispose();
+          }
+        },
+      );
+
       it.each([
         ["a reused pid (different procStart)", { procStart: "778" }],
         ["an owner from an older launch", { agentLaunchId: "old-launch" }],
@@ -93910,13 +94634,13 @@ describe("SessionService", () => {
       });
       service.startBackgroundLoops();
 
-      // AC10: `startBackgroundLoops` registers exactly the eight pre-existing
+      // AC10: `startBackgroundLoops` registers exactly the nine pre-existing
       // loops (attention, scheduled wake, sidecar reaper, memory shed,
-      // dashboard cache, reaper, session gc, usage recheck) — no extra timer
-      // for this feature. Not asserted by filtering on REAP_INTERVAL_MS's value alone:
+      // dashboard cache, reaper, session gc, usage recheck, ToDo wait sweep)
+      // — no extra timer for this feature. Not asserted by filtering on REAP_INTERVAL_MS's value alone:
       // SESSION_GC_TICK_MS coincidentally shares the same 5-minute period, so
       // two calls legitimately carry that same ms argument already.
-      expect(setIntervalSpy).toHaveBeenCalledTimes(8);
+      expect(setIntervalSpy).toHaveBeenCalledTimes(9);
       const reaperIntervalCalls = setIntervalSpy.mock.calls.filter(
         (call) => call[1] === REAP_INTERVAL_MS,
       );

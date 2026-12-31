@@ -10,6 +10,7 @@ import { MAX_SNAPSHOT_BYTES_CEILING } from "./snapshots.js";
 import {
   GITHUB_CI_RUN_COMPLETED_EVENT,
   GITHUB_PR_LIFECYCLE_KINDS,
+  GITHUB_PR_LABEL_KINDS,
   GITHUB_PR_OCCURRENCE_KINDS,
   GITHUB_PR_STATE_KINDS,
   JIRA_WORK_ITEM_NEW_EVENT,
@@ -721,6 +722,7 @@ function expectedEventsForSource(source: SourceConfig): string[] {
   if (source.type === "github") {
     for (const kind of GITHUB_PR_LIFECYCLE_KINDS) events.push(`github:${kind}`);
     for (const kind of GITHUB_PR_OCCURRENCE_KINDS) events.push(`github:${kind}`);
+    for (const kind of GITHUB_PR_LABEL_KINDS) events.push(`github:${kind}`);
     for (const kind of GITHUB_PR_STATE_KINDS) events.push(`github:${kind}`);
     if (source.query !== undefined) {
       events.push("github:work_item.new");
@@ -1919,6 +1921,20 @@ function parseTrigger(
     throw new Error(`${label} must define exactly one of "spawn" or "send"`);
   }
   const spawnDeskGroup = asOptionalBoolean(raw["spawnDeskGroup"], `${label}.spawnDeskGroup`);
+  const labels = asOptionalStringArray(raw["labels"], `${label}.labels`);
+  if (labels !== undefined) {
+    if (!hasSend) {
+      throw new Error(`${label}.labels is only supported on send triggers`);
+    }
+    if (!(GITHUB_PR_LABEL_KINDS as readonly string[]).some((kind) => event === `github:${kind}`)) {
+      throw new Error(
+        `${label}.labels is only supported on ${GITHUB_PR_LABEL_KINDS.map((kind) => `github:${kind}`).join(" or ")}`,
+      );
+    }
+    if (labels.length === 0) {
+      throw new Error(`${label}.labels must list at least one label`);
+    }
+  }
 
   if (hasSend) {
     if (sourceConfig.type === "script") {
@@ -1930,7 +1946,12 @@ function parseTrigger(
     if (sourceConfig.type === "webhook") {
       throw new Error(`${label}.send is not supported for webhook sources; use spawn`);
     }
-    return { source, event, send: parseSendConfig(projectId, triggerId, raw) };
+    return {
+      source,
+      event,
+      ...(labels !== undefined ? { labels } : {}),
+      send: parseSendConfig(projectId, triggerId, raw),
+    };
   }
 
   const spawn = parseTriggerSpawn(raw["spawn"], `${label}.spawn`);

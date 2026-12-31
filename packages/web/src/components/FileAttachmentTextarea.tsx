@@ -6,6 +6,7 @@ import { CloseIcon } from "@/components/icons/CloseIcon";
 import { VoiceControls } from "@/components/VoiceInput";
 import type { UseVoiceInput } from "@/hooks/useVoiceInput";
 import {
+  addPastedFiles,
   FileAttachmentPreviewStrip,
   FilePickerButton,
   COMPOSER_TOOL_BUTTON_CLASS,
@@ -64,13 +65,7 @@ export function FileAttachmentTextarea({
         }
         onChange={(event) => onChange(event.target.value)}
         onKeyDown={onKeyDown}
-        onPaste={(event) => {
-          const files = filesFromDataTransfer(event.clipboardData);
-          if (files.length > 0) {
-            event.preventDefault();
-            onAddFiles(files);
-          }
-        }}
+        onPaste={(event) => addPastedFiles(event, onAddFiles)}
         onDrop={(event) => {
           event.preventDefault();
           onAddFiles(filesFromDataTransfer(event.dataTransfer));

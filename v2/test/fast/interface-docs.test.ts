@@ -306,4 +306,94 @@ describe("published interface contracts", () => {
     expect(claudeSkill).toContain("$SPUR_TASK");
     expect(claudeSkill).toBe(agentSkill);
   });
+  it("documents task-owned session data", async () => {
+    const [commands, configuration, daemonApi, snapshots, agentSkill, claudeSkill] =
+      await Promise.all([
+        readRepoFile("docs/commands.md"),
+        readRepoFile("docs/configuration.md"),
+        readRepoFile("docs/daemon-api.md"),
+        readRepoFile("docs/snapshots.md"),
+        readRepoFile(".agents/skills/spur/SKILL.md"),
+        readRepoFile(".claude/skills/spur/SKILL.md"),
+      ]);
+    for (const route of [
+      "GET /tasks/:project/:taskId/snapshots",
+      "GET /tasks/:project/:taskId/todo",
+      "GET /tasks/:project/:taskId/journal",
+      "POST /tasks/:project/:taskId/journal",
+      "GET /tasks/:project/:taskId/knowledge",
+      "PUT /tasks/:project/:taskId/knowledge",
+      "GET /tasks/:project/:taskId/artifacts",
+      "GET /tasks/:project/:taskId/artifacts/:deskId/:path",
+    ])
+      expect(daemonApi).toContain(`\`${route}\``);
+    for (const text of ["taskDataVersion", 'source: "task"', "truncated"])
+      expect(daemonApi).toContain(text);
+    expect(commands).toContain("taskDataVersion: 1");
+    expect(snapshots).toContain("taskDataVersion: 1");
+    expect(configuration).toContain("task.todo.torn_tail_truncated");
+    expect(configuration).toContain("task.journal.append_failed");
+    expect(commands).toContain("spur task note");
+    expect(commands).toContain("knowledge set --file");
+    expect(agentSkill).toBe(claudeSkill);
+  });
+
+  it("documents ToDo wait flags", async () => {
+    const [commands, configuration, daemonApi, claudeSkill, agentSkill] = await Promise.all([
+      readRepoFile("docs/commands.md"),
+      readRepoFile("docs/configuration.md"),
+      readRepoFile("docs/daemon-api.md"),
+      readRepoFile(".claude/skills/spur/SKILL.md"),
+      readRepoFile(".agents/skills/spur/SKILL.md"),
+    ]);
+    for (const text of ["--wait-pr", "--wait-session"]) {
+      expect(commands).toContain(text);
+      expect(claudeSkill).toContain(text);
+    }
+    expect(daemonApi).toContain("waitFor");
+    for (const event of [
+      "wait_wake_sent",
+      "wait_wake_skipped",
+      "wait_wake_failed",
+      "wait_check_failed",
+    ])
+      expect(configuration).toContain(event);
+    expect(agentSkill).toBe(claudeSkill);
+  });
+
+  it("documents task agent definitions, manual runs and their events", async () => {
+    const [commands, configuration, daemonApi, claudeSkill, agentSkill] = await Promise.all([
+      readRepoFile("docs/commands.md"),
+      readRepoFile("docs/configuration.md"),
+      readRepoFile("docs/daemon-api.md"),
+      readRepoFile(".claude/skills/spur/SKILL.md"),
+      readRepoFile(".agents/skills/spur/SKILL.md"),
+    ]);
+    for (const route of [
+      "GET /tasks/:project/agents",
+      "GET /tasks/:project/agents/:agentId",
+      "PUT /tasks/:project/agents/:agentId",
+      "DELETE /tasks/:project/agents/:agentId",
+      "POST /tasks/:project/:taskId/runs",
+    ])
+      expect(daemonApi).toContain(`\`${route}\``);
+    for (const code of [
+      "copy_limit_reached",
+      "run_key_conflict",
+      "statuses_referenced",
+      "agent_not_found",
+      "invalid_agent",
+    ])
+      expect(daemonApi).toContain(code);
+    for (const text of [
+      "spur task agents list",
+      "spur task run <taskId> --agent <id>",
+      "--on-done",
+    ])
+      expect(commands).toContain(text);
+    for (const event of ["task.agent.{saved,deleted}", "task.run.{started,on_done_skipped}"])
+      expect(configuration).toContain(event);
+    expect(claudeSkill).toContain("spur task agents");
+    expect(agentSkill).toBe(claudeSkill);
+  });
 });

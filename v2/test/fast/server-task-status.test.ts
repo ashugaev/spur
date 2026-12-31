@@ -61,12 +61,16 @@ it("task-status routes validate caller/body and preserve stale-write conflict er
             { state: "completed", revision: 4 },
           ])
             expect((await post(invalid, "api-1")).status).toBe(400);
-          expect(write).not.toHaveBeenCalled();
-          expect(await (await post(body, "api-1")).json()).toEqual({
-            revision: 4,
-            state: "needs_input",
+          const missingQuestion = await post(body, "api-1");
+          expect(missingQuestion.status).toBe(400);
+          expect(await missingQuestion.json()).toMatchObject({
+            code: "invalid_task_status",
+            error: expect.stringContaining("questions"),
           });
-          expect(write).toHaveBeenCalledWith("api-1", body);
+          expect((await post({ ...body, questions: [{ question: " " }] }, "api-1")).status).toBe(
+            400,
+          );
+          expect(write).not.toHaveBeenCalled();
           for (const state of ["completed", "clear"] as const) {
             const request = { ...body, state };
             write.mockResolvedValueOnce(
@@ -100,7 +104,7 @@ it("task-status routes validate caller/body and preserve stale-write conflict er
           write.mockRejectedValueOnce(
             new TaskStatusError("Task changed", 409, "stale_task_status"),
           );
-          const stale = await post(body, "api-1");
+          const stale = await post(question, "api-1");
           expect(stale.status).toBe(409);
           expect(await stale.json()).toMatchObject({ code: "stale_task_status" });
         } finally {

@@ -20,7 +20,7 @@ interface Props extends Omit<ModelSelectProps, "onResolvedChange"> {
   projectReasoningEffort?: ProviderReasoningEffort | null;
 }
 
-export function ModelReasoningField({
+export function useModelReasoning({
   reasoningIntent,
   onReasoningChange,
   reasoningLabel,
@@ -75,9 +75,20 @@ export function ModelReasoningField({
       previous.current = { agent: modelProps.agent, model: modelProps.value };
       if (selected !== undefined) reasoningCallback.current({ kind: "default-new" });
       setAttention(null);
-    } else if (!loading && current?.error === null && current.levels !== undefined) {
-      if (selected !== undefined && !current.levels.includes(selected)) clearUnsupported(selected);
-      if (modelChanged) previous.current = { agent: modelProps.agent, model: modelProps.value };
+    } else {
+      if (modelChanged) {
+        previous.current = { agent: modelProps.agent, model: modelProps.value };
+        setAttention(null);
+      }
+      if (
+        !loading &&
+        current?.error === null &&
+        current.levels !== undefined &&
+        selected !== undefined &&
+        !current.levels.includes(selected)
+      ) {
+        clearUnsupported(selected);
+      }
     }
   }, [
     modelProps.agent,
@@ -98,30 +109,36 @@ export function ModelReasoningField({
   );
   const handleCatalog = useCallback((state: ModelCatalogState) => setCatalog(state), []);
 
+  return {
+    modelProps: { ...modelProps, onResolvedChange: handleResolved, onCatalogChange: handleCatalog },
+    attention,
+    reasoningProps: {
+      submitting,
+      label: reasoningLabel,
+      intent: reasoningIntent,
+      levels: current?.levels,
+      loading,
+      error: current?.error ?? null,
+      needsModel: modelProps.agent === "opencode" && modelProps.value === null,
+      lifecycle,
+      projectEffort: projectReasoningEffort ?? modelProps.spawnDefaults.reasoningEffort,
+      onChange: (intent: ReasoningIntent) => {
+        setAttention(null);
+        onReasoningChange(intent);
+      },
+    },
+  };
+}
+
+export function ModelReasoningField(props: Props) {
+  const { modelProps, reasoningProps, attention } = useModelReasoning(props);
+
   return (
     <div className="contents">
       <div className="min-w-40 flex-1">
-        <ModelSelect
-          {...modelProps}
-          onResolvedChange={handleResolved}
-          onCatalogChange={handleCatalog}
-        />
+        <ModelSelect {...modelProps} />
       </div>
-      <ReasoningSelect
-        submitting={submitting}
-        label={reasoningLabel}
-        intent={reasoningIntent}
-        levels={current?.levels}
-        loading={loading}
-        error={current?.error ?? null}
-        needsModel={modelProps.agent === "opencode" && modelProps.value === null}
-        lifecycle={lifecycle}
-        projectEffort={projectReasoningEffort ?? modelProps.spawnDefaults.reasoningEffort}
-        onChange={(intent) => {
-          setAttention(null);
-          onReasoningChange(intent);
-        }}
-      />
+      <ReasoningSelect {...reasoningProps} />
       {attention ? (
         <span className="w-full text-label uppercase tracking-label text-[var(--color-status-attention)]">
           {attention}
