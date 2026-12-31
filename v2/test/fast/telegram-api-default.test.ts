@@ -426,6 +426,7 @@ import {
   writeTelegramAllocation,
   writeTelegramTopicGcClock,
   recordManagedTelegramTopic,
+  recordTelegramMessages,
   forgetManagedTelegramTopic,
   writeInterfaceConsent,
 } from "../../src/metadata.js";
@@ -3204,6 +3205,179 @@ describe("global Telegram default real service/store/API", () => {
         expect((await f.service().readTaskStatus("shp-1")).request?.answers).toHaveLength(0);
     },
   );
+
+  it.each(["unbound", "bound", "rerouted", "rotated", "foreign owner"] as const)(
+    "uses the recorded General question route after settle with %s routing",
+    async (routing) => {
+      const f = await fixture({ carriedForum: routing === "rerouted" });
+      await unknownRequest(f, "question");
+      const question = required((await f.service().readTaskStatus("shp-1")).request);
+      const settle = await f.api("shp-1", "source-settle", {}, { "x-spur-origin": "cli" });
+      expect(await settle.json()).toEqual({ ok: true, sessionId: "shp-1", settled: true });
+      expect(readTelegramAllocation(f.dataDir, "shp-1")).toBeNull();
+      await f.restart();
+      if (routing === "rerouted") {
+        f.service().config.telegram = { defaultSource: { projectId: "source", sourceId: "other" } };
+      }
+      const createsTopic = routing === "bound" || routing === "rerouted" || routing === "rotated";
+      if (createsTopic) {
+        f.setCreate(undefined);
+        expect((await f.api("shp-1", "source-reply", { message: "Ordinary reply" })).status).toBe(
+          200,
+        );
+        expect(readTelegramReplyTarget(f.dataDir, "shp-1")).toMatchObject({
+          sourceId: routing === "rerouted" ? "other" : "bot",
+          messageThreadId: 41,
+        });
+      }
+      if (routing === "rotated") {
+        const source = f.service().config.projects["source"]?.sources["bot"];
+        if (source?.type !== "telegram") throw new Error("Missing test source");
+        source.token = "rotated-test-token";
+      }
+      if (routing === "foreign owner") {
+        recordTelegramMessages(
+          f.dataDir,
+          "source",
+          "bot",
+          {
+            sessionId: "dst-1",
+            chatId: -1001,
+            question: `${question.id}:0`,
+            generalRoute: f.route(),
+          },
+          [FIRST_TELEGRAM_MESSAGE_ID],
+        );
+      }
+      const answer = await f.api(
+        "shp-1",
+        "answer",
+        { requestId: question.id, questionIndex: 0, value: "go" },
+        { "x-spur-origin": "ui" },
+      );
+      expect(answer.status).toBe(200);
+      const deletes = () => f.calls.filter((call) => call.method === "deleteMessage");
+      if (routing === "rotated" || routing === "foreign owner") {
+        await f.tick();
+        expect(deletes()).toEqual([]);
+      } else {
+        await vi.waitFor(() =>
+          expect(deletes()).toEqual([
+            {
+              method: "deleteMessage",
+              token: "fixture-token",
+              body: { chat_id: -1001, message_id: FIRST_TELEGRAM_MESSAGE_ID },
+            },
+          ]),
+        );
+      }
+      expect(f.calls.filter((call) => call.method === "createForumTopic")).toHaveLength(
+        createsTopic ? 2 : 1,
+      );
+    },
+  );
+
+  it("preserves matching legacy General routes before settlement and deletes on app answer", async () => {
+    const f = await fixture();
+    await unknownRequest(f, "question");
+    const question = required((await f.service().readTaskStatus("shp-1")).request);
+    const journal = required(readTelegramAllocation(f.dataDir, "shp-1"));
+    const { route } = journal;
+    const { projectId, sourceId, chatId } = route;
+    const owner = { sessionId: "shp-1", chatId, question: `${question.id}:0` };
+    const legacyId = FIRST_TELEGRAM_MESSAGE_ID;
+    const foreignId = legacyId + 1;
+    const unrelatedId = legacyId + 2;
+    const provenId = legacyId + 3;
+    const otherRoute = { ...route, credentialHash: "a".repeat(64) };
+    const ledgerPath = join(
+      f.dataDir,
+      "source-state",
+      "telegram",
+      projectId,
+      "messages",
+      `${sourceId}.json`,
+    );
+    await writeFile(
+      ledgerPath,
+      JSON.stringify({
+        messages: [
+          { ...owner, messageId: legacyId },
+          { ...owner, messageId: foreignId, sessionId: "dst-1" },
+          { ...owner, messageId: unrelatedId, question: "unrelated:0" },
+          { ...owner, messageId: provenId, generalRoute: otherRoute },
+          ["opaque owner row"],
+        ],
+      }),
+    );
+    const withOriginalRoute = () =>
+      findTelegramQuestionMessages(
+        f.dataDir,
+        projectId,
+        sourceId,
+        chatId,
+        owner.question,
+        (message) => message.generalRoute?.credentialHash === route.credentialHash,
+      );
+    const settle = () => f.api("shp-1", "source-settle", {}, { "x-spur-origin": "cli" });
+
+    const ledgerSuffix = "messages/bot.json";
+    native.failRename = ledgerSuffix;
+    expect((await settle()).status).toBe(500);
+    expect(readTelegramAllocation(f.dataDir, "shp-1")).toEqual(journal);
+    expect(withOriginalRoute()).toEqual([]);
+
+    native.failRemove = join(f.dataDir, "source-state", "telegram-topic-allocations", "shp-1.json");
+    expect((await settle()).status).toBe(500);
+    expect(readTelegramAllocation(f.dataDir, "shp-1")).toEqual(journal);
+    expect(withOriginalRoute()).toEqual([legacyId]);
+
+    expect(await readFile(ledgerPath, "utf8")).toContain('"opaque owner row"');
+    native.failRename = ledgerSuffix;
+    expect(await (await settle()).json()).toEqual({ ok: true, sessionId: "shp-1", settled: true });
+    expect(readTelegramAllocation(f.dataDir, "shp-1")).toBeNull();
+    expect(native.failRename).toBe(ledgerSuffix);
+    native.failRename = "";
+    expect(
+      findTelegramQuestionMessages(
+        f.dataDir,
+        projectId,
+        sourceId,
+        chatId,
+        "unrelated:0",
+        (message) => message.generalRoute === undefined,
+      ),
+    ).toEqual([unrelatedId]);
+    expect(
+      findTelegramQuestionMessages(
+        f.dataDir,
+        projectId,
+        sourceId,
+        chatId,
+        owner.question,
+        (message) => message.generalRoute?.credentialHash === otherRoute.credentialHash,
+      ),
+    ).toEqual([provenId]);
+
+    await f.restart();
+    const answer = await f.api(
+      "shp-1",
+      "answer",
+      { requestId: question.id, questionIndex: 0, value: "go" },
+      { "x-spur-origin": "ui" },
+    );
+    expect(answer.status).toBe(200);
+    await vi.waitFor(() =>
+      expect(f.calls.filter((call) => call.method === "deleteMessage")).toEqual([
+        {
+          method: "deleteMessage",
+          token: "fixture-token",
+          body: { chat_id: chatId, message_id: legacyId },
+        },
+      ]),
+    );
+    expect(f.calls.filter((call) => call.method === "createForumTopic")).toHaveLength(1);
+  });
 
   it("unknown create posts a Claude menu to General with its options as text", async () => {
     const f = await fixture();
