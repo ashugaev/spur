@@ -77,6 +77,7 @@ export type TriggerSendAdmissions = Map<string, StagedSend[]>;
 
 interface DefiniteSendRejection {
   queueKey: string;
+  routeFingerprint: string;
   workId: string;
   claimId: string;
   failedAt: number;
@@ -1808,6 +1809,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
             if (definiteRejection) {
               rejectedSends.set(rejectionKey(batch.workId, claimId), {
                 queueKey,
+                routeFingerprint: batch.routeFingerprint,
                 workId: batch.workId,
                 claimId,
                 failedAt: Date.now(),
@@ -2838,6 +2840,40 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
     }, WORK_ITEM_AUTO_COMPLETE_CHECK_INTERVAL_MS);
   }
 
+  const drainRejections = async (): Promise<void> => {
+    await Promise.allSettled(
+      [...rejectedSends.values()].map((rejection) =>
+        autoPing.withRouteLock(rejection.routeFingerprint, async () => {
+          if (sendAdmissions.has(rejection.queueKey)) return;
+          if (restorePending && !reloadPendingBatches()) return;
+          const record = readQueuedBatch(rejection.queueKey, rejection.workId);
+          if (
+            record?.claim?.claimId === rejection.claimId &&
+            rejectedSends.has(rejectionKey(rejection.workId, rejection.claimId))
+          ) {
+            // Enter has already failed. The route lock serializes settlement
+            // even if the rejecting controller still holds its route lease.
+            settleClaim(record);
+          }
+        }),
+      ),
+    );
+  };
+
+  const drainStagedAdmissions = async (): Promise<void> => {
+    await Promise.allSettled(
+      [...sendAdmissions.keys()].map(async (queueKey) => {
+        let entry = sendAdmissions.get(queueKey)?.[0];
+        while (entry) {
+          await handleSendEvent(queueKey, entry, true);
+          const next = sendAdmissions.get(queueKey)?.[0];
+          if (next === entry) break;
+          entry = next;
+        }
+      }),
+    );
+  };
+
   return {
     nudgeSession(sessionId: string): void {
       if (stopped) return;
@@ -2883,21 +2919,13 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       stopPromise = (async () => {
         const draining = [...inFlight];
         if (options?.drainAdmissions) {
-          for (const queueKey of sendAdmissions.keys()) {
-            draining.push(
-              (async () => {
-                let entry = sendAdmissions.get(queueKey)?.[0];
-                while (entry) {
-                  await handleSendEvent(queueKey, entry, true);
-                  const next = sendAdmissions.get(queueKey)?.[0];
-                  if (next === entry) break;
-                  entry = next;
-                }
-              })(),
-            );
-          }
+          draining.push(drainRejections(), drainStagedAdmissions());
         }
         if (draining.length > 0) await Promise.allSettled(draining);
+        if (options?.drainAdmissions) {
+          await drainStagedAdmissions();
+          await drainRejections();
+        }
         for (const [queueKey, batch] of pendingBatches) {
           clearBatch(queueKey, batch, { deletePersisted: false });
         }

@@ -1257,6 +1257,94 @@ describe("startConfiguredTriggers", () => {
       },
     );
 
+    it.each(["before stop", "in flight", "staged", "reload"] as const)(
+      "settles a definite rejection only with graceful authority (%s)",
+      async (timing) => {
+        await queueAndStop();
+        const admissions: TriggerSendAdmissions = new Map();
+        await start(false, admissions);
+        if (!controller) throw new Error("Missing queue controller");
+        setState("waiting");
+        const { SensitiveTmuxTransportError } = await import("../../src/runtime-tmux.js");
+        const queueFile = join(dataDir, "pending-send-batches.json");
+        let original: string | undefined;
+        let release!: () => void;
+        const hold = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        deliver.mockImplementationOnce(async () => {
+          if (timing === "in flight" || timing === "staged") {
+            await hold;
+            readPendingSendBatchesMock.mockImplementationOnce(() => {
+              throw new Error("queue read unavailable");
+            });
+          } else {
+            original = readFileSync(queueFile, "utf8");
+            writeFileSync(queueFile, "{ unreadable");
+          }
+          throw new SensitiveTmuxTransportError({
+            code: "ENOENT",
+            operation: "submit-key-rejected",
+            sessionName: "api-1",
+          });
+        });
+        try {
+          await vi.advanceTimersByTimeAsync(30_000);
+          expect(deliver).toHaveBeenCalledTimes(1);
+          expect(admissions.size).toBe(0);
+          if (original !== undefined) writeFileSync(queueFile, original);
+          expect(pending()?.claim?.submission?.phase).toBe("submitting");
+          if (timing === "staged") {
+            original = readFileSync(queueFile, "utf8");
+            writeFileSync(queueFile, "{ unreadable");
+            readGitHubSourceSnapshotMock.mockReturnValue(
+              storedSnapshot([...event.data.signals, ...fresh.data.signals]),
+            );
+            bus.emit(fresh);
+            await vi.advanceTimersByTimeAsync(1);
+            expect(admissions.get(queueKey)).toHaveLength(1);
+          }
+
+          const readsBeforeStop = readPendingSendBatchesMock.mock.calls.length;
+          const stopping = controller.stop(
+            timing === "reload" ? undefined : { drainAdmissions: true },
+          );
+          if (timing === "staged" && original !== undefined) {
+            await vi.advanceTimersByTimeAsync(1);
+            expect(admissions.get(queueKey)).toHaveLength(1);
+            expect(readPendingSendBatchesMock.mock.calls.length).toBeGreaterThan(readsBeforeStop);
+            writeFileSync(queueFile, original);
+          }
+          const retryAt = Date.now() + 10_000;
+          release();
+          await stopping;
+          expect(deliver).toHaveBeenCalledTimes(1);
+          if (timing === "reload") {
+            expect(pending()?.claim?.submission?.phase).toBe("submitting");
+            return;
+          }
+          expect(pending()?.claim).toBeUndefined();
+          expect(admissions.size).toBe(0);
+          expect(pending()?.retryAccounting?.[0]).toMatchObject({
+            deliveryAttempts: 1,
+            nextAttemptAt: retryAt,
+          });
+
+          await stop();
+          await start();
+          await advanceSendWindow();
+          expect(deliver).toHaveBeenCalledTimes(2);
+          if (timing === "staged") {
+            expect(deliver.mock.calls[1]?.[1]).toContain("Fresh staged comment.");
+          }
+          expect(dropped("delivery_unknown")).toHaveLength(0);
+          expect(pending()).toBeUndefined();
+        } finally {
+          release();
+        }
+      },
+    );
+
     it("keeps the current rejection receipt when a retired generation rejects later", async () => {
       const unclaimed = await queueAndStop();
       const { startConfiguredTriggers } = await loadTriggersModule();

@@ -162,6 +162,25 @@ function isKnownAbsentTmuxServer(error: unknown): boolean {
   );
 }
 
+function didTmuxSpawnFail(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    error.code === "ENOENT" &&
+    "syscall" in error &&
+    error.syscall === "spawn tmux" &&
+    "path" in error &&
+    error.path === "tmux" &&
+    "stdout" in error &&
+    error.stdout === "" &&
+    "stderr" in error &&
+    error.stderr === "" &&
+    (!("killed" in error) || error.killed === false) &&
+    (!("signal" in error) || error.signal === null)
+  );
+}
+
 // Fleet-wide session existence AND activity in ONE fork instead of one
 // `has-session` plus one `display-message` per session.
 // `tmuxSessionExists`/`getTmuxSessionActivity` reroute through this cached
@@ -1805,7 +1824,8 @@ export async function sendSensitiveMessageToTmux(
       // The server can process Enter before the tmux client fails to reply.
       throw makeSensitiveTransportError(
         sessionName,
-        isKnownAbsentTmuxServer(error) ||
+        didTmuxSpawnFail(error) ||
+          isKnownAbsentTmuxServer(error) ||
           cleanTmuxRejection(error) === `can't find session: ${sessionName}`
           ? "submit-key-rejected"
           : "submit-key",

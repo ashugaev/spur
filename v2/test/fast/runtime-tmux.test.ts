@@ -1735,13 +1735,35 @@ describe("runtime-tmux", () => {
       definite: false,
     },
     { scenario: "timeout", stderr: "can't find session: api-1\n", killed: true, definite: false },
+    {
+      scenario: "missing Enter binary",
+      spawn: { code: "ENOENT", syscall: "spawn tmux", path: "tmux", stdout: "", stderr: "" },
+      definite: true,
+    },
+    { scenario: "bare ENOENT", spawn: { code: "ENOENT" }, definite: false },
+    {
+      scenario: "different spawn target",
+      spawn: { code: "ENOENT", syscall: "spawn tmux", path: "other", stdout: "", stderr: "" },
+      definite: false,
+    },
+    {
+      scenario: "non-spawn ENOENT",
+      spawn: { code: "ENOENT", syscall: "open", path: "tmux", stdout: "", stderr: "" },
+      definite: false,
+    },
+    {
+      scenario: "ENOENT with client output",
+      spawn: { code: "ENOENT", syscall: "spawn tmux", path: "tmux", stdout: "output", stderr: "" },
+      definite: false,
+    },
     { scenario: "unstructured", definite: false },
   ])(
     "classifies the sensitive Enter result for $scenario without retry or text leak",
-    async ({ stderr, killed, definite }) => {
+    async ({ stderr, killed, spawn, definite }) => {
       const sentinel = "ap1_submit_failure_secret";
       execFileAsyncMock.mockImplementation(async (_file, args) => {
         if (args.at(-1) === "Enter") {
+          if (spawn) throw Object.assign(new Error(sentinel), spawn);
           if (stderr === undefined) throw new Error("can't find session: api-1");
           throw Object.assign(new Error(sentinel), {
             code: 1,
