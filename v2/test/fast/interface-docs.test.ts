@@ -272,8 +272,17 @@ describe("published interface contracts", () => {
       "POST /tasks/:project/:taskId/status",
     ])
       expect(daemonApi).toContain(`\`${route}\``);
-    for (const code of ["task_store_busy", "statuses_in_use", "revision_conflict"])
+    for (const code of [
+      "task_store_busy",
+      "statuses_in_use",
+      "revision_conflict",
+      "task_writer_busy",
+      "task_worktree_conflict",
+    ])
       expect(daemonApi).toContain(code);
+    for (const code of ["task_writer_busy", "task_worktree_conflict"])
+      expect(commands).toContain(code);
+    expect(configuration).toContain("session.task.hold_check_failed");
     expect(daemonApi).toContain("`cursor`");
     expect(daemonApi).toContain("`limit`");
     for (const text of [
@@ -335,6 +344,29 @@ describe("published interface contracts", () => {
     expect(configuration).toContain("task.journal.append_failed");
     expect(commands).toContain("spur task note");
     expect(commands).toContain("knowledge set --file");
+    expect(agentSkill).toBe(claudeSkill);
+  });
+
+  it("documents ToDo wait flags", async () => {
+    const [commands, configuration, daemonApi, claudeSkill, agentSkill] = await Promise.all([
+      readRepoFile("docs/commands.md"),
+      readRepoFile("docs/configuration.md"),
+      readRepoFile("docs/daemon-api.md"),
+      readRepoFile(".claude/skills/spur/SKILL.md"),
+      readRepoFile(".agents/skills/spur/SKILL.md"),
+    ]);
+    for (const text of ["--wait-pr", "--wait-session"]) {
+      expect(commands).toContain(text);
+      expect(claudeSkill).toContain(text);
+    }
+    expect(daemonApi).toContain("waitFor");
+    for (const event of [
+      "wait_wake_sent",
+      "wait_wake_skipped",
+      "wait_wake_failed",
+      "wait_check_failed",
+    ])
+      expect(configuration).toContain(event);
     expect(agentSkill).toBe(claudeSkill);
   });
 

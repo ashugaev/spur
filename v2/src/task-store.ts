@@ -189,6 +189,20 @@ export interface TaskTransaction {
 }
 
 type BlobColumn = Uint8Array;
+
+/** Binding key of a task's home worktree: `worktree:<home session id>`. */
+export const WORKTREE_KEY_PREFIX = "worktree:";
+// ';' is the character after ':', so [prefix, end) is every key starting with the prefix.
+export const WORKTREE_KEY_END = "worktree;";
+
+export interface WorktreeHomeRow {
+  projectId: string;
+  taskId: string;
+  homeId: string;
+  status: string;
+  statusSet: StoredStatusSet | null;
+}
+
 interface TaskRow {
   projectId: BlobColumn;
   id: BlobColumn;
@@ -1045,6 +1059,56 @@ export class TaskStore {
 
   static exists(dataDir: string): boolean {
     return existsSync(join(dataDir, "tasks.sqlite"));
+  }
+
+  /**
+   * Task worktree homes (`worktree:<sessionId>` bindings) with their task's status and status
+   * set. Read-only: no schema creation, no migration, no write lock. No file or a store older than
+   * task_bindings gives [].
+   */
+  static readWorktreeHomeRows(dataDir: string): WorktreeHomeRow[] {
+    if (!TaskStore.exists(dataDir)) return [];
+    const db = new DatabaseSync(join(dataDir, "tasks.sqlite"), { readOnly: true });
+    try {
+      db.exec("PRAGMA busy_timeout = 0");
+      if (userVersion(db) < 2) return [];
+      const rows = withBusyError(
+        () =>
+          db
+            .prepare(
+              `SELECT CAST(b.project_id AS BLOB) AS projectId, CAST(b.task_id AS BLOB) AS taskId,
+                 CAST(b.binding_key AS BLOB) AS key, CAST(t.status AS BLOB) AS status
+               FROM task_bindings b
+               JOIN tasks t ON t.project_id = b.project_id AND t.id = b.task_id
+               WHERE b.binding_key >= ? AND b.binding_key < ?`,
+            )
+            .all(WORKTREE_KEY_PREFIX, WORKTREE_KEY_END) as unknown as {
+            projectId: BlobColumn;
+            taskId: BlobColumn;
+            key: BlobColumn;
+            status: BlobColumn;
+          }[],
+      );
+      const statusSets = new Map<string, StoredStatusSet | null>();
+      return rows.map((row) => {
+        const projectId = text(row.projectId);
+        if (!statusSets.has(projectId)) {
+          const setRow = db
+            .prepare(`SELECT ${STATUS_SET_COLUMNS} FROM task_status_sets WHERE project_id = ?`)
+            .get(projectId) as unknown as StatusSetRow | undefined;
+          statusSets.set(projectId, setRow ? rowToStatusSet(projectId, setRow) : null);
+        }
+        return {
+          projectId,
+          taskId: text(row.taskId),
+          homeId: text(row.key).slice(WORKTREE_KEY_PREFIX.length),
+          status: text(row.status),
+          statusSet: statusSets.get(projectId) ?? null,
+        };
+      });
+    } finally {
+      db.close();
+    }
   }
 
   /**

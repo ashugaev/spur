@@ -25,7 +25,10 @@ import { readDaemonLogs } from "../../src/mcp-daemon-logs.js";
 import { startOnFreePort } from "../helpers/common.js";
 
 const hangingSourcesStop = vi.hoisted(() => ({ enabled: false }));
-const hangingTriggersStop = vi.hoisted(() => ({ enabled: false }));
+const hangingTriggersStop = vi.hoisted(() => ({
+  enabled: false,
+  options: undefined as Parameters<TriggersModule.TriggerGroupController["stop"]>[0],
+}));
 // Delays sources.stop() by a real tick without hanging it, so a fire-and-forget
 // runGhPollCycle task in flight at shutdown gets a real chance to settle and write
 // into pollCycleRuns strictly after dispose() but before a later teardown step throws.
@@ -85,7 +88,12 @@ vi.mock("../../src/triggers.js", async (importOriginal) => {
     startConfiguredTriggers: (deps: Parameters<typeof actual.startConfiguredTriggers>[0]) => {
       const controller = actual.startConfiguredTriggers(deps);
       if (!hangingTriggersStop.enabled) return controller;
-      return { stop: () => new Promise<void>(() => undefined) };
+      return {
+        stop: (options?: Parameters<TriggersModule.TriggerGroupController["stop"]>[0]) => {
+          hangingTriggersStop.options = options;
+          return new Promise<void>(() => undefined);
+        },
+      };
     },
   };
 });
@@ -290,6 +298,7 @@ describe("startServer shutdown budget", () => {
     vi.useRealTimers();
     hangingSourcesStop.enabled = false;
     hangingTriggersStop.enabled = false;
+    hangingTriggersStop.options = undefined;
     delayedSourcesStop.enabled = false;
     throwingRuntimeLogsStop.enabled = false;
     _resetGhUsageForTests();
@@ -337,6 +346,7 @@ describe("startServer shutdown budget", () => {
 
     const events = readEventLog(dataDir).map((entry) => entry.event);
     expect(events).toContain("daemon.shutdown.stop_timeout");
+    expect(hangingTriggersStop.options).toEqual({ drainAdmissions: true });
     expect(events).toContain("daemon.stopped");
   }, 20_000);
 

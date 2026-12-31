@@ -19,10 +19,10 @@ function composer(overrides: Partial<SpawnPayloadFields>): SpawnPayloadFields {
     prompt: "  Fix auth  ",
     selfDestruct: false,
     selfDestructConditions: "",
-    startupAttachmentIds: [],
     steps: [],
     trackerUrl: null,
     workspaceMode: "worktree",
+    preflightBatchId: null,
     authAccountId: null,
     ...overrides,
   };
@@ -80,7 +80,6 @@ describe("spawn composer payload builders", () => {
       branch: "Feature-Auth!",
       planMode: true,
       selfDestruct: { enabled: true, conditions: "after tests" },
-      steps: ["research"],
       slots: { links: [{ label: "tracker", url: "https://example.com/issues/42" }] },
       overrides: { worktree: true, defaultBranch: "main" },
     });
@@ -140,7 +139,29 @@ describe("spawn composer payload builders", () => {
       overrides: { worktree: true },
       branch: "helper/auth",
       planMode: true,
-      steps: ["test"],
     });
   });
+
+  it.each([
+    { planMode: false, prompt: "Draft", expectedSteps: ["first", "last"] },
+    { planMode: false, prompt: "  ", expectedSteps: undefined },
+    { planMode: true, prompt: "Draft", expectedSteps: undefined },
+  ])(
+    "gates ordered follow-ups for fresh and Desk spawn when plan is $planMode and task is '$prompt'",
+    ({ planMode, prompt, expectedSteps }) => {
+      const drafts = composer({
+        planMode,
+        prompt,
+        steps: [
+          { id: 10, value: " first " },
+          { id: 5, value: "  " },
+          { id: 4, value: "last" },
+        ],
+      });
+      expect(buildSpawnSessionPayload(drafts).steps).toEqual(expectedSteps);
+      expect(
+        buildDeskSpawnPayload(drafts, { id: "source", projectId: "api", worktree: true }).steps,
+      ).toEqual(expectedSteps);
+    },
+  );
 });

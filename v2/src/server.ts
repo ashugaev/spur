@@ -137,6 +137,7 @@ import {
   dropsQueuedSend,
   startConfiguredTriggers,
   type TriggerGroupController,
+  type TriggerSendAdmissions,
 } from "./triggers.js";
 import { updateLedgerPath } from "./update-ledger.js";
 import { getVersion } from "./version.js";
@@ -170,6 +171,7 @@ import {
   type UpdateSessionSlotsRequest,
   type TodoActor,
   type TodoMutationRequest,
+  type TodoWaitTarget,
   type WriteSnapshotRequest,
   type SessionLinkFilter,
   type SessionListView,
@@ -182,6 +184,7 @@ import {
   TodoOpenWorkError,
   TodoTransitionConflictError,
 } from "./todo.js";
+import { parseSessionPrBinding } from "./session-pr.js";
 import { CLOSEOUT_VERSION, CloseoutCorruptError } from "./closeout-archive.js";
 import { parseArtifactRelativePath, type SessionArtifactFile } from "./session-artifacts.js";
 import {
@@ -769,7 +772,7 @@ function parseTodoMutationRequest(raw: unknown): TodoMutationRequest {
       : action === "resume"
         ? ["action", "itemId"]
         : action === "hold"
-          ? ["action", "itemId", "reason", "blocker", "requiredHumanAction"]
+          ? ["action", "itemId", "reason", "blocker", "requiredHumanAction", "waitFor"]
           : ["action", "itemId", "reason"];
   if (Object.keys(raw).some((key) => !allowed.includes(key)))
     throw new Error("ToDo request contains unknown fields");
@@ -789,15 +792,46 @@ function parseTodoMutationRequest(raw: unknown): TodoMutationRequest {
     if (blocker === "external" && raw["requiredHumanAction"] !== undefined)
       throw new Error("requiredHumanAction is valid only for a human blocker");
     const requiredHumanAction = blocker === "human" ? required("requiredHumanAction") : undefined;
+    const waitFor = raw["waitFor"] === undefined ? undefined : parseTodoWaitFor(raw["waitFor"]);
+    if (waitFor && blocker !== "external")
+      throw new Error("waitFor is valid only for an external blocker");
     return {
       action,
       itemId: required("itemId"),
       reason: required("reason"),
       blocker,
       ...(requiredHumanAction ? { requiredHumanAction } : {}),
+      ...(waitFor ? { waitFor } : {}),
     };
   }
   throw new Error("Unsupported ToDo action");
+}
+
+function parseTodoWaitFor(raw: unknown): TodoWaitTarget[] {
+  if (!Array.isArray(raw) || raw.length < 1 || raw.length > 2)
+    throw new Error("waitFor must hold one or two targets");
+  const targets = raw.map((entry: unknown): TodoWaitTarget => {
+    if (!isRecord(entry)) throw new Error("waitFor target must be an object");
+    if (entry["kind"] === "pr") {
+      if (Object.keys(entry).some((key) => key !== "kind" && key !== "url"))
+        throw new Error("waitFor target contains unknown fields");
+      const binding = typeof entry["url"] === "string" ? parseSessionPrBinding(entry["url"]) : null;
+      if (!binding) throw new Error("waitFor pr url must be a GitHub pull request URL");
+      return { kind: "pr", url: binding.url };
+    }
+    if (entry["kind"] === "session") {
+      if (Object.keys(entry).some((key) => key !== "kind" && key !== "sessionId"))
+        throw new Error("waitFor target contains unknown fields");
+      const sessionId = entry["sessionId"];
+      if (typeof sessionId !== "string" || !sessionId.trim())
+        throw new Error("waitFor sessionId must be nonblank");
+      return { kind: "session", sessionId: sessionId.trim() };
+    }
+    throw new Error("waitFor target kind must be pr or session");
+  });
+  if (new Set(targets.map((target) => target.kind)).size !== targets.length)
+    throw new Error("waitFor targets must have distinct kinds");
+  return targets;
 }
 
 export function parseKillSessionRequest(raw: unknown): KillSessionRequest {
@@ -1138,6 +1172,7 @@ export async function startServer(
   service.startBackgroundLoops();
   service.startTaskBindingSweep();
   const bus = new EventBus();
+  const sendAdmissions: TriggerSendAdmissions = new Map();
   let triggers: TriggerGroupController | null = null;
   let sources: Awaited<ReturnType<typeof startConfiguredSources>> | null = null;
   service.setTelegramBotIdentityReader(
@@ -1183,6 +1218,7 @@ export async function startServer(
       bus,
       sessionService: service,
       autoPing,
+      sendAdmissions,
       memoryHoldEngaged: () => service.memoryHoldEngaged(),
       noticeBlockedTrigger: (sessionId, triggerId) =>
         service.noticeBlockedTrigger(sessionId, triggerId),
@@ -2713,6 +2749,28 @@ export async function startServer(
         return;
       }
 
+      const heldSendSessionId = path.match(/^\/sessions\/([^/]+)\/send-held$/)?.[1];
+      if (method === "POST" && heldSendSessionId) {
+        const body = await readJsonBody<unknown>(request, 15_000_000);
+        if (
+          !isRecord(body) ||
+          Array.isArray(body) ||
+          Object.keys(body).some((key) => key !== "message" && key !== "holdForConsent")
+        ) {
+          failRequest(response, 400, "Expected only message and holdForConsent", { method, path });
+          return;
+        }
+        sendJson(
+          response,
+          200,
+          await service.sendHeldFromRequest(heldSendSessionId, {
+            message: body.message,
+            holdForConsent: body.holdForConsent,
+          }),
+        );
+        return;
+      }
+
       const queueOpMatch = path.match(/^\/sessions\/([^/]+)\/queue\/(remove|flush)$/);
       if (method === "POST" && queueOpMatch?.[1]) {
         const body = await readJsonBody<{ message?: unknown }>(request);
@@ -2743,7 +2801,12 @@ export async function startServer(
         const answer = parseRequestAnswerBody(await readJsonBody<unknown>(request));
         if (answer.kind === "native")
           await service.answerQuestion(answerSessionId, answer.optionIndex);
-        else await service.answerRequest(answerSessionId, answer);
+        else
+          await service.answerRequest(
+            answerSessionId,
+            answer,
+            origin === "ui" ? origin : undefined,
+          );
         sendJson(response, 200, { ok: true });
         return;
       }
@@ -4295,9 +4358,25 @@ export async function startServer(
         runtimeLogs?.stop();
         const triggerController = triggers;
         if (triggerController) {
-          await stopBounded(triggerController, remainingBudgetMs(), "triggers.stop", (message) =>
-            logEvent("daemon.shutdown.stop_timeout", { level: "warn", message }),
+          await stopBounded(
+            { stop: () => triggerController.stop({ drainAdmissions: true }) },
+            remainingBudgetMs(),
+            "triggers.stop",
+            (message) => logEvent("daemon.shutdown.stop_timeout", { level: "warn", message }),
           );
+        }
+        if (sendAdmissions.size > 0) {
+          logEvent("trigger.send.failed", {
+            level: "warn",
+            message: "Stopping with trigger updates that could not be persisted",
+            details: {
+              reason: "admission_not_persisted",
+              count: [...sendAdmissions.values()].reduce(
+                (count, staged) => count + staged.length,
+                0,
+              ),
+            },
+          });
         }
         await awaitBounded(
           "daemon.shutdown.spawn_drain_timeout",
