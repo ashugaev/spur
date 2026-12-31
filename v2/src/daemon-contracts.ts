@@ -1464,7 +1464,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "submit_launch",
     "POST",
     "/sessions/{sessionId}/launch/submit",
-    "Submit pending launch prompt.",
+    "Submit a pending prompt; held text returns 409 while interface consent awaits a decision.",
   ),
   operation(
     "retry_submit",

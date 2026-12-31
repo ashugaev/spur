@@ -3926,7 +3926,7 @@ describe("SessionService requests", () => {
       }
     });
 
-    it("scans a flushed receipt for acknowledgement without resending Enter during consent", async () => {
+    it("blocks automatic and manual Enter retries of a flushed receipt during consent", async () => {
       const f = await queuedConsentFixture();
       mockTimerPromisesSleepWithFakeTimers();
       const message = "Review receipt";
@@ -3948,13 +3948,67 @@ describe("SessionService requests", () => {
         await f.service.flushQueuedMessage("api-1", message);
         expect(resend).toHaveBeenCalled();
         expect(f.current().queuedMessageTyped).toMatchObject({ message, consentHeld: true });
-        expect(readInterfaceConsentMock()).toMatchObject({ decision: "pending" });
+        const consent: InterfaceConsent | null = readInterfaceConsentMock();
+        if (!consent) throw new Error("Missing fixture consent");
+        expect(consent.decision).toBe("pending");
+        const held = structuredClone(f.current());
+        for (let retries = 0; retries < 2; retries += 1) {
+          await expect(f.service.submitPendingLaunch("api-1")).rejects.toMatchObject({
+            statusCode: 409,
+          });
+        }
+        expect(f.current()).toEqual(held);
+        expect(readInterfaceConsentMock()).toEqual(consent);
         expect(sendMessageToTmuxMock).toHaveBeenCalledOnce();
         expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+
+        await f.service.answerRequest("api-1", {
+          kind: "consent_decision",
+          challenge: consent.challenge,
+          decision: "approved",
+        });
+        await f.service.submitPendingLaunch("api-1");
+        expect(sendSubmitKeyToTmuxMock).toHaveBeenCalledExactlyOnceWith("api-1");
+        expect(sendMessageToTmuxMock).toHaveBeenCalledOnce();
       } finally {
         f.service.dispose();
       }
     });
+
+    it.each([true, false])(
+      "checks consent declared during manual submit liveness for consentHeld=%s",
+      async (consentHeld) => {
+        const f = await queuedConsentFixture();
+        const typedAt = new Date().toISOString();
+        f.store.set("api-1", {
+          ...f.current(),
+          queuedMessageTyped: {
+            message: "Pending prompt",
+            typedAt,
+            ...(consentHeld ? { consentHeld: true } : {}),
+          },
+          submitUnconfirmedAt: typedAt,
+        });
+        try {
+          isProcessRunningInTmuxMock.mockImplementationOnce(async () => {
+            await f.declare();
+            return true;
+          });
+          const submit = f.service.submitPendingLaunch("api-1");
+          if (consentHeld) {
+            await expect(submit).rejects.toMatchObject({ statusCode: 409 });
+            expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+          } else {
+            await submit;
+            expect(sendSubmitKeyToTmuxMock).toHaveBeenCalledExactlyOnceWith("api-1");
+          }
+          expect(readInterfaceConsentMock()).toMatchObject({ decision: "pending" });
+          expect(f.current().submitUnconfirmedAt).toBe(typedAt);
+        } finally {
+          f.service.dispose();
+        }
+      },
+    );
 
     it("retains consent hold provenance when an unconfirmed delivery is put back in the queue", async () => {
       const f = await queuedConsentFixture();

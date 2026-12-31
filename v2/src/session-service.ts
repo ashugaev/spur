@@ -25621,6 +25621,7 @@ export class SessionService {
               "The ToDo resume wake awaits acknowledgement. Inspect the queue before retrying.",
               current.submitUnconfirmedAt,
             );
+          if (current.queuedMessageTyped?.consentHeld) this.assertQueueConsent(current);
           const writeStartedAt = Date.now();
           await sendSubmitKeyToTmux(current.tmuxSession);
           this.recordPaneWrite(current, writeStartedAt);
