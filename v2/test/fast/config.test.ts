@@ -5630,6 +5630,57 @@ projects:
     });
   });
 
+  it("parses projects.<id>.checkoutSync", async () => {
+    const absent = await writeConfig(`
+projects:
+  api:
+    path: $REPO_PATH
+`);
+    expect(loadConfig(absent).projects["api"]?.checkoutSync).toBeUndefined();
+
+    const empty = await writeConfig(`
+projects:
+  api:
+    path: $REPO_PATH
+    checkoutSync: {}
+`);
+    expect(loadConfig(empty).projects["api"]?.checkoutSync).toEqual({
+      enabled: false,
+      intervalMinutes: 30,
+    });
+
+    const set = await writeConfig(`
+projects:
+  api:
+    path: $REPO_PATH
+    checkoutSync: {enabled: true, intervalMinutes: 5}
+`);
+    expect(loadConfig(set).projects["api"]?.checkoutSync).toEqual({
+      enabled: true,
+      intervalMinutes: 5,
+    });
+
+    for (const value of ["4", "1441", "1.5"]) {
+      const bad = await writeConfig(`
+projects:
+  api:
+    path: $REPO_PATH
+    checkoutSync: {intervalMinutes: ${value}}
+`);
+      expect(() => loadConfig(bad)).toThrow(
+        "projects.api.checkoutSync.intervalMinutes must be an integer between 5 and 1440",
+      );
+    }
+
+    const unknown = await writeConfig(`
+projects:
+  api:
+    path: $REPO_PATH
+    checkoutSync: {enabled: true, force: true}
+`);
+    expect(() => loadConfig(unknown)).toThrow("projects.api.checkoutSync only supports");
+  });
+
   it.each(["0", "1.5", "131073", "big"])("rejects snapshots.maxBytes %s", async (value) => {
     const configPath = await writeConfig(`
 projects:

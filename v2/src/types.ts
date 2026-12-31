@@ -1006,6 +1006,12 @@ export interface ProjectConfig {
   staleAfterMinutes?: number;
   snapshots?: ProjectSnapshotsConfig;
   closeout?: ProjectCloseoutConfig;
+  checkoutSync?: ProjectCheckoutSyncConfig;
+}
+
+export interface ProjectCheckoutSyncConfig {
+  enabled: boolean;
+  intervalMinutes: number;
 }
 
 export interface ProjectSnapshotsConfig {

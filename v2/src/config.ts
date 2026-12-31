@@ -33,6 +33,7 @@ import {
   type GitLabSourceConfig,
   type JiraSourceConfig,
   type ProjectBranchNamingConfig,
+  type ProjectCheckoutSyncConfig,
   type ProjectCloseoutConfig,
   type ProjectConfig,
   type ProjectMcpConfig,
@@ -1568,6 +1569,34 @@ function parseProjectSnapshots(
   };
 }
 
+function parseProjectCheckoutSync(
+  projectId: string,
+  value: unknown,
+): ProjectCheckoutSyncConfig | undefined {
+  if (value === undefined) return undefined;
+  const label = `projects.${projectId}.checkoutSync`;
+  const raw = asObject(value, label);
+  const extraKeys = Object.keys(raw).filter(
+    (key) => key !== "enabled" && key !== "intervalMinutes",
+  );
+  if (extraKeys.length > 0) {
+    throw new Error(
+      `${label} only supports "enabled" and "intervalMinutes" (got: ${extraKeys.join(", ")})`,
+    );
+  }
+  const enabled = asOptionalBoolean(raw["enabled"], `${label}.enabled`) ?? false;
+  const intervalMinutes = raw["intervalMinutes"] ?? 30;
+  if (
+    typeof intervalMinutes !== "number" ||
+    !Number.isInteger(intervalMinutes) ||
+    intervalMinutes < 5 ||
+    intervalMinutes > 1440
+  ) {
+    throw new Error(`${label}.intervalMinutes must be an integer between 5 and 1440`);
+  }
+  return { enabled, intervalMinutes };
+}
+
 function parseProjectCloseout(
   projectId: string,
   value: unknown,
@@ -2041,6 +2070,7 @@ function parseProject(configDir: string, projectId: string, value: unknown): Pro
   const branchNaming = parseProjectBranchNaming(projectId, raw["branchNaming"]);
   const snapshots = parseProjectSnapshots(projectId, raw["snapshots"]);
   const closeout = parseProjectCloseout(projectId, raw["closeout"]);
+  const checkoutSync = parseProjectCheckoutSync(projectId, raw["checkoutSync"]);
   const workspaceAccess = parseWorkspaceAccess(projectId, raw["workspaceAccess"], projectEnv);
   const devServer = parseDevServer(projectId, raw["devServer"]);
   const hasDevServerKey = raw["devServer"] !== undefined;
@@ -2195,6 +2225,7 @@ function parseProject(configDir: string, projectId: string, value: unknown): Pro
     ...(branchNaming !== undefined ? { branchNaming } : {}),
     ...(snapshots !== undefined ? { snapshots } : {}),
     ...(closeout !== undefined ? { closeout } : {}),
+    ...(checkoutSync !== undefined ? { checkoutSync } : {}),
     ...(workspaceAccess !== undefined ? { workspaceAccess } : {}),
     sidecars,
     ...(mcp !== undefined ? { mcp } : {}),

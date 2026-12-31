@@ -130,6 +130,8 @@ import {
   hasUnpushedCommitsMock,
   readCurrentBranchMock,
   readInPlaceCheckoutMock,
+  withWorkspaceGitLockMock,
+  readGitWorkspaceRootMock,
   readBranchDestinationMock,
   removeWorktreeMock,
   pruneRepoWorktreesMock,
@@ -254,7 +256,7 @@ import type * as childProcessModule from "node:child_process";
 import type * as fsPromisesModule from "node:fs/promises";
 import type * as fsModule from "node:fs";
 import { spawn as spawnChildProcess } from "node:child_process";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   appendFileSync,
   closeSync,
@@ -267,6 +269,7 @@ import {
   readFileSync,
   readdirSync,
   readlinkSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -283,6 +286,8 @@ import { parse as parseYaml } from "yaml";
 import { resolveBootstrapConfigReferencePath } from "../../src/bootstrap-prompt.js";
 import { buildIsolatedProjectConfig } from "../../src/isolated-project-config.js";
 import { readPrAlertOwnership, writeWorkspaceState } from "../../src/workspace-store.js";
+import type * as CheckoutSync from "../../src/checkout-sync.js";
+import { runCheckoutSyncTick } from "../../src/checkout-sync.js";
 import type * as CloseoutArchive from "../../src/closeout-archive.js";
 import { writeCloseoutArchive } from "../../src/closeout-archive.js";
 import { allowsPrAlertBatch } from "../../src/pr-alert-owner.js";
@@ -654,6 +659,11 @@ async function useRealTodoLedger(): Promise<void> {
   const actual = await vi.importActual<typeof todoModule>("../../src/todo.js");
   vi.mocked(mocked.ensureTodoLedger).mockImplementation(actual.ensureTodoLedger);
 }
+
+vi.mock("../../src/checkout-sync.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof CheckoutSync>();
+  return { ...actual, runCheckoutSyncTick: vi.fn() };
+});
 
 vi.mock("../../src/closeout-archive.js", async (importOriginal) => {
   const actual = await importOriginal<typeof CloseoutArchive>();
@@ -7122,6 +7132,458 @@ describe("SessionService", () => {
     );
     expect(validateOpenCodeModelMock).not.toHaveBeenCalled();
     service.dispose();
+  });
+
+  describe("checkout sync tick", () => {
+    interface CheckoutSyncInternals {
+      runCheckoutSyncTick(): Promise<void>;
+    }
+
+    async function serviceWithCheckoutSync(
+      enabled = true,
+      extraSources: Record<string, unknown> = {},
+    ) {
+      const config = baseConfig();
+      Object.assign(config.projects.api, { checkoutSync: { enabled, intervalMinutes: 30 } });
+      config.projects.api.sources = {
+        forumA: {
+          type: "telegram",
+          runOnStart: false,
+          token: "t",
+          allowedUsers: [1],
+          chatId: -1001,
+        },
+        forumB: {
+          type: "telegram",
+          runOnStart: false,
+          token: "t",
+          allowedUsers: [1],
+          chatId: -1001,
+        },
+        dm: { type: "telegram", runOnStart: false, token: "t", allowedUsers: [1], chatId: 5 },
+        none: { type: "telegram", runOnStart: false, token: "t", allowedUsers: [1] },
+        ...extraSources,
+      } as typeof config.projects.api.sources;
+      loadConfigMock.mockReturnValue(config);
+      vi.mocked(runCheckoutSyncTick).mockReset();
+      const service = await createDisposedSessionService();
+      return service as unknown as CheckoutSyncInternals & { dispose(): void };
+    }
+
+    it("passes only enabled projects and sends one notice per forum chat", async () => {
+      const service = await serviceWithCheckoutSync();
+      try {
+        const live = mkdtempSync(join(tmpdir(), "spur-checkout-sync-live-"));
+        onTestFinished(() => rmSync(live, { recursive: true, force: true }));
+        listSessionsMock.mockReturnValue([
+          runningSession({ worktreePath: live }),
+          runningSession({ id: "api-2", status: "completed", worktreePath: "/tmp" }),
+        ]);
+        await service.runCheckoutSyncTick();
+        expect(runCheckoutSyncTick).toHaveBeenCalledTimes(1);
+        const deps = vi.mocked(runCheckoutSyncTick).mock.calls[0]?.[0];
+        expect(deps?.projects).toEqual([
+          { id: "api", path: expect.any(String), defaultBranch: "main", intervalMinutes: 30 },
+        ]);
+        expect(await deps?.listLiveWorktreePaths()).toEqual({
+          roots: [realpathSync(live)],
+          unresolved: [],
+        });
+        await deps?.notify("api", "notice text");
+        expect(sendTelegramReplyMock).toHaveBeenCalledTimes(1);
+        expect(sendTelegramReplyMock.mock.calls[0]?.[1]).toEqual({ chatId: -1001 });
+        expect(sendTelegramReplyMock.mock.calls[0]?.[2]).toBe("notice text");
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("keeps notifying other chats when one send fails", async () => {
+      const service = await serviceWithCheckoutSync(true, {
+        forumC: {
+          type: "telegram",
+          runOnStart: false,
+          token: "t",
+          allowedUsers: [1],
+          chatId: -1002,
+        },
+      });
+      try {
+        sendTelegramReplyMock.mockRejectedValueOnce(new Error("boom"));
+        await service.runCheckoutSyncTick();
+        const deps = vi.mocked(runCheckoutSyncTick).mock.calls.at(-1)?.[0];
+        await deps?.notify("api", "text");
+        expect(sendTelegramReplyMock.mock.calls.map((call) => call[1])).toEqual([
+          { chatId: -1001 },
+          { chatId: -1002 },
+        ]);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("counts an in-place session in a repo subdirectory under its git root", async () => {
+      const service = await serviceWithCheckoutSync();
+      try {
+        const root = mkdtempSync(join(tmpdir(), "spur-checkout-sync-root-"));
+        onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+        const sub = join(root, "pkg");
+        mkdirSync(sub);
+        readGitWorkspaceRootMock.mockImplementation(async () => realpathSync(root));
+        listSessionsMock.mockReturnValue([runningSession({ worktree: false, worktreePath: sub })]);
+        await service.runCheckoutSyncTick();
+        const deps = vi.mocked(runCheckoutSyncTick).mock.calls[0]?.[0];
+        expect(await deps?.listLiveWorktreePaths()).toEqual({
+          roots: [realpathSync(root)],
+          unresolved: [],
+        });
+
+        readGitWorkspaceRootMock.mockRejectedValue(new Error("git timed out"));
+        expect(await deps?.listLiveWorktreePaths()).toEqual({
+          roots: [],
+          unresolved: [realpathSync(sub)],
+        });
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("reuse of an in-place workspace takes the same fence", async () => {
+      const service = await serviceWithCheckoutSync();
+      try {
+        await service.runCheckoutSyncTick();
+        const deps = vi.mocked(runCheckoutSyncTick).mock.calls[0]?.[0];
+        const internals = service as unknown as {
+          inPlaceAdmission(
+            resolved: { branch: string },
+            reuseCtx: { workspacePath: string } | null,
+            worktree: boolean,
+            branchInput: unknown,
+            adopt: (resolved: unknown) => void,
+          ): Promise<{ checkout: unknown; resolve: () => Promise<unknown> } | undefined>;
+          persistSpawnPlaceholder(...args: unknown[]): Promise<void>;
+        };
+        const reuse = { workspaceId: "api-1", workspacePath: "/tmp/spur-root" };
+        const branchInput = {
+          repoPath: "/tmp/spur-root",
+          worktree: false,
+          fallbackBranch: "api-2",
+          project: {},
+        };
+        expect(
+          await internals.inPlaceAdmission({ branch: "main" }, null, false, branchInput, () => {}),
+        ).toBeUndefined();
+        expect(
+          await internals.inPlaceAdmission({ branch: "main" }, reuse, true, branchInput, () => {}),
+        ).toBeUndefined();
+        readInPlaceCheckoutMock.mockClear();
+        const inPlace = await internals.inPlaceAdmission(
+          { branch: "main" },
+          reuse,
+          false,
+          branchInput,
+          () => {},
+        );
+        expect(inPlace?.checkout).toEqual({
+          cwd: "/tmp/spur-root",
+          root: "/tmp/spur-root",
+        });
+
+        let release: () => void = () => {};
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const mutation = deps?.withMutationFence("/tmp/spur-root", () => gate);
+        readInPlaceCheckoutMock.mockClear();
+        const persist = internals
+          .persistSpawnPlaceholder(
+            runningSession({ worktree: false }),
+            false,
+            reuse,
+            false,
+            () => {},
+            undefined,
+            undefined,
+            undefined,
+            inPlace,
+          )
+          .catch(() => {});
+        for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
+        expect(readInPlaceCheckoutMock).not.toHaveBeenCalled();
+        release();
+        await mutation;
+        await persist;
+        expect(readInPlaceCheckoutMock).toHaveBeenCalled();
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it.each([
+      {
+        name: "synced root, attached drift: rejected",
+        enabled: true,
+        current: "main",
+        keeps: false,
+      },
+      { name: "synced root, detached: keeps anchor", enabled: true, current: "HEAD", keeps: true },
+      {
+        name: "synced root, same branch: keeps anchor",
+        enabled: true,
+        current: "feature/anchor",
+        keeps: true,
+      },
+      {
+        name: "unsynced root, attached drift: keeps anchor",
+        enabled: false,
+        current: "main",
+        keeps: true,
+      },
+    ])("reuse of an in-place workspace, $name", async ({ enabled, current, keeps }) => {
+      const service = await serviceWithCheckoutSync(enabled);
+      try {
+        const internals = service as unknown as {
+          inPlaceAdmission(
+            resolved: { branch: string },
+            reuseCtx: {
+              workspacePath: string;
+              resolvedBranch: { branch: string; branchSource: string };
+            },
+            worktree: boolean,
+            branchInput: unknown,
+            adopt: (resolved: unknown) => void,
+          ): Promise<{ resolve: () => Promise<unknown> } | undefined>;
+        };
+        readInPlaceCheckoutMock.mockResolvedValue({
+          cwd: "/repo/api",
+          root: "/repo/api",
+          branch: current,
+        });
+        const inPlace = await internals.inPlaceAdmission(
+          { branch: "feature/anchor" },
+          {
+            workspacePath: "/repo/api",
+            resolvedBranch: { branch: "feature/anchor", branchSource: "shared_workspace" },
+          },
+          false,
+          { repoPath: "/repo/api", worktree: false, fallbackBranch: "api-9" },
+          () => {},
+        );
+        const resolved = inPlace?.resolve();
+        if (keeps)
+          await expect(resolved).resolves.toEqual({
+            branch: "feature/anchor",
+            branchSource: "shared_workspace",
+            checkout: { cwd: "/repo/api", root: "/repo/api" },
+          });
+        else
+          await expect(resolved).rejects.toThrow(
+            "reuseWorkspaceSessionId: workspace binding changed before spawn",
+          );
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("keeps a live in-place session whose cwd no longer exists", async () => {
+      const service = await serviceWithCheckoutSync();
+      try {
+        const root = mkdtempSync(join(tmpdir(), "spur-checkout-sync-gone-"));
+        onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+        const gone = join(root, "renamed", "pkg");
+        readGitWorkspaceRootMock.mockRejectedValue(new Error("cwd is gone"));
+        listSessionsMock.mockReturnValue([runningSession({ worktree: false, worktreePath: gone })]);
+        await service.runCheckoutSyncTick();
+        const deps = vi.mocked(runCheckoutSyncTick).mock.calls[0]?.[0];
+        const live = await deps?.listLiveWorktreePaths();
+        expect(live?.roots).toEqual([]);
+        expect(live?.unresolved).toContain(join(realpathSync(root), "renamed", "pkg"));
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("admission persistence and checkout mutation are mutually exclusive", async () => {
+      const service = await serviceWithCheckoutSync();
+      try {
+        await service.runCheckoutSyncTick();
+        const deps = vi.mocked(runCheckoutSyncTick).mock.calls[0]?.[0];
+        const order: string[] = [];
+        let release: () => void = () => {};
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const mutation = deps?.withMutationFence("/tmp/spur-root", async () => {
+          order.push("mutate+");
+          await gate;
+          order.push("mutate-");
+        });
+        const persist = (
+          service as unknown as {
+            persistSpawnPlaceholder(...args: unknown[]): Promise<void>;
+          }
+        )
+          .persistSpawnPlaceholder(
+            runningSession({ worktree: false }),
+            false,
+            null,
+            false,
+            () => {},
+            undefined,
+            undefined,
+            undefined,
+            {
+              checkout: { cwd: "/tmp/spur-root", root: "/tmp/spur-root", branch: "main" },
+              resolve: async () => {
+                order.push("admit");
+                throw new Error("stop after the in-lock refresh");
+              },
+            },
+          )
+          .catch(() => {});
+        for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
+        expect(order).toEqual(["mutate+"]);
+        release();
+        await mutation;
+        await persist;
+        expect(order).toEqual(["mutate+", "mutate-", "admit"]);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("skips disabled projects and keeps one tick in flight", async () => {
+      const disabled = await serviceWithCheckoutSync(false);
+      try {
+        await disabled.runCheckoutSyncTick();
+        expect(runCheckoutSyncTick).not.toHaveBeenCalled();
+      } finally {
+        disabled.dispose();
+      }
+
+      const service = await serviceWithCheckoutSync();
+      try {
+        let release: () => void = () => {};
+        vi.mocked(runCheckoutSyncTick).mockImplementation(
+          () =>
+            new Promise<void>((resolve) => {
+              release = resolve;
+            }),
+        );
+        const first = service.runCheckoutSyncTick();
+        await service.runCheckoutSyncTick();
+        expect(runCheckoutSyncTick).toHaveBeenCalledTimes(1);
+        release();
+        await first;
+        const second = service.runCheckoutSyncTick();
+        release();
+        await second;
+        expect(runCheckoutSyncTick).toHaveBeenCalledTimes(2);
+      } finally {
+        service.dispose();
+      }
+    });
+  });
+
+  describe("in-place spawn admission", () => {
+    async function serviceWithSync(enabled: boolean) {
+      const config = baseConfig();
+      config.projects.api.path = "/tmp/spur-inplace";
+      Object.assign(config.projects.api, { checkoutSync: { enabled, intervalMinutes: 30 } });
+      loadConfigMock.mockReturnValue(config);
+      return createDisposedSessionService();
+    }
+
+    it("takes no git lock for in-place admission when checkout sync is off", async () => {
+      const service = await serviceWithSync(false);
+      try {
+        await (
+          service as unknown as {
+            assertReservedInPlaceCheckout(
+              record: SessionRecord,
+              project: { path: string },
+            ): Promise<void>;
+          }
+        ).assertReservedInPlaceCheckout(
+          runningSession({
+            worktree: false,
+            worktreePath: "/tmp/spur-inplace",
+            branchSource: "shared_workspace",
+            branch: "main",
+          }),
+          { path: "/tmp/spur-inplace" },
+        );
+        expect(readInPlaceCheckoutMock).toHaveBeenCalledTimes(1);
+        expect(withWorkspaceGitLockMock).not.toHaveBeenCalled();
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("in-place admission waits on a held withWorkspaceGitLock", async () => {
+      const service = await serviceWithSync(true);
+      try {
+        let release: () => void = () => {};
+        const held = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        withWorkspaceGitLockMock.mockImplementation(
+          async (_path: string, run: () => Promise<unknown>) => {
+            await held;
+            return run();
+          },
+        );
+        const record = runningSession({
+          worktree: false,
+          worktreePath: "/tmp/spur-inplace",
+          branchSource: "shared_workspace",
+          branch: "main",
+        });
+        const admission = (
+          service as unknown as {
+            assertReservedInPlaceCheckout(
+              record: SessionRecord,
+              project: { path: string },
+            ): Promise<void>;
+          }
+        ).assertReservedInPlaceCheckout(record, { path: "/tmp/spur-inplace" });
+        for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
+        expect(withWorkspaceGitLockMock).toHaveBeenCalledWith(
+          "/tmp/spur-inplace",
+          expect.any(Function),
+        );
+        expect(readInPlaceCheckoutMock).toHaveBeenCalledTimes(1);
+        release();
+        await admission;
+        expect(readInPlaceCheckoutMock).toHaveBeenCalledTimes(2);
+      } finally {
+        service.dispose();
+      }
+    });
+  });
+
+  describe("in-place spawn admission without git", () => {
+    it("checks a non-git in-place path without the workspace lock", async () => {
+      const service = await createDisposedSessionService();
+      try {
+        readInPlaceCheckoutMock.mockResolvedValue({ cwd: "/tmp/spur-plain", root: null });
+        withWorkspaceGitLockMock.mockRejectedValue(new Error("not a git repository"));
+        await (
+          service as unknown as {
+            assertReservedInPlaceCheckout(
+              record: SessionRecord,
+              project: { path: string },
+            ): Promise<void>;
+          }
+        ).assertReservedInPlaceCheckout(
+          runningSession({ worktree: false, worktreePath: "/tmp/spur-plain", branch: "api-1" }),
+          { path: "/tmp/spur-plain" },
+        );
+        expect(withWorkspaceGitLockMock).not.toHaveBeenCalled();
+      } finally {
+        service.dispose();
+      }
+    });
   });
 
   describe("Telegram spawn origin", () => {

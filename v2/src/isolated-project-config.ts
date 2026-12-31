@@ -35,9 +35,16 @@ interface RawProjectConfig {
 // parent's triggers (e.g. a /code-review subagent re-spawning
 // gh-pr-review-spawn). Drop them from every project in the isolated config.
 // `spawn.steps` are the operator's default step pipeline; the isolated daemon
-// takes steps per request only.
+// takes steps per request only. `checkoutSync` would make the isolated daemon
+// reset the operator's production checkouts and its own dev worktree.
 function stripSidecarExcludedFields(project: RawProjectConfig): RawProjectConfig {
-  const { sources: _sources, triggers: _triggers, spawn, ...rest } = project;
+  const {
+    sources: _sources,
+    triggers: _triggers,
+    checkoutSync: _checkoutSync,
+    spawn,
+    ...rest
+  } = project;
   if (typeof spawn !== "object" || spawn === null || Array.isArray(spawn)) {
     return spawn === undefined ? rest : { ...rest, spawn };
   }

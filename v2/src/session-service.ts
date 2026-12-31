@@ -112,7 +112,15 @@ import {
   publicAuthSession,
   scrubManagedClaudeHome,
 } from "./auth-launch.js";
-import { basename, isAbsolute, join, relative, resolve as resolvePath, sep } from "node:path";
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve as resolvePath,
+  sep,
+} from "node:path";
 import { setImmediate as yieldToEventLoop, setTimeout as sleep } from "node:timers/promises";
 import {
   agentBusyQueuedSendAwaitsPrompt,
@@ -959,6 +967,8 @@ import {
   probeWorkspace,
   worktreePathFor,
 } from "./workspace.js";
+import { createCheckoutSyncGit } from "./checkout-sync-git.js";
+import { checkoutSyncStatePath, runCheckoutSyncTick } from "./checkout-sync.js";
 import { createConcurrencyGate } from "./concurrency-gate.js";
 import { renderSelfMarker } from "./review-providers/github.js";
 import { orderedReviewProviderIds, reviewProvider } from "./review-providers/index.js";
@@ -3096,6 +3106,13 @@ function tryRealpath(path: string): string {
   } catch {
     return path;
   }
+}
+
+// realpath of the nearest existing ancestor plus the missing remainder.
+function canonicalizeMissing(path: string): string {
+  let ancestor = path;
+  while (!existsSync(ancestor) && dirname(ancestor) !== ancestor) ancestor = dirname(ancestor);
+  return join(tryRealpath(ancestor), relative(ancestor, path));
 }
 
 function checkoutLifecycleId(root: string): string {
@@ -5469,6 +5486,7 @@ export class SessionService {
   private dashboardIdleCursor = 0;
   private dashboardCacheTimer: NodeJS.Timeout | null = null;
   private dashboardLoopRunning: boolean = false;
+  private checkoutSyncRunning = false;
   private dashboardCacheReady: Promise<void> | null = null;
   // Non-live full-view rows, so `list` classifies live rows and misses only.
   private readonly fullViewCache = new Map<string, FullViewCacheEntry>();
@@ -6728,6 +6746,94 @@ export class SessionService {
         level: "warn",
         message: `Auto-update tick failed: ${message}`,
       });
+    }
+  }
+
+  // Reaper-tick driver for checkoutSync. One tick in flight; the guard is set
+  // before the first await so overlapping reaper ticks cannot both start.
+  private async runCheckoutSyncTick(): Promise<void> {
+    if (this.checkoutSyncRunning) return;
+    this.checkoutSyncRunning = true;
+    try {
+      const projects = Object.entries(this.config.projects).flatMap(([id, project]) =>
+        project.checkoutSync?.enabled
+          ? [
+              {
+                id,
+                path: project.path,
+                defaultBranch: project.defaultBranch,
+                intervalMinutes: project.checkoutSync.intervalMinutes,
+              },
+            ]
+          : [],
+      );
+      if (projects.length === 0) return;
+      await runCheckoutSyncTick({
+        now: () => Date.now(),
+        projects,
+        statePath: checkoutSyncStatePath(this.config.dataDir),
+        realpath: (path) => realpathSync(path),
+        withMutationFence: (root, run) =>
+          this.withSessionLifecycleLocks([checkoutLifecycleId(root)], run),
+        listLiveWorktreePaths: () => this.listLiveCheckoutRoots(),
+        git: createCheckoutSyncGit(),
+        notify: (projectId, text) => this.sendCheckoutSyncNotice(projectId, text),
+        log: (event, entry) => this.logEvent(event, entry),
+      });
+    } catch (error) {
+      this.logEvent("project.checkout_sync.failed", {
+        level: "warn",
+        message: `Checkout sync tick failed: ${error instanceof Error ? error.message : String(error)}`,
+        details: { stage: "tick" },
+      });
+    } finally {
+      this.checkoutSyncRunning = false;
+    }
+  }
+
+  // Roots live sessions work in. An in-place session may sit in a repo
+  // subdirectory, so it counts under its git worktree root, not its cwd.
+  private async listLiveCheckoutRoots(): Promise<{ roots: string[]; unresolved: string[] }> {
+    const roots: string[] = [];
+    const unresolved: string[] = [];
+    for (const session of listSessions(this.config.dataDir)) {
+      if (isTerminalSessionStatus(session.status) || !session.worktreePath) continue;
+      try {
+        roots.push(
+          session.worktree
+            ? realpathSync(session.worktreePath)
+            : await readGitWorkspaceRoot(session.worktreePath),
+        );
+      } catch {
+        // Root unknown or cwd gone (the process may survive): never drop a live
+        // session. It counts for every root containing its cwd, spelled
+        // lexically and through the real path of its nearest existing ancestor.
+        const lexical = resolvePath(session.worktreePath);
+        const canonical = canonicalizeMissing(lexical);
+        unresolved.push(...new Set([lexical, canonical]));
+      }
+    }
+    return { roots, unresolved };
+  }
+
+  // One notice per forum chat (chatId < 0) of the owner project's Telegram
+  // sources; no such source: the event log alone carries it.
+  private async sendCheckoutSyncNotice(projectId: string, text: string): Promise<void> {
+    const sent = new Set<number>();
+    for (const source of Object.values(this.config.projects[projectId]?.sources ?? {})) {
+      if (source.type !== "telegram" || source.chatId === undefined || source.chatId > 0) continue;
+      if (sent.has(source.chatId)) continue;
+      sent.add(source.chatId);
+      try {
+        await sendTelegramReply(source, { chatId: source.chatId }, text, { lifecycle: true });
+      } catch (error) {
+        this.logEvent("project.checkout_sync.failed", {
+          level: "warn",
+          projectId,
+          message: `Checkout sync notice to chat ${source.chatId} failed: ${error instanceof Error ? error.message : String(error)}`,
+          details: { stage: "notify", chatId: source.chatId },
+        });
+      }
     }
   }
 
@@ -12984,6 +13090,7 @@ export class SessionService {
       this.compactTerminalSessionLogs();
       flushEventLogCollapse(this.config.dataDir);
       void this.runAutoUpdateTick();
+      void this.trackBackgroundLoop(this.runCheckoutSyncTick());
       void this.trackBackgroundLoop(this.runProjectCheckoutTick());
     }, REAP_INTERVAL_MS);
     this.reaperTimer.unref();
@@ -20813,15 +20920,9 @@ export class SessionService {
           this.decodeAttachments(request.attachments);
         },
         undefined,
-        resolvedBranch.checkout
-          ? {
-              checkout: resolvedBranch.checkout,
-              resolve: async () => {
-                resolvedBranch = await resolveSpawnBranch(branchInput);
-                return resolvedBranch;
-              },
-            }
-          : undefined,
+        await this.inPlaceAdmission(resolvedBranch, reuseCtx, worktree, branchInput, (resolved) => {
+          resolvedBranch = resolved;
+        }),
         taskPlan,
       );
       this.logEvent("session.spawn.started", {
@@ -22169,6 +22270,58 @@ export class SessionService {
     });
   }
 
+  // In-place admission input for persistSpawnPlaceholder: a fresh spawn carries
+  // its checkout from branch resolution; a REUSE of an in-place workspace has
+  // none (it inherits the anchor's branch), so read it here. Either way the
+  // placeholder is persisted under the checkout lifecycle lock after the branch
+  // is re-resolved, the same fence checkout sync holds.
+  private async inPlaceAdmission(
+    resolved: ResolvedSpawnBranch,
+    reuseCtx: { workspacePath: string; resolvedBranch: ResolvedSpawnBranch } | null,
+    worktree: boolean,
+    branchInput: Parameters<typeof resolveSpawnBranch>[0],
+    adopt: (resolved: ResolvedSpawnBranch) => void,
+  ): Promise<
+    | {
+        checkout: NonNullable<ResolvedSpawnBranch["checkout"]>;
+        resolve: () => Promise<ResolvedSpawnBranch>;
+      }
+    | undefined
+  > {
+    let checkout = resolved.checkout;
+    if (!checkout && reuseCtx && !worktree) {
+      const read = await readInPlaceCheckout(reuseCtx.workspacePath);
+      if (read.root === null) return undefined;
+      checkout = { cwd: read.cwd, root: read.root };
+    }
+    if (!checkout) return undefined;
+    return {
+      checkout,
+      resolve: async () => {
+        if (reuseCtx) {
+          // A reuse keeps the anchor's branch and source. On a checkout-synced
+          // root, a named branch that differs from the anchor's means sync (or
+          // an operator) moved it: reject. Detached keeps the anchor's branch.
+          const read = await readInPlaceCheckout(reuseCtx.workspacePath);
+          if (
+            read.root !== null &&
+            read.branch &&
+            read.branch !== "HEAD" &&
+            read.branch !== reuseCtx.resolvedBranch.branch &&
+            this.checkoutSyncEnabledFor(read.root)
+          )
+            throw new Error("reuseWorkspaceSessionId: workspace binding changed before spawn");
+          const kept = { ...reuseCtx.resolvedBranch, checkout: { cwd: read.cwd, root: read.root } };
+          adopt(kept);
+          return kept;
+        }
+        const next = await resolveSpawnBranch(branchInput);
+        adopt(next);
+        return next;
+      },
+    };
+  }
+
   private async persistSpawnPlaceholder(
     record: SessionRecord,
     alertsRequested: boolean,
@@ -22951,14 +23104,16 @@ export class SessionService {
           this.pendingSpawnIds.add(placeholder.id);
           this.spawnsInFlight.add(placeholder.id);
         },
-        resolvedBranch?.checkout
-          ? {
-              checkout: resolvedBranch.checkout,
-              resolve: async () => {
-                resolvedBranch = await resolveSpawnBranch(branchInput);
-                return resolvedBranch;
+        resolvedBranch
+          ? await this.inPlaceAdmission(
+              resolvedBranch,
+              reuseCtx,
+              worktree,
+              branchInput,
+              (resolved) => {
+                resolvedBranch = resolved;
               },
-            }
+            )
           : undefined,
         taskPlan,
       );
@@ -24253,19 +24408,38 @@ export class SessionService {
     };
   }
 
+  private checkoutSyncEnabledFor(root: string): boolean {
+    return Object.values(this.config.projects).some(
+      (project) => project.checkoutSync?.enabled === true && tryRealpath(project.path) === root,
+    );
+  }
+
   private async assertReservedInPlaceCheckout(
     record: SessionRecord,
     project: ProjectConfig,
   ): Promise<void> {
-    const checkout = await readInPlaceCheckout(project.path);
-    if (checkout.cwd !== record.worktreePath)
-      throw new Error("Accepted in-place spawn project directory changed or was not canonical");
-    const branch = checkout.root === null ? null : checkout.branch;
-    if (
-      (branch !== null) !== (record.branchSource === "shared_workspace") ||
-      (branch !== null && branch !== record.branch)
-    )
-      throw new Error("Accepted in-place spawn branch changed");
+    const verify = async (): Promise<string | null> => {
+      const checkout = await readInPlaceCheckout(project.path);
+      if (checkout.cwd !== record.worktreePath)
+        throw new Error("Accepted in-place spawn project directory changed or was not canonical");
+      const branch = checkout.root === null ? null : checkout.branch;
+      if (
+        (branch !== null) !== (record.branchSource === "shared_workspace") ||
+        (branch !== null && branch !== record.branch)
+      )
+        throw new Error("Accepted in-place spawn branch changed");
+      return checkout.root;
+    };
+    // A non-git path has no workspace lock (it resolves the git common dir),
+    // and a checkout without sync enabled must not get a lock file written to
+    // its git metadata. Only a synced checkout is re-read under the lock, so an
+    // in-flight checkout sync reset finishes first and its branch change is
+    // what the check sees.
+    const root = await verify();
+    if (root === null || !this.checkoutSyncEnabledFor(root)) return;
+    await withWorkspaceGitLock(project.path, async () => {
+      await verify();
+    });
   }
 
   private checkpointSpawn(
