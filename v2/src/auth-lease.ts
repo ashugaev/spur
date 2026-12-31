@@ -9,18 +9,38 @@ import {
 } from "node:fs";
 import { lstat } from "node:fs/promises";
 import { createConnection } from "node:net";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
-import { AuthorizationError } from "./auth-accounts.js";
+import { AuthorizationCooldownError, AuthorizationError } from "./auth-accounts.js";
 import { registrationSchema, type AuthRegistration } from "./auth-proxy.js";
 
 /** Host-issued companion binding ids; never a session id. */
 export const AUTH_LEASE_ID_PATTERN = /^lease_[0-9a-f]{32}$/;
 export const MAX_AUTH_LEASES = 32;
+export const NO_READY_CODEX_LEASE_ACCOUNT = "No ready codex account to lease";
+export const AUTH_LEASE_CAPACITY_REFUSAL = `At most ${MAX_AUTH_LEASES} authorization leases`;
+export const AUTH_LEASE_OWNER_NOT_RUNNING = "Lease owner not running";
 const REQUEST_TIMEOUT_MS = 10_000;
 const RELEASE_TIMEOUT_MS = 2_000;
 const OWNER_PROBE_TIMEOUT_MS = 1_000;
 const STORE_FILE = "auth-leases.json";
+
+const cooldownSchema = z.object({
+  code: z.literal("account_cooldown"),
+  error: z.string(),
+  provider: z.literal("codex").nullish(),
+  cooldownUntil: z.iso.datetime({ offset: true }).nullish(),
+});
+const legacyRefusalSchema = z
+  .object({
+    error: z.enum([
+      NO_READY_CODEX_LEASE_ACCOUNT,
+      AUTH_LEASE_CAPACITY_REFUSAL,
+      AUTH_LEASE_OWNER_NOT_RUNNING,
+    ]),
+  })
+  .strict();
+const releaseReceiptSchema = z.object({ released: z.string() }).strict();
 
 const storeSchema = z
   .object({
@@ -125,22 +145,49 @@ export class AuthLease {
     return `lease_${digest.slice(0, 32)}`;
   }
 
-  async register(sessionId: string): Promise<AuthRegistration> {
-    const leaseId = this.leaseIdFor(sessionId);
+  ownerDir(): string {
+    return dirname(realpathSync(this.configPath));
+  }
+
+  async register(
+    sessionId: string,
+    {
+      preserveCooldown = false,
+      durableCleanup = false,
+      capturedOwnerDir,
+      capturedLeaseId,
+    }: {
+      preserveCooldown?: boolean;
+      durableCleanup?: boolean;
+      capturedOwnerDir?: string;
+      capturedLeaseId?: string;
+    } = {},
+  ): Promise<AuthRegistration> {
+    const leaseId = this.bindingId(sessionId, capturedLeaseId);
+    if (
+      capturedOwnerDir !== undefined &&
+      (!isAbsolute(capturedOwnerDir) || resolve(capturedOwnerDir) !== capturedOwnerDir)
+    ) {
+      throw new AuthorizationError(
+        "Authorization lease owner directory must be absolute and normalized",
+        400,
+      );
+    }
     let response: Response;
     try {
       response = await this.fetchImpl(new URL("/auth-leases", this.leaseUrl), {
         method: "POST",
         headers: { "content-type": "application/json" },
+        ...(preserveCooldown ? { redirect: "error" as const } : {}),
         body: JSON.stringify({
           provider: "codex",
           leaseId,
-          ownerDir: dirname(realpathSync(this.configPath)),
+          ownerDir: capturedOwnerDir ?? this.ownerDir(),
         }),
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
     } catch (error) {
-      await this.releaseQuietly(leaseId);
+      if (!durableCleanup) await this.releaseQuietly(leaseId);
       throw new AuthorizationError(`Host authorization lease unreachable: ${errorMessage(error)}`);
     }
     const body: unknown = await response.json().catch(() => undefined);
@@ -152,27 +199,67 @@ export class AuthLease {
         typeof body.error === "string"
           ? `: ${body.error.slice(0, 200)}`
           : "";
-      throw new AuthorizationError(
-        `Host authorization lease refused: HTTP ${response.status}${detail}`,
-      );
+      const message = `Host authorization lease refused: HTTP ${response.status}${detail}`;
+      if (preserveCooldown && response.status === 409) {
+        const cooldown = cooldownSchema.safeParse(body);
+        if (cooldown.success)
+          throw new AuthorizationCooldownError(
+            message,
+            cooldown.data.provider ?? null,
+            cooldown.data.cooldownUntil ?? null,
+          );
+      }
+      if (preserveCooldown) {
+        const legacy = legacyRefusalSchema.safeParse(body);
+        if (
+          legacy.success &&
+          response.status === (legacy.data.error === AUTH_LEASE_OWNER_NOT_RUNNING ? 400 : 409)
+        )
+          throw new AuthorizationCooldownError(message, "codex");
+      }
+      throw new AuthorizationError(message);
     }
     const parsed = registrationSchema.safeParse(body);
     if (!parsed.success || parsed.data.sessionId !== leaseId || parsed.data.provider !== "codex") {
-      await this.releaseQuietly(leaseId);
+      if (!durableCleanup) await this.releaseQuietly(leaseId);
       throw new AuthorizationError("Host authorization lease returned an invalid registration");
     }
     return { ...parsed.data, sessionId, leaseUrl: this.leaseUrl };
   }
 
-  async revoke(sessionId: string): Promise<void> {
+  async revoke(sessionId: string, capturedLeaseId?: string): Promise<void> {
     const response = await this.fetchImpl(
-      new URL(`/auth-leases/${this.leaseIdFor(sessionId)}`, this.leaseUrl),
-      { method: "DELETE", signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) },
+      new URL(`/auth-leases/${this.bindingId(sessionId, capturedLeaseId)}`, this.leaseUrl),
+      {
+        method: "DELETE",
+        ...(capturedLeaseId !== undefined ? { redirect: "error" as const } : {}),
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      },
     );
+    if (capturedLeaseId !== undefined) {
+      if (response.redirected || response.status !== 200) {
+        await response.body?.cancel();
+        if (response.redirected)
+          throw new Error("Host authorization lease release followed a redirect");
+        throw new Error(`Host authorization lease release failed: HTTP ${response.status}`);
+      }
+      const body: unknown = await response.json().catch(() => undefined);
+      const receipt = releaseReceiptSchema.safeParse(body);
+      if (!receipt.success || receipt.data.released !== capturedLeaseId)
+        throw new Error("Host authorization lease release returned an invalid receipt");
+      return;
+    }
     await response.body?.cancel();
     if (!response.ok && response.status !== 404) {
       throw new Error(`Host authorization lease release failed: HTTP ${response.status}`);
     }
+  }
+
+  private bindingId(sessionId: string, capturedLeaseId: string | undefined): string {
+    if (capturedLeaseId === undefined) return this.leaseIdFor(sessionId);
+    if (!AUTH_LEASE_ID_PATTERN.test(capturedLeaseId))
+      throw new AuthorizationError("Invalid captured authorization lease id", 400);
+    return capturedLeaseId;
   }
 
   /** After an ambiguous POST the host may hold the lease; release it best effort. */

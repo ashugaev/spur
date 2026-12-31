@@ -26,9 +26,9 @@ INTERFACES
   Manual-wake response fields: `docs/daemon-api.md`.
   Cold composer readiness and admission, handoff activation holds, queue removal, failed-submit retry: `docs/daemon-api.md#session-routes`.
   Task outcomes, input blocking, completion, final-answer delivery: `docs/commands.md#todo-snapshot`; acceptance: `docs/daemon-api.md`.
-  Ask a human: `"$SPUR_STATUS_COMMAND" needs_input --revision <rev> --question "<text>"`. Name the blocker and exact input in each `--question`. Batch all open questions in one request. Never use native question tools such as Claude AskUserQuestion or Codex request_user_input. Options, images, interface consent and answer routes: `docs/commands.md#todo-snapshot`.
+  Ask a human: `"$SPUR_STATUS_COMMAND" needs_input --revision <rev> --question "<text>"`. Name the blocker and exact input in each `--question`. Batch all open questions in one request. Never use native question tools such as Claude AskUserQuestion or Codex request_user_input. Options, images and challenge-bound interface answers: `docs/commands.md#todo-snapshot`.
   Closeout archive (`complete` only, never `kill`; one version per complete), `spur closeout show|get|list --link`: `docs/commands.md#todo-snapshot`.
-  Project tasks, agent definitions and retention: `docs/commands.md#task`, `docs/daemon-api.md#task-routes`.
+  Project tasks, agents, queue, assignment and retention: `docs/commands.md#task`, `docs/daemon-api.md#task-routes`.
   Session task: `$SPUR_TASK` (id in `$SPUR_PROJECT`); `spur spawn --task <id>` joins the task worktree, one writer, `--restrict-writes` to read: `docs/commands.md#spawn`.
   Waiting reminders and escalation: `docs/configuration.md#automatic-reminders`.
   Trigger auto-close policy and deprecated config alias: `docs/configuration.md#field-reference`.
@@ -69,7 +69,7 @@ DOCS
   Review feedback, partial thread outcomes, accepted reply resolution, recovery, package checks: docs/commands.md
   Routes, Shepherd reuse, unresolved final-answer holds, session transitions/reset times, PR reviewer metadata, bounded conversation pages, pre-flight batches, lifecycle receipts, terminal restart, restore cancellation, handoff exit proof and Restore inspection, wake cancellation, idempotent spawn/handoff retries: docs/daemon-api.md
   Session summary and recovery restrictions, read retries, history revisions, unworked backlog and guarded Take: docs/daemon-api.md#session-routes.
-  Config, admission, trigger-spawn retry, reviewer App/consent, pane-child fallback, OpenCode heartbeat: docs/configuration.md; events: docs/configuration.md#events
+  Config, admission, runtime recovery, trigger-spawn retry, reviewer Apps and protected consent, pane-child fallback, OpenCode heartbeat: docs/configuration.md; approval wakes: docs/configuration.md#events
   GitHub PR feedback attribution, ownership and custom markers: docs/configuration.md#field-reference
   Jira backlog linked-issue visibility: docs/configuration.md#field-reference
   Native PR alert ownership: docs/configuration.md#pr-alert-ownership.

@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { writeFile } from "node:fs/promises";
@@ -6,7 +7,12 @@ import { PassThrough, Writable } from "node:stream";
 import { setImmediate } from "node:timers/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AuthorizationCooldownError, AuthorizationError } from "../../src/auth-accounts.js";
-import { AuthProxy, newPreflightAuthorizationId, type AuthSession } from "../../src/auth-proxy.js";
+import {
+  AuthProxy,
+  newPreflightAuthorizationId,
+  PrivateAuthorizationNotSubmittedError,
+  type AuthSession,
+} from "../../src/auth-proxy.js";
 import { createTempDir } from "../helpers/common.js";
 
 vi.mock("node:child_process", () => ({ spawn: vi.fn() }));
@@ -16,10 +22,11 @@ describe("authorization proxy private control", () => {
 
   afterEach(() => {
     proxy?.dispose();
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
-  function childWithControl(
+  function installControlChild(
     handle: (
       request: { id: number; method: string },
       output: PassThrough,
@@ -46,6 +53,11 @@ describe("authorization proxy private control", () => {
       );
       return child as unknown as ReturnType<typeof spawn>;
     });
+    return child;
+  }
+
+  function childWithControl(handle: Parameters<typeof installControlChild>[0]) {
+    const child = installControlChild(handle);
     proxy = new AuthProxy(
       "/fixture",
       () => ({
@@ -136,6 +148,93 @@ describe("authorization proxy private control", () => {
     const plain = await proxy!.registerSession(params).catch((error: unknown) => error);
     expect(plain).toBeInstanceOf(AuthorizationError);
     expect(plain).not.toBeInstanceOf(AuthorizationCooldownError);
+  });
+
+  it("classifies setup refusal before private registration submission", async () => {
+    const commands: string[] = [];
+    childWithControl((request, output, done) => {
+      commands.push(request.method);
+      output.write(
+        `${JSON.stringify({ id: request.id, ok: false, error: { code: "auth_unavailable", message: "setup refused" } })}\n`,
+      );
+      done();
+    });
+    assert(proxy);
+    const params = { sessionId: "s-1", provider: "codex" as const, accountId: null };
+    const failure = await proxy.registerPrivateSession(params).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(PrivateAuthorizationNotSubmittedError);
+    expect(failure).toMatchObject({
+      message: "setup refused",
+      cause: expect.any(AuthorizationError),
+    });
+    await expect(proxy.registerSession(params)).rejects.toBeInstanceOf(AuthorizationError);
+    expect(commands).toEqual(["configure", "configure"]);
+    await expect(proxy.readPrivateSessionRegistration(params.sessionId)).resolves.toBeUndefined();
+  });
+
+  it.each([true, false])(
+    "reads a lost private registration result on the same stream (bound: %s)",
+    async (bound) => {
+      vi.useFakeTimers();
+      const binding: AuthSession = {
+        sessionId: "s-1",
+        provider: "codex",
+        mode: "auto",
+        accountId: null,
+        effectiveAccountId: "a",
+        generation: 1,
+      };
+      const commands: string[] = [];
+      childWithControl((request, output, done) => {
+        commands.push(request.method);
+        if (request.method === "configure") reply(output, request, {});
+        if (request.method === "getState")
+          reply(output, request, { accounts: [], sessions: bound ? [binding] : [] });
+        done();
+      });
+      assert(proxy);
+      const registration = proxy.registerPrivateSession({
+        sessionId: binding.sessionId,
+        provider: binding.provider,
+        accountId: binding.accountId,
+      });
+      const timeout = expect(registration).rejects.toThrow("request timed out");
+      await vi.advanceTimersByTimeAsync(30_000);
+      await timeout;
+
+      await expect(proxy.readPrivateSessionRegistration(binding.sessionId)).resolves.toEqual(
+        bound ? binding : null,
+      );
+      proxy.forgetPrivateSessionRegistration(binding.sessionId);
+      await expect(
+        proxy.readPrivateSessionRegistration(binding.sessionId),
+      ).resolves.toBeUndefined();
+      expect(commands).toEqual(["configure", "registerSession", "getState"]);
+    },
+  );
+
+  it("never uses a replacement child's state as proof for a private registration", async () => {
+    const old = childWithControl((request, output, done) => {
+      if (request.method === "configure") reply(output, request, {});
+      else queueMicrotask(() => old.emit("close", 1));
+      done();
+    });
+    assert(proxy);
+    const params = { sessionId: "s-1", provider: "codex" as const, accountId: null };
+    const failure = await proxy.registerPrivateSession(params).catch((error: unknown) => error);
+    expect(failure).toMatchObject({ message: expect.stringContaining("disconnected") });
+    expect(failure).not.toBeInstanceOf(PrivateAuthorizationNotSubmittedError);
+    const commands: string[] = [];
+    installControlChild((request, output, done) => {
+      commands.push(request.method);
+      reply(output, request, request.method === "getState" ? { accounts: [], sessions: [] } : {});
+      done();
+    });
+    await expect(proxy.readPrivateSessionRegistration(params.sessionId)).resolves.toBeUndefined();
+    expect(commands).toEqual([]);
+    await expect(proxy.getState()).resolves.toEqual({ accounts: [], sessions: [] });
+    await expect(proxy.readPrivateSessionRegistration(params.sessionId)).resolves.toBeUndefined();
+    expect(commands).toEqual(["configure", "getState"]);
   });
 
   it("sends force only when true and clearCooldown with its wire shape", async () => {

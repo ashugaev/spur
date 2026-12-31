@@ -116,7 +116,11 @@ const taskDependsOn = field(
 const taskPaused = field("paused", "boolean", "Stored pause flag.");
 const taskDescription = field("description", "string", "At most 20000 chars.");
 const taskViewResponse =
-  'TaskView {project,id,revision,title,description,status,final:boolean,priority,source:{kind:"manual"}|{kind:"linear",externalId:string,url:string},links,assignedAgent:string|null,dependsOn:string[],paused,createdAt,updatedAt,archivedAt:string|null,retentionDays:integer|null}. 503 task_store_busy when the task store is locked; retry.';
+  'TaskView {project,id,revision,title,description,status,final:boolean,priority,source:{kind:"manual"}|{kind:"linear",externalId:string,url:string},links,assignedAgent:string|null,assignee:null|{kind:"agent"|"member",id:string},dependsOn:string[],paused,createdAt,updatedAt,archivedAt:string|null,retentionDays:integer|null}. 503 task_store_busy when the task store is locked; retry.';
+const taskOperatorAuth = "Verified project operator bearer required.";
+const taskWriteAuth = "Protected projects require verified task write authority.";
+const taskQueuePolicyResponse =
+  "{policy,activation?} with policy revision, rules and activation epoch.";
 const taskStatusSetResponse =
   "StatusSetView {project,custom:boolean,revision (0 when default),statuses:{id,name,color?,order}[] by order,initialStatus,finalStatuses}. 503 task_store_busy when the task store is locked; retry.";
 const agentDefinitionResponse =
@@ -1735,9 +1739,178 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     ]),
     status: 201,
     examples: [{ body: { project: "api", title: "Fix login redirect", priority: "high" } }],
-    response: `{task:TaskView}. ${taskViewResponse}`,
+    response: `{task:TaskView}. Assigned creates: ${taskWriteAuth} ${taskViewResponse}`,
     source: "v2/src/tasks.ts",
   }),
+  operation(
+    "list_task_queue",
+    "GET",
+    "/tasks/{project}/queue",
+    "Read rank, dispatch state and history.",
+    {
+      query: [
+        field("limit", "integer 1..200", "Page size.", false, 50),
+        field("cursor", "string", "Cursor from previous page."),
+      ],
+      response:
+        "{rows,selectedNext,observations,occurrences,nextCursor?}. 409 queue_conflict for stale rank cursor.",
+      source: "v2/src/task-dispatcher.ts",
+    },
+  ),
+  operation(
+    "get_task_queue_policy",
+    "GET",
+    "/tasks/{project}/queue/policy",
+    "Read the dispatch policy.",
+    {
+      response: taskQueuePolicyResponse,
+      source: "v2/src/task-dispatcher.ts",
+    },
+  ),
+  operation(
+    "set_task_queue_policy",
+    "PUT",
+    "/tasks/{project}/queue/policy",
+    "Replace the policy in shadow.",
+    {
+      body: body("TaskQueuePolicyWrite", [
+        taskExpectedRevision,
+        field("order", '"priority"|"oldest"', "Queue ordering.", false, "priority"),
+        field(
+          "agingIntervalSeconds",
+          "integer 60..2592000",
+          "Priority aging interval; absent disables aging.",
+        ),
+        field(
+          "rules",
+          "QueueRule[]",
+          "At most 32 rules. Each identifies allowed statuses, ordered agent ids and a create, status_entry or interval trigger.",
+          true,
+        ),
+      ]),
+      response: `{policy}. ${taskOperatorAuth}`,
+      source: "v2/src/task-dispatcher.ts",
+      examples: [],
+      agentHidden: true,
+    },
+  ),
+  operation(
+    "preview_task_queue",
+    "POST",
+    "/tasks/{project}/queue/preview",
+    "Preview one policy revision.",
+    {
+      body: body("TaskQueueRevision", [taskExpectedRevision]),
+      response: `{previewId,revision,selectedNext}. ${taskOperatorAuth}`,
+      source: "v2/src/task-dispatcher.ts",
+      examples: [],
+      agentHidden: true,
+    },
+  ),
+  operation(
+    "activate_task_queue",
+    "POST",
+    "/tasks/{project}/queue/activate",
+    "Start a live epoch for a reviewed policy.",
+    {
+      body: body("TaskQueueActivation", [
+        taskExpectedRevision,
+        field("previewId", "string", "Unused preview for this policy revision.", true),
+        field(
+          "trustedControlPlaneAttested",
+          "true",
+          "The operator attests that the legacy control plane is confined to trusted callers.",
+          true,
+        ),
+      ]),
+      response: `{revision,epoch,activatedAt}. ${taskOperatorAuth}`,
+      source: "v2/src/task-dispatcher.ts",
+      examples: [],
+      agentHidden: true,
+    },
+  ),
+  operation(
+    "disable_task_queue",
+    "POST",
+    "/tasks/{project}/queue/disable",
+    "Stop new dispatches from the live epoch.",
+    {
+      body: body("TaskQueueRevision", [taskExpectedRevision]),
+      response: `{revision}. ${taskOperatorAuth}`,
+      source: "v2/src/task-dispatcher.ts",
+      examples: [],
+      agentHidden: true,
+    },
+  ),
+  operation(
+    "set_task_queue_order",
+    "PUT",
+    "/tasks/{project}/{taskId}/queue-order",
+    "Promote a task or clear its promotion.",
+    {
+      body: body("TaskQueueOrder", [
+        taskExpectedRevision,
+        field("promoted", "boolean", "Whether to promote the task.", true),
+      ]),
+      response: `{taskId,promoted,revision}. ${taskOperatorAuth}`,
+      source: "v2/src/task-dispatcher.ts",
+      examples: [],
+      agentHidden: true,
+    },
+  ),
+  operation(
+    "set_task_queue_enrollment",
+    "PUT",
+    "/tasks/{project}/{taskId}/queue-enrollment",
+    "Enroll a task for future dispatch or clear enrollment.",
+    {
+      body: body("TaskQueueEnrollment", [
+        taskExpectedRevision,
+        field("enrolled", "boolean", "Whether to enroll the task.", true),
+      ]),
+      response: `{taskId,enrolled,revision}. ${taskOperatorAuth}`,
+      source: "v2/src/task-dispatcher.ts",
+      examples: [],
+      agentHidden: true,
+    },
+  ),
+  operation(
+    "assign_task",
+    "PUT",
+    "/tasks/{project}/{taskId}/assignee",
+    "Assign one project member or agent, or clear assignment.",
+    {
+      body: body("TaskAssigneeWrite", [
+        taskExpectedRevision,
+        field(
+          "assignee",
+          'null|{kind:"agent"|"member",id:string}',
+          "Scoped assignee. Null clears.",
+          true,
+        ),
+      ]),
+      response: `{task:TaskView}. Verified operator or original task worker bearer required. ${taskViewResponse}`,
+      source: "v2/src/tasks.ts",
+      examples: [],
+      agentHidden: true,
+    },
+  ),
+  operation(
+    "list_my_tasks",
+    "GET",
+    "/tasks/{project}/assigned-to-me",
+    "List tasks assigned to the verified project member.",
+    {
+      query: [
+        field("limit", "integer 1..100", "Page size.", false, 50),
+        field("cursor", "string", "Cursor from previous page."),
+      ],
+      response: `{tasks:TaskView[],nextCursor?}. Verified member bearer required. ${taskViewResponse}`,
+      source: "v2/src/tasks.ts",
+      examples: [],
+      agentHidden: true,
+    },
+  ),
   operation(
     "list_task_statuses",
     "GET",
@@ -1904,7 +2077,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "update_task",
     "PATCH",
     "/tasks/{project}/{taskId}",
-    "Edit task fields under a revision check; status changes use change_task_status.",
+    `Edit task fields under a revision check. ${taskWriteAuth}`,
     {
       body: body("UpdateTaskRequest", [
         taskExpectedRevision,
@@ -1930,7 +2103,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "change_task_status",
     "POST",
     "/tasks/{project}/{taskId}/status",
-    "Move a task to any status of the project's effective status set.",
+    `Move a task to a status in the project's effective set. ${taskWriteAuth}`,
     {
       body: body("ChangeTaskStatusRequest", [
         taskExpectedRevision,
@@ -1962,7 +2135,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
         ),
       ]),
       examples: [],
-      response: `{task:TaskView}. CLI or UI origin without a session caller required. 409 task_not_final or revision_conflict. ${taskViewResponse}`,
+      response: `{task:TaskView}. CLI or UI origin without a session caller required. Protected projects require a verified operator bearer. Archiving retires unsent queue work. 409 task_not_final or revision_conflict. ${taskViewResponse}`,
       agentHidden: true,
       source: "v2/src/tasks.ts",
     },

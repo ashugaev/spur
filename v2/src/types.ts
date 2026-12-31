@@ -1299,6 +1299,7 @@ export interface AppConfig {
     idleTtlMinutes: number;
     maxAgeWarnMinutes: number;
   };
+  runtimeRecovery: { enabled: boolean };
   diskBudget: {
     enabled: boolean;
     intervalMinutes: number;
@@ -1468,6 +1469,16 @@ export interface ClaudeStatusOwner {
   procStart?: string;
 }
 
+export interface RuntimeRecoveryRecord {
+  lostAt: string;
+  lostLaunchId?: string;
+  attempts: number;
+  lastAttemptAt?: string;
+  contextSentAt?: string;
+  exhaustedAt?: string;
+  refundedAt?: string;
+}
+
 export interface SessionRecord {
   id: string;
   project: string;
@@ -1528,6 +1539,7 @@ export interface SessionRecord {
   startupAttachmentIds?: string[];
   spawnIntent?: DurableSpawnIntent & { keepClaudePreflightAuthorization?: boolean };
   spawnReceipt?: DurableSpawnReceipt;
+  taskDispatchReceipt?: TaskDispatchReceipt;
   branch: string;
   branchSource?: BranchSource;
   pr?: SessionPrBinding;
@@ -1648,6 +1660,8 @@ export interface SessionRecord {
   serverErrorReactivationAttempts?: number;
   todoNudge?: { fingerprint: string; attempts: number };
   snapshotNudge?: { fingerprint: string; attempts: number };
+  /** Internal automatic restore budget for this loss episode. */
+  runtimeRecovery?: RuntimeRecoveryRecord;
   /** Daemon Waiting automation for one task revision. */
   taskReminder?: {
     revision: number;
@@ -1796,6 +1810,7 @@ export interface SessionView extends Omit<
   | "handoffLaunchUnconfirmed"
   | "blockedTriggerNotices"
   | "spawnIntent"
+  | "taskDispatchReceipt"
   | "sidecarLaunches"
   | "tokenUsage"
   | "preflightTokenUsage"
@@ -1805,6 +1820,7 @@ export interface SessionView extends Omit<
   | "errorSource"
   | "terminalSlotsCaptured"
   | "snapshotNudge"
+  | "runtimeRecovery"
   | "taskReminder"
   | "todoHoldWakes"
   | "authChangePing"
@@ -1910,6 +1926,7 @@ export type DashboardOmittedField =
   | "errorSource"
   | "terminalSlotsCaptured"
   | "snapshotNudge"
+  | "runtimeRecovery"
   | "taskReminder"
   | "todoHoldWakes"
   | "authChangePing";
@@ -2052,6 +2069,25 @@ export interface SpawnSessionResponse extends SessionView {
 export interface DurableSpawnReceipt {
   version: 1;
   acceptedAt: string;
+}
+
+export type TaskDispatchWorktreePlan =
+  | { kind: "fresh"; observed: string | null; homeId: string; branch: string }
+  | {
+      kind: "join";
+      observed: string | null;
+      homeId: string;
+      workspacePath: string;
+      checkoutIdentity: string;
+      branch: string;
+    };
+
+export interface TaskDispatchReceipt {
+  runId: string;
+  project: string;
+  taskId: string;
+  sessionId: string;
+  plan: TaskDispatchWorktreePlan;
 }
 
 export interface DurableSpawnIntent {
