@@ -723,7 +723,30 @@ describe("home spawn in flight", () => {
     service.dispose();
   });
 
-  it("keeps the worktree a restricted joiner shares when the home spawn fails", async () => {
+  it("refuses a join between the checkout appearing and the background home spawn finishing it", async () => {
+    const { sessions, service, spawn } = await setup();
+    let finish: () => void = () => {};
+    const gate = new Promise<void>((resolve) => (finish = resolve));
+    createWorktreeMock.mockImplementationOnce(async ({ sessionId }: { sessionId: string }) => {
+      const path = join(worktreeRoot, sessionId);
+      mkdirSync(path);
+      // `git worktree add` done; symlink setup still pending.
+      await gate;
+      return path;
+    });
+    tmuxSessionExistsMock.mockResolvedValue(true);
+    await spawn({}, "background");
+    await vi.waitFor(() => expect(createWorktreeMock).toHaveBeenCalledTimes(1));
+    expect(existsSync(join(worktreeRoot, "api-1"))).toBe(true);
+
+    await expect(spawn({ restrictWrites: true })).rejects.toEqual(conflictError());
+    await expect(spawn({ restrictWrites: true }, "background")).rejects.toEqual(conflictError());
+    expect([...sessions.keys()]).toEqual(["api-1"]);
+    finish();
+    service.dispose();
+  });
+
+  it("refuses a join while the home spawn can still fail, then removes the checkout with no joiner", async () => {
     const { sessions, service, spawn } = await setup();
     let fail: (error: Error) => void = () => {};
     createTmuxSessionMock.mockImplementationOnce(
@@ -743,13 +766,11 @@ describe("home spawn in flight", () => {
       worktreePath: homePath,
       status: "spawning",
     });
-    const joiner = await spawn({ restrictWrites: true });
-    expect(sessions.get(joiner.id)?.worktreePath).toBe(sessions.get("api-1")?.worktreePath);
+    await expect(spawn({ restrictWrites: true })).rejects.toEqual(conflictError());
 
     fail(new Error("tmux boom"));
     expect(await settled).toBeInstanceOf(Error);
-    expect(removeWorktreeMock).not.toHaveBeenCalled();
-    expect(existsSync(sessions.get(joiner.id)?.worktreePath ?? "")).toBe(true);
+    expect(removeWorktreeMock).toHaveBeenCalledTimes(1);
     service.dispose();
   });
 });

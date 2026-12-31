@@ -20960,8 +20960,10 @@ export class SessionService {
       record.worktreePath.trim() !== "" &&
       workspaceExists(record.worktreePath.trim());
     if (homeId !== null) {
-      const record = this.readTaskHome(homeId);
-      if (usable(record)) return join(homeId, record, homeId);
+      // A home still spawning may roll its checkout back (symlink setup, launch failure): the
+      // directory existing does not make it joinable.
+      // A home still spawning may roll its checkout back (symlink setup, launch failure): the
+      // directory existing does not make it joinable.
       if (worktree && this.taskHomeInFlight(homeId)) {
         throw new TaskError({
           code: "task_worktree_conflict",
@@ -20970,6 +20972,8 @@ export class SessionService {
           error: `Task ${taskId} worktree is being created by ${homeId}; retry after it starts`,
         });
       }
+      const record = this.readTaskHome(homeId);
+      if (usable(record)) return join(homeId, record, homeId);
     }
     if (!worktree) return null;
     if (homeId === null) {
@@ -21284,6 +21288,7 @@ export class SessionService {
         if (
           !home ||
           home.project !== record.project ||
+          this.taskHomeInFlight(taskPlan.join.homeId) ||
           !workspaceExists(home.worktreePath.trim()) ||
           tryRealpath(home.worktreePath) !== tryRealpath(record.worktreePath) ||
           home.branch !== record.branch
