@@ -529,7 +529,7 @@ export class TaskDispatcher {
     const { policy, activation } = state;
     const final = new Set(effectiveStatusSet(tx, project).finalStatuses);
     const ranked = allTasks(tx, project)
-      .filter((task) => !final.has(task.status))
+      .filter((task) => task.archivedAtMs === null && !final.has(task.status))
       .map((task) => {
         const provenance = queueTaskState(tx, project, task.id);
         const age =
@@ -776,6 +776,7 @@ export class TaskDispatcher {
       for (const task of allTasks(tx, project)) {
         const state = queueTaskState(tx, project, task.id);
         if (
+          task.archivedAtMs !== null ||
           !rule.statuses.includes(task.status) ||
           !state.enrolled ||
           state.generation !== state.verifiedGeneration

@@ -89,6 +89,61 @@ describe("task CLI", { timeout: 30_000 }, () => {
     else process.env["SPUR_PROJECT"] = savedProject;
   });
 
+  it("archives at the read revision and sends explicit retention and cleanup options", async () => {
+    getJsonMock.mockResolvedValue(task());
+    patchJsonMock.mockResolvedValue(task({ status: "done", archivedAt: "2026-01-01T00:00:00Z" }));
+    await run(["task", "archive", "7", "--project", "api"]);
+    expect(patchJsonMock).toHaveBeenLastCalledWith(
+      ENTRY,
+      "/tasks/api/7/retention",
+      { expectedRevision: 3, archived: true },
+      CONFIG,
+    );
+    expect(output()).toContain("Archived: 2026-01-01T00:00:00Z");
+    await run(["task", "retention", "7", "--project", "api", "--days", "30", "--revision", "5"]);
+    expect(patchJsonMock).toHaveBeenLastCalledWith(
+      ENTRY,
+      "/tasks/api/7/retention",
+      { expectedRevision: 5, retentionDays: 30 },
+      CONFIG,
+    );
+    await run(["task", "retention", "7", "--project", "api", "--keep", "--revision", "6"]);
+    expect(patchJsonMock).toHaveBeenLastCalledWith(
+      ENTRY,
+      "/tasks/api/7/retention",
+      { expectedRevision: 6, retentionDays: null },
+      CONFIG,
+    );
+    await expect(
+      run(["task", "retention", "7", "--project", "api", "--days", "0"]),
+    ).rejects.toThrow("--days");
+    const token = "a".repeat(64);
+    postJsonMock.mockResolvedValue({
+      token,
+      candidates: [],
+      candidateBytes: 0,
+      skipped: [],
+      more: false,
+    });
+    await run(["task", "cleanup", "7", "--project", "api"]);
+    expect(postJsonMock).toHaveBeenLastCalledWith(ENTRY, "/tasks/api/7/cleanup", {}, CONFIG);
+    expect(output()).toContain(`Apply: --apply ${token}`);
+    postJsonMock.mockResolvedValue({
+      removed: [],
+      removedBytes: 0,
+      skipped: [],
+      errors: [],
+      more: false,
+    });
+    await run(["task", "cleanup", "7", "--project", "api", "--apply", token, "--json"]);
+    expect(postJsonMock).toHaveBeenLastCalledWith(
+      ENTRY,
+      "/tasks/api/7/cleanup",
+      { apply: token },
+      CONFIG,
+    );
+  });
+
   it("uses task and author defaults for journal notes and queries", async () => {
     vi.stubEnv("SPUR_TASK", "7");
     vi.stubEnv("SPUR_SESSION", "api-author");
@@ -312,7 +367,7 @@ describe("task CLI", { timeout: 30_000 }, () => {
     getJsonMock.mockResolvedValue(task());
     await run(["task", "show", "7", "--project", "api"]);
     expect(getJsonMock).toHaveBeenCalledWith(ENTRY, "/tasks/api/7", CONFIG);
-    expect(output()).toBe("api/7 review rev 3");
+    expect(output()).toBe("api/7 review rev 3\nUnarchived\nAutomatic history expiry off");
   });
 
   it("rejects noncanonical task ids before issuing a request", async () => {

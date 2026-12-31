@@ -262,6 +262,7 @@ export function recordQueueEdge(
   now: string,
   trustedRoot: string | null,
 ): void {
+  if (task.archivedAtMs !== null) return;
   const { policy, activation } = queueProject(tx, task.projectId);
   if (!policy) return;
   const state = queueTaskState(tx, task.projectId, task.id);

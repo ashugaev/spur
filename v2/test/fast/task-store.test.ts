@@ -9,6 +9,7 @@ import {
   migrateTaskDb,
   TaskStore,
   TaskStoreBusyError,
+  type AgentDefinitionInput,
   type Task,
   type TaskInput,
   type TaskTransaction,
@@ -43,6 +44,8 @@ const seed: Task = {
   ...input("Seed"),
   createdAt: NOW,
   updatedAt: NOW,
+  archivedAtMs: null,
+  retentionDays: null,
 };
 
 function openStore(directory: string): TaskStore {
@@ -153,6 +156,8 @@ it("preserves embedded NULs and round-trips every field", async () => {
     ...fields,
     createdAt: NOW,
     updatedAt: NOW,
+    archivedAtMs: null,
+    retentionDays: null,
   });
   expect(read(store, projectId, "1")).toEqual(task);
   expect(read(store, "A", "1")).toBeNull();
@@ -360,7 +365,7 @@ it("migrates a v0 file: rows get defaults, backlog status and the current user_v
 
   const raw = new DatabaseSync(join(directory, dbFile));
   onTestFinished(() => raw.close());
-  expect(userVersion(raw)).toBe(5);
+  expect(userVersion(raw)).toBe(6);
   const reopened = openStore(directory);
   expect(read(reopened, "A", "1")).toEqual(task);
 });
@@ -419,17 +424,18 @@ it("refuses a schema newer than this Spur", async () => {
   const directory = await createTempDir("spur-task-store-");
   seedAndClose(directory);
   const raw = new DatabaseSync(join(directory, dbFile));
-  raw.exec("PRAGMA user_version = 6");
+  raw.exec("PRAGMA user_version = 7");
   raw.close();
-  expect(() => new TaskStore(directory)).toThrow("Task store schema 6 is newer than this Spur");
+  expect(() => new TaskStore(directory)).toThrow("Task store schema 7 is newer than this Spur");
 });
 
-const DROP_V5 = `
+const DROP_V6 = `
   DROP TRIGGER task_queue_rank_insert;
   DROP TRIGGER task_queue_rank_update;
   DROP TRIGGER task_queue_status_generation;
   DROP TRIGGER task_queue_status_set_insert;
   DROP TRIGGER task_queue_status_set_update;
+  DROP TRIGGER task_queue_retire_occurrences;
   DROP TABLE task_queue_attempts;
   DROP TABLE task_queue_occurrences;
   DROP TABLE task_queue_slots;
@@ -439,6 +445,8 @@ const DROP_V5 = `
   ALTER TABLE tasks DROP COLUMN assigned_member;
 `;
 const DROP_V4 = "DROP TABLE task_agents; DROP TABLE task_runs;";
+const DROP_V5 = `DROP INDEX task_retention_due; DROP INDEX task_bindings_root;
+  ALTER TABLE tasks DROP COLUMN archived_at_ms; ALTER TABLE tasks DROP COLUMN retention_days;`;
 
 it("migrates a user_version 1 file with task_bindings keyed per project", async () => {
   const directory = await createTempDir("spur-task-store-");
@@ -446,11 +454,11 @@ it("migrates a user_version 1 file with task_bindings keyed per project", async 
   const raw = new DatabaseSync(join(directory, dbFile));
   onTestFinished(() => raw.close());
   raw.exec(
-    `${DROP_V5} ${DROP_V4} DROP TABLE task_journal; DROP INDEX task_bindings_task; DROP TABLE task_bindings; PRAGMA user_version = 1`,
+    `${DROP_V6} ${DROP_V5} ${DROP_V4} DROP TABLE task_journal; DROP INDEX task_bindings_task; DROP TABLE task_bindings; PRAGMA user_version = 1`,
   );
 
   const store = openStore(directory);
-  expect(userVersion(raw)).toBe(5);
+  expect(userVersion(raw)).toBe(6);
   const insert =
     "INSERT INTO task_bindings (project_id, binding_key, task_id, created_at) VALUES (?, ?, ?, ?)";
   store.transaction((tx) => {
@@ -463,7 +471,7 @@ it("migrates a user_version 1 file with task_bindings keyed per project", async 
   expect(
     reopened.transaction((tx) => tx.db.prepare("SELECT COUNT(*) AS n FROM task_bindings").get()?.n),
   ).toBe(2);
-  expect(userVersion(raw)).toBe(5);
+  expect(userVersion(raw)).toBe(6);
 });
 
 it("migrates a user_version 2 file with an append-only task_journal and a task index", async () => {
@@ -472,11 +480,11 @@ it("migrates a user_version 2 file with an append-only task_journal and a task i
   const raw = new DatabaseSync(join(directory, dbFile));
   onTestFinished(() => raw.close());
   raw.exec(
-    `${DROP_V5} ${DROP_V4} DROP TABLE task_journal; DROP INDEX task_bindings_task; PRAGMA user_version = 2`,
+    `${DROP_V6} ${DROP_V5} ${DROP_V4} DROP TABLE task_journal; DROP INDEX task_bindings_task; PRAGMA user_version = 2`,
   );
 
   const store = openStore(directory);
-  expect(userVersion(raw)).toBe(5);
+  expect(userVersion(raw)).toBe(6);
   const insert =
     "INSERT INTO task_journal (project_id, task_id, seq, at, kind, session_id, details) VALUES (?, ?, ?, ?, ?, ?, ?)";
   store.transaction((tx) => {
@@ -503,7 +511,7 @@ it("migrates a user_version 3 file with task_agents and task_runs", async () => 
   seedAndClose(directory);
   const raw = new DatabaseSync(join(directory, dbFile));
   onTestFinished(() => raw.close());
-  raw.exec(`${DROP_V5} ${DROP_V4} PRAGMA user_version = 3`);
+  raw.exec(`${DROP_V6} ${DROP_V5} ${DROP_V4} PRAGMA user_version = 3`);
   const schema = () =>
     raw
       .prepare(
@@ -513,7 +521,7 @@ it("migrates a user_version 3 file with task_agents and task_runs", async () => 
   expect(schema()).toEqual([]);
 
   openStore(directory);
-  expect(userVersion(raw)).toBe(5);
+  expect(userVersion(raw)).toBe(6);
   const migrated = schema();
   expect(migrated.map((row) => row.name)).toEqual([
     "task_agents",
@@ -523,7 +531,27 @@ it("migrates a user_version 3 file with task_agents and task_runs", async () => 
   ]);
   expect(read(openStore(directory), "A", "1")).toEqual(seed);
   expect(schema()).toEqual(migrated);
-  expect(userVersion(raw)).toBe(5);
+  expect(userVersion(raw)).toBe(6);
+});
+
+it("adds null retention to a v4 task without losing its journal or agent definition", async () => {
+  const directory = await createTempDir("spur-task-store-");
+  const store = new TaskStore(directory);
+  store.transaction((tx) => {
+    tx.create("A", input("Seed"), NOW);
+    tx.appendJournal("A", "1", { kind: "note", sessionId: null, details: { text: "keep" } }, NOW);
+    tx.putAgent("A", "dev", 0, agentInput, NOW);
+  });
+  store.close();
+  const raw = new DatabaseSync(join(directory, dbFile));
+  onTestFinished(() => raw.close());
+  raw.exec(`${DROP_V6} ${DROP_V5} PRAGMA user_version = 4`);
+  openStore(directory).transaction((tx) => {
+    expect(tx.get("A", "1")).toEqual(seed);
+    expect(tx.listJournal("A", "1", { after: 0, limit: 1 })[0]?.details).toEqual({ text: "keep" });
+    expect(tx.getAgent("A", "dev")).toMatchObject(agentInput);
+  });
+  expect(userVersion(raw)).toBe(6);
 });
 
 const agentInput = {
@@ -534,9 +562,9 @@ const agentInput = {
   readOnly: false,
   maxCopies: 2,
   onDone: [{ from: "in_progress", to: "review" }],
-} as const;
+} satisfies AgentDefinitionInput;
 
-it("migrates a v4 task home, assignment, workflow, journal and run without enrolling tasks", async () => {
+it("migrates v5 archive, retention, task home and history without enrolling tasks", async () => {
   const directory = await createTempDir("spur-task-store-");
   const initial = new TaskStore(directory);
   const snapshot = (tx: TaskTransaction) => ({
@@ -561,7 +589,19 @@ it("migrates a v4 task home, assignment, workflow, journal and run without enrol
       NOW,
     );
     tx.create("A", input("Original", { status: "review", assignedAgent: "dev" }), NOW);
-    tx.create("A", input("Dependency", { status: "done" }), NOW);
+    const archived = tx.create("A", input("Dependency", { status: "done" }), NOW);
+    expect(
+      tx.update(
+        "A",
+        archived.id,
+        archived.revision,
+        {
+          archivedAtMs: Date.parse(NOW),
+          retentionDays: 17,
+        },
+        NOW,
+      ),
+    ).toMatchObject({ status: "ok" });
     tx.db
       .prepare("INSERT INTO task_bindings VALUES (?, ?, ?, ?)")
       .run("A", "worktree:home", "1", NOW);
@@ -588,12 +628,12 @@ it("migrates a v4 task home, assignment, workflow, journal and run without enrol
   });
   initial.close();
   const raw = new DatabaseSync(join(directory, dbFile));
-  raw.exec(`${DROP_V5} PRAGMA user_version = 4`);
+  raw.exec(`${DROP_V6} PRAGMA user_version = 5`);
   raw.close();
   for (let opening = 0; opening < 2; opening += 1) {
     const store = new TaskStore(directory);
     store.transaction((tx) => {
-      expect(userVersion(tx.db)).toBe(5);
+      expect(userVersion(tx.db)).toBe(6);
       expect(snapshot(tx)).toEqual(original);
       expect(tx.db.prepare("SELECT * FROM task_queue_tasks").all()).toEqual([]);
       expect(tx.db.prepare("SELECT * FROM task_queue_occurrences").all()).toEqual([]);
@@ -606,13 +646,7 @@ it("stores agent definitions under revision CAS, scoped per project", async () =
   const store = openStore(await createTempDir("spur-task-store-"));
   store.transaction((tx) => {
     expect(tx.listAgents("A")).toEqual([]);
-    const created = tx.putAgent(
-      "A",
-      "dev",
-      0,
-      { ...agentInput, onDone: [...agentInput.onDone] },
-      NOW,
-    );
+    const created = tx.putAgent("A", "dev", 0, agentInput, NOW);
     expect(created).toEqual({
       status: "ok",
       agent: {
@@ -735,12 +769,13 @@ it("lets a second migrator re-read user_version after the lock and skip", async 
   expect(userVersion(second)).toBe(0);
   expect(() => migrateTaskDb(racing)).not.toThrow();
   expect(interleaved).toBe(true);
-  expect(userVersion(second)).toBe(5);
+  expect(userVersion(second)).toBe(6);
   expect(
     second
       .prepare("SELECT name FROM pragma_table_info('tasks') WHERE name = 'assigned_member'")
       .get()?.name,
   ).toBe("assigned_member");
+  expect(second.prepare("SELECT COUNT(*) AS n FROM pragma_table_info('tasks')").get()?.n).toBe(17);
   expect(
     second.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'task_bindings'").get()?.n,
   ).toBe(1);

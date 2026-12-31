@@ -3,6 +3,7 @@ import {
   deleteSessionArtifactById,
   listSessionArtifacts,
   readSessionArtifact,
+  type ArtifactProvenance,
 } from "./session-artifacts.js";
 import { workspaceIdOf } from "./session-desk.js";
 import type { AppConfig, SessionArtifact, SessionGcStatus, SessionRecord } from "./types.js";
@@ -29,7 +30,7 @@ export function isReclaimSafeStatus(status: SessionRecord["status"]): status is 
  * attachment sharing the anchor dir can never match. Deleting a startup attachment id
  * breaks that session's respawn permanently (session-service.ts preservedStartupIds).
  */
-export function isEvictableArtifact(artifact: SessionArtifact): boolean {
+export function isEvictableArtifact(artifact: ArtifactProvenance): boolean {
   return (
     artifact.origin === "automatic" &&
     artifact.id.startsWith(AGENT_HISTORY_ARTIFACT_PREFIX) &&

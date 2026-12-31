@@ -46,7 +46,11 @@ export interface Task extends TaskInput {
   createdAt: string;
   updatedAt: string;
   assignedMember?: string;
+  archivedAtMs: number | null;
+  retentionDays: number | null;
 }
+
+type TaskPatch = Partial<Omit<TaskInput, "source"> & Pick<Task, "archivedAtMs" | "retentionDays">>;
 
 export interface OnDoneRule {
   from: string;
@@ -135,7 +139,7 @@ export interface TaskTransaction {
     projectId: string,
     id: string,
     expectedRevision: number,
-    patch: Partial<Omit<TaskInput, "source">>,
+    patch: TaskPatch,
     now: string,
   ): TaskWriteResult;
   get(projectId: string, id: string): Task | null;
@@ -226,6 +230,8 @@ interface TaskRow {
   paused: number;
   createdAt: BlobColumn;
   updatedAt: BlobColumn;
+  archivedAtMs: number | null;
+  retentionDays: number | null;
 }
 interface StatusSetRow {
   revision: number;
@@ -398,6 +404,15 @@ const MIGRATIONS: readonly ((db: DatabaseSync) => void)[] = [
   },
   (db) => {
     db.exec(`
+      ALTER TABLE tasks ADD COLUMN archived_at_ms INTEGER;
+      ALTER TABLE tasks ADD COLUMN retention_days INTEGER CHECK (retention_days > 0);
+      CREATE INDEX task_retention_due ON tasks (archived_at_ms + retention_days * 86400000)
+        WHERE archived_at_ms IS NOT NULL AND retention_days IS NOT NULL;
+      CREATE INDEX task_bindings_root ON task_bindings (binding_key);
+    `);
+  },
+  (db) => {
+    db.exec(`
       ALTER TABLE tasks ADD COLUMN assigned_member TEXT;
       CREATE INDEX tasks_assigned_member ON tasks (project_id, assigned_member)
         WHERE assigned_member IS NOT NULL;
@@ -475,8 +490,9 @@ const MIGRATIONS: readonly ((db: DatabaseSync) => void)[] = [
         INSERT INTO task_queue_projects (project_id, rank_revision) VALUES (NEW.project_id, 1)
           ON CONFLICT (project_id) DO UPDATE SET rank_revision = rank_revision + 1;
       END;
-      CREATE TRIGGER task_queue_rank_update AFTER UPDATE OF priority, status ON tasks
+      CREATE TRIGGER task_queue_rank_update AFTER UPDATE OF priority, status, archived_at_ms ON tasks
         WHEN OLD.priority != NEW.priority OR OLD.status != NEW.status
+          OR (OLD.archived_at_ms IS NULL) != (NEW.archived_at_ms IS NULL)
       BEGIN
         INSERT INTO task_queue_projects (project_id, rank_revision) VALUES (NEW.project_id, 1)
           ON CONFLICT (project_id) DO UPDATE SET rank_revision = rank_revision + 1;
@@ -487,6 +503,10 @@ const MIGRATIONS: readonly ((db: DatabaseSync) => void)[] = [
         INSERT INTO task_queue_tasks (project_id, task_id, status_generation)
           VALUES (NEW.project_id, NEW.id, 1)
           ON CONFLICT (project_id, task_id) DO UPDATE SET status_generation = status_generation + 1;
+      END;
+      CREATE TRIGGER task_queue_retire_occurrences AFTER UPDATE OF status, archived_at_ms ON tasks
+        WHEN OLD.status != NEW.status OR (OLD.archived_at_ms IS NULL AND NEW.archived_at_ms IS NOT NULL)
+      BEGIN
         UPDATE task_queue_occurrences SET state = 'retired'
           WHERE project_id = NEW.project_id AND task_id = NEW.id AND phase = 'live'
             AND (state = 'pending' OR id IN (SELECT occurrence_id FROM task_queue_attempts
@@ -513,7 +533,8 @@ const TASK_COLUMNS = `CAST(project_id AS BLOB) AS projectId, CAST(id AS BLOB) AS
   CAST(source AS BLOB) AS source, CAST(links AS BLOB) AS links,
   CAST(assigned_agent AS BLOB) AS assignedAgent, CAST(assigned_member AS BLOB) AS assignedMember,
   CAST(depends_on AS BLOB) AS dependsOn,
-  paused, CAST(created_at AS BLOB) AS createdAt, CAST(updated_at AS BLOB) AS updatedAt`;
+  paused, CAST(created_at AS BLOB) AS createdAt, CAST(updated_at AS BLOB) AS updatedAt,
+  archived_at_ms AS archivedAtMs, retention_days AS retentionDays`;
 const STATUS_SET_COLUMNS = `revision, CAST(statuses AS BLOB) AS statuses,
   CAST(initial_status AS BLOB) AS initialStatus, CAST(final_statuses AS BLOB) AS finalStatuses,
   CAST(updated_at AS BLOB) AS updatedAt`;
@@ -534,7 +555,9 @@ const PATCH_COLUMNS = {
   assignedAgent: "assigned_agent",
   dependsOn: "depends_on",
   paused: "paused",
-} as const satisfies Record<keyof Omit<TaskInput, "source">, string>;
+  archivedAtMs: "archived_at_ms",
+  retentionDays: "retention_days",
+} as const satisfies Record<keyof TaskPatch, string>;
 const SQLITE_BUSY = 5;
 const PRIORITIES: readonly string[] = ["low", "normal", "high", "urgent"];
 
@@ -621,6 +644,8 @@ function rowToTask(row: TaskRow): Task {
     paused: row.paused !== 0,
     createdAt: text(row.createdAt),
     updatedAt: text(row.updatedAt),
+    archivedAtMs: row.archivedAtMs,
+    retentionDays: row.retentionDays,
   };
 }
 
@@ -923,7 +948,13 @@ function buildTransaction(db: DatabaseSync, isDone: () => boolean): TaskTransact
               projectId,
               expectedRevision,
             )) as unknown as StatusSetRow[];
-      return row ? { status: "ok", set: rowToStatusSet(projectId, row) } : { status: "conflict" };
+      if (!row) return { status: "conflict" };
+      db.prepare(
+        `UPDATE tasks SET archived_at_ms = NULL, updated_at = ?, revision = revision + 1
+         WHERE project_id = ? AND archived_at_ms IS NOT NULL
+           AND status NOT IN (SELECT value FROM json_each(?))`,
+      ).run(now, projectId, finalStatuses);
+      return { status: "ok", set: rowToStatusSet(projectId, row) };
     },
     appendJournal(projectId, taskId, event, now) {
       live();

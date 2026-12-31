@@ -131,13 +131,19 @@ projects:
 `,
   );
   let daemon = await startServer(path, { info: () => undefined, warn: () => undefined });
-  const call = async (method: string, url: string, body?: unknown, token?: string) => {
+  const call = async (
+    method: string,
+    url: string,
+    body?: unknown,
+    token?: string,
+    agentCaller = true,
+  ) => {
     const response = await fetch(`http://127.0.0.1:${port}${url}`, {
       method,
       headers: {
         "content-type": "application/json",
         "x-spur-origin": "cli",
-        "x-spur-caller-session": "fixture",
+        ...(agentCaller ? { "x-spur-caller-session": "fixture" } : {}),
         ...(token ? { authorization: `Bearer ${token}` } : {}),
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -233,16 +239,39 @@ projects:
       body: { task: { revision: 3, assignee: null, status: "backlog" } },
     });
     expect(await assign(3, "human", op)).toMatchObject({ status: 200 });
+    const retention = { expectedRevision: 4, retentionDays: 17 };
+    expect(
+      await call("PATCH", "/tasks/api/1/retention", retention, undefined, false),
+    ).toMatchObject({ status: 403, body: { code: "task_forbidden" } });
+    expect(await call("PATCH", "/tasks/api/1/retention", retention, op)).toMatchObject({
+      status: 403,
+    });
+    expect(await call("PATCH", "/tasks/api/1/retention", retention, op, false)).toMatchObject({
+      status: 200,
+      body: { task: { retentionDays: 17, revision: 5 } },
+    });
+    expect(
+      await call(
+        "PATCH",
+        "/tasks/other/1/retention",
+        {
+          expectedRevision: 2,
+          retentionDays: 10,
+        },
+        undefined,
+        false,
+      ),
+    ).toMatchObject({ status: 200 });
 
     await daemon.stop();
     await writeFile(join(dataDir, "task-principals.json"), "malformed");
     daemon = await startServer(path, { info: () => undefined, warn: () => undefined });
     expect(
-      await call("PATCH", "/tasks/api/1", { expectedRevision: 4, assignedAgent: "a" }),
+      await call("PATCH", "/tasks/api/1", { expectedRevision: 5, assignedAgent: "a" }),
     ).toMatchObject({ status: 403 });
     expect(await call("GET", "/tasks/api/1")).toMatchObject({
       status: 200,
-      body: { task: { revision: 4, assignee: { kind: "member", id: "human" } } },
+      body: { task: { revision: 5, assignee: { kind: "member", id: "human" } } },
     });
   } finally {
     await daemon.stop();

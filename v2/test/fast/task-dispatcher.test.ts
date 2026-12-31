@@ -6,6 +6,8 @@ import { activeTaskAgentRoots, TaskAgentService, taskAgentPrompt } from "../../s
 import { TaskAuthority, taskTokenVerifier } from "../../src/task-authority.js";
 import { TaskDispatcher, type QueueBlock } from "../../src/task-dispatcher.js";
 import {
+  queueAgentReservations,
+  queueAttempt,
   recordQueueEdge,
   verifyQueueStatus,
   type QueueAttempt,
@@ -102,16 +104,20 @@ async function fixture() {
         withAgent: (project, id, fn) => agents.withAgent(project, id, fn),
         prompt: taskAgentPrompt,
         launch: async (attempt) => {
-          launches.push(attempt);
           await hooks.beforeDispatchBirth?.();
-          transaction((tx) => {
-            tx.setRunSession(project, attempt.runId, `fixture-${launches.length}`);
+          const id = `fixture-${launches.length + 1}`;
+          const owned = transaction((tx) => {
+            if (queueAttempt(tx, attempt.runId)?.state !== "prepared") return false;
+            tx.setRunSession(project, attempt.runId, id);
             tx.db
               .prepare(
                 "UPDATE task_queue_attempts SET state = 'owned', session_id = ? WHERE run_id = ?",
               )
-              .run(`fixture-${launches.length}`, attempt.runId);
+              .run(id, attempt.runId);
+            return true;
           });
+          if (!owned) return { status: "rejected", reason: "launch_rejected" };
+          launches.push(attempt);
           return { status: "owned" };
         },
         error: (error) => {
@@ -208,6 +214,135 @@ async function activate(dispatcher: TaskDispatcher, expectedRevision: number) {
     authorization,
   );
 }
+
+it("requires operator authority to archive and retains already owned dispatch work", async () => {
+  const context = await fixture();
+  const task = await context.create("Archive after worker");
+  const dispatcher = context.makeDispatcher();
+  await dispatcher.setPolicy(project, { expectedRevision: 0, rules: [schedule] }, authorization);
+  await activate(dispatcher, 1);
+  context.advance(60);
+  await dispatcher.tick();
+  expect(context.launches).toHaveLength(1);
+  const [launch] = context.launches;
+  if (!launch) throw new Error("missing fixture launch");
+  const finished = await context.tasks.changeStatus(
+    project,
+    task.id,
+    {
+      expectedRevision: task.revision,
+      status: "done",
+    },
+    authorization,
+  );
+  const archive = { expectedRevision: finished.task.revision, archived: true, retentionDays: 17 };
+  await expect(context.tasks.updateRetention(project, task.id, archive)).rejects.toMatchObject({
+    statusCode: 403,
+    payload: { code: "task_forbidden" },
+  });
+  const saved = await context.tasks.updateRetention(project, task.id, archive, authorization);
+  expect(saved.task).toMatchObject({
+    status: "done",
+    archivedAt: expect.any(String),
+    retentionDays: 17,
+  });
+  expect((await dispatcher.list(project, new URLSearchParams())).rows).toEqual([]);
+  expect(context.transaction((tx) => queueAttempt(tx, launch.runId))).toMatchObject({
+    state: "owned",
+    root: launch.root,
+    sessionId: "fixture-1",
+  });
+  expect(
+    context.transaction((tx) => queueAgentReservations(tx, project, launch.agentId, new Set())),
+  ).toEqual(["fixture-1"]);
+  context.advance(60);
+  await dispatcher.tick();
+  expect(context.launches).toHaveLength(1);
+  expect(context.transaction((tx) => tx.getRun(project, launch.runId))).not.toBeNull();
+});
+
+it("retires pending and prepared work on archive without requeueing it on unarchive", async () => {
+  const context = await fixture();
+  const task = await context.create("Archive prepared dispatch");
+  const pending = await context.create("Archive pending dispatch");
+  const dispatcher = context.makeDispatcher();
+  await dispatcher.setPolicy(project, { expectedRevision: 0, rules: [schedule] }, authorization);
+  await activate(dispatcher, 1);
+  const entered = Promise.withResolvers<void>();
+  const birth = Promise.withResolvers<void>();
+  context.hooks.beforeDispatchBirth = async () => {
+    entered.resolve();
+    await birth.promise;
+  };
+  context.advance(60);
+  const tick = dispatcher.tick();
+  try {
+    await Promise.race([
+      entered.promise,
+      tick.then(() => {
+        throw new Error("dispatch was not prepared");
+      }),
+    ]);
+    expect((await dispatcher.list(project, new URLSearchParams())).occurrences).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ taskId: task.id, phase: "live", state: "taken" }),
+        expect.objectContaining({ taskId: pending.id, phase: "live", state: "pending" }),
+      ]),
+    );
+    const { statuses } = await context.tasks.getStatuses(project);
+    await context.tasks.setStatuses(project, {
+      expectedRevision: 0,
+      statuses,
+      initialStatus: "todo",
+      finalStatuses: ["backlog", "done"],
+    });
+    const saved = await context.tasks.updateRetention(
+      project,
+      task.id,
+      {
+        expectedRevision: task.revision,
+        archived: true,
+      },
+      authorization,
+    );
+    await context.tasks.updateRetention(
+      project,
+      pending.id,
+      {
+        expectedRevision: pending.revision,
+        archived: true,
+      },
+      authorization,
+    );
+    expect(
+      context.transaction(
+        (tx) => tx.db.prepare("SELECT state FROM task_queue_attempts").get()?.state,
+      ),
+    ).toBe("refunded");
+    expect(
+      context.transaction((tx) => queueAgentReservations(tx, project, "a", new Set())),
+    ).toEqual([]);
+    await context.tasks.updateRetention(
+      project,
+      task.id,
+      {
+        expectedRevision: saved.task.revision,
+        archived: false,
+      },
+      authorization,
+    );
+  } finally {
+    birth.resolve();
+    await tick;
+  }
+  expect((await dispatcher.list(project, new URLSearchParams())).occurrences).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ taskId: task.id, phase: "live", state: "retired" }),
+      expect.objectContaining({ taskId: pending.id, phase: "live", state: "retired" }),
+    ]),
+  );
+  expect(context.launches).toEqual([]);
+});
 
 it("records a single shadow sample and starts a separate activation-relative clock", async () => {
   const context = await fixture();

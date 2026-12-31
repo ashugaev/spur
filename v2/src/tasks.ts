@@ -47,6 +47,7 @@ export type TaskErrorPayload =
       error: string;
     }
   | { code: "invalid_task" | "no_changes_requested"; error: string }
+  | { code: "task_not_final" | "task_not_archived" | "cleanup_preview_changed"; error: string }
   | { code: "invalid_status"; status: string; allowed: string[]; error: string }
   | { code: "invalid_statuses"; reason: string; error: string }
   | { code: "statuses_in_use"; inUse: { status: string; count: number }[]; error: string }
@@ -79,6 +80,9 @@ const TASK_ERROR_STATUS: Partial<Record<TaskErrorPayload["code"], 403 | 404 | 40
   knowledge_not_found: 404,
   agent_not_found: 404,
   revision_conflict: 409,
+  task_not_final: 409,
+  task_not_archived: 409,
+  cleanup_preview_changed: 409,
   copy_limit_reached: 409,
   run_key_conflict: 409,
   task_writer_busy: 409,
@@ -117,6 +121,8 @@ export interface TaskView {
   paused: boolean;
   createdAt: string;
   updatedAt: string;
+  archivedAt: string | null;
+  retentionDays: number | null;
 }
 
 export interface StatusSetView {
@@ -201,6 +207,17 @@ const updateSchema = z
 const statusChangeSchema = z
   .object({ expectedRevision: revisionSchema.min(1), status: z.string().min(1) })
   .strict();
+const retentionSchema = z
+  .object({
+    expectedRevision: revisionSchema.min(1),
+    archived: z.boolean().optional(),
+    retentionDays: revisionSchema.min(1).nullable().optional(),
+  })
+  .strict()
+  .refine(
+    (body) => body.archived !== undefined || body.retentionDays !== undefined,
+    "Supply archived or retentionDays",
+  );
 const authorSchema = z
   .string()
   .regex(/^[A-Za-z0-9_-]+$/)
@@ -363,6 +380,8 @@ function taskView(task: Task, set: TaskStatusSetInput): TaskView {
     paused: task.paused,
     createdAt: task.createdAt,
     updatedAt: task.updatedAt,
+    archivedAt: task.archivedAtMs === null ? null : new Date(task.archivedAtMs).toISOString(),
+    retentionDays: task.retentionDays,
   };
 }
 
@@ -436,6 +455,10 @@ interface Outcome<T> {
 
 export function effectiveStatusSet(tx: TaskTransaction, project: string): TaskStatusSetInput {
   return tx.getStatusSet(project) ?? DEFAULT_TASK_STATUSES;
+}
+
+export function taskStatusPatch(status: string, set: TaskStatusSetInput) {
+  return set.finalStatuses.includes(status) ? { status } : { status, archivedAtMs: null };
 }
 
 export function assertTaskProject(
@@ -682,7 +705,13 @@ export class TaskService {
       }
       this.assertRevision(current, request.expectedRevision);
       if (current.status === request.status) return { result: { task: taskView(current, set) } };
-      const written = tx.update(project, taskId, current.revision, { status: request.status }, now);
+      const written = tx.update(
+        project,
+        taskId,
+        current.revision,
+        taskStatusPatch(request.status, set),
+        now,
+      );
       if (written.status === "conflict") throw this.conflict(tx, project, taskId);
       const details = {
         revision: written.task.revision,
@@ -756,6 +785,56 @@ export class TaskService {
         event: {
           event: "task.updated",
           details: { taskId, revision: written.revision, fields: ["assignee"] },
+        },
+      };
+    });
+    return this.finish(project, outcome);
+  }
+
+  async updateRetention(
+    project: string,
+    taskId: string,
+    body: unknown,
+    authorization?: string,
+  ): Promise<{ task: TaskView }> {
+    this.assertProject(project);
+    const request = parseBody(retentionSchema, body, "invalid_task");
+    const outcome = await this.write((tx): Outcome<{ task: TaskView }> => {
+      const set = effectiveStatusSet(tx, project);
+      const current = this.requireTask(tx, project, taskId);
+      this.writeActor(tx, project, taskId, authorization, false);
+      this.assertRevision(current, request.expectedRevision);
+      if (request.archived === true && !set.finalStatuses.includes(current.status)) {
+        throw new TaskError({
+          code: "task_not_final",
+          error: "Move the task to a final status before archiving it",
+        });
+      }
+      const now = new Date();
+      const archivedAtMs =
+        request.archived === false
+          ? null
+          : (current.archivedAtMs ?? (request.archived === true ? now.getTime() : null));
+      const retentionDays =
+        request.retentionDays === undefined ? current.retentionDays : request.retentionDays;
+      const changed = [
+        ...(archivedAtMs === current.archivedAtMs ? [] : ["archivedAt"]),
+        ...(retentionDays === current.retentionDays ? [] : ["retentionDays"]),
+      ];
+      if (changed.length === 0) return { result: { task: taskView(current, set) } };
+      const written = tx.update(
+        project,
+        taskId,
+        current.revision,
+        { archivedAtMs, retentionDays },
+        now.toISOString(),
+      );
+      if (written.status === "conflict") throw this.conflict(tx, project, taskId);
+      return {
+        result: { task: taskView(written.task, set) },
+        event: {
+          event: "task.updated",
+          details: { taskId, revision: written.task.revision, fields: changed },
         },
       };
     });
