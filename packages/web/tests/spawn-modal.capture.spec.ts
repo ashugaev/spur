@@ -9,6 +9,11 @@ import {
   mockSessions,
   type ProjectInfo,
 } from "./fixtures.js";
+import {
+  chooseSpawnProject,
+  closeSpawnPanel,
+  openSpawnOptions,
+} from "./fixtures/spawn-controls.js";
 
 const ARTIFACTS_DIR = process.env.SPUR_SESSION_ARTIFACTS_DIR ?? "screenshots";
 const DEFAULT_PROJECTS: ProjectInfo[] = [{ id: "my-project", name: "my-project" }];
@@ -46,21 +51,19 @@ async function mockSlashCommands(page: Page): Promise<void> {
   });
 }
 
+async function mockSpawnPreflight(page: Page, branch: string | null): Promise<void> {
+  await page.route("**/api/preflight", (route) => route.fulfill({ json: { branch } }));
+}
+
 function modalShot(page: Page, heading: RegExp | string, name: string) {
-  return page
-    .getByRole("heading", { name: heading })
-    .locator("xpath=ancestor::div[contains(@class,'shadow')][1]")
-    .screenshot({ path: join(ARTIFACTS_DIR, name) });
+  return modalForHeading(page, heading).screenshot({ path: join(ARTIFACTS_DIR, name) });
 }
 
 function modalForHeading(page: Page, heading: RegExp | string) {
-  return page
-    .getByRole("heading", { name: heading })
-    .locator("xpath=ancestor::div[contains(@class,'shadow')][1]");
+  return page.getByRole("dialog", { name: heading, exact: true }).locator("[data-spawn-surface]");
 }
 
-async function expectModalGeometry(page: Page, heading: RegExp | string): Promise<number> {
-  const modal = modalForHeading(page, heading);
+async function expectModalInViewport(page: Page, modal: ReturnType<typeof modalForHeading>) {
   const box = await modal.boundingBox();
   expect(box).not.toBeNull();
   if (box) {
@@ -68,17 +71,22 @@ async function expectModalGeometry(page: Page, heading: RegExp | string): Promis
     expect(box.y + box.height).toBeLessThanOrEqual((page.viewportSize()?.height ?? 0) + 1);
   }
 
-  const body = modal.locator("[data-spawn-modal-body]");
-  await expect(body).toBeVisible();
-  const bodyGeometry = await body.evaluate((element) => ({
+  const surfaceGeometry = await modal.evaluate((element) => ({
     clientHeight: element.clientHeight,
     scrollHeight: element.scrollHeight,
     scrollTop: element.scrollTop,
   }));
-  expect(bodyGeometry.scrollHeight).toBeLessThanOrEqual(bodyGeometry.clientHeight + 1);
-  expect(bodyGeometry.scrollTop).toBe(0);
+  expect(surfaceGeometry.scrollHeight).toBeLessThanOrEqual(surfaceGeometry.clientHeight + 1);
+  expect(surfaceGeometry.scrollTop).toBe(0);
+}
 
-  const textarea = modal.getByRole("textbox").last();
+async function expectModalGeometry(
+  page: Page,
+  modal: ReturnType<typeof modalForHeading>,
+  promptName: string,
+): Promise<number> {
+  await expectModalInViewport(page, modal);
+  const textarea = modal.getByRole("textbox", { name: promptName, exact: true });
   const promptGeometry = await textarea.evaluate((element) => {
     const style = getComputedStyle(element);
     const padding = Number.parseFloat(style.paddingTop) + Number.parseFloat(style.paddingBottom);
@@ -90,26 +98,6 @@ async function expectModalGeometry(page: Page, heading: RegExp | string): Promis
   });
   expect(promptGeometry.writingHeight).toBeGreaterThanOrEqual(promptGeometry.lineHeight * 4 - 1);
   return promptGeometry.clientHeight;
-}
-
-async function expectAuxiliaryTargetVisible(
-  modal: ReturnType<typeof modalForHeading>,
-  scrollerSelector: string,
-  target: ReturnType<Page["locator"]>,
-): Promise<void> {
-  const scroller = modal.locator(scrollerSelector);
-  await scroller.evaluate((element) => {
-    element.scrollTop = element.scrollHeight;
-  });
-  await expect(target).toBeVisible();
-  const intersects = await target.evaluate((element, selector) => {
-    const targetRect = element.getBoundingClientRect();
-    const scrollerRect = element.closest(selector)?.getBoundingClientRect();
-    return Boolean(
-      scrollerRect && targetRect.bottom > scrollerRect.top && targetRect.top < scrollerRect.bottom,
-    );
-  }, scrollerSelector);
-  expect(intersects).toBe(true);
 }
 
 async function expectFooterInViewport(
@@ -176,8 +164,8 @@ test.describe("spawn modal capture", () => {
     await mockSessions(page, [], SHEPHERD_PROJECTS);
     await page.reload();
     await page.getByRole("button", { name: "Spawn Shepherd" }).click();
-    await expect(page.getByRole("combobox", { name: "Spawn project" })).toHaveValue(
-      "spur-shepherd",
+    await expect(page.getByRole("button", { name: "Spawn project" })).toHaveText(
+      "Shepherd (Built In)",
     );
     await modalShot(page, /spawn session/i, "spawn-modal-02-shepherd-spawn.png");
 
@@ -189,12 +177,13 @@ test.describe("spawn modal capture", () => {
     await mockSessionDetail(page, respawnSession);
     await page.goto(`/sessions/${respawnSession.id}`);
     await page.getByRole("button", { name: "Edit and respawn", exact: true }).click();
-    await expect(page.getByRole("combobox", { name: "Respawn agent" })).toBeVisible();
-    await expect(page.getByRole("button", { name: "Respawn model" })).toBeVisible();
-    await modalShot(page, "Edit & Respawn", "spawn-modal-03-respawn-layout.png");
-    await expect(page.getByRole("button", { name: "Slash" })).toBeVisible();
+    const respawnModal = modalForHeading(page, "Respawn");
+    await expect(respawnModal.getByRole("button", { name: "Respawn agent" })).toBeVisible();
+    await modalShot(page, "Respawn", "spawn-modal-03-respawn-layout.png");
+    await respawnModal.getByRole("textbox", { name: "Respawn prompt" }).fill("/");
+    await expect(respawnModal.getByRole("listbox", { name: "Slash suggestions" })).toBeVisible();
     await expect(page.getByRole("button", { name: /^respawn$/i })).toContainText("⌘ + ⏎");
-    await modalShot(page, "Edit & Respawn", "spawn-modal-04-respawn-footer.png");
+    await modalShot(page, "Respawn", "spawn-modal-04-respawn-footer.png");
 
     const deskSession = makeWorkingSession({
       id: "capture-desk-1",
@@ -205,10 +194,9 @@ test.describe("spawn modal capture", () => {
     await page.goto(`/sessions/${deskSession.id}`);
     await page.getByRole("button", { name: "Desk actions" }).click();
     await page.getByRole("menuitem", { name: "Spawn agent", exact: true }).click();
-    const deskModal = page
-      .getByRole("heading", { name: "Spawn agent" })
-      .locator("xpath=ancestor::div[contains(@class,'shadow')][1]");
-    await expect(deskModal.getByRole("button", { name: "Slash" })).toBeVisible();
+    const deskModal = modalForHeading(page, "Desk agent");
+    await deskModal.getByRole("textbox", { name: "Desk agent prompt" }).fill("/");
+    await expect(deskModal.getByRole("listbox", { name: "Slash suggestions" })).toBeVisible();
     await expect(deskModal.getByRole("button", { name: /^spawn$/i })).toContainText("⌘ + ⏎");
     await deskModal.screenshot({
       path: join(ARTIFACTS_DIR, "spawn-modal-05-desk-agent-footer.png"),
@@ -237,15 +225,17 @@ test.describe("spawn modal capture", () => {
     await page.goto("/");
     await page.getByRole("button", { name: /spawn session/i }).click();
     await expect(page.getByRole("heading", { name: /spawn session/i })).toBeVisible();
-    await page.getByRole("combobox", { name: "Spawn project" }).selectOption("council-project");
+    await chooseSpawnProject(page, "council-project");
 
-    const modeSelect = page.getByRole("combobox", { name: "Spawn session mode" });
-    await expect(modeSelect).toHaveValue("manager");
-    await expect(modeSelect.locator("option")).toHaveCount(2);
-    await modalShot(page, /spawn session/i, "spawn-modal-07-session-mode.png");
+    const options = await openSpawnOptions(page);
+    await options.getByRole("button", { name: /Mode manager/i }).click();
+    const modes = options.getByRole("group", { name: "Spawn session mode" });
+    await expect(modes.getByRole("radio", { name: "manager", exact: true })).toBeChecked();
+    await expect(modes.getByRole("radio")).toHaveCount(2);
+    await page.screenshot({ path: join(ARTIFACTS_DIR, "spawn-modal-07-session-mode.png") });
   });
 
-  test("session mode select stays within the viewport with a long mode name across breakpoints", async ({
+  test("session mode picker stays within the viewport with a long mode name across breakpoints", async ({
     page,
   }) => {
     await mockModels(page);
@@ -278,11 +268,17 @@ test.describe("spawn modal capture", () => {
       await page.goto("/");
       await page.getByRole("button", { name: /spawn session/i }).click();
       await expect(page.getByRole("heading", { name: /spawn session/i })).toBeVisible();
-      await page.getByRole("combobox", { name: "Spawn project" }).selectOption("council-project");
+      await chooseSpawnProject(page, "council-project");
 
-      const modeSelect = page.getByRole("combobox", { name: "Spawn session mode" });
-      await expect(modeSelect).toHaveValue("manager");
-      const box = await modeSelect.boundingBox();
+      const options = await openSpawnOptions(page);
+      await options.getByRole("button", { name: /^Mode /i }).click();
+      const modes = options.getByRole("group", { name: "Spawn session mode" });
+      await modes.getByRole("radio", { name: "principal-engineering-review-committee" }).check();
+      const modeTrigger = options.getByRole("button", {
+        name: /Mode principal-engineering-review-committee/i,
+      });
+      await modeTrigger.scrollIntoViewIfNeeded();
+      const box = await modeTrigger.boundingBox();
       expect(box).not.toBeNull();
       if (box) {
         expect(box.x).toBeGreaterThanOrEqual(0);
@@ -296,13 +292,12 @@ test.describe("spawn modal capture", () => {
       );
       expect(overflow).toBeLessThanOrEqual(1);
 
-      const modal = page
-        .getByRole("heading", { name: /spawn session/i })
-        .locator("xpath=ancestor::div[contains(@class,'shadow')][1]");
-      await modal.screenshot({
+      await page.screenshot({
         path: join(ARTIFACTS_DIR, `spawn-modal-08-session-mode-${viewport.label}.png`),
       });
 
+      await modeTrigger.click();
+      await closeSpawnPanel(page, options);
       await page.getByRole("button", { name: "Close", exact: true }).click();
     }
   });
@@ -326,10 +321,10 @@ test.describe("spawn modal capture", () => {
     await page.goto("/");
     await page.getByRole("button", { name: /spawn session/i }).click();
     await expect(page.getByRole("heading", { name: /spawn session/i })).toBeVisible();
-    await expect(page.getByRole("combobox", { name: "Spawn session mode" })).toHaveValue("manager");
-    const modal = page
-      .getByRole("heading", { name: /spawn session/i })
-      .locator("xpath=ancestor::div[contains(@class,'shadow')][1]");
+    const options = await openSpawnOptions(page);
+    await expect(options.getByRole("button", { name: /Mode manager/i })).toBeVisible();
+    await closeSpawnPanel(page, options);
+    const modal = modalForHeading(page, /spawn session/i);
     const box = await modal.boundingBox();
     expect(box).not.toBeNull();
     if (box) {
@@ -342,6 +337,7 @@ test.describe("spawn modal capture", () => {
   test("desktop prompt shrinks to four lines and owns long-text scrolling", async ({ page }) => {
     await mockModels(page);
     await mockSlashCommands(page);
+    await mockSpawnPreflight(page, null);
     await mockSessions(
       page,
       [makeWorkingSession({ id: "capture-spawn-responsive", project: "my-project" })],
@@ -354,7 +350,8 @@ test.describe("spawn modal capture", () => {
       await page.goto("/");
       await page.getByRole("button", { name: /spawn session/i }).click();
       await expect(page.getByRole("heading", { name: /spawn session/i })).toBeVisible();
-      promptHeights.push(await expectModalGeometry(page, /spawn session/i));
+      const modal = modalForHeading(page, /spawn session/i);
+      promptHeights.push(await expectModalGeometry(page, modal, "Prompt..."));
       await expect(page.getByRole("button", { name: /^spawn$/i })).toBeVisible();
       await page.getByRole("button", { name: "Close", exact: true }).click();
     }
@@ -365,7 +362,7 @@ test.describe("spawn modal capture", () => {
     await page.goto("/");
     await page.getByRole("button", { name: /spawn session/i }).click();
     const modal = modalForHeading(page, /spawn session/i);
-    const textarea = modal.getByRole("textbox").last();
+    const textarea = modal.getByRole("textbox", { name: "Prompt...", exact: true });
     await textarea.fill(Array.from({ length: 30 }, (_, index) => `line ${index}`).join("\n"));
     const textScroll = await textarea.evaluate((element) => {
       element.scrollTop = element.scrollHeight;
@@ -377,7 +374,7 @@ test.describe("spawn modal capture", () => {
     });
     expect(textScroll.scrollHeight).toBeGreaterThan(textScroll.clientHeight);
     expect(textScroll.scrollTop).toBeGreaterThan(0);
-    await expectModalGeometry(page, /spawn session/i);
+    await expectModalGeometry(page, modal, "Prompt...");
   });
 
   test("dense spawn controls remain reachable at the short viewport", async ({ page }) => {
@@ -400,16 +397,21 @@ test.describe("spawn modal capture", () => {
     await page.goto("/");
     await page.getByRole("button", { name: /spawn session/i }).click();
     const modal = modalForHeading(page, /spawn session/i);
-    await modal.getByLabel("Auto-close session").check();
-    const addStep = modal.getByRole("button", { name: "+ Step" });
+    await mockSpawnPreflight(page, "feature/dense-spawn");
+    await modal.getByRole("textbox", { name: "Prompt...", exact: true }).fill("Dense spawn task");
+    const options = await openSpawnOptions(page);
+    await options.getByRole("checkbox", { name: "Auto-close session" }).check();
+    const addStep = options.getByRole("button", { name: "Add follow-up", exact: true });
     for (let index = 0; index < 8; index += 1) {
-      await addStep.evaluate((button: HTMLButtonElement) => button.click());
+      await addStep.click();
     }
 
-    await expectModalGeometry(page, /spawn session/i);
-    await expectAuxiliaryTargetVisible(modal, "[data-spawn-modal-controls]", addStep);
-    await expect(modal.getByLabel("Auto-close conditions")).toBeAttached();
-    await expect(modal.getByPlaceholder("Base branch")).toBeAttached();
+    await expect(options.getByRole("textbox", { name: "Step 8" })).toBeVisible();
+    await expect(addStep).toBeInViewport();
+    await expect(options.getByLabel("Auto-close conditions")).toBeAttached();
+    await expect(options.getByPlaceholder("Base branch")).toBeAttached();
+    await closeSpawnPanel(page, options);
+    await expectModalGeometry(page, modal, "Prompt...");
     await expectFooterInViewport(page, modal, /^spawn$/i);
   });
 
@@ -441,8 +443,8 @@ test.describe("spawn modal capture", () => {
     await page.setViewportSize({ width: 375, height: 340 });
     await page.goto(`/sessions/${session.id}`);
     await page.getByRole("button", { name: "Edit and respawn", exact: true }).click();
-    const modal = modalForHeading(page, "Edit & Respawn");
-    const textarea = modal.getByPlaceholder("Initial message...");
+    const modal = modalForHeading(page, "Respawn");
+    const textarea = modal.getByRole("textbox", { name: "Respawn prompt" });
     await textarea.evaluate((element) => {
       const transfer = new DataTransfer();
       transfer.items.add(new File(["PNG"], "new-context.png", { type: "image/png" }));
@@ -454,15 +456,24 @@ test.describe("spawn modal capture", () => {
         }),
       );
     });
-    await expect(modal.locator('img[alt="new-context.png"]')).toBeAttached();
+    const removeUpload = modal.getByRole("button", { name: "Remove new-context.png" });
+    await expect(removeUpload).toBeInViewport({ ratio: 1 });
     await modal.getByRole("button", { name: /start voice recording/i }).click();
-    await expect(modal.getByText(/Microphone denied in test/i)).toBeAttached();
+    await expect(modal.getByText(/Microphone denied in test/i)).toBeInViewport({ ratio: 1 });
 
-    await expectModalGeometry(page, "Edit & Respawn");
-    await expect(modal.getByRole("note")).toBeAttached();
-    const lastImage = modal.locator('img[alt="startup-11.png"]');
-    await expectAuxiliaryTargetVisible(modal, "[data-spawn-modal-extras]", lastImage);
+    await expectModalGeometry(page, modal, "Respawn prompt");
+    await expect(modal.getByRole("note")).toBeInViewport({ ratio: 1 });
+    await expect(modal.getByRole("button", { name: "startup-0.png", exact: true })).toBeInViewport({
+      ratio: 1,
+    });
+    const lastImage = modal.getByRole("button", { name: "startup-11.png", exact: true });
+    await lastImage.scrollIntoViewIfNeeded();
+    await expect(lastImage).toBeInViewport({ ratio: 1 });
     await expectFooterInViewport(page, modal, /^respawn$/i);
+    await lastImage.click();
+    await expect(lastImage).toHaveAttribute("aria-pressed", "false");
+    await removeUpload.click();
+    await expect(removeUpload).toHaveCount(0);
   });
 
   test("dense desk steps remain reachable at the short viewport", async ({ page }) => {
@@ -479,13 +490,17 @@ test.describe("spawn modal capture", () => {
     await page.getByRole("button", { name: "Task actions" }).click();
     await page.getByRole("menuitem", { name: "Add agent", exact: true }).click();
     const modal = modalForHeading(page, "Spawn agent");
-    const addStep = modal.getByRole("button", { name: "+ Step" });
+    await modal.getByRole("textbox", { name: "Agent prompt", exact: true }).fill("Dense desk task");
+    const options = await openSpawnOptions(page);
+    const addStep = options.getByRole("button", { name: "Add follow-up", exact: true });
     for (let index = 0; index < 8; index += 1) {
-      await addStep.evaluate((button: HTMLButtonElement) => button.click());
+      await addStep.click();
     }
 
-    await expectModalGeometry(page, "Spawn agent");
-    await expectAuxiliaryTargetVisible(modal, "[data-spawn-modal-controls]", addStep);
+    await expect(options.getByRole("textbox", { name: "Step 8" })).toBeVisible();
+    await expect(addStep).toBeInViewport();
+    await closeSpawnPanel(page, options);
+    await expectModalGeometry(page, modal, "Agent prompt");
     await expectFooterInViewport(page, modal, /^spawn$/i);
   });
 });

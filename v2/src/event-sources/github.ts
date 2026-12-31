@@ -143,7 +143,7 @@ function isGitHubBadCredentialsError(text: string): boolean {
 // name several PR numbers or a PR number belonging to a different session, so this
 // predicate must stay this narrow or a healthy co-batched session could be mistaken
 // for a dead one.
-function isGitHubPermanentNotFoundError(text: string, prNumber: number): boolean {
+export function isGitHubPermanentNotFoundError(text: string, prNumber: number): boolean {
   const lower = text.toLowerCase();
   if (!lower.includes("could not resolve to a") || !lower.includes("pullrequest")) return false;
   if (isGitHubRateLimitError(text) || isGitHubBadCredentialsError(text)) return false;
