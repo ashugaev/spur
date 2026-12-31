@@ -2890,20 +2890,24 @@ interface SessionListingOptions {
   select?: (session: SessionRecord) => boolean;
 }
 
+// foldProjectCase also reads every project dir whose name matches a requested
+// project ignoring ASCII case: on a case-insensitive volume, projects Fold and
+// fold share one directory, named after whichever was written first.
 export function listSessions(
   dataDir: string,
   projects: readonly string[] = [],
-  options?: SessionListingOptions,
+  options?: SessionListingOptions & { foldProjectCase?: boolean },
 ): SessionRecord[] {
   return collectSessions(
     dataDir,
-    projects,
+    options?.foldProjectCase ? projects.map((project) => project.toLowerCase()) : projects,
     (path) =>
       options?.strict
         ? readSessionFileCached(dataDir, path, true)
         : tryReadSessionFile(dataDir, path),
     options?.strict,
     options?.select,
+    options?.foldProjectCase,
   );
 }
 
@@ -2913,6 +2917,7 @@ function collectSessions(
   read: (path: string) => SessionRecord | null,
   strict = false,
   select?: (session: SessionRecord) => boolean,
+  foldProjectCase = false,
 ): SessionRecord[] {
   const rootDir = join(dataDir, "sessions");
   const readRoot = () => readdirSync(rootDir, { withFileTypes: true });
@@ -2927,7 +2932,8 @@ function collectSessions(
   const visited = new Set<string>();
   const visitedDirs = new Set<string>();
   for (const entry of entries) {
-    if (projects.length && !projects.includes(entry.name)) continue;
+    const dirProject = foldProjectCase ? entry.name.toLowerCase() : entry.name;
+    if (projects.length && !projects.includes(dirProject)) continue;
     if (strict && entry.isSymbolicLink()) {
       throw new InvalidSessionMetadataError(`Unexpected session project symlink: ${entry.name}`);
     }
