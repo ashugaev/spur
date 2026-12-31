@@ -3289,7 +3289,8 @@ export async function startServer(
               }),
             }
           : humanTodoOptions(origin, callerHeader);
-        sendJson(response, 200, await service.handoff(handoffSessionId, body, todoOptions));
+        const successor = await service.handoff(handoffSessionId, body, todoOptions);
+        if (!response.destroyed) sendJson(response, 200, successor);
         return;
       }
 

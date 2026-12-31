@@ -2348,6 +2348,9 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     ...triggerBirth,
     ...handoffIdempotency,
     ...handoffSourceId,
+    ...(handoffSourceId.handoffSourceId && normalizedSession.handoffLaunchUnconfirmed === true
+      ? { handoffLaunchUnconfirmed: true as const }
+      : {}),
     ...telegramHandoffCompletion,
     // Legacy on-disk records only have `deskId` (or neither field); this is
     // where a pre-workspaceId record gets migrated in memory on every read.

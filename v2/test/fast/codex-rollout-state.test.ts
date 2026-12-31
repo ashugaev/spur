@@ -738,6 +738,68 @@ describe("readCodexRolloutState", () => {
     expect(result.lastProgressMs).toBe(Date.parse("2026-05-10T11:05:00.000Z"));
   });
 
+  it.each(["cyber_policy", "legacy error"])(
+    "reads a provider refusal from task_complete %s until the next turn",
+    async (format) => {
+      const refusal =
+        "This content can't be shown. We take extra care with some cybersecurity requests.";
+      const at = "2026-12-30T21:16:00.000Z";
+      const lines = [
+        eventLine(at, "task_started", { turn_id: "refused" }),
+        eventLine(at, "task_complete", {
+          turn_id: "refused",
+          error:
+            format === "cyber_policy"
+              ? { message: "Request refused", codex_error_info: "cyber_policy" }
+              : { message: refusal },
+        }),
+      ];
+      const sessionsDir = await makeSessionsDir(lines.join("\n"), "rollout-refusal.jsonl");
+      const reader = { files: new Map() };
+      const refused = await readCodexRolloutState(sessionsDir, reader);
+      expect(refused.rollout).toMatchObject({
+        state: "error",
+        providerRefused: true,
+        turnId: "refused",
+      });
+      expect(refused.rateLimit?.limited).not.toBe(true);
+
+      const newer = "2026-12-30T21:17:00.000Z";
+      await writeFile(
+        join(sessionsDir, "2026", "04", "19", "rollout-refusal.jsonl"),
+        [
+          ...lines,
+          eventLine(newer, "task_started", { turn_id: "next" }),
+          eventLine(newer, "user_message", { message: refusal }),
+        ].join("\n"),
+      );
+      expect((await readCodexRolloutState(sessionsDir, reader)).rollout).toMatchObject({
+        state: "working",
+        turnId: "next",
+      });
+    },
+  );
+
+  it("keeps a successful assistant message with a refusal banner in waiting", async () => {
+    const message =
+      "This content can't be shown. We take extra care with some cybersecurity requests.";
+    const at = "2026-12-30T21:16:00.000Z";
+    const sessionsDir = await makeSessionsDir(
+      [
+        eventLine(at, "user_message", { message }),
+        JSON.stringify({
+          timestamp: at,
+          type: "response_item",
+          payload: { type: "function_call_output", output: message },
+        }),
+        eventLine(at, "task_complete", { last_agent_message: message, error: null }),
+      ].join("\n"),
+    );
+    const { rollout } = await readCodexRolloutState(sessionsDir);
+    expect(rollout?.state).toBe("waiting");
+    expect(rollout).not.toHaveProperty("providerRefused");
+  });
+
   it("reads waiting from a real task_complete rollout tail", async () => {
     const content = await readFile(STALE_WORKING_FIXTURE, "utf8");
     const sessionsDir = await makeSessionsDir(content, "rollout-stale.jsonl");
