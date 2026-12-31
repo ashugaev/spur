@@ -2,8 +2,15 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type * as EventSources from "../../src/event-sources/index.js";
+import { readPendingSendBatches, readSession, writeSession } from "../../src/metadata.js";
 import { startServer } from "../../src/server.js";
-import type { CronJobEditDraft, CronJobsResponse } from "../../src/types.js";
+import type * as Triggers from "../../src/triggers.js";
+import type {
+  CronJobEditDraft,
+  CronJobsResponse,
+  SessionRecord,
+  SessionView,
+} from "../../src/types.js";
 import { cleanupTrackedTempDirs, createTempDir, findFreePort } from "../helpers/common.js";
 
 // While armed, the next sources stop() runs the real stop and then hangs until release(): the
@@ -42,6 +49,15 @@ const teardownBlock = vi.hoisted(() => {
   };
 });
 
+const activation = vi.hoisted(() => ({
+  beforeSources: undefined as
+    | ((deps: Parameters<typeof EventSources.startConfiguredSources>[0]) => Promise<void>)
+    | undefined,
+  guards: [] as NonNullable<
+    Parameters<typeof Triggers.startConfiguredTriggers>[0]["isTriggerSendAllowed"]
+  >[],
+}));
+
 vi.mock("../../src/event-sources/index.js", async (importOriginal) => {
   const actual = await importOriginal<typeof EventSources>();
   return {
@@ -49,14 +65,28 @@ vi.mock("../../src/event-sources/index.js", async (importOriginal) => {
     startConfiguredSources: async (
       ...args: Parameters<typeof actual.startConfiguredSources>
     ): ReturnType<typeof actual.startConfiguredSources> => {
+      await activation.beforeSources?.(args[0]);
       const controller = await actual.startConfiguredSources(...args);
       return { ...controller, stop: () => teardownBlock.stop(controller.stop) };
     },
   };
 });
 
+vi.mock("../../src/triggers.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof Triggers>();
+  return {
+    ...actual,
+    startConfiguredTriggers: (deps: Parameters<typeof actual.startConfiguredTriggers>[0]) => {
+      if (deps.isTriggerSendAllowed) activation.guards.push(deps.isTriggerSendAllowed);
+      return actual.startConfiguredTriggers(deps);
+    },
+  };
+});
+
 afterEach(async () => {
   teardownBlock.release();
+  activation.beforeSources = undefined;
+  activation.guards.length = 0;
   await cleanupTrackedTempDirs();
 });
 
@@ -107,13 +137,21 @@ function projectYaml(root: string, projectId: string): string {
   ].join("\n");
 }
 
-async function boot() {
+async function boot(
+  prepare?: (fixture: {
+    root: string;
+    port: number;
+    configPath: string;
+    dataDir: string;
+  }) => Promise<void>,
+) {
   const root = await createTempDir("spur-config-follow-");
   await mkdir(join(root, "repo"), { recursive: true });
   await mkdir(join(root, "data"), { recursive: true });
   const port = await findFreePort();
   const configPath = join(root, "spur.yaml");
   await writeFile(configPath, yaml(port, root, false), "utf8");
+  await prepare?.({ root, port, configPath, dataDir: join(root, "data") });
   const server = await startServer(configPath, { info: () => undefined, warn: () => undefined });
   return { root, port, configPath, dataDir: join(root, "data"), server };
 }
@@ -142,6 +180,143 @@ async function until(check: () => Promise<boolean>): Promise<void> {
 }
 
 describe("registered spur.yaml changed by a fast-forward", () => {
+  it("refreshes retained trigger permissions only when automation activates", async () => {
+    const sessionId = "demo-1";
+    const origin = `${JSON.stringify(["demo", "nightly", "audit", "old:occurrence"])}:0`;
+    const birthRequest = { project: "demo", prompt: "audit sessions", allowedTriggers: ["review"] };
+    const policyYaml = (port: number, root: string, allowlist: string) =>
+      yaml(port, root, false)
+        .replace("    triggers:", "      watch: {type: github, runOnStart: false}\n    triggers:")
+        .replace(
+          "          prompt: audit sessions",
+          `          prompt: audit sessions${allowlist}`,
+        ) +
+      "\n      review: {source: watch, event: 'github:label_added', send: {interrupt: false}}\n";
+    const deny = "\n          allowedTriggers: []";
+    const permit = "\n          allowedTriggers: [review]";
+    const { root, port, configPath, dataDir, server } = await boot(async (fixture) => {
+      await writeFile(fixture.configPath, policyYaml(fixture.port, fixture.root, deny));
+      const record: SessionRecord = {
+        id: sessionId,
+        project: "demo",
+        agent: "claude",
+        prompt: birthRequest.prompt,
+        branch: "feature/check",
+        worktree: false,
+        worktreePath: join(fixture.root, "repo"),
+        tmuxSession: `fixture-${sessionId}`,
+        launchCommand: "claude",
+        status: "stopped",
+        stopReason: "manual_pause",
+        retainInList: true,
+        createdAt: "2026-12-30T12:00:00Z",
+        updatedAt: "2026-12-30T12:00:00Z",
+        allowedTriggers: ["review"],
+        triggerBirthKey: origin,
+        triggerBirthRequest: birthRequest,
+      };
+      writeSession(fixture.dataDir, record);
+      writeSession(fixture.dataDir, { ...record, id: "demo-2", triggerBirthKey: "api:manual" });
+      writeSession(fixture.dataDir, {
+        ...record,
+        id: "demo-3",
+        triggerBirthKey: origin.replace("nightly", "other"),
+      });
+    });
+    const log = () => readFile(join(dataDir, "events.jsonl"), "utf8");
+    const updates = async () =>
+      (await log()).split("\n").filter((line) => line.includes('"trigger.permissions.updated"'));
+    const readPolicy = async (id: string) => {
+      const response = await fetch(`http://127.0.0.1:${port}/sessions/${id}`);
+      expect(response.status).toBe(200);
+      return ((await response.json()) as SessionView).allowedTriggers;
+    };
+    let rejectStartup!: () => void;
+    const keepStartupPending = new Promise<void>((_resolve, reject) => {
+      rejectStartup = () => reject(new Error("candidate source startup failed"));
+    });
+    let staged = false;
+    try {
+      const oldGuard = activation.guards[0]!;
+      expect(await readPolicy(sessionId)).toEqual([]);
+      expect(await readPolicy("demo-2")).toEqual(["review"]);
+      expect(await readPolicy("demo-3")).toEqual(["review"]);
+      expect(await updates()).toHaveLength(1);
+      expect(oldGuard(sessionId, "review")).toBe(false);
+      activation.beforeSources = async (deps) => {
+        activation.beforeSources = undefined;
+        deps.bus.emit({
+          name: "github:label_added",
+          occurrenceId: "during-candidate-startup",
+          projectId: "demo",
+          sourceId: "watch",
+          data: {
+            sessionId,
+            prNumber: 42,
+            prTitle: "Review retained permissions",
+            repo: "acme/app",
+            prUrl: "https://github.com/acme/app/pull/42",
+            signals: [
+              {
+                key: "label_added:1",
+                kind: "label_added",
+                label: "review:requested",
+                text: "Review requested",
+              },
+            ],
+          },
+        });
+        staged = true;
+        await keepStartupPending;
+      };
+      await writeFile(configPath, policyYaml(port, root, permit));
+      const failed = emitAndAck(server, "demo", configPath);
+      await until(
+        async () => staged && readPendingSendBatches(dataDir).has(`demo:review:${sessionId}`),
+      );
+      expect(oldGuard(sessionId, "review")).toBe(false);
+      expect(await updates()).toHaveLength(1);
+      expect(await log()).not.toContain('"reason":"trigger_not_allowed"');
+      rejectStartup();
+      expect(await failed).toBe(false);
+      expect(oldGuard(sessionId, "review")).toBe(false);
+      expect(readPendingSendBatches(dataDir).has(`demo:review:${sessionId}`)).toBe(true);
+      expect(await updates()).toHaveLength(1);
+
+      expect(await emitAndAck(server, "demo", configPath)).toBe(true);
+      expect(oldGuard(sessionId, "review")).toBe(true);
+      expect(await readPolicy(sessionId)).toEqual(["review"]);
+      const listResponse = await fetch(`http://127.0.0.1:${port}/sessions`);
+      const list = (await listResponse.json()) as SessionView[];
+      expect(list.find(({ id }) => id === sessionId)?.allowedTriggers).toEqual(["review"]);
+      expect(await updates()).toHaveLength(2);
+      expect((await updates())[1]).toContain('"before":[],"after":["review"]');
+
+      await writeFile(configPath, policyYaml(port, root, ""));
+      expect(await emitAndAck(server, "demo", configPath)).toBe(true);
+      expect(await readPolicy(sessionId)).toBeUndefined();
+      expect(oldGuard(sessionId, "other-send")).toBe(true);
+      expect(await updates()).toHaveLength(3);
+      expect(await emitAndAck(server, "demo", configPath)).toBe(true);
+      expect(await updates()).toHaveLength(3);
+      await writeFile(
+        configPath,
+        policyYaml(port, root, "").replace("      audit:", "      renamed:"),
+      );
+      expect(await emitAndAck(server, "demo", configPath)).toBe(true);
+      expect(await readPolicy(sessionId)).toEqual(["review"]);
+      expect(await updates()).toHaveLength(4);
+      expect(readSession(dataDir, sessionId)).toMatchObject({
+        triggerBirthKey: origin,
+        triggerBirthRequest: birthRequest,
+        allowedTriggers: ["review"],
+      });
+    } finally {
+      if (staged) rejectStartup();
+      await server.stop();
+    }
+  });
+
   it("reloads the registry once and ignores an unchanged file", async () => {
     const { root, port, configPath, dataDir, server } = await boot();
     try {

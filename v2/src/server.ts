@@ -1180,7 +1180,6 @@ export async function startServer(
   await service.recoverManagedAuthorization();
   service.startBackgroundLoops();
   service.startTaskBindingSweep();
-  const bus = new EventBus();
   const sendAdmissions: TriggerSendAdmissions = new Map();
   let triggers: TriggerGroupController | null = null;
   let sources: Awaited<ReturnType<typeof startConfiguredSources>> | null = null;
@@ -1222,22 +1221,37 @@ export async function startServer(
     sendError(response, status, message);
   };
   const startAutomation = async (): Promise<void> => {
+    const bus = new EventBus();
+    // Sources can advance durable cursors during startup. Stage their work
+    // immediately and let trigger execution wait for the permission commit.
+    let activate!: (active: boolean) => void;
+    const activation = new Promise<boolean>((resolve) => {
+      activate = resolve;
+    });
     const nextTriggers = startConfiguredTriggers({
       config: service.config,
       bus,
       sessionService: service,
       autoPing,
       sendAdmissions,
+      activation,
       memoryHoldEngaged: () => service.memoryHoldEngaged(),
+      isTriggerSendAllowed: (sessionId, triggerId) =>
+        service.isTriggerSendAllowed(sessionId, triggerId),
       noticeBlockedTrigger: (sessionId, triggerId) =>
         service.noticeBlockedTrigger(sessionId, triggerId),
+      noticePrOwnerBlockedTrigger: (sessionId, triggerId, batch) =>
+        service.noticePrOwnerBlockedTrigger(sessionId, triggerId, batch),
       logger: {
         warn: logger.warn ?? writeStderr,
         ...(logger.info ? { info: logger.info } : {}),
       },
     });
+    let nextSources: typeof sources = null;
+    let nextBacklogs: typeof backlogs = null;
+    let nextRuntimeLogs: typeof runtimeLogs = null;
     try {
-      const nextSources = await startConfiguredSources({
+      nextSources = await startConfiguredSources({
         config: service.config,
         bus,
         logger: {
@@ -1265,21 +1279,25 @@ export async function startServer(
         },
         listProjects: async () => spawnableProjects(service.listProjects()),
       });
-      const nextBacklogs = startConfiguredBacklogs({
+      nextBacklogs = startConfiguredBacklogs({
         config: service.config,
         logger: {
           ...(logger.info ? { info: logger.info } : {}),
           ...(logger.warn ? { warn: logger.warn } : {}),
         },
       });
+      nextRuntimeLogs = startRuntimeLogCollector(service.config);
+      service.commitTriggerPermissions();
       triggers = nextTriggers;
       sources = nextSources;
       backlogs = nextBacklogs;
-      runtimeLogs = startRuntimeLogCollector(service.config);
+      runtimeLogs = nextRuntimeLogs;
+      activate(true);
     } catch (error) {
-      await nextTriggers.stop();
-      backlogs?.stop();
-      backlogs = null;
+      activate(false);
+      nextRuntimeLogs?.stop();
+      nextBacklogs?.stop();
+      await Promise.allSettled([nextTriggers.stop({ drainAdmissions: true }), nextSources?.stop()]);
       throw error;
     }
   };
