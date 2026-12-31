@@ -16,8 +16,13 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as agentProcesses from "../../src/agent-processes.js";
 import * as codexAgent from "../../src/agents/codex.js";
+import { AuthAccounts } from "../../src/auth-accounts.js";
 import { AuthLease } from "../../src/auth-lease.js";
-import { AuthProxy, type AuthRegistration } from "../../src/auth-proxy.js";
+import {
+  AuthProxy,
+  PrivateAuthorizationNotSubmittedError,
+  type AuthRegistration,
+} from "../../src/auth-proxy.js";
 import * as hostMemory from "../../src/host-memory.js";
 import {
   archiveSessions,
@@ -955,6 +960,108 @@ function joinedQueue(service: SessionService, authority: TaskAuthority) {
   );
 }
 
+it.each(["proven", "ambiguous"] as const)(
+  "retries a private local registration setup failure only with pre-submission proof (%s)",
+  async (outcome) => {
+    const f = await joinedDispatchFixture();
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    const deadline = now + 5_000;
+    const registration = joinedAuthorization(f.candidate.id);
+    vi.spyOn(AuthAccounts.prototype, "read").mockReturnValue({
+      schema: 1,
+      accounts: [
+        {
+          id: registration.effectiveAccountId,
+          provider: "claude",
+          createdAt: new Date(now).toISOString(),
+        },
+      ],
+      pools: {
+        claude: {
+          defaultAccountId: registration.effectiveAccountId,
+          defaultGeneration: 1,
+          autoRotate: false,
+        },
+      },
+    });
+    vi.spyOn(AuthProxy.prototype, "getState").mockResolvedValue({
+      accounts: [{ id: registration.effectiveAccountId, provider: "claude", status: "ready" }],
+      sessions: [],
+    });
+    const failure = "Authorization helper setup failed";
+    const register = vi
+      .spyOn(AuthProxy.prototype, "registerPrivateSession")
+      .mockRejectedValueOnce(
+        outcome === "proven"
+          ? new PrivateAuthorizationNotSubmittedError(failure)
+          : new Error(failure),
+      )
+      .mockResolvedValueOnce(registration);
+    const readback = vi.spyOn(AuthProxy.prototype, "readPrivateSessionRegistration");
+    const start = vi.spyOn(f.internal, "startBackgroundSpawn").mockResolvedValue(undefined);
+    const pending = f.internal.publishTaskDispatch(f.publication);
+    if (outcome === "proven") await pending;
+    else await expect(pending).rejects.toThrow(failure);
+    const checkpoint = f.outbox();
+    if (!checkpoint) throw new Error("Expected retained private publication");
+    if (outcome === "proven") expect(checkpoint).toEqual(f.publication);
+    else
+      expect(checkpoint.authorization).toEqual({
+        kind: "binding",
+        route: { provider: "claude", accountId: null },
+      });
+    expect(f.attempt()).toMatchObject({
+      state: "owned",
+      sessionId: f.candidate.id,
+      occurrenceId: 1,
+    });
+    await expect(f.service.get(f.candidate.id)).rejects.toThrow("Session not found");
+    expect(start).not.toHaveBeenCalled();
+    expect(register).toHaveBeenCalledOnce();
+
+    f.service.dispose();
+    const restarted = f.fresh();
+    const recovery = restarted as unknown as RecoveryInternals;
+    const recoveredStart = vi.spyOn(recovery, "startBackgroundSpawn").mockResolvedValue(undefined);
+    await restarted.initializeTaskDispatch(f.authority);
+    clock.mockReturnValue(deadline - 1);
+    await recovery.publishTaskDispatch(checkpoint);
+    expect(register).toHaveBeenCalledOnce();
+    const expectedHold =
+      outcome === "proven"
+        ? { reason: "rate_limit", nextAt: deadline }
+        : { reason: "launch_unresolved" };
+    expect(
+      (await joinedQueue(restarted, f.authority).list("test", new URLSearchParams())).rows,
+    ).toMatchObject([{ taskId: "1", state: "waiting_for_agent", ...expectedHold }]);
+
+    clock.mockReturnValue(deadline);
+    await recovery.publishTaskDispatch(checkpoint);
+    if (outcome === "ambiguous") {
+      expect(readback).toHaveBeenCalledWith(f.candidate.id);
+      expect(register).toHaveBeenCalledOnce();
+      expect(f.outbox()).toEqual(checkpoint);
+      expect(readSession(f.dataDir, f.candidate.id)).toBeNull();
+      expect(recoveredStart).not.toHaveBeenCalled();
+      return;
+    }
+    expect(readback).not.toHaveBeenCalled();
+    expect(register).toHaveBeenCalledTimes(2);
+    expect(register.mock.calls[1]).toEqual(register.mock.calls[0]);
+    expect(f.outbox()).toBeNull();
+    expect(f.attempt()).toMatchObject({
+      runId: f.runId,
+      state: "owned",
+      sessionId: f.candidate.id,
+      occurrenceId: 1,
+    });
+    const { endpoint: _endpoint, token: _token, ...summary } = registration;
+    expect(readSession(f.dataDir, f.candidate.id)?.auth).toEqual(summary);
+    expect(recoveredStart).toHaveBeenCalledOnce();
+  },
+);
+
 it("keeps a timed-out hosted POST private and never replays or revokes it after restart", async () => {
   const f = await joinedDispatchFixture("codex");
   vi.spyOn(codexAgent, "readCodexUserConfig").mockResolvedValue("");
@@ -1262,6 +1369,9 @@ it("retires a late hosted success on a replaced checkout only after exact lease 
   const fetchMock = vi.fn<typeof fetch>();
   const lease = mockHostedLease(f.service, fetchMock);
   const leaseId = lease.leaseIdFor(f.candidate.id);
+  const redirected = Response.json({ released: leaseId });
+  Object.defineProperty(redirected, "redirected", { value: true });
+  const wrongLeaseId = `${leaseId.slice(0, -1)}${leaseId.endsWith("0") ? "1" : "0"}`;
   fetchMock
     .mockImplementationOnce(async () => {
       enter();
@@ -1269,7 +1379,9 @@ it("retires a late hosted success on a replaced checkout only after exact lease 
       return Response.json({ ...joinedAuthorization(leaseId), provider: "codex" });
     })
     .mockResolvedValueOnce(new Response(null, { status: 503 }))
-    .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    .mockResolvedValueOnce(redirected)
+    .mockResolvedValueOnce(Response.json({ released: wrongLeaseId }))
+    .mockResolvedValueOnce(Response.json({ released: leaseId }));
   const start = vi.spyOn(f.internal, "startBackgroundSpawn").mockResolvedValue(undefined);
   const pending = f.internal.publishTaskDispatch(f.publication);
   try {
@@ -1293,6 +1405,13 @@ it("retires a late hosted success on a replaced checkout only after exact lease 
   expect(f.outbox()).toEqual(retiring);
   expect(f.attempt()?.state).toBe("owned");
 
+  for (const reason of ["release followed a redirect", "release returned an invalid receipt"]) {
+    await expect(f.internal.publishTaskDispatch(retiring)).rejects.toThrow(reason);
+    expect(f.outbox()).toEqual(retiring);
+    expect(readSession(f.dataDir, f.candidate.id)).toBeNull();
+    expect(f.attempt()?.state).toBe("owned");
+  }
+
   await f.internal.publishTaskDispatch(retiring);
   await f.internal.publishTaskDispatch(retiring);
   const endpoint = `${hostedLeaseUrl}/auth-leases`;
@@ -1300,6 +1419,14 @@ it("retires a late hosted success on a replaced checkout only after exact lease 
     ["POST", endpoint],
     ["DELETE", `${endpoint}/${leaseId}`],
     ["DELETE", `${endpoint}/${leaseId}`],
+    ["DELETE", `${endpoint}/${leaseId}`],
+    ["DELETE", `${endpoint}/${leaseId}`],
+  ]);
+  expect(fetchMock.mock.calls.slice(1).map(([, init]) => init?.redirect)).toEqual([
+    "error",
+    "error",
+    "error",
+    "error",
   ]);
   expect(f.outbox()).toBeNull();
   expect(f.attempt()).toMatchObject({ state: "finished", sessionId: f.candidate.id });
