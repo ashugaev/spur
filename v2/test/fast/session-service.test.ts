@@ -81661,7 +81661,9 @@ describe("SessionService", () => {
           "   Enter to confirm · Esc to cancel",
         ].join("\n"),
       );
-      const { SessionService } = await loadSessionServiceModule();
+      const { SessionService } = await loadSessionServiceModule({
+        disableTodoNudgeScheduling: true,
+      });
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
       const view = await service.get("api-1");
@@ -81681,10 +81683,7 @@ describe("SessionService", () => {
       captureTmuxPaneMock.mockResolvedValue("● Resumed the task.\n\n❯ ");
       await advanceSeconds(10);
 
-      expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
-      expect(sendMessageToTmuxMock).toHaveBeenCalledWith("api-1", "hello", {
-        agent: "claude",
-      });
+      expect(sendMessageToTmuxMock.mock.calls).toEqual([["api-1", "hello", { agent: "claude" }]]);
       expect(sessions.get("api-1")?.queuedMessages?.messages ?? []).toEqual([]);
       service.dispose();
     });
@@ -96199,7 +96198,10 @@ describe("SessionService", () => {
 
     it("a recovered trigger deliver() holds its digest through an ACK miss until the ceiling", async () => {
       const sessions = createSessionStore();
-      mockTimerPromisesSleepWithFakeTimers();
+      // Runner sleeps must not move the fixture clock during the asynchronous ACK scan.
+      timerPromisesSleepMock.mockImplementation(
+        (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+      );
       mockClaudeJsonlState("waiting");
       isProcessRunningInTmuxMock.mockResolvedValue(true);
       const service = await deferredService();
