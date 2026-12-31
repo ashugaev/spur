@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { readGitHubSourceSnapshot, readReviewSourceSnapshot } from "./metadata.js";
 import { reviewProvider } from "./review-providers/index.js";
 import { githubFeedbackIdentity } from "./review-providers/github.js";
+import { reviewPrIdentity } from "./review-providers/shared.js";
 import type { ReviewSignalRefreshResult } from "./review-providers/types.js";
 import type { AutoPingMuteMatch } from "./auto-ping.js";
 import type {
@@ -21,7 +22,11 @@ export interface SendBatch {
   /** A person is waiting on this batch: it uses the short send window. */
   readonly interactive: boolean;
   merge(incoming: SendBatch): { retiredItemPrefix: string } | undefined;
-  prune(dataDir: string): void;
+  /** `pr` is the session's current PR binding at flush time. */
+  prune(dataDir: string, pr?: SessionPrBinding): void;
+  /** Carries a label-event wake, which is only valid for the PR it was queued on. */
+  holdsLabelWake?(): boolean;
+  matchesPrBinding?(pr?: SessionPrBinding): boolean;
   refresh?(cwd: string, pr?: SessionPrBinding): Promise<ReviewSignalRefreshResult[]>;
   isEmpty(): boolean;
   /** Body, plus the mute footer once a handle is attached. */
@@ -123,9 +128,18 @@ class ReviewSendBatch extends AutoPingAwareBatch implements SendBatch {
     sourceId: string,
     prompt: string | undefined,
     data: unknown,
+    labels?: readonly string[],
   ): ReviewSendBatch | null {
     if (!isReviewEventData(data)) return null;
-    return new ReviewSendBatch(providerId, projectId, sourceId, prompt, data);
+    if (labels === undefined) {
+      return new ReviewSendBatch(providerId, projectId, sourceId, prompt, data);
+    }
+    const wanted = new Set(labels.map((label) => label.toLowerCase()));
+    const signals = data.signals.filter(
+      (signal) => signal.label !== undefined && wanted.has(signal.label.toLowerCase()),
+    );
+    if (signals.length === 0) return null;
+    return new ReviewSendBatch(providerId, projectId, sourceId, prompt, { ...data, signals });
   }
 
   readonly sessionId: string;
@@ -216,7 +230,7 @@ class ReviewSendBatch extends AutoPingAwareBatch implements SendBatch {
     return this.repo === undefined ? {} : { repo: this.repo.toLowerCase() };
   }
 
-  prune(dataDir: string): void {
+  prune(dataDir: string, pr?: SessionPrBinding): void {
     const snapshot =
       this.providerId === "github"
         ? readGitHubSourceSnapshot(dataDir, this.projectId, this.sourceId, this.sessionId)
@@ -228,7 +242,43 @@ class ReviewSendBatch extends AutoPingAwareBatch implements SendBatch {
             this.sessionId,
           );
 
-    this.filterItems((item) => snapshot?.signals.has(item.key) ?? false);
+    // A label event is an occurrence, not state: it outlives its eviction from the
+    // snapshot's timeline window until the send settles, and dies with the PR.
+    const labelsLive =
+      snapshot !== null &&
+      snapshot.labelEventsBaselined ===
+        reviewPrIdentity({ prUrl: this.prUrl, repo: this.repo, prNumber: this.prNumber }) &&
+      ![...snapshot.signals.values()].some(
+        (signal) => signal.kind === "merged" || signal.kind === "closed",
+      );
+    // The snapshot lags a rebind until the next poll: the session's current binding decides.
+    const bound = this.matchesPrBinding(pr);
+    this.filterItems((item) => {
+      if (this.isLabelItem(item.key)) {
+        return bound && (labelsLive || (snapshot?.signals.has(item.key) ?? false));
+      }
+      return snapshot?.signals.has(item.key) ?? false;
+    });
+  }
+
+  private isLabelItem(key: string): boolean {
+    const kind = this.signals.get(key)?.kind;
+    return kind === "label_added" || kind === "label_removed";
+  }
+
+  holdsLabelWake(): boolean {
+    return [...this.signals.keys()].some((key) => this.isLabelItem(key));
+  }
+
+  matchesPrBinding(pr?: SessionPrBinding): boolean {
+    return (
+      pr !== undefined &&
+      reviewPrIdentity({
+        prUrl: this.prUrl === undefined ? undefined : pr.url,
+        repo: pr.repo,
+        prNumber: pr.number,
+      }) === reviewPrIdentity({ prUrl: this.prUrl, repo: this.repo, prNumber: this.prNumber })
+    );
   }
 
   async refresh(cwd: string, pr?: SessionPrBinding): Promise<ReviewSignalRefreshResult[]> {
@@ -296,6 +346,8 @@ class ReviewSendBatch extends AutoPingAwareBatch implements SendBatch {
           : `until new comment on this ${request}`;
       case "merged":
       case "closed":
+      case "label_added":
+      case "label_removed":
         return "until it changes";
       case "changes_requested":
       case "ci_failed":
@@ -386,6 +438,13 @@ class ReviewSendBatch extends AutoPingAwareBatch implements SendBatch {
     }
     if (kinds.has("approved")) {
       lines.push(`The ${provider.requestLabel} received an approving review.`);
+    }
+    for (const signal of this.signals.values()) {
+      if (signal.kind === "label_added" || signal.kind === "label_removed") {
+        lines.push(
+          `${provider.requestLabel} label ${signal.label ?? ""} was ${signal.kind === "label_added" ? "added" : "removed"}.`,
+        );
+      }
     }
     if (kinds.has("merged")) {
       lines.push(`The ${provider.requestLabel} was merged.`);
@@ -682,7 +741,8 @@ function isPersistedReviewSignals(value: unknown): value is ReviewSignal[] {
     return (
       typeof signal["key"] === "string" &&
       typeof signal["kind"] === "string" &&
-      typeof signal["text"] === "string"
+      typeof signal["text"] === "string" &&
+      (signal["label"] === undefined || typeof signal["label"] === "string")
     );
   });
 }
@@ -695,7 +755,7 @@ function isStringArray(value: unknown): value is string[] {
 // Validates the full shape here (unlike the shallow `isPersistedPendingBatch`
 // guard in metadata.ts) and returns null instead of throwing on any mismatch,
 // so a corrupt or stale disk record can never crash trigger startup.
-export function restoreSendBatch(data: unknown): SendBatch | null {
+export function restoreSendBatch(data: unknown, labels?: readonly string[]): SendBatch | null {
   if (!data || typeof data !== "object") return null;
   const record = data as Record<string, unknown>;
 
@@ -731,6 +791,7 @@ export function restoreSendBatch(data: unknown): SendBatch | null {
           ? { mergeConflictClearId: record["mergeConflictClearId"] }
           : {}),
       },
+      labels,
     );
     return batch;
   }
@@ -775,9 +836,10 @@ export function createSendBatchParser(
   projectId: string,
   sourceId: string,
   prompt?: string,
+  labels?: readonly string[],
 ): SendBatchParser {
   if (sourceType === "github" || sourceType === "gitlab") {
-    return (data) => ReviewSendBatch.parse(sourceType, projectId, sourceId, prompt, data);
+    return (data) => ReviewSendBatch.parse(sourceType, projectId, sourceId, prompt, data, labels);
   }
   if (sourceType === "service") {
     return (data) => ServiceSendBatch.parse(prompt, data);

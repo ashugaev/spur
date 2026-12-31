@@ -12,6 +12,8 @@ Keep preview code in artifacts. Follow [design-system](../.agents/skills/design-
 
 Route approval and gate order through [manager](../.agents/skills/manager/SKILL.md) and [agent protocol](../.agents/skills/github/references/agent-protocol.md). Review implemented UI through `designer`.
 
-Publish all-state BEFORE / DESIGN / AFTER evidence and DESIGN CONFORMANCE deviation list per [PR evidence contract](../.agents/skills/github/references/pr-evidence.md), using [project PR template](../.agents/skills/github/assets/pr-body.md).
+Publish all affected states and design deviations in the [initial PR](../.agents/skills/github/assets/pr-body.md).
+After each round of user feedback, add a [numbered comment](../.agents/skills/github/assets/pr-iteration.md) showing only the requested changes and affected states.
+Compare with the version the user reviewed. Preserve earlier galleries per the [PR evidence contract](../.agents/skills/github/references/pr-evidence.md).
 
 At a stop, name exact blocker, rule/tool source, current → proposed change and required action in 2–3 lines. Continue independent work while awaiting approval.

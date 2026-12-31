@@ -2,7 +2,6 @@ import { fireEvent, render as rtlRender, screen, waitFor, within } from "@testin
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { type ReactElement, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { AuthAccountSelect } from "@/components/AuthAccountSelect";
 import { PANEL_BUTTON_WEIGHT_CLASS, TOUCH_BUTTON_CLASS } from "@/components/FooterPanel";
 import { StatusBar } from "@/components/StatusBar";
 import { SwitchAuthDialog } from "@/components/SwitchAuthDialog";
@@ -809,93 +808,6 @@ describe("AuthAccountsMenu", () => {
 
     expect((await dialog.findByTestId("auth-login-user-code")).textContent).toBe("NEW-CODE");
     expect(dialog.queryByTestId("auth-login-error")).toBeNull();
-  });
-});
-
-describe("AuthAccountSelect", () => {
-  async function loadedSelect(): Promise<HTMLSelectElement> {
-    await screen.findByRole("option", { name: /^Account · Auto/ });
-    return screen.getByLabelText("Spawn account") as HTMLSelectElement;
-  }
-
-  it("offers Auto (now ...) and identified accounts only, with signed-out ones disabled", async () => {
-    render(<AuthAccountSelect agent="claude" onChange={vi.fn()} value={null} />);
-
-    const select = await loadedSelect();
-    expect(Array.from(select.options).map((option) => [option.text, option.disabled])).toEqual([
-      ["Account · Auto (now alek@x.com)", false],
-      ["Account · alek@x.com", false],
-      ["Account · home@x.com", false],
-      ["Account · API key ····7Q2c", false],
-    ]);
-    expect(screen.queryByText(/New Claude account/)).toBeNull();
-  });
-
-  it("hides a signed-out account that has no identity and disables an identified one", async () => {
-    routes["GET /api/auth-accounts"] = () => ({
-      payload: {
-        ...ACCOUNTS,
-        accounts: [{ ...PRO, status: "sign_in_required", authenticated: false }, FRESH],
-      },
-    });
-    render(<AuthAccountSelect agent="codex" onChange={vi.fn()} value={null} />);
-
-    const select = await loadedSelect();
-    expect(Array.from(select.options).map((option) => [option.text, option.disabled])).toEqual([
-      ["Account · Auto", false],
-      ["Account · codex@x.com — signed out", true],
-    ]);
-  });
-
-  it("shows a disabled placeholder while loading and after a load failure", async () => {
-    let release: () => void = () => undefined;
-    gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    routes["GET /api/auth-accounts"] = () => ({ status: 502, payload: { error: "down" } });
-    render(<AuthAccountSelect agent="claude" onChange={vi.fn()} value={null} />);
-
-    const loading = screen.getByLabelText("Spawn account") as HTMLSelectElement;
-    expect(loading.disabled).toBe(true);
-    expect(loading.getAttribute("aria-busy")).toBe("true");
-    release();
-
-    await waitFor(() =>
-      expect((screen.getByLabelText("Spawn account") as HTMLSelectElement).options[0]?.text).toBe(
-        "Account · unavailable",
-      ),
-    );
-    expect((screen.getByLabelText("Spawn account") as HTMLSelectElement).disabled).toBe(true);
-  });
-
-  it("maps a pick to the account id and Auto to null", async () => {
-    const onChange = vi.fn();
-    render(<AuthAccountSelect agent="claude" onChange={onChange} value="claude-work" />);
-
-    const select = await loadedSelect();
-    fireEvent.change(select, { target: { value: "claude-home" } });
-    fireEvent.change(select, { target: { value: "" } });
-
-    expect(onChange.mock.calls).toEqual([["claude-home"], [null]]);
-  });
-
-  it("renders nothing when no account of the agent has an identity", async () => {
-    routes["GET /api/auth-accounts"] = () => ({
-      payload: { accounts: [FRESH], pools: {} },
-    });
-    const { container } = render(
-      <AuthAccountSelect agent="codex" onChange={vi.fn()} value={null} />,
-    );
-    await waitFor(() => expect(container.querySelector("select")).toBeNull());
-    expect(calls.length).toBe(1);
-  });
-
-  it("never queries accounts for an unmanaged agent", () => {
-    const { container } = render(
-      <AuthAccountSelect agent="cursor" onChange={vi.fn()} value={null} />,
-    );
-    expect(container.querySelector("select")).toBeNull();
-    expect(calls).toEqual([]);
   });
 });
 

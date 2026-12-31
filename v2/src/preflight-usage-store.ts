@@ -382,6 +382,7 @@ export class PreflightUsageStore {
     provider: AgentName,
     execute: () => Promise<T>,
     claimedBy?: string,
+    prepare?: () => Promise<void>,
   ): Promise<T> {
     return this.withBatchLock(id, async () => {
       const batch = await this.read(id);
@@ -389,6 +390,7 @@ export class PreflightUsageStore {
       if (batch.claimedBy && batch.claimedBy !== claimedBy) {
         throw new PreflightBatchClaimedError(batch.claimedBy);
       }
+      await prepare?.();
       const now = new Date().toISOString();
       const attempt: AttemptRecord = {
         sequence: batch.attempts.length + 1,

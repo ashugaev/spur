@@ -30,13 +30,17 @@ async function fetchTagCatalog(): Promise<SpurTagDefinition[]> {
 
 // Shared react-query for the tag catalog so multiple consumers dedupe on one
 // request and reuse the same cached definitions.
-export function useTagCatalog(): SpurTagDefinition[] {
-  const { data } = useQuery({
+export function useTagCatalogQuery() {
+  return useQuery({
     queryKey: tagCatalogQueryKey,
     queryFn: fetchTagCatalog,
     staleTime: 60_000,
     refetchInterval: (query) =>
       query.state.status === "error" ? TAG_CATALOG_ERROR_REFETCH_MS : false,
   });
+}
+
+export function useTagCatalog(): SpurTagDefinition[] {
+  const { data } = useTagCatalogQuery();
   return data ?? [];
 }

@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, type CSSProperties, type ReactNode } from "react";
+import { IconCloseButton } from "@/components/IconCloseButton";
 import { getAgentDisplayName, type AgentName } from "@/lib/agents";
 import { tagChipStyle } from "@/design/tag";
 import type { AttentionLevel } from "@/lib/types";
@@ -102,7 +103,7 @@ export interface FiltersModalStatusOption {
   label: string;
   color: string;
   icon: ReactNode;
-  count: number;
+  count: number | null;
 }
 
 export interface FiltersModalProjectOption {
@@ -242,14 +243,7 @@ export function FiltersModal({
           >
             Filters
           </h2>
-          <button
-            aria-label="Close filters"
-            className="uppercase text-[var(--color-text-tertiary)] transition hover:text-[var(--color-text-primary)]"
-            onClick={onClose}
-            type="button"
-          >
-            esc
-          </button>
+          <IconCloseButton label="Close filters" onClick={onClose} escapeHint />
         </div>
 
         <div className="flex flex-1 flex-col gap-4 overflow-y-auto p-[13px]">
@@ -272,19 +266,23 @@ export function FiltersModal({
                 >
                   <span
                     style={{
-                      color: option.count > 0 ? option.color : "var(--color-text-tertiary)",
+                      color:
+                        option.count === null || option.count > 0
+                          ? option.color
+                          : "var(--color-text-tertiary)",
                     }}
                   >
                     {option.icon}
                   </span>
                   <span
-                    style={option.count > 0 ? undefined : { color: "var(--color-text-tertiary)" }}
+                    style={option.count === 0 ? { color: "var(--color-text-tertiary)" } : undefined}
                   >
-                    {option.label}:
+                    {option.label}
+                    {option.count === null ? "" : ":"}
                   </span>
                   <span
                     className="font-bold tabular-nums"
-                    style={option.count > 0 ? undefined : { color: "var(--color-text-tertiary)" }}
+                    style={option.count === 0 ? { color: "var(--color-text-tertiary)" } : undefined}
                   >
                     {option.count}
                   </span>

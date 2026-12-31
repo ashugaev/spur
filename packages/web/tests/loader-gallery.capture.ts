@@ -8,6 +8,7 @@ import {
   makeWorkingSession,
   mockSessions,
   installApiRouteGuardsOnContext,
+  selectSessionChat,
 } from "./fixtures.js";
 
 const artifactsDir = process.env.SPUR_SESSION_ARTIFACTS_DIR;
@@ -521,6 +522,7 @@ test("session composer spinners", async ({ browser }) => {
       await mockSession(page, session);
       await page.route(`**/api/sessions/${session.id}/send`, () => {});
       await page.goto(`/sessions/${session.id}`);
+      await selectSessionChat(page);
       await page.getByRole("textbox", { name: "Message..." }).fill("Keep going");
       await page.getByRole("button", { name: /Send now/ }).click();
       await expect(page.getByRole("button", { name: "Sending message" })).toBeVisible();
@@ -610,6 +612,7 @@ test("answer spinner", async ({ browser }) => {
       );
       await page.route(`**/api/sessions/${session.id}/answer`, () => {});
       await page.goto(`/sessions/${session.id}`);
+      await selectSessionChat(page);
       await page.getByRole("button", { name: /Yes/ }).click();
       await expect(page.getByRole("status", { name: "Sending answer" })).toBeVisible();
     },

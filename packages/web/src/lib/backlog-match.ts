@@ -1,11 +1,21 @@
-import type { AvailableBacklogItem, DashboardSession } from "@/lib/types";
+import type { AvailableBacklogItem, DashboardSession, SpurSessionState } from "@/lib/types";
 
 // "stale" (a parked idle session, session-service.ts parkStaleSession) still
 // owns its work item — any event wakes it silently — so it counts as active
 // here too. "state" is the only field this predicate's callers pass through
 // consistently; stopReason isn't always available on the trimmed session
 // shape callers hand in, and "stale" already encodes exactly this case.
-const ACTIVE_STATES = new Set(["working", "waiting", "needs_input", "rate_limited", "stale"]);
+const ACTIVE_STATES = new Set<SpurSessionState>([
+  "working",
+  "waiting",
+  "needs_input",
+  "rate_limited",
+  "stale",
+]);
+
+export function isBacklogOwnerState(state: SpurSessionState): boolean {
+  return ACTIVE_STATES.has(state);
+}
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -29,10 +39,11 @@ export function hasBoundedToken(text: string, token: string): boolean {
 export function isBacklogItemActivelyWorked(
   item: Pick<AvailableBacklogItem, "url" | "projectId">,
   sessions: ReadonlyArray<Pick<DashboardSession, "state" | "prompt" | "links" | "projectId">>,
+  { matchPrompt = true }: { matchPrompt?: boolean } = {},
 ): boolean {
   const normalizedItemUrl = normalizeTrackerUrl(item.url);
   for (const session of sessions) {
-    if (!ACTIVE_STATES.has(session.state)) continue;
+    if (!isBacklogOwnerState(session.state)) continue;
     if (session.projectId !== item.projectId) continue;
     const links = session.links ?? [];
     if (
@@ -44,8 +55,7 @@ export function isBacklogItemActivelyWorked(
     ) {
       return true;
     }
-    const prompt = session.prompt ?? "";
-    if (hasBoundedToken(prompt, item.url)) return true;
+    if (matchPrompt && hasBoundedToken(session.prompt ?? "", item.url)) return true;
   }
   return false;
 }

@@ -27,6 +27,7 @@ import {
 import { readAutoUpdateFlag, writeAutoUpdateFlag } from "./auto-update-config.js";
 import { AutoPingError, AutoPingService, redactAutoPingHandles } from "./auto-ping.js";
 import { assertConfigMayUseProdSlot } from "./config.js";
+import { TelegramDefaultSourceError } from "./telegram-routing.js";
 import { PrAlertOwnerRequestError } from "./pr-alert-owner.js";
 import { projectConversationPage } from "./conversation-page.js";
 import { readCronJobs, UnknownCronProjectError } from "./cron-jobs.js";
@@ -71,11 +72,14 @@ import { flushGhPollCycles, initializeGhPath, setGhEventSink } from "./gh.js";
 import { writeStderr } from "./io.js";
 import { readSession } from "./metadata.js";
 import { parseSessionLinkFilters } from "./session-slots.js";
+import { parseSessionSummaryQuery } from "./session-summary.js";
 import {
   parseSessionTransitionsQuery,
   SessionTransitionsCursorError,
 } from "./session-transitions.js";
 import { ACTIONS_COLLECTION, StoreError, StoreService, type StoreQuery } from "./stores.js";
+import { TaskAgentService } from "./task-agents.js";
+import { decodeTaskSegment, TaskError, TaskService } from "./tasks.js";
 import { SseHub, acceptsEventStream } from "./sse.js";
 import { StoreAgent, parseAgentMessage } from "./store-agent.js";
 import { StoreActions } from "./store-actions.js";
@@ -95,6 +99,7 @@ import { getReleases } from "./releases-cache.js";
 import { buildUsageReport } from "./usage-report.js";
 import {
   AgentExitedBeforeSendError,
+  BacklogTakeConflictError,
   GithubPrCheckUnavailableError,
   InvalidClearPortError,
   InvalidConfigPathError,
@@ -111,6 +116,7 @@ import {
   QueueDeliveryInFlightError,
   RateLimitClearError,
   SessionAdmissionDeniedError,
+  SessionBranchRenameError,
   SessionEndedError,
   SessionNotReopenableError,
   SessionNotRestorableError,
@@ -131,6 +137,7 @@ import {
   dropsQueuedSend,
   startConfiguredTriggers,
   type TriggerGroupController,
+  type TriggerSendAdmissions,
 } from "./triggers.js";
 import { updateLedgerPath } from "./update-ledger.js";
 import { getVersion } from "./version.js";
@@ -164,6 +171,7 @@ import {
   type UpdateSessionSlotsRequest,
   type TodoActor,
   type TodoMutationRequest,
+  type TodoWaitTarget,
   type WriteSnapshotRequest,
   type SessionLinkFilter,
   type SessionListView,
@@ -176,8 +184,9 @@ import {
   TodoOpenWorkError,
   TodoTransitionConflictError,
 } from "./todo.js";
+import { parseSessionPrBinding } from "./session-pr.js";
 import { CLOSEOUT_VERSION, CloseoutCorruptError } from "./closeout-archive.js";
-import { parseArtifactRelativePath } from "./session-artifacts.js";
+import { parseArtifactRelativePath, type SessionArtifactFile } from "./session-artifacts.js";
 import {
   InvalidSnapshotRequestError,
   SnapshotConflictError,
@@ -186,6 +195,7 @@ import {
   WorkSnapshotRequiredError,
   parseSnapshotIncludeDone,
   parseSnapshotListQuery,
+  parseTaskSnapshotsLimit,
 } from "./snapshots.js";
 import { parseTaskStatusRequest, TaskStatusError } from "./task-status.js";
 import {
@@ -563,6 +573,33 @@ function sendError(response: ServerResponse, statusCode: number, message: string
   sendJson(response, statusCode, { error: message } satisfies JsonError);
 }
 
+function decodeArtifactPath(raw: string): string {
+  return raw
+    .split("/")
+    .map((segment) => decodeURIComponent(segment))
+    .join("/");
+}
+
+function sendArtifact(response: ServerResponse, artifact: SessionArtifactFile): void {
+  // Top-level SVG documents ignore CSP sandbox. Serve those as downloads.
+  const inline = artifact.kind !== "download" && artifact.mimeType !== "image/svg+xml";
+  response.writeHead(200, {
+    "content-type": artifact.mimeType,
+    "content-length": String(artifact.size),
+    "content-disposition": `${inline ? "inline" : "attachment"}; filename="${encodeURIComponent(basename(artifact.name))}"`,
+    "cache-control": "no-store",
+    ...(artifact.mimeType.startsWith("text/html")
+      ? { "content-security-policy": ARTIFACT_HTML_SANDBOX }
+      : {}),
+  });
+  const stream = createReadStream(artifact.path);
+  stream.on("error", () => {
+    if (!response.headersSent) sendError(response, 500, "Failed to read artifact");
+    else response.destroy();
+  });
+  stream.pipe(response);
+}
+
 interface FailRequestOptions {
   // Omitted: 5xx logs "error", anything lower logs "warn".
   level?: SpurLogLevel;
@@ -735,7 +772,7 @@ function parseTodoMutationRequest(raw: unknown): TodoMutationRequest {
       : action === "resume"
         ? ["action", "itemId"]
         : action === "hold"
-          ? ["action", "itemId", "reason", "blocker", "requiredHumanAction"]
+          ? ["action", "itemId", "reason", "blocker", "requiredHumanAction", "waitFor"]
           : ["action", "itemId", "reason"];
   if (Object.keys(raw).some((key) => !allowed.includes(key)))
     throw new Error("ToDo request contains unknown fields");
@@ -755,15 +792,46 @@ function parseTodoMutationRequest(raw: unknown): TodoMutationRequest {
     if (blocker === "external" && raw["requiredHumanAction"] !== undefined)
       throw new Error("requiredHumanAction is valid only for a human blocker");
     const requiredHumanAction = blocker === "human" ? required("requiredHumanAction") : undefined;
+    const waitFor = raw["waitFor"] === undefined ? undefined : parseTodoWaitFor(raw["waitFor"]);
+    if (waitFor && blocker !== "external")
+      throw new Error("waitFor is valid only for an external blocker");
     return {
       action,
       itemId: required("itemId"),
       reason: required("reason"),
       blocker,
       ...(requiredHumanAction ? { requiredHumanAction } : {}),
+      ...(waitFor ? { waitFor } : {}),
     };
   }
   throw new Error("Unsupported ToDo action");
+}
+
+function parseTodoWaitFor(raw: unknown): TodoWaitTarget[] {
+  if (!Array.isArray(raw) || raw.length < 1 || raw.length > 2)
+    throw new Error("waitFor must hold one or two targets");
+  const targets = raw.map((entry: unknown): TodoWaitTarget => {
+    if (!isRecord(entry)) throw new Error("waitFor target must be an object");
+    if (entry["kind"] === "pr") {
+      if (Object.keys(entry).some((key) => key !== "kind" && key !== "url"))
+        throw new Error("waitFor target contains unknown fields");
+      const binding = typeof entry["url"] === "string" ? parseSessionPrBinding(entry["url"]) : null;
+      if (!binding) throw new Error("waitFor pr url must be a GitHub pull request URL");
+      return { kind: "pr", url: binding.url };
+    }
+    if (entry["kind"] === "session") {
+      if (Object.keys(entry).some((key) => key !== "kind" && key !== "sessionId"))
+        throw new Error("waitFor target contains unknown fields");
+      const sessionId = entry["sessionId"];
+      if (typeof sessionId !== "string" || !sessionId.trim())
+        throw new Error("waitFor sessionId must be nonblank");
+      return { kind: "session", sessionId: sessionId.trim() };
+    }
+    throw new Error("waitFor target kind must be pr or session");
+  });
+  if (new Set(targets.map((target) => target.kind)).size !== targets.length)
+    throw new Error("waitFor targets must have distinct kinds");
+  return targets;
 }
 
 export function parseKillSessionRequest(raw: unknown): KillSessionRequest {
@@ -975,14 +1043,19 @@ function parseSpawnStateSubscriptions(raw: unknown): SubscribeSessionStatesReque
   return entries;
 }
 
-function mergeSpawnStateSubscriptions(body: SpawnSessionRequest): SpawnSessionRequest {
-  const account = z.string().trim().min(1).nullable().optional().safeParse(body.authAccountId);
+function parseRequestedAuthAccount(value: unknown): string | null | undefined {
+  const account = z.string().trim().min(1).nullable().optional().safeParse(value);
   if (!account.success)
     throw new AuthorizationError("authAccountId must be a nonblank string or null", 400);
+  return account.data;
+}
+
+function mergeSpawnStateSubscriptions(body: SpawnSessionRequest): SpawnSessionRequest {
+  const accountId = parseRequestedAuthAccount(body.authAccountId);
   const subscriptions = parseSpawnStateSubscriptions(body.subscriptions);
   return {
     ...body,
-    ...(account.data !== undefined ? { authAccountId: account.data } : {}),
+    ...(accountId !== undefined ? { authAccountId: accountId } : {}),
     ...(subscriptions ? { subscriptions } : {}),
   };
 }
@@ -1044,6 +1117,17 @@ export async function startServer(
     },
     readSession: (sessionId) => readSession(service.config.dataDir, sessionId),
   });
+  const tasks = new TaskService({
+    hasProject: (project) => service.hasProject(project),
+    getDataDir: () => service.config.dataDir,
+  });
+  const taskAgents = new TaskAgentService({
+    hasProject: (project) => service.hasProject(project),
+    getDataDir: () => service.config.dataDir,
+    spawn: (spawnRequest) => service.spawnFromRequest(spawnRequest, "background"),
+    findSpawn: (project, key) => service.getTriggerBirth(project, `api:${key}`),
+    getSession: (sessionId) => service.get(sessionId),
+  });
   const sseHub = new SseHub();
   const pageSources = new PageSourceSync(() => service.config.dataDir);
   const pageEvents = new PageEvents({
@@ -1086,7 +1170,9 @@ export async function startServer(
   applyLogConfigs(service.config);
   await service.recoverManagedAuthorization();
   service.startBackgroundLoops();
+  service.startTaskBindingSweep();
   const bus = new EventBus();
+  const sendAdmissions: TriggerSendAdmissions = new Map();
   let triggers: TriggerGroupController | null = null;
   let sources: Awaited<ReturnType<typeof startConfiguredSources>> | null = null;
   service.setTelegramBotIdentityReader(
@@ -1132,6 +1218,7 @@ export async function startServer(
       bus,
       sessionService: service,
       autoPing,
+      sendAdmissions,
       memoryHoldEngaged: () => service.memoryHoldEngaged(),
       noticeBlockedTrigger: (sessionId, triggerId) =>
         service.noticeBlockedTrigger(sessionId, triggerId),
@@ -1793,8 +1880,10 @@ export async function startServer(
         const requestedView = url.searchParams.get("view")?.trim().toLowerCase();
         const view = requestedView === "dashboard" ? "dashboard" : "full";
         let links: { label: string; url?: string }[];
+        let summary: ReturnType<typeof parseSessionSummaryQuery> | undefined;
         try {
           links = parseSessionLinkFilters(url.searchParams.getAll("link"));
+          if (requestedView === "summary") summary = parseSessionSummaryQuery(url.searchParams);
         } catch (error) {
           sendJson(response, 400, {
             error: error instanceof Error ? error.message : String(error),
@@ -1805,9 +1894,17 @@ export async function startServer(
         response.once("close", () => {
           if (!response.writableEnded) abort.abort();
         });
-        let sessions: Awaited<ReturnType<typeof service.list>>;
+        let sessions: Awaited<ReturnType<typeof service.list | typeof service.listSummary>>;
         try {
-          sessions = await service.list({ includeCompleted, view, links, signal: abort.signal });
+          sessions = summary
+            ? await service.listSummary(summary, links, abort.signal)
+            : await service.list({
+                includeCompleted,
+                view,
+                links,
+                signal: abort.signal,
+                refuseSupersededRecovery: true,
+              });
         } catch (error) {
           if (abort.signal.aborted) return;
           throw error;
@@ -1899,7 +1996,12 @@ export async function startServer(
       }
 
       if (method === "GET" && path === "/backlog/available") {
-        sendJson(response, 200, service.listAvailableBacklog());
+        const project = url.searchParams.get("project");
+        sendJson(
+          response,
+          200,
+          project ? service.listUnworkedBacklog(project) : service.listAvailableBacklog(),
+        );
         return;
       }
 
@@ -2061,7 +2163,16 @@ export async function startServer(
       const preflightProjectId = path.match(/^\/projects\/([^/]+)\/preflight$/)?.[1];
       if (method === "POST" && preflightProjectId) {
         const body = await readJsonBody<PreflightRequest>(request);
-        sendJson(response, 200, await service.preflight({ ...body, project: preflightProjectId }));
+        const accountId = parseRequestedAuthAccount(body.authAccountId);
+        sendJson(
+          response,
+          200,
+          await service.preflight({
+            ...body,
+            project: preflightProjectId,
+            ...(accountId !== undefined ? { authAccountId: accountId } : {}),
+          }),
+        );
         return;
       }
 
@@ -2101,7 +2212,7 @@ export async function startServer(
 
       const sessionId = path.match(/^\/sessions\/([^/]+)$/)?.[1];
       if (method === "GET" && sessionId) {
-        sendJson(response, 200, await service.get(sessionId));
+        sendJson(response, 200, await service.get(sessionId, { refuseSupersededRecovery: true }));
         return;
       }
 
@@ -2157,7 +2268,7 @@ export async function startServer(
         sendJson(
           response,
           200,
-          service.listSharedMemory(
+          await service.listSharedMemory(
             decodeURIComponent(sharedMemoryListMatch[1]),
             decodeURIComponent(sharedMemoryListMatch[2]),
           ),
@@ -2177,7 +2288,7 @@ export async function startServer(
         sendJson(
           response,
           200,
-          service.getSharedMemory(
+          await service.getSharedMemory(
             decodeURIComponent(sharedMemoryEntryMatch[1]),
             decodeURIComponent(sharedMemoryEntryMatch[2]),
             decodeURIComponent(sharedMemoryEntryMatch[3]),
@@ -2195,7 +2306,7 @@ export async function startServer(
         sendJson(
           response,
           200,
-          service.setSharedMemory(
+          await service.setSharedMemory(
             decodeURIComponent(sharedMemoryEntryMatch[1]),
             decodeURIComponent(sharedMemoryEntryMatch[2]),
             decodeURIComponent(sharedMemoryEntryMatch[3]),
@@ -2213,7 +2324,7 @@ export async function startServer(
         sendJson(
           response,
           200,
-          service.removeSharedMemory(
+          await service.removeSharedMemory(
             decodeURIComponent(sharedMemoryEntryMatch[1]),
             decodeURIComponent(sharedMemoryEntryMatch[2]),
             decodeURIComponent(sharedMemoryEntryMatch[3]),
@@ -2532,39 +2643,12 @@ export async function startServer(
         let artifactId: string;
         try {
           sessionId = decodeURIComponent(artifactMatch[1]);
-          artifactId = artifactMatch[2]
-            .split("/")
-            .map((segment) => decodeURIComponent(segment))
-            .join("/");
+          artifactId = decodeArtifactPath(artifactMatch[2]);
         } catch {
           sendError(response, 404, `Artifact not found: ${artifactMatch[1]}/${artifactMatch[2]}`);
           return;
         }
-        const artifact = service.getArtifact(sessionId, artifactId);
-        // An SVG opened as a top-level document runs its own scripts on Spur's origin,
-        // and browsers ignore a CSP sandbox on image documents, so hand it over as a
-        // download instead. <img> previews ignore content-disposition and still render.
-        const renderInline = artifact.kind !== "download" && artifact.mimeType !== "image/svg+xml";
-        response.writeHead(200, {
-          "content-type": artifact.mimeType,
-          "content-length": String(artifact.size),
-          "content-disposition": `${renderInline ? "inline" : "attachment"}; filename="${encodeURIComponent(basename(artifact.name))}"`,
-          "cache-control": "no-store",
-          // Artifact HTML is agent-authored: render it in an opaque origin so it can
-          // never read Spur's storage or call the API with the operator's session.
-          ...(artifact.mimeType.startsWith("text/html")
-            ? { "content-security-policy": ARTIFACT_HTML_SANDBOX }
-            : {}),
-        });
-        const stream = createReadStream(artifact.path);
-        stream.on("error", () => {
-          if (!response.headersSent) {
-            sendError(response, 500, "Failed to read artifact");
-          } else {
-            response.destroy();
-          }
-        });
-        stream.pipe(response);
+        sendArtifact(response, service.getArtifact(sessionId, artifactId));
         return;
       }
 
@@ -2588,6 +2672,20 @@ export async function startServer(
 
       if (method === "POST" && path === "/sessions/background") {
         const body = await readJsonBody<SpawnSessionRequest>(request, 15_000_000);
+        if (
+          body.backlogUrl !== undefined &&
+          (typeof body.backlogUrl !== "string" || !body.backlogUrl.trim())
+        ) {
+          failRequest(response, 400, "backlogUrl must be a non-empty string", { method, path });
+          return;
+        }
+        if (body.backlogUrl !== undefined && body.reuseWorkspaceSessionId?.trim()) {
+          failRequest(response, 400, "backlogUrl cannot be combined with reuseWorkspaceSessionId", {
+            method,
+            path,
+          });
+          return;
+        }
         if (hasInvalidForceQuota(body)) {
           failRequest(response, 400, "forceQuota must be a boolean", { method, path });
           return;
@@ -2619,7 +2717,15 @@ export async function startServer(
 
       const sendSessionId = path.match(/^\/sessions\/([^/]+)\/send$/)?.[1];
       if (method === "POST" && sendSessionId) {
-        const body = await readJsonBody<SendMessageRequest>(request, 15_000_000);
+        const body = await readJsonBody<SendMessageRequest | unknown[] | null>(request, 15_000_000);
+        if (!isRecord(body) || Array.isArray(body)) {
+          failRequest(response, 400, "Expected a send request object", { method, path });
+          return;
+        }
+        if (body.wakeIfStopped !== undefined && typeof body.wakeIfStopped !== "boolean") {
+          failRequest(response, 400, "wakeIfStopped must be a boolean", { method, path });
+          return;
+        }
         if (hasInvalidForceQuota(body)) {
           failRequest(response, 400, "forceQuota must be a boolean", { method, path });
           return;
@@ -2631,10 +2737,36 @@ export async function startServer(
         const human =
           (origin === "cli" || origin === "ui") &&
           request.headers["x-spur-caller-session"] === undefined;
+        if (body.wakeIfStopped === true && !human) {
+          failRequest(response, 403, "Cold prompts require operator input", { method, path });
+          return;
+        }
         sendJson(
           response,
           200,
           await service.sendFromRequest(sendSessionId, body, human ? { human: true } : undefined),
+        );
+        return;
+      }
+
+      const heldSendSessionId = path.match(/^\/sessions\/([^/]+)\/send-held$/)?.[1];
+      if (method === "POST" && heldSendSessionId) {
+        const body = await readJsonBody<unknown>(request, 15_000_000);
+        if (
+          !isRecord(body) ||
+          Array.isArray(body) ||
+          Object.keys(body).some((key) => key !== "message" && key !== "holdForConsent")
+        ) {
+          failRequest(response, 400, "Expected only message and holdForConsent", { method, path });
+          return;
+        }
+        sendJson(
+          response,
+          200,
+          await service.sendHeldFromRequest(heldSendSessionId, {
+            message: body.message,
+            holdForConsent: body.holdForConsent,
+          }),
         );
         return;
       }
@@ -2669,7 +2801,12 @@ export async function startServer(
         const answer = parseRequestAnswerBody(await readJsonBody<unknown>(request));
         if (answer.kind === "native")
           await service.answerQuestion(answerSessionId, answer.optionIndex);
-        else await service.answerRequest(answerSessionId, answer);
+        else
+          await service.answerRequest(
+            answerSessionId,
+            answer,
+            origin === "ui" ? origin : undefined,
+          );
         sendJson(response, 200, { ok: true });
         return;
       }
@@ -2717,6 +2854,23 @@ export async function startServer(
       )?.[1];
       if (method === "POST" && sourcePollEnableSessionId) {
         sendJson(response, 200, await service.enableSourcePoll(sourcePollEnableSessionId));
+        return;
+      }
+
+      const sourceSettleSessionId = path.match(/^\/sessions\/([^/]+)\/source-settle$/)?.[1];
+      if (method === "POST" && sourceSettleSessionId) {
+        if (isAgentCaller(origin, request.headers["x-spur-caller-session"])) {
+          failRequest(response, 403, "Agent session cannot settle a Telegram allocation", {
+            method,
+            path,
+          });
+          return;
+        }
+        sendJson(
+          response,
+          200,
+          await service.settleUnknownTelegramAllocation(decodeURIComponent(sourceSettleSessionId)),
+        );
         return;
       }
 
@@ -2781,7 +2935,7 @@ export async function startServer(
         sendJson(
           response,
           200,
-          service.readSnapshots(
+          await service.readSnapshots(
             decodeURIComponent(snapshotsSessionId),
             parseSnapshotListQuery(url.searchParams),
           ),
@@ -3137,6 +3291,25 @@ export async function startServer(
         return;
       }
 
+      const branchSessionId = path.match(/^\/sessions\/([^/]+)\/branch\/rename$/)?.[1];
+      if (method === "POST" && branchSessionId) {
+        const caller = request.headers["x-spur-caller-session"];
+        if (origin !== "cli" || (caller !== undefined && caller !== branchSessionId))
+          throw new SessionBranchRenameError("Branch rename requires the target CLI caller", 403);
+        const parsed = z
+          .object({
+            name: z.string().refine((name) => name.trim().length > 0),
+            project: z.string().trim().min(1),
+            cwdRoot: z.string().refine((cwdRoot) => cwdRoot.trim().length > 0),
+          })
+          .strict()
+          .safeParse(await readJsonBody<unknown>(request));
+        if (!parsed.success)
+          throw new SessionBranchRenameError("Expected name, project and cwdRoot strings", 400);
+        sendJson(response, 200, await service.renameBranch(branchSessionId, parsed.data));
+        return;
+      }
+
       const slotsSessionId = path.match(/^\/sessions\/([^/]+)\/slots$/)?.[1];
       if (method === "POST" && slotsSessionId) {
         const body = await readJsonBody<UpdateSessionSlotsRequest>(request);
@@ -3193,6 +3366,227 @@ export async function startServer(
         }
         const body = await readJsonBody<RunServiceRequest>(request);
         sendJson(response, 200, await service.runService(sessionId, serviceId, body));
+        return;
+      }
+
+      if (method === "GET" && path === "/tasks") {
+        sendJson(response, 200, await tasks.list(url.searchParams));
+        return;
+      }
+      if (method === "POST" && path === "/tasks") {
+        sendJson(response, 201, await tasks.create(await readJsonBody<unknown>(request)));
+        return;
+      }
+      const taskStatusesMatch = path.match(/^\/tasks\/([^/]+)\/statuses$/);
+      if (method === "GET" && taskStatusesMatch?.[1]) {
+        sendJson(response, 200, await tasks.getStatuses(decodeTaskSegment(taskStatusesMatch[1])));
+        return;
+      }
+      if (method === "POST" && taskStatusesMatch?.[1]) {
+        const body = await readJsonBody<unknown>(request);
+        sendJson(
+          response,
+          200,
+          await tasks.setStatuses(decodeTaskSegment(taskStatusesMatch[1]), body),
+        );
+        return;
+      }
+      const taskAgentsMatch = path.match(/^\/tasks\/([^/]+)\/agents$/);
+      if (method === "GET" && taskAgentsMatch?.[1]) {
+        sendJson(response, 200, await taskAgents.list(decodeTaskSegment(taskAgentsMatch[1])));
+        return;
+      }
+      const taskAgentMatch = path.match(/^\/tasks\/([^/]+)\/agents\/([^/]+)$/);
+      if (method === "GET" && taskAgentMatch?.[1] && taskAgentMatch[2]) {
+        sendJson(
+          response,
+          200,
+          await taskAgents.get(
+            decodeTaskSegment(taskAgentMatch[1]),
+            decodeTaskSegment(taskAgentMatch[2]),
+          ),
+        );
+        return;
+      }
+      if (method === "PUT" && taskAgentMatch?.[1] && taskAgentMatch[2]) {
+        const body = await readJsonBody<unknown>(request);
+        const { created, agent } = await taskAgents.put(
+          decodeTaskSegment(taskAgentMatch[1]),
+          decodeTaskSegment(taskAgentMatch[2]),
+          body,
+        );
+        sendJson(response, created ? 201 : 200, { agent });
+        return;
+      }
+      if (method === "DELETE" && taskAgentMatch?.[1] && taskAgentMatch[2]) {
+        sendJson(
+          response,
+          200,
+          await taskAgents.delete(
+            decodeTaskSegment(taskAgentMatch[1]),
+            decodeTaskSegment(taskAgentMatch[2]),
+            url.searchParams,
+          ),
+        );
+        return;
+      }
+      const taskRunsMatch = path.match(/^\/tasks\/([^/]+)\/([^/]+)\/runs$/);
+      if (method === "POST" && taskRunsMatch?.[1] && taskRunsMatch[2]) {
+        const body = await readJsonBody<unknown>(request);
+        sendJson(
+          response,
+          201,
+          await taskAgents.run(
+            decodeTaskSegment(taskRunsMatch[1]),
+            decodeTaskSegment(taskRunsMatch[2]),
+            body,
+          ),
+        );
+        return;
+      }
+      const taskStatusChangeMatch = path.match(/^\/tasks\/([^/]+)\/([^/]+)\/status$/);
+      if (method === "POST" && taskStatusChangeMatch?.[1] && taskStatusChangeMatch[2]) {
+        const body = await readJsonBody<unknown>(request);
+        sendJson(
+          response,
+          200,
+          await tasks.changeStatus(
+            decodeTaskSegment(taskStatusChangeMatch[1]),
+            decodeTaskSegment(taskStatusChangeMatch[2]),
+            body,
+          ),
+        );
+        return;
+      }
+      // Task views: the task service checks project and task first, then the session service
+      // reads the data.
+      const taskSnapshotsMatch = path.match(/^\/tasks\/([^/]+)\/([^/]+)\/snapshots$/);
+      if (method === "GET" && taskSnapshotsMatch?.[1] && taskSnapshotsMatch[2]) {
+        const project = decodeTaskSegment(taskSnapshotsMatch[1]);
+        const taskId = decodeTaskSegment(taskSnapshotsMatch[2]);
+        await tasks.get(project, taskId);
+        sendJson(
+          response,
+          200,
+          await service.listTaskSnapshots(
+            project,
+            taskId,
+            parseTaskSnapshotsLimit(url.searchParams),
+          ),
+        );
+        return;
+      }
+      const taskTodoMatch = path.match(/^\/tasks\/([^/]+)\/([^/]+)\/todo$/);
+      if (method === "GET" && taskTodoMatch?.[1] && taskTodoMatch[2]) {
+        const project = decodeTaskSegment(taskTodoMatch[1]);
+        const taskId = decodeTaskSegment(taskTodoMatch[2]);
+        await tasks.get(project, taskId);
+        sendJson(response, 200, await service.readTaskTodo(project, taskId));
+        return;
+      }
+      const taskJournalMatch = path.match(/^\/tasks\/([^/]+)\/([^/]+)\/journal$/);
+      if (method === "GET" && taskJournalMatch?.[1] && taskJournalMatch[2]) {
+        sendJson(
+          response,
+          200,
+          await tasks.listJournal(
+            decodeTaskSegment(taskJournalMatch[1]),
+            decodeTaskSegment(taskJournalMatch[2]),
+            url.searchParams,
+          ),
+        );
+        return;
+      }
+      if (method === "POST" && taskJournalMatch?.[1] && taskJournalMatch[2]) {
+        const body = await readJsonBody<unknown>(request);
+        sendJson(
+          response,
+          201,
+          await tasks.appendNote(
+            decodeTaskSegment(taskJournalMatch[1]),
+            decodeTaskSegment(taskJournalMatch[2]),
+            body,
+          ),
+        );
+        return;
+      }
+      const taskKnowledgeMatch = path.match(/^\/tasks\/([^/]+)\/([^/]+)\/knowledge$/);
+      if (method === "GET" && taskKnowledgeMatch?.[1] && taskKnowledgeMatch[2]) {
+        sendJson(
+          response,
+          200,
+          await tasks.getKnowledge(
+            decodeTaskSegment(taskKnowledgeMatch[1]),
+            decodeTaskSegment(taskKnowledgeMatch[2]),
+            url.searchParams,
+          ),
+        );
+        return;
+      }
+      if (method === "PUT" && taskKnowledgeMatch?.[1] && taskKnowledgeMatch[2]) {
+        const body = await readJsonBody<unknown>(request);
+        sendJson(
+          response,
+          200,
+          await tasks.putKnowledge(
+            decodeTaskSegment(taskKnowledgeMatch[1]),
+            decodeTaskSegment(taskKnowledgeMatch[2]),
+            body,
+          ),
+        );
+        return;
+      }
+      const taskArtifactsMatch = path.match(/^\/tasks\/([^/]+)\/([^/]+)\/artifacts$/);
+      if (method === "GET" && taskArtifactsMatch?.[1] && taskArtifactsMatch[2]) {
+        const project = decodeTaskSegment(taskArtifactsMatch[1]);
+        const taskId = decodeTaskSegment(taskArtifactsMatch[2]);
+        await tasks.get(project, taskId);
+        sendJson(response, 200, await service.listTaskArtifacts(project, taskId));
+        return;
+      }
+      const taskArtifactMatch = path.match(/^\/tasks\/([^/]+)\/([^/]+)\/artifacts\/([^/]+)\/(.+)$/);
+      if (
+        method === "GET" &&
+        taskArtifactMatch?.[1] &&
+        taskArtifactMatch[2] &&
+        taskArtifactMatch[3] &&
+        taskArtifactMatch[4]
+      ) {
+        const project = decodeTaskSegment(taskArtifactMatch[1]);
+        const taskId = decodeTaskSegment(taskArtifactMatch[2]);
+        await tasks.get(project, taskId);
+        let deskId: string;
+        let artifactId: string;
+        try {
+          deskId = decodeURIComponent(taskArtifactMatch[3]);
+          artifactId = decodeArtifactPath(taskArtifactMatch[4]);
+        } catch {
+          sendError(response, 404, "Artifact not found");
+          return;
+        }
+        sendArtifact(response, await service.getTaskArtifact(project, taskId, deskId, artifactId));
+        return;
+      }
+      const taskMatch = path.match(/^\/tasks\/([^/]+)\/([^/]+)$/);
+      if (method === "GET" && taskMatch?.[1] && taskMatch[2]) {
+        sendJson(
+          response,
+          200,
+          await tasks.get(decodeTaskSegment(taskMatch[1]), decodeTaskSegment(taskMatch[2])),
+        );
+        return;
+      }
+      if (method === "PATCH" && taskMatch?.[1] && taskMatch[2]) {
+        const body = await readJsonBody<unknown>(request);
+        sendJson(
+          response,
+          200,
+          await tasks.update(
+            decodeTaskSegment(taskMatch[1]),
+            decodeTaskSegment(taskMatch[2]),
+            body,
+          ),
+        );
         return;
       }
 
@@ -3541,9 +3935,11 @@ export async function startServer(
         error instanceof AgentReasoningEffortError ||
         error instanceof AgentModelError ||
         error instanceof SessionResourceNotFoundError ||
+        error instanceof SessionBranchRenameError ||
         error instanceof InvalidClearPortError ||
         error instanceof InvalidConfigPathError ||
         error instanceof InvalidSourceReplyInputError ||
+        error instanceof TelegramDefaultSourceError ||
         error instanceof InvalidSessionMemoryInputError ||
         error instanceof InvalidSessionSubscriptionInputError ||
         error instanceof InvalidWakeRequestError ||
@@ -3552,6 +3948,7 @@ export async function startServer(
         error instanceof WakeTargetMissingError ||
         error instanceof WakeDispatchConflictError ||
         error instanceof SessionAdmissionDeniedError ||
+        error instanceof BacklogTakeConflictError ||
         error instanceof SessionNotReopenableError ||
         error instanceof QueueDeliveryInFlightError ||
         error instanceof AgentExitedBeforeSendError ||
@@ -3574,7 +3971,8 @@ export async function startServer(
         error instanceof HandoffTargetNotStalledError ||
         error instanceof SpawnBatchConflictError ||
         error instanceof IdempotencyKeyConflictError ||
-        error instanceof PrAlertOwnerRequestError
+        error instanceof PrAlertOwnerRequestError ||
+        error instanceof TaskError
       ) {
         failRequest(response, error.statusCode, message, {
           method,
@@ -3960,9 +4358,25 @@ export async function startServer(
         runtimeLogs?.stop();
         const triggerController = triggers;
         if (triggerController) {
-          await stopBounded(triggerController, remainingBudgetMs(), "triggers.stop", (message) =>
-            logEvent("daemon.shutdown.stop_timeout", { level: "warn", message }),
+          await stopBounded(
+            { stop: () => triggerController.stop({ drainAdmissions: true }) },
+            remainingBudgetMs(),
+            "triggers.stop",
+            (message) => logEvent("daemon.shutdown.stop_timeout", { level: "warn", message }),
           );
+        }
+        if (sendAdmissions.size > 0) {
+          logEvent("trigger.send.failed", {
+            level: "warn",
+            message: "Stopping with trigger updates that could not be persisted",
+            details: {
+              reason: "admission_not_persisted",
+              count: [...sendAdmissions.values()].reduce(
+                (count, staged) => count + staged.length,
+                0,
+              ),
+            },
+          });
         }
         await awaitBounded(
           "daemon.shutdown.spawn_drain_timeout",

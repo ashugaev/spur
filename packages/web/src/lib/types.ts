@@ -830,6 +830,10 @@ export interface SpurSessionView {
   model?: string;
   reasoningEffort?: ProviderReasoningEffort;
   prompt: string;
+  taskMatches?: boolean;
+  taskMatchQuery?: string;
+  bootstrapTask?: boolean;
+  requestNeedsDetail?: boolean;
   originalTaskPrompt?: string;
   startupAttachmentIds?: string[];
   branch: string;
@@ -844,6 +848,7 @@ export interface SpurSessionView {
   lastOpenedAt?: string;
   lastActivityAt: string;
   runtimeAlive: boolean;
+  coldPromptAvailable?: true;
   workspaceExists: boolean;
   worktreePath: string;
   services?: SpurServiceView[];
@@ -851,6 +856,8 @@ export interface SpurSessionView {
     messages: string[];
     awaitingPrompt: boolean;
     pipelineMessages?: string[];
+    coldInputPending?: true;
+    coldInputUnconfirmed?: true;
   };
   /** Set while the agent has not confirmed the last prompt; sends are held. */
   submitUnconfirmedAt?: string;
@@ -1198,6 +1205,8 @@ export interface AgentSuggestionsResponse {
 export interface SpurSessionsResponse {
   lifecycleInstanceId: string;
   sessions: SpurSessionView[];
+  nextCursor?: string | null;
+  historyRevision?: string;
   projects?: ProjectInfo[];
   backlog?: AvailableBacklogItem[];
   daemonAlive?: boolean;
@@ -1290,6 +1299,10 @@ export interface DashboardSession {
   reasoningEffort?: ProviderReasoningEffort;
   title: string | null;
   prompt: string;
+  taskMatches?: boolean;
+  taskMatchQuery?: string;
+  bootstrapTask?: boolean;
+  requestNeedsDetail?: boolean;
   originalTaskPrompt: string | null;
   startupAttachmentIds: string[];
   branch: string | null;
@@ -1307,6 +1320,7 @@ export interface DashboardSession {
   workspaceExists: boolean;
   worktreePath: string;
   services: SpurServiceView[];
+  coldPromptAvailable?: true;
   artifacts: SpurSessionArtifact[];
   /** True only when a nested-artifact budget cut the daemon's walk short. */
   artifactsTruncated?: boolean;
@@ -1314,6 +1328,8 @@ export interface DashboardSession {
     messages: string[];
     awaitingPrompt: boolean;
     pipelineMessages?: string[];
+    coldInputPending?: true;
+    coldInputUnconfirmed?: true;
   };
   submitUnconfirmedAt?: string;
   submitInputUnknown?: true;
@@ -1348,6 +1364,10 @@ export interface SpawnOverrides {
 
 export type WorkspaceMode = "worktree" | "shared";
 
+export function sessionDeskKey(session: Pick<SpurSessionView, "workspaceId" | "deskId" | "id">) {
+  return session.workspaceId?.trim() || session.deskId?.trim() || session.id;
+}
+
 export function toDashboardSession(
   session: SpurSessionView,
   projectName = session.project,
@@ -1373,6 +1393,10 @@ export function toDashboardSession(
   const queuedMessages = {
     messages: session.queuedMessages?.messages ?? [],
     awaitingPrompt: session.queuedMessages?.awaitingPrompt ?? false,
+    ...(session.queuedMessages?.coldInputPending ? { coldInputPending: true as const } : {}),
+    ...(session.queuedMessages?.coldInputUnconfirmed
+      ? { coldInputUnconfirmed: true as const }
+      : {}),
     ...(session.queuedMessages?.pipelineMessages !== undefined
       ? { pipelineMessages: session.queuedMessages.pipelineMessages }
       : {}),
@@ -1388,6 +1412,10 @@ export function toDashboardSession(
     ...(session.reasoningEffort !== undefined ? { reasoningEffort: session.reasoningEffort } : {}),
     title: session.slots?.title?.trim() || null,
     prompt: session.prompt,
+    taskMatches: session.taskMatches,
+    taskMatchQuery: session.taskMatchQuery,
+    bootstrapTask: session.bootstrapTask,
+    requestNeedsDetail: session.requestNeedsDetail,
     originalTaskPrompt: session.originalTaskPrompt?.trim() || null,
     startupAttachmentIds: session.startupAttachmentIds ?? [],
     branch: session.branch?.trim() || null,
@@ -1402,6 +1430,7 @@ export function toDashboardSession(
     lastOpenedAt: session.lastOpenedAt,
     lastActivityAt: session.lastActivityAt,
     runtimeAlive: session.runtimeAlive,
+    ...(session.coldPromptAvailable ? { coldPromptAvailable: true as const } : {}),
     workspaceExists: session.workspaceExists,
     worktreePath: session.worktreePath,
     services: session.services ?? [],
@@ -1422,7 +1451,7 @@ export function toDashboardSession(
     workspaceAccess: session.workspaceAccess,
     // `workspaceId` is the daemon's own name for the group; `deskId` is the
     // legacy alias it still sends for one release.
-    deskKey: session.workspaceId?.trim() || session.deskId?.trim() || session.id,
+    deskKey: sessionDeskKey(session),
     deskId: session.deskId,
     deskGroupMembers: session.deskGroupMembers,
     ...(session.auth ? { auth: session.auth } : {}),
@@ -1461,7 +1490,7 @@ export function hasSessionErrorEvidence(
   );
 }
 
-export function isTerminalSession(session: Pick<DashboardSession, "status">): boolean {
+export function isTerminalSession(session: { status: string }): boolean {
   return session.status === "completed" || session.status === "killed";
 }
 

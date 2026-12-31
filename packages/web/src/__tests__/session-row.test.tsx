@@ -489,7 +489,11 @@ describe("SessionRow", () => {
       />,
     );
 
-    fireEvent.click(screen.getByLabelText("Running sidecars for api-a1"));
+    const marker = screen.getByRole("button", { name: "Running sidecars for api-a1" });
+    const icon = marker.querySelector("svg");
+    expect(icon).toHaveAttribute("aria-hidden", "true");
+    expect(icon).toHaveClass("h-3", "w-3");
+    fireEvent.click(marker);
 
     expect(screen.getByText("Running Sidecars")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "isolated-ui" })).toHaveAttribute(

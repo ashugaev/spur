@@ -6,8 +6,13 @@ const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 /** Tab stops inside `root`, skipping controls a breakpoint or state hides (display or visibility). */
-export function focusableElements(root: HTMLElement): HTMLElement[] {
-  return Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter((element) => {
+export function focusableElements(
+  root: HTMLElement,
+  { includeFrames = false } = {},
+): HTMLElement[] {
+  const selector = includeFrames ? `${FOCUSABLE_SELECTOR}, iframe` : FOCUSABLE_SELECTOR;
+  return Array.from(root.querySelectorAll<HTMLElement>(selector)).filter((element) => {
+    if (includeFrames && element instanceof HTMLIFrameElement && element.tabIndex < 0) return false;
     for (let node: HTMLElement | null = element; node && node !== root; node = node.parentElement) {
       const style = getComputedStyle(node);
       if (style.display === "none" || style.visibility === "hidden") return false;

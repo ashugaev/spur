@@ -181,13 +181,32 @@ describe("Dashboard row actions", () => {
     return null;
   }
 
+  it.each([767, 768])("applies Dashboard shortcut visibility to Handoff at %dpx", async (width) => {
+    const matchMedia = window.matchMedia.bind(window);
+    vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+      ...matchMedia(query),
+      matches: query === "(max-width: 767px)" && width === 767,
+    }));
+    mount(async (url) => {
+      if (url === "/api/sessions") return list([running]);
+      if (url === `/api/sessions/${running.id}`) return json(running);
+      const editor = editorFetch(url);
+      if (editor) return editor;
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    await choose("Handoff");
+    const dialog = await screen.findByRole("dialog");
+    if (width === 767) expect(dialog).not.toHaveTextContent("⌘");
+    else expect(dialog).toHaveTextContent("⌘ + ⏎");
+  });
+
   it.each([
     ["Handoff", running, "Handoff"],
     ["Desk agent", running, "Desk agent"],
     [
       "Edit & Respawn",
       { ...running, status: "errored", state: "error", runtimeAlive: false },
-      "Edit & Respawn",
+      "Respawn",
     ],
   ] as const)("opens the detail-page %s editor from the row menu", async (label, row, title) => {
     mount(async (url) => {
@@ -236,8 +255,10 @@ describe("Dashboard row actions", () => {
     });
     await choose("Edit & Respawn");
     const dialog = await screen.findByRole("dialog");
-    expect(within(dialog).getByText("Keep existing images")).toBeInTheDocument();
-    expect(within(dialog).getByAltText("shot.png")).toBeInTheDocument();
+    expect(
+      within(dialog).getByRole("group", { name: "Images from the last run" }),
+    ).toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "shot.png" })).toBeInTheDocument();
   });
 
   it("toasts when the full session read fails and opens nothing", async () => {
@@ -270,7 +291,7 @@ describe("Dashboard row actions", () => {
       release(json(errored));
     });
     expect(screen.getAllByRole("dialog")).toHaveLength(1);
-    expect(screen.getByRole("dialog")).not.toHaveTextContent("Edit & Respawn");
+    expect(screen.getByRole("dialog")).toHaveTextContent("Handoff");
   });
 
   it("puts an icon before every row menu item", async () => {

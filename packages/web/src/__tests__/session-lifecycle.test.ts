@@ -188,6 +188,45 @@ describe("session lifecycle ownership", () => {
     expect(consumer.pending("one")).toBeNull();
   });
 
+  it("keeps newer lifecycle authority when switching to a cached list scope", () => {
+    const consumer = new SessionLifecycleConsumer();
+    const stale = row();
+    accept(consumer, [stale]);
+    const done = row(receipt("closed", 2, "complete", "succeeded"), { status: "completed" });
+    accept(consumer, [done]);
+    expect(consumer.project([stale])).toEqual([done]);
+    expect(consumer.reserve([stale], "complete")).toBeNull();
+  });
+
+  it("rejects same-revision reconciliation from a superseded board scope", () => {
+    const consumer = new SessionLifecycleConsumer();
+    const prior = row(undefined, { prompt: "Prior row" });
+    accept(consumer, [prior]);
+    const owner = consumer.reserve([prior], "complete")!;
+    const oldRead = consumer.beginRead();
+    const current = { ...prior, prompt: "Newer row" };
+    accept(consumer, [current]);
+    expect(consumer.acceptMutation(prior, owner, oldRead)).toBeNull();
+    consumer.releaseUnmatched(owner);
+    expect(consumer.project([prior])).toEqual([current]);
+    expect(consumer.pending(prior.id)).toBeNull();
+  });
+
+  it("accepts a newer owned receipt across an unrelated scope read", () => {
+    const consumer = new SessionLifecycleConsumer();
+    const prior = row();
+    accept(consumer, [prior]);
+    const owner = consumer.reserve([prior], "complete")!;
+    const oldRead = consumer.beginRead();
+    accept(consumer, [row(undefined, { id: "other" })]);
+    const receiptRow = row(receipt(owner.operationId, 2, "complete", "succeeded"), {
+      status: "completed",
+    });
+    expect(consumer.acceptMutation(receiptRow, owner, oldRead)).toEqual(receiptRow);
+    expect(consumer.project([prior])).toEqual([receiptRow]);
+    expect(consumer.pending(prior.id)).toBeNull();
+  });
+
   it("accepts a later real reopen while retaining the settled complete receipt", () => {
     const consumer = new SessionLifecycleConsumer();
     const done = row(receipt("done", 2, "complete", "succeeded"), { status: "completed" });

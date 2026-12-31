@@ -4,7 +4,8 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { MarkdownMessage } from "@/components/MarkdownMessage";
 import { Spinner } from "@/components/icons/Spinner";
 import { SpurActionSummary } from "@/components/snippets/SpurActionSummary";
-import { HARD_WRAP_TEXT_CLASS } from "@/design/classes";
+import { FOCUS_RING_CLASS, HARD_WRAP_TEXT_CLASS } from "@/design/classes";
+import { formatClockTime } from "@/lib/format";
 import type { ConversationMessage, TranscriptEntry } from "@/lib/types";
 
 // Scroll fetch/resume thresholds, in pixels from the edge of the dialog's
@@ -12,6 +13,9 @@ import type { ConversationMessage, TranscriptEntry } from "@/lib/types";
 const SCROLL_EDGE_THRESHOLD_PX = 64;
 
 export interface ConversationViewProps {
+  visible?: boolean;
+  fillAvailableHeight?: boolean;
+  phone?: boolean;
   entries: TranscriptEntry[];
   messages: ConversationMessage[];
   durationMs: number;
@@ -73,15 +77,41 @@ function messagesAsEntries(messages: ConversationMessage[]): TranscriptEntry[] {
   }));
 }
 
-function MessageEntryRow({ entry }: { entry: Extract<TranscriptEntry, { kind: "message" }> }) {
+function validTimestamp(ms: number | undefined): ms is number {
+  return ms !== undefined && Number.isFinite(new Date(ms).getTime());
+}
+
+function MessageEntryRow({
+  entry,
+  phoneAgent,
+}: {
+  entry: Extract<TranscriptEntry, { kind: "message" }>;
+  phoneAgent?: string;
+}) {
   return (
     <div
-      className={`min-w-0 max-w-[85%] px-3 py-2 text-[var(--color-text-primary)] ${
-        entry.role === "user"
-          ? "ml-auto border border-[var(--color-accent)]/30 bg-[var(--color-accent)]/10"
-          : "mr-auto border border-[var(--color-border-default)]"
-      }`}
+      className={
+        phoneAgent
+          ? entry.role === "user"
+            ? "bg-[var(--color-hover-overlay)] p-3.5"
+            : "min-w-0"
+          : `min-w-0 max-w-[85%] px-3 py-2 text-[var(--color-text-primary)] ${
+              entry.role === "user"
+                ? "ml-auto border border-[var(--color-accent)]/30 bg-[var(--color-accent)]/10"
+                : "mr-auto border border-[var(--color-border-default)]"
+            }`
+      }
     >
+      {phoneAgent ? (
+        <div className="mb-1.5 flex items-center gap-2 text-label font-bold uppercase tracking-label text-[var(--color-text-secondary)]">
+          {entry.role === "user" ? "You" : phoneAgent}
+          {validTimestamp(entry.timestampMs) ? (
+            <span className="text-meta font-normal tracking-normal">
+              {formatClockTime(new Date(entry.timestampMs).toISOString())}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
       {entry.role === "user" ? (
         <SpurActionSummary text={entry.text} fallback={<MarkdownMessage text={entry.text} />} />
       ) : (
@@ -227,11 +257,13 @@ function QuestionEntryRow({
 function ConversationEntryRow({
   entry,
   agent,
+  phone,
   getQuestionAnswerState,
   onSelectQuestionOption,
 }: {
   entry: TranscriptEntry;
   agent: string;
+  phone: boolean;
   getQuestionAnswerState: (
     entry: Extract<TranscriptEntry, { kind: "question" }>,
   ) => QuestionAnswerState;
@@ -243,7 +275,7 @@ function ConversationEntryRow({
 }) {
   switch (entry.kind) {
     case "message":
-      return <MessageEntryRow entry={entry} />;
+      return <MessageEntryRow entry={entry} phoneAgent={phone ? agent : undefined} />;
     case "tool":
       return <ToolEntryRow entry={entry} />;
     case "reasoning":
@@ -263,6 +295,9 @@ function ConversationEntryRow({
 }
 
 export function ConversationView({
+  visible = true,
+  fillAvailableHeight = false,
+  phone = false,
   entries,
   messages,
   durationMs,
@@ -303,6 +338,7 @@ export function ConversationView({
   };
 
   const handleScroll = () => {
+    if (!visible) return;
     const el = scrollRef.current;
     if (!el) return;
     if (el.scrollTop < SCROLL_EDGE_THRESHOLD_PX && hasMore === true && !isLoadingOlder) {
@@ -322,13 +358,13 @@ export function ConversationView({
   useLayoutEffect(() => {
     const el = scrollRef.current;
     const anchor = pendingScrollAnchorRef.current;
-    if (!el || anchor === null) return;
+    if (!visible || !el || anchor === null) return;
     pendingScrollAnchorRef.current = null;
     el.scrollTop = anchor.scrollTop + (el.scrollHeight - anchor.scrollHeight);
-  }, [startIndex]);
+  }, [startIndex, visible]);
 
   useEffect(() => {
-    if (hasOlderLoaded) return;
+    if (!visible || hasOlderLoaded) return;
     const last = items[items.length - 1];
     const tailKey = isWorking
       ? `pending:${last ? entryTailKey(last) : "none"}`
@@ -346,15 +382,64 @@ export function ConversationView({
       return;
     }
     el.scrollTop = el.scrollHeight;
-  }, [items, isWorking, hasOlderLoaded]);
+  }, [items, isWorking, hasOlderLoaded, visible]);
 
   if (items.length === 0 && !isWorking) {
     return null;
   }
 
+  const rows = [];
+  for (let index = 0; index < items.length; index++) {
+    const entry = items[index];
+    const key = `${startIndex + index}-${entry.kind}`;
+    if (phone && entry.kind === "tool" && items[index + 1]?.kind === "tool") {
+      const calls = [<ToolEntryRow key={startIndex + index} entry={entry} />];
+      let next = items[index + 1];
+      while (next?.kind === "tool") {
+        index++;
+        calls.push(<ToolEntryRow key={startIndex + index} entry={next} />);
+        next = items[index + 1];
+      }
+      const start = entry.timestampMs;
+      const end = items[index].timestampMs;
+      rows.push(
+        <details key={key}>
+          <summary
+            className={`${FOCUS_RING_CLASS} min-h-11 cursor-pointer py-3 text-[var(--color-text-secondary)]`}
+          >
+            {calls.length} tool calls
+            {validTimestamp(start) && validTimestamp(end) && end > start ? (
+              <span className="float-right text-label">{formatDuration(end - start)}</span>
+            ) : null}
+          </summary>
+          {calls}
+        </details>,
+      );
+      continue;
+    }
+    rows.push(
+      <ConversationEntryRow
+        key={key}
+        entry={entry}
+        agent={agent}
+        phone={phone}
+        getQuestionAnswerState={(questionEntry) =>
+          answerStates[questionEntryKey(questionEntry)] ?? { status: "idle" }
+        }
+        onSelectQuestionOption={handleSelectQuestionOption}
+      />,
+    );
+  }
+
   return (
-    <section>
-      <h2 className="flex items-center gap-2 py-2 text-label font-bold uppercase tracking-caps text-[var(--color-text-tertiary)]">
+    <section className={fillAvailableHeight ? "flex min-h-0 flex-1 flex-col" : undefined}>
+      <h2
+        className={
+          phone
+            ? "sr-only"
+            : "flex items-center gap-2 py-2 text-label font-bold uppercase tracking-caps text-[var(--color-text-tertiary)]"
+        }
+      >
         Dialog
         <div className="flex-1 border-t border-[var(--color-border-subtle)]" />
         {durationMs > 0 ? (
@@ -367,7 +452,7 @@ export function ConversationView({
         ref={scrollRef}
         onScroll={handleScroll}
         data-testid="conversation-scroll"
-        className="flex max-h-[50dvh] flex-col gap-2 overflow-y-auto overflow-x-hidden border border-[var(--color-border-default)] bg-[var(--color-bg-surface)] p-3 lg:max-h-[min(60dvh,40rem)]"
+        className={`flex flex-col overflow-y-auto overflow-x-hidden ${phone ? "gap-3.5 px-4 py-3.5" : "gap-2 border border-[var(--color-border-default)] bg-[var(--color-bg-surface)] p-3"} ${fillAvailableHeight ? "min-h-0 flex-1" : "max-h-[50dvh] lg:max-h-[min(60dvh,40rem)]"}`}
       >
         {isLoadingOlder ? (
           <div
@@ -377,17 +462,7 @@ export function ConversationView({
             <Spinner className="h-3 w-3" strokeWidth={1.5} />
           </div>
         ) : null}
-        {items.map((entry, index) => (
-          <ConversationEntryRow
-            key={`${startIndex + index}-${entry.kind}`}
-            entry={entry}
-            agent={agent}
-            getQuestionAnswerState={(questionEntry) =>
-              answerStates[questionEntryKey(questionEntry)] ?? { status: "idle" }
-            }
-            onSelectQuestionOption={handleSelectQuestionOption}
-          />
-        ))}
+        {rows}
         {isWorking ? (
           <div
             aria-label="Assistant is responding"

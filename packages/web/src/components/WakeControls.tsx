@@ -1,10 +1,15 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { useAnchoredMenu } from "@/hooks/useAnchoredMenu";
 import { errorMessage, readApiErrorMessage } from "@/lib/json-payload";
 import { toDashboardSession, type DashboardSession, type SpurSessionView } from "@/lib/types";
 import { Spinner } from "@/components/icons/Spinner";
+import { FOCUS_RING_CLASS } from "@/design/classes";
+import { cn } from "@/lib/cn";
+import { formatClockTime } from "@/lib/format";
+import styles from "./SessionHeader.module.css";
 import {
   formatIntervalDuration,
   formatWakeCountdown,
@@ -38,14 +43,6 @@ function canWakeNow(session: DashboardSession): boolean {
   );
 }
 
-function wakeTriggerLabel(summaries: WakeSummary[]): string {
-  if (summaries.length === 1) {
-    const summary = summaries[0];
-    return summary.label.toLowerCase();
-  }
-  return `${summaries.length} wakes`;
-}
-
 function wakeAriaLabel(summaries: WakeSummary[]): string {
   if (summaries.length === 1) {
     const summary = summaries[0];
@@ -62,6 +59,8 @@ interface WakeControlsProps {
   onRefresh: () => Promise<void>;
   showSuccessToast: (message: string) => number;
   showErrorToast: (message: string) => number;
+  inputFieldEdges?: boolean;
+  anchor?: HTMLElement | null;
 }
 
 export function WakeControls({
@@ -70,12 +69,15 @@ export function WakeControls({
   onRefresh,
   showSuccessToast,
   showErrorToast,
+  inputFieldEdges = false,
+  anchor,
 }: WakeControlsProps) {
   const summaries = useMemo(() => getWakeSummaries(session), [session]);
   const [open, setOpen] = useState(false);
   const [drafts, setDrafts] = useState<Partial<Record<WakeTarget, string>>>({});
   const [busyTarget, setBusyTarget] = useState<WakeTarget | null>(null);
   const [busyAction, setBusyAction] = useState<"save" | "wake" | null>(null);
+  const pending = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -108,20 +110,23 @@ export function WakeControls({
   const { containerRef, buttonRef, menuRef, menuStyle } = useAnchoredMenu({
     open,
     onClose: close,
-    contentDeps: [summaries.length, error, busyTarget, busyAction, drafts],
+    contentDeps: [summaries.length, error, busyTarget, busyAction, drafts, anchor],
   });
 
   if (summaries.length === 0) return null;
 
   const primarySummary = summaries[0];
   const countdown = formatWakeCountdown(primarySummary.dueAt, nowMs);
+  const wakeTime = formatClockTime(primarySummary.dueAt);
+  const headerWakeDescription = `${primarySummary.label} · ${wakeTime} · ${countdown}${summaries.length > 1 ? ` · +${summaries.length - 1}` : ""}`;
   const wakeNowAllowed = canWakeNow(session);
 
   async function saveMessage(target: WakeTarget) {
     const draft = drafts[target]?.trim() ?? "";
     const summary = summaries.find((entry) => entry.target === target);
-    if (!summary || !draft || draft === summary.message || busyTarget === target) return;
+    if (!summary || !draft || draft === summary.message || pending.current) return;
 
+    pending.current = true;
     setBusyTarget(target);
     setBusyAction("save");
     setError(null);
@@ -150,6 +155,7 @@ export function WakeControls({
       showErrorToast(message);
       await onRefresh();
     } finally {
+      pending.current = false;
       setBusyTarget(null);
       setBusyAction(null);
     }
@@ -158,10 +164,11 @@ export function WakeControls({
   async function wakeNow(target: WakeTarget) {
     const summary = summaries.find((entry) => entry.target === target);
     const draft = drafts[target];
-    if (!summary || busyTarget === target) return;
+    if (!summary || pending.current) return;
     if (draft !== undefined && draft.trim() !== summary.message) return;
     if (!wakeNowAllowed) return;
 
+    pending.current = true;
     setBusyTarget(target);
     setBusyAction("wake");
     setError(null);
@@ -183,6 +190,7 @@ export function WakeControls({
       showErrorToast(message);
       await onRefresh();
     } finally {
+      pending.current = false;
       setBusyTarget(null);
       setBusyAction(null);
     }
@@ -241,7 +249,12 @@ export function WakeControls({
                 Message
                 <textarea
                   aria-label={`${summary.label} message`}
-                  className="mt-1 block w-full min-h-[4.5rem] resize-y border border-[var(--color-border-default)] bg-[var(--color-bg-base)] px-2 py-1.5 text-[var(--color-text-primary)]"
+                  className={cn(
+                    "mt-1 block w-full min-h-[4.5rem] resize-y border bg-[var(--color-bg-base)] px-2 py-1.5 text-[var(--color-text-primary)]",
+                    inputFieldEdges
+                      ? "border-[var(--color-input-border)]"
+                      : "border-[var(--color-border-default)]",
+                  )}
                   disabled={rowBusy}
                   onChange={(event) => {
                     const value = event.target.value;
@@ -291,32 +304,38 @@ export function WakeControls({
     </div>
   ) : null;
 
-  return (
+  const controls = (
     <div className="relative inline-flex" ref={containerRef}>
       <button
         aria-expanded={open}
         aria-haspopup="dialog"
         aria-label={wakeAriaLabel(summaries)}
-        className="inline-flex items-center gap-1.5 border border-[var(--color-border-default)] px-2 py-0.5 text-[var(--color-status-attention)] transition hover:bg-[var(--color-hover-overlay)]"
+        aria-description={headerWakeDescription}
+        className={cn(
+          "inline-flex items-center gap-1 whitespace-nowrap text-[var(--color-status-attention)] transition hover:bg-[var(--color-hover-overlay)]",
+          inputFieldEdges
+            ? styles.wakeTarget
+            : `${styles.phoneTarget} h-6 border border-[var(--color-border-default)] px-2 text-meta`,
+          FOCUS_RING_CLASS,
+        )}
         onClick={() => setOpen((value) => !value)}
         ref={buttonRef}
+        title={headerWakeDescription}
         type="button"
       >
         <WakeIcon recurring={summaries.some((summary) => summary.kind !== "one-shot")} />
-        <span>{wakeTriggerLabel(summaries)}</span>
-        <span className="font-mono text-[var(--color-text-primary)]">{countdown}</span>
-        {primarySummary.intervalMs ? (
-          <span className="font-mono text-label uppercase tracking-meta text-[var(--color-text-tertiary)]">
-            every {formatIntervalDuration(primarySummary.intervalMs)}
-          </span>
-        ) : null}
-        {primarySummary.dailyAt ? (
-          <span className="font-mono text-label uppercase tracking-meta text-[var(--color-text-tertiary)]">
-            daily {primarySummary.dailyAt.join(", ")}
-          </span>
-        ) : null}
+        <span className={inputFieldEdges ? styles.wakeTime : undefined}>
+          {countdown === "due now" ? countdown : wakeTime}
+          {inputFieldEdges && countdown !== "due now" ? (
+            <span className={styles.wakeCountdown}> · {countdown}</span>
+          ) : null}
+          {summaries.length > 1 ? (
+            <span className={styles.wakeCountdown}> +{summaries.length - 1}</span>
+          ) : null}
+        </span>
       </button>
       {popover}
     </div>
   );
+  return anchor === undefined ? controls : anchor && createPortal(controls, anchor);
 }
