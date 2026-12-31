@@ -345,7 +345,9 @@ describe("Dashboard row actions", () => {
     await choose("Recover");
     fireEvent.click(screen.getByRole("button", { name: "Respawn" }));
     await waitFor(() => expect(requests).toEqual(["kill", "reconcile", "editor"]));
-    expect(screen.queryByRole("button", { name: `Actions for ${source.id}` })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: `Actions for ${source.id}` }),
+    ).not.toBeInTheDocument();
     await act(async () => {
       releaseDetail(json(killed));
     });
@@ -384,6 +386,39 @@ describe("Dashboard row actions", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Force Kill" }));
     await waitFor(() => expect(dialog).not.toBeInTheDocument());
     expect(mutations).toEqual(["kill"]);
+  });
+
+  it("offers inspection only for an unresolved successor in Direct Recover", async () => {
+    const reason =
+      "Cannot confirm handoff successor row-one failed to launch. Inspect its runtime before retrying.";
+    const row: SpurSessionView = {
+      ...running,
+      status: "stopped",
+      state: "stopped",
+      runtimeAlive: false,
+      workspaceExists: false,
+      recoveryRestriction: {
+        code: "session_not_restorable",
+        sessionId: running.id,
+        reason,
+        availableActions: [],
+      },
+    };
+    const mutations: string[] = [];
+    mount(async (url) => {
+      if (url === "/api/sessions") return list([row]);
+      if (url.endsWith("/kill") || url.endsWith("/respawn")) mutations.push(url);
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    await choose("Recover");
+    const dialog = screen.getByRole("dialog", { name: "Recover Session" });
+    expect(dialog).toHaveTextContent(reason);
+    expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeEnabled();
+    expect(within(dialog).queryByRole("button", { name: "Force Kill" })).not.toBeInTheDocument();
+    expect(within(dialog).queryByRole("button", { name: "Respawn" })).not.toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Dismiss recover session dialog" }));
+    expect(dialog).not.toBeInTheDocument();
+    expect(mutations).toEqual([]);
   });
 
   it("opens the usage limit dialog for a cooled restore and retries with forceQuota", async () => {

@@ -68808,24 +68808,43 @@ describe("SessionService", () => {
           findForeignAgentProcessesForSessionMock.mockResolvedValue({ status: "ok", pids: [] });
           const internals = sessionServiceInternals(service);
           try {
+            const inspectionReason =
+              "Cannot confirm handoff successor api-2 failed to launch. Inspect its runtime before retrying.";
             getTmuxSessionPresenceMock.mockResolvedValueOnce({
               present: false,
               unresponsive: true,
             });
-            await expect(service.restore(successor.id)).rejects.toThrow("Cannot confirm");
+            await expect(service.restore(successor.id)).rejects.toThrow(inspectionReason);
             expect(sessions.get(successor.id)).toEqual(successor);
             findForeignAgentProcessesForSessionMock.mockResolvedValue({ status: "unavailable" });
-            await expect(service.restore(successor.id)).rejects.toThrow("Cannot confirm");
+            await expect(service.restore(successor.id)).rejects.toThrow(inspectionReason);
             expect(findForeignAgentProcessesForSessionMock).toHaveBeenCalledWith(
               expect.objectContaining({ sessionId: successor.id, requireOwnershipProof: true }),
             );
             expect(sessions.get(successor.id)).toEqual(successor);
             await expect(service.restore("api-1")).rejects.toThrow("Inspect successor api-2");
-            expect(await service.get(successor.id)).not.toHaveProperty("recoveryRestriction");
+            const inspection = {
+              code: "session_not_restorable",
+              sessionId: successor.id,
+              reason: inspectionReason,
+              availableActions: [],
+            };
+            expect(await service.get(successor.id)).toHaveProperty(
+              "recoveryRestriction",
+              inspection,
+            );
+            const pendingList = await service.list();
+            expect(pendingList.find((row) => row.id === successor.id)).toHaveProperty(
+              "recoveryRestriction",
+              inspection,
+            );
+            expect(await internals.enrichDashboard(successor)).toHaveProperty(
+              "recoveryRestriction",
+              inspection,
+            );
             expect(await service.get("api-1")).not.toHaveProperty("recoveryRestriction");
-            const pendingDashboard = await internals.enrichDashboard(successor);
-            expect(pendingDashboard).toBeDefined();
-            expect(pendingDashboard).not.toHaveProperty("recoveryRestriction");
+            expect(sessions.get(successor.id)).toEqual(successor);
+            await expect(service.restore("api-1")).rejects.toThrow("Inspect successor api-2");
             const reason =
               "Handoff successor api-2 did not launch. Restore or retry handoff from predecessor api-1.";
             const refusal = (availableActions: string[]) => ({

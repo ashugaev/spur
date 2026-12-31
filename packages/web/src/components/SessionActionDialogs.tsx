@@ -393,8 +393,7 @@ export function useSessionActionDialogs({
       if (!response.ok)
         throw new Error(await readApiErrorMessage(response, "Failed to load Spur session"));
       const full = (await response.json()) as SpurSessionView;
-      if (request === loadRequestRef.current)
-        apply(toDashboardSession(full, listed.projectName));
+      if (request === loadRequestRef.current) apply(toDashboardSession(full, listed.projectName));
     } catch (loadError) {
       if (request === loadRequestRef.current)
         showErrorToast(errorMessage(loadError, "Failed to load Spur session"));

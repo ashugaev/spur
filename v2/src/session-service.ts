@@ -35205,7 +35205,17 @@ export class SessionService {
   private handoffRecoveryRestriction(
     record: SessionRecord,
   ): Pick<SessionView, "recoveryRestriction"> {
-    return this.isPrelaunchHandoff(record) && !this.isInterruptedHandoff(record)
+    if (this.isInterruptedHandoff(record)) {
+      return {
+        recoveryRestriction: {
+          code: "session_not_restorable",
+          sessionId: record.id,
+          reason: this.interruptedHandoffError(record).message,
+          availableActions: [],
+        },
+      };
+    }
+    return this.isPrelaunchHandoff(record)
       ? { recoveryRestriction: this.unlaunchedHandoffRestoreError(record).payload }
       : {};
   }
