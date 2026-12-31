@@ -314,6 +314,78 @@ describe("Dashboard row actions", () => {
     expect(within(dialog).getByRole("button", { name: /force kill/i })).toBeInTheDocument();
   });
 
+  it("opens Respawn from Direct Recover after the killed row leaves the dashboard", async () => {
+    const source = { ...running, workspaceExists: false };
+    const killed = { ...source, status: "killed", state: "killed", runtimeAlive: false };
+    let rows = [source];
+    let releaseDetail!: (response: Response) => void;
+    const fullDetail = new Promise<Response>((resolve) => {
+      releaseDetail = resolve;
+    });
+    const requests: string[] = [];
+    mount(async (url) => {
+      if (url === "/api/sessions") return list(rows);
+      if (url === `/api/sessions/${source.id}/kill`) {
+        requests.push("kill");
+        rows = [];
+        return json({ ok: true });
+      }
+      if (url === `/api/sessions/${source.id}`) {
+        if (requests.length === 1) {
+          requests.push("reconcile");
+          return json(killed);
+        }
+        requests.push("editor");
+        return fullDetail;
+      }
+      const editor = editorFetch(url);
+      if (editor) return editor;
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    await choose("Recover");
+    fireEvent.click(screen.getByRole("button", { name: "Respawn" }));
+    await waitFor(() => expect(requests).toEqual(["kill", "reconcile", "editor"]));
+    expect(screen.queryByRole("button", { name: `Actions for ${source.id}` })).not.toBeInTheDocument();
+    await act(async () => {
+      releaseDetail(json(killed));
+    });
+    expect(await screen.findByRole("dialog", { name: "Respawn" })).toBeInTheDocument();
+  });
+
+  it("shows only permitted Direct Recover actions for an abandoned successor row", async () => {
+    let row: SpurSessionView = {
+      ...running,
+      status: "errored",
+      state: "error",
+      runtimeAlive: false,
+      workspaceExists: false,
+      recoveryRestriction: {
+        code: "session_not_restorable",
+        sessionId: running.id,
+        reason: "Restore or retry handoff from predecessor api-a0.",
+        availableActions: ["force_kill"],
+      },
+    };
+    const mutations: string[] = [];
+    mount(async (url) => {
+      if (url === "/api/sessions") return list([row]);
+      if (url.endsWith("/kill")) {
+        mutations.push("kill");
+        row = { ...row, status: "killed", state: "killed" };
+        return json({ ok: true });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    await choose("Recover");
+    const dialog = await screen.findByRole("dialog", { name: "Recover Session" });
+    expect(dialog).toHaveTextContent("predecessor api-a0");
+    expect(within(dialog).queryByRole("button", { name: "Respawn" })).not.toBeInTheDocument();
+    expect(mutations).toEqual([]);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Force Kill" }));
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+    expect(mutations).toEqual(["kill"]);
+  });
+
   it("opens the usage limit dialog for a cooled restore and retries with forceQuota", async () => {
     let rows: SpurSessionView[] = [
       { ...running, status: "stopped", state: "stopped", runtimeAlive: false },

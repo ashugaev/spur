@@ -133,21 +133,21 @@ vi.mock("../../src/session-service.js", async (importOriginal) => {
 
 // Review metadata before re-pinning declarations/DTOs; implementation-only edits keep pins.
 const reviewedFingerprints = {
-  "server.ts": "5e98754d124c83e4a168fe464c3dd6456037f2a482f024e9ed6f7c01fcf755f5",
-  "types.ts": "7fd75485cbebb18ae45f85fe1012931e190efab3ba2e306192f86072b7743178",
-  "cron-job-editor.ts": "7c6f42eb80595290f1823a48954c6059c1ecd2d06b7dfafe84c91f8d75d0fa6d",
-  "session-service.ts": "da072cb0256be99e68ee8d289aafc54bf2d943f2b50f35659c82b133bcddcd30",
-  "session-summary.ts": "70b38403a08a6cc77723a39ccd710acb4e8d626303e86fb769ab343706a19ca1",
-  "session-transitions.ts": "391e3d7b75c458fab474b5f6e24bcf9ebedf7147a0a49f6d046aa4b9c492a6ac",
-  "session-slots.ts": "92fd33281515daaba660315ddbf5f33b52b1d8c36daf0b0184832a848c602965",
-  "task-status.ts": "e034600c92d938a21c64c9ff959c5537d569dd255af2e87081cc496d1f7832bb",
-  "session-lifecycle.ts": "b2cd9370b614a317bb2b0f3ea1b17ef1e48a9373edfa30caefe2def6784bcc2a",
-  "session-memory.ts": "58b547ee5364a286cd1f7c8ff515e34eb8e96a3897ef4e8c18f4863619010075",
-  "shared-memory.ts": "41013a2f2566d23ae2eaba89c549be33f546cc956968a919b085c2413f2bdbcf",
+  "server.ts": "cdf58f7f591c5c97a4fab6ec7b625675297c92275b136aca92df4673b38f26a3",
+  "types.ts": "bc7747a924d417d3c381eb15e2948e24a56525220a578f6dc486109378a10c25",
+  "cron-job-editor.ts": "b211806e29afba3b4fd3a745a1e66316e7436bcd8a930facca4401cb4f1a2690",
+  "session-service.ts": "5d6bae0b0f7b375ecb97802f95449338f0f337efc042176a6baf1828add26468",
+  "session-summary.ts": "51f1cc1d8b4843067f356a0258eab582100ad11e1df8fa5ed8a64a848a1d987f",
+  "session-transitions.ts": "339ff52928ab3dfa798eb0383fc9292bc11124c688f2dddccf93b4dd2892fc29",
+  "session-slots.ts": "165651178b039760711a6ccac57a6d020193c69e31131b3933a9cd6b3ec8fbe5",
+  "task-status.ts": "863549b2da32a906eac278be8ba997bc6dde908ae99f983d1c0b9c49eaa05d89",
+  "session-lifecycle.ts": "f966248024b8d22a65bac02a3596cfd830f86a7e16e1786a03cd17164c40893d",
+  "session-memory.ts": "7dbdc532c7358eddef75e5be4daffc820b7be1d9e0167d24631f85a6f69a32e7",
+  "shared-memory.ts": "bc7ccdc2132232fc40d241c64076f39627646f8daa37f0588e818e406de9930c",
   "wake-schedule.ts": "003b784810cde4eb8867082a93515a70a205c368832777c66c32fea27d302581",
-  "agents/models.ts": "441254196b30af72127255a660ed421921ca0f8c2811756fa3e546cc9ee2852c",
-  "todo.ts": "a935d48ab05ad90636e81dd828f2f6881123403ca86772ec99240e488acfe4ab",
-  "auto-ping.ts": "96cf1ccbaa592791c20866321ec4c64c29408fd52ebdd0eb867171975502c80a",
+  "agents/models.ts": "fd764aff2a30bb9401e0b1e56ee63d55bf410ff46aafaa7a1442bf166409bd2c",
+  "todo.ts": "87144c9cd4ed4df08b26c2e5ea147ededc2c8359a33065d7fd134397f6551f92",
+  "auto-ping.ts": "c1ba3a9200d400cf8618e0b97bc41b927b6f8d08e45c68fdbb3d492d6b340245",
   "review-interface.ts": "bd1fbc16cd1c59898374a7f95c3d9f9d9816c5df06739f9795bbfc9922d33127",
   "review-interface-consent.ts": "46de249d06d62280a9d596776097b5cc34c002d248a957dfe3544cbb8bbe81ae",
 };
@@ -252,7 +252,7 @@ describe("daemon MCP operation contracts", () => {
     },
   );
 
-  it("exposes optional state provenance through session detail and list contracts", async () => {
+  it("exposes optional state provenance and recovery restrictions in session views", async () => {
     const types = await source("types.ts");
     const parsed = ts.createSourceFile("types.ts", types, ts.ScriptTarget.Latest, true);
     for (const dto of ["SessionView", "DashboardSessionView"]) {
@@ -266,10 +266,22 @@ describe("daemon MCP operation contracts", () => {
       );
       expect(provenance?.questionToken, dto).toBeDefined();
       expect(provenance?.type?.getText(parsed), dto).toBe("StateSource");
+      const recovery = declaration?.members.find(
+        (member): member is ts.PropertySignature =>
+          ts.isPropertySignature(member) && member.name.getText(parsed) === "recoveryRestriction",
+      );
+      expect(recovery?.questionToken, dto).toBeDefined();
+      expect(recovery?.type?.getText(parsed), dto).toBe("SessionNotRestorablePayload");
     }
-    expect(getDaemonOperation("get_session")?.responses[0]?.description).toBe("SessionView");
-    expect(getDaemonOperation("list_sessions")?.responses[0]?.description).toBe(
+    expect(getDaemonOperation("get_session")?.responses[0]?.description).toContain("SessionView");
+    expect(getDaemonOperation("get_session")?.responses[0]?.description).toContain(
+      "recoveryRestriction",
+    );
+    expect(getDaemonOperation("list_sessions")?.responses[0]?.description).toContain(
       "SessionListView[] or { sessions, nextCursor } for summary; x-spur-lifecycle-instance-id header",
+    );
+    expect(getDaemonOperation("list_sessions")?.responses[0]?.description).toContain(
+      "recoveryRestriction",
     );
     expect(getDaemonOperation("list_sessions")?.query).toContainEqual(
       expect.objectContaining({

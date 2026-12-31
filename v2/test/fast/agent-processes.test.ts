@@ -938,6 +938,63 @@ describe("captureAgentProcessesForLaunch", () => {
 });
 
 describe("findForeignAgentProcessesForSession", () => {
+  it("requires ownership proof for an unreadable matching agent", async () => {
+    const row = (pid: number, args = "claude", env?: Record<string, string>) => ({
+      pid,
+      ppid: 1,
+      rssKb: 1,
+      elapsedSeconds: 1,
+      args,
+      ...(env ? { env } : {}),
+    });
+    fakeTable = [
+      row(10),
+      row(11, "claude", { SPUR_SESSION: "api-2" }),
+      row(12, "claude"),
+      row(13, "bash"),
+    ];
+    const args = { sessionId: "api-1", processMatchers: ["claude"], excludePanePids: [] };
+    readProcessEnvValueMock.mockResolvedValueOnce({ status: "unreadable" });
+    expect(await findForeignAgentProcessesForSession(args)).toEqual({ status: "ok", pids: [] });
+    readProcessEnvValueMock.mockClear();
+    readProcessEnvValueMock.mockResolvedValueOnce({ status: "unreadable" });
+    expect(
+      await findForeignAgentProcessesForSession({ ...args, requireOwnershipProof: true }),
+    ).toEqual({ status: "unavailable" });
+    expect(readProcessEnvValueMock).not.toHaveBeenCalledWith(13, "SPUR_SESSION");
+    fakeTable = fakeTable.filter(({ pid }) => pid !== 10);
+    expect(
+      await findForeignAgentProcessesForSession({ ...args, requireOwnershipProof: true }),
+    ).toEqual({ status: "ok", pids: [] });
+    processSnapshotUnavailable = true;
+    expect(
+      await findForeignAgentProcessesForSession({ ...args, requireOwnershipProof: true }),
+    ).toEqual({ status: "unavailable" });
+  });
+
+  it("resamples all candidates after unreadable ownership", async () => {
+    const old = { pid: 10, ppid: 1, rssKb: 1, elapsedSeconds: 1, args: "claude" };
+    const replacement = { ...old, pid: 11, env: { SPUR_SESSION: "api-1" } };
+    fakeTable = [old];
+    readProcessEnvValueMock.mockImplementationOnce(async () => {
+      deadPids.add(old.pid);
+      fakeTable = [replacement];
+      return { status: "unreadable" };
+    });
+    const args = {
+      sessionId: "api-1",
+      processMatchers: ["claude"],
+      excludePanePids: [],
+      requireOwnershipProof: true,
+    };
+    expect(await findForeignAgentProcessesForSession(args)).toEqual({ status: "unavailable" });
+    expect(snapshotProcessLivenessMock).not.toHaveBeenCalled();
+    expect(await findForeignAgentProcessesForSession(args)).toEqual({ status: "ok", pids: [11] });
+    fakeTable = [];
+    expect(await findForeignAgentProcessesForSession(args)).toEqual({ status: "ok", pids: [] });
+    expect(snapshotProcessesMock).toHaveBeenCalledTimes(3);
+  });
+
   it("is unavailable when the process environment cannot be read", async () => {
     envReadable = false;
     const scan = await findForeignAgentProcessesForSession({

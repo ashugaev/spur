@@ -1788,6 +1788,7 @@ export interface SessionView extends Omit<
   runtimeAlive: boolean;
   coldPromptAvailable?: true;
   workspaceExists: boolean;
+  recoveryRestriction?: SessionNotRestorablePayload;
   state: SessionState;
   stateSource?: StateSource;
   /** Pending question, Claude menu or interface consent the session waits on. */
@@ -1877,6 +1878,7 @@ export interface DashboardSessionView extends Omit<SessionRecord, DashboardOmitt
   lifecycle: SessionLifecycleSnapshot;
   runtimeAlive: boolean;
   workspaceExists: boolean;
+  recoveryRestriction?: SessionNotRestorablePayload;
   state: SessionState;
   stateSource?: StateSource;
   request?: SessionRequestView;

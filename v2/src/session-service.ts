@@ -34458,6 +34458,14 @@ export class SessionService {
     );
   }
 
+  private handoffRecoveryRestriction(
+    record: SessionRecord,
+  ): Pick<SessionView, "recoveryRestriction"> {
+    return this.isPrelaunchHandoff(record) && !this.isInterruptedHandoff(record)
+      ? { recoveryRestriction: this.unlaunchedHandoffRestoreError(record).payload }
+      : {};
+  }
+
   private assertHandoffSuccessorRecoverable(record: SessionRecord): void {
     if (this.isInterruptedHandoff(record)) throw this.interruptedHandoffError(record);
     if (this.isPrelaunchHandoff(record)) throw this.unlaunchedHandoffRestoreError(record);
@@ -38258,6 +38266,7 @@ export class SessionService {
         sessionId: session.id,
         processMatchers: sessionProcessMatchers(session),
         excludePanePids: [],
+        requireOwnershipProof: true,
       });
       return scan.status !== "ok" || scan.pids.length > 0;
     } catch {
@@ -39700,6 +39709,7 @@ export class SessionService {
       ...(prior && !abortSuperseded && !lateAbortSuperseded ? { psDeadline: true } : {}),
       view: {
         ...dashboardSession,
+        ...this.handoffRecoveryRestriction(marked),
         ...publicSubmitState(queuedMessageTyped, submitFailedMessage),
         ...(session.authChangePing
           ? { authChangePing: publicAuthChangePing(session.authChangePing) }
@@ -40394,6 +40404,9 @@ export class SessionService {
     const currentSidecars = runtimeOwnerChanged ? [] : sidecars;
     const view: Omit<SessionListItemView, "lifecycle"> = {
       ...sessionWithoutDetailFields,
+      ...this.handoffRecoveryRestriction(
+        marked.handoffSourceId ? (readSession(this.config.dataDir, marked.id) ?? marked) : marked,
+      ),
       ...publicSubmitState(queuedMessageTyped, submitFailedMessage),
       ...(error !== undefined ? { error } : {}),
       ...(session.authChangePing
