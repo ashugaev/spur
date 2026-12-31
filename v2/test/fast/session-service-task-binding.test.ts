@@ -1117,28 +1117,34 @@ it("revokes joined dispatcher authorization when kill overlaps its registration"
   const revoke = vi.spyOn(AuthProxy.prototype, "revokeSession").mockImplementation(async (id) => {
     active.delete(id);
   });
-  const entered = Promise.withResolvers<undefined>();
-  const release = Promise.withResolvers<undefined>();
+  let enter!: () => void;
+  const entered = new Promise<void>((resolve) => {
+    enter = resolve;
+  });
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => {
+    release = resolve;
+  });
   vi.spyOn(f.internal, "prepareSessionAuthorization").mockImplementation(async (id) => {
-    entered.resolve(undefined);
-    await release.promise;
+    enter();
+    await released;
     active.add(id);
     return registration;
   });
   const launch = vi.spyOn(runtimeTmux, "createTmuxSession").mockResolvedValue(undefined);
   try {
     await f.internal.publishTaskDispatch(f.publication);
-    await entered.promise;
+    await entered;
     expect(readSession(f.dataDir, registration.sessionId)?.auth).toBeUndefined();
     const killed = f.service.kill(registration.sessionId, { force: true, skipPrCheck: true });
     await new Promise<void>((resolve) => setImmediate(resolve));
-    release.resolve(undefined);
+    release();
     await expect(killed).resolves.toMatchObject({ status: "killed" });
     expect(revoke).toHaveBeenCalledExactlyOnceWith(registration.sessionId);
     expect(active.size).toBe(0);
     expect(launch).not.toHaveBeenCalled();
   } finally {
-    release.resolve(undefined);
+    release();
     await f.service.settleBackgroundSpawns();
   }
 });
