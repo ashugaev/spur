@@ -39,6 +39,11 @@ vi.mock("../../src/workspace.js", () => ({
   isGitWorktree: isGitWorktreeMock,
 }));
 
+// No live-branch proof unless a test supplies one.
+beforeEach(() => {
+  readCurrentBranchMock.mockResolvedValue("HEAD");
+});
+
 const {
   shortText,
   parseRepoFromUrl,

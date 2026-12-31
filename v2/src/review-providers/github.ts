@@ -325,7 +325,7 @@ export type GitHubCollectedSignals = {
 };
 
 /** Snapshot kinds produced only for the session that owns the PR head. */
-const OWNER_GATED_KINDS: ReadonlySet<string> = new Set([
+const OWNER_GATED_KINDS: ReadonlySet<ReviewSignal["kind"]> = new Set<ReviewSignal["kind"]>([
   "changes_requested",
   "ci_failed",
   "merge_conflict",
@@ -2407,14 +2407,10 @@ async function runReviewRepoBatch(
         if (branchToProve === null && mayUseLiveBranch) {
           let liveBranch = proofs.liveBranches.get(session.worktreePath);
           if (!liveBranch) {
-            const worktreePath = session.worktreePath;
-            liveBranch = (async () => {
-              try {
-                return (await readCurrentBranch(worktreePath)).trim() || null;
-              } catch {
-                return null;
-              }
-            })();
+            liveBranch = readCurrentBranch(session.worktreePath).then(
+              (name) => name.trim() || null,
+              () => null,
+            );
             proofs.liveBranches.set(session.worktreePath, liveBranch);
           }
           const live = await liveBranch;
