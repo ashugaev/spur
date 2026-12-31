@@ -1147,7 +1147,7 @@ it.each([false, true])(
       );
     });
     const lease = mockHostedLease(f.service, fetchMock);
-    const returned = {
+    const returned: AuthRegistration = {
       ...joinedAuthorization(lease.leaseIdFor(f.candidate.id)),
       provider: "codex",
     };
