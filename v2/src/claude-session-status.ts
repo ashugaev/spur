@@ -29,6 +29,10 @@ export interface ReadClaudeSessionStatusOptions {
   // tree are trusted — this is the sole key unique to the tracked process.
   panePid?: number;
   readPpid?: PpidReader;
+  requireUniquePaneInteractive?: true;
+  boundInteractive?: {
+    canRotate: (owner: { pid: number; procStart?: string }) => boolean;
+  };
 }
 
 type ClaudeSessionStatusCandidate = Omit<ClaudeSessionStatusRecord, "state">;
@@ -217,12 +221,37 @@ export async function readClaudeSessionStatus(
       candidate !== null && matchesSession(candidate, worktreePaths, agentSessionId),
   );
 
+  const { boundInteractive } = options;
+  if (boundInteractive) {
+    candidates = candidates.filter(
+      (candidate) =>
+        candidate.kind === "interactive" &&
+        (candidate.sessionId === agentSessionId ||
+          (candidate.sessionId !== undefined &&
+            candidate.pid !== undefined &&
+            boundInteractive.canRotate({
+              pid: candidate.pid,
+              ...(candidate.procStart !== undefined ? { procStart: candidate.procStart } : {}),
+            }))),
+    );
+  }
   // cwd and sessionId both collide across shared workspaces and resumed
   // processes, so a stranger's status file can outrank the tracked one. When
   // the pane pid is known and ancestry is introspectable, keep only files
   // owned by the pane's own process tree — the one key that is unique.
   candidates = await filterByPaneTree(candidates, options);
 
+  if (boundInteractive) {
+    candidates = candidates.filter(
+      (candidate) => candidate.sessionId === agentSessionId || candidate.paneOwned === true,
+    );
+  }
+  if (options.requireUniquePaneInteractive) {
+    candidates = candidates.filter(
+      (candidate) => candidate.paneOwned === true && candidate.kind === "interactive",
+    );
+    if (candidates.length !== 1) return null;
+  }
   candidates.sort((left, right) => right.updatedMs - left.updatedMs);
 
   const latest = candidates[0];
