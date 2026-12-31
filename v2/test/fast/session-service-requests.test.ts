@@ -3879,10 +3879,10 @@ describe("SessionService requests", () => {
 
     it("serializes held receipt admission with a consent declaration that awaits policy", async () => {
       const f = await queuedConsentFixture();
-      const checkingPolicy = Promise.withResolvers<void>();
+      const checkingPolicy = Promise.withResolvers<undefined>();
       const allowPolicy = Promise.withResolvers<{ repositories: string[] }>();
       consentPolicyMock.mockImplementationOnce(() => {
-        checkingPolicy.resolve();
+        checkingPolicy.resolve(undefined);
         return allowPolicy.promise;
       });
       const message = "Concurrent review receipt";
