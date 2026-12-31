@@ -187,6 +187,11 @@ type AuthControlRequest =
   | { method: "loginInput"; params: { accountId: string; input: string } }
   | { method: "loginStatus" | "cancelLogin" | "removeAccount"; params: { accountId: string } };
 
+type RegisterSessionParams = Omit<
+  Extract<AuthControlRequest, { method: "registerSession" }>["params"],
+  "force"
+>;
+
 interface PendingRequest {
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
@@ -212,6 +217,7 @@ export class AuthProxy {
   private child: ChildProcessWithoutNullStreams | undefined;
   private starting: Promise<void> | undefined;
   private readonly pending = new Map<number, PendingRequest>();
+  private readonly privateRegistrationChildren = new Map<string, ChildProcessWithoutNullStreams>();
   private nextId = 0;
   private disposed = false;
   private recoveryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -247,6 +253,7 @@ export class AuthProxy {
     this.disposed = true;
     if (this.recoveryTimer) clearTimeout(this.recoveryTimer);
     this.child?.stdin.end();
+    this.privateRegistrationChildren.clear();
     this.rejectPending(new Error("Managed authorization proxy stopped"));
   }
 
@@ -273,6 +280,7 @@ export class AuthProxy {
     return new Promise<void>((resolve, reject) => {
       let ready = false;
       const child = spawn(this.binaryPath(), ["--data-dir", this.dataDir], { stdio: "pipe" });
+      this.privateRegistrationChildren.clear();
       this.child = child;
       const timeout = setTimeout(() => {
         reject(new Error("Managed authorization proxy did not become ready"));
@@ -338,6 +346,7 @@ export class AuthProxy {
         if (this.child !== child) return;
         this.child = undefined;
         this.starting = undefined;
+        this.privateRegistrationChildren.clear();
         this.rejectPending(new Error("Managed authorization proxy disconnected"));
         if (!this.disposed && this.recoveryAttempts < 3) {
           this.recoveryAttempts += 1;
@@ -351,10 +360,21 @@ export class AuthProxy {
     });
   }
 
-  private async request(request: AuthControlRequest): Promise<unknown> {
+  private async request(
+    request: AuthControlRequest,
+    onSubmit?: (child: ChildProcessWithoutNullStreams) => void,
+  ): Promise<unknown> {
     await this.ensureStarted();
-    const child = this.child;
-    if (!child || child.stdin.destroyed) throw new Error("Managed authorization proxy unavailable");
+    return this.requestOnChild(this.child, request, onSubmit);
+  }
+
+  private requestOnChild(
+    child: ChildProcessWithoutNullStreams | undefined,
+    request: AuthControlRequest,
+    onSubmit?: (child: ChildProcessWithoutNullStreams) => void,
+  ): Promise<unknown> {
+    if (this.disposed || !child || child !== this.child || child.stdin.destroyed)
+      throw new Error("Managed authorization proxy unavailable");
     const id = ++this.nextId;
     return new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -362,6 +382,7 @@ export class AuthProxy {
         reject(new Error("Managed authorization proxy request timed out"));
       }, 30_000);
       this.pending.set(id, { resolve, reject, timer });
+      onSubmit?.(child);
       child.stdin.write(`${JSON.stringify({ id, ...request })}\n`, (error) => {
         if (!error) return;
         const pending = this.pending.get(id);
@@ -392,9 +413,13 @@ export class AuthProxy {
     });
   }
 
-  private async execute<T>(request: AuthControlRequest, schema: z.ZodType<T>): Promise<T> {
+  private async execute<T>(
+    request: AuthControlRequest,
+    schema: z.ZodType<T>,
+    onSubmit?: (child: ChildProcessWithoutNullStreams) => void,
+  ): Promise<T> {
     await this.configure();
-    const value = schema.parse(await this.request(request));
+    const value = schema.parse(await this.request(request, onSubmit));
     this.recoveryAttempts = 0;
     return value;
   }
@@ -413,14 +438,46 @@ export class AuthProxy {
   }
 
   /** Force binds the selected account past quota validation. */
-  registerSession(
-    params: Omit<Extract<AuthControlRequest, { method: "registerSession" }>["params"], "force">,
-    force = false,
+  registerSession(params: RegisterSessionParams, force = false): Promise<AuthRegistration> {
+    return this.register(params, force);
+  }
+
+  registerPrivateSession(params: RegisterSessionParams, force = false): Promise<AuthRegistration> {
+    return this.register(params, force, (child) => {
+      this.privateRegistrationChildren.set(params.sessionId, child);
+    });
+  }
+
+  private register(
+    params: RegisterSessionParams,
+    force: boolean,
+    onSubmit?: (child: ChildProcessWithoutNullStreams) => void,
   ): Promise<AuthRegistration> {
     return this.execute(
       { method: "registerSession", params: force ? { ...params, force: true } : params },
       registrationSchema,
+      onSubmit,
     );
+  }
+
+  /** A state response on the original stdin stream follows the earlier register command. */
+  async readPrivateSessionRegistration(sessionId: string): Promise<AuthSession | null | undefined> {
+    const child = this.privateRegistrationChildren.get(sessionId);
+    if (!child || child !== this.child) return undefined;
+    try {
+      const state = stateSchema.parse(
+        await this.requestOnChild(child, { method: "getState", params: {} }),
+      );
+      if (this.child !== child || this.privateRegistrationChildren.get(sessionId) !== child)
+        return undefined;
+      return state.sessions.find((binding) => binding.sessionId === sessionId) ?? null;
+    } catch {
+      return undefined;
+    }
+  }
+
+  forgetPrivateSessionRegistration(sessionId: string): void {
+    this.privateRegistrationChildren.delete(sessionId);
   }
 
   /** observedAt is the start of a usage read that showed headroom; null clears unconditionally. */
