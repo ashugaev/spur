@@ -15,6 +15,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as agentProcesses from "../../src/agent-processes.js";
+import { AuthProxy, type AuthRegistration } from "../../src/auth-proxy.js";
 import * as hostMemory from "../../src/host-memory.js";
 import {
   archiveSessions,
@@ -50,10 +51,14 @@ import type * as MetadataModule from "../../src/metadata.js";
 import type { SessionRecord, SpawnSessionRequest } from "../../src/types.js";
 import { withWorkspaceGitLock } from "../../src/workspace.js";
 
-// ESM spies cannot replace this export; the mock passes through unless a test overrides it.
+// ESM spies cannot replace these exports. The mocks pass through unless a test overrides them.
 vi.mock("../../src/metadata.js", async (importOriginal) => {
   const actual = await importOriginal<typeof MetadataModule>();
-  return { ...actual, listSessions: vi.fn(actual.listSessions) };
+  return {
+    ...actual,
+    listSessions: vi.fn(actual.listSessions),
+    writeSession: vi.fn(actual.writeSession),
+  };
 });
 
 const directories: string[] = [];
@@ -86,7 +91,8 @@ type RecoveryInternals = {
   assertNoHeldCloseoutTake(sessionId: string): void;
   prepareRecoveredSpawn(record: SessionRecord): Promise<unknown>;
   startBackgroundSpawn(prepared: unknown): Promise<unknown>;
-  prepareSessionAuthorization(sessionId: string): Promise<unknown>;
+  prepareSessionAuthorization(sessionId: string): Promise<AuthRegistration | undefined>;
+  writeSpawnRecord(record: SessionRecord): SessionRecord;
   holdBudgetLimitedLaunch(record: SessionRecord): SessionRecord | undefined;
   tokenBudgetActivationError(record: SessionRecord): Error | undefined;
 };
@@ -926,6 +932,106 @@ it("binds joined dispatcher authorization only after publication, including afte
     taskDispatchReceipt: candidate.taskDispatchReceipt,
   });
   expect(f.outbox()).toBeNull();
+});
+
+const joinedAuthorization = (sessionId: string): AuthRegistration => ({
+  sessionId,
+  provider: "claude",
+  mode: "auto",
+  accountId: null,
+  effectiveAccountId: "fixture-account",
+  generation: 1,
+  endpoint: "http://127.0.0.1:1",
+  token: "fixture-routing-key",
+});
+
+it("revokes joined dispatcher authorization when kill overlaps its registration", async () => {
+  const f = await joinedDispatchFixture();
+  const registration = joinedAuthorization(f.candidate.id);
+  const active = new Set<string>();
+  const revoke = vi.spyOn(AuthProxy.prototype, "revokeSession").mockImplementation(async (id) => {
+    active.delete(id);
+  });
+  const entered = Promise.withResolvers<undefined>();
+  const release = Promise.withResolvers<undefined>();
+  vi.spyOn(f.internal, "prepareSessionAuthorization").mockImplementation(async (id) => {
+    entered.resolve(undefined);
+    await release.promise;
+    active.add(id);
+    return registration;
+  });
+  const launch = vi.spyOn(runtimeTmux, "createTmuxSession").mockResolvedValue(undefined);
+  try {
+    await f.internal.publishTaskDispatch(f.publication);
+    await entered.promise;
+    expect(readSession(f.dataDir, registration.sessionId)?.auth).toBeUndefined();
+    const killed = f.service.kill(registration.sessionId, { force: true, skipPrCheck: true });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    release.resolve(undefined);
+    await expect(killed).resolves.toMatchObject({ status: "killed" });
+    expect(revoke).toHaveBeenCalledExactlyOnceWith(registration.sessionId);
+    expect(active.size).toBe(0);
+    expect(launch).not.toHaveBeenCalled();
+  } finally {
+    release.resolve(undefined);
+    await f.service.settleBackgroundSpawns();
+  }
+});
+
+it("revokes a new joined dispatch binding when its checkpoint fails", async () => {
+  const f = await joinedDispatchFixture();
+  const registration = joinedAuthorization(f.candidate.id);
+  vi.spyOn(f.internal, "prepareSessionAuthorization").mockImplementation(async () => {
+    vi.mocked(writeSession).mockImplementationOnce(() => {
+      throw new Error("Fixture could not write authorization checkpoint");
+    });
+    return registration;
+  });
+  const revoke = vi.spyOn(AuthProxy.prototype, "revokeSession").mockImplementation(async () => {
+    f.service.dispose();
+  });
+  await f.internal.publishTaskDispatch(f.publication);
+  await f.service.settleBackgroundSpawns();
+  expect(revoke).toHaveBeenCalledExactlyOnceWith(registration.sessionId);
+  expect(readSession(f.dataDir, registration.sessionId)?.auth).toBeUndefined();
+});
+
+it("keeps a returned joined dispatch binding available to teardown after disposal", async () => {
+  const f = await joinedDispatchFixture();
+  const registration = joinedAuthorization(f.candidate.id);
+  vi.spyOn(f.internal, "prepareSessionAuthorization").mockImplementation(async () => {
+    f.service.dispose();
+    return registration;
+  });
+  const launch = vi.spyOn(runtimeTmux, "createTmuxSession").mockResolvedValue(undefined);
+  const revoke = vi.spyOn(AuthProxy.prototype, "revokeSession").mockResolvedValue(undefined);
+  await f.internal.publishTaskDispatch(f.publication);
+  await f.service.settleBackgroundSpawns();
+  expect(readSession(f.dataDir, registration.sessionId)).toMatchObject({
+    status: "spawning",
+    spawnIntent: { phase: "workspace_ready" },
+    auth: {
+      sessionId: registration.sessionId,
+      effectiveAccountId: registration.effectiveAccountId,
+    },
+  });
+  expect(launch).not.toHaveBeenCalled();
+  expect(revoke).not.toHaveBeenCalled();
+
+  await expect(
+    f.fresh().kill(registration.sessionId, { force: true, skipPrCheck: true }),
+  ).resolves.toMatchObject({ status: "killed" });
+  expect(revoke).toHaveBeenCalledExactlyOnceWith(registration.sessionId);
+});
+
+it("keeps a newer joined authorization generation when startup advances the checkpoint", async () => {
+  const f = await joinedDispatchFixture();
+  publishTaskDispatchSession(f.dataDir, f.candidate, () => undefined);
+  const { endpoint: _endpoint, token: _token, ...auth } = joinedAuthorization(f.candidate.id);
+  const switched = { ...auth, generation: 2, effectiveAccountId: "other-fixture-account" };
+  writeSession(f.dataDir, { ...f.candidate, auth: switched });
+  expect(f.internal.writeSpawnRecord({ ...f.candidate, auth })).toMatchObject({ auth: switched });
+  expect(readSession(f.dataDir, f.candidate.id)?.auth).toEqual(switched);
 });
 
 it("holds a missing unpublished join and retires it once when the checkout is replaced", async () => {

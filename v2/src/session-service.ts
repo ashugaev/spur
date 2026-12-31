@@ -10304,6 +10304,7 @@ export class SessionService {
     managedBinding: boolean,
     forceQuota: boolean,
     privateBirth = false,
+    leaseScope?: { lease: AuthLease | undefined },
   ): Promise<AuthRegistration | undefined> {
     const selection = await this.selectSessionAuthorization(
       agent,
@@ -10311,6 +10312,7 @@ export class SessionService {
       accountId,
       managedBinding,
       privateBirth ? undefined : sessionId,
+      leaseScope,
     );
     return selection
       ? this.registerAuthorization(
@@ -10318,6 +10320,7 @@ export class SessionService {
           managedBinding,
           forceQuota,
           privateBirth,
+          leaseScope,
         )
       : undefined;
   }
@@ -10328,8 +10331,10 @@ export class SessionService {
     managedBinding: boolean,
     forceQuota: boolean,
     privateBirth = false,
+    leaseScope?: { lease: AuthLease | undefined },
   ): Promise<AuthRegistration | undefined> {
-    const lease = selection.provider === "codex" ? this.authLease : undefined;
+    const lease =
+      selection.provider === "codex" ? (leaseScope ? leaseScope.lease : this.authLease) : undefined;
     if (!lease) return this.registerWithQuotaGate(selection, forceQuota);
     try {
       return await lease.register(selection.sessionId);
@@ -10354,6 +10359,7 @@ export class SessionService {
     accountId: string | null | undefined,
     managedBinding: boolean,
     sessionId?: string,
+    leaseScope?: { lease: AuthLease | undefined },
   ): Promise<Pick<AuthorizationSelection, "provider" | "accountId"> | undefined> {
     if (agent !== "claude" && agent !== "codex") {
       if (accountId !== undefined && accountId !== null) {
@@ -10361,7 +10367,8 @@ export class SessionService {
       }
       return undefined;
     }
-    const leased = agent === "codex" && this.authLease !== undefined;
+    const leased =
+      agent === "codex" && (leaseScope ? leaseScope.lease : this.authLease) !== undefined;
     if (leased && accountId !== null && accountId !== undefined) {
       throw new AuthorizationError("Saved accounts belong to the host pool", 400);
     }
@@ -20028,7 +20035,18 @@ export class SessionService {
     ) {
       throw new SpawnAdmissionCancelledError("killed");
     }
-    const carried = this.carrySpawnQueue({ ...persisted, ...record });
+    // A joined spawn checkpoints auth before launch. The proxy can switch the account while
+    // keeping its routing key, so later launch writes must retain the current binding metadata.
+    const joinedAuth =
+      record.taskDispatchReceipt?.plan.kind === "join" &&
+      isDeepStrictEqual(persisted?.taskDispatchReceipt, record.taskDispatchReceipt)
+        ? persisted?.auth
+        : undefined;
+    const carried = this.carrySpawnQueue({
+      ...persisted,
+      ...record,
+      ...(joinedAuth ? { auth: joinedAuth } : {}),
+    });
     writeSession(this.config.dataDir, carried);
     return carried;
   }
@@ -22920,6 +22938,69 @@ export class SessionService {
     }
   }
 
+  private prepareJoinedDispatchAuthorization(
+    prepared: PreparedSpawn,
+  ): Promise<AuthRegistration | undefined> {
+    const { sessionId, placeholder, agent, project, request } = prepared;
+    const dataDir = this.config.dataDir;
+    const readCurrent = (): SessionRecord => {
+      const current = readSession(dataDir, sessionId);
+      if (
+        current?.status !== "spawning" ||
+        current.spawnIntent?.phase !== "workspace_ready" ||
+        current.agentLaunchId !== placeholder.agentLaunchId ||
+        !isDeepStrictEqual(current.taskDispatchReceipt, placeholder.taskDispatchReceipt)
+      )
+        throw new SpawnAdmissionCancelledError("killed");
+      return current;
+    };
+    // Kill and completion must read the binding after registration, or win before it starts.
+    return this.withWorkspaceLifecycleLocks(sessionId, async () => {
+      if (!this.isTaskDispatchCurrent(dataDir)) throw new SpawnAdmissionCancelledError("disposed");
+      const saved = readCurrent().auth;
+      const leaseUrl = saved ? saved.leaseUrl : this.config.authRotation.leaseUrl;
+      const lease =
+        agent === "codex" && leaseUrl !== undefined ? this.authLeaseFor(leaseUrl) : undefined;
+      const registration = await this.prepareSessionAuthorization(
+        sessionId,
+        agent,
+        project,
+        saved ? saved.accountId : requestedAuthAccount(request, agent),
+        saved !== undefined,
+        request.forceQuota === true,
+        false,
+        { lease },
+      );
+      if (registration) {
+        const auth = publicAuthSession(registration);
+        try {
+          const current = readCurrent();
+          const updated = { ...current, auth, updatedAt: nowIso() };
+          writeSession(dataDir, updated);
+          prepared.placeholder = updated;
+        } catch (error) {
+          // A write observer can fail after the checkpoint landed. Leave that binding to teardown.
+          try {
+            if (!saved && !isDeepStrictEqual(readSession(dataDir, sessionId)?.auth, auth)) {
+              if (lease) await lease.revoke(sessionId);
+              else await this.authProxy.revokeSession(sessionId);
+            }
+          } catch (cleanupError) {
+            this.logEvent("session.spawn.failed", {
+              level: "warn",
+              sessionId,
+              message: `Could not revoke authorization after a failed spawn checkpoint: ${errorMessage(cleanupError)}`,
+              details: { stage: "auth.rollback" },
+            });
+          }
+          throw error;
+        }
+      }
+      if (!this.isTaskDispatchCurrent(dataDir)) throw new SpawnAdmissionCancelledError("disposed");
+      return registration;
+    });
+  }
+
   private async runBackgroundSpawnAttempt(
     prepared: PreparedSpawn,
     attempt: number,
@@ -23241,7 +23322,10 @@ export class SessionService {
       );
       const saved = prepared.placeholder.auth;
       let authRegistration: AuthRegistration | undefined;
-      if (keepsAcceptedClaudeAuthorization) {
+      if (prepared.placeholder.taskDispatchReceipt?.plan.kind === "join") {
+        authRegistration = await this.prepareJoinedDispatchAuthorization(prepared);
+        this.assertSpawnNotKilled(sessionId);
+      } else if (keepsAcceptedClaudeAuthorization) {
         // Keep the accepted host or managed route across attempts.
         if (usesSavedClaudeAuthorization) {
           authRegistration = await registerSavedClaudeAuthorization();
