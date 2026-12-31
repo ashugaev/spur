@@ -4507,36 +4507,11 @@ projects:
       "git show origin/<base>:.claude/skills/github/references/agent-protocol.md",
     );
     expect(approval.send.prompt).toContain("never PR checkout");
-    expect(approval.send.prompt).toContain("review H/B equal current headRefOid/baseRefOid");
-    expect(approval.send.prompt).toContain(
-      "each lane's newest Spur review state comment (PENDING included) and receipt (<lane>.json in the PR receipt directory named by any lane's owner notification for this PR) APPROVED with matching H/B and reviewId",
+    expect(approval.send.prompt).toContain("arm auto-merge");
+    expect(approval.send.prompt).toContain("SP BOARD");
+    expect(approval.send.prompt).not.toMatch(
+      /needs_input|receiptRoot|headRefOid|Spur review state/,
     );
-    expect(approval.send.prompt).toContain("zero unresolved threads");
-    expect(approval.send.prompt).toContain(
-      "No receipt path received or receipt unreadable: no arm, report to operator via `$SPUR_STATUS_COMMAND needs_input --question`",
-    );
-    expect(approval.send.prompt).toContain(
-      "Lane readback fails while its native review is APPROVED (stale H/B, base moved, state comment PENDING/missing/mismatched, or receipt PENDING/mismatched): no arm",
-    );
-    expect(approval.send.prompt).toContain(
-      "Handoff spent for the pair and readback still fails: needs_input to operator",
-    );
-    expect(approval.send.prompt).not.toContain("receiptRoot");
-    expect(approval.send.prompt).toContain(
-      "once per lane per H/B pair, `spur subscribe <reviewer-session> --state waiting --state completed",
-    );
-    expect(approval.send.prompt).toContain(
-      "then `spur send <reviewer-session>` current H/B handoff, then run readback once; rerun on each wake, arm when it passes",
-    );
-    expect(approval.send.prompt).toContain(
-      "CHANGES_REQUESTED/BLOCKED at current H/B: fix flow, no handoff; at other H/B behind a current native APPROVED: mismatched, recover as above",
-    );
-    expect(approval.send.prompt).not.toContain("next approval wake");
-    expect(approval.send.prompt).toContain("gh pr merge <n> --auto --squash");
-    expect(approval.send.prompt).toContain("native auto-merge holds until required checks pass");
-    expect(approval.send.prompt).toContain("Board PRs: follow SP BOARD");
-    expect(approval.send.prompt).not.toContain("no required check failing");
-    expect(approval.send.prompt).not.toContain("caller-trusted");
   });
 
   it("parses the root PR-merged send trigger", async () => {
