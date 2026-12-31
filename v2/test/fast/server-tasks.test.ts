@@ -54,10 +54,15 @@ async function boot(setup: Awaited<ReturnType<typeof prepare>>) {
     await server.stop();
   };
   stops.push(stop);
-  const call = async (method: string, path: string, body?: unknown) => {
+  const call = async (
+    method: string,
+    path: string,
+    body?: unknown,
+    headers: Record<string, string> = {},
+  ) => {
     const response = await fetch(`http://127.0.0.1:${setup.port}${path}`, {
       method,
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...headers },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
     return { status: response.status, body: (await response.json()) as Record<string, unknown> };
@@ -67,6 +72,56 @@ async function boot(setup: Awaited<ReturnType<typeof prepare>>) {
 
 const taskFiles = async (dataDir: string) =>
   (await readdir(dataDir)).filter((name) => name.startsWith("tasks.sqlite"));
+
+it("exposes archive fields and limits retention writes to callers without a session header", async () => {
+  const { call } = await boot(await prepare());
+  const root = "/tasks/api/1";
+  const cli = { "x-spur-origin": "cli" };
+  expect(await call("POST", "/tasks", { project: "api", title: "Retain" })).toMatchObject({
+    status: 201,
+    body: { task: { archivedAt: null, retentionDays: null } },
+  });
+  const archive = { expectedRevision: 2, archived: true, retentionDays: 7 };
+  expect(await call("PATCH", root + "/retention", archive)).toMatchObject({ status: 403 });
+  expect(
+    await call("PATCH", root + "/retention", archive, {
+      ...cli,
+      "x-spur-caller-session": "api-test",
+    }),
+  ).toMatchObject({ status: 403 });
+  expect(
+    await call("POST", root + "/status", { status: "done", expectedRevision: 1 }),
+  ).toMatchObject({ status: 200 });
+  expect(await call("PATCH", root + "/retention", archive, cli)).toMatchObject({
+    status: 200,
+    body: { task: { archivedAt: expect.any(String), retentionDays: 7 } },
+  });
+  expect(await call("PATCH", root + "/retention", archive, cli)).toMatchObject({
+    status: 409,
+    body: { code: "revision_conflict" },
+  });
+  const preview = await call("POST", root + "/cleanup", {});
+  expect(preview).toMatchObject({
+    status: 200,
+    body: { token: expect.stringMatching(/^[a-f0-9]{64}$/), candidates: [], candidateBytes: 0 },
+  });
+  expect(
+    await call(
+      "POST",
+      root + "/cleanup",
+      { apply: preview.body.token },
+      { "x-spur-origin": "mcp" },
+    ),
+  ).toMatchObject({ status: 403 });
+  expect(await call("POST", root + "/cleanup", { apply: "0".repeat(64) }, cli)).toMatchObject({
+    status: 409,
+    body: { code: "cleanup_preview_changed" },
+  });
+  expect(await call("POST", root + "/cleanup", { apply: preview.body.token }, cli)).toMatchObject({
+    status: 200,
+    body: { removed: [], removedBytes: 0 },
+  });
+});
 
 it("serves task journals, revisioned knowledge, snapshots, ToDo and bound artifacts", async () => {
   const setup = await prepare();
