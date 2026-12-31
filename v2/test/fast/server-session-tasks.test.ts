@@ -6,7 +6,7 @@ import { sessionFilePath, writeSession } from "../../src/metadata.js";
 import { startServer } from "../../src/server.js";
 import { SessionService } from "../../src/session-service.js";
 import type { SessionRecord } from "../../src/types.js";
-import { createTempDir, findFreePort } from "../helpers/common.js";
+import { createTempDir, execFileAsync, findFreePort } from "../helpers/common.js";
 
 const roots: string[] = [];
 const stops: (() => Promise<void>)[] = [];
@@ -242,4 +242,44 @@ it("H6 task routes accept the built-in Shepherd project; unknown projects stay 4
   const unknown = await call("GET", `/tasks/not-a-project/${taskId}`);
   expect(unknown.status).toBe(404);
   expect(unknown.body).toMatchObject({ code: "project_not_found" });
+});
+
+it("H8 a second unrestricted task spawn is 409 task_writer_busy with the holder and writes no record", async () => {
+  vi.spyOn(SessionService.prototype, "startTaskBindingSweep").mockImplementation(() => {});
+  const setup = await prepare();
+  const home = join(setup.dataDir, "home-checkout");
+  await mkdir(home, { recursive: true });
+  // A task join binds under the project's workspace Git lock, which needs a Git repository.
+  await execFileAsync("git", ["init", join(setup.dataDir, "..", "repo")]);
+  const { call } = await boot(setup);
+  const created = await call("POST", "/tasks", { project: "demo", title: "t" });
+  const taskId =
+    (created.body["task"] as { id: string } | undefined)?.id ?? String(created.body["id"]);
+  setup.legacy("demo-home", {
+    status: "running",
+    worktree: true,
+    worktreePath: home,
+    branch: "demo-home",
+  });
+  const store = await import("../../src/task-store.js");
+  const { runTaskTransaction } = await import("../../src/tasks.js");
+  runTaskTransaction(store, setup.dataDir, (tx) =>
+    tx.db
+      .prepare(
+        "INSERT INTO task_bindings (project_id, binding_key, task_id, created_at) VALUES ('demo', 'worktree:demo-home', ?, 'now')",
+      )
+      .run(taskId),
+  );
+  for (const path of ["/sessions", "/sessions/background"]) {
+    const busy = await call("POST", path, { project: "demo", prompt: "x", taskId });
+    expect(busy.status).toBe(409);
+    expect(busy.body).toMatchObject({
+      code: "task_writer_busy",
+      project: "demo",
+      taskId,
+      holder: "demo-home",
+      error: expect.any(String),
+    });
+  }
+  expect((await call("GET", "/sessions")).body).toHaveLength(1);
 });
