@@ -816,7 +816,7 @@ export async function executeSessionGc(
           }
         }
 
-        if (action !== "blocked" && !options.dryRun) {
+        if (action !== "blocked") {
           retainCollisions(deps.findArchiveShardCollisions(acted));
         }
         // Remove the worktree before archiving its records. If archival fails,
@@ -897,7 +897,8 @@ export async function executeSessionGc(
         blockReasons.push("archive_shard_collision");
       const collision = `Conflicting live and archived session shards. Retained records: ${[...collisionIds].join(", ")}.`;
       error = error === undefined ? collision : `${collision} ${error}`;
-      action = removed || archived ? "partial" : "blocked";
+      const advances = options.dryRun ? archiveSessionIds.length > 0 : removed || archived;
+      action = advances ? "partial" : "blocked";
     }
     if (error !== undefined) errors += 1;
 
