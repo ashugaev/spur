@@ -2798,7 +2798,12 @@ export async function startServer(
         const answer = parseRequestAnswerBody(await readJsonBody<unknown>(request));
         if (answer.kind === "native")
           await service.answerQuestion(answerSessionId, answer.optionIndex);
-        else await service.answerRequest(answerSessionId, answer);
+        else
+          await service.answerRequest(
+            answerSessionId,
+            answer,
+            origin === "ui" ? origin : undefined,
+          );
         sendJson(response, 200, { ok: true });
         return;
       }
