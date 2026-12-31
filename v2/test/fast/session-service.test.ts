@@ -93251,17 +93251,25 @@ describe("SessionService", () => {
 
       expect(tmuxTexts().filter((text) => text === "follow up")).toEqual([]);
       expect(eventsNamed("session.spawn.launch_unconfirmed")).toHaveLength(1);
-      expect(sessions.get("api-1")?.submitUnconfirmedAt).toEqual(expect.any(String));
+      const launchHoldAt = requireFixtureValue(sessions.get("api-1")?.submitUnconfirmedAt);
       const later = await service.send("api-1", { message: "sent later", queue: true });
       expect(later.queuedMessages?.messages).toEqual(["follow up", "sent later"]);
       expect(tmuxTexts().filter((text) => text === "sent later")).toEqual([]);
 
       // Daemon restart: a fresh service over the same records.
       service.dispose();
+      let followUpConfirmed = false;
+      const scanFollowUpAck = vi.fn(async (message: string) => ({
+        found: followUpConfirmed && message === "follow up",
+        lastScannedFile: null,
+      }));
+      const binding = { baseline: holdBaselines.codex, scan: scanFollowUpAck };
+      createAgentSubmitAckBindingMock.mockResolvedValue(binding);
+      resumeAgentSubmitAckBindingMock.mockResolvedValue(binding);
       const restarted = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
       await vi.advanceTimersByTimeAsync(120_000);
       expect(tmuxTexts().filter((text) => text === "follow up")).toEqual([]);
-      expect(sessions.get("api-1")?.submitUnconfirmedAt).toEqual(expect.any(String));
+      expect(sessions.get("api-1")?.submitUnconfirmedAt).toBe(launchHoldAt);
 
       mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() });
       readAgentHookStateMock.mockReturnValue({
@@ -93273,7 +93281,13 @@ describe("SessionService", () => {
       });
       // follow up's own ack times out on the live agent: it holds the next one.
       await vi.advanceTimersByTimeAsync(60_000);
-      expect(sessions.get("api-1")?.submitUnconfirmedAt).toEqual(expect.any(String));
+      const followUpHold = requireFixtureValue(sessions.get("api-1")?.submitInputReceipt);
+      expect(followUpHold.message).toBe("follow up");
+      expect(followUpHold.at).not.toBe(launchHoldAt);
+      expect(sessions.get("api-1")?.submitUnconfirmedAt).toBe(followUpHold.at);
+      expect(eventsNamed("session.submit.confirmed")).toEqual([
+        expect.objectContaining({ details: { evidence: "activity" } }),
+      ]);
       expect(tmuxTexts().filter((text) => text === "sent later")).toEqual([]);
 
       mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() });
@@ -93281,9 +93295,20 @@ describe("SessionService", () => {
         state: "waiting",
         updatedAt: new Date().toISOString(),
       });
+      await restarted.get("api-1");
+      expect(sessions.get("api-1")?.submitInputReceipt).toEqual(followUpHold);
+      expect(tmuxTexts().filter((text) => text === "sent later")).toEqual([]);
+
+      followUpConfirmed = true;
+      await restarted.get("api-1");
       await vi.waitFor(() => {
         expect(tmuxTexts().filter((text) => text === "sent later")).toHaveLength(1);
       });
+      expect(scanFollowUpAck).toHaveBeenCalledWith("follow up");
+      expect(eventsNamed("session.submit.confirmed")).toEqual([
+        expect.objectContaining({ details: { evidence: "activity" } }),
+        expect.objectContaining({ details: { evidence: "ack" } }),
+      ]);
       await vi.advanceTimersByTimeAsync(60_000);
       expect(tmuxTexts().filter((text) => text === "follow up")).toHaveLength(1);
       expect(tmuxTexts().filter((text) => text === "sent later")).toHaveLength(1);
@@ -95970,13 +95995,20 @@ describe("SessionService", () => {
       it("clears a launch hold past the ceiling on transcript activity without raising needs_input", async () => {
         const { sessions, service } = await launchCeilingFixture("claude", "waiting", 1_000, {
           activityAtMs: Date.parse(PENDING_LAUNCH_AT) + 1_000,
+          extra: { queuedMessages: { messages: [], awaitingPrompt: false } },
         });
 
-        expect((await service.get("api-1")).state).toBe("waiting");
+        const view = await service.get("api-1");
+        expect(view.state).toBe("waiting");
+        expect(view.submitUnconfirmedAt).toBeUndefined();
         await sessionServiceInternals(service).pollAttentionStates(false);
         expect(sessions.get("api-1")?.submitUnconfirmedAt).toBeUndefined();
-        expect(eventsNamed("session.submit.confirmed")).toHaveLength(1);
+        expect(eventsNamed("session.submit.confirmed")).toEqual([
+          expect.objectContaining({ details: { evidence: "activity" } }),
+        ]);
+        expect(launchHoldDetails()).toEqual([]);
         expect(sendDesktopNotificationMock).not.toHaveBeenCalled();
+        expect(tmuxTexts()).toEqual([]);
         service.dispose();
       });
 
