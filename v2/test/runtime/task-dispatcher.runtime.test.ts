@@ -1,4 +1,4 @@
-import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { taskTokenVerifier } from "../../src/task-authority.js";
@@ -7,7 +7,11 @@ import { TaskStore } from "../../src/task-store.js";
 import type { TaskView } from "../../src/tasks.js";
 import type { SessionView } from "../../src/types.js";
 import { findFreePort, pollUntil } from "../helpers/common.js";
-import { createRuntimeTestContext, syncTmuxEnvironment } from "../helpers/runtime.js";
+import {
+  createRuntimeTestContext,
+  fakeAgentScript,
+  syncTmuxEnvironment,
+} from "../helpers/runtime.js";
 
 const project = "api";
 
@@ -19,11 +23,12 @@ it("continues a scheduled task on its task home and carries T3 knowledge across 
   const root = `http://127.0.0.1:${port}`;
   const executable = context.env.SPUR_CLAUDE_BIN;
   if (!executable) throw new Error("Isolated fake-agent launcher unavailable");
-  await rename(executable, `${executable}-fixture`);
+  const agent = fakeAgentScript("claude");
+  const bodyStart = agent.indexOf("\n") + 1;
   await writeFile(
     executable,
-    `#!/bin/sh
-if [ -n "$SPUR_TASK" ] && [ -n "$SPUR_SESSION" ]; then
+    `${agent.slice(0, bodyStart)}
+if [ -n "$SPUR_TASK" ] && [ -n "$SPUR_SESSION" ] && [ -n "$SPUR_AGENT_LAUNCH_ID" ]; then
   node --input-type=module -e '
     const { writeFile } = await import("node:fs/promises");
     const { setTimeout: wait } = await import("node:timers/promises");
@@ -55,7 +60,7 @@ if [ -n "$SPUR_TASK" ] && [ -n "$SPUR_SESSION" ]; then
       JSON.stringify({task, grant:Boolean(process.env.SPUR_TASK_ACCESS_TOKEN), observation, assignment, wrongTask}));
   ' &
 fi
-exec "$(dirname "$0")/claude-fixture" "$@"
+${agent.slice(bodyStart)}
 `,
     { mode: 0o700 },
   );
@@ -102,7 +107,18 @@ projects:
         headers: { authorization: `Bearer ${operator}`, "content-type": "application/json" },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       });
-      if (!response.ok) throw new Error(`${method} ${path} returned ${response.status}`);
+      if (!response.ok) {
+        const details: unknown = await response.json().catch(() => null);
+        const code =
+          details &&
+          typeof details === "object" &&
+          "code" in details &&
+          typeof details.code === "string" &&
+          /^[a-z0-9_]{1,64}$/.test(details.code)
+            ? ` (${details.code})`
+            : "";
+        throw new Error(`${method} ${path} returned ${response.status}${code}`);
+      }
       return (await response.json()) as T;
     };
     const queue = () => api<TaskQueueView>("GET", "/tasks/api/queue");
@@ -228,7 +244,7 @@ projects:
       expect(await api("GET", taskPath + "/knowledge")).toMatchObject({
         content: "A saved the next step",
       });
-      await api("POST", `/sessions/${a}/complete`, {});
+      await context.execCli(["--config", config, "complete", a]);
       await pollUntil(() => selectOwned(), {
         label: "A released",
         timeoutMs: 20_000,
@@ -269,7 +285,7 @@ projects:
         assignee: { kind: "member", id: "operator" },
         state: "waiting_for_operator",
       });
-      await api("POST", `/sessions/${b}/complete`, {});
+      await context.execCli(["--config", config, "complete", b]);
     } finally {
       await context.stopDaemon(child);
     }
