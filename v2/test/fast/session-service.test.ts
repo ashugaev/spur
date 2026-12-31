@@ -3523,6 +3523,7 @@ describe("SessionService", () => {
       defaultBranch: "main",
       branch: "api-1",
       symlinks: [".env"],
+      aroundFastForward: expect.any(Function),
     });
     expect(createTmuxSessionMock).toHaveBeenCalledWith({
       sessionName: "api-1",
@@ -9659,6 +9660,7 @@ describe("SessionService", () => {
       defaultBranch: "main",
       branch: "api-1",
       symlinks: [".env"],
+      aroundFastForward: expect.any(Function),
     });
     expect(
       writeSessionMock.mock.calls.some(
@@ -52924,6 +52926,7 @@ describe("SessionService", () => {
       defaultBranch: "release",
       branch: "api-1",
       symlinks: [".env"],
+      aroundFastForward: expect.any(Function),
     });
   });
 
@@ -52945,6 +52948,7 @@ describe("SessionService", () => {
       defaultBranch: "main",
       branch: "feature/api-1",
       symlinks: [".env"],
+      aroundFastForward: expect.any(Function),
     });
     expect(result.branchSource).toBe("explicit");
     expect(runSpawnPreflightMock).not.toHaveBeenCalled();
@@ -53027,6 +53031,7 @@ describe("SessionService", () => {
       defaultBranch: "main",
       branch: "WEBDEV-4964",
       symlinks: [".env"],
+      aroundFastForward: expect.any(Function),
     });
     expect(result.branchSource).toBe("explicit");
     expect(runSpawnPreflightMock).not.toHaveBeenCalled();
@@ -53073,6 +53078,7 @@ describe("SessionService", () => {
       defaultBranch: "main",
       branch: "Feature-Foo",
       symlinks: [".env"],
+      aroundFastForward: expect.any(Function),
     });
   });
 
@@ -53094,6 +53100,7 @@ describe("SessionService", () => {
       defaultBranch: "main",
       branch: "claude-PROJ_5542",
       symlinks: [".env"],
+      aroundFastForward: expect.any(Function),
     });
     expect(result.branchSource).toBe("explicit");
   });
@@ -53125,6 +53132,7 @@ describe("SessionService", () => {
       defaultBranch: "main",
       branch: "claude-PROJ-5542",
       symlinks: [".env"],
+      aroundFastForward: expect.any(Function),
     });
     expect(result.branch).toBe("claude-PROJ-5542");
     expect(result.branchSource).toBe("explicit");
@@ -53268,6 +53276,7 @@ describe("SessionService", () => {
       defaultBranch: "main",
       branch: "feature/runtime-preflight",
       symlinks: [".env"],
+      aroundFastForward: expect.any(Function),
     });
     expect(result.branch).toBe("feature/runtime-preflight");
     expect(result.branchSource).toBe("preflight");
@@ -53601,6 +53610,7 @@ describe("SessionService", () => {
       defaultBranch: "main",
       branch: "feature/runtime-preflight-two",
       symlinks: [".env"],
+      aroundFastForward: expect.any(Function),
     });
     expect(result.branch).toBe("feature/runtime-preflight-two");
     expect(result.branchSource).toBe("preflight");
@@ -53681,6 +53691,7 @@ describe("SessionService", () => {
       defaultBranch: "main",
       branch: "feature/runtime-preflight",
       symlinks: [".env"],
+      aroundFastForward: expect.any(Function),
     });
   });
 
@@ -61227,6 +61238,7 @@ describe("SessionService", () => {
         defaultBranch: "main",
         branch: "api-1",
         symlinks: [".env"],
+        aroundFastForward: expect.any(Function),
       });
       expect(reopened).toMatchObject({ id: "api-1", status: "running" });
     });
@@ -67938,6 +67950,7 @@ describe("SessionService", () => {
         defaultBranch: "main",
         branch: "feature/api-1",
         symlinks: [".env"],
+        aroundFastForward: expect.any(Function),
       });
       expect(result.id).toBe("api-2");
       expect(sessions.get("api-1")?.status).toBe("completed");
@@ -67988,6 +68001,7 @@ describe("SessionService", () => {
         defaultBranch: "main",
         branch: "api-2",
         symlinks: [".env"],
+        aroundFastForward: expect.any(Function),
       });
       expect(result.id).toBe("api-2");
       expect(result.branch).toBe("api-2");
@@ -98702,31 +98716,61 @@ describe("SessionService", () => {
         },
       );
 
-      it("detects runtimeRecovery-only changes through config connect preview before apply", async () => {
-        const { service, sessions, tick } = await recoverySetup(lostRecord());
-        try {
-          const baseline = service.previewConfigConnect("/tmp/spur.yaml");
-          service.applyConfig(baseline.config, baseline.registryPaths, {
-            unconfiguredToRemove: baseline.unconfiguredToRemove,
-          });
-          loadConfigMock.mockReturnValue({
-            ...baseline.config,
-            runtimeRecovery: { enabled: false },
-          });
-          const preview = service.previewConfigConnect("/tmp/spur.yaml");
-          expect(preview.config.projects).toEqual(baseline.config.projects);
-          expect(preview.registryPaths).toEqual(baseline.registryPaths);
-          expect(preview.changed).toBe(true);
-          service.applyConfig(preview.config, preview.registryPaths, {
-            unconfiguredToRemove: preview.unconfiguredToRemove,
-          });
-          await tick();
-          expect(sessions.get("api-1")?.runtimeRecovery?.attempts).toBe(0);
-          expect(recoveryEvents("attempt")).toHaveLength(0);
-        } finally {
-          service.dispose();
-        }
-      });
+      it.each(["toggle", "owner", "both"] as const)(
+        "retains %s changes through full config connect preview and apply",
+        async (change) => {
+          const { service, sessions, tick } = await recoverySetup(lostRecord());
+          const scanner = (
+            service as unknown as {
+              registryScanner: Pick<registryModule.ConfigRegistryScanner, "scan">;
+            }
+          ).registryScanner;
+          try {
+            const initial = service.previewConfigConnect("/tmp/spur.yaml");
+            const otherOwner = "/tmp/alternate-spur.yaml";
+            const owners = Object.fromEntries(
+              Object.keys(initial.config.projects).map((id) => [id, initial.config.configPath]),
+            );
+            const scan: registryModule.RegistryScanResult = {
+              config: initial.config,
+              configPaths: [initial.config.configPath, otherOwner],
+              newDiagnostics: [],
+              invalidConfigs: [],
+              projectOwners: owners,
+            };
+            const readScan = vi.spyOn(scanner, "scan").mockReturnValue(scan);
+            const baseline = service.previewConfigConnect("/tmp/spur.yaml");
+            service.applyConfig(baseline.config, baseline.registryPaths, {
+              unconfiguredToRemove: baseline.unconfiguredToRemove,
+              projectOwners: baseline.projectOwners,
+            });
+            expect(service.previewConfigConnect("/tmp/spur.yaml").changed).toBe(false);
+            const nextOwners = change === "toggle" ? owners : { ...owners, api: otherOwner };
+            readScan.mockReturnValue({
+              ...scan,
+              projectOwners: nextOwners,
+              config: { ...scan.config, runtimeRecovery: { enabled: change === "owner" } },
+            });
+            const preview = service.previewConfigConnect("/tmp/spur.yaml");
+            expect(preview.config.projects).toEqual(baseline.config.projects);
+            expect(preview.registryPaths).toEqual(baseline.registryPaths);
+            expect(preview.invalidConfigs).toEqual([]);
+            expect(preview.projectOwners).toEqual(nextOwners);
+            expect(preview.changed).toBe(true);
+            service.applyConfig(preview.config, preview.registryPaths, {
+              unconfiguredToRemove: preview.unconfiguredToRemove,
+              projectOwners: preview.projectOwners,
+            });
+            expect(service.getProjectOwners()).toEqual(nextOwners);
+            expect(service.previewConfigConnect("/tmp/spur.yaml").changed).toBe(false);
+            if (change !== "owner") await tick();
+            expect(sessions.get("api-1")?.runtimeRecovery?.attempts).toBe(0);
+            expect(recoveryEvents("attempt")).toHaveLength(0);
+          } finally {
+            service.dispose();
+          }
+        },
+      );
 
       it.each(["launch", "revision"] as const)(
         "does not borrow a stale task request with a different %s",
