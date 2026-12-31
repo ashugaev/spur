@@ -15,6 +15,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as agentProcesses from "../../src/agent-processes.js";
+import * as codexAgent from "../../src/agents/codex.js";
 import { AuthLease } from "../../src/auth-lease.js";
 import { AuthProxy, type AuthRegistration } from "../../src/auth-proxy.js";
 import * as hostMemory from "../../src/host-memory.js";
@@ -38,12 +39,13 @@ import {
   taskGrantDirectory,
   taskTokenVerifier,
 } from "../../src/task-authority.js";
-import { boundQueueReferences } from "../../src/task-dispatcher.js";
+import { boundQueueReferences, TaskDispatcher } from "../../src/task-dispatcher.js";
 import {
   ackTaskDispatchPublication,
   insertTaskDispatchPublication,
   queueAttempt,
   taskDispatchPublication,
+  updateTaskDispatchAuthorization,
   type TaskDispatchPublication,
 } from "../../src/task-queue-store.js";
 import * as taskStore from "../../src/task-store.js";
@@ -78,6 +80,7 @@ type RecoveryInternals = {
   recoverDurableSpawns(): Promise<void>;
   recoverDurableRuntime(record: SessionRecord): Promise<void>;
   publishTaskDispatch(publication: TaskDispatchPublication): Promise<void>;
+  publishTaskDispatchOnce(publication: TaskDispatchPublication, dataDir: string): Promise<void>;
   assertTaskDispatchRuntimeOwner(record: SessionRecord): void;
   observeDurableRuntime(
     record: SessionRecord,
@@ -656,7 +659,7 @@ it("leaves daemon startup and ordinary spawn recovery independent of a held priv
   const held = new Promise<void>((resolve) => {
     release = resolve;
   });
-  const publisher = vi.spyOn(recovery, "publishTaskDispatch").mockReturnValue(held);
+  const publisher = vi.spyOn(recovery, "publishTaskDispatchOnce").mockReturnValue(held);
   try {
     await restarted.initializeTaskDispatch(f.authority);
     expect(publisher).toHaveBeenCalledOnce();
@@ -911,6 +914,298 @@ const joinedAuthorization = (sessionId: string): AuthRegistration => ({
   generation: 1,
   endpoint: "http://127.0.0.1:1",
   token: "fixture-routing-key",
+});
+
+const hostedLeaseUrl = "http://127.0.0.1:4320";
+
+function mockHostedLease(service: SessionService, fetchImpl: typeof fetch): AuthLease {
+  service.config.authRotation.leaseUrl = hostedLeaseUrl;
+  const lease = new AuthLease(
+    hostedLeaseUrl,
+    service.config.dataDir,
+    service.config.configPath,
+    fetchImpl,
+  );
+  vi.spyOn(service as unknown as RecoveryInternals, "authLeaseFor").mockReturnValue(lease);
+  return lease;
+}
+
+function joinedQueue(service: SessionService, authority: TaskAuthority) {
+  return new TaskDispatcher(
+    {
+      getDataDir: () => service.config.dataDir,
+      hasProject: (project) => service.hasProject(project),
+    },
+    authority,
+    {
+      lifecycle: (attempt) => service.taskDispatchLifecycle(attempt),
+      availability: () => null,
+      activeTask: () => false,
+      activeAgentRoots: () => new Set(),
+      withAgent: (_project, _agent, run) => run(),
+      prompt: () => "fixture dispatch",
+      launch: async () => {
+        throw new Error("Fixture drives the accepted publication directly");
+      },
+      error: (error) => {
+        throw error;
+      },
+    },
+  );
+}
+
+it("keeps a timed-out hosted POST private and never replays or revokes it after restart", async () => {
+  const f = await joinedDispatchFixture("codex");
+  vi.spyOn(codexAgent, "readCodexUserConfig").mockResolvedValue("");
+  let enter!: () => void;
+  let release!: () => void;
+  const entered = new Promise<void>((resolve) => {
+    enter = resolve;
+  });
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let releaseLender!: () => void;
+  const olderLenderPost = new Promise<void>((resolve) => {
+    releaseLender = resolve;
+  });
+  const lateBinding = vi.fn();
+  const fetchMock = vi.fn<typeof fetch>().mockImplementationOnce(async () => {
+    void olderLenderPost.then(lateBinding);
+    enter();
+    await held;
+    throw new Error("Original POST response lost");
+  });
+  const lease = mockHostedLease(f.service, fetchMock);
+  fetchMock.mockImplementation(async (_url, init) =>
+    init?.method === "DELETE"
+      ? new Response(null, { status: 404 })
+      : Response.json({
+          ...joinedAuthorization(lease.leaseIdFor(f.candidate.id)),
+          provider: "codex",
+        }),
+  );
+  const start = vi.spyOn(f.internal, "startBackgroundSpawn").mockResolvedValue(undefined);
+  const pending = f.internal.publishTaskDispatch(f.publication);
+  void pending.catch(() => {});
+  try {
+    await Promise.race([entered, pending]);
+    const checkpoint = f.outbox();
+    if (!checkpoint) throw new Error("Expected pending private publication");
+    expect(checkpoint.authorization).toMatchObject({
+      kind: "binding",
+      route: {
+        provider: "codex",
+        accountId: null,
+        lease: { url: hostedLeaseUrl, id: lease.leaseIdFor(f.candidate.id) },
+      },
+    });
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(f.internal.publishTaskDispatch(checkpoint)).toBe(pending);
+    await expect(f.service.get(f.candidate.id)).rejects.toThrow("Session not found");
+    expect(listSessions(f.dataDir).map(({ id }) => id)).not.toContain(f.candidate.id);
+    expect(
+      (await joinedQueue(f.service, f.authority).list("test", new URLSearchParams())).rows,
+    ).toMatchObject([{ taskId: "1", state: "waiting_for_agent", reason: "launch_pending" }]);
+
+    release();
+    await expect(pending).rejects.toThrow("Original POST response lost");
+    f.service.dispose();
+    const restarted = f.fresh();
+    const recovery = restarted as unknown as RecoveryInternals;
+    mockHostedLease(restarted, fetchMock);
+    const recoveredStart = vi.spyOn(recovery, "startBackgroundSpawn").mockResolvedValue(undefined);
+    await restarted.initializeTaskDispatch(f.authority);
+    await recovery.publishTaskDispatch(checkpoint);
+    expect(f.outbox()).toEqual(checkpoint);
+    expect(
+      (await joinedQueue(restarted, f.authority).list("test", new URLSearchParams())).rows,
+    ).toMatchObject([{ taskId: "1", state: "waiting_for_agent", reason: "launch_unresolved" }]);
+
+    renameSync(f.worktreePath, join(f.dir, "moved-checkout"));
+    mkdirSync(f.worktreePath);
+    await recovery.publishTaskDispatch(checkpoint);
+    expect(f.outbox()?.authorization).toMatchObject({
+      kind: "retiring",
+      binding: checkpoint.authorization,
+    });
+    expect(f.attempt()?.state).toBe("owned");
+    expect(readSession(f.dataDir, f.candidate.id)).toBeNull();
+    expect(start).not.toHaveBeenCalled();
+    expect(recoveredStart).not.toHaveBeenCalled();
+    expect(lateBinding).not.toHaveBeenCalled();
+
+    releaseLender();
+    await olderLenderPost;
+    const retiring = f.outbox();
+    if (!retiring) throw new Error("Expected retained retirement debt");
+    await recovery.publishTaskDispatch(retiring);
+    expect(lateBinding).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls.map(([, init]) => init?.method)).toEqual(["POST"]);
+    expect(f.outbox()).toEqual(retiring);
+    expect(readSession(f.dataDir, f.candidate.id)).toBeNull();
+  } finally {
+    release();
+    releaseLender();
+    await Promise.allSettled([pending, olderLenderPost]);
+  }
+});
+
+it("holds a private hosted cooldown through restart and publishes the saved binding after its deadline", async () => {
+  const f = await joinedDispatchFixture("codex");
+  vi.spyOn(codexAgent, "readCodexUserConfig").mockResolvedValue("");
+  const deadline = Date.now() + 60_000;
+  const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+    Response.json(
+      {
+        code: "account_cooldown",
+        provider: "codex",
+        cooldownUntil: new Date(deadline).toISOString(),
+        error: "Cooling down",
+      },
+      { status: 409 },
+    ),
+  );
+  const lease = mockHostedLease(f.service, fetchMock);
+  const start = vi.spyOn(f.internal, "startBackgroundSpawn").mockResolvedValue(undefined);
+  await f.internal.publishTaskDispatch(f.publication);
+  expect(f.outbox()).toEqual(f.publication);
+  expect(readSession(f.dataDir, f.candidate.id)).toBeNull();
+  expect(start).not.toHaveBeenCalled();
+
+  f.service.dispose();
+  const restarted = f.fresh();
+  const recovery = restarted as unknown as RecoveryInternals;
+  mockHostedLease(restarted, fetchMock);
+  const recoveredStart = vi.spyOn(recovery, "startBackgroundSpawn").mockResolvedValue(undefined);
+  await restarted.initializeTaskDispatch(f.authority);
+  await recovery.publishTaskDispatch(f.publication);
+  expect(fetchMock).toHaveBeenCalledOnce();
+  expect(
+    (await joinedQueue(restarted, f.authority).list("test", new URLSearchParams())).rows,
+  ).toMatchObject([
+    { taskId: "1", state: "waiting_for_agent", reason: "rate_limit", nextAt: deadline },
+  ]);
+
+  const returned = { ...joinedAuthorization(lease.leaseIdFor(f.candidate.id)), provider: "codex" };
+  fetchMock.mockResolvedValueOnce(Response.json(returned));
+  vi.spyOn(Date, "now").mockReturnValue(deadline + 1);
+  await recovery.publishTaskDispatch(f.publication);
+  expect(fetchMock.mock.calls.map(([, init]) => init?.method)).toEqual(["POST", "POST"]);
+  expect(f.outbox()).toBeNull();
+  expect(f.attempt()).toMatchObject({
+    state: "owned",
+    sessionId: f.candidate.id,
+    originalLaunch: null,
+  });
+  const { endpoint: _endpoint, token: _token, ...summary } = returned;
+  expect(readSession(f.dataDir, f.candidate.id)?.auth).toEqual({
+    ...summary,
+    sessionId: f.candidate.id,
+    leaseUrl: hostedLeaseUrl,
+  });
+  expect(recoveredStart).toHaveBeenCalledOnce();
+});
+
+it("retires a late hosted success on a replaced checkout only after exact lease deletion", async () => {
+  const f = await joinedDispatchFixture("codex");
+  vi.spyOn(codexAgent, "readCodexUserConfig").mockResolvedValue("");
+  let enter!: () => void;
+  let release!: () => void;
+  const entered = new Promise<void>((resolve) => {
+    enter = resolve;
+  });
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const fetchMock = vi.fn<typeof fetch>();
+  const lease = mockHostedLease(f.service, fetchMock);
+  const leaseId = lease.leaseIdFor(f.candidate.id);
+  fetchMock
+    .mockImplementationOnce(async () => {
+      enter();
+      await held;
+      return Response.json({ ...joinedAuthorization(leaseId), provider: "codex" });
+    })
+    .mockResolvedValueOnce(new Response(null, { status: 503 }))
+    .mockResolvedValueOnce(new Response(null, { status: 204 }));
+  const start = vi.spyOn(f.internal, "startBackgroundSpawn").mockResolvedValue(undefined);
+  const pending = f.internal.publishTaskDispatch(f.publication);
+  try {
+    await Promise.race([entered, pending]);
+    renameSync(f.worktreePath, join(f.dir, "moved-checkout"));
+    mkdirSync(f.worktreePath);
+  } finally {
+    release();
+    await pending;
+  }
+  const retiring = f.outbox();
+  if (!retiring) throw new Error("Expected managed retirement checkpoint");
+  expect(retiring.authorization).toMatchObject({
+    kind: "retiring",
+    binding: { kind: "managed", route: { lease: { url: hostedLeaseUrl, id: leaseId } } },
+  });
+  expect(fetchMock).toHaveBeenCalledOnce();
+  await expect(f.internal.publishTaskDispatch(retiring)).rejects.toThrow(
+    "release failed: HTTP 503",
+  );
+  expect(f.outbox()).toEqual(retiring);
+  expect(f.attempt()?.state).toBe("owned");
+
+  await f.internal.publishTaskDispatch(retiring);
+  await f.internal.publishTaskDispatch(retiring);
+  const endpoint = `${hostedLeaseUrl}/auth-leases`;
+  expect(fetchMock.mock.calls.map(([url, init]) => [init?.method, String(url)])).toEqual([
+    ["POST", endpoint],
+    ["DELETE", `${endpoint}/${leaseId}`],
+    ["DELETE", `${endpoint}/${leaseId}`],
+  ]);
+  expect(f.outbox()).toBeNull();
+  expect(f.attempt()).toMatchObject({ state: "finished", sessionId: f.candidate.id });
+  expect(readSession(f.dataDir, f.candidate.id)).toBeNull();
+  expect(start).not.toHaveBeenCalled();
+  runTaskTransaction(taskStore, f.dataDir, (tx) => {
+    expect(tx.listJournal("test", "1", { after: 0, limit: 10 })).toMatchObject([
+      { kind: "session_left", sessionId: f.candidate.id },
+    ]);
+  });
+});
+
+it("acknowledges an exact already-published managed receipt without consulting its lender", async () => {
+  const f = await joinedDispatchFixture("codex");
+  const fetchMock = vi.fn<typeof fetch>().mockRejectedValue(new Error("Lender unavailable"));
+  const lease = mockHostedLease(f.service, fetchMock);
+  const route = {
+    provider: "codex" as const,
+    accountId: null,
+    lease: {
+      url: hostedLeaseUrl,
+      id: lease.leaseIdFor(f.candidate.id),
+      ownerDir: lease.ownerDir(),
+    },
+  };
+  const { endpoint: _endpoint, token: _token, ...summary } = joinedAuthorization(f.candidate.id);
+  const auth = { ...summary, provider: route.provider, leaseUrl: hostedLeaseUrl };
+  const managed = runTaskTransaction(taskStore, f.dataDir, (tx) => {
+    const pending = updateTaskDispatchAuthorization(tx, f.publication, { kind: "binding", route });
+    if (!pending) throw new Error("Expected owned authorization checkpoint");
+    return updateTaskDispatchAuthorization(tx, pending, { kind: "managed", route, auth });
+  });
+  if (!managed) throw new Error("Expected owned managed checkpoint");
+  publishTaskDispatchSession(f.dataDir, { ...f.candidate, auth }, () => undefined);
+  const start = vi.spyOn(f.internal, "startBackgroundSpawn").mockResolvedValue(undefined);
+  const observed = vi.fn();
+  const unwatch = observeSessionWrites(f.dataDir, observed);
+  try {
+    await f.internal.publishTaskDispatch(managed);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(observed).not.toHaveBeenCalled();
+    expect(f.outbox()).toBeNull();
+    expect(readSession(f.dataDir, f.candidate.id)?.auth).toEqual(auth);
+    expect(start).toHaveBeenCalledOnce();
+  } finally {
+    unwatch();
+  }
 });
 
 it.each(["restore", "implicit relaunch"] as const)(
