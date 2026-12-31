@@ -1150,6 +1150,7 @@ const PANE_WRITE_FENCE_MS = 30_000;
 const CODEX_HUNG_AFTER_TOOLS_MS = 300_000;
 const CODEX_REFUSAL_ERROR = "Codex provider refused this turn.";
 const UNCONFIRMED_HANDOFF_LAUNCH = "Handoff successor launch outcome is unconfirmed.";
+const HANDOFF_PR_ROLLBACK_RETRY_MS = [0, 250, 1000] as const;
 // Hookless turns have no hook to rule out a running tool, so require longer rollout silence (pure inference observed to ~312s).
 const CODEX_HOOKLESS_HUNG_MS = 600_000;
 // A typed send unacked this long with the agent waiting at its prompt moves to
@@ -5630,6 +5631,7 @@ export class SessionService {
   // Successor id -> source id while a handoff is in flight: the successor cannot be handed off
   // itself until its own handoff settles (it would kill the pane the finalize still checks).
   private readonly handoffSuccessors = new Map<string, string>();
+  private readonly handoffPrAlertRollbackAttempts = new Map<string, SessionRecord>();
   // Session ids this process is actively reopening. Guards against two
   // overlapping reopen() calls both passing the completed-status check and
   // racing into restore() for the same tmux session and worktree.
@@ -34059,7 +34061,7 @@ export class SessionService {
     session: SessionRecord,
     operation?: RestoreOperationContext,
   ): Promise<never> {
-    const mayRemain = await this.handoffInspectionMayRemain(session, operation);
+    const inspection = await this.inspectHandoffRuntime(session, operation);
     return this.withSessionLifecycleLocks(
       this.lifecycleIdsFor(session),
       async () => {
@@ -34072,7 +34074,7 @@ export class SessionService {
           !this.isInterruptedHandoff(latest)
         )
           throw new Error(`Session ${session.id} changed before restore reconciliation`);
-        if (mayRemain || this.handoffStartupOwned(latest))
+        if (inspection !== "absent" || this.handoffStartupOwned(latest))
           throw this.interruptedHandoffError(latest);
         const failure = this.unlaunchedHandoffRestoreError(latest);
         this.failUnlaunchedHandoff(latest, failure.message);
@@ -36695,48 +36697,10 @@ export class SessionService {
     }
     for (const expected of sessions) {
       if (!this.hasPendingHandoffPrAlertRollback(expected)) continue;
-      const transfer = expected.prAlertTransfer;
       try {
-        await this.withPaneWriteLock(expected.tmuxSession, () =>
-          this.withSessionLifecycleLocks(this.lifecycleIdsFor(expected), async () => {
-            const revision = this.lifecycle.snapshot(expected.id).revision;
-            const readCurrent = (): SessionRecord | null => {
-              if (
-                this.admissionStopped ||
-                this.config.dataDir !== dataDir ||
-                this.handoffsInFlight.has(transfer.predecessorSessionId)
-              )
-                return null;
-              const lifecycle = this.lifecycle.snapshot(expected.id);
-              if (lifecycle.revision !== revision || lifecycle.operation?.phase === "pending")
-                return null;
-              const current = readSession(dataDir, expected.id);
-              return current &&
-                this.hasPendingHandoffPrAlertRollback(current) &&
-                this.matchesHandoffRuntime(current, expected) &&
-                isDeepStrictEqual(current.prAlertTransfer, transfer) &&
-                !this.handoffStartupOwned(current)
-                ? current
-                : null;
-            };
-            const current = readCurrent();
-            if (!current) return;
-            const readAuthorities = () => [
-              readPrAlertOwnership(dataDir, workspaceIdOf(expected)),
-              readPrAlertOwnership(dataDir, transfer.predecessorWorkspaceId),
-            ];
-            const authorities = readAuthorities();
-            const mayRemain = await this.handoffInspectionMayRemain(current);
-            const latest = readCurrent();
-            if (!latest) return;
-            if (mayRemain)
-              throw new Error("PR alert rollback requires confirmed handoff runtime absence");
-            if (!isDeepStrictEqual(readAuthorities(), authorities))
-              throw new Error("PR alert transfer changed during rollback; ownership held");
-            writeSession(dataDir, this.settlePrAlertTransferLocked(latest, "rollback"));
-          }),
-        );
+        await this.reconcileUnlaunchedHandoffPrAlert(expected, dataDir);
       } catch (error) {
+        if (this.startupReceiptAbort.signal.aborted) return;
         this.logEvent("session.handoff.todo_reconcile_failed", {
           level: "warn",
           sessionId: expected.id,
@@ -36745,6 +36709,73 @@ export class SessionService {
         });
       }
     }
+  }
+
+  private async reconcileUnlaunchedHandoffPrAlert(
+    expected: SessionRecord & { prAlertTransfer: PrAlertTransfer },
+    dataDir: string,
+  ): Promise<void> {
+    const transfer = expected.prAlertTransfer;
+    const lifecycleIds = this.lifecycleIdsFor(expected);
+    const workspaceIds = new Set([workspaceIdOf(expected), transfer.predecessorWorkspaceId]);
+    const readAuthorities = () =>
+      [...workspaceIds].map((workspaceId) => readPrAlertOwnership(dataDir, workspaceId));
+    const sameTransfer = (current: SessionRecord) =>
+      this.matchesHandoffRuntime(current, expected) &&
+      isDeepStrictEqual(current.prAlertTransfer, transfer);
+    let claim: { revision: number; authorities: ReturnType<typeof readAuthorities> } | undefined;
+    const signal = this.startupReceiptAbort.signal;
+
+    for (const delay of HANDOFF_PR_ROLLBACK_RETRY_MS) {
+      if (delay) await sleep(delay, undefined, { signal });
+      const retry = await this.withPaneWriteLock(expected.tmuxSession, () =>
+        this.withSessionLifecycleLocks(lifecycleIds, async () => {
+          const revision = this.lifecycle.snapshot(expected.id).revision;
+          if (claim && claim.revision !== revision) return false;
+          const readCurrent = (): SessionRecord | null => {
+            if (
+              this.admissionStopped ||
+              this.config.dataDir !== dataDir ||
+              this.handoffsInFlight.has(transfer.predecessorSessionId)
+            )
+              return null;
+            const lifecycle = this.lifecycle.snapshot(expected.id);
+            if (lifecycle.revision !== revision || lifecycle.operation?.phase === "pending")
+              return null;
+            const current = readSession(dataDir, expected.id);
+            return current &&
+              this.hasPendingHandoffPrAlertRollback(current) &&
+              sameTransfer(current) &&
+              !this.handoffStartupOwned(current)
+              ? current
+              : null;
+          };
+          const current = readCurrent();
+          if (!current) return false;
+          if (!claim) {
+            const attempted = this.handoffPrAlertRollbackAttempts.get(expected.id);
+            if (attempted && sameTransfer(attempted)) return false;
+            this.handoffPrAlertRollbackAttempts.set(expected.id, expected);
+            claim = { revision, authorities: readAuthorities() };
+          } else if (!isDeepStrictEqual(readAuthorities(), claim.authorities)) {
+            throw new Error("PR alert transfer changed during rollback; ownership held");
+          }
+          const inspection = await this.inspectHandoffRuntime(current);
+          const latest = readCurrent();
+          if (!latest) return false;
+          if (!isDeepStrictEqual(readAuthorities(), claim.authorities))
+            throw new Error("PR alert transfer changed during rollback; ownership held");
+          if (inspection === "tmux-unresponsive") return true;
+          if (inspection === "held")
+            throw new Error("PR alert rollback requires confirmed handoff runtime absence");
+          writeSession(dataDir, this.settlePrAlertTransferLocked(latest, "rollback"));
+          this.handoffPrAlertRollbackAttempts.delete(expected.id);
+          return false;
+        }),
+      );
+      if (!retry) return;
+    }
+    throw new Error("PR alert rollback could not confirm runtime absence after tmux retries");
   }
 
   private failUnlaunchedHandoff(
@@ -40548,18 +40579,17 @@ export class SessionService {
     }
   }
 
-  private async handoffInspectionMayRemain(
+  private async inspectHandoffRuntime(
     session: SessionRecord,
     operation?: RestoreOperationContext,
-  ): Promise<boolean> {
+  ): Promise<"absent" | "held" | "tmux-unresponsive"> {
     const wait = <T>(pending: Promise<T>): Promise<T> => operation?.wait(pending) ?? pending;
     const presence = await wait(getTmuxSessionPresence(session.tmuxSession, { fresh: true }));
-    return (
-      presence.present ||
-      presence.unresponsive ||
-      Boolean(presence.diagnostic) ||
-      (await wait(this.handoffDetachedAgentMayRemain(session)))
-    );
+    if (presence.present) return "held";
+    if (presence.unresponsive) return "tmux-unresponsive";
+    return presence.diagnostic || (await wait(this.handoffDetachedAgentMayRemain(session)))
+      ? "held"
+      : "absent";
   }
 
   private async clearStoppedListWindowsAbort(

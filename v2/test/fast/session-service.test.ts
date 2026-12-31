@@ -1486,6 +1486,24 @@ describe("SessionService", () => {
         }
       }
 
+      function timeoutFirstRollbackProbe() {
+        let notify = () => {};
+        const probed = new Promise<void>((resolve) => {
+          notify = resolve;
+        });
+        getTmuxSessionPresenceMock.mockImplementationOnce(async () => {
+          notify();
+          return { present: false, unresponsive: true, diagnostic: "tmux deadline" };
+        });
+        return probed;
+      }
+
+      function rollbackProbeCount(session: SessionRecord) {
+        return getTmuxSessionPresenceMock.mock.calls.filter(
+          ([pane, options]) => pane === session.tmuxSession && options?.fresh,
+        ).length;
+      }
+
       it.each([
         ["separate", "transferred"],
         ["separate", "retired"],
@@ -1522,14 +1540,15 @@ describe("SessionService", () => {
         expect(killTmuxSessionMock).not.toHaveBeenCalled();
       });
 
-      it.each(["live pane", "tmux timeout", "detached process", "unreadable ownership"] as const)(
+      it.each(["live pane", "tmux error", "detached process", "unreadable ownership"] as const)(
         "leaves the handoff PR rollback pending with %s on boot",
         async (blocker) => {
           const { dataDir, predecessor, successor, sessions } = seedRollback("separate");
-          if (blocker === "live pane" || blocker === "tmux timeout") {
+          if (blocker === "live pane" || blocker === "tmux error") {
             getTmuxSessionPresenceMock.mockResolvedValue({
               present: blocker === "live pane",
-              unresponsive: blocker === "tmux timeout",
+              unresponsive: false,
+              ...(blocker === "tmux error" ? { diagnostic: "tmux access denied" } : {}),
             });
           } else {
             findForeignAgentProcessesForSessionMock.mockResolvedValue(
@@ -1541,6 +1560,7 @@ describe("SessionService", () => {
           const prior = readPrAlertOwnership(dataDir, predecessor.id);
           const owner = readPrAlertOwnership(dataDir, successor.id);
           await bootRollback();
+          expect(rollbackProbeCount(successor)).toBe(1);
           expect(sessions.get(successor.id)).toEqual(successor);
           expect(readPrAlertOwnership(dataDir, predecessor.id)).toEqual(prior);
           expect(readPrAlertOwnership(dataDir, successor.id)).toEqual(owner);
@@ -1548,6 +1568,119 @@ describe("SessionService", () => {
           expect(killTmuxSessionMock).not.toHaveBeenCalled();
         },
       );
+
+      it("retries a tmux timeout once without holding the pane or lifecycle locks during backoff", async () => {
+        const fixture = seedRollback("separate", "retired");
+        const { dataDir, predecessor, successor, sessions } = fixture;
+        const probed = timeoutFirstRollbackProbe();
+        const service = await createDisposedSessionService();
+        const internals = sessionServiceInternals(service);
+        try {
+          await service.reconcileStoppedSessions();
+          await probed;
+          await internals.withPaneWriteLock(successor.tmuxSession, () =>
+            internals.withSessionLifecycleLocks([predecessor.id, successor.id], async () => {
+              expect(rollbackProbeCount(successor)).toBe(1);
+              expect(sessions.get(successor.id)).toEqual(successor);
+            }),
+          );
+          await service.reconcileStoppedSessions();
+          await service.settleBackgroundSpawns();
+          expect(rollbackProbeCount(successor)).toBe(2);
+          expect(sessions.get(successor.id)?.prAlertTransfer).toBeUndefined();
+          expect(readPrAlertOwnership(dataDir, predecessor.id)).toEqual(fixture.predecessorOwned);
+          expect(readPrAlertOwnership(dataDir, successor.id)).toEqual(fixture.successorRetired);
+        } finally {
+          service.dispose();
+          await service.settleBackgroundSpawns();
+        }
+      });
+
+      it("caps tmux rollback retries per retained transfer until a restart", async () => {
+        const fixture = seedRollback("separate", "retired");
+        const { dataDir, predecessor, successor, sessions } = fixture;
+        getTmuxSessionPresenceMock.mockResolvedValue({ present: false, unresponsive: true });
+        const service = await createDisposedSessionService();
+        try {
+          await service.reconcileStoppedSessions();
+          await service.settleBackgroundSpawns();
+          expect(rollbackProbeCount(successor)).toBe(3);
+          await service.reconcileStoppedSessions();
+          await service.settleBackgroundSpawns();
+          expect(rollbackProbeCount(successor)).toBe(3);
+          expect(sessions.get(successor.id)).toEqual(successor);
+          expect(readPrAlertOwnership(dataDir, successor.id)).toEqual(fixture.successorRetired);
+        } finally {
+          service.dispose();
+          await service.settleBackgroundSpawns();
+        }
+        getTmuxSessionPresenceMock.mockResolvedValue({ present: false, unresponsive: false });
+        await bootRollback();
+        expect(rollbackProbeCount(successor)).toBe(4);
+        expect(sessions.get(successor.id)?.prAlertTransfer).toBeUndefined();
+        expect(readPrAlertOwnership(dataDir, predecessor.id)).toEqual(fixture.predecessorOwned);
+      });
+
+      it.each(["authority", "successor generation"] as const)(
+        "stops rollback before another probe when %s changes during backoff",
+        async (change) => {
+          const fixture = seedRollback("separate", "retired");
+          const { dataDir, predecessor, successor, sessions } = fixture;
+          const originalOwner = readPrAlertOwnership(dataDir, predecessor.id);
+          const newOwner = { ...fixture.predecessorOwned, ownerRollbackId: "later-successor" };
+          const newerRecord = { ...successor, updatedAt: "2026-03-18T10:02:00.000Z" };
+          const probed = timeoutFirstRollbackProbe();
+          const service = await createDisposedSessionService();
+          try {
+            await service.reconcileStoppedSessions();
+            await probed;
+            await sessionServiceInternals(service).withPaneWriteLock(
+              successor.tmuxSession,
+              async () => {
+                if (change === "authority") {
+                  writeWorkspaceState(dataDir, predecessor.id, {
+                    ...fixture.binding,
+                    prAlertOwner: newOwner,
+                  });
+                } else sessions.set(successor.id, newerRecord);
+              },
+            );
+            await service.settleBackgroundSpawns();
+            expect(rollbackProbeCount(successor)).toBe(1);
+            expect(sessions.get(successor.id)).toEqual(
+              change === "authority" ? successor : newerRecord,
+            );
+            expect(readPrAlertOwnership(dataDir, predecessor.id)).toEqual(
+              change === "authority" ? newOwner : originalOwner,
+            );
+            expect(readPrAlertOwnership(dataDir, successor.id)).toEqual(fixture.successorRetired);
+          } finally {
+            service.dispose();
+            await service.settleBackgroundSpawns();
+          }
+        },
+      );
+
+      it("cancels delayed handoff rollback probes on disposal and retains the transfer", async () => {
+        const { successor, sessions } = seedRollback("separate", "retired");
+        const probed = timeoutFirstRollbackProbe();
+        const service = await createDisposedSessionService();
+        try {
+          await service.reconcileStoppedSessions();
+          await probed;
+          await sessionServiceInternals(service).withPaneWriteLock(
+            successor.tmuxSession,
+            async () => {
+              expect(rollbackProbeCount(successor)).toBe(1);
+            },
+          );
+        } finally {
+          service.dispose();
+          await service.settleBackgroundSpawns();
+        }
+        expect(rollbackProbeCount(successor)).toBe(1);
+        expect(sessions.get(successor.id)).toEqual(successor);
+      });
 
       it("preserves newer PR authority observed during handoff rollback probing", async () => {
         const fixture = seedRollback("separate", "retired");
