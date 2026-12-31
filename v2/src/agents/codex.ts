@@ -2217,7 +2217,7 @@ export async function scanCodexRolloutForMessage(
 }
 
 export interface CodexRolloutStateRecord {
-  state: "working" | "waiting" | "needs_input";
+  state: "working" | "waiting" | "needs_input" | "error";
   timestamp: string;
   timestampMs: number;
   filePath: string;
@@ -2232,7 +2232,8 @@ export interface CodexRolloutStateRecord {
     | "request_user_input";
   turnId?: string;
   callId?: string;
-  precedingState?: { state: "working" | "waiting" | "needs_input"; timestampMs: number };
+  providerRefused?: true;
+  precedingState?: { state: CodexRolloutStateRecord["state"]; timestampMs: number };
 }
 
 export interface CodexRolloutReadResult {
@@ -2369,7 +2370,25 @@ function extractCodexRolloutStateLine(
     }
     if (payloadType === "task_complete") {
       const turnId = readRolloutString(payload["turn_id"]) ?? readRolloutString(payload["turnId"]);
-      return codexRolloutStateRecord("waiting", timestamp, timestampMs, "task_complete", turnId);
+      const error = payload["error"];
+      const message = isRecord(error) ? error["message"] : undefined;
+      const refusal =
+        isRecord(error) &&
+        (error["codex_error_info"] === "cyber_policy" ||
+          (typeof message === "string" &&
+            /^This content can['’]t be shown\.\s+We take extra care with some cybersecurity requests\b/.test(
+              message.trimStart(),
+            )));
+      return {
+        ...codexRolloutStateRecord(
+          refusal ? "error" : "waiting",
+          timestamp,
+          timestampMs,
+          "task_complete",
+          turnId,
+        ),
+        ...(refusal ? { providerRefused: true as const } : {}),
+      };
     }
     if (payloadType === "turn_aborted" && payload["reason"] === "interrupted") {
       const turnId = readRolloutString(payload["turn_id"]) ?? readRolloutString(payload["turnId"]);

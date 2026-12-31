@@ -18,6 +18,7 @@ import {
   authProviderSchema,
 } from "./auth-accounts.js";
 import { authLoginMethodSchema } from "./auth-proxy.js";
+import { isExistingFile } from "./registry.js";
 import { agentPaneChildFallbackEnabled } from "./agents/executable.js";
 import {
   AgentModelError,
@@ -1285,7 +1286,7 @@ export async function startServer(
   const reloadAutomation = async (
     preview: ReturnType<SessionService["previewConfigConnect"]>,
     requestConfigPath: string,
-    action: "connect" | "disconnect" | "reload",
+    action: "connect" | "disconnect" | "reload" | "fast-forward",
   ): Promise<void> => {
     // SessionService emits registry warnings while building the preview, so
     // diagnostics still land when no reload is needed.
@@ -1296,6 +1297,7 @@ export async function startServer(
     ready = false;
     const previousConfig = service.config;
     const previousRegistryPaths = service.getRegistryPaths();
+    const previousProjectOwners = service.getProjectOwners();
 
     // One teardown deadline for both stops, so the reload answers a caller (fetch header
     // timeout 300s) within RELOAD_STOP_TIMEOUT_MS plus startup, never twice that.
@@ -1333,12 +1335,15 @@ export async function startServer(
       applyNext: () => {
         service.applyConfig(preview.config, preview.registryPaths, {
           unconfiguredToRemove: preview.unconfiguredToRemove,
+          projectOwners: preview.projectOwners,
         });
         applyLogConfigs(service.config);
       },
       startAutomation,
       applyPrevious: () => {
-        service.applyConfig(previousConfig, previousRegistryPaths);
+        service.applyConfig(previousConfig, previousRegistryPaths, {
+          projectOwners: previousProjectOwners,
+        });
         applyLogConfigs(service.config);
       },
       onReloaded: () =>
@@ -1349,7 +1354,9 @@ export async function startServer(
               ? `Connected daemon project registry from ${requestConfigPath}`
               : action === "reload"
                 ? `Reloaded daemon project registry after cron edit of ${requestConfigPath}`
-                : `Disconnected daemon project registry from ${requestConfigPath}`,
+                : action === "fast-forward"
+                  ? `Reloaded daemon project registry after defaultBranch fast-forward changed ${requestConfigPath}`
+                  : `Disconnected daemon project registry from ${requestConfigPath}`,
           details: {
             configPaths: preview.registryPaths,
             projectCount: Object.keys(preview.config.projects).length,
@@ -1379,6 +1386,60 @@ export async function startServer(
       () => undefined,
     );
     return next;
+  };
+  // Reloads after a config file changed on disk; a failed reload restores the previous config.
+  const reloadChangedConfig = async (
+    configPath: string,
+    action: "reload" | "fast-forward",
+  ): Promise<boolean> => {
+    try {
+      const preview = service.previewConfigReload(configPath);
+      // An unattended reload must not shrink or reshuffle the registry: a preview that drops an
+      // active project or registration, or moves an active project to another config, keeps the
+      // active config and counts as a failed reload. A cron edit and connect stay as they were.
+      if (action === "fast-forward") {
+        const owners = service.getProjectOwners();
+        const active = Object.keys(service.config.projects);
+        const kept = (id: string): boolean => Object.hasOwn(preview.config.projects, id);
+        const dropped = [
+          ...active.filter((id) => !kept(id)),
+          ...service.getRegistryPaths().filter((path) => !preview.registryPaths.includes(path)),
+        ];
+        const reassigned = active.filter(
+          (id) => kept(id) && preview.projectOwners[id] !== owners[id],
+        );
+        if (dropped.length > 0 || reassigned.length > 0) {
+          // connect refuses a directory, so a config file that is gone or replaced needs
+          // a restore or an intentional disconnect instead.
+          if (!isExistingFile(configPath)) {
+            throw new Error(
+              `${configPath} is not a config file; restore it, or run \`spur disconnect ${configPath}\` to remove it intentionally`,
+            );
+          }
+          const invalid = preview.invalidConfigs.find((entry) => entry.configPath === configPath);
+          const reason =
+            invalid?.message ??
+            [
+              ...(dropped.length > 0 ? [`would drop ${dropped.join(", ")}`] : []),
+              ...(reassigned.length > 0 ? [`would reassign ${reassigned.join(", ")}`] : []),
+            ].join(" and ");
+          throw new Error(`${reason}; run \`spur connect ${configPath}\` to apply`);
+        }
+      }
+      await reloadAutomation(preview, configPath, action);
+      return true;
+    } catch (error) {
+      // sources === null: rollback failed, onRollbackFailed already logged.
+      if (sources !== null) {
+        logEvent("daemon.reload.failed", {
+          level: "error",
+          message: `${action === "reload" ? "Cron edit" : "Fast-forward"} reload failed; previous config restored: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        });
+      }
+      return false;
+    }
   };
   const handleRequest = async (
     request: IncomingMessage,
@@ -1950,25 +2011,8 @@ export async function startServer(
           // interleave between the YAML write and the reload.
           const result = await withReloadGate(async () => {
             const saved = saveCronJobDraft(editorContext(), identity, body);
-            try {
-              await reloadAutomation(
-                service.previewConfigReload(saved.ownerPath),
-                saved.ownerPath,
-                "reload",
-              );
-              return { ...saved, activation: "applied" as const };
-            } catch (error) {
-              // sources === null: rollback failed, onRollbackFailed already logged.
-              if (sources !== null) {
-                logEvent("daemon.reload.failed", {
-                  level: "error",
-                  message: `Cron edit reload failed; previous config restored: ${
-                    error instanceof Error ? error.message : String(error)
-                  }`,
-                });
-              }
-              return { ...saved, activation: "failed" as const };
-            }
+            const applied = await reloadChangedConfig(saved.ownerPath, "reload");
+            return { ...saved, activation: applied ? ("applied" as const) : ("failed" as const) };
           });
           sendJson(response, 200, result);
         } catch (error) {
@@ -3244,7 +3288,8 @@ export async function startServer(
               }),
             }
           : humanTodoOptions(origin, callerHeader);
-        sendJson(response, 200, await service.handoff(handoffSessionId, body, todoOptions));
+        const successor = await service.handoff(handoffSessionId, body, todoOptions);
+        if (!response.destroyed) sendJson(response, 200, successor);
         return;
       }
 
@@ -4340,9 +4385,14 @@ export async function startServer(
   });
 
   let shutdownPromise: Promise<void> | null = null;
+  // Holder, not a later const: a signal during startup can run shutdown before the subscription.
+  const projectConfigSubscription: { unsubscribe?: () => void } = {};
   const shutdown = (exitProcess: boolean): Promise<void> => {
     if (shutdownPromise) return shutdownPromise;
     shutdownPromise = (async () => {
+      // No fast-forward reload starts after shutdown begins; an already running reload still
+      // races shutdown (#1749).
+      projectConfigSubscription.unsubscribe?.();
       ready = false;
       logEvent("daemon.stopping", {
         level: "info",
@@ -4490,6 +4540,17 @@ export async function startServer(
       message: `Reboot restore at boot failed: ${message}`,
     });
   }
+
+  // Fire-and-forget: the emitter is a background tick and must not wait on a reload. A queued
+  // entry that reaches the gate after shutdown began does nothing.
+  projectConfigSubscription.unsubscribe = service.projectConfigChanges.subscribe(
+    ({ configPath, acknowledge }) => {
+      void withReloadGate(async () => {
+        if (shutdownPromise) return;
+        acknowledge(await reloadChangedConfig(configPath, "fast-forward"));
+      });
+    },
+  );
 
   return Object.assign(service, {
     async stop(): Promise<void> {

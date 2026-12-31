@@ -635,12 +635,13 @@ export type SessionAgentScan = { status: "unavailable" } | { status: "ok"; pids:
 // SPUR_SESSION === sessionId that are not this session's own pane children
 // (descendants of every excludePanePids entry, live panes only), collapsed to
 // their shallowest ancestor.
-// "unavailable" when this platform cannot read process environments — the
-// caller MUST treat that as "no finding", never as "duplicate".
+// A launch heuristic can use a best-effort scan. Proving absence also
+// requires a readable process table and readable ownership for each candidate.
 export async function findForeignAgentProcessesForSession(input: {
   sessionId: string;
   processMatchers: readonly string[];
   excludePanePids: readonly number[];
+  requireOwnershipProof?: true;
 }): Promise<SessionAgentScan> {
   if (!(await canReadProcessEnv())) {
     return { status: "unavailable" };
@@ -649,7 +650,11 @@ export async function findForeignAgentProcessesForSession(input: {
   if (matchers.length === 0) {
     return { status: "ok", pids: [] };
   }
-  const processes = await listProcesses();
+  const snapshot = input.requireOwnershipProof
+    ? await snapshotProcesses()
+    : { status: "ok" as const, processes: await listProcesses() };
+  if (snapshot.status !== "ok") return { status: "unavailable" };
+  const { processes } = snapshot;
   const excluded = new Set(
     input.excludePanePids.flatMap((panePid) => collectDescendants(panePid, processes)),
   );
@@ -658,12 +663,16 @@ export async function findForeignAgentProcessesForSession(input: {
   );
 
   const sameSession: ProcessSnapshotEntry[] = [];
+  let unreadableOwnership = false;
   for (const proc of candidates) {
     const envRead = await readProcessEnvValue(proc.pid, "SPUR_SESSION");
     if (envRead.status === "ok" && envRead.value === input.sessionId) {
       sameSession.push(proc);
     }
+    unreadableOwnership ||= envRead.status === "unreadable";
   }
+  if (input.requireOwnershipProof && unreadableOwnership && sameSession.length === 0)
+    return { status: "unavailable" };
 
   return {
     status: "ok",
