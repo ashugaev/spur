@@ -146,6 +146,10 @@ export type AuthLogin = z.infer<typeof loginSchema>;
 export type AuthProxyState = z.infer<typeof stateSchema>;
 export type AuthRotation = Omit<z.infer<typeof rotationSchema>, "event">;
 
+export class PrivateAuthorizationNotSubmittedError extends Error {
+  override readonly name = "PrivateAuthorizationNotSubmittedError";
+}
+
 type AuthControlRequest =
   | {
       method: "configure";
@@ -376,6 +380,7 @@ export class AuthProxy {
     if (this.disposed || !child || child !== this.child || child.stdin.destroyed)
       throw new Error("Managed authorization proxy unavailable");
     const id = ++this.nextId;
+    const line = `${JSON.stringify({ id, ...request })}\n`;
     return new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
@@ -383,7 +388,7 @@ export class AuthProxy {
       }, 30_000);
       this.pending.set(id, { resolve, reject, timer });
       onSubmit?.(child);
-      child.stdin.write(`${JSON.stringify({ id, ...request })}\n`, (error) => {
+      child.stdin.write(line, (error) => {
         if (!error) return;
         const pending = this.pending.get(id);
         if (!pending) return;
@@ -442,10 +447,23 @@ export class AuthProxy {
     return this.register(params, force);
   }
 
-  registerPrivateSession(params: RegisterSessionParams, force = false): Promise<AuthRegistration> {
-    return this.register(params, force, (child) => {
-      this.privateRegistrationChildren.set(params.sessionId, child);
-    });
+  async registerPrivateSession(
+    params: RegisterSessionParams,
+    force = false,
+  ): Promise<AuthRegistration> {
+    const submission = { attempted: false };
+    try {
+      return await this.register(params, force, (child) => {
+        submission.attempted = true;
+        this.privateRegistrationChildren.set(params.sessionId, child);
+      });
+    } catch (cause) {
+      if (submission.attempted) throw cause;
+      throw new PrivateAuthorizationNotSubmittedError(
+        cause instanceof Error ? cause.message : String(cause),
+        { cause },
+      );
+    }
   }
 
   private register(
