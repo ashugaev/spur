@@ -2752,6 +2752,13 @@ describe("handoff source marker", () => {
       expect(readSession(dataDir, base.id)).not.toHaveProperty("handoffSourceId");
     }
   });
+  it("persists an unconfirmed launch only with its handoff source", async () => {
+    const dataDir = await newDataDir();
+    writeSession(dataDir, { ...base, handoffSourceId: "api-1", handoffLaunchUnconfirmed: true });
+    expect(readSession(dataDir, base.id)?.handoffLaunchUnconfirmed).toBe(true);
+    writeSession(dataDir, { ...base, handoffLaunchUnconfirmed: true });
+    expect(readSession(dataDir, base.id)).not.toHaveProperty("handoffLaunchUnconfirmed");
+  });
 });
 
 describe("staleSidecars", () => {
@@ -4415,6 +4422,19 @@ describe("listSessions record cache", () => {
     expect(thirdApi1).not.toBe(second.find((s) => s.id === "api-1"));
     expect(thirdApi1?.status).toBe("completed");
     expect(thirdApi2).toBe(second.find((s) => s.id === "api-2"));
+  });
+
+  it("reads a case-folded project directory only when foldProjectCase is set", async () => {
+    const dataDir = await newDataDir();
+    writeSession(dataDir, { ...fixtureSession("fold-1"), project: "fold" });
+    writeSession(dataDir, { ...fixtureSession("api-1"), project: "api" });
+    // Case-insensitive volume layout: project fold stored under Fold.
+    renameSync(join(dataDir, "sessions", "fold"), join(dataDir, "sessions", "Fold"));
+
+    expect(listSessions(dataDir, ["fold"])).toEqual([]);
+    expect(
+      listSessions(dataDir, ["fold"], { strict: false, foldProjectCase: true }).map((s) => s.id),
+    ).toEqual(["fold-1"]);
   });
 
   it("settles after the legacy pr-slot rewrite", async () => {

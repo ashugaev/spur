@@ -25,14 +25,12 @@ export interface RestoreOperationContext {
 export function createRestoreOperation(
   signal?: AbortSignal,
   permission: () => boolean = () => true,
+  deadlineError: () => Error = () => new RestoreOperationError(true),
 ): RestoreOperationContext & { dispose(): void } {
   const controller = new AbortController();
   const deadlineAt = Date.now() + RESTORE_OPERATION_TIMEOUT_MS;
   const cancel = (): void => controller.abort(new RestoreOperationError());
-  const timer = setTimeout(
-    () => controller.abort(new RestoreOperationError(true)),
-    RESTORE_OPERATION_TIMEOUT_MS,
-  );
+  const timer = setTimeout(() => controller.abort(deadlineError()), RESTORE_OPERATION_TIMEOUT_MS);
   timer.unref();
   signal?.addEventListener("abort", cancel, { once: true });
   if (signal?.aborted) cancel();
