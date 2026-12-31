@@ -5,6 +5,7 @@ import {
   makeWorkingSession,
   makeSessionWithSidecar,
   mockTagCatalog,
+  selectSessionChat,
 } from "./fixtures.js";
 
 function mockSessionDetail(page: Page, session: ReturnType<typeof makeWorkingSession>) {
@@ -291,6 +292,7 @@ test.describe("SC1: Sidecar terminal buttons", () => {
     });
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
+    await selectSessionChat(page);
 
     const sidecarSection = page.locator("section").filter({ hasText: "Sidecars" });
     await expect(sidecarSection).toBeVisible();
@@ -313,6 +315,7 @@ test.describe("SC1: Sidecar terminal buttons", () => {
     });
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
+    await selectSessionChat(page);
     const section = page.locator("section").filter({ hasText: "Sidecars" });
     await expect(section).toBeVisible();
     await expect(section.getByRole("link", { name: "Open" })).toHaveCount(0);
@@ -352,6 +355,7 @@ test.describe("SC1: Sidecar terminal buttons", () => {
       return route.fulfill({ json: current() });
     });
     await page.goto(`/sessions/${session.id}`);
+    await selectSessionChat(page);
     const section = page.locator("section").filter({ hasText: "Sidecars" });
     await expect(section).toBeVisible();
     await expect(section.getByRole("link", { name: "Open" })).toHaveCount(0);

@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ThemeProvider, useTheme } from "@/lib/theme-context";
 import { SnippetPanel, type SnippetPanelProps } from "@/components/snippets/SnippetPanel";
+import { ShortcutHints } from "@/components/ShortcutHints";
 import type { SnippetChannel } from "@/lib/snippets/snippet-host";
 import {
   SNIPPET_CONFIRM_REASON_TEXT,
@@ -185,7 +186,7 @@ afterEach(() => {
 });
 
 describe("projected per-input voice", () => {
-  function geometry(frame: HTMLIFrameElement) {
+  function geometry(frame: HTMLIFrameElement, height = 300) {
     const region = frame.parentElement!;
     const rect = {
       x: 0,
@@ -193,18 +194,18 @@ describe("projected per-input voice", () => {
       left: 0,
       top: 0,
       right: 400,
-      bottom: 300,
+      bottom: height,
       width: 400,
-      height: 300,
+      height,
       toJSON() {},
     };
     for (const node of [frame, region]) {
       node.getBoundingClientRect = () => rect;
       Object.defineProperties(node, {
         offsetWidth: { configurable: true, value: 400 },
-        offsetHeight: { configurable: true, value: 300 },
+        offsetHeight: { configurable: true, value: height },
         clientWidth: { configurable: true, value: 400 },
-        clientHeight: { configurable: true, value: 300 },
+        clientHeight: { configurable: true, value: height },
       });
     }
   }
@@ -217,7 +218,7 @@ describe("projected per-input voice", () => {
       rect: { x: 20 + index * 200, y: 100, width: 32, height: 108 },
     })),
   });
-  it("starts the unfocused second input, freezes its take through focus and rejects late insertion after placement loss", async () => {
+  it("keeps a pending mic claim through a stale resize and rejects late insertion after target loss", async () => {
     const s = setup();
     s.props.bridge = { ...s.props.bridge, now: () => Date.now() };
     const cancel = vi.fn();
@@ -242,12 +243,30 @@ describe("projected per-input voice", () => {
     const buttons = screen.getAllByRole("button", { name: "Start voice recording", exact: true });
     expect(buttons).toHaveLength(2);
     expect(frame.parentElement?.querySelectorAll("[data-voice-target]")).toHaveLength(2);
+    geometry(frame, 320);
+    fireEvent.click(buttons[1]!);
+    expect(toggle).not.toHaveBeenCalled();
+
+    geometry(frame);
     fireEvent.click(buttons[1]!);
     expect(toggle).toHaveBeenCalledOnce();
+    expect(port.toFrame).toContainEqual({
+      type: "chat-voice-state",
+      target: "two",
+      starting: true,
+      unavailable: false,
+      error: null,
+    });
     act(() => port.emit({ type: "chat-focus", target: "one" }));
     expect(
       screen.getAllByRole("button", { name: "Start voice recording", exact: true })[0],
     ).toBeDisabled();
+
+    geometry(frame, 320);
+    act(() => port.emit(snapshot(1)));
+    expect(frame.parentElement?.querySelectorAll("[data-voice-target]")).toHaveLength(0);
+    expect(cancel).not.toHaveBeenCalled();
+    expect(discard).not.toHaveBeenCalled();
     const callback = vi.mocked(useVoiceInput).mock.calls.at(-1)?.[0].onTranscribed;
     act(() => callback?.("second target"));
     expect(port.toFrame).toContainEqual({
@@ -257,7 +276,7 @@ describe("projected per-input voice", () => {
     });
     act(() =>
       port.emit({
-        ...snapshot(1),
+        ...snapshot(2),
         slots: [{ target: "one", rect: { x: 20, y: 100, width: 32, height: 108 } }],
       }),
     );
@@ -325,6 +344,25 @@ describe("projected per-input voice", () => {
 });
 
 describe("SnippetPanel structure", () => {
+  it("hides the fullscreen Escape hint on a phone without replacing the live frame", async () => {
+    const s = setup();
+    const panel = (phone: boolean) => (
+      <ShortcutHints phone={phone}>
+        <SnippetPanel {...s.props} />
+      </ShortcutHints>
+    );
+    const { rerender } = render(panel(false));
+    const frame = await screen.findByTitle("Picker");
+    fireEvent.click(screen.getByRole("button", { name: "Open Picker fullscreen" }));
+    const meta = screen.getByText(/ · Esc to exit$/);
+    const revision = `${s.props.manifest.snippetId} · r${s.props.manifest.revision}`;
+    rerender(panel(true));
+    expect(meta.textContent).toBe(revision);
+    expect(screen.getByTitle("Picker")).toBe(frame);
+    fireEvent.click(screen.getByRole("button", { name: "Exit fullscreen" }));
+    expect(dialog.exitFullscreen).toHaveBeenCalledOnce();
+  });
+
   it("renders iframe, confirm strip and status line in that order inside the panel element", async () => {
     const s = setup();
     const { port } = await mount(s);
@@ -371,7 +409,13 @@ describe("SnippetPanel structure", () => {
     const s = setup();
     await mount(s);
     expect(dialog.setInline).toHaveBeenCalledWith(document.querySelector("dialog"));
-    fireEvent.click(screen.getByRole("button", { name: "Open Picker fullscreen" }));
+    const expand = screen.getByRole("button", { name: "Open Picker fullscreen" });
+    expect(expand).toHaveClass("max-[744px]:after:-inset-[10px]");
+    expect(screen.getAllByText("Picker")[0]).toHaveClass(
+      "max-[744px]:[overflow-wrap:anywhere]",
+      "min-[744px]:truncate",
+    );
+    fireEvent.click(expand);
     expect(dialog.enterFullscreen).toHaveBeenCalledTimes(1);
     const [dlg, frame, close] = dialog.enterFullscreen.mock.calls[0] as [
       HTMLElement,
@@ -381,12 +425,27 @@ describe("SnippetPanel structure", () => {
     expect(dlg.tagName).toBe("DIALOG");
     expect(frame.tagName).toBe("IFRAME");
     expect(close).toBe(screen.getByRole("button", { name: "Exit fullscreen" }));
+    expect(close).toHaveClass("size-8");
     expect(dlg.firstElementChild).toContainElement(close);
     fireEvent.click(close);
     expect(dialog.exitFullscreen).toHaveBeenCalledTimes(1);
     expect(dialog.exitFullscreen.mock.calls[0]?.[1]).toBe(
       screen.getByRole("button", { name: "Open Picker fullscreen" }),
     );
+  });
+
+  it("leaves the native modal when the widget pane hides without reloading the frame", async () => {
+    const s = setup();
+    const { rerender } = render(<SnippetPanel {...s.props} />);
+    const frame = await screen.findByTitle("Picker");
+    const overflow = document.body.style.overflow;
+    fireEvent.click(screen.getByRole("button", { name: "Open Picker fullscreen" }));
+    expect(document.body.style.overflow).toBe("hidden");
+    rerender(<SnippetPanel {...s.props} visible={false} />);
+    expect(dialog.exitFullscreen).toHaveBeenCalledTimes(1);
+    expect(document.body.style.overflow).toBe(overflow);
+    rerender(<SnippetPanel {...s.props} />);
+    expect(screen.getByTitle("Picker")).toBe(frame);
   });
 
   it("never renders open or autofocus on the dialog or close button", async () => {

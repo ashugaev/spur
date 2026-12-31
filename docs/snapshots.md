@@ -2,7 +2,7 @@
 
 > Scope: how-to for agent work snapshots: when Spur asks for one, what counts as work, reading them, config keys. Caveman, no overhead.
 
-A snapshot is a full Markdown handoff of the session's state, stored as the next numbered version. Write one so a successor, a compaction, or a human can resume without the transcript.
+A snapshot is a full Markdown handoff of the session's state, stored as the next numbered version. A session with `taskDataVersion: 1` numbers versions per task. Shared reads omit unfinished writes. If a write was interrupted, write a fresh snapshot to satisfy the session's completion gate. Write one so a successor, a compaction, or a human can resume without the transcript.
 
 Recommended sections: Now, Established, Tried, Next, Questions and risks, References.
 
@@ -14,7 +14,7 @@ Request text starts `Spur snapshot is stale:`. Sent when agent work lies more th
 
 - Pane: while the session waits, ahead of ToDo nudges. All agents.
 - Claude hooks: after a tool call (at most once per N/2 window) and at turn end. A complying agent's latest snapshot lags its last tool use by at most N + N/2.
-- Gap: 60 s after any delivered reminder. 3 attempts per snapshot version; a new snapshot resets them.
+- Pane requests use the shared [Waiting reminder budget](configuration.md#automatic-reminders).
 - Spur ToDo nudges and the request itself do not count as work.
 
 ## What counts as work

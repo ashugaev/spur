@@ -301,9 +301,13 @@ describe("session slots", () => {
     expect(prompt).toContain("Use `spur service logs` to inspect service and sidecar logs");
     expect(prompt).toContain("spur agent-issue log");
     expect(prompt).toContain("SPUR_STATUS_COMMAND");
-    expect(prompt).toContain("--revision <retained-revision>");
+    expect(prompt).toContain('"$SPUR_STATUS_COMMAND" completed --revision <retained-revision>');
+    expect(prompt).toContain("Waiting for automation or CI stays waiting.");
     expect(prompt).toContain(
-      '"$SPUR_STATUS_COMMAND" needs_input --revision <retained-revision> --question "Deploy now?" --option "Yes=deploy"',
+      "explain what blocks progress and ask for the specific answer or decision needed",
+    );
+    expect(prompt).toContain(
+      '"$SPUR_STATUS_COMMAND" needs_input --revision <retained-revision> --question "Deployment needs your approval. Deploy to production now?" --option "Yes=deploy"',
     );
     expect(prompt).toContain("--request-interface-approval <manifest.json>");
     expect(prompt).toContain(
@@ -312,6 +316,12 @@ describe("session slots", () => {
     expect(prompt).toContain(
       "Each --option, --option-desc, --multi and --image binds to the preceding --question. The answers arrive together as one user message after the last.",
     );
+    expect(withSessionSlotInstructions(prompt)).toBe(prompt);
+  });
+
+  it("injects task status guidance when the prompt already mentions its command", () => {
+    const prompt = withSessionSlotInstructions('Ask questions with "$SPUR_STATUS_COMMAND".');
+    expect(prompt).toContain("explain what blocks progress and ask for the specific answer");
     expect(withSessionSlotInstructions(prompt)).toBe(prompt);
   });
 
@@ -540,6 +550,43 @@ describe("session slots", () => {
     const gitWrapper = readFileSync(join(toolDir, "git"), "utf8");
     expect(gitWrapper).toContain('if [[ "$git_command" == "push" ]]');
     expect(gitWrapper).toContain('"$SCRIPT_DIR/spur-branch" check "$branch"');
+  });
+
+  it("branch binding: helper pins rename session and refuses flag overrides", async () => {
+    const dataDir = await createTempDir("spur-slots-fast-");
+    tempDirs.push(dataDir);
+    const toolDir = ensureSessionSlotTool({
+      dataDir,
+      sessionId: "own's-session",
+      configPath: "/tmp/spur.yaml",
+      projectId: "own's-project",
+      branchNamingRegex: ".*",
+    });
+    writeFileSync(join(toolDir, "spur"), '#!/usr/bin/env bash\nprintf "%s\\n" "$@"\n', {
+      mode: 0o755,
+    });
+    const helper = join(toolDir, "spur-branch");
+    expect(
+      execFileSync(helper, ["rename", "feature/after"], { encoding: "utf8" }).trim().split("\n"),
+    ).toEqual([
+      "branch",
+      "rename",
+      "--project",
+      "own's-project",
+      "--session",
+      "own's-session",
+      "--",
+      "feature/after",
+    ]);
+    for (const args of [
+      ["rename", "feature/after", "--session", "other"],
+      ["rename", "feature/after", "--project", "other"],
+      ["rename"],
+    ])
+      expect(spawnSync(helper, args).status).toBe(2);
+    expect(
+      execFileSync(helper, ["check", "feature/after"], { encoding: "utf8" }).trim().split("\n"),
+    ).toEqual(["branch", "check", "--project", "own's-project", "feature/after"]);
   });
 
   it("writes spur-sidecar wrapper directly to the parent CLI", async () => {

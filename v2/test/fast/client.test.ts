@@ -191,6 +191,32 @@ describe("client.ensureServer", () => {
     expect(spawnMock).not.toHaveBeenCalled();
   });
 
+  it("retains the account cooldown error identity and send evidence on a 409", async () => {
+    const payload = {
+      code: "account_cooldown",
+      error: "account is cooling down",
+      provider: "claude",
+      cooldownUntil: null,
+      sendOutcome: { kind: "queued" },
+    };
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(new Response(JSON.stringify(runtimeInfo())))
+      .mockResolvedValueOnce(new Response(JSON.stringify(payload), { status: 409 }));
+    const { postJson } = await loadClientModule();
+    const { AuthorizationCooldownError } = await import("../../src/auth-accounts.js");
+
+    const failure = await postJson(
+      "/tmp/dist/cli.js",
+      "/sessions/api-1/send",
+      { message: "once" },
+      "/tmp/spur.yaml",
+    ).catch((error: unknown) => error);
+
+    expect(failure).toBeInstanceOf(AuthorizationCooldownError);
+    expect(failure).toMatchObject({ message: payload.error });
+    expect(sendErrorOutcome(failure)).toEqual({ kind: "queued" });
+  });
+
   it("keeps lost send response unknown without a second POST", async () => {
     vi.mocked(fetch)
       .mockResolvedValueOnce(new Response(JSON.stringify(runtimeInfo())))

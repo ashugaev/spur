@@ -64,7 +64,11 @@ interface StoreAgentDelivery {
 /** The slice of SessionService the store agent drives. */
 export interface StoreAgentSessions {
   get(sessionId: string): Promise<{ status: SessionRecord["status"]; state: SessionState }>;
-  send(sessionId: string, request: SendMessageRequest): Promise<unknown>;
+  send(
+    sessionId: string,
+    request: SendMessageRequest,
+    options?: { human: true; keepDialog?: true },
+  ): Promise<unknown>;
   restore(sessionId: string): Promise<unknown>;
   spawnInBackground(request: SpawnSessionRequest): Promise<{ id: string }>;
   getConversation(
@@ -183,15 +187,23 @@ export class StoreAgent {
         if (TERMINAL.has(record.status)) throw new StoreClosedError(storeId);
         await this.chargeDelivery(storeId, userGesture);
         await onAccepted?.();
-        return this.sendAccepted(record.id, message);
+        return this.sendAccepted(record.id, message, userGesture);
       }
       return this.deliverToPage(ref.pageId, storeId, message, userGesture, onAccepted);
     });
   }
 
-  private async sendAccepted(sessionId: string, message: string): Promise<StoreAgentDelivery> {
+  private async sendAccepted(
+    sessionId: string,
+    message: string,
+    userGesture: boolean,
+  ): Promise<StoreAgentDelivery> {
     try {
-      const result = await this.host.sessions.send(sessionId, { message, queue: true });
+      const result = await this.host.sessions.send(
+        sessionId,
+        { message, queue: true },
+        userGesture ? { human: true, keepDialog: true } : undefined,
+      );
       const sendOutcome =
         typeof result === "object" && result !== null && "sendOutcome" in result
           ? readSendOutcome(result.sendOutcome)
@@ -342,11 +354,11 @@ export class StoreAgent {
         sessionId = record.id;
       }
       try {
-        return await this.sendAccepted(sessionId, message);
+        return await this.sendAccepted(sessionId, message, userGesture);
       } catch (error) {
         if (sendErrorOutcome(error) || !(error instanceof SessionEndedError)) throw error;
         record = null;
-        return await this.sendAccepted(await spawnFresh(), message);
+        return await this.sendAccepted(await spawnFresh(), message, userGesture);
       }
     } finally {
       if (this.recovering.delete(pageId)) {

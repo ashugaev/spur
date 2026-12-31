@@ -157,4 +157,66 @@ describe("SDK send outcome", () => {
     expect(input.value).toBe("fresh");
     expect(send.disabled).toBe(false);
   });
+
+  it.each([
+    ["status", "event"],
+    ["messages", "event"],
+    ["status", "status"],
+  ] as const)(
+    "keeps the successor's unknown draft fenced after a stale %s reply and a current %s",
+    async (operation, source) => {
+      const r = await portRig("<spur-chat></spur-chat>", { booted: false });
+      const oldOwner = { state: "idle", sessionId: "old-owner" };
+      const successor = { state: "idle", sessionId: "successor" };
+      r.connect({ agentStatus: oldOwner });
+      const status = operation === "status" ? r.win.spur.agent.status() : undefined;
+      await flush();
+      const stale = r.ofType("agent").find((entry) => entry.op === operation)!;
+      expect(stale.callId).toBeDefined();
+
+      if (source === "event") {
+        r.fromHost({ type: "agent-event", status: successor });
+      } else {
+        const currentStatus = r.win.spur.agent.status();
+        await flush();
+        r.reply("agent", { ok: true, status: 200, body: successor });
+        expect(await currentStatus).toEqual(successor);
+      }
+      const input = r.doc.querySelector("textarea")!;
+      const send = r.doc.querySelector(".spur-chat-form button") as HTMLButtonElement;
+      input.value = "once";
+      send.click();
+      r.reply("agent", {
+        ok: true,
+        status: 200,
+        body: { sessionId: successor.sessionId, sendOutcome: { kind: "unknown" } },
+      });
+      await flush();
+      expect(send.disabled).toBe(true);
+
+      r.fromHost({
+        type: "agent",
+        callId: stale.callId,
+        ok: true,
+        status: 200,
+        body:
+          operation === "status"
+            ? oldOwner
+            : {
+                sessionId: oldOwner.sessionId,
+                status: oldOwner,
+                messages: [{ index: 0, role: "user", text: "stale conversation" }],
+              },
+      });
+      await flush();
+      if (status) expect(await status).toEqual(successor);
+      expect(send.disabled).toBe(true);
+      expect(input.value).toBe("once");
+      expect(r.doc.querySelector(".spur-chat-msg")).toBeNull();
+      send.click();
+      const duplicate = r.win.spur.agent.send("once");
+      expect(r.ofType("agent").filter((entry) => entry.op === "send")).toHaveLength(1);
+      expect(await duplicate).toMatchObject({ sendOutcome: { kind: "unknown" } });
+    },
+  );
 });

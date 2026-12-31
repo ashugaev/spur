@@ -655,6 +655,20 @@ codex_handle_message() {
   full_msg="$submitted_msg"
   ${codexEmitBuffered}
   case "$submitted_msg" in
+    show-fixture-mcp-dialog)
+      printf '%s\\n' 'Allow the fixture MCP server to run tool "fixture_tool"?' \
+        '› 1. Allow                   Run the tool and continue.' \
+        '  2. Allow for this session  Run the tool and remember this choice for this session.' \
+        '  3. Always allow            Run the tool and remember this choice for future tool calls.' \
+        '  4. Cancel                  Cancel this tool call'
+      while IFS= read -r -n 1 selected; do
+        [[ "$selected" == 4 ]] && break
+      done
+      printf 'fixture dialog key: %s\\n' "$selected" >> "$log_file"
+      printf '%s\\n' {1..21}
+      printf '%s\\n' "fixture dialog closed" "${prompt}"
+      ${signalWaiting}
+      ;;
     show-waiting-menu)
       ${signalNeedsInput}
       printf '%s\\n' "Entered plan mode"

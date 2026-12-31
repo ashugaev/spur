@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+  declarationKey,
+  inputRetiresTaskStatus,
   normalizeTaskStatus,
   parseTaskStatusRequest,
   projectTaskStatus,
@@ -17,6 +19,11 @@ const task = {
     agentLaunchId: "launch-a",
     updatedAt: "2026-11-15T00:00:00Z",
   },
+} satisfies Pick<SessionRecord, "status" | "agentLaunchId" | "taskStatusRevision" | "taskStatus">;
+
+const asking = {
+  ...task,
+  taskStatus: { ...task.taskStatus, state: "needs_input" },
 } satisfies Pick<SessionRecord, "status" | "agentLaunchId" | "taskStatusRevision" | "taskStatus">;
 
 describe("task-status", () => {
@@ -42,11 +49,14 @@ describe("task-status", () => {
     );
   });
 
-  it("carries questions only on needs_input", () => {
+  it("requires questions only on needs_input", () => {
     const questions = [{ question: "Ship?", options: [{ text: "Yes", value: "yes" }], images: [] }];
     expect(
       parseTaskStatusRequest({ state: "needs_input", revision: 1, agentLaunchId: "a", questions }),
     ).toEqual({ state: "needs_input", revision: 1, agentLaunchId: "a", questions });
+    expect(() =>
+      parseTaskStatusRequest({ state: "needs_input", revision: 1, agentLaunchId: "a" }),
+    ).toThrow("--question (API: questions)");
     for (const value of [
       { state: "completed", revision: 1, agentLaunchId: "a", questions },
       { state: "needs_input", revision: 1, agentLaunchId: "a", questions: [{ question: " " }] },
@@ -55,11 +65,15 @@ describe("task-status", () => {
     ]) {
       expect(() => parseTaskStatusRequest(value)).toThrow();
     }
+  });
+
+  it("normalizes a pending question and drops malformed stored requests", () => {
+    const question = { question: "Ship?", options: [{ text: "Yes", value: "yes" }], images: [] };
     const request = {
       id: "r1",
       askedAt: "2026-11-15T00:00:00.000Z",
       questions: [
-        ...questions,
+        question,
         { question: "Notes?", options: [], images: [] },
         { question: "More?", options: [], images: [] },
       ],
@@ -78,17 +92,13 @@ describe("task-status", () => {
         { kind: "text", text: "b" },
       ],
     ])
-      expect(normalizeTaskStatus({ ...declared, request: { ...request, answers } })).toEqual({
-        ...task.taskStatus,
-        state: "needs_input",
-      });
+      expect(
+        normalizeTaskStatus({ ...declared, request: { ...request, answers } }),
+      ).toBeUndefined();
     expect(
       normalizeTaskStatus({ ...declared, request: { ...request, askedAt: undefined } }),
-    ).toEqual({ ...task.taskStatus, state: "needs_input" });
-    expect(normalizeTaskStatus({ ...declared, request: { question: "no id" } })).toEqual({
-      ...task.taskStatus,
-      state: "needs_input",
-    });
+    ).toBeUndefined();
+    expect(normalizeTaskStatus({ ...declared, request: { question: "no id" } })).toBeUndefined();
     expect(normalizeTaskStatus({ ...task.taskStatus, request })).toEqual(task.taskStatus);
     expect(readTaskStatus({ ...task, taskStatus: declared })).toEqual({
       revision: 2,
@@ -103,6 +113,19 @@ describe("task-status", () => {
     expect(
       normalizeTaskStatus({ ...task.taskStatus, revision: Number.MAX_SAFE_INTEGER + 1 }),
     ).toBeUndefined();
+  });
+
+  it("retires a legacy questionless declaration and retains its revision", () => {
+    const { taskStatus, ...base } = task;
+    const normalized = normalizeTaskStatus({ ...taskStatus, state: "needs_input" });
+    const record = { ...base, ...(normalized ? { taskStatus: normalized } : {}) };
+    expect(readTaskStatus(record)).toEqual({ revision: 2 });
+    expect(projectTaskStatus(record, "waiting", "waiting", true, true)).toBe("waiting");
+  });
+
+  it("keeps a stored interface consent declaration", () => {
+    const consent = { ...task.taskStatus, state: "needs_input", consentChallenge: "challenge" };
+    expect(normalizeTaskStatus(consent)).toEqual(consent);
   });
 
   it("projects only current idle task outcomes and preserves the helper tail", () => {
@@ -124,4 +147,51 @@ describe("task-status", () => {
       expect(projectTaskStatus(task, state, "waiting", true, true)).toBe(state);
     },
   );
+  it("retires on human input or a non-needs_input declaration only", () => {
+    expect(inputRetiresTaskStatus(asking, false)).toBe(false);
+    expect(inputRetiresTaskStatus(asking, true)).toBe(true);
+    expect(inputRetiresTaskStatus(task, false)).toBe(true);
+    expect(inputRetiresTaskStatus({ ...asking, taskStatusRevision: 3 }, false)).toBe(true);
+    expect(inputRetiresTaskStatus({ ...asking, agentLaunchId: "launch-b" }, false)).toBe(true);
+    expect(inputRetiresTaskStatus({ ...asking, status: "completed" }, false)).toBe(true);
+    const { taskStatus: _declaration, ...undeclared } = task;
+    expect(inputRetiresTaskStatus(undeclared, false)).toBe(true);
+  });
+
+  it("keys only current needs_input declarations", () => {
+    const declaration = asking.taskStatus;
+    expect(declarationKey(asking)).toBe("launch-a:2:0:2026-11-15T00:00:00Z:bare");
+    expect(declarationKey({ ...asking, taskStatus: { ...declaration } })).toBe(
+      declarationKey(asking),
+    );
+    expect(
+      declarationKey({
+        ...asking,
+        taskStatus: { ...declaration, updatedAt: "2026-11-15T00:00:01Z" },
+      }),
+    ).not.toBe(declarationKey(asking));
+    expect(
+      declarationKey({
+        ...asking,
+        taskStatus: {
+          ...declaration,
+          request: {
+            id: "req-1",
+            askedAt: "2026-11-15T00:00:00.000Z",
+            questions: [{ question: "Ship?", options: [], images: [] }],
+            answers: [],
+          },
+        },
+      }),
+    ).toBe("launch-a:2:0:2026-11-15T00:00:00Z:req-1");
+    expect(
+      declarationKey({
+        ...asking,
+        taskStatus: { ...declaration, consentChallenge: "chal" },
+      }),
+    ).toBe("launch-a:2:0:2026-11-15T00:00:00Z:chal");
+    expect(declarationKey({ ...asking, taskStatusWriteSeq: 1 })).not.toBe(declarationKey(asking));
+    expect(declarationKey(task)).toBeUndefined();
+    expect(declarationKey({ ...asking, taskStatusRevision: 3 })).toBeUndefined();
+  });
 });

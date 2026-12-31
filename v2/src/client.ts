@@ -1,9 +1,10 @@
 import { spawn } from "node:child_process";
-import { sendErrorOutcome, withSendOutcome } from "./send-outcome.js";
 import { homedir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
+import { AuthorizationCooldownError } from "./auth-accounts.js";
 import { isDefaultInstanceConfigPath, loadConfig, loadInstanceConfigReadOnly } from "./config.js";
 import { resolveSystemdScope } from "./host-install.js";
+import { sendErrorOutcome, withSendOutcome } from "./send-outcome.js";
 import { SPUR_SIDECAR_NAME_ENV } from "./sidecar-runtime.js";
 import {
   type ConnectProjectConfigRequest,
@@ -158,11 +159,18 @@ async function requestWith<T>(
   }
   const { response, payload } = result;
   if (!response.ok) {
-    const message = formatDaemonError(response.status, payload, path);
-    const failure = new DaemonRequestError(message, response.status, payload);
     const sendOutcome =
       sendErrorOutcome(payload) ??
       (sending && response.status >= 500 ? { kind: "unknown" as const } : undefined);
+    const quotaBlocked = isQuotaBlockedPayload(payload);
+    const message =
+      sendOutcome && quotaBlocked
+        ? payload.error
+        : formatDaemonError(response.status, payload, path);
+    const failure =
+      quotaBlocked && payload.code === "account_cooldown"
+        ? new AuthorizationCooldownError(message)
+        : new DaemonRequestError(message, response.status, payload);
     throw sendOutcome ? withSendOutcome(failure, sendOutcome) : failure;
   }
 
@@ -703,6 +711,20 @@ export async function patchJson<T>(
   const baseUrl = await ensureServer(cliEntrypoint, configPath);
   return requestJson<T>(baseUrl, path, {
     method: "PATCH",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+export async function putJson<T>(
+  cliEntrypoint: string,
+  path: string,
+  body: unknown,
+  configPath?: string,
+): Promise<T> {
+  const baseUrl = await ensureServer(cliEntrypoint, configPath);
+  return requestJson<T>(baseUrl, path, {
+    method: "PUT",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
   });

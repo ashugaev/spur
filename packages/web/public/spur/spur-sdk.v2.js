@@ -123,6 +123,8 @@
   let agentStatus = { state: "none", sessionId: null };
   let agentGeneration = 0;
   let agentSeenOwner = false;
+  let agentSequence = 0;
+  let observedAgentSequence = 0;
   const listeners = {
     action: [],
     theme: [],
@@ -160,7 +162,8 @@
   }
 
   // Every agent status source (connect context, stream event, poll, status()) lands here.
-  function setAgentStatus(next) {
+  function setAgentStatus(next, sequence = ++agentSequence) {
+    observedAgentSequence = sequence;
     if (next.sessionId !== agentStatus.sessionId) {
       if (agentSeenOwner) agentGeneration += 1;
       if (next.sessionId !== null) agentSeenOwner = true;
@@ -856,6 +859,14 @@
 
   const pendingSends = new Map();
   const UNKNOWN_SEND = "Delivery unconfirmed. Check the agent before sending this message again.";
+
+  function readAgent(op, args, accept) {
+    const sequence = ++agentSequence;
+    return transport.agent(op, args).then(function (response) {
+      if (response.ok && sequence > observedAgentSequence) return accept(response.body, sequence);
+    });
+  }
+
   function sendOutcome(body) {
     const value = body && body.sendOutcome;
     if (!value || typeof value !== "object") return null;
@@ -951,10 +962,8 @@
 
   function pollMessages() {
     const args = messagePoll.from === undefined ? {} : { from: messagePoll.from };
-    return transport.agent("messages", args).then(function (response) {
-      if (!response.ok) return;
-      const body = response.body;
-      if (body.status) setAgentStatus(body.status);
+    return readAgent("messages", args, function (body, sequence) {
+      if (body.status) setAgentStatus(body.status, sequence);
       // The cursor indexes one session's conversation: a new agent session starts over.
       if (body.sessionId !== messagePoll.sessionId) {
         messagePoll.sessionId = body.sessionId;
@@ -1217,10 +1226,9 @@
       status: function () {
         return readyPromise
           .then(function () {
-            return transport.agent("status");
+            return readAgent("status", undefined, setAgentStatus);
           })
-          .then(function (response) {
-            if (response.ok) setAgentStatus(response.body);
+          .then(function () {
             return agentStatus;
           });
       },

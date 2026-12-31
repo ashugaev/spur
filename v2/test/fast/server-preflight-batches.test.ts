@@ -30,6 +30,15 @@ it("allocates a preflight batch, returns quota refusals as blank previews and re
     const batch = (await response.json()) as { preflightBatchId: string };
     expect(batch.preflightBatchId).toMatch(/^[0-9a-f-]{36}$/);
     const previewUrl = `http://127.0.0.1:${port}/projects/demo/preflight`;
+    for (const authAccountId of [17, " ", "unknown-profile"]) {
+      const invalidAccount = await fetch(previewUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ prompt: "hello", authAccountId }),
+      });
+      expect(invalidAccount.status).toBe(400);
+    }
+    expect(runSpawnPreflight).not.toHaveBeenCalled();
     const preview = await fetch(previewUrl, {
       method: "POST",
       headers: { "content-type": "application/json" },

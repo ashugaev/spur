@@ -137,6 +137,31 @@ describe("usage limit override HTTP boundary", () => {
     },
   );
 
+  it("routes only keyed plain sends through the dedicated held admission endpoint", async () => {
+    const held = vi.spyOn(SessionService.prototype, "sendHeldFromRequest").mockResolvedValue({
+      sessionId: "demo-1",
+      queued: true,
+      holdForConsent: "lane-1",
+    });
+    const ordinary = vi.spyOn(SessionService.prototype, "sendFromRequest");
+    const base = await fixture();
+    const url = `${base}/sessions/demo-1/send-held`;
+    const request = { message: "Review receipt", holdForConsent: "lane-1" };
+    for (const field of ["attachments", "queue", "interrupt", "forceQuota", "wakeIfStopped"]) {
+      expect((await post(url, { ...request, [field]: true })).status).toBe(400);
+    }
+    expect(held).not.toHaveBeenCalled();
+    const response = await post(url, request, agentHeaders[1]);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      sessionId: "demo-1",
+      queued: true,
+      holdForConsent: "lane-1",
+    });
+    expect(held).toHaveBeenCalledExactlyOnceWith("demo-1", request);
+    expect(ordinary).not.toHaveBeenCalled();
+  });
+
   it("rejects malformed quota overrides on every override route before dispatch", async () => {
     const spies = [
       vi.spyOn(SessionService.prototype, "spawnFromRequest").mockResolvedValue(view),

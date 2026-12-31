@@ -1,10 +1,13 @@
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import { setImmediate } from "node:timers/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AuthorizationCooldownError, AuthorizationError } from "../../src/auth-accounts.js";
-import { AuthProxy } from "../../src/auth-proxy.js";
+import { AuthProxy, newPreflightAuthorizationId, type AuthSession } from "../../src/auth-proxy.js";
+import { createTempDir } from "../helpers/common.js";
 
 vi.mock("node:child_process", () => ({ spawn: vi.fn() }));
 
@@ -58,6 +61,46 @@ describe("authorization proxy private control", () => {
 
   const onRotated = vi.fn();
   const onCooldownBlocked = vi.fn();
+
+  it("reaps only abandoned Claude preview bindings during daemon recovery", async () => {
+    const directory = await createTempDir("spur-preview-proxy-");
+    proxy = new AuthProxy(
+      directory,
+      () => ({
+        state: { schema: 1, accounts: [], pools: {} },
+        policy: { cooldownMinutes: 60, maxRotationsPerEpisode: 2 },
+      }),
+      () => "/fixture/auth-proxy",
+      onRotated,
+      onCooldownBlocked,
+    );
+    const configure = vi.spyOn(proxy, "configure").mockResolvedValue(undefined);
+    const previewId = newPreflightAuthorizationId();
+    const binding = (sessionId: string, provider: AuthSession["provider"]): AuthSession => ({
+      sessionId,
+      provider,
+      mode: "pinned",
+      accountId: "fixture",
+      effectiveAccountId: "fixture",
+      generation: 1,
+    });
+    const state = vi.spyOn(proxy, "getState").mockResolvedValue({
+      accounts: [],
+      sessions: [
+        binding(previewId, "claude"),
+        binding("preflight-1", "claude"),
+        binding(`lease_${"a".repeat(32)}`, "codex"),
+        binding(newPreflightAuthorizationId(), "codex"),
+      ],
+    });
+    const revoke = vi.spyOn(proxy, "revokeSession").mockResolvedValue(undefined);
+    await proxy.recover();
+    expect(configure).not.toHaveBeenCalled();
+    expect(state).not.toHaveBeenCalled();
+    await writeFile(join(directory, "auth-proxy-state.json"), "{}");
+    await proxy.recover();
+    expect(revoke).toHaveBeenCalledExactlyOnceWith(previewId);
+  });
 
   it("forwards cooldownBlocked events to the callback", async () => {
     childWithControl((request, output, done) => {

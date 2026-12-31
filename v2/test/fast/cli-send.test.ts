@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as RuntimeTmuxModule from "../../src/runtime-tmux.js";
 import type { SessionView } from "../../src/types.js";
-
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 const getJsonMock = vi.fn();
 const postJsonMock = vi.fn();
 const writeStdoutMock = vi.fn();
@@ -151,6 +153,65 @@ describe("send CLI", () => {
     expect(outputText()).not.toContain("at the head");
   });
 
+  it("replaces an empty receipt only after matching durable admission", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "spur-held-send-"));
+    const marker = join(dir, "owner-notification.json");
+    const message = "Review receipts in /receipts/1779";
+    const holdForConsent = "code-1779-1";
+    const receipt = { sessionId: "api-1", queued: true, holdForConsent };
+    const send = () =>
+      parseSend([
+        "send",
+        "api-1",
+        message,
+        "--hold-for-consent",
+        holdForConsent,
+        "--receipt-file",
+        marker,
+        "--json",
+      ]);
+    try {
+      await writeFile(marker, "");
+      postJsonMock.mockRejectedValueOnce(new Error("request rejected"));
+      await expect(send()).rejects.toThrow("request rejected");
+      for (const invalid of [
+        null,
+        baseSession(),
+        { ...receipt, holdForConsent: "old" },
+        { ...receipt, sessionId: "old" },
+      ]) {
+        postJsonMock.mockResolvedValueOnce(invalid);
+        await expect(send()).rejects.toThrow("Held send receipt did not match");
+        expect(await readFile(marker, "utf8")).toBe("");
+      }
+      await rm(marker);
+      await mkdir(marker);
+      postJsonMock.mockResolvedValue(receipt);
+      await expect(send()).rejects.toThrow();
+      await rm(marker, { recursive: true });
+      await send();
+      expect(JSON.parse(outputText())).toEqual(receipt);
+      expect(JSON.parse(await readFile(marker, "utf8"))).toEqual({ ...receipt, message });
+      expect(postJsonMock).toHaveBeenLastCalledWith(
+        "/tmp/dist/cli.js",
+        "/sessions/api-1/send-held",
+        { message, holdForConsent },
+        "/tmp/spur.yaml",
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ["--receipt-file", "owner.json"],
+    ["--hold-for-consent", "key", "--interrupt"],
+    ["--hold-for-consent", "key", "--force-quota"],
+  ])("rejects incompatible held send options %s before posting", async (...flags) => {
+    await expect(parseSend(["send", "api-1", "hello", ...flags])).rejects.toThrow();
+    expect(postJsonMock).not.toHaveBeenCalled();
+  });
+
   const holdAt = "2026-03-18T10:05:00.000Z";
   const typedHold = (): SessionView =>
     baseSession({
@@ -182,6 +243,32 @@ describe("send CLI", () => {
     const text = outputText();
     expect(text).toContain(`Held behind an unconfirmed message typed at ${holdAt}.`);
     expect(text).not.toContain("Submit prompt");
+  });
+
+  it("does not offer recovery when the daemon marks a matching typed hold uncertain", async () => {
+    postJsonMock.mockResolvedValue({
+      ...typedHold(),
+      submitInputUnknown: true,
+      submitFailedMessage: { message: "separate history", at: holdAt },
+    });
+
+    await parseSend(["send", "api-1", "hello"]);
+
+    expect(outputText()).toContain(uncertainHoldLine);
+    expect(outputText()).not.toContain("Submit prompt");
+    expect(outputText()).not.toContain("Retry or dismiss");
+  });
+
+  it("reports request confirmation even while a separate input hold is present", async () => {
+    postJsonMock.mockResolvedValue({
+      ...typedHold(),
+      sendOutcome: { kind: "sent", interrupted: false, confirmed: true },
+    });
+
+    await parseSend(["send", "api-1", "hello"]);
+
+    expect(outputText()).toContain("Delivered message to api-1 without interrupting.");
+    expect(outputText()).toContain(`Held behind an unconfirmed message typed at ${holdAt}`);
   });
 
   it("prints generic advice when no typed marker confirms the cause of the hold", async () => {

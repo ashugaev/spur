@@ -90,6 +90,7 @@ describe("spawn", () => {
       .mockResolvedValue({ id: "api-1", agent: "claude", status: "spawning" });
     getJsonMock.mockReset().mockResolvedValue({ accounts: [], pools: {} });
     patchJsonMock.mockReset();
+    postPreflightMock.mockReset();
     listProjectsMock.mockReset().mockResolvedValue([{ id: "api" }]);
     writeStdoutMock.mockReset();
   });
@@ -399,5 +400,62 @@ describe("spawn", () => {
     await parseCli(["spawn", "api", "ship it"]);
     expect(postJsonMock.mock.calls[0]?.[2]).not.toHaveProperty("idempotencyKey");
     expect(writeStdoutMock.mock.calls.flat().join("\n")).not.toContain("idempotency key");
+  });
+
+  it.each([
+    [null, false],
+    ["saved-work", false],
+    ["saved-work", true],
+  ] as const)(
+    "uses the selected Claude authorization %s for the interactive preview (force %s)",
+    async (account, force) => {
+      postJsonMock.mockResolvedValue(cardView);
+      postPreflightMock.mockResolvedValue({ branch: null });
+      if (force) {
+        const { AuthorizationCooldownError } = await import("../../src/auth-accounts.js");
+        postPreflightMock.mockRejectedValueOnce(new AuthorizationCooldownError("Cooling down"));
+      }
+      const streams = [process.stdin, process.stdout];
+      const originals = streams.map((stream) => Object.getOwnPropertyDescriptor(stream, "isTTY"));
+      for (const stream of streams) {
+        Object.defineProperty(stream, "isTTY", { value: true, configurable: true });
+      }
+      try {
+        await parseCli([
+          "spawn",
+          "api",
+          "ship it",
+          ...(account ? ["--auth-account", account] : []),
+          ...(force ? ["--force"] : []),
+        ]);
+      } finally {
+        streams.forEach((stream, index) => {
+          const original = originals[index];
+          if (original) Object.defineProperty(stream, "isTTY", original);
+          else Reflect.deleteProperty(stream, "isTTY");
+        });
+      }
+      expect(postPreflightMock).toHaveBeenCalledExactlyOnceWith(
+        "/tmp/dist/cli.js",
+        "api",
+        expect.objectContaining({ authAccountId: account }),
+        "/tmp/spur.yaml",
+      );
+      if (force) expect(postJsonMock.mock.calls[0]?.[2]).toMatchObject({ forceQuota: true });
+    },
+  );
+
+  describe("spawn task option", () => {
+    it("sends --task as taskId", async () => {
+      postJsonMock.mockResolvedValue(cardView);
+      await parseCli(["spawn", "api", "ship it", "--task", "7"]);
+      expect(postJsonMock.mock.calls[0]?.[2]).toMatchObject({ taskId: "7" });
+    });
+
+    it("omits taskId by default", async () => {
+      postJsonMock.mockResolvedValue(cardView);
+      await parseCli(["spawn", "api", "ship it"]);
+      expect(postJsonMock.mock.calls[0]?.[2]).not.toHaveProperty("taskId");
+    });
   });
 });
