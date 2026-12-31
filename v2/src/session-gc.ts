@@ -1148,7 +1148,7 @@ export function createGcDeps(
           ? { status: "already_absent" }
           : { status: "failed_before_removal", error };
       }
-      let removalStarted = false;
+      const removal = { started: false };
       try {
         await removeWorktree(repoPath, group.worktreePath, async (gitFailure) => {
           // A task can bind its checkout while waiting for the Git lock.
@@ -1197,11 +1197,11 @@ export function createGcDeps(
               error: new Error(path.diagnostic ?? "Worktree path is not a directory"),
             });
           }
-          removalStarted = true;
+          removal.started = true;
         });
       } catch (error) {
         if (error instanceof GcWorktreeGuardCancelled) return error.outcome;
-        if (!removalStarted) return { status: "failed_before_removal", error };
+        if (!removal.started) return { status: "failed_before_removal", error };
         throw error;
       }
       return { status: "removed" };
