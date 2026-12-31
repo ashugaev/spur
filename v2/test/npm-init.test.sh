@@ -33,6 +33,7 @@ unset XDG_CONFIG_HOME XDG_RUNTIME_DIR XDG_DATA_HOME
 
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT
+REAL_NODE="$(command -v node)"
 
 # Builds a fresh fake PKG_ROOT + fake HOME + fake bin dir under
 # "$WORK_DIR/$1", installs the real npm-init.sh and (unless the caller writes
@@ -75,9 +76,25 @@ setup_scenario() {
   : >"$pkg_root/spur.yaml.reference"
   : >"$pkg_root/skills/spur/SKILL.md"
 
-  cat >"$fake_bin/node" <<'EOF'
+  cat >"$pkg_root/dist/update.js" <<'EOF'
+const { appendFileSync } = require('node:fs');
+exports.runNpmReadiness = (entrypoint, config, units) => {
+  appendFileSync(`${process.env.HOME}/../readiness.log`,
+    `${entrypoint}|${config}|${process.env.SPUR_MCP_TUNNEL_ENV_FILE}|${units.join(' ')}\n`);
+  if (process.env.FAIL_READINESS === '1') {
+    console.error('npm-init: spur-daemon.service: ActiveState=active, readiness=identity-mismatch');
+    process.exitCode = 1;
+  }
+};
+EOF
+
+  cat >"$fake_bin/node" <<EOF
 #!/usr/bin/env bash
-if [ "$#" -eq 6 ] && [ "${1:-}" = "--input-type=module" ]; then printf '%s' "$HOME/.spur/config.yaml"; fi
+if [ "\$#" -eq 6 ]; then
+  printf '%s' "\${5:-\$HOME/.spur/config.yaml}"
+elif [ "\$#" -ge 7 ]; then
+  exec "$REAL_NODE" "\$@"
+fi
 exit 0
 EOF
 
@@ -227,6 +244,7 @@ label_order="$(grep -n '^npm-init:   \(units installed\|started\|linger\|web UI\
 grep -q -- '--no-ask-password enable-linger' "$FAKE_BIN/../loginctl.log" ||
   fail "linger must be enabled with --no-ask-password"
 assert_no_log "$FAKE_BIN" sudo
+assert_no_log "$FAKE_BIN" readiness
 
 [ -f "$UNIT_DIR/spur-web.service" ] || fail "spur-web.service was not installed into $UNIT_DIR"
 [ -f "$UNIT_DIR/spur-daemon.service" ] || fail "spur-daemon.service was not installed into $UNIT_DIR"
@@ -487,17 +505,14 @@ write_logging_stub "$FAKE_BIN" tailscale
 cat >"$FAKE_BIN/systemctl" <<'EOF'
 #!/usr/bin/env bash
 echo "$*" >>"$SYSTEMCTL_TRACE"
-if [ "$1" = "is-active" ]; then exit 0; fi
 exit 0
 EOF
-cat >"$FAKE_BIN/curl" <<'EOF'
-#!/usr/bin/env bash
-echo 200
-EOF
-chmod +x "$FAKE_BIN/systemctl" "$FAKE_BIN/curl"
+write_logging_stub "$FAKE_BIN" curl
+chmod +x "$FAKE_BIN/systemctl"
 OUT_FILE="$WORK_DIR/port-handoff-output.log"
+CONFIG_PATH="$FAKE_HOME/chosen config.yaml"
 SYSTEMCTL_TRACE="$SYSTEMCTL_TRACE" HOME="$FAKE_HOME" PATH="$FAKE_BIN:/usr/bin:/bin" \
-  bash "$PKG_ROOT/scripts/npm-init.sh" --web-port 6200 --expose-web >"$OUT_FILE" 2>&1
+  bash "$PKG_ROOT/scripts/npm-init.sh" --config "$CONFIG_PATH" --web-port 6200 --expose-web >"$OUT_FILE" 2>&1
 grep -q '^Environment=PORT=6200$' "$FAKE_HOME/.config/systemd/user/spur-web.service" ||
   fail "configured web port was not preserved in the installed unit"
 assert_out "$OUT_FILE" "npm-init:   Tailscale: skipped (--expose-web binds 0.0.0.0)"
@@ -506,78 +521,31 @@ refute_out "$OUT_FILE" "(on next start)"
 assert_out "$OUT_FILE" "npm-init:   Tailscale: skipped (--expose-web)"
 assert_no_log "$FAKE_BIN" tailscale
 assert_no_log "$FAKE_BIN" sudo
+assert_no_log "$FAKE_BIN" curl
+[ "$(cat "$FAKE_BIN/../readiness.log")" = "$PKG_ROOT/dist/cli.js|$CONFIG_PATH|$FAKE_HOME/.spur/mcp-tunnel.env|spur-daemon.service spur-web.service spur-mcp.service" ] ||
+  fail "expected one readiness call with the selected package, config, and mandatory units"
 handoff_trace="$(grep -E '^--user (stop spur-web|restart spur-daemon|start spur-web)' "$SYSTEMCTL_TRACE" | tr '\n' '|')"
 [ "$handoff_trace" = "--user stop spur-web.service|--user restart spur-daemon.service|--user start spur-web.service|" ] ||
   fail "web restart did not stop old web before starting the new unit: $handoff_trace"
 
 echo "npm-init.test.sh: port-handoff scenario OK"
 
-# --- Scenario 8: a slow daemon can become ready after the old 10s cutoff ---
-
-read -r home_kv bin_kv pkg_kv < <(setup_scenario slow-readiness)
-FAKE_HOME="${home_kv#HOME=}"
-FAKE_BIN="${bin_kv#BIN=}"
-PKG_ROOT="${pkg_kv#PKG=}"
-CURL_COUNT="$WORK_DIR/slow-readiness-curl-count"
-cat >"$FAKE_BIN/systemctl" <<'EOF'
-#!/usr/bin/env bash
-if [ "$1" = "is-active" ]; then exit 0; fi
-exit 0
-EOF
-cat >"$FAKE_BIN/curl" <<'EOF'
-#!/usr/bin/env bash
-count=0
-if [ -f "$CURL_COUNT" ]; then count="$(cat "$CURL_COUNT")"; fi
-count=$((count + 1))
-echo "$count" >"$CURL_COUNT"
-if [ "$count" -le 20 ]; then exit 1; fi
-echo 200
-EOF
-cat >"$FAKE_BIN/sleep" <<'EOF'
-#!/usr/bin/env bash
-exit 0
-EOF
-chmod +x "$FAKE_BIN/systemctl" "$FAKE_BIN/curl" "$FAKE_BIN/sleep"
-OUT_FILE="$WORK_DIR/slow-readiness-output.log"
-CURL_COUNT="$CURL_COUNT" HOME="$FAKE_HOME" PATH="$FAKE_BIN:/usr/bin:/bin" \
-  bash "$PKG_ROOT/scripts/npm-init.sh" --no-tailscale >"$OUT_FILE" 2>&1
-[ "$(cat "$CURL_COUNT")" -gt 20 ] ||
-  fail "npm-init.sh did not wait beyond the old 10-second readiness cutoff"
-grep -q 'npm-init: spur-daemon active=1 spur-web active=1' "$OUT_FILE" ||
-  fail "npm-init.sh rejected services that became ready within the extended window"
-assert_out "$OUT_FILE" "npm-init:   start spur-daemon, spur-web, spur-mcp"
-assert_out "$OUT_FILE" "npm-init:   started: spur-daemon spur-web spur-mcp"
-assert_out "$OUT_FILE" "npm-init:   web UI: 127.0.0.1:5555"
-
-echo "npm-init.test.sh: slow-readiness scenario OK"
-
-# A reachable stale daemon must never satisfy the install readiness gate.
+# Readiness rejection must propagate through the initializer.
 read -r home_kv bin_kv pkg_kv < <(setup_scenario stale-daemon)
 FAKE_HOME="${home_kv#HOME=}"
 FAKE_BIN="${bin_kv#BIN=}"
 PKG_ROOT="${pkg_kv#PKG=}"
-cat >"$FAKE_BIN/node" <<'EOF'
-#!/usr/bin/env bash
-if [ "$#" -eq 6 ] && [ "${1:-}" = "--input-type=module" ]; then printf '%s' "$HOME/.spur/config.yaml"; fi
-if [ "$#" -eq 3 ] && [ "${1:-}" = "--input-type=module" ]; then exit 1; fi
-exit 0
-EOF
-cat >"$FAKE_BIN/curl" <<'EOF'
-#!/usr/bin/env bash
-echo 200
-EOF
 cat >"$FAKE_BIN/sleep" <<'EOF'
 #!/usr/bin/env bash
 exit 0
 EOF
-chmod +x "$FAKE_BIN/node" "$FAKE_BIN/curl" "$FAKE_BIN/sleep"
+chmod +x "$FAKE_BIN/sleep"
 OUT_FILE="$WORK_DIR/stale-daemon-output.log"
-if HOME="$FAKE_HOME" PATH="$FAKE_BIN:/usr/bin:/bin" \
+if FAIL_READINESS=1 HOME="$FAKE_HOME" PATH="$FAKE_BIN:/usr/bin:/bin" \
   bash "$PKG_ROOT/scripts/npm-init.sh" --no-tailscale >"$OUT_FILE" 2>&1; then
   fail "npm-init.sh accepted a daemon whose identity check failed"
 fi
-grep -q 'one or more units failed to start' "$OUT_FILE" ||
-  fail "npm-init.sh did not report failed readiness"
+assert_out "$OUT_FILE" "spur-daemon.service: ActiveState=active, readiness=identity-mismatch"
 refute_out "$OUT_FILE" "npm-init: summary:"
 echo "npm-init.test.sh: stale-daemon scenario OK"
 
@@ -594,18 +562,16 @@ cat >"$FAKE_BIN/systemctl" <<'EOF'
 echo "$*" >>"$SYSTEMCTL_TRACE"
 exit 0
 EOF
-cat >"$FAKE_BIN/curl" <<'EOF'
-#!/usr/bin/env bash
-echo 200
-EOF
-chmod +x "$FAKE_BIN/systemctl" "$FAKE_BIN/curl"
+chmod +x "$FAKE_BIN/systemctl"
 OUT_FILE="$WORK_DIR/configured-tunnel-output.log"
-SYSTEMCTL_TRACE="$SYSTEMCTL_TRACE" HOME="$FAKE_HOME" PATH="$FAKE_BIN:/usr/bin:/bin" \
+SPUR_MCP_TUNNEL_ENV_FILE="$FAKE_HOME/ignored.env" SYSTEMCTL_TRACE="$SYSTEMCTL_TRACE" HOME="$FAKE_HOME" PATH="$FAKE_BIN:/usr/bin:/bin" \
   bash "$PKG_ROOT/scripts/npm-init.sh" --no-tailscale >"$OUT_FILE" 2>&1
 grep -q -- '--user enable spur-daemon.service spur-web.service spur-mcp.service spur-mcp-tunnel.service' "$SYSTEMCTL_TRACE" ||
   fail "configured tunnel must be enabled with mandatory services"
 grep -q -- '--user restart spur-mcp-tunnel.service' "$SYSTEMCTL_TRACE" ||
   fail "configured tunnel must restart during init/reinit"
+[ "$(cat "$FAKE_BIN/../readiness.log")" = "$PKG_ROOT/dist/cli.js|$FAKE_HOME/.spur/config.yaml|$FAKE_HOME/.spur/mcp-tunnel.env|spur-daemon.service spur-web.service spur-mcp.service spur-mcp-tunnel.service" ] ||
+  fail "readiness must use the same configured tunnel and env file as systemd"
 assert_out "$OUT_FILE" "npm-init:   start spur-daemon, spur-web, spur-mcp, spur-mcp-tunnel"
 assert_out "$OUT_FILE" "npm-init:   started: spur-daemon spur-web spur-mcp spur-mcp-tunnel"
 echo "npm-init.test.sh: configured-tunnel scenario OK"
