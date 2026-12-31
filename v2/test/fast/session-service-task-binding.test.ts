@@ -16,9 +16,9 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as agentProcesses from "../../src/agent-processes.js";
 import * as codexAgent from "../../src/agents/codex.js";
-import { AuthorizationCooldownError } from "../../src/auth-accounts.js";
+import { AuthAccounts, AuthorizationCooldownError } from "../../src/auth-accounts.js";
 import { AuthLease } from "../../src/auth-lease.js";
-import { AuthProxy, type AuthRegistration } from "../../src/auth-proxy.js";
+import { AuthProxy, type AuthProxyState, type AuthRegistration } from "../../src/auth-proxy.js";
 import * as hostMemory from "../../src/host-memory.js";
 import {
   archiveSessions,
@@ -97,6 +97,7 @@ type RecoveryInternals = {
   startBackgroundSpawn(prepared: unknown): Promise<unknown>;
   startMcpSidecars(record: SessionRecord): Promise<unknown>;
   authLeaseFor(url: string): AuthLease;
+  prepareSessionTools(sessionId: string): string;
   prepareSessionAuthorization(sessionId: string): Promise<AuthRegistration | undefined>;
   writeSpawnRecord(record: SessionRecord): SessionRecord;
   holdBudgetLimitedLaunch(record: SessionRecord): SessionRecord | undefined;
@@ -853,14 +854,17 @@ function createJoinedCheckout(f: Pick<ReturnType<typeof fixture>, "dir" | "dataD
   return { home, homeId, worktreePath };
 }
 
-async function joinedDispatchFixture() {
+async function joinedDispatchFixture(agent: SessionRecord["agent"] = "claude") {
   const f = await dispatchProducerFixture("owned", "dispatch-stage", "private");
   const { home, homeId, worktreePath } = createJoinedCheckout(f);
   const stats = statSync(worktreePath, { bigint: true });
   const receipt = f.current.taskDispatchReceipt;
-  if (!receipt) throw new Error("Missing fixture receipt");
+  const intent = f.current.spawnIntent;
+  if (!receipt || !intent) throw new Error("Missing fixture receipt");
   const candidate: SessionRecord = {
     ...f.current,
+    agent,
+    spawnIntent: { ...intent, request: { ...intent.request, agent } },
     worktreePath,
     branch: home.branch,
     taskDispatchReceipt: {
@@ -951,6 +955,161 @@ const joinedAuthorization = (sessionId: string): AuthRegistration => ({
   token: "fixture-routing-key",
 });
 
+function localJoinedAuthFixture(sessionId: string) {
+  const registration = joinedAuthorization(sessionId);
+  const { endpoint: _endpoint, token: _token, ...summary } = registration;
+  let binding: AuthProxyState["sessions"][number] | undefined;
+  vi.spyOn(AuthAccounts.prototype, "read").mockReturnValue({
+    schema: 1,
+    accounts: [
+      {
+        id: registration.effectiveAccountId,
+        provider: "claude",
+        createdAt: new Date().toISOString(),
+      },
+    ],
+    pools: {
+      claude: {
+        defaultAccountId: registration.effectiveAccountId,
+        defaultGeneration: 1,
+        autoRotate: false,
+      },
+    },
+  });
+  vi.spyOn(AuthProxy.prototype, "getState").mockImplementation(async () => ({
+    accounts: [{ id: registration.effectiveAccountId, provider: "claude", status: "ready" }],
+    sessions: binding ? [binding] : [],
+  }));
+  const revoke = vi.spyOn(AuthProxy.prototype, "revokeSession").mockImplementation(async () => {
+    binding = undefined;
+  });
+  return {
+    registration,
+    revoke,
+    commit: (generation = 1) => {
+      binding = { ...summary, generation };
+    },
+  };
+}
+
+it("retains a lost local registration through a weak kill-time match, then reconciles it after restart", async () => {
+  const f = await joinedDispatchFixture();
+  const local = localJoinedAuthFixture(f.candidate.id);
+  const intent = { runId: f.runId, provider: "claude", accountId: null };
+  const register = vi.spyOn(AuthProxy.prototype, "registerSession").mockImplementation(async () => {
+    expect(readSession(f.dataDir, f.candidate.id)?.taskDispatchAuthIntent).toEqual(intent);
+    local.commit();
+    f.service.dispose();
+    throw new Error("Committed without returning the registration");
+  });
+  await f.internal.publishTaskDispatch(f.publication);
+  await f.service.settleBackgroundSpawns();
+  expect(register).toHaveBeenCalledOnce();
+  const pending = readSession(f.dataDir, f.candidate.id);
+  if (!pending) throw new Error("Missing Session with pending authorization");
+  expect(pending).toMatchObject({ status: "spawning", taskDispatchAuthIntent: intent });
+  expect(pending.auth).toBeUndefined();
+  const { taskDispatchAuthIntent: _intent, ...stale } = pending;
+  expect(() => writeSession(f.dataDir, stale)).toThrow("authorization checkpoint changed");
+
+  local.commit(2);
+  const restarted = f.fresh();
+  expect(await restarted.get(f.candidate.id)).not.toHaveProperty("taskDispatchAuthIntent");
+  await expect(
+    restarted.kill(f.candidate.id, { force: true, skipPrCheck: true }),
+  ).resolves.toMatchObject({ status: "killed" });
+  expect(local.revoke).not.toHaveBeenCalled();
+  const retired = readSession(f.dataDir, f.candidate.id);
+  if (!retired) throw new Error("Missing killed Session");
+  expect(retired.taskDispatchAuthIntent).toEqual(intent);
+  expect(archiveSessions(f.dataDir, [retired]).archivedIds).toEqual([]);
+  local.commit();
+  const recovery = f.fresh();
+  await recovery.initializeTaskDispatch(f.authority);
+  await recovery.settleBackgroundSpawns();
+  expect(local.revoke).toHaveBeenCalledExactlyOnceWith(f.candidate.id);
+  expect(readSession(f.dataDir, f.candidate.id)?.taskDispatchAuthIntent).toBeUndefined();
+  expect(() => writeSession(f.dataDir, retired)).toThrow("authorization checkpoint changed");
+});
+
+it("completes a joined Session by revoking the original hosted binding after a lost response", async () => {
+  const f = await joinedDispatchFixture("codex");
+  const leaseUrl = "http://127.0.0.1:4320";
+  let leased = false;
+  const fetchMock = vi.fn<typeof fetch>(async (_url, init) => {
+    if (init?.method === "POST") {
+      leased = true;
+      f.service.dispose();
+      throw new Error("Lender committed before the connection closed");
+    }
+    leased = false;
+    return new Response(null, { status: 200 });
+  });
+  const lease = new AuthLease(leaseUrl, f.dataDir, f.service.config.configPath, fetchMock);
+  f.service.config.authRotation.leaseUrl = leaseUrl;
+  vi.spyOn(f.internal, "authLeaseFor").mockReturnValue(lease);
+  vi.spyOn(codexAgent, "readCodexUserConfig").mockResolvedValue("");
+  await f.internal.publishTaskDispatch(f.publication);
+  await f.service.settleBackgroundSpawns();
+  const leaseId = lease.leaseIdFor(f.candidate.id);
+  const pending = readSession(f.dataDir, f.candidate.id);
+  expect(pending?.auth).toBeUndefined();
+  expect(pending?.taskDispatchAuthIntent).toEqual({
+    runId: f.runId,
+    provider: "codex",
+    accountId: null,
+    lease: { url: leaseUrl, id: leaseId },
+  });
+  expect(leased).toBe(true);
+  const restarted = f.fresh();
+  restarted.config.authRotation.leaseUrl = "http://127.0.0.1:4321";
+  const lender = vi
+    .spyOn(restarted as unknown as RecoveryInternals, "authLeaseFor")
+    .mockReturnValue(lease);
+  await expect(
+    restarted.complete(
+      f.candidate.id,
+      { skipPrCheck: true },
+      { todoActor: { kind: "human", origin: "cli" } },
+    ),
+  ).resolves.toMatchObject({ status: "completed" });
+  expect(lender).toHaveBeenCalledExactlyOnceWith(leaseUrl);
+  expect(fetchMock.mock.calls.map(([url, init]) => [String(url), init?.method])).toEqual([
+    [`${leaseUrl}/auth-leases`, "POST"],
+    [`${leaseUrl}/auth-leases/${leaseId}`, "DELETE"],
+  ]);
+  expect(leased).toBe(false);
+  expect(readSession(f.dataDir, f.candidate.id)?.taskDispatchAuthIntent).toBeUndefined();
+});
+
+it("clears a recovered local binding before a permanent startup failure settles the task", async () => {
+  const f = await joinedDispatchFixture();
+  const local = localJoinedAuthFixture(f.candidate.id);
+  vi.spyOn(AuthProxy.prototype, "registerSession").mockImplementation(async () => {
+    local.commit();
+    f.service.dispose();
+    throw new Error("Interrupted registration");
+  });
+  await f.internal.publishTaskDispatch(f.publication);
+  await f.service.settleBackgroundSpawns();
+  expect(readSession(f.dataDir, f.candidate.id)?.taskDispatchAuthIntent).toBeDefined();
+  const restarted = f.fresh();
+  const recovery = restarted as unknown as RecoveryInternals;
+  vi.spyOn(recovery, "prepareSessionTools").mockImplementation(() => {
+    throw new Error("Workspace setup failed");
+  });
+  await restarted.initializeTaskDispatch(f.authority);
+  await restarted.settleBackgroundSpawns();
+  recovery.protectDurableSpawns();
+  await recovery.recoverDurableSpawns();
+  await restarted.settleBackgroundSpawns();
+  expect(local.revoke).toHaveBeenCalledExactlyOnceWith(f.candidate.id);
+  const settled = readSession(f.dataDir, f.candidate.id);
+  expect(settled?.taskDispatchAuthIntent).toBeUndefined();
+  expect(settled?.status).toBe("errored");
+  expect(f.attempt()).toMatchObject({ state: "finished", originalLaunch: null });
+});
+
 it("revokes joined dispatcher authorization when kill overlaps its registration", async () => {
   const f = await joinedDispatchFixture();
   const registration = joinedAuthorization(f.candidate.id);
@@ -1004,13 +1163,15 @@ it("revokes a new joined dispatch binding when its checkpoint fails", async () =
 
 it("keeps a returned joined dispatch binding available to teardown after disposal", async () => {
   const f = await joinedDispatchFixture();
-  const registration = joinedAuthorization(f.candidate.id);
-  vi.spyOn(f.internal, "prepareSessionAuthorization").mockImplementation(async () => {
+  const local = localJoinedAuthFixture(f.candidate.id);
+  const { registration, revoke } = local;
+  vi.spyOn(AuthProxy.prototype, "registerSession").mockImplementation(async () => {
+    expect(readSession(f.dataDir, f.candidate.id)?.taskDispatchAuthIntent).toBeDefined();
+    local.commit();
     f.service.dispose();
     return registration;
   });
   const launch = vi.spyOn(runtimeTmux, "createTmuxSession").mockResolvedValue(undefined);
-  const revoke = vi.spyOn(AuthProxy.prototype, "revokeSession").mockResolvedValue(undefined);
   await f.internal.publishTaskDispatch(f.publication);
   await f.service.settleBackgroundSpawns();
   expect(readSession(f.dataDir, registration.sessionId)).toMatchObject({
@@ -1021,6 +1182,7 @@ it("keeps a returned joined dispatch binding available to teardown after disposa
       effectiveAccountId: registration.effectiveAccountId,
     },
   });
+  expect(readSession(f.dataDir, registration.sessionId)?.taskDispatchAuthIntent).toBeUndefined();
   expect(launch).not.toHaveBeenCalled();
   expect(revoke).not.toHaveBeenCalled();
 

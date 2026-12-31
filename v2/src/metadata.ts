@@ -17,11 +17,12 @@ import {
   writeFileSync,
 } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { authSessionSchema } from "./auth-proxy.js";
+import { authSessionSchema, endpointSchema } from "./auth-proxy.js";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { isCursorDeliveryId } from "./agents/cursor-submit-ack.js";
 import { appendEventLog } from "./event-log.js";
+import { AUTH_LEASE_ID_PATTERN } from "./auth-lease.js";
 import { parseConsent, type InterfaceConsent } from "./review-interface-consent.js";
 import {
   isSessionState,
@@ -48,6 +49,7 @@ import {
   type SessionStateSubscription,
   type SendBatchRetryEntry,
   type SidecarProcessIdentity,
+  type TaskDispatchAuthIntent,
   type TaskDispatchReceipt,
   type TelegramBinding,
   type TelegramChoice,
@@ -1915,6 +1917,49 @@ function validateTaskDispatchReceipt(session: SessionRecord): TaskDispatchReceip
   return receipt;
 }
 
+function validateTaskDispatchAuthIntent(
+  session: SessionRecord,
+  receipt: TaskDispatchReceipt | undefined,
+): TaskDispatchAuthIntent | undefined {
+  const intent = session.taskDispatchAuthIntent;
+  if (intent === undefined) return undefined;
+  const pending = durableObject(
+    intent,
+    ["runId", "provider", "accountId", "lease"],
+    "task dispatch authorization intent",
+  );
+  durableCheck(
+    receipt?.plan.kind === "join" &&
+      pending["runId"] === receipt.runId &&
+      (pending["provider"] === "claude" || pending["provider"] === "codex") &&
+      pending["provider"] === session.agent &&
+      (pending["accountId"] === null || durableString(pending["accountId"])) &&
+      ((session.status === "spawning" && session.spawnIntent?.phase === "workspace_ready") ||
+        (session.status !== "running" &&
+          session.status !== "spawning" &&
+          session.spawnIntent === undefined)) &&
+      session.agentLaunchId === undefined &&
+      session.auth === undefined,
+    "task dispatch authorization identity",
+  );
+  if (pending["lease"] !== undefined) {
+    const lease = durableObject(
+      pending["lease"],
+      ["url", "id"],
+      "task dispatch authorization lease",
+    );
+    durableCheck(
+      pending["provider"] === "codex" &&
+        pending["accountId"] === null &&
+        endpointSchema.safeParse(lease["url"]).success &&
+        typeof lease["id"] === "string" &&
+        AUTH_LEASE_ID_PATTERN.test(lease["id"]),
+      "task dispatch authorization lease identity",
+    );
+  }
+  return intent;
+}
+
 function validateDurableSpawnFields(session: SessionRecord): void {
   if (session.claudeEffort !== undefined) {
     const effort = durableObject(session.claudeEffort, ["state", "effort"], "Claude effort");
@@ -2271,6 +2316,7 @@ function normalizeClaudeStatusOwner(value: unknown): SessionRecord["claudeStatus
 function normalizeSessionRecord(session: SessionRecord): SessionRecord {
   validateDurableSpawnFields(session);
   const taskDispatchReceipt = validateTaskDispatchReceipt(session);
+  const taskDispatchAuthIntent = validateTaskDispatchAuthIntent(session, taskDispatchReceipt);
   const normalizedSession = normalizeSessionPrBinding(session);
   const heldSendStamps = normalizeHeldSendStamps(normalizedSession.heldSendStamps);
   // The request is an equality fingerprint, never replayed as executable input.
@@ -2462,6 +2508,7 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
       ? { spawnReceipt: normalizedSession.spawnReceipt }
       : {}),
     ...(taskDispatchReceipt ? { taskDispatchReceipt } : {}),
+    ...(taskDispatchAuthIntent ? { taskDispatchAuthIntent } : {}),
     ...(normalizedSession.originalTaskPrompt
       ? { originalTaskPrompt: normalizedSession.originalTaskPrompt }
       : {}),
@@ -2678,7 +2725,11 @@ function finishSessionWrite(
   writeSessionIndexEntry(dataDir, record.id, path);
 }
 
-export function writeSession(dataDir: string, session: SessionRecord): void {
+export function writeSession(
+  dataDir: string,
+  session: SessionRecord,
+  authIntentBefore?: TaskDispatchAuthIntent | null,
+): void {
   const path = sessionFilePath(dataDir, session.project, session.id);
   const normalized = normalizeSessionRecord(session);
   const queuedEdge = withSessionRecordLock(
@@ -2702,7 +2753,33 @@ export function writeSession(dataDir: string, session: SessionRecord): void {
         if (lstatPresent(archived))
           throw new Error(`Session record has been archived: ${normalized.id}`);
       }
-      return writeSessionRecordLocked(dataDir, path, previous, normalized);
+      const previousAuthIntent = previous?.taskDispatchAuthIntent;
+      if (
+        !isDeepStrictEqual(previousAuthIntent, normalized.taskDispatchAuthIntent) &&
+        (authIntentBefore === undefined ||
+          !isDeepStrictEqual(previousAuthIntent ?? null, authIntentBefore))
+      )
+        throw new Error("Task dispatch authorization checkpoint changed");
+      const queued = writeSessionRecordLocked(dataDir, path, previous, normalized);
+      if (previousAuthIntent || normalized.taskDispatchAuthIntent) {
+        const dataRoot = realpathSync(dataDir);
+        const canonical = sessionFilePath(dataRoot, normalized.project, normalized.id);
+        const saved = readTaskDispatchPublication(canonical);
+        if (
+          !saved ||
+          !isDeepStrictEqual(saved.record.taskDispatchReceipt, normalized.taskDispatchReceipt) ||
+          !isDeepStrictEqual(
+            saved.record.taskDispatchAuthIntent,
+            normalized.taskDispatchAuthIntent,
+          ) ||
+          !isDeepStrictEqual(saved.record.auth, normalized.auth)
+        )
+          throw new Error(
+            "Task dispatch authorization checkpoint changed before durability confirmation",
+          );
+        syncTaskDispatchPublication(dataRoot, canonical, saved);
+      }
+      return queued;
     },
   );
   finishSessionWrite(dataDir, path, normalized, queuedEdge);
@@ -2713,6 +2790,7 @@ function normalizeTaskDispatchEnvelope(session: SessionRecord): SessionRecord {
   const { spawnIntent: intent, taskDispatchReceipt: receipt } = record;
   durableCheck(
     receipt !== undefined &&
+      record.taskDispatchAuthIntent === undefined &&
       record.spawnReceipt !== undefined &&
       record.status === "spawning" &&
       record.worktree &&
@@ -3233,6 +3311,7 @@ export function archiveSessions(
         try {
           const record = readRawSessionFile(sourcePath);
           if (!initial || record.id !== member.id || record.project !== member.project) return;
+          if (record.taskDispatchAuthIntent) return;
           if (canArchive && !canArchive(normalizeSessionRecord(record))) return;
         } catch (error) {
           if (!(error instanceof InvalidSessionMetadataError)) throw error;

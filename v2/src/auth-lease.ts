@@ -134,7 +134,13 @@ export class AuthLease {
 
   async register(
     sessionId: string,
-    { preserveCooldown = false }: { preserveCooldown?: boolean } = {},
+    {
+      preserveCooldown = false,
+      durableCleanup = false,
+    }: {
+      preserveCooldown?: boolean;
+      durableCleanup?: boolean;
+    } = {},
   ): Promise<AuthRegistration> {
     const leaseId = this.leaseIdFor(sessionId);
     let response: Response;
@@ -150,7 +156,7 @@ export class AuthLease {
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
     } catch (error) {
-      await this.releaseQuietly(leaseId);
+      if (!durableCleanup) await this.releaseQuietly(leaseId);
       throw new AuthorizationError(`Host authorization lease unreachable: ${errorMessage(error)}`);
     }
     const body: unknown = await response.json().catch(() => undefined);
@@ -176,7 +182,7 @@ export class AuthLease {
     }
     const parsed = registrationSchema.safeParse(body);
     if (!parsed.success || parsed.data.sessionId !== leaseId || parsed.data.provider !== "codex") {
-      await this.releaseQuietly(leaseId);
+      if (!durableCleanup) await this.releaseQuietly(leaseId);
       throw new AuthorizationError("Host authorization lease returned an invalid registration");
     }
     return { ...parsed.data, sessionId, leaseUrl: this.leaseUrl };

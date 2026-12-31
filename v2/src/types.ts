@@ -1529,6 +1529,7 @@ export interface SessionRecord {
   spawnIntent?: DurableSpawnIntent & { keepClaudePreflightAuthorization?: boolean };
   spawnReceipt?: DurableSpawnReceipt;
   taskDispatchReceipt?: TaskDispatchReceipt;
+  taskDispatchAuthIntent?: TaskDispatchAuthIntent;
   branch: string;
   branchSource?: BranchSource;
   pr?: SessionPrBinding;
@@ -1795,6 +1796,7 @@ export interface SessionView extends Omit<
   | "blockedTriggerNotices"
   | "spawnIntent"
   | "taskDispatchReceipt"
+  | "taskDispatchAuthIntent"
   | "sidecarLaunches"
   | "tokenUsage"
   | "preflightTokenUsage"
@@ -2066,6 +2068,14 @@ export interface TaskDispatchReceipt {
   taskId: string;
   sessionId: string;
   plan: TaskDispatchWorktreePlan;
+}
+
+/** Route of an unacknowledged first managed binding. Stored only on its joined Session. */
+export interface TaskDispatchAuthIntent {
+  runId: string;
+  provider: "claude" | "codex";
+  accountId: string | null;
+  lease?: { url: string; id: string };
 }
 
 export interface DurableSpawnIntent {
