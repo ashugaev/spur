@@ -37,14 +37,15 @@ SCENARIOS
   Review prompt/docs/tooling changes statically in both lanes; publish each lane's own verdict without runtime/browser rows.
   Keep required live/browser evidence for changed flows; targeted tests never replace those rows.
   Classify findings per FEEDBACK; retain available findings and bounded exclusions.
-  Attest every changed path/caller as internal or semantic interface scope; assessment schema: v2/src/review-interface.ts. Missing, unknown or disagreeing lanes block exemption.
+  Attest every changed path/caller as internal or semantic interface scope; assessment schema: v2/src/review-interface.ts. Owner reconciles lane scope per MERGE AUTHORITY.
 
 DELTA
 
   Compare last evidenced H/B with current pair; inspect changed code, direct callers and affected configuration.
   Rerun affected rows and named test files; retain unaffected evidence with boundary-grounded rationale.
   Missing baseline or rewritten history requires fresh review within changed-code/direct-caller scope.
-  Inspect current H/B and affected prerequisites once per wake. On `review:requested` or authenticated consent change, derive fresh assessment from code and callers at same H/B.
+  Inspect current H/B and affected prerequisites once per wake. On `review:requested`, derive fresh assessment from code and callers at same H/B.
+  On a consent-only wake at unchanged H/B, reuse current assessment and final evidence.
   Compare normalized status, manifest/baseline digests and disposition paths, callers and surfaces against latest authenticated final App assessment for lane and H/B. Ignore order and incidental evidence names.
   Resume current PENDING attempt. Reconcile uncertain publication with its exact request before comparing final assessments or starting another attempt.
   Start fresh attempt for changed attestation inputs at same H/B under existing review authorization. Skip rerun and republication when H/B, boundaries, prerequisites and inputs match. Recover pending owner handoff on every wake.
