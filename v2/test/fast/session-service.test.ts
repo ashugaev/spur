@@ -317,6 +317,7 @@ import type * as agentModelsModule from "../../src/agents/models.js";
 import type * as openCodeModule from "../../src/agents/opencode.js";
 import type * as sessionArtifactsModule from "../../src/session-artifacts.js";
 import type * as runtimeTmuxModule from "../../src/runtime-tmux.js";
+import type * as configModule from "../../src/config.js";
 import type * as registryModule from "../../src/registry.js";
 import type * as sharedMemoryModule from "../../src/shared-memory.js";
 import type * as todoModule from "../../src/todo.js";
@@ -98488,7 +98489,13 @@ describe("SessionService", () => {
       });
     }
     async function recoverySetup(...records: SessionRecord[]) {
-      loadConfigMock.mockReturnValue({ ...baseConfig(), runtimeRecovery: { enabled: true } });
+      const { parseConfigText } = await vi.importActual<typeof configModule>("../../src/config.js");
+      loadConfigMock.mockReturnValue(
+        parseConfigText(
+          "/tmp/spur.yaml",
+          JSON.stringify({ ...baseConfig(), tags: {}, runtimeRecovery: { enabled: true } }),
+        ),
+      );
       const sessions = createSessionStore(...records);
       getTmuxPanePidMock.mockResolvedValue(process.pid);
       lookupTmuxPanePidMock.mockResolvedValue({
@@ -98505,7 +98512,8 @@ describe("SessionService", () => {
       };
       const loseAgain = () => {
         const current = sessions.get("api-1");
-        if (!current?.runtimeRecovery) throw new Error("Missing recovery episode");
+        if (!current?.runtimeRecovery || !current.agentLaunchId)
+          throw new Error("Missing recovery episode or launch");
         internals.restoreWarmupUntil.delete(current.id);
         sessions.set(current.id, {
           ...current,
@@ -98572,10 +98580,7 @@ describe("SessionService", () => {
           const pending = internals.runRuntimeRecoveryTick();
           try {
             if (change === "disable")
-              service.applyConfig(
-                { ...baseConfig(), runtimeRecovery: { enabled: false } } as AppConfig,
-                [],
-              );
+              service.applyConfig({ ...service.config, runtimeRecovery: { enabled: false } }, []);
             if (change === "memory") internals.memoryHold.engaged = true;
             if (change === "load") vi.mocked(internals.readHostLoadPerCpu).mockReturnValue(4.01);
             if (change === "budget")
@@ -98650,7 +98655,8 @@ describe("SessionService", () => {
             if (change === "pause")
               current = { ...current, status: "paused", stopReason: "manual_pause" };
             if (change === "launch") current = { ...current, agentLaunchId: "replacement" };
-            if (change === "episode")
+            if (change === "episode") {
+              if (!current.agentLaunchId) throw new Error("Episode fixture requires a launch");
               current = {
                 ...current,
                 runtimeRecovery: {
@@ -98659,8 +98665,10 @@ describe("SessionService", () => {
                   attempts: 0,
                 },
               };
+            }
             if (change === "question") current = question(current);
             if (change === "consent") {
+              if (!current.agentLaunchId) throw new Error("Consent fixture requires a launch");
               const { proposeConsent } = await import("../../src/review-interface-consent.js");
               const consent = proposeConsent(
                 {
@@ -98695,10 +98703,7 @@ describe("SessionService", () => {
             if (change === "question" || change === "consent")
               expect(internals.hasColdInputRequest({ ...current, status: "running" })).toBe(true);
             if (change === "disable")
-              service.applyConfig(
-                { ...baseConfig(), runtimeRecovery: { enabled: false } } as AppConfig,
-                [],
-              );
+              service.applyConfig({ ...service.config, runtimeRecovery: { enabled: false } }, []);
             writeSessionMock.mockClear();
             lock.release();
             await pending;
@@ -98754,7 +98759,7 @@ describe("SessionService", () => {
             const preview = service.previewConfigConnect("/tmp/spur.yaml");
             expect(preview.config.projects).toEqual(baseline.config.projects);
             expect(preview.registryPaths).toEqual(baseline.registryPaths);
-            expect(preview.invalidConfigs).toEqual([]);
+            expect(preview).toMatchObject({ invalidConfigs: [] });
             expect(preview.projectOwners).toEqual(nextOwners);
             expect(preview.changed).toBe(true);
             service.applyConfig(preview.config, preview.registryPaths, {
@@ -98799,7 +98804,7 @@ describe("SessionService", () => {
         const original = service.restore.bind(service);
         let blocker: ReturnType<SessionLifecycleRegister["begin"]> | undefined;
         vi.spyOn(service, "restore").mockImplementation((...args) => {
-          blocker = internals.lifecycle.begin("pause", ["api-1"]);
+          blocker = internals.lifecycle.begin("complete", ["api-1"]);
           return original(...args);
         });
         const settle = () => {
@@ -98880,6 +98885,7 @@ describe("SessionService", () => {
             record.status = "running";
             record.agentLaunchId = "restored-launch";
           }
+          if (!record.agentLaunchId) throw new Error("Episode fixture requires a launch");
           const { service, sessions, internals } = await recoverySetup(record);
           const observed = {
             session: record,
@@ -99082,10 +99088,10 @@ describe("SessionService", () => {
       const { service, internals } = await recoverySetup(lostRecord("api-1"), lostRecord("api-2"));
       service.applyConfig(
         {
-          ...baseConfig(),
+          ...service.config,
           runtimeRecovery: { enabled: true },
-          sessionGc: { ...baseConfig().sessionGc, enabled: true, olderThanDays: 0 },
-        } as AppConfig,
+          sessionGc: { ...service.config.sessionGc, enabled: true, olderThanDays: 0 },
+        },
         [],
       );
       workspaceExistsMock.mockReturnValue(false);
@@ -99233,10 +99239,7 @@ describe("SessionService", () => {
           await lock.entered;
           try {
             if (change === "disable" || change === "mixed-birth")
-              service.applyConfig(
-                { ...baseConfig(), runtimeRecovery: { enabled: false } } as AppConfig,
-                [],
-              );
+              service.applyConfig({ ...service.config, runtimeRecovery: { enabled: false } }, []);
             if (change === "memory") internals.memoryHold.engaged = true;
             const current = sessions.get("api-1")!;
             if (change === "question") sessions.set(current.id, question(current));

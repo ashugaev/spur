@@ -45,6 +45,11 @@ function withoutRecovery(): SessionRecord {
   return record;
 }
 
+function withoutLaunch(): SessionRecord {
+  const { agentLaunchId: _agentLaunchId, ...record } = lostRecord();
+  return record;
+}
+
 const context = (
   nowMs: number,
   overrides: Partial<{ workspacePresent: boolean; blockingError: boolean }> = {},
@@ -77,7 +82,7 @@ describe("runtimeRecoveryVerdict", () => {
     ["lost 6h ago", lostRecord(), context(LOST_MS + RUNTIME_RECOVERY_WINDOW_MS)],
     ["no runtimeRecovery", withoutRecovery(), context(LOST_MS + 1)],
     ["manual_pause", lostRecord({ stopReason: "manual_pause" }), context(LOST_MS + 1)],
-    ["missing launch", lostRecord({ agentLaunchId: undefined }), context(LOST_MS + 1)],
+    ["missing launch", withoutLaunch(), context(LOST_MS + 1)],
     ["empty launch", lostRecord({ agentLaunchId: "" }), context(LOST_MS + 1)],
     ["different launch", lostRecord({ agentLaunchId: "launch-2" }), context(LOST_MS + 1)],
     ["future loss", lostRecord(), context(LOST_MS - 1)],
