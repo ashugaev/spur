@@ -12,7 +12,7 @@ Hidden from `--help`: `daemon start|stop|restart`, `slots`, `sidecar start|stop|
 
 ## doctor
 
-Read-only host/config/daemon health check; `project-checkout-current:<id>` warns when a `worktree: true` project's `path` is off `defaultBranch` or has tracked changes, and names `--shared` sessions working there; `--scaffold` writes local `spur.yaml`; `spur-*-persistence` requires persistent enablement of installed required services; `v2/src/host-install.ts`.
+Read-only host/config/daemon health check; `project-checkout-current:<id>` warns when a `worktree: true` project's `path` is off `defaultBranch` or has uncommitted changes (untracked files included), and names `--shared` sessions working there; `--scaffold` writes local `spur.yaml`; `spur-*-persistence` requires persistent enablement of installed required services; `v2/src/host-install.ts`.
 
 ## gc
 

@@ -1134,7 +1134,7 @@ describe("checkProjectWorkspace", () => {
     mockGitFailure("missing local"); // branchRefsExist: refs/heads/main
     mockGitSuccess(); // branchRefsExist: refs/remotes/origin/main
     mockGitSuccess("refs/heads/main"); // D4: readAttachedBranch
-    mockGitSuccess(); // D4: status --porcelain
+    mockGitSuccess(); // D4: status --short -- .
 
     const checks = await checkProjectWorkspace(baseProjectInput);
 
@@ -1149,8 +1149,8 @@ describe("checkProjectWorkspace", () => {
     expect(mockExecFileAsync).toHaveBeenCalledTimes(5);
     expect(mockExecFileAsync).toHaveBeenLastCalledWith(
       "git",
-      ["--no-optional-locks", "status", "--porcelain", "--untracked-files=no"],
-      gitProbeOpts("/repo/api"),
+      ["--no-optional-locks", "status", "--short", "--", "."],
+      gitOpts("/repo/api"),
     );
   });
 

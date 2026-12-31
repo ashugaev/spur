@@ -18,7 +18,7 @@ Admission variables `SPUR_CODE_REVIEW_ACTOR`, `SPUR_BROWSER_REVIEW_ACTOR`: disti
 
 Registered project config paths persist in `config-registry.json` under `dataDir`; a config inside `worktreeDir` is never registered. `spur doctor`'s `config-registry` check flags dead/worktree-internal entries. Mechanics: `v2/src/registry.ts`.
 
-A spawn or reopen fast-forwards the project checkout. When that changes the content of a registered `spur.yaml`, the daemon reloads the registry at the next project checkout tick, within 5 min, and logs `daemon.registry.reloaded`. Checkout off `defaultBranch` or with tracked changes gets no fast-forward: [spur doctor](commands.md#doctor) warns, and the daemon logs `daemon.project.checkout_drift` (`warn`) once per drift episode and `daemon.project.checkout_restored` (`info`) once when the checkout is clean on `defaultBranch` with no `--shared` session in it. Episode state persists in `<dataDir>/project-checkout-alerts.json`, so a restart adds no line. Event log only, `worktree: true` projects; `v2/src/project-checkout.ts`.
+A defaultBranch fast-forward that changes a registered `spur.yaml` reloads the registry within 5 min (`daemon.registry.reloaded`); checkout off `defaultBranch` or with uncommitted changes logs `daemon.project.checkout_drift`/`checkout_restored` once per episode, state in `<dataDir>/project-checkout-alerts.json`: `v2/src/project-checkout.ts`.
 
 ## Local project config
 

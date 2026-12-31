@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { readEventLog, resetEventLogCollapse } from "../../src/event-log.js";
@@ -152,5 +152,32 @@ describe("config change during worktree creation", () => {
     await create(service, f);
     await tick(service);
     expect(changes).toEqual([]);
+  });
+});
+
+describe("project checkout tick failure", () => {
+  const warnings = (dataDir: string) =>
+    readEventLog(dataDir).filter(
+      (entry) =>
+        entry.event === "daemon.registry.warning" &&
+        entry.message?.startsWith("Project checkout check failed"),
+    );
+
+  it("logs a repeating failure once and again only after it clears", async () => {
+    const f = await fixture("main");
+    const service = f.start();
+    const stateFile = join(f.dataDir, "project-checkout-alerts.json");
+    mkdirSync(stateFile, { recursive: true });
+
+    await tick(service);
+    await tick(service);
+    expect(warnings(f.dataDir)).toHaveLength(1);
+
+    rmSync(stateFile, { recursive: true });
+    await tick(service);
+    mkdirSync(stateFile);
+    resetEventLogCollapse();
+    await tick(service);
+    expect(warnings(f.dataDir)).toHaveLength(2);
   });
 });

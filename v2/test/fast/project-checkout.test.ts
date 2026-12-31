@@ -1,9 +1,10 @@
-import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 import { readEventLog, resetEventLogCollapse } from "../../src/event-log.js";
 import {
   followProjectConfig,
+  observeProjectCheckouts,
   ProjectCheckoutAlerts,
   registryPathsInCheckout,
   sharedCheckoutSessionIds,
@@ -77,11 +78,11 @@ async function makeRepo(): Promise<RepoFixture> {
 }
 
 describe("inspectProjectCheckout", () => {
-  it("reports the attached branch, detached HEAD and tracked changes only", async () => {
+  it("reports the attached branch, detached HEAD and uncommitted changes", async () => {
     const repo = await makeRepo();
     await expect(inspectProjectCheckout(repo.checkout)).resolves.toEqual({
       branch: "main",
-      trackedChanges: false,
+      uncommittedChanges: false,
     });
 
     await git(repo.checkout, "checkout", "-b", "feature/x");
@@ -94,17 +95,30 @@ describe("inspectProjectCheckout", () => {
 
     writeFileSync(join(repo.checkout, "untracked.txt"), "x\n");
     await expect(inspectProjectCheckout(repo.checkout)).resolves.toMatchObject({
-      trackedChanges: false,
+      uncommittedChanges: true,
     });
+    rmSync(join(repo.checkout, "untracked.txt"));
 
     writeFileSync(join(repo.checkout, "spur.yaml"), "v: 2\n");
     await expect(inspectProjectCheckout(repo.checkout)).resolves.toMatchObject({
-      trackedChanges: true,
+      uncommittedChanges: true,
     });
 
     await git(repo.checkout, "add", "spur.yaml");
     await expect(inspectProjectCheckout(repo.checkout)).resolves.toMatchObject({
-      trackedChanges: true,
+      uncommittedChanges: true,
+    });
+  });
+
+  it("scopes the reading to the project path, like the spawn gate", async () => {
+    const repo = await makeRepo();
+    writeFileSync(join(repo.checkout, "root-only.txt"), "x\n");
+    await expect(inspectProjectCheckout(join(repo.checkout, "sub"))).resolves.toMatchObject({
+      uncommittedChanges: false,
+    });
+    writeFileSync(join(repo.checkout, "sub", "new.txt"), "x\n");
+    await expect(inspectProjectCheckout(join(repo.checkout, "sub"))).resolves.toMatchObject({
+      uncommittedChanges: true,
     });
   });
 });
@@ -128,26 +142,32 @@ describe("checkProjectWorkspace D4", () => {
     });
   });
 
-  it("warns with branch, tracked changes and shared session ids", async () => {
+  it("warns with branch, uncommitted changes and shared session ids", async () => {
     const repo = await makeRepo();
     await git(repo.checkout, "checkout", "-b", "feature/x");
     writeFileSync(join(repo.checkout, "spur.yaml"), "v: 2\n");
     const check = d4(await checkProjectWorkspace(input(repo, ["api-1", "api-2"])));
     expect(check).toMatchObject({ ok: false, severity: "warn" });
     expect(check?.detail).toContain("feature/x");
-    expect(check?.detail).toContain("tracked changes present");
+    expect(check?.detail).toContain("uncommitted changes present");
     expect(check?.detail).toContain("shared sessions: api-1, api-2");
   });
 
-  it("warns on tracked changes while on defaultBranch, ignoring untracked files", async () => {
+  it("warns on a tracked edit while on defaultBranch", async () => {
     const repo = await makeRepo();
-    writeFileSync(join(repo.checkout, "untracked.txt"), "x\n");
-    expect(d4(await checkProjectWorkspace(input(repo)))).toMatchObject({ ok: true });
     writeFileSync(join(repo.checkout, "spur.yaml"), "v: 2\n");
     const check = d4(await checkProjectWorkspace(input(repo)));
     expect(check).toMatchObject({ ok: false, severity: "warn" });
-    expect(check?.detail).toContain("tracked changes present");
+    expect(check?.detail).toContain("uncommitted changes present");
     expect(check?.detail).not.toContain("not defaultBranch");
+  });
+
+  it("warns on an untracked file alone while on defaultBranch", async () => {
+    const repo = await makeRepo();
+    writeFileSync(join(repo.checkout, "untracked.txt"), "x\n");
+    const check = d4(await checkProjectWorkspace(input(repo)));
+    expect(check).toMatchObject({ ok: false, severity: "warn" });
+    expect(check?.detail).toContain("uncommitted changes present");
   });
 
   it("names a detached HEAD", async () => {
@@ -192,13 +212,13 @@ function drifted(projectId = "api", overrides: Partial<CheckoutObservation> = {}
     path: "/repo/api",
     defaultBranch: "main",
     branch: "feature/x",
-    trackedChanges: false,
+    uncommittedChanges: false,
     sharedSessionIds: [],
     ...overrides,
   } as CheckoutObservation;
 }
 const healthy = (projectId = "api") =>
-  drifted(projectId, { branch: "main", trackedChanges: false });
+  drifted(projectId, { branch: "main", uncommittedChanges: false });
 
 describe("ProjectCheckoutAlerts", () => {
   beforeEach(() => resetEventLogCollapse());
@@ -213,7 +233,10 @@ describe("ProjectCheckoutAlerts", () => {
     const alerts = new ProjectCheckoutAlerts({ dataDir });
     await alerts.evaluate([drifted()], new Date());
     await alerts.evaluate([drifted()], new Date());
-    await alerts.evaluate([drifted("api", { trackedChanges: true, branch: "other" })], new Date());
+    await alerts.evaluate(
+      [drifted("api", { uncommittedChanges: true, branch: "other" })],
+      new Date(),
+    );
     expect(lines(dataDir)).toEqual(["daemon.project.checkout_drift"]);
     const [entry] = readEventLog(dataDir);
     expect(entry).toMatchObject({
@@ -236,6 +259,19 @@ describe("ProjectCheckoutAlerts", () => {
     await new ProjectCheckoutAlerts({ dataDir }).evaluate([drifted()], new Date());
     await new ProjectCheckoutAlerts({ dataDir }).evaluate([drifted()], new Date());
     expect(lines(dataDir)).toEqual(["daemon.project.checkout_drift"]);
+  });
+
+  it("logs a drift line for an untracked file alone on defaultBranch, once", async () => {
+    const repo = await makeRepo();
+    writeFileSync(join(repo.checkout, "untracked.txt"), "x\n");
+    const dataDir = await createTempDir("spur-checkout-alerts-");
+    const alerts = new ProjectCheckoutAlerts({ dataDir });
+    const project = { path: repo.checkout, defaultBranch: "main", worktree: true };
+    for (let run = 0; run < 2; run += 1) {
+      await alerts.evaluate(await observeProjectCheckouts({ api: project }, []), new Date());
+    }
+    expect(lines(dataDir)).toEqual(["daemon.project.checkout_drift"]);
+    expect(readEventLog(dataDir)[0]).toMatchObject({ details: { uncommittedChanges: true } });
   });
 
   it("keeps the episode open while a shared session lives, then closes it once", async () => {

@@ -40,7 +40,7 @@ export type CheckoutObservation =
       path: string;
       defaultBranch: string;
       branch: string | null;
-      trackedChanges: boolean;
+      uncommittedChanges: boolean;
       sharedSessionIds: string[];
     }
   | { kind: "unknown"; projectId: string };
@@ -113,11 +113,11 @@ export class ProjectCheckoutAlerts {
         path: observation.path,
         branch: observation.branch,
         defaultBranch: observation.defaultBranch,
-        trackedChanges: observation.trackedChanges,
+        uncommittedChanges: observation.uncommittedChanges,
         sharedSessionIds: observation.sharedSessionIds,
       };
       const drifted =
-        observation.branch !== observation.defaultBranch || observation.trackedChanges;
+        observation.branch !== observation.defaultBranch || observation.uncommittedChanges;
       if (known) {
         if (drifted || observation.sharedSessionIds.length > 0) {
           next.push(known);

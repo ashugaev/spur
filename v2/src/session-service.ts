@@ -4873,6 +4873,7 @@ export class SessionService {
   /** Registered spur.yaml paths a spawn fast-forward rewrote, drained by the checkout tick. */
   private readonly pendingConfigChanges = new Map<string, string>();
   private projectCheckoutTickRunning = false;
+  private projectCheckoutFailure: string | undefined;
   private readonly authTerminals: AuthTerminalLogins;
   private authSnapshot: { at: number; run: Promise<AuthProxyState> } | undefined;
   private authLeaseClient: AuthLease | undefined;
@@ -11404,6 +11405,17 @@ export class SessionService {
         await observeProjectCheckouts(this.config.projects, listSessions(this.config.dataDir)),
         new Date(),
       );
+      this.projectCheckoutFailure = undefined;
+    } catch (error) {
+      // One line per distinct failure; a repeating failure stays quiet until it clears or changes.
+      const message = error instanceof Error ? error.message : String(error);
+      if (message !== this.projectCheckoutFailure) {
+        this.projectCheckoutFailure = message;
+        this.logEvent("daemon.registry.warning", {
+          level: "warn",
+          message: `Project checkout check failed: ${message}`,
+        });
+      }
     } finally {
       this.projectCheckoutTickRunning = false;
     }

@@ -927,21 +927,17 @@ async function hasOriginRemote(repoPath: string): Promise<boolean> {
 export interface ProjectCheckoutState {
   /** Attached local branch, or null for a detached HEAD. */
   branch: string | null;
-  /** Staged or unstaged edits to tracked files; untracked files are ignored. */
-  trackedChanges: boolean;
+  /** Same reading as the spawn fast-forward gate: staged, unstaged or untracked, scoped to `path`. */
+  uncommittedChanges: boolean;
 }
 
 /** Read-only probe: no optional index lock, no fetch, no workspace lock. */
 export async function inspectProjectCheckout(path: string): Promise<ProjectCheckoutState> {
-  const [branch, status] = await Promise.all([
+  const [branch, uncommittedChanges] = await Promise.all([
     readAttachedBranch(path),
-    runGit(
-      path,
-      ["--no-optional-locks", "status", "--porcelain", "--untracked-files=no"],
-      GIT_READ_TIMEOUT_MS,
-    ),
+    hasUncommittedChanges(path, [], { readOnly: true }),
   ]);
-  return { branch, trackedChanges: status.length > 0 };
+  return { branch, uncommittedChanges };
 }
 
 async function fetchOrigin(repoPath: string): Promise<void> {
@@ -1285,14 +1281,14 @@ export async function checkProjectWorkspace(
     return checks;
   }
   const onDefaultBranch = checkout.branch === defaultBranch;
-  const current = onDefaultBranch && !checkout.trackedChanges;
+  const current = onDefaultBranch && !checkout.uncommittedChanges;
   const problems = [
     ...(onDefaultBranch
       ? []
       : [
           `${path} is on ${checkout.branch ?? "detached HEAD"}, not defaultBranch "${defaultBranch}"`,
         ]),
-    ...(checkout.trackedChanges ? ["tracked changes present"] : []),
+    ...(checkout.uncommittedChanges ? ["uncommitted changes present"] : []),
     ...(!current && input.sharedSessionIds.length > 0
       ? [`shared sessions: ${input.sharedSessionIds.join(", ")}`]
       : []),
@@ -1311,12 +1307,15 @@ export async function checkProjectWorkspace(
   return checks;
 }
 
+/** `readOnly` adds --no-optional-locks so a doctor read never writes .git. */
 export async function hasUncommittedChanges(
   worktreePath: string,
   ignoredPaths: string[] = [],
+  options: { readOnly?: boolean } = {},
 ): Promise<boolean> {
   const output = await git(
     worktreePath,
+    ...(options.readOnly ? ["--no-optional-locks"] : []),
     "status",
     "--short",
     "--",
