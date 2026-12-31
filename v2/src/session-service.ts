@@ -515,6 +515,17 @@ import {
 } from "./runtime-tmux.js";
 import { runScriptProcess } from "./event-sources/script-process.js";
 import {
+  hostLoadPerCpu,
+  RUNTIME_RECOVERY_MAX_IN_FLIGHT,
+  RUNTIME_RECOVERY_MAX_LOAD_PER_CPU,
+  RUNTIME_RECOVERY_MAX_PER_HOUR,
+  RUNTIME_RECOVERY_TICK_MS,
+  RUNTIME_RECOVERY_WINDOW_MS,
+  runtimeRecoveryAnchorMs,
+  runtimeRecoveryResetDue,
+  runtimeRecoveryVerdict,
+} from "./runtime-recovery.js";
+import {
   isSystemdOomdPresent,
   readCgroupMemorySnapshot,
   readCgroupPressure,
@@ -814,6 +825,7 @@ import {
   type SharedMemoryScope,
   type StartSidecarRequest,
   type SessionRecord,
+  type RuntimeRecoveryRecord,
   type FinalQuestionAnswerBinding,
   type ClaudeStatusOwner,
   type RateLimitClearResult,
@@ -1671,6 +1683,36 @@ export class HandoffTargetNotStalledError extends Error {
     super(message);
     this.payload = { code: this.code, sessionId, status, error: message };
   }
+}
+
+type RestoreLaunchMessage = "default" | "none";
+
+interface RuntimeRecoveryClaim {
+  expected: SessionRecord;
+  before: RuntimeRecoveryRecord;
+  after: RuntimeRecoveryRecord;
+  launchMessage: RestoreLaunchMessage;
+  effectsStarted: boolean;
+  cleanup: boolean;
+  operationOwner?: SessionLifecycleSnapshot;
+}
+
+class RuntimeRecoveryLostRaceError extends Error {}
+
+function sameRuntimeRecoveryLaunch(left: SessionRecord, right: SessionRecord): boolean {
+  return Boolean(
+    left.agentLaunchId?.trim() &&
+    left.agentLaunchId === right.agentLaunchId &&
+    sameSessionRuntimeOwner(left, right) &&
+    isDeepStrictEqual(left.auth, right.auth),
+  );
+}
+
+function sameRuntimeRecoveryOwner(left: SessionRecord, right: SessionRecord): boolean {
+  return (
+    sameRuntimeRecoveryLaunch(left, right) &&
+    isDeepStrictEqual(left.runtimeRecovery, right.runtimeRecovery)
+  );
 }
 
 export class SessionNotRestorableError extends Error {
@@ -5589,6 +5631,15 @@ export class SessionService {
     engagedAtMs: number | null;
     engagedCause: MemoryDenialCause | null;
   } = { engaged: false, clearTicks: 0, engagedAtMs: null, engagedCause: null };
+  private readonly serviceStartedAtMs = Date.now();
+  private runtimeRecoveryTimer: NodeJS.Timeout | null = null;
+  private runtimeRecoveryRunning = false;
+  private readonly runtimeRecoveryInFlight = new Set<string>();
+  private runtimeRecoveryStarts: number[] = [];
+  private readonly runtimeRecoveryAbort = new AbortController();
+  private readonly runtimeObservedAlive = new Map<string, SessionRecord>();
+  private readonly runtimeRecoveryWorkingSeen = new Map<string, SessionRecord>();
+  private readonly runtimeRecoveryRefused = new Map<string, SessionRecord>();
   private readonly stateCache = new Map<
     string,
     { state: SessionState; classifiedAt: number; owner: SessionRecord }
@@ -6035,6 +6086,7 @@ export class SessionService {
     this.startReaperLoop();
     this.startSessionGcLoop();
     this.startQuotaRecheckLoop();
+    this.startRuntimeRecoveryLoop();
   }
 
   /**
@@ -6126,6 +6178,10 @@ export class SessionService {
     this.transitionsBinding = undefined;
     this.admissionStopped = true;
     this.startupReceiptAbort.abort();
+    this.runtimeRecoveryAbort.abort();
+    this.runtimeObservedAlive.clear();
+    this.runtimeRecoveryWorkingSeen.clear();
+    this.runtimeRecoveryRefused.clear();
     this.durableSpawnIds.clear();
     this.taskDispatchAuthorizationResults.clear();
     void this.trackBackgroundLoop(this.taskBinder.closeSessionJournalScan());
@@ -6187,7 +6243,348 @@ export class SessionService {
       clearInterval(this.quotaRecheckTimer);
       this.quotaRecheckTimer = null;
     }
+    if (this.runtimeRecoveryTimer) {
+      clearInterval(this.runtimeRecoveryTimer);
+      this.runtimeRecoveryTimer = null;
+    }
     this.stopDashboardCacheLoop();
+  }
+
+  private startRuntimeRecoveryLoop(): void {
+    if (this.runtimeRecoveryTimer) return;
+    this.runtimeRecoveryTimer = setInterval(() => {
+      void this.trackBackgroundLoop(this.runRuntimeRecoveryTick());
+    }, RUNTIME_RECOVERY_TICK_MS);
+    this.runtimeRecoveryTimer.unref();
+  }
+
+  private readHostLoadPerCpu(): number {
+    return hostLoadPerCpu();
+  }
+
+  private runtimeRecoveryGlobalAllowed(claimed = false): boolean {
+    const starts = this.runtimeRecoveryStarts.filter((at) => Date.now() - at < 60 * 60_000);
+    return (
+      this.config.runtimeRecovery.enabled &&
+      !this.isDeliveryStopped() &&
+      !this.sessionGcRunning &&
+      !this.memoryHold.engaged &&
+      this.runtimeRecoveryInFlight.size < RUNTIME_RECOVERY_MAX_IN_FLIGHT + (claimed ? 1 : 0) &&
+      starts.length < RUNTIME_RECOVERY_MAX_PER_HOUR + (claimed ? 1 : 0) &&
+      this.readHostLoadPerCpu() <= RUNTIME_RECOVERY_MAX_LOAD_PER_CPU
+    );
+  }
+
+  private runtimeRecoveryProtected(record: SessionRecord): boolean {
+    // The public task view hides stopped records. Guard the same saved launch's
+    // request before restoring it; this projection grants no runtime authority.
+    const requestOwner =
+      record.status === "stopped" ? { ...record, status: "running" as const } : record;
+    const refused = this.runtimeRecoveryRefused.get(record.id);
+    return (
+      (refused !== undefined && sameRuntimeRecoveryLaunch(refused, record)) ||
+      this.isUnconfirmedHandoffSuccessor(record) ||
+      this.hasColdInputRequest(requestOwner) ||
+      Boolean(record.queuedMessageTyped) ||
+      Boolean(record.submitUnconfirmedAt) ||
+      Boolean(record.rateLimitedAt) ||
+      this.isLiveStateRateLimited(record) ||
+      this.durableSpawnIds.has(record.id) ||
+      Boolean(record.spawnIntent && record.spawnIntent.submission.state !== "confirmed") ||
+      hasFencedCodexStartupCheckpoint(record)
+    );
+  }
+
+  private runtimeRecoveryVerdictFor(record: SessionRecord, nowMs: number) {
+    return runtimeRecoveryVerdict(record, {
+      nowMs,
+      daemonStartedAtMs: this.serviceStartedAtMs,
+      workspacePresent: workspaceExists(record.worktreePath),
+      blockingError: hasSessionErrorEvidence(record) || this.runtimeRecoveryProtected(record),
+    });
+  }
+
+  private runtimeRecoveryBusy(record: SessionRecord): boolean {
+    return (
+      this.isInRestoreWarmup(record.id) ||
+      this.launchesInFlight.has(record.id) ||
+      this.spawnsInFlight.has(record.id) ||
+      this.paneWriteLocks.has(record.tmuxSession) ||
+      this.lifecycle.snapshot(record.id).operation?.phase === "pending"
+    );
+  }
+
+  private async runRuntimeRecoveryTick(): Promise<void> {
+    if (this.runtimeRecoveryRunning || !this.runtimeRecoveryGlobalAllowed()) return;
+    this.runtimeRecoveryRunning = true;
+    try {
+      const candidates = listSessions(this.config.dataDir)
+        .flatMap((record) => {
+          const recovery = record.runtimeRecovery;
+          return recovery && !this.runtimeRecoveryInFlight.has(record.id)
+            ? [{ record, lostAtMs: Date.parse(recovery.lostAt) }]
+            : [];
+        })
+        .sort((a, b) => a.lostAtMs - b.lostAtMs);
+      for (const { record } of candidates) {
+        if (!this.runtimeRecoveryGlobalAllowed()) break;
+        const verdict = this.runtimeRecoveryVerdictFor(record, Date.now());
+        if (verdict === "exhausted")
+          await this.reportRuntimeRecoveryExhausted(record, "max_attempts");
+        else if (verdict === "eligible") await this.claimRuntimeRecovery(record);
+      }
+    } finally {
+      this.runtimeRecoveryRunning = false;
+    }
+  }
+
+  private async claimRuntimeRecovery(record: SessionRecord): Promise<void> {
+    if (this.runtimeRecoveryInFlight.has(record.id)) return;
+    const claim = await this.withSessionLifecycleLocks(this.lifecycleIdsFor(record), async () => {
+      const latest = readSession(this.config.dataDir, record.id);
+      const before = latest?.runtimeRecovery;
+      if (
+        !latest ||
+        !before ||
+        !sameRuntimeRecoveryOwner(latest, record) ||
+        !this.runtimeRecoveryGlobalAllowed() ||
+        this.runtimeRecoveryBusy(latest) ||
+        this.runtimeRecoveryVerdictFor(latest, Date.now()) !== "eligible" ||
+        this.tokenBudgetActivationError(latest)
+      )
+        return null;
+      try {
+        this.assertAdmissible(latest.project, "restore", { quiet: true });
+      } catch (error) {
+        if (error instanceof SessionAdmissionDeniedError) return null;
+        throw error;
+      }
+      const now = nowIso();
+      const after: RuntimeRecoveryRecord = {
+        ...before,
+        attempts: before.attempts + 1,
+        lastAttemptAt: now,
+        contextSentAt: before.contextSentAt ?? now,
+      };
+      const expected = { ...latest, runtimeRecovery: after };
+      writeSession(this.config.dataDir, expected);
+      this.runtimeRecoveryInFlight.add(record.id);
+      this.runtimeRecoveryStarts = this.runtimeRecoveryStarts.filter(
+        (at) => Date.now() - at < 60 * 60_000,
+      );
+      this.runtimeRecoveryStarts.push(Date.now());
+      return {
+        expected,
+        before,
+        after,
+        launchMessage: before.contextSentAt ? "none" : "default",
+        effectsStarted: false,
+        cleanup: false,
+      } satisfies RuntimeRecoveryClaim;
+    });
+    if (!claim) return;
+    this.logEvent("session.runtime.recovery.attempt", {
+      level: "info",
+      sessionId: record.id,
+      projectId: record.project,
+      message: `Restoring lost runtime of ${record.id} (attempt ${claim.after.attempts}/${AUTOMATIC_REMINDER_MAX_ATTEMPTS})`,
+      details: {
+        attempt: claim.after.attempts,
+        maxAttempts: AUTOMATIC_REMINDER_MAX_ATTEMPTS,
+        lostAt: claim.after.lostAt,
+        contextAllowed: claim.launchMessage === "default",
+      },
+    });
+    void this.trackBackgroundLoop(this.runRuntimeRecoveryAttempt(claim));
+  }
+
+  private currentRuntimeRecoveryClaim(claim: RuntimeRecoveryClaim): SessionRecord | undefined {
+    const current = readSession(this.config.dataDir, claim.expected.id);
+    if (
+      !current ||
+      !sameRuntimeRecoveryOwner(current, claim.expected) ||
+      current.status !== claim.expected.status ||
+      current.stopReason !== claim.expected.stopReason ||
+      current.error !== claim.expected.error ||
+      current.errorSource !== claim.expected.errorSource ||
+      current.serverErrorAt !== claim.expected.serverErrorAt
+    )
+      return undefined;
+    return current;
+  }
+
+  private assertRuntimeRecoveryClaim(claim: RuntimeRecoveryClaim): void {
+    const current = this.currentRuntimeRecoveryClaim(claim);
+    if (!current) {
+      if (!claim.effectsStarted)
+        throw new RuntimeRecoveryLostRaceError("Automatic restore owner changed before effects");
+      throw new Error("Automatic restore owner changed");
+    }
+    // Cleanup retains the exact owner/episode fence; only forward admission
+    // (disable, pressure or a new request) stops governing the owned unwind.
+    if (claim.cleanup) return;
+    if (
+      !this.runtimeRecoveryGlobalAllowed(true) ||
+      this.runtimeRecoveryProtected(current) ||
+      hasSessionErrorEvidence(current) ||
+      current.serverErrorAt ||
+      !workspaceExists(current.worktreePath) ||
+      this.tokenBudgetActivationError(current) ||
+      Date.now() - Date.parse(claim.after.lostAt) >= RUNTIME_RECOVERY_WINDOW_MS
+    )
+      throw new Error("Automatic restore admission changed");
+    this.assertAdmissible(current.project, "restore", {
+      quiet: true,
+      ...(current.status === "running" ? { replacingSessionId: current.id } : {}),
+    });
+  }
+
+  private async runRuntimeRecoveryAttempt(claim: RuntimeRecoveryClaim): Promise<void> {
+    const record = claim.expected;
+    try {
+      await this.restore(
+        record.id,
+        {},
+        {
+          signal: this.runtimeRecoveryAbort.signal,
+          launchMessage: claim.launchMessage,
+          automaticRecovery: claim,
+        },
+      );
+    } catch (error) {
+      if (this.isDeliveryStopped()) return;
+      if (
+        !claim.effectsStarted &&
+        !claim.before.refundedAt &&
+        error instanceof RuntimeRecoveryLostRaceError
+      ) {
+        await this.refundRuntimeRecovery(record, claim);
+      } else if (
+        claim.after.attempts >= AUTOMATIC_REMINDER_MAX_ATTEMPTS ||
+        readSession(this.config.dataDir, record.id)?.status === "errored"
+      ) {
+        await this.reportRuntimeRecoveryExhausted(
+          claim.expected,
+          claim.after.attempts >= AUTOMATIC_REMINDER_MAX_ATTEMPTS
+            ? "max_attempts"
+            : "restore_failed",
+        );
+      }
+    } finally {
+      this.runtimeRecoveryInFlight.delete(record.id);
+    }
+  }
+
+  private async refundRuntimeRecovery(
+    record: SessionRecord,
+    claim: RuntimeRecoveryClaim,
+  ): Promise<void> {
+    await this.withSessionLifecycleLocks(this.lifecycleIdsFor(record), async () => {
+      const latest = readSession(this.config.dataDir, record.id);
+      if (
+        !latest ||
+        !sameRuntimeRecoveryOwner(latest, record) ||
+        latest.status !== record.status ||
+        latest.stopReason !== record.stopReason ||
+        !isDeepStrictEqual(latest.runtimeRecovery, claim.after) ||
+        latest.runtimeRecovery?.refundedAt
+      )
+        return;
+      const { contextSentAt: _contextSentAt, ...rest } = claim.after;
+      writeSession(this.config.dataDir, {
+        ...latest,
+        runtimeRecovery: {
+          ...rest,
+          attempts: claim.before.attempts,
+          refundedAt: nowIso(),
+          ...(claim.before.contextSentAt ? { contextSentAt: claim.before.contextSentAt } : {}),
+        },
+      });
+    });
+  }
+
+  private async reportRuntimeRecoveryExhausted(
+    record: SessionRecord,
+    reason: "max_attempts" | "restore_failed",
+  ): Promise<void> {
+    const exhausted = await this.withSessionLifecycleLocks(
+      this.lifecycleIdsFor(record),
+      async () => {
+        const latest = readSession(this.config.dataDir, record.id);
+        const current = latest?.runtimeRecovery;
+        if (
+          !latest ||
+          !current ||
+          !sameRuntimeRecoveryOwner(latest, record) ||
+          current.exhaustedAt ||
+          (reason === "max_attempts"
+            ? current.attempts < AUTOMATIC_REMINDER_MAX_ATTEMPTS
+            : latest.status !== "errored")
+        )
+          return null;
+        const updated = { ...current, exhaustedAt: nowIso() };
+        writeSession(this.config.dataDir, { ...latest, runtimeRecovery: updated });
+        return updated;
+      },
+    );
+    if (exhausted)
+      this.logEvent("session.runtime.recovery.exhausted", {
+        level: "warn",
+        sessionId: record.id,
+        projectId: record.project,
+        message: `Stopped restoring lost runtime of ${record.id} after ${exhausted.attempts} attempt(s)`,
+        details: { attempts: exhausted.attempts, reason },
+      });
+  }
+
+  private async trackRuntimeRecoverySurvival(classified: SessionStateResult): Promise<void> {
+    const { session, runtime } = classified;
+    const recovery = session.runtimeRecovery;
+    const launchId = session.agentLaunchId;
+    if (
+      classified.codexRefusal ||
+      this.runtimeRecoveryProtected(session) ||
+      !recovery ||
+      !launchId?.trim() ||
+      launchId === recovery.lostLaunchId ||
+      session.status !== "running" ||
+      runtime.probeUnresponsive ||
+      !runtime.runtimeAlive ||
+      !runtime.paneUsable ||
+      !runtime.processAlive
+    )
+      return;
+    if (
+      classified.state === "working" &&
+      classified.source !== "status" &&
+      classified.agentActivityAt &&
+      classified.agentActivityAt.getTime() > runtimeRecoveryAnchorMs(recovery)
+    )
+      this.runtimeRecoveryWorkingSeen.set(session.id, session);
+    const working = this.runtimeRecoveryWorkingSeen.get(session.id);
+    if (
+      !working ||
+      !sameRuntimeRecoveryOwner(working, session) ||
+      !runtimeRecoveryResetDue(recovery, Date.now())
+    )
+      return;
+    await this.withSessionLifecycleLocks(this.lifecycleIdsFor(session), async () => {
+      const latest = readSession(this.config.dataDir, session.id);
+      if (
+        !latest ||
+        !sameRuntimeRecoveryOwner(latest, session) ||
+        latest.status !== "running" ||
+        this.runtimeRecoveryBusy(latest) ||
+        this.runtimeRecoveryProtected(latest) ||
+        hasSessionErrorEvidence(latest) ||
+        latest.serverErrorAt
+      )
+        return;
+      const { runtimeRecovery: _runtimeRecovery, ...cleared } = latest;
+      writeSession(this.config.dataDir, cleared);
+      if (this.runtimeRecoveryWorkingSeen.get(session.id) === working)
+        this.runtimeRecoveryWorkingSeen.delete(session.id);
+    });
   }
 
   private startSidecarReaper(): void {
@@ -8899,6 +9296,7 @@ export class SessionService {
       changed:
         currentSignature !== nextSignature ||
         !isDeepStrictEqual(this.config.telegram, scan.config.telegram) ||
+        !isDeepStrictEqual(this.config.runtimeRecovery, scan.config.runtimeRecovery) ||
         !isDeepStrictEqual(this.projectOwners, scan.projectOwners) ||
         scan.configPaths.length !== this.registryPaths.length ||
         scan.configPaths.some((path, index) => path !== this.registryPaths[index]) ||
@@ -8956,6 +9354,9 @@ export class SessionService {
       this.lastClassifiedLogStates.clear();
       this.probeUnresponsiveLogs.clear();
       this.psDeadlineDelivery.clear();
+      this.runtimeObservedAlive.clear();
+      this.runtimeRecoveryWorkingSeen.clear();
+      this.runtimeRecoveryRefused.clear();
       this.claudeRateLimitReconfirmOverrides.clear();
       this.codexPaneLimitObservedAt.clear();
       this.claudeCompactingOverrides.clear();
@@ -12014,6 +12415,7 @@ export class SessionService {
           return;
         }
         if (this.isDeliveryStopped()) return;
+        await this.trackRuntimeRecoverySurvival(classified);
         const prevRunState = this.lastObservedRunStates.get(view.id);
         if (view.request?.kind !== "menu") batch.runStates.set(view.id, view.state);
         if (!baseline && prevRunState === "working" && view.state === "waiting") {
@@ -12329,6 +12731,12 @@ export class SessionService {
   // killed+retainInList sessions are still enriched by its idle round-robin;
   // runDashboardCacheTick owns their pruning.
   private pruneSessionScopedState(liveIds: ReadonlySet<string>): void {
+    for (const id of this.runtimeObservedAlive.keys())
+      if (!liveIds.has(id)) this.runtimeObservedAlive.delete(id);
+    for (const id of this.runtimeRecoveryWorkingSeen.keys())
+      if (!liveIds.has(id)) this.runtimeRecoveryWorkingSeen.delete(id);
+    for (const id of this.runtimeRecoveryRefused.keys())
+      if (!liveIds.has(id)) this.runtimeRecoveryRefused.delete(id);
     this.codexRateLimitPoller.prune(liveIds);
     for (const id of this.taskStatusWrites.keys()) {
       if (!liveIds.has(id)) this.taskStatusWrites.delete(id);
@@ -13093,18 +13501,22 @@ export class SessionService {
       // correctly does NOT hold a live slot.
       const gcDeps = createGcDeps(
         this.config,
-        (session) => this.isLiveSessionRecord(session) || isStaleParked(session),
+        (session) =>
+          this.isLiveSessionRecord(session) ||
+          isStaleParked(session) ||
+          this.runtimeRecoveryInFlight.has(session.id),
       );
       // An unreadable task store throws here: the sweep is skipped (session.gc.failed).
       const holds = await gcDeps.readTaskHolds();
       const sessions = listSessions(this.config.dataDir);
       const plan = planSessionGc({
         sessions,
-        protectedSessionIds: new Set(
-          sessions
+        protectedSessionIds: new Set([
+          ...sessions
             .filter((session) => this.isLiveSessionRecord(session))
             .map((session) => session.id),
-        ),
+          ...this.runtimeRecoveryInFlight,
+        ]),
         worktreeDir: this.config.worktreeDir,
         now: new Date(),
         olderThanDays: gcConfig.olderThanDays,
@@ -33271,6 +33683,7 @@ export class SessionService {
       confirmExit?: true;
       operation?: RestoreOperationContext;
       assertCurrent?: () => void;
+      settleOwnedProcesses?: () => boolean;
     },
   ): Promise<{ exitConfirmed: boolean }> {
     const dataDir = this.config.dataDir;
@@ -33366,11 +33779,42 @@ export class SessionService {
       }
     }
     assertActive();
-    if (operation) await killTmuxSession(session.tmuxSession, operation);
-    else await killTmuxSession(session.tmuxSession);
-    assertActive();
-    const outcome = await terminateAgentProcesses(capture.status === "ok" ? capture.processes : []);
-    assertActive();
+    let terminationStarted = false;
+    let outcome: Awaited<ReturnType<typeof terminateAgentProcesses>>;
+    try {
+      if (operation) await killTmuxSession(session.tmuxSession, operation);
+      else await killTmuxSession(session.tmuxSession);
+      assertActive();
+      terminationStarted = true;
+      outcome = await terminateAgentProcesses(capture.status === "ok" ? capture.processes : []);
+      assertActive();
+    } catch (error) {
+      // Forward admission can disappear after the pane kill. Settle only the
+      // captured birth-bound handles, once, while their claim still owns them.
+      if (!terminationStarted && options.settleOwnedProcesses?.() && capture.status === "ok") {
+        const owned = capture.processes.filter((ref) => ref.identity !== null);
+        const remaining =
+          owned.length > 0 ? await terminateAgentProcesses(owned) : { status: "clear" as const };
+        if (owned.length !== capture.processes.length)
+          this.logEvent("session.agent_process.capture_unavailable", {
+            level: "warn",
+            sessionId: session.id,
+            message: "Automatic restore cleanup left process references with unverified birth",
+            details: {
+              reason: "automatic_cleanup_unverified_birth",
+              count: capture.processes.length - owned.length,
+            },
+          });
+        if (remaining.status !== "clear")
+          this.logEvent("session.agent_process.survivors", {
+            level: "error",
+            sessionId: session.id,
+            message: `Owned automatic restore cleanup left ${remaining.pids.length} survivor(s)`,
+            details: { pids: remaining.pids },
+          });
+      }
+      throw error;
+    }
     if (outcome.status === "clear") {
       // Exit is confirmed only when the pane lookup and process capture could
       // see the agent and tmux now reports no live pane for the session
@@ -35436,7 +35880,11 @@ export class SessionService {
   async restore(
     sessionId: string,
     request: RestoreSessionRequest = {},
-    options?: { signal?: AbortSignal },
+    options?: {
+      signal?: AbortSignal;
+      launchMessage?: RestoreLaunchMessage;
+      automaticRecovery?: RuntimeRecoveryClaim;
+    },
   ): Promise<SessionView> {
     const initial = readSession(this.config.dataDir, sessionId);
     if (!initial) {
@@ -35444,10 +35892,39 @@ export class SessionService {
     }
     this.assertRestoreSpawnIsUnowned(initial);
     this.assertHandoffActivationAllowed(sessionId);
-    const owner = this.beginLifecycle("restore", [sessionId], request.operationId);
-    const operation = createRestoreOperation(options?.signal, () => this.lifecycle.owns(owner));
+    const automatic = options?.automaticRecovery;
+    if (automatic) this.assertRuntimeRecoveryClaim(automatic);
+    let owner: SessionLifecycleSnapshot;
     try {
-      const result = await operation.wait(this.restoreWithPaneLock(sessionId, request, operation));
+      owner = this.beginLifecycle("restore", [sessionId], request.operationId);
+    } catch (error) {
+      if (
+        automatic &&
+        error instanceof SessionLifecycleError &&
+        error.payload.code === "session_lifecycle_conflict" &&
+        this.lifecycle.snapshot(sessionId).operation?.phase === "pending"
+      )
+        throw new RuntimeRecoveryLostRaceError(
+          "Another lifecycle owner won before automatic restore",
+        );
+      throw error;
+    }
+    if (automatic) automatic.operationOwner = owner;
+    const operation = createRestoreOperation(options?.signal, () => {
+      if (!this.lifecycle.owns(owner)) {
+        if (automatic && !automatic.effectsStarted)
+          throw new RuntimeRecoveryLostRaceError(
+            "Automatic restore lifecycle changed before effects",
+          );
+        return false;
+      }
+      if (automatic) this.assertRuntimeRecoveryClaim(automatic);
+      return true;
+    });
+    try {
+      const result = await operation.wait(
+        this.restoreWithPaneLock(sessionId, request, operation, options?.launchMessage, automatic),
+      );
       operation.assertActive();
       const settled = this.settleLifecycle(owner, true);
       return { ...result, lifecycle: settled };
@@ -35464,6 +35941,8 @@ export class SessionService {
     sessionId: string,
     request: RestoreSessionRequest,
     operation?: RestoreOperationContext,
+    launchMessage: RestoreLaunchMessage = "default",
+    automatic?: RuntimeRecoveryClaim,
   ): Promise<SessionView> {
     // No lock held here. A failed taking spawn gives closeout back before it
     // settles, so the launch below reads the final flag.
@@ -35548,6 +36027,8 @@ export class SessionService {
             prepared.claim,
             operation,
             preparedAuthorization,
+            launchMessage,
+            automatic,
           );
         } finally {
           this.launchesInFlight.delete(sessionId);
@@ -35677,6 +36158,8 @@ export class SessionService {
     claim: SessionLifecycleStamp,
     operation?: RestoreOperationContext,
     preparedAuthorization?: RestoreAuthorizationPlan,
+    launchMessage: RestoreLaunchMessage = "default",
+    automatic?: RuntimeRecoveryClaim,
   ): Promise<SessionView> {
     operation?.assertActive();
     const wait = <T>(pending: Promise<T>): Promise<T> => operation?.wait(pending) ?? pending;
@@ -35883,6 +36366,10 @@ export class SessionService {
     ) {
       throw new Error("Original conversation is unavailable for cold prompt delivery");
     }
+    if (automatic) {
+      this.assertRuntimeRecoveryClaim(automatic);
+      automatic.effectsStarted = true;
+    }
     // Clear polling only after restorability, ownership, and native-resume checks.
     // A failed clear still recovers through the bounded recheck window.
     try {
@@ -35988,6 +36475,7 @@ export class SessionService {
       // a fresh launch gets its spawn prompt back (gated below on freshLaunchFallback).
       const isPageSession = isPageProjectId(current.project);
       const shouldSendRestoreMessage =
+        launchMessage !== "none" &&
         current.status !== "paused" &&
         current.stopReason !== "manual_pause" &&
         current.stopReason !== "stale_timeout" &&
@@ -36090,6 +36578,16 @@ export class SessionService {
         await this.killAgentPaneAndConfirmExit(current, {
           failOnSurvivors: true,
           ...(operation ? { operation } : {}),
+          ...(automatic
+            ? {
+                settleOwnedProcesses: () =>
+                  Boolean(
+                    automatic.operationOwner &&
+                    this.lifecycle.owns(automatic.operationOwner) &&
+                    this.currentRuntimeRecoveryClaim(automatic),
+                  ),
+              }
+            : {}),
         });
         operation?.assertActive();
       });
@@ -36177,6 +36675,7 @@ export class SessionService {
         writeSession(this.config.dataDir, persisted);
         const normalized = readSession(this.config.dataDir, sessionId);
         if (!normalized) throw new Error(`Session ${sessionId} disappeared during restore launch`);
+        if (automatic) automatic.expected = normalized;
         return normalized;
       });
       claim = this.lifecycleStamp(provisional);
@@ -36403,6 +36902,12 @@ export class SessionService {
             retainFinalQuestionSubmit(recovered, latest),
             AGENT_SESSION_ID_REFRESH_WAIT_MS,
             operation,
+            undefined,
+            automatic
+              ? (persisted) => {
+                  automatic.expected = persisted;
+                }
+              : undefined,
           );
           operation?.assertActive();
           persistedRecovered = retainColdQueue(
@@ -36411,6 +36916,7 @@ export class SessionService {
           );
           persistedRecovered.restoredAt = nowIso();
           writeSession(this.config.dataDir, persistedRecovered);
+          if (automatic) automatic.expected = persistedRecovered;
           await this.refreshDashboardCacheEntry(persistedRecovered);
           operation?.assertActive();
           requestGitHubMergeConflictRestoreReplays(
@@ -36438,6 +36944,7 @@ export class SessionService {
           return this.enrich(persistedRecovered);
         });
       }
+      if (automatic) automatic.cleanup = true;
       const launchCandidate = this.applyReservedSidecars(
         {
           ...current,
@@ -36468,9 +36975,13 @@ export class SessionService {
           return;
         }
         if (launched) {
-          await this.retainLaunchedError(launchCandidate, error);
+          await this.retainLaunchedError(launchCandidate, error, automatic ? operation : undefined);
         } else if (cleanupGeneration) {
-          await this.killAgentPaneAndConfirmExit(launchCandidate, { failOnSurvivors: false });
+          await this.killAgentPaneAndConfirmExit(launchCandidate, {
+            failOnSurvivors: false,
+            ...(automatic && operation ? { operation } : {}),
+          });
+          operation?.assertActive();
           await this.cleanupSessionServices(latest);
         }
       });
@@ -36536,6 +37047,12 @@ export class SessionService {
         retainFinalQuestionSubmit(restored, latestBeforeCommit),
         AGENT_SESSION_ID_REFRESH_WAIT_MS,
         operation,
+        undefined,
+        automatic
+          ? (persisted) => {
+              automatic.expected = persisted;
+            }
+          : undefined,
       );
       operation?.assertActive();
       persistedRestored = retainColdQueue(
@@ -36543,6 +37060,7 @@ export class SessionService {
         readSession(this.config.dataDir, sessionId),
       );
       writeSession(this.config.dataDir, persistedRestored);
+      if (automatic) automatic.expected = persistedRestored;
       await this.startAutoStartSidecars(
         persistedRestored,
         this.getProject(current.project),
@@ -36556,6 +37074,7 @@ export class SessionService {
       if (!latestAfterSidecars) throw new Error(`Session ${sessionId} disappeared during restore`);
       const restoredWithSidecars = { ...latestAfterSidecars, restoredAt: nowIso() };
       writeSession(this.config.dataDir, restoredWithSidecars);
+      if (automatic) automatic.expected = restoredWithSidecars;
       const requestPending =
         restoredWithSidecars.queuedMessages?.coldInput &&
         this.hasColdInputRequest(restoredWithSidecars);
@@ -41338,10 +41857,30 @@ export class SessionService {
     // for the existing sidecar reaper; reconciliation performs no teardown.
     let updated: SessionRecord;
     if (terminalUnavailable) {
+      const observed = this.runtimeObservedAlive.get(session.id);
+      const launchId = latest.agentLaunchId;
+      const eligibleLaunchId =
+        reason !== "boot" &&
+        launchId !== undefined &&
+        launchId.trim().length > 0 &&
+        observed !== undefined &&
+        sameRuntimeRecoveryOwner(observed, latest) &&
+        !this.runtimeRecoveryProtected(latest)
+          ? launchId
+          : undefined;
       updated = {
         ...base,
         status: "stopped",
         stopReason: "runtime_lost",
+        ...(eligibleLaunchId !== undefined
+          ? {
+              runtimeRecovery: {
+                ...(latest.runtimeRecovery ?? { lostAt: updatedAt, attempts: 0 }),
+                lostAt: updatedAt,
+                lostLaunchId: eligibleLaunchId,
+              },
+            }
+          : {}),
         updatedAt,
       };
     } else {
@@ -41359,6 +41898,7 @@ export class SessionService {
         updatedAt,
       };
     }
+    this.runtimeObservedAlive.delete(session.id);
     this.writeClassifiedSession(updated, journalPolicy);
     this.stateCache.delete(session.id);
     this.logEvent(
@@ -42003,6 +42543,8 @@ export class SessionService {
   ): Promise<ClassifiedSessionObservation> {
     const probeLifecycle = this.lifecycle.snapshot(session.id);
     const probeRevision = probeLifecycle.revision;
+    const observationDataDir = this.config.dataDir;
+    const recoveryOwner = session.agent === "codex" ? structuredClone(session) : undefined;
     const pendingDeliveryAtRead = this.psDeadlineDelivery.get(session.id);
     const ackEntry = { ...session };
     const entryTyped = structuredClone(session.queuedMessageTyped);
@@ -42143,6 +42685,18 @@ export class SessionService {
         serverError: false,
         agentActivityAt: null,
       };
+    }
+    if (
+      session.agentLaunchId?.trim() &&
+      (session.status === "running" || session.status === "spawning") &&
+      runtime.runtimeAlive &&
+      runtime.paneUsable &&
+      runtime.processAlive &&
+      !runtime.probeUnresponsive &&
+      !workspace.diagnostic &&
+      !this.runtimeRecoveryProtected(session)
+    ) {
+      this.runtimeObservedAlive.set(session.id, session);
     }
     let effectiveSession = session;
     let runtimeOwnerChanged = false;
@@ -42644,6 +43198,23 @@ export class SessionService {
         state = codexState.state;
         stateSource = codexState.source;
         codexRefusal = codexState.providerRefused;
+        const current = readSession(this.config.dataDir, session.id);
+        if (
+          recoveryOwner &&
+          current &&
+          observationDataDir === this.config.dataDir &&
+          !this.isDeliveryStopped() &&
+          sameRuntimeRecoveryLaunch(recoveryOwner, current)
+        ) {
+          const refused = this.runtimeRecoveryRefused.get(session.id);
+          if (codexRefusal) {
+            this.runtimeRecoveryRefused.set(session.id, recoveryOwner);
+            this.runtimeObservedAlive.delete(session.id);
+            this.runtimeRecoveryWorkingSeen.delete(session.id);
+          } else if (refused && !sameRuntimeRecoveryLaunch(refused, current)) {
+            this.runtimeRecoveryRefused.delete(session.id);
+          }
+        }
         rateLimit = this.fencedStructuredRateLimit(session, codexState.rateLimit);
         codexLimitObservedAtMs = codexState.rateLimitObservedAtMs ?? 0;
         if (codexState.state === "waiting" && rateLimit?.limited) {
@@ -43371,6 +43942,7 @@ export class SessionService {
       prAlertTransfer: _prAlertTransfer,
       terminalSlotsCaptured: _terminalSlotsCaptured,
       snapshotNudge: _snapshotNudge,
+      runtimeRecovery: _runtimeRecovery,
       taskReminder: _taskReminder,
       todoHoldWakes: _todoHoldWakes,
       authChangePing: _authChangePing,
@@ -44077,6 +44649,7 @@ export class SessionService {
       prAlertTransfer: _prAlertTransfer,
       terminalSlotsCaptured: _terminalSlotsCaptured,
       snapshotNudge: _snapshotNudge,
+      runtimeRecovery: _runtimeRecovery,
       taskReminder: _taskReminder,
       todoHoldWakes: _todoHoldWakes,
       authChangePing: _authChangePing,

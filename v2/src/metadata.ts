@@ -44,6 +44,7 @@ import {
   type ServiceSourceState,
   type SessionPipelineState,
   type SessionRecord,
+  type RuntimeRecoveryRecord,
   type SessionTokenUsageRecord,
   type SessionStateSubscription,
   type SendBatchRetryEntry,
@@ -1543,6 +1544,45 @@ function normalizeFinalQuestionAnswers(value: unknown): SessionRecord["finalQues
 }
 
 // Drop a malformed baseline while retaining the typed marker and its queue scope.
+function normalizeRuntimeRecovery(value: unknown): { runtimeRecovery?: RuntimeRecoveryRecord } {
+  if (value === null || typeof value !== "object") return {};
+  const record = value as Record<string, unknown>;
+  const isoOrAbsent = (field: unknown): field is string | undefined =>
+    field === undefined || (typeof field === "string" && Number.isFinite(Date.parse(field)));
+  const { lostAt, lostLaunchId, attempts, lastAttemptAt, contextSentAt, exhaustedAt, refundedAt } =
+    record;
+  if (
+    typeof lostAt !== "string" ||
+    !Number.isFinite(Date.parse(lostAt)) ||
+    (lostLaunchId !== undefined && (typeof lostLaunchId !== "string" || !lostLaunchId.trim())) ||
+    typeof attempts !== "number" ||
+    !Number.isInteger(attempts) ||
+    attempts < 0 ||
+    attempts > AUTOMATIC_REMINDER_MAX_ATTEMPTS ||
+    !isoOrAbsent(lastAttemptAt) ||
+    !isoOrAbsent(contextSentAt) ||
+    !isoOrAbsent(exhaustedAt) ||
+    !isoOrAbsent(refundedAt) ||
+    (attempts > 0 && (lastAttemptAt === undefined || contextSentAt === undefined)) ||
+    (contextSentAt !== undefined && lastAttemptAt === undefined) ||
+    (refundedAt !== undefined && lastAttemptAt === undefined) ||
+    (attempts === 0 && lastAttemptAt !== undefined && refundedAt === undefined) ||
+    (exhaustedAt !== undefined && attempts === 0)
+  )
+    return {};
+  return {
+    runtimeRecovery: {
+      lostAt,
+      ...(lostLaunchId !== undefined ? { lostLaunchId } : {}),
+      attempts,
+      ...(lastAttemptAt !== undefined ? { lastAttemptAt } : {}),
+      ...(contextSentAt !== undefined ? { contextSentAt } : {}),
+      ...(exhaustedAt !== undefined ? { exhaustedAt } : {}),
+      ...(refundedAt !== undefined ? { refundedAt } : {}),
+    },
+  };
+}
+
 function normalizeQueuedMessageTyped(
   typed: NonNullable<SessionRecord["queuedMessageTyped"]>,
 ): NonNullable<SessionRecord["queuedMessageTyped"]> {
@@ -2583,6 +2623,7 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     normalizedSession.snapshotNudge.attempts <= AUTOMATIC_REMINDER_MAX_ATTEMPTS
       ? { snapshotNudge: normalizedSession.snapshotNudge }
       : {}),
+    ...normalizeRuntimeRecovery(normalizedSession.runtimeRecovery),
     ...(reminder &&
     isTaskStatusRevision(reminder.revision) &&
     Number.isInteger(reminder.attempts) &&

@@ -317,6 +317,7 @@ import type * as agentModelsModule from "../../src/agents/models.js";
 import type * as openCodeModule from "../../src/agents/opencode.js";
 import type * as sessionArtifactsModule from "../../src/session-artifacts.js";
 import type * as runtimeTmuxModule from "../../src/runtime-tmux.js";
+import type * as configModule from "../../src/config.js";
 import type * as registryModule from "../../src/registry.js";
 import type * as sharedMemoryModule from "../../src/shared-memory.js";
 import type * as todoModule from "../../src/todo.js";
@@ -339,6 +340,7 @@ import {
   type SendMessageRequest,
   type SessionMemoryRecord,
   type SessionRecord,
+  type RuntimeRecoveryRecord,
   type SessionSidecarView,
   type SessionState,
   type SessionStateTransition,
@@ -96320,13 +96322,14 @@ describe("SessionService", () => {
       });
       service.startBackgroundLoops();
 
-      // AC10: `startBackgroundLoops` registers exactly the nine pre-existing
+      // AC10: `startBackgroundLoops` registers exactly ten
       // loops (attention, scheduled wake, sidecar reaper, memory shed,
-      // dashboard cache, reaper, session gc, usage recheck, ToDo wait sweep)
-      // — no extra timer for this feature. Not asserted by filtering on REAP_INTERVAL_MS's value alone:
+      // dashboard cache, reaper, session gc, usage recheck, ToDo wait sweep,
+      // runtime recovery) — no dedicated auto-update timer.
+      // Not asserted by filtering on REAP_INTERVAL_MS's value alone:
       // SESSION_GC_TICK_MS coincidentally shares the same 5-minute period, so
       // two calls legitimately carry that same ms argument already.
-      expect(setIntervalSpy).toHaveBeenCalledTimes(9);
+      expect(setIntervalSpy).toHaveBeenCalledTimes(10);
       const reaperIntervalCalls = setIntervalSpy.mock.calls.filter(
         (call) => call[1] === REAP_INTERVAL_MS,
       );
@@ -99229,6 +99232,1180 @@ describe("SessionService", () => {
       } finally {
         service.dispose();
       }
+    });
+  });
+
+  describe("runtime recovery of lost runtimes", () => {
+    const MINUTE = 60_000;
+    const recoveryEvents = (name: "attempt" | "exhausted") =>
+      logSpurEventMock.mock.calls
+        .map(([, entry]) => entry)
+        .filter((entry) => entry.event === `session.runtime.recovery.${name}`);
+    const advance = (ms: number) => vi.setSystemTime(Date.now() + ms);
+    function lostRecord(id = "api-1", recovery: Partial<RuntimeRecoveryRecord> = {}) {
+      return runningSession({
+        id,
+        status: "stopped",
+        stopReason: "runtime_lost",
+        agentLaunchId: "launch-1",
+        runtimeRecovery: {
+          lostAt: new Date().toISOString(),
+          lostLaunchId: "launch-1",
+          attempts: 0,
+          ...recovery,
+        },
+      });
+    }
+    async function recoverySetup(...records: SessionRecord[]) {
+      const { parseConfigText } = await vi.importActual<typeof configModule>("../../src/config.js");
+      loadConfigMock.mockReturnValue(
+        parseConfigText(
+          "/tmp/spur.yaml",
+          JSON.stringify({ ...baseConfig(), tags: {}, runtimeRecovery: { enabled: true } }),
+        ),
+      );
+      const sessions = createSessionStore(...records);
+      getTmuxPanePidMock.mockResolvedValue(process.pid);
+      lookupTmuxPanePidMock.mockResolvedValue({
+        status: "ok",
+        panePid: process.pid,
+        paneDead: false,
+      });
+      const service = await createDisposedSessionService({ realPaneGeneration: true });
+      const internals = sessionServiceInternals(service);
+      vi.spyOn(internals, "readHostLoadPerCpu").mockReturnValue(0);
+      const tick = async () => {
+        await internals.runRuntimeRecoveryTick();
+        await service.settleBackgroundSpawns();
+      };
+      const loseAgain = () => {
+        const current = sessions.get("api-1");
+        if (!current?.runtimeRecovery || !current.agentLaunchId)
+          throw new Error("Missing recovery episode or launch");
+        internals.restoreWarmupUntil.delete(current.id);
+        sessions.set(current.id, {
+          ...current,
+          status: "stopped",
+          stopReason: "runtime_lost",
+          runtimeRecovery: { ...current.runtimeRecovery, lostLaunchId: current.agentLaunchId },
+        });
+      };
+      return { sessions, service, internals, tick, loseAgain };
+    }
+    function gate() {
+      let release!: () => void;
+      let enter!: () => void;
+      const blocked = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const entered = new Promise<void>((resolve) => {
+        enter = resolve;
+      });
+      return { blocked, entered, release, enter };
+    }
+    function question(record: SessionRecord): SessionRecord {
+      if (!record.agentLaunchId) throw new Error("Question fixture requires a launch");
+      return {
+        ...record,
+        taskStatusRevision: 1,
+        taskStatus: {
+          revision: 1,
+          agentLaunchId: record.agentLaunchId,
+          updatedAt: record.updatedAt,
+          state: "needs_input",
+          request: {
+            id: "held-question",
+            askedAt: record.updatedAt,
+            questions: [{ question: "Choose target", options: [], images: [] }],
+            answers: [],
+          },
+        },
+      };
+    }
+
+    describe("automatic runtime recovery admission fences", () => {
+      it.each([
+        "disable",
+        "memory",
+        "load",
+        "budget",
+        "admission",
+        "hour",
+        "concurrency",
+        "GC",
+        "question",
+      ] as const)(
+        "rechecks %s after waiting for the actual claim lock without spending",
+        async (change) => {
+          const record = lostRecord();
+          const { service, sessions, internals } = await recoverySetup(record);
+          const lock = gate();
+          const held = internals.withWorkspaceLifecycleLocks(record.id, async () => {
+            lock.enter();
+            await lock.blocked;
+          });
+          await lock.entered;
+          const pending = internals.runRuntimeRecoveryTick();
+          try {
+            if (change === "disable")
+              service.applyConfig({ ...service.config, runtimeRecovery: { enabled: false } }, []);
+            if (change === "memory") internals.memoryHold.engaged = true;
+            if (change === "load") vi.mocked(internals.readHostLoadPerCpu).mockReturnValue(4.01);
+            if (change === "budget")
+              vi.spyOn(internals, "tokenBudgetActivationError").mockReturnValue("held budget");
+            if (change === "admission") {
+              const { SessionAdmissionDeniedError } = await import("../../src/session-service.js");
+              vi.spyOn(
+                internals as unknown as { assertAdmissible(): void },
+                "assertAdmissible",
+              ).mockImplementation(() => {
+                throw new SessionAdmissionDeniedError("full", "cap");
+              });
+            }
+            if (change === "hour")
+              internals.runtimeRecoveryStarts.splice(0, 0, ...Array<number>(10).fill(Date.now()));
+            if (change === "concurrency") {
+              internals.runtimeRecoveryInFlight.add("other-1");
+              internals.runtimeRecoveryInFlight.add("other-2");
+            }
+            if (change === "GC") internals.sessionGcRunning = true;
+            if (change === "question") {
+              const heldRecord = question(record);
+              sessions.set(record.id, heldRecord);
+              expect(internals.hasColdInputRequest({ ...heldRecord, status: "running" })).toBe(
+                true,
+              );
+            }
+            lock.release();
+            await held;
+            await pending;
+            await service.settleBackgroundSpawns();
+            expect(sessions.get(record.id)?.runtimeRecovery?.attempts).toBe(0);
+            expect(recoveryEvents("attempt")).toHaveLength(0);
+            expect(createTmuxSessionMock).not.toHaveBeenCalled();
+            expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+          } finally {
+            lock.release();
+            await held;
+            await pending;
+            await service.settleBackgroundSpawns();
+            service.dispose();
+          }
+        },
+      );
+
+      it.each(["pause", "launch", "episode", "question", "consent", "disable"] as const)(
+        "vetoes %s at the real awaited recorded-effort boundary after a committed claim",
+        async (change) => {
+          const { sessions, service, internals, tick } = await recoverySetup(lostRecord());
+          const effort = service as unknown as {
+            resolveRecordedLaunchEffort(
+              record: SessionRecord,
+              project: ProjectConfig,
+            ): Promise<{ selection: object }>;
+          };
+          const original = effort.resolveRecordedLaunchEffort.bind(service);
+          const lock = gate();
+          vi.spyOn(effort, "resolveRecordedLaunchEffort").mockImplementation(async (...args) => {
+            lock.enter();
+            await lock.blocked;
+            return original(...args);
+          });
+          tmuxSessionExistsMock.mockResolvedValueOnce(false).mockResolvedValue(true);
+          const pending = tick();
+          await lock.entered;
+          let current = sessions.get("api-1")!;
+          try {
+            expect(current.runtimeRecovery).toMatchObject({
+              attempts: 1,
+              contextSentAt: expect.any(String),
+            });
+            if (change === "pause")
+              current = { ...current, status: "paused", stopReason: "manual_pause" };
+            if (change === "launch") current = { ...current, agentLaunchId: "replacement" };
+            if (change === "episode") {
+              if (!current.agentLaunchId) throw new Error("Episode fixture requires a launch");
+              current = {
+                ...current,
+                runtimeRecovery: {
+                  lostAt: new Date(Date.now() + 1).toISOString(),
+                  lostLaunchId: current.agentLaunchId,
+                  attempts: 0,
+                },
+              };
+            }
+            if (change === "question") current = question(current);
+            if (change === "consent") {
+              if (!current.agentLaunchId) throw new Error("Consent fixture requires a launch");
+              const { proposeConsent } = await import("../../src/review-interface-consent.js");
+              const consent = proposeConsent(
+                {
+                  session: current.id,
+                  projectId: current.project,
+                  branch: current.branch,
+                  baseBranch: "main",
+                  repository: "owner/repo",
+                  manifest: {
+                    version: 1,
+                    repository: "owner/repo",
+                    baseBranch: "main",
+                    surfaces: [],
+                  },
+                },
+                null,
+              );
+              readInterfaceConsentMock.mockReturnValue(consent);
+              current = {
+                ...current,
+                taskStatusRevision: 1,
+                taskStatus: {
+                  revision: 1,
+                  agentLaunchId: current.agentLaunchId,
+                  updatedAt: current.updatedAt,
+                  state: "needs_input",
+                  consentChallenge: consent.challenge,
+                },
+              };
+            }
+            sessions.set(current.id, current);
+            if (change === "question" || change === "consent")
+              expect(internals.hasColdInputRequest({ ...current, status: "running" })).toBe(true);
+            if (change === "disable")
+              service.applyConfig({ ...service.config, runtimeRecovery: { enabled: false } }, []);
+            writeSessionMock.mockClear();
+            lock.release();
+            await pending;
+            expect(sessions.get(current.id)).toEqual(current);
+            expect(writeSessionMock).not.toHaveBeenCalled();
+            expect(createTmuxSessionMock).not.toHaveBeenCalled();
+            expect(killTmuxSessionMock).not.toHaveBeenCalled();
+            expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+            expect(internals.runtimeRecoveryInFlight.size).toBe(0);
+          } finally {
+            lock.release();
+            await pending;
+            service.dispose();
+          }
+        },
+      );
+
+      it("keeps an eligible predecessor spent when an unresolved successor appears before restore admission", async () => {
+        const predecessor = lostRecord();
+        const { service, sessions, internals, tick } = await recoverySetup(predecessor);
+        const successor = sessionRecord({
+          id: "api-2",
+          workspaceId: predecessor.id,
+          handoffSourceId: predecessor.id,
+          status: "spawning",
+          launchCommand: "",
+        });
+        const original = service.restore.bind(service);
+        const restore = vi.spyOn(service, "restore").mockImplementation((...args) => {
+          sessions.set(successor.id, successor);
+          return original(...args);
+        });
+        getTmuxSessionPresenceMock.mockClear();
+        findForeignAgentProcessesForSessionMock.mockClear();
+        try {
+          await tick();
+          expect(restore).toHaveBeenCalledTimes(1);
+          await expect(restore.mock.results[0]?.value).rejects.toThrow("Inspect successor api-2");
+          expect(recoveryEvents("attempt")).toHaveLength(1);
+          expect(sessions.get(predecessor.id)).toMatchObject({
+            status: "stopped",
+            agentLaunchId: predecessor.agentLaunchId,
+            runtimeRecovery: { attempts: 1, contextSentAt: expect.any(String) },
+          });
+          expect(sessions.get(predecessor.id)?.runtimeRecovery?.refundedAt).toBeUndefined();
+          expect(sessions.get(successor.id)).toEqual(successor);
+          expect(getTmuxSessionPresenceMock).not.toHaveBeenCalled();
+          expect(findForeignAgentProcessesForSessionMock).not.toHaveBeenCalled();
+          expect(createTmuxSessionMock).not.toHaveBeenCalled();
+          expect(killTmuxSessionMock).not.toHaveBeenCalled();
+          expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+          expect(internals.runtimeRecoveryInFlight.size).toBe(0);
+        } finally {
+          await service.settleBackgroundSpawns();
+          service.dispose();
+        }
+      });
+
+      it("does not claim a concrete lost launch whose handoff remains unconfirmed", async () => {
+        const record: SessionRecord = {
+          ...lostRecord(),
+          handoffSourceId: "api-0",
+          handoffLaunchUnconfirmed: true,
+        };
+        const { service, sessions, tick } = await recoverySetup(record);
+        try {
+          await tick();
+          expect(sessions.get(record.id)).toEqual(record);
+          expect(recoveryEvents("attempt")).toHaveLength(0);
+          expect(createTmuxSessionMock).not.toHaveBeenCalled();
+          expect(killTmuxSessionMock).not.toHaveBeenCalled();
+          expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+        } finally {
+          service.dispose();
+        }
+      });
+
+      it.each(["toggle", "owner", "both"] as const)(
+        "retains %s changes through full config connect preview and apply",
+        async (change) => {
+          const { service, sessions, tick } = await recoverySetup(lostRecord());
+          const scanner = (
+            service as unknown as {
+              registryScanner: Pick<registryModule.ConfigRegistryScanner, "scan">;
+            }
+          ).registryScanner;
+          try {
+            const initial = service.previewConfigConnect("/tmp/spur.yaml");
+            const otherOwner = "/tmp/alternate-spur.yaml";
+            const owners = Object.fromEntries(
+              Object.keys(initial.config.projects).map((id) => [id, initial.config.configPath]),
+            );
+            const scan: registryModule.RegistryScanResult = {
+              config: initial.config,
+              configPaths: [initial.config.configPath, otherOwner],
+              newDiagnostics: [],
+              invalidConfigs: [],
+              projectOwners: owners,
+            };
+            const readScan = vi.spyOn(scanner, "scan").mockReturnValue(scan);
+            const baseline = service.previewConfigConnect("/tmp/spur.yaml");
+            service.applyConfig(baseline.config, baseline.registryPaths, {
+              unconfiguredToRemove: baseline.unconfiguredToRemove,
+              projectOwners: baseline.projectOwners,
+            });
+            expect(service.previewConfigConnect("/tmp/spur.yaml").changed).toBe(false);
+            const nextOwners = change === "toggle" ? owners : { ...owners, api: otherOwner };
+            readScan.mockReturnValue({
+              ...scan,
+              projectOwners: nextOwners,
+              config: { ...scan.config, runtimeRecovery: { enabled: change === "owner" } },
+            });
+            const preview = service.previewConfigConnect("/tmp/spur.yaml");
+            expect(preview.config.projects).toEqual(baseline.config.projects);
+            expect(preview.registryPaths).toEqual(baseline.registryPaths);
+            expect(preview).toMatchObject({ invalidConfigs: [] });
+            expect(preview.projectOwners).toEqual(nextOwners);
+            expect(preview.changed).toBe(true);
+            service.applyConfig(preview.config, preview.registryPaths, {
+              unconfiguredToRemove: preview.unconfiguredToRemove,
+              projectOwners: preview.projectOwners,
+            });
+            expect(service.getProjectOwners()).toEqual(nextOwners);
+            expect(service.previewConfigConnect("/tmp/spur.yaml").changed).toBe(false);
+            if (change !== "owner") await tick();
+            expect(sessions.get("api-1")?.runtimeRecovery?.attempts).toBe(0);
+            expect(recoveryEvents("attempt")).toHaveLength(0);
+          } finally {
+            service.dispose();
+          }
+        },
+      );
+
+      it.each(["launch", "revision"] as const)(
+        "does not borrow a stale task request with a different %s",
+        async (stale) => {
+          const record = question(lostRecord());
+          if (!record.taskStatus) throw new Error("Missing task fixture");
+          if (stale === "launch") record.taskStatus.agentLaunchId = "old-launch";
+          else record.taskStatusRevision = 2;
+          const { service, sessions, internals, tick } = await recoverySetup(record);
+          try {
+            expect(internals.hasColdInputRequest({ ...record, status: "running" })).toBe(false);
+            tmuxSessionExistsMock.mockResolvedValueOnce(false).mockResolvedValue(true);
+            await tick();
+            expect(sessions.get(record.id)?.status).toBe("running");
+            expect(createTmuxSessionMock).toHaveBeenCalledTimes(1);
+          } finally {
+            service.dispose();
+          }
+        },
+      );
+    });
+
+    describe("runtime recovery episode fences", () => {
+      it("refunds one proved lifecycle-acquisition loss and preserves its backoff", async () => {
+        const { service, sessions, internals, tick } = await recoverySetup(lostRecord());
+        const original = service.restore.bind(service);
+        let blocker: ReturnType<SessionLifecycleRegister["begin"]> | undefined;
+        vi.spyOn(service, "restore").mockImplementation((...args) => {
+          blocker = internals.lifecycle.begin("complete", ["api-1"]);
+          return original(...args);
+        });
+        const settle = () => {
+          if (blocker)
+            internals.lifecycle.settle(
+              blocker,
+              false,
+              () => "failed",
+              () => true,
+            );
+          blocker = undefined;
+        };
+        try {
+          await tick();
+          expect(sessions.get("api-1")?.runtimeRecovery).toMatchObject({
+            attempts: 0,
+            lastAttemptAt: expect.any(String),
+            refundedAt: expect.any(String),
+          });
+          expect(sessions.get("api-1")?.runtimeRecovery?.contextSentAt).toBeUndefined();
+          settle();
+          advance(MINUTE - 1);
+          await tick();
+          expect(recoveryEvents("attempt")).toHaveLength(1);
+          advance(1);
+          await tick();
+          settle();
+          expect(sessions.get("api-1")?.runtimeRecovery).toMatchObject({
+            attempts: 1,
+            contextSentAt: expect.any(String),
+          });
+          expect(createTmuxSessionMock).not.toHaveBeenCalled();
+        } finally {
+          settle();
+          service.dispose();
+        }
+      });
+
+      it.each(["generic409", "not-restorable", "same-message"] as const)(
+        "keeps unattributed %s spent",
+        async (kind) => {
+          const { service, sessions, internals, tick } = await recoverySetup(lostRecord());
+          const { SessionNotRestorableError } = await import("../../src/session-service.js");
+          const { SessionLifecycleError } = await import("../../src/session-lifecycle.js");
+          const error =
+            kind === "generic409"
+              ? new SessionLifecycleError("busy", 409, {
+                  code: "session_lifecycle_conflict",
+                  lifecycle: internals.lifecycle.snapshot("api-1"),
+                })
+              : kind === "not-restorable"
+                ? new SessionNotRestorableError("api-1", "not restorable", [])
+                : new Error("Session api-1 changed before restore");
+          vi.spyOn(service, "restore").mockRejectedValue(error);
+          try {
+            await tick();
+            expect(sessions.get("api-1")?.runtimeRecovery).toMatchObject({
+              attempts: 1,
+              contextSentAt: expect.any(String),
+            });
+            expect(sessions.get("api-1")?.runtimeRecovery?.refundedAt).toBeUndefined();
+          } finally {
+            service.dispose();
+          }
+        },
+      );
+
+      it.each(["refund", "exhaustion", "survival"] as const)(
+        "fences a stale %s callback waiting for the real episode lock",
+        async (kind) => {
+          const at = new Date().toISOString();
+          const record = lostRecord("api-1", {
+            attempts: kind === "exhaustion" ? 3 : 1,
+            lastAttemptAt: at,
+            contextSentAt: at,
+          });
+          if (kind === "survival") {
+            record.status = "running";
+            record.agentLaunchId = "restored-launch";
+          }
+          if (!record.agentLaunchId) throw new Error("Episode fixture requires a launch");
+          const { service, sessions, internals } = await recoverySetup(record);
+          const observed = {
+            session: record,
+            runtime: {
+              runtimeAlive: true,
+              paneUsable: true,
+              processAlive: true,
+              probeUnresponsive: false,
+            },
+            state: "working" as const,
+            source: "jsonl",
+            agentActivityAt: new Date(Date.now() + 1),
+          };
+          const lock = gate();
+          if (kind === "survival") {
+            await internals.trackRuntimeRecoverySurvival(observed);
+            advance(30 * MINUTE);
+          }
+          const held = internals.withWorkspaceLifecycleLocks(record.id, async () => {
+            lock.enter();
+            await lock.blocked;
+          });
+          await lock.entered;
+          const pending =
+            kind === "refund"
+              ? internals.refundRuntimeRecovery(record, {
+                  before: { lostAt: at, lostLaunchId: "launch-1", attempts: 0 },
+                  after: record.runtimeRecovery!,
+                })
+              : kind === "exhaustion"
+                ? internals.reportRuntimeRecoveryExhausted(record, "max_attempts")
+                : internals.trackRuntimeRecoverySurvival(observed);
+          const replacement = {
+            ...record,
+            runtimeRecovery: {
+              lostAt: new Date(Date.now() + 1).toISOString(),
+              lostLaunchId: record.agentLaunchId,
+              attempts: 0,
+            },
+          };
+          sessions.set(record.id, replacement);
+          writeSessionMock.mockClear();
+          try {
+            lock.release();
+            await held;
+            await pending;
+            expect(sessions.get(record.id)).toEqual(replacement);
+            expect(writeSessionMock).not.toHaveBeenCalled();
+            expect(recoveryEvents("exhausted")).toHaveLength(0);
+          } finally {
+            lock.release();
+            await held;
+            await pending;
+            service.dispose();
+          }
+        },
+      );
+    });
+
+    function nativeRecoveryObservation(refused: boolean): codexModule.CodexRolloutReadResult {
+      const timestampMs = Date.now();
+      return {
+        rollout: {
+          state: refused ? "error" : "working",
+          reason: refused ? "task_complete" : "task_started",
+          ...(refused ? { providerRefused: true as const } : {}),
+          turnId: "recovery-turn",
+          filePath: "/tmp/codex-root.jsonl",
+          timestamp: new Date(timestampMs).toISOString(),
+          timestampMs,
+        },
+        rateLimit: null,
+        threadId: "codex-root",
+      };
+    }
+
+    it("runtime recovery native refusal blocks later confirmed loss", async () => {
+      const record = runningSession({
+        agent: "codex",
+        agentSessionId: "codex-root",
+        agentLaunchId: "launch-1",
+      });
+      const { sessions, service, internals, tick } = await recoverySetup(record);
+      readAgentHookStateMock.mockReturnValue(null);
+      readCodexRolloutStateMock.mockResolvedValue(nativeRecoveryObservation(false));
+      try {
+        expect(await service.get(record.id)).toMatchObject({ state: "working" });
+        expect(internals.runtimeObservedAlive.get(record.id)?.agentLaunchId).toBe("launch-1");
+        readCodexRolloutStateMock.mockResolvedValue(nativeRecoveryObservation(true));
+        expect(await service.get(record.id)).toMatchObject({
+          state: "error",
+          error: "Codex provider refused this turn.",
+        });
+        expect(sessions.get(record.id)).not.toHaveProperty("serverErrorAt");
+        expect(internals.runtimeObservedAlive.has(record.id)).toBe(false);
+        tmuxSessionExistsMock.mockResolvedValue(false);
+        getTmuxSessionPresenceMock.mockResolvedValue({ present: false, unresponsive: false });
+        await service.get(record.id);
+        await tick();
+        expect(sessions.get(record.id)).toMatchObject({
+          status: "stopped",
+          stopReason: "runtime_lost",
+        });
+        expect(sessions.get(record.id)?.runtimeRecovery).toBeUndefined();
+        expect(recoveryEvents("attempt")).toHaveLength(0);
+        expect(createTmuxSessionMock).not.toHaveBeenCalled();
+        expect(killTmuxSessionMock).not.toHaveBeenCalled();
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("runtime recovery native refusal preserves prior survival budget", async () => {
+      const at = new Date().toISOString();
+      const record: SessionRecord = {
+        ...lostRecord("api-1", { attempts: 1, lastAttemptAt: at, contextSentAt: at }),
+        agent: "codex",
+        agentSessionId: "codex-root",
+        agentLaunchId: "restored-launch",
+        status: "running",
+      };
+      const { sessions, service, internals, tick } = await recoverySetup(record);
+      readAgentHookStateMock.mockReturnValue(null);
+      try {
+        advance(1);
+        readCodexRolloutStateMock.mockResolvedValue(nativeRecoveryObservation(false));
+        await internals.trackRuntimeRecoverySurvival(await internals.classifySessionRecord(record));
+        expect(internals.runtimeRecoveryWorkingSeen.get(record.id)?.agentLaunchId).toBe(
+          "restored-launch",
+        );
+        advance(30 * MINUTE);
+        readCodexRolloutStateMock.mockResolvedValue(nativeRecoveryObservation(true));
+        const refused = await internals.classifySessionRecord(record);
+        expect(refused).toMatchObject({ state: "error", codexRefusal: true });
+        writeSessionMock.mockClear();
+        await internals.trackRuntimeRecoverySurvival(refused);
+        expect(sessions.get(record.id)?.runtimeRecovery).toEqual(record.runtimeRecovery);
+        expect(writeSessionMock).not.toHaveBeenCalled();
+        const changed = {
+          ...record,
+          runtimeRecovery: { ...record.runtimeRecovery, lostAt: at, attempts: 2 },
+        };
+        sessions.set(record.id, changed);
+        readCodexRolloutStateMock.mockResolvedValue(nativeRecoveryObservation(false));
+        await internals.trackRuntimeRecoverySurvival(
+          await internals.classifySessionRecord(changed),
+        );
+        expect(sessions.get(record.id)?.runtimeRecovery).toEqual(changed.runtimeRecovery);
+        sessions.set(record.id, {
+          ...changed,
+          status: "stopped",
+          stopReason: "runtime_lost",
+          runtimeRecovery: { ...changed.runtimeRecovery, lostLaunchId: "restored-launch" },
+        });
+        await tick();
+        expect(sessions.get(record.id)?.runtimeRecovery?.attempts).toBe(2);
+        expect(recoveryEvents("attempt")).toHaveLength(0);
+        expect(recoveryEvents("exhausted")).toHaveLength(0);
+        expect(createTmuxSessionMock).not.toHaveBeenCalled();
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it.each([
+      ["launch", true],
+      ["auth", true],
+      ["launch", false],
+      ["auth", false],
+    ] as const)(
+      "runtime recovery stale refusal cannot taint replacement owner (%s, late refusal: %s)",
+      async (replacement, lateRefusal) => {
+        const record = runningSession({
+          agent: "codex",
+          agentSessionId: "codex-root",
+          agentLaunchId: "launch-a",
+          auth: {
+            sessionId: "api-1",
+            provider: "codex",
+            mode: "auto",
+            accountId: null,
+            effectiveAccountId: "account-a",
+            generation: 1,
+          },
+        });
+        const { service, sessions, internals } = await recoverySetup(record);
+        const lock = gate();
+        readAgentHookStateMock.mockReturnValue(null);
+        readCodexRolloutStateMock.mockImplementationOnce(async () => {
+          lock.enter();
+          await lock.blocked;
+          return nativeRecoveryObservation(lateRefusal);
+        });
+        const pending = internals.classifySessionRecord(record);
+        await lock.entered;
+        try {
+          if (!record.auth) throw new Error("Missing auth fixture");
+          const next: SessionRecord =
+            replacement === "launch"
+              ? { ...record, agentLaunchId: "launch-b" }
+              : { ...record, auth: { ...record.auth, effectiveAccountId: "account-b" } };
+          sessions.set(record.id, next);
+          readCodexRolloutStateMock.mockResolvedValue(nativeRecoveryObservation(!lateRefusal));
+          await internals.classifySessionRecord(next);
+          lock.release();
+          await pending;
+          expect(sessions.get(record.id)?.agentLaunchId).toBe(next.agentLaunchId);
+          expect(sessions.get(record.id)?.auth).toEqual(next.auth);
+          tmuxSessionExistsMock.mockResolvedValue(false);
+          getTmuxSessionPresenceMock.mockResolvedValue({ present: false, unresponsive: false });
+          await service.get(record.id);
+          if (lateRefusal) {
+            expect(sessions.get(record.id)?.runtimeRecovery).toMatchObject({
+              attempts: 0,
+              lostLaunchId: next.agentLaunchId,
+            });
+          } else {
+            expect(sessions.get(record.id)?.runtimeRecovery).toBeUndefined();
+          }
+          expect(createTmuxSessionMock).not.toHaveBeenCalled();
+          expect(killTmuxSessionMock).not.toHaveBeenCalled();
+          expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+        } finally {
+          lock.release();
+          await pending;
+          service.dispose();
+        }
+      },
+    );
+
+    it("stamps only a current concrete launch observed alive through the production snapshot", async () => {
+      const record = runningSession({ agentLaunchId: "launch-1" });
+      const { sessions, service, internals } = await recoverySetup(record);
+      try {
+        await service.get(record.id);
+        expect(internals.runtimeObservedAlive.get(record.id)?.agentLaunchId).toBe("launch-1");
+        tmuxSessionExistsMock.mockResolvedValue(false);
+        expect(await service.get(record.id)).not.toHaveProperty("runtimeRecovery");
+        expect(sessions.get(record.id)).toMatchObject({
+          status: "stopped",
+          stopReason: "runtime_lost",
+          runtimeRecovery: { lostLaunchId: "launch-1", attempts: 0 },
+        });
+        const current = sessions.get(record.id)!;
+        expect(await internals.enrichDashboard(current)).not.toHaveProperty("runtimeRecovery");
+        expect((await service.list()).find((view) => view.id === record.id)).not.toHaveProperty(
+          "runtimeRecovery",
+        );
+        expect(killTmuxSessionMock).not.toHaveBeenCalled();
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it.each(["missing", "empty", "replacement", "deadline", "boot"] as const)(
+      "does not stamp eligibility for %s evidence",
+      async (kind) => {
+        const record = runningSession({
+          ...(kind === "missing" ? {} : { agentLaunchId: kind === "empty" ? "" : "launch-1" }),
+        });
+        const { sessions, service, internals } = await recoverySetup(record);
+        try {
+          if (kind === "deadline")
+            getTmuxSessionPresenceMock.mockResolvedValue({ present: false, unresponsive: true });
+          await service.get(record.id);
+          if (kind === "replacement")
+            sessions.set(record.id, { ...record, agentLaunchId: "launch-2" });
+          getTmuxSessionPresenceMock.mockResolvedValue({ present: false, unresponsive: false });
+          if (kind === "boot") await service.reconcileStoppedSessions();
+          else await service.get(record.id);
+          expect(sessions.get(record.id)?.runtimeRecovery).toBeUndefined();
+          expect(internals.runtimeRecoveryInFlight.size).toBe(0);
+        } finally {
+          service.dispose();
+        }
+      },
+    );
+
+    it("retains budgets across restart and refuses pre-daemon and six-hour losses", async () => {
+      const { sessions, service, tick } = await recoverySetup(
+        lostRecord("api-1", {
+          lostAt: new Date(Date.now() - 1).toISOString(),
+          attempts: 2,
+          contextSentAt: new Date().toISOString(),
+        }),
+      );
+      const restore = vi.spyOn(service, "restore").mockResolvedValue({} as SessionView);
+      try {
+        sessions.set("api-2", lostRecord("api-2"));
+        advance(6 * 60 * MINUTE);
+        await tick();
+        expect(restore).not.toHaveBeenCalled();
+        expect(sessions.get("api-1")?.runtimeRecovery?.attempts).toBe(2);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("retains the spent prompt and budget when a new daemon observes another concrete loss", async () => {
+      const first = await recoverySetup(lostRecord());
+      vi.spyOn(first.service, "restore").mockResolvedValue({} as SessionView);
+      await first.tick();
+      advance(MINUTE);
+      await first.tick();
+      const saved = first.sessions.get("api-1")!;
+      first.service.dispose();
+      advance(1);
+      const { stopReason: _stopReason, ...base } = saved;
+      const second = await recoverySetup({
+        ...base,
+        status: "running",
+        agentLaunchId: "new-launch",
+      });
+      try {
+        await second.service.get("api-1");
+        tmuxSessionExistsMock.mockResolvedValue(false);
+        await second.service.get("api-1");
+        expect(second.sessions.get("api-1")?.runtimeRecovery).toMatchObject({
+          attempts: 2,
+          lostLaunchId: "new-launch",
+          contextSentAt: saved.runtimeRecovery?.contextSentAt,
+        });
+        advance(2 * MINUTE);
+        tmuxSessionExistsMock.mockResolvedValueOnce(false).mockResolvedValue(true);
+        await second.tick();
+        expect(second.sessions.get("api-1")?.runtimeRecovery?.attempts).toBe(3);
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      } finally {
+        second.service.dispose();
+      }
+    });
+
+    it("clears only a positively working restored launch after the thirty-minute anchor", async () => {
+      const at = new Date().toISOString();
+      const record = {
+        ...lostRecord("api-1", { attempts: 1, lastAttemptAt: at, contextSentAt: at }),
+        status: "running" as const,
+        agentLaunchId: "restored-launch",
+      };
+      const { service, sessions, internals } = await recoverySetup(record);
+      const classified = {
+        session: record,
+        runtime: {
+          runtimeAlive: true,
+          paneUsable: true,
+          processAlive: true,
+          probeUnresponsive: false,
+        },
+        state: "working" as SessionState,
+        source: "jsonl",
+        agentActivityAt: new Date(),
+      };
+      try {
+        advance(1);
+        classified.agentActivityAt = new Date();
+        await internals.trackRuntimeRecoverySurvival(classified);
+        advance(30 * MINUTE - 2);
+        classified.state = "waiting";
+        await internals.trackRuntimeRecoverySurvival(classified);
+        expect(sessions.get(record.id)?.runtimeRecovery).toBeDefined();
+        advance(1);
+        await internals.trackRuntimeRecoverySurvival(classified);
+        expect(sessions.get(record.id)?.runtimeRecovery).toBeUndefined();
+        expect(sessions.get(record.id)?.agentLaunchId).toBe("restored-launch");
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("protects in-flight recovery records through the actual session GC plan", async () => {
+      const { service, internals } = await recoverySetup(lostRecord("api-1"), lostRecord("api-2"));
+      service.applyConfig(
+        {
+          ...service.config,
+          runtimeRecovery: { enabled: true },
+          sessionGc: { ...service.config.sessionGc, enabled: true, olderThanDays: 0 },
+        },
+        [],
+      );
+      workspaceExistsMock.mockReturnValue(false);
+      try {
+        internals.runtimeRecoveryInFlight.add("api-1");
+        internals.lastSessionGcSweepAt = 0;
+        await internals.runSessionGcSweep();
+        const calls = archiveSessionsMock.mock.calls as unknown as [string, SessionRecord[]][];
+        const archived = calls.flatMap(([, records]) => records.map((record) => record.id));
+        expect(archived).toContain("api-2");
+        expect(archived).not.toContain("api-1");
+      } finally {
+        internals.runtimeRecoveryInFlight.clear();
+        service.dispose();
+      }
+    });
+
+    it("bounds attempts, backoff and prompt reservations and emits exhaustion once", async () => {
+      const { service, sessions, tick } = await recoverySetup(lostRecord());
+      const restore = vi.spyOn(service, "restore").mockResolvedValue({} as SessionView);
+      try {
+        await tick();
+        advance(MINUTE - 1);
+        await tick();
+        expect(restore).toHaveBeenCalledTimes(1);
+        advance(1);
+        await tick();
+        advance(2 * MINUTE - 1);
+        await tick();
+        expect(restore).toHaveBeenCalledTimes(2);
+        advance(1);
+        await tick();
+        await tick();
+        await tick();
+        expect(restore).toHaveBeenCalledTimes(3);
+        expect(restore.mock.calls.map(([, , options]) => options?.launchMessage)).toEqual([
+          "default",
+          "none",
+          "none",
+        ]);
+        expect(sessions.get("api-1")?.runtimeRecovery).toMatchObject({
+          attempts: 3,
+          contextSentAt: expect.any(String),
+          exhaustedAt: expect.any(String),
+        });
+        expect(recoveryEvents("attempt")).toHaveLength(3);
+        expect(recoveryEvents("exhausted")).toHaveLength(1);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("caps concurrent starts at two and starts per hour at ten", async () => {
+      const { service, internals, tick } = await recoverySetup(
+        ...Array.from({ length: 12 }, (_, index) => lostRecord(`api-${index + 1}`)),
+      );
+      let release!: () => void;
+      const blocked = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const restore = vi.spyOn(service, "restore").mockImplementation(async () => {
+        await blocked;
+        return {} as SessionView;
+      });
+      try {
+        await internals.runRuntimeRecoveryTick();
+        expect(restore).toHaveBeenCalledTimes(2);
+        release();
+        await service.settleBackgroundSpawns();
+        for (let round = 0; round < 12; round++) await tick();
+        expect(restore).toHaveBeenCalledTimes(10);
+        advance(60 * MINUTE);
+        await tick();
+        expect(restore).toHaveBeenCalledTimes(20);
+      } finally {
+        release();
+        await service.settleBackgroundSpawns();
+        service.dispose();
+      }
+    });
+
+    describe("automatic runtime recovery restore boundary", () => {
+      it("does not write a replacement episode when readiness rejects the old automatic claim", async () => {
+        const { service, sessions, internals, tick } = await recoverySetup(lostRecord());
+        const lock = gate();
+        waitForTmuxReadyMock.mockImplementationOnce(async () => {
+          lock.enter();
+          await lock.blocked;
+        });
+        tmuxSessionExistsMock.mockResolvedValueOnce(false).mockResolvedValue(true);
+        const pending = tick();
+        await lock.entered;
+        const current = sessions.get("api-1")!;
+        const replacement = {
+          ...current,
+          runtimeRecovery: {
+            ...current.runtimeRecovery!,
+            lostAt: new Date(Date.now() + 1).toISOString(),
+          },
+        };
+        sessions.set(current.id, replacement);
+        writeSessionMock.mockClear();
+        killTmuxSessionMock.mockClear();
+        try {
+          lock.release();
+          await pending;
+          expect(sessions.get(current.id)).toEqual(replacement);
+          expect(writeSessionMock).not.toHaveBeenCalled();
+          expect(killTmuxSessionMock).not.toHaveBeenCalled();
+          expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+          expect(internals.runtimeRecoveryInFlight.size).toBe(0);
+          expect(internals.paneWriteLocks.size).toBe(0);
+          expect(internals.sessionLifecycleLocks.size).toBe(0);
+        } finally {
+          lock.release();
+          await pending;
+          service.dispose();
+        }
+      });
+
+      it.each(["disable", "memory", "question", "adopted-launch", "mixed-birth"] as const)(
+        "settles captured owned process handles after kill-await %s without continuing launch",
+        async (change) => {
+          const { service, sessions, internals, tick } = await recoverySetup(lostRecord());
+          const lock = gate();
+          const owned = { pid: 81234, identity: "captured-starttime" };
+          capturePaneAgentProcessesMock.mockResolvedValue({
+            status: "ok",
+            processes: change === "mixed-birth" ? [owned, { pid: 81235, identity: null }] : [owned],
+          });
+          killTmuxSessionMock.mockImplementationOnce(async () => {
+            lock.enter();
+            await lock.blocked;
+            tmuxSessionExistsMock.mockResolvedValue(false);
+            isProcessRunningInTmuxMock.mockResolvedValue(false);
+            getTmuxPanePidMock.mockResolvedValue(null);
+            lookupTmuxPanePidMock.mockResolvedValue({
+              status: "ok",
+              panePid: null,
+              paneDead: true,
+            });
+          });
+          tmuxSessionExistsMock.mockResolvedValueOnce(false).mockResolvedValue(true);
+          const pending = tick();
+          await lock.entered;
+          try {
+            if (change === "disable" || change === "mixed-birth")
+              service.applyConfig({ ...service.config, runtimeRecovery: { enabled: false } }, []);
+            if (change === "memory") internals.memoryHold.engaged = true;
+            const current = sessions.get("api-1")!;
+            if (change === "question") sessions.set(current.id, question(current));
+            if (change === "adopted-launch")
+              sessions.set(current.id, { ...current, agentLaunchId: "adopted-launch" });
+            const before = structuredClone(sessions.get("api-1"));
+            writeSessionMock.mockClear();
+            lock.release();
+            await pending;
+            if (change === "adopted-launch") {
+              expect(terminateAgentProcessesMock).not.toHaveBeenCalled();
+              expect(sessions.get("api-1")).toEqual(before);
+              expect(writeSessionMock).not.toHaveBeenCalled();
+            } else {
+              expect(terminateAgentProcessesMock).toHaveBeenCalledExactlyOnceWith([owned]);
+              if (change === "mixed-birth")
+                expect(logSpurEventMock).toHaveBeenCalledWith(
+                  TEST_DATA_DIR,
+                  expect.objectContaining({
+                    event: "session.agent_process.capture_unavailable",
+                    details: { reason: "automatic_cleanup_unverified_birth", count: 1 },
+                  }),
+                );
+              expect(sessions.get("api-1")?.runtimeRecovery).toMatchObject({
+                attempts: 1,
+                contextSentAt: expect.any(String),
+              });
+              if (change === "question")
+                expect(sessions.get("api-1")?.taskStatus).toEqual(before?.taskStatus);
+            }
+            expect(createTmuxSessionMock).not.toHaveBeenCalled();
+            expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+            expect(internals.runtimeRecoveryInFlight.size).toBe(0);
+          } finally {
+            lock.release();
+            await pending;
+            service.dispose();
+          }
+        },
+      );
+
+      it("uses real restore for one prompt and silent subsequent resume and fresh fallback", async () => {
+        const { sessions, service, tick, loseAgain } = await recoverySetup(lostRecord());
+        try {
+          tmuxSessionExistsMock.mockResolvedValueOnce(false).mockResolvedValue(true);
+          await tick();
+          expect(sessions.get("api-1")?.status).toBe("running");
+          expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+          loseAgain();
+          advance(MINUTE);
+          tmuxSessionExistsMock.mockResolvedValueOnce(false).mockResolvedValue(true);
+          await tick();
+          expect(sessions.get("api-1")?.status).toBe("running");
+          expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+          loseAgain();
+          advance(2 * MINUTE);
+          findAgentSessionIdMock.mockResolvedValue(null);
+          buildAgentRestorePlanMock.mockResolvedValue(null);
+          mockTimerPromisesSleepWithFakeTimers();
+          tmuxSessionExistsMock.mockResolvedValueOnce(false).mockResolvedValue(true);
+          await tick();
+          expect(buildAgentLaunchPlanMock.mock.calls.at(-1)?.[1]).toBe("");
+          expect(sessions.get("api-1")?.runtimeRecovery?.attempts).toBe(3);
+          expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+        } finally {
+          service.dispose();
+        }
+      });
+
+      it("drains queued messages through real restore and ACK ownership once across repeated losses", async () => {
+        const { sessions, service, internals, tick, loseAgain } = await recoverySetup({
+          ...lostRecord(),
+          queuedMessages: { messages: ["queued one", "queued two"], awaitingPrompt: false },
+        });
+        mockClaudeJsonlState("waiting");
+        createAgentSubmitAckBindingMock.mockResolvedValue({
+          baseline: { agent: "claude", file: "/tmp/fake-ack.jsonl", size: 0 },
+          scan: vi.fn(),
+        });
+        const ack = vi
+          .spyOn(internals, "waitForSubmitAck")
+          .mockResolvedValue({ found: true, lastScannedFile: "/tmp/fake-ack.jsonl" });
+        try {
+          for (let round = 0; round < 3; round++) {
+            tmuxSessionExistsMock.mockResolvedValueOnce(false).mockResolvedValue(true);
+            await tick();
+            advance(31_000);
+            await internals.tryDeliverQueuedMessage("api-1");
+            await service.settleBackgroundSpawns();
+            if (round < 2) {
+              loseAgain();
+              advance(2 * MINUTE);
+            }
+          }
+          for (let round = 0; round < 3; round++) await internals.tryDeliverQueuedMessage("api-1");
+          const sent = sendMessageToTmuxMock.mock.calls.map(([, message]) => String(message));
+          expect(sent.filter((message) => message.includes("Original task"))).toHaveLength(1);
+          expect(sent.filter((message) => message.includes("queued one"))).toHaveLength(1);
+          expect(sent.filter((message) => message.includes("queued two"))).toHaveLength(1);
+          expect(sent).toHaveLength(3);
+          expect(ack).toHaveBeenCalled();
+          expect(sessions.get("api-1")?.queuedMessages?.messages ?? []).toEqual([]);
+          expect(sessions.get("api-1")?.runtimeRecovery?.attempts).toBe(3);
+        } finally {
+          service.dispose();
+        }
+      });
+
+      it("keeps an uncertain restore prompt reserved and never replays it on the next explicit attempt", async () => {
+        const { sessions, service, internals, tick, loseAgain } = await recoverySetup(lostRecord());
+        createAgentSubmitAckBindingMock.mockResolvedValue({
+          baseline: { agent: "claude", file: "/tmp/fake-ack.jsonl", size: 0 },
+          scan: vi.fn(),
+        });
+        vi.spyOn(internals, "waitForSubmitAck").mockResolvedValue({
+          found: false,
+          lastScannedFile: "/tmp/fake-ack.jsonl",
+        });
+        try {
+          tmuxSessionExistsMock.mockResolvedValueOnce(false).mockResolvedValue(true);
+          await tick();
+          expect(sessions.get("api-1")?.runtimeRecovery).toMatchObject({
+            attempts: 1,
+            contextSentAt: expect.any(String),
+          });
+          const typed = sendMessageToTmuxMock.mock.calls.length;
+          expect(typed).toBe(1);
+          loseAgain();
+          advance(MINUTE);
+          tmuxSessionExistsMock.mockResolvedValueOnce(false).mockResolvedValue(true);
+          await tick();
+          expect(sessions.get("api-1")?.runtimeRecovery?.attempts).toBe(2);
+          expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(typed);
+          expect(sessions.get("api-1")?.runtimeRecovery?.refundedAt).toBeUndefined();
+        } finally {
+          service.dispose();
+        }
+      });
+
+      it("keeps a post-effect failure and generic409 spent, preserving cleanup ownership", async () => {
+        const { sessions, service, tick } = await recoverySetup(lostRecord());
+        const { SessionLifecycleError } = await import("../../src/session-lifecycle.js");
+        const internals = sessionServiceInternals(service);
+        createTmuxSessionMock.mockRejectedValueOnce(
+          new SessionLifecycleError("launch outcome uncertain", 409, {
+            code: "session_lifecycle_conflict",
+            lifecycle: internals.lifecycle.snapshot("api-1"),
+          }),
+        );
+        try {
+          tmuxSessionExistsMock.mockResolvedValueOnce(false).mockResolvedValue(true);
+          await tick();
+          expect(createTmuxSessionMock).toHaveBeenCalledTimes(1);
+          expect(sessions.get("api-1")?.runtimeRecovery).toMatchObject({
+            attempts: 1,
+            contextSentAt: expect.any(String),
+          });
+          expect(sessions.get("api-1")?.runtimeRecovery?.refundedAt).toBeUndefined();
+          expect(internals.runtimeRecoveryInFlight.size).toBe(0);
+          expect(internals.paneWriteLocks.size).toBe(0);
+          expect(internals.sessionLifecycleLocks.size).toBe(0);
+        } finally {
+          service.dispose();
+        }
+      });
     });
   });
 
