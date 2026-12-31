@@ -15,6 +15,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as agentProcesses from "../../src/agent-processes.js";
+import { AuthorizationCooldownError } from "../../src/auth-accounts.js";
 import { AuthProxy, type AuthRegistration } from "../../src/auth-proxy.js";
 import * as hostMemory from "../../src/host-memory.js";
 import {
@@ -41,6 +42,7 @@ import { boundQueueReferences } from "../../src/task-dispatcher.js";
 import {
   ackTaskDispatchPublication,
   insertTaskDispatchPublication,
+  ownedPrelaunchOccurrence,
   queueAttempt,
   taskDispatchPublication,
   type TaskDispatchPublication,
@@ -91,6 +93,7 @@ type RecoveryInternals = {
   assertNoHeldCloseoutTake(sessionId: string): void;
   prepareRecoveredSpawn(record: SessionRecord): Promise<unknown>;
   startBackgroundSpawn(prepared: unknown): Promise<unknown>;
+  startMcpSidecars(record: SessionRecord): Promise<unknown>;
   prepareSessionAuthorization(sessionId: string): Promise<AuthRegistration | undefined>;
   writeSpawnRecord(record: SessionRecord): SessionRecord;
   holdBudgetLimitedLaunch(record: SessionRecord): SessionRecord | undefined;
@@ -1032,6 +1035,116 @@ it("keeps a newer joined authorization generation when startup advances the chec
   writeSession(f.dataDir, { ...f.candidate, auth: switched });
   expect(f.internal.writeSpawnRecord({ ...f.candidate, auth })).toMatchObject({ auth: switched });
   expect(readSession(f.dataDir, f.candidate.id)?.auth).toEqual(switched);
+});
+
+it("holds a joined authorization cooldown across restart and resumes the same occurrence", async () => {
+  const f = await joinedDispatchFixture();
+  const deadline = Date.now() + 60_000;
+  const auth = vi
+    .spyOn(f.internal, "prepareSessionAuthorization")
+    .mockRejectedValue(
+      new AuthorizationCooldownError(
+        "Default account is cooling down",
+        "claude",
+        new Date(deadline).toISOString(),
+      ),
+    );
+  const sidecars = vi.spyOn(f.internal, "startMcpSidecars");
+  await f.internal.publishTaskDispatch(f.publication);
+  await f.service.settleBackgroundSpawns();
+  expect(auth).toHaveBeenCalledOnce();
+  expect(sidecars).not.toHaveBeenCalled();
+  expect(f.attempt()).toMatchObject({ state: "owned", originalLaunch: null, grantLaunch: null });
+  expect(readSession(f.dataDir, f.candidate.id)).toMatchObject({
+    status: "spawning",
+    spawnIntent: { phase: "workspace_ready" },
+  });
+  const occurrence = () =>
+    runTaskTransaction(taskStore, f.dataDir, (tx) =>
+      ownedPrelaunchOccurrence(tx, f.runId, f.candidate.id),
+    );
+  expect(occurrence()).toMatchObject({ blocker: "rate_limit", retryAfter: deadline });
+  expect(f.outbox()).toBeNull();
+
+  const restarted = f.fresh();
+  const recovery = restarted as unknown as RecoveryInternals;
+  const start = vi.spyOn(recovery, "startBackgroundSpawn").mockResolvedValue(undefined);
+  const recoveryEvents = bindEvents(restarted);
+  await restarted.initializeTaskDispatch(f.authority);
+  await restarted.settleBackgroundSpawns();
+  recovery.protectDurableSpawns();
+  expect(recovery.durableSpawnIds.has(f.candidate.id)).toBe(true);
+  await recovery.recoverDurableSpawns();
+  expect(start).not.toHaveBeenCalled();
+
+  runTaskTransaction(taskStore, f.dataDir, (tx) => {
+    tx.db.prepare("UPDATE task_queue_occurrences SET retry_after = ?").run(Date.now() - 1);
+  });
+  expect(occurrence()?.retryAfter).toBeLessThan(Date.now());
+  await recovery.recoverDurableSpawns();
+  expect(
+    start,
+    JSON.stringify(
+      recoveryEvents.mock.calls.filter(([event]) => event === "task.queue.publication_held"),
+    ),
+  ).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sessionId: f.candidate.id }));
+  const launch = "a".repeat(32);
+  const issuer = recovery.prepareOriginalTaskLaunch({ ...f.candidate, agentLaunchId: launch });
+  if (!issuer) throw new Error("Expected original launch issuer");
+  issuer.issue();
+  issuer.issue();
+  expect(f.attempt()).toMatchObject({ state: "owned", originalLaunch: launch });
+  runTaskTransaction(taskStore, f.dataDir, (tx) => {
+    expect(
+      tx.db.prepare("SELECT state, blocker, retry_after FROM task_queue_occurrences").all(),
+    ).toEqual([{ state: "taken", blocker: null, retry_after: null }]);
+    expect(tx.db.prepare("SELECT run_id FROM task_queue_attempts").all()).toEqual([
+      { run_id: f.runId },
+    ]);
+    expect(tx.getRun("test", f.runId)?.sessionId).toBe(f.candidate.id);
+  });
+});
+
+it("keeps a refused joined attempt owned when recording its cooldown is busy", async () => {
+  const f = await joinedDispatchFixture();
+  let release: (() => void) | undefined;
+  const auth = vi.spyOn(f.internal, "prepareSessionAuthorization").mockImplementation(async () => {
+    release = f.holdLock();
+    throw new AuthorizationCooldownError("Quota unavailable", "claude");
+  });
+  try {
+    await f.internal.publishTaskDispatch(f.publication);
+    await f.service.settleBackgroundSpawns();
+  } finally {
+    release?.();
+  }
+  expect(auth).toHaveBeenCalledOnce();
+  expect(f.attempt()).toMatchObject({ state: "owned", originalLaunch: null, grantLaunch: null });
+  expect(readSession(f.dataDir, f.candidate.id)).toMatchObject({
+    status: "spawning",
+    spawnIntent: { phase: "workspace_ready" },
+  });
+});
+
+it("uses a retry delay for an unknown cooldown and allows ordinary kill while held", async () => {
+  const f = await joinedDispatchFixture();
+  const auth = vi
+    .spyOn(f.internal, "prepareSessionAuthorization")
+    .mockRejectedValue(new AuthorizationCooldownError("Quota unavailable", "claude"));
+  const startingAt = Date.now();
+  await f.internal.publishTaskDispatch(f.publication);
+  await f.service.settleBackgroundSpawns();
+  const hold = runTaskTransaction(taskStore, f.dataDir, (tx) =>
+    ownedPrelaunchOccurrence(tx, f.runId, f.candidate.id),
+  );
+  expect(hold).toMatchObject({ blocker: "rate_limit", retryAfter: expect.any(Number) });
+  expect(hold?.retryAfter).toBeGreaterThanOrEqual(startingAt + 5_000);
+  await expect(
+    f.service.kill(f.candidate.id, { force: true, skipPrCheck: true }),
+  ).resolves.toMatchObject({ status: "killed" });
+  await f.service.settleBackgroundSpawns();
+  expect(f.attempt()).toMatchObject({ state: "finished", originalLaunch: null });
+  expect(auth).toHaveBeenCalledOnce();
 });
 
 it("holds a missing unpublished join and retires it once when the checkout is replaced", async () => {

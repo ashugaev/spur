@@ -56,6 +56,7 @@ async function fixture() {
   const hooks: {
     beforeManualBirth?: () => Promise<void>;
     beforeDispatchBirth?: () => Promise<void>;
+    lifecycle?: "queued" | "running";
   } = {};
   const agents = new TaskAgentService({
     ...deps,
@@ -108,7 +109,7 @@ async function fixture() {
         activeTask: () => false,
         activeAgentRoots: (project, agent, roots) =>
           new Set(activeTaskAgentRoots(dataDir, project, agent, new Set(roots)).keys()),
-        lifecycle: () => "unknown",
+        lifecycle: () => hooks.lifecycle ?? "unknown",
         withAgent: (project, id, fn) => agents.withAgent(project, id, fn),
         prompt: taskAgentPrompt,
         launch: async (attempt) => {
@@ -159,6 +160,39 @@ async function fixture() {
       (await tasks.create({ project, title }, trusted ? authorization : undefined)).task,
   };
 }
+
+it("reports an owned prelaunch cooldown without selecting a second attempt", async () => {
+  const context = await fixture();
+  const task = await context.create("Wait for authorization");
+  const dispatcher = context.makeDispatcher();
+  await dispatcher.setPolicy(project, { expectedRevision: 0, rules: [schedule] }, authorization);
+  await activate(dispatcher, 1);
+  context.advance(60);
+  await dispatcher.tick();
+  const [accepted] = context.launches;
+  if (!accepted) throw new Error("Missing fixture attempt");
+  context.hooks.lifecycle = "queued";
+  const nextAt = Date.now() + 120_000;
+  context.transaction((tx) => {
+    tx.db
+      .prepare(
+        "UPDATE task_queue_occurrences SET retry_after = ?, blocker = 'rate_limit' WHERE id = ?",
+      )
+      .run(nextAt, accepted.occurrenceId);
+  });
+  const held = () => dispatcher.list(project, new URLSearchParams());
+  expect(await held()).toMatchObject({
+    selectedNext: null,
+    rows: [{ taskId: task.id, state: "waiting_for_agent", reason: "rate_limit", nextAt }],
+  });
+  context.advance(180);
+  await dispatcher.tick();
+  expect(await held()).toMatchObject({
+    selectedNext: null,
+    rows: [{ taskId: task.id, reason: "capacity" }],
+  });
+  expect(context.launches).toEqual([accepted]);
+});
 
 it.each(["manual", "dispatch"] as const)(
   "shares maxCopies 1 while the %s worker is prepared but not born",

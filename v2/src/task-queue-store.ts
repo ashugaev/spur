@@ -387,6 +387,26 @@ export function activeQueueAttempt(
     .get(project, taskId) ?? null) as QueueAttempt | null;
 }
 
+export function ownedPrelaunchOccurrence(
+  tx: TaskTransaction,
+  runId: string,
+  sessionId: string | null,
+): Pick<QueueOccurrence, "id" | "retryAfter" | "blocker"> | null {
+  const row = tx.db
+    .prepare(
+      `SELECT o.id, o.retry_after AS retryAfter, o.blocker
+      FROM task_queue_attempts a
+      JOIN task_runs r ON r.project_id = a.project_id AND r.run_id = a.run_id
+        AND r.task_id = a.task_id AND r.session_id = a.session_id AND r.agent_id = a.agent_id
+      JOIN task_queue_occurrences o ON o.id = a.occurrence_id
+        AND o.project_id = a.project_id AND o.task_id = a.task_id
+      WHERE a.run_id = ? AND a.session_id = ? AND a.state = 'owned' AND o.state = 'taken'
+        AND a.original_launch IS NULL AND a.grant_launch IS NULL AND a.grant_verifier IS NULL`,
+    )
+    .get(runId, sessionId);
+  return (row ?? null) as Pick<QueueOccurrence, "id" | "retryAfter" | "blocker"> | null;
+}
+
 export function projectQueueAttempts(tx: TaskTransaction, project: string): QueueAttempt[] {
   return tx.db
     .prepare(

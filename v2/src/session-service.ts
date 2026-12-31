@@ -584,6 +584,7 @@ import {
 import {
   ackTaskDispatchPublication,
   insertTaskDispatchPublication,
+  ownedPrelaunchOccurrence,
   queueAttempt,
   queueProject,
   queueSpawnSnapshot,
@@ -3776,11 +3777,23 @@ function retainColdQueue(target: SessionRecord, current: SessionRecord | null): 
   };
 }
 
+function retainJoinedDispatchAuthorization(
+  target: SessionRecord,
+  current: SessionRecord | null,
+): SessionRecord {
+  // The proxy can switch accounts after the joined auth checkpoint without changing its routing key.
+  return target.taskDispatchReceipt?.plan.kind === "join" &&
+    current?.auth &&
+    isDeepStrictEqual(current.taskDispatchReceipt, target.taskDispatchReceipt)
+    ? { ...target, auth: current.auth }
+    : target;
+}
+
 function retainSidecarOwnerState(
   target: SessionRecord,
   current: SessionRecord | null,
 ): SessionRecord {
-  const queued = retainColdQueue(target, current);
+  const queued = retainJoinedDispatchAuthorization(retainColdQueue(target, current), current);
   if (
     !current ||
     !target.agentLaunchId ||
@@ -4723,6 +4736,7 @@ interface TaskWorktreePlan {
 
 class TaskDispatchCheckoutChangedError extends Error {}
 class TaskDispatchCheckoutReplacedError extends TaskDispatchCheckoutChangedError {}
+class TaskDispatchAuthorizationDeferredError extends Error {}
 
 interface PreparedSpawn {
   launchSelection: AgentLaunchSelection;
@@ -20035,17 +20049,9 @@ export class SessionService {
     ) {
       throw new SpawnAdmissionCancelledError("killed");
     }
-    // A joined spawn checkpoints auth before launch. The proxy can switch the account while
-    // keeping its routing key, so later launch writes must retain the current binding metadata.
-    const joinedAuth =
-      record.taskDispatchReceipt?.plan.kind === "join" &&
-      isDeepStrictEqual(persisted?.taskDispatchReceipt, record.taskDispatchReceipt)
-        ? persisted?.auth
-        : undefined;
     const carried = this.carrySpawnQueue({
       ...persisted,
-      ...record,
-      ...(joinedAuth ? { auth: joinedAuth } : {}),
+      ...retainJoinedDispatchAuthorization(record, persisted),
     });
     writeSession(this.config.dataDir, carried);
     return carried;
@@ -22970,7 +22976,13 @@ export class SessionService {
         request.forceQuota === true,
         false,
         { lease },
-      );
+      ).catch((error: unknown) => {
+        if (!(error instanceof AuthorizationCooldownError)) throw error;
+        if (!this.isTaskDispatchCurrent(dataDir))
+          throw new SpawnAdmissionCancelledError("disposed");
+        this.deferTaskDispatchAuthorization(readCurrent(), error);
+        throw new TaskDispatchAuthorizationDeferredError();
+      });
       if (registration) {
         const auth = publicAuthSession(registration);
         try {
@@ -22989,7 +23001,7 @@ export class SessionService {
             this.logEvent("session.spawn.failed", {
               level: "warn",
               sessionId,
-              message: `Could not revoke authorization after a failed spawn checkpoint: ${errorMessage(cleanupError)}`,
+              message: `Could not revoke authorization after a failed spawn checkpoint: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`,
               details: { stage: "auth.rollback" },
             });
           }
@@ -23316,21 +23328,25 @@ export class SessionService {
         return "completed";
       }
 
+      const joinedDispatch = prepared.placeholder.taskDispatchReceipt?.plan.kind === "join";
+      let authRegistration = joinedDispatch
+        ? await this.prepareJoinedDispatchAuthorization(prepared)
+        : undefined;
+      if (joinedDispatch) this.assertSpawnNotKilled(sessionId);
       const { session: sessionForMcp, mcpBindings } = await this.startMcpSidecars(
-        { ...spawnPlaceholder, worktreePath: workspacePath },
+        {
+          ...(joinedDispatch ? prepared.placeholder : spawnPlaceholder),
+          worktreePath: workspacePath,
+        },
         project,
       );
       const saved = prepared.placeholder.auth;
-      let authRegistration: AuthRegistration | undefined;
-      if (prepared.placeholder.taskDispatchReceipt?.plan.kind === "join") {
-        authRegistration = await this.prepareJoinedDispatchAuthorization(prepared);
-        this.assertSpawnNotKilled(sessionId);
-      } else if (keepsAcceptedClaudeAuthorization) {
+      if (!joinedDispatch && keepsAcceptedClaudeAuthorization) {
         // Keep the accepted host or managed route across attempts.
         if (usesSavedClaudeAuthorization) {
           authRegistration = await registerSavedClaudeAuthorization();
         }
-      } else {
+      } else if (!joinedDispatch) {
         authRegistration = await this.prepareSessionAuthorization(
           sessionId,
           agent,
@@ -23694,6 +23710,7 @@ export class SessionService {
       }
       return "completed";
     } catch (error) {
+      if (error instanceof TaskDispatchAuthorizationDeferredError) return "completed";
       const interrupted = readSession(this.config.dataDir, sessionId);
       const dispatch = interrupted && dispatchRunId(interrupted);
       if (dispatch && error instanceof TaskDispatchCheckoutChangedError) {
@@ -24080,7 +24097,40 @@ export class SessionService {
         throw new Error("Task dispatch accepted home no longer belongs to this task");
       if (taskDispatchPublication(tx, receipt.runId))
         throw new Error("Task dispatch publication acknowledgement is pending");
+      if (
+        receipt.plan.kind === "join" &&
+        (record.spawnIntent?.phase === "queued" || record.spawnIntent?.phase === "workspace_ready")
+      ) {
+        const occurrence = ownedPrelaunchOccurrence(tx, receipt.runId, receipt.sessionId);
+        if (occurrence?.blocker === "rate_limit" && (occurrence.retryAfter ?? 0) > Date.now())
+          throw new TaskDispatchAuthorizationDeferredError();
+      }
     });
+  }
+
+  private deferTaskDispatchAuthorization(
+    record: SessionRecord,
+    error: AuthorizationCooldownError,
+  ): void {
+    const runId = dispatchRunId(record);
+    if (runId === undefined) return;
+    const cooldownUntil = Date.parse(error.cooldownUntil ?? "");
+    const now = Date.now();
+    const nextAt = cooldownUntil > now ? cooldownUntil : now + 5_000;
+    try {
+      this.taskBinder.dispatchTransaction((tx) => {
+        const receipt = this.requireTaskDispatchOwner(tx, record);
+        const occurrence = ownedPrelaunchOccurrence(tx, receipt.runId, receipt.sessionId);
+        if (!occurrence) throw new Error("Task dispatch no longer owns a prelaunch occurrence");
+        tx.db
+          .prepare(
+            "UPDATE task_queue_occurrences SET retry_after = ?, blocker = 'rate_limit' WHERE id = ?",
+          )
+          .run(nextAt, occurrence.id);
+      });
+    } catch (error) {
+      this.logTaskDispatchRecovery(runId, error);
+    }
   }
 
   private scheduleTaskDispatchPublications(): void {
@@ -24367,6 +24417,7 @@ export class SessionService {
   }
 
   private logTaskDispatchRecovery(runId: string, error: unknown): void {
+    if (error instanceof TaskDispatchAuthorizationDeferredError) return;
     if (error instanceof TaskError && error.payload.code === "task_store_busy") return;
     this.logEvent("task.queue.publication_held", {
       level: "warn",
@@ -24760,7 +24811,7 @@ export class SessionService {
               `UPDATE task_queue_attempts SET original_launch = ?, grant_launch = ?, grant_verifier = ?
              WHERE run_id = ? AND state = 'owned' AND original_launch IS NULL
                AND session_id = ? AND project_id = ? AND task_id = ?
-             RETURNING run_id`,
+             RETURNING occurrence_id`,
             )
             .get(
               launch,
@@ -24771,8 +24822,19 @@ export class SessionService {
               record.project,
               taskId,
             );
-          if (!bound || tx.getRun(record.project, runId)?.sessionId !== record.id)
+          if (
+            typeof bound?.occurrence_id !== "number" ||
+            tx.getRun(record.project, runId)?.sessionId !== record.id
+          )
             throw new Error("Task dispatcher launch ownership changed");
+          if (record.taskDispatchReceipt?.plan.kind === "join") {
+            tx.db
+              .prepare(
+                `UPDATE task_queue_occurrences SET retry_after = NULL, blocker = NULL
+                WHERE id = ? AND state = 'taken' AND blocker = 'rate_limit'`,
+              )
+              .run(bound.occurrence_id);
+          }
         });
         issued = true;
       },

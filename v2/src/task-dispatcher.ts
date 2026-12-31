@@ -6,6 +6,7 @@ import type { StoredAgentDefinition, Task, TaskTransaction } from "./task-store.
 import {
   activeQueueAttempt,
   appendQueueOccurrence,
+  ownedPrelaunchOccurrence,
   pendingQueueOccurrence,
   projectQueueAttempts,
   protectTaskProject,
@@ -583,6 +584,12 @@ export class TaskDispatcher {
         if (lifecycle === "operator")
           return { ...row, ...extra, state: "waiting_for_operator", reason: "operator" };
         if (lifecycle === "running") return { ...row, ...extra, state: "working" };
+        if (lifecycle === "queued" && held.state === "owned") {
+          const occurrence = ownedPrelaunchOccurrence(tx, held.runId, held.sessionId);
+          const nextAt = occurrence?.retryAfter;
+          if (occurrence?.blocker === "rate_limit" && typeof nextAt === "number" && nextAt > now)
+            return waiting("rate_limit", { ...extra, nextAt });
+        }
         return waiting(
           held.state === "prepared"
             ? "launch_pending"
