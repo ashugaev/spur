@@ -170,6 +170,8 @@ describe("project checkout tick failure", () => {
     mkdirSync(stateFile, { recursive: true });
 
     await tick(service);
+    // The log's own 60s collapse must not mask a repeat.
+    resetEventLogCollapse();
     await tick(service);
     expect(warnings(f.dataDir)).toHaveLength(1);
 
