@@ -10,6 +10,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -1705,25 +1706,49 @@ describe("runtime-tmux", () => {
     expect(spawnCalls).toHaveLength(2);
   });
 
+  const sensitiveSocketName = "fixture socket";
+  const namedSocket = join(
+    realpathSync(TEST_TMP_DIR),
+    `tmux-${process.getuid?.()}`,
+    sensitiveSocketName,
+  );
+  const inheritedSocket = join(TEST_TMP_DIR, "inherited socket");
+
   it.each([
     {
       scenario: "absent server",
-      stderr: "error connecting to /tmp/tmux test/socket (No such file or directory)\n",
+      stderr: `error connecting to ${namedSocket} (No such file or directory)\n`,
       definite: true,
     },
     {
       scenario: "no server running",
-      stderr: "no server running on /tmp/tmux test/socket\n",
+      stderr: `no server running on ${namedSocket}\n`,
       definite: true,
     },
     {
+      scenario: "inherited socket",
+      stderr: `no server running on ${inheritedSocket}\n`,
+      inherited: true,
+      definite: true,
+    },
+    {
+      scenario: "inherited diagnostic with explicit socket name",
+      stderr: `no server running on ${inheritedSocket}\n`,
+      definite: false,
+    },
+    {
+      scenario: "extra text after the selected socket",
+      stderr: `no server running on ${namedSocket} extra text\n`,
+      definite: false,
+    },
+    {
       scenario: "extra absence line",
-      stderr: "no server running on /tmp/tmux test/socket\n\n",
+      stderr: `no server running on ${namedSocket}\n\n`,
       definite: false,
     },
     {
       scenario: "killed absence",
-      stderr: "error connecting to /tmp/tmux test/socket (No such file or directory)\n",
+      stderr: `error connecting to ${namedSocket} (No such file or directory)\n`,
       killed: true,
       definite: false,
     },
@@ -1759,7 +1784,7 @@ describe("runtime-tmux", () => {
     { scenario: "unstructured", definite: false },
   ])(
     "classifies the sensitive Enter result for $scenario without retry or text leak",
-    async ({ stderr, killed, spawn, definite }) => {
+    async ({ stderr, killed, spawn, inherited, definite }) => {
       const sentinel = "ap1_submit_failure_secret";
       execFileAsyncMock.mockImplementation(async (_file, args) => {
         if (args.at(-1) === "Enter") {
@@ -1775,9 +1800,15 @@ describe("runtime-tmux", () => {
         }
         return { stdout: "", stderr: "" };
       });
-      const { sendSensitiveMessageToTmux } = await import("../../src/runtime-tmux.js");
+      const { sendSensitiveMessageToTmux, setTmuxSocketName } =
+        await import("../../src/runtime-tmux.js");
+      setTmuxSocketName(inherited ? undefined : sensitiveSocketName);
+      vi.stubEnv("TMUX_TMPDIR", TEST_TMP_DIR);
+      vi.stubEnv("TMUX", `${inheritedSocket},1,0`);
 
-      const failure = sendSensitiveMessageToTmux("api-1", sentinel, { agent: "claude" });
+      const failure = sendSensitiveMessageToTmux("api-1", sentinel, { agent: "claude" }).finally(
+        () => vi.unstubAllEnvs(),
+      );
       await expect(failure).rejects.toMatchObject({
         name: "SensitiveTmuxTransportError",
         operation: definite ? "submit-key-rejected" : "submit-key",
