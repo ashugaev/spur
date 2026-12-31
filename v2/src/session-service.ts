@@ -90,6 +90,7 @@ import {
   AUTH_LEASE_ID_PATTERN,
   AuthLease,
   MAX_AUTH_LEASES,
+  NO_READY_CODEX_LEASE_ACCOUNT,
   ownerAlive,
   readAuthLeaseStore,
   withoutAuthLeases,
@@ -603,6 +604,7 @@ import {
   TASK_DISPATCH_BIRTH_PREFIX,
   taskDispatchPublication,
   ownedPrelaunchOccurrence,
+  recordPrelaunchAuthorizationCooldown,
   updateTaskDispatchAuthorization,
   type QueueAttempt,
   type TaskDispatchAuthorization,
@@ -2010,9 +2012,10 @@ type AuthorizationSelection = Parameters<AuthProxy["registerSession"]>[0];
 type SessionAuthorizationScope = {
   lease: AuthLease | undefined;
 };
-type PrivateTaskAuthorizationResult =
+type TaskDispatchAuthorizationResult =
   | { route: TaskDispatchAuthRoute; registration: AuthRegistration }
-  | { route: TaskDispatchAuthRoute; retryAt: number };
+  | { route: TaskDispatchAuthRoute; retryAt: number }
+  | { publishedRetryAt: number };
 type RestoreAuthorizationPlan = {
   selection: AuthorizationSelection | undefined;
   checkedCodexResumeId: string | null | undefined;
@@ -4795,6 +4798,13 @@ interface TaskWorktreePlan {
 
 class TaskDispatchCheckoutChangedError extends Error {}
 class TaskDispatchCheckoutReplacedError extends TaskDispatchCheckoutChangedError {}
+class TaskDispatchAuthorizationDeferredError extends Error {}
+
+function taskDispatchAuthorizationRetryAt(error: AuthorizationCooldownError): number {
+  const now = Date.now();
+  const cooldownUntil = Date.parse(error.cooldownUntil ?? "");
+  return cooldownUntil > now ? cooldownUntil : now + 5_000;
+}
 
 interface PreparedSpawn {
   launchSelection: AgentLaunchSelection;
@@ -5717,7 +5727,7 @@ export class SessionService {
   private readonly taskDispatchAuthorizationInFlight = new Set<string>();
   private readonly taskDispatchAuthorizationResults = new Map<
     string,
-    PrivateTaskAuthorizationResult
+    TaskDispatchAuthorizationResult
   >();
   private readonly taskGrantRetirements = new Map<
     string,
@@ -10637,7 +10647,7 @@ export class SessionService {
         (await this.authProxy.getState()).accounts.some(
           (account) => account.provider === provider && account.status === "ready",
         );
-      if (!ready) throw new AuthorizationError(`No ready ${provider} account to lease`, 409);
+      if (!ready) throw new AuthorizationError(NO_READY_CODEX_LEASE_ACCOUNT, 409);
       writeAuthLeaseStore(this.config.dataDir, {
         ...store,
         leases: {
@@ -23408,13 +23418,14 @@ export class SessionService {
         throw new SpawnAdmissionCancelledError("killed");
       prepared.placeholder = current;
       const saved = current.auth;
+      if (!saved) return undefined;
+      this.assertTaskDispatchRuntimeOwner(current);
       const runId = dispatchRunId(current);
       if (!runId) throw new Error("Published joined Session has no TaskRun");
       const key = `${dataDir}\0${runId}`;
       const privateResult = this.taskDispatchAuthorizationResults.get(key);
       this.taskDispatchAuthorizationResults.delete(key);
       this.authProxy.forgetPrivateSessionRegistration(sessionId);
-      if (!saved) return undefined;
       if (
         privateResult &&
         "registration" in privateResult &&
@@ -23430,7 +23441,20 @@ export class SessionService {
         request.forceQuota === true,
         false,
         { lease },
-      );
+      ).catch((error: unknown) => {
+        if (!this.isTaskDispatchCurrent(dataDir))
+          throw new SpawnAdmissionCancelledError("disposed");
+        if (!(error instanceof AuthorizationCooldownError)) throw error;
+        this.taskDispatchAuthorizationResults.set(key, {
+          publishedRetryAt: taskDispatchAuthorizationRetryAt(error),
+        });
+        try {
+          this.assertTaskDispatchRuntimeOwner(current);
+        } catch (checkpointError) {
+          this.logTaskDispatchRecovery(runId, checkpointError);
+        }
+        throw new TaskDispatchAuthorizationDeferredError();
+      });
       if (!this.isTaskDispatchCurrent(dataDir)) throw new SpawnAdmissionCancelledError("disposed");
       if (!registration) throw new AuthorizationError("Saved authorization is unavailable");
       prepared.placeholder = { ...current, auth: publicAuthSession(registration) };
@@ -24137,6 +24161,7 @@ export class SessionService {
       }
       return "completed";
     } catch (error) {
+      if (error instanceof TaskDispatchAuthorizationDeferredError) return "completed";
       const interrupted = readSession(this.config.dataDir, sessionId);
       const dispatch = interrupted && dispatchRunId(interrupted);
       if (dispatch && error instanceof TaskDispatchCheckoutChangedError) {
@@ -24520,7 +24545,11 @@ export class SessionService {
   }
 
   private assertTaskDispatchRuntimeOwner(record: SessionRecord): void {
-    this.taskBinder.dispatchTransaction((tx) => {
+    const key = `${this.config.dataDir}\0${dispatchRunId(record)}`;
+    const pending = this.taskDispatchAuthorizationResults.get(key);
+    const pendingRetryAt =
+      pending && "publishedRetryAt" in pending ? pending.publishedRetryAt : null;
+    const { retryAt, checkpointed } = this.taskBinder.dispatchTransaction((tx) => {
       const receipt = this.requireTaskDispatchOwner(tx, record);
       if (
         !this.taskBinder.ownsWorktreeClaim(tx, receipt.project, receipt.taskId, receipt.plan.homeId)
@@ -24528,7 +24557,27 @@ export class SessionService {
         throw new Error("Task dispatch accepted home no longer belongs to this task");
       if (taskDispatchPublication(tx, receipt.runId))
         throw new Error("Task dispatch publication acknowledgement is pending");
+      if (
+        receipt.plan.kind !== "join" ||
+        (record.spawnIntent?.phase !== "queued" && record.spawnIntent?.phase !== "workspace_ready")
+      )
+        return { retryAt: null, checkpointed: false };
+      const occurrence = ownedPrelaunchOccurrence(tx, receipt.runId, receipt.sessionId);
+      if (!occurrence) return { retryAt: pendingRetryAt, checkpointed: false };
+      if (pendingRetryAt !== null)
+        return {
+          retryAt: recordPrelaunchAuthorizationCooldown(tx, occurrence, pendingRetryAt),
+          checkpointed: true,
+        };
+      return {
+        retryAt: occurrence.blocker === "rate_limit" ? occurrence.retryAfter : null,
+        checkpointed: false,
+      };
     });
+    const held = retryAt !== null && retryAt > Date.now();
+    if (pendingRetryAt !== null && (checkpointed || !held))
+      this.taskDispatchAuthorizationResults.delete(key);
+    if (held) throw new TaskDispatchAuthorizationDeferredError();
   }
 
   private scheduleTaskDispatchPublications(): void {
@@ -24821,6 +24870,7 @@ export class SessionService {
   }
 
   private logTaskDispatchRecovery(runId: string, error: unknown): void {
+    if (error instanceof TaskDispatchAuthorizationDeferredError) return;
     if (error instanceof TaskError && error.payload.code === "task_store_busy") return;
     this.logEvent("task.queue.publication_held", {
       level: "warn",
@@ -25042,9 +25092,7 @@ export class SessionService {
           return { kind: "registered", auth: publicAuthSession(registration) };
         } catch (error) {
           if (!(error instanceof AuthorizationCooldownError)) throw error;
-          const now = Date.now();
-          const cooldownUntil = Date.parse(error.cooldownUntil ?? "");
-          const retryAt = cooldownUntil > now ? cooldownUntil : now + 5_000;
+          const retryAt = taskDispatchAuthorizationRetryAt(error);
           if (this.isTaskDispatchCurrent(dataDir))
             this.taskDispatchAuthorizationResults.set(key, { route, retryAt });
           return { kind: "cooldown", retryAt };
@@ -25055,7 +25103,7 @@ export class SessionService {
       observe: async (route): Promise<TaskDispatchAuthObservation> => {
         if (!isCurrent()) return { kind: "unresolved" };
         const saved = this.taskDispatchAuthorizationResults.get(key);
-        if (saved && isDeepStrictEqual(saved.route, route)) {
+        if (saved && "route" in saved && isDeepStrictEqual(saved.route, route)) {
           return "registration" in saved
             ? { kind: "registered", auth: publicAuthSession(saved.registration) }
             : { kind: "cooldown", retryAt: saved.retryAt };

@@ -300,14 +300,7 @@ export function updateTaskDispatchAuthorization(
     .prepare(`UPDATE task_dispatch_publications SET authorization = ? WHERE ${publicationIdentity}`)
     .run(value, ...publicationValues(row)).changes;
   if (changed !== 1) return null;
-  if (retryAt !== undefined) {
-    const deadline = Math.max(occurrence.retryAfter ?? retryAt, retryAt);
-    tx.db
-      .prepare(
-        "UPDATE task_queue_occurrences SET retry_after = ?, blocker = 'rate_limit' WHERE id = ?",
-      )
-      .run(deadline, occurrence.id);
-  }
+  if (retryAt !== undefined) recordPrelaunchAuthorizationCooldown(tx, occurrence, retryAt);
   const { authorization: _previous, ...identity } = row;
   return next ? { ...identity, authorization: next } : identity;
 }
@@ -537,6 +530,20 @@ export function ownedPrelaunchOccurrence(
     )
     .get(runId, sessionId);
   return (row ?? null) as Pick<QueueOccurrence, "id" | "retryAfter" | "blocker"> | null;
+}
+
+export function recordPrelaunchAuthorizationCooldown(
+  tx: TaskTransaction,
+  occurrence: Pick<QueueOccurrence, "id" | "retryAfter">,
+  retryAt: number,
+): number {
+  const deadline = Math.max(occurrence.retryAfter ?? retryAt, retryAt);
+  tx.db
+    .prepare(
+      "UPDATE task_queue_occurrences SET retry_after = ?, blocker = 'rate_limit' WHERE id = ?",
+    )
+    .run(deadline, occurrence.id);
+  return deadline;
 }
 
 export function projectQueueAttempts(tx: TaskTransaction, project: string): QueueAttempt[] {
