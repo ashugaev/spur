@@ -192,7 +192,7 @@ const spawn = body("SpawnSessionRequest", [
   field(
     "taskId",
     "string",
-    "Existing task id in the same project; default: new task, or the workspace task with reuseWorkspaceSessionId. Incompatible with reuseWorkspaceSessionId. Unknown 404 task_not_found.",
+    "Existing task id in the same project; default: new task, or the workspace task with reuseWorkspaceSessionId. Incompatible with reuseWorkspaceSessionId. Unknown 404 task_not_found. Runs in the task's one worktree; a second writing session 409 task_writer_busy, restrictWrites joins; 409 task_worktree_conflict retry.",
   ),
   field("originalTaskPrompt", "string", "Original task retained across task handoffs."),
   field("bareSpawnMessage", "boolean", "Use the supplied task without normal spawn wrapping."),
@@ -1365,6 +1365,27 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     },
   ),
   operation(
+    "send_held_message",
+    "POST",
+    "/sessions/{sessionId}/send-held",
+    "Durably queue plain text without interrupting a pending interface consent request.",
+    {
+      agentHidden: true,
+      body: body("HeldSendRequest", [
+        field("message", "string", "Nonblank text; slash commands are refused.", true),
+        field(
+          "holdForConsent",
+          "string",
+          "Per-destination retry key, 1–128 characters without control characters.",
+          true,
+        ),
+      ]),
+      response:
+        "{sessionId,queued:true,holdForConsent} after durable acceptance. Identical retries return the receipt after drain; changed text with the same key returns 409.",
+      examples: [],
+    },
+  ),
+  operation(
     "remove_queued_message",
     "POST",
     "/sessions/{sessionId}/queue/remove",
@@ -1443,7 +1464,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "submit_launch",
     "POST",
     "/sessions/{sessionId}/launch/submit",
-    "Submit pending launch prompt.",
+    "Submit a pending prompt; held text returns 409 while interface consent awaits a decision.",
   ),
   operation(
     "retry_submit",

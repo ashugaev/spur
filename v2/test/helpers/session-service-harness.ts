@@ -10,7 +10,7 @@ import type * as timersPromisesModule from "node:timers/promises";
 // Mock<Procedure> names a vitest-internal type that declaration checking
 // rejects (TS2742) on an exported binding.
 import { type Mock, vi } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type {
@@ -360,6 +360,8 @@ const countCommitsSinceMock: Mock = vi.fn();
 const readBranchDestinationMock: Mock = vi.fn();
 const readRemoteUrlsMock: Mock = vi.fn();
 const removeWorktreeMock: Mock = vi.fn();
+const readGitWorkspaceRootMock: Mock = vi.fn();
+const withWorkspaceGitLockMock: Mock = vi.fn();
 const pruneRepoWorktreesMock: Mock = vi.fn();
 const resolveRepoPathFromWorktreeMock: Mock = vi.fn();
 const branchRefsExistMock: Mock = vi.fn();
@@ -589,6 +591,7 @@ const sendTelegramReplyMock: Mock = vi.fn();
 const sendTelegramChatActionMock: Mock = vi.fn();
 const editTelegramTopicMock: Mock = vi.fn();
 const closeTelegramTopicMock: Mock = vi.fn();
+const deleteTelegramMessageMock: Mock = vi.fn();
 const deleteTelegramTopicMock: Mock = vi.fn();
 const createTelegramTopicMock: Mock = vi.fn();
 const writeTelegramBindingsMock: Mock = vi.fn();
@@ -889,6 +892,7 @@ vi.mock("../../src/desktop-notify.js", () => ({
 
 vi.mock("../../src/telegram-source-state.js", async (importOriginal) => ({
   ...(await importOriginal<typeof telegramSourceStateModule>()),
+  deleteTelegramMessage: deleteTelegramMessageMock,
   deleteTelegramTopic: deleteTelegramTopicMock,
   createTelegramTopic: createTelegramTopicMock,
   sendTelegramReply: sendTelegramReplyMock,
@@ -983,6 +987,7 @@ vi.mock("../../src/metadata.js", async (importOriginal) => {
     readTelegramTopicGcFailures: readTelegramTopicGcFailuresMock,
     writeTelegramTopicGcFailures: writeTelegramTopicGcFailuresMock,
     recordTelegramMessages: recordTelegramMessagesMock,
+    findTelegramQuestionMessages: actual.findTelegramQuestionMessages,
     requestGitHubMergeConflictRestoreReplay: requestGitHubMergeConflictRestoreReplayMock,
     writeTelegramBindings: writeTelegramBindingsMock,
     writeTelegramReplyTarget: writeTelegramReplyTargetMock,
@@ -1008,6 +1013,15 @@ vi.mock("../../src/session-tasks.js", async (importOriginal) => {
     async closeSessionJournalScan(): Promise<void> {}
     async drainSessionJournalEdges(): Promise<void> {}
     assertSpawnTask(): void {}
+    async homeIndex(): Promise<InstanceType<typeof actual.TaskHomeIndex>> {
+      return new actual.TaskHomeIndex(TEST_DATA_DIR, []);
+    }
+    async holdsWorktree(): Promise<boolean> {
+      return false;
+    }
+    taskDesks(): string[] {
+      return [];
+    }
     bindPlaceholder(): string {
       return "1";
     }
@@ -1152,6 +1166,9 @@ vi.mock("../../src/runtime-tmux.js", async (importOriginal) => {
     PasteNotInComposerError: actual.PasteNotInComposerError,
     ClaudeStartupDialogError: actual.ClaudeStartupDialogError,
     TmuxProbeUnknownError: actual.TmuxProbeUnknownError,
+    SensitiveTmuxTransportError: actual.SensitiveTmuxTransportError,
+    isSensitiveSubmitUnknown: actual.isSensitiveSubmitUnknown,
+    isSensitiveSubmitRejected: actual.isSensitiveSubmitRejected,
     isHistoricalPsProbeDiagnostic: actual.isHistoricalPsProbeDiagnostic,
     captureTmuxPane: captureTmuxPaneMock,
     captureTmuxPaneWithCursor: captureTmuxPaneWithCursorMock,
@@ -1300,6 +1317,14 @@ vi.mock("../../src/shared-memory.js", async (importOriginal) => {
 vi.mock("../../src/workspace.js", () => ({
   branchRefsExist: branchRefsExistMock,
   branchStatus: branchStatusMock,
+  // Real filesystem semantics: absent paths give null, like workspace.ts.
+  canonicalPathIfPresent: (path: string): string | null => {
+    try {
+      return realpathSync(path);
+    } catch {
+      return null;
+    }
+  },
   createWorktree: createWorktreeMock,
   findWorktreePathForBranch: findWorktreePathForBranchMock,
   hasUncommittedChanges: hasUncommittedChangesMock,
@@ -1317,6 +1342,8 @@ vi.mock("../../src/workspace.js", () => ({
   readBranchDestination: readBranchDestinationMock,
   readRemoteUrls: readRemoteUrlsMock,
   removeWorktree: removeWorktreeMock,
+  readGitWorkspaceRoot: readGitWorkspaceRootMock,
+  withWorkspaceGitLock: withWorkspaceGitLockMock,
   resolveRepoPathFromWorktree: resolveRepoPathFromWorktreeMock,
   workspaceExists: workspaceExistsMock,
   probeWorkspace: probeWorkspaceMock,
@@ -2102,6 +2129,7 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
     .mockImplementation(async (input: { beforeLaunch?: () => void }) => {
       input?.beforeLaunch?.();
     });
+  deleteTelegramMessageMock.mockReset().mockResolvedValue(undefined);
   deleteTelegramTopicMock.mockReset().mockResolvedValue("deleted");
   createTelegramTopicMock.mockReset().mockResolvedValue(55);
   timerPromisesImmediateMock.mockReset().mockResolvedValue(undefined);
@@ -2239,6 +2267,10 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
     .mockReset()
     .mockResolvedValue(new Map([["origin", "git@github.com:acme/api.git"]]));
   removeWorktreeMock.mockReset().mockResolvedValue(undefined);
+  readGitWorkspaceRootMock.mockReset().mockRejectedValue(new Error("not a Git checkout"));
+  withWorkspaceGitLockMock
+    .mockReset()
+    .mockImplementation(async (_repoPath: string, run: () => Promise<unknown>) => run());
   resolveRepoPathFromWorktreeMock.mockReset().mockResolvedValue(undefined);
   workspaceExistsMock.mockReset().mockReturnValue(true);
   probeWorkspaceMock
@@ -2585,6 +2617,8 @@ export {
   countCommitsSinceMock,
   readBranchDestinationMock,
   removeWorktreeMock,
+  readGitWorkspaceRootMock,
+  withWorkspaceGitLockMock,
   pruneRepoWorktreesMock,
   resolveRepoPathFromWorktreeMock,
   branchRefsExistMock,
@@ -2686,6 +2720,7 @@ export {
   sendTelegramChatActionMock,
   editTelegramTopicMock,
   closeTelegramTopicMock,
+  deleteTelegramMessageMock,
   deleteTelegramTopicMock,
   createTelegramTopicMock,
   timerPromisesImmediateMock,

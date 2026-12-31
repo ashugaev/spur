@@ -391,6 +391,28 @@ describe("final question answer metadata", () => {
     return { session, binding };
   }
 
+  it("keeps durable held-send stamps after the matching queue binding drains", async () => {
+    const dataDir = await newDataDir();
+    const { session } = fixture(dataDir);
+    writeSession(dataDir, session);
+    expect(readSession(dataDir, session.id)?.heldSendStamps).toBeUndefined();
+
+    const heldSendStamps = [{ keyDigest: "1".repeat(64), messageDigest: "2".repeat(64) }];
+    const queuedMessages = {
+      messages: ["review receipt"],
+      awaitingPrompt: false,
+      consentHeld: ["review receipt"],
+    };
+    writeSession(dataDir, { ...session, heldSendStamps, queuedMessages });
+    expect(readSession(dataDir, session.id)).toMatchObject({ queuedMessages, heldSendStamps });
+    writeSession(dataDir, { ...session, heldSendStamps });
+    expect(readSession(dataDir, session.id)?.queuedMessages).toBeUndefined();
+    expect(readSession(dataDir, session.id)?.heldSendStamps).toEqual(heldSendStamps);
+
+    writeSession(dataDir, { ...session, heldSendStamps: [...heldSendStamps, ...heldSendStamps] });
+    expect(readSession(dataDir, session.id)?.heldSendStamps).toBeNull();
+  });
+
   it("round-trips final-answer fences through queue, typed, failed and retry records", async () => {
     const dataDir = await newDataDir();
     const { session, binding } = fixture(dataDir);
@@ -1627,6 +1649,25 @@ describe("pending send batches", () => {
     await mkdir(dataDir, { recursive: true });
     await writeFile(join(dataDir, "pending-send-batches.json"), "{ not json", "utf8");
     expect(readPendingSendBatches(dataDir).size).toBe(0);
+  });
+
+  it("leaves an unreadable pending queue untouched by every writer", async () => {
+    const dataDir = await newDataDir();
+    const file = join(dataDir, "pending-send-batches.json");
+    await mkdir(dataDir, { recursive: true });
+    await writeFile(file, "{ unreadable", "utf8");
+    const record = reviewPendingBatch({ workId: "work-1", revision: 1 });
+    const expected = { workId: "work-1", revision: 1 };
+
+    for (const write of [
+      () => recordPendingSendBatch(dataDir, record),
+      () => updatePendingSendBatchConditional(dataDir, expected, record),
+      () => deletePendingSendBatch(dataDir, record.queueKey),
+      () => deletePendingSendBatchConditional(dataDir, expected),
+    ]) {
+      expect(write).toThrow("Unreadable pending send state");
+      expect(readFileSync(file, "utf8")).toBe("{ unreadable");
+    }
   });
 
   it("skips records with an invalid shape", async () => {

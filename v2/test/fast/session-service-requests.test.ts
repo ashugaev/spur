@@ -10,6 +10,8 @@ import {
   agentInterruptKeysMock,
   createSessionStore,
   createAgentSubmitAckBindingMock,
+  createTelegramTopicMock,
+  deleteTelegramMessageMock,
   disposeSessionServiceHarness,
   ghMock,
   killTmuxSessionMock,
@@ -29,6 +31,7 @@ import {
   readSessionArtifactMock,
   readSessionMock,
   readTelegramReplyTargetMock,
+  recordTelegramMessagesMock,
   resetSessionServiceHarness,
   resumeAgentSubmitAckBindingMock,
   retireTelegramRequestChoicesMock,
@@ -45,13 +48,15 @@ import {
   writeSessionMock,
   writeTelegramOfferMock,
 } from "../helpers/session-service-harness.js";
+import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type * as metadata from "../../src/metadata.js";
 import type * as sessionArtifactsModule from "../../src/session-artifacts.js";
 import type { InterfaceConsent } from "../../src/review-interface-consent.js";
 import type { SessionAttentionEvent } from "../../src/session-request.js";
-import type { TelegramPhoto } from "../../src/telegram-source-state.js";
+import { TelegramReplyPartialError, type TelegramPhoto } from "../../src/telegram-source-state.js";
 import type { SessionRecord, SessionView, TodoWaitTarget } from "../../src/types.js";
 import type { SessionLifecycleRegister } from "../../src/session-lifecycle.js";
 
@@ -2154,11 +2159,11 @@ describe("SessionService requests", () => {
         service.attentionEvents.subscribe((event) => events.push(event));
 
         await expect(
-          service.answerRequest("api-1", { ...at, kind: "option", value: "nope" }),
+          service.answerRequest("api-1", { ...at, kind: "option", value: "nope" }, "ui"),
         ).rejects.toMatchObject({ statusCode: 400, code: "invalid_answer" });
         const answers = await Promise.allSettled([
-          service.answerRequest("api-1", { ...at, kind: "option", value: "deploy" }),
-          service.answerRequest("api-1", { ...at, kind: "text", text: "ship it" }),
+          service.answerRequest("api-1", { ...at, kind: "option", value: "deploy" }, "ui"),
+          service.answerRequest("api-1", { ...at, kind: "text", text: "ship it" }, "ui"),
         ]);
 
         expect(answers.map((answer) => answer.status).sort()).toEqual(["fulfilled", "rejected"]);
@@ -2178,6 +2183,7 @@ describe("SessionService requests", () => {
           },
         ]);
         expect((await service.get("api-1")).request).toBeUndefined();
+        expect(deleteTelegramMessageMock).not.toHaveBeenCalled();
       } finally {
         service.dispose();
       }
@@ -3769,6 +3775,334 @@ describe("SessionService requests", () => {
       };
     }
 
+    it("admits a held review receipt once and retains its stamp after the consent drain", async () => {
+      const f = await queuedConsentFixture();
+      const message = "Review receipts in /receipts/1779";
+      const request = { message, holdForConsent: "code-1779-1" };
+      const receipt = { sessionId: "api-1", queued: true, holdForConsent: request.holdForConsent };
+      const baseline = { agent: "claude", file: join(TEST_DATA_DIR, "turn.jsonl"), size: 0 };
+      createAgentSubmitAckBindingMock.mockResolvedValue({
+        baseline,
+        scan: vi.fn().mockResolvedValue({ found: true, lastScannedFile: baseline.file }),
+      });
+      try {
+        const { challenge, generation } = await f.declare();
+        const pending = structuredClone(f.current());
+        const originalWrite = writeSessionMock.getMockImplementation();
+        writeSessionMock.mockImplementationOnce((...args) => {
+          originalWrite?.(...args);
+          throw new Error("post-commit observer failed");
+        });
+        expect(
+          await Promise.all([
+            f.service.sendHeldFromRequest("api-1", request),
+            f.service.sendHeldFromRequest("api-1", request),
+          ]),
+        ).toEqual([receipt, receipt]);
+        await expect(
+          f.service.sendHeldFromRequest("api-1", { ...request, message: "other receipt" }),
+        ).rejects.toThrow("Held send key was used for another message");
+        expect(f.current()).toMatchObject({
+          taskStatusRevision: pending.taskStatusRevision,
+          taskStatus: pending.taskStatus,
+          queuedMessages: { messages: [...f.messages, message], consentHeld: [message] },
+          heldSendStamps: [expect.objectContaining({ keyDigest: expect.any(String) })],
+        });
+        await expect(f.service.send("api-1", { message })).rejects.toMatchObject({
+          statusCode: 409,
+        });
+        await expect(f.service.flushQueuedMessage("api-1", message)).rejects.toMatchObject({
+          statusCode: 409,
+        });
+        expect(await f.drain()).toBe(false);
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+        expect(readInterfaceConsentMock()).toMatchObject({
+          challenge,
+          generation,
+          decision: "pending",
+        });
+
+        await f.service.answerRequest("api-1", {
+          kind: "consent_decision",
+          challenge,
+          decision: "approved",
+        });
+        const queued = [
+          ...f.messages,
+          message,
+          "Answer to your interface approval request: approved",
+        ];
+        for (const next of queued) {
+          vi.setSystemTime(Date.now() + 5_000);
+          mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 2_000 });
+          expect(f.current().queuedMessages?.messages[0]).toBe(next);
+          expect(await f.drain()).toBe(true);
+        }
+        expect(await f.service.sendHeldFromRequest("api-1", request)).toEqual(receipt);
+        expect(await f.drain()).toBe(false);
+        expect(f.current().queuedMessages?.consentHeld).toBeUndefined();
+        expect(sendMessageToTmuxMock.mock.calls.map(([, text]) => text)).toEqual(queued);
+      } finally {
+        f.service.dispose();
+      }
+    });
+
+    it("keeps a held receipt when consent retires a same-text ToDo wake", async () => {
+      const f = await queuedConsentFixture();
+      const message = "Review receipt";
+      const unrelated = "Another ToDo wake";
+      const origin = { itemId: "item", eventId: "hold", kind: "wait" } as const;
+      f.store.set("api-1", {
+        ...f.current(),
+        queuedMessages: {
+          messages: [...f.messages, message, unrelated],
+          awaitingPrompt: true,
+          todoResumeWakes: [
+            { message, origin },
+            { message: unrelated, origin: { ...origin, itemId: "other-item" } },
+          ],
+        },
+      });
+      try {
+        const { challenge } = await f.declare();
+        await f.service.sendHeldFromRequest("api-1", { message, holdForConsent: "lane" });
+        expect(f.current().queuedMessages?.todoResumeWakes?.map((entry) => entry.message)).toEqual([
+          unrelated,
+        ]);
+        await f.service.answerRequest("api-1", {
+          kind: "consent_decision",
+          challenge,
+          decision: "approved",
+        });
+        expect(f.current().queuedMessages).toMatchObject({
+          messages: [...f.messages, message, "Answer to your interface approval request: approved"],
+          consentHeld: [message],
+        });
+      } finally {
+        f.service.dispose();
+      }
+    });
+
+    it("serializes held receipt admission with a consent declaration that awaits policy", async () => {
+      function deferred<T>() {
+        let resolve!: (value: T | PromiseLike<T>) => void;
+        const promise = new Promise<T>((complete) => {
+          resolve = complete;
+        });
+        return { promise, resolve };
+      }
+
+      const f = await queuedConsentFixture();
+      const checkingPolicy = deferred<undefined>();
+      const allowPolicy = deferred<{ repositories: string[] }>();
+      consentPolicyMock.mockImplementationOnce(() => {
+        checkingPolicy.resolve(undefined);
+        return allowPolicy.promise;
+      });
+      const message = "Concurrent review receipt";
+      try {
+        const declaration = f.declare();
+        await checkingPolicy.promise;
+        const send = f.service.sendHeldFromRequest("api-1", {
+          message,
+          holdForConsent: "concurrent-lane",
+        });
+        allowPolicy.resolve({ repositories: ["owner/repo"] });
+        const [consent, receipt] = await Promise.all([declaration, send]);
+        expect(receipt.queued).toBe(true);
+        expect(f.current()).toMatchObject({
+          taskStatus: { consentChallenge: consent.challenge },
+          queuedMessages: { messages: [...f.messages, message], consentHeld: [message] },
+          heldSendStamps: [expect.objectContaining({ keyDigest: expect.any(String) })],
+        });
+      } finally {
+        f.service.dispose();
+      }
+    });
+
+    it("blocks a held flush when consent arrives during pane preparation", async () => {
+      const f = await queuedConsentFixture();
+      const message = "Review receipt";
+      try {
+        await f.service.sendHeldFromRequest("api-1", { message, holdForConsent: "lane" });
+        createAgentSubmitAckBindingMock.mockImplementationOnce(async () => {
+          await f.declare();
+          return null;
+        });
+        await expect(f.service.flushQueuedMessage("api-1", message)).rejects.toMatchObject({
+          statusCode: 409,
+        });
+        expect(f.current().queuedMessages?.consentHeld).toEqual([message]);
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+        expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+      } finally {
+        f.service.dispose();
+      }
+    });
+
+    it("blocks automatic and manual Enter retries of a flushed receipt during consent", async () => {
+      const f = await queuedConsentFixture();
+      mockTimerPromisesSleepWithFakeTimers();
+      const message = "Review receipt";
+      const baseline = { agent: "claude", file: join(TEST_DATA_DIR, "turn.jsonl"), size: 0 };
+      const scan = vi.fn().mockResolvedValue({ found: false, lastScannedFile: baseline.file });
+      const resend = vi
+        .spyOn(
+          f.service as unknown as { earlySubmitResendAllowed(): Promise<boolean> },
+          "earlySubmitResendAllowed",
+        )
+        .mockResolvedValue(true);
+      try {
+        await f.service.sendHeldFromRequest("api-1", { message, holdForConsent: "lane" });
+        scan.mockImplementationOnce(async () => {
+          await f.declare(f.current().taskStatusRevision);
+          return { found: false, lastScannedFile: baseline.file };
+        });
+        createAgentSubmitAckBindingMock.mockResolvedValue({ baseline, scan });
+        await f.service.flushQueuedMessage("api-1", message);
+        expect(resend).toHaveBeenCalled();
+        expect(f.current().queuedMessageTyped).toMatchObject({ message, consentHeld: true });
+        const consent: InterfaceConsent | null = readInterfaceConsentMock();
+        if (!consent) throw new Error("Missing fixture consent");
+        expect(consent.decision).toBe("pending");
+        const held = structuredClone(f.current());
+        for (let retries = 0; retries < 2; retries += 1) {
+          await expect(f.service.submitPendingLaunch("api-1")).rejects.toMatchObject({
+            statusCode: 409,
+          });
+        }
+        expect(f.current()).toEqual(held);
+        expect(readInterfaceConsentMock()).toEqual(consent);
+        expect(sendMessageToTmuxMock).toHaveBeenCalledOnce();
+        expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+
+        await f.service.answerRequest("api-1", {
+          kind: "consent_decision",
+          challenge: consent.challenge,
+          decision: "approved",
+        });
+        await f.service.submitPendingLaunch("api-1");
+        expect(sendSubmitKeyToTmuxMock).toHaveBeenCalledExactlyOnceWith("api-1");
+        expect(sendMessageToTmuxMock).toHaveBeenCalledOnce();
+      } finally {
+        f.service.dispose();
+      }
+    });
+
+    it.each([true, false])(
+      "checks consent declared during manual submit liveness for consentHeld=%s",
+      async (consentHeld) => {
+        const f = await queuedConsentFixture();
+        const typedAt = new Date().toISOString();
+        f.store.set("api-1", {
+          ...f.current(),
+          queuedMessageTyped: {
+            message: "Pending prompt",
+            typedAt,
+            ...(consentHeld ? { consentHeld: true } : {}),
+          },
+          submitUnconfirmedAt: typedAt,
+        });
+        try {
+          isProcessRunningInTmuxMock.mockImplementationOnce(async () => {
+            await f.declare();
+            return true;
+          });
+          const submit = f.service.submitPendingLaunch("api-1");
+          if (consentHeld) {
+            await expect(submit).rejects.toMatchObject({ statusCode: 409 });
+            expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+          } else {
+            await submit;
+            expect(sendSubmitKeyToTmuxMock).toHaveBeenCalledExactlyOnceWith("api-1");
+          }
+          expect(readInterfaceConsentMock()).toMatchObject({ decision: "pending" });
+          expect(f.current().submitUnconfirmedAt).toBe(typedAt);
+        } finally {
+          f.service.dispose();
+        }
+      },
+    );
+
+    it("retains consent hold provenance when an unconfirmed delivery is put back in the queue", async () => {
+      const f = await queuedConsentFixture();
+      const message = "Retry review receipt";
+      const internals = f.service as unknown as {
+        requeueUnconfirmedSubmit(session: SessionRecord, message: string): SessionRecord;
+      };
+      try {
+        const consent = await f.declare();
+        const typedAt = new Date().toISOString();
+        const unconfirmed: SessionRecord = {
+          ...f.current(),
+          queuedMessageTyped: { message, typedAt, consentHeld: true },
+          submitUnconfirmedAt: typedAt,
+        };
+        f.store.set("api-1", unconfirmed);
+        internals.requeueUnconfirmedSubmit(unconfirmed, message);
+        expect(f.current().queuedMessages?.consentHeld).toEqual([message]);
+        await expect(f.service.flushQueuedMessage("api-1", message)).rejects.toMatchObject({
+          statusCode: 409,
+        });
+        expect(readInterfaceConsentMock()).toEqual(consent);
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      } finally {
+        f.service.dispose();
+      }
+    });
+
+    it("holds a subscription once while its owner is awaiting consent", async () => {
+      const f = await queuedConsentFixture();
+      const lane = runningSession({ id: "review-lane" });
+      f.store.set(lane.id, lane);
+      const dispatch = f.service as unknown as {
+        dispatchStateSubscriptions(
+          target: SessionRecord,
+          transition: {
+            at: string;
+            fromState: "working";
+            toState: "completed";
+            source: "task_status";
+          },
+          declaration: string,
+        ): Promise<void>;
+      };
+      try {
+        await f.declare();
+        const pending = structuredClone(f.current());
+        const subscription = f.service.subscribeToSessionStates("api-1", {
+          targetSessionId: lane.id,
+          states: ["completed"],
+          message: "Load the completed lane receipt",
+        });
+        const transition = {
+          at: new Date().toISOString(),
+          fromState: "working",
+          toState: "completed",
+          source: "task_status",
+        } as const;
+        await dispatch.dispatchStateSubscriptions(lane, transition, "lane-verdict");
+        await dispatch.dispatchStateSubscriptions(lane, transition, "lane-verdict");
+        expect(subscription.record.targetSessionId).toBe(lane.id);
+        const queued = f.current().queuedMessages;
+        expect(queued?.messages).toEqual([
+          ...f.messages,
+          expect.stringContaining("Load the completed lane receipt"),
+        ]);
+        expect(queued?.consentHeld).toEqual(queued?.messages.slice(-1));
+        expect(f.current().stateSubscriptions?.[0]?.lastDeliveredDeclaration).toBe("lane-verdict");
+        expect(f.current().taskStatus).toEqual(pending.taskStatus);
+        expect(f.current().taskStatusRevision).toBe(pending.taskStatusRevision);
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+        expect(logSpurEventMock).not.toHaveBeenCalledWith(
+          expect.anything(),
+          expect.objectContaining({ event: "session.subscription.delivery_failed" }),
+        );
+      } finally {
+        f.service.dispose();
+      }
+    });
+
     it.each([
       "before the attempt",
       "during settle",
@@ -4500,12 +4834,154 @@ describe("SessionService requests", () => {
     const firstPost = ["Question 1/2", "", "Deploy now?", "", "1. Yes", "2. Later"].join("\n");
     const secondPost = ["Question 2/2", "", "Which targets?", "", "1. Web", "2. CLI"].join("\n");
 
+    it.each([false, true])(
+      "deletes only the accepted app question after its pending post settles (partial=%s)",
+      async (partial) => {
+        const { recordTelegramMessages } =
+          await vi.importActual<typeof metadata>("../../src/metadata.js");
+        recordTelegramMessagesMock.mockImplementation(recordTelegramMessages);
+        recordTelegramMessages(
+          TEST_DATA_DIR,
+          "api",
+          "agentChat",
+          { sessionId: "api-1", chatId: -1001 },
+          [90],
+        );
+        const service = await telegramService();
+        holdFinalAnswerDelivery(service);
+        let releaseSend = () => {};
+        const sendHeld = new Promise<void>((resolve) => {
+          releaseSend = resolve;
+        });
+        try {
+          sendTelegramReplyMock
+            .mockImplementationOnce(async () => {
+              await sendHeld;
+              if (partial) throw new TelegramReplyPartialError("Incomplete album", [11, 12]);
+              return { messageIds: [11, 12] };
+            })
+            .mockResolvedValueOnce({ messageIds: [13] });
+          if (partial)
+            deleteTelegramMessageMock.mockRejectedValueOnce(new Error("Delete rejected"));
+          const { request } = await service.writeTaskStatus("api-1", twoQuestions);
+          const post = (
+            service as unknown as { postTelegramQuestion(sessionId: string): Promise<void> }
+          ).postTelegramQuestion.bind(service);
+          const posting = post("api-1");
+          const overlapping = post("api-1");
+          await vi.waitFor(() => expect(sendTelegramReplyMock).toHaveBeenCalledOnce());
+          const answer = {
+            kind: "option" as const,
+            requestId: request?.id ?? "",
+            questionIndex: 0,
+            value: "deploy",
+          };
+          await expect(
+            service.answerRequest("api-1", { ...answer, questionIndex: 1 }, "ui"),
+          ).rejects.toThrow("Question 1/2 is current");
+          await service.answerRequest("api-1", answer, "ui");
+          await expect(service.answerRequest("api-1", answer, "ui")).rejects.toThrow(
+            "Question 2/2 is current",
+          );
+          await vi.waitFor(() => expect(sendTelegramReplyMock).toHaveBeenCalledTimes(2));
+          expect(sendTelegramReplyMock.mock.calls[1]?.[2]).toBe(secondPost);
+          expect(deleteTelegramMessageMock).not.toHaveBeenCalled();
+
+          releaseSend();
+          await Promise.all([posting, overlapping]);
+          await vi.waitFor(() => expect(deleteTelegramMessageMock).toHaveBeenCalledTimes(2));
+          expect(deleteTelegramMessageMock.mock.calls).toEqual([
+            [telegramSource, -1001, 11],
+            [telegramSource, -1001, 12],
+          ]);
+          await service.answerRequest(
+            "api-1",
+            {
+              kind: "options",
+              requestId: answer.requestId,
+              questionIndex: 1,
+              values: ["web"],
+            },
+            "ui",
+          );
+          await vi.waitFor(() => expect(deleteTelegramMessageMock).toHaveBeenCalledTimes(3));
+          expect(deleteTelegramMessageMock).toHaveBeenLastCalledWith(telegramSource, -1001, 13);
+          expect(readSessionMock(TEST_DATA_DIR, "api-1")?.queuedMessages?.messages).toEqual([
+            "Answers to your questions:\n1. Deploy now?\ndeploy\n2. Which targets?\nweb",
+          ]);
+          expect(sendTelegramReplyMock).toHaveBeenCalledTimes(2);
+        } finally {
+          releaseSend();
+          service.dispose();
+        }
+      },
+    );
+
+    it("deletes an app-answered question from General without creating or settling a topic", async () => {
+      const { recordTelegramMessages, writeTelegramAllocation, readTelegramAllocation } =
+        await vi.importActual<typeof metadata>("../../src/metadata.js");
+      recordTelegramMessagesMock.mockImplementation(recordTelegramMessages);
+      const service = await telegramService();
+      holdFinalAnswerDelivery(service);
+      try {
+        readTelegramReplyTargetMock.mockReturnValue(null);
+        writeTelegramAllocation(TEST_DATA_DIR, {
+          sessionId: "api-1",
+          attemptId: "test-attempt",
+          route: {
+            projectId: "api",
+            sourceId: "agentChat",
+            chatId: -1001,
+            credentialHash: createHash("sha256").update(telegramSource.token).digest("hex"),
+            provenance: "retained",
+          },
+          phase: "unknown",
+        });
+        sendTelegramReplyMock.mockResolvedValueOnce({ messageIds: [21] });
+        const { request } = await service.writeTaskStatus("api-1", declaration);
+        await advanceTicks(1);
+        await vi.waitFor(() => expect(recordTelegramMessagesMock).toHaveBeenCalledOnce());
+        expect(sendTelegramReplyMock).toHaveBeenCalledWith(
+          telegramSource,
+          { chatId: -1001 },
+          expect.stringContaining("Topic unavailable"),
+          expect.anything(),
+        );
+        await service.answerRequest(
+          "api-1",
+          {
+            kind: "option",
+            requestId: request?.id ?? "",
+            questionIndex: 0,
+            value: "deploy",
+          },
+          "ui",
+        );
+        await vi.waitFor(() =>
+          expect(deleteTelegramMessageMock).toHaveBeenCalledExactlyOnceWith(
+            telegramSource,
+            -1001,
+            21,
+          ),
+        );
+        expect(readTelegramAllocation(TEST_DATA_DIR, "api-1")?.phase).toBe("unknown");
+        expect(createTelegramTopicMock).not.toHaveBeenCalled();
+      } finally {
+        service.dispose();
+      }
+    });
+
     it("S10/S10d/S10f: posts the current question, the next after an answer, never twice", async () => {
+      const { recordTelegramMessages } =
+        await vi.importActual<typeof metadata>("../../src/metadata.js");
+      recordTelegramMessagesMock.mockImplementation(recordTelegramMessages);
+      sendTelegramReplyMock.mockResolvedValueOnce({ messageIds: [41] });
       const service = await telegramService();
       try {
         const { request } = await service.writeTaskStatus("api-1", twoQuestions);
         await advanceTicks(1);
         await vi.waitFor(() => expect(sendTelegramReplyMock).toHaveBeenCalledTimes(1));
+        await vi.waitFor(() => expect(recordTelegramMessagesMock).toHaveBeenCalledOnce());
         expect(sendTelegramReplyMock.mock.calls[0]?.[2]).toBe(firstPost);
         expect(sendTelegramReplyMock.mock.calls[0]?.[3]).toMatchObject({
           buttons: [
@@ -4540,6 +5016,7 @@ describe("SessionService requests", () => {
           0,
         );
         expect(sendTelegramReplyMock.mock.calls[1]?.[2]).toBe(secondPost);
+        expect(deleteTelegramMessageMock).not.toHaveBeenCalled();
         // A multi-select is answered by typing numbers: no buttons.
         expect(sendTelegramReplyMock.mock.calls[1]?.[3]).not.toHaveProperty("buttons");
 
@@ -4550,7 +5027,11 @@ describe("SessionService requests", () => {
       }
     });
 
-    it("posts the question once across automated delivery and restart", async () => {
+    it("posts the question once across restart and deletes the recorded post on app answer", async () => {
+      const { recordTelegramMessages } =
+        await vi.importActual<typeof metadata>("../../src/metadata.js");
+      recordTelegramMessagesMock.mockImplementation(recordTelegramMessages);
+      sendTelegramReplyMock.mockResolvedValueOnce({ messageIds: [31] });
       const first = await telegramService();
       let recorded: SessionRecord | null | undefined;
       let requestId: string | undefined;
@@ -4583,6 +5064,24 @@ describe("SessionService requests", () => {
         expect((await service.get("api-1")).request).toMatchObject({ id: requestId });
         expect(sendTelegramReplyMock).toHaveBeenCalledTimes(1);
         expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(1);
+        holdFinalAnswerDelivery(service);
+        await service.answerRequest(
+          "api-1",
+          {
+            kind: "option",
+            requestId: requestId ?? "",
+            questionIndex: 0,
+            value: "wait",
+          },
+          "ui",
+        );
+        await vi.waitFor(() =>
+          expect(deleteTelegramMessageMock).toHaveBeenCalledExactlyOnceWith(
+            telegramSource,
+            -1001,
+            31,
+          ),
+        );
       } finally {
         service.dispose();
       }

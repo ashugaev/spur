@@ -40,6 +40,7 @@ import {
   type SessionRecord,
   type SessionTokenUsageRecord,
   type SessionStateSubscription,
+  type SendBatchRetryEntry,
   type SidecarProcessIdentity,
   type TelegramBinding,
   type TelegramChoice,
@@ -497,10 +498,47 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
+type PendingSendSubmission =
+  | { phase: "preparing" }
+  | {
+      phase: "submitting";
+      items: Pick<SendBatchRetryEntry, "itemKey" | "fingerprint">[];
+      confirmed?: true;
+    };
+
+export type StoredPendingSendBatch = PersistedPendingBatch & {
+  claim?: { submission?: PendingSendSubmission };
+};
+
+function isPendingSendSubmission(value: unknown): value is PendingSendSubmission {
+  if (!isRecord(value)) return false;
+  const items = value["items"];
+  const confirmed = value["confirmed"];
+  if (value["phase"] === "preparing") return items === undefined && confirmed === undefined;
+  if (confirmed !== undefined && confirmed !== true) return false;
+  if (value["phase"] !== "submitting" || !Array.isArray(items) || items.length === 0) {
+    return false;
+  }
+  const keys = new Set<string>();
+  for (const item of items as unknown[]) {
+    if (
+      !isRecord(item) ||
+      typeof item["itemKey"] !== "string" ||
+      item["itemKey"].length === 0 ||
+      keys.has(item["itemKey"]) ||
+      typeof item["fingerprint"] !== "string" ||
+      !/^[a-f0-9]{64}$/.test(item["fingerprint"])
+    )
+      return false;
+    keys.add(item["itemKey"]);
+  }
+  return true;
+}
+
 // Shallow guard only: the queue metadata (queueKey/projectId/triggerId/sourceId)
 // plus a `batch.kind` check. Deep validation of the batch payload itself is
 // `restoreSendBatch`'s job (send-batches.ts), not this module's.
-function isPersistedPendingBatch(value: unknown): value is PersistedPendingBatch {
+function isPersistedPendingBatch(value: unknown): value is StoredPendingSendBatch {
   if (!isRecord(value)) return false;
   if (
     typeof value["queueKey"] !== "string" ||
@@ -512,6 +550,16 @@ function isPersistedPendingBatch(value: unknown): value is PersistedPendingBatch
   }
   const batch = value["batch"];
   if (!isRecord(batch)) return false;
+  const claim = value["claim"];
+  if (
+    claim !== undefined &&
+    (!isRecord(claim) ||
+      typeof claim["controllerId"] !== "string" ||
+      typeof claim["routeLeaseId"] !== "string" ||
+      typeof claim["claimId"] !== "string" ||
+      typeof claim["claimedAt"] !== "string")
+  )
+    return false;
   const admissionCapRetryAt = value["admissionCapRetryAt"];
   if (
     admissionCapRetryAt !== undefined &&
@@ -833,7 +881,8 @@ function isTelegramMessageOwner(value: unknown): value is TelegramMessageOwner {
     Number.isInteger(owner.messageId) &&
     typeof owner.sessionId === "string" &&
     owner.sessionId.length > 0 &&
-    (owner.question === undefined || typeof owner.question === "string")
+    (owner.question === undefined || typeof owner.question === "string") &&
+    (owner.generalRoute === undefined || isTelegramRouteSnapshot(owner.generalRoute))
   );
 }
 
@@ -1108,7 +1157,7 @@ function isWorkItemLifecycleState(value: unknown): value is WorkItemLifecycleSta
 function readPendingSendBatchesFile(
   path: string,
   strict = false,
-): Map<string, PersistedPendingBatch> {
+): Map<string, StoredPendingSendBatch> {
   try {
     const parsed = JSON.parse(readFileSync(path, "utf-8")) as unknown;
     const records = isRecord(parsed) ? parsed["records"] : undefined;
@@ -1116,7 +1165,7 @@ function readPendingSendBatchesFile(
       if (strict) throw new Error("Invalid pending send batches");
       return new Map();
     }
-    const result = new Map<string, PersistedPendingBatch>();
+    const result = new Map<string, StoredPendingSendBatch>();
     for (const record of records) {
       if (!isPersistedPendingBatch(record)) {
         if (strict) throw new Error("Invalid pending send batch");
@@ -1135,12 +1184,19 @@ function readPendingSendBatchesFile(
       if (record.admissionCapRetryAt !== undefined && record.admissionCapDenials === undefined) {
         record.admissionCapDenials = 1;
       }
+      if (record.claim && !isPendingSendSubmission(record.claim.submission)) {
+        // Keep ownership even when an older or malformed marker says nothing about the write.
+        delete record.claim.submission;
+      }
       result.set(record.queueKey, record);
     }
     return result;
-  } catch {
+  } catch (error) {
+    if (isRecord(error) && error["code"] === "ENOENT") return new Map();
     if (strict)
-      throw new Error("Unreadable pending send state; repair it before reconciling topics");
+      throw new Error("Unreadable pending send state; repair it before reconciling topics", {
+        cause: error,
+      });
     return new Map();
   }
 }
@@ -1201,7 +1257,6 @@ function writePrivateJsonFile(path: string, value: unknown): void {
   });
   chmodSync(tmpPath, 0o600);
   renameSync(tmpPath, path);
-  chmodSync(path, 0o600);
 }
 
 // Discriminates the current envelope (`{prNumber, signals}`) from the legacy
@@ -1273,6 +1328,9 @@ function normalizeQueuedMessagesState(
   queuedMessages: SessionQueuedMessagesState,
 ): SessionQueuedMessagesState {
   const cold = queuedMessages.coldInput;
+  const consentHeld = Array.isArray(queuedMessages.consentHeld)
+    ? queuedMessages.messages.filter((message) => queuedMessages.consentHeld?.includes(message))
+    : [];
   const todoResumeWakes: NonNullable<SessionQueuedMessagesState["todoResumeWakes"]> = [];
   if (Array.isArray(queuedMessages.todoResumeWakes)) {
     for (const entry of queuedMessages.todoResumeWakes as unknown[]) {
@@ -1290,6 +1348,7 @@ function normalizeQueuedMessagesState(
   return {
     messages: queuedMessages.messages,
     awaitingPrompt: queuedMessages.awaitingPrompt,
+    ...(consentHeld.length ? { consentHeld } : {}),
     ...(todoResumeWakes.length ? { todoResumeWakes } : {}),
     ...(cold &&
     typeof cold.agentSessionId === "string" &&
@@ -1316,6 +1375,28 @@ function normalizeQueuedMessagesState(
         }
       : {}),
   };
+}
+
+function normalizeHeldSendStamps(value: unknown): SessionRecord["heldSendStamps"] {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) return null;
+  const sha256 = /^[0-9a-f]{64}$/;
+  const stamps: NonNullable<SessionRecord["heldSendStamps"]> = [];
+  const keys = new Set<string>();
+  for (const entry of value as unknown[]) {
+    if (
+      !isRecord(entry) ||
+      typeof entry.keyDigest !== "string" ||
+      !sha256.test(entry.keyDigest) ||
+      typeof entry.messageDigest !== "string" ||
+      !sha256.test(entry.messageDigest) ||
+      keys.has(entry.keyDigest)
+    )
+      return null;
+    keys.add(entry.keyDigest);
+    stamps.push({ keyDigest: entry.keyDigest, messageDigest: entry.messageDigest });
+  }
+  return stamps;
 }
 
 function normalizeTodoResumeWakeOrigin(
@@ -1445,6 +1526,7 @@ function normalizeQueuedMessageTyped(
     typedAt: typed.typedAt,
     ...(ackBaseline ? { ackBaseline } : {}),
     ...(todoResumeWake ? { todoResumeWake } : {}),
+    ...(typed.consentHeld === true ? { consentHeld: true as const } : {}),
   };
 }
 
@@ -2091,6 +2173,7 @@ function normalizeClaudeStatusOwner(value: unknown): SessionRecord["claudeStatus
 function normalizeSessionRecord(session: SessionRecord): SessionRecord {
   validateDurableSpawnFields(session);
   const normalizedSession = normalizeSessionPrBinding(session);
+  const heldSendStamps = normalizeHeldSendStamps(normalizedSession.heldSendStamps);
   // The request is an equality fingerprint, never replayed as executable input.
   const birthRequest = normalizedSession.triggerBirthRequest;
   const triggerBirth =
@@ -2323,6 +2406,7 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     ...(normalizedSession.queuedMessages
       ? { queuedMessages: normalizeQueuedMessagesState(normalizedSession.queuedMessages) }
       : {}),
+    ...(heldSendStamps !== undefined ? { heldSendStamps } : {}),
     ...(finalQuestionAnswers !== undefined ? { finalQuestionAnswers } : {}),
     ...(submitUnconfirmedAt ? { submitUnconfirmedAt } : {}),
     ...(typeof normalizedSession.submitRequeuedMessage === "string"
@@ -2336,6 +2420,9 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
             message: normalizedSession.submitFailedMessage.message,
             at: normalizedSession.submitFailedMessage.at,
             ...(failedWake ? { todoResumeWake: failedWake } : {}),
+            ...(normalizedSession.submitFailedMessage.consentHeld === true
+              ? { consentHeld: true as const }
+              : {}),
           },
         }
       : {}),
@@ -3529,9 +3616,11 @@ export function deleteWorkItemLifecycle(
 export function readPendingSendBatches(
   dataDir: string,
   options?: { strict?: true },
-): Map<string, PersistedPendingBatch> {
+): Map<string, StoredPendingSendBatch> {
   const path = pendingSendBatchesFilePath(dataDir);
-  return existsSync(path) ? readPendingSendBatchesFile(path, options?.strict) : new Map();
+  return options?.strict || existsSync(path)
+    ? readPendingSendBatchesFile(path, options?.strict)
+    : new Map();
 }
 
 export function readPendingSpawnWork(dataDir: string): Map<string, PersistedSpawnWork> {
@@ -3672,8 +3761,8 @@ export function pendingTriggerSendWorkIds(dataDir: string, sessionId: string): s
   return workIds;
 }
 
-export function recordPendingSendBatch(dataDir: string, record: PersistedPendingBatch): void {
-  const records = readPendingSendBatches(dataDir);
+export function recordPendingSendBatch(dataDir: string, record: StoredPendingSendBatch): void {
+  const records = readPendingSendBatches(dataDir, { strict: true });
   records.set(record.queueKey, record);
   writePrivateJsonFile(pendingSendBatchesFilePath(dataDir), {
     records: [...records.values()].sort((left, right) =>
@@ -3683,7 +3772,7 @@ export function recordPendingSendBatch(dataDir: string, record: PersistedPending
 }
 
 export function deletePendingSendBatch(dataDir: string, queueKey: string): void {
-  const records = readPendingSendBatches(dataDir);
+  const records = readPendingSendBatches(dataDir, { strict: true });
   if (!records.delete(queueKey)) return;
   writePrivateJsonFile(pendingSendBatchesFilePath(dataDir), {
     records: [...records.values()].sort((left, right) =>
@@ -3695,7 +3784,7 @@ export function deletePendingSendBatch(dataDir: string, queueKey: string): void 
 export function readPendingSendBatch(
   dataDir: string,
   workId: string,
-): PersistedPendingBatch | null {
+): StoredPendingSendBatch | null {
   return (
     [...readPendingSendBatches(dataDir).values()].find((record) => record.workId === workId) ?? null
   );
@@ -3704,9 +3793,9 @@ export function readPendingSendBatch(
 export function updatePendingSendBatchConditional(
   dataDir: string,
   expected: { workId: string; revision: number; claimId?: string },
-  next: PersistedPendingBatch,
+  next: StoredPendingSendBatch,
 ): boolean {
-  const records = readPendingSendBatches(dataDir);
+  const records = readPendingSendBatches(dataDir, { strict: true });
   const current = [...records.values()].find((record) => record.workId === expected.workId);
   if (
     !current ||
@@ -3733,7 +3822,7 @@ export function deletePendingSendBatchConditional(
   dataDir: string,
   expected: { workId: string; revision?: number; claimId?: string },
 ): boolean {
-  const records = readPendingSendBatches(dataDir);
+  const records = readPendingSendBatches(dataDir, { strict: true });
   const current = [...records.values()].find((record) => record.workId === expected.workId);
   if (
     !current ||
@@ -3855,22 +3944,56 @@ export function writeTelegramBindings(
   });
 }
 
+function readTelegramMessageLedger(path: string, requireReadable = false): { messages: unknown[] } {
+  if (!requireReadable && !existsSync(path)) return { messages: [] };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(path, "utf-8"));
+  } catch (error) {
+    if (requireReadable && !isEnoent(error)) throw error;
+    return { messages: [] };
+  }
+  if (isRecord(parsed) && Array.isArray(parsed["messages"]))
+    return { ...parsed, messages: parsed["messages"] };
+  if (requireReadable) throw new Error("Invalid Telegram message ownership ledger");
+  return { messages: [] };
+}
+
 function readTelegramMessages(
   dataDir: string,
   projectId: string,
   sourceId: string,
 ): TelegramMessageOwner[] {
+  return readTelegramMessageLedger(
+    telegramMessageFilePath(dataDir, projectId, sourceId),
+  ).messages.filter(isTelegramMessageOwner);
+}
+
+/** Retains legacy General post routes before an operator clears their allocation journal. */
+export function retainTelegramGeneralQuestionRoutes(
+  dataDir: string,
+  allocation: Extract<TelegramTopicAllocation, { phase: "creating" | "unknown" }>,
+): void {
+  const { route, sessionId, fallbackNotices } = allocation;
+  const keys = new Set(fallbackNotices?.filter((key) => key.startsWith("q:")));
+  if (keys.size === 0) return;
+  const { projectId, sourceId, chatId } = route;
   const path = telegramMessageFilePath(dataDir, projectId, sourceId);
-  if (!existsSync(path)) return [];
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(readFileSync(path, "utf-8"));
-  } catch {
-    return [];
-  }
-  if (!parsed || typeof parsed !== "object") return [];
-  const messages = (parsed as { messages?: unknown }).messages;
-  return Array.isArray(messages) ? messages.filter(isTelegramMessageOwner) : [];
+  const ledger = readTelegramMessageLedger(path, true);
+  const messages = ledger.messages.map((owner) => {
+    if (
+      !isTelegramMessageOwner(owner) ||
+      owner.sessionId !== sessionId ||
+      owner.chatId !== chatId ||
+      owner.generalRoute !== undefined ||
+      owner.question === undefined ||
+      !keys.has(`q:${owner.question}`)
+    )
+      return owner;
+    return { ...owner, generalRoute: route };
+  });
+  if (messages.some((message, index) => message !== ledger.messages[index]))
+    writeJsonFile(path, { ...ledger, messages });
 }
 
 /** Records bot messages a session sent, upserting by chat and message id. Empty ids write nothing. */
@@ -3878,7 +4001,7 @@ export function recordTelegramMessages(
   dataDir: string,
   projectId: string,
   sourceId: string,
-  owner: { sessionId: string; chatId: number; question?: string },
+  owner: Omit<TelegramMessageOwner, "messageId">,
   messageIds: number[],
 ): void {
   if (messageIds.length === 0) return;
@@ -3887,10 +4010,8 @@ export function recordTelegramMessages(
     (message) => message.chatId !== owner.chatId || !recorded.has(message.messageId),
   );
   const added = [...recorded].map((messageId) => ({
-    chatId: owner.chatId,
+    ...owner,
     messageId,
-    sessionId: owner.sessionId,
-    ...(owner.question !== undefined ? { question: owner.question } : {}),
   }));
   writeJsonFile(telegramMessageFilePath(dataDir, projectId, sourceId), {
     messages: [...kept, ...added].slice(-MAX_TELEGRAM_MESSAGES),
@@ -3932,9 +4053,15 @@ export function findTelegramQuestionMessages(
   sourceId: string,
   chatId: number,
   question: string,
+  matchesOwner?: (owner: TelegramMessageOwner) => boolean,
 ): number[] {
   return readTelegramMessages(dataDir, projectId, sourceId)
-    .filter((message) => message.chatId === chatId && message.question === question)
+    .filter(
+      (message) =>
+        message.chatId === chatId &&
+        message.question === question &&
+        (matchesOwner === undefined || matchesOwner(message)),
+    )
     .map((message) => message.messageId);
 }
 

@@ -113,6 +113,7 @@ import {
   overdueLaunchHoldMinutes,
 } from "./session-service.js";
 import { normalizeSlotLinks } from "./session-slots.js";
+import { writeFileAtomic } from "./session-memory.js";
 import { sidecarCallerContextFromEnv, startSidecarRequestFromEnv } from "./sidecar-runtime.js";
 import type { SidecarSweepResult } from "./sidecars/reap.js";
 import { setTmuxSocketName, withTmuxSocketArgs } from "./runtime-tmux.js";
@@ -1691,6 +1692,11 @@ export function renderSessionGcResult(report: GcReport): string {
       `  ${accent(group.action.padEnd(7))}  ${records.padEnd(10)}  ${`${group.ageDays}d`.padEnd(5)}  ${formatBytes(group.sizeBytes).padEnd(9)}  ${detail}`,
     );
     lines.push(dimText(`           ${group.sessionIds.join(" ")}`));
+    if (group.heldByTask) {
+      lines.push(
+        dimText(`           held by task ${group.heldByTask.project}/${group.heldByTask.taskId}`),
+      );
+    }
   }
   lines.push("");
   lines.push(
@@ -3334,6 +3340,9 @@ export function createProgram(cliEntrypoint: string): Command {
         json: Boolean(options.json),
         label: dryRun ? "planning session gc" : "running session gc",
         action: async () => {
+          const deps = createGcDeps(config);
+          // An unreadable task store fails the command before anything is planned or removed.
+          const holds = await deps.readTaskHolds();
           const plan = planSessionGc({
             sessions: listSessions(config.dataDir),
             worktreeDir: config.worktreeDir,
@@ -3343,8 +3352,9 @@ export function createProgram(cliEntrypoint: string): Command {
             limit,
             ...(projectFilter ? { projectFilter } : {}),
             pathExists: (path) => workspaceExists(path),
+            taskHoldOf: holds.holdOf,
           });
-          return executeSessionGc(plan, createGcDeps(config), { dryRun, sizes });
+          return executeSessionGc(plan, deps, { dryRun, sizes });
         },
         render: renderSessionGcResult,
         exitCode: (report) => (report.totals.errors > 0 ? 1 : undefined),
@@ -3909,9 +3919,11 @@ export function createProgram(cliEntrypoint: string): Command {
 
       // Interactive branch confirmation: TTY, no --json, no explicit --branch
       // A model-generated branch would differ between retries of one idempotency key.
+      // --task spawns keep the task worktree's branch: a confirmed suggestion would be refused.
       const interactive =
         !options.json &&
         !branch &&
+        options.task === undefined &&
         idempotencyKey === undefined &&
         process.stdin.isTTY &&
         process.stdout.isTTY;
@@ -4237,10 +4249,54 @@ export function createProgram(cliEntrypoint: string): Command {
     .argument("<message...>", "Message to send")
     .option("--interrupt", "Interrupt active work; kills the tool call in flight")
     .option("--force-quota", FORCE_QUOTA_HELP)
+    .option("--hold-for-consent <key>", "Queue plain text during pending consent with a retry key")
+    .option("--receipt-file <path>", "Write the held send receipt atomically after acceptance")
     .option("--json", "Print raw JSON")
     .action(async (sessionId: string, messageParts: string[], options, command) => {
       const configPath = prepareInstanceConfig(command.parent as Command).configPath;
       const payload: SendMessageRequest = { message: messageParts.join(" ") };
+      const holdForConsent: string | undefined = options.holdForConsent;
+      const receiptFile: string | undefined = options.receiptFile;
+      if (receiptFile !== undefined && holdForConsent === undefined)
+        throw new Error("--receipt-file requires --hold-for-consent");
+      if (holdForConsent !== undefined) {
+        if (options.interrupt || options.forceQuota)
+          throw new Error(
+            "--hold-for-consent cannot be combined with --interrupt or --force-quota",
+          );
+        const message = payload.message.trim();
+        await outputResult({
+          json: Boolean(options.json),
+          label: "queueing message",
+          action: async () => {
+            const response = await postJson<unknown>(
+              cliEntrypoint,
+              `/sessions/${sessionId}/send-held`,
+              { message, holdForConsent },
+              configPath,
+            );
+            if (
+              typeof response !== "object" ||
+              response === null ||
+              !("sessionId" in response) ||
+              response.sessionId !== sessionId ||
+              !("queued" in response) ||
+              response.queued !== true ||
+              !("holdForConsent" in response) ||
+              response.holdForConsent !== holdForConsent
+            )
+              throw new Error(
+                `Held send receipt did not match ${sessionId}; retry with the same key`,
+              );
+            const receipt = { sessionId, queued: true as const, holdForConsent };
+            if (receiptFile !== undefined)
+              writeFileAtomic(receiptFile, `${JSON.stringify({ ...receipt, message })}\n`);
+            return receipt;
+          },
+          render: () => `Queued message for ${sessionId}.`,
+        });
+        return;
+      }
       if (options.interrupt) {
         payload.queue = false;
         payload.interrupt = true;

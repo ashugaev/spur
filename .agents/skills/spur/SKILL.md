@@ -29,7 +29,7 @@ INTERFACES
   Ask a human: `"$SPUR_STATUS_COMMAND" needs_input --revision <rev> --question "<text>"`. Name the blocker and exact input in each `--question`. Batch all open questions in one request. Never use native question tools such as Claude AskUserQuestion or Codex request_user_input. Options, images, interface consent and answer routes: `docs/commands.md#todo-snapshot`.
   Closeout archive (`complete` only, never `kill`; one version per complete), `spur closeout show|get|list --link`: `docs/commands.md#todo-snapshot`.
   Project tasks: `spur task create|list|show|status|update|note|journal|knowledge|done`, `spur task statuses list|set`, agent definitions `spur task agents list|show|set|delete`, `spur task run <taskId> --agent <id>`; contract `docs/commands.md#task`, `docs/daemon-api.md#task-routes`.
-  Session task: `$SPUR_TASK` (id in `$SPUR_PROJECT`); `spur spawn --task <id>` joins one: `docs/commands.md#spawn`.
+  Session task: `$SPUR_TASK` (id in `$SPUR_PROJECT`); `spur spawn --task <id>` joins the task worktree, one writer, `--restrict-writes` to read: `docs/commands.md#spawn`.
   Waiting reminders and escalation: `docs/configuration.md#automatic-reminders`.
   Trigger auto-close policy and deprecated config alias: `docs/configuration.md#field-reference`.
   Edit, pause or resume scheduled jobs through footer Cron or MCP; docs/configuration.md, docs/daemon-api.md.
@@ -65,7 +65,7 @@ DOCS
   Any path under `docs/` resolves as https://raw.githubusercontent.com/ashugaev/spur/main/<path>
   Commands, session tools/variables, list/feed links: docs/commands.md
   Cursor send correlation and retained acknowledgement baselines: docs/commands.md, docs/daemon-api.md.
-  Consent with queued sends and native prompts: docs/daemon-api.md#session-routes.
+  Consent-held sends, queue receipts and subscription delivery: docs/commands.md#send-queue, docs/daemon-api.md#session-routes.
   Review feedback, partial thread outcomes, accepted reply resolution, recovery, package checks: docs/commands.md
   Routes, Shepherd reuse, session transitions/reset times, PR reviewer metadata, bounded conversation pages, pre-flight batches, lifecycle receipts, terminal restart, restore cancellation, idempotent spawn/handoff retries: docs/daemon-api.md
   Session summary, read retries, history revisions, unworked backlog and guarded Take: docs/daemon-api.md#session-routes.
