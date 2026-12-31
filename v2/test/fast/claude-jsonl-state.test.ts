@@ -1,5 +1,6 @@
 import {
   appendFile,
+  mkdir,
   mkdtemp,
   readFile,
   rename,
@@ -51,6 +52,264 @@ function rec(overrides: Partial<ParsedRecord> & { type: string }): ParsedRecord 
 
 afterEach(() => {
   vi.useRealTimers();
+});
+
+describe("Claude background agents", () => {
+  const launch = (agentId = "child") =>
+    JSON.stringify({
+      type: "user",
+      timestamp: NOW - 360_000,
+      message: { role: "user", content: [{ type: "tool_result" }] },
+      toolUseResult: { isAsync: true, status: "async_launched", agentId },
+    });
+  const turn = (count: unknown, timestamp: number | undefined = NOW - 350_000) =>
+    JSON.stringify({
+      type: "system",
+      subtype: "turn_duration",
+      timestamp,
+      pendingBackgroundAgentCount: count,
+    });
+  async function withReaders(
+    check: (fixture: {
+      filePath: string;
+      childPath: string;
+      poll: (cold?: boolean, sessionId?: string) => Promise<string>;
+    }) => Promise<void>,
+  ): Promise<void> {
+    const tempDir = await mkdtemp(join(tmpdir(), "claude-background-readers-"));
+    const filePath = join(tempDir, "parent.jsonl");
+    const childPath = join(tempDir, "parent", "subagents", "agent-child.jsonl");
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    findLatestSessionFileMock.mockResolvedValue(filePath);
+    sessionFileForIdMock.mockResolvedValue(filePath);
+    let stateReader: ClaudeJsonlReaderState | undefined;
+    let conversationReader: ClaudeConversationReaderState | undefined;
+    try {
+      await mkdir(dirname(childPath), { recursive: true });
+      await writeFile(childPath, "{}\n");
+      await utimes(childPath, new Date(NOW - 1_000), new Date(NOW - 1_000));
+      await writeFile(filePath, `${launch()}\n${turn(1)}\n`);
+      await check({
+        filePath,
+        childPath,
+        poll: async (cold = false, sessionId) => {
+          const state = await readClaudeJsonlState(
+            tempDir,
+            cold ? undefined : stateReader,
+            sessionId,
+          );
+          const conversation = await readClaudeConversationTail(
+            tempDir,
+            cold ? undefined : conversationReader,
+            sessionId,
+          );
+          expect(state).not.toBeNull();
+          expect(conversation).not.toBeNull();
+          expect(conversation?.state).toBe(state?.state);
+          stateReader = state?.reader;
+          conversationReader = conversation?.reader;
+          return state?.state ?? "missing";
+        },
+      });
+    } finally {
+      findLatestSessionFileMock.mockReset();
+      sessionFileForIdMock.mockReset();
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  }
+
+  it("observes child expiry and refreshed writes while the parent is unchanged", async () => {
+    await withReaders(async ({ childPath, poll }) => {
+      expect(await poll()).toBe("working");
+      vi.setSystemTime(NOW + 61_000);
+      expect(await poll()).toBe("waiting");
+      await utimes(childPath, new Date(NOW + 61_000), new Date(NOW + 61_000));
+      expect(await poll()).toBe("working");
+    });
+  });
+
+  it.each([0, undefined, -1, 1.5, "1", null, Number.MAX_VALUE])(
+    "clears pending on a new zero, omitted or invalid snapshot: %s",
+    async (count) => {
+      await withReaders(async ({ filePath, poll }) => {
+        expect(await poll()).toBe("working");
+        await appendFile(filePath, `${turn(count)}\n`);
+        expect(await poll()).toBe("waiting");
+        expect(await poll(true)).toBe("waiting");
+      });
+    },
+  );
+
+  it("handles completion snapshots and later reuse of an owned child", async () => {
+    await withReaders(async ({ filePath, poll }) => {
+      await appendFile(filePath, `${turn(2)}\n`);
+      expect(await poll()).toBe("working");
+      await appendFile(filePath, `${turn(1)}\n`);
+      expect(await poll()).toBe("working");
+      await appendFile(filePath, `${turn(undefined)}\n`);
+      expect(await poll()).toBe("waiting");
+      await appendFile(filePath, `${turn(1)}\n`);
+      expect(await poll()).toBe("working");
+      expect(await poll(true)).toBe("working");
+    });
+  });
+
+  it.each(["stale", "missing", "directory", "foreign", "future"])(
+    "does not infer activity from a %s child",
+    async (evidence) => {
+      await withReaders(async ({ childPath, poll }) => {
+        if (evidence === "stale" || evidence === "future") {
+          const time = new Date(evidence === "stale" ? NOW - 61_000 : NOW + 1_000);
+          await utimes(childPath, time, time);
+        } else {
+          await rm(childPath);
+          if (evidence === "directory") await mkdir(childPath);
+          if (evidence === "foreign") {
+            const foreignPath = join(dirname(childPath), "agent-foreign.jsonl");
+            await writeFile(foreignPath, "{}\n");
+            await utimes(foreignPath, new Date(NOW - 1_000), new Date(NOW - 1_000));
+          }
+        }
+        expect(await poll()).toBe("waiting");
+      });
+    },
+  );
+
+  it("does not renew stale pending from parent metadata or unrelated bookkeeping", async () => {
+    await withReaders(async ({ filePath, childPath, poll }) => {
+      await rm(childPath);
+      expect(await poll()).toBe("waiting");
+      await appendFile(filePath, JSON.stringify({ type: "system", timestamp: NOW }) + "\n");
+      await utimes(filePath, new Date(NOW), new Date(NOW));
+      expect(await poll()).toBe("waiting");
+    });
+  });
+
+  it.each(["undated", "future"])("rejects an %s pending snapshot", async (timestamp) => {
+    await withReaders(async ({ filePath, poll }) => {
+      const snapshot = {
+        type: "system",
+        subtype: "turn_duration",
+        pendingBackgroundAgentCount: 1,
+        ...(timestamp === "future" ? { timestamp: NOW + 1_000 } : {}),
+      };
+      await writeFile(filePath, `${launch()}\n${JSON.stringify(snapshot)}\n`);
+      expect(await poll()).toBe("waiting");
+    });
+  });
+
+  it("grants only the existing activity window to a fresh pending snapshot", async () => {
+    await withReaders(async ({ filePath, childPath, poll }) => {
+      await rm(childPath);
+      await appendFile(filePath, `${turn(1, NOW - 1_000)}\n`);
+      expect(await poll()).toBe("working");
+      vi.setSystemTime(NOW + 60_000);
+      expect(await poll()).toBe("waiting");
+    });
+  });
+
+  it.each(["", "../child", "child/name", "child.jsonl"])(
+    "rejects an unsafe ownership id: %s",
+    (id) => {
+      expect(parseJsonlRecord(launch(id), NOW)?.ownedBackgroundAgentId).toBeUndefined();
+    },
+  );
+
+  it("accepts ownership only from a structured async user launch", () => {
+    const record: Record<string, unknown> = {
+      type: "user",
+      message: { role: "user", content: [] },
+      toolUseResult: { agentId: "child", status: "async_launched", isAsync: true },
+    };
+    expect(parseJsonlRecord(JSON.stringify(record), NOW)?.ownedBackgroundAgentId).toBe("child");
+    record.type = "api-request-blob";
+    expect(parseJsonlRecord(JSON.stringify(record), NOW)?.ownedBackgroundAgentId).toBeUndefined();
+    record.type = "user";
+    record.toolUseResult = { agentId: "child", status: "async_launched", isAsync: false };
+    expect(parseJsonlRecord(JSON.stringify(record), NOW)?.ownedBackgroundAgentId).toBeUndefined();
+  });
+
+  it("retains pending and ownership beyond the record tail in cold and incremental reads", async () => {
+    await withReaders(async ({ filePath, poll }) => {
+      expect(await poll()).toBe("working");
+      await appendFile(
+        filePath,
+        Array.from({ length: 60 }, () => JSON.stringify({ type: "system", timestamp: NOW })).join(
+          "\n",
+        ) + "\n",
+      );
+      expect(await poll()).toBe("working");
+      expect(await poll(true)).toBe("working");
+    });
+  });
+
+  it.each(["shrink", "equal-size", "growing", "replacement", "backwards"])(
+    "clears ownership on a %s source reset",
+    async (reset) => {
+      await withReaders(async ({ filePath, poll }) => {
+        await utimes(filePath, new Date(NOW - 2_000), new Date(NOW - 2_000));
+        expect(await poll()).toBe("working");
+        const originalSize = (await stat(filePath)).size;
+        let replacement = `${turn(1)}\n`;
+        if (reset === "equal-size")
+          replacement = replacement.trimEnd().padEnd(originalSize - 1) + "\n";
+        if (reset === "growing") {
+          replacement +=
+            JSON.stringify({ type: "system", padding: "x".repeat(originalSize) }) + "\n";
+        }
+        if (reset === "replacement") {
+          await writeFile(`${filePath}.next`, replacement);
+          await rename(`${filePath}.next`, filePath);
+        } else {
+          await writeFile(filePath, replacement);
+        }
+        const time = new Date(reset === "backwards" ? NOW - 3_000 : NOW - 1_000);
+        await utimes(filePath, time, time);
+        expect(await poll()).toBe("waiting");
+        expect(await poll(true)).toBe("waiting");
+      });
+    },
+  );
+
+  it("re-resolves a changed pinned session before retaining owned children", async () => {
+    await withReaders(async ({ filePath, poll }) => {
+      expect(await poll(false, "first")).toBe("working");
+      const nextFile = join(dirname(filePath), "next.jsonl");
+      await writeFile(nextFile, `${turn(1)}\n`);
+      sessionFileForIdMock.mockResolvedValue(nextFile);
+      expect(await poll(false, "second")).toBe("waiting");
+    });
+  });
+
+  it.each([
+    { error: "authentication_failed", content: [], expected: "needs_input" },
+    { error: "server_error", content: [], expected: "error" },
+    {
+      error: undefined,
+      content: [
+        {
+          type: "tool_use",
+          name: "AskUserQuestion",
+          input: { questions: [{ question: "Continue?" }] },
+        },
+      ],
+      expected: "needs_input",
+    },
+  ])("preserves parent priority: $expected", async ({ error, content, expected }) => {
+    await withReaders(async ({ filePath, poll }) => {
+      await appendFile(
+        filePath,
+        JSON.stringify({
+          type: "assistant",
+          timestamp: NOW,
+          error,
+          message: { role: "assistant", content },
+        }) + "\n",
+      );
+      expect(await poll()).toBe(expected);
+    });
+  });
 });
 
 describe("classifyClaudeJsonlState", () => {
