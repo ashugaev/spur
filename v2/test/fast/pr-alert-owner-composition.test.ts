@@ -6,6 +6,7 @@ import {
   ghMock,
   loadConfigMock,
   loadSessionServiceModule,
+  logSpurEventMock,
   logSpurEventUncollapsedMock,
   mockClaudeJsonlState,
   mockClaudeSessionStatus,
@@ -16,7 +17,7 @@ import {
   workspaceExistsMock,
 } from "../helpers/session-service-harness.js";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { existsSync, renameSync } from "node:fs";
+import { existsSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type * as metadataModule from "../../src/metadata.js";
 import type * as workspaceModule from "../../src/workspace.js";
@@ -231,6 +232,16 @@ it.each([
   "exhausted",
   "unknown",
   "started-before-restart",
+  "legacy-preparing",
+  "malformed-phase",
+  "submitting-owner-missing",
+  "submitting-then-newer",
+  "missing-owner-lookup-race",
+  "restore-race-active",
+  "ack-then-error",
+  "claim-changed-before-paste",
+  "memory-held-before-paste",
+  "unreadable-admission",
   "rebind",
   "rollback",
   "manual-replay",
@@ -256,6 +267,11 @@ it.each([
   const archivedOwner = scenario.startsWith("archived-behind") || archiveInProgress || unarchived;
   const behindAlert = crossRoute || behindConflict || archivedOwner;
   const ackRetry = scenario === "ack-binding-retry";
+  const claimChanged = scenario === "claim-changed-before-paste";
+  const heldBeforePaste = scenario === "memory-held-before-paste";
+  let memoryHold = false;
+  let injectedRace = false;
+  let replacedDuringLookup = false;
   const eventName = behindAlert ? "github:out_of_date" : "github:merge_conflict";
   config.projects.api.sources = {
     checks: { type: "github", runOnStart: false },
@@ -359,9 +375,36 @@ it.each([
       lastActivityAt: current.updatedAt,
     } as SessionView;
   };
+  const previousClaim = {
+    controllerId: "previous-daemon",
+    routeLeaseId: "previous-route",
+    claimId: "previous-claim",
+    claimedAt: new Date().toISOString(),
+  };
+  const submitStoredAlert = () => {
+    const [record] = readPendingSendBatches(config.dataDir).values();
+    if (record?.revision === undefined) throw new Error("Expected a queued PR alert");
+    const retryAccounting = (record.retryAccounting ?? []).map((entry) => ({
+      ...entry,
+      deliveryAttempts: 1,
+    }));
+    const items = retryAccounting.map(({ itemKey, fingerprint }) => ({ itemKey, fingerprint }));
+    recordPendingSendBatch(config.dataDir, {
+      ...record,
+      revision: record.revision + 1,
+      retryAccounting,
+      claim: { ...previousClaim, submission: { phase: "submitting", items } },
+    });
+  };
   vi.spyOn(service, "get").mockImplementation(async (id) => {
     const current = sessions.get(id);
-    if (!current) throw new SessionResourceNotFoundError(`Session not found: ${id}`);
+    if (!current) {
+      if (scenario === "missing-owner-lookup-race" && !replacedDuringLookup) {
+        replacedDuringLookup = true;
+        submitStoredAlert();
+      }
+      throw new SessionResourceNotFoundError(`Session not found: ${id}`);
+    }
     return view(current);
   });
   const restore = vi.spyOn(service, "restore").mockImplementation(async (id, _, options) => {
@@ -370,6 +413,8 @@ it.each([
     if (scenario === "orphan") throw new SessionNotRestorableError(id, "missing workspace", []);
     if (scenario === "exhausted") throw new Error("restore launch failed");
     sessions.set(id, { ...sessions.get(id)!, status: "running" });
+    if (scenario === "restore-race-active")
+      throw new SessionNotRestorableError(id, "older restore failed", []);
     return view();
   });
   const deliver = vi.spyOn(service, "deliver");
@@ -388,9 +433,27 @@ it.each([
       expect(options?.allowDelivery?.()).toBe(true);
       expect(options?.noReplay).toBe(true);
       expect(options?.interrupt).toBe(scenario === "working");
+      if (!injectedRace && (claimChanged || heldBeforePaste)) {
+        injectedRace = true;
+        const [pending] = readPendingSendBatches(config.dataDir).values();
+        if (!pending?.claim || pending.revision === undefined)
+          throw new Error("Expected a preparing claim");
+        expect(pending.claim.submission?.phase).toBe("preparing");
+        if (claimChanged) {
+          recordPendingSendBatch(config.dataDir, { ...pending, revision: pending.revision + 1 });
+        } else {
+          memoryHold = true;
+        }
+        expect(() => options?.observeDelivery?.("input-started")).toThrow(/claim changed|held/);
+        expect(
+          readPendingSendBatches(config.dataDir).get(pending.queueKey)?.claim?.submission?.phase,
+        ).toBe("preparing");
+        throw new Error("PR alert input was refused before paste");
+      }
       options?.observeDelivery?.("input-started");
       if (scenario === "unknown") throw new Error("native input outcome unknown");
       options?.observeDelivery?.("accepted");
+      if (scenario === "ack-then-error") throw new Error("post-ACK bookkeeping failed");
       return view();
     });
   }
@@ -449,14 +512,26 @@ it.each([
       bus: new EventBus(),
       sessionService: service,
       autoPing,
+      memoryHoldEngaged: () => memoryHold,
     });
   let runtime = start();
   try {
+    if (scenario === "unreadable-admission") {
+      const path = join(config.dataDir, "pending-send-batches.json");
+      writeFileSync(path, "unreadable");
+      expect(await runtime.admitPrAlert(event, () => true)).toBe(false);
+      writeFileSync(path, '{"records":[]}');
+      expect(await runtime.admitPrAlert(event, () => false)).toBe(false);
+      expect(readPendingSendBatches(config.dataDir).size).toBe(0);
+    }
     expect(await runtime.admitPrAlert(event, () => true)).toBe(true);
     expect(readPendingSendBatches(config.dataDir).size).toBe(1);
     expect(restore).not.toHaveBeenCalled();
     await runtime.stop();
-    const missingOwner = scenario.startsWith("missing-owner") || (archivedOwner && !unarchived);
+    const missingOwner =
+      scenario.startsWith("missing-owner") ||
+      scenario === "submitting-owner-missing" ||
+      (archivedOwner && !unarchived);
     const orphan =
       scenario === "orphan" ||
       scenario === "exhausted" ||
@@ -467,6 +542,7 @@ it.each([
       scenario === "rebind" ||
       scenario === "rollback" ||
       scenario === "started-before-restart" ||
+      scenario === "malformed-phase" ||
       scenario === "unarchived-behind-cleared" ||
       behindConflict;
     if (
@@ -574,7 +650,56 @@ it.each([
         prAlert: { ...record.prAlert!, inputStarted: true },
       });
     }
+    if (
+      scenario === "legacy-preparing" ||
+      scenario === "malformed-phase" ||
+      scenario === "submitting-owner-missing" ||
+      scenario === "submitting-then-newer"
+    ) {
+      const [record] = readPendingSendBatches(config.dataDir).values();
+      if (!record) throw new Error("Expected a queued PR alert");
+      if (scenario === "submitting-owner-missing" || scenario === "submitting-then-newer") {
+        submitStoredAlert();
+      } else if (scenario === "malformed-phase") {
+        writeFileSync(
+          join(config.dataDir, "pending-send-batches.json"),
+          JSON.stringify({
+            records: [{ ...record, claim: { ...previousClaim, submission: null } }],
+          }),
+        );
+        recordPendingSendBatch(config.dataDir, {
+          ...record,
+          queueKey: "unrelated",
+          projectId: "unconfigured",
+        });
+        expect(
+          readPendingSendBatches(config.dataDir).get(record.queueKey)?.claim?.submission,
+        ).toEqual({ phase: "ambiguous" });
+      } else {
+        recordPendingSendBatch(config.dataDir, { ...record, claim: previousClaim });
+      }
+    }
     runtime = start();
+    if (scenario === "submitting-then-newer") {
+      const signal = {
+        kind: "merge_conflict" as const,
+        key: "merge_conflict",
+        revision: "head-2:base",
+        text: "Current conflict episode",
+      };
+      writeReviewSourceSnapshot(config.dataDir, "github", "api", "checks", owner.id, {
+        prNumber: pr.number,
+        prIdentity,
+        signals: new Map([[signal.key, signal]]),
+      });
+      expect(
+        await runtime.admitPrAlert(
+          { ...event, occurrenceId: "episode-2", data: { ...data, signals: [signal] } },
+          () => true,
+        ),
+      ).toBe(true);
+      expect(readPendingSendBatches(config.dataDir).size).toBe(2);
+    }
     if (behindConflict) {
       observeGitHubBehindEpisode(config.dataDir, owner.id, prIdentity, "conflict", true, 2);
     }
@@ -617,7 +742,20 @@ it.each([
       expect(readPendingSendBatches(config.dataDir).size).toBe(2);
     }
     runtime.nudgeSession(owner.id);
+    if (claimChanged || heldBeforePaste) {
+      await vi.advanceTimersByTimeAsync(getIdleWaitBeforeFlushMs() + 5_000);
+      if (heldBeforePaste) {
+        expect(deliver).toHaveBeenCalledTimes(1);
+        const [pending] = readPendingSendBatches(config.dataDir).values();
+        expect(pending?.retryAccounting?.[0]?.deliveryAttempts).toBe(0);
+        memoryHold = false;
+        runtime.nudgeSession(owner.id);
+      }
+      await vi.advanceTimersByTimeAsync(60_000);
+    }
     if (scenario === "exhausted") await vi.advanceTimersByTimeAsync(2_000_000);
+    if (scenario === "restore-race-active" || scenario === "missing-owner-lookup-race")
+      await vi.advanceTimersByTimeAsync(60_000);
     if (ackRetry) {
       await vi.advanceTimersByTimeAsync(getIdleWaitBeforeFlushMs() + 5_000);
       const pending = [...readPendingSendBatches(config.dataDir).values()];
@@ -666,10 +804,12 @@ it.each([
           : 1,
     );
     expect(deliver).toHaveBeenCalledTimes(
-      orphan || discarded || missingOwner ? 0 : ackRetry ? 2 : 1,
+      orphan || discarded || missingOwner ? 0 : ackRetry || claimChanged || heldBeforePaste ? 2 : 1,
     );
     if (crossRoute || newUnarchivedEpisode)
       expect(deliver.mock.calls[0]?.[1]).toContain("Current behind episode");
+    if (scenario === "submitting-then-newer")
+      expect(deliver.mock.calls[0]?.[1]).toContain("Current conflict episode");
     expect(spawn).toHaveBeenCalledTimes(orphan ? 1 : 0);
     if ((missingOwner && !orphan) || unarchived) {
       expect(
@@ -685,13 +825,31 @@ it.each([
         { triggerBirthKey: expect.any(String) },
       );
     }
-    if (orphan || scenario === "unknown" || scenario === "started-before-restart") {
+    if (
+      orphan ||
+      scenario === "unknown" ||
+      scenario === "started-before-restart" ||
+      scenario === "malformed-phase" ||
+      scenario === "submitting-owner-missing" ||
+      scenario === "submitting-then-newer" ||
+      scenario === "missing-owner-lookup-race"
+    ) {
       const diagnostic = orphan ? "github:pr_alert_orphaned" : "trigger.send.unknown";
       const incidents = logSpurEventUncollapsedMock.mock.calls.filter(
         ([, entry]) => entry.event === diagnostic,
       );
       expect(incidents).toHaveLength(1);
       expect(incidents[0]?.[1]).toMatchObject({ details: { incidentId: event.occurrenceId } });
+    }
+    if (scenario === "ack-then-error") {
+      expect(
+        logSpurEventMock.mock.calls.filter(([, entry]) => entry.event === "trigger.send.delivered"),
+      ).toHaveLength(1);
+      expect(
+        logSpurEventUncollapsedMock.mock.calls.some(
+          ([, entry]) => entry.event === "trigger.send.unknown",
+        ),
+      ).toBe(false);
     }
   } finally {
     await runtime.stop();

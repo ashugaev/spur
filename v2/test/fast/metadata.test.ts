@@ -1746,6 +1746,25 @@ describe("pending send batches", () => {
     expect(readPendingSendBatches(dataDir).size).toBe(0);
   });
 
+  it("leaves an unreadable pending queue untouched by every writer", async () => {
+    const dataDir = await newDataDir();
+    const file = join(dataDir, "pending-send-batches.json");
+    await mkdir(dataDir, { recursive: true });
+    await writeFile(file, "{ unreadable", "utf8");
+    const record = reviewPendingBatch({ workId: "work-1", revision: 1 });
+    const expected = { workId: "work-1", revision: 1 };
+
+    for (const write of [
+      () => recordPendingSendBatch(dataDir, record),
+      () => updatePendingSendBatchConditional(dataDir, expected, record),
+      () => deletePendingSendBatch(dataDir, record.queueKey),
+      () => deletePendingSendBatchConditional(dataDir, expected),
+    ]) {
+      expect(write).toThrow("Unreadable pending send state");
+      expect(readFileSync(file, "utf8")).toBe("{ unreadable");
+    }
+  });
+
   it("skips records with an invalid shape", async () => {
     const dataDir = await newDataDir();
     await mkdir(dataDir, { recursive: true });
