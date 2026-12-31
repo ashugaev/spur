@@ -48,7 +48,11 @@ import type { AgentDefinitionView, TaskRunResult } from "./task-agents.js";
 import type { OnDoneRule, TaskJournalEntry, TaskLink, TaskStatusDef } from "./task-store.js";
 import type { TaskCleanupPreview, TaskCleanupReport } from "./task-retention.js";
 import type { StatusSetView, TaskView } from "./tasks.js";
-import { currentQuestion, type RequestQuestion } from "./session-request.js";
+import {
+  currentQuestion,
+  type RequestQuestion,
+  type SessionRequestView,
+} from "./session-request.js";
 import { parseSourceInfoDiagnostics } from "./source-info-diagnostics.js";
 import {
   connectProjectConfig,
@@ -4575,7 +4579,7 @@ export function createProgram(cliEntrypoint: string): Command {
         if (challenge !== undefined && !challenge.trim())
           throw new Error("--challenge requires a nonempty interface approval challenge");
         const path = `/sessions/${encodeURIComponent(sessionId)}`;
-        let kind: string;
+        let kind: SessionRequestView["kind"];
         let current = 0;
         let total = 1;
         let body: Record<string, string | number | string[]>;

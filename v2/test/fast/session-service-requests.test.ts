@@ -3680,7 +3680,10 @@ describe("SessionService requests", () => {
           { kind: "consent_decision", challenge: consent.challenge, decision: "approved" },
           "ui",
         ),
-      ).rejects.toThrow();
+      ).rejects.toMatchObject({
+        statusCode: 409,
+        message: "Session has ended (completed): api-0",
+      });
       expect(readInterfaceConsentMock()).toMatchObject({ decision: "pending" });
 
       await service.answerRequest(
