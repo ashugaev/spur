@@ -1540,7 +1540,7 @@ describe("SessionService", () => {
         expect(killTmuxSessionMock).not.toHaveBeenCalled();
       });
 
-      it.each(["live pane", "tmux error", "detached process", "unreadable ownership"] as const)(
+      it.each(["live pane", "tmux error", "detached process"] as const)(
         "leaves the handoff PR rollback pending with %s on boot",
         async (blocker) => {
           const { dataDir, predecessor, successor, sessions } = seedRollback("separate");
@@ -1551,11 +1551,10 @@ describe("SessionService", () => {
               ...(blocker === "tmux error" ? { diagnostic: "tmux access denied" } : {}),
             });
           } else {
-            findForeignAgentProcessesForSessionMock.mockResolvedValue(
-              blocker === "detached process"
-                ? { status: "ok", pids: [4242] }
-                : { status: "unavailable" },
-            );
+            findForeignAgentProcessesForSessionMock.mockResolvedValue({
+              status: "ok",
+              pids: [4242],
+            });
           }
           const prior = readPrAlertOwnership(dataDir, predecessor.id);
           const owner = readPrAlertOwnership(dataDir, successor.id);
@@ -1571,6 +1570,49 @@ describe("SessionService", () => {
             expect(readPrAlertOwnership(dataDir, successor.id)).toEqual(owner);
             expect(createTmuxSessionMock).not.toHaveBeenCalled();
             expect(killTmuxSessionMock).not.toHaveBeenCalled();
+          } finally {
+            service.dispose();
+            await service.settleBackgroundSpawns();
+          }
+        },
+      );
+
+      it.each(["unavailable", "thrown"] as const)(
+        "resumes a half-retired PR rollback after a %s detached scan becomes readable",
+        async (failure) => {
+          const fixture = seedRollback("separate", "retired");
+          const { dataDir, predecessor, successor, sessions } = fixture;
+          const prior = readPrAlertOwnership(dataDir, predecessor.id);
+          if (failure === "unavailable")
+            findForeignAgentProcessesForSessionMock.mockResolvedValue({ status: "unavailable" });
+          else findForeignAgentProcessesForSessionMock.mockRejectedValue(new Error("ps failed"));
+          const service = await createDisposedSessionService();
+          const internals = sessionServiceInternals(service);
+          try {
+            await service.reconcileStoppedSessions();
+            await service.settleBackgroundSpawns();
+            expect(rollbackProbeCount(successor)).toBe(1);
+            expect(sessions.get(successor.id)).toEqual(successor);
+            expect(readPrAlertOwnership(dataDir, predecessor.id)).toEqual(prior);
+            expect(readPrAlertOwnership(dataDir, successor.id)).toEqual(fixture.successorRetired);
+
+            await internals.reapOrphanedTmux();
+            await service.settleBackgroundSpawns();
+            expect(rollbackProbeCount(successor)).toBe(2);
+            expect(sessions.get(successor.id)).toEqual(successor);
+            expect(readPrAlertOwnership(dataDir, predecessor.id)).toEqual(prior);
+            expect(readPrAlertOwnership(dataDir, successor.id)).toEqual(fixture.successorRetired);
+
+            findForeignAgentProcessesForSessionMock.mockResolvedValue({ status: "ok", pids: [] });
+            await internals.reapOrphanedTmux();
+            await service.settleBackgroundSpawns();
+            expect(rollbackProbeCount(successor)).toBe(3);
+            expect(sessions.get(successor.id)?.prAlertTransfer).toBeUndefined();
+            expect(sessions.get(predecessor.id)).toEqual(predecessor);
+            expect(readPrAlertOwnership(dataDir, predecessor.id)).toEqual(fixture.predecessorOwned);
+            expect(readPrAlertOwnership(dataDir, successor.id)).toEqual(fixture.successorRetired);
+            expect(createTmuxSessionMock).not.toHaveBeenCalled();
+            expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
           } finally {
             service.dispose();
             await service.settleBackgroundSpawns();

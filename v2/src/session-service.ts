@@ -36799,6 +36799,7 @@ export class SessionService {
             )
               return "wait";
             if (inspection === "tmux-unresponsive") return "timeout";
+            if (inspection === "detached-unavailable") return "wait";
             if (inspection === "held")
               throw new Error("PR alert rollback requires confirmed handoff runtime absence");
             writeSession(dataDir, this.settlePrAlertTransferLocked(latest, "rollback"));
@@ -39991,7 +39992,7 @@ export class SessionService {
         confirmedRuntime.probeUnresponsive ||
         (workspaceGone
           ? await this.handoffLaunchMayRemain(session)
-          : await this.handoffDetachedAgentMayRemain(session)));
+          : (await this.inspectHandoffDetachedAgent(session)) !== "absent"));
     const latest = readSession(this.config.dataDir, session.id);
     if (!latest) {
       return { session, runtime };
@@ -40611,11 +40612,13 @@ export class SessionService {
   private async handoffLaunchMayRemain(session: SessionRecord): Promise<boolean> {
     return (
       (await this.agentLaunchResourcesMayRemain(session)) ||
-      this.handoffDetachedAgentMayRemain(session)
+      (await this.inspectHandoffDetachedAgent(session)) !== "absent"
     );
   }
 
-  private async handoffDetachedAgentMayRemain(session: SessionRecord): Promise<boolean> {
+  private async inspectHandoffDetachedAgent(
+    session: SessionRecord,
+  ): Promise<"absent" | "present" | "unavailable"> {
     try {
       const scan = await findForeignAgentProcessesForSession({
         sessionId: session.id,
@@ -40623,23 +40626,25 @@ export class SessionService {
         excludePanePids: [],
         requireOwnershipProof: true,
       });
-      return scan.status !== "ok" || scan.pids.length > 0;
+      if (scan.status !== "ok") return "unavailable";
+      return scan.pids.length > 0 ? "present" : "absent";
     } catch {
-      return true;
+      return "unavailable";
     }
   }
 
   private async inspectHandoffRuntime(
     session: SessionRecord,
     operation?: RestoreOperationContext,
-  ): Promise<"absent" | "held" | "tmux-unresponsive"> {
+  ): Promise<"absent" | "held" | "tmux-unresponsive" | "detached-unavailable"> {
     const wait = <T>(pending: Promise<T>): Promise<T> => operation?.wait(pending) ?? pending;
     const presence = await wait(getTmuxSessionPresence(session.tmuxSession, { fresh: true }));
     if (presence.present) return "held";
     if (presence.unresponsive) return "tmux-unresponsive";
-    return presence.diagnostic || (await wait(this.handoffDetachedAgentMayRemain(session)))
-      ? "held"
-      : "absent";
+    if (presence.diagnostic) return "held";
+    const detached = await wait(this.inspectHandoffDetachedAgent(session));
+    if (detached === "unavailable") return "detached-unavailable";
+    return detached === "absent" ? "absent" : "held";
   }
 
   private async clearStoppedListWindowsAbort(
