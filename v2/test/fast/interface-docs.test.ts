@@ -413,4 +413,22 @@ describe("published interface contracts", () => {
     for (const event of ["task.agent.{saved,deleted}", "task.run.{started,on_done_skipped}"])
       expect(configuration).toContain(event);
   });
+
+  it("documents the Linear Backlog binding surface", async () => {
+    const [configuration, daemonApi] = await Promise.all([
+      readRepoFile("docs/configuration.md"),
+      readRepoFile("docs/daemon-api.md"),
+    ]);
+    expect(daemonApi).toContain("`GET /backlog/linear`");
+    expect(daemonApi).toContain("`POST /backlog/linear/bindings`");
+    for (const code of [
+      "binding_conflict",
+      "linear_not_configured",
+      "issue_not_in_backlog",
+      "linear_unavailable",
+    ])
+      expect(daemonApi).toContain(code);
+    expect(configuration).toContain("projects.<id>.linearBacklog.");
+    expect(configuration).toContain("`triggers`, `backlog`, `linearBacklog`");
+  });
 });

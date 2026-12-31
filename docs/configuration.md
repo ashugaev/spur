@@ -3,7 +3,7 @@
 > Scope: config layers, fields, sources, triggers, events — names and defaults only. Schema/validation, merge order, and every behavioral rule not stated here: `v2/src/config.ts`. Any config or interface change updates this file in the same change.
 
 Instance selection: `--config` > `SPUR_CONFIG` > private `~/.spur/installed-instance.json` (`0600`, `{configPath}`) > `~/.spur/config.yaml`; `v2/src/config.ts`, `v2/src/installed-instance.ts`.
-Project config: nearest `spur.yaml`/`spur.yml`, `projects:` only; merge/per-session resolution: `v2/src/config.ts`; voice: [voice.md](voice.md). A session worktree `spur.yaml` ignores `sources`, `triggers`, `backlog`; a file that fails any other field or lacks `projects.<id>` leaves the daemon project config in effect.
+Project config: nearest `spur.yaml`/`spur.yml`, `projects:` only; merge/per-session resolution: `v2/src/config.ts`; voice: [voice.md](voice.md). A session worktree `spur.yaml` ignores `sources`, `triggers`, `backlog`, `linearBacklog`; a file that fails any other field or lacks `projects.<id>` leaves the daemon project config in effect.
 
 Spur ToDo is always on, no config field. See [todo](commands.md#todo-snapshot).
 OpenCode worker heartbeat expiry: session state `error`; `v2/src/agents/opencode.ts`, `v2/src/session-service.ts`.
@@ -148,6 +148,7 @@ Generated Telegram launch instructions require source `chatId<0` and a permitted
 - `send.{interrupt false, prompt}`. `false` opens a send window (default 30s, `SPUR_IDLE_WAIT_BEFORE_FLUSH_MS`; `telegram:message` batches use 2s, never above the env value), counted from the agent's last activity.
 - `projects.<id>.backlog.<backlogId>.{source,query,intervalMs 60000,runOnStart false}` (`.spawn` parsed, ignored — wire a `jira:work_item.new` trigger instead).
 - `projects.<id>.backlog.<backlogId>.hideLinkedTasksAfterClose` (default `false`) hides Jira issues explicitly linked to retained, launched sessions in the same project, including closed sessions. [Source](../v2/src/session-service.ts).
+- `projects.<id>.linearBacklog.{token,organizationId,teamId,trackerProjectId,stateIds}` (all required; absent = Linear off): `token` is `${VAR}`-resolvable; ids are non-blank without whitespace; `stateIds` is a unique nonempty list; unknown keys rejected. Enables the [Linear Backlog routes](daemon-api.md#task-routes) — `v2/src/config.ts`, `v2/src/backlog/linear-backlog.ts`.
 - Launch UI (spawn, respawn, handoff, desk spawn): agent/model-supported Reasoning choices; Default inherits live project effort; same-agent respawn/handoff carries current effort until Default clears it; [API](daemon-api.md).
 
 ## Admission control
