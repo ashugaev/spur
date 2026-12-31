@@ -156,7 +156,8 @@ export class LinearBacklogService {
     );
     if (bound === "conflict") throw conflict();
     if (bound === "task_not_found") {
-      throw taskNotFoundError(project, request.action === "link" ? request.taskId : "");
+      if (request.action !== "link") throw new Error("Take created no task");
+      throw taskNotFoundError(project, request.taskId);
     }
     if (bound.status === "claimed" && bound.receipt.action === "take") {
       logTaskCreated(dataDir, project, bound.task);

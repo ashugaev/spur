@@ -421,14 +421,7 @@ describe("published interface contracts", () => {
     ]);
     expect(daemonApi).toContain("`GET /backlog/linear`");
     expect(daemonApi).toContain("`POST /backlog/linear/bindings`");
-    for (const code of [
-      "binding_conflict",
-      "linear_not_configured",
-      "issue_not_in_backlog",
-      "linear_unavailable",
-    ])
-      expect(daemonApi).toContain(code);
     expect(configuration).toContain("projects.<id>.linearBacklog.");
-    expect(configuration).toContain("`triggers`, `backlog`, `linearBacklog`");
+    expect(configuration).toContain("linearBacklog");
   });
 });

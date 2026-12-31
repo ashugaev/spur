@@ -148,7 +148,7 @@ Generated Telegram launch instructions require source `chatId<0` and a permitted
 - `send.{interrupt false, prompt}`. `false` opens a send window (default 30s, `SPUR_IDLE_WAIT_BEFORE_FLUSH_MS`; `telegram:message` batches use 2s, never above the env value), counted from the agent's last activity.
 - `projects.<id>.backlog.<backlogId>.{source,query,intervalMs 60000,runOnStart false}` (`.spawn` parsed, ignored — wire a `jira:work_item.new` trigger instead).
 - `projects.<id>.backlog.<backlogId>.hideLinkedTasksAfterClose` (default `false`) hides Jira issues explicitly linked to retained, launched sessions in the same project, including closed sessions. [Source](../v2/src/session-service.ts).
-- `projects.<id>.linearBacklog.{token,organizationId,teamId,trackerProjectId,stateIds}` (all required; absent = Linear off): `token` is `${VAR}`-resolvable; ids are non-blank without whitespace; `stateIds` is a unique nonempty list; unknown keys rejected. Enables the [Linear Backlog routes](daemon-api.md#task-routes) — `v2/src/config.ts`, `v2/src/backlog/linear-backlog.ts`.
+- `projects.<id>.linearBacklog.{token,organizationId,teamId,trackerProjectId,stateIds}` (all required; absent = Linear off): `v2/src/config.ts`.
 - Launch UI (spawn, respawn, handoff, desk spawn): agent/model-supported Reasoning choices; Default inherits live project effort; same-agent respawn/handoff carries current effort until Default clears it; [API](daemon-api.md).
 
 ## Admission control
