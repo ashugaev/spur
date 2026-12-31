@@ -18,6 +18,7 @@ import {
   queueTaskState,
   setQueueEnrollment,
   taskAssignee,
+  taskDispatchPublication,
   type QueueActivation,
   type QueueAttempt,
   type QueuePolicy,
@@ -100,7 +101,7 @@ interface QueueRuntime {
   availability(project: string, task: Task, agent: StoredAgentDefinition): QueueBlock | null;
   activeTask(project: string, taskId: string): boolean;
   activeAgentRoots(project: string, agentId: string, roots: readonly string[]): ReadonlySet<string>;
-  lifecycle(attempt: QueueAttempt): "queued" | "running" | "operator" | "unknown";
+  lifecycle(attempt: QueueAttempt): "binding" | "queued" | "running" | "operator" | "unknown";
   withAgent<T>(project: string, agentId: string, fn: () => Promise<T>): Promise<T>;
   prompt(task: Task, agent: StoredAgentDefinition): string;
   launch(
@@ -584,11 +585,20 @@ export class TaskDispatcher {
         if (lifecycle === "operator")
           return { ...row, ...extra, state: "waiting_for_operator", reason: "operator" };
         if (lifecycle === "running") return { ...row, ...extra, state: "working" };
-        if (lifecycle === "queued" && held.state === "owned") {
-          const occurrence = ownedPrelaunchOccurrence(tx, held.runId, held.sessionId);
-          const nextAt = occurrence?.retryAfter;
-          if (occurrence?.blocker === "rate_limit" && typeof nextAt === "number" && nextAt > now)
-            return waiting("rate_limit", { ...extra, nextAt });
+        if (held.state === "owned") {
+          const publication = taskDispatchPublication(tx, held.runId);
+          const kind = publication?.authorization?.kind;
+          if (kind === "retiring" || (kind === "binding" && lifecycle !== "binding"))
+            return waiting("launch_unresolved", extra);
+          if (publication || lifecycle === "queued") {
+            const occurrence = ownedPrelaunchOccurrence(tx, held.runId, held.sessionId);
+            const nextAt = occurrence?.retryAfter;
+            if (occurrence?.blocker === "rate_limit" && typeof nextAt === "number" && nextAt > now)
+              return waiting("rate_limit", { ...extra, nextAt });
+          }
+          if (publication && lifecycle !== "queued") {
+            return waiting("launch_pending", extra);
+          }
         }
         return waiting(
           held.state === "prepared"

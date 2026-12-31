@@ -538,9 +538,13 @@ const MIGRATIONS: readonly ((db: DatabaseSync) => void)[] = [
       );
     `);
   },
+  (db) => {
+    db.exec("ALTER TABLE task_dispatch_publications ADD COLUMN authorization TEXT");
+  },
 ];
 
 const TASK_DISPATCH_PUBLICATIONS_VERSION = 7;
+const TASK_DISPATCH_AUTHORIZATION_VERSION = 8;
 
 // Node 22 truncates TEXT results at embedded NULs. Read the complete UTF-8 bytes.
 const TASK_COLUMNS = `CAST(project_id AS BLOB) AS projectId, CAST(id AS BLOB) AS id, revision,
@@ -1246,7 +1250,7 @@ export class TaskStore {
   /** Read committed outbox rows without initializing the store or taking its writer lock. */
   static readDispatchPublications(
     dataDir: string,
-    select: (db: DatabaseSync) => TaskDispatchPublication[],
+    select: (db: DatabaseSync, privateAuthorization: boolean) => TaskDispatchPublication[],
   ): TaskDispatchPublication[] {
     if (!TaskStore.exists(dataDir)) return [];
     return withBusyError(() => {
@@ -1254,7 +1258,9 @@ export class TaskStore {
       try {
         const version = userVersion(db);
         assertSchemaKnown(version);
-        return version < TASK_DISPATCH_PUBLICATIONS_VERSION ? [] : select(db);
+        return version < TASK_DISPATCH_PUBLICATIONS_VERSION
+          ? []
+          : select(db, version >= TASK_DISPATCH_AUTHORIZATION_VERSION);
       } finally {
         db.close();
       }

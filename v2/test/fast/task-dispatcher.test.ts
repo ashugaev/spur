@@ -6,9 +6,14 @@ import { activeTaskAgentRoots, TaskAgentService, taskAgentPrompt } from "../../s
 import { TaskAuthority, taskTokenVerifier } from "../../src/task-authority.js";
 import { TaskDispatcher, type QueueBlock } from "../../src/task-dispatcher.js";
 import {
+  ackTaskDispatchPublication,
+  insertTaskDispatchPublication,
+  ownedPrelaunchOccurrence,
   queueAgentReservations,
   queueAttempt,
   recordQueueEdge,
+  taskDispatchPublication,
+  updateTaskDispatchAuthorization,
   verifyQueueStatus,
   type QueueAttempt,
 } from "../../src/task-queue-store.js";
@@ -56,7 +61,7 @@ async function fixture() {
   const hooks: {
     beforeManualBirth?: () => Promise<void>;
     beforeDispatchBirth?: () => Promise<void>;
-    lifecycle?: "queued" | "running";
+    lifecycle?: "binding" | "queued" | "running";
   } = {};
   const agents = new TaskAgentService({
     ...deps,
@@ -192,6 +197,117 @@ it("reports an owned prelaunch cooldown without selecting a second attempt", asy
     rows: [{ taskId: task.id, reason: "capacity" }],
   });
   expect(context.launches).toEqual([accepted]);
+});
+
+it("retains one private publication through cooldown and unresolved authorization", async () => {
+  const context = await fixture();
+  const task = await context.create("Private joined authorization");
+  const dispatcher = context.makeDispatcher();
+  await dispatcher.setPolicy(project, { expectedRevision: 0, rules: [schedule] }, authorization);
+  await activate(dispatcher, 1);
+  context.advance(60);
+  await dispatcher.tick();
+  const [accepted] = context.launches;
+  if (!accepted) throw new Error("Missing fixture attempt");
+  const publication = context.transaction((tx) => {
+    const sessionId = queueAttempt(tx, accepted.runId)?.sessionId;
+    if (!sessionId) throw new Error("Missing accepted Session ID");
+    const row = {
+      runId: accepted.runId,
+      project,
+      taskId: task.id,
+      sessionId,
+      fresh: false,
+      envelope: "private fixture",
+    };
+    insertTaskDispatchPublication(tx, row);
+    return row;
+  });
+  const held = async () => (await dispatcher.list(project, new URLSearchParams())).rows[0];
+  expect(await held()).toMatchObject({ taskId: task.id, reason: "launch_pending" });
+
+  const binding = {
+    kind: "binding",
+    route: {
+      provider: "codex",
+      accountId: null,
+      lease: {
+        url: "http://127.0.0.1:31337",
+        id: "lease_00000000000000000000000000000000",
+        ownerDir: "/isolated/owner",
+      },
+    },
+  } as const;
+  const pending = context.transaction((tx) => {
+    const next = updateTaskDispatchAuthorization(tx, publication, binding);
+    if (!next) throw new Error("Missing private authorization checkpoint");
+    expect(updateTaskDispatchAuthorization(tx, publication, { kind: "direct" })).toBeNull();
+    expect(ackTaskDispatchPublication(tx, publication)).toBe(false);
+    const auth = {
+      sessionId: "different-session",
+      provider: "codex",
+      mode: "auto",
+      accountId: null,
+      effectiveAccountId: "test-account",
+      generation: 1,
+      leaseUrl: binding.route.lease.url,
+    } as const;
+    expect(() =>
+      updateTaskDispatchAuthorization(tx, next, { kind: "managed", route: binding.route, auth }),
+    ).toThrow("Task dispatch managed authorization does not match its route");
+    const unsafeAuth = { ...auth, sessionId: next.sessionId, token: "discard-me" };
+    expect(() =>
+      updateTaskDispatchAuthorization(tx, next, {
+        kind: "managed",
+        route: binding.route,
+        auth: unsafeAuth,
+      }),
+    ).toThrow();
+    expect(taskDispatchPublication(tx, next.runId)).toEqual(next);
+    return next;
+  });
+  expect(await held()).toMatchObject({ reason: "launch_unresolved" });
+  context.hooks.lifecycle = "binding";
+  expect(await held()).toMatchObject({ reason: "launch_pending" });
+
+  const nextAt = Date.now() + 120_000;
+  context.transaction((tx) => {
+    expect(updateTaskDispatchAuthorization(tx, pending, undefined, nextAt)).toEqual(publication);
+    expect(updateTaskDispatchAuthorization(tx, publication, undefined, nextAt - 2_000)).toEqual(
+      publication,
+    );
+    expect(ownedPrelaunchOccurrence(tx, accepted.runId, publication.sessionId)).toMatchObject({
+      retryAfter: nextAt,
+      blocker: "rate_limit",
+    });
+  });
+  delete context.hooks.lifecycle;
+  expect(await held()).toMatchObject({ reason: "rate_limit", nextAt });
+  context.advance(180);
+  await dispatcher.tick();
+  expect(await held()).toMatchObject({ reason: "launch_pending" });
+  expect(context.launches).toEqual([accepted]);
+
+  context.transaction((tx) => {
+    expect(updateTaskDispatchAuthorization(tx, publication, binding)).toEqual(pending);
+    const retired = {
+      kind: "retiring",
+      binding,
+      reason: "checkout_replaced",
+    } as const;
+    const retiring = updateTaskDispatchAuthorization(tx, pending, retired);
+    expect(retiring).toEqual({
+      ...publication,
+      authorization: retired,
+    });
+    if (!retiring) throw new Error("Missing private retirement checkpoint");
+    expect(() => updateTaskDispatchAuthorization(tx, retiring, { kind: "direct" })).toThrow(
+      "Task dispatch cannot advance joined authorization",
+    );
+    expect(taskDispatchPublication(tx, accepted.runId)?.authorization).toEqual(retired);
+    expect(ackTaskDispatchPublication(tx, pending)).toBe(false);
+  });
+  expect(await held()).toMatchObject({ reason: "launch_unresolved" });
 });
 
 it.each(["manual", "dispatch"] as const)(

@@ -1,6 +1,10 @@
 import { randomUUID } from "node:crypto";
+import { isAbsolute, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
+import { authProviderSchema } from "./auth-accounts.js";
+import { AUTH_LEASE_ID_PATTERN } from "./auth-lease.js";
+import { authSessionSchema, endpointSchema } from "./auth-proxy.js";
 import type { StoredAgentDefinition, Task, TaskAssignee, TaskTransaction } from "./task-store.js";
 
 const id = z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/);
@@ -110,10 +114,55 @@ export interface TaskDispatchPublication {
   sessionId: string;
   fresh: boolean;
   envelope: string;
+  authorization?: TaskDispatchAuthorization;
 }
+
+const dispatchAuthRouteSchema = z
+  .object({
+    provider: authProviderSchema,
+    accountId: z.string().min(1).nullable(),
+    lease: z
+      .object({
+        url: endpointSchema,
+        id: z.string().regex(AUTH_LEASE_ID_PATTERN),
+        ownerDir: z.string().refine((path) => isAbsolute(path) && resolve(path) === path),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict()
+  .refine(
+    ({ provider, accountId, lease }) => !lease || (provider === "codex" && accountId === null),
+  );
+const bindingAuthorization = z
+  .object({ kind: z.literal("binding"), route: dispatchAuthRouteSchema })
+  .strict();
+const managedAuthorization = z
+  .object({
+    kind: z.literal("managed"),
+    route: dispatchAuthRouteSchema,
+    auth: authSessionSchema.strict(),
+  })
+  .strict();
+const dispatchAuthorizationSchema = z.discriminatedUnion("kind", [
+  bindingAuthorization,
+  managedAuthorization,
+  z.object({ kind: z.literal("direct") }).strict(),
+  z
+    .object({
+      kind: z.literal("retiring"),
+      binding: z.union([bindingAuthorization, managedAuthorization]).nullable(),
+      reason: z.string().min(1),
+    })
+    .strict(),
+]);
+export type TaskDispatchAuthRoute = z.infer<typeof dispatchAuthRouteSchema>;
+export type TaskDispatchAuthorization = z.infer<typeof dispatchAuthorizationSchema>;
 
 const publicationColumns = `run_id AS runId, project_id AS project, task_id AS taskId,
   session_id AS sessionId, fresh, envelope`;
+const publicationIdentity = `run_id = ? AND project_id = ? AND task_id = ? AND session_id = ?
+  AND fresh = ? AND envelope = ? AND authorization IS ?`;
 
 const publicationRowSchema = z.object({
   runId: z.string().min(1),
@@ -122,13 +171,63 @@ const publicationRowSchema = z.object({
   sessionId: z.string().min(1),
   fresh: z.union([z.literal(0), z.literal(1)]).transform((value) => value === 1),
   envelope: z.string().min(1),
+  authorization: z.string().nullable(),
 });
+
+function validateDispatchAuthorization(
+  row: Pick<TaskDispatchPublication, "fresh" | "sessionId">,
+  authorization: TaskDispatchAuthorization,
+): void {
+  if (row.fresh) throw new Error("Fresh task dispatch cannot have joined authorization");
+  const binding = authorization.kind === "retiring" ? authorization.binding : authorization;
+  if (binding?.kind !== "managed") return;
+  const { route, auth } = binding;
+  if (
+    auth.sessionId !== row.sessionId ||
+    auth.provider !== route.provider ||
+    auth.accountId !== route.accountId ||
+    auth.mode !== (route.accountId === null ? "auto" : "pinned") ||
+    auth.leaseUrl !== route.lease?.url
+  )
+    throw new Error("Task dispatch managed authorization does not match its route");
+}
+
+function serializeDispatchAuthorization(
+  row: Pick<TaskDispatchPublication, "fresh" | "sessionId">,
+  authorization: TaskDispatchAuthorization | undefined,
+): string | null {
+  if (!authorization) return null;
+  const checked = dispatchAuthorizationSchema.parse(authorization);
+  validateDispatchAuthorization(row, checked);
+  return JSON.stringify(checked);
+}
+
+function readPublicationRow(raw: unknown): TaskDispatchPublication {
+  const { authorization: rawAuthorization, ...row } = publicationRowSchema.parse(raw);
+  const authorization = stored(dispatchAuthorizationSchema, rawAuthorization);
+  if (!authorization) return row;
+  validateDispatchAuthorization(row, authorization);
+  return { ...row, authorization };
+}
+
+function publicationValues(row: TaskDispatchPublication) {
+  return [
+    row.runId,
+    row.project,
+    row.taskId,
+    row.sessionId,
+    row.fresh ? 1 : 0,
+    row.envelope,
+    serializeDispatchAuthorization(row, row.authorization),
+  ] as const;
+}
 
 /** The caller binds the run and accepts its attempt in this transaction before adding the outbox row. */
 export function insertTaskDispatchPublication(
   tx: TaskTransaction,
   row: TaskDispatchPublication,
 ): void {
+  if (row.authorization) throw new Error("Task dispatch publication must begin unselected");
   const result = tx.db
     .prepare(
       `INSERT INTO task_dispatch_publications (run_id, project_id, task_id, session_id, fresh, envelope)
@@ -148,16 +247,24 @@ export function taskDispatchPublication(
   runId: string,
 ): TaskDispatchPublication | null {
   const row = tx.db
-    .prepare(`SELECT ${publicationColumns} FROM task_dispatch_publications WHERE run_id = ?`)
+    .prepare(
+      `SELECT ${publicationColumns}, authorization FROM task_dispatch_publications WHERE run_id = ?`,
+    )
     .get(runId);
-  return row ? publicationRowSchema.parse(row) : null;
+  return row ? readPublicationRow(row) : null;
 }
 
-export function readTaskDispatchPublicationRows(db: DatabaseSync): TaskDispatchPublication[] {
+export function readTaskDispatchPublicationRows(
+  db: DatabaseSync,
+  privateAuthorization = true,
+): TaskDispatchPublication[] {
+  const authorization = privateAuthorization ? "authorization" : "NULL AS authorization";
   return db
-    .prepare(`SELECT ${publicationColumns} FROM task_dispatch_publications ORDER BY rowid`)
+    .prepare(
+      `SELECT ${publicationColumns}, ${authorization} FROM task_dispatch_publications ORDER BY rowid`,
+    )
     .all()
-    .map((row) => publicationRowSchema.parse(row));
+    .map(readPublicationRow);
 }
 
 export function taskDispatchPublications(tx: TaskTransaction): TaskDispatchPublication[] {
@@ -170,14 +277,39 @@ export function ackTaskDispatchPublication(
 ): boolean {
   return (
     tx.db
-      .prepare(
-        `DELETE FROM task_dispatch_publications
-       WHERE run_id = ? AND project_id = ? AND task_id = ? AND session_id = ?
-         AND fresh = ? AND envelope = ?`,
-      )
-      .run(row.runId, row.project, row.taskId, row.sessionId, row.fresh ? 1 : 0, row.envelope)
-      .changes === 1
+      .prepare(`DELETE FROM task_dispatch_publications WHERE ${publicationIdentity}`)
+      .run(...publicationValues(row)).changes === 1
   );
+}
+
+/** Checkpoint authorization and any cooldown under the same accepted occurrence. */
+export function updateTaskDispatchAuthorization(
+  tx: TaskTransaction,
+  row: TaskDispatchPublication,
+  next: TaskDispatchAuthorization | undefined,
+  retryAt?: number,
+): TaskDispatchPublication | null {
+  if (row.fresh || (row.authorization?.kind === "retiring" && next?.kind !== "retiring"))
+    throw new Error("Task dispatch cannot advance joined authorization");
+  if (retryAt !== undefined && (next !== undefined || !Number.isSafeInteger(retryAt)))
+    throw new Error("Invalid task dispatch authorization cooldown");
+  const occurrence = ownedPrelaunchOccurrence(tx, row.runId, row.sessionId);
+  if (!occurrence) return null;
+  const value = serializeDispatchAuthorization(row, next);
+  const changed = tx.db
+    .prepare(`UPDATE task_dispatch_publications SET authorization = ? WHERE ${publicationIdentity}`)
+    .run(value, ...publicationValues(row)).changes;
+  if (changed !== 1) return null;
+  if (retryAt !== undefined) {
+    const deadline = Math.max(occurrence.retryAfter ?? retryAt, retryAt);
+    tx.db
+      .prepare(
+        "UPDATE task_queue_occurrences SET retry_after = ?, blocker = 'rate_limit' WHERE id = ?",
+      )
+      .run(deadline, occurrence.id);
+  }
+  const { authorization: _previous, ...identity } = row;
+  return next ? { ...identity, authorization: next } : identity;
 }
 
 const attemptColumns = `run_id AS runId, occurrence_id AS occurrenceId,

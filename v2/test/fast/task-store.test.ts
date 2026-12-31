@@ -15,6 +15,7 @@ import {
   type TaskTransaction,
 } from "../../src/task-store.js";
 import { TASK_ID_PATTERN } from "../../src/task-id.js";
+import { readTaskDispatchPublicationRows } from "../../src/task-queue-store.js";
 import { createTempDir } from "../helpers/common.js";
 
 const NOW = "2026-01-02T03:04:05.000Z";
@@ -365,7 +366,7 @@ it("migrates a v0 file: rows get defaults, backlog status and the current user_v
 
   const raw = new DatabaseSync(join(directory, dbFile));
   onTestFinished(() => raw.close());
-  expect(userVersion(raw)).toBe(7);
+  expect(userVersion(raw)).toBe(8);
   const reopened = openStore(directory);
   expect(read(reopened, "A", "1")).toEqual(task);
 });
@@ -424,9 +425,9 @@ it("refuses a schema newer than this Spur", async () => {
   const directory = await createTempDir("spur-task-store-");
   seedAndClose(directory);
   const raw = new DatabaseSync(join(directory, dbFile));
-  raw.exec("PRAGMA user_version = 8");
+  raw.exec("PRAGMA user_version = 9");
   raw.close();
-  expect(() => new TaskStore(directory)).toThrow("Task store schema 8 is newer than this Spur");
+  expect(() => new TaskStore(directory)).toThrow("Task store schema 9 is newer than this Spur");
 });
 
 const DROP_V7 = "DROP TABLE task_dispatch_publications;";
@@ -469,10 +470,29 @@ it("adds the private publication outbox without changing existing v6 worktree ho
   expect(userVersion(raw)).toBe(6);
 
   openStore(directory).transaction((tx) => {
-    expect(userVersion(tx.db)).toBe(7);
+    expect(userVersion(tx.db)).toBe(8);
     expect(tx.db.prepare("SELECT * FROM task_dispatch_publications").all()).toEqual([]);
   });
   expect(TaskStore.readWorktreeHomeRows(directory)).toEqual(original);
+});
+
+it("reads a v7 publication outbox without migrating until it opens for writing", async () => {
+  const directory = await createTempDir("spur-task-store-");
+  seedAndClose(directory);
+  const raw = new DatabaseSync(join(directory, dbFile));
+  onTestFinished(() => raw.close());
+  raw.exec(
+    "ALTER TABLE task_dispatch_publications DROP COLUMN authorization; PRAGMA user_version = 7",
+  );
+  expect(TaskStore.readDispatchPublications(directory, readTaskDispatchPublicationRows)).toEqual(
+    [],
+  );
+  expect(userVersion(raw)).toBe(7);
+
+  openStore(directory).transaction((tx) => {
+    expect(userVersion(tx.db)).toBe(8);
+    expect(tx.db.prepare("SELECT authorization FROM task_dispatch_publications").all()).toEqual([]);
+  });
 });
 
 it("migrates a user_version 1 file with task_bindings keyed per project", async () => {
@@ -485,7 +505,7 @@ it("migrates a user_version 1 file with task_bindings keyed per project", async 
   );
 
   const store = openStore(directory);
-  expect(userVersion(raw)).toBe(7);
+  expect(userVersion(raw)).toBe(8);
   const insert =
     "INSERT INTO task_bindings (project_id, binding_key, task_id, created_at) VALUES (?, ?, ?, ?)";
   store.transaction((tx) => {
@@ -498,7 +518,7 @@ it("migrates a user_version 1 file with task_bindings keyed per project", async 
   expect(
     reopened.transaction((tx) => tx.db.prepare("SELECT COUNT(*) AS n FROM task_bindings").get()?.n),
   ).toBe(2);
-  expect(userVersion(raw)).toBe(7);
+  expect(userVersion(raw)).toBe(8);
 });
 
 it("migrates a user_version 2 file with an append-only task_journal and a task index", async () => {
@@ -511,7 +531,7 @@ it("migrates a user_version 2 file with an append-only task_journal and a task i
   );
 
   const store = openStore(directory);
-  expect(userVersion(raw)).toBe(7);
+  expect(userVersion(raw)).toBe(8);
   const insert =
     "INSERT INTO task_journal (project_id, task_id, seq, at, kind, session_id, details) VALUES (?, ?, ?, ?, ?, ?, ?)";
   store.transaction((tx) => {
@@ -548,7 +568,7 @@ it("migrates a user_version 3 file with task_agents and task_runs", async () => 
   expect(schema()).toEqual([]);
 
   openStore(directory);
-  expect(userVersion(raw)).toBe(7);
+  expect(userVersion(raw)).toBe(8);
   const migrated = schema();
   expect(migrated.map((row) => row.name)).toEqual([
     "task_agents",
@@ -558,7 +578,7 @@ it("migrates a user_version 3 file with task_agents and task_runs", async () => 
   ]);
   expect(read(openStore(directory), "A", "1")).toEqual(seed);
   expect(schema()).toEqual(migrated);
-  expect(userVersion(raw)).toBe(7);
+  expect(userVersion(raw)).toBe(8);
 });
 
 it("adds null retention to a v4 task without losing its journal or agent definition", async () => {
@@ -578,7 +598,7 @@ it("adds null retention to a v4 task without losing its journal or agent definit
     expect(tx.listJournal("A", "1", { after: 0, limit: 1 })[0]?.details).toEqual({ text: "keep" });
     expect(tx.getAgent("A", "dev")).toMatchObject(agentInput);
   });
-  expect(userVersion(raw)).toBe(7);
+  expect(userVersion(raw)).toBe(8);
 });
 
 const agentInput = {
@@ -660,7 +680,7 @@ it("migrates v5 archive, retention, task home and history without enrolling task
   for (let opening = 0; opening < 2; opening += 1) {
     const store = new TaskStore(directory);
     store.transaction((tx) => {
-      expect(userVersion(tx.db)).toBe(7);
+      expect(userVersion(tx.db)).toBe(8);
       expect(snapshot(tx)).toEqual(original);
       expect(tx.db.prepare("SELECT * FROM task_queue_tasks").all()).toEqual([]);
       expect(tx.db.prepare("SELECT * FROM task_queue_occurrences").all()).toEqual([]);
@@ -796,7 +816,7 @@ it("lets a second migrator re-read user_version after the lock and skip", async 
   expect(userVersion(second)).toBe(0);
   expect(() => migrateTaskDb(racing)).not.toThrow();
   expect(interleaved).toBe(true);
-  expect(userVersion(second)).toBe(7);
+  expect(userVersion(second)).toBe(8);
   expect(
     second
       .prepare("SELECT name FROM pragma_table_info('tasks') WHERE name = 'assigned_member'")
