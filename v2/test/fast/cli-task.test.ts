@@ -648,4 +648,179 @@ describe("task CLI", { timeout: 30_000 }, () => {
       "Invalid task id",
     );
   });
+
+  it("sets a queue policy at the current revision and refuses malformed JSON", async () => {
+    const file = join(await createTempDir("spur-cli-queue-"), "policy.json");
+    const policy = {
+      order: "oldest",
+      rules: [
+        {
+          id: "iteration",
+          statuses: ["backlog"],
+          agents: ["dev"],
+          trigger: { kind: "interval", intervalSeconds: 60 },
+        },
+      ],
+    };
+    await writeFile(file, JSON.stringify(policy));
+    getJsonMock.mockResolvedValue({ policy: { revision: 4 }, activation: null });
+    putJsonMock.mockResolvedValue({ policy: { revision: 5 } });
+    await run(["task", "queue", "set", "--project", "api", "--file", file]);
+    expect(getJsonMock).toHaveBeenCalledExactlyOnceWith(ENTRY, "/tasks/api/queue/policy", CONFIG);
+    expect(putJsonMock).toHaveBeenCalledExactlyOnceWith(
+      ENTRY,
+      "/tasks/api/queue/policy",
+      { ...policy, expectedRevision: 4 },
+      CONFIG,
+    );
+    expect(output()).toContain("Queue policy rev 5 in shadow");
+
+    await writeFile(file, "[");
+    putJsonMock.mockClear();
+    await expect(run(["task", "queue", "set", "--project", "api", "--file", file])).rejects.toThrow(
+      "Queue policy must be valid JSON",
+    );
+    expect(putJsonMock).not.toHaveBeenCalled();
+  });
+
+  it("previews and activates the exact revision with explicit attestation", async () => {
+    vi.stubEnv("SPUR_PROJECT", "api");
+    postJsonMock.mockResolvedValueOnce({
+      revision: 4,
+      previewId: "fixture-preview",
+      selectedNext: null,
+    });
+    await run(["task", "queue", "preview", "--revision", "4"]);
+    expect(postJsonMock).toHaveBeenLastCalledWith(
+      ENTRY,
+      "/tasks/api/queue/preview",
+      { expectedRevision: 4 },
+      CONFIG,
+    );
+    expect(output()).toContain("Queue policy rev 4 preview fixture-preview");
+    const activation = [
+      "task",
+      "queue",
+      "activate",
+      "--revision",
+      "4",
+      "--preview",
+      "fixture-preview",
+    ];
+    postJsonMock.mockResolvedValue({ revision: 4, epoch: 1 });
+    await run([...activation, "--attest-trusted-control-plane"]);
+    expect(postJsonMock).toHaveBeenLastCalledWith(
+      ENTRY,
+      "/tasks/api/queue/activate",
+      { expectedRevision: 4, previewId: "fixture-preview", trustedControlPlaneAttested: true },
+      CONFIG,
+    );
+    await run(activation);
+    expect(postJsonMock).toHaveBeenLastCalledWith(
+      ENTRY,
+      "/tasks/api/queue/activate",
+      { expectedRevision: 4, previewId: "fixture-preview", trustedControlPlaneAttested: false },
+      CONFIG,
+    );
+    await run(["task", "queue", "disable", "--revision", "4"]);
+    expect(postJsonMock).toHaveBeenLastCalledWith(
+      ENTRY,
+      "/tasks/api/queue/disable",
+      { expectedRevision: 4 },
+      CONFIG,
+    );
+  });
+
+  it("shows queue blockers, assignment and next activation without changing task status", async () => {
+    getJsonMock.mockResolvedValue({
+      rows: [
+        {
+          taskId: "7",
+          status: "backlog",
+          assignee: { kind: "member", id: "operator" },
+          position: 1,
+          state: "waiting_for_operator",
+          reason: "operator",
+          nextAt: Date.parse("2026-12-31T08:03:00Z"),
+        },
+      ],
+      selectedNext: null,
+      nextCursor: "next-page",
+    });
+    await run(["task", "queue", "list", "--project", "api", "--limit", "1", "--cursor", "last/+"]);
+    expect(getJsonMock).toHaveBeenCalledExactlyOnceWith(
+      ENTRY,
+      "/tasks/api/queue?limit=1&cursor=last%2F%2B",
+      CONFIG,
+    );
+    expect(output()).toContain("#1 task 7 backlog");
+    expect(output()).toContain("assignee member:operator");
+    expect(output()).toContain("waiting_for_operator (operator)");
+    expect(output()).toContain("2026-12-31T08:03:00.000Z");
+    expect(output()).toContain("next: next-page");
+    expect(putJsonMock).not.toHaveBeenCalled();
+    expect(postJsonMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["raise", "queue-order", { promoted: true }],
+    ["clear", "queue-order", { promoted: false }],
+    ["enroll", "queue-enrollment", { enrolled: true }],
+    ["unenroll", "queue-enrollment", { enrolled: false }],
+  ] as const)("routes task queue %s with a task revision", async (verb, route, fields) => {
+    vi.stubEnv("SPUR_TASK", "7");
+    getJsonMock.mockResolvedValue(task());
+    putJsonMock.mockResolvedValue({ taskId: "7", revision: 4, ...fields });
+    await run(["task", "queue", verb, "--project", "api"]);
+    expect(getJsonMock).toHaveBeenCalledExactlyOnceWith(ENTRY, "/tasks/api/7", CONFIG);
+    expect(putJsonMock).toHaveBeenCalledExactlyOnceWith(
+      ENTRY,
+      `/tasks/api/7/${route}`,
+      { ...fields, expectedRevision: 3 },
+      CONFIG,
+    );
+  });
+
+  it("assigns and clears one member, then lists the authenticated member's tasks", async () => {
+    await expect(
+      run(["task", "assign", "7", "--project", "api", "--agent", "dev", "--member", "operator"]),
+    ).rejects.toThrow("Pass exactly one");
+    expect(putJsonMock).not.toHaveBeenCalled();
+    putJsonMock.mockResolvedValueOnce(task({ assignee: { kind: "member", id: "operator" } }));
+    await run([
+      "task",
+      "assign",
+      "7",
+      "--project",
+      "api",
+      "--member",
+      "operator",
+      "--revision",
+      "3",
+    ]);
+    expect(putJsonMock).toHaveBeenLastCalledWith(
+      ENTRY,
+      "/tasks/api/7/assignee",
+      { expectedRevision: 3, assignee: { kind: "member", id: "operator" } },
+      CONFIG,
+    );
+    expect(output()).toContain("member:operator");
+    putJsonMock.mockResolvedValueOnce(task({ assignee: null }));
+    await run(["task", "assign", "--task", "7", "--project", "api", "--clear", "--revision", "4"]);
+    expect(putJsonMock).toHaveBeenLastCalledWith(
+      ENTRY,
+      "/tasks/api/7/assignee",
+      { expectedRevision: 4, assignee: null },
+      CONFIG,
+    );
+    expect(getJsonMock).not.toHaveBeenCalled();
+    getJsonMock.mockResolvedValueOnce({ tasks: [task().task] });
+    await run(["task", "mine", "--project", "api", "--limit", "3", "--json"]);
+    expect(getJsonMock).toHaveBeenCalledExactlyOnceWith(
+      ENTRY,
+      "/tasks/api/assigned-to-me?limit=3",
+      CONFIG,
+    );
+    expect(output()).toContain('"tasks"');
+  });
 });

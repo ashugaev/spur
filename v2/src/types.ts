@@ -1539,6 +1539,7 @@ export interface SessionRecord {
   startupAttachmentIds?: string[];
   spawnIntent?: DurableSpawnIntent & { keepClaudePreflightAuthorization?: boolean };
   spawnReceipt?: DurableSpawnReceipt;
+  taskDispatchReceipt?: TaskDispatchReceipt;
   branch: string;
   branchSource?: BranchSource;
   pr?: SessionPrBinding;
@@ -1814,6 +1815,7 @@ export interface SessionView extends Omit<
   | "handoffLaunchUnconfirmed"
   | "blockedTriggerNotices"
   | "spawnIntent"
+  | "taskDispatchReceipt"
   | "sidecarLaunches"
   | "tokenUsage"
   | "preflightTokenUsage"
@@ -2075,6 +2077,25 @@ export interface SpawnSessionResponse extends SessionView {
 export interface DurableSpawnReceipt {
   version: 1;
   acceptedAt: string;
+}
+
+export type TaskDispatchWorktreePlan =
+  | { kind: "fresh"; observed: string | null; homeId: string; branch: string }
+  | {
+      kind: "join";
+      observed: string | null;
+      homeId: string;
+      workspacePath: string;
+      checkoutIdentity: string;
+      branch: string;
+    };
+
+export interface TaskDispatchReceipt {
+  runId: string;
+  project: string;
+  taskId: string;
+  sessionId: string;
+  plan: TaskDispatchWorktreePlan;
 }
 
 export interface DurableSpawnIntent {

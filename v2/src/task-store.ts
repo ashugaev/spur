@@ -3,9 +3,11 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { MAX_TASK_ID, TASK_ID_PATTERN } from "./task-id.js";
+import type { TaskDispatchPublication } from "./task-queue-store.js";
 import { AGENT_NAMES, type AgentName } from "./types.js";
 
 export type TaskPriority = "low" | "normal" | "high" | "urgent";
+export type TaskAssignee = { kind: "agent" | "member"; id: string };
 export type TaskSource = { kind: "manual" } | { kind: "linear"; externalId: string; url: string };
 export type TaskLink =
   | { kind: "ticket" | "pr" | "url"; url: string }
@@ -44,6 +46,7 @@ export interface Task extends TaskInput {
   revision: number;
   createdAt: string;
   updatedAt: string;
+  assignedMember?: string;
   archivedAtMs: number | null;
   retentionDays: number | null;
 }
@@ -142,6 +145,11 @@ export interface TaskTransaction {
   ): TaskWriteResult;
   get(projectId: string, id: string): Task | null;
   list(projectId: string, options: { limit: number; beforeId?: number }): Task[];
+  listAssignedMember(
+    projectId: string,
+    memberId: string,
+    options: { limit: number; beforeId?: number },
+  ): Task[];
   statusCounts(projectId: string): { status: string; count: number }[];
   getStatusSet(projectId: string): StoredStatusSet | null;
   putStatusSet(
@@ -205,6 +213,7 @@ export interface WorktreeHomeRow {
   homeId: string;
   status: string;
   statusSet: StoredStatusSet | null;
+  pendingPublication?: true;
 }
 
 interface TaskRow {
@@ -218,6 +227,7 @@ interface TaskRow {
   source: BlobColumn;
   links: BlobColumn;
   assignedAgent: BlobColumn | null;
+  assignedMember: BlobColumn | null;
   dependsOn: BlobColumn;
   paused: number;
   createdAt: BlobColumn;
@@ -403,14 +413,146 @@ const MIGRATIONS: readonly ((db: DatabaseSync) => void)[] = [
       CREATE INDEX task_bindings_root ON task_bindings (binding_key);
     `);
   },
+  (db) => {
+    db.exec(`
+      ALTER TABLE tasks ADD COLUMN assigned_member TEXT;
+      CREATE INDEX tasks_assigned_member ON tasks (project_id, assigned_member)
+        WHERE assigned_member IS NOT NULL;
+      CREATE TABLE task_queue_projects (
+        project_id TEXT PRIMARY KEY,
+        protected INTEGER NOT NULL DEFAULT 0,
+        rank_revision INTEGER NOT NULL DEFAULT 0,
+        epoch INTEGER NOT NULL DEFAULT 0,
+        policy TEXT,
+        preview TEXT,
+        activation TEXT
+      );
+      CREATE TABLE task_queue_tasks (
+        project_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        enrolled INTEGER NOT NULL DEFAULT 0,
+        status_generation INTEGER NOT NULL DEFAULT 0,
+        verified_generation INTEGER,
+        promotion INTEGER,
+        PRIMARY KEY (project_id, task_id)
+      );
+      CREATE TABLE task_queue_slots (
+        project_id TEXT NOT NULL,
+        phase TEXT NOT NULL CHECK (phase IN ('shadow', 'live')),
+        generation INTEGER NOT NULL,
+        rule_id TEXT NOT NULL,
+        due_at INTEGER NOT NULL,
+        observed_at INTEGER NOT NULL,
+        observation TEXT,
+        PRIMARY KEY (project_id, phase, generation, rule_id)
+      );
+      CREATE TABLE task_queue_occurrences (
+        id INTEGER PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        phase TEXT NOT NULL CHECK (phase IN ('shadow', 'live')),
+        generation INTEGER NOT NULL,
+        rule_id TEXT NOT NULL,
+        edge TEXT NOT NULL,
+        status_generation INTEGER NOT NULL,
+        due_at INTEGER NOT NULL,
+        retry_after INTEGER,
+        blocker TEXT,
+        root TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('pending', 'observed', 'overlap', 'retired', 'taken', 'budget')),
+        UNIQUE (project_id, task_id, phase, generation, rule_id, edge)
+      );
+      CREATE INDEX task_queue_occurrences_pending
+        ON task_queue_occurrences (project_id, task_id, generation, due_at, rule_id)
+        WHERE phase = 'live' AND state = 'pending';
+      CREATE TABLE task_queue_attempts (
+        run_id TEXT PRIMARY KEY,
+        occurrence_id INTEGER NOT NULL REFERENCES task_queue_occurrences(id),
+        project_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        epoch INTEGER NOT NULL,
+        rule_id TEXT NOT NULL,
+        root TEXT NOT NULL,
+        task_status TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        owner TEXT NOT NULL,
+        request TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('prepared', 'owned', 'finished', 'refunded')),
+        session_id TEXT,
+        original_launch TEXT,
+        grant_verifier TEXT,
+        grant_launch TEXT
+      );
+      CREATE UNIQUE INDEX task_queue_attempts_active
+        ON task_queue_attempts (project_id, task_id) WHERE state IN ('prepared', 'owned');
+      CREATE INDEX task_queue_attempts_root ON task_queue_attempts (project_id, root);
+      CREATE INDEX task_queue_attempts_agent ON task_queue_attempts (project_id, agent_id);
+
+      CREATE TRIGGER task_queue_rank_insert AFTER INSERT ON tasks BEGIN
+        INSERT INTO task_queue_projects (project_id, rank_revision) VALUES (NEW.project_id, 1)
+          ON CONFLICT (project_id) DO UPDATE SET rank_revision = rank_revision + 1;
+      END;
+      CREATE TRIGGER task_queue_rank_update AFTER UPDATE OF priority, status, archived_at_ms ON tasks
+        WHEN OLD.priority != NEW.priority OR OLD.status != NEW.status
+          OR (OLD.archived_at_ms IS NULL) != (NEW.archived_at_ms IS NULL)
+      BEGIN
+        INSERT INTO task_queue_projects (project_id, rank_revision) VALUES (NEW.project_id, 1)
+          ON CONFLICT (project_id) DO UPDATE SET rank_revision = rank_revision + 1;
+      END;
+      CREATE TRIGGER task_queue_status_generation AFTER UPDATE OF status ON tasks
+        WHEN OLD.status != NEW.status
+      BEGIN
+        INSERT INTO task_queue_tasks (project_id, task_id, status_generation)
+          VALUES (NEW.project_id, NEW.id, 1)
+          ON CONFLICT (project_id, task_id) DO UPDATE SET status_generation = status_generation + 1;
+      END;
+      CREATE TRIGGER task_queue_retire_occurrences AFTER UPDATE OF status, archived_at_ms ON tasks
+        WHEN OLD.status != NEW.status OR (OLD.archived_at_ms IS NULL AND NEW.archived_at_ms IS NOT NULL)
+      BEGIN
+        UPDATE task_queue_occurrences SET state = 'retired'
+          WHERE project_id = NEW.project_id AND task_id = NEW.id AND phase = 'live'
+            AND (state = 'pending' OR id IN (SELECT occurrence_id FROM task_queue_attempts
+              WHERE project_id = NEW.project_id AND task_id = NEW.id AND state = 'prepared'));
+        UPDATE task_queue_attempts SET state = 'refunded'
+          WHERE project_id = NEW.project_id AND task_id = NEW.id AND state = 'prepared';
+      END;
+      CREATE TRIGGER task_queue_status_set_insert AFTER INSERT ON task_status_sets BEGIN
+        INSERT INTO task_queue_projects (project_id, rank_revision) VALUES (NEW.project_id, 1)
+          ON CONFLICT (project_id) DO UPDATE SET rank_revision = rank_revision + 1;
+      END;
+      CREATE TRIGGER task_queue_status_set_update AFTER UPDATE ON task_status_sets BEGIN
+        INSERT INTO task_queue_projects (project_id, rank_revision) VALUES (NEW.project_id, 1)
+          ON CONFLICT (project_id) DO UPDATE SET rank_revision = rank_revision + 1;
+      END;
+    `);
+  },
+  (db) => {
+    db.exec(`
+      CREATE TABLE task_dispatch_publications (
+        run_id TEXT NOT NULL PRIMARY KEY REFERENCES task_queue_attempts(run_id),
+        project_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        session_id TEXT NOT NULL UNIQUE,
+        fresh INTEGER NOT NULL CHECK (fresh IN (0, 1)),
+        envelope TEXT NOT NULL
+      );
+    `);
+  },
+  (db) => {
+    db.exec("ALTER TABLE task_dispatch_publications ADD COLUMN authorization TEXT");
+  },
 ];
+
+const TASK_DISPATCH_PUBLICATIONS_VERSION = 7;
+const TASK_DISPATCH_AUTHORIZATION_VERSION = 8;
 
 // Node 22 truncates TEXT results at embedded NULs. Read the complete UTF-8 bytes.
 const TASK_COLUMNS = `CAST(project_id AS BLOB) AS projectId, CAST(id AS BLOB) AS id, revision,
   CAST(title AS BLOB) AS title, CAST(description AS BLOB) AS description,
   CAST(status AS BLOB) AS status, CAST(priority AS BLOB) AS priority,
   CAST(source AS BLOB) AS source, CAST(links AS BLOB) AS links,
-  CAST(assigned_agent AS BLOB) AS assignedAgent, CAST(depends_on AS BLOB) AS dependsOn,
+  CAST(assigned_agent AS BLOB) AS assignedAgent, CAST(assigned_member AS BLOB) AS assignedMember,
+  CAST(depends_on AS BLOB) AS dependsOn,
   paused, CAST(created_at AS BLOB) AS createdAt, CAST(updated_at AS BLOB) AS updatedAt,
   archived_at_ms AS archivedAtMs, retention_days AS retentionDays`;
 const STATUS_SET_COLUMNS = `revision, CAST(statuses AS BLOB) AS statuses,
@@ -517,6 +659,7 @@ function rowToTask(row: TaskRow): Task {
       where,
     ),
     assignedAgent: row.assignedAgent === null ? null : text(row.assignedAgent),
+    ...(row.assignedMember === null ? {} : { assignedMember: text(row.assignedMember) }),
     dependsOn: parseJson(row.dependsOn, isStringArray, "dependsOn", where),
     paused: row.paused !== 0,
     createdAt: text(row.createdAt),
@@ -762,6 +905,23 @@ function buildTransaction(db: DatabaseSync, isDone: () => boolean): TaskTransact
            ORDER BY CAST(id AS INTEGER) DESC LIMIT ?`,
         )
         .all(projectId, beforeId ?? null, beforeId ?? null, limit) as unknown as TaskRow[];
+      return rows.map(rowToTask);
+    },
+    listAssignedMember(projectId, memberId, { limit, beforeId }) {
+      live();
+      const rows = db
+        .prepare(
+          `SELECT ${TASK_COLUMNS} FROM tasks
+        WHERE project_id = ? AND assigned_member = ? AND (? IS NULL OR CAST(id AS INTEGER) < ?)
+        ORDER BY CAST(id AS INTEGER) DESC LIMIT ?`,
+        )
+        .all(
+          projectId,
+          memberId,
+          beforeId ?? null,
+          beforeId ?? null,
+          limit,
+        ) as unknown as TaskRow[];
       return rows.map(rowToTask);
     },
     statusCounts(projectId) {
@@ -1087,6 +1247,26 @@ export class TaskStore {
     return existsSync(join(dataDir, "tasks.sqlite"));
   }
 
+  /** Read committed outbox rows without initializing the store or taking its writer lock. */
+  static readDispatchPublications(
+    dataDir: string,
+    select: (db: DatabaseSync, privateAuthorization: boolean) => TaskDispatchPublication[],
+  ): TaskDispatchPublication[] {
+    if (!TaskStore.exists(dataDir)) return [];
+    return withBusyError(() => {
+      const db = new DatabaseSync(join(dataDir, "tasks.sqlite"), { readOnly: true });
+      try {
+        const version = userVersion(db);
+        assertSchemaKnown(version);
+        return version < TASK_DISPATCH_PUBLICATIONS_VERSION
+          ? []
+          : select(db, version >= TASK_DISPATCH_AUTHORIZATION_VERSION);
+      } finally {
+        db.close();
+      }
+    });
+  }
+
   /**
    * Task worktree homes (`worktree:<sessionId>` bindings) with their task's status and status
    * set. Read-only: no schema creation, no migration, no write lock. No file or a store older than
@@ -1097,13 +1277,21 @@ export class TaskStore {
     const db = new DatabaseSync(join(dataDir, "tasks.sqlite"), { readOnly: true });
     try {
       db.exec("PRAGMA busy_timeout = 0");
-      if (userVersion(db) < 2) return [];
+      const version = userVersion(db);
+      if (version < 2) return [];
+      const pendingPublication =
+        version >= TASK_DISPATCH_PUBLICATIONS_VERSION
+          ? `EXISTS (SELECT 1 FROM task_dispatch_publications p
+               WHERE p.project_id = b.project_id AND p.task_id = b.task_id
+                 AND p.fresh = 1 AND b.binding_key = '${WORKTREE_KEY_PREFIX}' || p.session_id)`
+          : "0";
       const rows = withBusyError(
         () =>
           db
             .prepare(
               `SELECT CAST(b.project_id AS BLOB) AS projectId, CAST(b.task_id AS BLOB) AS taskId,
-                 CAST(b.binding_key AS BLOB) AS key, CAST(t.status AS BLOB) AS status
+                 CAST(b.binding_key AS BLOB) AS key, CAST(t.status AS BLOB) AS status,
+                 ${pendingPublication} AS pendingPublication
                FROM task_bindings b
                JOIN tasks t ON t.project_id = b.project_id AND t.id = b.task_id
                WHERE b.binding_key >= ? AND b.binding_key < ?`,
@@ -1113,6 +1301,7 @@ export class TaskStore {
             taskId: BlobColumn;
             key: BlobColumn;
             status: BlobColumn;
+            pendingPublication: number;
           }[],
       );
       const statusSets = new Map<string, StoredStatusSet | null>();
@@ -1130,6 +1319,7 @@ export class TaskStore {
           homeId: text(row.key).slice(WORKTREE_KEY_PREFIX.length),
           status: text(row.status),
           statusSet: statusSets.get(projectId) ?? null,
+          ...(row.pendingPublication === 1 ? { pendingPublication: true as const } : {}),
         };
       });
     } finally {

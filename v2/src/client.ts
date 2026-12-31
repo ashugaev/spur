@@ -104,12 +104,27 @@ async function requestJson<T>(baseUrl: string, path: string, init?: RequestInit)
   return requestWith<T>(fetchJson, baseUrl, path, init);
 }
 
+function taskAuthorization(baseUrl: string, path: string): string | undefined {
+  const token = process.env["SPUR_TASK_ACCESS_TOKEN"];
+  if (!token || !/^\/tasks(?:\/|\?|$)/.test(path)) return undefined;
+  const url = new URL(`${baseUrl}${path}`);
+  if (!/^\/tasks(?:\/|$)/.test(url.pathname)) return undefined;
+  if (!["127.0.0.1", "[::1]", "localhost"].includes(url.hostname)) {
+    throw new Error("Task credentials require a loopback daemon; check --config");
+  }
+  if (!/^[a-zA-Z0-9_.-]{32,249}$/.test(token)) {
+    throw new Error("Invalid SPUR_TASK_ACCESS_TOKEN");
+  }
+  return `Bearer ${token}`;
+}
+
 async function requestWith<T>(
   read: typeof fetchJson,
   baseUrl: string,
   path: string,
   init?: RequestInit,
 ): Promise<T> {
+  const authorization = taskAuthorization(baseUrl, path);
   const method = init?.method ?? "GET";
   const mutation = method !== "GET";
   const sending = mutation && /\/send$/.test(path);
@@ -126,9 +141,11 @@ async function requestWith<T>(
   watchdog.unref();
   const withOrigin: RequestInit = {
     ...init,
+    ...(authorization ? { redirect: "error" } : {}),
     signal: request.controller.signal,
     headers: {
       ...(init?.headers ?? {}),
+      ...(authorization ? { authorization } : {}),
       "x-spur-origin": "cli",
       ...(process.env["SPUR_SESSION"]
         ? { "x-spur-caller-session": process.env["SPUR_SESSION"] }
@@ -508,12 +525,15 @@ function spawnDaemon(
       );
     }
   }
+  const env = process.env["SPUR_TASK_ACCESS_TOKEN"] === undefined ? undefined : { ...process.env };
+  if (env) delete env["SPUR_TASK_ACCESS_TOKEN"];
   const child = spawn(
     process.execPath,
     [cliEntrypoint, "--config", configPath, "daemon", "start"],
     {
       detached: true,
       stdio: "ignore",
+      ...(env ? { env } : {}),
     },
   );
   child.unref();

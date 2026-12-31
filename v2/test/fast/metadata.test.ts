@@ -3,16 +3,21 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  readdirSync,
   renameSync,
   statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
+import type * as NodeFs from "node:fs";
 import { mkdir, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { dirname, join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   archiveSessions,
+  decodeTaskDispatchEnvelope,
+  inspectTaskDispatchSession,
   listArchivedSessions,
   listTelegramTopicSessionIds,
   listUnboundManagedTelegramTopics,
@@ -33,6 +38,7 @@ import {
   deleteWorkItemLifecycle,
   hasPendingTelegramSend,
   pendingTriggerSendWorkIds,
+  publishTaskDispatchSession,
   listSessions,
   clearGitHubPollDisabledSession,
   listGitHubPollDisabledEntries,
@@ -62,6 +68,7 @@ import {
   writePendingSpawnWork,
   deletePendingSpawnWork,
   readSession,
+  sessionFilePath,
   readWorkItemRegistry,
   recordCommentSeen,
   recordPendingSendBatch,
@@ -81,6 +88,7 @@ import {
   updatePendingSendBatchConditional,
 } from "../../src/metadata.js";
 import { appendEventLog, readEventLog } from "../../src/event-log.js";
+import { SessionRecordBusyError, withSessionRecordLock } from "../../src/session-record-lock.js";
 import type {
   DurableSpawnIntent,
   FinalQuestionAnswerBinding,
@@ -88,10 +96,41 @@ import type {
   PersistedSpawnWork,
   SessionRecord,
   SubmitAckBaseline,
+  TaskDispatchReceipt,
   TelegramChoice,
   WorkItemLifecycleRecord,
 } from "../../src/types.js";
 import { createTempDir } from "../helpers/common.js";
+
+const dispatchIo = vi.hoisted(() => ({
+  observe: undefined as ((action: "rename" | "sync", path: string) => void) | undefined,
+}));
+
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof NodeFs>();
+  const openPaths = new Map<number, string>();
+  return {
+    ...actual,
+    renameSync: ((oldPath, newPath) => {
+      actual.renameSync(oldPath, newPath);
+      if (typeof newPath === "string") dispatchIo.observe?.("rename", newPath);
+    }) satisfies typeof actual.renameSync,
+    openSync: ((path, flags, mode) => {
+      const fd = actual.openSync(path, flags, mode);
+      if (dispatchIo.observe && typeof path === "string") openPaths.set(fd, path);
+      return fd;
+    }) satisfies typeof actual.openSync,
+    closeSync: ((fd) => {
+      openPaths.delete(fd);
+      actual.closeSync(fd);
+    }) satisfies typeof actual.closeSync,
+    fsyncSync: ((fd) => {
+      const path = openPaths.get(fd);
+      if (path) dispatchIo.observe?.("sync", path);
+      actual.fsyncSync(fd);
+    }) satisfies typeof actual.fsyncSync,
+  };
+});
 
 const tempDirs: string[] = [];
 
@@ -2285,6 +2324,386 @@ describe("durable spawn metadata", () => {
     );
     expect(archived).toMatchObject({ status: "killed", spawnReceipt: terminal.spawnReceipt });
     expect(archived).not.toHaveProperty("spawnIntent");
+  });
+});
+
+describe("task dispatch publication", () => {
+  function queuedSession(): SessionRecord & {
+    taskDispatchReceipt: TaskDispatchReceipt;
+    spawnIntent: DurableSpawnIntent;
+  } {
+    const at = "2026-12-31T10:00:00.000Z";
+    const id = "api-dispatch";
+    return {
+      id,
+      project: "api",
+      workspaceId: id,
+      taskId: "7",
+      triggerBirthKey: "task-dispatch:dispatch-run",
+      triggerBirthRequest: { project: "api", agent: "codex", taskId: "7" },
+      agent: "codex",
+      prompt: "work on task",
+      branch: id,
+      worktree: true,
+      worktreePath: "/tmp/worktrees/api-dispatch",
+      tmuxSession: id,
+      launchCommand: "",
+      status: "spawning",
+      createdAt: at,
+      updatedAt: at,
+      spawnReceipt: { version: 1, acceptedAt: at },
+      spawnIntent: {
+        version: 1,
+        phase: "queued",
+        request: { project: "api", agent: "codex", taskId: "7" },
+        defaultBranch: "main",
+        preflightBatchId: "batch",
+        startupAttachments: [],
+        launchSelection: {},
+        submission: { state: "pending" },
+      },
+      taskDispatchReceipt: {
+        runId: "dispatch-run",
+        project: "api",
+        taskId: "7",
+        sessionId: id,
+        plan: { kind: "fresh", observed: null, homeId: id, branch: id },
+      },
+    };
+  }
+
+  it("decodes the immutable queued plan for both new and adopted homes", () => {
+    const session = queuedSession();
+    const joinPlan = {
+      kind: "join",
+      observed: null,
+      homeId: "previous-desk",
+      workspacePath: session.worktreePath,
+      checkoutIdentity: "2049:315619",
+      branch: session.branch,
+    };
+    expect(decodeTaskDispatchEnvelope(JSON.stringify(session))).toMatchObject(session);
+    expect(
+      decodeTaskDispatchEnvelope(
+        JSON.stringify({
+          ...session,
+          taskDispatchReceipt: { ...session.taskDispatchReceipt, plan: joinPlan },
+        }),
+      ).taskDispatchReceipt?.plan,
+    ).toEqual(joinPlan);
+    expect(() =>
+      decodeTaskDispatchEnvelope(
+        JSON.stringify({
+          ...session,
+          taskDispatchReceipt: {
+            ...session.taskDispatchReceipt,
+            plan: { ...joinPlan, checkoutIdentity: "invalid" },
+          },
+        }),
+      ),
+    ).toThrow("task dispatch join worktree plan");
+    expect(() =>
+      decodeTaskDispatchEnvelope(JSON.stringify({ ...session, worktreePath: "relative/path" })),
+    ).toThrow("queued task dispatch envelope");
+    expect(() =>
+      decodeTaskDispatchEnvelope(JSON.stringify({ ...session, agentLaunchId: "already-launched" })),
+    ).toThrow("queued task dispatch envelope");
+    expect(() =>
+      decodeTaskDispatchEnvelope(
+        JSON.stringify({
+          ...session,
+          spawnIntent: {
+            ...session.spawnIntent,
+            request: { ...session.spawnIntent.request, taskId: "8" },
+          },
+        }),
+      ),
+    ).toThrow("queued task dispatch envelope");
+    expect(() => decodeTaskDispatchEnvelope("{")).toThrow("Invalid task dispatch envelope JSON");
+  });
+
+  it("publishes once and returns the exact later live and archived winner without a write", async () => {
+    const dataDir = await newDataDir();
+    const candidate = queuedSession();
+    const livePath = sessionFilePath(dataDir, candidate.project, candidate.id);
+    const archivePath = join(
+      dataDir,
+      "sessions-archive",
+      candidate.project,
+      `${candidate.id}.json`,
+    );
+    const indexPath = join(dataDir, "sessions", ".index.json");
+    const statuses: SessionRecord["status"][] = [];
+    const unregister = observeSessionWrites(dataDir, (record) => statuses.push(record.status));
+    const onUnexpectedCreate = () => {
+      throw new Error("Existing receipt must not recreate");
+    };
+    try {
+      const created = publishTaskDispatchSession(dataDir, candidate, () => {
+        expect(existsSync(livePath)).toBe(false);
+        expect(existsSync(archivePath)).toBe(false);
+        expect(() => withSessionRecordLock(dataDir, candidate, 0, () => {})).toThrow(
+          SessionRecordBusyError,
+        );
+      });
+      expect(created).toMatchObject({ kind: "created", record: candidate });
+      const publishedInode = statSync(livePath).ino;
+      const indexedInode = statSync(indexPath).ino;
+      expect(publishTaskDispatchSession(dataDir, candidate, onUnexpectedCreate)).toEqual({
+        kind: "live",
+        record: created.record,
+      });
+      expect(statSync(livePath).ino).toBe(publishedInode);
+      expect(statSync(indexPath).ino).toBe(indexedInode);
+      expect(statuses).toEqual(["spawning"]);
+
+      const { spawnIntent: _intent, ...published } = created.record;
+      writeSession(dataDir, { ...published, status: "killed" });
+      expect(publishTaskDispatchSession(dataDir, candidate, onUnexpectedCreate)).toMatchObject({
+        kind: "live",
+        record: { status: "killed", taskDispatchReceipt: candidate.taskDispatchReceipt },
+      });
+      expect(archiveSessions(dataDir, [published]).archivedIds).toEqual([candidate.id]);
+      const archivedInode = statSync(archivePath).ino;
+      expect(publishTaskDispatchSession(dataDir, candidate, onUnexpectedCreate)).toMatchObject({
+        kind: "archived",
+        record: { status: "killed", taskDispatchReceipt: candidate.taskDispatchReceipt },
+      });
+      expect(statSync(archivePath).ino).toBe(archivedInode);
+      expect(existsSync(livePath)).toBe(false);
+      expect(statuses).toEqual(["spawning", "killed"]);
+    } finally {
+      unregister();
+    }
+  });
+
+  it("leaves the public Session and index absent when the caller refuses creation", async () => {
+    const dataDir = await newDataDir();
+    const candidate = queuedSession();
+    expect(() =>
+      publishTaskDispatchSession(dataDir, candidate, () => {
+        throw new Error("Stale accepted plan");
+      }),
+    ).toThrow("Stale accepted plan");
+    expect(readSession(dataDir, candidate.id)).toBeNull();
+    expect(existsSync(join(dataDir, "sessions", ".index.json"))).toBe(false);
+    expect(publishTaskDispatchSession(dataDir, candidate, () => false)).toBeNull();
+    expect(readSession(dataDir, candidate.id)).toBeNull();
+    expect(publishTaskDispatchSession(dataDir, candidate, () => {}).kind).toBe("created");
+    expect(publishTaskDispatchSession(dataDir, candidate, () => false)?.kind).toBe("live");
+  });
+
+  it("publishes only the saved binding from a resolved joined authorization", async () => {
+    const dataDir = await newDataDir();
+    const candidate = queuedSession();
+    candidate.taskDispatchReceipt.plan = {
+      kind: "join",
+      observed: null,
+      homeId: "api-home",
+      workspacePath: candidate.worktreePath,
+      checkoutIdentity: "1:2",
+      branch: candidate.branch,
+    };
+    const auth = {
+      sessionId: candidate.id,
+      provider: "codex",
+      mode: "auto",
+      accountId: null,
+      effectiveAccountId: "account",
+      generation: 1,
+    } as const;
+    const registration = { ...auth, token: "in-memory-token", endpoint: "http://127.0.0.1:1" };
+
+    expect(
+      publishTaskDispatchSession(dataDir, { ...candidate, auth: registration }, () => {}),
+    ).toMatchObject({ kind: "created", record: { auth } });
+    expect(readSession(dataDir, candidate.id)?.auth).toEqual(auth);
+    const saved = readFileSync(sessionFilePath(dataDir, candidate.project, candidate.id), "utf8");
+    expect(saved).not.toContain(registration.token);
+    expect(saved).not.toContain(registration.endpoint);
+  });
+
+  it("syncs the staged and installed Session before the create result and observer", async () => {
+    const dataDir = await newDataDir();
+    const candidate = queuedSession();
+    const target = sessionFilePath(dataDir, candidate.project, candidate.id);
+    const writes: string[] = [];
+    const unregister = observeSessionWrites(dataDir, () => writes.push("observer"));
+    dispatchIo.observe = (action, path) => {
+      if (path.startsWith(`${target}.tmp.`)) writes.push(`${action}:stage`);
+      else if (path === target) writes.push(`${action}:file`);
+      else if (action === "sync") writes.push(path);
+    };
+    try {
+      expect(publishTaskDispatchSession(dataDir, candidate, () => {}).kind).toBe("created");
+      expect(writes).toEqual([
+        "sync:stage",
+        "rename:file",
+        "sync:file",
+        dirname(target),
+        join(dataDir, "sessions"),
+        dataDir,
+        "observer",
+      ]);
+    } finally {
+      dispatchIo.observe = undefined;
+      unregister();
+    }
+  });
+
+  it("keeps staged and installed sync failures recoverable without acknowledging the outbox", async () => {
+    const dataDir = await newDataDir();
+    const candidate = queuedSession();
+    const target = sessionFilePath(dataDir, candidate.project, candidate.id);
+    let mayAcknowledge = false;
+    const publish = () => {
+      const result = publishTaskDispatchSession(dataDir, candidate, () => {});
+      mayAcknowledge = true;
+      return result;
+    };
+    dispatchIo.observe = (action, path) => {
+      if (action === "sync" && path.startsWith(`${target}.tmp.`))
+        throw new Error("Stage sync failed");
+    };
+    try {
+      expect(publish).toThrow("Stage sync failed");
+      expect(mayAcknowledge).toBe(false);
+      expect(readdirSync(dirname(target))).toEqual([]);
+      dispatchIo.observe = (action, path) => {
+        if (action === "sync" && path === dirname(target))
+          throw new Error("Publication sync failed");
+      };
+      expect(publish).toThrow("Publication sync failed");
+      expect(mayAcknowledge).toBe(false);
+      const installed = statSync(target).ino;
+      expect(publish).toThrow("Publication sync failed");
+      expect(mayAcknowledge).toBe(false);
+      const synced: string[] = [];
+      dispatchIo.observe = (action, path) => synced.push(`${action}:${path}`);
+      expect(publish()).toMatchObject({ kind: "live", record: candidate });
+      expect(mayAcknowledge).toBe(true);
+      expect(statSync(target).ino).toBe(installed);
+      expect(synced).toEqual(
+        [target, dirname(target), join(dataDir, "sessions"), dataDir].map((path) => `sync:${path}`),
+      );
+    } finally {
+      dispatchIo.observe = undefined;
+    }
+  });
+
+  it("confirms both sides of an archive rename before returning a rediscovered Session", async () => {
+    const dataDir = await newDataDir();
+    const candidate = queuedSession();
+    expect(inspectTaskDispatchSession(dataDir, candidate)).toBeNull();
+    expect(existsSync(sessionFilePath(dataDir, candidate.project, candidate.id))).toBe(false);
+    const { record } = publishTaskDispatchSession(dataDir, candidate, () => {});
+    dispatchIo.observe = () => {
+      throw new Error("Receipt inspection must not sync or write");
+    };
+    try {
+      expect(inspectTaskDispatchSession(dataDir, candidate)).toEqual({ kind: "live", record });
+    } finally {
+      dispatchIo.observe = undefined;
+    }
+    const { spawnIntent: _intent, ...terminal } = record;
+    writeSession(dataDir, { ...terminal, status: "killed" });
+    expect(archiveSessions(dataDir, [record]).archivedIds).toEqual([record.id]);
+    const archive = join(dataDir, "sessions-archive", candidate.project, `${candidate.id}.json`);
+    const formerProject = join(dataDir, "sessions", candidate.project);
+    const synced: string[] = [];
+    dispatchIo.observe = (action, path) => {
+      if (action !== "sync") throw new Error("Rediscovery must not rewrite the record");
+      synced.push(path);
+    };
+    try {
+      expect(inspectTaskDispatchSession(dataDir, candidate)).toMatchObject({
+        kind: "archived",
+        record: { status: "killed", taskDispatchReceipt: candidate.taskDispatchReceipt },
+      });
+      expect(synced).toEqual([]);
+      expect(publishTaskDispatchSession(dataDir, candidate)).toMatchObject({
+        kind: "archived",
+        record: { status: "killed", taskDispatchReceipt: candidate.taskDispatchReceipt },
+      });
+      expect(synced).toEqual([
+        archive,
+        dirname(archive),
+        join(dataDir, "sessions-archive"),
+        formerProject,
+        join(dataDir, "sessions"),
+        dataDir,
+      ]);
+    } finally {
+      dispatchIo.observe = undefined;
+    }
+  });
+
+  it.each(["live", "archived"] as const)(
+    "preserves the %s namespace after invalid, linked, or conflicting records",
+    async (location) => {
+      const dataDir = await newDataDir();
+      const candidate = queuedSession();
+      const root = location === "live" ? "sessions" : "sessions-archive";
+      const projectDir = join(dataDir, root, candidate.project);
+      const path = join(projectDir, `${candidate.id}.json`);
+      mkdirSync(projectDir, { recursive: true });
+      const noCreate = () => {
+        throw new Error("Unexpected create");
+      };
+      writeFileSync(path, "{");
+      expect(() => publishTaskDispatchSession(dataDir, candidate, noCreate)).toThrow(
+        "Invalid session metadata JSON",
+      );
+      expect(readFileSync(path, "utf8")).toBe("{");
+      await rm(path);
+      symlinkSync(join(dataDir, "missing-target"), path);
+      expect(() => publishTaskDispatchSession(dataDir, candidate, noCreate)).toThrow(
+        "Invalid task dispatch publication file",
+      );
+      await rm(path);
+      const conflicting = JSON.stringify({
+        ...candidate,
+        triggerBirthKey: "task-dispatch:different-run",
+        taskDispatchReceipt: { ...candidate.taskDispatchReceipt, runId: "different-run" },
+      });
+      writeFileSync(path, conflicting);
+      expect(() => inspectTaskDispatchSession(dataDir, candidate)).toThrow(
+        "Task dispatch session receipt mismatch",
+      );
+      expect(() => publishTaskDispatchSession(dataDir, candidate, noCreate)).toThrow(
+        "Task dispatch session receipt mismatch",
+      );
+      expect(readFileSync(path, "utf8")).toBe(conflicting);
+    },
+  );
+
+  it("rejects a linked project directory and refuses to resolve competing live and archive files", async () => {
+    const dataDir = await newDataDir();
+    const candidate = queuedSession();
+    const root = join(dataDir, "sessions");
+    const linkedProject = join(root, candidate.project);
+    const noCreate = () => {
+      throw new Error("Unexpected create");
+    };
+    mkdirSync(root, { recursive: true });
+    symlinkSync(join(dataDir, "missing-project"), linkedProject);
+    expect(() => publishTaskDispatchSession(dataDir, candidate, noCreate)).toThrow(
+      "Invalid task dispatch publication directory",
+    );
+    await rm(linkedProject);
+    expect(publishTaskDispatchSession(dataDir, candidate, () => {}).kind).toBe("created");
+    const archive = join(dataDir, "sessions-archive", candidate.project);
+    mkdirSync(archive, { recursive: true });
+    writeFileSync(join(archive, `${candidate.id}.json`), JSON.stringify(candidate));
+    expect(() => inspectTaskDispatchSession(dataDir, candidate)).toThrow(
+      "Task dispatch session exists both live and archived",
+    );
+    expect(() => publishTaskDispatchSession(dataDir, candidate, noCreate)).toThrow(
+      "Task dispatch session exists both live and archived",
+    );
+    expect(readSession(dataDir, candidate.id)?.taskDispatchReceipt).toEqual(
+      candidate.taskDispatchReceipt,
+    );
   });
 });
 

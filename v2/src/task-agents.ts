@@ -1,4 +1,11 @@
 import { randomUUID } from "node:crypto";
+import {
+  queueAgentReferenced,
+  queueAgentReservations,
+  queueAttempt,
+  recordQueueEdge,
+  verifyQueueStatus,
+} from "./task-queue-store.js";
 import { z } from "zod";
 import { createConcurrencyGate, type ConcurrencyGate } from "./concurrency-gate.js";
 import { logSpurEvent } from "./event-log.js";
@@ -50,6 +57,16 @@ const AGENT_PROMPT_PLACEHOLDERS = [
 /** Birth keys of run spawns: spawnFromRequest namespaces an idempotencyKey under "api:". */
 const RUN_BIRTH_PREFIX = "api:task-run:";
 const RUN_BIRTH_KEY = /^api:task-run:([a-zA-Z0-9_-]{1,64}):([0-9a-f-]{36})$/;
+
+export function taskAgentPrompt(task: Task, agent: StoredAgentDefinition): string {
+  return renderSpawnPrompt(agent.prompt, {
+    project: task.projectId,
+    taskId: task.id,
+    taskTitle: task.title,
+    taskStatus: task.status,
+    taskDescription: task.description,
+  });
+}
 
 export interface AgentDefinitionView extends StoredAgentDefinition {
   project: string;
@@ -195,27 +212,30 @@ function parseRunBirthKey(key: string | undefined): { agentId: string; runId: st
 }
 
 /** Live copies of an agent: non-terminal sessions whose root is one of its runs. Sorted ids. */
-function liveCopies(
+export function activeTaskAgentRoots(
   dataDir: string,
   project: string,
   agentId: string,
   runSessions: ReadonlySet<string>,
-): string[] {
+): Map<string, string> {
   const prefix = `${RUN_BIRTH_PREFIX}${agentId}:`;
-  return listSessions(dataDir, [project])
+  const copies = listSessions(dataDir, [project])
     .filter((session) => !isTerminalSessionStatus(session.status))
-    .filter((session) => {
+    .flatMap((session) => {
       const root = runRootOf(dataDir, session);
-      return runSessions.has(root.id) || (root.birthKey?.startsWith(prefix) ?? false);
+      return runSessions.has(root.id) || (root.birthKey?.startsWith(prefix) ?? false)
+        ? [[root.id, session.id] as const]
+        : [];
     })
-    .map((session) => session.id)
-    .sort();
+    .sort(([, left], [, right]) => left.localeCompare(right));
+  return new Map(copies);
 }
 
 /** What a completed session means for ON DONE; read before the store transaction. */
 export interface RunCompletion {
   sessionId: string;
   rootId: string;
+  agentLaunchId?: string;
   birth: { agentId: string; runId: string } | null;
   /** True when a live or archived successor names this session as its handoff source. */
   handedOff: () => boolean;
@@ -232,6 +252,7 @@ export function describeRunCompletion(
   return {
     sessionId,
     rootId: root.id,
+    ...(record.agentLaunchId === undefined ? {} : { agentLaunchId: record.agentLaunchId }),
     birth: parseRunBirthKey(root.birthKey),
     handedOff: () => {
       const isSuccessor = (session: SessionRecord) => session.handoffSourceId === sessionId;
@@ -325,6 +346,14 @@ export function applyRunCompletion(
     { kind: "status_changed", sessionId: completion.sessionId, details },
     now,
   );
+  const attempt = queueAttempt(tx, run.runId);
+  const verified =
+    attempt?.state === "owned" &&
+    attempt.sessionId === completion.sessionId &&
+    attempt.originalLaunch !== null &&
+    attempt.originalLaunch === completion.agentLaunchId;
+  if (verified) verifyQueueStatus(tx, written.task);
+  recordQueueEdge(tx, written.task, "status_entry", now, verified ? attempt.root : null);
   return { kind: "moved", taskId, sessionId: completion.sessionId, runId: run.runId, details };
 }
 
@@ -428,6 +457,11 @@ export class TaskAgentService {
     const found = await this.transact(false, false, (tx) => {
       const current = tx.getAgent(project, agentId);
       if (!current) return false;
+      if (queueAgentReferenced(tx, project, agentId))
+        throw new TaskError({
+          code: "queue_conflict",
+          error: `Agent ${agentId} is referenced by the task queue`,
+        });
       if (!tx.deleteAgent(project, agentId, expectedRevision)) {
         throw this.revisionConflict(agentId, current.revision);
       }
@@ -443,14 +477,18 @@ export class TaskAgentService {
     assertTaskProject(this.deps, project);
     const request = parseBody(runSchema, body, "invalid_agent");
     const agentId = request.agent;
+    return this.withAgent(project, agentId, () =>
+      this.runOnce(project, taskId, agentId, request.idempotencyKey ?? null),
+    );
+  }
+
+  async withAgent<T>(project: string, agentId: string, fn: () => Promise<T>): Promise<T> {
     const key = `${project}\0${agentId}`;
     const entry = this.gates.get(key) ?? { gate: createConcurrencyGate(1), users: 0 };
     this.gates.set(key, entry);
     entry.users += 1;
     try {
-      return await entry.gate.run(() =>
-        this.runOnce(project, taskId, agentId, request.idempotencyKey ?? null),
-      );
+      return await entry.gate.run(fn);
     } finally {
       entry.users -= 1;
       if (entry.users === 0) this.gates.delete(key);
@@ -484,13 +522,7 @@ export class TaskAgentService {
     const { run, task, agent } = await this.transact(true, undefined, (tx) =>
       this.prepareRun(tx, dataDir, project, taskId, agentId, requestKey),
     );
-    const prompt = renderSpawnPrompt(agent.prompt, {
-      project,
-      taskId,
-      taskTitle: task.title,
-      taskStatus: task.status,
-      taskDescription: task.description,
-    });
+    const prompt = taskAgentPrompt(task, agent);
     const session = await this.deps.spawn({
       project,
       taskId,
@@ -567,12 +599,16 @@ export class TaskAgentService {
     if (!task) throw taskNotFoundError(project, taskId);
     const agent = tx.getAgent(project, agentId);
     if (!agent) throw agentNotFound(project, agentId);
-    const sessions = liveCopies(
+    const roots = activeTaskAgentRoots(
       dataDir,
       project,
       agentId,
       new Set(tx.runSessionIds(project, agentId)),
     );
+    const sessions = [
+      ...roots.values(),
+      ...queueAgentReservations(tx, project, agentId, new Set(roots.keys())),
+    ].sort();
     if (sessions.length >= agent.maxCopies) {
       throw new TaskError({
         code: "copy_limit_reached",
