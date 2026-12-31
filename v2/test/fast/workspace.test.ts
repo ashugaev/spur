@@ -1149,7 +1149,7 @@ describe("checkProjectWorkspace", () => {
     expect(mockExecFileAsync).toHaveBeenCalledTimes(5);
     expect(mockExecFileAsync).toHaveBeenLastCalledWith(
       "git",
-      ["--no-optional-locks", "status", "--short", "--", "."],
+      ["--no-optional-locks", "status", "--short", "--untracked-files=normal", "--", "."],
       gitOpts("/repo/api"),
     );
   });

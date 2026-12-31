@@ -4454,11 +4454,14 @@ export async function startServer(
 
   // Fire-and-forget: the emitter is a background tick and must not wait on a reload. A queued
   // entry that reaches the gate after shutdown began does nothing.
-  unsubscribeProjectConfigChanges = service.projectConfigChanges.subscribe(({ configPath }) => {
-    void withReloadGate(() =>
-      shutdownPromise ? Promise.resolve(false) : reloadChangedConfig(configPath, "fast-forward"),
-    );
-  });
+  unsubscribeProjectConfigChanges = service.projectConfigChanges.subscribe(
+    ({ configPath, acknowledge }) => {
+      void withReloadGate(async () => {
+        if (shutdownPromise) return;
+        acknowledge(await reloadChangedConfig(configPath, "fast-forward"));
+      });
+    },
+  );
 
   return Object.assign(service, {
     async stop(): Promise<void> {

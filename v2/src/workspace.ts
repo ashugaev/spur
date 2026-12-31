@@ -46,7 +46,11 @@ interface CreateWorktreeInput {
   defaultBranch: string;
   branch: string;
   symlinks: string[];
+  /** Wraps the one git step that rewrites the checkout's working tree: `merge --ff-only`. */
+  aroundFastForward?: AroundFastForward;
 }
+
+type AroundFastForward = <T>(fastForward: () => Promise<T>) => Promise<T>;
 
 interface GitWorktreeEntry {
   path: string;
@@ -953,6 +957,7 @@ async function fetchOrigin(repoPath: string): Promise<void> {
 
 interface ResolveFreshBranchRefOptions {
   useRemoteWhenCheckedOutDirty?: boolean;
+  aroundFastForward?: AroundFastForward;
 }
 
 async function resolveFreshBranchRef(
@@ -981,7 +986,8 @@ async function resolveFreshBranchRef(
       if (options?.useRemoteWhenCheckedOutDirty && (await hasUncommittedChanges(repoPath))) {
         return remoteBranch;
       }
-      await git(repoPath, "merge", "--ff-only", remoteBranch);
+      const fastForward = () => git(repoPath, "merge", "--ff-only", remoteBranch);
+      await (options?.aroundFastForward ? options.aroundFastForward(fastForward) : fastForward());
       return branch;
     }
     await git(repoPath, "branch", "-f", branch, remoteBranch);
@@ -1018,19 +1024,24 @@ export async function createWorktree(input: CreateWorktreeInput): Promise<string
     await fetchOrigin(input.repoPath);
     const defaultBranchRef = await resolveFreshBranchRef(input.repoPath, input.defaultBranch, {
       useRemoteWhenCheckedOutDirty: true,
+      aroundFastForward: input.aroundFastForward,
     });
     const branchExistsLocally = await refExists(input.repoPath, `refs/heads/${input.branch}`);
 
     if (branchExistsLocally) {
       if (input.branch !== input.defaultBranch) {
-        await resolveFreshBranchRef(input.repoPath, input.branch);
+        await resolveFreshBranchRef(input.repoPath, input.branch, {
+          aroundFastForward: input.aroundFastForward,
+        });
       }
       await git(input.repoPath, "worktree", "add", worktreePath, input.branch);
     } else {
       let baseRef = defaultBranchRef;
       let baseIsDefaultBranch = true;
       if (input.branch !== input.defaultBranch) {
-        const branchRef = await resolveFreshBranchRef(input.repoPath, input.branch);
+        const branchRef = await resolveFreshBranchRef(input.repoPath, input.branch, {
+          aroundFastForward: input.aroundFastForward,
+        });
         if (branchRef !== input.branch) {
           baseRef = branchRef;
           baseIsDefaultBranch = false;
@@ -1318,6 +1329,8 @@ export async function hasUncommittedChanges(
     ...(options.readOnly ? ["--no-optional-locks"] : []),
     "status",
     "--short",
+    // The probe names untracked files itself: `status.showUntrackedFiles=no` must not hide them.
+    ...(options.readOnly ? ["--untracked-files=normal"] : []),
     "--",
     ".",
     ...ignoredPaths.map((path) => `:(exclude)${path}`),

@@ -182,20 +182,24 @@ export async function registryPathsInCheckout(
 }
 
 /**
- * Runs `run`, then reports every config path whose on-disk content differs from before, also when
- * `run` throws after the file changed. Disk content is what the daemon loads, whichever git arm ran.
+ * Returns a wrapper for the checkout's `merge --ff-only`: it reports every config path whose on-disk
+ * content differs once the merge ends, also when the merge throws after the file changed. Only the
+ * merge is inside the window, so a manual save elsewhere in a spawn is never reported. Disk content
+ * is what the daemon loads. `hash` identifies the new content; a missing file reports "missing".
  */
-export async function followProjectConfig<T>(
+export function followProjectConfig(
   configPaths: readonly string[],
-  run: () => Promise<T>,
-  onChanged: (path: string) => void,
-): Promise<T> {
-  const before = new Map(configPaths.map((path) => [path, contentHash(path)]));
-  try {
-    return await run();
-  } finally {
-    for (const [path, hash] of before) {
-      if (contentHash(path) !== hash) onChanged(path);
+  onChanged: (path: string, hash: string) => void,
+): <T>(fastForward: () => Promise<T>) => Promise<T> {
+  return async (fastForward) => {
+    const before = new Map(configPaths.map((path) => [path, contentHash(path)]));
+    try {
+      return await fastForward();
+    } finally {
+      for (const [path, hash] of before) {
+        const after = contentHash(path);
+        if (after !== hash) onChanged(path, after ?? "missing");
+      }
     }
-  }
+  };
 }

@@ -123,35 +123,100 @@ describe("config change during worktree creation", () => {
       }
     ).createProjectWorktree(worktreeInput(f));
 
-  it("emits only from the checkout tick, once per path", async () => {
-    const f = await fixture("main");
-    const service = f.start();
-    const changes: { projectId: string; configPath: string }[] = [];
+  type Change = Parameters<Parameters<SessionService["projectConfigChanges"]["subscribe"]>[0]>[0];
+  const listen = (service: SessionService) => {
+    const changes: Change[] = [];
     service.projectConfigChanges.subscribe((change) => changes.push(change));
-    vi.spyOn(workspace, "createWorktree").mockImplementation(async () => {
-      writeFileSync(f.configPath, `${readFileSync(f.configPath, "utf8")}\n`);
+    return changes;
+  };
+  /** createWorktree stand-in whose fast-forward rewrites spur.yaml with `body()`. */
+  const fastForwardWrites = (f: Fixture, body: () => string) =>
+    vi.spyOn(workspace, "createWorktree").mockImplementation(async (input) => {
+      await input.aroundFastForward?.(async () => writeFileSync(f.configPath, body()));
       return join(f.dir, "worktrees", "fixture", "fixture-1");
     });
+
+  it("emits only from the checkout tick, once per path until acknowledged", async () => {
+    const f = await fixture("main");
+    const service = f.start();
+    const changes = listen(service);
+    fastForwardWrites(f, () => "v: 2\n");
 
     await create(service, f);
     expect(changes).toEqual([]);
 
     await tick(service);
-    expect(changes).toEqual([{ projectId: "fixture", configPath: f.configPath }]);
+    expect(changes).toHaveLength(1);
+    expect(changes[0]).toMatchObject({ projectId: "fixture", configPath: f.configPath });
 
+    await tick(service);
+    expect(changes).toHaveLength(1);
+
+    changes[0]!.acknowledge(true);
     await tick(service);
     expect(changes).toHaveLength(1);
   });
 
-  it("emits nothing when the file content is unchanged", async () => {
+  it("emits nothing when no fast-forward changes the file", async () => {
     const f = await fixture("main");
     const service = f.start();
-    const changes: unknown[] = [];
-    service.projectConfigChanges.subscribe((change) => changes.push(change));
-    vi.spyOn(workspace, "createWorktree").mockResolvedValue("/unused");
+    const changes = listen(service);
+    vi.spyOn(workspace, "createWorktree").mockImplementation(async (input) => {
+      writeFileSync(f.configPath, "v: manual\n");
+      await input.aroundFastForward?.(async () => undefined);
+      return "/unused";
+    });
     await create(service, f);
     await tick(service);
     expect(changes).toEqual([]);
+  });
+
+  it("retries a failed reload once per tick and gives up after 3 attempts, logging once", async () => {
+    const f = await fixture("main");
+    const service = f.start();
+    const changes = listen(service);
+    fastForwardWrites(f, () => "v: 2\n");
+    await create(service, f);
+
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      await tick(service);
+      expect(changes).toHaveLength(attempt);
+      changes[attempt - 1]!.acknowledge(false);
+    }
+    const gaveUp = () =>
+      readEventLog(f.dataDir).filter((entry) => entry.message?.includes("giving up"));
+    expect(gaveUp()).toHaveLength(1);
+
+    await tick(service);
+    await tick(service);
+    expect(changes).toHaveLength(3);
+
+    // The same content never queues again; new content starts a fresh budget.
+    writeFileSync(f.configPath, "v: manual\n");
+    await create(service, f);
+    await tick(service);
+    expect(changes).toHaveLength(3);
+    fastForwardWrites(f, () => "v: 3\n");
+    await create(service, f);
+    await tick(service);
+    expect(changes).toHaveLength(4);
+    expect(gaveUp()).toHaveLength(1);
+  });
+
+  it("stops retrying after an acknowledged reload", async () => {
+    const f = await fixture("main");
+    const service = f.start();
+    const changes = listen(service);
+    fastForwardWrites(f, () => "v: 2\n");
+    await create(service, f);
+    await tick(service);
+    changes[0]!.acknowledge(false);
+    await tick(service);
+    expect(changes).toHaveLength(2);
+    changes[1]!.acknowledge(true);
+    await tick(service);
+    await tick(service);
+    expect(changes).toHaveLength(2);
   });
 });
 

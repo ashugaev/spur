@@ -130,14 +130,20 @@ describe("registered spur.yaml changed by a fast-forward", () => {
     try {
       expect(await triggerIds(port)).toEqual(["audit"]);
       await writeFile(configPath, yaml(port, root, true), "utf8");
-      server.projectConfigChanges.emit({ projectId: "demo", configPath });
+      const acknowledged: boolean[] = [];
+      server.projectConfigChanges.emit({
+        projectId: "demo",
+        configPath,
+        acknowledge: (reloaded) => acknowledged.push(reloaded),
+      });
       await until(async () => (await reloadMessages(dataDir)).length === 1);
+      expect(acknowledged).toEqual([true]);
       expect(await triggerIds(port)).toEqual(["audit", "extra"]);
       expect((await reloadMessages(dataDir))[0]).toContain(
         `after defaultBranch fast-forward changed ${configPath}`,
       );
 
-      server.projectConfigChanges.emit({ projectId: "demo", configPath });
+      server.projectConfigChanges.emit({ projectId: "demo", configPath, acknowledge: () => {} });
       await new Promise((resolve) => setTimeout(resolve, 200));
       expect(await reloadMessages(dataDir)).toHaveLength(1);
     } finally {
@@ -149,7 +155,7 @@ describe("registered spur.yaml changed by a fast-forward", () => {
     const { root, port, configPath, dataDir, server } = await boot();
     await server.stop();
     await writeFile(configPath, yaml(port, root, true), "utf8");
-    server.projectConfigChanges.emit({ projectId: "demo", configPath });
+    server.projectConfigChanges.emit({ projectId: "demo", configPath, acknowledge: () => {} });
     await new Promise((resolve) => setTimeout(resolve, 200));
     expect(await reloadMessages(dataDir)).toEqual([]);
   });
@@ -173,7 +179,7 @@ describe("registered spur.yaml changed by a fast-forward", () => {
       });
       await teardownBlock.entered;
       await writeFile(configPath, yaml(port, root, true), "utf8");
-      server.projectConfigChanges.emit({ projectId: "demo", configPath });
+      server.projectConfigChanges.emit({ projectId: "demo", configPath, acknowledge: () => {} });
       stopping = server.stop();
       teardownBlock.release();
       await stopping;

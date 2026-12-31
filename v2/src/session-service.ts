@@ -1309,6 +1309,16 @@ const PROBE_UNRESPONSIVE_LOG_MAX_KEYS = 4096;
 // unbroken capture failure is a tmux-level fault, not a transient fork loss.
 const RATE_LIMIT_REACTIVATION_PANE_UNAVAILABLE_MAX_TICKS = 60;
 const REAP_INTERVAL_MS = 5 * 60 * 1000;
+/** Reload attempts per (config path, content hash): one per checkout tick, then give up. */
+const CONFIG_RELOAD_ATTEMPTS = 3;
+
+interface PendingConfigReload {
+  projectId: string;
+  hash: string;
+  attempts: number;
+  /** An emitted reload awaits its acknowledgement; the tick does not emit it again. */
+  inFlight: boolean;
+}
 // Fixed tick cadence for the session GC sweep; the actual sweep frequency is
 // gated inside the tick by sessionGc.intervalMinutes (re-read from
 // this.config on every tick, so a config-only reload takes effect without a
@@ -5146,7 +5156,9 @@ export class SessionService {
   private readonly authAlerts: AuthAlerts;
   private readonly checkoutAlerts: ProjectCheckoutAlerts;
   /** Registered spur.yaml paths a spawn fast-forward rewrote, drained by the checkout tick. */
-  private readonly pendingConfigChanges = new Map<string, string>();
+  private readonly pendingConfigChanges = new Map<string, PendingConfigReload>();
+  /** Content hash per path whose reload used up its attempts; the same content is never retried. */
+  private readonly abandonedConfigReloads = new Map<string, string>();
   private projectCheckoutTickRunning = false;
   private projectCheckoutFailure: string | undefined;
   private readonly authTerminals: AuthTerminalLogins;
@@ -5251,8 +5263,16 @@ export class SessionService {
   private readonly codexMcpDialogOverrides = new Map<string, number>();
   /** Attention and answer events; sources (Telegram today) subscribe to render requests. */
   readonly attentionEvents = new EventBus<SessionAttentionEvent>();
-  /** A registered spur.yaml changed on disk during a spawn or reopen; the server reloads the registry. */
-  readonly projectConfigChanges = new EventBus<{ projectId: string; configPath: string }>();
+  /**
+   * A registered spur.yaml changed on disk when a spawn or reopen fast-forwarded the checkout. The
+   * server reloads the registry and calls `acknowledge(true)` once the config is current, or
+   * `acknowledge(false)` when the reload failed and was rolled back.
+   */
+  readonly projectConfigChanges = new EventBus<{
+    projectId: string;
+    configPath: string;
+    acknowledge: (reloaded: boolean) => void;
+  }>();
   /** Claude menu ids already answered this daemon run: a second click is stale. */
   private readonly answeredMenus = new Set<string>();
   private readonly codexPaneLimitObservedAt = new Map<string, number>();
@@ -12383,26 +12403,62 @@ export class SessionService {
   }
 
   /**
-   * Spawn and reopen fast-forward the project checkout. A registered spur.yaml whose disk content
-   * changed is queued here and emitted by the next checkout tick, never inside the spawn span.
+   * Spawn and reopen fast-forward the project checkout. A registered spur.yaml that the checkout's
+   * `merge --ff-only` rewrote is queued here and emitted by the checkout tick, never inside the
+   * spawn span.
    */
   private async createProjectWorktree(
     input: Parameters<typeof createWorktree>[0],
   ): Promise<string> {
-    return followProjectConfig(
+    const aroundFastForward = followProjectConfig(
       await registryPathsInCheckout(input.repoPath, this.registryPaths),
-      () => createWorktree(input),
-      (configPath) => this.pendingConfigChanges.set(configPath, input.projectId),
+      (configPath, hash) => this.queueConfigReload(configPath, input.projectId, hash),
     );
+    return createWorktree({ ...input, aroundFastForward });
+  }
+
+  private queueConfigReload(configPath: string, projectId: string, hash: string): void {
+    if (this.abandonedConfigReloads.get(configPath) === hash) return;
+    this.abandonedConfigReloads.delete(configPath);
+    if (this.pendingConfigChanges.get(configPath)?.hash === hash) return;
+    this.pendingConfigChanges.set(configPath, { projectId, hash, attempts: 0, inFlight: false });
+  }
+
+  /** A reload that failed stays pending for the next tick, up to CONFIG_RELOAD_ATTEMPTS per hash. */
+  private settleConfigReload(
+    configPath: string,
+    entry: PendingConfigReload,
+    reloaded: boolean,
+  ): void {
+    if (this.pendingConfigChanges.get(configPath) !== entry) return;
+    entry.inFlight = false;
+    if (reloaded) {
+      this.pendingConfigChanges.delete(configPath);
+      return;
+    }
+    entry.attempts += 1;
+    if (entry.attempts < CONFIG_RELOAD_ATTEMPTS) return;
+    this.pendingConfigChanges.delete(configPath);
+    this.abandonedConfigReloads.set(configPath, entry.hash);
+    this.logEvent("daemon.registry.warning", {
+      level: "warn",
+      projectId: entry.projectId,
+      message: `Registry reload after fast-forward of ${configPath} failed ${CONFIG_RELOAD_ATTEMPTS} times; giving up on this content`,
+    });
   }
 
   private async runProjectCheckoutTick(): Promise<void> {
     if (this.projectCheckoutTickRunning || this.admissionStopped) return;
     this.projectCheckoutTickRunning = true;
     try {
-      for (const [configPath, projectId] of [...this.pendingConfigChanges]) {
-        this.pendingConfigChanges.delete(configPath);
-        this.projectConfigChanges.emit({ projectId, configPath });
+      for (const [configPath, entry] of this.pendingConfigChanges) {
+        if (entry.inFlight) continue;
+        entry.inFlight = true;
+        this.projectConfigChanges.emit({
+          projectId: entry.projectId,
+          configPath,
+          acknowledge: (reloaded) => this.settleConfigReload(configPath, entry, reloaded),
+        });
       }
       await this.checkoutAlerts.evaluate(
         await observeProjectCheckouts(this.config.projects, listSessions(this.config.dataDir)),

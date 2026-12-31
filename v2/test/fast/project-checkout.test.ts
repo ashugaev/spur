@@ -170,6 +170,13 @@ describe("checkProjectWorkspace D4", () => {
     expect(check?.detail).toContain("uncommitted changes present");
   });
 
+  it("warns on an untracked file even when status.showUntrackedFiles is no", async () => {
+    const repo = await makeRepo();
+    await git(repo.checkout, "config", "status.showUntrackedFiles", "no");
+    writeFileSync(join(repo.checkout, "untracked.txt"), "x\n");
+    expect(d4(await checkProjectWorkspace(input(repo)))).toMatchObject({ ok: false });
+  });
+
   it("names a detached HEAD", async () => {
     const repo = await makeRepo();
     await git(repo.checkout, "checkout", "--detach");
@@ -346,13 +353,47 @@ describe("followProjectConfig", () => {
     const configPath = join(repo.checkout, "spur.yaml");
     await repo.pushConfig("v: 2\n");
     const changed: string[] = [];
-    await followProjectConfig(
-      [configPath],
-      () => createWorktree(input(repo, "s1")),
-      (p) => changed.push(p),
-    );
+    await createWorktree({
+      ...input(repo, "s1"),
+      aroundFastForward: followProjectConfig([configPath], (p) => changed.push(p)),
+    });
     expect(changed).toEqual([configPath]);
     expect(readFileSync(configPath, "utf8")).toBe("v: 2\n");
+  });
+
+  it("reports nothing when a dirty checkout skips the fast-forward", async () => {
+    const repo = await makeRepo();
+    const configPath = join(repo.checkout, "spur.yaml");
+    await repo.pushConfig("v: 2\n");
+    writeFileSync(join(repo.checkout, "sub", "file.txt"), "edited\n");
+    const changed: string[] = [];
+    await createWorktree({
+      ...input(repo, "dirty"),
+      aroundFastForward: followProjectConfig([configPath], (p) => changed.push(p)),
+    });
+    expect(changed).toEqual([]);
+    expect(readFileSync(configPath, "utf8")).toBe("v: 1\n");
+  });
+
+  it("ignores a manual save outside the fast-forward window", async () => {
+    const repo = await makeRepo();
+    const configPath = join(repo.checkout, "spur.yaml");
+    const changed: string[] = [];
+    const around = followProjectConfig([configPath], (p) => changed.push(p));
+    writeFileSync(configPath, "v: manual\n");
+    await around(async () => undefined);
+    expect(changed).toEqual([]);
+  });
+
+  it("reports the new content hash, and a different hash for different content", async () => {
+    const repo = await makeRepo();
+    const configPath = join(repo.checkout, "spur.yaml");
+    const hashes: string[] = [];
+    const around = followProjectConfig([configPath], (_p, hash) => hashes.push(hash));
+    await around(async () => writeFileSync(configPath, "v: 2\n"));
+    await around(async () => writeFileSync(configPath, "v: 3\n"));
+    expect(hashes).toHaveLength(2);
+    expect(hashes[0]).not.toBe(hashes[1]);
   });
 
   it("reports nothing when the checkout is off defaultBranch and the file stays stale", async () => {
@@ -361,29 +402,24 @@ describe("followProjectConfig", () => {
     await git(repo.checkout, "checkout", "-b", "feature/parked");
     await repo.pushConfig("v: 2\n");
     const changed: string[] = [];
-    await followProjectConfig(
-      [configPath],
-      () => createWorktree(input(repo, "s2")),
-      (p) => changed.push(p),
-    );
+    await createWorktree({
+      ...input(repo, "s2"),
+      aroundFastForward: followProjectConfig([configPath], (p) => changed.push(p)),
+    });
     expect(changed).toEqual([]);
     expect(readFileSync(configPath, "utf8")).toBe("v: 1\n");
   });
 
-  it("reports a change made before the run throws", async () => {
+  it("reports a change made before the fast-forward throws", async () => {
     const repo = await makeRepo();
     const configPath = join(repo.checkout, "spur.yaml");
     const changed: string[] = [];
     await expect(
-      followProjectConfig(
-        [configPath],
-        async () => {
-          writeFileSync(configPath, "v: 3\n");
-          throw new Error("worktree add failed");
-        },
-        (p) => changed.push(p),
-      ),
-    ).rejects.toThrow("worktree add failed");
+      followProjectConfig([configPath], (p) => changed.push(p))(async () => {
+        writeFileSync(configPath, "v: 3\n");
+        throw new Error("merge failed");
+      }),
+    ).rejects.toThrow("merge failed");
     expect(changed).toEqual([configPath]);
   });
 
@@ -400,11 +436,11 @@ describe("followProjectConfig", () => {
     expect(tracked).toEqual([configPath]);
     await repo.pushConfig("v: 2\n");
     const changed: string[] = [];
-    await followProjectConfig(
-      tracked,
-      () => createWorktree({ ...input(repo, "s3"), repoPath: join(repo.checkout, "sub") }),
-      (p) => changed.push(p),
-    );
+    await createWorktree({
+      ...input(repo, "s3"),
+      repoPath: join(repo.checkout, "sub"),
+      aroundFastForward: followProjectConfig(tracked, (p) => changed.push(p)),
+    });
     expect(changed).toEqual([configPath]);
   });
 
