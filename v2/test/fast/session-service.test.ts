@@ -70399,6 +70399,7 @@ describe("SessionService", () => {
         });
         const service = await createDisposedSessionService();
         tmuxSessionExistsMock.mockResolvedValue(false);
+        findForeignAgentProcessesForSessionMock.mockResolvedValueOnce({ status: "ok", pids: [] });
         const restoreSpy = vi.spyOn(service, "restore").mockResolvedValue({} as never);
 
         const pending = service.reconcileStoppedSessions();
