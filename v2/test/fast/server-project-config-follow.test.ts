@@ -402,6 +402,31 @@ describe("registered spur.yaml changed by a fast-forward", () => {
     }
   });
 
+  it("applies an owner-only change on connect so the replacement can then fast-forward", async () => {
+    const { root, port, server } = await boot();
+    try {
+      const ownerPath = await connectProject(root, port, "owner", "shared");
+      const replacementPath = await connectProject(root, port, "replacement", "shared");
+      expect(server.getProjectOwners()["shared"]).toBe(ownerPath);
+      await writeFile(ownerPath, "projects: [unclosed\n", "utf8");
+      const connected = await fetch(`http://127.0.0.1:${port}/projects/connect`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ configPath: replacementPath }),
+      });
+      expect(connected.status).toBe(200);
+      expect(server.getProjectOwners()["shared"]).toBe(replacementPath);
+      await writeFile(
+        replacementPath,
+        projectYaml(root, "shared").replace("other prompt", "edited prompt"),
+        "utf8",
+      );
+      expect(await emitAndAck(server, "shared", replacementPath)).toBe(true);
+    } finally {
+      await server.stop();
+    }
+  });
+
   it("still reloads a registered config change that keeps every project", async () => {
     const { root, port, server } = await boot();
     try {
