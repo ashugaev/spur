@@ -10213,8 +10213,13 @@ export class SessionService {
           (account) => account.provider === provider && account.status === "ready",
         );
       if (!ready) throw new AuthorizationError(`No ready ${provider} account to lease`, 409);
-      store.leases[leaseId] = { provider, ownerDir, createdAt: new Date().toISOString() };
-      writeAuthLeaseStore(this.config.dataDir, store);
+      writeAuthLeaseStore(this.config.dataDir, {
+        ...store,
+        leases: {
+          ...store.leases,
+          [leaseId]: { provider, ownerDir, createdAt: new Date().toISOString() },
+        },
+      });
       let registration: AuthRegistration;
       try {
         registration = await this.authProxy.registerSession({
@@ -10223,7 +10228,11 @@ export class SessionService {
           accountId: null,
         });
       } catch (error) {
-        writeAuthLeaseStore(this.config.dataDir, withoutAuthLeases(store, [leaseId]));
+        // A refused rebind leaves the previous companion binding available for teardown.
+        writeAuthLeaseStore(
+          this.config.dataDir,
+          error instanceof AuthorizationCooldownError ? store : withoutAuthLeases(store, [leaseId]),
+        );
         throw error;
       }
       this.logEvent("auth.lease.issued", {
@@ -10351,8 +10360,11 @@ export class SessionService {
       selection.provider === "codex" ? (leaseScope ? leaseScope.lease : this.authLease) : undefined;
     if (!lease) return this.registerWithQuotaGate(selection, forceQuota);
     try {
-      return await lease.register(selection.sessionId);
+      return await (leaseScope
+        ? lease.register(selection.sessionId, { preserveCooldown: true })
+        : lease.register(selection.sessionId));
     } catch (error) {
+      if (leaseScope && error instanceof AuthorizationCooldownError) throw error;
       const message = error instanceof Error ? error.message : String(error);
       if (managedBinding) {
         throw error instanceof AuthorizationError ? error : new AuthorizationError(message);

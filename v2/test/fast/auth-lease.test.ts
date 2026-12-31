@@ -13,7 +13,7 @@ import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AuthorizationError } from "../../src/auth-accounts.js";
+import { AuthorizationCooldownError, AuthorizationError } from "../../src/auth-accounts.js";
 import {
   AuthLease,
   ownerAlive,
@@ -121,6 +121,51 @@ describe("AuthLease client", () => {
     expect((failure as Error).message).toContain(`HTTP ${status}`);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
+
+  it.each([null, "2026-12-08T00:00:00.000Z"])(
+    "preserves a hosted cooldown with deadline %s only for opted-in binds",
+    async (cooldownUntil) => {
+      const { dataDir, configPath } = fixture();
+      const provider = cooldownUntil ? "codex" : null;
+      const fetchMock = vi.fn<typeof fetch>(async () =>
+        json(409, { code: "account_cooldown", error: "Cooling down", provider, cooldownUntil }),
+      );
+      const lease = new AuthLease("http://127.0.0.1:4320", dataDir, configPath, fetchMock);
+      const cooled = await lease
+        .register("sp-1", { preserveCooldown: true })
+        .catch((error: unknown) => error);
+      expect(cooled).toBeInstanceOf(AuthorizationCooldownError);
+      expect(cooled).toMatchObject({ provider, cooldownUntil });
+      const ordinary = await lease.register("sp-1").catch((error: unknown) => error);
+      expect(ordinary).toBeInstanceOf(AuthorizationError);
+      expect(ordinary).not.toBeInstanceOf(AuthorizationCooldownError);
+      expect((ordinary as Error).message).toBe(
+        "Host authorization lease refused: HTTP 409: Cooling down",
+      );
+      expect(fetchMock.mock.calls.map(([, init]) => init?.method)).toEqual(["POST", "POST"]);
+    },
+  );
+
+  it.each([
+    [400, "codex", null],
+    [409, "claude", null],
+    [409, "codex", "invalid date"],
+  ] as const)(
+    "keeps nonmatching cooldown responses generic (%s %s %s)",
+    async (status, provider, cooldownUntil) => {
+      const { dataDir, configPath } = fixture();
+      const fetchMock = vi.fn<typeof fetch>(async () =>
+        json(status, { code: "account_cooldown", error: "Cooldown", provider, cooldownUntil }),
+      );
+      const lease = new AuthLease("http://127.0.0.1:4320", dataDir, configPath, fetchMock);
+      const error = await lease
+        .register("sp-1", { preserveCooldown: true })
+        .catch((error: unknown) => error);
+      expect(error).toBeInstanceOf(AuthorizationError);
+      expect(error).not.toBeInstanceOf(AuthorizationCooldownError);
+      expect(fetchMock).toHaveBeenCalledOnce();
+    },
+  );
 
   it.each([
     ["non-loopback endpoint", { endpoint: "http://10.0.0.1:9911" }],

@@ -15,7 +15,9 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as agentProcesses from "../../src/agent-processes.js";
+import * as codexAgent from "../../src/agents/codex.js";
 import { AuthorizationCooldownError } from "../../src/auth-accounts.js";
+import { AuthLease } from "../../src/auth-lease.js";
 import { AuthProxy, type AuthRegistration } from "../../src/auth-proxy.js";
 import * as hostMemory from "../../src/host-memory.js";
 import {
@@ -94,6 +96,7 @@ type RecoveryInternals = {
   prepareRecoveredSpawn(record: SessionRecord): Promise<unknown>;
   startBackgroundSpawn(prepared: unknown): Promise<unknown>;
   startMcpSidecars(record: SessionRecord): Promise<unknown>;
+  authLeaseFor(url: string): AuthLease;
   prepareSessionAuthorization(sessionId: string): Promise<AuthRegistration | undefined>;
   writeSpawnRecord(record: SessionRecord): SessionRecord;
   holdBudgetLimitedLaunch(record: SessionRecord): SessionRecord | undefined;
@@ -1125,6 +1128,81 @@ it("keeps a refused joined attempt owned when recording its cooldown is busy", a
     spawnIntent: { phase: "workspace_ready" },
   });
 });
+
+it.each([false, true])(
+  "holds hosted Codex cooldown without host fallback (saved lease=%s)",
+  async (saved) => {
+    const f = await joinedDispatchFixture();
+    const { spawnIntent } = f.candidate;
+    if (!spawnIntent) throw new Error("Missing test spawn intent");
+    const leaseUrl = "http://127.0.0.1:4320";
+    const auth: SessionRecord["auth"] = saved
+      ? {
+          sessionId: f.candidate.id,
+          provider: "codex",
+          mode: "auto",
+          accountId: null,
+          effectiveAccountId: "test-lender",
+          generation: 1,
+          leaseUrl,
+        }
+      : undefined;
+    const candidate: SessionRecord = {
+      ...f.candidate,
+      agent: "codex",
+      spawnIntent: { ...spawnIntent, request: { ...spawnIntent.request, agent: "codex" } },
+    };
+    const publication = { ...f.publication, envelope: JSON.stringify(candidate) };
+    runTaskTransaction(taskStore, f.dataDir, (tx) => {
+      ackTaskDispatchPublication(tx, f.publication);
+      insertTaskDispatchPublication(tx, publication);
+    });
+    if (auth) {
+      publishTaskDispatchSession(f.dataDir, candidate, () => undefined);
+      writeSession(f.dataDir, { ...candidate, auth });
+    }
+    const startedAt = Date.now();
+    const deadline = startedAt + 30_000;
+    const fetchMock = vi.fn<typeof fetch>(
+      async () =>
+        new Response(
+          JSON.stringify({
+            code: "account_cooldown",
+            error: "Cooling down",
+            provider: saved ? null : "codex",
+            cooldownUntil: saved ? null : new Date(deadline).toISOString(),
+          }),
+          { status: 409 },
+        ),
+    );
+    const lease = new AuthLease(leaseUrl, f.dataDir, f.service.config.configPath, fetchMock);
+    f.service.config.authRotation.leaseUrl = leaseUrl;
+    vi.spyOn(f.internal, "authLeaseFor").mockReturnValue(lease);
+    vi.spyOn(codexAgent, "readCodexUserConfig").mockResolvedValue("");
+    const local = vi
+      .spyOn(AuthProxy.prototype, "registerSession")
+      .mockRejectedValue(new Error("Unexpected local binding"));
+    const launch = vi.spyOn(runtimeTmux, "createTmuxSession").mockResolvedValue(undefined);
+    await f.internal.publishTaskDispatch(publication);
+    await f.service.settleBackgroundSpawns();
+    expect(fetchMock.mock.calls.map(([, init]) => init?.method)).toEqual(["POST"]);
+    expect(local).not.toHaveBeenCalled();
+    expect(launch).not.toHaveBeenCalled();
+    expect(f.attempt()).toMatchObject({ state: "owned", originalLaunch: null, grantLaunch: null });
+    const current = readSession(f.dataDir, candidate.id);
+    expect(current).toMatchObject({
+      status: "spawning",
+      spawnIntent: { phase: "workspace_ready" },
+    });
+    expect(current?.auth).toEqual(auth);
+    const hold = runTaskTransaction(taskStore, f.dataDir, (tx) =>
+      ownedPrelaunchOccurrence(tx, f.runId, candidate.id),
+    );
+    expect(hold?.blocker).toBe("rate_limit");
+    if (saved) expect(hold?.retryAfter).toBeGreaterThanOrEqual(startedAt + 5_000);
+    else expect(hold?.retryAfter).toBe(deadline);
+  },
+);
 
 it("uses a retry delay for an unknown cooldown and allows ordinary kill while held", async () => {
   const f = await joinedDispatchFixture();

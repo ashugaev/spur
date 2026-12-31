@@ -11,7 +11,7 @@ import { lstat } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { dirname, join } from "node:path";
 import { z } from "zod";
-import { AuthorizationError } from "./auth-accounts.js";
+import { AuthorizationCooldownError, AuthorizationError } from "./auth-accounts.js";
 import { registrationSchema, type AuthRegistration } from "./auth-proxy.js";
 
 /** Host-issued companion binding ids; never a session id. */
@@ -21,6 +21,13 @@ const REQUEST_TIMEOUT_MS = 10_000;
 const RELEASE_TIMEOUT_MS = 2_000;
 const OWNER_PROBE_TIMEOUT_MS = 1_000;
 const STORE_FILE = "auth-leases.json";
+
+const cooldownSchema = z.object({
+  code: z.literal("account_cooldown"),
+  error: z.string(),
+  provider: z.literal("codex").nullish(),
+  cooldownUntil: z.iso.datetime({ offset: true }).nullish(),
+});
 
 const storeSchema = z
   .object({
@@ -125,7 +132,10 @@ export class AuthLease {
     return `lease_${digest.slice(0, 32)}`;
   }
 
-  async register(sessionId: string): Promise<AuthRegistration> {
+  async register(
+    sessionId: string,
+    { preserveCooldown = false }: { preserveCooldown?: boolean } = {},
+  ): Promise<AuthRegistration> {
     const leaseId = this.leaseIdFor(sessionId);
     let response: Response;
     try {
@@ -152,9 +162,17 @@ export class AuthLease {
         typeof body.error === "string"
           ? `: ${body.error.slice(0, 200)}`
           : "";
-      throw new AuthorizationError(
-        `Host authorization lease refused: HTTP ${response.status}${detail}`,
-      );
+      const message = `Host authorization lease refused: HTTP ${response.status}${detail}`;
+      if (preserveCooldown && response.status === 409) {
+        const cooldown = cooldownSchema.safeParse(body);
+        if (cooldown.success)
+          throw new AuthorizationCooldownError(
+            message,
+            cooldown.data.provider ?? null,
+            cooldown.data.cooldownUntil ?? null,
+          );
+      }
+      throw new AuthorizationError(message);
     }
     const parsed = registrationSchema.safeParse(body);
     if (!parsed.success || parsed.data.sessionId !== leaseId || parsed.data.provider !== "codex") {
