@@ -1,9 +1,11 @@
+import { execFileSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -14,7 +16,17 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as agentProcesses from "../../src/agent-processes.js";
 import * as hostMemory from "../../src/host-memory.js";
-import { listSessions, sessionFilePath, writeSession } from "../../src/metadata.js";
+import {
+  archiveSessions,
+  listSessions,
+  observeSessionWrites,
+  publishTaskDispatchSession,
+  readArchivedSession,
+  readSession,
+  sessionFilePath,
+  writeSession,
+} from "../../src/metadata.js";
+import * as preflight from "../../src/preflight.js";
 import * as runtimeTmux from "../../src/runtime-tmux.js";
 import { IdempotencyKeyConflictError, SessionService } from "../../src/session-service.js";
 import { parseSessionSummaryQuery } from "../../src/session-summary.js";
@@ -24,7 +36,14 @@ import {
   taskGrantDirectory,
   taskTokenVerifier,
 } from "../../src/task-authority.js";
-import { queueAttempt } from "../../src/task-queue-store.js";
+import { boundQueueReferences } from "../../src/task-dispatcher.js";
+import {
+  ackTaskDispatchPublication,
+  insertTaskDispatchPublication,
+  queueAttempt,
+  taskDispatchPublication,
+  type TaskDispatchPublication,
+} from "../../src/task-queue-store.js";
 import * as taskStore from "../../src/task-store.js";
 import { runTaskTransaction, TaskError } from "../../src/tasks.js";
 import type * as MetadataModule from "../../src/metadata.js";
@@ -51,6 +70,8 @@ type RecoveryInternals = {
   protectDurableSpawns(records: readonly SessionRecord[]): void;
   recoverDurableSpawns(): Promise<void>;
   recoverDurableRuntime(record: SessionRecord): Promise<void>;
+  publishTaskDispatch(publication: TaskDispatchPublication): Promise<void>;
+  assertTaskDispatchRuntimeOwner(record: SessionRecord): void;
   observeDurableRuntime(
     record: SessionRecord,
   ): Promise<{ state: "absent" | "unknown"; reason?: string }>;
@@ -165,7 +186,11 @@ function fixture(projects: string[] = ["test"]) {
   return { dir, dataDir, fresh, legacy, raw, tasks, seedTasks, holdLock, listing };
 }
 
-async function dispatchProducerFixture(state: "prepared" | "owned", sessionId: string | null) {
+async function dispatchProducerFixture(
+  state: "prepared" | "owned",
+  sessionId: string | null,
+  visibility: "private" | "public" = "public",
+) {
   const f = fixture();
   const service = f.fresh();
   const internal = service as unknown as RecoveryInternals;
@@ -197,6 +222,15 @@ async function dispatchProducerFixture(state: "prepared" | "owned", sessionId: s
   } satisfies SpawnSessionRequest;
   const current = f.legacy("dispatch-stage", {
     taskId: "1",
+    worktree: true,
+    worktreePath: join(service.config.worktreeDir, "test", "dispatch-stage"),
+    taskDispatchReceipt: {
+      runId,
+      project: "test",
+      taskId: "1",
+      sessionId: "dispatch-stage",
+      plan: { kind: "fresh", observed: null, homeId: "dispatch-stage", branch: "main" },
+    },
     triggerBirthKey: `task-dispatch:${runId}`,
     triggerBirthRequest: request,
     status: "spawning",
@@ -213,6 +247,14 @@ async function dispatchProducerFixture(state: "prepared" | "owned", sessionId: s
     },
     spawnReceipt: { version: 1, acceptedAt: new Date(clock).toISOString() },
   });
+  const publication: TaskDispatchPublication = {
+    runId,
+    project: current.project,
+    taskId: "1",
+    sessionId: current.id,
+    fresh: true,
+    envelope: JSON.stringify(current),
+  };
   runTaskTransaction(taskStore, f.dataDir, (tx) => {
     const agent = tx.putAgent(
       "test",
@@ -257,10 +299,22 @@ async function dispatchProducerFixture(state: "prepared" | "owned", sessionId: s
       VALUES (?, 1, 'test', '1', 1, 'rule', 'root', 'backlog', 'agent', 'owner', ?, ?, ?)`,
       )
       .run(runId, JSON.stringify({ agent: agent.agent, prompt: request.prompt }), state, sessionId);
+    if (state === "owned") {
+      tx.db
+        .prepare(
+          `INSERT INTO task_bindings (project_id, binding_key, task_id, created_at)
+           VALUES ('test', ?, '1', ?)`,
+        )
+        .run(`worktree:${current.id}`, current.createdAt);
+      if (visibility === "private") insertTaskDispatchPublication(tx, publication);
+    }
   });
-  writeSession(f.dataDir, current);
+  if (state === "owned" && visibility === "public")
+    publishTaskDispatchSession(f.dataDir, current, () => undefined);
   const attempt = () => runTaskTransaction(taskStore, f.dataDir, (tx) => queueAttempt(tx, runId));
-  return { ...f, internal, current, service, runId, authority, attempt };
+  const outbox = () =>
+    runTaskTransaction(taskStore, f.dataDir, (tx) => taskDispatchPublication(tx, runId));
+  return { ...f, internal, current, service, runId, authority, attempt, outbox, publication };
 }
 
 it.each(["unconsumed", "consumed", "unknown", "stale"] as const)(
@@ -334,6 +388,7 @@ it("keeps the original worker grant after rejected restore and handoff", async (
     agentLaunchId: launch,
     launchCommand: "claude",
   };
+  mkdirSync(running.worktreePath, { recursive: true });
   writeSession(f.dataDir, running);
   runTaskTransaction(taskStore, f.dataDir, (tx) =>
     tx.db
@@ -492,22 +547,22 @@ it.each(["database busy", "marker unavailable"] as const)(
   },
 );
 
-it.each(["staged", "mismatched", "unreadable", "owned"] as const)(
-  "checks the exact %s dispatch marker before registration or runtime recovery",
+it.each(["mismatched", "unreadable", "owned"] as const)(
+  "protects a published session while checking its %s dispatcher ownership for runtime",
   async (variant) => {
     const f = await dispatchProducerFixture(
-      variant === "staged" ? "prepared" : "owned",
-      variant === "staged" ? null : variant === "mismatched" ? "other-session" : "dispatch-stage",
+      "owned",
+      variant === "mismatched" ? "other-session" : "dispatch-stage",
     );
     const recovered = { placeholder: f.current };
-    const prepare = vi.spyOn(f.internal, "prepareRecoveredSpawn").mockResolvedValue(recovered);
+    const prepare = vi.spyOn(f.internal, "prepareRecoveredSpawn");
+    if (variant === "owned") prepare.mockResolvedValue(recovered);
     const start = vi.spyOn(f.internal, "startBackgroundSpawn").mockResolvedValue(undefined);
+    const owner = vi.spyOn(f.internal, "assertTaskDispatchRuntimeOwner");
     const release = variant === "unreadable" ? f.holdLock() : undefined;
     try {
       f.internal.protectDurableSpawns([f.current]);
-      expect(f.internal.durableSpawnIds.has(f.current.id)).toBe(variant === "owned");
-      // Even a stale in-memory registration must independently recheck before runtime recovery.
-      f.internal.durableSpawnIds.set(f.current.id, {});
+      expect(f.internal.durableSpawnIds.has(f.current.id)).toBe(true);
       await f.internal.recoverDurableSpawns();
       if (variant === "owned") {
         expect(prepare).toHaveBeenCalledExactlyOnceWith(
@@ -515,12 +570,9 @@ it.each(["staged", "mismatched", "unreadable", "owned"] as const)(
         );
         expect(start).toHaveBeenCalledExactlyOnceWith(recovered);
       } else {
-        expect(prepare).not.toHaveBeenCalled();
         expect(start).not.toHaveBeenCalled();
-        await expect(f.service.restore(f.current.id)).rejects.toMatchObject({
-          statusCode: 409,
-          payload: { code: "queue_conflict" },
-        });
+        expect(f.internal.durableSpawnIds.has(f.current.id)).toBe(true);
+        expect(owner).toHaveBeenCalled();
         expect(f.raw("test", f.current.id).status).toBe("spawning");
       }
     } finally {
@@ -530,6 +582,278 @@ it.each(["staged", "mismatched", "unreadable", "owned"] as const)(
   },
   15_000,
 );
+
+it("keeps a committed fresh home private while publication is busy, then publishes once", async () => {
+  const f = await dispatchProducerFixture("owned", "dispatch-stage", "private");
+  const start = vi.spyOn(f.internal, "startBackgroundSpawn").mockResolvedValue(undefined);
+  expect(readSession(f.dataDir, f.current.id)).toBeNull();
+  expect(listSessions(f.dataDir)).toEqual([]);
+  expect(f.attempt()).toMatchObject({ state: "owned", sessionId: f.current.id });
+  await expect(
+    f.service.spawnFromRequest(
+      { project: "test", taskId: "1", overrides: { worktree: true } },
+      "background",
+    ),
+  ).rejects.toMatchObject({ payload: { code: "task_worktree_conflict" } });
+  const observed = vi.fn();
+  const unsubscribe = observeSessionWrites(f.dataDir, observed);
+  const release = f.holdLock();
+  try {
+    await expect(f.internal.publishTaskDispatch(f.publication)).rejects.toMatchObject({
+      payload: { code: "task_store_busy" },
+    });
+    expect(observed).not.toHaveBeenCalled();
+    expect(readSession(f.dataDir, f.current.id)).toBeNull();
+  } finally {
+    release();
+  }
+  try {
+    await Promise.all([
+      f.internal.publishTaskDispatch(f.publication),
+      f.internal.publishTaskDispatch(f.publication),
+    ]);
+    expect(observed).toHaveBeenCalledOnce();
+    expect(start).toHaveBeenCalledOnce();
+    expect(readSession(f.dataDir, f.current.id)?.taskDispatchReceipt).toEqual(
+      f.current.taskDispatchReceipt,
+    );
+    expect(f.outbox()).toBeNull();
+  } finally {
+    unsubscribe();
+  }
+});
+
+it.each([true, false])(
+  "commits the dispatcher birth atomically when epoch is current=%s",
+  async (currentEpoch) => {
+    const f = await dispatchProducerFixture("prepared", null, "private");
+    const policy = {
+      order: "priority" as const,
+      revision: 1,
+      savedAt: clock,
+      rules: [
+        {
+          id: "rule",
+          agents: ["agent"],
+          statuses: ["backlog"],
+          trigger: { kind: "create" as const },
+        },
+      ],
+    };
+    const attempt = f.attempt();
+    if (!attempt) throw new Error("Expected prepared attempt");
+    const agent = runTaskTransaction(taskStore, f.dataDir, (tx) => {
+      const definition = tx.getAgent("test", "agent");
+      if (!definition) throw new Error("Expected agent definition");
+      tx.db
+        .prepare(
+          "UPDATE task_queue_projects SET epoch = ?, policy = ?, activation = ? WHERE project_id = 'test'",
+        )
+        .run(
+          currentEpoch ? 1 : 2,
+          JSON.stringify(policy),
+          JSON.stringify({
+            id: "preview",
+            revision: 1,
+            references: boundQueueReferences(tx, "test", policy),
+            owner: "owner",
+            epoch: currentEpoch ? 1 : 2,
+            activatedAt: clock,
+          }),
+        );
+      tx.db
+        .prepare(
+          `INSERT INTO task_queue_tasks (project_id, task_id, enrolled, verified_generation)
+           VALUES ('test', '1', 1, 0)
+           ON CONFLICT (project_id, task_id) DO UPDATE SET enrolled = 1, verified_generation = status_generation`,
+        )
+        .run();
+      return definition;
+    });
+    const publisher = vi
+      .spyOn(f.internal, "publishTaskDispatch")
+      .mockRejectedValue(new Error("fixture stops before metadata publication"));
+    const projectConfig = f.service.config.projects["test"];
+    if (!projectConfig) throw new Error("Missing fixture project");
+    execFileSync("git", ["init", "-b", "main"], { cwd: f.dir, stdio: "ignore" });
+    projectConfig.branchNaming = { regex: "^feature/[a-z-]+$" };
+    projectConfig.preflight = { prompt: "Choose a branch" };
+    const preflightRun = vi
+      .spyOn(preflight, "runSpawnPreflight")
+      .mockResolvedValue({ branch: "feature/pinned" });
+    const watched = vi.fn();
+    const unsubscribe = observeSessionWrites(f.dataDir, watched);
+    try {
+      await expect(
+        f.service.launchTaskDispatch(attempt, agent, agent.prompt),
+      ).resolves.toMatchObject({
+        status: currentEpoch ? "owned" : "rejected",
+      });
+      expect(watched).not.toHaveBeenCalled();
+      expect(preflightRun).toHaveBeenCalledOnce();
+      expect(listSessions(f.dataDir)).toEqual([]);
+      if (!currentEpoch) {
+        expect(f.outbox()).toBeNull();
+        expect(f.attempt()?.state).toBe("prepared");
+        expect(publisher).not.toHaveBeenCalled();
+        expect(taskStore.TaskStore.readWorktreeHomeRows(f.dataDir)).toEqual([]);
+        return;
+      }
+      const outbox = f.outbox();
+      if (!outbox) throw new Error("Expected private publication");
+      expect(publisher).toHaveBeenCalledExactlyOnceWith(outbox);
+      expect(JSON.parse(outbox.envelope)).toMatchObject({
+        branch: "feature/pinned",
+        taskDispatchReceipt: { plan: { kind: "fresh", branch: "feature/pinned" } },
+      });
+      expect(f.attempt()).toMatchObject({ state: "owned", sessionId: outbox.sessionId });
+      expect(taskStore.TaskStore.readWorktreeHomeRows(f.dataDir)).toMatchObject([
+        { taskId: "1", homeId: outbox.sessionId, pendingPublication: true },
+      ]);
+      runTaskTransaction(taskStore, f.dataDir, (tx) => {
+        expect(tx.getRun("test", f.runId)?.sessionId).toBe(outbox.sessionId);
+        expect(tx.listJournal("test", "1", { after: 0, limit: 10 })).toMatchObject([
+          { kind: "session_joined", sessionId: outbox.sessionId },
+        ]);
+      });
+    } finally {
+      unsubscribe();
+    }
+  },
+);
+
+it.each(["terminal", "archived"] as const)(
+  "acknowledges a %s exact receipt without republishing after a busy acknowledgement",
+  async (outcome) => {
+    const f = await dispatchProducerFixture("owned", "dispatch-stage", "private");
+    const start = vi.spyOn(f.internal, "startBackgroundSpawn").mockResolvedValue(undefined);
+    let release: (() => void) | undefined;
+    const observed = vi.fn(() => {
+      release ??= f.holdLock();
+    });
+    const unsubscribe = observeSessionWrites(f.dataDir, observed);
+    try {
+      await expect(f.internal.publishTaskDispatch(f.publication)).rejects.toMatchObject({
+        payload: { code: "task_store_busy" },
+      });
+      expect(observed).toHaveBeenCalledOnce();
+      expect(start).not.toHaveBeenCalled();
+    } finally {
+      release?.();
+      unsubscribe();
+    }
+    const live = readSession(f.dataDir, f.current.id);
+    if (!live) throw new Error("Expected exact live receipt");
+    const { spawnIntent: _intent, ...record } = live;
+    const completed = { ...record, status: "completed" as const };
+    writeSession(f.dataDir, completed);
+    if (outcome === "archived") {
+      expect(archiveSessions(f.dataDir, [completed]).archivedIds).toEqual([completed.id]);
+    }
+    const wroteAgain = vi.fn();
+    const unwatch = observeSessionWrites(f.dataDir, wroteAgain);
+    try {
+      await f.internal.publishTaskDispatch(f.publication);
+      expect(wroteAgain).not.toHaveBeenCalled();
+      expect(start).not.toHaveBeenCalled();
+      expect(f.outbox()).toBeNull();
+      const stored = (outcome === "archived" ? readArchivedSession : readSession)(
+        f.dataDir,
+        live.id,
+      );
+      expect(stored).toMatchObject({
+        status: "completed",
+        taskDispatchReceipt: live.taskDispatchReceipt,
+      });
+    } finally {
+      unwatch();
+    }
+  },
+);
+
+it("restarts an acknowledged join only on its original checkout", async () => {
+  const f = await dispatchProducerFixture("owned", "dispatch-stage", "private");
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: f.dir, stdio: "ignore" });
+  git("init", "-b", "main");
+  git(
+    "-c",
+    "user.name=Fixture",
+    "-c",
+    "user.email=fixture@example.test",
+    "commit",
+    "--allow-empty",
+    "-m",
+    "init",
+  );
+  const homeId = "dispatch-home";
+  const worktreePath = join(f.dir, "joined-checkout");
+  git("worktree", "add", "-b", "joined", worktreePath);
+  const home = f.legacy(homeId, {
+    taskId: "1",
+    worktree: true,
+    worktreePath,
+    branch: "joined",
+  });
+  writeSession(f.dataDir, home);
+  const stats = statSync(worktreePath, { bigint: true });
+  const receipt = f.current.taskDispatchReceipt;
+  if (!receipt) throw new Error("Missing fixture receipt");
+  const candidate: SessionRecord = {
+    ...f.current,
+    worktreePath,
+    branch: home.branch,
+    taskDispatchReceipt: {
+      ...receipt,
+      plan: {
+        kind: "join",
+        observed: homeId,
+        homeId,
+        workspacePath: worktreePath,
+        checkoutIdentity: `${stats.dev}:${stats.ino}`,
+        branch: home.branch,
+      },
+    },
+  };
+  const publication = { ...f.publication, fresh: false, envelope: JSON.stringify(candidate) };
+  runTaskTransaction(taskStore, f.dataDir, (tx) => {
+    ackTaskDispatchPublication(tx, f.publication);
+    tx.db
+      .prepare(
+        "UPDATE task_bindings SET binding_key = ? WHERE project_id = 'test' AND task_id = '1'",
+      )
+      .run(`worktree:${homeId}`);
+    insertTaskDispatchPublication(tx, publication);
+  });
+  vi.spyOn(f.internal, "prepareRecoveredSpawn").mockRejectedValue(new Error("fixture crash"));
+  await expect(f.internal.publishTaskDispatch(publication)).rejects.toThrow("fixture crash");
+  expect(f.outbox()).toBeNull();
+  const missing = join(f.dir, "moved-checkout");
+  renameSync(worktreePath, missing);
+  const restarted = f.fresh();
+  const recovery = restarted as unknown as RecoveryInternals;
+  const start = vi.spyOn(recovery, "startBackgroundSpawn").mockResolvedValue(undefined);
+  const recoveryEvents = bindEvents(restarted);
+  await restarted.initializeTaskDispatch(f.authority);
+  await restarted.settleBackgroundSpawns();
+  recovery.protectDurableSpawns();
+  await recovery.recoverDurableSpawns();
+  expect(start).not.toHaveBeenCalled();
+  expect(readSession(f.dataDir, f.current.id)?.taskDispatchReceipt).toEqual(
+    candidate.taskDispatchReceipt,
+  );
+  expect(f.attempt()).toMatchObject({ state: "owned", sessionId: f.current.id });
+  expect(taskStore.TaskStore.readWorktreeHomeRows(f.dataDir)).toMatchObject([{ homeId }]);
+  renameSync(missing, worktreePath);
+  await recovery.recoverDurableSpawns();
+  expect(
+    start,
+    JSON.stringify(
+      recoveryEvents.mock.calls.filter(([event]) => event === "task.queue.publication_held"),
+    ),
+  ).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ sessionId: f.current.id, reuseWorkspacePath: worktreePath }),
+  );
+});
 
 it("releases a budget-limited dispatch before any pane exists and records its departure once", async () => {
   const f = await dispatchProducerFixture("owned", "dispatch-stage");

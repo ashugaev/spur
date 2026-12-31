@@ -432,6 +432,8 @@ import {
   retireTelegramLegacyState,
   readServiceInstance,
   readSession,
+  decodeTaskDispatchEnvelope,
+  publishTaskDispatchSession,
   sessionRecordExists,
   readInterfaceConsent,
   writeInterfaceConsent,
@@ -580,12 +582,16 @@ import {
   type TaskDispatchLaunchOutcome,
 } from "./task-dispatcher.js";
 import {
+  ackTaskDispatchPublication,
+  insertTaskDispatchPublication,
   queueAttempt,
   queueProject,
   queueSpawnSnapshot,
   queueTaskState,
   TASK_DISPATCH_BIRTH_PREFIX,
+  taskDispatchPublication,
   type QueueAttempt,
+  type TaskDispatchPublication,
 } from "./task-queue-store.js";
 import type { StoredAgentDefinition, Task, TaskTransaction } from "./task-store.js";
 import { effectiveStatusSet, TaskError } from "./tasks.js";
@@ -711,6 +717,7 @@ import {
   type AvailableBacklogItem,
   type BranchExistsResponse,
   type BranchSource,
+  type TaskDispatchReceipt,
   type CompleteDeskResponse,
   type CompleteSessionRequest,
   type ConversationMessage,
@@ -4706,6 +4713,8 @@ interface TaskWorktreePlan {
   home: string | null;
 }
 
+class TaskDispatchCheckoutChangedError extends Error {}
+
 interface PreparedSpawn {
   launchSelection: AgentLaunchSelection;
   request: SpawnSessionRequest;
@@ -4765,7 +4774,7 @@ interface BackgroundSpawnOptions {
   closeoutOwnerTransfer?: boolean;
   prAlertOwnerTransfer?: PrAlertTransfer;
   taskWorktree?: "claim";
-  dispatchAttempt?: string;
+  dispatchAttempt?: QueueAttempt;
 }
 
 function resolveCarriedSpawnModel(
@@ -10284,16 +10293,22 @@ export class SessionService {
     accountId: string | null | undefined,
     managedBinding: boolean,
     forceQuota: boolean,
+    privateBirth = false,
   ): Promise<AuthRegistration | undefined> {
     const selection = await this.selectSessionAuthorization(
       agent,
       project,
       accountId,
       managedBinding,
-      sessionId,
+      privateBirth ? undefined : sessionId,
     );
     return selection
-      ? this.registerAuthorization({ ...selection, sessionId }, managedBinding, forceQuota)
+      ? this.registerAuthorization(
+          { ...selection, sessionId },
+          managedBinding,
+          forceQuota,
+          privateBirth,
+        )
       : undefined;
   }
 
@@ -10302,6 +10317,7 @@ export class SessionService {
     selection: AuthorizationSelection,
     managedBinding: boolean,
     forceQuota: boolean,
+    privateBirth = false,
   ): Promise<AuthRegistration | undefined> {
     const lease = selection.provider === "codex" ? this.authLease : undefined;
     if (!lease) return this.registerWithQuotaGate(selection, forceQuota);
@@ -10312,9 +10328,9 @@ export class SessionService {
       if (managedBinding) {
         throw error instanceof AuthorizationError ? error : new AuthorizationError(message);
       }
-      this.logEvent("session.auth.direct", {
+      this.logEvent(privateBirth ? "task.queue.auth_direct" : "session.auth.direct", {
         level: "warn",
-        sessionId: selection.sessionId,
+        ...(privateBirth ? {} : { sessionId: selection.sessionId }),
         message: "Leased codex authorization unavailable; launching with host authorization",
         details: { error: message },
       });
@@ -10451,6 +10467,7 @@ export class SessionService {
   private async revokeManagedAuthorization(
     sessionId: string,
     auth: Pick<AuthSession, "leaseUrl">,
+    privateBirth = false,
   ): Promise<void> {
     // The binding's origin decides, not the current config: a reload may toggle leaseUrl.
     const lease = auth.leaseUrl === undefined ? undefined : this.authLeaseFor(auth.leaseUrl);
@@ -10462,9 +10479,13 @@ export class SessionService {
         // account removal or start; no timer.
         this.logEvent("auth.lease.release_failed", {
           level: "warn",
-          sessionId,
-          message: `Could not release leased authorization: ${error instanceof Error ? error.message : String(error)}`,
-          details: { leaseId: lease.leaseIdFor(sessionId) },
+          ...(privateBirth
+            ? { message: "Could not release leased authorization for a private task dispatch" }
+            : {
+                sessionId,
+                message: `Could not release leased authorization: ${error instanceof Error ? error.message : String(error)}`,
+                details: { leaseId: lease.leaseIdFor(sessionId) },
+              }),
         });
       }
     } else await this.authProxy.revokeSession(sessionId);
@@ -21388,6 +21409,7 @@ export class SessionService {
   private taskHomeInFlight(homeId: string): boolean {
     return (
       readSession(this.config.dataDir, homeId)?.status === "spawning" ||
+      this.taskBinder.cachedHomeIndex()?.hasPendingPublication(homeId) === true ||
       this.spawnsPreparing.has(homeId) ||
       this.spawnsInFlight.has(homeId) ||
       this.launchesInFlight.has(homeId)
@@ -21711,6 +21733,7 @@ export class SessionService {
       resolve: () => Promise<ResolvedSpawnBranch>;
     },
     taskPlan?: TaskWorktreePlan | null,
+    acceptPrivateBirth?: (record: SessionRecord, plan: TaskWorktreePlan) => Promise<void>,
   ): Promise<void> {
     const launchRecord = record;
     const taskBirth: { unpublished?: SessionRecord } = {};
@@ -21775,13 +21798,18 @@ export class SessionService {
       }
       // Validate both bindings before the first durable write.
       validate?.();
-      record.taskId = this.taskBinder.bindPlaceholder(record, {
-        taskId: requestTaskId,
-        ...(taskPlan
-          ? { worktree: { observed: taskPlan.observed, home: taskPlan.home ?? record.id } }
-          : {}),
-      });
-      taskBirth.unpublished = record;
+      if (acceptPrivateBirth) {
+        if (!requestTaskId) throw new Error("Private dispatch birth requires a task");
+        record.taskId = requestTaskId;
+      } else {
+        record.taskId = this.taskBinder.bindPlaceholder(record, {
+          taskId: requestTaskId,
+          ...(taskPlan
+            ? { worktree: { observed: taskPlan.observed, home: taskPlan.home ?? record.id } }
+            : {}),
+        });
+        taskBirth.unpublished = record;
+      }
       // Born on the task: snapshots, ToDo events and task memory live under the task, and the
       // ledger starts at version 1 with no events of its own.
       record.taskDataVersion = TASK_DATA_VERSION;
@@ -21797,6 +21825,15 @@ export class SessionService {
       });
     };
     try {
+      if (acceptPrivateBirth) {
+        if (!taskPlan || alertsRequested || reuseCtx || inPlace || record.prAlertTransfer)
+          throw new Error("Invalid private dispatch birth plan");
+        await locked(async () => {
+          preparePlaceholder();
+          await acceptPrivateBirth(record, taskPlan);
+        });
+        return;
+      }
       if (!alertsRequested && !record.prAlertTransfer) {
         const persist = async (): Promise<void> => {
           if (inPlace) await refreshBranch();
@@ -22213,11 +22250,31 @@ export class SessionService {
     );
   }
 
+  private async runBackgroundPreflightAttempt(
+    batchId: string,
+    project: string,
+    agent: AgentName,
+    sessionId: string,
+    execute: () => Promise<SpawnPreflightResult>,
+    onUsage: (usage: PreflightTokenUsageRecord) => Promise<void> | void,
+  ): Promise<SpawnPreflightResult> {
+    try {
+      return await this.preflightUsageStore.runAttempt(batchId, project, agent, execute, sessionId);
+    } catch (error) {
+      throw error instanceof Error ? error : new Error(String(error));
+    } finally {
+      const usage = await this.preflightUsageStore.claim(batchId, project, sessionId);
+      await onUsage(usage);
+    }
+  }
+
   private async prepareBackgroundSpawn(
     request: SpawnSessionRequest,
     options: BackgroundSpawnOptions = {},
   ): Promise<PreparedSpawn> {
     const triggerBirthRequest = options.triggerBirthRequest;
+    const dispatch = options.dispatchAttempt;
+    const dataDir = this.config.dataDir;
     request = normalizeWorkspaceReuse(normalizeShepherdSpawnRequest(request));
     let stage = "validating";
     let sessionId: string | undefined;
@@ -22278,7 +22335,7 @@ export class SessionService {
         worktree,
         options.taskWorktree,
       ));
-      if (options.dispatchAttempt && (!taskHomes || !taskPlan)) {
+      if (dispatch && (!taskHomes || !taskPlan)) {
         throw new TaskError({
           code: "task_worktree_conflict",
           project: request.project,
@@ -22318,6 +22375,7 @@ export class SessionService {
         requestedAuthAccount(request, agent),
         false,
         request.forceQuota === true,
+        dispatch !== undefined,
       );
       const preflightBatchId = await this.preflightUsageStore.resolve(
         request.project,
@@ -22336,6 +22394,64 @@ export class SessionService {
       } else if (!worktree) {
         stage = "branch.resolve";
         resolvedBranch = await resolveSpawnBranch(branchInput);
+      }
+      let preflightTokenUsage = await this.claimSpawnPreflightBatch(
+        preflightBatchId,
+        request.project,
+        sessionId,
+      );
+      ownedClaimBatchId = preflightBatchId;
+      if (dispatch && !checkout) {
+        stage = "branch.resolve";
+        const assertActive = () => {
+          if (this.admissionStopped || this.config.dataDir !== dataDir)
+            throw new SpawnAdmissionCancelledError("disposed");
+        };
+        const selectedAgent = agent;
+        const preflight =
+          project.preflight && !request.branch && prompt.length > 0
+            ? await runSpawnPreflightForSpawn({
+                agent,
+                projectId: request.project,
+                project,
+                baseBranch: defaultBranch,
+                worktree,
+                prompt,
+                ...(agent === "claude" && authRegistration
+                  ? { claudeAuthorization: authRegistration }
+                  : {}),
+                assertActive,
+                runAttempt: (execute) =>
+                  this.runBackgroundPreflightAttempt(
+                    preflightBatchId,
+                    request.project,
+                    selectedAgent,
+                    branchInput.fallbackBranch,
+                    execute,
+                    (usage) => {
+                      preflightTokenUsage = usage;
+                    },
+                  ),
+              })
+            : undefined;
+        assertActive();
+        resolvedBranch = await resolveSpawnBranch({
+          ...branchInput,
+          ...(preflight?.outcome === "branch"
+            ? { requestBranch: preflight.branch, requestBranchSource: "preflight" }
+            : {}),
+          ...(preflight ? { preflightOutcome: preflight.outcome } : {}),
+        });
+        if (
+          resolvedBranch.branch !== sessionId &&
+          (await findWorktreePathForBranch(project.path, resolvedBranch.branch))
+        ) {
+          if (resolvedBranch.branchSource === "explicit")
+            throw new Error(`Branch "${resolvedBranch.branch}" is already checked out`);
+          if (preflight?.outcome !== "quota-fallback")
+            assertBranchNameMatches(sessionId, project.branchNaming, "fallback branch");
+          resolvedBranch = { branch: sessionId };
+        }
       }
       createdAt = nowIso();
       const placeholderBranch = resolvedBranch?.branch ?? request.branch ?? sessionId;
@@ -22359,12 +22475,6 @@ export class SessionService {
         agent === "claude" && !checkout && !request.branch && worktree
           ? project.preflight !== undefined && prompt.length > 0
           : undefined;
-      const preflightTokenUsage = await this.claimSpawnPreflightBatch(
-        preflightBatchId,
-        request.project,
-        sessionId,
-      );
-      ownedClaimBatchId = preflightBatchId;
       const { deferredClaudeEffort, ...acceptedLaunchSelection } = launchSelection;
       launchSelection = acceptedLaunchSelection;
       const placeholder: SessionRecord = {
@@ -22484,7 +22594,7 @@ export class SessionService {
           }
           if (!taskDataOwner(placeholder)) ensureTodoLedger(this.config.dataDir, placeholder);
           placeholder.todoLedgerVersion = 1;
-          if (!options.dispatchAttempt) {
+          if (!dispatch) {
             this.pendingSpawnIds.add(placeholder.id);
             this.spawnsInFlight.add(placeholder.id);
           }
@@ -22499,6 +22609,14 @@ export class SessionService {
             }
           : undefined,
         taskPlan,
+        dispatch
+          ? async (record, plan) => {
+              if (this.config.dataDir !== dataDir)
+                throw new Error("Task dispatch data directory changed before acceptance");
+              await this.acceptTaskDispatch(record, dispatch, plan, dataDir);
+              ownedClaimBatchId = undefined;
+            }
+          : undefined,
       );
       ownedClaimBatchId = undefined;
       if (options.telegramOrigin) {
@@ -22524,28 +22642,32 @@ export class SessionService {
         });
       }
 
-      this.logEvent("session.spawn.started", {
-        level: "info",
-        sessionId,
-        projectId: request.project,
-        message: `Spawning ${sessionId}`,
-        details: {
-          agent,
-          branch: placeholder.branch,
-          worktree,
-          defaultBranch,
-          branchSource: placeholder.branchSource ?? null,
-          mode: "background",
-          ...(reuseCtx ? { reuseWorkspaceSessionId: request.reuseWorkspaceSessionId ?? null } : {}),
-        },
-      });
+      if (!dispatch) {
+        this.logEvent("session.spawn.started", {
+          level: "info",
+          sessionId,
+          projectId: request.project,
+          message: `Spawning ${sessionId}`,
+          details: {
+            agent,
+            branch: placeholder.branch,
+            worktree,
+            defaultBranch,
+            branchSource: placeholder.branchSource ?? null,
+            mode: "background",
+            ...(reuseCtx
+              ? { reuseWorkspaceSessionId: request.reuseWorkspaceSessionId ?? null }
+              : {}),
+          },
+        });
 
-      this.logUserInput(sessionId, request.project, {
-        kind: options.promptKind ?? "spawn_prompt",
-        text: prompt,
-        source: "spawn_background",
-        attachments: startupAttachments,
-      });
+        this.logUserInput(sessionId, request.project, {
+          kind: options.promptKind ?? "spawn_prompt",
+          text: prompt,
+          source: "spawn_background",
+          attachments: startupAttachments,
+        });
+      }
 
       preparationSucceeded = true;
       return {
@@ -22582,7 +22704,7 @@ export class SessionService {
       }
       if (ownedClaimBatchId !== undefined && sessionId) {
         try {
-          if (readSession(this.config.dataDir, sessionId) === null) {
+          if (readSession(dataDir, sessionId) === null) {
             await this.preflightUsageStore.release(ownedClaimBatchId, request.project, sessionId);
           }
         } catch {
@@ -22591,8 +22713,12 @@ export class SessionService {
       }
       if (authRegistration && sessionId && !placeholderState.written) {
         try {
-          if (readSession(this.config.dataDir, sessionId) === null)
-            await this.revokeManagedAuthorization(sessionId, authRegistration);
+          if (readSession(dataDir, sessionId) === null)
+            await this.revokeManagedAuthorization(
+              sessionId,
+              authRegistration,
+              dispatch !== undefined,
+            );
         } catch {
           // Preserve the refusal and any binding whose ownership could not be checked.
         }
@@ -22655,18 +22781,19 @@ export class SessionService {
             this.returnTakenCloseout(failedRecord.id, placeholderState.closeoutTakenFrom);
         });
       }
-      this.logEvent("session.spawn.failed", {
-        level: "error",
-        ...(sessionId ? { sessionId } : {}),
-        projectId: request.project,
-        message: sessionId
-          ? `Failed to spawn ${sessionId}: ${message}`
-          : `Failed to spawn session: ${message}`,
-        details: {
-          stage,
-          requestedAgent: request.agent ?? null,
-        },
-      });
+      if (!dispatch)
+        this.logEvent("session.spawn.failed", {
+          level: "error",
+          ...(sessionId ? { sessionId } : {}),
+          projectId: request.project,
+          message: sessionId
+            ? `Failed to spawn ${sessionId}: ${message}`
+            : `Failed to spawn session: ${message}`,
+          details: {
+            stage,
+            requestedAgent: request.agent ?? null,
+          },
+        });
       throw error;
     } finally {
       if (prAlertReservation) this.prAlertReservations.delete(prAlertReservation);
@@ -22790,40 +22917,22 @@ export class SessionService {
             prompt,
             ...(claudeAuthorization ? { claudeAuthorization } : {}),
             assertActive: () => this.assertSpawnNotKilled(sessionId),
-            runAttempt: async (execute) => {
-              let result: SpawnPreflightResult | undefined;
-              let executionError: unknown;
-              try {
-                result = await this.preflightUsageStore.runAttempt(
-                  prepared.preflightBatchId,
-                  request.project,
-                  agent,
-                  execute,
-                  sessionId,
-                );
-              } catch (error) {
-                executionError = error;
-              }
-              const usage = await this.preflightUsageStore.claim(
+            runAttempt: (execute) =>
+              this.runBackgroundPreflightAttempt(
                 prepared.preflightBatchId,
                 request.project,
+                agent,
                 sessionId,
-              );
-              await this.withWorkspaceLifecycleLocks(sessionId, async () => {
-                this.assertSpawnNotKilled(sessionId);
-                const current = readSession(this.config.dataDir, sessionId);
-                if (!current) throw new SpawnAdmissionCancelledError("killed");
-                prepared.placeholder = { ...current, preflightTokenUsage: usage };
-                writeSession(this.config.dataDir, prepared.placeholder);
-              });
-              if (executionError) {
-                throw executionError instanceof Error
-                  ? executionError
-                  : new Error(String(executionError));
-              }
-              if (!result) throw new Error("Pre-flight attempt returned no result");
-              return result;
-            },
+                execute,
+                (usage) =>
+                  this.withWorkspaceLifecycleLocks(sessionId, async () => {
+                    this.assertSpawnNotKilled(sessionId);
+                    const current = readSession(this.config.dataDir, sessionId);
+                    if (!current) throw new SpawnAdmissionCancelledError("killed");
+                    prepared.placeholder = { ...current, preflightTokenUsage: usage };
+                    writeSession(this.config.dataDir, prepared.placeholder);
+                  }),
+              ),
           });
           preflightOutcome = preflight.outcome;
           preflightAttempts = preflight.attempts;
@@ -23174,19 +23283,28 @@ export class SessionService {
         this.assertTelegramHandoffRoute(runningRecord, telegramRoute);
         launchCandidate = runningRecord;
         const taskLaunch = this.prepareOriginalTaskLaunch(runningRecord);
-        await createTmuxSession({
-          sessionName: launchSessionId,
-          cwd: workspacePath,
-          launchCommand: launchPlan.launchCommand,
-          launchScriptDir: sessionToolDir,
-          env: sessionEnv,
-          ...(taskLaunch?.access ? { taskAccess: taskLaunch.access } : {}),
-          beforeLaunch: () => {
-            this.assertSpawnNotKilled(launchSessionId);
-            this.assertTelegramHandoffRoute(runningRecord, telegramRoute);
-            taskLaunch?.issue();
-          },
-        });
+        const invoke = () =>
+          createTmuxSession({
+            sessionName: launchSessionId,
+            cwd: workspacePath,
+            launchCommand: launchPlan.launchCommand,
+            launchScriptDir: sessionToolDir,
+            env: sessionEnv,
+            ...(taskLaunch?.access ? { taskAccess: taskLaunch.access } : {}),
+            beforeLaunch: () => {
+              this.assertSpawnNotKilled(launchSessionId);
+              this.assertTelegramHandoffRoute(runningRecord, telegramRoute);
+              taskLaunch?.issue();
+            },
+          });
+        if (runningRecord.taskDispatchReceipt?.plan.kind === "join") {
+          await this.withSessionLifecycleLocks(this.dispatchLifecycleIds(runningRecord), () =>
+            this.withVerifiedDispatchCheckout(runningRecord, (invalid) => {
+              if (invalid) throw new TaskDispatchCheckoutChangedError(invalid.message);
+              return invoke();
+            }),
+          );
+        } else await invoke();
         this.warnSkippedLaunchEffort(runningRecord, effortActivation);
         this.assertSpawnNotKilled(launchSessionId);
         const current = readSession(this.config.dataDir, runningRecord.id);
@@ -23377,6 +23495,13 @@ export class SessionService {
       return "completed";
     } catch (error) {
       const interrupted = readSession(this.config.dataDir, sessionId);
+      const dispatch = interrupted && dispatchRunId(interrupted);
+      if (dispatch && error instanceof TaskDispatchCheckoutChangedError) {
+        this.logTaskDispatchRecovery(dispatch, error);
+        return "completed";
+      }
+      if (dispatch && error instanceof TaskError && error.payload.code === "task_store_busy")
+        return "completed";
       if (
         (this.admissionStopped && interrupted?.spawnIntent) ||
         error instanceof SpawnAdmissionCancelledError ||
@@ -23562,6 +23687,7 @@ export class SessionService {
     await this.taskBinder.ready();
     this.taskAuthority = authority;
     this.loadTaskGrantRetirements(true);
+    await this.drainTaskDispatchPublications();
   }
 
   private loadTaskGrantRetirements(claimPending: boolean): void {
@@ -23613,12 +23739,6 @@ export class SessionService {
   }
 
   private isTaskDispatchObstacle(record: SessionRecord): boolean {
-    if (
-      record.status === "spawning" &&
-      dispatchRunId(record) &&
-      !this.durableSpawnIds.has(record.id)
-    )
-      return false;
     return (
       this.isLiveSessionRecord(record) ||
       !isReleasedCloseoutStatus(record) ||
@@ -23724,43 +23844,76 @@ export class SessionService {
     return null;
   }
 
-  private ownsTaskDispatch(record: SessionRecord): boolean {
-    const runId = dispatchRunId(record);
-    if (runId === undefined) return true;
-    if (!this.taskAuthority) return false;
+  private requireTaskDispatchOwner(
+    tx: TaskTransaction,
+    record: SessionRecord,
+    allowFinished = false,
+  ): TaskDispatchReceipt {
+    const receipt = record.taskDispatchReceipt;
+    const attempt = receipt && queueAttempt(tx, receipt.runId);
+    const run = receipt && tx.getRun(receipt.project, receipt.runId);
+    if (
+      !receipt ||
+      receipt.runId !== dispatchRunId(record) ||
+      receipt.project !== record.project ||
+      receipt.taskId !== record.taskId ||
+      receipt.sessionId !== record.id ||
+      !attempt ||
+      (attempt.state !== "owned" && !(allowFinished && attempt.state === "finished")) ||
+      attempt.project !== receipt.project ||
+      attempt.taskId !== receipt.taskId ||
+      attempt.sessionId !== receipt.sessionId ||
+      run?.sessionId !== receipt.sessionId ||
+      run.taskId !== receipt.taskId ||
+      run.agentId !== attempt.agentId
+    )
+      throw new Error("Task dispatch publication ownership could not be verified");
+    return receipt;
+  }
+
+  private assertTaskDispatchRuntimeOwner(record: SessionRecord): void {
+    this.taskBinder.dispatchTransaction((tx) => {
+      const receipt = this.requireTaskDispatchOwner(tx, record);
+      if (
+        !this.taskBinder.ownsWorktreeClaim(tx, receipt.project, receipt.taskId, receipt.plan.homeId)
+      )
+        throw new Error("Task dispatch accepted home no longer belongs to this task");
+      if (taskDispatchPublication(tx, receipt.runId))
+        throw new Error("Task dispatch publication acknowledgement is pending");
+    });
+  }
+
+  private async drainTaskDispatchPublications(): Promise<void> {
+    if (!this.taskAuthority || this.admissionStopped) return;
+    const dataDir = this.config.dataDir;
+    let pending: TaskDispatchPublication[];
     try {
-      return this.taskBinder.dispatchTransaction((tx) => {
-        const row = queueAttempt(tx, runId);
-        return (
-          row?.state === "owned" &&
-          row.project === record.project &&
-          row.taskId === record.taskId &&
-          row.sessionId === record.id &&
-          tx.getRun(row.project, runId)?.sessionId === record.id
-        );
-      });
-    } catch {
-      return false;
+      pending = this.taskBinder.readDispatchPublications();
+    } catch (error) {
+      if (!(error instanceof TaskError && error.payload.code === "task_store_busy")) {
+        this.logEvent("task.queue.publication_held", {
+          level: "warn",
+          message: error instanceof Error ? error.message : String(error),
+        });
+      }
+      return;
+    }
+    for (const publication of pending) {
+      if (!this.isTaskDispatchCurrent(dataDir)) return;
+      try {
+        await this.publishTaskDispatch(publication);
+      } catch (error) {
+        this.logTaskDispatchRecovery(publication.runId, error);
+      }
     }
   }
 
-  private taskDispatchIsStaged(record: SessionRecord): boolean {
-    return (
-      record.spawnIntent !== undefined &&
-      dispatchRunId(record) !== undefined &&
-      !this.ownsTaskDispatch(record)
-    );
-  }
-
-  private assertTaskDispatchActivated(record: SessionRecord): void {
-    if (this.taskDispatchIsStaged(record))
-      throw new TaskError({
-        code: "queue_conflict",
-        error: "The dispatcher has not accepted this worker launch",
-      });
-  }
-
-  private acceptTaskDispatch(record: SessionRecord, attempt: QueueAttempt): boolean {
+  private async acceptTaskDispatch(
+    record: SessionRecord,
+    attempt: QueueAttempt,
+    plan: TaskWorktreePlan,
+    dataDir: string,
+  ): Promise<void> {
     if (
       !this.taskAuthority ||
       this.admissionStopped ||
@@ -23770,16 +23923,34 @@ export class SessionService {
       record.project !== attempt.project ||
       record.taskId !== attempt.taskId
     )
-      return false;
-    return this.taskBinder.dispatchTransaction((tx) => {
+      throw new Error("Invalid task dispatch birth");
+    const worktree = { observed: plan.observed, home: plan.home ?? record.id };
+    const path = plan.join ? realpathSync(plan.join.workspacePath) : undefined;
+    if (path !== undefined) record.worktreePath = path;
+    record.taskDispatchReceipt = {
+      runId: attempt.runId,
+      project: attempt.project,
+      taskId: attempt.taskId,
+      sessionId: record.id,
+      plan:
+        path === undefined
+          ? { kind: "fresh", observed: plan.observed, homeId: record.id, branch: record.branch }
+          : {
+              kind: "join",
+              observed: plan.observed,
+              homeId: worktree.home,
+              branch: record.branch,
+              workspacePath: path,
+              checkoutIdentity: this.taskCheckoutIdentity(path),
+            },
+    };
+    const envelope = JSON.stringify(record);
+    decodeTaskDispatchEnvelope(envelope);
+    if (plan.join) await this.validateTaskDispatchCheckout(record);
+    if (!this.isTaskDispatchCurrent(dataDir)) throw new SpawnAdmissionCancelledError("disposed");
+    const accepted = this.taskBinder.dispatchTransaction((tx) => {
       const current = queueAttempt(tx, attempt.runId);
-      if (
-        current?.state !== "prepared" ||
-        current.epoch !== attempt.epoch ||
-        current.project !== attempt.project ||
-        current.taskId !== attempt.taskId
-      )
-        return false;
+      if (current?.state !== "prepared" || !isDeepStrictEqual(current, attempt)) return false;
       const { policy, activation } = queueProject(tx, current.project);
       if (
         !policy ||
@@ -23828,13 +23999,24 @@ export class SessionService {
         )
       )
         return false;
+      this.taskBinder.bindExistingPlaceholder(tx, record, current.taskId, worktree);
       if (!tx.setRunSession(current.project, current.runId, record.id))
         throw new Error("Task dispatch run was already bound");
       tx.db
         .prepare("UPDATE task_queue_attempts SET state = 'owned', session_id = ? WHERE run_id = ?")
         .run(record.id, current.runId);
+      insertTaskDispatchPublication(tx, {
+        runId: current.runId,
+        project: current.project,
+        taskId: current.taskId,
+        sessionId: record.id,
+        fresh: !plan.join,
+        envelope,
+      });
       return true;
     });
+    if (!accepted) throw new Error("Task dispatch no longer eligible for acceptance");
+    this.taskBinder.rememberPlaceholderBinding(record, attempt.taskId, worktree, !plan.join);
   }
 
   async launchTaskDispatch(
@@ -23842,6 +24024,7 @@ export class SessionService {
     agent: StoredAgentDefinition,
     prompt: string,
   ): Promise<TaskDispatchLaunchOutcome> {
+    const dataDir = this.config.dataDir;
     const key = `${TASK_DISPATCH_BIRTH_PREFIX}${attempt.runId}`;
     const request: SpawnSessionRequest = {
       project: attempt.project,
@@ -23853,75 +24036,248 @@ export class SessionService {
       ...(agent.mode === undefined ? {} : { mode: agent.mode }),
       ...(agent.readOnly ? { restrictWrites: true } : {}),
     };
-    let prepared: PreparedSpawn | undefined;
-    let staged = this.getTriggerBirth(attempt.project, key, request);
-    if (!staged) {
-      try {
-        prepared = await this.prepareBackgroundSpawn(request, {
-          dispatchAttempt: attempt.runId,
+    try {
+      const prior = this.taskBinder.dispatchTransaction((tx) => ({
+        publication: taskDispatchPublication(tx, attempt.runId),
+        attempt: queueAttempt(tx, attempt.runId),
+      }));
+      if (prior.publication) {
+        await this.publishTaskDispatch(prior.publication);
+      } else if (prior.attempt?.state === "owned" || prior.attempt?.state === "finished") {
+        return { status: "owned" };
+      } else if (isDeepStrictEqual(prior.attempt, attempt)) {
+        await this.prepareBackgroundSpawn(request, {
+          dispatchAttempt: attempt,
           triggerBirthKey: key,
           triggerBirthRequest: birthFingerprint(request),
           taskWorktree: "claim",
         });
-        staged = prepared.placeholder;
-      } catch (error) {
-        const unowned = this.taskBinder.dispatchTransaction(
-          (tx) => queueAttempt(tx, attempt.runId)?.state === "prepared",
+        if (!this.isTaskDispatchCurrent(dataDir)) return { status: "owned" };
+        const publication = this.taskBinder.dispatchTransaction((tx) =>
+          taskDispatchPublication(tx, attempt.runId),
         );
-        if (!unowned) throw error;
-        const partial = this.getTriggerBirth(attempt.project, key, request);
-        if (partial)
-          await this.withWorkspaceLifecycleLocks(partial.id, async () => {
-            const current = readSession(this.config.dataDir, partial.id);
-            if (current) this.retireUnownedTaskDispatch(current);
-          });
-        if (error instanceof AuthorizationCooldownError) {
-          const at = Date.parse(error.cooldownUntil ?? "");
-          return {
-            status: "rejected",
-            reason: "rate_limit",
-            ...(Number.isFinite(at) ? { nextAt: at } : {}),
-          };
-        }
-        if (error instanceof SessionAdmissionDeniedError)
-          return { status: "rejected", reason: "capacity" };
-        if (
-          error instanceof TaskError &&
-          (error.payload.code === "task_writer_busy" ||
-            error.payload.code === "task_worktree_conflict")
-        )
-          return { status: "rejected", reason: "writer_busy" };
+        if (publication) await this.publishTaskDispatch(publication);
+      } else {
         return { status: "rejected", reason: "launch_rejected" };
       }
-    }
-    const id = staged.id;
-    return this.withWorkspaceLifecycleLocks(id, async () => {
-      const current = readSession(this.config.dataDir, id);
-      if (!current || !this.acceptTaskDispatch(current, attempt)) {
-        if (current && !this.ownsTaskDispatch(current)) this.retireUnownedTaskDispatch(current);
-        return { status: "rejected", reason: "launch_rejected" };
-      }
-      this.registerDurableSpawn(current);
-      const accepted = prepared ?? (await this.prepareRecoveredSpawn(current));
-      void this.startBackgroundSpawn(accepted);
       return { status: "owned" };
+    } catch (error) {
+      if (error instanceof TaskError && error.payload.code === "task_store_busy") throw error;
+      if (!this.isTaskDispatchCurrent(dataDir)) throw error;
+      const owned = this.taskBinder.dispatchTransaction((tx) => {
+        const state = queueAttempt(tx, attempt.runId)?.state;
+        return state === "owned" || state === "finished";
+      });
+      if (owned) {
+        this.logTaskDispatchRecovery(attempt.runId, error);
+        return { status: "owned" };
+      }
+      if (error instanceof AuthorizationCooldownError) {
+        const at = Date.parse(error.cooldownUntil ?? "");
+        return {
+          status: "rejected",
+          reason: "rate_limit",
+          ...(Number.isFinite(at) ? { nextAt: at } : {}),
+        };
+      }
+      if (error instanceof SessionAdmissionDeniedError)
+        return { status: "rejected", reason: "capacity" };
+      if (
+        error instanceof TaskError &&
+        (error.payload.code === "task_writer_busy" ||
+          error.payload.code === "task_worktree_conflict")
+      )
+        return { status: "rejected", reason: "writer_busy" };
+      return { status: "rejected", reason: "launch_rejected" };
+    }
+  }
+
+  private taskCheckoutIdentity(path: string): string {
+    const stats = statSync(path, { bigint: true });
+    if (!stats.isDirectory()) throw new Error("Task dispatch checkout is not a directory");
+    return `${stats.dev}:${stats.ino}`;
+  }
+
+  private async validateTaskDispatchCheckout(record: SessionRecord): Promise<void> {
+    const receipt = record.taskDispatchReceipt;
+    if (!receipt || !record.worktree || record.branch !== receipt.plan.branch)
+      throw new Error("Task dispatch worktree plan changed");
+    const { plan } = receipt;
+    if (plan.kind === "fresh") {
+      if (
+        plan.homeId !== record.id ||
+        record.worktreePath !== join(this.config.worktreeDir, record.project, record.id)
+      )
+        throw new Error("Task dispatch reserved home changed");
+      return;
+    }
+    const home = this.readTaskHome(plan.homeId);
+    const project = this.getProject(record.project);
+    if (
+      home?.project !== record.project ||
+      !home.worktree ||
+      tryRealpath(home.worktreePath) !== plan.workspacePath ||
+      record.worktreePath !== plan.workspacePath ||
+      this.taskCheckoutIdentity(plan.workspacePath) !== plan.checkoutIdentity
+    )
+      throw new Error("Task dispatch joined checkout changed or is missing");
+    const checkout = await readGitWorkspaceIdentity(plan.workspacePath);
+    const repo = await readGitWorkspaceIdentity(project.path);
+    if (
+      checkout.root !== plan.workspacePath ||
+      checkout.branch !== plan.branch ||
+      checkout.commonDir !== repo.commonDir
+    )
+      throw new Error("Task dispatch joined checkout no longer has its accepted branch");
+    const homes = await this.taskBinder.homeIndex();
+    this.assertTaskWriterFree(homes, record, undefined, {
+      taskId: receipt.taskId,
+      observed: plan.observed,
+      home: plan.homeId,
+      join: { homeId: plan.homeId, workspacePath: plan.workspacePath, resolvedBranch: plan },
     });
   }
 
-  private retireUnownedTaskDispatch(record: SessionRecord): void {
-    const runId = dispatchRunId(record);
-    if (!runId || !record.spawnIntent || record.status !== "spawning") return;
-    const unowned = this.taskBinder.dispatchTransaction((tx) => {
-      const attempt = queueAttempt(tx, runId);
-      return (
-        attempt?.project === record.project &&
-        attempt.taskId === record.taskId &&
-        (attempt.state === "prepared" || attempt.state === "refunded") &&
-        attempt.sessionId === null
-      );
+  private dispatchLifecycleIds(record: SessionRecord): string[] {
+    const ids = this.lifecycleIdsFor(record);
+    const plan = record.taskDispatchReceipt?.plan;
+    if (plan?.kind === "join") ids.push(checkoutLifecycleId(plan.workspacePath));
+    return ids;
+  }
+
+  private withDispatchGitLock<T>(record: SessionRecord, run: () => Promise<T>): Promise<T> {
+    return record.taskDispatchReceipt?.plan.kind === "join"
+      ? withWorkspaceGitLock(this.getProject(record.project).path, run)
+      : run();
+  }
+
+  private logTaskDispatchRecovery(runId: string, error: unknown): void {
+    if (error instanceof TaskError && error.payload.code === "task_store_busy") return;
+    this.logEvent("task.queue.publication_held", {
+      level: "warn",
+      message: error instanceof Error ? error.message : String(error),
+      details: { runId },
     });
-    if (!unowned) return;
-    this.retireDurableSpawn({ ...record, status: "killed", updatedAt: nowIso() });
+  }
+
+  private isTaskDispatchCurrent(dataDir: string): boolean {
+    return !this.admissionStopped && this.config.dataDir === dataDir;
+  }
+
+  private async publishTaskDispatch(publication: TaskDispatchPublication): Promise<void> {
+    const dataDir = this.config.dataDir;
+    const candidate = decodeTaskDispatchEnvelope(publication.envelope);
+    const receipt = candidate.taskDispatchReceipt;
+    if (
+      receipt?.runId !== publication.runId ||
+      receipt.project !== publication.project ||
+      receipt.taskId !== publication.taskId ||
+      receipt.sessionId !== publication.sessionId ||
+      (receipt.plan.kind === "fresh") !== publication.fresh
+    )
+      throw new Error("Task dispatch outbox identity mismatch");
+    await this.withSessionLifecycleLocks(this.dispatchLifecycleIds(candidate), async () => {
+      if (this.admissionStopped || this.config.dataDir !== dataDir) return;
+      const current = this.taskBinder.dispatchTransaction((tx) =>
+        taskDispatchPublication(tx, publication.runId),
+      );
+      if (!current) return;
+      if (!isDeepStrictEqual(current, publication))
+        throw new Error("Task dispatch outbox entry changed");
+      const publish = (invalid?: Error) =>
+        publishTaskDispatchSession(dataDir, candidate, () => {
+          if (invalid) throw invalid;
+          if (this.admissionStopped || this.config.dataDir !== dataDir)
+            throw new SpawnAdmissionCancelledError("disposed");
+          this.taskBinder.dispatchTransaction((tx) => {
+            this.requireTaskDispatchOwner(tx, candidate);
+            if (!isDeepStrictEqual(taskDispatchPublication(tx, receipt.runId), publication))
+              throw new Error("Task dispatch outbox entry changed before publication");
+            if (
+              !this.taskBinder.ownsWorktreeClaim(
+                tx,
+                receipt.project,
+                receipt.taskId,
+                receipt.plan.homeId,
+              )
+            )
+              throw new Error("Task dispatch accepted home changed before publication");
+          });
+        });
+      const outcome = await this.withVerifiedDispatchCheckout(candidate, publish);
+      const record = outcome.record;
+      if (outcome.kind === "created") this.logTaskDispatchPublication(record);
+      if (this.config.dataDir !== dataDir) return;
+      this.taskBinder.cachedHomeIndex()?.finishPublication(receipt.plan.homeId);
+      if (outcome.kind !== "archived") this.registerDurableSpawn(record);
+      this.taskBinder.dispatchTransaction((tx) => {
+        this.requireTaskDispatchOwner(
+          tx,
+          record,
+          outcome.kind === "archived" || isTerminalSessionStatus(record.status),
+        );
+        ackTaskDispatchPublication(tx, publication);
+      });
+      if (
+        outcome.kind !== "archived" &&
+        record.status === "spawning" &&
+        (record.spawnIntent?.phase === "queued" ||
+          record.spawnIntent?.phase === "workspace_ready") &&
+        !this.durableSpawnRuns.has(record.id)
+      ) {
+        await this.withDispatchGitLock(record, async () => {
+          void this.startBackgroundSpawn(await this.prepareRecoveredSpawn(record));
+        });
+      }
+    });
+  }
+
+  // Existing exact receipts need no checkout to acknowledge. A new file is allowed only after
+  // validating the immutable plan while the checkout guard is still held.
+  private async withVerifiedDispatchCheckout<T>(
+    candidate: SessionRecord,
+    perform: (invalid?: Error) => T | Promise<T>,
+  ): Promise<T> {
+    const state = { entered: false };
+    try {
+      return await this.withDispatchGitLock(candidate, async () => {
+        state.entered = true;
+        try {
+          await this.validateTaskDispatchCheckout(candidate);
+        } catch (error) {
+          return perform(error instanceof Error ? error : new Error(String(error)));
+        }
+        return perform();
+      });
+    } catch (error) {
+      if (state.entered) throw error;
+      return perform(error instanceof Error ? error : new Error(String(error)));
+    }
+  }
+
+  private logTaskDispatchPublication(record: SessionRecord): void {
+    const intent = record.spawnIntent;
+    if (!intent) throw new Error("Task dispatch publication lost its queued intent");
+    this.logEvent("session.spawn.started", {
+      level: "info",
+      sessionId: record.id,
+      projectId: record.project,
+      message: `Spawning ${record.id}`,
+      details: {
+        agent: record.agent,
+        branch: record.branch,
+        worktree: record.worktree,
+        defaultBranch: intent.defaultBranch,
+        branchSource: record.branchSource ?? null,
+        mode: "background",
+      },
+    });
+    this.logUserInput(record.id, record.project, {
+      kind: "spawn_prompt",
+      text: record.prompt,
+      source: "spawn_background",
+      attachments: [],
+    });
   }
 
   private revokeTaskGrant(
@@ -23981,7 +24337,7 @@ export class SessionService {
             .run(runId, launchId);
           return null;
         });
-        if (recovered) this.registerOwnedDurableSpawn(recovered);
+        if (recovered) this.registerDurableSpawn(recovered);
         removeTaskGrantRetirement(dataDir, retirement);
         this.taskGrantRetirements.delete(key);
       } catch (error) {
@@ -24081,6 +24437,7 @@ export class SessionService {
     if (!launch || !taskId || !this.taskAuthority)
       throw new Error("Task dispatcher cannot issue a private launch");
     const token = this.taskBinder.dispatchTransaction((tx) => {
+      this.requireTaskDispatchOwner(tx, record);
       const attempt = queueAttempt(tx, runId);
       const run = tx.getRun(record.project, runId);
       if (
@@ -24164,7 +24521,7 @@ export class SessionService {
   }
 
   private startBackgroundSpawn(prepared: PreparedSpawn): Promise<SessionView> {
-    if (this.admissionStopped || !this.ownsTaskDispatch(prepared.placeholder)) {
+    if (this.admissionStopped) {
       const cancelled = Promise.reject<SessionView>(new SpawnAdmissionCancelledError("disposed"));
       void cancelled.catch(() => {});
       return cancelled;
@@ -24194,10 +24551,22 @@ export class SessionService {
                 sessionId: prepared.sessionId,
               });
               try {
-                await this.withWorkspaceLifecycleLocks(prepared.sessionId, async () => {
+                const beforeLaunch = async () => {
                   const current = readSession(this.config.dataDir, prepared.sessionId);
                   if (!current || current.status !== "spawning") {
                     throw new SpawnAdmissionCancelledError("killed");
+                  }
+                  const dispatch = dispatchRunId(current);
+                  if (dispatch) {
+                    try {
+                      await this.withDispatchGitLock(current, async () => {
+                        await this.validateTaskDispatchCheckout(current);
+                        this.assertTaskDispatchRuntimeOwner(current);
+                      });
+                    } catch (error) {
+                      this.logTaskDispatchRecovery(dispatch, error);
+                      return false;
+                    }
                   }
                   if (!current.worktree && !prepared.request.reuseWorkspaceSessionId) {
                     const project = prepared.request.bootstrap
@@ -24220,7 +24589,15 @@ export class SessionService {
                     this.claimPrAlertsLocked(current, "resume");
                   }
                   this.pendingSpawnIds.delete(prepared.sessionId);
-                });
+                  return true;
+                };
+                const admitted = dispatchRunId(prepared.placeholder)
+                  ? await this.withSessionLifecycleLocks(
+                      this.dispatchLifecycleIds(prepared.placeholder),
+                      beforeLaunch,
+                    )
+                  : await this.withWorkspaceLifecycleLocks(prepared.sessionId, beforeLaunch);
+                if (!admitted) return;
               } finally {
                 this.removeSpawnAdmissionWaiter(reservation);
                 this.admissionReservations.delete(reservation);
@@ -24232,10 +24609,18 @@ export class SessionService {
             }
           } catch (error) {
             if (!(error instanceof SpawnAdmissionCancelledError)) {
-              this.holdDurableSpawn(
-                prepared.sessionId,
-                error instanceof Error ? error.message : String(error),
-              );
+              const dispatch = dispatchRunId(prepared.placeholder);
+              if (
+                dispatch &&
+                error instanceof TaskError &&
+                error.payload.code === "task_store_busy"
+              )
+                this.logTaskDispatchRecovery(dispatch, error);
+              else
+                this.holdDurableSpawn(
+                  prepared.sessionId,
+                  error instanceof Error ? error.message : String(error),
+                );
             }
           } finally {
             this.durableSpawnRuns.delete(prepared.sessionId);
@@ -24275,25 +24660,16 @@ export class SessionService {
   }
 
   private registerDurableSpawn(record: SessionRecord): void {
-    if (
-      !record.spawnIntent ||
-      isTerminalSessionStatus(record.status) ||
-      !this.ownsTaskDispatch(record)
-    )
-      return;
-    this.registerOwnedDurableSpawn(record);
-  }
-
-  private registerOwnedDurableSpawn(record: SessionRecord): void {
+    if (!record.spawnIntent || isTerminalSessionStatus(record.status)) return;
     const registration = this.durableSpawnIds.get(record.id);
     if (!registration) this.durableSpawnIds.set(record.id, {});
     else if (
       !codexStartupImageIds(record).length ||
-      record.spawnIntent?.submission.state !== "uncertain"
+      record.spawnIntent.submission.state !== "uncertain"
     )
       delete registration.progress;
     this.spawnsInFlight.add(record.id);
-    const phase = record.spawnIntent?.phase;
+    const phase = record.spawnIntent.phase;
     if (phase === "queued" || phase === "workspace_ready") {
       this.pendingSpawnIds.add(record.id);
     } else {
@@ -24310,35 +24686,7 @@ export class SessionService {
       ),
     )) {
       this.registerDurableSpawn(record);
-      if (
-        this.taskAuthority &&
-        dispatchRunId(record) &&
-        record.spawnIntent &&
-        !this.ownsTaskDispatch(record)
-      ) {
-        this.retireRefundedTaskDispatch(record.id);
-      }
     }
-  }
-
-  private retireRefundedTaskDispatch(sessionId: string): void {
-    void this.trackBackgroundLoop(
-      this.withWorkspaceLifecycleLocks(sessionId, async () => {
-        const record = readSession(this.config.dataDir, sessionId);
-        const runId = record && dispatchRunId(record);
-        if (!record || !runId || !record.spawnIntent) return;
-        const refunded = this.taskBinder.dispatchTransaction(
-          (tx) => queueAttempt(tx, runId)?.state === "refunded",
-        );
-        if (refunded) this.retireUnownedTaskDispatch(record);
-      }).catch((error: unknown) => {
-        this.logEvent("task.queue.cleanup_failed", {
-          level: "warn",
-          sessionId,
-          message: error instanceof Error ? error.message : String(error),
-        });
-      }),
-    );
   }
 
   private holdDurableSpawn(sessionId: string, reason: string, recovery?: SessionRecord): void {
@@ -24367,11 +24715,7 @@ export class SessionService {
 
   private async prepareRecoveredSpawn(record: SessionRecord): Promise<PreparedSpawn> {
     const current = readSession(this.config.dataDir, record.id);
-    if (
-      !current?.spawnIntent ||
-      isTerminalSessionStatus(current.status) ||
-      !this.ownsTaskDispatch(current)
-    )
+    if (!current?.spawnIntent || isTerminalSessionStatus(current.status))
       throw new SpawnAdmissionCancelledError("killed");
     if (this.lifecycleIdsFor(current).join("\0") !== this.lifecycleIdsFor(record).join("\0"))
       throw new Error(`PR alert recovery lineage changed for ${record.id}`);
@@ -24381,6 +24725,12 @@ export class SessionService {
     const project = intent.request.bootstrap
       ? this.resolveSpawnTarget(intent.request, "carried").project
       : this.getProject(record.project);
+    const dispatch = dispatchRunId(record);
+    if (dispatch) {
+      if (record.status !== "spawning") throw new SpawnAdmissionCancelledError("killed");
+      this.assertTaskDispatchRuntimeOwner(record);
+      await this.validateTaskDispatchCheckout(record);
+    }
     const freshInPlace = !record.worktree && !intent.request.reuseWorkspaceSessionId;
     if (freshInPlace) await this.assertReservedInPlaceCheckout(record, project);
     if (intent.request.prAlertOwner === true || record.prAlertTransfer) {
@@ -24394,7 +24744,9 @@ export class SessionService {
       return { id, name, path: artifact.path };
     });
     let reuseWorkspacePath =
-      intent.request.reuseWorkspaceSessionId || intent.phase !== "queued"
+      record.taskDispatchReceipt?.plan.kind === "join" ||
+      intent.request.reuseWorkspaceSessionId ||
+      (!dispatch && intent.phase !== "queued")
         ? record.worktreePath
         : undefined;
     if (!reuseWorkspacePath && record.worktree && workspaceExists(record.worktreePath)) {
@@ -24424,7 +24776,7 @@ export class SessionService {
       defaultBranch: intent.defaultBranch,
       sessionId: record.id,
       ...(reuseWorkspacePath ? { reuseWorkspacePath } : {}),
-      ...(reuseWorkspacePath || freshInPlace
+      ...(reuseWorkspacePath || freshInPlace || dispatch
         ? {
             resolvedBranch: {
               branch: record.branch,
@@ -24714,7 +25066,7 @@ export class SessionService {
       (await waitForOpenCodeLaunchMessage(record.agentSessionId, record.worktreePath, 0));
     if (evidence.state === "absent") {
       const fenceStartupReceipt = hasRunningCodexStartupCheckpoint(record);
-      await this.withWorkspaceLifecycleLocks(record.id, async () => {
+      const resumedDispatch = await this.withWorkspaceLifecycleLocks(record.id, async () => {
         let current = readSession(this.config.dataDir, record.id);
         if (
           this.admissionStopped ||
@@ -24792,8 +25144,10 @@ export class SessionService {
         delete resumed.errorSource;
         writeSession(this.config.dataDir, resumed);
         this.registerDurableSpawn(resumed);
+        if (dispatch) return resumed;
         void this.startBackgroundSpawn(await this.prepareRecoveredSpawn(resumed));
       });
+      if (resumedDispatch) await this.startRecoveredTaskDispatch(resumedDispatch);
       return;
     }
     if (openCodeIdentityMissing)
@@ -25017,44 +25371,61 @@ export class SessionService {
 
   private async recoverDurableSpawns(): Promise<void> {
     if (this.admissionStopped || this.durableRecoveryBusy) return;
-    this.reconcileTaskGrantRetirements();
-    const ids = [...this.durableSpawnIds.keys()].filter((id) => !this.durableSpawnRuns.has(id));
-    if (ids.length === 0) return;
-    const sessionId = ids[this.durableRecoveryCursor++ % ids.length];
-    if (!sessionId) return;
-    const record = readSession(this.config.dataDir, sessionId);
-    if (
-      !record?.spawnIntent ||
-      isTerminalSessionStatus(record.status) ||
-      !this.ownsTaskDispatch(record)
-    ) {
-      this.durableSpawnIds.delete(sessionId);
-      this.pendingSpawnIds.delete(sessionId);
-      this.spawnsInFlight.delete(sessionId);
-      return;
-    }
     this.durableRecoveryBusy = true;
     try {
-      if (record.spawnIntent.phase === "queued" || record.spawnIntent.phase === "workspace_ready") {
-        const prepared =
-          record.spawnIntent.request.prAlertOwner === true || record.prAlertTransfer
-            ? await this.withWorkspaceLifecycleLocks(record.id, () =>
-                this.prepareRecoveredSpawn(record),
-              )
-            : await this.prepareRecoveredSpawn(record);
-        void this.startBackgroundSpawn(prepared);
-      } else {
-        await this.recoverDurableRuntime(record);
+      this.reconcileTaskGrantRetirements();
+      await this.drainTaskDispatchPublications();
+      const ids = [...this.durableSpawnIds.keys()].filter((id) => !this.durableSpawnRuns.has(id));
+      const sessionId = ids.length > 0 ? ids[this.durableRecoveryCursor++ % ids.length] : undefined;
+      if (!sessionId) return;
+      const record = readSession(this.config.dataDir, sessionId);
+      if (!record?.spawnIntent || isTerminalSessionStatus(record.status)) {
+        this.durableSpawnIds.delete(sessionId);
+        this.pendingSpawnIds.delete(sessionId);
+        this.spawnsInFlight.delete(sessionId);
+        return;
       }
-    } catch (error) {
-      this.holdDurableSpawn(
-        sessionId,
-        error instanceof Error ? error.message : String(error),
-        record,
-      );
+      const dispatch = dispatchRunId(record);
+      try {
+        if (
+          record.spawnIntent.phase === "queued" ||
+          record.spawnIntent.phase === "workspace_ready"
+        ) {
+          if (dispatch) {
+            await this.startRecoveredTaskDispatch(record);
+          } else {
+            const prepared =
+              record.spawnIntent.request.prAlertOwner === true || record.prAlertTransfer
+                ? await this.withWorkspaceLifecycleLocks(record.id, () =>
+                    this.prepareRecoveredSpawn(record),
+                  )
+                : await this.prepareRecoveredSpawn(record);
+            void this.startBackgroundSpawn(prepared);
+          }
+        } else {
+          if (dispatch) this.assertTaskDispatchRuntimeOwner(record);
+          await this.recoverDurableRuntime(record);
+        }
+      } catch (error) {
+        if (dispatch) this.logTaskDispatchRecovery(dispatch, error);
+        else
+          this.holdDurableSpawn(
+            sessionId,
+            error instanceof Error ? error.message : String(error),
+            record,
+          );
+      }
     } finally {
       this.durableRecoveryBusy = false;
     }
+  }
+
+  private async startRecoveredTaskDispatch(record: SessionRecord): Promise<void> {
+    await this.withSessionLifecycleLocks(this.dispatchLifecycleIds(record), () =>
+      this.withDispatchGitLock(record, async () => {
+        void this.startBackgroundSpawn(await this.prepareRecoveredSpawn(record));
+      }),
+    );
   }
 
   async spawnShepherd(
@@ -26733,7 +27104,6 @@ export class SessionService {
     if (!session) {
       throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
     }
-    this.assertTaskDispatchActivated(session);
     if (queuedNativeOverride || request.queue !== false) this.assertQueueConsent(session);
     this.assertTokenBudgetAllowsActivation(session);
     if (!hasMessageContent(request)) {
@@ -34423,7 +34793,6 @@ export class SessionService {
     if (!current) {
       throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
     }
-    this.assertTaskDispatchActivated(current);
     const owner = this.beginLifecycle("restore", [sessionId], request.operationId);
     const operation = createRestoreOperation(options?.signal, () => this.lifecycle.owns(owner));
     try {
@@ -34465,7 +34834,6 @@ export class SessionService {
             if (!current || current.tmuxSession !== hint.tmuxSession) {
               throw new Error(`Session ${sessionId} changed before restore`);
             }
-            this.assertTaskDispatchActivated(current);
             if (request.restart === true) {
               operation?.assertActive();
               if (current.queuedMessages?.coldInput) {
@@ -36808,7 +37176,6 @@ export class SessionService {
     if (!session) {
       throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
     }
-    this.assertTaskDispatchActivated(session);
     if (
       session.status !== "running" &&
       session.status !== "spawning" &&
@@ -39897,7 +40264,6 @@ export class SessionService {
       return { session, runtime };
     }
     const protectedRuntime = (ownedPane?: Promise<void>) =>
-      this.taskDispatchIsStaged(session) ||
       this.spawnsInFlight.has(session.id) ||
       this.launchesInFlight.has(session.id) ||
       this.lifecycle.snapshot(session.id).revision !== probeRevision ||
@@ -42035,6 +42401,7 @@ export class SessionService {
       handoffSourceId: _handoffSourceId,
       blockedTriggerNotices: _blockedTriggerNotices,
       spawnIntent: _spawnIntent,
+      taskDispatchReceipt: _taskDispatchReceipt,
       sidecarLaunches: _sidecarLaunches,
       branchSource: _branchSource,
       error: _error,
@@ -42725,6 +43092,7 @@ export class SessionService {
       handoffSourceId: _handoffSourceId,
       blockedTriggerNotices: _blockedTriggerNotices,
       spawnIntent: _spawnIntent,
+      taskDispatchReceipt: _taskDispatchReceipt,
       sidecarLaunches: _sidecarLaunches,
       tokenUsage: _tokenUsage,
       preflightTokenUsage: _preflightTokenUsage,
