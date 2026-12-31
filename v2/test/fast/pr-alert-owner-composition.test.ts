@@ -22,6 +22,7 @@ import { join } from "node:path";
 import type * as metadataModule from "../../src/metadata.js";
 import type * as workspaceModule from "../../src/workspace.js";
 import type { ReviewEventData, SessionRecord, SessionView } from "../../src/types.js";
+import { DELIVERY_MAX_ATTEMPTS } from "../../src/types.js";
 
 beforeEach(() => resetSessionServiceHarness(() => []));
 afterEach(() => disposeSessionServiceHarness());
@@ -257,6 +258,12 @@ it.each([
   "archived-behind-no-evidence",
   "archiving-behind",
   "ack-binding-retry",
+  "definite-enter-rejected",
+  "definite-enter-exhausted",
+  "temporary-owner-lookup",
+  "temporary-owner-missing",
+  "temporary-lookup-during-restore",
+  "task-writer-busy",
 ] as const)("restarts durable PR alert work for %s owner", async (scenario) => {
   const config = baseConfig();
   const crossRoute = scenario === "behind-cross-route";
@@ -267,6 +274,15 @@ it.each([
   const archivedOwner = scenario.startsWith("archived-behind") || archiveInProgress || unarchived;
   const behindAlert = crossRoute || behindConflict || archivedOwner;
   const ackRetry = scenario === "ack-binding-retry";
+  const enterExhausted = scenario === "definite-enter-exhausted";
+  const enterRejected = scenario === "definite-enter-rejected" || enterExhausted;
+  const nativeDelivery = ackRetry || enterRejected;
+  const lookupDuringRestore = scenario === "temporary-lookup-during-restore";
+  const lookupInitiallyBlocked =
+    scenario === "temporary-owner-lookup" || scenario === "temporary-owner-missing";
+  let temporaryLookup = lookupInitiallyBlocked;
+  let taskWriterBusy = scenario === "task-writer-busy";
+  let writerHolds = 0;
   const claimChanged = scenario === "claim-changed-before-paste";
   const heldBeforePaste = scenario === "memory-held-before-paste";
   let memoryHold = false;
@@ -307,7 +323,7 @@ it.each([
     tmuxSession: "api-1",
     launchCommand: "claude",
     status:
-      scenario === "working" || ackRetry
+      scenario === "working" || nativeDelivery
         ? "running"
         : scenario === "errored"
           ? "errored"
@@ -397,6 +413,11 @@ it.each([
     });
   };
   vi.spyOn(service, "get").mockImplementation(async (id) => {
+    if (temporaryLookup) {
+      const message = `Session not found: ${id}`;
+      if (scenario === "temporary-owner-missing") throw new SessionResourceNotFoundError(message);
+      throw new Error(message);
+    }
     const current = sessions.get(id);
     if (!current) {
       if (scenario === "missing-owner-lookup-race" && !replacedDuringLookup) {
@@ -410,6 +431,22 @@ it.each([
   const restore = vi.spyOn(service, "restore").mockImplementation(async (id, _, options) => {
     expect(id).toBe(owner.id);
     expect(options?.allowPrAlertRestore?.(sessions.get(id)!)).toBe(true);
+    if (taskWriterBusy) {
+      writerHolds += 1;
+      const { TaskError } = await import("../../src/tasks.js");
+      throw new TaskError({
+        code: "task_writer_busy",
+        project: owner.project,
+        taskId: "task-1",
+        holder: "api-sibling",
+        error: "Task worktree already has a writing session",
+      });
+    }
+    if (lookupDuringRestore && !injectedRace) {
+      injectedRace = true;
+      temporaryLookup = true;
+      throw new SessionNotRestorableError(id, "older restore could not inspect workspace", []);
+    }
     if (scenario === "orphan") throw new SessionNotRestorableError(id, "missing workspace", []);
     if (scenario === "exhausted") throw new Error("restore launch failed");
     sessions.set(id, { ...sessions.get(id)!, status: "running" });
@@ -418,13 +455,33 @@ it.each([
     return view();
   });
   const deliver = vi.spyOn(service, "deliver");
-  if (ackRetry) {
+  if (nativeDelivery) {
     mockClaudeSessionStatus("waiting", "idle");
     mockClaudeJsonlState("waiting");
-    createAgentSubmitAckBindingMock.mockResolvedValue(null);
+    createAgentSubmitAckBindingMock.mockResolvedValue(
+      ackRetry
+        ? null
+        : {
+            baseline: { agent: "claude", file: "/x.jsonl", size: 0 },
+            scan: vi.fn().mockResolvedValue({ found: true, lastScannedFile: null }),
+          },
+    );
+    const { SensitiveTmuxTransportError } = await import("../../src/runtime-tmux.js");
     sendSensitiveMessageToTmuxMock.mockImplementation(
       async (_, __, options: { beforePaste?: () => void }) => {
         options.beforePaste?.();
+        if (
+          enterExhausted ||
+          (enterRejected && sendSensitiveMessageToTmuxMock.mock.calls.length === 1)
+        ) {
+          const [record] = readPendingSendBatches(config.dataDir).values();
+          expect(record?.claim?.submission?.phase).toBe("submitting");
+          throw new SensitiveTmuxTransportError({
+            code: "sensitive_tmux_submit_failed",
+            operation: "submit-key-rejected",
+            sessionName: owner.id,
+          });
+        }
       },
     );
   } else {
@@ -451,7 +508,12 @@ it.each([
         throw new Error("PR alert input was refused before paste");
       }
       options?.observeDelivery?.("input-started");
-      if (scenario === "unknown") throw new Error("native input outcome unknown");
+      if (scenario === "unknown") {
+        throw Object.assign(new Error("native input outcome unknown"), {
+          name: "SensitiveTmuxTransportError",
+          operation: "submit-key-rejected",
+        });
+      }
       options?.observeDelivery?.("accepted");
       if (scenario === "ack-then-error") throw new Error("post-ACK bookkeeping failed");
       return view();
@@ -742,6 +804,33 @@ it.each([
       expect(readPendingSendBatches(config.dataDir).size).toBe(2);
     }
     runtime.nudgeSession(owner.id);
+    if (taskWriterBusy) {
+      await vi.advanceTimersByTimeAsync(120_000);
+      const [pending] = readPendingSendBatches(config.dataDir).values();
+      expect(writerHolds).toBeGreaterThan(DELIVERY_MAX_ATTEMPTS);
+      expect(pending?.prAlert?.occurrenceId).toBe(event.occurrenceId);
+      expect(pending?.claim).toBeUndefined();
+      expect(pending?.retryAccounting?.[0]?.deliveryAttempts).toBe(0);
+      expect(deliver).not.toHaveBeenCalled();
+      expect(spawn).not.toHaveBeenCalled();
+      await runtime.stop();
+      runtime = start();
+      taskWriterBusy = false;
+      await vi.advanceTimersByTimeAsync(30_000);
+    }
+    if (temporaryLookup || lookupDuringRestore) {
+      await vi.advanceTimersByTimeAsync(10_000);
+      const [pending] = readPendingSendBatches(config.dataDir).values();
+      expect(pending?.prAlert?.occurrenceId).toBe(event.occurrenceId);
+      expect(pending?.claim).toBeUndefined();
+      expect(pending?.retryAccounting?.[0]?.deliveryAttempts).toBe(lookupDuringRestore ? 1 : 0);
+      expect(spawn).not.toHaveBeenCalled();
+      expect(deliver).not.toHaveBeenCalled();
+      await runtime.stop();
+      runtime = start();
+      temporaryLookup = false;
+      await vi.advanceTimersByTimeAsync(30_000);
+    }
     if (claimChanged || heldBeforePaste) {
       await vi.advanceTimersByTimeAsync(getIdleWaitBeforeFlushMs() + 5_000);
       if (heldBeforePaste) {
@@ -783,6 +872,30 @@ it.each([
         ),
       ).toBe(false);
     }
+    if (enterRejected) {
+      await vi.advanceTimersByTimeAsync(getIdleWaitBeforeFlushMs() + 5_000);
+      const [pending] = readPendingSendBatches(config.dataDir).values();
+      expect(sendSensitiveMessageToTmuxMock).toHaveBeenCalledTimes(1);
+      expect(pending?.claim).toBeUndefined();
+      expect(pending?.prAlert?.occurrenceId).toBe(event.occurrenceId);
+      expect(pending?.retryAccounting?.[0]?.deliveryAttempts).toBe(1);
+      await runtime.stop();
+      runtime = start();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(sendSensitiveMessageToTmuxMock).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(
+        enterExhausted ? 2_000_000 : getIdleWaitBeforeFlushMs() + 15_000,
+      );
+      expect(sendSensitiveMessageToTmuxMock).toHaveBeenCalledTimes(
+        enterExhausted ? DELIVERY_MAX_ATTEMPTS : 2,
+      );
+      expect(
+        logSpurEventMock.mock.calls.filter(
+          ([, entry]) =>
+            entry.event === "trigger.send.dropped" && entry.details?.reason === "retry_exhausted",
+        ),
+      ).toHaveLength(enterExhausted ? 1 : 0);
+    }
     await vi.waitFor(() => {
       expect(readPendingSendBatches(config.dataDir).size).toBe(0);
       if (orphan) expect(spawn).toHaveBeenCalledTimes(1);
@@ -797,14 +910,22 @@ it.each([
       expect(readGitHubSourceSnapshot(config.dataDir, "api", "checks", owner.id)).toBeNull();
     }
     expect(restore).toHaveBeenCalledTimes(
-      discarded || missingOwner || scenario === "working" || ackRetry
+      discarded || missingOwner || scenario === "working" || nativeDelivery
         ? 0
         : scenario === "exhausted"
           ? 8
-          : 1,
+          : lookupDuringRestore
+            ? 2
+            : writerHolds + 1,
     );
     expect(deliver).toHaveBeenCalledTimes(
-      orphan || discarded || missingOwner ? 0 : ackRetry || claimChanged || heldBeforePaste ? 2 : 1,
+      orphan || discarded || missingOwner
+        ? 0
+        : enterExhausted
+          ? DELIVERY_MAX_ATTEMPTS
+          : nativeDelivery || claimChanged || heldBeforePaste
+            ? 2
+            : 1,
     );
     if (crossRoute || newUnarchivedEpisode)
       expect(deliver.mock.calls[0]?.[1]).toContain("Current behind episode");
@@ -848,6 +969,14 @@ it.each([
       expect(
         logSpurEventUncollapsedMock.mock.calls.some(
           ([, entry]) => entry.event === "trigger.send.unknown",
+        ),
+      ).toBe(false);
+    }
+    if (enterRejected || lookupDuringRestore || lookupInitiallyBlocked || writerHolds > 0) {
+      expect(
+        logSpurEventUncollapsedMock.mock.calls.some(
+          ([, entry]) =>
+            entry.event === "trigger.send.unknown" || entry.event === "github:pr_alert_orphaned",
         ),
       ).toBe(false);
     }

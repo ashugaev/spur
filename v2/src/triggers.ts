@@ -73,6 +73,7 @@ import type { EventBus } from "./event-bus.js";
 import type { SpurEvent } from "./event-sources/types.js";
 import { workspaceIdOf } from "./session-desk.js";
 import { SessionLifecycleError } from "./session-lifecycle.js";
+import { TaskError } from "./tasks.js";
 import {
   getIdleWaitBeforeFlushMs,
   isIdleEnoughToReceive,
@@ -1342,7 +1343,13 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       return false;
     const { sessionId, prUrl, prNumber, repo } = payload;
     const owner = readSession(deps.config.dataDir, sessionId);
-    if (owner && (holdsPrAlert(owner) || owner.status === "running" || owner.status === "spawning"))
+    if (
+      owner &&
+      (reason === "owner_session_missing" ||
+        holdsPrAlert(owner) ||
+        owner.status === "running" ||
+        owner.status === "spawning")
+    )
       return false;
     if (
       owner
@@ -2133,8 +2140,9 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
               return { status: "delivered" };
             });
           } catch (error) {
-            const definiteRejection =
-              !accepted && !prInputStarted() && isSensitiveSubmitRejected(error);
+            // PR alerts claim before paste. A typed Enter rejection proves
+            // no submit even after that conservative marker was persisted.
+            const definiteRejection = !accepted && isSensitiveSubmitRejected(error);
             if (definiteRejection) {
               rejectedSends.set(rejectionKey(batch.workId, claimId), {
                 queueKey,
@@ -2217,7 +2225,8 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
                 (restoring &&
                   (memoryHoldEngaged() ||
                     error instanceof SessionLifecycleError ||
-                    error instanceof SessionStartingError))
+                    error instanceof SessionStartingError ||
+                    (error instanceof TaskError && error.payload.code === "task_writer_busy")))
               ) {
                 if (conflictClaims.length > 0) autoPing.refundMergeConflict(batch.routeFingerprint);
                 refundSubmitted();
@@ -2301,6 +2310,10 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
                 `[trigger:${batch.projectId}/${batch.triggerId}] failed to deliver queued updates: ${message}`,
               );
               const current = await loadSessionOrClear(queueKey, batch, claimId);
+              if (current === undefined) {
+                persistResult();
+                return { status: "failed", error: message };
+              }
               if (current && isClosedState(current.state) && !batch.prAlert) {
                 for (const entry of batch.retryAccounting) {
                   if (isChargedSubmission(entry, submitted)) entry.nextAttemptAt = 0;
@@ -2555,12 +2568,32 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
     queueKey: string,
     batch: PendingBatch,
     claimId?: string,
-  ): Promise<SessionView | null> => {
+  ): Promise<SessionView | null | undefined> => {
     const expectedRevision = batch.revision;
     try {
       return await deps.sessionService.get(batch.batch.sessionId);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
+      const sessionId = batch.batch.sessionId;
+      if (
+        batch.prAlert &&
+        !(
+          error instanceof SessionResourceNotFoundError &&
+          message === `Session not found: ${sessionId}`
+        )
+      ) {
+        // Undefined defers settlement. A failed read does not prove the owner is gone.
+        logTriggerEvent(deps.config.dataDir, "trigger.send.failed", {
+          level: "warn",
+          sessionId,
+          projectId: batch.projectId,
+          sourceId: batch.sourceId,
+          triggerId: batch.triggerId,
+          message: `Deferred queued PR alert for ${sessionId}: ${message}`,
+          details: { reason: "session_lookup_failed" },
+        });
+        return undefined;
+      }
       const settleLookupFailure = () => {
         if (stopped || pendingBatches.get(queueKey)?.revision !== expectedRevision) return;
         if (
