@@ -1,5 +1,6 @@
 import { open, readFile, stat } from "node:fs/promises";
 import { createHash, type Hash } from "node:crypto";
+import { join } from "node:path";
 import { SCAN_CHUNK_BYTES, scanJsonlLines } from "./jsonl-scan.js";
 import { isSpurToolCommand } from "./snapshots.js";
 import { menuOptionDescription } from "./session-request.js";
@@ -62,8 +63,16 @@ export interface ParsedRecord {
   sessionId?: string;
   tokenUsage?: ClaudeMessageTokenUsage;
   advisorTokenUsages?: ClaudeTokenUsageEntry[];
+  /** Present on turn_duration snapshots, including zero when the count is omitted. */
+  pendingBackgroundAgentCount?: number;
+  ownedBackgroundAgentId?: string;
   timestampMs: number;
   ownTimestampMs?: number;
+}
+
+interface ClaudeBackgroundState {
+  snapshot?: { count: number; timestampMs?: number };
+  ownedAgentIds: Set<string>;
 }
 
 export interface ClaudeJsonlReaderState {
@@ -78,6 +87,7 @@ export interface ClaudeJsonlReaderState {
   usageByMessage?: Map<string, ClaudeMessageTokenUsage>;
   generationId?: string;
   fileIno?: number;
+  background?: ClaudeBackgroundState;
 }
 
 /**
@@ -90,9 +100,11 @@ export interface ClaudeConversationReaderState {
   fileIno?: number;
   lastOffset: number;
   lastMtimeMs: number;
+  prefixHash?: string;
   tailEntries: TranscriptEntry[];
   tailRecords: ParsedRecord[];
   totalEntries: number;
+  background?: ClaudeBackgroundState;
 }
 
 const TAIL_RECORD_LIMIT = 50;
@@ -133,6 +145,69 @@ export const CONVERSATION_PAGE_ENTRIES = 100;
 export const MAX_RETAINED_CONVERSATION_ENTRIES = 300;
 // Activity window: inside → working. Past it: tool_use/plain-user → waiting; tool_result with no follow-up → needs_input (agent stalled).
 export const ACTIVITY_WINDOW_MS = 60_000;
+
+function foldClaudeBackground(
+  previous: ClaudeBackgroundState | undefined,
+  records: ParsedRecord[],
+): ClaudeBackgroundState {
+  const background: ClaudeBackgroundState = {
+    ...previous,
+    ownedAgentIds: new Set(previous?.ownedAgentIds),
+  };
+  for (const record of records) {
+    if (record.ownedBackgroundAgentId) {
+      background.ownedAgentIds.add(record.ownedBackgroundAgentId);
+    }
+    if (record.pendingBackgroundAgentCount !== undefined) {
+      background.snapshot = {
+        count: record.pendingBackgroundAgentCount,
+        ...(record.ownTimestampMs !== undefined ? { timestampMs: record.ownTimestampMs } : {}),
+      };
+    }
+  }
+  return background;
+}
+
+async function resolveClaudeJsonlState(
+  records: ParsedRecord[],
+  nowMs: number,
+  fileMtimeMs: number,
+  filePath: string,
+  background: ClaudeBackgroundState | undefined,
+): Promise<SessionState> {
+  const state = classifyClaudeJsonlState(records, nowMs, fileMtimeMs);
+  const snapshot = background?.snapshot;
+  if (
+    state !== "waiting" ||
+    !background ||
+    !snapshot ||
+    snapshot.count === 0 ||
+    snapshot.timestampMs === undefined ||
+    snapshot.timestampMs > nowMs
+  ) {
+    return state;
+  }
+  if (nowMs - snapshot.timestampMs <= ACTIVITY_WINDOW_MS) return "working";
+
+  // Probe only children launched by this parent, even when its own file is unchanged.
+  const childDir = join(filePath.replace(/\.jsonl$/, ""), "subagents");
+  for (const agentId of background.ownedAgentIds) {
+    try {
+      const child = await stat(join(childDir, `agent-${agentId}.jsonl`));
+      if (
+        child.isFile() &&
+        Number.isFinite(child.mtimeMs) &&
+        child.mtimeMs <= nowMs &&
+        nowMs - child.mtimeMs <= ACTIVITY_WINDOW_MS
+      ) {
+        return "working";
+      }
+    } catch {
+      // A missing or unreadable child cannot establish activity.
+    }
+  }
+  return state;
+}
 
 /** Scan backward for the model reported by the most recent assistant record. */
 export function deriveClaudeLiveModel(records: ParsedRecord[]): string | undefined {
@@ -544,7 +619,17 @@ export function parseJsonlRecord(line: string, timestampMs: number): ParsedRecor
   }
 
   if (CLAUDE_BOOKKEEPING_RECORD_TYPES.has(type)) {
-    return { type, ...timestamps };
+    const count = parsed["pendingBackgroundAgentCount"];
+    return {
+      type,
+      ...timestamps,
+      ...(type === "system" && parsed["subtype"] === "turn_duration"
+        ? {
+            pendingBackgroundAgentCount:
+              typeof count === "number" && Number.isSafeInteger(count) && count >= 0 ? count : 0,
+          }
+        : {}),
+    };
   }
 
   const role = extractRole(parsed, message);
@@ -632,10 +717,22 @@ export function parseJsonlRecord(line: string, timestampMs: number): ParsedRecor
 
   if (role === "user") {
     const blocks = contentBlocks(message);
+    const result = parsed["toolUseResult"];
+    const launch =
+      type === "user" && typeof result === "object" && result !== null && !Array.isArray(result)
+        ? (result as Record<string, unknown>)
+        : undefined;
+    const agentId = launch?.["agentId"];
     return {
       type: "user",
       role: hasBlockType(blocks, "tool_result") ? "tool_result" : "user",
       ...(hasInterruptMarker(message, blocks) ? { interrupted: true } : {}),
+      ...(launch?.["isAsync"] === true &&
+      launch["status"] === "async_launched" &&
+      typeof agentId === "string" &&
+      /^[A-Za-z0-9_-]+$/.test(agentId)
+        ? { ownedBackgroundAgentId: agentId }
+        : {}),
       ...timestamps,
     };
   }
@@ -744,11 +841,9 @@ export async function readClaudeJsonlState(
   // With a pinned id, resolve the transcript by id and never fall back to the
   // newest-mtime scan (which could cross-bind to a sibling session sharing the
   // worktree). Legacy sessions with no pinned id keep the mtime scan.
-  const filePath =
-    reader?.filePath ??
-    (agentSessionId
-      ? await sessionFileForId(worktreePath, agentSessionId)
-      : await findLatestSessionFile(worktreePath));
+  const filePath = agentSessionId
+    ? await sessionFileForId(worktreePath, agentSessionId)
+    : (reader?.filePath ?? (await findLatestSessionFile(worktreePath)));
   if (!filePath) {
     return null;
   }
@@ -854,7 +949,13 @@ export async function readClaudeJsonlState(
     const cachedLiveModel = deriveClaudeLiveModel(currentReader.tailRecords);
     const tokenUsage = usageSample();
     return {
-      state: classifyClaudeJsonlState(currentReader.tailRecords, Date.now(), fileStat.mtimeMs),
+      state: await resolveClaudeJsonlState(
+        currentReader.tailRecords,
+        Date.now(),
+        fileStat.mtimeMs,
+        filePath,
+        currentReader.background,
+      ),
       reader: currentReader,
       rateLimit: detectLimit(currentReader.tailRecords),
       serverError: hasTrailingClaudeServerError(currentReader.tailRecords),
@@ -955,6 +1056,7 @@ export async function readClaudeJsonlState(
     lastMtimeMs: fileStat.mtimeMs,
     prefixHash: prefixHasher.digest("hex"),
     tailRecords: combined,
+    background: foldClaudeBackground(currentReader.background, newRecords),
     rateLimitCounts,
     usageByMessage,
     ...(currentReader.generationId ? { generationId: currentReader.generationId } : {}),
@@ -968,7 +1070,13 @@ export async function readClaudeJsonlState(
   const liveModel = deriveClaudeLiveModel(combined);
   const tokenUsage = usageSample();
   return {
-    state: classifyClaudeJsonlState(combined, nowMs, fileStat.mtimeMs),
+    state: await resolveClaudeJsonlState(
+      combined,
+      nowMs,
+      fileStat.mtimeMs,
+      filePath,
+      nextReader.background,
+    ),
     reader: nextReader,
     rateLimit: detectLimit(combined),
     serverError: hasTrailingClaudeServerError(combined),
@@ -1154,19 +1262,22 @@ export async function readClaudeConversationTail(
     return null;
   }
 
-  // Rebuild from scratch when there is no reader, the transcript file changed,
-  // the file shrank below our last offset (truncation/rotation), or its mtime
-  // moved backwards (the same path was replaced with an older file). Reading
-  // from a stale offset into rewritten bytes would emit misaligned/garbled
-  // lines. Residual gap: an in-place compaction that rewrites the same path to
-  // a size >= the old offset with a newer mtime is not detectable here and
-  // would still misalign until the next path change or shrink.
-  const reuse =
+  // Verify the consumed prefix before retaining ownership across an append.
+  const candidateReuse =
     reader !== undefined &&
     reader.filePath === filePath &&
     reader.fileIno === fileStat.ino &&
     fileStat.size >= reader.lastOffset &&
     fileStat.mtimeMs >= reader.lastMtimeMs;
+  const verifiedPrefix =
+    candidateReuse && fileStat.size > reader.lastOffset
+      ? await readClaudePrefixHash(filePath, reader.lastOffset)
+      : null;
+  const reuse =
+    candidateReuse &&
+    (fileStat.size === reader.lastOffset
+      ? fileStat.mtimeMs === reader.lastMtimeMs
+      : verifiedPrefix !== null && verifiedPrefix.copy().digest("hex") === reader.prefixHash);
   const base: ClaudeConversationReaderState = reuse
     ? reader
     : {
@@ -1190,7 +1301,13 @@ export async function readClaudeConversationTail(
   ) {
     return {
       entries: base.tailEntries,
-      state: classifyClaudeJsonlState(base.tailRecords, Date.now(), fileStat.mtimeMs),
+      state: await resolveClaudeJsonlState(
+        base.tailRecords,
+        Date.now(),
+        fileStat.mtimeMs,
+        filePath,
+        base.background,
+      ),
       totalEntries: base.totalEntries,
       startIndex: Math.max(0, base.totalEntries - base.tailEntries.length),
       hasMore: base.totalEntries > base.tailEntries.length,
@@ -1220,14 +1337,24 @@ export async function readClaudeConversationTail(
     fileIno: fileStat.ino,
     lastOffset: readOffset + chunk.consumedBytes,
     lastMtimeMs: fileStat.mtimeMs,
+    prefixHash: (reuse && verifiedPrefix ? verifiedPrefix : createHash("sha256"))
+      .update(chunk.consumedText)
+      .digest("hex"),
     tailEntries,
     tailRecords,
     totalEntries,
+    background: foldClaudeBackground(base.background, newRecords),
   };
 
   return {
     entries: tailEntries,
-    state: classifyClaudeJsonlState(tailRecords, nowMs, fileStat.mtimeMs),
+    state: await resolveClaudeJsonlState(
+      tailRecords,
+      nowMs,
+      fileStat.mtimeMs,
+      filePath,
+      nextReader.background,
+    ),
     totalEntries,
     startIndex: Math.max(0, totalEntries - tailEntries.length),
     hasMore: totalEntries > tailEntries.length,
