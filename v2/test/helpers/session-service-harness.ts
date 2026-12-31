@@ -126,9 +126,10 @@ const getReleasesMock: Mock = vi.fn();
 const getVersionMock: Mock = vi.fn();
 const reserveNextSessionIdMock: Mock = vi.fn();
 const listSessionsMock: Mock = vi.fn();
-const archiveSessionsMock = vi.fn(() => ({
+const archiveSessionsMock = vi.fn<typeof metadataModule.archiveSessions>(() => ({
   archivedIds: [],
   retainedAnchorIds: [],
+  collisionIds: [],
   archiveDir: "/tmp/sessions-archive",
 }));
 const readAvailableBacklogItemsMock: Mock = vi.fn();
@@ -936,6 +937,7 @@ vi.mock("../../src/metadata.js", async (importOriginal) => {
     telegramBindingKey: (chatId: number, messageThreadId?: number) =>
       `${chatId}:${messageThreadId ?? "main"}`,
     archiveSessions: archiveSessionsMock,
+    hasSessionArchiveShardCollision: actual.hasSessionArchiveShardCollision,
     clearGitHubPollDisabledSession: clearGitHubPollDisabledSessionMock,
     listGitHubPollDisabledSourceIds: (...args: unknown[]): string[] =>
       (listGitHubPollDisabledSourceIdsMock(...args) as string[] | undefined) ?? [],

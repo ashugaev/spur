@@ -70824,8 +70824,9 @@ describe("SessionService", () => {
           sessionGc: { ...baseConfig().sessionGc, enabled: true, olderThanDays: 0 },
         });
         archiveSessionsMock.mockReturnValueOnce({
-          archivedIds: ["api-1"] as never[],
+          archivedIds: ["api-1"],
           retainedAnchorIds: [],
+          collisionIds: [],
           archiveDir: "/tmp/sessions-archive",
         });
         readCodexConversationTailMock.mockResolvedValue(
