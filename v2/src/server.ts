@@ -138,6 +138,7 @@ import {
   dropsQueuedSend,
   startConfiguredTriggers,
   type TriggerGroupController,
+  type TriggerSendAdmissions,
 } from "./triggers.js";
 import { updateLedgerPath } from "./update-ledger.js";
 import { getVersion } from "./version.js";
@@ -1179,6 +1180,7 @@ export async function startServer(
   service.startBackgroundLoops();
   service.startTaskBindingSweep();
   const bus = new EventBus();
+  const sendAdmissions: TriggerSendAdmissions = new Map();
   let triggers: TriggerGroupController | null = null;
   let sources: Awaited<ReturnType<typeof startConfiguredSources>> | null = null;
   service.setTelegramBotIdentityReader(
@@ -1224,6 +1226,7 @@ export async function startServer(
       bus,
       sessionService: service,
       autoPing,
+      sendAdmissions,
       memoryHoldEngaged: () => service.memoryHoldEngaged(),
       noticeBlockedTrigger: (sessionId, triggerId) =>
         service.noticeBlockedTrigger(sessionId, triggerId),
@@ -4403,9 +4406,25 @@ export async function startServer(
         runtimeLogs?.stop();
         const triggerController = triggers;
         if (triggerController) {
-          await stopBounded(triggerController, remainingBudgetMs(), "triggers.stop", (message) =>
-            logEvent("daemon.shutdown.stop_timeout", { level: "warn", message }),
+          await stopBounded(
+            { stop: () => triggerController.stop({ drainAdmissions: true }) },
+            remainingBudgetMs(),
+            "triggers.stop",
+            (message) => logEvent("daemon.shutdown.stop_timeout", { level: "warn", message }),
           );
+        }
+        if (sendAdmissions.size > 0) {
+          logEvent("trigger.send.failed", {
+            level: "warn",
+            message: "Stopping with trigger updates that could not be persisted",
+            details: {
+              reason: "admission_not_persisted",
+              count: [...sendAdmissions.values()].reduce(
+                (count, staged) => count + staged.length,
+                0,
+              ),
+            },
+          });
         }
         await awaitBounded(
           "daemon.shutdown.spawn_drain_timeout",

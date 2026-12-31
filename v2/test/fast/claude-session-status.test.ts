@@ -243,6 +243,108 @@ describe("readClaudeSessionStatus", () => {
     ).resolves.toBeNull();
   });
 
+  it("requires exactly one owned interactive registration for an unbound managed Claude", async () => {
+    const sessionsDir = await makeSessionsDir();
+    const record = { cwd: "/tmp/shared", status: "busy", kind: "interactive" };
+    await writeStatus(sessionsDir, "interactive.json", {
+      ...record,
+      pid: 200,
+      status: "idle",
+      updatedAt: 1,
+    });
+    await writeStatus(sessionsDir, "headless.json", {
+      ...record,
+      pid: 201,
+      kind: "headless",
+      updatedAt: 2,
+    });
+    await writeStatus(sessionsDir, "foreign.json", { ...record, pid: 900, updatedAt: 3 });
+    const readPpid = async (pid: number) =>
+      pid === 100 ? 50 : pid === 900 ? 1 : pid >= 200 && pid <= 202 ? 100 : null;
+    const options = { panePid: 100, readPpid, requireUniquePaneInteractive: true } as const;
+
+    await expect(
+      readClaudeSessionStatus("/tmp/shared", undefined, sessionsDir, options),
+    ).resolves.toMatchObject({ pid: 200, paneOwned: true, state: "waiting" });
+    await expect(
+      readClaudeSessionStatus("/tmp/shared", undefined, sessionsDir, {
+        ...options,
+        readPpid: async () => null,
+      }),
+    ).resolves.toBeNull();
+
+    await writeStatus(sessionsDir, "duplicate.json", { ...record, pid: 202, updatedAt: 4 });
+    await expect(
+      readClaudeSessionStatus("/tmp/shared", undefined, sessionsDir, options),
+    ).resolves.toBeNull();
+  });
+
+  it("binds managed status to the interactive id or a proven same-process rotation", async () => {
+    const sessionsDir = await makeSessionsDir();
+    const fixture = { cwd: "/tmp/shared", pid: 200, procStart: "42", kind: "interactive" };
+    await writeStatus(sessionsDir, "native.json", {
+      ...fixture,
+      sessionId: "bound",
+      status: "idle",
+      updatedAt: 1,
+    });
+    await writeStatus(sessionsDir, "headless.json", {
+      ...fixture,
+      pid: 201,
+      sessionId: "bound",
+      kind: "headless",
+      status: "busy",
+      updatedAt: 2,
+    });
+    await writeStatus(sessionsDir, "child.json", {
+      ...fixture,
+      pid: 202,
+      sessionId: "child",
+      status: "busy",
+      updatedAt: 3,
+    });
+    await writeStatus(sessionsDir, "foreign.json", {
+      ...fixture,
+      pid: 900,
+      sessionId: "bound",
+      status: "busy",
+      updatedAt: 4,
+    });
+    const readPpid = async (pid: number) =>
+      pid === 100 ? 50 : pid === 900 ? 1 : pid >= 200 && pid <= 202 ? 100 : null;
+    const options = {
+      panePid: 100,
+      readPpid,
+      boundInteractive: {
+        canRotate: (owner: { pid: number; procStart?: string }) =>
+          owner.pid === fixture.pid && owner.procStart === fixture.procStart,
+      },
+    };
+    const read = () => readClaudeSessionStatus("/tmp/shared", "bound", sessionsDir, options);
+    await expect(read()).resolves.toMatchObject({ state: "waiting", pid: 200, sessionId: "bound" });
+
+    await rm(join(sessionsDir, "foreign.json"));
+    await expect(
+      readClaudeSessionStatus("/tmp/shared", "bound", sessionsDir, {
+        ...options,
+        readPpid: async () => null,
+      }),
+    ).resolves.toMatchObject({ state: "waiting", sessionId: "bound" });
+    const rotated = { ...fixture, sessionId: "rotated", status: "idle", updatedAt: 5 };
+    await writeStatus(sessionsDir, "native.json", { ...rotated, procStart: "43" });
+    await expect(read()).resolves.toBeNull();
+    await writeStatus(sessionsDir, "native.json", { ...rotated, pid: 201 });
+    await expect(read()).resolves.toBeNull();
+    await writeStatus(sessionsDir, "native.json", rotated);
+    await expect(read()).resolves.toMatchObject({ sessionId: "rotated", paneOwned: true });
+    await expect(
+      readClaudeSessionStatus("/tmp/shared", "bound", sessionsDir, {
+        ...options,
+        readPpid: async () => null,
+      }),
+    ).resolves.toBeNull();
+  });
+
   it("keeps a pid-less own status file as fallback while still dropping a confirmed stranger", async () => {
     const sessionsDir = await makeSessionsDir();
     // Own status file written without a pid (older/alternate writer).

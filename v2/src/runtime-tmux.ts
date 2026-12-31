@@ -2,6 +2,7 @@ import { execFile, spawn } from "node:child_process";
 import type { RestoreOperationContext } from "./session-lifecycle.js";
 import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -136,8 +137,8 @@ interface FleetSessionSnapshot {
 const fleetSessionCache = new Map<string, ProbeCacheEntry<FleetSessionSnapshot>>();
 const FLEET_SESSION_CACHE_KEY = "sessions";
 
-function isKnownAbsentTmuxServer(error: unknown): boolean {
-  if (typeof error !== "object" || error === null) return false;
+function cleanTmuxRejection(error: unknown): string | null {
+  if (typeof error !== "object" || error === null) return null;
   if (
     !("code" in error) ||
     error.code !== 1 ||
@@ -150,9 +151,64 @@ function isKnownAbsentTmuxServer(error: unknown): boolean {
     !("stderr" in error) ||
     typeof error.stderr !== "string"
   )
-    return false;
-  return /^(?:no server running on \S+|error connecting to \S+ \(No such file or directory\))$/.test(
-    error.stderr.trim(),
+    return null;
+  return error.stderr.replace(/\r?\n$/, "");
+}
+
+function absentTmuxSocket(error: unknown): string | undefined {
+  const rejection = cleanTmuxRejection(error);
+  if (rejection === null || /[\r\n\u2028\u2029]/.test(rejection)) return undefined;
+  const match =
+    /^(?:no server running on (.+)|error connecting to (.+) \(No such file or directory\))$/.exec(
+      rejection,
+    );
+  return match?.[1] ?? match?.[2];
+}
+
+function isKnownAbsentTmuxServer(error: unknown): boolean {
+  const socket = absentTmuxSocket(error);
+  return socket !== undefined && !/\s/.test(socket);
+}
+
+async function expectedTmuxSocket(
+  name: string | null,
+  tmuxEnv: string | undefined,
+  tmuxTmpDir: string | undefined,
+): Promise<string | undefined> {
+  const inherited = name === null ? tmuxEnv?.split(",")[0] : undefined;
+  if (inherited) return inherited;
+
+  const uid = process.getuid?.();
+  if (uid === undefined) return undefined;
+  // -L overrides the inherited socket. tmux resolves TMUX_TMPDIR and
+  // falls back to /tmp when that directory cannot be resolved.
+  for (const root of [tmuxTmpDir, "/tmp"]) {
+    if (!root) continue;
+    try {
+      return (await realpath(root)) + "/tmux-" + uid + "/" + (name ?? "default");
+    } catch {
+      // Try the default socket directory.
+    }
+  }
+  return undefined;
+}
+
+function didTmuxSpawnFail(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    error.code === "ENOENT" &&
+    "syscall" in error &&
+    error.syscall === "spawn tmux" &&
+    "path" in error &&
+    error.path === "tmux" &&
+    "stdout" in error &&
+    error.stdout === "" &&
+    "stderr" in error &&
+    error.stderr === "" &&
+    (!("killed" in error) || error.killed === false) &&
+    (!("signal" in error) || error.signal === null)
   );
 }
 
@@ -621,6 +677,8 @@ async function mutateTmux(
 export type SensitiveTmuxOperation =
   | "load-buffer"
   | "paste-buffer"
+  | "submit-key"
+  | "submit-key-rejected"
   | "scrub-buffer"
   | "delete-buffer"
   | "prove-buffer-absent";
@@ -639,6 +697,14 @@ export class SensitiveTmuxTransportError extends Error {
     this.operation = args.operation;
     this.sessionName = args.sessionName;
   }
+}
+
+export function isSensitiveSubmitUnknown(error: unknown): boolean {
+  return error instanceof SensitiveTmuxTransportError && error.operation === "submit-key";
+}
+
+export function isSensitiveSubmitRejected(error: unknown): error is SensitiveTmuxTransportError {
+  return error instanceof SensitiveTmuxTransportError && error.operation === "submit-key-rejected";
 }
 
 export class SensitiveTmuxCleanupError extends Error {
@@ -1788,7 +1854,26 @@ export async function sendSensitiveMessageToTmux(
     if (!useBracketedPaste) {
       await sleep(DEFAULT_SUBMIT_DELAY_MS);
     }
-    await tmux("send-keys", "-t", target, "Enter");
+    const socketName = activeTmuxSocketName;
+    const tmuxEnv = process.env["TMUX"];
+    const tmuxTmpDir = process.env["TMUX_TMPDIR"];
+    try {
+      await tmux("send-keys", "-t", target, "Enter");
+    } catch (error) {
+      // The server can process Enter before the tmux client fails to reply.
+      const absentSocket = absentTmuxSocket(error);
+      throw makeSensitiveTransportError(
+        sessionName,
+        didTmuxSpawnFail(error) ||
+          (absentSocket !== undefined &&
+            (!/\s/.test(absentSocket) ||
+              absentSocket === (await expectedTmuxSocket(socketName, tmuxEnv, tmuxTmpDir)))) ||
+          cleanTmuxRejection(error) === `can't find session: ${sessionName}`
+          ? "submit-key-rejected"
+          : "submit-key",
+        sensitiveErrorCode(error, "sensitive_tmux_submit_failed"),
+      );
+    }
   } catch (error) {
     if (error instanceof SensitiveTmuxTransportError && error.operation === "load-buffer") {
       await cleanupSensitiveTmuxBuffer(sessionName, bufferName, error);

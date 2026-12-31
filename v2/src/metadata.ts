@@ -40,6 +40,7 @@ import {
   type SessionRecord,
   type SessionTokenUsageRecord,
   type SessionStateSubscription,
+  type SendBatchRetryEntry,
   type SidecarProcessIdentity,
   type TelegramBinding,
   type TelegramChoice,
@@ -497,10 +498,47 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
+type PendingSendSubmission =
+  | { phase: "preparing" }
+  | {
+      phase: "submitting";
+      items: Pick<SendBatchRetryEntry, "itemKey" | "fingerprint">[];
+      confirmed?: true;
+    };
+
+export type StoredPendingSendBatch = PersistedPendingBatch & {
+  claim?: { submission?: PendingSendSubmission };
+};
+
+function isPendingSendSubmission(value: unknown): value is PendingSendSubmission {
+  if (!isRecord(value)) return false;
+  const items = value["items"];
+  const confirmed = value["confirmed"];
+  if (value["phase"] === "preparing") return items === undefined && confirmed === undefined;
+  if (confirmed !== undefined && confirmed !== true) return false;
+  if (value["phase"] !== "submitting" || !Array.isArray(items) || items.length === 0) {
+    return false;
+  }
+  const keys = new Set<string>();
+  for (const item of items as unknown[]) {
+    if (
+      !isRecord(item) ||
+      typeof item["itemKey"] !== "string" ||
+      item["itemKey"].length === 0 ||
+      keys.has(item["itemKey"]) ||
+      typeof item["fingerprint"] !== "string" ||
+      !/^[a-f0-9]{64}$/.test(item["fingerprint"])
+    )
+      return false;
+    keys.add(item["itemKey"]);
+  }
+  return true;
+}
+
 // Shallow guard only: the queue metadata (queueKey/projectId/triggerId/sourceId)
 // plus a `batch.kind` check. Deep validation of the batch payload itself is
 // `restoreSendBatch`'s job (send-batches.ts), not this module's.
-function isPersistedPendingBatch(value: unknown): value is PersistedPendingBatch {
+function isPersistedPendingBatch(value: unknown): value is StoredPendingSendBatch {
   if (!isRecord(value)) return false;
   if (
     typeof value["queueKey"] !== "string" ||
@@ -512,6 +550,16 @@ function isPersistedPendingBatch(value: unknown): value is PersistedPendingBatch
   }
   const batch = value["batch"];
   if (!isRecord(batch)) return false;
+  const claim = value["claim"];
+  if (
+    claim !== undefined &&
+    (!isRecord(claim) ||
+      typeof claim["controllerId"] !== "string" ||
+      typeof claim["routeLeaseId"] !== "string" ||
+      typeof claim["claimId"] !== "string" ||
+      typeof claim["claimedAt"] !== "string")
+  )
+    return false;
   const admissionCapRetryAt = value["admissionCapRetryAt"];
   if (
     admissionCapRetryAt !== undefined &&
@@ -1114,7 +1162,7 @@ function isWorkItemLifecycleState(value: unknown): value is WorkItemLifecycleSta
 function readPendingSendBatchesFile(
   path: string,
   strict = false,
-): Map<string, PersistedPendingBatch> {
+): Map<string, StoredPendingSendBatch> {
   try {
     const parsed = JSON.parse(readFileSync(path, "utf-8")) as unknown;
     const records = isRecord(parsed) ? parsed["records"] : undefined;
@@ -1122,7 +1170,7 @@ function readPendingSendBatchesFile(
       if (strict) throw new Error("Invalid pending send batches");
       return new Map();
     }
-    const result = new Map<string, PersistedPendingBatch>();
+    const result = new Map<string, StoredPendingSendBatch>();
     for (const record of records) {
       if (!isPersistedPendingBatch(record)) {
         if (strict) throw new Error("Invalid pending send batch");
@@ -1141,12 +1189,19 @@ function readPendingSendBatchesFile(
       if (record.admissionCapRetryAt !== undefined && record.admissionCapDenials === undefined) {
         record.admissionCapDenials = 1;
       }
+      if (record.claim && !isPendingSendSubmission(record.claim.submission)) {
+        // Keep ownership even when an older or malformed marker says nothing about the write.
+        delete record.claim.submission;
+      }
       result.set(record.queueKey, record);
     }
     return result;
-  } catch {
+  } catch (error) {
+    if (isRecord(error) && error["code"] === "ENOENT") return new Map();
     if (strict)
-      throw new Error("Unreadable pending send state; repair it before reconciling topics");
+      throw new Error("Unreadable pending send state; repair it before reconciling topics", {
+        cause: error,
+      });
     return new Map();
   }
 }
@@ -1207,7 +1262,6 @@ function writePrivateJsonFile(path: string, value: unknown): void {
   });
   chmodSync(tmpPath, 0o600);
   renameSync(tmpPath, path);
-  chmodSync(path, 0o600);
 }
 
 // Discriminates the current envelope (`{prNumber, signals}`) from the legacy
@@ -3604,9 +3658,11 @@ export function deleteWorkItemLifecycle(
 export function readPendingSendBatches(
   dataDir: string,
   options?: { strict?: true },
-): Map<string, PersistedPendingBatch> {
+): Map<string, StoredPendingSendBatch> {
   const path = pendingSendBatchesFilePath(dataDir);
-  return existsSync(path) ? readPendingSendBatchesFile(path, options?.strict) : new Map();
+  return options?.strict || existsSync(path)
+    ? readPendingSendBatchesFile(path, options?.strict)
+    : new Map();
 }
 
 export function readPendingSpawnWork(dataDir: string): Map<string, PersistedSpawnWork> {
@@ -3747,8 +3803,8 @@ export function pendingTriggerSendWorkIds(dataDir: string, sessionId: string): s
   return workIds;
 }
 
-export function recordPendingSendBatch(dataDir: string, record: PersistedPendingBatch): void {
-  const records = readPendingSendBatches(dataDir);
+export function recordPendingSendBatch(dataDir: string, record: StoredPendingSendBatch): void {
+  const records = readPendingSendBatches(dataDir, { strict: true });
   records.set(record.queueKey, record);
   writePrivateJsonFile(pendingSendBatchesFilePath(dataDir), {
     records: [...records.values()].sort((left, right) =>
@@ -3758,7 +3814,7 @@ export function recordPendingSendBatch(dataDir: string, record: PersistedPending
 }
 
 export function deletePendingSendBatch(dataDir: string, queueKey: string): void {
-  const records = readPendingSendBatches(dataDir);
+  const records = readPendingSendBatches(dataDir, { strict: true });
   if (!records.delete(queueKey)) return;
   writePrivateJsonFile(pendingSendBatchesFilePath(dataDir), {
     records: [...records.values()].sort((left, right) =>
@@ -3770,7 +3826,7 @@ export function deletePendingSendBatch(dataDir: string, queueKey: string): void 
 export function readPendingSendBatch(
   dataDir: string,
   workId: string,
-): PersistedPendingBatch | null {
+): StoredPendingSendBatch | null {
   return (
     [...readPendingSendBatches(dataDir).values()].find((record) => record.workId === workId) ?? null
   );
@@ -3779,9 +3835,9 @@ export function readPendingSendBatch(
 export function updatePendingSendBatchConditional(
   dataDir: string,
   expected: { workId: string; revision: number; claimId?: string },
-  next: PersistedPendingBatch,
+  next: StoredPendingSendBatch,
 ): boolean {
-  const records = readPendingSendBatches(dataDir);
+  const records = readPendingSendBatches(dataDir, { strict: true });
   const current = [...records.values()].find((record) => record.workId === expected.workId);
   if (
     !current ||
@@ -3808,7 +3864,7 @@ export function deletePendingSendBatchConditional(
   dataDir: string,
   expected: { workId: string; revision?: number; claimId?: string },
 ): boolean {
-  const records = readPendingSendBatches(dataDir);
+  const records = readPendingSendBatches(dataDir, { strict: true });
   const current = [...records.values()].find((record) => record.workId === expected.workId);
   if (
     !current ||
