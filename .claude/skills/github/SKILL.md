@@ -63,10 +63,10 @@ CLOSE-OUT GATE, mandatory after any code change
   2  Uncommitted files -> route to developer for commit. Never auto-commit here.
   3  Implementation diff from branch base empty -> SKIPPED.
   4  git push -u origin "$(git branch --show-current)"
-  5  Prepare or verify immutable body/handoff per PR BODY and references/pr-evidence.md.
-  6  gh pr view succeeds -> mark drafts ready; gh pr edit with --body-file and --attach per references/pr-evidence.md; confirm OPEN, non-draft; comment HEAD SHA. Fails -> CREATE OPEN PR.
+  5  Prepare immutable body and feedback handoff per PR BODY and references/pr-evidence.md.
+  6  Existing PR: mark draft ready, publish per references/pr-evidence.md ITERATIONS, confirm OPEN, non-draft. Include HEAD SHA in iteration comment or separate update. No PR -> CREATE OPEN PR.
   7  Problem parked out of scope during the task -> file it per ISSUE REPORTING below.
-  8  Return the PR url, plus any issue url filed at step 7.
+  8  Return the PR url, plus any issue url filed at step 7. Then follow AFTER PUSH.
 
 PR TITLE: <type>: <description>. Types incl. style, no version bump. AO_ISSUE_ID set, prefix: <ISSUE-ID>: <type>: <description>.
 
@@ -77,7 +77,7 @@ PR BODY: every publisher/body rewrite loads target repository's assets/pr-body.m
   CORE: important module labels and decisive logic, never touched-file inventory.
   FLOW: application interaction, not implementation chronology.
   PROMPTS: context plus literal source diff against PR base; new blocks have additions only. No change -> explicit no-change bullet, omit diff.
-  Visible packages/web change -> complete three-way evidence and deviation list per references/pr-evidence.md. No visible change -> explicit N/A in both evidence blocks.
+  Visible packages/web change -> three-way evidence and deviations per references/pr-evidence.md. Feedback uses assets/pr-iteration.md. Nonvisual PR -> explicit N/A in both evidence blocks.
   DECISIONS: 1-4 material tradeoff rows in template's columns, one concise sentence/cell; include scope cuts, never invent alternatives. None -> reason bullet instead of table.
   Verification enumerates every test run and every proof per references/pr-evidence.md VERIFICATION; never unrun checks or unlisted claims.
   Real issue number exists -> last bullet `- Closes #<n>`.
@@ -87,6 +87,19 @@ PR BODY: every publisher/body rewrite loads target repository's assets/pr-body.m
 CREATE OPEN PR
 
   Publish prepared --body-file with complete --attach manifest per references/pr-evidence.md. No visible change: no attachments.
+  Arm auto-merge after creation, once base-branch references/agent-protocol.md MERGE AUTHORITY conditions hold.
+
+AFTER PUSH
+
+  Finish CLOSE-OUT GATE steps 5-8 and manager `self-verify`, then end turn. Never wait for CI inside turn: no `--watch`, poll loop, `sleep`, or background terminal kept alive for CI.
+  Spur triggers bring next step: `github:ci_failed`, `github:changes_requested`, `github:comment`, `github:approved`, `github:merge_conflict`, `github:out_of_date`, `github:merged`.
+  Re-request review once after fix pushes for an iteration or after authenticated consent changes without an automatic lane wake. Consent refresh applies at unchanged H/B without a new push.
+  `gh pr edit <n> --remove-label review:requested` (absent label: exit 0)
+  `gh pr edit <n> --add-label review:requested`
+  Lanes never remove label.
+  Non-Board PR: auto-merge merges once gates pass.
+  Board PR: worker merges per references/agent-protocol.md SP BOARD on Board handoff; required checks pending at that read: hold merge, end turn.
+  One-shot status read on Spur trigger or explicit user merge request only, never loop.
 
 ISSUE REPORTING, for a problem outside the current request
 

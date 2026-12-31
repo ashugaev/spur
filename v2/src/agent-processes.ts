@@ -6,6 +6,7 @@
 // share one working directory (shared-desk siblings, a worktree:false
 // project), so grouping by cwd produces false positives; the session id is
 // the only fact that is unique per launch.
+import { basename } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { agentProcessMatchers } from "./agents/index.js";
 import { listSessions } from "./metadata.js";
@@ -14,6 +15,7 @@ import {
   collectDescendants,
   listProcesses,
   listSessionMemberPids,
+  readProcessCommand,
   readProcessCwd,
   readProcessEnvValue,
   readProcessEnvValues,
@@ -321,6 +323,57 @@ function markersMatch(markers: SessionMarkers, expect: MarkerExpectation): boole
   );
 }
 
+// Startup adoption needs positive ownership of a live agent in the pane's
+// kernel session. An unavailable or empty pane scan proves no fleet absence.
+export async function verifyPaneAgentLaunch(input: {
+  sessionId: string;
+  agentLaunchId: string;
+  sessionToolDir: string;
+  panePid: number;
+  paneIdentity: string;
+  cwd: string;
+  processMatchers: readonly string[];
+}): Promise<boolean> {
+  const { panePid, paneIdentity } = input;
+  const pane = await readProcessStat(panePid);
+  if (pane?.sid !== panePid || pane.identity !== paneIdentity || !pane.live) return false;
+
+  for (const pid of await listSessionMemberPids(panePid)) {
+    const before = await readProcessStat(pid);
+    if (before?.sid !== panePid || !before.live || !before.foreground) continue;
+    const [args, markers, cwd] = await Promise.all([
+      readProcessCommand(pid),
+      readSessionMarkers(pid),
+      readProcessCwd(pid),
+    ]);
+    const executable = basename(args[0] ?? "");
+    const script = args[1];
+    const agent =
+      /^(?:(?:ba|da|k|z)?sh|node(?:js)?)$/.test(executable) && script && !script.startsWith("-")
+        ? basename(script)
+        : executable;
+    if (
+      !input.processMatchers.includes(agent) ||
+      cwd !== input.cwd ||
+      !markersMatch(markers, {
+        sessionId: input.sessionId,
+        launch: { kind: "exact", id: input.agentLaunchId },
+        toolDir: input.sessionToolDir,
+      })
+    )
+      continue;
+    const after = await readProcessStat(pid);
+    if (
+      after?.sid === panePid &&
+      after.live &&
+      after.foreground &&
+      after.identity === before.identity
+    )
+      return true;
+  }
+  return false;
+}
+
 // Exact launch-rooted capture for a pane that has already disappeared. Both
 // environment keys are required: SPUR_SESSION alone is shared by every
 // restore/relaunch generation and can collide with another daemon instance.
@@ -582,12 +635,13 @@ export type SessionAgentScan = { status: "unavailable" } | { status: "ok"; pids:
 // SPUR_SESSION === sessionId that are not this session's own pane children
 // (descendants of every excludePanePids entry, live panes only), collapsed to
 // their shallowest ancestor.
-// "unavailable" when this platform cannot read process environments — the
-// caller MUST treat that as "no finding", never as "duplicate".
+// A launch heuristic can use a best-effort scan. Proving absence also
+// requires a readable process table and readable ownership for each candidate.
 export async function findForeignAgentProcessesForSession(input: {
   sessionId: string;
   processMatchers: readonly string[];
   excludePanePids: readonly number[];
+  requireOwnershipProof?: true;
 }): Promise<SessionAgentScan> {
   if (!(await canReadProcessEnv())) {
     return { status: "unavailable" };
@@ -596,7 +650,11 @@ export async function findForeignAgentProcessesForSession(input: {
   if (matchers.length === 0) {
     return { status: "ok", pids: [] };
   }
-  const processes = await listProcesses();
+  const snapshot = input.requireOwnershipProof
+    ? await snapshotProcesses()
+    : { status: "ok" as const, processes: await listProcesses() };
+  if (snapshot.status !== "ok") return { status: "unavailable" };
+  const { processes } = snapshot;
   const excluded = new Set(
     input.excludePanePids.flatMap((panePid) => collectDescendants(panePid, processes)),
   );
@@ -605,12 +663,16 @@ export async function findForeignAgentProcessesForSession(input: {
   );
 
   const sameSession: ProcessSnapshotEntry[] = [];
+  let unreadableOwnership = false;
   for (const proc of candidates) {
     const envRead = await readProcessEnvValue(proc.pid, "SPUR_SESSION");
     if (envRead.status === "ok" && envRead.value === input.sessionId) {
       sameSession.push(proc);
     }
+    unreadableOwnership ||= envRead.status === "unreadable";
   }
+  if (input.requireOwnershipProof && unreadableOwnership && sameSession.length === 0)
+    return { status: "unavailable" };
 
   return {
     status: "ok",

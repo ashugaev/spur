@@ -5,6 +5,8 @@ interface RecoverActionDialogProps {
   payload: SessionNotRestorablePayload;
   busy?: boolean;
   canForceKill: boolean;
+  canRespawn: boolean;
+  respawnDisabled: boolean;
   onForceKill: () => void;
   onRespawn: () => void;
   onCancel: () => void;
@@ -14,6 +16,8 @@ export function RecoverActionDialog({
   payload,
   busy = false,
   canForceKill,
+  canRespawn,
+  respawnDisabled,
   onForceKill,
   onRespawn,
   onCancel,
@@ -43,14 +47,16 @@ export function RecoverActionDialog({
           />
         </div>
         <div className="mt-4 flex flex-col gap-2 sm:flex-row sm:justify-end">
-          <button
-            className="border border-[var(--color-border-strong)] px-3 py-1.5 font-bold uppercase text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)] disabled:opacity-50"
-            disabled={busy}
-            onClick={onRespawn}
-            type="button"
-          >
-            Respawn
-          </button>
+          {canRespawn ? (
+            <button
+              className="border border-[var(--color-border-strong)] px-3 py-1.5 font-bold uppercase text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)] disabled:opacity-50"
+              disabled={busy || respawnDisabled}
+              onClick={onRespawn}
+              type="button"
+            >
+              Respawn
+            </button>
+          ) : null}
           {canForceKill ? (
             <button
               className="border border-[var(--color-status-error)] px-3 py-1.5 font-bold uppercase text-[var(--color-status-error)] transition hover:bg-[var(--color-status-error)]/10 disabled:opacity-50"

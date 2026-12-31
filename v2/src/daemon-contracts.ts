@@ -28,7 +28,7 @@ export interface DaemonOperationExample {
 
 export interface DaemonOperation {
   operationId: string;
-  method: "GET" | "POST" | "PATCH" | "DELETE";
+  method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   path: string;
   summary: string;
   pathParams: readonly string[];
@@ -77,7 +77,7 @@ const model = field("model", "string", "Provider model identifier or configured 
 const effort = field(
   "reasoningEffort",
   '"none"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max"|"ultra"',
-  "Provider-supported reasoning effort; provider validates supported values.",
+  "Provider-supported reasoning effort. Claude uses its default if deferred effort is unverified or unsupported at launch.",
 );
 const nullableEffort: ContractField = { ...effort, type: `${effort.type}|null` };
 const storeData = field("data", "object", "Document JSON object, at most 262144 bytes.", true);
@@ -87,6 +87,40 @@ const storeExpectedRev = field(
   "Write only at this revision; 0 = absent.",
 );
 const storeLimit = field("limit", "integer 1..500", "Page size.", false, 100);
+const taskExpectedRevision = field(
+  "expectedRevision",
+  "integer",
+  "Write only at this revision; 409 revision_conflict otherwise.",
+  true,
+);
+const taskPriority = field(
+  "priority",
+  '"low"|"normal"|"high"|"urgent"',
+  "Task priority; create default normal.",
+);
+const taskLinks = field(
+  "links",
+  '({kind:"ticket"|"pr"|"url",url:string}|{kind:"branch",name:string})[]',
+  "At most 20; replaces the list.",
+);
+const taskAssigned = field(
+  "assignedAgent",
+  "string|null",
+  "Agent id ^[a-zA-Z0-9_-]{1,64}$; null clears.",
+);
+const taskDependsOn = field(
+  "dependsOn",
+  "string[]",
+  "Task ids in the same project, at most 50; replaces the list; no self or cycle.",
+);
+const taskPaused = field("paused", "boolean", "Stored pause flag.");
+const taskDescription = field("description", "string", "At most 20000 chars.");
+const taskViewResponse =
+  'TaskView {project,id,revision,title,description,status,final:boolean,priority,source:{kind:"manual"}|{kind:"linear",externalId:string,url:string},links,assignedAgent:string|null,dependsOn:string[],paused,createdAt,updatedAt,archivedAt:string|null,retentionDays:integer|null}. 503 task_store_busy when the task store is locked; retry.';
+const taskStatusSetResponse =
+  "StatusSetView {project,custom:boolean,revision (0 when default),statuses:{id,name,color?,order}[] by order,initialStatus,finalStatuses}. 503 task_store_busy when the task store is locked; retry.";
+const agentDefinitionResponse =
+  'AgentDefinitionView {project,id,revision,name,runtime:"claude"|"codex"|"cursor"|"opencode",model?,mode?,prompt,readOnly:boolean,maxCopies,onDone:{from,to}[],createdAt,updatedAt}. 503 task_store_busy when the task store is locked; retry.';
 const pageSummaryResponse =
   'PageSummary {id,title,icon?,agent,path,url,source?:{path:string},sync?:{state:"pending"|"syncing"|"synced"|"error",root?:string,lastSyncedAt?:string,error?:string}}. Sync appears only for sourced Pages; lastSyncedAt is the last successful reconciliation ISO time and is retained on errors; error appears only in error state.';
 const taskStatusResponse =
@@ -155,6 +189,11 @@ const spawn = body("SpawnSessionRequest", [
     "string",
     "Reuse the named session workspace. Takes closeout from a completed, killed, errored, budget-limited, token-budget-stopped or manually paused owner.",
   ),
+  field(
+    "taskId",
+    "string",
+    "Existing task id in the same project; default: new task, or the workspace task with reuseWorkspaceSessionId. Incompatible with reuseWorkspaceSessionId. Unknown 404 task_not_found. Runs in the task's one worktree; a second writing session 409 task_writer_busy, restrictWrites joins; 409 task_worktree_conflict retry.",
+  ),
   field("originalTaskPrompt", "string", "Original task retained across task handoffs."),
   field("bareSpawnMessage", "boolean", "Use the supplied task without normal spawn wrapping."),
   field("configPath", "string", "Project configuration path."),
@@ -186,13 +225,20 @@ const send = body("SendMessageRequest", [
     "Requires queue:false; interrupts active work, killing the tool call in flight. Repeats within 5 seconds queue at the tail; waiting sessions receive ordinary delivery.",
   ),
   forceQuota,
+  field(
+    "wakeIfStopped",
+    "boolean",
+    "Operator plain text only. Accept into the queue before native resume. Hold unconfirmed input for acknowledgement.",
+    false,
+    false,
+  ),
 ]);
 const restore = body("RestoreSessionRequest", [
   field("operationId", "string", "Optional lifecycle operation ID for receipt reconciliation."),
   field(
     "restart",
     "boolean",
-    "Restart a running terminal session; restore endpoint only.",
+    "Restart a running terminal session with no queued cold prompts; restore endpoint only.",
     false,
     false,
   ),
@@ -254,6 +300,11 @@ const requestBodies = {
     field("project", "string", "Ignored: project comes from path."),
     field("prompt", "string", "Task prompt.", true),
     agent,
+    field(
+      "authAccountId",
+      "string|null",
+      "Claude preview: omit for host, null for Auto, ID to pin.",
+    ),
     overrides,
     field("preflightBatchId", "string", "Existing preflight batch ID."),
   ]),
@@ -324,11 +375,16 @@ const requestBodies = {
         "string",
         "Nonblank required for hold with human blocker; forbidden with external blocker.",
       ),
+      field(
+        "waitFor",
+        'Array<{kind:"pr",url:string}|{kind:"session",sessionId:string}>',
+        "Hold with external blocker only. One or two targets of distinct kinds; pr url is a GitHub pull request URL. Refused with 400 invalid_todo_request for the holder itself, an unknown or ended session, or a merged, closed or missing PR.",
+      ),
     ],
     [
       "add:{action,text,reason}",
       "complete/cancel:{action,itemId,reason}",
-      "hold:{action,itemId,reason,blocker,requiredHumanAction?}",
+      "hold:{action,itemId,reason,blocker,requiredHumanAction?,waitFor?}",
       "resume:{action,itemId}",
     ],
   ),
@@ -354,7 +410,7 @@ const requestBodies = {
     field(
       "questions",
       "{question:string,options?:{text:string,value:string,description?:string}[],images?:string[],multiSelect?:true}[]",
-      "needs_input only; 1..10 questions answered in order, delivered together after the last. question trimmed 1..500; options at most 8, unique text 1..64, value 1..200, description 1..120; multiSelect needs 2+ options; images at most 10 artifact-relative PNG/JPEG/WebP ids and 10000000 bytes across the request. An identical re-declare keeps the request id and answers.",
+      "Required for needs_input; forbidden for other outcomes. 1..10 questions answered in order, delivered together after the last. question trimmed 1..500; options at most 8, unique text 1..64, value 1..200, description 1..120; multiSelect needs 2+ options; images at most 10 artifact-relative PNG/JPEG/WebP ids and 10000000 bytes across the request. An identical re-declare keeps the request id and answers.",
     ),
     field(
       "interfaceManifest",
@@ -800,11 +856,35 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
           false,
           false,
         ),
-        field("view", '"full"|"dashboard"', "Session detail projection.", false, "full"),
+        field("view", '"full"|"dashboard"|"summary"', "Session detail projection.", false, "full"),
         field("link", "string[]", "Repeatable link label or label=URL; all must match."),
+        field("project", "string[]", "Summary only: repeatable project IDs; any matches."),
+        field("state", "string[]", "Summary only: repeatable classified states; any matches."),
+        field(
+          "scope",
+          '"active"|"history"|"all"',
+          "Summary only: active excludes completed and killed status.",
+        ),
+        field("limit", "integer", "Summary only: maximum row count, 1..100 (default 20)."),
+        field(
+          "checkHistory",
+          '"1"',
+          "Optional history revision on the first active or all summary page.",
+        ),
+        field(
+          "cursor",
+          "string",
+          "Summary only: nextCursor from the preceding page with the same filters.",
+        ),
+        field(
+          "search",
+          "string",
+          "Summary only: annotate task, title, or branch matches, up to 512 characters.",
+        ),
       ],
       examples: [{ query: { includeCompleted: "true", view: "full" } }],
-      response: "SessionListView[]; x-spur-lifecycle-instance-id header",
+      response:
+        "SessionListView[] or { sessions, nextCursor } for summary; x-spur-lifecycle-instance-id header. Full, dashboard and summary rows include recoveryRestriction for unresolved or abandoned prelaunch handoff successors.",
     },
   ),
   operation(
@@ -906,7 +986,15 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
       extraResponses: cronJobValidation,
     },
   ),
-  operation("list_backlog", "GET", "/backlog/available", "List available backlog work."),
+  operation("list_backlog", "GET", "/backlog/available", "List available backlog work.", {
+    query: [
+      field(
+        "project",
+        "string",
+        "Scope to available work without an active owner in this project.",
+      ),
+    ],
+  }),
   operation("list_models", "GET", "/models", "Discover provider model catalog.", {
     query: [{ ...agent, required: true }],
     examples: [{ query: { agent: "codex" } }],
@@ -1005,8 +1093,11 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "get_session",
     "GET",
     "/sessions/{sessionId}",
-    "Read complete session state, lifecycle, services and artifacts.",
-    { response: "SessionView" },
+    "Read complete session state, lifecycle, services and artifacts. Active interface consent can coexist with nativePrompt.",
+    {
+      response:
+        "SessionView with recoveryRestriction for an unresolved or abandoned prelaunch handoff successor",
+    },
   ),
   operation(
     "list_session_memory",
@@ -1232,7 +1323,14 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "/sessions/background",
     "Spawn session in background; accepts identity before resource recovery and launch.",
     {
-      body: spawn,
+      body: body("SpawnSessionRequest", [
+        ...spawn.fields,
+        field(
+          "backlogUrl",
+          "string",
+          "Require this project backlog item to be unworked. Must match an initial tracker link. Incompatible with reuseWorkspaceSessionId. An unavailable item returns 409 after any preflight-batch conflict.",
+        ),
+      ]),
       examples: [{ body: { project: "example-project", prompt: "Inspect code", agent: "codex" } }],
       status: 201,
       response:
@@ -1255,7 +1353,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     {
       body: send,
       response:
-        "SessionView; explicit queue:false + interrupt:true adds sendOutcome: sent with interrupted:boolean, or queued with reason interrupt_guard (tail) / no_interrupt (head). Older queued messages follow a direct send; submitUnconfirmedAt means receipt is unconfirmed. A human send (origin cli or ui, no caller header) on a Codex MCP permission dialog cancels the dialog and types directly; 409 code native_prompt_active when it stays up.",
+        "SessionView; explicit queue:false + interrupt:true adds sendOutcome: sent with interrupted:boolean, or queued with reason interrupt_guard (tail) / no_interrupt (head). Older queued messages follow a direct send; submitUnconfirmedAt means receipt is unconfirmed. Queued sends return 409 before cancelling a native dialog or storing attachments while interface consent awaits a decision. A human send (origin cli or ui, no caller header) on a Codex MCP permission dialog cancels the dialog and types directly; 409 code native_prompt_active when it stays up. Human wakeIfStopped:true returns {sessionId,queued:true} upon durable admission before native resume. An unresolved handoff successor blocks predecessor relaunch and keeps cold input queued. Retry a 409 for an in-flight queue head without a native acknowledgement baseline after that delivery ends.",
       examples: [
         { body: { message: "Continue", queue: true } },
         {
@@ -1270,10 +1368,31 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     },
   ),
   operation(
+    "send_held_message",
+    "POST",
+    "/sessions/{sessionId}/send-held",
+    "Durably queue plain text without interrupting a pending interface consent request.",
+    {
+      agentHidden: true,
+      body: body("HeldSendRequest", [
+        field("message", "string", "Nonblank text; slash commands are refused.", true),
+        field(
+          "holdForConsent",
+          "string",
+          "Per-destination retry key, 1–128 characters without control characters.",
+          true,
+        ),
+      ]),
+      response:
+        "{sessionId,queued:true,holdForConsent} after durable acceptance. Identical retries return the receipt after drain; changed text with the same key returns 409.",
+      examples: [],
+    },
+  ),
+  operation(
     "remove_queued_message",
     "POST",
     "/sessions/{sessionId}/queue/remove",
-    "Remove queued message by trimmed text.",
+    "Remove queued message by trimmed text. Messages behind a removed unconfirmed cold head retain native readiness and acknowledgement checks.",
     {
       body: body("QueueMessageRequest", [
         field("message", "string", "Nonblank queued message text, trimmed before lookup.", true),
@@ -1348,7 +1467,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "submit_launch",
     "POST",
     "/sessions/{sessionId}/launch/submit",
-    "Submit pending launch prompt.",
+    "Submit a pending prompt; held text returns 409 while interface consent awaits a decision.",
   ),
   operation(
     "retry_submit",
@@ -1366,13 +1485,13 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "reply_to_source",
     "POST",
     "/sessions/{sessionId}/source-reply",
-    "Send reply and optional choices in assigned Telegram forum topic.",
+    "Send reply and optional choices in the session-owned Telegram topic; preserve binding or select instance default.",
     {
       body: body("SourceReplyRequest", [
         field(
           "message",
           "string",
-          "Nonblank text; nonterminal session and configured Telegram forum required.",
+          "Nonblank text; nonterminal session and configured forum required; ambiguous default or unresolved allocation refuses delivery.",
           true,
         ),
         field(
@@ -1422,6 +1541,13 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "Clear source polling suppression for session.",
   ),
   operation(
+    "settle_source_allocation",
+    "POST",
+    "/sessions/{sessionId}/source-settle",
+    "Human only: clear an unresolved (creating or unknown) Telegram topic allocation so the next notice creates one fresh topic; refused when a topic receipt exists for the session.",
+    { response: "SourceSettleResponse" },
+  ),
+  operation(
     "wake_session",
     "POST",
     "/sessions/{sessionId}/wake",
@@ -1450,7 +1576,12 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "/sessions/{sessionId}/opened",
     "Mark session as opened.",
   ),
-  operation("pause_session", "POST", "/sessions/{sessionId}/pause", "Pause session."),
+  operation(
+    "pause_session",
+    "POST",
+    "/sessions/{sessionId}/pause",
+    "Pause session. An unresolved handoff successor cannot be paused.",
+  ),
   operation(
     "clear_session_rate_limit",
     "POST",
@@ -1479,7 +1610,8 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
       examples: [
         { pathParams: { sessionId: "example-sessionId" }, query: { order: "desc", limit: "5" } },
       ],
-      response: "WorkSnapshotMeta[]; content omitted; invalid query 400.",
+      response:
+        "WorkSnapshotMeta[]; content omitted; invalid query 400. A session with taskDataVersion 1 lists published snapshots of its task, any author.",
       source: "v2/src/snapshots.ts",
     },
   ),
@@ -1515,7 +1647,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
       query: [field("includeDone", "string", "1 adds the completed ToDo items as done.", false)],
       examples: [{ pathParams: { sessionId: "example-sessionId", version: "latest" } }],
       response:
-        "WorkSnapshotRead: WorkSnapshot with content plus freshness {ageSeconds,activitySince,commitsSince,stale}; 404 when none exists.",
+        "WorkSnapshotRead: WorkSnapshot with content plus freshness {ageSeconds,activitySince,commitsSince,stale}; 404 when no published snapshot matches.",
       source: "v2/src/snapshots.ts",
     },
   ),
@@ -1580,6 +1712,400 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
       source: "v2/src/closeout-archive.ts",
     },
   ),
+  operation("list_tasks", "GET", "/tasks", "List a project's tasks, newest first, by cursor.", {
+    query: [
+      field("project", "string", "Configured, Shepherd, page or bootstrap project ID.", true),
+      field("limit", "integer 1..100", "Page size.", false, 50),
+      field("cursor", "string", "nextCursor of the previous page."),
+    ],
+    examples: [{ query: { project: "api", limit: "20" } }],
+    response: `{tasks:TaskView[] newest first,nextCursor?:string}. ${taskViewResponse}`,
+    source: "v2/src/tasks.ts",
+  }),
+  operation("create_task", "POST", "/tasks", "Create a task in the project's initial status.", {
+    body: body("CreateTaskRequest", [
+      field("project", "string", "Configured, Shepherd, page or bootstrap project ID.", true),
+      field("title", "string", "1..200 chars after trim.", true),
+      taskDescription,
+      taskPriority,
+      taskLinks,
+      taskAssigned,
+      taskDependsOn,
+      taskPaused,
+    ]),
+    status: 201,
+    examples: [{ body: { project: "api", title: "Fix login redirect", priority: "high" } }],
+    response: `{task:TaskView}. ${taskViewResponse}`,
+    source: "v2/src/tasks.ts",
+  }),
+  operation(
+    "list_task_statuses",
+    "GET",
+    "/tasks/{project}/statuses",
+    "Read the project's effective task status set: custom if stored, else the built-in default.",
+    {
+      examples: [{ pathParams: { project: "api" } }],
+      response: taskStatusSetResponse,
+      source: "v2/src/tasks.ts",
+    },
+  ),
+  operation(
+    "replace_task_statuses",
+    "POST",
+    "/tasks/{project}/statuses",
+    "Replace the project's task status set; rejected while a task or an agent ON DONE rule uses a removed status.",
+    {
+      body: body("ReplaceTaskStatusesRequest", [
+        field(
+          "expectedRevision",
+          "integer",
+          "Write only at this revision; 0 = no custom set yet.",
+          true,
+        ),
+        field(
+          "statuses",
+          "{id:string,name:string,color?:string,order:number}[]",
+          "1..50; id ^[a-zA-Z0-9_-]{1,64}$ unique; name 1..64; color #rrggbb; order unique integer.",
+          true,
+        ),
+        field("initialStatus", "string", "Status id for new tasks; not final.", true),
+        field("finalStatuses", "string[]", "One or more status ids.", true),
+      ]),
+      examples: [
+        {
+          pathParams: { project: "api" },
+          body: {
+            expectedRevision: 0,
+            statuses: [
+              { id: "todo", name: "To do", order: 1 },
+              { id: "done", name: "Done", color: "#22aa55", order: 2 },
+            ],
+            initialStatus: "todo",
+            finalStatuses: ["done"],
+          },
+        },
+      ],
+      response: taskStatusSetResponse,
+      source: "v2/src/tasks.ts",
+    },
+  ),
+  operation(
+    "list_task_agents",
+    "GET",
+    "/tasks/{project}/agents",
+    "List the project's agent definitions by id.",
+    {
+      examples: [{ pathParams: { project: "api" } }],
+      response: `{project,agents:AgentDefinitionView[]}. ${agentDefinitionResponse}`,
+      source: "v2/src/task-agents.ts",
+    },
+  ),
+  operation(
+    "get_task_agent",
+    "GET",
+    "/tasks/{project}/agents/{agentId}",
+    "Read one agent definition.",
+    {
+      examples: [{ pathParams: { project: "api", agentId: "dev" } }],
+      response: `{agent:AgentDefinitionView}; unknown id 404 agent_not_found. ${agentDefinitionResponse}`,
+      source: "v2/src/task-agents.ts",
+    },
+  ),
+  operation(
+    "put_task_agent",
+    "PUT",
+    "/tasks/{project}/agents/{agentId}",
+    "Create or replace an agent definition under a revision check.",
+    {
+      body: body("PutTaskAgentRequest", [
+        field(
+          "expectedRevision",
+          "integer",
+          "Write only at this revision; 0 creates; 409 revision_conflict otherwise.",
+          true,
+        ),
+        field("name", "string", "1..64 non-blank characters.", true),
+        field("runtime", '"claude"|"codex"|"cursor"|"opencode"', "Session agent runtime.", true),
+        field("model", "string", "1..128 characters, no whitespace; checked at run."),
+        field("mode", "string", "Session mode name, 1..64 characters; checked at run."),
+        field(
+          "prompt",
+          "string",
+          "1..20000 characters; placeholders {{project}} {{taskId}} {{taskTitle}} {{taskStatus}} {{taskDescription}} only.",
+          true,
+        ),
+        field("readOnly", "boolean", "Spawn with restrictWrites.", false, false),
+        field("maxCopies", "integer 1..50", "Live copies across the project.", false, 1),
+        field(
+          "onDone",
+          "{from:string,to:string}[]",
+          "0..50 ON DONE rules; from unique, from != to, both in the status set.",
+        ),
+      ]),
+      status: 201,
+      examples: [
+        {
+          pathParams: { project: "api", agentId: "dev" },
+          body: {
+            expectedRevision: 0,
+            name: "Developer",
+            runtime: "claude",
+            prompt: "Implement task {{taskId}}: {{taskTitle}}",
+            onDone: [{ from: "in_progress", to: "review" }],
+          },
+        },
+      ],
+      response: `{agent:AgentDefinitionView}; 201 created, 200 replaced; 400 invalid_agent {reason}. ${agentDefinitionResponse}`,
+      source: "v2/src/task-agents.ts",
+    },
+  ),
+  operation(
+    "delete_task_agent",
+    "DELETE",
+    "/tasks/{project}/agents/{agentId}",
+    "Delete an agent definition under a revision check; started runs keep their snapshot.",
+    {
+      query: [field("expectedRevision", "positive integer", "Current definition revision.", true)],
+      examples: [
+        { pathParams: { project: "api", agentId: "dev" }, query: { expectedRevision: "2" } },
+      ],
+      response:
+        "{project,id,deleted:true}; unknown id 404 agent_not_found; stale revision 409 revision_conflict. 503 task_store_busy when the task store is locked; retry.",
+      source: "v2/src/task-agents.ts",
+    },
+  ),
+  operation(
+    "run_task_agent",
+    "POST",
+    "/tasks/{project}/{taskId}/runs",
+    "Start a background session bound to the task from an agent definition.",
+    {
+      body: body("RunTaskAgentRequest", [
+        field("agent", "string", "Agent definition id.", true),
+        field(
+          "idempotencyKey",
+          "string",
+          "1..128 characters, no control characters; repeats replay the same run and session.",
+        ),
+      ]),
+      status: 201,
+      examples: [{ pathParams: { project: "api", taskId: "12" }, body: { agent: "dev" } }],
+      response:
+        "{run:TaskRunView,session:SessionView,replayed?:true}. TaskRunView {project,runId,taskId,agentId,agentRevision,fromStatus,onDoneTo:string|null,requestKey:string|null,sessionId:string|null,createdAt}. 404 task_not_found|agent_not_found; 409 copy_limit_reached {agent,limit,sessions} or run_key_conflict {runId}; spawn errors as spawn_background_session. 503 task_store_busy when the task store is locked; retry.",
+      source: "v2/src/task-agents.ts",
+    },
+  ),
+  operation("get_task", "GET", "/tasks/{project}/{taskId}", "Read one task.", {
+    examples: [{ pathParams: { project: "api", taskId: "12" } }],
+    response: `{task:TaskView}. ${taskViewResponse}`,
+    source: "v2/src/tasks.ts",
+  }),
+  operation(
+    "update_task",
+    "PATCH",
+    "/tasks/{project}/{taskId}",
+    "Edit task fields under a revision check; status changes use change_task_status.",
+    {
+      body: body("UpdateTaskRequest", [
+        taskExpectedRevision,
+        field("title", "string", "1..200 chars after trim."),
+        taskDescription,
+        taskPriority,
+        taskLinks,
+        taskAssigned,
+        taskDependsOn,
+        taskPaused,
+      ]),
+      examples: [
+        {
+          pathParams: { project: "api", taskId: "12" },
+          body: { expectedRevision: 3, title: "Fix login redirect on Safari" },
+        },
+      ],
+      response: `{task:TaskView}. ${taskViewResponse}`,
+      source: "v2/src/tasks.ts",
+    },
+  ),
+  operation(
+    "change_task_status",
+    "POST",
+    "/tasks/{project}/{taskId}/status",
+    "Move a task to any status of the project's effective status set.",
+    {
+      body: body("ChangeTaskStatusRequest", [
+        taskExpectedRevision,
+        field("status", "string", "Status id in the effective set.", true),
+      ]),
+      examples: [
+        {
+          pathParams: { project: "api", taskId: "12" },
+          body: { expectedRevision: 3, status: "review" },
+        },
+      ],
+      response: `{task:TaskView}. ${taskViewResponse}`,
+      source: "v2/src/tasks.ts",
+    },
+  ),
+  operation(
+    "update_task_retention",
+    "PATCH",
+    "/tasks/{project}/{taskId}/retention",
+    "Archive a final task, clear its archive, or set its automatic history retention period.",
+    {
+      body: body("UpdateTaskRetentionRequest", [
+        taskExpectedRevision,
+        field("archived", "boolean", "True requires a final status; false clears the archive."),
+        field(
+          "retentionDays",
+          "integer|null",
+          "Positive safe integer; null disables automatic history expiry.",
+        ),
+      ]),
+      examples: [],
+      response: `{task:TaskView}. CLI or UI origin without a session caller required. 409 task_not_final or revision_conflict. ${taskViewResponse}`,
+      agentHidden: true,
+      source: "v2/src/tasks.ts",
+    },
+  ),
+  operation(
+    "cleanup_task_history",
+    "POST",
+    "/tasks/{project}/{taskId}/cleanup",
+    "Preview cleanup of an archived final task's automatic agent history.",
+    {
+      body: body("TaskCleanupRequest", [
+        field(
+          "apply",
+          "string",
+          "Preview token; applying requires CLI or UI origin without a session caller.",
+        ),
+      ]),
+      examples: [{ pathParams: { project: "api", taskId: "12" }, body: {} }],
+      response:
+        "Preview {token,candidates,candidateBytes,skipped,more}; apply {removed,removedBytes,skipped,errors,more}. Files have deskId, artifactId and bytes; issues have deskId, optional artifactId and reason. 409 task_not_archived or cleanup_preview_changed.",
+      source: "v2/src/task-retention.ts",
+    },
+  ),
+  operation(
+    "list_task_snapshots",
+    "GET",
+    "/tasks/{project}/{taskId}/snapshots",
+    "List published task snapshots and read-only snapshots of older sessions, newest first.",
+    {
+      query: [field("limit", "integer 1..100", "Entries to return.", false, 50)],
+      examples: [{ pathParams: { project: "api", taskId: "12" }, query: { limit: "20" } }],
+      response:
+        '{snapshots:(WorkSnapshotMeta & {source:"task"|"session"})[],truncated:boolean}; content omitted, read it through the entry\'s session; invalid query 400; unknown project or task 404; corrupt canonical snapshot 500.',
+      source: "v2/src/snapshots.ts",
+    },
+  ),
+  operation(
+    "get_task_todo",
+    "GET",
+    "/tasks/{project}/{taskId}/todo",
+    "Read every ToDo item of the task across its sessions: the shared ledger plus read-only ledgers of sessions from before tasks owned data.",
+    {
+      examples: [{ pathParams: { project: "api", taskId: "12" } }],
+      response:
+        '{project,taskId,sources:{sessionId,kind:"task"|"session",revision:string|null}[],items:(TodoItemProjection & {sessionId})[]}; unreadable older ledger: revision null, items omitted; unknown project or task 404.',
+      source: "v2/src/todo.ts",
+    },
+  ),
+  operation(
+    "list_task_journal",
+    "GET",
+    "/tasks/{project}/{taskId}/journal",
+    "Read a task's journal oldest first.",
+    {
+      query: [
+        field("after", "non-negative integer", "Exclusive sequence bound."),
+        field("limit", "integer 1..200", "Page size.", false, 100),
+      ],
+      examples: [{ pathParams: { project: "api", taskId: "12" }, query: { after: "4" } }],
+      response:
+        "{entries:{seq,at,kind,sessionId,details}[],nextAfter?:number}. Invalid query 400; unknown project or task 404.",
+      source: "v2/src/tasks.ts",
+    },
+  ),
+  operation(
+    "append_task_note",
+    "POST",
+    "/tasks/{project}/{taskId}/journal",
+    "Append a note to a task's journal.",
+    {
+      body: body("AppendTaskNoteRequest", [
+        field("text", "string", "1..4000 characters, nonblank.", true),
+        field("sessionId", "string", "Author session id."),
+      ]),
+      status: 201,
+      examples: [
+        { pathParams: { project: "api", taskId: "12" }, body: { text: "Verify the staging task" } },
+      ],
+      response: "{entry:{seq,at,kind,sessionId,details}}.",
+      source: "v2/src/tasks.ts",
+    },
+  ),
+  operation(
+    "get_task_knowledge",
+    "GET",
+    "/tasks/{project}/{taskId}/knowledge",
+    "Read a task's knowledge.",
+    {
+      query: [field("revision", "non-negative integer", "Revision to read; default current.")],
+      examples: [{ pathParams: { project: "api", taskId: "12" } }],
+      response:
+        "{project,taskId,revision,at,sessionId,content}; revision 0 is empty; unknown revision 404 knowledge_not_found.",
+      source: "v2/src/tasks.ts",
+    },
+  ),
+  operation(
+    "put_task_knowledge",
+    "PUT",
+    "/tasks/{project}/{taskId}/knowledge",
+    "Replace task knowledge under a revision check.",
+    {
+      body: body("PutTaskKnowledgeRequest", [
+        field("expectedRevision", "non-negative integer", "Write only at this revision.", true),
+        field("content", "string", "Up to 65536 UTF-8 bytes.", true),
+        field("sessionId", "string", "Author session id."),
+      ]),
+      examples: [
+        {
+          pathParams: { project: "api", taskId: "12" },
+          body: { expectedRevision: 0, content: "## Decisions" },
+        },
+      ],
+      response:
+        "{project,taskId,revision,at,sessionId,content}; revision mismatch 409 revision_conflict.",
+      source: "v2/src/tasks.ts",
+    },
+  ),
+  operation(
+    "list_task_artifacts",
+    "GET",
+    "/tasks/{project}/{taskId}/artifacts",
+    "List artifacts from the task's bound desks.",
+    {
+      examples: [{ pathParams: { project: "api", taskId: "12" } }],
+      response: "{artifacts:(SessionArtifact & {deskId:string})[],truncated:boolean}.",
+      source: "v2/src/session-service.ts",
+    },
+  ),
+  operation(
+    "get_task_artifact",
+    "GET",
+    "/tasks/{project}/{taskId}/artifacts/{deskId}/{path}",
+    "Read a bound desk's artifact.",
+    {
+      catchAllPathParams: ["path"],
+      examples: [
+        { pathParams: { project: "api", taskId: "12", deskId: "api-abcd", path: "report.txt" } },
+      ],
+      response:
+        "Binary artifact stream with the session artifact headers; unbound desk or unknown path 404.",
+      source: "v2/src/session-artifacts.ts",
+    },
+  ),
   operation(
     "get_task_status",
     "GET",
@@ -1591,14 +2117,21 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "set_task_status",
     "POST",
     "/sessions/{sessionId}/task-status",
-    "Declare or clear task status. Agent-only: requires matching caller-session header; operator MCP has none and returns 403 task_status_forbidden.",
+    "Declare or clear task status; questions and consent deliver through Telegram binding/default. Agent-only: matching caller-session header required; operator MCP returns 403 task_status_forbidden.",
     {
       body: requestBodies.taskStatus,
       response: taskStatusResponse,
       source: "v2/src/task-status.ts",
       examples: [
         { body: { state: "completed", revision: 0, agentLaunchId: "current-launch-id" } },
-        { body: { state: "needs_input", revision: 0, agentLaunchId: "current-launch-id" } },
+        {
+          body: {
+            state: "needs_input",
+            revision: 0,
+            agentLaunchId: "current-launch-id",
+            questions: [{ question: "Deployment needs your approval. Deploy to production now?" }],
+          },
+        },
         { body: { state: "clear", revision: 0, agentLaunchId: "current-launch-id" } },
       ],
     },
@@ -1645,7 +2178,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "complete_session",
     "POST",
     "/sessions/{sessionId}/complete",
-    "Complete session or desk with explicit PR disposition and owned Telegram topic cleanup.",
+    "Complete session or desk with explicit PR disposition and owned Telegram topic cleanup. An unresolved handoff successor requires confirmed runtime exit.",
     {
       body: requestBodies.complete,
       examples: [
@@ -1658,13 +2191,13 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "self_destruct_session",
     "POST",
     "/sessions/{sessionId}/self-destruct",
-    "Perform session self-destruction.",
+    "Perform session self-destruction. An unresolved handoff successor requires confirmed runtime exit.",
   ),
   operation(
     "kill_session",
     "POST",
     "/sessions/{sessionId}/kill",
-    "Terminate session runtime and attempt owned Telegram topic deletion.",
+    "Terminate session runtime and attempt owned Telegram topic deletion. An unresolved handoff successor requires confirmed runtime exit, including with force.",
     {
       body: requestBodies.kill,
       examples: [{ body: { force: true, prAction: "leave_open" } }],
@@ -1674,18 +2207,21 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "restore_session",
     "POST",
     "/sessions/{sessionId}/restore",
-    "Restore stopped session runtime.",
+    "Restore stopped session runtime. Inspect an interrupted prelaunch successor even on a busy task worktree. An unresolved successor blocks predecessor activation. Recover an abandoned handoff through its predecessor.",
     { body: restore, examples: [{ body: { force: false, overrideTokenBudget: false } }] },
   ),
-  operation("reopen_session", "POST", "/sessions/{sessionId}/reopen", "Reopen completed session.", {
-    body: restore,
-    examples: [{ body: { force: false } }],
-  }),
+  operation(
+    "reopen_session",
+    "POST",
+    "/sessions/{sessionId}/reopen",
+    "Reopen a completed session. Recover an abandoned handoff through its predecessor.",
+    { body: restore, examples: [{ body: { force: false } }] },
+  ),
   operation(
     "handoff_session",
     "POST",
     "/sessions/{sessionId}/handoff",
-    "Hand task to another provider.",
+    "Hand task to another provider with its own Telegram topic via retained source/default. Successful handoff cancels existing predecessor wakes. An unresolved allocation or successor blocks retry. A Codex refusal in a native turn error qualifies as stalled.",
     {
       body: requestBodies.handoff,
       examples: [{ body: { agent: "codex", notes: "Continue task" } }],
@@ -1697,7 +2233,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "respawn_session",
     "POST",
     "/sessions/{sessionId}/respawn",
-    "Create replacement session with provider and attachment options.",
+    "Create replacement session with provider and attachment options. Recover an abandoned handoff through its predecessor.",
     {
       body: requestBodies.respawn,
       examples: [{ body: { prompt: "Continue", agent: "codex", forceKillSource: false } }],
@@ -1713,6 +2249,22 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
         field("accountId", "string|null", "Saved account ID or null for Auto.", true),
       ]),
       examples: [{ body: { accountId: "example-account" } }],
+    },
+  ),
+  operation(
+    "rename_session_branch",
+    "POST",
+    "/sessions/{sessionId}/branch/rename",
+    "CLI-only branch rename or same-name checkout adoption; caller must match target or be an operator without a caller header.",
+    {
+      body: body("SessionBranchRenameRequest", [
+        field("name", "string", "Nonempty branch name matching project policy.", true),
+        field("project", "string", "Target session project.", true),
+        field("cwdRoot", "string", "Canonical caller Git checkout root.", true),
+      ]),
+      response: "SessionView",
+      agentHidden: true,
+      examples: [],
     },
   ),
   operation(

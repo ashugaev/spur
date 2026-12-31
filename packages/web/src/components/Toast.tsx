@@ -82,7 +82,7 @@ export function ToastViewport({
 
   return (
     <div
-      className="pointer-events-none fixed bottom-4 right-4 z-50 flex max-w-[calc(100vw-2rem)] flex-col gap-2 overflow-hidden"
+      className="pointer-events-none fixed bottom-4 right-4 z-50 flex max-w-[calc(100vw-2rem)] flex-col gap-2 overflow-hidden [body:has([data-spawn-modal])_&]:z-[70]"
       style={{ maxHeight: "calc(100dvh - 2rem)" }}
     >
       <div aria-live="polite" className="contents">

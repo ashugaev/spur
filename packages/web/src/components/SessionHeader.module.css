@@ -1,0 +1,752 @@
+.row {
+  position: relative;
+  display: flex;
+  height: 48px;
+  align-items: center;
+  gap: 14px;
+  padding-inline: 16px 12px;
+  border-bottom: 1px solid var(--color-border-default);
+}
+
+.crumb {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+}
+
+.menu {
+  color: var(--color-text-primary);
+}
+
+.menu a[role="menuitem"] {
+  color: inherit;
+  text-decoration: none;
+}
+
+.menu a[href="#session-services"],
+.strip a[href="#session-services"] {
+  color: var(--color-status-attention);
+}
+
+.project {
+  color: var(--color-text-tertiary);
+}
+
+.back {
+  position: relative;
+  width: 32px;
+  height: 32px;
+  color: var(--color-text-primary);
+}
+
+.back::after {
+  position: absolute;
+  inset: -5px;
+  content: "";
+}
+
+.back svg {
+  width: 16px;
+  height: 16px;
+  stroke-width: 2;
+}
+
+.crumb .back {
+  margin-inline-end: 6px;
+}
+
+.project:hover,
+.back:hover,
+.deskTab:hover {
+  color: var(--color-text-primary);
+  text-decoration: none;
+}
+
+.title {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  padding: 2px 4px;
+  color: var(--color-text-primary);
+  font-size: var(--text-title);
+  font-weight: 700;
+  letter-spacing: var(--tracking-label);
+  text-align: start;
+  text-overflow: ellipsis;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.title:hover {
+  background: var(--color-hover-overlay);
+}
+
+.titleTip {
+  inset-block-start: 100%;
+  inset-inline-start: 0;
+  width: max-content;
+  max-width: min(460px, calc(100vw - 2rem));
+  overflow-wrap: anywhere;
+}
+
+.access {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 14px;
+  margin-inline-start: auto;
+}
+
+.tabletTagCount {
+  display: none;
+}
+
+.desk {
+  position: relative;
+  display: flex;
+  height: 32px;
+  gap: 2px;
+  padding-inline: 6px 12px;
+}
+
+.deskTab[aria-current="page"] {
+  color: var(--color-text-primary);
+}
+
+.deskTab[data-desk-closed] {
+  color: var(--color-text-tertiary);
+}
+
+.deskTab[data-desk-closed] svg {
+  opacity: 0.6;
+}
+
+.deskTab {
+  color: var(--color-text-secondary);
+}
+
+.selectedDeskTab {
+  position: relative;
+  z-index: 1;
+  margin-bottom: -1px;
+  padding-bottom: 2px;
+  border-color: var(--desk-tone);
+  border-bottom: 0;
+  background: var(--color-bg-base);
+  box-shadow: inset 0 0 0 40px var(--desk-tint);
+  color: var(--color-text-primary);
+}
+
+.selectedDeskTab > span > svg,
+.selectedDeskTab [role="menu"] svg {
+  color: var(--color-text-secondary);
+}
+
+.agentMenuTrigger {
+  color: var(--desk-tone);
+}
+
+.closeMenuAction {
+  color: var(--color-text-secondary);
+}
+
+.selectedDeskTab .closeMenuAction svg {
+  color: var(--color-status-ready);
+}
+
+.selectedDeskTab [role="menu"] .killMenuIcon {
+  color: var(--color-status-error);
+}
+
+.deskMoreTarget:hover,
+.deskMoreTarget[aria-expanded="true"] {
+  border-color: var(--color-accent);
+  color: var(--color-accent);
+}
+
+.strip {
+  display: flex;
+  min-height: 50px;
+  align-items: center;
+  gap: 12px;
+  padding-inline: 16px;
+  border-block-start: 1px solid var(--desk-tone);
+  border-block-end: 1px solid var(--desk-edge);
+  background: var(--desk-tint);
+  color: var(--desk-tone);
+  font-size: var(--text-label);
+  font-weight: 700;
+  letter-spacing: var(--tracking-caps);
+  text-transform: uppercase;
+}
+
+.stripAction:enabled {
+  border-color: var(--color-text-secondary);
+  background: var(--color-bg-base);
+  color: var(--color-text-primary);
+}
+
+.stripAction:enabled:hover {
+  border-color: var(--color-accent);
+  color: var(--color-accent);
+}
+
+.stripActions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  margin-inline-start: auto;
+}
+
+.stripControl {
+  position: relative;
+  display: inline-flex;
+  min-height: 28px;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.paneBar {
+  display: flex;
+  min-height: 37px;
+  align-items: center;
+  gap: 8px;
+  border-bottom: 1px solid var(--color-border-default);
+  background: var(--color-bg-surface);
+}
+
+.paneBarFullscreen {
+  padding-block: 8px;
+}
+
+.inlinePanePage {
+  /* Leave the footer space reserved by the body outside the pane grid. */
+  min-height: 0;
+  height: calc(100dvh - 1.5rem);
+  padding-bottom: 0;
+}
+
+.inlinePaneGrid {
+  min-height: 0;
+  flex: 1 1 0;
+  grid-template-rows: auto minmax(16rem, 1fr);
+}
+
+@media (width >= 64rem) {
+  .inlinePaneGrid {
+    grid-template-rows: minmax(16rem, 1fr);
+  }
+}
+
+.inlinePane {
+  display: flex;
+  min-height: 0;
+  flex-direction: column;
+  align-self: stretch;
+}
+
+.terminalPane,
+.chatPane,
+.widgetsPane {
+  min-height: 0;
+  flex: 1;
+}
+
+.chatPane:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.chatPane,
+.widgetsPane {
+  overflow-y: auto;
+}
+
+/* Let a single widget grow from its reported height. Stacks and native
+   fullscreen dialogs keep their own sizing and scroll behavior. */
+.singleWidget:not([hidden]) {
+  display: flex;
+  min-height: 100%;
+  flex-direction: column;
+}
+
+.singleWidget > section,
+.singleWidget > section > div,
+.singleWidget > section > div > div,
+.singleWidget [data-snippet-panel],
+.singleWidget dialog[open]:not(:modal),
+.singleWidget dialog:not(:modal) :global(.snippet-frame-region) {
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+}
+
+.singleWidget dialog:not(:modal) iframe {
+  flex: 1 0 auto;
+}
+
+.chatTranscript:not([hidden], :empty) {
+  display: flex;
+  min-height: min(10rem, 60%);
+  flex: 1 1 0;
+  flex-direction: column;
+}
+
+.chatTranscript:empty {
+  display: none;
+}
+
+.fullscreenPane {
+  position: fixed;
+  z-index: 90;
+  inset: 0;
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  overflow-y: auto;
+  padding: max(0.5rem, var(--safe-top)) max(0.5rem, var(--safe-right))
+    max(0.5rem, var(--safe-bottom)) max(0.5rem, var(--safe-left));
+  background: var(--color-bg-base);
+}
+
+.terminalFullscreenPane {
+  overflow: hidden;
+  padding: 0;
+  background: var(--color-terminal-bg);
+}
+
+.inlinePane > .paneBar,
+.fullscreenPane > .paneBar {
+  flex-shrink: 0;
+}
+
+.sidecarPopover {
+  position: fixed;
+  z-index: 40;
+  width: min(28rem, calc(100vw - 1rem));
+  max-height: calc(100dvh - 1rem);
+  overflow-y: auto;
+  color: var(--color-text-primary);
+  text-transform: none;
+}
+
+@media (width >= 744px) {
+  /* Keep the workspace centered, but let the status strip paint edge to edge. */
+  .sessionPage {
+    --session-inset: 1.25rem;
+    padding-inline: 0;
+  }
+
+  .sessionPage .row,
+  .sessionPage .desk,
+  .workspace {
+    margin-inline: var(--session-inset);
+  }
+
+  .sessionPage .row,
+  .sessionPage .desk {
+    padding-inline: 0;
+  }
+
+  .sessionPage .strip {
+    padding-inline: var(--session-inset);
+  }
+
+  .desktopMenuTarget {
+    position: relative;
+  }
+
+  .desktopMenuTarget::after {
+    position: absolute;
+    inset: -3px;
+    content: "";
+  }
+
+  .wakeTarget {
+    position: relative;
+    min-width: 28px;
+    min-height: 28px;
+    justify-content: center;
+  }
+
+  .paneFullscreen {
+    position: relative;
+  }
+}
+
+@media (width >= 64rem) {
+  .sessionPage {
+    --session-inset: max(1.5rem, (100% - 1500px) / 2 + 1.5rem);
+  }
+}
+
+@media (pointer: coarse) and (width >= 744px) {
+  .deskMoreTarget {
+    margin-inline-start: 8px;
+  }
+
+  .desktopMenuTarget::after {
+    inset: -11px;
+  }
+
+  .wakeTarget::after {
+    position: absolute;
+    inset: -6px;
+    content: "";
+  }
+
+  .paneFullscreen::after {
+    position: absolute;
+    inset: -5px;
+    content: "";
+  }
+
+  .paneBar [role="tab"]::after {
+    position: absolute;
+    inset: -5px 0;
+    content: "";
+  }
+
+  .paneBar [role="tab"][aria-selected="true"]::after {
+    bottom: -6px;
+  }
+
+  .stripControl::after {
+    position: absolute;
+    inset: -6px 0;
+    content: "";
+  }
+}
+
+@media (width < 75rem) {
+  .row,
+  .access {
+    gap: 8px;
+  }
+
+  .project,
+  .branch,
+  .extraTag,
+  .desktopTagCount {
+    display: none;
+  }
+
+  .tabletTagCount {
+    display: inline-flex;
+  }
+}
+
+@media (width < 50rem) {
+  .wakeCountdown {
+    display: none;
+  }
+}
+
+@media (width < 744px) {
+  .sessionPage {
+    min-height: 0;
+    height: min(100dvh, var(--session-height, 100dvh));
+    overflow-y: auto;
+    padding: var(--safe-top) var(--safe-right) var(--safe-bottom) var(--safe-left);
+  }
+
+  .row {
+    height: 52px;
+    gap: 6px;
+    border: 0;
+  }
+
+  .crumb {
+    flex: 1;
+    gap: 4px;
+  }
+
+  .crumb .back {
+    margin-inline-end: 4px;
+    color: var(--color-text-secondary);
+  }
+
+  .phoneHeaderTarget {
+    width: 32px;
+    height: 32px;
+    color: var(--color-text-secondary);
+  }
+
+  .phoneHeaderTarget,
+  .phoneTarget {
+    position: relative;
+  }
+
+  .crumb .back::after,
+  .phoneHeaderTarget::after,
+  .phoneTarget::after {
+    position: absolute;
+    inset: 50% auto auto 50%;
+    width: 100%;
+    min-width: 44px;
+    height: 44px;
+    transform: translate(-50%, -50%);
+    content: "";
+  }
+
+  .back svg,
+  .actionMenu > button > svg {
+    width: 18px;
+    height: 18px;
+    stroke-width: 1.5;
+  }
+
+  .title {
+    min-height: 44px;
+    padding: 0;
+    font-size: var(--text-body);
+    font-weight: 400;
+    line-height: 1.25;
+    overflow-wrap: anywhere;
+    letter-spacing: var(--tracking-body);
+    white-space: normal;
+  }
+
+  .titleTip {
+    max-width: calc(100vw - 4rem);
+    pointer-events: none;
+  }
+
+  .phoneTaskContext {
+    display: flex;
+    height: 44px;
+    align-items: center;
+    gap: 4px;
+    margin-block-start: -4px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .phoneTaskContext > * {
+    flex: none;
+  }
+
+  .phoneBadge {
+    position: relative;
+    min-height: 44px;
+    min-width: 44px;
+    justify-content: center;
+    border-color: transparent;
+  }
+
+  .phoneBadge::before {
+    position: absolute;
+    inset: 9px -1px;
+    border: 1px solid var(--color-border-default);
+    content: "";
+    pointer-events: none;
+  }
+
+  .tagTrigger {
+    position: relative;
+    display: inline-flex;
+    min-height: 44px;
+    min-width: 44px;
+    justify-content: center;
+    cursor: pointer;
+    align-items: center;
+    gap: 3px;
+    padding-inline: 6px;
+    color: var(--color-text-primary);
+    font-size: var(--text-label);
+  }
+
+  .tagTrigger::before {
+    position: absolute;
+    inset: 10px 0;
+    border: 1px solid var(--color-border-default);
+    content: "";
+    pointer-events: none;
+  }
+
+  .tagTrigger:hover {
+    background: var(--color-hover-overlay);
+  }
+
+  .tagTrigger:disabled {
+    opacity: 0.5;
+  }
+
+  .tagFilter {
+    position: relative;
+    display: flex;
+    min-height: 44px;
+    min-width: 0;
+    align-items: center;
+    gap: 8px;
+    padding-inline: 10px;
+  }
+
+  .tagFilter::before {
+    position: absolute;
+    inset: 4px 0;
+    border: 1px solid var(--color-input-border);
+    content: "";
+    pointer-events: none;
+  }
+
+  .tagFilter:focus-within::before {
+    border-color: var(--color-accent);
+  }
+
+  .desk {
+    height: 44px;
+    align-items: flex-end;
+    gap: 2px;
+    overflow-x: auto;
+    margin-bottom: -1px;
+    scrollbar-width: none;
+  }
+
+  .row,
+  .phoneTaskContext,
+  .desk {
+    padding-inline: 14px;
+  }
+
+  .deskTab {
+    position: relative;
+    height: 32px;
+    max-width: min(100%, 15rem);
+    gap: 4px;
+    padding-inline: 6px;
+  }
+
+  .deskTab:not(.selectedDeskTab)::after {
+    position: absolute;
+    inset: -13px -1px -1px;
+    content: "";
+  }
+
+  .selectedDeskTab {
+    width: 151px;
+    margin-bottom: 0;
+    justify-content: space-between;
+    padding-bottom: 0;
+  }
+
+  .phoneAgentTarget {
+    position: relative;
+    width: 20px;
+    height: 32px;
+  }
+
+  .phoneAgentTarget::after {
+    position: absolute;
+    inset-block: -13px -1px;
+    inset-inline: -25px -1px;
+    content: "";
+  }
+
+  .strip {
+    min-height: 48px;
+    flex-wrap: wrap;
+    gap: 4px 8px;
+    padding: 1px 12px;
+  }
+
+  .stripActions {
+    max-width: 100%;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .stripControl {
+    min-height: 44px;
+  }
+
+  .stripButtonInk {
+    display: inline-flex;
+    min-height: 24px;
+    align-items: center;
+    padding-block: 0;
+  }
+
+  .phoneMenu {
+    min-width: 0;
+    max-width: none;
+    color: var(--color-text-secondary);
+  }
+
+  .phoneTaskMenu {
+    inset-inline-end: max(8px, var(--safe-right));
+    width: min(220px, calc(100% - 1rem));
+    margin-block-start: -2px;
+  }
+
+  .phoneAgentMenu {
+    inset-inline: max(6px, var(--safe-left)) var(--safe-right);
+    width: auto;
+  }
+
+  .phoneMenu :is(a, button)[role="menuitem"] {
+    min-height: 44px;
+    font-size: var(--text-body);
+    font-weight: 400;
+    letter-spacing: 0;
+    text-transform: none;
+    white-space: normal;
+  }
+
+  .phoneMenu kbd {
+    display: none;
+  }
+
+  .workspace[data-session-workspace] {
+    display: flex;
+    min-height: 8rem;
+    flex: 1;
+    flex-direction: column;
+    margin-top: 0;
+  }
+
+  .inlinePane {
+    flex: 1;
+  }
+
+  .chatPane:not([hidden]) {
+    gap: 0;
+  }
+
+  .chatTranscript:not([hidden], :empty) {
+    min-height: clamp(2rem, 100% - 8rem, min(6rem, 25%));
+  }
+
+  .composer {
+    display: flex;
+    flex: none;
+    flex-direction: column;
+    max-height: max(75%, min(8rem, 100% - 2rem));
+    overflow-y: auto;
+    margin-top: auto;
+    padding: 8px 12px 12px;
+    border-top: 1px solid var(--color-border-default);
+  }
+
+  .composer > :not(:last-child) {
+    min-height: 3.5rem;
+    overflow-y: auto;
+  }
+
+  .composer > :last-child {
+    flex-shrink: 0;
+  }
+}
+
+@media (width < 40rem) {
+  .sessionPage {
+    /* Offset the body reservation for the global phone footer. */
+    margin-bottom: -1.5rem;
+  }
+}

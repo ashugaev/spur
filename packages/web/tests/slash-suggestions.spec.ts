@@ -1,9 +1,13 @@
 import { test, expect, type Page, mockSessions, type ProjectInfo } from "./fixtures.js";
+import { chooseSpawnProject } from "./fixtures/spawn-controls.js";
 
 const DEFAULT_PROJECTS: ProjectInfo[] = [{ id: "my-project", name: "my-project" }];
 
-async function openSpawnSlashMenu(page: Page): Promise<void> {
+async function openSpawnSlashMenu(page: Page) {
   await mockSessions(page, [], DEFAULT_PROJECTS);
+  await page.route("**/api/preflight", (route) =>
+    route.fulfill({ json: { branch: "feature/slash-fixture" } }),
+  );
   await page.route("**/api/projects/my-project/slash-commands?agent=claude", (route) => {
     void route.fulfill({
       status: 200,
@@ -44,44 +48,40 @@ async function openSpawnSlashMenu(page: Page): Promise<void> {
   });
   await page.goto("/");
   await page.getByRole("button", { name: /spawn session/i }).click();
-  await page.getByRole("combobox", { name: "Spawn project" }).selectOption("my-project");
-  await page.getByRole("button", { name: "Slash", exact: true }).click();
-  await expect(page.getByRole("menu", { name: "Slash suggestions" })).toBeVisible();
+  await chooseSpawnProject(page, "my-project");
+  const prompt = page.getByRole("textbox", { name: "Prompt..." });
+  await prompt.fill("/");
+  const suggestions = page.getByRole("listbox", { name: "Slash suggestions" });
+  await expect(suggestions).toBeVisible();
+  return { prompt, suggestions };
 }
 
 // D7f: Slash suggestions search
 test.describe("D7f: Slash suggestions search", () => {
-  test("renders a search input that filters and restores the list", async ({ page }) => {
-    await openSpawnSlashMenu(page);
-    const menu = page.getByRole("menu", { name: "Slash suggestions" });
+  test("filters suggestions as the active slash token changes", async ({ page }) => {
+    const { prompt, suggestions } = await openSpawnSlashMenu(page);
+    await expect(suggestions.getByRole("option")).toHaveCount(3);
 
-    const search = menu.getByRole("textbox", { name: "Search commands" });
-    await expect(search).toBeVisible();
-    await expect(menu.getByRole("menuitem")).toHaveCount(3);
+    await prompt.fill("/planner");
+    await expect(suggestions.getByRole("option")).toHaveCount(1);
+    await expect(suggestions.getByRole("option", { name: "$planner", exact: true })).toBeVisible();
+    await expect(suggestions.getByRole("option", { name: "/compact", exact: true })).toHaveCount(0);
 
-    // Typing narrows to matches over label/detail/id.
-    await search.fill("planner");
-    await expect(menu.getByRole("menuitem")).toHaveCount(1);
-    await expect(menu.getByRole("menuitem", { name: /\$planner/ })).toBeVisible();
-    await expect(menu.getByRole("menuitem", { name: /\/compact/ })).toHaveCount(0);
-
-    // Clearing restores the full list.
-    await search.fill("");
-    await expect(menu.getByRole("menuitem")).toHaveCount(3);
+    await prompt.fill("/");
+    await expect(suggestions.getByRole("option")).toHaveCount(3);
   });
 
   test("keeps favorites pinned to the top within the filtered results", async ({ page }) => {
-    await openSpawnSlashMenu(page);
-    const menu = page.getByRole("menu", { name: "Slash suggestions" });
+    const { prompt, suggestions } = await openSpawnSlashMenu(page);
 
-    // Favorite /review so it moves into the Favorites group.
-    await menu.getByRole("button", { name: "Add favorite /review" }).click();
-    await expect(menu.getByText("Favorites")).toBeVisible();
+    await suggestions.getByRole("option", { name: "/review", exact: true }).hover();
+    await suggestions.getByRole("button", { name: "Add favorite /review" }).click();
+    const favorites = suggestions.getByRole("group", { name: "Favorites" });
+    await expect(favorites.getByRole("option", { name: "/review", exact: true })).toBeVisible();
 
-    // Filtering to "review" still shows /review under Favorites, first.
-    await menu.getByRole("textbox", { name: "Search commands" }).fill("review");
-    await expect(menu.getByText("Favorites")).toBeVisible();
-    await expect(menu.getByRole("menuitem").first()).toContainText("/review");
-    await expect(menu.getByRole("menuitem")).toHaveCount(1);
+    await prompt.fill("/review");
+    await expect(favorites.getByRole("option", { name: "/review", exact: true })).toBeVisible();
+    await expect(suggestions.getByRole("option").first()).toHaveAccessibleName("/review");
+    await expect(suggestions.getByRole("option")).toHaveCount(1);
   });
 });
