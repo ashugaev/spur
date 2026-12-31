@@ -99,6 +99,17 @@ function archivedSessionShardDir(dataDir: string, projectId: string, sessionId: 
   return join(dataDir, "sessions-archive", projectId, sessionId);
 }
 
+export function hasSessionArchiveShardCollision(
+  dataDir: string,
+  member: Pick<SessionRecord, "id" | "project">,
+  liveShardPresent = lstatPresent(sessionShardDir(dataDir, member.id)) !== null,
+): boolean {
+  if (!liveShardPresent) return false;
+  const path = archivedSessionShardDir(dataDir, member.project, member.id);
+  const shard = lstatPresent(path);
+  return shard !== null && (!shard.isDirectory() || readdirSync(path).length > 0);
+}
+
 function reviewSnapshotDir(
   dataDir: string,
   providerId: ReviewProviderId,
@@ -2718,9 +2729,15 @@ export function archiveSessions(
   members: readonly Pick<SessionRecord, "id" | "project">[],
   resolveSlots?: (record: SessionRecord) => Pick<SessionRecord, "slots"> | null,
   canArchive?: (record: SessionRecord) => boolean,
-): { archivedIds: string[]; retainedAnchorIds: string[]; archiveDir: string } {
+): {
+  archivedIds: string[];
+  retainedAnchorIds: string[];
+  collisionIds: string[];
+  archiveDir: string;
+} {
   const archiveDir = join(dataDir, "sessions-archive");
   const retainedAnchorIds: string[] = [];
+  const collisionIds: string[] = [];
   const memberProjects = new Map(members.map(({ id, project }) => [id, project]));
   const observed = new Map<string, FileFingerprint>();
   const current = collectSessions(dataDir, [], (path) => {
@@ -2815,21 +2832,19 @@ export function archiveSessions(
           if (initial || canArchive) return;
         }
         const shardDir = sessionShardDir(dataDir, member.id);
-        const targetShardDir = archivedSessionShardDir(dataDir, member.project, member.id);
         const liveShard = lstatPresent(shardDir);
-        const archivedShard = liveShard && lstatPresent(targetShardDir);
         // A record-only unarchive can leave both shards populated. Keep the
         // record active until those files can be reconciled without data loss.
-        if (
-          archivedShard &&
-          (!archivedShard.isDirectory() || readdirSync(targetShardDir).length > 0)
-        )
+        if (hasSessionArchiveShardCollision(dataDir, member, liveShard !== null)) {
+          collisionIds.push(member.id);
           return;
+        }
         const capture = captures.get(member.id);
         if (capture) writeJsonFile(sourcePath, capture);
         mkdirSync(dirname(targetPath), { recursive: true });
         renameSync(sourcePath, targetPath);
-        if (liveShard) renameSync(shardDir, targetShardDir);
+        if (liveShard)
+          renameSync(shardDir, archivedSessionShardDir(dataDir, member.project, member.id));
         archivedSet.add(member.id);
       });
     } catch (error) {
@@ -2846,7 +2861,7 @@ export function archiveSessions(
     writeSessionIndexFile(dataDir, nextIndex);
   }
 
-  return { archivedIds, retainedAnchorIds, archiveDir };
+  return { archivedIds, retainedAnchorIds, collisionIds, archiveDir };
 }
 
 export function writeServiceInstance(dataDir: string, service: ServiceInstanceRecord): void {

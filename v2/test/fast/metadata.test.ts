@@ -4082,7 +4082,10 @@ describe("archiveSessions", () => {
       ).toBe(true);
 
       if (liveLayout === "nonempty") {
-        expect(archiveSessions(dataDir, [owner]).archivedIds).toEqual([]);
+        expect(archiveSessions(dataDir, [owner])).toMatchObject({
+          archivedIds: [],
+          collisionIds: [id],
+        });
         expect(readSession(dataDir, id)?.id).toBe(id);
         expect(existsSync(archivedRecord)).toBe(false);
         expect(existsSync(join(liveShard, "github-behind.state"))).toBe(false);

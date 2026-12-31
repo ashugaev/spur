@@ -1064,23 +1064,26 @@ export async function createWorktree(input: CreateWorktreeInput): Promise<string
 export async function removeWorktree(
   repoPath: string,
   worktreePath: string,
-  guard?: () => Promise<void> | void,
+  guard?: (gitFailure?: { error: unknown }) => Promise<void> | void,
 ): Promise<void> {
-  const guardState = { failed: false };
+  const guardState = { failed: false, gitAttempted: false };
+  let gitFailure: { error: unknown } | undefined;
   try {
     await withWorkspaceGitLock(repoPath, async () => {
       guardState.failed = true;
       await guard?.();
       guardState.failed = false;
+      guardState.gitAttempted = true;
       await git(repoPath, "worktree", "remove", "--force", worktreePath);
     });
     return;
   } catch (error) {
     if (guardState.failed) throw error;
+    if (guardState.gitAttempted) gitFailure = { error };
     // Fall back to direct removal below.
   }
 
-  await guard?.();
+  await guard?.(gitFailure);
   try {
     rmSync(worktreePath, { recursive: true, force: true });
   } catch {

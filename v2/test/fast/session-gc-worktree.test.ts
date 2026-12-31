@@ -1,5 +1,5 @@
 import { existsSync, writeFileSync } from "node:fs";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../../src/config.js";
@@ -12,6 +12,7 @@ import {
   type SessionGcExecutorDeps,
 } from "../../src/session-gc.js";
 import { workspaceExists } from "../../src/workspace.js";
+import * as workspace from "../../src/workspace.js";
 import type { AppConfig, SessionRecord } from "../../src/types.js";
 import { createTempDir, execFileAsync } from "../helpers/common.js";
 
@@ -54,8 +55,9 @@ async function createFixture(): Promise<Fixture> {
   await writeFile(join(repoPath, "README.md"), "gc fixture\n", "utf8");
   await git(repoPath, "add", "README.md");
   await git(repoPath, "commit", "-m", "init");
+  await git(originPath, "fetch", repoPath, "main:main");
   await git(repoPath, "remote", "add", "origin", originPath);
-  await git(repoPath, "push", "-u", "origin", "main");
+  await git(repoPath, "fetch", "origin");
 
   const worktreePath = join(worktreeDir, "api", "api-1");
   await git(repoPath, "worktree", "add", "-b", "feature/gc-one", worktreePath, "main");
@@ -104,14 +106,14 @@ function depsWithoutGh(config: AppConfig, openPrs: GcOpenPrIndex): SessionGcExec
   };
 }
 
-function planFor(config: AppConfig) {
+function planFor(config: AppConfig, limit = 100) {
   return planSessionGc({
     sessions: listSessions(config.dataDir),
     worktreeDir: config.worktreeDir,
     now: new Date("2026-08-01T00:00:00.000Z"),
     olderThanDays: 30,
     statuses: ["completed", "killed", "stopped"],
-    limit: 100,
+    limit,
     pathExists: (path) => workspaceExists(path),
   });
 }
@@ -129,7 +131,10 @@ describe("session gc against a real git worktree", () => {
     writeFileSync(lockPath, `${process.pid}:test`);
     const ownerProbe = vi.spyOn(process, "kill");
     const removal = createGcDeps(fixture.config).removeWorktree(group, [stopped]);
-    const rejection = expect(removal).rejects.toThrow("Session GC blocked: retained_error");
+    const outcome = expect(removal).resolves.toEqual({
+      status: "blocked",
+      reason: "retained_error",
+    });
     try {
       await vi.waitFor(() => expect(ownerProbe).toHaveBeenCalledWith(process.pid, 0));
     } finally {
@@ -137,7 +142,7 @@ describe("session gc against a real git worktree", () => {
     }
     writeSession(fixture.config.dataDir, { ...stopped, error: "probe failed" });
     await rm(lockPath);
-    await rejection;
+    await outcome;
 
     expect(existsSync(fixture.worktreePath)).toBe(true);
     expect(listSessions(fixture.config.dataDir)[0]?.error).toBe("probe failed");
@@ -155,7 +160,10 @@ describe("session gc against a real git worktree", () => {
     writeFileSync(lockPath, `${process.pid}:test`);
     const ownerProbe = vi.spyOn(process, "kill");
     const removal = createGcDeps(fixture.config).removeWorktree(group, [fixture.session]);
-    const rejection = expect(removal).rejects.toThrow("Session GC blocked: changed_during_run");
+    const outcome = expect(removal).resolves.toEqual({
+      status: "blocked",
+      reason: "changed_during_run",
+    });
     try {
       await vi.waitFor(() => expect(ownerProbe).toHaveBeenCalledWith(process.pid, 0));
     } finally {
@@ -168,7 +176,7 @@ describe("session gc against a real git worktree", () => {
       tmuxSession: "api-2",
     });
     await rm(lockPath);
-    await rejection;
+    await outcome;
 
     expect(existsSync(fixture.worktreePath)).toBe(true);
   });
@@ -200,6 +208,201 @@ describe("session gc against a real git worktree", () => {
     expect(existsSync(join(fixture.config.dataDir, "sessions-archive", "api", "api-1.json"))).toBe(
       true,
     );
+  });
+
+  it("keeps a worktree and its record when the owner shards conflict", async () => {
+    const fixture = await createFixture();
+    for (const shard of [
+      join(fixture.config.dataDir, "sessions", "api-1"),
+      join(fixture.config.dataDir, "sessions-archive", "api", "api-1"),
+    ]) {
+      await mkdir(shard, { recursive: true });
+      await writeFile(join(shard, "events.jsonl"), "retained\n");
+    }
+    const report = await executeSessionGc(
+      planFor(fixture.config),
+      depsWithoutGh(fixture.config, NO_OPEN_PRS),
+      { dryRun: false, sizes: true },
+    );
+
+    expect(report.groups[0]).toMatchObject({
+      action: "blocked",
+      blockReasons: ["archive_shard_collision"],
+      removed: false,
+      archived: false,
+    });
+    expect(existsSync(fixture.worktreePath)).toBe(true);
+    expect(listSessions(fixture.config.dataDir).map((session) => session.id)).toEqual(["api-1"]);
+    expect(report.totals).toMatchObject({ worktreesRemoved: 0, freedBytes: 0, errors: 1 });
+  });
+
+  it("does not charge or run Git removal when the checkout disappears during repository lookup", async () => {
+    const fixture = await createFixture();
+    const config = { ...fixture.config, projects: {} };
+    writeSession(config.dataDir, {
+      ...fixture.session,
+      id: "api-2",
+      workspaceId: "api-2",
+      tmuxSession: "api-2",
+      worktree: false,
+      worktreePath: "",
+      updatedAt: "2026-01-02T00:00:00.000Z",
+    });
+    let resumeLookup = () => {};
+    const held = new Promise<void>((resolve) => {
+      resumeLookup = resolve;
+    });
+    const lookup = vi
+      .spyOn(workspace, "resolveRepoPathFromWorktree")
+      .mockImplementationOnce(async () => {
+        await held;
+        return fixture.repoPath;
+      });
+    const deps = depsWithoutGh(config, NO_OPEN_PRS);
+    const pruneRepo = vi.spyOn(deps, "pruneRepo");
+    const archive = deps.archiveGroup;
+    const pending = executeSessionGc(
+      planFor(config, 1),
+      {
+        ...deps,
+        archiveGroup: (members) =>
+          members.some((member) => member.id === "api-1")
+            ? { archivedIds: [], collisionIds: [] }
+            : archive(members),
+      },
+      { dryRun: false, sizes: true },
+    );
+    try {
+      await vi.waitFor(() => expect(lookup).toHaveBeenCalledWith(fixture.worktreePath));
+      await rm(fixture.worktreePath, { recursive: true });
+    } finally {
+      resumeLookup();
+      lookup.mockRestore();
+    }
+    const report = await pending;
+
+    expect(report.groups).toMatchObject([
+      { action: "archive", removed: false, archived: false, archiveSessionIds: [] },
+      { action: "archive", archived: true, archiveSessionIds: ["api-2"] },
+    ]);
+    expect(pruneRepo).not.toHaveBeenCalled();
+    expect(listSessions(config.dataDir).map((session) => session.id)).toEqual(["api-1"]);
+    expect(report.totals).toMatchObject({ worktreesRemoved: 0, freedBytes: 0, errors: 0 });
+    const { stdout } = await execFileAsync("git", ["worktree", "list", "--porcelain"], {
+      cwd: fixture.repoPath,
+    });
+    expect(stdout).toContain(fixture.worktreePath);
+  });
+
+  it("leaves the action slot available when repository lookup fails before removal", async () => {
+    const fixture = await createFixture();
+    const config = { ...fixture.config, projects: {} };
+    writeSession(config.dataDir, {
+      ...fixture.session,
+      id: "api-2",
+      workspaceId: "api-2",
+      tmuxSession: "api-2",
+      worktree: false,
+      worktreePath: "",
+      updatedAt: "2026-01-02T00:00:00.000Z",
+    });
+    const lookup = vi
+      .spyOn(workspace, "resolveRepoPathFromWorktree")
+      .mockResolvedValueOnce(undefined);
+    try {
+      const report = await executeSessionGc(
+        planFor(config, 1),
+        depsWithoutGh(config, NO_OPEN_PRS),
+        { dryRun: false, sizes: false },
+      );
+
+      expect(lookup).toHaveBeenCalledWith(fixture.worktreePath);
+      expect(report.groups).toMatchObject([
+        {
+          action: "blocked",
+          removed: false,
+          archived: false,
+          error: expect.stringContaining("Cannot resolve repository root"),
+        },
+        { action: "archive", archiveSessionIds: ["api-2"] },
+      ]);
+      expect(existsSync(fixture.worktreePath)).toBe(true);
+      expect(report.totals).toMatchObject({ worktreesRemoved: 0, recordsArchived: 1, errors: 1 });
+    } finally {
+      lookup.mockRestore();
+    }
+  });
+
+  it.skipIf(process.geteuid?.() === 0)(
+    "charges an indeterminate removal that deleted the checkout and failed Git cleanup",
+    async () => {
+      const fixture = await createFixture();
+      const registered = join(fixture.repoPath, ".git", "worktrees");
+      const deps = depsWithoutGh(fixture.config, NO_OPEN_PRS);
+      const younger = {
+        ...fixture.session,
+        id: "api-2",
+        workspaceId: "api-2",
+        tmuxSession: "api-2",
+        worktree: false,
+        worktreePath: "",
+        updatedAt: "2026-01-02T00:00:00.000Z",
+      };
+      writeSession(fixture.config.dataDir, younger);
+      const plan = planFor(fixture.config, 1);
+      await chmod(registered, 0o500);
+      try {
+        const report = await executeSessionGc(plan, deps, { dryRun: false, sizes: true });
+        expect(existsSync(fixture.worktreePath)).toBe(false);
+        expect(report.groups).toHaveLength(1);
+        expect(report.groups[0]).toMatchObject({
+          removed: false,
+          archived: false,
+          archiveSessionIds: [],
+          error: expect.stringContaining("Permission denied"),
+        });
+        expect(report.totals).toMatchObject({ worktreesRemoved: 0, freedBytes: 0, errors: 1 });
+        expect(listSessions(fixture.config.dataDir)).toHaveLength(2);
+      } finally {
+        await chmod(registered, 0o700);
+      }
+    },
+  );
+
+  it("reports a fallback guard collision together with the failed Git attempt", async () => {
+    const fixture = await createFixture();
+    const deps = depsWithoutGh(fixture.config, NO_OPEN_PRS);
+    const remove = vi
+      .spyOn(workspace, "removeWorktree")
+      .mockImplementationOnce(async (_, __, guard) => {
+        await guard?.();
+        for (const shard of [
+          join(fixture.config.dataDir, "sessions", "api-1"),
+          join(fixture.config.dataDir, "sessions-archive", "api", "api-1"),
+        ]) {
+          await mkdir(shard, { recursive: true });
+          await writeFile(join(shard, "events.jsonl"), "retained\n");
+        }
+        await guard?.({ error: new Error("Git cleanup failed") });
+      });
+    try {
+      const report = await executeSessionGc(planFor(fixture.config, 1), deps, {
+        dryRun: false,
+        sizes: true,
+      });
+      expect(remove).toHaveBeenCalledOnce();
+      expect(report.groups[0]).toMatchObject({
+        action: "blocked",
+        blockReasons: ["archive_shard_collision"],
+        removed: false,
+        archived: false,
+        error: expect.stringContaining("Retained records: api-1. Git cleanup failed"),
+      });
+      expect(report.totals).toMatchObject({ worktreesRemoved: 0, freedBytes: 0, errors: 1 });
+      expect(listSessions(fixture.config.dataDir).map((member) => member.id)).toEqual(["api-1"]);
+    } finally {
+      remove.mockRestore();
+    }
   });
 
   it("dry run leaves the worktree and the record exactly where they were", async () => {

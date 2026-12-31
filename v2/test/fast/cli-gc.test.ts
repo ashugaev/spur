@@ -1,6 +1,11 @@
-import { describe, expect, it } from "vitest";
-import { formatBytes, renderSessionGcResult } from "../../src/cli.js";
+import { mkdir, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { describe, expect, it, vi } from "vitest";
+import { createProgram, formatBytes, renderSessionGcResult } from "../../src/cli.js";
+import { listSessions, writeSession } from "../../src/metadata.js";
 import type { GcGroupReport, GcReport } from "../../src/session-gc.js";
+import type { SessionRecord } from "../../src/types.js";
+import { createTempDir } from "../helpers/common.js";
 
 function group(overrides: Partial<GcGroupReport> = {}): GcGroupReport {
   return {
@@ -147,5 +152,112 @@ describe("renderSessionGcResult", () => {
     );
 
     expect(rendered).toContain("error: git worktree remove failed");
+  });
+
+  it("shows actual worktree removal even if the surviving record has conflicting shards", () => {
+    const rendered = renderSessionGcResult(
+      report({
+        dryRun: false,
+        groups: [
+          group({
+            action: "partial",
+            archiveSessionIds: [],
+            removed: true,
+            blockReasons: ["archive_shard_collision"],
+            error: "Conflicting live and archived session shards. Retained records: api-1.",
+          }),
+        ],
+      }),
+    );
+    expect(rendered).toContain("archive 0, keep 1: archive_shard_collision");
+    expect(rendered).toContain("worktree removed");
+    expect(rendered).toContain("Retained records: api-1.");
+  });
+});
+
+describe("gc command", () => {
+  it.each(["text", "json"] as const)("reports partial shard collision in %s", async (format) => {
+    const root = await createTempDir("spur-cli-gc-");
+    const config = join(root, "spur.yaml");
+    const dataDir = join(root, "data");
+    const exitCode = process.exitCode;
+    const chunks: string[] = [];
+    const output = vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+      chunks.push(String(chunk));
+      return true;
+    });
+    try {
+      await writeFile(config, `dataDir: ${dataDir}\nprojects:\n  api:\n    path: ${root}\n`);
+      const record: SessionRecord = {
+        id: "api-old",
+        project: "api",
+        agent: "claude",
+        prompt: "old",
+        branch: "old",
+        worktree: false,
+        worktreePath: "",
+        tmuxSession: "api-old",
+        launchCommand: "claude",
+        status: "stopped",
+        createdAt: "2020-01-01T00:00:00.000Z",
+        updatedAt: "2020-01-01T00:00:00.000Z",
+      };
+      writeSession(dataDir, record);
+      writeSession(dataDir, {
+        ...record,
+        id: "api-sibling",
+        tmuxSession: "api-sibling",
+        workspaceId: record.id,
+      });
+      for (const shard of [
+        join(dataDir, "sessions", record.id),
+        join(dataDir, "sessions-archive", record.project, record.id),
+      ]) {
+        await mkdir(shard, { recursive: true });
+        await writeFile(join(shard, "events.jsonl"), "retained\n");
+      }
+      await createProgram("spur").parseAsync([
+        "node",
+        "spur",
+        "--config",
+        config,
+        "gc",
+        "--execute",
+        "--limit",
+        "1",
+        "--no-sizes",
+        ...(format === "json" ? ["--json"] : []),
+      ]);
+      const result = chunks.join("");
+      expect(process.exitCode).toBe(1);
+      expect(listSessions(dataDir).map((session) => session.id)).toEqual(["api-old"]);
+      if (format === "text") {
+        expect(result).toContain("archive 1, keep 1: archive_shard_collision");
+        expect(result).toContain("Retained records: api-old.");
+        expect(result).toContain("1 record(s) archived, - freed, 1 error(s).");
+      } else {
+        const parsed: unknown = JSON.parse(result);
+        expect(parsed).toMatchObject({
+          dryRun: false,
+          limit: 1,
+          groups: [
+            {
+              action: "partial",
+              blockReasons: ["archive_shard_collision"],
+              removed: false,
+              archived: true,
+              archiveSessionIds: ["api-sibling"],
+              restoreLossSessionIds: ["api-sibling"],
+              error: expect.stringContaining("Retained records: api-old."),
+            },
+          ],
+          totals: { worktreesRemoved: 0, recordsArchived: 1, errors: 1 },
+        });
+      }
+    } finally {
+      output.mockRestore();
+      process.exitCode = exitCode;
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

@@ -51,9 +51,13 @@ function makeDeps(overrides: Partial<SessionGcExecutorDeps> = {}): SessionGcExec
       async (): Promise<GcOpenPrIndex> => ({ numbers: new Set(), branches: new Set() }),
     ),
     measureSize: vi.fn(async () => 1024),
-    removeWorktree: vi.fn(async () => {}),
+    findArchiveShardCollisions: vi.fn(() => []),
+    removeWorktree: vi.fn<SessionGcExecutorDeps["removeWorktree"]>(async () => ({
+      status: "removed",
+    })),
     archiveGroup: vi.fn<SessionGcExecutorDeps["archiveGroup"]>((members) => ({
       archivedIds: members.map((member) => member.id),
+      collisionIds: [],
     })),
     pruneRepo: vi.fn(async () => {}),
     ...overrides,
@@ -190,8 +194,9 @@ describe("executeSessionGc", () => {
         order.push(`liveness:${ids.join(",")}`);
         return "live";
       }),
-      removeWorktree: vi.fn(async () => {
+      removeWorktree: vi.fn<SessionGcExecutorDeps["removeWorktree"]>(async () => {
         order.push("remove");
+        return { status: "removed" };
       }),
     });
 
@@ -242,15 +247,16 @@ describe("executeSessionGc", () => {
     const deps = makeDeps({
       readGroupMembers: () => [record],
       checkGroupLiveness,
-      removeWorktree: vi.fn(async () => {
+      removeWorktree: vi.fn<SessionGcExecutorDeps["removeWorktree"]>(async () => {
         order.push("remove");
+        return { status: "removed" };
       }),
       pruneRepo: vi.fn(async () => {
         order.push("prune");
       }),
       archiveGroup: vi.fn(() => {
         order.push("archive");
-        return { archivedIds: [record.id] };
+        return { archivedIds: [record.id], collisionIds: [] };
       }),
     });
 
@@ -493,8 +499,9 @@ describe("executeSessionGc", () => {
         order.push("measure");
         return 2048;
       }),
-      removeWorktree: vi.fn(async () => {
+      removeWorktree: vi.fn<SessionGcExecutorDeps["removeWorktree"]>(async () => {
         order.push("remove");
+        return { status: "removed" };
       }),
     });
 
@@ -551,6 +558,35 @@ describe("executeSessionGc partial groups", () => {
     desk({ id: "x1", updatedAt: "2026-01-02T00:00:00.000Z" }),
     desk({ id: "x2", updatedAt: "2026-01-03T00:00:00.000Z" }),
   ];
+
+  it("keeps a collided record and its anchor while archiving only an eligible sibling", async () => {
+    const records = [
+      ...deskRecords(),
+      makeSession({ id: "younger", updatedAt: "2026-02-01T00:00:00.000Z" }),
+    ];
+    const deps = makeDeps({
+      readGroupMembers: lookup(records),
+      findArchiveShardCollisions: () => ["x1"],
+    });
+
+    const report = await executeSessionGc(planMany(records, 1), deps, {
+      dryRun: false,
+      sizes: false,
+    });
+
+    expect(deps.removeWorktree).not.toHaveBeenCalled();
+    expect(report.groups).toEqual([
+      expect.objectContaining({
+        action: "partial",
+        blockReasons: ["archive_shard_collision"],
+        archiveSessionIds: ["x2"],
+        removed: false,
+        archived: true,
+        error: expect.stringContaining("Retained records: x1."),
+      }),
+    ]);
+    expect(report.totals).toMatchObject({ recordsArchived: 1, errors: 1 });
+  });
 
   it("archives only the eligible subset, never probes or removes, and ignores kept-member churn", async () => {
     const records = sharedRecords();
@@ -783,7 +819,10 @@ describe("executeSessionGc partial groups", () => {
     ];
     const deps = makeDeps({
       readGroupMembers: lookup(records),
-      archiveGroup: vi.fn<SessionGcExecutorDeps["archiveGroup"]>(() => ({ archivedIds: ["B"] })),
+      archiveGroup: vi.fn<SessionGcExecutorDeps["archiveGroup"]>(() => ({
+        archivedIds: ["B"],
+        collisionIds: [],
+      })),
     });
 
     const report = await executeSessionGc(planMany(records), deps, { dryRun: false, sizes: false });
@@ -813,6 +852,95 @@ describe("executeSessionGc partial groups", () => {
 });
 
 describe("executeSessionGc limit", () => {
+  it.each(["preflight", "receipt"] as const)(
+    "skips a zero-mutation archive collision found in the %s without spending the limit",
+    async (boundary) => {
+      const records = [
+        makeSession({ id: "old", worktree: false, worktreePath: "" }),
+        makeSession({
+          id: "next",
+          worktree: false,
+          worktreePath: "",
+          updatedAt: "2026-02-01T00:00:00.000Z",
+        }),
+      ];
+      const deps = makeDeps({
+        readGroupMembers: lookup(records),
+        findArchiveShardCollisions: vi.fn<SessionGcExecutorDeps["findArchiveShardCollisions"]>(
+          (members) =>
+            members.some((member) => member.id === "old") && boundary === "preflight"
+              ? ["old"]
+              : [],
+        ),
+        archiveGroup: vi.fn<SessionGcExecutorDeps["archiveGroup"]>((members) =>
+          members.some((member) => member.id === "old")
+            ? { archivedIds: [], collisionIds: ["old"] }
+            : { archivedIds: ["next"], collisionIds: [] },
+        ),
+      });
+
+      const report = await executeSessionGc(planMany(records, 1), deps, {
+        dryRun: false,
+        sizes: false,
+      });
+
+      expect(report.groups).toMatchObject([
+        {
+          action: "blocked",
+          blockReasons: ["archive_shard_collision"],
+          archiveSessionIds: [],
+          restoreLossSessionIds: [],
+          removed: false,
+          archived: false,
+          error: expect.stringContaining("Retained records: old."),
+        },
+        { action: "archive", archiveSessionIds: ["next"], archived: true },
+      ]);
+      expect(report.totals).toMatchObject({ worktreesRemoved: 0, recordsArchived: 1, errors: 1 });
+    },
+  );
+
+  it.each(["prune failure", "late collision"] as const)(
+    "charges a confirmed removal and reports its bytes after %s",
+    async (failure) => {
+      const records = [
+        makeSession({ id: "old", status: "stopped" }),
+        makeSession({ id: "next", updatedAt: "2026-02-01T00:00:00.000Z" }),
+      ];
+      const deps = makeDeps({
+        readGroupMembers: lookup(records),
+        pruneRepo: vi.fn(async () => {
+          if (failure === "prune failure") throw new Error("prune failed");
+        }),
+        archiveGroup: vi.fn(() => ({ archivedIds: [], collisionIds: ["old"] })),
+      });
+
+      const report = await executeSessionGc(planMany(records, 1), deps, {
+        dryRun: false,
+        sizes: true,
+      });
+
+      expect(report.groups).toHaveLength(1);
+      expect(report.groups[0]).toMatchObject({
+        action: failure === "late collision" ? "partial" : "reclaim",
+        archiveSessionIds: [],
+        restoreLossSessionIds: [],
+        removed: true,
+        archived: false,
+        error: expect.stringContaining(
+          failure === "late collision" ? "Retained records: old." : "prune failed",
+        ),
+      });
+      expect(report.totals).toMatchObject({
+        worktreesRemoved: 1,
+        recordsArchived: 0,
+        freedBytes: 1024,
+        errors: 1,
+      });
+      expect(deps.archiveGroup).toHaveBeenCalledTimes(failure === "late collision" ? 1 : 0);
+    },
+  );
+
   it("counts only acting groups, so groups blocked at execution never starve eligible ones", async () => {
     const blocked = Array.from({ length: 1 }, (_, index) =>
       makeSession({
