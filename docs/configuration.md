@@ -5,16 +5,13 @@
 Instance selection: `--config` > `SPUR_CONFIG` > private `~/.spur/installed-instance.json` (`0600`, `{configPath}`) > `~/.spur/config.yaml`; `v2/src/config.ts`, `v2/src/installed-instance.ts`.
 Project config: nearest `spur.yaml`/`spur.yml`, `projects:` only; merge/per-session resolution: `v2/src/config.ts`; voice: [voice.md](voice.md). A session worktree `spur.yaml` ignores `sources`, `triggers`, `backlog`; a file that fails any other field or lacks `projects.<id>` leaves the daemon project config in effect.
 
-Spur ToDo is always on, no config field. See [todo](commands.md#todo-snapshot).
+Spur ToDo is always on without a config field. Session-state subscriptions accept `completed` for retained task completion. Session closure is a separate operation. See [todo](commands.md#todo-snapshot), `v2/src/types.ts`, and `v2/src/task-status.ts`.
 OpenCode worker heartbeat expiry: session state `error`; `v2/src/agents/opencode.ts`, `v2/src/session-service.ts`.
-Session-state subscriptions accept `completed` for retained task completion; lifecycle closure remains separate — `v2/src/types.ts`, `v2/src/task-status.ts`.
 `mcp.port` (instance-only, `1..65535`, loopback, default first port from `4311` distinct from daemon/UI): `v2/src/config.ts`, `v2/src/ports.ts`; [MCP](mcp.md).
 `SPUR_MCP_TUNNEL_PROFILE`, `CONTROL_PLANE_API_KEY`, `SPUR_MCP_TUNNEL_ENV_FILE`: `v2/src/mcp-tunnel.ts`; [tunnel setup](mcp.md#connect-openai-products).
-Reviewer App JSON `repositories`, `receiptRoot`, `code|browser.{appId,keyPath}`: caller-owned `--app-config` file; `v2/src/review-app.ts`.
-`SPUR_REVIEW_APP_CONFIG`: daemon-side reviewer App JSON; `repositories` allowlist required for interface requests/answers; full App config required for publication and for [lane BLOCKED wakes](#events) — `v2/src/review-interface-consent.ts`, `v2/src/review-app.ts`.
+Reviewer App JSON fields are `repositories`, `receiptRoot`, and `code|browser.{appId,keyPath}`. Set the caller-owned file with `--app-config` and daemon config with `SPUR_REVIEW_APP_CONFIG`. Interface requests and answers require the daemon's `repositories` allowlist. Publication and [lane BLOCKED wakes](#events) require full App config. See `v2/src/review-interface-consent.ts` and `v2/src/review-app.ts`.
 Admission variables `SPUR_CODE_REVIEW_ACTOR`, `SPUR_BROWSER_REVIEW_ACTOR`: distinct bot actor IDs; `.github/workflows/ci-ready-admission.yml`.
-`dataDir/task-principals.json`: daemon-owner-only registry `{principals:[{id,verifier,projects:{<project>:member|project-operator}}]}`; `verifier` is the lowercase SHA-256 hex digest of an out-of-band bearer token; replace atomically and restart daemon — `v2/src/task-authority.ts`.
-`SPUR_TASK_ACCESS_TOKEN`: private bearer for [task commands](commands.md#task) over loopback; direct API requires loopback or protected TLS termination; live activation requires a trusted host and confined legacy control plane — `v2/src/client.ts`, `v2/src/task-authority.ts`.
+Provision daemon-owner-only `dataDir/task-principals.json` with `{principals:[{id,verifier,projects:{<project>:member|project-operator}}]}`. Each `verifier` is the lowercase SHA-256 hex digest of an out-of-band bearer token. Replace the file atomically and restart the daemon. Use `SPUR_TASK_ACCESS_TOKEN` for [task commands](commands.md#task) over loopback. Direct API requires loopback or protected TLS termination. Live activation requires a trusted host and confined legacy control plane. See `v2/src/task-authority.ts` and `v2/src/client.ts`.
 
 ## Config registry
 
