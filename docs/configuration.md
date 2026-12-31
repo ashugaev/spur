@@ -168,6 +168,7 @@ Events: `daemon.memory.shed`(`.failed`), `session.admission.denied`, `session.ad
 ## Artifact retention
 
 Prunes `agent-history-*.jsonl` per [desk group](#desk-groups) workspace (never worktrees/records — that's [`spur gc`](commands.md#gc)). Only agent-written, non-user files evictable. Order: `v2/src/artifact-retention.ts`.
+Per-task retention is independent of host artifact retention, see [task commands](commands.md#task).
 
 ## Sidecar reaping
 
