@@ -5,6 +5,7 @@ import {
   readFileSync,
   renameSync,
   statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -13,6 +14,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   archiveSessions,
+  decodeTaskDispatchEnvelope,
   listArchivedSessions,
   listTelegramTopicSessionIds,
   listUnboundManagedTelegramTopics,
@@ -33,6 +35,7 @@ import {
   deleteWorkItemLifecycle,
   hasPendingTelegramSend,
   pendingTriggerSendWorkIds,
+  publishTaskDispatchSession,
   listSessions,
   clearGitHubPollDisabledSession,
   listGitHubPollDisabledEntries,
@@ -62,6 +65,7 @@ import {
   writePendingSpawnWork,
   deletePendingSpawnWork,
   readSession,
+  sessionFilePath,
   readWorkItemRegistry,
   recordCommentSeen,
   recordPendingSendBatch,
@@ -81,6 +85,7 @@ import {
   updatePendingSendBatchConditional,
 } from "../../src/metadata.js";
 import { appendEventLog, readEventLog } from "../../src/event-log.js";
+import { SessionRecordBusyError, withSessionRecordLock } from "../../src/session-record-lock.js";
 import type {
   DurableSpawnIntent,
   FinalQuestionAnswerBinding,
@@ -88,6 +93,7 @@ import type {
   PersistedSpawnWork,
   SessionRecord,
   SubmitAckBaseline,
+  TaskDispatchReceipt,
   TelegramChoice,
   WorkItemLifecycleRecord,
 } from "../../src/types.js";
@@ -2190,6 +2196,232 @@ describe("durable spawn metadata", () => {
     );
     expect(archived).toMatchObject({ status: "killed", spawnReceipt: terminal.spawnReceipt });
     expect(archived).not.toHaveProperty("spawnIntent");
+  });
+});
+
+describe("task dispatch publication", () => {
+  function queuedSession(): SessionRecord & {
+    taskDispatchReceipt: TaskDispatchReceipt;
+    spawnIntent: DurableSpawnIntent;
+  } {
+    const at = "2026-12-31T10:00:00.000Z";
+    const id = "api-dispatch";
+    return {
+      id,
+      project: "api",
+      workspaceId: id,
+      taskId: "7",
+      triggerBirthKey: "task-dispatch:dispatch-run",
+      triggerBirthRequest: { project: "api", agent: "codex", taskId: "7" },
+      agent: "codex",
+      prompt: "work on task",
+      branch: id,
+      worktree: true,
+      worktreePath: "/tmp/worktrees/api-dispatch",
+      tmuxSession: id,
+      launchCommand: "",
+      status: "spawning",
+      createdAt: at,
+      updatedAt: at,
+      spawnReceipt: { version: 1, acceptedAt: at },
+      spawnIntent: {
+        version: 1,
+        phase: "queued",
+        request: { project: "api", agent: "codex", taskId: "7" },
+        defaultBranch: "main",
+        preflightBatchId: "batch",
+        startupAttachments: [],
+        launchSelection: {},
+        submission: { state: "pending" },
+      },
+      taskDispatchReceipt: {
+        runId: "dispatch-run",
+        project: "api",
+        taskId: "7",
+        sessionId: id,
+        plan: { kind: "fresh", observed: null, homeId: id, branch: id },
+      },
+    };
+  }
+
+  it("decodes the immutable queued plan for both new and adopted homes", () => {
+    const session = queuedSession();
+    const joinPlan = {
+      kind: "join",
+      observed: null,
+      homeId: "previous-desk",
+      workspacePath: session.worktreePath,
+      checkoutIdentity: "2049:315619",
+      branch: session.branch,
+    };
+    expect(decodeTaskDispatchEnvelope(JSON.stringify(session))).toMatchObject(session);
+    expect(
+      decodeTaskDispatchEnvelope(
+        JSON.stringify({
+          ...session,
+          taskDispatchReceipt: { ...session.taskDispatchReceipt, plan: joinPlan },
+        }),
+      ).taskDispatchReceipt?.plan,
+    ).toEqual(joinPlan);
+    expect(() =>
+      decodeTaskDispatchEnvelope(
+        JSON.stringify({
+          ...session,
+          taskDispatchReceipt: {
+            ...session.taskDispatchReceipt,
+            plan: { ...joinPlan, checkoutIdentity: "invalid" },
+          },
+        }),
+      ),
+    ).toThrow("task dispatch join worktree plan");
+    expect(() =>
+      decodeTaskDispatchEnvelope(JSON.stringify({ ...session, worktreePath: "relative/path" })),
+    ).toThrow("queued task dispatch envelope");
+    expect(() =>
+      decodeTaskDispatchEnvelope(JSON.stringify({ ...session, agentLaunchId: "already-launched" })),
+    ).toThrow("queued task dispatch envelope");
+    expect(() =>
+      decodeTaskDispatchEnvelope(
+        JSON.stringify({
+          ...session,
+          spawnIntent: {
+            ...session.spawnIntent,
+            request: { ...session.spawnIntent.request, taskId: "8" },
+          },
+        }),
+      ),
+    ).toThrow("queued task dispatch envelope");
+    expect(() => decodeTaskDispatchEnvelope("{")).toThrow("Invalid task dispatch envelope JSON");
+  });
+
+  it("publishes once and returns the exact later live and archived winner without a write", async () => {
+    const dataDir = await newDataDir();
+    const candidate = queuedSession();
+    const livePath = sessionFilePath(dataDir, candidate.project, candidate.id);
+    const archivePath = join(
+      dataDir,
+      "sessions-archive",
+      candidate.project,
+      `${candidate.id}.json`,
+    );
+    const indexPath = join(dataDir, "sessions", ".index.json");
+    const statuses: SessionRecord["status"][] = [];
+    const unregister = observeSessionWrites(dataDir, (record) => statuses.push(record.status));
+    const onUnexpectedCreate = () => {
+      throw new Error("Existing receipt must not recreate");
+    };
+    try {
+      const created = publishTaskDispatchSession(dataDir, candidate, () => {
+        expect(existsSync(livePath)).toBe(false);
+        expect(existsSync(archivePath)).toBe(false);
+        expect(() => withSessionRecordLock(dataDir, candidate, 0, () => {})).toThrow(
+          SessionRecordBusyError,
+        );
+      });
+      expect(created).toMatchObject({ kind: "created", record: candidate });
+      const publishedInode = statSync(livePath).ino;
+      const indexedInode = statSync(indexPath).ino;
+      expect(publishTaskDispatchSession(dataDir, candidate, onUnexpectedCreate)).toEqual({
+        kind: "live",
+        record: created.record,
+      });
+      expect(statSync(livePath).ino).toBe(publishedInode);
+      expect(statSync(indexPath).ino).toBe(indexedInode);
+      expect(statuses).toEqual(["spawning"]);
+
+      const { spawnIntent: _intent, ...published } = created.record;
+      writeSession(dataDir, { ...published, status: "killed" });
+      expect(publishTaskDispatchSession(dataDir, candidate, onUnexpectedCreate)).toMatchObject({
+        kind: "live",
+        record: { status: "killed", taskDispatchReceipt: candidate.taskDispatchReceipt },
+      });
+      expect(archiveSessions(dataDir, [published]).archivedIds).toEqual([candidate.id]);
+      const archivedInode = statSync(archivePath).ino;
+      expect(publishTaskDispatchSession(dataDir, candidate, onUnexpectedCreate)).toMatchObject({
+        kind: "archived",
+        record: { status: "killed", taskDispatchReceipt: candidate.taskDispatchReceipt },
+      });
+      expect(statSync(archivePath).ino).toBe(archivedInode);
+      expect(existsSync(livePath)).toBe(false);
+      expect(statuses).toEqual(["spawning", "killed"]);
+    } finally {
+      unregister();
+    }
+  });
+
+  it("leaves the public Session and index absent when the caller's creation fence fails", async () => {
+    const dataDir = await newDataDir();
+    const candidate = queuedSession();
+    expect(() =>
+      publishTaskDispatchSession(dataDir, candidate, () => {
+        throw new Error("Stale accepted plan");
+      }),
+    ).toThrow("Stale accepted plan");
+    expect(readSession(dataDir, candidate.id)).toBeNull();
+    expect(existsSync(join(dataDir, "sessions", ".index.json"))).toBe(false);
+    expect(publishTaskDispatchSession(dataDir, candidate, () => {}).kind).toBe("created");
+  });
+
+  it.each(["live", "archived"] as const)(
+    "preserves the %s namespace after invalid, linked, or conflicting records",
+    async (location) => {
+      const dataDir = await newDataDir();
+      const candidate = queuedSession();
+      const root = location === "live" ? "sessions" : "sessions-archive";
+      const projectDir = join(dataDir, root, candidate.project);
+      const path = join(projectDir, `${candidate.id}.json`);
+      mkdirSync(projectDir, { recursive: true });
+      const noCreate = () => {
+        throw new Error("Unexpected create");
+      };
+      writeFileSync(path, "{");
+      expect(() => publishTaskDispatchSession(dataDir, candidate, noCreate)).toThrow(
+        "Invalid session metadata JSON",
+      );
+      expect(readFileSync(path, "utf8")).toBe("{");
+      await rm(path);
+      symlinkSync(join(dataDir, "missing-target"), path);
+      expect(() => publishTaskDispatchSession(dataDir, candidate, noCreate)).toThrow(
+        "Invalid task dispatch publication file",
+      );
+      await rm(path);
+      const conflicting = JSON.stringify({
+        ...candidate,
+        triggerBirthKey: "task-dispatch:different-run",
+        taskDispatchReceipt: { ...candidate.taskDispatchReceipt, runId: "different-run" },
+      });
+      writeFileSync(path, conflicting);
+      expect(() => publishTaskDispatchSession(dataDir, candidate, noCreate)).toThrow(
+        "Task dispatch session receipt mismatch",
+      );
+      expect(readFileSync(path, "utf8")).toBe(conflicting);
+    },
+  );
+
+  it("rejects a linked project directory and refuses to resolve competing live and archive files", async () => {
+    const dataDir = await newDataDir();
+    const candidate = queuedSession();
+    const root = join(dataDir, "sessions");
+    const linkedProject = join(root, candidate.project);
+    const noCreate = () => {
+      throw new Error("Unexpected create");
+    };
+    mkdirSync(root, { recursive: true });
+    symlinkSync(join(dataDir, "missing-project"), linkedProject);
+    expect(() => publishTaskDispatchSession(dataDir, candidate, noCreate)).toThrow(
+      "Invalid task dispatch publication directory",
+    );
+    await rm(linkedProject);
+    expect(publishTaskDispatchSession(dataDir, candidate, () => {}).kind).toBe("created");
+    const archive = join(dataDir, "sessions-archive", candidate.project);
+    mkdirSync(archive, { recursive: true });
+    writeFileSync(join(archive, `${candidate.id}.json`), JSON.stringify(candidate));
+    expect(() => publishTaskDispatchSession(dataDir, candidate, noCreate)).toThrow(
+      "Task dispatch session exists both live and archived",
+    );
+    expect(readSession(dataDir, candidate.id)?.taskDispatchReceipt).toEqual(
+      candidate.taskDispatchReceipt,
+    );
   });
 });
 
