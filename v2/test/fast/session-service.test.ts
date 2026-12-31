@@ -6898,6 +6898,34 @@ describe("SessionService", () => {
       service.dispose();
     });
 
+    it("shows and completes desk members stored under a case-folded project directory", async () => {
+      const metadata = await vi.importActual<typeof metadataModule>("../../src/metadata.js");
+      readSessionMock.mockImplementation(metadata.readSession);
+      writeSessionMock.mockImplementation(metadata.writeSession);
+      listSessionsMock.mockImplementation(metadata.listSessions);
+      metadata.writeSession(TEST_DATA_DIR, runningSession({ workspaceId: "desk-1" }));
+      metadata.writeSession(TEST_DATA_DIR, runningSession({ id: "api-2", workspaceId: "desk-1" }));
+      // Case-insensitive volume: project api shares the directory a project API created.
+      renameSync(join(TEST_DATA_DIR, "sessions", "api"), join(TEST_DATA_DIR, "sessions", "API"));
+      tmuxSessionExistsMock.mockResolvedValue(true);
+      await useRealTodoLedger();
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+
+      const detail = await service.get("api-1");
+      expect(detail.deskGroupMembers?.map((member) => member.id)).toEqual(["api-1", "api-2"]);
+
+      await service.completeDesk(
+        "api-1",
+        { skipPrCheck: true },
+        { todoActor: { kind: "human", origin: "ui" } },
+      );
+
+      expect(metadata.readSession(TEST_DATA_DIR, "api-1")?.status).toBe("completed");
+      expect(metadata.readSession(TEST_DATA_DIR, "api-2")?.status).toBe("completed");
+      service.dispose();
+    });
+
     it("handoff rejects an empty ledger with no override path", async () => {
       mockClaudeJsonlState("waiting");
       const sessions = createSessionStore();
@@ -49608,7 +49636,7 @@ describe("SessionService", () => {
     ]);
   });
 
-  it("loads desk members on demand for a session detail", async () => {
+  it("loads desk members on demand from the session's project only for a session detail", async () => {
     const sessions = createSessionStore();
     sessions.set("api-1", sessionRecord({ id: "api-1" }));
     sessions.set("api-2", sessionRecord({ id: "api-2", deskId: "api-1" }));
@@ -49623,6 +49651,10 @@ describe("SessionService", () => {
     const result = await service.get("api-1");
 
     expect(listSessionsMock).toHaveBeenCalledOnce();
+    expect(listSessionsMock).toHaveBeenCalledWith(expect.any(String), ["api"], {
+      strict: false,
+      foldProjectCase: true,
+    });
     expect(result.deskGroupMembers?.map((member) => member.id)).toEqual(["api-1", "api-2"]);
   });
 

@@ -4602,6 +4602,19 @@ describe("listSessions record cache", () => {
     expect(thirdApi2).toBe(second.find((s) => s.id === "api-2"));
   });
 
+  it("reads a case-folded project directory only when foldProjectCase is set", async () => {
+    const dataDir = await newDataDir();
+    writeSession(dataDir, { ...fixtureSession("fold-1"), project: "fold" });
+    writeSession(dataDir, { ...fixtureSession("api-1"), project: "api" });
+    // Case-insensitive volume layout: project fold stored under Fold.
+    renameSync(join(dataDir, "sessions", "fold"), join(dataDir, "sessions", "Fold"));
+
+    expect(listSessions(dataDir, ["fold"])).toEqual([]);
+    expect(
+      listSessions(dataDir, ["fold"], { strict: false, foldProjectCase: true }).map((s) => s.id),
+    ).toEqual(["fold-1"]);
+  });
+
   it("settles after the legacy pr-slot rewrite", async () => {
     const dataDir = await createTempDir("spur-metadata-cache-");
     tempDirs.push(dataDir);
