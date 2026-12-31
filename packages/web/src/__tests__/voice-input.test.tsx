@@ -1,6 +1,8 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import {
+  SpawnVoiceControls,
+  SpawnVoiceRecovery,
   VoiceButton,
   VoiceConfirmModal,
   VoiceControls,
@@ -38,6 +40,39 @@ function createVoice(overrides?: Partial<UseVoiceInput>): UseVoiceInput {
 }
 
 describe("VoiceInput", () => {
+  it("uses the Spawn mic slot for Stop, with a distinct discard action and no phone shortcuts", () => {
+    const voice = createVoice({ recording: true });
+    render(
+      <ShortcutHints phone>
+        <SpawnVoiceControls voice={voice} />
+      </ShortcutHints>,
+    );
+    const stop = screen.getByRole("button", { name: "Stop recording, keep the text" });
+    expect(stop).toHaveAttribute("title", "Stop recording, keep the text");
+    expect(stop).not.toHaveAttribute("aria-keyshortcuts");
+    fireEvent.click(stop);
+    fireEvent.click(screen.getByRole("button", { name: "Discard this dictation" }));
+    expect(voice.toggleRecording).toHaveBeenCalledOnce();
+    expect(voice.cancelRecording).toHaveBeenCalledOnce();
+    expect(screen.getAllByRole("button")).toHaveLength(2);
+  });
+
+  it("keeps retained take recovery separate from the Spawn mic slot", () => {
+    const voice = createVoice({ hasRetainedTake: true });
+    render(
+      <>
+        <SpawnVoiceControls voice={voice} />
+        <SpawnVoiceRecovery voice={voice} />
+      </>,
+    );
+    expect(screen.getByRole("button", { name: "Start voice recording" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Play" }));
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    fireEvent.click(screen.getByRole("button", { name: "Discard take" }));
+    expect(voice.playRetainedTake).toHaveBeenCalledOnce();
+    expect(voice.retryRetainedTake).toHaveBeenCalledOnce();
+    expect(voice.discardRetainedTake).toHaveBeenCalledOnce();
+  });
   it("hides the idle status line when voice is available", () => {
     const { container } = render(
       <VoiceStatusHint voice={createVoice({ voiceModalOpen: false })} />,

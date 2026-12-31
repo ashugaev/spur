@@ -13,6 +13,7 @@ import {
   createTelegramTopicMock,
   deleteTelegramMessageMock,
   disposeSessionServiceHarness,
+  ghMock,
   killTmuxSessionMock,
   loadConfigMock,
   isProcessRunningInTmuxMock,
@@ -23,6 +24,9 @@ import {
   readClaudeJsonlStateMock,
   readCursorJsonlStateMock,
   readCurrentBranchMock,
+  listArchivedSessionsMock,
+  readArchivedSessionMock,
+  readTaskLedgerSourcesMock,
   readInterfaceConsentMock,
   readSessionArtifactMock,
   readSessionMock,
@@ -53,7 +57,7 @@ import type * as sessionArtifactsModule from "../../src/session-artifacts.js";
 import type { InterfaceConsent } from "../../src/review-interface-consent.js";
 import type { SessionAttentionEvent } from "../../src/session-request.js";
 import { TelegramReplyPartialError, type TelegramPhoto } from "../../src/telegram-source-state.js";
-import type { SessionRecord, SessionView } from "../../src/types.js";
+import type { SessionRecord, SessionView, TodoWaitTarget } from "../../src/types.js";
 import type { SessionLifecycleRegister } from "../../src/session-lifecycle.js";
 
 const CODEX_DIALOG = [
@@ -787,6 +791,1255 @@ describe("SessionService requests", () => {
         TEST_DATA_DIR,
         expect.objectContaining({ event: "session.todo.resume_wake_failed" }),
       );
+    });
+  });
+
+  describe("ToDo hold wait", () => {
+    const PR_URL = "https://github.com/o/r/pull/5";
+    const prView = (state: "OPEN" | "MERGED" | "CLOSED") =>
+      JSON.stringify({ number: 5, state, title: "t", url: PR_URL });
+    const notFound = () =>
+      Object.assign(new Error("gh failed"), {
+        stderr: "GraphQL: Could not resolve to a PullRequest with the number of 5.",
+      });
+    const sessionWait = (sessionId: string): TodoWaitTarget[] => [{ kind: "session", sessionId }];
+    const prWait: TodoWaitTarget[] = [{ kind: "pr", url: PR_URL }];
+    const agent = (id: string) => ({ kind: "agent", agent: "claude", sessionId: id }) as const;
+    type Store = ReturnType<typeof createSessionStore>;
+    type Service = Awaited<ReturnType<typeof createService>>;
+    type WaitInternals = {
+      processTodoHoldWakes(): Promise<void>;
+      handoffsInFlight: Map<string, unknown>;
+      reopensInFlight: Map<string, unknown>;
+      lifecycle: SessionLifecycleRegister;
+      hasPendingInterfaceConsent(session: SessionRecord): boolean;
+      todoWaitDeliveryBlock(session: SessionRecord, plan: unknown): Promise<string | null>;
+      ensureReadyForQueuedSend(sessionId: string, stamp?: unknown): Promise<void>;
+      tryDeliverQueuedMessage(sessionId: string): Promise<boolean>;
+    };
+    const internals = (service: Service) => service as unknown as WaitInternals;
+    // Stands in for the restore: runs `during`, then the holder is running.
+    function stubRestore(service: Service, sessions: Store, during?: () => Promise<void>) {
+      return vi
+        .spyOn(internals(service), "ensureReadyForQueuedSend")
+        .mockImplementation(async () => {
+          await during?.();
+          const holder = sessions.get("api-1");
+          if (holder) sessions.set("api-1", { ...holder, status: "running" });
+        });
+    }
+
+    async function holdFor(
+      service: Service,
+      waitFor?: TodoWaitTarget[],
+      id = "api-1",
+    ): Promise<{ itemId: string; holdEventId: string }> {
+      const added = await service.mutateTodo(
+        id,
+        { action: "add", text: "Ship it", reason: "r" },
+        agent(id),
+      );
+      const item = added.items.at(-1);
+      if (!item) throw new Error("Missing fixture ToDo");
+      const held = await service.mutateTodo(
+        id,
+        {
+          action: "hold",
+          itemId: item.id,
+          blocker: "external",
+          reason: "Waiting",
+          ...(waitFor ? { waitFor } : {}),
+        },
+        agent(id),
+      );
+      const holdEventId = held.items
+        .find((candidate) => candidate.id === item.id)
+        ?.history.at(-1)?.eventId;
+      if (!holdEventId) throw new Error("Missing fixture hold event");
+      return { itemId: item.id, holdEventId };
+    }
+
+    async function sweep(service: Service, advanceMs = 60_000): Promise<void> {
+      vi.setSystemTime(new Date(Date.now() + advanceMs));
+      await internals(service).processTodoHoldWakes();
+    }
+
+    const queued = (sessions: Store, id = "api-1") =>
+      sessions.get(id)?.queuedMessages?.messages ?? [];
+    const waitEvents = (name: string) =>
+      logSpurEventMock.mock.calls.filter(([, entry]) => entry.event === `session.todo.${name}`);
+
+    // Holder api-1 running with a runner stub, waiting on session api-9.
+    async function sessionWaitFixture(target: Partial<SessionRecord> = {}) {
+      const sessions = createSessionStore(runningSession(), runningSession({ id: "api-9" }));
+      const service = await createService();
+      const runner = spyOnReleaseDelivery(service);
+      const hold = await holdFor(service, sessionWait("api-9"));
+      // The target changes state only after the hold: a hold on an ended target is refused.
+      sessions.set("api-9", runningSession({ id: "api-9", ...target }));
+      return { sessions, service, runner, ...hold };
+    }
+
+    it("refuses a wait on its own or an unknown session", async () => {
+      createSessionStore(runningSession());
+      const service = await createService();
+      const added = await service.mutateTodo(
+        "api-1",
+        { action: "add", text: "Ship it", reason: "r" },
+        agent("api-1"),
+      );
+      const itemId = added.items[0]?.id ?? "";
+      for (const [sessionId, message] of [
+        ["api-1", "cannot wait on itself"],
+        ["nope-1", "Unknown session"],
+      ] as const) {
+        await expect(
+          service.mutateTodo(
+            "api-1",
+            {
+              action: "hold",
+              itemId,
+              blocker: "external",
+              reason: "w",
+              waitFor: sessionWait(sessionId),
+            },
+            agent("api-1"),
+          ),
+        ).rejects.toMatchObject({
+          code: "invalid_todo_request",
+          message: expect.stringContaining(message),
+        });
+      }
+      const open = await service.mutateTodo(
+        "api-1",
+        { action: "add", text: "x", reason: "r" },
+        agent("api-1"),
+      );
+      expect(open.items.map((item) => item.status)).toEqual(["open", "open"]);
+    });
+
+    it("refuses a hold on a resolved or missing target", async () => {
+      const sessions = createSessionStore(runningSession(), runningSession({ id: "api-9" }));
+      const service = await createService();
+      const added = await service.mutateTodo(
+        "api-1",
+        { action: "add", text: "Ship it", reason: "r" },
+        agent("api-1"),
+      );
+      const itemId = added.items[0]?.id ?? "";
+      const hold = (waitFor: TodoWaitTarget[]) =>
+        service.mutateTodo(
+          "api-1",
+          { action: "hold", itemId, blocker: "external", reason: "w", waitFor },
+          agent("api-1"),
+        );
+      for (const status of ["completed", "killed"] as const) {
+        sessions.set("api-9", runningSession({ id: "api-9", status }));
+        await expect(hold(sessionWait("api-9"))).rejects.toMatchObject({
+          code: "invalid_todo_request",
+        });
+      }
+      sessions.set(
+        "api-9",
+        runningSession({ id: "api-9", status: "stopped", stopReason: "manual_pause" }),
+      );
+      await expect(hold(sessionWait("api-9"))).rejects.toMatchObject({
+        code: "invalid_todo_request",
+      });
+      sessions.delete("api-9");
+      readArchivedSessionMock.mockReturnValue(runningSession({ id: "api-9", status: "completed" }));
+      await expect(hold(sessionWait("api-9"))).rejects.toMatchObject({
+        code: "invalid_todo_request",
+      });
+      ghMock.mockResolvedValue(prView("CLOSED"));
+      await expect(hold(prWait)).rejects.toMatchObject({ code: "invalid_todo_request" });
+      ghMock.mockRejectedValue(notFound());
+      await expect(hold(prWait)).rejects.toMatchObject({
+        code: "invalid_todo_request",
+        message: expect.stringContaining("PR not found"),
+      });
+      expect(waitEvents("wait_wake_sent")).toHaveLength(0);
+      ghMock.mockResolvedValue(prView("OPEN"));
+      await expect(hold(prWait)).resolves.toMatchObject({ items: [{ status: "held" }] });
+      // A merge is recorded for good: it refuses every later hold on that PR.
+      ghMock.mockResolvedValue(prView("MERGED"));
+      await expect(hold(prWait)).rejects.toMatchObject({ code: "invalid_todo_request" });
+    });
+
+    it("accepts a hold on a parked target or when GitHub is unavailable", async () => {
+      const sessions = createSessionStore(runningSession(), runningSession({ id: "api-9" }));
+      const service = await createService();
+      const holdOn = async (waitFor: TodoWaitTarget[]) => {
+        const added = await service.mutateTodo(
+          "api-1",
+          { action: "add", text: "Ship it", reason: "r" },
+          agent("api-1"),
+        );
+        const itemId = added.items.at(-1)?.id ?? "";
+        return service.mutateTodo(
+          "api-1",
+          { action: "hold", itemId, blocker: "external", reason: "w", waitFor },
+          agent("api-1"),
+        );
+      };
+      for (const target of [
+        { status: "stopped", stopReason: "stale_timeout" },
+        { status: "stopped", stopReason: "memory_shed" },
+        { status: "stopped", stopReason: "runtime_lost" },
+        { status: "errored" },
+      ] as const) {
+        sessions.set("api-9", runningSession({ id: "api-9", ...target }));
+        await expect(holdOn(sessionWait("api-9"))).resolves.toBeDefined();
+      }
+      ghMock.mockRejectedValue(new Error("network down"));
+      await expect(holdOn(prWait)).resolves.toBeDefined();
+      ghMock.mockClear();
+      const gh = await import("../../src/gh.js");
+      gh.noteGitHubRateLimitHit();
+      try {
+        await expect(holdOn(prWait)).resolves.toBeDefined();
+        expect(ghMock).not.toHaveBeenCalled();
+      } finally {
+        // The budget ledger is process-global: let the cooldown expire and clear it.
+        vi.setSystemTime(new Date(Date.now() + 48 * 3_600_000));
+        gh.pollBudgetState();
+      }
+    });
+
+    it("wakes the holder exactly once when the awaited PR merges", async () => {
+      ghMock.mockResolvedValue(prView("OPEN"));
+      const sessions = createSessionStore(runningSession());
+      const service = await createService();
+      const runner = spyOnReleaseDelivery(service);
+      const { itemId, holdEventId } = await holdFor(service, prWait);
+      await sweep(service);
+      expect(queued(sessions)).toEqual([]);
+
+      ghMock.mockResolvedValue(prView("MERGED"));
+      await sweep(service, 6 * 60_000);
+      expect(queued(sessions)).toEqual([
+        expect.stringContaining(`PR ${PR_URL} merged. Held item ${itemId}`),
+      ]);
+      expect(sessions.get("api-1")?.queuedMessages?.todoResumeWakes?.[0]?.origin).toEqual({
+        itemId,
+        eventId: holdEventId,
+        kind: "wait",
+      });
+      expect(sessions.get("api-1")?.todoHoldWakes).toMatchObject([
+        { itemId, wake: { holdEventId, delivered: true } },
+      ]);
+      expect(runner).toHaveBeenCalledTimes(1);
+      for (let sweeps = 0; sweeps < 5; sweeps += 1) await sweep(service);
+      expect(queued(sessions)).toHaveLength(1);
+      expect(waitEvents("wait_wake_sent")).toHaveLength(1);
+    });
+
+    it("does not repeat the wake after a daemon restart", async () => {
+      const { sessions, service } = await sessionWaitFixture();
+      sessions.set("api-9", runningSession({ id: "api-9", status: "completed" }));
+      await sweep(service);
+      expect(queued(sessions)).toHaveLength(1);
+      service.dispose();
+
+      const restarted = await createService();
+      spyOnReleaseDelivery(restarted);
+      await sweep(restarted);
+      await sweep(restarted);
+      expect(queued(sessions)).toHaveLength(1);
+      expect(waitEvents("wait_wake_sent")).toHaveLength(1);
+    });
+
+    it("restart after runner delivery sends nothing more", async () => {
+      const { sessions, service } = await sessionWaitFixture();
+      sessions.set("api-9", runningSession({ id: "api-9", status: "completed" }));
+      await sweep(service);
+      const wake = sessions.get("api-1");
+      if (!wake) throw new Error("Missing holder");
+      // The delivery runner consumed the queued copy before the restart.
+      const { queuedMessages: _consumed, ...delivered } = wake;
+      sessions.set("api-1", delivered);
+      service.dispose();
+
+      const restarted = await createService();
+      const runner = spyOnReleaseDelivery(restarted);
+      await sweep(restarted);
+      await sweep(restarted);
+      expect(queued(sessions)).toEqual([]);
+      expect(runner).not.toHaveBeenCalled();
+    });
+
+    it("wakes once when the awaited session completes", async () => {
+      const { sessions, service, itemId } = await sessionWaitFixture();
+      await sweep(service);
+      expect(queued(sessions)).toEqual([]);
+      sessions.set("api-9", runningSession({ id: "api-9", status: "completed" }));
+      await sweep(service);
+      await sweep(service);
+      expect(queued(sessions)).toEqual([
+        expect.stringContaining(`session api-9 completed. Held item ${itemId}`),
+      ]);
+    });
+
+    it("wakes once when the awaited session is paused by the user", async () => {
+      const { sessions, service } = await sessionWaitFixture();
+      sessions.set(
+        "api-9",
+        runningSession({ id: "api-9", status: "stopped", stopReason: "manual_pause" }),
+      );
+      await sweep(service);
+      await sweep(service);
+      expect(queued(sessions)).toEqual([expect.stringContaining("session api-9 stopped")]);
+    });
+
+    it.each([
+      { status: "stopped", stopReason: "stale_timeout" },
+      { status: "stopped", stopReason: "memory_shed" },
+      { status: "stopped", stopReason: "runtime_lost" },
+      { status: "stopped", stopReason: "token_budget" },
+      { status: "errored" },
+    ] as const)(
+      "ignores daemon parks of the awaited session ($status $stopReason)",
+      async (park) => {
+        const { sessions, service } = await sessionWaitFixture();
+        sessions.set("api-9", runningSession({ id: "api-9", ...park }));
+        await sweep(service);
+        await sweep(service);
+        expect(queued(sessions)).toEqual([]);
+        expect(sessions.get("api-1")?.todoHoldWakes).toBeUndefined();
+      },
+    );
+
+    it("waits for the handoff successor", async () => {
+      const { sessions, service } = await sessionWaitFixture({
+        status: "stopped",
+        stopReason: "manual_pause",
+      });
+      sessions.set("api-10", runningSession({ id: "api-10", handoffSourceId: "api-9" }));
+      await sweep(service);
+      await sweep(service);
+      expect(queued(sessions)).toEqual([]);
+      sessions.set(
+        "api-10",
+        runningSession({ id: "api-10", handoffSourceId: "api-9", status: "completed" }),
+      );
+      await sweep(service);
+      await sweep(service);
+      expect(queued(sessions)).toHaveLength(1);
+    });
+
+    it.each(["handoff", "reopen", "restart"] as const)(
+      "ignores transient manual_pause during %s",
+      async (kind) => {
+        const { sessions, service } = await sessionWaitFixture({
+          status: "stopped",
+          stopReason: "manual_pause",
+        });
+        const owner =
+          kind === "restart" ? internals(service).lifecycle.begin("restore", ["api-9"]) : undefined;
+        if (kind === "handoff") internals(service).handoffsInFlight.set("api-9", {});
+        if (kind === "reopen") internals(service).reopensInFlight.set("api-9", {});
+        await sweep(service);
+        await sweep(service);
+        expect(queued(sessions)).toEqual([]);
+
+        if (owner)
+          internals(service).lifecycle.settle(
+            owner,
+            true,
+            () => "succeeded",
+            () => true,
+          );
+        internals(service).handoffsInFlight.delete("api-9");
+        internals(service).reopensInFlight.delete("api-9");
+        await sweep(service);
+        expect(queued(sessions)).toHaveLength(1);
+      },
+    );
+
+    it("wakes once when the target completes through the lifecycle API", async () => {
+      const { sessions, service } = await sessionWaitFixture();
+      const owner = internals(service).lifecycle.begin("complete", ["api-9"]);
+      sessions.set("api-9", runningSession({ id: "api-9", status: "completed" }));
+      await sweep(service);
+      expect(queued(sessions)).toEqual([]);
+      internals(service).lifecycle.settle(
+        owner,
+        true,
+        () => "succeeded",
+        () => true,
+      );
+      expect(internals(service).lifecycle.snapshot("api-9").operation?.phase).toBe("succeeded");
+      await sweep(service);
+      await sweep(service);
+      expect(queued(sessions)).toHaveLength(1);
+    });
+
+    it("leaves unrelated sessions untouched", async () => {
+      const sessions = createSessionStore(
+        runningSession(),
+        runningSession({ id: "api-9" }),
+        runningSession({ id: "api-2", pr: { number: 5, repo: "o/r", url: PR_URL } }),
+        runningSession({ id: "api-3" }),
+        runningSession({ id: "api-4" }),
+      );
+      ghMock.mockResolvedValue(prView("OPEN"));
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      await holdFor(service, [...sessionWait("api-9")]);
+      await holdFor(service, undefined, "api-3");
+      sessions.set("api-9", runningSession({ id: "api-9", status: "completed" }));
+      await sweep(service);
+      expect(queued(sessions, "api-1")).toHaveLength(1);
+      for (const id of ["api-2", "api-3", "api-4", "api-9"])
+        expect(sessions.get(id)?.queuedMessages).toBeUndefined();
+      expect(sessions.get("api-3")?.todoHoldWakes).toBeUndefined();
+    });
+
+    it("retries a failed parked wake at most 3 times across restart", async () => {
+      const sessions = createSessionStore(
+        runningSession({ status: "stopped", stopReason: "manual_pause" }),
+        runningSession({ id: "api-9" }),
+      );
+      let service = await createService();
+      await holdFor(service, sessionWait("api-9"));
+      sessions.set("api-9", runningSession({ id: "api-9", status: "completed" }));
+      const send = vi.fn().mockRejectedValue(new Error("pane gone"));
+      const attach = (target: Service) => {
+        vi.spyOn(internals(target), "ensureReadyForQueuedSend").mockImplementation(send);
+      };
+      attach(service);
+      await sweep(service);
+      expect(send).toHaveBeenCalledTimes(1);
+      service.dispose();
+      service = await createService();
+      attach(service);
+      await sweep(service);
+      expect(send).toHaveBeenCalledTimes(1);
+      await sweep(service, 10 * 60_000);
+      expect(send).toHaveBeenCalledTimes(2);
+      service.dispose();
+      service = await createService();
+      attach(service);
+      await sweep(service, 10 * 60_000);
+      expect(send).toHaveBeenCalledTimes(3);
+      await sweep(service, 10 * 60_000);
+      await sweep(service, 100 * 60_000);
+      expect(send).toHaveBeenCalledTimes(3);
+      expect(sessions.get("api-1")?.todoHoldWakes?.[0]?.wake?.attempts).toBe(3);
+      expect(waitEvents("wait_wake_failed")).toHaveLength(3);
+    });
+
+    it("pending consent does not consume the wake", async () => {
+      const { sessions, service } = await sessionWaitFixture();
+      sessions.set("api-9", runningSession({ id: "api-9", status: "completed" }));
+      const consent = vi.spyOn(internals(service), "hasPendingInterfaceConsent");
+      consent.mockReturnValue(true);
+      await sweep(service);
+      expect(queued(sessions)).toEqual([]);
+      expect(sessions.get("api-1")?.todoHoldWakes).toBeUndefined();
+      expect(waitEvents("wait_wake_skipped")).toHaveLength(1);
+      consent.mockReturnValue(false);
+      await sweep(service, 11 * 60_000);
+      expect(queued(sessions)).toHaveLength(1);
+      expect(waitEvents("wait_wake_failed")).toHaveLength(0);
+    });
+
+    it("logs each skip and lookup failure once", async () => {
+      ghMock.mockResolvedValue(prView("OPEN"));
+      const sessions = createSessionStore(runningSession(), runningSession({ id: "api-9" }));
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      await holdFor(service, [...sessionWait("api-9"), ...prWait]);
+      sessions.set("api-9", runningSession({ id: "api-9", status: "completed" }));
+      const holder = sessions.get("api-1");
+      if (!holder) throw new Error("Missing holder");
+      sessions.set("api-1", {
+        ...holder,
+        queuedMessages: {
+          messages: [],
+          awaitingPrompt: false,
+          coldInput: { agentSessionId: "native", messages: [] },
+        },
+      });
+      for (let sweeps = 0; sweeps < 20; sweeps += 1) await sweep(service, 11 * 60_000);
+      expect(waitEvents("wait_wake_skipped")).toHaveLength(1);
+      expect(sessions.get("api-1")?.todoHoldWakes).toBeUndefined();
+
+      ghMock.mockClear();
+      ghMock.mockRejectedValue(new Error("network down"));
+      sessions.set("api-9", runningSession({ id: "api-9" }));
+      sessions.set("api-1", holder);
+      for (let sweeps = 0; sweeps < 20; sweeps += 1) await sweep(service, 11 * 60_000);
+      expect(ghMock).toHaveBeenCalled();
+      expect(waitEvents("wait_check_failed")).toHaveLength(1);
+      expect(waitEvents("wait_check_failed")[0]?.[1]).toMatchObject({
+        details: { kind: "pr_lookup" },
+      });
+    });
+
+    it("stops checking a PR after 3 not-found answers", async () => {
+      ghMock.mockResolvedValue(prView("OPEN"));
+      createSessionStore(runningSession());
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      await holdFor(service, prWait);
+      ghMock.mockClear();
+      ghMock.mockRejectedValue(notFound());
+      for (let sweeps = 0; sweeps < 10; sweeps += 1) await sweep(service, 11 * 60_000);
+      expect(ghMock).toHaveBeenCalledTimes(3);
+      expect(waitEvents("wait_check_failed")).toHaveLength(1);
+      expect(waitEvents("wait_check_failed")[0]?.[1]).toMatchObject({
+        details: { kind: "pr_not_found" },
+      });
+    });
+
+    it("caps free-text hold reminders at 3 per item", async () => {
+      const sessions = createSessionStore(runningSession());
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      const { itemId } = await holdFor(service);
+      const hours = async (count: number) => {
+        for (let hour = 0; hour < count; hour += 1) await sweep(service, 3_600_000);
+      };
+      await hours(3);
+      expect(queued(sessions)).toEqual([]);
+      await hours(21);
+      const texts = queued(sessions);
+      expect(texts).toHaveLength(3);
+      expect(texts[0]).toContain("reminder 1/3");
+      expect(texts[2]).toContain("reminder 3/3");
+      expect(sessions.get("api-1")?.todoHoldWakes).toMatchObject([
+        { itemId, reminders: { count: 3 } },
+      ]);
+
+      await service.mutateTodo("api-1", { action: "resume", itemId }, agent("api-1"));
+      await service.mutateTodo(
+        "api-1",
+        { action: "hold", itemId, blocker: "external", reason: "Again" },
+        agent("api-1"),
+      );
+      await hours(24);
+      expect(queued(sessions)).toHaveLength(3);
+      expect(waitEvents("wait_wake_sent")).toHaveLength(3);
+    });
+
+    it("resume drops a queued wait wake and pauses reminders", async () => {
+      const { sessions, service, itemId } = await sessionWaitFixture();
+      sessions.set("api-9", runningSession({ id: "api-9", status: "completed" }));
+      await sweep(service);
+      expect(queued(sessions)).toHaveLength(1);
+      await service.mutateTodo("api-1", { action: "resume", itemId }, agent("api-1"));
+      mockTimerPromisesSleepWithFakeTimers();
+      const drain = internals(service).tryDeliverQueuedMessage("api-1");
+      await vi.advanceTimersByTimeAsync(5_000);
+      await drain;
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      expect(queued(sessions)).toEqual([]);
+
+      const reminders = await holdFor(service);
+      await service.mutateTodo(
+        "api-1",
+        { action: "resume", itemId: reminders.itemId },
+        agent("api-1"),
+      );
+      for (let hour = 0; hour < 13; hour += 1) await sweep(service, 3_600_000);
+      expect(queued(sessions)).toEqual([]);
+    });
+
+    it("delivers a queued wait wake while its hold is current", async () => {
+      const { sessions, service } = await sessionWaitFixture();
+      sessions.set("api-9", runningSession({ id: "api-9", status: "completed" }));
+      await sweep(service);
+      const [message] = queued(sessions);
+      mockTimerPromisesSleepWithFakeTimers();
+      const drain = internals(service).tryDeliverQueuedMessage("api-1");
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(await drain).toBe(true);
+      expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+      expect(sendMessageToTmuxMock.mock.calls[0]?.[1]).toBe(message);
+    });
+
+    it.each(["hold-time read sees the reopen", "hold-time read fails"] as const)(
+      "does not reuse a closed PR after it reopens (%s)",
+      async (mode) => {
+        ghMock.mockResolvedValue(prView("OPEN"));
+        const sessions = createSessionStore(runningSession());
+        const service = await createService();
+        spyOnReleaseDelivery(service);
+        const { itemId } = await holdFor(service, prWait);
+        ghMock.mockResolvedValue(prView("CLOSED"));
+        await sweep(service, 6 * 60_000);
+        expect(queued(sessions)).toHaveLength(1);
+
+        await service.mutateTodo("api-1", { action: "resume", itemId }, agent("api-1"));
+        if (mode === "hold-time read fails") ghMock.mockRejectedValue(new Error("network down"));
+        else ghMock.mockResolvedValue(prView("OPEN"));
+        await service.mutateTodo(
+          "api-1",
+          { action: "hold", itemId, blocker: "external", reason: "Again", waitFor: prWait },
+          agent("api-1"),
+        );
+        ghMock.mockResolvedValue(prView("OPEN"));
+        await sweep(service, 6 * 60_000);
+        await sweep(service, 6 * 60_000);
+        expect(queued(sessions)).toHaveLength(1);
+        expect(waitEvents("wait_wake_sent")).toHaveLength(1);
+      },
+    );
+
+    it("rolls back a parked attempt refused by pending consent", async () => {
+      const sessions = createSessionStore(
+        runningSession({ status: "stopped", stopReason: "manual_pause" }),
+        runningSession({ id: "api-9" }),
+      );
+      const service = await createService();
+      await holdFor(service, sessionWait("api-9"));
+      sessions.set("api-9", runningSession({ id: "api-9", status: "completed" }));
+      const restore = stubRestore(service, sessions);
+      const consent = vi.spyOn(internals(service), "hasPendingInterfaceConsent");
+      consent.mockReturnValue(true);
+      await sweep(service);
+      expect(restore).not.toHaveBeenCalled();
+      expect(sessions.get("api-1")?.status).toBe("stopped");
+      expect(sessions.get("api-1")?.todoHoldWakes).toBeUndefined();
+      expect(waitEvents("wait_wake_failed")).toHaveLength(0);
+      expect(waitEvents("wait_wake_skipped")).toHaveLength(1);
+
+      consent.mockReturnValue(false);
+      await sweep(service, 11 * 60_000);
+      await sweep(service, 11 * 60_000);
+      expect(queued(sessions)).toHaveLength(1);
+      expect(restore).toHaveBeenCalledTimes(1);
+      expect(sessions.get("api-1")?.todoHoldWakes?.[0]?.wake).toMatchObject({
+        attempts: 1,
+        delivered: true,
+      });
+      expect(waitEvents("wait_wake_failed")).toHaveLength(0);
+    });
+
+    it("drops a parked wake when the item is resumed during the restore", async () => {
+      const sessions = createSessionStore(
+        runningSession({ status: "stopped", stopReason: "manual_pause" }),
+        runningSession({ id: "api-9" }),
+      );
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      const { itemId } = await holdFor(service, sessionWait("api-9"));
+      sessions.set("api-9", runningSession({ id: "api-9", status: "completed" }));
+      stubRestore(service, sessions, async () => {
+        await service.mutateTodo("api-1", { action: "resume", itemId }, agent("api-1"));
+      });
+      await sweep(service);
+      await sweep(service);
+      expect(queued(sessions)).toEqual([]);
+      expect(waitEvents("wait_wake_sent")).toHaveLength(0);
+    });
+
+    it("does not replay a parked wake after a restart that follows delivery", async () => {
+      const sessions = createSessionStore(
+        runningSession({ status: "stopped", stopReason: "manual_pause" }),
+        runningSession({ id: "api-9" }),
+      );
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      await holdFor(service, sessionWait("api-9"));
+      sessions.set("api-9", runningSession({ id: "api-9", status: "completed" }));
+      stubRestore(service, sessions);
+      await sweep(service);
+      expect(queued(sessions)).toHaveLength(1);
+      const delivered = sessions.get("api-1");
+      if (!delivered) throw new Error("Missing holder");
+      const { queuedMessages: _consumed, ...consumed } = delivered;
+      sessions.set("api-1", { ...consumed, status: "stopped", stopReason: "manual_pause" });
+      service.dispose();
+
+      const restarted = await createService();
+      const restore = stubRestore(restarted, sessions);
+      spyOnReleaseDelivery(restarted);
+      await sweep(restarted);
+      await sweep(restarted, 11 * 60_000);
+      expect(restore).not.toHaveBeenCalled();
+      expect(queued(sessions)).toEqual([]);
+    });
+
+    it("shares one closed observation between holds on the same PR", async () => {
+      ghMock.mockResolvedValue(prView("OPEN"));
+      const sessions = createSessionStore(runningSession(), runningSession({ id: "api-2" }));
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      await holdFor(service, prWait);
+      await holdFor(service, prWait, "api-2");
+      ghMock.mockClear();
+      ghMock.mockResolvedValue(prView("CLOSED"));
+      await sweep(service, 6 * 60_000);
+      expect(ghMock).toHaveBeenCalledTimes(1);
+      expect(queued(sessions, "api-1")).toHaveLength(1);
+      expect(queued(sessions, "api-2")).toHaveLength(1);
+      await sweep(service);
+      expect(queued(sessions, "api-1")).toHaveLength(1);
+      expect(queued(sessions, "api-2")).toHaveLength(1);
+    });
+
+    it("keeps a close observation for older holds when a newer hold reads OPEN", async () => {
+      ghMock.mockResolvedValue(prView("OPEN"));
+      const sessions = createSessionStore(runningSession(), runningSession({ id: "api-2" }));
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      await holdFor(service, prWait);
+      vi.setSystemTime(new Date(Date.now() + 1_000));
+      ghMock.mockResolvedValue(prView("CLOSED"));
+      await expect(holdFor(service, prWait, "api-2")).rejects.toMatchObject({
+        code: "invalid_todo_request",
+      });
+      vi.setSystemTime(new Date(Date.now() + 1_000));
+      ghMock.mockResolvedValue(prView("OPEN"));
+      await holdFor(service, prWait, "api-2");
+      await sweep(service, 1_000);
+      expect(queued(sessions, "api-1")).toHaveLength(1);
+      expect(queued(sessions, "api-2")).toHaveLength(0);
+      expect(waitEvents("wait_wake_sent")).toHaveLength(1);
+      await sweep(service);
+      expect(queued(sessions, "api-1")).toHaveLength(1);
+    });
+
+    it("wakes a parked holder whose pane is live exactly once", async () => {
+      const sessions = createSessionStore(
+        runningSession({ status: "stopped", stopReason: "manual_pause" }),
+        runningSession({ id: "api-9" }),
+      );
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      await holdFor(service, sessionWait("api-9"));
+      sessions.set("api-9", runningSession({ id: "api-9", status: "completed" }));
+      // A live pane: readiness leaves the stopped record untouched.
+      const restore = vi
+        .spyOn(internals(service), "ensureReadyForQueuedSend")
+        .mockResolvedValue(undefined);
+      await sweep(service);
+      expect(restore).toHaveBeenCalledTimes(1);
+      expect(queued(sessions)).toHaveLength(1);
+      expect(sessions.get("api-1")?.status).toBe("running");
+      expect(sessions.get("api-1")?.todoHoldWakes?.[0]?.wake).toMatchObject({ delivered: true });
+      expect(waitEvents("wait_wake_sent")).toHaveLength(1);
+      await sweep(service);
+      await sweep(service, 11 * 60_000);
+      expect(queued(sessions)).toHaveLength(1);
+      expect(waitEvents("wait_wake_sent")).toHaveLength(1);
+    });
+
+    it("activates a live-pane parked holder although readiness rewrites its record", async () => {
+      const sessions = createSessionStore(
+        runningSession({ status: "stopped", stopReason: "manual_pause" }),
+        runningSession({ id: "api-9" }),
+      );
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      await holdFor(service, sessionWait("api-9"));
+      sessions.set("api-9", runningSession({ id: "api-9", status: "completed" }));
+      vi.spyOn(internals(service), "ensureReadyForQueuedSend").mockImplementation(async () => {
+        const holder = sessions.get("api-1");
+        if (holder) sessions.set("api-1", { ...holder, updatedAt: "2026-03-18T10:09:00.000Z" });
+      });
+      await sweep(service);
+      expect(queued(sessions)).toHaveLength(1);
+      expect(sessions.get("api-1")?.status).toBe("running");
+      expect(waitEvents("wait_wake_sent")).toHaveLength(1);
+      await sweep(service, 11 * 60_000);
+      expect(queued(sessions)).toHaveLength(1);
+    });
+
+    it("sends nothing when the user stops the parked holder during readiness", async () => {
+      const sessions = createSessionStore(
+        runningSession({ status: "stopped", stopReason: "manual_pause" }),
+        runningSession({ id: "api-9" }),
+      );
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      await holdFor(service, sessionWait("api-9"));
+      sessions.set("api-9", runningSession({ id: "api-9", status: "completed" }));
+      vi.spyOn(internals(service), "ensureReadyForQueuedSend").mockImplementation(async () => {
+        const holder = sessions.get("api-1");
+        if (holder) sessions.set("api-1", { ...holder, status: "killed" });
+      });
+      await sweep(service);
+      expect(queued(sessions)).toHaveLength(0);
+      expect(sessions.get("api-1")?.status).toBe("killed");
+      expect(waitEvents("wait_wake_sent")).toHaveLength(0);
+      // The attempt this sweep charged is given back.
+      expect(sessions.get("api-1")?.todoHoldWakes).toBeUndefined();
+    });
+
+    it("restores a holder whose readiness keeps changing it at most once per retry window", async () => {
+      const sessions = createSessionStore(
+        runningSession({ status: "stopped", stopReason: "manual_pause" }),
+        runningSession({ id: "api-9" }),
+      );
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      await holdFor(service, sessionWait("api-9"));
+      sessions.set("api-9", runningSession({ id: "api-9", status: "completed" }));
+      let calls = 0;
+      const restore = vi
+        .spyOn(internals(service), "ensureReadyForQueuedSend")
+        .mockImplementation(async () => {
+          calls += 1;
+          const holder = sessions.get("api-1");
+          if (holder) sessions.set("api-1", { ...holder, tmuxSession: `api-1-${calls}` });
+        });
+      for (let minute = 0; minute < 9; minute += 1) await sweep(service);
+      expect(restore).toHaveBeenCalledTimes(1);
+      expect(queued(sessions)).toHaveLength(0);
+      await sweep(service, 2 * 60_000);
+      expect(restore).toHaveBeenCalledTimes(2);
+      expect(waitEvents("wait_wake_failed")).toHaveLength(0);
+    });
+
+    it("a reopened source that runs again keeps the wait open though its successor completed", async () => {
+      const sessions = createSessionStore(runningSession(), runningSession({ id: "api-9" }));
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      await holdFor(service, sessionWait("api-9"));
+      sessions.set(
+        "api-12",
+        runningSession({ id: "api-12", handoffSourceId: "api-9", status: "completed" }),
+      );
+      await sweep(service);
+      await sweep(service);
+      expect(queued(sessions)).toHaveLength(0);
+      sessions.set("api-9", runningSession({ id: "api-9", status: "completed" }));
+      await sweep(service);
+      expect(queued(sessions)).toHaveLength(1);
+    });
+
+    it("a completed live successor does not hide a running archived branch", async () => {
+      const sessions = createSessionStore(runningSession(), runningSession({ id: "api-9" }));
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      await holdFor(service, sessionWait("api-9"));
+      sessions.set(
+        "api-9",
+        runningSession({ id: "api-9", status: "stopped", stopReason: "manual_pause" }),
+      );
+      // A handed off to B (archived, completed) whose successor C runs; A was reopened and
+      // handed off again to D, which completed.
+      sessions.set(
+        "api-12",
+        runningSession({ id: "api-12", handoffSourceId: "api-9", status: "completed" }),
+      );
+      sessions.set("api-11", runningSession({ id: "api-11", handoffSourceId: "api-10" }));
+      listArchivedSessionsMock.mockReturnValue([
+        runningSession({ id: "api-10", status: "completed", handoffSourceId: "api-9" }),
+      ]);
+      await sweep(service);
+      expect(queued(sessions)).toHaveLength(0);
+      sessions.set(
+        "api-11",
+        runningSession({ id: "api-11", handoffSourceId: "api-10", status: "completed" }),
+      );
+      await sweep(service);
+      expect(queued(sessions)).toHaveLength(1);
+    });
+
+    it("applies a CLOSED read that queued behind an OPEN poll", async () => {
+      ghMock.mockResolvedValue(prView("OPEN"));
+      const sessions = createSessionStore(runningSession(), runningSession({ id: "api-2" }));
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      await holdFor(service, prWait);
+      let release: () => void = () => {};
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let calls = 0;
+      ghMock.mockImplementation(async () => {
+        calls += 1;
+        if (calls > 1) return prView("CLOSED");
+        await gate;
+        return prView("OPEN");
+      });
+      const settle = async () => {
+        for (let tick = 0; tick < 100; tick += 1) await Promise.resolve();
+      };
+      const sweeping = sweep(service, 6 * 60_000);
+      await settle();
+      // The hold-time read waits in the poll queue behind the sweep's OPEN request.
+      const refused = holdFor(service, prWait, "api-2").catch((error: unknown) => error);
+      await settle();
+      expect(calls).toBe(1);
+      vi.setSystemTime(new Date(Date.now() + 1_000));
+      release();
+      await sweeping;
+      expect(await refused).toMatchObject({ code: "invalid_todo_request" });
+      expect(calls).toBe(2);
+      // Reads and cache writes are serialized: the later read is the cached state.
+      const cache = (service as unknown as { todoWaitPrChecks: Map<string, { outcome: string }> })
+        .todoWaitPrChecks;
+      expect(cache.get(PR_URL)?.outcome).toBe("closed");
+      await sweep(service);
+      expect(queued(sessions, "api-1")).toHaveLength(1);
+      expect(waitEvents("wait_wake_sent")).toHaveLength(1);
+    });
+
+    it("refuses a hold whose read queued behind a sweep that recorded MERGED", async () => {
+      ghMock.mockResolvedValue(prView("OPEN"));
+      const sessions = createSessionStore(runningSession(), runningSession({ id: "api-3" }));
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      await holdFor(service, prWait);
+      let release: () => void = () => {};
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let calls = 0;
+      ghMock.mockImplementation(async () => {
+        calls += 1;
+        if (calls > 1) throw new Error("network down");
+        await gate;
+        return prView("MERGED");
+      });
+      const settle = async () => {
+        for (let tick = 0; tick < 100; tick += 1) await Promise.resolve();
+      };
+      const sweeping = sweep(service, 6 * 60_000);
+      await settle();
+      // A hold-time read of a new holder queues behind the sweep's request; its own gh call
+      // would fail.
+      const held = holdFor(service, prWait, "api-3").catch((error: unknown) => error);
+      await settle();
+      expect(calls).toBe(1);
+      release();
+      await sweeping;
+      // The merge recorded by the sweep answers the queued read: refused, no second gh call.
+      expect(await held).toMatchObject({
+        code: "invalid_todo_request",
+        message: expect.stringContaining("already merged"),
+      });
+      expect(calls).toBe(1);
+      expect(waitEvents("wait_wake_sent")).toHaveLength(1);
+      const cache = (service as unknown as { todoWaitPrChecks: Map<string, { outcome: string }> })
+        .todoWaitPrChecks;
+      expect(cache.get(PR_URL)?.outcome).toBe("merged");
+      await sweep(service);
+      expect(queued(sessions, "api-1")).toHaveLength(1);
+      expect(queued(sessions, "api-3")).toHaveLength(0);
+      expect(waitEvents("wait_wake_sent")).toHaveLength(1);
+    });
+
+    it("refuses a hold on a cached merge even when the poll budget skips the read", async () => {
+      ghMock.mockResolvedValue(prView("OPEN"));
+      const sessions = createSessionStore(runningSession(), runningSession({ id: "api-2" }));
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      await holdFor(service, prWait);
+      ghMock.mockResolvedValue(prView("MERGED"));
+      await sweep(service, 6 * 60_000);
+      expect(queued(sessions, "api-1")).toHaveLength(1);
+      ghMock.mockClear();
+      const gh = await import("../../src/gh.js");
+      gh.noteGitHubRateLimitHit();
+      try {
+        // Cooldown: the admission callback never runs, so only the locked recheck can refuse.
+        await expect(holdFor(service, prWait, "api-2")).rejects.toMatchObject({
+          code: "invalid_todo_request",
+          message: expect.stringContaining("already merged"),
+        });
+        expect(ghMock).not.toHaveBeenCalled();
+        await sweep(service);
+        expect(queued(sessions, "api-2")).toHaveLength(0);
+        expect(waitEvents("wait_wake_sent")).toHaveLength(1);
+      } finally {
+        // The budget ledger is process-global: let the cooldown expire and clear it.
+        vi.setSystemTime(new Date(Date.now() + 48 * 3_600_000));
+        gh.pollBudgetState();
+      }
+    });
+
+    it("a failed read keeps the cached outcome and close observation", async () => {
+      ghMock.mockResolvedValue(prView("OPEN"));
+      createSessionStore(runningSession(), runningSession({ id: "api-2" }));
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      await holdFor(service, prWait);
+      ghMock.mockResolvedValue(prView("CLOSED"));
+      await sweep(service, 6 * 60_000);
+      const cache = (
+        service as unknown as {
+          todoWaitPrChecks: Map<string, { outcome: string | null; closedObservedAt?: number }>;
+        }
+      ).todoWaitPrChecks;
+      const closed = cache.get(PR_URL);
+      expect(closed).toMatchObject({ outcome: "closed" });
+      vi.setSystemTime(new Date(Date.now() + 1_000));
+      ghMock.mockRejectedValue(new Error("network down"));
+      await holdFor(service, prWait, "api-2");
+      expect(cache.get(PR_URL)).toMatchObject({
+        outcome: "closed",
+        closedObservedAt: closed?.closedObservedAt,
+      });
+    });
+
+    it("refuses a hold on a PR already known merged, with no worktree or a failing gh", async () => {
+      ghMock.mockResolvedValue(prView("OPEN"));
+      createSessionStore(
+        runningSession(),
+        runningSession({ id: "api-2" }),
+        runningSession({ id: "api-3", worktreePath: "" }),
+      );
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      await holdFor(service, prWait);
+      ghMock.mockResolvedValue(prView("MERGED"));
+      await sweep(service, 6 * 60_000);
+      ghMock.mockClear();
+      ghMock.mockRejectedValue(new Error("network down"));
+      for (const id of ["api-2", "api-3"])
+        await expect(holdFor(service, prWait, id)).rejects.toMatchObject({
+          code: "invalid_todo_request",
+          message: expect.stringContaining("already merged"),
+        });
+      expect(ghMock).not.toHaveBeenCalled();
+    });
+
+    it("wakes a hold placed while the PR poll was in flight", async () => {
+      ghMock.mockResolvedValue(prView("OPEN"));
+      // An empty worktree path: this holder can read no PR itself and relies on the shared cache.
+      const sessions = createSessionStore(
+        runningSession(),
+        runningSession({ id: "api-2", worktreePath: "" }),
+      );
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      await holdFor(service, prWait);
+      ghMock.mockImplementation(async () => {
+        vi.setSystemTime(new Date(Date.now() + 1_000));
+        await holdFor(service, prWait, "api-2");
+        vi.setSystemTime(new Date(Date.now() + 1_000));
+        return prView("CLOSED");
+      });
+      await sweep(service, 6 * 60_000);
+      expect(queued(sessions, "api-1")).toHaveLength(1);
+      expect(queued(sessions, "api-2")).toHaveLength(1);
+    });
+
+    it("never activates a holder killed after the sweep read, pane live or not", async () => {
+      const sessions = createSessionStore(
+        runningSession({ status: "stopped", stopReason: "manual_pause" }),
+        runningSession({ id: "api-9" }),
+      );
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      await holdFor(service, sessionWait("api-9"));
+      sessions.set("api-9", runningSession({ id: "api-9", status: "completed" }));
+      // Killed between the sweep's read and the claim; teardown left the pane alive.
+      const block = internals(service).todoWaitDeliveryBlock.bind(service);
+      vi.spyOn(internals(service), "todoWaitDeliveryBlock").mockImplementation(
+        async (session, plan) => {
+          const holder = sessions.get("api-1");
+          if (holder) sessions.set("api-1", { ...holder, status: "killed" });
+          return block(session, plan);
+        },
+      );
+      const restore = vi
+        .spyOn(internals(service), "ensureReadyForQueuedSend")
+        .mockResolvedValue(undefined);
+      await sweep(service);
+      expect(restore).not.toHaveBeenCalled();
+      expect(queued(sessions)).toHaveLength(0);
+      expect(sessions.get("api-1")?.status).toBe("killed");
+      expect(waitEvents("wait_wake_sent")).toHaveLength(0);
+    });
+
+    it("reads no archive while a handed-off source has a live successor", async () => {
+      const sessions = createSessionStore(runningSession(), runningSession({ id: "api-9" }));
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      await holdFor(service, sessionWait("api-9"));
+      sessions.set(
+        "api-9",
+        runningSession({ id: "api-9", status: "stopped", stopReason: "manual_pause" }),
+      );
+      sessions.set("api-10", runningSession({ id: "api-10", handoffSourceId: "api-9" }));
+      listArchivedSessionsMock.mockClear();
+      await sweep(service);
+      await sweep(service);
+      expect(listArchivedSessionsMock).not.toHaveBeenCalled();
+      expect(queued(sessions)).toHaveLength(0);
+    });
+
+    it("does not resolve a session wait through an archived intermediate", async () => {
+      const sessions = createSessionStore(runningSession(), runningSession({ id: "api-9" }));
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      await holdFor(service, sessionWait("api-9"));
+      // GC archived the completed intermediate; its successor still runs.
+      sessions.set(
+        "api-9",
+        runningSession({ id: "api-9", status: "stopped", stopReason: "manual_pause" }),
+      );
+      sessions.set("api-11", runningSession({ id: "api-11", handoffSourceId: "api-10" }));
+      listArchivedSessionsMock.mockReturnValue([
+        runningSession({ id: "api-10", status: "completed", handoffSourceId: "api-9" }),
+      ]);
+      await sweep(service);
+      expect(queued(sessions)).toHaveLength(0);
+      expect(waitEvents("wait_wake_sent")).toHaveLength(0);
+      // One project's archive, read once per sweep.
+      expect(listArchivedSessionsMock).toHaveBeenCalledTimes(1);
+      expect(listArchivedSessionsMock).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.any(Function),
+        new Set(["api"]),
+      );
+      sessions.set(
+        "api-11",
+        runningSession({ id: "api-11", handoffSourceId: "api-10", status: "completed" }),
+      );
+      await sweep(service);
+      expect(queued(sessions)).toHaveLength(1);
+      expect(waitEvents("wait_wake_sent")).toHaveLength(1);
+    });
+
+    it("drops in-memory wait state when its hold ends", async () => {
+      ghMock.mockResolvedValue(prView("OPEN"));
+      createSessionStore(runningSession());
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      const { itemId } = await holdFor(service, prWait);
+      ghMock.mockRejectedValue(new Error("network down"));
+      await sweep(service, 6 * 60_000);
+      const state = service as unknown as {
+        todoWaitPrChecks: Map<string, unknown>;
+        todoWaitSkipUntil: Map<string, unknown>;
+        todoWaitLogged: Set<string>;
+      };
+      expect(state.todoWaitPrChecks.size).toBe(1);
+      expect(state.todoWaitSkipUntil.size).toBe(1);
+      expect(state.todoWaitLogged.size).toBe(1);
+      await service.mutateTodo("api-1", { action: "resume", itemId }, agent("api-1"));
+      await sweep(service);
+      expect(state.todoWaitPrChecks.size).toBe(0);
+      expect(state.todoWaitSkipUntil.size).toBe(0);
+      expect(state.todoWaitLogged.size).toBe(0);
+    });
+
+    it("prunes the state of a completed item", async () => {
+      const sessions = createSessionStore(runningSession());
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      const { itemId } = await holdFor(service);
+      for (let hour = 0; hour < 5; hour += 1) await sweep(service, 3_600_000);
+      expect(sessions.get("api-1")?.todoHoldWakes).toHaveLength(1);
+      await service.mutateTodo("api-1", { action: "resume", itemId }, agent("api-1"));
+      await service.mutateTodo(
+        "api-1",
+        { action: "complete", itemId, reason: "done" },
+        agent("api-1"),
+      );
+      await sweep(service);
+      expect(sessions.get("api-1")?.todoHoldWakes).toBeUndefined();
+    });
+
+    it("hold replaced during sweep sends nothing", async () => {
+      const { sessions, service, itemId } = await sessionWaitFixture();
+      sessions.set("api-9", runningSession({ id: "api-9", status: "completed" }));
+      const original = internals(service).todoWaitDeliveryBlock.bind(service);
+      vi.spyOn(internals(service), "todoWaitDeliveryBlock").mockImplementationOnce(
+        async (session, plan) => {
+          await service.mutateTodo("api-1", { action: "resume", itemId }, agent("api-1"));
+          await service.mutateTodo(
+            "api-1",
+            { action: "hold", itemId, blocker: "external", reason: "Replaced" },
+            agent("api-1"),
+          );
+          return original(session, plan);
+        },
+      );
+      await sweep(service);
+      expect(queued(sessions)).toEqual([]);
+      expect(sessions.get("api-1")?.todoHoldWakes).toBeUndefined();
+      expect(waitEvents("wait_wake_sent")).toHaveLength(0);
+    });
+
+    it("writes wake and delivered mark together", async () => {
+      const { sessions, service } = await sessionWaitFixture();
+      sessions.set("api-9", runningSession({ id: "api-9", status: "completed" }));
+      writeSessionMock.mockClear();
+      await sweep(service);
+      const writes = writeSessionMock.mock.calls.map(([, record]) => record as SessionRecord);
+      const withQueue = writes.filter(
+        (record) => (record.queuedMessages?.messages.length ?? 0) > 0,
+      );
+      const withMark = writes.filter((record) => record.todoHoldWakes?.[0]?.wake?.delivered);
+      expect(withQueue).toHaveLength(1);
+      expect(withMark).toEqual(withQueue);
+      expect(withQueue[0]?.queuedMessages?.todoResumeWakes?.[0]?.origin.kind).toBe("wait");
+    });
+
+    it("marks a duplicate queued wake without a second copy", async () => {
+      const { sessions, service } = await sessionWaitFixture();
+      sessions.set("api-9", runningSession({ id: "api-9", status: "completed" }));
+      await sweep(service);
+      const woken = sessions.get("api-1");
+      if (!woken) throw new Error("Missing holder");
+      const { todoHoldWakes: _mark, ...unmarked } = woken;
+      sessions.set("api-1", unmarked);
+      await sweep(service);
+      expect(queued(sessions)).toHaveLength(1);
+      expect(sessions.get("api-1")?.todoHoldWakes?.[0]?.wake?.delivered).toBe(true);
+      await sweep(service);
+      expect(queued(sessions)).toHaveLength(1);
+    });
+
+    it("isolates a corrupt ledger", async () => {
+      const sessions = createSessionStore(
+        runningSession({ id: "api-2" }),
+        runningSession(),
+        runningSession({ id: "api-9" }),
+      );
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      await holdFor(service, sessionWait("api-9"));
+      await holdFor(service, undefined, "api-2");
+      writeFileSync(join(TEST_DATA_DIR, "sessions", "api-2", "todo.jsonl"), "not json\n");
+      sessions.set("api-9", runningSession({ id: "api-9", status: "completed" }));
+      for (let sweeps = 0; sweeps < 5; sweeps += 1) await sweep(service);
+      expect(queued(sessions)).toHaveLength(1);
+      expect(queued(sessions, "api-2")).toEqual([]);
+      expect(waitEvents("wait_check_failed")).toHaveLength(1);
+      expect(waitEvents("wait_check_failed")[0]?.[1]).toMatchObject({
+        details: { kind: "ledger_unreadable" },
+      });
+    });
+
+    it("checks each awaited PR at most once per recheck window", async () => {
+      ghMock.mockResolvedValue(prView("OPEN"));
+      createSessionStore(runningSession(), runningSession({ id: "api-2" }));
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      await holdFor(service, prWait);
+      await holdFor(service, prWait, "api-2");
+      ghMock.mockClear();
+      // The hold-time read counts as the last check.
+      await sweep(service);
+      expect(ghMock).not.toHaveBeenCalled();
+      await sweep(service, 5 * 60_000);
+      expect(ghMock).toHaveBeenCalledTimes(1);
+      await sweep(service);
+      expect(ghMock).toHaveBeenCalledTimes(1);
+      await sweep(service, 5 * 60_000);
+      expect(ghMock).toHaveBeenCalledTimes(2);
+    });
+
+    it("reads a task ledger once per sweep", async () => {
+      const task = { taskId: "1", taskDataVersion: 1, todoLedgerVersion: 1 } as const;
+      createSessionStore(runningSession(task), runningSession({ id: "api-2", ...task }));
+      const service = await createService();
+      spyOnReleaseDelivery(service);
+      await holdFor(service);
+      await holdFor(service, undefined, "api-2");
+      readTaskLedgerSourcesMock.mockClear();
+      await sweep(service);
+      expect(readTaskLedgerSourcesMock).toHaveBeenCalledTimes(1);
     });
   });
 

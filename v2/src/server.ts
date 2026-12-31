@@ -170,6 +170,7 @@ import {
   type UpdateSessionSlotsRequest,
   type TodoActor,
   type TodoMutationRequest,
+  type TodoWaitTarget,
   type WriteSnapshotRequest,
   type SessionLinkFilter,
   type SessionListView,
@@ -182,6 +183,7 @@ import {
   TodoOpenWorkError,
   TodoTransitionConflictError,
 } from "./todo.js";
+import { parseSessionPrBinding } from "./session-pr.js";
 import { CLOSEOUT_VERSION, CloseoutCorruptError } from "./closeout-archive.js";
 import { parseArtifactRelativePath, type SessionArtifactFile } from "./session-artifacts.js";
 import {
@@ -769,7 +771,7 @@ function parseTodoMutationRequest(raw: unknown): TodoMutationRequest {
       : action === "resume"
         ? ["action", "itemId"]
         : action === "hold"
-          ? ["action", "itemId", "reason", "blocker", "requiredHumanAction"]
+          ? ["action", "itemId", "reason", "blocker", "requiredHumanAction", "waitFor"]
           : ["action", "itemId", "reason"];
   if (Object.keys(raw).some((key) => !allowed.includes(key)))
     throw new Error("ToDo request contains unknown fields");
@@ -789,15 +791,46 @@ function parseTodoMutationRequest(raw: unknown): TodoMutationRequest {
     if (blocker === "external" && raw["requiredHumanAction"] !== undefined)
       throw new Error("requiredHumanAction is valid only for a human blocker");
     const requiredHumanAction = blocker === "human" ? required("requiredHumanAction") : undefined;
+    const waitFor = raw["waitFor"] === undefined ? undefined : parseTodoWaitFor(raw["waitFor"]);
+    if (waitFor && blocker !== "external")
+      throw new Error("waitFor is valid only for an external blocker");
     return {
       action,
       itemId: required("itemId"),
       reason: required("reason"),
       blocker,
       ...(requiredHumanAction ? { requiredHumanAction } : {}),
+      ...(waitFor ? { waitFor } : {}),
     };
   }
   throw new Error("Unsupported ToDo action");
+}
+
+function parseTodoWaitFor(raw: unknown): TodoWaitTarget[] {
+  if (!Array.isArray(raw) || raw.length < 1 || raw.length > 2)
+    throw new Error("waitFor must hold one or two targets");
+  const targets = raw.map((entry: unknown): TodoWaitTarget => {
+    if (!isRecord(entry)) throw new Error("waitFor target must be an object");
+    if (entry["kind"] === "pr") {
+      if (Object.keys(entry).some((key) => key !== "kind" && key !== "url"))
+        throw new Error("waitFor target contains unknown fields");
+      const binding = typeof entry["url"] === "string" ? parseSessionPrBinding(entry["url"]) : null;
+      if (!binding) throw new Error("waitFor pr url must be a GitHub pull request URL");
+      return { kind: "pr", url: binding.url };
+    }
+    if (entry["kind"] === "session") {
+      if (Object.keys(entry).some((key) => key !== "kind" && key !== "sessionId"))
+        throw new Error("waitFor target contains unknown fields");
+      const sessionId = entry["sessionId"];
+      if (typeof sessionId !== "string" || !sessionId.trim())
+        throw new Error("waitFor sessionId must be nonblank");
+      return { kind: "session", sessionId: sessionId.trim() };
+    }
+    throw new Error("waitFor target kind must be pr or session");
+  });
+  if (new Set(targets.map((target) => target.kind)).size !== targets.length)
+    throw new Error("waitFor targets must have distinct kinds");
+  return targets;
 }
 
 export function parseKillSessionRequest(raw: unknown): KillSessionRequest {
