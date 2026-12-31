@@ -16,7 +16,11 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as agentProcesses from "../../src/agent-processes.js";
 import * as codexAgent from "../../src/agents/codex.js";
-import { AuthAccounts, AuthorizationCooldownError } from "../../src/auth-accounts.js";
+import {
+  AuthAccounts,
+  AuthorizationCooldownError,
+  AuthorizationError,
+} from "../../src/auth-accounts.js";
 import { AuthLease } from "../../src/auth-lease.js";
 import { AuthProxy, type AuthProxyState, type AuthRegistration } from "../../src/auth-proxy.js";
 import * as hostMemory from "../../src/host-memory.js";
@@ -52,7 +56,7 @@ import {
 import * as taskStore from "../../src/task-store.js";
 import { runTaskTransaction, TaskError } from "../../src/tasks.js";
 import type * as MetadataModule from "../../src/metadata.js";
-import type { SessionRecord, SpawnSessionRequest } from "../../src/types.js";
+import type { SessionRecord, SessionView, SpawnSessionRequest } from "../../src/types.js";
 import { withWorkspaceGitLock } from "../../src/workspace.js";
 
 // ESM spies cannot replace these exports. The mocks pass through unless a test overrides them.
@@ -92,6 +96,15 @@ type RecoveryInternals = {
   lookupPanePidQuietly(name: string): Promise<runtimeTmux.TmuxPanePidLookup>;
   lookupSessionPanePidsQuietly(name: string): Promise<runtimeTmux.TmuxSessionPanesLookup>;
   restoreWithPaneLock(sessionId: string): Promise<unknown>;
+  restoreLocked(sessionId: string): Promise<SessionView>;
+  withWorkspaceLifecycleLocks<T>(sessionId: string, run: () => Promise<T>): Promise<T>;
+  ensureSessionReadyForSend(record: SessionRecord): Promise<unknown>;
+  readRuntimeSnapshot(record: SessionRecord): Promise<{
+    runtimeAlive: boolean;
+    processAlive: boolean;
+    probeUnresponsive: boolean;
+  }>;
+  relaunchSessionInPlace(record: SessionRecord): Promise<unknown>;
   assertNoHeldCloseoutTake(sessionId: string): void;
   prepareRecoveredSpawn(record: SessionRecord): Promise<unknown>;
   startBackgroundSpawn(prepared: unknown): Promise<unknown>;
@@ -991,6 +1004,100 @@ function localJoinedAuthFixture(sessionId: string) {
     },
   };
 }
+
+async function pendingJoinedAuthorizationFixture() {
+  const f = await joinedDispatchFixture();
+  const { spawnIntent } = f.candidate;
+  if (!spawnIntent) throw new Error("Missing fixture spawn intent");
+  publishTaskDispatchSession(f.dataDir, f.candidate, () => undefined);
+  const intent = { runId: f.runId, provider: "claude" as const, accountId: null };
+  writeSession(
+    f.dataDir,
+    {
+      ...f.candidate,
+      spawnIntent: { ...spawnIntent, phase: "workspace_ready" },
+      taskDispatchAuthIntent: intent,
+    },
+    null,
+  );
+  runTaskTransaction(taskStore, f.dataDir, (tx) => ackTaskDispatchPublication(tx, f.publication));
+  const local = localJoinedAuthFixture(f.candidate.id);
+  local.commit();
+  return { ...f, intent, local };
+}
+
+it("restores a stopped joined Session after settling the exact pending authorization", async () => {
+  const f = await pendingJoinedAuthorizationFixture();
+  const id = f.candidate.id;
+  await expect(f.service.restore(id)).rejects.toThrow("is still spawning");
+  expect(f.local.revoke).not.toHaveBeenCalled();
+  f.local.revoke.mockRejectedValueOnce(new Error("Original proxy unavailable"));
+  await expect(f.service.pause(id)).resolves.toMatchObject({ status: "stopped" });
+  expect(readSession(f.dataDir, id)?.spawnIntent).toBeUndefined();
+  expect(readSession(f.dataDir, id)?.taskDispatchAuthIntent).toEqual(f.intent);
+
+  const restore = vi.spyOn(f.internal, "restoreLocked").mockImplementation(async (sessionId) => {
+    expect(readSession(f.dataDir, sessionId)?.taskDispatchAuthIntent).toBeUndefined();
+    return f.service.get(sessionId);
+  });
+  f.local.revoke.mockRejectedValueOnce(new Error("Original proxy unavailable"));
+  const refused = await f.service.restore(id).catch((error: unknown) => error);
+  expect(refused).toBeInstanceOf(AuthorizationError);
+  expect(refused).toMatchObject({
+    message: "Previous managed authorization cleanup is pending: Original proxy unavailable",
+  });
+  expect(restore).not.toHaveBeenCalled();
+  expect(readSession(f.dataDir, id)?.taskDispatchAuthIntent).toEqual(f.intent);
+
+  await expect(f.service.restore(id)).resolves.toMatchObject({ id });
+  expect(restore).toHaveBeenCalledOnce();
+  expect(f.local.revoke.mock.calls).toEqual([[id], [id], [id]]);
+});
+
+it("passes the cleaned joined Session to implicit same-ID relaunch", async () => {
+  const f = await pendingJoinedAuthorizationFixture();
+  const id = f.candidate.id;
+  f.local.revoke.mockRejectedValueOnce(new Error("Original proxy unavailable"));
+  await f.service.pause(id);
+  const stopped = readSession(f.dataDir, id);
+  if (!stopped) throw new Error("Missing stopped Session");
+  expect(stopped.taskDispatchAuthIntent).toEqual(f.intent);
+  vi.spyOn(f.internal, "readRuntimeSnapshot").mockResolvedValue({
+    runtimeAlive: false,
+    processAlive: false,
+    probeUnresponsive: false,
+  });
+  const relaunch = vi
+    .spyOn(f.internal, "relaunchSessionInPlace")
+    .mockRejectedValue(new Error("Stop at native relaunch"));
+  await expect(
+    f.internal.withWorkspaceLifecycleLocks(id, () => f.internal.ensureSessionReadyForSend(stopped)),
+  ).rejects.toThrow("Stop at native relaunch");
+  expect(relaunch.mock.calls[0]?.[0]).toMatchObject({ id, status: "stopped" });
+  expect(relaunch.mock.calls[0]?.[0]).not.toHaveProperty("taskDispatchAuthIntent");
+});
+
+it("retires pending joined startup before handoff without requiring its old proxy", async () => {
+  const f = await pendingJoinedAuthorizationFixture();
+  const id = f.candidate.id;
+  f.local.revoke.mockRejectedValueOnce(new Error("Original proxy unavailable"));
+  const successor = vi.spyOn(f.service, "spawn").mockImplementation(async () => {
+    const source = readSession(f.dataDir, id);
+    expect(source).toMatchObject({ status: "stopped", taskDispatchAuthIntent: f.intent });
+    expect(source?.spawnIntent).toBeUndefined();
+    throw new Error("Stop at ordinary successor spawn");
+  });
+  await expect(
+    f.service.handoff(id, { agent: "claude" }, { todoActor: { kind: "human", origin: "cli" } }),
+  ).rejects.toThrow("Stop at ordinary successor spawn");
+  expect(successor).toHaveBeenCalledOnce();
+  expect(f.local.revoke).toHaveBeenCalledExactlyOnceWith(id);
+  const start = vi.spyOn(f.internal, "startBackgroundSpawn").mockResolvedValue(undefined);
+  f.internal.protectDurableSpawns();
+  await f.internal.recoverDurableSpawns();
+  await f.service.settleBackgroundSpawns();
+  expect(start).not.toHaveBeenCalled();
+});
 
 it("retains a lost local registration through a weak kill-time match, then reconciles it after restart", async () => {
   const f = await joinedDispatchFixture();

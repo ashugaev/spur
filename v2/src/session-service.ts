@@ -23018,18 +23018,32 @@ export class SessionService {
     }
     const { taskDispatchAuthIntent: _intent, ...settled } = readCurrent();
     writeSession(dataDir, settled, intent);
+    if (dataDir === this.config.dataDir) this.retiredDispatchAuthorizationIds.delete(record.id);
     return settled;
+  }
+
+  /** Same-ID activation cannot replace a binding whose original cleanup is still pending. */
+  private async settlePriorDispatchAuthorization(record: SessionRecord): Promise<SessionRecord> {
+    this.assertRestoreSpawnIsUnowned(record);
+    if (isTerminalSessionStatus(record.status))
+      throw new SessionEndedError(`Session ${record.id} has ended`);
+    const dataDir = this.config.dataDir;
+    try {
+      const settled = await this.clearPendingJoinedAuthorization(record, dataDir);
+      if (dataDir !== this.config.dataDir) throw new Error("Session data directory changed");
+      return settled;
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new AuthorizationError(`Previous managed authorization cleanup is pending: ${reason}`);
+    }
   }
 
   private async tryClearRetiredDispatchAuthorization(
     record: SessionRecord,
   ): Promise<SessionRecord> {
     if (!record.taskDispatchAuthIntent || record.spawnIntent) return record;
-    const dataDir = this.config.dataDir;
     try {
-      const settled = await this.clearPendingJoinedAuthorization(record, dataDir);
-      if (dataDir === this.config.dataDir) this.retiredDispatchAuthorizationIds.delete(record.id);
-      return settled;
+      return await this.clearPendingJoinedAuthorization(record);
     } catch (error) {
       this.logTaskDispatchRecovery(record.taskDispatchAuthIntent.runId, error);
       return record;
@@ -34731,6 +34745,12 @@ export class SessionService {
       );
     }
     this.assertNoHeldCloseoutTake(session.id);
+    if (current.taskDispatchAuthIntent || session.taskDispatchAuthIntent) {
+      if (current.taskDispatchAuthIntent)
+        current = await this.settlePriorDispatchAuthorization(current);
+      assertActive();
+      session = current;
+    }
     // Synchronous from here to launchesInFlight.add below.
     this.assertTaskWriterFree(taskHomes, current);
 
@@ -35458,7 +35478,7 @@ export class SessionService {
         const prepared = await this.withSessionLifecycleLocks(
           this.lifecycleIdsFor(hint),
           async () => {
-            const current = readSession(this.config.dataDir, sessionId);
+            let current = readSession(this.config.dataDir, sessionId);
             if (!current || current.tmuxSession !== hint.tmuxSession) {
               throw new Error(`Session ${sessionId} changed before restore`);
             }
@@ -35509,6 +35529,10 @@ export class SessionService {
               if (!stopped)
                 throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
               return { claim: this.lifecycleStamp(stopped) };
+            }
+            if (current.taskDispatchAuthIntent && !isTerminalSessionStatus(current.status)) {
+              current = await this.settlePriorDispatchAuthorization(current);
+              operation?.assertActive();
             }
             return { claim: this.lifecycleStamp(current) };
           },
@@ -35806,6 +35830,10 @@ export class SessionService {
         availableActions,
       );
     }
+    if (current.taskDispatchAuthIntent)
+      throw new AuthorizationError(
+        "Previous managed authorization cleanup is pending. Retry restore.",
+      );
 
     this.assertAdmissible(
       current.project,
@@ -37978,8 +38006,8 @@ export class SessionService {
 
   private assertRestoreSpawnIsUnowned(record: SessionRecord): void {
     if (
-      record.taskDispatchAuthIntent ||
-      (record.status === "spawning" && (this.spawnsInFlight.has(record.id) || record.spawnIntent))
+      record.status === "spawning" &&
+      (this.spawnsInFlight.has(record.id) || record.spawnIntent)
     ) {
       throw new SessionStartingError(
         `Session ${record.id} is still spawning. Retry after startup settles.`,
@@ -38439,14 +38467,19 @@ export class SessionService {
         session.status === "errored"
       ) {
         const observedState = this.stateCache.get(sessionId)?.state;
-        const stopped: SessionRecord = {
+        let stopped: SessionRecord = {
           ...this.sessionWithReleasedSidecarPorts(session),
           status: "stopped",
           stopReason: "manual_pause",
           updatedAt: nowIso(),
           retainInList: true,
         };
-        writeSession(this.config.dataDir, stopped);
+        if (stopped.spawnIntent && stopped.taskDispatchAuthIntent) {
+          stopped = this.retireDurableSpawn(stopped);
+          for (const waiter of this.spawnAdmissionWaiters) {
+            if (waiter.sessionId === sessionId) this.cancelSpawnAdmission(waiter, "handoff");
+          }
+        } else writeSession(this.config.dataDir, stopped);
         this.revokeTaskGrant(stopped, this.config.dataDir);
         this.stateCache.delete(sessionId);
         await this.killAgentPaneAndConfirmExit(session, { failOnSurvivors: false });
@@ -38459,6 +38492,8 @@ export class SessionService {
         // The pre-release record: `stopped` already dropped the source's own sidecarPorts.
         await this.cleanupSessionServices(session);
         sourceForSpawn = readSession(this.config.dataDir, sessionId) ?? stopped;
+        if (sourceForSpawn.taskDispatchAuthIntent)
+          sourceForSpawn = await this.tryClearRetiredDispatchAuthorization(sourceForSpawn);
       }
 
       const prompt = renderHandoffPrompt({
