@@ -1820,7 +1820,7 @@ async function cleanupSensitiveTmuxBuffer(
 export async function sendSensitiveMessageToTmux(
   sessionName: string,
   message: string,
-  options: { agent: AgentName },
+  options: { agent: AgentName; beforePaste?: () => void },
 ): Promise<void> {
   const target = exactPaneTarget(sessionName);
   const useBracketedPaste =
@@ -1839,6 +1839,17 @@ export async function sendSensitiveMessageToTmux(
     // Multiline always bracketed, as in sendLiteral: a newline never submits early.
     if (useBracketedPaste || message.includes("\n")) {
       args.splice(1, 0, "-p");
+    }
+    try {
+      options.beforePaste?.();
+    } catch (error) {
+      const primaryError = makeSensitiveTransportError(
+        sessionName,
+        "paste-buffer",
+        "sensitive_tmux_before_paste_failed",
+      );
+      await cleanupSensitiveTmuxBuffer(sessionName, bufferName, primaryError);
+      throw error;
     }
     try {
       await tmux(...args);

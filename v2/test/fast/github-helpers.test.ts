@@ -1093,6 +1093,8 @@ describe("resolvePrSummary", () => {
       "pr",
       "view",
       "21",
+      "--repo",
+      "github.com/o/r",
       "--json",
       "mergeable,mergeStateStatus,statusCheckRollup",
     ]);

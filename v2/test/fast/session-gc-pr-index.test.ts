@@ -1,5 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { createGcDeps, executeSessionGc, planSessionGc } from "../../src/session-gc.js";
+import {
+  createGcDeps,
+  executeSessionGc,
+  planSessionGc,
+  type SessionGcExecutorDeps,
+} from "../../src/session-gc.js";
 import type { AppConfig, SessionRecord } from "../../src/types.js";
 
 const listOpenPullRequestsMock = vi.hoisted(() => vi.fn());
@@ -40,8 +45,9 @@ function record(
 // Only the PR index under test is real; every other dep is a fake.
 async function run(records: SessionRecord[]) {
   const config = { dataDir: "/nonexistent", projects: {} } as unknown as AppConfig;
-  const archiveGroup = vi.fn((members: readonly { id: string }[]) => ({
+  const archiveGroup = vi.fn<SessionGcExecutorDeps["archiveGroup"]>((members) => ({
     archivedIds: members.map((member) => member.id),
+    collisionIds: [],
   }));
   const report = await executeSessionGc(
     planSessionGc({
@@ -59,6 +65,7 @@ async function run(records: SessionRecord[]) {
       readGroupMembers: (ids) => ids.map((id) => records.find((r) => r.id === id) ?? null),
       listSessionRecords: () => records,
       checkGroupLiveness: () => "inactive",
+      findArchiveShardCollisions: () => [],
       archiveGroup,
     },
     { dryRun: false, sizes: false },

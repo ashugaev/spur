@@ -1829,14 +1829,41 @@ describe("runtime-tmux", () => {
 
     const { sendSensitiveMessageToTmux } = await import("../../src/runtime-tmux.js");
 
-    const sent = sendSensitiveMessageToTmux("api-1", sentinel, { agent: "codex" });
+    const beforePaste = vi.fn(() => {
+      expect(execFileAsyncMock.mock.calls.some(([, args]) => args[0] === "paste-buffer")).toBe(
+        false,
+      );
+    });
+    const sent = sendSensitiveMessageToTmux("api-1", sentinel, { agent: "codex", beforePaste });
     await vi.waitFor(() => expect(spawnCalls).toHaveLength(1));
     expect(execFileAsyncMock.mock.calls.some(([, args]) => args[0] === "paste-buffer")).toBe(false);
+    expect(beforePaste).not.toHaveBeenCalled();
     originalLoad.close();
     await expect(sent).resolves.toBeUndefined();
+    expect(beforePaste).toHaveBeenCalledTimes(1);
     const pasteCall = execFileAsyncMock.mock.calls.find(([, args]) => args[0] === "paste-buffer");
     expect(pasteCall?.[1]).toContain("-p");
     expect(execFileAsyncMock.mock.calls.at(-1)?.[1]).toContain("Enter");
+  });
+
+  it("scrubs loaded text without pasting when the native input claim fails", async () => {
+    const sentinel = "ap1_revoked_claim";
+    spawnQueue.push(new FakeSpawnChild(), new FakeSpawnChild());
+    execFileAsyncMock.mockResolvedValue({ stdout: "", stderr: "" });
+    const { sendSensitiveMessageToTmux } = await import("../../src/runtime-tmux.js");
+
+    await expect(
+      sendSensitiveMessageToTmux("api-1", sentinel, {
+        agent: "claude",
+        beforePaste: () => {
+          throw new Error("claim moved");
+        },
+      }),
+    ).rejects.toThrow("claim moved");
+
+    expect(spawnCalls.map(({ child }) => child.stdinChunks.join(""))).toEqual([sentinel, ""]);
+    expect(execFileAsyncMock.mock.calls.some(([, args]) => args[0] === "paste-buffer")).toBe(false);
+    expect(execFileAsyncMock.mock.calls.some(([, args]) => args[0] === "delete-buffer")).toBe(true);
   });
 
   it("keeps the default submit delay for non-codex sends", async () => {

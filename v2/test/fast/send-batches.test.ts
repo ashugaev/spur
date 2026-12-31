@@ -672,6 +672,10 @@ describe("GitHub batch", () => {
       const terminal = { key: "merged:42", kind: "merged", text: "merged" } as const;
       for (const snapshot of [
         labelSnapshot([terminal]),
+        {
+          ...labelSnapshot([labelSignal("LE_1", "review:requested")]),
+          healthOnlyTerminalObserved: true as const,
+        },
         labelSnapshot([], "github.com/acme/api#43", 43),
         labelSnapshot([], "github.com/other/api#42"),
         storedSnapshot([]),

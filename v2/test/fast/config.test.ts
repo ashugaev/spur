@@ -1627,6 +1627,51 @@ projects:
     });
   });
 
+  it("accepts one GitHub orphan fallback spawn", async () => {
+    const configPath = await writeConfig(`
+projects:
+  backend:
+    path: $REPO_PATH
+    sources:
+      pr-watch:
+        type: github
+    triggers:
+      recover:
+        source: pr-watch
+        event: github:pr_alert_orphaned
+        spawn:
+          prompt: "Recover {{prUrl}}"
+`);
+    expect(loadConfig(configPath).projects["backend"]?.triggers["recover"]).toMatchObject({
+      event: "github:pr_alert_orphaned",
+      spawn: { blocks: [{ prompt: "Recover {{prUrl}}" }] },
+    });
+  });
+
+  it.each([
+    ["send: {}", "requires a spawn action"],
+    ["spawn: [{prompt: one}, {prompt: two}]", "requires one spawn block"],
+    [
+      "spawn: {prompt: one}\n      again: {source: pr-watch, event: 'github:pr_alert_orphaned', spawn: {prompt: two}}",
+      "allows one github:pr_alert_orphaned trigger",
+    ],
+  ])("rejects invalid GitHub orphan fallback %s", async (action, message) => {
+    const configPath = await writeConfig(`
+projects:
+  backend:
+    path: $REPO_PATH
+    sources:
+      pr-watch:
+        type: github
+    triggers:
+      recover:
+        source: pr-watch
+        event: github:pr_alert_orphaned
+        ${action}
+`);
+    expect(() => loadConfig(configPath)).toThrow(message);
+  });
+
   it("accepts labels on github:label_added send trigger", async () => {
     const configPath = await writeConfig(`
 projects:

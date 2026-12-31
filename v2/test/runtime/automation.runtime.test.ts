@@ -41,7 +41,7 @@ let restoreRuntimeEnv: (() => void) | undefined;
 
 function startConfiguredTriggers(
   deps: Omit<Parameters<typeof startTriggerController>[0], "autoPing">,
-): ReturnType<typeof startTriggerController> {
+): Pick<ReturnType<typeof startTriggerController>, "nudgeSession" | "stop"> {
   const autoPing = new AutoPingService(deps.config.dataDir);
   const sessionService = Object.create(deps.sessionService) as Parameters<
     typeof startTriggerController

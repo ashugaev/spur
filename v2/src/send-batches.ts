@@ -244,18 +244,23 @@ class ReviewSendBatch extends AutoPingAwareBatch implements SendBatch {
 
     // A label event is an occurrence, not state: it outlives its eviction from the
     // snapshot's timeline window until the send settles, and dies with the PR.
-    const labelsLive =
+    const labelsBaselined =
       snapshot !== null &&
       snapshot.labelEventsBaselined ===
-        reviewPrIdentity({ prUrl: this.prUrl, repo: this.repo, prNumber: this.prNumber }) &&
-      ![...snapshot.signals.values()].some(
-        (signal) => signal.kind === "merged" || signal.kind === "closed",
-      );
+        reviewPrIdentity({ prUrl: this.prUrl, repo: this.repo, prNumber: this.prNumber });
+    const terminal =
+      snapshot !== null &&
+      (snapshot.healthOnlyTerminalObserved === true ||
+        [...snapshot.signals.values()].some(
+          (signal) => signal.kind === "merged" || signal.kind === "closed",
+        ));
     // The snapshot lags a rebind until the next poll: the session's current binding decides.
     const bound = this.matchesPrBinding(pr);
     this.filterItems((item) => {
       if (this.isLabelItem(item.key)) {
-        return bound && (labelsLive || (snapshot?.signals.has(item.key) ?? false));
+        return (
+          bound && !terminal && (labelsBaselined || (snapshot?.signals.has(item.key) ?? false))
+        );
       }
       return snapshot?.signals.has(item.key) ?? false;
     });

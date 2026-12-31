@@ -596,6 +596,7 @@ import {
   readWorkspaceState,
   resolveWorkspaceState,
   writeWorkspaceState,
+  type PrAlertOwnership,
   type WorkspaceState,
 } from "./workspace-store.js";
 import { assertPrAlertRoutes, PrAlertOwnerRequestError } from "./pr-alert-owner.js";
@@ -1162,6 +1163,7 @@ const PANE_WRITE_FENCE_MS = 30_000;
 const CODEX_HUNG_AFTER_TOOLS_MS = 300_000;
 const CODEX_REFUSAL_ERROR = "Codex provider refused this turn.";
 const UNCONFIRMED_HANDOFF_LAUNCH = "Handoff successor launch outcome is unconfirmed.";
+const HANDOFF_PR_ROLLBACK_RETRY_MS = [0, 250, 1000] as const;
 // Hookless turns have no hook to rule out a running tool, so require longer rollout silence (pure inference observed to ~312s).
 const CODEX_HOOKLESS_HUNG_MS = 600_000;
 // A typed send unacked this long with the agent waiting at its prompt moves to
@@ -2024,6 +2026,15 @@ type SessionLifecycleStamp = {
   tmuxSession: string;
 };
 
+type HandoffPrAlertRollbackCandidate = SessionRecord & { prAlertTransfer: PrAlertTransfer };
+
+type PendingHandoffPrAlertRollback = {
+  session: HandoffPrAlertRollbackCandidate;
+  dataDir: string;
+  authorities?: PrAlertOwnership[];
+  state: "probing" | "waiting" | "held";
+};
+
 type ScheduledWakeClaim = {
   session: SessionRecord;
   wake: NonNullable<SessionRecord["scheduledWake"]>;
@@ -2056,9 +2067,11 @@ type StartedAgentMessage =
 type AgentMessageOptions = AgentMessageWriteOptions & {
   operation?: RestoreOperationContext;
   skipSubmitAck?: boolean;
+  requireSubmitAck?: true;
   strictSubmitAck?: true;
   /** Text carries a credential: stdin-loaded, scrubbed buffer, never in argv. */
   sensitive?: true;
+  beforePaste?: () => void;
   authorizeInput?: (send: () => Promise<void>) => Promise<boolean>;
   verifyAgentLiveness?: (current: SessionRecord) => Promise<boolean>;
   withholdPaneWrite?: () => boolean;
@@ -5673,11 +5686,13 @@ export class SessionService {
     {
       token: symbol;
       phase: "waiting" | "activating";
+      pendingPrAlertRollback?: SessionRecord;
     }
   >();
   // Successor id -> source id while a handoff is in flight: the successor cannot be handed off
   // itself until its own handoff settles (it would kill the pane the finalize still checks).
   private readonly handoffSuccessors = new Map<string, string>();
+  private readonly handoffPrAlertRollbacks = new Map<string, PendingHandoffPrAlertRollback>();
   // Session ids this process is actively reopening. Guards against two
   // overlapping reopen() calls both passing the completed-status check and
   // racing into restore() for the same tmux session and worktree.
@@ -13158,7 +13173,8 @@ export class SessionService {
       // snapshot instead of each forcing their own list-windows. The snapshot
       // lives RUNTIME_PROBE_CACHE_TTL_MS past the fork's settle; the per-record
       // yield below can outlast it, which re-forks once per expired window.
-      await refreshTmuxFleetSnapshot();
+      const fleetNames = await readFreshTmuxFleetNames();
+      if (fleetNames) this.retryHandoffPrAlertRollbacks(fleetNames);
       for (const session of sessions) {
         // A warm snapshot settles every await below as a microtask, so a pass
         // over a large store would otherwise run to completion without
@@ -19412,6 +19428,17 @@ export class SessionService {
     drifted: number;
     driftedSessions: { id: string; project: string }[];
   }> {
+    let sessions: SessionRecord[] | undefined;
+    try {
+      const { sessions: listed, ...report } = await this.reconcileBootSessionRuntime();
+      sessions = listed;
+      return report;
+    } finally {
+      void this.trackBackgroundLoop(this.reconcileUnlaunchedHandoffPrAlerts(sessions));
+    }
+  }
+
+  private async reconcileBootSessionRuntime() {
     const candidates = listSessions(this.config.dataDir).filter(
       (session) =>
         session.status === "running" ||
@@ -19483,12 +19510,10 @@ export class SessionService {
     // restarts would
     // otherwise wait a full tick after every restart before an idle leak
     // from before the restart gets swept.
-    await this.collectAndExecuteSidecarReapPass(
-      listSessions(this.config.dataDir),
-      await listTmuxSessionNames(),
-    );
+    const sessions = listSessions(this.config.dataDir);
+    await this.collectAndExecuteSidecarReapPass(sessions, await listTmuxSessionNames());
 
-    return { scanned: candidates.length, alive, drifted, driftedSessions };
+    return { scanned: candidates.length, alive, drifted, driftedSessions, sessions };
   }
 
   // Reap orphaned Spur-owned built-in sidecar processes (reparented to init,
@@ -27496,6 +27521,7 @@ export class SessionService {
       sensitive?: true;
       allowDelivery?: () => boolean;
       observeDelivery?: (stage: "input-started" | "accepted") => void;
+      noReplay?: true;
       dismissNativePrompt?: true;
       /** A person sent this text: it retires a pending question. Absent means automated. */
       human?: true;
@@ -27518,6 +27544,7 @@ export class SessionService {
       ...(options?.sensitive ? { sensitive: true as const } : {}),
       ...(options?.allowDelivery ? { allowDelivery: options.allowDelivery } : {}),
       ...(options?.observeDelivery ? { observeDelivery: options.observeDelivery } : {}),
+      ...(options?.noReplay ? { noReplay: true as const } : {}),
       ...(options?.human ? { human: true as const } : {}),
       entryPoint: "deliver",
     });
@@ -28007,6 +28034,7 @@ export class SessionService {
       allowDelivery?: () => boolean;
       beforeInput?: () => (() => void) | undefined;
       observeDelivery?: (stage: "input-started" | "accepted") => void;
+      noReplay?: true;
       wakeClaim?: ScheduledWakeClaim;
       human?: true;
     },
@@ -28190,7 +28218,7 @@ export class SessionService {
                 const latest = readSession(this.config.dataDir, sessionId);
                 if (!latest) return false;
                 if (isHeldFlush(latest)) this.assertQueueConsent(latest);
-                options?.observeDelivery?.("input-started");
+                if (!options?.noReplay) options?.observeDelivery?.("input-started");
                 await send();
                 return true;
               }),
@@ -28198,6 +28226,7 @@ export class SessionService {
         );
         const recoveryOutcome = await this.completeAgentMessage(recoverySubmission, {
           ...(options?.allowDelivery ? { allowDelivery: options.allowDelivery } : {}),
+          ...(options?.noReplay ? { skipResends: true as const } : {}),
           authorizeResend: (send) =>
             this.withSessionLifecycleLocks(prepared.lifecycleIds, async () => {
               const current = readSession(this.config.dataDir, sessionId);
@@ -28212,7 +28241,7 @@ export class SessionService {
               const latest = readSession(this.config.dataDir, sessionId);
               if (!latest) return false;
               if (isHeldFlush(latest) && this.hasPendingInterfaceConsent(latest)) return true;
-              options?.observeDelivery?.("input-started");
+              if (!options?.noReplay) options?.observeDelivery?.("input-started");
               await send();
               return true;
             }),
@@ -28460,6 +28489,17 @@ export class SessionService {
           interactive: options?.interactive === true,
           ...(coldQueue ? { strictSubmitAck: true as const } : {}),
           ...(options?.sensitive ? { sensitive: true as const } : {}),
+          ...(options?.noReplay
+            ? {
+                requireSubmitAck: true as const,
+                beforePaste: () => {
+                  if (options.allowDelivery?.() === false) {
+                    throw new Error(`Session ${sessionId} changed before message delivery`);
+                  }
+                  options.observeDelivery?.("input-started");
+                },
+              }
+            : {}),
           ...(queuedHead || todoResumeWake
             ? {
                 beforePaneWrite: (ackBaseline: SubmitAckBaseline | null, pastedAt: number) => {
@@ -28547,7 +28587,7 @@ export class SessionService {
                 }
               : {}),
           onPaneWritten: (ackBaseline, pastedAt) => {
-            options?.observeDelivery?.("accepted");
+            if (!options?.noReplay) options?.observeDelivery?.("accepted");
             pane.written = true;
             if (todoResumeWake) {
               this.notifyQueuedPaneWrite(sessionId);
@@ -28670,7 +28710,7 @@ export class SessionService {
                 !retireTaskRevision(latest)
               )
                 return false;
-              options?.observeDelivery?.("input-started");
+              if (!options?.noReplay) options?.observeDelivery?.("input-started");
               await send();
               return true;
             }),
@@ -28679,12 +28719,18 @@ export class SessionService {
         const outcome = await this.completeAgentMessage(submission, {
           authorizeResend: authorizeGenerationResend,
           recoveryGenerationMatches: generationStillMatches,
-          ...(coldQueue || todoResumeWake ? { skipResends: true as const } : {}),
+          ...(coldQueue || todoResumeWake || options?.noReplay
+            ? { skipResends: true as const }
+            : {}),
+          ...(options?.noReplay ? { requireSubmitAck: true as const } : {}),
           allowDelivery: allowAck,
         });
         if (outcome === "stale") {
           if ((coldQueue && queuedHead) || promoted()) return { record: null, recovered: null };
           throw new Error(`Session ${sessionId} changed during message delivery`);
+        }
+        if (options?.noReplay && outcome === "submitted" && pane.written) {
+          options.observeDelivery?.("accepted");
         }
         pane.acknowledged =
           outcome === "submitted" &&
@@ -28719,7 +28765,12 @@ export class SessionService {
             throw error;
           }
         }
-        if (options?.sensitive && error instanceof TmuxProbeUnknownError && pane.written) {
+        if (
+          options?.sensitive &&
+          !options.noReplay &&
+          error instanceof TmuxProbeUnknownError &&
+          pane.written
+        ) {
           // Written, ack unknown: the text must not be kept to retry, so the
           // send counts as delivered. A probe failure before the write rejects.
           this.logEvent("session.message.sensitive_probe_unknown", {
@@ -28940,6 +28991,7 @@ export class SessionService {
       allowDelivery?: () => boolean;
       beforeInput?: () => (() => void) | undefined;
       observeDelivery?: (stage: "input-started" | "accepted") => void;
+      noReplay?: true;
       wakeClaim?: ScheduledWakeClaim;
       forceQuota?: boolean;
       human?: true;
@@ -28983,11 +29035,12 @@ export class SessionService {
           ...(options.interruptRequestedAt !== undefined
             ? { interruptRequestedAt: options.interruptRequestedAt }
             : {}),
-          recoverOnLiveAckTimeout: true,
+          recoverOnLiveAckTimeout: options.noReplay !== true,
           interactive,
           ...(options.sensitive ? { sensitive: true as const } : {}),
           ...(options.allowDelivery ? { allowDelivery: options.allowDelivery } : {}),
           ...(options.beforeInput ? { beforeInput: options.beforeInput } : {}),
+          ...(options.noReplay ? { noReplay: true as const } : {}),
           ...(options.sensitive
             ? {
                 observeDelivery: (stage: "input-started" | "accepted") => {
@@ -29517,9 +29570,10 @@ export class SessionService {
     const freshLaunch = options?.freshLaunch === true;
     const interactive = options?.interactive === true;
     const shouldWaitForSubmitAck =
-      options?.skipSubmitAck !== true &&
-      agentWaitsForSubmitAck(session.agent) &&
-      !(session.agent === "codex" && process.env["SPUR_SKIP_CODEX_SUBMIT_ACK"]);
+      options?.requireSubmitAck === true ||
+      (options?.skipSubmitAck !== true &&
+        agentWaitsForSubmitAck(session.agent) &&
+        !(session.agent === "codex" && process.env["SPUR_SKIP_CODEX_SUBMIT_ACK"]));
     const initialBinding: SubmitAckBinding | null = shouldWaitForSubmitAck
       ? await createAgentSubmitAckBinding(session.agent, {
           ...this.submitAckContext(session),
@@ -29552,6 +29606,11 @@ export class SessionService {
         "codex",
         { ...this.submitAckContext(session), codexAckScope: "current-native-baseline" },
         initialBinding.baseline,
+      );
+    }
+    if (options?.requireSubmitAck && !binding) {
+      throw new Error(
+        `Submit acknowledgement unavailable for ${session.agent} session ${session.id}. Message not sent.`,
       );
     }
     options?.operation?.assertActive();
@@ -29612,10 +29671,13 @@ export class SessionService {
       if (options?.sensitive) {
         await sendSensitiveMessageToTmux(session.tmuxSession, binding?.inputText ?? message, {
           agent: session.agent,
+          ...(options.beforePaste ? { beforePaste: options.beforePaste } : {}),
         });
       } else if (options?.submitOnly) {
+        options.beforePaste?.();
         await sendSubmitKeyToTmux(session.tmuxSession, options.operation);
       } else {
+        options?.beforePaste?.();
         await sendMessageToTmux(session.tmuxSession, binding?.inputText ?? message, {
           agent: session.agent,
           ...(options?.operation ? { operation: options.operation } : {}),
@@ -29671,6 +29733,7 @@ export class SessionService {
       authorizeResend?: (send: () => Promise<void>) => Promise<boolean>;
       recoveryGenerationMatches?: () => Promise<boolean>;
       skipResends?: true;
+      requireSubmitAck?: true;
     },
   ): Promise<AgentSendOutcome | "stale"> {
     options?.operation?.assertActive();
@@ -29800,7 +29863,13 @@ export class SessionService {
     // a launch send: an unacked launch prompt may still sit unsubmitted (or
     // be gone), so it takes the launch-unconfirmed hold below, like claude
     // and codex.
-    if (session.agent === "cursor" && processAlive && !interactive && !freshLaunch) {
+    if (
+      session.agent === "cursor" &&
+      processAlive &&
+      !interactive &&
+      !freshLaunch &&
+      !options?.requireSubmitAck
+    ) {
       this.logEvent("session.submit.recovered", {
         level: "warn",
         sessionId: session.id,
@@ -34311,14 +34380,21 @@ export class SessionService {
       signal?: AbortSignal;
       launchMessage?: RestoreLaunchMessage;
       automaticRecovery?: RuntimeRecoveryClaim;
+      allowPrAlertRestore?: (session: SessionRecord) => boolean;
     },
   ): Promise<SessionView> {
     const initial = readSession(this.config.dataDir, sessionId);
     if (!initial) {
       throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
     }
-    this.assertRestoreSpawnIsUnowned(initial);
-    this.assertHandoffActivationAllowed(sessionId);
+    if (options?.allowPrAlertRestore) {
+      if (initial.status !== "stopped" && initial.status !== "errored") return this.get(sessionId);
+      this.assertPrAlertHandoffSettled(initial);
+      if (!options.allowPrAlertRestore(initial)) return this.get(sessionId);
+    } else {
+      this.assertRestoreSpawnIsUnowned(initial);
+      this.assertHandoffActivationAllowed(sessionId);
+    }
     const automatic = options?.automaticRecovery;
     if (automatic) this.assertRuntimeRecoveryClaim(automatic);
     let owner: SessionLifecycleSnapshot;
@@ -34350,7 +34426,14 @@ export class SessionService {
     });
     try {
       const result = await operation.wait(
-        this.restoreWithPaneLock(sessionId, request, operation, options?.launchMessage, automatic),
+        this.restoreWithPaneLock(
+          sessionId,
+          request,
+          operation,
+          options?.launchMessage,
+          automatic,
+          options?.allowPrAlertRestore,
+        ),
       );
       operation.assertActive();
       const settled = this.settleLifecycle(owner, true);
@@ -34370,6 +34453,7 @@ export class SessionService {
     operation?: RestoreOperationContext,
     launchMessage: RestoreLaunchMessage = "default",
     automatic?: RuntimeRecoveryClaim,
+    allowPrAlertRestore?: (session: SessionRecord) => boolean,
   ): Promise<SessionView> {
     // No lock held here. A failed taking spawn gives closeout back before it
     // settles, so the launch below reads the final flag.
@@ -34391,8 +34475,15 @@ export class SessionService {
             if (!current || current.tmuxSession !== hint.tmuxSession) {
               throw new Error(`Session ${sessionId} changed before restore`);
             }
+            if (
+              allowPrAlertRestore &&
+              ((current.status !== "stopped" && current.status !== "errored") ||
+                !allowPrAlertRestore(current))
+            )
+              return null;
             this.assertRestoreSpawnIsUnowned(current);
             this.assertHandoffActivationAllowed(sessionId);
+            if (allowPrAlertRestore) this.assertPrAlertHandoffSettled(current);
             if (request.restart !== true && this.isInterruptedHandoff(current)) {
               if (this.handoffStartupOwned(current)) throw this.interruptedHandoffError(current);
               return { interrupted: current };
@@ -34443,6 +34534,7 @@ export class SessionService {
           },
           operation,
         );
+        if (prepared === null) return this.get(sessionId);
         if (prepared.interrupted)
           return this.inspectInterruptedHandoffRestore(prepared.interrupted, operation);
         this.assertTaskWriterFree(taskHomes, readSession(this.config.dataDir, sessionId) ?? hint);
@@ -34456,6 +34548,7 @@ export class SessionService {
             preparedAuthorization,
             launchMessage,
             automatic,
+            allowPrAlertRestore,
           );
         } finally {
           this.launchesInFlight.delete(sessionId);
@@ -34470,13 +34563,7 @@ export class SessionService {
     session: SessionRecord,
     operation?: RestoreOperationContext,
   ): Promise<never> {
-    const wait = <T>(pending: Promise<T>): Promise<T> => operation?.wait(pending) ?? pending;
-    const presence = await wait(getTmuxSessionPresence(session.tmuxSession, { fresh: true }));
-    const mayRemain =
-      presence.present ||
-      presence.unresponsive ||
-      presence.diagnostic ||
-      (await wait(this.handoffDetachedAgentMayRemain(session)));
+    const inspection = await this.inspectHandoffRuntime(session, operation);
     return this.withSessionLifecycleLocks(
       this.lifecycleIdsFor(session),
       async () => {
@@ -34489,7 +34576,7 @@ export class SessionService {
           !this.isInterruptedHandoff(latest)
         )
           throw new Error(`Session ${session.id} changed before restore reconciliation`);
-        if (mayRemain || this.handoffStartupOwned(latest))
+        if (inspection !== "absent" || this.handoffStartupOwned(latest))
           throw this.interruptedHandoffError(latest);
         const failure = this.unlaunchedHandoffRestoreError(latest);
         this.failUnlaunchedHandoff(latest, failure.message);
@@ -34587,6 +34674,7 @@ export class SessionService {
     preparedAuthorization?: RestoreAuthorizationPlan,
     launchMessage: RestoreLaunchMessage = "default",
     automatic?: RuntimeRecoveryClaim,
+    allowPrAlertRestore?: (session: SessionRecord) => boolean,
   ): Promise<SessionView> {
     operation?.assertActive();
     const wait = <T>(pending: Promise<T>): Promise<T> => operation?.wait(pending) ?? pending;
@@ -34601,6 +34689,23 @@ export class SessionService {
     const lifecycleIds = this.lifecycleIdsFor(session);
     const withLocks = <T>(task: () => Promise<T>): Promise<T> =>
       this.withSessionLifecycleLocks(lifecycleIds, task, operation);
+    const assertPrAlertRestoreAllowed = (latest: SessionRecord): void => {
+      if (!allowPrAlertRestore) return;
+      if (!allowPrAlertRestore(latest)) {
+        throw new SessionStartingError("PR alert restore admission changed");
+      }
+      this.assertPrAlertHandoffSettled(latest);
+    };
+    const assertCurrentPrAlertRestoreAllowed = (): true => {
+      if (!allowPrAlertRestore) return true;
+      const latest = readSession(this.config.dataDir, sessionId);
+      if (!latest || !this.lifecycleStateMatches(latest, claim)) {
+        throw new SessionStartingError("Session changed before PR alert restore");
+      }
+      assertPrAlertRestoreAllowed(latest);
+      return true;
+    };
+    assertPrAlertRestoreAllowed(session);
     if (reopenInvalidated() || !this.lifecycleStateMatches(session, claim)) {
       throw new Error(`Session ${sessionId} changed before restore`);
     }
@@ -34705,6 +34810,7 @@ export class SessionService {
       if (!latest || reopenInvalidated()) {
         throw new Error(`Session ${sessionId} changed before restore`);
       }
+      assertPrAlertRestoreAllowed(latest);
       if (this.lifecycleStateMatches(latest, claim)) return { claim };
       const reconciledDeadRuntime =
         (claim.status === "running" || claim.status === "spawning") &&
@@ -34768,6 +34874,7 @@ export class SessionService {
       request.force === true,
     );
     operation?.assertActive();
+    assertCurrentPrAlertRestoreAllowed();
     const authorization =
       preparedAuthorization ??
       (await this.prepareRestoreAuthorization(current, restoreProjectConfig, operation));
@@ -34794,6 +34901,7 @@ export class SessionService {
     ) {
       throw new Error("Original conversation is unavailable for cold prompt delivery");
     }
+    assertCurrentPrAlertRestoreAllowed();
     if (automatic) {
       this.assertRuntimeRecoveryClaim(automatic);
       automatic.effectsStarted = true;
@@ -34816,6 +34924,7 @@ export class SessionService {
       ? await captureCursorRestoreBoundary(current.worktreePath, cursorRestoreChatId)
       : null;
     operation?.assertActive();
+    assertCurrentPrAlertRestoreAllowed();
     if (current.agent === "cursor") this.cursorJsonlReaders.delete(sessionId);
     let authRegistration: AuthRegistration | undefined;
     try {
@@ -34825,6 +34934,7 @@ export class SessionService {
           )
         : undefined;
       operation?.assertActive();
+      assertCurrentPrAlertRestoreAllowed();
     } catch (error) {
       this.logRestoreAuthorizationFailure(current, error);
       throw error;
@@ -34856,10 +34966,21 @@ export class SessionService {
         current.worktreePath,
       );
       operation?.assertActive();
+      if (allowPrAlertRestore) {
+        await withLocks(async () => {
+          const latest = readSession(this.config.dataDir, sessionId);
+          if (!latest || !this.lifecycleStampMatches(latest, claim)) {
+            throw new SessionStartingError("Session changed before PR alert restore");
+          }
+          assertPrAlertRestoreAllowed(latest);
+        });
+      }
+      assertCurrentPrAlertRestoreAllowed();
       const mcpStart = await this.startMcpSidecars(current, restoreProjectConfig, operation);
       operation?.assertActive();
       mcpSidecarUpdate = mcpStart.session;
       const mcpBindings = mcpStart.mcpBindings;
+      assertCurrentPrAlertRestoreAllowed();
       const hookSetup = await setupSessionAgentHooks({
         agent: current.agent,
         ...launchSelection,
@@ -35003,6 +35124,7 @@ export class SessionService {
         if (!latest || reopenInvalidated() || !this.lifecycleStampMatches(latest, claim)) {
           throw new Error(`Session ${sessionId} changed during restore`);
         }
+        assertPrAlertRestoreAllowed(latest);
         await this.killAgentPaneAndConfirmExit(current, {
           failOnSurvivors: true,
           ...(operation ? { operation } : {}),
@@ -35068,6 +35190,17 @@ export class SessionService {
         launchCommand: restoreLaunchCommand,
         launchScriptDir: sessionToolDir,
         ...(operation ? { operation } : {}),
+        ...(allowPrAlertRestore
+          ? {
+              beforeLaunch: () => {
+                const latest = readSession(this.config.dataDir, sessionId);
+                if (!latest || !this.lifecycleStampMatches(latest, claim)) {
+                  throw new SessionStartingError("Session changed before PR alert launch");
+                }
+                assertPrAlertRestoreAllowed(latest);
+              },
+            }
+          : {}),
         env,
       });
       this.warnSkippedLaunchEffort(current, effortActivation);
@@ -35086,6 +35219,7 @@ export class SessionService {
         ) {
           throw new Error(`Session ${sessionId} changed during restore launch`);
         }
+        assertCurrentPrAlertRestoreAllowed();
         const provisional = this.applyReservedSidecars(
           {
             ...latest,
@@ -35182,6 +35316,7 @@ export class SessionService {
             operation?.assertActive();
             const latest = readSession(this.config.dataDir, sessionId);
             if (!latest || reopenInvalidated()) return false;
+            assertPrAlertRestoreAllowed(latest);
             if (cold) {
               const authority = this.coldRestoreContextAuthority(
                 provisional,
@@ -35302,6 +35437,7 @@ export class SessionService {
           ) {
             throw error;
           }
+          assertCurrentPrAlertRestoreAllowed();
           const {
             error: _ignoredError,
             errorSource: _ignoredErrorSource,
@@ -35330,7 +35466,7 @@ export class SessionService {
             retainFinalQuestionSubmit(recovered, latest),
             AGENT_SESSION_ID_REFRESH_WAIT_MS,
             operation,
-            undefined,
+            allowPrAlertRestore ? assertCurrentPrAlertRestoreAllowed : undefined,
             automatic
               ? (persisted) => {
                   automatic.expected = persisted;
@@ -35338,6 +35474,7 @@ export class SessionService {
               : undefined,
           );
           operation?.assertActive();
+          assertCurrentPrAlertRestoreAllowed();
           persistedRecovered = retainColdQueue(
             persistedRecovered,
             readSession(this.config.dataDir, sessionId),
@@ -35347,11 +35484,13 @@ export class SessionService {
           if (automatic) automatic.expected = persistedRecovered;
           await this.refreshDashboardCacheEntry(persistedRecovered);
           operation?.assertActive();
-          requestGitHubMergeConflictRestoreReplays(
-            this.config,
-            persistedRecovered.project,
-            persistedRecovered.id,
-          );
+          if (!allowPrAlertRestore && !automatic) {
+            requestGitHubMergeConflictRestoreReplays(
+              this.config,
+              persistedRecovered.project,
+              persistedRecovered.id,
+            );
+          }
           this.logEvent("session.restore.recovered", {
             level: "warn",
             sessionId,
@@ -35431,6 +35570,7 @@ export class SessionService {
             }
           : {}),
       });
+      if (allowPrAlertRestore && error instanceof SessionStartingError) throw error;
       throw new Error(`Failed to restore ${sessionId}: ${message}`, { cause: error });
     }
 
@@ -35445,6 +35585,7 @@ export class SessionService {
       ) {
         throw new Error(`Session ${sessionId} changed during restore`);
       }
+      assertCurrentPrAlertRestoreAllowed();
       const {
         error: _ignoredError,
         errorSource: _ignoredErrorSource,
@@ -35466,6 +35607,7 @@ export class SessionService {
       );
       restored = await this.finishStaleWake(restored, this.getProject(current.project), operation);
       operation?.assertActive();
+      assertCurrentPrAlertRestoreAllowed();
       delete restored.stopReason;
       delete restored.submitUnconfirmedAt;
       delete restored.queuedMessageTyped;
@@ -35475,7 +35617,7 @@ export class SessionService {
         retainFinalQuestionSubmit(restored, latestBeforeCommit),
         AGENT_SESSION_ID_REFRESH_WAIT_MS,
         operation,
-        undefined,
+        allowPrAlertRestore ? assertCurrentPrAlertRestoreAllowed : undefined,
         automatic
           ? (persisted) => {
               automatic.expected = persisted;
@@ -35483,6 +35625,7 @@ export class SessionService {
           : undefined,
       );
       operation?.assertActive();
+      assertCurrentPrAlertRestoreAllowed();
       persistedRestored = retainColdQueue(
         persistedRestored,
         readSession(this.config.dataDir, sessionId),
@@ -35500,6 +35643,7 @@ export class SessionService {
       // throwing. Its returned snapshot can predate those writes.
       const latestAfterSidecars = readSession(this.config.dataDir, sessionId);
       if (!latestAfterSidecars) throw new Error(`Session ${sessionId} disappeared during restore`);
+      assertPrAlertRestoreAllowed(latestAfterSidecars);
       const restoredWithSidecars = { ...latestAfterSidecars, restoredAt: nowIso() };
       writeSession(this.config.dataDir, restoredWithSidecars);
       if (automatic) automatic.expected = restoredWithSidecars;
@@ -35512,11 +35656,13 @@ export class SessionService {
       }
       await this.refreshDashboardCacheEntry(restoredWithSidecars);
       operation?.assertActive();
-      requestGitHubMergeConflictRestoreReplays(
-        this.config,
-        restoredWithSidecars.project,
-        restoredWithSidecars.id,
-      );
+      if (!allowPrAlertRestore && !automatic) {
+        requestGitHubMergeConflictRestoreReplays(
+          this.config,
+          restoredWithSidecars.project,
+          restoredWithSidecars.id,
+        );
+      }
       this.logEvent("session.restore.completed", {
         level: "info",
         sessionId,
@@ -36571,10 +36717,16 @@ export class SessionService {
       );
     } finally {
       if (reservation !== undefined) this.admissionReservations.delete(reservation);
-      if (this.handoffsInFlight.get(sessionId)?.token === waiting.token) {
+      const handoff = this.handoffsInFlight.get(sessionId);
+      if (handoff?.token === waiting.token) {
         this.handoffsInFlight.delete(sessionId);
         for (const [successorId, sourceId] of this.handoffSuccessors) {
           if (sourceId === sessionId) this.handoffSuccessors.delete(successorId);
+        }
+        if (handoff.pendingPrAlertRollback) {
+          void this.trackBackgroundLoop(
+            this.reconcileUnlaunchedHandoffPrAlerts([handoff.pendingPrAlertRollback]),
+          );
         }
       }
     }
@@ -37063,16 +37215,173 @@ export class SessionService {
     if (this.isPrelaunchHandoff(record)) throw this.unlaunchedHandoffRestoreError(record);
   }
 
+  private assertPrAlertHandoffSettled(record: SessionRecord): void {
+    if (
+      this.isUnconfirmedHandoffSuccessor(record) ||
+      (record.prAlertTransfer && this.isPrelaunchHandoff(record))
+    ) {
+      throw new SessionStartingError(`Handoff recovery is still pending for ${record.id}.`);
+    }
+  }
+
   private interruptedHandoffError(record: SessionRecord): SessionStartingError {
     return new SessionStartingError(
       `Cannot confirm handoff successor ${record.id} failed to launch. Inspect its runtime before restoring or retrying handoff from predecessor ${record.handoffSourceId}.`,
     );
   }
 
+  private hasPendingHandoffPrAlertRollback(
+    record: SessionRecord,
+  ): record is HandoffPrAlertRollbackCandidate {
+    return (
+      record.status === "errored" &&
+      record.stopReason === undefined &&
+      !record.handoffLaunchUnconfirmed &&
+      record.prAlertTransfer?.kind === "owner" &&
+      record.prAlertTransfer.predecessorSessionId === record.handoffSourceId &&
+      this.isPrelaunchHandoff(record)
+    );
+  }
+
+  private async reconcileUnlaunchedHandoffPrAlerts(
+    sessions?: readonly SessionRecord[],
+  ): Promise<void> {
+    if (this.admissionStopped) return;
+    const dataDir = this.config.dataDir;
+    try {
+      sessions ??= listSessions(dataDir);
+    } catch (error) {
+      this.logHandoffPrAlertRollbackFailure(error);
+      return;
+    }
+    for (const expected of sessions) {
+      if (!this.hasPendingHandoffPrAlertRollback(expected)) continue;
+      try {
+        const previous = this.handoffPrAlertRollbacks.get(expected.id);
+        if (previous?.dataDir === dataDir) {
+          if (this.matchesHandoffPrAlertRollback(expected, previous.session)) continue;
+          const current = readSession(dataDir, expected.id);
+          if (!current || !this.matchesHandoffPrAlertRollback(current, expected)) continue;
+        }
+        const pending: PendingHandoffPrAlertRollback = {
+          session: expected,
+          dataDir,
+          state: "probing",
+        };
+        this.handoffPrAlertRollbacks.set(expected.id, pending);
+        await this.probeHandoffPrAlertRollback(pending, HANDOFF_PR_ROLLBACK_RETRY_MS);
+      } catch (error) {
+        this.logHandoffPrAlertRollbackFailure(error, expected);
+      }
+    }
+  }
+
+  private retryHandoffPrAlertRollbacks(fleetNames: ReadonlySet<string>): void {
+    if (this.admissionStopped) return;
+    for (const pending of this.handoffPrAlertRollbacks.values()) {
+      if (pending.state !== "waiting" || fleetNames.has(pending.session.tmuxSession)) continue;
+      pending.state = "probing";
+      void this.trackBackgroundLoop(this.probeHandoffPrAlertRollback(pending, [0]));
+    }
+  }
+
+  private matchesHandoffPrAlertRollback(
+    current: SessionRecord,
+    expected: HandoffPrAlertRollbackCandidate,
+  ): boolean {
+    return (
+      this.hasPendingHandoffPrAlertRollback(current) &&
+      sameSessionRuntimeOwner(current, expected) &&
+      isDeepStrictEqual(current.prAlertTransfer, expected.prAlertTransfer)
+    );
+  }
+
+  private async probeHandoffPrAlertRollback(
+    pending: PendingHandoffPrAlertRollback,
+    delays: readonly number[],
+  ): Promise<void> {
+    const { session: expected, dataDir } = pending;
+    const transfer = expected.prAlertTransfer;
+    const lifecycleIds = this.lifecycleIdsFor(expected);
+    const workspaceIds = new Set([workspaceIdOf(expected), transfer.predecessorWorkspaceId]);
+    const readAuthorities = () =>
+      [...workspaceIds].map((workspaceId) => readPrAlertOwnership(dataDir, workspaceId));
+    const signal = this.startupReceiptAbort.signal;
+    const readCurrent = (): SessionRecord | null => {
+      if (
+        signal.aborted ||
+        this.config.dataDir !== dataDir ||
+        this.handoffPrAlertRollbacks.get(expected.id) !== pending
+      )
+        return null;
+      const current = readSession(dataDir, expected.id);
+      return current && this.matchesHandoffPrAlertRollback(current, expected) ? current : null;
+    };
+    const isBusy = (session: SessionRecord) =>
+      this.handoffStartupOwned(session) ||
+      this.handoffsInFlight.has(transfer.predecessorSessionId) ||
+      this.lifecycle.snapshot(session.id).operation?.phase === "pending";
+
+    try {
+      for (const delay of delays) {
+        if (delay) await sleep(delay, undefined, { signal });
+        const result = await this.withPaneWriteLock(expected.tmuxSession, () =>
+          this.withSessionLifecycleLocks(lifecycleIds, async () => {
+            const current = readCurrent();
+            if (!current) return "done";
+            const authorities = readAuthorities();
+            pending.authorities ??= authorities;
+            if (!isDeepStrictEqual(authorities, pending.authorities))
+              throw new Error("PR alert transfer changed during rollback; ownership held");
+            if (isBusy(current)) return "wait";
+            const revision = this.lifecycle.snapshot(current.id).revision;
+            const inspection = await this.inspectHandoffRuntime(current);
+            const latest = readCurrent();
+            if (!latest) return "done";
+            if (!isDeepStrictEqual(readAuthorities(), pending.authorities))
+              throw new Error("PR alert transfer changed during rollback; ownership held");
+            if (
+              isBusy(latest) ||
+              this.lifecycle.snapshot(latest.id).revision !== revision ||
+              !this.matchesHandoffRuntime(latest, current)
+            )
+              return "wait";
+            if (inspection === "tmux-unresponsive") return "timeout";
+            if (inspection === "detached-unavailable") return "wait";
+            if (inspection === "held")
+              throw new Error("PR alert rollback requires confirmed handoff runtime absence");
+            writeSession(dataDir, this.settlePrAlertTransferLocked(latest, "rollback"));
+            return "done";
+          }),
+        );
+        if (result === "timeout") continue;
+        if (result === "wait") pending.state = "waiting";
+        else if (this.handoffPrAlertRollbacks.get(expected.id) === pending)
+          this.handoffPrAlertRollbacks.delete(expected.id);
+        return;
+      }
+      pending.state = "waiting";
+      throw new Error("PR alert rollback could not confirm runtime absence after tmux probes");
+    } catch (error) {
+      if (signal.aborted) return;
+      if (pending.state === "probing") pending.state = "held";
+      this.logHandoffPrAlertRollbackFailure(error, expected);
+    }
+  }
+
+  private logHandoffPrAlertRollbackFailure(error: unknown, session?: SessionRecord): void {
+    this.logEvent("session.handoff.todo_reconcile_failed", {
+      level: "warn",
+      ...(session ? { sessionId: session.id, projectId: session.project } : {}),
+      message: error instanceof Error ? error.message : String(error),
+    });
+  }
+
   private failUnlaunchedHandoff(
     record: SessionRecord,
     error: string,
     stage = "reconcile",
+    options?: { deferPrAlertRollback: boolean },
   ): SessionRecord {
     this.rollbackUnlaunchedHandoffCopy(record);
     const { stopReason: _stopReason, ...unlaunched } = record;
@@ -37092,27 +37401,11 @@ export class SessionService {
       message: `Failed to spawn ${record.id}: ${error}`,
       details: { stage },
     });
-    if (failed.prAlertTransfer) {
-      // The transfer is shared with the predecessor and needs its lifecycle locks.
-      // The failed successor is already durable while this cleanup waits.
-      void this.withWorkspaceLifecycleLocks(failed.id, async () => {
-        const current = readSession(this.config.dataDir, failed.id);
-        if (
-          !current ||
-          current.status !== "errored" ||
-          !this.isPrelaunchHandoff(current) ||
-          !current.prAlertTransfer
-        )
-          return;
-        writeSession(this.config.dataDir, this.settlePrAlertTransferLocked(current, "rollback"));
-      }).catch((error: unknown) => {
-        this.logEvent("session.handoff.todo_reconcile_failed", {
-          level: "warn",
-          sessionId: failed.id,
-          projectId: failed.project,
-          message: error instanceof Error ? error.message : String(error),
-        });
-      });
+    if (!options?.deferPrAlertRollback && this.hasPendingHandoffPrAlertRollback(failed)) {
+      const sourceId = this.handoffSuccessors.get(failed.id);
+      const handoff = sourceId ? this.handoffsInFlight.get(sourceId) : undefined;
+      if (handoff) handoff.pendingPrAlertRollback = failed;
+      else void this.trackBackgroundLoop(this.reconcileUnlaunchedHandoffPrAlerts([failed]));
     }
     return failed;
   }
@@ -40247,7 +40540,7 @@ export class SessionService {
         confirmedRuntime.probeUnresponsive ||
         (workspaceGone
           ? await this.handoffLaunchMayRemain(session)
-          : await this.handoffDetachedAgentMayRemain(session)));
+          : (await this.inspectHandoffDetachedAgent(session)) !== "absent"));
     const latest = readSession(this.config.dataDir, session.id);
     if (!latest) {
       return { session, runtime };
@@ -40266,6 +40559,8 @@ export class SessionService {
         session: this.failUnlaunchedHandoff(
           latest,
           this.unlaunchedHandoffRestoreError(latest).message,
+          "reconcile",
+          { deferPrAlertRollback: reason === "boot" },
         ),
         runtime: confirmedRuntime,
       };
@@ -40886,11 +41181,13 @@ export class SessionService {
   private async handoffLaunchMayRemain(session: SessionRecord): Promise<boolean> {
     return (
       (await this.agentLaunchResourcesMayRemain(session)) ||
-      this.handoffDetachedAgentMayRemain(session)
+      (await this.inspectHandoffDetachedAgent(session)) !== "absent"
     );
   }
 
-  private async handoffDetachedAgentMayRemain(session: SessionRecord): Promise<boolean> {
+  private async inspectHandoffDetachedAgent(
+    session: SessionRecord,
+  ): Promise<"absent" | "present" | "unavailable"> {
     try {
       const scan = await findForeignAgentProcessesForSession({
         sessionId: session.id,
@@ -40898,10 +41195,25 @@ export class SessionService {
         excludePanePids: [],
         requireOwnershipProof: true,
       });
-      return scan.status !== "ok" || scan.pids.length > 0;
+      if (scan.status !== "ok") return "unavailable";
+      return scan.pids.length > 0 ? "present" : "absent";
     } catch {
-      return true;
+      return "unavailable";
     }
+  }
+
+  private async inspectHandoffRuntime(
+    session: SessionRecord,
+    operation?: RestoreOperationContext,
+  ): Promise<"absent" | "held" | "tmux-unresponsive" | "detached-unavailable"> {
+    const wait = <T>(pending: Promise<T>): Promise<T> => operation?.wait(pending) ?? pending;
+    const presence = await wait(getTmuxSessionPresence(session.tmuxSession, { fresh: true }));
+    if (presence.present) return "held";
+    if (presence.unresponsive) return "tmux-unresponsive";
+    if (presence.diagnostic) return "held";
+    const detached = await wait(this.inspectHandoffDetachedAgent(session));
+    if (detached === "unavailable") return "detached-unavailable";
+    return detached === "absent" ? "absent" : "held";
   }
 
   private async clearStoppedListWindowsAbort(

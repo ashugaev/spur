@@ -1683,12 +1683,18 @@ export function renderSessionGcResult(report: GcReport): string {
   }
   for (const group of report.groups) {
     const records = `${group.sessionIds.length} record${group.sessionIds.length === 1 ? "" : "s"}`;
+    const reasons = group.blockReasons.join(",");
+    const partial = `archive ${group.archiveSessionIds.length}, keep ${group.sessionIds.length - group.archiveSessionIds.length}: ${reasons}`;
     const detail = group.error
-      ? `error: ${group.error}`
+      ? [
+          ...(group.action === "partial" ? [partial] : reasons ? [reasons] : []),
+          ...(group.removed ? ["worktree removed"] : []),
+          `error: ${group.error}`,
+        ].join(". ")
       : group.action === "blocked"
-        ? group.blockReasons.join(",")
+        ? reasons
         : group.action === "partial"
-          ? `archive ${group.archiveSessionIds.length}, keep ${group.sessionIds.length - group.archiveSessionIds.length}: ${group.blockReasons.join(",")}`
+          ? partial
           : group.worktreePath || "(no worktree)";
     lines.push(
       `  ${accent(group.action.padEnd(7))}  ${records.padEnd(10)}  ${`${group.ageDays}d`.padEnd(5)}  ${formatBytes(group.sizeBytes).padEnd(9)}  ${detail}`,

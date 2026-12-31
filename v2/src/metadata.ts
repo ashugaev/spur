@@ -11,7 +11,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { authSessionSchema } from "./auth-proxy.js";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -99,6 +99,17 @@ function sessionShardDir(dataDir: string, sessionId: string): string {
 
 function archivedSessionShardDir(dataDir: string, projectId: string, sessionId: string): string {
   return join(dataDir, "sessions-archive", projectId, sessionId);
+}
+
+export function hasSessionArchiveShardCollision(
+  dataDir: string,
+  member: Pick<SessionRecord, "id" | "project">,
+  liveShardPresent = lstatPresent(sessionShardDir(dataDir, member.id)) !== null,
+): boolean {
+  if (!liveShardPresent) return false;
+  const path = archivedSessionShardDir(dataDir, member.project, member.id);
+  const shard = lstatPresent(path);
+  return shard !== null && (!shard.isDirectory() || readdirSync(path).length > 0);
 }
 
 function reviewSnapshotDir(
@@ -500,7 +511,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 type PendingSendSubmission =
-  | { phase: "preparing" }
+  | { phase: "preparing" | "ambiguous" }
   | {
       phase: "submitting";
       items: Pick<SendBatchRetryEntry, "itemKey" | "fingerprint">[];
@@ -515,7 +526,8 @@ function isPendingSendSubmission(value: unknown): value is PendingSendSubmission
   if (!isRecord(value)) return false;
   const items = value["items"];
   const confirmed = value["confirmed"];
-  if (value["phase"] === "preparing") return items === undefined && confirmed === undefined;
+  if (value["phase"] === "preparing" || value["phase"] === "ambiguous")
+    return items === undefined && confirmed === undefined;
   if (confirmed !== undefined && confirmed !== true) return false;
   if (value["phase"] !== "submitting" || !Array.isArray(items) || items.length === 0) {
     return false;
@@ -551,6 +563,18 @@ function isPersistedPendingBatch(value: unknown): value is StoredPendingSendBatc
   }
   const batch = value["batch"];
   if (!isRecord(batch)) return false;
+  const prAlert = value["prAlert"];
+  if (
+    prAlert !== undefined &&
+    (!isRecord(prAlert) ||
+      typeof prAlert["occurrenceId"] !== "string" ||
+      (prAlert["workspaceId"] !== undefined && typeof prAlert["workspaceId"] !== "string") ||
+      (prAlert["legacyOwner"] !== undefined && prAlert["legacyOwner"] !== true) ||
+      (prAlert["ownerRollbackId"] !== undefined &&
+        typeof prAlert["ownerRollbackId"] !== "string") ||
+      (prAlert["inputStarted"] !== undefined && prAlert["inputStarted"] !== true))
+  )
+    return false;
   const claim = value["claim"];
   if (
     claim !== undefined &&
@@ -1192,7 +1216,17 @@ function readPendingSendBatchesFile(
       }
       if (record.claim && !isPendingSendSubmission(record.claim.submission)) {
         // Keep ownership even when an older or malformed marker says nothing about the write.
-        delete record.claim.submission;
+        if (record.prAlert) {
+          // Preserve uncertainty when another queue write serializes this record.
+          record.claim.submission = {
+            phase:
+              !record.prAlert.inputStarted && !("submission" in record.claim)
+                ? "preparing"
+                : "ambiguous",
+          };
+        } else {
+          delete record.claim.submission;
+        }
       }
       result.set(record.queueKey, record);
     }
@@ -1280,6 +1314,7 @@ function parseReviewSnapshot(path: string): ReviewSnapshot {
   const prNumber = typeof envelope?.prNumber === "number" ? envelope.prNumber : null;
   const mergeConflictClearId = envelope?.mergeConflictClearId;
   const ownerRollbackId = envelope?.ownerRollbackId;
+  const pendingPrAlertKinds = envelope?.pendingPrAlertKinds;
   if (
     ownerRollbackId !== undefined &&
     (typeof ownerRollbackId !== "string" || !ownerRollbackId.trim())
@@ -1296,6 +1331,12 @@ function parseReviewSnapshot(path: string): ReviewSnapshot {
     prNumber,
     ...(mergeConflictClearId !== undefined ? { mergeConflictClearId } : {}),
     ...(ownerRollbackId !== undefined ? { ownerRollbackId } : {}),
+    ...(typeof envelope?.prIdentity === "string" ? { prIdentity: envelope.prIdentity } : {}),
+    ...(envelope?.healthOnlyTerminalObserved === true ? { healthOnlyTerminalObserved: true } : {}),
+    ...(Array.isArray(pendingPrAlertKinds) &&
+    pendingPrAlertKinds.every((kind) => typeof kind === "string")
+      ? { pendingPrAlertKinds }
+      : {}),
     ...(typeof envelope?.labelEventsBaselined === "string" && envelope.labelEventsBaselined
       ? { labelEventsBaselined: envelope.labelEventsBaselined }
       : {}),
@@ -2890,9 +2931,15 @@ export function archiveSessions(
   members: readonly Pick<SessionRecord, "id" | "project">[],
   resolveSlots?: (record: SessionRecord) => Pick<SessionRecord, "slots"> | null,
   canArchive?: (record: SessionRecord) => boolean,
-): { archivedIds: string[]; retainedAnchorIds: string[]; archiveDir: string } {
+): {
+  archivedIds: string[];
+  retainedAnchorIds: string[];
+  collisionIds: string[];
+  archiveDir: string;
+} {
   const archiveDir = join(dataDir, "sessions-archive");
   const retainedAnchorIds: string[] = [];
+  const collisionIds: string[] = [];
   const memberProjects = new Map(members.map(({ id, project }) => [id, project]));
   const observed = new Map<string, FileFingerprint>();
   const current = collectSessions(dataDir, [], (path) => {
@@ -2986,17 +3033,20 @@ export function archiveSessions(
           // Preserve the old archive behavior for files already invalid at discovery.
           if (initial || canArchive) return;
         }
+        const shardDir = sessionShardDir(dataDir, member.id);
+        const liveShard = lstatPresent(shardDir);
+        // A record-only unarchive can leave both shards populated. Keep the
+        // record active until those files can be reconciled without data loss.
+        if (hasSessionArchiveShardCollision(dataDir, member, liveShard !== null)) {
+          collisionIds.push(member.id);
+          return;
+        }
         const capture = captures.get(member.id);
         if (capture) writeJsonFile(sourcePath, capture);
         mkdirSync(dirname(targetPath), { recursive: true });
         renameSync(sourcePath, targetPath);
-
-        const shardDir = sessionShardDir(dataDir, member.id);
-        if (lstatPresent(shardDir)) {
-          const targetShardDir = archivedSessionShardDir(dataDir, member.project, member.id);
-          mkdirSync(dirname(targetShardDir), { recursive: true });
-          renameSync(shardDir, targetShardDir);
-        }
+        if (liveShard)
+          renameSync(shardDir, archivedSessionShardDir(dataDir, member.project, member.id));
         archivedSet.add(member.id);
       });
     } catch (error) {
@@ -3013,7 +3063,7 @@ export function archiveSessions(
     writeSessionIndexFile(dataDir, nextIndex);
   }
 
-  return { archivedIds, retainedAnchorIds, archiveDir };
+  return { archivedIds, retainedAnchorIds, collisionIds, archiveDir };
 }
 
 export function writeServiceInstance(dataDir: string, service: ServiceInstanceRecord): void {
@@ -3172,6 +3222,11 @@ export function writeReviewSourceSnapshot(
     ...(snapshot.ownerRollbackId !== undefined
       ? { ownerRollbackId: snapshot.ownerRollbackId }
       : {}),
+    ...(snapshot.prIdentity !== undefined ? { prIdentity: snapshot.prIdentity } : {}),
+    ...(snapshot.healthOnlyTerminalObserved ? { healthOnlyTerminalObserved: true } : {}),
+    ...(snapshot.pendingPrAlertKinds?.length
+      ? { pendingPrAlertKinds: snapshot.pendingPrAlertKinds }
+      : {}),
     ...(snapshot.labelEventsBaselined !== undefined
       ? { labelEventsBaselined: snapshot.labelEventsBaselined }
       : {}),
@@ -3188,6 +3243,208 @@ export function deleteReviewSourceSnapshot(
   rmSync(reviewSnapshotFilePath(dataDir, providerId, projectId, sourceId, sessionId), {
     force: true,
   });
+}
+
+function githubBehindEpisodeFile(
+  dataDir: string,
+  sessionId: string,
+  archivedProjectId?: string,
+): string {
+  const shard = archivedProjectId
+    ? archivedSessionShardDir(dataDir, archivedProjectId, sessionId)
+    : sessionShardDir(dataDir, sessionId);
+  return join(shard, "github-behind.state");
+}
+
+type GitHubBehindEpisodeOwner = { projectId: string; missing?: true };
+
+function readGitHubBehindEpisodeForOwner(
+  dataDir: string,
+  sessionId: string,
+  owner?: GitHubBehindEpisodeOwner,
+): ReturnType<typeof readGitHubBehindEpisode> {
+  // GC renames the record before its shard. Read live first so evidence is
+  // available on either side of that move, then check the exact archived owner.
+  const livePath = githubBehindEpisodeFile(dataDir, sessionId);
+  const live = readGitHubBehindEpisode(livePath);
+  if (!owner || (live && !owner.missing)) return live;
+  const recordPath = archivedSessionFilePath(dataDir, owner.projectId, sessionId);
+  if (lstatPresent(recordPath)) {
+    const archivedOwner = readRawSessionFile(recordPath);
+    if (archivedOwner.id !== sessionId || archivedOwner.project !== owner.projectId)
+      throw new Error("Invalid archived GitHub behind episode owner");
+  } else if (owner.missing) {
+    return live;
+  }
+  // After record-only unarchive, the archived shard may still hold the episode.
+  const archived = readGitHubBehindEpisode(
+    githubBehindEpisodeFile(dataDir, sessionId, owner.projectId),
+  );
+  if (live && archived && !isDeepStrictEqual(live, archived)) return null;
+  // A concurrent first poll may move the archived shard back to live.
+  return archived ?? (owner.missing ? live : readGitHubBehindEpisode(livePath));
+}
+
+// Source reloads share this generation. No in-flight request survives daemon exit.
+const githubBehindOrderGeneration = randomUUID();
+
+function readGitHubBehindEpisode(path: string): {
+  identity: string;
+  /** The episode saw BEHIND since the last confirmed clearance. */
+  behind: boolean;
+  conflicted?: true;
+  episodeId?: string;
+  orderGeneration?: string;
+  observationOrder?: number;
+} | null {
+  const raw = existsSync(path) ? readUnlessVanished(() => readFileSync(path, "utf-8")) : null;
+  if (raw === null) return null;
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (
+      isRecord(value) &&
+      typeof value.identity === "string" &&
+      typeof value.behind === "boolean" &&
+      (value.conflicted === undefined || value.conflicted === true)
+    ) {
+      return {
+        identity: value.identity,
+        behind: value.behind,
+        ...(value.conflicted === true ? { conflicted: true } : {}),
+        ...(typeof value.episodeId === "string" ? { episodeId: value.episodeId } : {}),
+        ...(typeof value.orderGeneration === "string" &&
+        typeof value.observationOrder === "number" &&
+        Number.isSafeInteger(value.observationOrder) &&
+        value.observationOrder > 0
+          ? { orderGeneration: value.orderGeneration, observationOrder: value.observationOrder }
+          : {}),
+      };
+    }
+  } catch {
+    throw new Error("Invalid GitHub behind episode");
+  }
+  throw new Error("Invalid GitHub behind episode");
+}
+
+// Share the episode across a session's logical routes and physical pollers.
+// The session shard is archived or removed with the session.
+export function observeGitHubBehindEpisode(
+  dataDir: string,
+  sessionId: string,
+  identity: string,
+  state: "behind" | "clear" | "conflict",
+  priorSnapshotBehind: boolean,
+  observationOrder: number,
+  projectId?: string,
+): ReturnType<typeof writeGitHubBehindEpisodeObservation> {
+  const liveEpisode = githubBehindEpisodeFile(dataDir, sessionId);
+  const observe = (path: string) =>
+    writeGitHubBehindEpisodeObservation(
+      path,
+      identity,
+      state,
+      priorSnapshotBehind,
+      observationOrder,
+    );
+  if (projectId === undefined) return observe(liveEpisode);
+  const archivedShard = archivedSessionShardDir(dataDir, projectId, sessionId);
+  if (!lstatPresent(archivedShard)) return observe(liveEpisode);
+
+  const key = { id: sessionId, project: projectId };
+  try {
+    return withSessionRecordLock(dataDir, key, 0, () => {
+      const recordPath = sessionFilePath(dataDir, projectId, sessionId);
+      if (
+        !lstatPresent(recordPath)?.isFile() ||
+        lstatPresent(archivedSessionFilePath(dataDir, projectId, sessionId))
+      )
+        return { status: "stale" };
+      const owner = readRawSessionFile(recordPath);
+      if (owner.id !== sessionId || owner.project !== projectId) return { status: "stale" };
+      const archive = lstatPresent(archivedShard);
+      if (!archive) return observe(liveEpisode);
+      if (!archive.isDirectory()) throw new Error("Invalid archived session shard");
+      try {
+        renameSync(archivedShard, dirname(liveEpisode));
+      } catch (error) {
+        if (!isRecord(error) || (error.code !== "ENOTEMPTY" && error.code !== "EEXIST"))
+          throw error;
+        // A populated live shard blocks the move. Keep archived evidence in
+        // place and avoid turning an empty archive into a collision.
+        const archivedEpisode = githubBehindEpisodeFile(dataDir, sessionId, projectId);
+        return observe(
+          lstatPresent(liveEpisode) || !lstatPresent(archivedEpisode)
+            ? liveEpisode
+            : archivedEpisode,
+        );
+      }
+      return observe(liveEpisode);
+    });
+  } catch (error) {
+    if (error instanceof SessionRecordBusyError) return { status: "stale" };
+    throw error;
+  }
+}
+
+function writeGitHubBehindEpisodeObservation(
+  path: string,
+  identity: string,
+  state: "behind" | "clear" | "conflict",
+  priorSnapshotBehind: boolean,
+  observationOrder: number,
+): { status: "current"; episodeId?: string } | { status: "stale" } {
+  const prior = readGitHubBehindEpisode(path);
+  const samePr = prior?.identity === identity;
+  const priorOrder =
+    prior?.orderGeneration === githubBehindOrderGeneration ? prior.observationOrder : undefined;
+  if (priorOrder !== undefined && observationOrder < priorOrder) return { status: "stale" };
+  if (observationOrder === priorOrder) {
+    const priorState = prior?.conflicted ? "conflict" : prior?.behind ? "behind" : "clear";
+    return samePr && priorState === state
+      ? {
+          status: "current",
+          ...(prior.episodeId === undefined ? {} : { episodeId: prior.episodeId }),
+        }
+      : { status: "stale" };
+  }
+  const wasBehind = samePr ? prior.behind : prior === null && priorSnapshotBehind;
+  const priorId = samePr ? prior.episodeId : undefined;
+  // Conflict makes a behind alert stale without ending its episode.
+  const conflicted = state === "conflict";
+  const behind = state === "behind" || (conflicted && wasBehind);
+  const episodeId = (state === "clear" && wasBehind) || (prior && !samePr) ? randomUUID() : priorId;
+  writePrivateJsonFile(path, {
+    identity,
+    behind,
+    ...(conflicted ? { conflicted: true } : {}),
+    episodeId,
+    orderGeneration: githubBehindOrderGeneration,
+    observationOrder,
+  });
+  return { status: "current", ...(episodeId === undefined ? {} : { episodeId }) };
+}
+
+export function isCurrentGitHubBehindEpisode(
+  dataDir: string,
+  sessionId: string,
+  identity: string,
+  revision: string | undefined,
+  owner?: GitHubBehindEpisodeOwner,
+): boolean {
+  try {
+    const current = readGitHubBehindEpisodeForOwner(dataDir, sessionId, owner);
+    if (!current) return owner?.missing !== true;
+    return (
+      current.identity === identity &&
+      current.behind &&
+      !current.conflicted &&
+      (current.episodeId === undefined ||
+        revision?.endsWith(`:behind:${current.episodeId}`) === true)
+    );
+  } catch (error) {
+    if (owner) return false;
+    throw error;
+  }
 }
 
 export function readGitHubSourceSnapshots(
@@ -3475,6 +3732,7 @@ export function writeGitHubReviewPagination(
 // the safe direction.
 export interface GitHubPollDisabledEntry {
   prNumber: number;
+  prIdentity?: string;
   disabledAtMs: number;
   lastCheckedAtMs: number;
 }
@@ -3514,6 +3772,9 @@ export function readGitHubPollDisabled(
         if (typeof prNumber === "number" && Number.isInteger(prNumber) && prNumber > 0) {
           result.set(sessionId, {
             prNumber,
+            ...(typeof record["prIdentity"] === "string"
+              ? { prIdentity: record["prIdentity"] }
+              : {}),
             disabledAtMs: coerceTimestamp(record["disabledAtMs"]),
             lastCheckedAtMs: coerceTimestamp(record["lastCheckedAtMs"]),
           });
@@ -3554,11 +3815,17 @@ export function recordGitHubPollDisabledSession(
   sessionId: string,
   prNumber: number,
   nowMs: number,
+  prIdentity?: string,
 ): void {
   const entries = readGitHubPollDisabled(dataDir, projectId, sourceId);
   const existing = entries.get(sessionId);
-  if (existing?.prNumber === prNumber) return;
-  entries.set(sessionId, { prNumber, disabledAtMs: nowMs, lastCheckedAtMs: nowMs });
+  if (existing?.prNumber === prNumber && existing.prIdentity === prIdentity) return;
+  entries.set(sessionId, {
+    prNumber,
+    ...(prIdentity !== undefined ? { prIdentity } : {}),
+    disabledAtMs: nowMs,
+    lastCheckedAtMs: nowMs,
+  });
   writeGitHubPollDisabled(dataDir, projectId, sourceId, entries);
 }
 
@@ -3875,14 +4142,87 @@ export function recordPendingSendBatch(dataDir: string, record: StoredPendingSen
   });
 }
 
+function prAlertReceiptPath(dataDir: string, key: string): string {
+  const hash = createHash("sha256").update(key).digest("hex");
+  return join(dataDir, "pr-alert-receipts", `${hash}.json`);
+}
+
+export function hasPrAlertReceipt(dataDir: string, key: string, occurrenceId: string): boolean {
+  return readIdRegistry(prAlertReceiptPath(dataDir, key)).has(occurrenceId);
+}
+
+export function writePrAlertReceipt(dataDir: string, key: string, occurrenceId: string): void {
+  const path = prAlertReceiptPath(dataDir, key);
+  const ids = readIdRegistry(path);
+  ids.add(occurrenceId);
+  // Keep a window of consumed episodes so a force-push back to a recent head
+  // doesn't replay an alert that already reached this route.
+  writePrivateJsonFile(path, { ids: [...ids].slice(-128) });
+}
+
+export function readPrAlertOrphanReceipts(dataDir: string, sessionId: string): Set<string> {
+  return readIdRegistry(prAlertReceiptPath(dataDir, JSON.stringify(["orphan", sessionId])));
+}
+
+export function writePrAlertOrphanReceipt(
+  dataDir: string,
+  sessionId: string,
+  occurrenceId: string,
+): void {
+  const kept = readPrAlertOrphanReceipts(dataDir, sessionId);
+  const pending = new Set(
+    [...readPendingSendBatches(dataDir).values()].flatMap((record) =>
+      record.batch.sessionId === sessionId && record.prAlert ? [record.prAlert.occurrenceId] : [],
+    ),
+  );
+  const ids = [...kept].filter((id) => pending.has(id));
+  if (!ids.includes(occurrenceId)) ids.push(occurrenceId);
+  writePrivateJsonFile(prAlertReceiptPath(dataDir, JSON.stringify(["orphan", sessionId])), { ids });
+}
+
 export function deletePendingSendBatch(dataDir: string, queueKey: string): void {
   const records = readPendingSendBatches(dataDir, { strict: true });
-  if (!records.delete(queueKey)) return;
+  const current = records.get(queueKey);
+  if (!current) return;
+  records.delete(queueKey);
   writePrivateJsonFile(pendingSendBatchesFilePath(dataDir), {
     records: [...records.values()].sort((left, right) =>
       left.queueKey.localeCompare(right.queueKey),
     ),
   });
+  pruneSettledPrAlertSnapshot(dataDir, current, records);
+}
+
+// A delegated source may no longer load this route after restart. Release the
+// retained observation when the last alert for a deleted session settles.
+function pruneSettledPrAlertSnapshot(
+  dataDir: string,
+  removed: PersistedPendingBatch,
+  remaining: ReadonlyMap<string, PersistedPendingBatch>,
+): void {
+  if (!removed.prAlert) return;
+  const {
+    projectId,
+    sourceId,
+    batch: { sessionId },
+  } = removed;
+  if (
+    [...remaining.values()].some(
+      (record) =>
+        record.prAlert &&
+        record.projectId === projectId &&
+        record.sourceId === sourceId &&
+        record.batch.sessionId === sessionId,
+    )
+  )
+    return;
+  try {
+    if (!readSession(dataDir, sessionId)) {
+      deleteReviewSourceSnapshot(dataDir, "github", projectId, sourceId, sessionId);
+    }
+  } catch {
+    // Queue settlement already committed. The source sweep retries cleanup.
+  }
 }
 
 export function readPendingSendBatch(
@@ -3941,6 +4281,7 @@ export function deletePendingSendBatchConditional(
       left.queueKey.localeCompare(right.queueKey),
     ),
   });
+  pruneSettledPrAlertSnapshot(dataDir, current, records);
   return true;
 }
 

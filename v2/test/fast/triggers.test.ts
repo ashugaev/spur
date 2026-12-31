@@ -800,9 +800,9 @@ async function loadTriggersModule() {
         autoPing,
       } as TriggerDeps);
       return {
-        nudgeSession: controller.nudgeSession,
-        async stop(): Promise<void> {
-          await controller.stop();
+        ...controller,
+        async stop(options?: { drainAdmissions?: true }): Promise<void> {
+          await controller.stop(options);
           autoPing.dispose();
           rmSync(policyDir, { recursive: true, force: true });
         },

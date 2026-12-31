@@ -2,7 +2,12 @@ import { execFile } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import { isAbsolute, relative } from "node:path";
 import { promisify } from "node:util";
-import { archiveSessions, listSessions, readSession } from "./metadata.js";
+import {
+  archiveSessions,
+  hasSessionArchiveShardCollision,
+  listSessions,
+  readSession,
+} from "./metadata.js";
 import { listOpenPullRequests, resolveRepoSlug } from "./session-pr.js";
 import { workspaceIdOf } from "./session-desk.js";
 import { readTaskHolds } from "./session-tasks.js";
@@ -10,6 +15,7 @@ import { readWorkspaceState, resolveWorkspaceState } from "./workspace-store.js"
 import {
   hasUncommittedChanges,
   hasUnpushedCommits,
+  probeWorkspace,
   pruneRepoWorktrees,
   removeWorktree,
   resolveRepoPathFromWorktree,
@@ -103,19 +109,6 @@ export interface TaskHold {
 // Task worktrees whose task is not final: GC keeps their checkout.
 export interface TaskHolds {
   holdOf: (worktreePath: string) => TaskHold | undefined;
-}
-
-/** A task hold seen under the workspace Git lock, after the reclaim recheck passed. */
-export class GcTaskHoldBlock extends Error {
-  readonly reason: "task_worktree" | "task_hold_check_failed";
-  readonly hold: TaskHold | undefined;
-
-  constructor(reason: GcTaskHoldBlock["reason"], hold?: TaskHold) {
-    super(`Session GC blocked: ${reason}`);
-    this.name = "GcTaskHoldBlock";
-    this.reason = reason;
-    this.hold = hold;
-  }
 }
 
 export interface GcGroupPlan {
@@ -539,6 +532,24 @@ function prKey(repo: string, numberOrBranch: number | string): string {
   return `${repo}#${numberOrBranch}`;
 }
 
+type GcWorktreeRemoval =
+  | { status: "removed" }
+  | { status: "already_absent" }
+  | { status: "failed_before_removal"; error: unknown }
+  | {
+      status: "blocked";
+      reason: string;
+      collisionIds?: string[];
+      heldByTask?: TaskHold;
+      gitFailure?: { error: unknown };
+    };
+
+class GcWorktreeGuardCancelled extends Error {
+  constructor(readonly outcome: Exclude<GcWorktreeRemoval, { status: "removed" }>) {
+    super("Session GC worktree guard cancelled removal");
+  }
+}
+
 export interface SessionGcExecutorDeps {
   cwd: string;
   readGroupMembers: (sessionIds: readonly string[]) => (SessionRecord | null)[];
@@ -563,10 +574,14 @@ export interface SessionGcExecutorDeps {
     freshMembers: readonly SessionRecord[],
   ) => Promise<GcOpenPrIndex>;
   measureSize: (worktreePath: string) => Promise<number | null>;
-  removeWorktree: (group: GcGroupPlan, freshMembers: readonly SessionRecord[]) => Promise<void>;
-  archiveGroup: (members: readonly SessionRecord[]) => {
-    archivedIds: string[];
-  };
+  findArchiveShardCollisions: (members: readonly SessionRecord[]) => string[];
+  removeWorktree: (
+    group: GcGroupPlan,
+    freshMembers: readonly SessionRecord[],
+  ) => Promise<GcWorktreeRemoval>;
+  archiveGroup: (
+    members: readonly SessionRecord[],
+  ) => Pick<ReturnType<typeof archiveSessions>, "archivedIds" | "collisionIds">;
   pruneRepo: (group: GcGroupPlan, freshMembers: readonly SessionRecord[]) => Promise<void>;
 }
 
@@ -726,8 +741,10 @@ export async function executeSessionGc(
     let removed = false;
     let archived = false;
     let error: string | undefined;
+    let mutationPending = false;
     let sizeBytes: number | null = null;
     let archiveSessionIds: string[] = [];
+    const collisionIds = new Set<string>();
     let heldByTask = group.heldByTask;
 
     try {
@@ -772,6 +789,12 @@ export async function executeSessionGc(
               .map((member) => member.id)
               .filter((id) => !acted.some((member) => member.id === id)),
           );
+        const retainCollisions = (ids: readonly string[]): void => {
+          if (ids.length === 0) return;
+          for (const id of ids) collisionIds.add(id);
+          narrow(new Set([...notActed(), ...ids]), ["archive_shard_collision"]);
+          action = acted.length === 0 ? "blocked" : "partial";
+        };
 
         if (changed) {
           action = "blocked";
@@ -830,62 +853,65 @@ export async function executeSessionGc(
         }
 
         if (action !== "blocked") {
+          retainCollisions(deps.findArchiveShardCollisions(acted));
+        }
+        // Remove the worktree before archiving its records. If archival fails,
+        // the next sweep can still find the records and archive them.
+        if (action === "reclaim" && !options.dryRun) {
+          const holds = await deps.readTaskHolds().catch(() => undefined);
+          const livenessBlock =
+            currentLivenessBlockReason(deps, group.sessionIds) ??
+            currentRecordsBlockReason(deps.readGroupMembers, group.sessionIds, group.members) ??
+            newMemberBlockReason(deps, group);
+          const hold = holds?.holdOf(group.worktreePath);
+          if (livenessBlock) {
+            action = "blocked";
+            blockReasons = [livenessBlock];
+          } else if (!holds) {
+            action = "blocked";
+            blockReasons = ["task_hold_check_failed"];
+          } else if (hold) {
+            action = "blocked";
+            blockReasons = ["task_worktree"];
+            heldByTask = hold;
+          } else {
+            mutationPending = true;
+            const removal = await deps.removeWorktree(group, freshMembers);
+            mutationPending = false;
+            if (removal.status === "removed") {
+              removed = true;
+              worktreesRemoved += 1;
+              await deps.pruneRepo(group, freshMembers);
+            } else if (removal.status === "already_absent") {
+              action = "archive";
+            } else if (removal.status === "failed_before_removal") {
+              action = "blocked";
+              throw removal.error;
+            } else {
+              if (removal.collisionIds?.length) {
+                retainCollisions(removal.collisionIds);
+              } else {
+                action = "blocked";
+                blockReasons = [removal.reason];
+                if (removal.heldByTask) heldByTask = removal.heldByTask;
+              }
+              if (removal.gitFailure) {
+                mutationPending = true;
+                throw removal.gitFailure.error;
+              }
+            }
+          }
+        }
+        if (action !== "blocked") {
           const actedIds = acted.map((member) => member.id);
           const keeperIds =
             acted.length < group.members.length
               ? retainClosure(group.members, notActed(), group.ownedWorktreePaths).keeperIds
               : [];
           const plannedFinal = plannedActed.filter((member) => actedIds.includes(member.id));
-          archiveSessionIds = actedIds;
-          // Worktree first, records second — deliberately, not incidentally.
-          // If archival then fails, the record survives in sessions/ pointing
-          // at a deleted path, and the next run reclassifies that group as
-          // "archive" (its path no longer exists) and finishes the job. The
-          // reverse order has no such recovery: an archived record whose
-          // worktree removal failed leaves a worktree no record-driven sweep
-          // can ever see again.
-          if (action === "reclaim" && !options.dryRun) {
-            // Holds are read first so the checks below, through removeWorktree,
-            // run in one synchronous span.
-            let holds: TaskHolds | undefined;
-            try {
-              holds = await deps.readTaskHolds();
-            } catch {
-              holds = undefined;
-            }
-            const livenessBlock =
-              currentLivenessBlockReason(deps, actedIds) ??
-              currentRecordsBlockReason(deps.readGroupMembers, actedIds, plannedFinal) ??
-              newMemberBlockReason(deps, group);
-            const hold = holds?.holdOf(group.worktreePath);
-            if (livenessBlock) {
-              action = "blocked";
-              blockReasons = [livenessBlock];
-            } else if (!holds) {
-              action = "blocked";
-              blockReasons = ["task_hold_check_failed"];
-            } else if (hold) {
-              action = "blocked";
-              blockReasons = ["task_worktree"];
-              heldByTask = hold;
-            } else {
-              try {
-                await deps.removeWorktree(group, freshMembers);
-              } catch (removeError) {
-                if (!(removeError instanceof GcTaskHoldBlock)) throw removeError;
-                action = "blocked";
-                blockReasons = [removeError.reason];
-                if (removeError.hold) heldByTask = removeError.hold;
-                archiveSessionIds = [];
-              }
-              if (action === "reclaim") {
-                await deps.pruneRepo(group, freshMembers);
-                removed = true;
-                worktreesRemoved += 1;
-              }
-            }
-          }
-          if (action !== "blocked" && !options.dryRun) {
+          if (options.dryRun) {
+            archiveSessionIds = actedIds;
+          } else {
             // Kept anchors and path keepers: existence only, no freshness
             // compare (a concurrent run may have archived them).
             const livenessBlock =
@@ -899,19 +925,30 @@ export async function executeSessionGc(
               action = "blocked";
               blockReasons = [livenessBlock];
             } else {
+              mutationPending = true;
               const result = deps.archiveGroup(acted);
+              mutationPending = false;
               // The receipt, not the plan, is what actually moved.
               archiveSessionIds = result.archivedIds;
               archived = result.archivedIds.length > 0;
               recordsArchived += result.archivedIds.length;
+              for (const id of result.collisionIds) collisionIds.add(id);
             }
           }
         }
       }
     } catch (executionError) {
       error = executionError instanceof Error ? executionError.message : String(executionError);
-      errors += 1;
     }
+    if (collisionIds.size > 0) {
+      if (!blockReasons.includes("archive_shard_collision"))
+        blockReasons.push("archive_shard_collision");
+      const collision = `Conflicting live and archived session shards. Retained records: ${[...collisionIds].join(", ")}.`;
+      error = error === undefined ? collision : `${collision} ${error}`;
+      const advances = options.dryRun ? archiveSessionIds.length > 0 : removed || archived;
+      action = advances ? "partial" : "blocked";
+    }
+    if (error !== undefined) errors += 1;
 
     // A dry run reports the bytes a reclaim would free; an execute run counts
     // only worktrees actually removed. A group whose measurement failed keeps
@@ -920,8 +957,8 @@ export async function executeSessionGc(
       freedBytes += sizeBytes;
     }
 
-    if (action !== "blocked") actingGroups += 1;
-    const finalArchiveIds = action === "blocked" ? [] : archiveSessionIds;
+    if (options.dryRun ? action !== "blocked" : removed || archived || mutationPending)
+      actingGroups += 1;
 
     groupReports.push({
       key: group.key,
@@ -934,11 +971,11 @@ export async function executeSessionGc(
       sizeBytes,
       action,
       blockReasons,
-      archiveSessionIds: finalArchiveIds,
+      archiveSessionIds,
       // Restore (not reopen) is the one-way loss: only "stopped" members
       // (the sole restorable status among GC's completed|killed|stopped
       // allow-list) had a live restore path before this run.
-      restoreLossSessionIds: stoppedIds(group.members, finalArchiveIds),
+      restoreLossSessionIds: stoppedIds(group.members, archiveSessionIds),
       removed,
       archived,
       ...(heldByTask ? { heldByTask } : {}),
@@ -1027,6 +1064,11 @@ export function createGcDeps(
     return context.repoPath;
   }
 
+  const findArchiveShardCollisions = (members: readonly SessionRecord[]): string[] =>
+    members
+      .filter((member) => hasSessionArchiveShardCollision(config.dataDir, member))
+      .map((member) => member.id);
+
   return {
     cwd: process.cwd(),
     readGroupMembers,
@@ -1096,22 +1138,73 @@ export function createGcDeps(
       return index;
     },
     measureSize: measureWorktreeSize,
+    findArchiveShardCollisions,
     removeWorktree: async (group, freshMembers) => {
-      const repoPath = await repoPathForGroup(freshMembers);
-      await removeWorktree(repoPath, group.worktreePath, async () => {
-        // The task may have been reopened while this waited for the Git lock; holds are read
-        // first so the record checks below stay in one synchronous span with the removal.
-        const holds = await readTaskHolds(config.dataDir).catch(() => {
-          throw new GcTaskHoldBlock("task_hold_check_failed");
+      let repoPath: string;
+      try {
+        repoPath = await repoPathForGroup(freshMembers);
+      } catch (error) {
+        return probeWorkspace(group.worktreePath).missing
+          ? { status: "already_absent" }
+          : { status: "failed_before_removal", error };
+      }
+      const removal = { started: false };
+      try {
+        await removeWorktree(repoPath, group.worktreePath, async (gitFailure) => {
+          // A task can bind its checkout while waiting for the Git lock.
+          const holds = await readTaskHolds(config.dataDir).catch(() => undefined);
+          const hold = holds?.holdOf(group.worktreePath);
+          if (!holds || hold) {
+            throw new GcWorktreeGuardCancelled({
+              status: "blocked",
+              reason: hold ? "task_worktree" : "task_hold_check_failed",
+              ...(hold ? { heldByTask: hold } : {}),
+              ...(gitFailure ? { gitFailure } : {}),
+            });
+          }
+          let reason: string | undefined;
+          let collisionIds: string[];
+          let path: ReturnType<typeof probeWorkspace>;
+          try {
+            reason =
+              currentLivenessBlockReason({ checkGroupLiveness }, group.sessionIds) ??
+              currentRecordsBlockReason(readGroupMembers, group.sessionIds, group.members) ??
+              newMemberBlockReason({ listSessionRecords }, group);
+            collisionIds = reason ? [] : findArchiveShardCollisions(freshMembers);
+            path = probeWorkspace(group.worktreePath);
+          } catch (error) {
+            if (gitFailure) throw gitFailure.error;
+            throw new GcWorktreeGuardCancelled({ status: "failed_before_removal", error });
+          }
+          if (reason) {
+            if (gitFailure) throw gitFailure.error;
+            throw new GcWorktreeGuardCancelled({ status: "blocked", reason });
+          }
+          if (collisionIds.length > 0) {
+            throw new GcWorktreeGuardCancelled({
+              status: "blocked",
+              reason: "archive_shard_collision",
+              collisionIds,
+              ...(gitFailure ? { gitFailure } : {}),
+            });
+          }
+          // A failed Git command may already have removed the checkout.
+          if (gitFailure && !path.exists) throw gitFailure.error;
+          if (path.missing) throw new GcWorktreeGuardCancelled({ status: "already_absent" });
+          if (!path.exists) {
+            throw new GcWorktreeGuardCancelled({
+              status: "failed_before_removal",
+              error: new Error(path.diagnostic ?? "Worktree path is not a directory"),
+            });
+          }
+          removal.started = true;
         });
-        const hold = holds.holdOf(group.worktreePath);
-        if (hold) throw new GcTaskHoldBlock("task_worktree", hold);
-        const blockReason =
-          currentLivenessBlockReason({ checkGroupLiveness }, group.sessionIds) ??
-          currentRecordsBlockReason(readGroupMembers, group.sessionIds, group.members) ??
-          newMemberBlockReason({ listSessionRecords }, group);
-        if (blockReason) throw new Error(`Session GC blocked: ${blockReason}`);
-      });
+      } catch (error) {
+        if (error instanceof GcWorktreeGuardCancelled) return error.outcome;
+        if (!removal.started) return { status: "failed_before_removal", error };
+        throw error;
+      }
+      return { status: "removed" };
     },
     archiveGroup: (members) => {
       const planned = new Map(members.map((record) => [record.id, record]));

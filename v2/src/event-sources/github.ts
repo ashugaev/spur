@@ -1,11 +1,12 @@
 import { clearInterval, setInterval as startInterval } from "node:timers";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { logSpurEvent } from "../event-log.js";
 import { extractGithubErrorText, gh, isGitHubRateLimitError, runGhPollCycle } from "../gh.js";
 import {
   GITHUB_PR_LABEL_KINDS,
   GITHUB_PR_LIFECYCLE_KINDS,
   GITHUB_WORK_ITEM_NEW_EVENT,
+  isTerminalSessionStatus,
   reviewSnapshotBaseline,
   type GitHubCheck,
   type GitHubPrSummary,
@@ -14,6 +15,7 @@ import {
   type ReviewSignal,
   type ReviewSnapshot,
   type SessionRecord,
+  type SessionPrBinding,
   type WorkItemEventData,
 } from "../types.js";
 import {
@@ -31,8 +33,12 @@ import {
   listSessions,
   listIgnoredGitHubFeedbackSessions,
   markGitHubPollDisabledChecked,
+  isCurrentGitHubBehindEpisode,
+  observeGitHubBehindEpisode,
   readGitHubPollDisabled,
   readLifecycleBaselinedSessions,
+  readPendingSendBatches,
+  readSession,
   readReviewSourceSnapshots,
   readWorkItemRegistry,
   recordGitHubPollDisabledSession,
@@ -48,6 +54,7 @@ import {
   hasTerminalSignal,
   isLaneVerdictKey,
   stageGitHubSignalsBatch,
+  type GitHubCollectedSignals,
 } from "../review-providers/github.js";
 import { reviewPrIdentity, reviewSignalChanged } from "../review-providers/shared.js";
 import { readPrAlertOwnership, resolveWorkspaceState } from "../workspace-store.js";
@@ -55,6 +62,8 @@ import { workspaceIdOf } from "../session-desk.js";
 import {
   allowsLaneVerdict,
   allowsPrAlertIdentity,
+  admitsLegacyPrAlertRecovery,
+  admitsPrAlertRecovery,
   isPrAlertEvent,
   PR_ALERT_KINDS,
 } from "../pr-alert-owner.js";
@@ -89,6 +98,25 @@ const ADAPTIVE_ACTIVITY_ACTIONS = new Set(["session.send", "session.source_reply
 // After this many consecutive poll failures for the same session, its failures stop
 // counting toward the CI-active hysteresis flag (see consecutiveSessionPollErrors).
 const CI_HYSTERESIS_ERROR_TOLERANCE = 3;
+
+interface GitHubPollRoute {
+  projectId: string;
+  sourceId: string;
+  config?: GitHubSourceConfig;
+  snapshots: Map<string, ReviewSnapshot>;
+}
+
+function bindingIdentity(pr: SessionPrBinding): string {
+  return reviewPrIdentity({ prUrl: pr.url, repo: pr.repo, prNumber: pr.number });
+}
+
+function matchingSnapshot(
+  snapshot: ReviewSnapshot | undefined,
+  identity: string,
+): ReviewSnapshot | undefined {
+  const stored = snapshot?.prIdentity ?? snapshot?.labelEventsBaselined;
+  return stored === undefined || stored === identity ? snapshot : undefined;
+}
 
 interface GitHubSearchPrItem {
   number: number;
@@ -323,6 +351,38 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
     deps.projectId,
     deps.sourceId,
   );
+  const localRoute = {
+    projectId: deps.projectId,
+    sourceId: deps.sourceId,
+    config: deps.config,
+    snapshots,
+  };
+  const foreignRoutes = new Map<string, GitHubPollRoute[]>();
+  const routesForProject = (projectId: string): GitHubPollRoute[] | null => {
+    if (projectId === deps.projectId) return [localRoute];
+    const configs = deps.githubPolling?.foreignSources(projectId);
+    if (!configs) return null;
+    const cached = foreignRoutes.get(projectId);
+    if (cached) return cached;
+    const routes = [...configs].map(([sourceId, config]) => ({
+      projectId,
+      sourceId,
+      config,
+      snapshots: readReviewSourceSnapshots(deps.dataDir, "github", projectId, sourceId),
+    }));
+    const allRoutes: GitHubPollRoute[] =
+      routes.length > 0
+        ? routes
+        : [
+            {
+              projectId,
+              sourceId: "",
+              snapshots: readReviewSourceSnapshots(deps.dataDir, "github", projectId, ""),
+            },
+          ];
+    foreignRoutes.set(projectId, allRoutes);
+    return allRoutes;
+  };
   const pruneIgnoredFeedback = (sessionIds: Set<string>): void => {
     for (const sessionId of listIgnoredGitHubFeedbackSessions(
       deps.dataDir,
@@ -434,7 +494,12 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
   // a rebind (the self-heal clear path, which does retry its own write every cycle —
   // see safeClearPollDisabled below), the sweep pruning a disappeared session, or
   // handle recreation reseeding from whatever the disk last held.
-  const safeRecordPollDisabled = (sessionId: string, prNumber: number, nowMs: number): void => {
+  const safeRecordPollDisabled = (
+    sessionId: string,
+    prNumber: number,
+    nowMs: number,
+    prIdentity?: string,
+  ): void => {
     try {
       recordGitHubPollDisabledSession(
         deps.dataDir,
@@ -443,11 +508,13 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
         sessionId,
         prNumber,
         nowMs,
+        prIdentity,
       );
       pendingPollDisabledOverrides.delete(sessionId);
     } catch (error) {
       pendingPollDisabledOverrides.set(sessionId, {
         prNumber,
+        ...(prIdentity !== undefined ? { prIdentity } : {}),
         disabledAtMs: nowMs,
         lastCheckedAtMs: nowMs,
       });
@@ -542,7 +609,11 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
   const isSessionPollGated = (session: SessionRecord, nowMs: number): boolean => {
     const entry = permanentPrNotFound.get(session.id);
     if (entry !== undefined) {
-      if (!session.pr || session.pr.number !== entry.prNumber) {
+      if (
+        !session.pr ||
+        session.pr.number !== entry.prNumber ||
+        (entry.prIdentity !== undefined && entry.prIdentity !== bindingIdentity(session.pr))
+      ) {
         safeClearPollDisabled(session.id);
         permanentPrNotFound.delete(session.id);
       } else if (!isPollDisabledRecheckDue(entry, nowMs)) {
@@ -555,6 +626,7 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
   let nextEligiblePollAtMs = 0;
   let lastCycleCiActive = false;
   let stopped = false;
+  let pollingStarted = deps.githubPolling === undefined;
   let polling = false;
   let pollingWorkItems = false;
   let activePoll: Promise<void> | null = null;
@@ -578,20 +650,44 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
   // The workspace file owns the PR binding; a member record's own `pr` can be a
   // stale handoff copy.
   const listPollableSessions = (allSessions: ReturnType<typeof listSessions>) =>
-    allSessions
-      .filter((session) => isEligibleForSourcePoll(session, deps.projectId))
-      .map((record): SessionRecord => {
-        const { pr: _recordPr, ...session } = record;
-        const { pr } = resolveWorkspaceState(deps.dataDir, record);
-        return pr ? { ...session, pr } : session;
-      });
+    allSessions.flatMap((record) => {
+      const routes = routesForProject(record.project);
+      if (!routes || isTerminalSessionStatus(record.status)) return [];
+      const { pr: _recordPr, ...session } = record;
+      const { pr } = resolveWorkspaceState(deps.dataDir, record);
+      const fullPoll = isEligibleForSourcePoll(record, deps.projectId);
+      const identity = pr ? { prUrl: pr.url, prNumber: pr.number, repo: pr.repo } : null;
+      const boundOwner = identity !== null && admitsPrAlertRecovery(deps.dataDir, record, identity);
+      if (!fullPoll && (!identity || !["running", "stopped", "errored"].includes(record.status))) {
+        return [];
+      }
+      const target: SessionRecord = pr ? { ...session, pr } : session;
+      return [{ session: target, routes, healthOnly: !fullPoll, boundOwner }];
+    });
+
+  const hasTerminalSnapshot = (
+    target: ReturnType<typeof listPollableSessions>[number],
+  ): boolean => {
+    const pr = target.session.pr;
+    if (!pr) return false;
+    const identity = bindingIdentity(pr);
+    return target.routes.every(({ snapshots: scoped }) => {
+      const snapshot = matchingSnapshot(scoped.get(target.session.id), identity);
+      return (
+        snapshot !== undefined &&
+        (hasTerminalSignal(snapshot.signals, pr.number) ||
+          (target.healthOnly && snapshot.healthOnlyTerminalObserved === true))
+      );
+    });
+  };
 
   const shouldPollThisTick = (): boolean => {
     refreshPollDisabled();
     if (!adaptive) return true;
     if (Date.now() >= nextEligiblePollAtMs) return true;
     if (lastCycleCiActive) return true;
-    for (const session of listPollableSessions(listSessions(deps.dataDir))) {
+    for (const target of listPollableSessions(listSessions(deps.dataDir))) {
+      const { session } = target;
       if (isSessionPollGated(session, Date.now())) continue;
       // A disabled session whose recheck window is due is no longer gated above, but
       // it was already attempted before being disabled, so the attemptedSessionIds
@@ -599,9 +695,7 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
       // rather than waiting on the slow adaptive deadline.
       const disabledEntry = permanentPrNotFound.get(session.id);
       if (disabledEntry && isPollDisabledRecheckDue(disabledEntry, Date.now())) return true;
-      const existing = snapshots.get(session.id);
-      if (session.pr && existing && hasTerminalSignal(existing.signals, session.pr.number))
-        continue;
+      if (hasTerminalSnapshot(target)) continue;
       if (!attemptedSessionIds.has(session.id)) return true;
       if (
         hasRecentSessionUserAction(
@@ -656,7 +750,318 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
     return true;
   };
 
-  const isSourceAborted = (): boolean => deps.signal.aborted;
+  const isSourceAborted = (): boolean => stopped || deps.signal.aborted;
+
+  const commitObservation = ({
+    route,
+    session,
+    healthOnly,
+    emitInitial,
+    collected,
+  }: {
+    route: GitHubPollRoute;
+    session: SessionRecord;
+    healthOnly: boolean;
+    emitInitial: boolean;
+    collected: GitHubCollectedSignals;
+  }): (() => Promise<void>) | undefined => {
+    const workspaceId = workspaceIdOf(session);
+    const alertOwner = readPrAlertOwnership(deps.dataDir, workspaceId);
+    const prIdentity = reviewPrIdentity(collected.data);
+    const admitPrAlert = route.config ? deps.githubPolling?.admitPrAlert : undefined;
+    const isCurrent = (): boolean => {
+      if (isSourceAborted()) return false;
+      if (!deps.githubPolling) return true;
+      const current = readSession(deps.dataDir, session.id);
+      if (
+        !current ||
+        current.project !== session.project ||
+        workspaceIdOf(current) !== workspaceId ||
+        isTerminalSessionStatus(current.status)
+      )
+        return false;
+      const pr = resolveWorkspaceState(deps.dataDir, current).pr;
+      if (pr ? bindingIdentity(pr) !== prIdentity : session.pr !== undefined) return false;
+      const currentOwner = readPrAlertOwnership(deps.dataDir, workspaceId);
+      return (
+        currentOwner.state === alertOwner.state &&
+        (currentOwner.state !== "owned" ||
+          (alertOwner.state === "owned" &&
+            currentOwner.sessionId === alertOwner.sessionId &&
+            currentOwner.ownerRollbackId === alertOwner.ownerRollbackId))
+      );
+    };
+    if (!isCurrent()) return;
+    const priorSnapshot = matchingSnapshot(route.snapshots.get(session.id), prIdentity);
+    const previous = reviewSnapshotBaseline(priorSnapshot, collected.data.prNumber);
+    const next =
+      collected.healthSnapshot?.(route.config?.ignoreChecks) ?? new Map(collected.snapshot);
+    // UNKNOWN mergeability cannot clear an existing conflict or behind observation.
+    for (const kind of ["merge_conflict", "out_of_date"]) {
+      const previousSignal = previous?.get(kind);
+      if (
+        collected.mergeableUnknown &&
+        !collected.behindCleared &&
+        previousSignal &&
+        !next.has(kind)
+      ) {
+        next.set(kind, previousSignal);
+      }
+    }
+    const alertReady =
+      allowsPrAlertIdentity(deps.dataDir, session, collected.data) &&
+      (!healthOnly ||
+        alertOwner.state === "owned" ||
+        admitsLegacyPrAlertRecovery(deps.dataDir, session, collected.data));
+    const rollbackId =
+      alertReady && alertOwner.state === "owned" && alertOwner.sessionId === session.id
+        ? alertOwner.ownerRollbackId
+        : undefined;
+    const recheckRollback =
+      rollbackId !== undefined && rollbackId !== priorSnapshot?.ownerRollbackId;
+    const migrateInactiveAlert =
+      admitPrAlert !== undefined &&
+      session.status !== "running" &&
+      priorSnapshot?.prIdentity === undefined;
+    const observedRollbackId = rollbackId ?? priorSnapshot?.ownerRollbackId;
+    if (!alertReady) {
+      for (const kind of PR_ALERT_KINDS) next.delete(kind);
+    }
+    if (
+      [...next.keys()].some(isLaneVerdictKey) &&
+      !allowsLaneVerdict(deps.dataDir, session, collected.data)
+    ) {
+      for (const key of next.keys()) if (isLaneVerdictKey(key)) next.delete(key);
+    }
+    const firstCi = next.get("ci_failed");
+    if (firstCi && !firstCi.ciRun && !previous?.has("ci_failed") && alertOwner.state === "owned") {
+      next.delete("ci_failed");
+    }
+    const behindSignal = next.get("out_of_date");
+    const previousBehind = previous?.get("out_of_date");
+    const behindState = collected.behindCleared
+      ? "clear"
+      : collected.mergeConflictConfirmed
+        ? "conflict"
+        : behindSignal && !collected.mergeableUnknown
+          ? "behind"
+          : undefined;
+    const behindObservation =
+      admitPrAlert && alertReady && behindState
+        ? observeGitHubBehindEpisode(
+            deps.dataDir,
+            session.id,
+            prIdentity,
+            behindState,
+            previousBehind !== undefined,
+            collected.behindObservationOrder,
+            session.project,
+          )
+        : undefined;
+    const staleBehind = behindObservation?.status === "stale";
+    const behindEpisode =
+      behindObservation?.status === "current" ? behindObservation.episodeId : undefined;
+    if (staleBehind) {
+      // This route's earlier queued work can still be current. Reject the
+      // out-of-order update without consuming or replacing its pending state.
+      if (previousBehind) next.set("out_of_date", previousBehind);
+      else next.delete("out_of_date");
+    } else if (behindSignal && behindEpisode !== undefined) {
+      next.set("out_of_date", {
+        ...behindSignal,
+        revision: `${behindSignal.revision ?? ""}:behind:${behindEpisode}`,
+      });
+    }
+    const candidates = new Map(
+      [...next.values()]
+        .filter((signal) =>
+          previous
+            ? reviewSignalChanged(previous.get(signal.key), signal)
+            : emitInitial && !signal.resolvedThread,
+        )
+        .map((signal) => [signal.key, signal]),
+    );
+    for (const key of PR_ALERT_KINDS) {
+      const signal = next.get(key);
+      if (!signal || candidates.has(key)) continue;
+      if (
+        priorSnapshot?.pendingPrAlertKinds?.includes(key) ||
+        (key === "out_of_date" &&
+          behindEpisode !== undefined &&
+          previous?.get(key)?.revision !== signal.revision) ||
+        ((!previous || recheckRollback || migrateInactiveAlert) &&
+          (key !== "ci_failed" || signal.ciRun))
+      ) {
+        candidates.set(key, signal);
+      }
+    }
+    if (staleBehind) candidates.delete("out_of_date");
+    const restoreReplayId = readGitHubMergeConflictRestoreReplay(
+      deps.dataDir,
+      route.projectId,
+      route.sourceId,
+      session.id,
+    );
+    const mergeConflictSignal = next.get("merge_conflict");
+    if (restoreReplayId && mergeConflictSignal) {
+      candidates.set("merge_conflict", {
+        ...mergeConflictSignal,
+        revision: `${mergeConflictSignal.revision ?? ""}:restore:${restoreReplayId}`,
+      });
+    }
+    const baselined = lifecycleBaselined.has(session.id);
+    const labelsBaselined = priorSnapshot?.labelEventsBaselined === prIdentity;
+    const toEmit = [...candidates.values()].filter((signal) =>
+      healthOnly
+        ? isPrAlertEvent(`github:${signal.kind}`)
+        : (baselined || !LIFECYCLE_KINDS.has(signal.kind)) &&
+          (labelsBaselined || !LABEL_KINDS.has(signal.kind)),
+    );
+    const alerts = admitPrAlert
+      ? toEmit.filter((signal) => isPrAlertEvent(`github:${signal.kind}`))
+      : [];
+    const pendingPrAlertKinds = alerts.map((signal) => signal.key);
+    if (
+      staleBehind &&
+      previousBehind &&
+      priorSnapshot?.pendingPrAlertKinds?.includes("out_of_date")
+    ) {
+      pendingPrAlertKinds.push("out_of_date");
+    }
+    const healthOnlyTerminalObserved =
+      healthOnly && hasTerminalSignal(next, collected.data.prNumber);
+    if (healthOnly) {
+      // Only full polls own the lifecycle baseline. A terminal signal here
+      // would skip the first full poll that can emit the transition.
+      for (const [key, signal] of next) {
+        if (LIFECYCLE_KINDS.has(signal.kind)) next.delete(key);
+      }
+      for (const [key, signal] of previous ?? []) {
+        if (!isPrAlertEvent(`github:${signal.kind}`)) next.set(key, signal);
+      }
+    }
+    const priorClearId = previous ? priorSnapshot?.mergeConflictClearId : undefined;
+    const mergeConflictClearId =
+      !next.has("merge_conflict") && (!priorClearId || previous?.has("merge_conflict"))
+        ? randomUUID()
+        : priorClearId;
+    const nextSnapshot: ReviewSnapshot = {
+      prNumber: collected.data.prNumber,
+      prIdentity,
+      signals: next,
+      ...(!healthOnly || labelsBaselined ? { labelEventsBaselined: prIdentity } : {}),
+      ...(mergeConflictClearId !== undefined ? { mergeConflictClearId } : {}),
+      ...(observedRollbackId !== undefined ? { ownerRollbackId: observedRollbackId } : {}),
+      ...(healthOnlyTerminalObserved ? { healthOnlyTerminalObserved: true } : {}),
+      ...(pendingPrAlertKinds.length > 0 ? { pendingPrAlertKinds } : {}),
+    };
+    const persist = (snapshot: ReviewSnapshot): void => {
+      writeReviewSourceSnapshot(
+        deps.dataDir,
+        "github",
+        route.projectId,
+        route.sourceId,
+        session.id,
+        snapshot,
+      );
+      route.snapshots.set(session.id, snapshot);
+    };
+    persist(nextSnapshot);
+    if (!healthOnly && !baselined) {
+      recordLifecycleBaselinedSession(deps.dataDir, route.projectId, route.sourceId, session.id);
+      lifecycleBaselined.add(session.id);
+    }
+    const data = {
+      ...collected.data,
+      ...(mergeConflictClearId !== undefined ? { mergeConflictClearId } : {}),
+    };
+    if (route === localRoute) {
+      emitSignalsByKind(
+        deps,
+        data,
+        toEmit.filter((signal) => !alerts.includes(signal)),
+      );
+    }
+    const clearRestoreReplay = (): void => {
+      if (
+        restoreReplayId &&
+        readGitHubMergeConflictRestoreReplay(
+          deps.dataDir,
+          route.projectId,
+          route.sourceId,
+          session.id,
+        ) === restoreReplayId
+      ) {
+        clearGitHubMergeConflictRestoreReplay(
+          deps.dataDir,
+          route.projectId,
+          route.sourceId,
+          session.id,
+        );
+      }
+    };
+    if (!admitPrAlert || alerts.length === 0) {
+      clearRestoreReplay();
+      return;
+    }
+    // The queue prunes against the current signals. Pending kinds keep an alert
+    // eligible across restart until admitted. Await them after synchronous
+    // dispatch of all ordinary observations that share the pagination commit.
+    return async () => {
+      const pending = new Set(nextSnapshot.pendingPrAlertKinds);
+      for (const signal of alerts) {
+        if (!isCurrent()) return;
+        const canAdmit =
+          signal.kind === "out_of_date"
+            ? () =>
+                isCurrent() &&
+                isCurrentGitHubBehindEpisode(
+                  deps.dataDir,
+                  session.id,
+                  prIdentity,
+                  signal.revision,
+                  {
+                    projectId: session.project,
+                  },
+                )
+            : isCurrent;
+        if (!canAdmit()) continue;
+        const occurrenceId = createHash("sha256")
+          .update(
+            JSON.stringify([
+              route.projectId,
+              workspaceId,
+              session.id,
+              rollbackId,
+              prIdentity,
+              signal.key,
+              signal.revision,
+              signal.changeKey,
+              signal.ciRun,
+              signal.text,
+            ]),
+          )
+          .digest("hex");
+        const accepted = await admitPrAlert(
+          {
+            projectId: route.projectId,
+            sourceId: route.sourceId,
+            name: `github:${signal.kind}`,
+            occurrenceId,
+            data: { ...data, signals: [signal] },
+          },
+          canAdmit,
+          healthOnly,
+        );
+        if (!isCurrent()) return;
+        if (accepted) pending.delete(signal.key);
+      }
+      if (pending.size !== pendingPrAlertKinds.length) {
+        persist({ ...nextSnapshot, pendingPrAlertKinds: [...pending] });
+      }
+      if (!pending.has("merge_conflict")) clearRestoreReplay();
+    };
+  };
 
   const pollSignals = async (emitInitial: boolean): Promise<void> => {
     if (stopped || deps.signal.aborted || polling || shouldSkipGitHubCalls()) return;
@@ -665,7 +1070,7 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
       refreshPollDisabled();
       const allSessions = listSessions(deps.dataDir);
       const sessions = listPollableSessions(allSessions);
-      const currentSessionIds = new Set(sessions.map((session) => session.id));
+      const currentSessionIds = new Set(sessions.map(({ session }) => session.id));
       // Persisted per-session state prunes on absence from disk, never on poll
       // eligibility: a session that loses eligibility for one cycle (stopped into a
       // non-parked status, worktree temporarily gone) must keep its snapshot and
@@ -678,8 +1083,10 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
       // and CI hysteresis below stay unconditional.
       const loggedBatchFailures = new Set<string>();
       const pollableSessions = [];
+      const pendingAdmissions: Array<() => Promise<void>> = [];
 
-      for (const session of sessions) {
+      for (const target of sessions) {
+        const { session } = target;
         // Skip only when the session is bound to a PR and the snapshot's terminal
         // signal is *for that PR*: terminal state, no new signals possible, and
         // re-polling burns the shared gh rate limit. Scoped by PR number so a
@@ -692,22 +1099,31 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
         // while the session stays bound to that PR number (no `reopened` lifecycle
         // kind exists). MERGED is unconditionally terminal.
         if (isSessionPollGated(session, Date.now())) continue;
-        const existing = snapshots.get(session.id);
-        if (session.pr && existing && hasTerminalSignal(existing.signals, session.pr.number)) {
-          continue;
-        }
-        pollableSessions.push(session);
+        if (hasTerminalSnapshot(target)) continue;
+        pollableSessions.push(target);
       }
 
       const { results: collectedBySession, commit: commitReviewState } =
         await stageGitHubSignalsBatch(
-          pollableSessions,
+          pollableSessions.map(({ session }) => session),
           deps.dataDir,
           deps.projectId,
           deps.sourceId,
           deps.config.maxReviewBatchTargets,
           deps.config.selfMarker,
           deps.config.ignoreChecks,
+          {
+            healthOnly: new Set(
+              pollableSessions
+                .filter((target) => target.healthOnly)
+                .map(({ session }) => session.id),
+            ),
+            boundOwners: new Set(
+              pollableSessions
+                .filter((target) => target.boundOwner)
+                .map(({ session }) => session.id),
+            ),
+          },
         );
       // The code below is synchronous, so this is its only abort point. An abandoned
       // poll must neither emit nor persist: a replacement generation may already hold a
@@ -718,14 +1134,9 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
       // Cursors advance with the emit below: committed earlier, an abort between would skip
       // pages no generation delivered.
       commitReviewState();
-      for (const session of pollableSessions) {
+      for (const { session, routes, healthOnly } of pollableSessions) {
+        if (isSourceAborted()) return;
         try {
-          const restoreReplayId = readGitHubMergeConflictRestoreReplay(
-            deps.dataDir,
-            deps.projectId,
-            deps.sourceId,
-            session.id,
-          );
           const batchResult = collectedBySession.get(session.id);
           if (batchResult?.status !== "skipped" || batchResult.reason !== "capacity") {
             attemptedSessionIds.add(session.id);
@@ -757,19 +1168,19 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
             transientPollBackoff.delete(session.id);
           }
           if (!collected) {
-            snapshots.delete(session.id);
-            deleteReviewSourceSnapshot(
-              deps.dataDir,
-              "github",
-              deps.projectId,
-              deps.sourceId,
-              session.id,
-            );
-            if (restoreReplayId) {
+            for (const route of routes) {
+              route.snapshots.delete(session.id);
+              deleteReviewSourceSnapshot(
+                deps.dataDir,
+                "github",
+                route.projectId,
+                route.sourceId,
+                session.id,
+              );
               clearGitHubMergeConflictRestoreReplay(
                 deps.dataDir,
-                deps.projectId,
-                deps.sourceId,
+                route.projectId,
+                route.sourceId,
                 session.id,
               );
             }
@@ -796,167 +1207,24 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
             });
           }
 
-          const previous = reviewSnapshotBaseline(
-            snapshots.get(session.id),
-            collected.data.prNumber,
-          );
-          const next = new Map(collected.snapshot);
-          // UNKNOWN mergeability is not proof the conflict cleared: keep the prior
-          // signal so the flap neither re-emits it nor mints a clear id.
-          const heldConflict = previous?.get("merge_conflict");
-          if (collected.mergeableUnknown && !next.has("merge_conflict") && heldConflict) {
-            next.set("merge_conflict", heldConflict);
-          }
-          const heldOutOfDate = previous?.get("out_of_date");
-          if (collected.mergeableUnknown && !next.has("out_of_date") && heldOutOfDate) {
-            next.set("out_of_date", heldOutOfDate);
-          }
-          const alertReady = allowsPrAlertIdentity(deps.dataDir, session, collected.data);
-          const alertOwner = readPrAlertOwnership(deps.dataDir, workspaceIdOf(session));
-          const rollbackId =
-            alertReady && alertOwner.state === "owned" && alertOwner.sessionId === session.id
-              ? alertOwner.ownerRollbackId
-              : undefined;
-          const priorSnapshot = snapshots.get(session.id);
-          const recheckRollback =
-            rollbackId !== undefined && rollbackId !== priorSnapshot?.ownerRollbackId;
-          const observedRollbackId = rollbackId ?? priorSnapshot?.ownerRollbackId;
-          if (!alertReady) {
-            for (const kind of PR_ALERT_KINDS) next.delete(kind);
-          }
-          const verdictKeys = [...next.keys()].filter(isLaneVerdictKey);
-          if (verdictKeys.length > 0 && !allowsLaneVerdict(deps.dataDir, session, collected.data)) {
-            for (const key of verdictKeys) next.delete(key);
-          }
-          const firstCi = next.get("ci_failed");
-          if (
-            firstCi &&
-            !firstCi.ciRun &&
-            !previous?.has("ci_failed") &&
-            readPrAlertOwnership(deps.dataDir, workspaceIdOf(session)).state === "owned"
-          ) {
-            next.delete("ci_failed");
-          }
-          const changed = [...next.values()].filter((signal) =>
-            reviewSignalChanged(previous?.get(signal.key), signal),
-          );
-
-          // Built once, handed to both the in-memory map and the on-disk write so
-          // the two copies cannot desync.
-          const priorClearId =
-            priorSnapshot?.prNumber === collected.data.prNumber
-              ? priorSnapshot.mergeConflictClearId
-              : undefined;
-          const mergeConflictClearId =
-            !next.has("merge_conflict") && (!priorClearId || previous?.has("merge_conflict"))
-              ? randomUUID()
-              : priorClearId;
-          const prIdentity = reviewPrIdentity(collected.data);
-          const nextSnapshot: ReviewSnapshot = {
-            prNumber: collected.data.prNumber,
-            signals: next,
-            labelEventsBaselined: prIdentity,
-            ...(mergeConflictClearId !== undefined ? { mergeConflictClearId } : {}),
-            ...(observedRollbackId !== undefined ? { ownerRollbackId: observedRollbackId } : {}),
-          };
-          if (mergeConflictClearId !== undefined)
-            collected.data.mergeConflictClearId = mergeConflictClearId;
-          snapshots.set(session.id, nextSnapshot);
-          writeReviewSourceSnapshot(
-            deps.dataDir,
-            "github",
-            deps.projectId,
-            deps.sourceId,
-            session.id,
-            nextSnapshot,
-          );
-
-          const baselined = lifecycleBaselined.has(session.id);
-          if (!baselined) {
-            recordLifecycleBaselinedSession(
-              deps.dataDir,
-              deps.projectId,
-              deps.sourceId,
-              session.id,
-            );
-            lifecycleBaselined.add(session.id);
-          }
-          const candidates = previous
-            ? changed
-            : emitInitial
-              ? [...next.values()].filter((signal) => !signal.resolvedThread)
-              : [];
-          if (recheckRollback) {
-            for (const key of PR_ALERT_KINDS) {
-              const active = next.get(key);
-              if (key === "ci_failed" && !active?.ciRun) continue;
-              if (active && !candidates.some((candidate) => candidate.kind === active.kind))
-                candidates.push(active);
-            }
-          }
-          // A conflict or CI failure present at the first observation (no snapshot,
-          // rebind, dropped snapshot) pings even when the source does not emit initial
-          // state. Auto-ping dedupe bounds replays after restart.
-          if (!previous) {
-            for (const key of PR_ALERT_KINDS) {
-              const first = next.get(key);
-              // CI without a head commit has no dedupe key: never replay it unguarded.
-              if (key === "ci_failed" && !first?.ciRun) continue;
-              if (first && !candidates.includes(first)) candidates.push(first);
-            }
-          }
-          // Label history on first observation, rebind, or a pre-upgrade snapshot is recorded silently.
-          const labelsBaselined =
-            priorSnapshot?.prNumber === collected.data.prNumber &&
-            priorSnapshot.labelEventsBaselined === prIdentity;
-          const toEmit = candidates.filter(
-            (signal) =>
-              (baselined || !LIFECYCLE_KINDS.has(signal.kind)) &&
-              (labelsBaselined || !LABEL_KINDS.has(signal.kind)),
-          );
-          if (restoreReplayId) {
-            const mergeConflictSignal = next.get("merge_conflict");
-            if (mergeConflictSignal) {
-              // A restore re-delivers the active conflict once: the stored restore id makes
-              // a per-restore revision that passes the (head, base) dedupe; a marker that
-              // outlives its emit repeats the same revision and stays deduped.
-              const replay = {
-                ...mergeConflictSignal,
-                revision: `${mergeConflictSignal.revision ?? ""}:restore:${restoreReplayId}`,
-              };
-              const index = toEmit.findIndex((signal) => signal.key === replay.key);
-              if (index === -1) toEmit.push(replay);
-              else toEmit[index] = replay;
-            }
-            clearGitHubMergeConflictRestoreReplay(
-              deps.dataDir,
-              deps.projectId,
-              deps.sourceId,
-              session.id,
-            );
-          }
-          if (toEmit.length > 0) {
-            emitSignalsByKind(
-              deps,
-              collected.data,
-              toEmit.filter(
-                (signal) =>
-                  !isPrAlertEvent(`github:${signal.kind}`) ||
-                  allowsPrAlertIdentity(deps.dataDir, session, collected.data),
-              ),
-            );
+          for (const route of routes) {
+            const admit = commitObservation({ route, session, healthOnly, emitInitial, collected });
+            if (admit) pendingAdmissions.push(admit);
           }
         } catch (error) {
+          if (isSourceAborted()) return;
           const message = extractGithubErrorText(error);
           if (session.pr && isGitHubPermanentNotFoundError(message, session.pr.number)) {
             if (permanentPrNotFound.get(session.id)?.prNumber !== session.pr.number) {
               const nowMs = Date.now();
+              const prIdentity = bindingIdentity(session.pr);
               permanentPrNotFound.set(session.id, {
                 prNumber: session.pr.number,
+                prIdentity,
                 disabledAtMs: nowMs,
                 lastCheckedAtMs: nowMs,
               });
-              safeRecordPollDisabled(session.id, session.pr.number, nowMs);
+              safeRecordPollDisabled(session.id, session.pr.number, nowMs, prIdentity);
               deps.logger.warn?.(
                 `[source:${deps.projectId}/${deps.sourceId}] signal polling disabled for ${session.id}: PR #${session.pr.number} not found`,
               );
@@ -1015,24 +1283,48 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
       // still raises it regardless.
       lastCycleCiActive = cycleCiActive || (cycleHadPollError && lastCycleCiActive);
 
-      for (const sessionId of [...snapshots.keys()]) {
-        if (!existingSessionIds.has(sessionId)) {
-          snapshots.delete(sessionId);
-          deleteReviewSourceSnapshot(
-            deps.dataDir,
-            "github",
-            deps.projectId,
-            deps.sourceId,
-            sessionId,
-          );
-          clearGitHubMergeConflictRestoreReplay(
-            deps.dataDir,
-            deps.projectId,
-            deps.sourceId,
-            sessionId,
-          );
-          removeLifecycleBaselinedSession(deps.dataDir, deps.projectId, deps.sourceId, sessionId);
-          lifecycleBaselined.delete(sessionId);
+      let retainedAlertSnapshots: Set<string> | undefined;
+      for (const route of [localRoute, ...[...foreignRoutes.values()].flat()]) {
+        for (const sessionId of [...route.snapshots.keys()]) {
+          if (!existingSessionIds.has(sessionId)) {
+            // Keep positive and negative observations until the matching durable
+            // alert settles. A missing snapshot cannot authorize fallback.
+            retainedAlertSnapshots ??= new Set(
+              [...readPendingSendBatches(deps.dataDir, { strict: true }).values()].flatMap(
+                (record) =>
+                  record.prAlert
+                    ? [JSON.stringify([record.projectId, record.sourceId, record.batch.sessionId])]
+                    : [],
+              ),
+            );
+            if (
+              retainedAlertSnapshots.has(
+                JSON.stringify([route.projectId, route.sourceId, sessionId]),
+              )
+            )
+              continue;
+            route.snapshots.delete(sessionId);
+            deleteReviewSourceSnapshot(
+              deps.dataDir,
+              "github",
+              route.projectId,
+              route.sourceId,
+              sessionId,
+            );
+            clearGitHubMergeConflictRestoreReplay(
+              deps.dataDir,
+              route.projectId,
+              route.sourceId,
+              sessionId,
+            );
+            removeLifecycleBaselinedSession(
+              deps.dataDir,
+              route.projectId,
+              route.sourceId,
+              sessionId,
+            );
+            if (route === localRoute) lifecycleBaselined.delete(sessionId);
+          }
         }
       }
       pruneIgnoredFeedback(existingSessionIds);
@@ -1079,6 +1371,10 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
 
       for (const sessionId of [...transientPollBackoff.keys()]) {
         if (!currentSessionIds.has(sessionId)) transientPollBackoff.delete(sessionId);
+      }
+      for (const admit of pendingAdmissions) {
+        if (isSourceAborted()) return;
+        await admit();
       }
     } finally {
       polling = false;
@@ -1176,6 +1472,7 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
   };
 
   const timer = startInterval(() => {
+    if (!pollingStarted) return;
     try {
       if (!shouldPollThisTick()) return;
     } catch (error) {
@@ -1185,7 +1482,7 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
     firePollCycle(false);
   }, deps.config.intervalMs);
 
-  if (!deps.config.runOnStart) {
+  if (!deps.config.runOnStart && pollingStarted) {
     if (deps.deferInitialSync) {
       firePollCycle(false);
     } else {
@@ -1202,7 +1499,16 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
     ...(deps.config.runOnStart
       ? {
           runOnStart(): void {
-            firePollCycle(true);
+            if (pollingStarted) firePollCycle(true);
+          },
+        }
+      : {}),
+    ...(deps.githubPolling
+      ? {
+          startPolling(): void {
+            if (pollingStarted || stopped) return;
+            pollingStarted = true;
+            if (!deps.config.runOnStart) firePollCycle(false);
           },
         }
       : {}),

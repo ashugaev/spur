@@ -205,14 +205,12 @@ describe("github poll-disabled registry survives a real restart", () => {
 
     const handleAfterWindow = await startHandle(dataDir);
     handleAfterWindow.runOnStart?.();
-    await flushPollCycle();
-    await vi.waitFor(() => expect(ghTransportMock).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() =>
+      expect(
+        readReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-a1b2"),
+      ).toMatchObject({ prNumber: 42 }),
+    );
     await handleAfterWindow.stop();
     expect(ghTransportMock).toHaveBeenCalledTimes(1);
-    expect(
-      readReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-a1b2"),
-    ).toMatchObject({
-      prNumber: 42,
-    });
   });
 });

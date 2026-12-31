@@ -1240,6 +1240,7 @@ export async function startServer(
       const nextSources = await startConfiguredSources({
         config: service.config,
         bus,
+        admitPrAlert: nextTriggers.admitPrAlert,
         logger: {
           ...(logger.info ? { info: logger.info } : {}),
           ...(logger.warn ? { warn: logger.warn } : {}),

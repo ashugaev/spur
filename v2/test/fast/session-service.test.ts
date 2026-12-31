@@ -87,7 +87,7 @@ import {
   snapshotListenersMock,
   snapshotProcessesMock,
   sidecarTmuxAliveMock,
-  refreshTmuxFleetSnapshotMock,
+  readFreshTmuxFleetNamesMock,
   listTmuxSessionNamesMock,
   getTmuxSessionActivityMock,
   getTmuxPanePidMock,
@@ -282,7 +282,11 @@ import { promisify } from "node:util";
 import { parse as parseYaml } from "yaml";
 import { resolveBootstrapConfigReferencePath } from "../../src/bootstrap-prompt.js";
 import { buildIsolatedProjectConfig } from "../../src/isolated-project-config.js";
-import { readPrAlertOwnership, writeWorkspaceState } from "../../src/workspace-store.js";
+import {
+  readPrAlertOwnership,
+  readWorkspaceState,
+  writeWorkspaceState,
+} from "../../src/workspace-store.js";
 import type * as CloseoutArchive from "../../src/closeout-archive.js";
 import { writeCloseoutArchive } from "../../src/closeout-archive.js";
 import { allowsPrAlertBatch } from "../../src/pr-alert-owner.js";
@@ -1333,6 +1337,623 @@ describe("SessionService", () => {
       });
       expect(sessions.get("api-2")?.prAlertTransfer).toBeUndefined();
       service.dispose();
+    });
+
+    it.each(["before admission", "after admission"] as const)(
+      "defers automatic PR restore when a prelaunch handoff transfer is pending %s",
+      async (timing) => {
+        const config = configurePrAlerts();
+        const predecessor = sessionRecord({ id: "api-1", status: "stopped" });
+        const successor = sessionRecord({
+          id: "api-2",
+          status: "errored",
+          launchCommand: "",
+          handoffSourceId: predecessor.id,
+          prAlertTransfer: {
+            kind: "owner",
+            predecessorWorkspaceId: predecessor.id,
+            predecessorSessionId: predecessor.id,
+          },
+        });
+        const initial =
+          timing === "before admission"
+            ? successor
+            : sessionRecord({
+                id: successor.id,
+                status: successor.status,
+                handoffSourceId: predecessor.id,
+              });
+        const sessions = createSessionStore(predecessor, initial);
+        const authority = { state: "owned", sessionId: successor.id } as const;
+        const retired = {
+          state: "retired",
+          successorWorkspaceId: successor.id,
+          successorSessionId: successor.id,
+        } as const;
+        writeWorkspaceState(config.dataDir, successor.id, { prAlertOwner: authority });
+        writeWorkspaceState(config.dataDir, predecessor.id, { prAlertOwner: retired });
+        const { SessionService, SessionStartingError } = await loadSessionServiceModule();
+        const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z", {
+          deferBackgroundLoops: true,
+        });
+        const allowPrAlertRestore = vi.fn((current: SessionRecord) => {
+          const owner = readPrAlertOwnership(config.dataDir, current.id);
+          return owner.state === "owned" && owner.sessionId === current.id;
+        });
+        if (timing === "after admission") {
+          allowPrAlertRestore.mockImplementationOnce(() => {
+            sessions.set(successor.id, successor);
+            return true;
+          });
+        }
+        getTmuxSessionPresenceMock.mockClear();
+        try {
+          await expect(
+            service.restore(successor.id, {}, { allowPrAlertRestore }),
+          ).rejects.toBeInstanceOf(SessionStartingError);
+          expect(sessions.get(successor.id)).toEqual(successor);
+          expect(readPrAlertOwnership(config.dataDir, successor.id)).toEqual(authority);
+          expect(readPrAlertOwnership(config.dataDir, predecessor.id)).toEqual(retired);
+          expect(getTmuxSessionPresenceMock).not.toHaveBeenCalled();
+          expect(createTmuxSessionMock).not.toHaveBeenCalled();
+        } finally {
+          service.dispose();
+        }
+      },
+    );
+
+    describe("persisted unlaunched handoff PR rollback", () => {
+      function seedRollback(
+        workspace: "separate" | "shared",
+        stage: "transferred" | "retired" | "restored" = "transferred",
+      ) {
+        const { dataDir } = configurePrAlerts();
+        const predecessor = sessionRecord({
+          id: "api-1",
+          status: "stopped",
+          stopReason: "manual_pause",
+        });
+        const successor = sessionRecord({
+          id: "api-2",
+          status: "errored",
+          launchCommand: "",
+          ...(workspace === "shared" ? { workspaceId: predecessor.id } : {}),
+          handoffSourceId: predecessor.id,
+          prAlertTransfer: {
+            kind: "owner",
+            predecessorWorkspaceId: predecessor.id,
+            predecessorSessionId: predecessor.id,
+          },
+        });
+        const successorWorkspace = successor.workspaceId ?? successor.id;
+        const sessions = createSessionStore(predecessor, successor);
+        const successorOwned = { state: "owned", sessionId: successor.id } as const;
+        const successorRetired = {
+          state: "retired",
+          successorWorkspaceId: predecessor.id,
+          successorSessionId: predecessor.id,
+        } as const;
+        const predecessorOwned = {
+          state: "owned",
+          sessionId: predecessor.id,
+          ownerRollbackId: stage === "restored" ? "existing-rollback" : successor.id,
+        } as const;
+        const predecessorRetired = {
+          state: "retired",
+          successorWorkspaceId: successorWorkspace,
+          successorSessionId: successor.id,
+        } as const;
+        const binding = {
+          pr: { number: 42, repo: "acme/api", url: "https://github.com/acme/api/pull/42" },
+          slots: { links: [{ label: "task", url: "https://example.com/task" }] },
+        };
+        writeWorkspaceState(dataDir, predecessor.id, {
+          ...binding,
+          prAlertOwner:
+            stage === "restored"
+              ? predecessorOwned
+              : workspace === "shared"
+                ? successorOwned
+                : predecessorRetired,
+        });
+        if (workspace === "separate") {
+          writeWorkspaceState(dataDir, successorWorkspace, {
+            ...binding,
+            prAlertOwner: stage === "transferred" ? successorOwned : successorRetired,
+          });
+        }
+        getTmuxSessionPresenceMock.mockResolvedValue({ present: false, unresponsive: false });
+        findForeignAgentProcessesForSessionMock.mockResolvedValue({ status: "ok", pids: [] });
+        return {
+          dataDir,
+          sessions,
+          predecessor,
+          successor,
+          successorWorkspace,
+          binding,
+          predecessorOwned,
+          successorRetired,
+        };
+      }
+
+      async function bootRollback() {
+        const service = await createDisposedSessionService();
+        try {
+          const report = await service.reconcileStoppedSessions();
+          await service.settleBackgroundSpawns();
+          return report;
+        } finally {
+          service.dispose();
+          await service.settleBackgroundSpawns();
+        }
+      }
+
+      function timeoutFirstRollbackProbe() {
+        let notify = () => {};
+        const probed = new Promise<void>((resolve) => {
+          notify = resolve;
+        });
+        getTmuxSessionPresenceMock.mockImplementationOnce(async () => {
+          notify();
+          return { present: false, unresponsive: true, diagnostic: "tmux deadline" };
+        });
+        return probed;
+      }
+
+      function rollbackProbeCount(session: SessionRecord) {
+        return getTmuxSessionPresenceMock.mock.calls.filter(
+          ([pane, options]) => pane === session.tmuxSession && options?.fresh,
+        ).length;
+      }
+
+      it.each([
+        ["separate", "transferred"],
+        ["separate", "retired"],
+        ["separate", "restored"],
+        ["shared", "transferred"],
+        ["shared", "restored"],
+      ] as const)("resumes %s PR rollback at %s on boot", async (workspace, stage) => {
+        const fixture = seedRollback(workspace, stage);
+        const { dataDir, predecessor, successor, sessions } = fixture;
+        expect(await bootRollback()).toMatchObject({ scanned: 0, drifted: 0 });
+        expect(sessions.get(successor.id)?.prAlertTransfer).toBeUndefined();
+        expect(sessions.get(predecessor.id)).toEqual(predecessor);
+        expect(readWorkspaceState(dataDir, predecessor.id)).toMatchObject({
+          ...fixture.binding,
+          prAlertOwner: fixture.predecessorOwned,
+        });
+        if (workspace === "separate") {
+          expect(readWorkspaceState(dataDir, fixture.successorWorkspace)).toMatchObject({
+            ...fixture.binding,
+            prAlertOwner: fixture.successorRetired,
+          });
+        }
+        expect(findForeignAgentProcessesForSessionMock).toHaveBeenCalledWith(
+          expect.objectContaining({ sessionId: successor.id, requireOwnershipProof: true }),
+        );
+        const settled = sessions.get(successor.id);
+        findForeignAgentProcessesForSessionMock.mockClear();
+        await bootRollback();
+        expect(findForeignAgentProcessesForSessionMock).not.toHaveBeenCalled();
+        expect(sessions.get(successor.id)).toEqual(settled);
+        expect(readPrAlertOwnership(dataDir, predecessor.id)).toEqual(fixture.predecessorOwned);
+        expect(createTmuxSessionMock).not.toHaveBeenCalled();
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+        expect(killTmuxSessionMock).not.toHaveBeenCalled();
+      });
+
+      it.each(["live pane", "tmux error", "detached process"] as const)(
+        "leaves the handoff PR rollback pending with %s on boot",
+        async (blocker) => {
+          const { dataDir, predecessor, successor, sessions } = seedRollback("separate");
+          if (blocker === "live pane" || blocker === "tmux error") {
+            getTmuxSessionPresenceMock.mockResolvedValue({
+              present: blocker === "live pane",
+              unresponsive: false,
+              ...(blocker === "tmux error" ? { diagnostic: "tmux access denied" } : {}),
+            });
+          } else {
+            findForeignAgentProcessesForSessionMock.mockResolvedValue({
+              status: "ok",
+              pids: [4242],
+            });
+          }
+          const prior = readPrAlertOwnership(dataDir, predecessor.id);
+          const owner = readPrAlertOwnership(dataDir, successor.id);
+          const service = await createDisposedSessionService();
+          try {
+            await service.reconcileStoppedSessions();
+            await service.settleBackgroundSpawns();
+            await sessionServiceInternals(service).reapOrphanedTmux();
+            await service.settleBackgroundSpawns();
+            expect(rollbackProbeCount(successor)).toBe(1);
+            expect(sessions.get(successor.id)).toEqual(successor);
+            expect(readPrAlertOwnership(dataDir, predecessor.id)).toEqual(prior);
+            expect(readPrAlertOwnership(dataDir, successor.id)).toEqual(owner);
+            expect(createTmuxSessionMock).not.toHaveBeenCalled();
+            expect(killTmuxSessionMock).not.toHaveBeenCalled();
+          } finally {
+            service.dispose();
+            await service.settleBackgroundSpawns();
+          }
+        },
+      );
+
+      it.each(["unavailable", "thrown"] as const)(
+        "resumes a half-retired PR rollback after a %s detached scan becomes readable",
+        async (failure) => {
+          const fixture = seedRollback("separate", "retired");
+          const { dataDir, predecessor, successor, sessions } = fixture;
+          const prior = readPrAlertOwnership(dataDir, predecessor.id);
+          if (failure === "unavailable")
+            findForeignAgentProcessesForSessionMock.mockResolvedValue({ status: "unavailable" });
+          else findForeignAgentProcessesForSessionMock.mockRejectedValue(new Error("ps failed"));
+          const service = await createDisposedSessionService();
+          const internals = sessionServiceInternals(service);
+          try {
+            await service.reconcileStoppedSessions();
+            await service.settleBackgroundSpawns();
+            expect(rollbackProbeCount(successor)).toBe(1);
+            expect(sessions.get(successor.id)).toEqual(successor);
+            expect(readPrAlertOwnership(dataDir, predecessor.id)).toEqual(prior);
+            expect(readPrAlertOwnership(dataDir, successor.id)).toEqual(fixture.successorRetired);
+
+            await internals.reapOrphanedTmux();
+            await service.settleBackgroundSpawns();
+            expect(rollbackProbeCount(successor)).toBe(2);
+            expect(sessions.get(successor.id)).toEqual(successor);
+            expect(readPrAlertOwnership(dataDir, predecessor.id)).toEqual(prior);
+            expect(readPrAlertOwnership(dataDir, successor.id)).toEqual(fixture.successorRetired);
+
+            findForeignAgentProcessesForSessionMock.mockResolvedValue({ status: "ok", pids: [] });
+            await internals.reapOrphanedTmux();
+            await service.settleBackgroundSpawns();
+            expect(rollbackProbeCount(successor)).toBe(3);
+            expect(sessions.get(successor.id)?.prAlertTransfer).toBeUndefined();
+            expect(sessions.get(predecessor.id)).toEqual(predecessor);
+            expect(readPrAlertOwnership(dataDir, predecessor.id)).toEqual(fixture.predecessorOwned);
+            expect(readPrAlertOwnership(dataDir, successor.id)).toEqual(fixture.successorRetired);
+            expect(createTmuxSessionMock).not.toHaveBeenCalled();
+            expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+          } finally {
+            service.dispose();
+            await service.settleBackgroundSpawns();
+          }
+        },
+      );
+
+      it("retries a tmux timeout without blocking automatic restore admission or holding locks during backoff", async () => {
+        const fixture = seedRollback("separate", "retired");
+        const { dataDir, predecessor, successor, sessions } = fixture;
+        const probed = timeoutFirstRollbackProbe();
+        const service = await createDisposedSessionService();
+        const internals = sessionServiceInternals(service);
+        try {
+          await service.reconcileStoppedSessions();
+          await probed;
+          await internals.withPaneWriteLock(successor.tmuxSession, () =>
+            internals.withSessionLifecycleLocks([predecessor.id, successor.id], async () => {
+              expect(rollbackProbeCount(successor)).toBe(1);
+              expect(sessions.get(successor.id)).toEqual(successor);
+              const lifecycle = internals.lifecycle.snapshot(successor.id);
+              await expect(
+                service.restore(successor.id, {}, { allowPrAlertRestore: () => true }),
+              ).rejects.toThrow(/Handoff recovery is still pending/);
+              expect(internals.lifecycle.snapshot(successor.id)).toEqual(lifecycle);
+              sessions.set(successor.id, { ...successor, updatedAt: "2026-03-18T10:02:00.000Z" });
+            }),
+          );
+          await service.reconcileStoppedSessions();
+          await service.settleBackgroundSpawns();
+          expect(rollbackProbeCount(successor)).toBe(2);
+          expect(sessions.get(successor.id)?.prAlertTransfer).toBeUndefined();
+          expect(readPrAlertOwnership(dataDir, predecessor.id)).toEqual(fixture.predecessorOwned);
+          expect(readPrAlertOwnership(dataDir, successor.id)).toEqual(fixture.successorRetired);
+        } finally {
+          service.dispose();
+          await service.settleBackgroundSpawns();
+        }
+      });
+
+      it("uses one fresh rollback probe per readable absent fleet observation after the timeout burst", async () => {
+        const fixture = seedRollback("separate", "retired");
+        const { dataDir, predecessor, successor, sessions } = fixture;
+        getTmuxSessionPresenceMock.mockResolvedValue({ present: false, unresponsive: true });
+        const service = await createDisposedSessionService();
+        const internals = sessionServiceInternals(service);
+        try {
+          await service.reconcileStoppedSessions();
+          await service.settleBackgroundSpawns();
+          expect(rollbackProbeCount(successor)).toBe(3);
+
+          readFreshTmuxFleetNamesMock.mockResolvedValueOnce(null);
+          await internals.reapOrphanedTmux();
+          readFreshTmuxFleetNamesMock.mockResolvedValueOnce(new Set([successor.tmuxSession]));
+          await internals.reapOrphanedTmux();
+          await service.settleBackgroundSpawns();
+          expect(rollbackProbeCount(successor)).toBe(3);
+
+          let release = () => {};
+          const pause = new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          let notify = () => {};
+          const probing = new Promise<void>((resolve) => {
+            notify = resolve;
+          });
+          getTmuxSessionPresenceMock.mockImplementationOnce(async () => {
+            notify();
+            await pause;
+            return { present: false, unresponsive: true };
+          });
+          await internals.reapOrphanedTmux();
+          await probing;
+          try {
+            await internals.reapOrphanedTmux();
+            expect(rollbackProbeCount(successor)).toBe(4);
+          } finally {
+            release();
+          }
+          await service.settleBackgroundSpawns();
+          expect(rollbackProbeCount(successor)).toBe(4);
+          expect(sessions.get(successor.id)).toEqual(successor);
+
+          getTmuxSessionPresenceMock.mockResolvedValue({ present: false, unresponsive: false });
+          await internals.reapOrphanedTmux();
+          await service.settleBackgroundSpawns();
+          expect(rollbackProbeCount(successor)).toBe(5);
+          expect(sessions.get(successor.id)?.prAlertTransfer).toBeUndefined();
+          expect(readPrAlertOwnership(dataDir, predecessor.id)).toEqual(fixture.predecessorOwned);
+          expect(readPrAlertOwnership(dataDir, successor.id)).toEqual(fixture.successorRetired);
+        } finally {
+          service.dispose();
+          await service.settleBackgroundSpawns();
+        }
+      });
+
+      it("caps tmux rollback retries per retained transfer until a restart", async () => {
+        const fixture = seedRollback("separate", "retired");
+        const { dataDir, predecessor, successor, sessions } = fixture;
+        getTmuxSessionPresenceMock.mockResolvedValue({ present: false, unresponsive: true });
+        const service = await createDisposedSessionService();
+        try {
+          await service.reconcileStoppedSessions();
+          await service.settleBackgroundSpawns();
+          expect(rollbackProbeCount(successor)).toBe(3);
+          await service.reconcileStoppedSessions();
+          await service.settleBackgroundSpawns();
+          expect(rollbackProbeCount(successor)).toBe(3);
+          expect(sessions.get(successor.id)).toEqual(successor);
+          expect(readPrAlertOwnership(dataDir, successor.id)).toEqual(fixture.successorRetired);
+        } finally {
+          service.dispose();
+          await service.settleBackgroundSpawns();
+        }
+        getTmuxSessionPresenceMock.mockResolvedValue({ present: false, unresponsive: false });
+        await bootRollback();
+        expect(rollbackProbeCount(successor)).toBe(4);
+        expect(sessions.get(successor.id)?.prAlertTransfer).toBeUndefined();
+        expect(readPrAlertOwnership(dataDir, predecessor.id)).toEqual(fixture.predecessorOwned);
+      });
+
+      it.each(["authority", "successor runtime"] as const)(
+        "stops rollback before another probe when %s changes during backoff",
+        async (change) => {
+          const fixture = seedRollback("separate", "retired");
+          const { dataDir, predecessor, successor, sessions } = fixture;
+          const originalOwner = readPrAlertOwnership(dataDir, predecessor.id);
+          const newOwner = { ...fixture.predecessorOwned, ownerRollbackId: "later-successor" };
+          const newerRecord = { ...successor, worktreePath: "/repo/api/new-worktree" };
+          const probed = timeoutFirstRollbackProbe();
+          const service = await createDisposedSessionService();
+          try {
+            await service.reconcileStoppedSessions();
+            await probed;
+            await sessionServiceInternals(service).withPaneWriteLock(
+              successor.tmuxSession,
+              async () => {
+                if (change === "authority") {
+                  writeWorkspaceState(dataDir, predecessor.id, {
+                    ...fixture.binding,
+                    prAlertOwner: newOwner,
+                  });
+                } else sessions.set(successor.id, newerRecord);
+              },
+            );
+            await service.settleBackgroundSpawns();
+            expect(rollbackProbeCount(successor)).toBe(1);
+            expect(sessions.get(successor.id)).toEqual(
+              change === "authority" ? successor : newerRecord,
+            );
+            expect(readPrAlertOwnership(dataDir, predecessor.id)).toEqual(
+              change === "authority" ? newOwner : originalOwner,
+            );
+            expect(readPrAlertOwnership(dataDir, successor.id)).toEqual(fixture.successorRetired);
+          } finally {
+            service.dispose();
+            await service.settleBackgroundSpawns();
+          }
+        },
+      );
+
+      it("rejects a stale absence result and rechecks the current record at maintenance", async () => {
+        const fixture = seedRollback("separate", "retired");
+        const { dataDir, predecessor, successor, sessions } = fixture;
+        const newerRecord = { ...successor, updatedAt: "2026-03-18T10:02:00.000Z" };
+        findForeignAgentProcessesForSessionMock.mockImplementationOnce(async () => {
+          sessions.set(successor.id, newerRecord);
+          return { status: "ok", pids: [] };
+        });
+        const service = await createDisposedSessionService();
+        try {
+          await service.reconcileStoppedSessions();
+          await service.settleBackgroundSpawns();
+          expect(rollbackProbeCount(successor)).toBe(1);
+          expect(sessions.get(successor.id)).toEqual(newerRecord);
+          expect(readPrAlertOwnership(dataDir, predecessor.id).state).toBe("retired");
+          await sessionServiceInternals(service).reapOrphanedTmux();
+          await service.settleBackgroundSpawns();
+          expect(rollbackProbeCount(successor)).toBe(2);
+          expect(sessions.get(successor.id)?.prAlertTransfer).toBeUndefined();
+          expect(readPrAlertOwnership(dataDir, predecessor.id)).toEqual(fixture.predecessorOwned);
+        } finally {
+          service.dispose();
+          await service.settleBackgroundSpawns();
+        }
+      });
+
+      it("cancels delayed handoff rollback probes on disposal and retains the transfer", async () => {
+        const { successor, sessions } = seedRollback("separate", "retired");
+        const probed = timeoutFirstRollbackProbe();
+        const service = await createDisposedSessionService();
+        try {
+          await service.reconcileStoppedSessions();
+          await probed;
+          await sessionServiceInternals(service).withPaneWriteLock(
+            successor.tmuxSession,
+            async () => {
+              expect(rollbackProbeCount(successor)).toBe(1);
+            },
+          );
+        } finally {
+          service.dispose();
+          await service.settleBackgroundSpawns();
+        }
+        expect(rollbackProbeCount(successor)).toBe(1);
+        expect(sessions.get(successor.id)).toEqual(successor);
+      });
+
+      it("preserves newer PR authority observed during handoff rollback probing", async () => {
+        const fixture = seedRollback("separate", "retired");
+        const { dataDir, predecessor, successor, sessions } = fixture;
+        const newOwner = { ...fixture.predecessorOwned, ownerRollbackId: "later-successor" };
+        findForeignAgentProcessesForSessionMock.mockImplementationOnce(async () => {
+          writeWorkspaceState(dataDir, predecessor.id, {
+            ...fixture.binding,
+            prAlertOwner: newOwner,
+          });
+          return { status: "ok", pids: [] };
+        });
+        await bootRollback();
+        expect(sessions.get(successor.id)).toEqual(successor);
+        expect(readPrAlertOwnership(dataDir, predecessor.id)).toEqual(newOwner);
+        expect(readPrAlertOwnership(dataDir, successor.id)).toEqual(fixture.successorRetired);
+      });
+
+      it("still resumes pending PR rollback when ordinary boot reconciliation fails", async () => {
+        const { sessions, successor } = seedRollback("separate", "retired");
+        const running = sessionRecord({ id: "api-3" });
+        sessions.set(running.id, running);
+        const service = await createDisposedSessionService();
+        const failure = new Error("runtime read failed");
+        vi.spyOn(sessionServiceInternals(service), "readRuntimeSnapshot").mockRejectedValue(
+          failure,
+        );
+        try {
+          await expect(service.reconcileStoppedSessions()).rejects.toBe(failure);
+          await service.settleBackgroundSpawns();
+          expect(sessions.get(successor.id)?.prAlertTransfer).toBeUndefined();
+        } finally {
+          service.dispose();
+          await service.settleBackgroundSpawns();
+        }
+      });
+
+      it.each(["before the probe", "during the probe"] as const)(
+        "holds PR rollback if a competing predecessor handoff starts %s",
+        async (timing) => {
+          const { sessions, predecessor, successor } = seedRollback("separate");
+          const service = await createDisposedSessionService();
+          const internals = sessionServiceInternals(service);
+          const { handoffsInFlight } = internals;
+          const register = () =>
+            handoffsInFlight.set(predecessor.id, { token: Symbol("handoff"), phase: "waiting" });
+          if (timing === "before the probe") register();
+          else
+            findForeignAgentProcessesForSessionMock.mockImplementationOnce(async () => {
+              register();
+              return { status: "ok", pids: [] };
+            });
+          try {
+            await service.reconcileStoppedSessions();
+            await service.settleBackgroundSpawns();
+            expect(sessions.get(successor.id)).toEqual(successor);
+            handoffsInFlight.delete(predecessor.id);
+            await internals.reapOrphanedTmux();
+            await service.settleBackgroundSpawns();
+            expect(sessions.get(successor.id)?.prAlertTransfer).toBeUndefined();
+          } finally {
+            service.dispose();
+            await service.settleBackgroundSpawns();
+          }
+        },
+      );
+
+      it("starts immediate PR rollback after the original handoff releases its registration", async () => {
+        const fixture = seedRollback("shared");
+        const { dataDir, predecessor, successor, sessions } = fixture;
+        writeWorkspaceState(dataDir, predecessor.id, {
+          ...fixture.binding,
+          prAlertOwner: { state: "owned", sessionId: predecessor.id },
+        });
+        sessions.delete(successor.id);
+        workspaceExistsMock.mockReturnValue(true);
+        const service = await createDisposedSessionService();
+        const { handoffsInFlight } = sessionServiceInternals(service);
+        const internals = service as unknown as {
+          handoffSuccessors: Map<string, string>;
+          failUnlaunchedHandoff(record: SessionRecord, error: string): SessionRecord;
+        };
+        const failure = new Error("prelaunch cancelled");
+        vi.spyOn(service, "spawn").mockImplementationOnce(async () => {
+          const unlaunched = { ...successor, status: "spawning" as const };
+          sessions.set(successor.id, unlaunched);
+          writeWorkspaceState(dataDir, predecessor.id, {
+            ...fixture.binding,
+            prAlertOwner: { state: "owned", sessionId: successor.id },
+          });
+          internals.handoffSuccessors.set(successor.id, predecessor.id);
+          internals.failUnlaunchedHandoff(unlaunched, failure.message);
+          expect(handoffsInFlight.has(predecessor.id)).toBe(true);
+          expect(sessions.get(successor.id)?.prAlertTransfer).toBeDefined();
+          throw failure;
+        });
+        try {
+          await expect(
+            service.handoff(
+              predecessor.id,
+              { agent: "claude" },
+              { todoActor: { kind: "human", origin: "cli" } },
+            ),
+          ).rejects.toBe(failure);
+          await service.settleBackgroundSpawns();
+          expect(handoffsInFlight.has(predecessor.id)).toBe(false);
+          expect(sessions.get(successor.id)?.prAlertTransfer).toBeUndefined();
+          expect(readPrAlertOwnership(dataDir, predecessor.id)).toEqual(fixture.predecessorOwned);
+        } finally {
+          service.dispose();
+          await service.settleBackgroundSpawns();
+        }
+      });
+
+      it("rolls back ownership after manual inspection proves an interrupted handoff never launched", async () => {
+        const fixture = seedRollback("separate");
+        const { dataDir, predecessor, successor, sessions } = fixture;
+        sessions.set(successor.id, { ...successor, status: "stopped", stopReason: "runtime_lost" });
+        const service = await createDisposedSessionService();
+        try {
+          await expect(service.restore(successor.id)).rejects.toThrow("did not launch");
+          await service.settleBackgroundSpawns();
+          expect(sessions.get(successor.id)?.prAlertTransfer).toBeUndefined();
+          expect(sessions.get(predecessor.id)).toEqual(predecessor);
+          expect(readPrAlertOwnership(dataDir, predecessor.id)).toEqual(fixture.predecessorOwned);
+          expect(readPrAlertOwnership(dataDir, successor.id)).toEqual(fixture.successorRetired);
+          expect(createTmuxSessionMock).not.toHaveBeenCalled();
+        } finally {
+          service.dispose();
+          await service.settleBackgroundSpawns();
+        }
+      });
     });
 
     it("rejects a competing owner before allocation while the first request awaits its disk probe", async () => {
@@ -72566,8 +73187,9 @@ describe("SessionService", () => {
           sessionGc: { ...baseConfig().sessionGc, enabled: true, olderThanDays: 0 },
         });
         archiveSessionsMock.mockReturnValueOnce({
-          archivedIds: ["api-1"] as never[],
+          archivedIds: ["api-1"],
           retainedAnchorIds: [],
+          collisionIds: [],
           archiveDir: "/tmp/sessions-archive",
         });
         readCodexConversationTailMock.mockResolvedValue(
@@ -75304,12 +75926,12 @@ describe("SessionService", () => {
       tmuxSessionExistsMock.mockResolvedValue(false);
       const { SessionService } = await loadSessionServiceModule();
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
-      refreshTmuxFleetSnapshotMock.mockClear();
+      readFreshTmuxFleetNamesMock.mockClear();
       getTmuxSessionPresenceMock.mockClear();
 
       await vi.advanceTimersByTimeAsync(5 * 60 * 1000);
 
-      expect(refreshTmuxFleetSnapshotMock).toHaveBeenCalledTimes(1);
+      expect(readFreshTmuxFleetNamesMock).toHaveBeenCalledTimes(1);
       expect(freshPresenceNames().filter((name) => names.includes(name))).toEqual([]);
       expect(killTmuxSessionMock).not.toHaveBeenCalled();
       service.dispose();
@@ -75495,11 +76117,12 @@ describe("SessionService", () => {
       killTmuxSessionMock.mockClear();
       // reopen() flips the record to stopped after the pass's listSessions,
       // while the snapshot still reads the pane absent.
-      refreshTmuxFleetSnapshotMock.mockImplementationOnce(async () => {
+      readFreshTmuxFleetNamesMock.mockImplementationOnce(async () => {
         sessions.set("api-1", {
           ...(sessions.get("api-1") as SessionRecord),
           status: "stopped",
         });
+        return new Set();
       });
 
       await service.reapOrphanedTmux();
@@ -100152,6 +100775,82 @@ describe("SessionService", () => {
     });
 
     describe("automatic runtime recovery restore boundary", () => {
+      it.each(["PR alert", "runtime recovery"] as const)(
+        "lets %s win a concurrent restore without replaying the conflict",
+        async (winner) => {
+          const record = lostRecord();
+          const { service, sessions, internals, tick } = await recoverySetup(record);
+          service.applyConfig(
+            {
+              ...service.config,
+              projects: {
+                ...service.config.projects,
+                api: {
+                  ...service.config.projects.api!,
+                  sources: {
+                    gh: {
+                      type: "github",
+                      runOnStart: false,
+                      intervalMs: 1_000,
+                      emitExisting: false,
+                    },
+                  },
+                },
+              },
+            },
+            [],
+          );
+          const launch = gate();
+          createTmuxSessionMock.mockImplementationOnce(async () => {
+            launch.enter();
+            await launch.blocked;
+          });
+          tmuxSessionExistsMock.mockResolvedValueOnce(false).mockResolvedValue(true);
+          const restore = service.restore.bind(service);
+          const restoreAlert = () => restore(record.id, {}, { allowPrAlertRestore: () => true });
+          let alert: Promise<SessionView> | undefined;
+          if (winner === "PR alert") {
+            vi.spyOn(service, "restore").mockImplementationOnce((...args) => {
+              // Runtime recovery has reserved its attempt but has not acquired the lifecycle.
+              alert = restoreAlert();
+              return restore(...args);
+            });
+          }
+          const pending = tick();
+          try {
+            if (winner === "PR alert") {
+              await pending;
+              expect(sessions.get(record.id)?.runtimeRecovery).toMatchObject({
+                attempts: 0,
+                refundedAt: expect.any(String),
+              });
+              expect(sessions.get(record.id)?.runtimeRecovery?.contextSentAt).toBeUndefined();
+            }
+            await launch.entered;
+            if (winner === "runtime recovery") {
+              await expect(restoreAlert()).rejects.toMatchObject({
+                payload: { code: "session_lifecycle_conflict" },
+              });
+              expect(sessions.get(record.id)?.runtimeRecovery?.attempts).toBe(1);
+            }
+            launch.release();
+            await pending;
+            await alert;
+            expect(sessions.get(record.id)?.status).toBe("running");
+            const lifecycle = internals.lifecycle.snapshot(record.id);
+            await expect(restoreAlert()).resolves.toMatchObject({ status: "running" });
+            expect(internals.lifecycle.snapshot(record.id)).toEqual(lifecycle);
+            expect(createTmuxSessionMock).toHaveBeenCalledTimes(1);
+            expect(requestGitHubMergeConflictRestoreReplayMock).not.toHaveBeenCalled();
+          } finally {
+            launch.release();
+            await pending;
+            await alert?.catch(() => undefined);
+            service.dispose();
+          }
+        },
+      );
+
       it("does not write a replacement episode when readiness rejects the old automatic claim", async () => {
         const { service, sessions, internals, tick } = await recoverySetup(lostRecord());
         const lock = gate();

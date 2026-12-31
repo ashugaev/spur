@@ -3,7 +3,13 @@ import { randomUUID } from "node:crypto";
 import type { EventBus } from "../event-bus.js";
 import { logSpurEvent } from "../event-log.js";
 import { resolveWebBaseUrl } from "../ports.js";
-import type { AppConfig, ProjectListEntry, SourceConfig, SourceType } from "../types.js";
+import type {
+  AppConfig,
+  GitHubSourceConfig,
+  ProjectListEntry,
+  SourceConfig,
+  SourceType,
+} from "../types.js";
 import { cronSourceModule } from "./cron.js";
 import { githubCiSourceModule } from "./github-ci.js";
 import { githubSourceModule } from "./github.js";
@@ -38,6 +44,7 @@ interface StartConfiguredSourcesDeps {
   listProjects?(): Promise<SourceProjectListItem[]>;
   workbench?: SourceWorkbench;
   telegramConversations?: SourceStartDeps["telegramConversations"];
+  admitPrAlert?: NonNullable<SourceStartDeps["githubPolling"]>["admitPrAlert"];
 }
 
 /**
@@ -99,6 +106,18 @@ export async function startConfiguredSources(
 ): Promise<SourceGroupController> {
   const logger = deps.logger ?? {};
   const startedSources: StartedSource[] = [];
+  const githubProjects = new Set<string>();
+  let foreignPoller: StartedSource | undefined;
+  const githubConfigs = new Map(
+    Object.entries(deps.config.projects).map(([id, project]) => [
+      id,
+      new Map(
+        Object.entries(project.sources).filter(
+          (entry): entry is [string, GitHubSourceConfig] => entry[1].type === "github",
+        ),
+      ),
+    ]),
+  );
 
   // Receipt-backed isolated UI can stop or change port; resolve each use.
   // Production and legacy helper results retain successful-resolution cache.
@@ -140,6 +159,20 @@ export async function startConfiguredSources(
           dataDir: deps.config.dataDir,
           config: source,
           deferInitialSync: true,
+          ...(source.type === "github"
+            ? {
+                githubPolling: {
+                  foreignSources(targetProject: string) {
+                    return foreignPoller?.projectId === projectId &&
+                      foreignPoller.sourceId === sourceId &&
+                      !githubProjects.has(targetProject)
+                      ? (githubConfigs.get(targetProject) ?? new Map())
+                      : null;
+                  },
+                  ...(deps.admitPrAlert ? { admitPrAlert: deps.admitPrAlert } : {}),
+                },
+              }
+            : {}),
           listSessions: deps.listSessions,
           getSession: deps.getSession,
           ...(deps.workbench ? { workbench: deps.workbench } : {}),
@@ -193,7 +226,15 @@ export async function startConfiguredSources(
       }
     }
 
+    const githubSources = startedSources.filter(({ type }) => type === "github");
+    for (const source of githubSources) githubProjects.add(source.projectId);
+    foreignPoller = githubSources.sort(
+      (left, right) =>
+        left.projectId.localeCompare(right.projectId) ||
+        left.sourceId.localeCompare(right.sourceId),
+    )[0];
     for (const source of startedSources) {
+      source.handle.startPolling?.();
       if (source.handle.runOnStart) {
         logSpurEvent(deps.config.dataDir, {
           event: "source.run_on_start",

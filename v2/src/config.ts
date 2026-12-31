@@ -9,6 +9,7 @@ import { CLOSEOUT_ROOTS } from "./closeout-archive.js";
 import { MAX_SNAPSHOT_BYTES_CEILING } from "./snapshots.js";
 import {
   GITHUB_CI_RUN_COMPLETED_EVENT,
+  GITHUB_PR_ALERT_ORPHANED_EVENT,
   GITHUB_PR_LIFECYCLE_KINDS,
   GITHUB_PR_LABEL_KINDS,
   GITHUB_PR_OCCURRENCE_KINDS,
@@ -720,6 +721,7 @@ function expectedEventsForSource(source: SourceConfig): string[] {
   }
   const events = VALID_REVIEW_SIGNAL_KINDS.map((kind) => `${source.type}:${kind}`);
   if (source.type === "github") {
+    events.push(GITHUB_PR_ALERT_ORPHANED_EVENT);
     for (const kind of GITHUB_PR_LIFECYCLE_KINDS) events.push(`github:${kind}`);
     for (const kind of GITHUB_PR_OCCURRENCE_KINDS) events.push(`github:${kind}`);
     for (const kind of GITHUB_PR_LABEL_KINDS) events.push(`github:${kind}`);
@@ -1937,6 +1939,9 @@ function parseTrigger(
   }
 
   if (hasSend) {
+    if (event === GITHUB_PR_ALERT_ORPHANED_EVENT) {
+      throw new Error(`${label}.event requires a spawn action`);
+    }
     if (sourceConfig.type === "script") {
       throw new Error(`${label}.send is unsupported for script sources; use spawn`);
     }
@@ -1955,6 +1960,9 @@ function parseTrigger(
   }
 
   const spawn = parseTriggerSpawn(raw["spawn"], `${label}.spawn`);
+  if (event === GITHUB_PR_ALERT_ORPHANED_EVENT && spawn.blocks.length !== 1) {
+    throw new Error(`${label}.event requires one spawn block`);
+  }
   if (spawn.blocks.length > 1 && spawn.blocks.some((block) => block.branch !== undefined)) {
     throw new Error(`${label}.spawn.branch is not supported with multiple spawn blocks`);
   }
@@ -2106,6 +2114,7 @@ function parseProject(configDir: string, projectId: string, value: unknown): Pro
   const triggersRaw = raw["triggers"] ? asObject(raw["triggers"], `${label}.triggers`) : {};
   const triggers: Record<string, TriggerConfig> = {};
   const skippedTriggerIds = new Set<string>();
+  let hasPrAlertFallback = false;
   for (const [triggerId, triggerValue] of Object.entries(triggersRaw)) {
     const parsedTrigger = parseTrigger(
       projectId,
@@ -2117,6 +2126,12 @@ function parseProject(configDir: string, projectId: string, value: unknown): Pro
     if (parsedTrigger === undefined) {
       skippedTriggerIds.add(triggerId);
       continue;
+    }
+    if (parsedTrigger.event === GITHUB_PR_ALERT_ORPHANED_EVENT) {
+      if (hasPrAlertFallback) {
+        throw new Error(`${label}.triggers allows one ${GITHUB_PR_ALERT_ORPHANED_EVENT} trigger`);
+      }
+      hasPrAlertFallback = true;
     }
     triggers[triggerId] = parsedTrigger;
     const trigger = parsedTrigger;

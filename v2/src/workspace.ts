@@ -1090,7 +1090,7 @@ export async function createWorktree(input: CreateWorktreeInput): Promise<string
 export async function removeWorktree(
   repoPath: string,
   worktreePath: string,
-  guard?: () => Promise<void> | void,
+  guard?: (gitFailure?: { error: unknown }) => Promise<void> | void,
 ): Promise<void> {
   // The fallback stays under the lock: a join that binds meanwhile (any process) waits, then
   // finds the checkout gone. No lock, no deletion.
@@ -1099,10 +1099,9 @@ export async function removeWorktree(
     try {
       await git(repoPath, "worktree", "remove", "--force", worktreePath);
       return;
-    } catch {
-      // Fall back to direct removal below.
+    } catch (error) {
+      await guard?.({ error });
     }
-    await guard?.();
     try {
       rmSync(worktreePath, { recursive: true, force: true });
     } catch {
