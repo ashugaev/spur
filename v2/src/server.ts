@@ -2754,6 +2754,28 @@ export async function startServer(
         return;
       }
 
+      const heldSendSessionId = path.match(/^\/sessions\/([^/]+)\/send-held$/)?.[1];
+      if (method === "POST" && heldSendSessionId) {
+        const body = await readJsonBody<unknown>(request, 15_000_000);
+        if (
+          !isRecord(body) ||
+          Array.isArray(body) ||
+          Object.keys(body).some((key) => key !== "message" && key !== "holdForConsent")
+        ) {
+          failRequest(response, 400, "Expected only message and holdForConsent", { method, path });
+          return;
+        }
+        sendJson(
+          response,
+          200,
+          await service.sendHeldFromRequest(heldSendSessionId, {
+            message: body.message,
+            holdForConsent: body.holdForConsent,
+          }),
+        );
+        return;
+      }
+
       const queueOpMatch = path.match(/^\/sessions\/([^/]+)\/queue\/(remove|flush)$/);
       if (method === "POST" && queueOpMatch?.[1]) {
         const body = await readJsonBody<{ message?: unknown }>(request);

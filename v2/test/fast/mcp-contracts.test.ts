@@ -133,21 +133,21 @@ vi.mock("../../src/session-service.js", async (importOriginal) => {
 
 // Review metadata before re-pinning declarations/DTOs; implementation-only edits keep pins.
 const reviewedFingerprints = {
-  "server.ts": "f4d18c88f088017b8e7865d0f7b6c95a310e8e0957958c3dbd8c4b963984d34e",
-  "types.ts": "d4d7503139cd3e774f9daa2fac6284fc3c12427aa363f662b78fff91711830a3",
-  "cron-job-editor.ts": "53275b48f10e12b9c421a5d1b3f196aa6bbb45a412424b3ffd8468e37f816c2c",
-  "session-service.ts": "81e8be6a411eb4527c212a8baa302bbb773695c00bd05c675e542d416f6264dc",
-  "session-summary.ts": "e7fdca1f8d21317b5e09956b221ba6a899fd601ee18e3cb18ef3a256e3584eae",
-  "session-transitions.ts": "69b38ddd6c8c4b735974e4029ee4da5ed22d719ee68beda339572fd39026336c",
-  "session-slots.ts": "8b7a29c8cfb571193830f929032789b87b37e51b6af63e78dccade26700916a9",
-  "task-status.ts": "9b586f309103bd24d42058958adf9436f9761583a08ee6ed9b51029afb034a74",
-  "session-lifecycle.ts": "b0f5991a49f91d6444cf5d167c5adafc740c7d29513b51af411b8d1a822c11ef",
-  "session-memory.ts": "67e9026197d27fe5ab2a139879c92ac84920cabd80c81ff50d9681b44505bf21",
-  "shared-memory.ts": "590b5141844e7219688adbfc5ca82626e15956f26a2daf813061069f58f26826",
+  "server.ts": "3453c3150eda68b4dd387eb7b8b727796b7d6ef8ef2a0a56bbfdfb70fbbb01ca",
+  "types.ts": "cfab90a0ade575b618f3a7137e1d1549f59b7a5a3a65485c36b27af087ed2d6c",
+  "cron-job-editor.ts": "e1127c560b3ffd161a08994c64aa583720ad86afef4770ddf9b03c1d50b8c958",
+  "session-service.ts": "8d58d5ddd7f826af0b9630802ae6b9f7740fb332a1bfa8483fb6a710d546c310",
+  "session-summary.ts": "229070dc837816c48bac970f36eb079ef673927be329743eac55eaeca5676cb0",
+  "session-transitions.ts": "dd94c602aa0c5d851e11df1d7d6aa78fc429397db669b7a16a6d2b778f428bf5",
+  "session-slots.ts": "eb9d5d95741d092c30225331529e25520d37583f7a58ea79d063ed6c92f74514",
+  "task-status.ts": "1931fdec95cbb27c1117813721927163f803b77983a4e33d1166bdd7e53a0a86",
+  "session-lifecycle.ts": "5d09b593822a4dd3a035655cdb74cdf63a830f330fb6b08370d8ca9c54ba3a81",
+  "session-memory.ts": "e4cb1af1f8cefca7cc59f5a6c1911351ec9891591628d996a759598d13ceddde",
+  "shared-memory.ts": "37ca5c56624ea3bd8e2039913fa0d7a46f0367ed92fb3b44f2713c46baae194d",
   "wake-schedule.ts": "003b784810cde4eb8867082a93515a70a205c368832777c66c32fea27d302581",
-  "agents/models.ts": "d60a578647a25f730d9d25deaaf38db1d4dacb6e5086257a233f4e67dd329a01",
-  "todo.ts": "420c34aebee33d3de02c221b1417d83b3a0f230854ee0263e822dc02cadb07b3",
-  "auto-ping.ts": "b1de769ca15dc64a110d141c6305699c2ade24214cc3fc330163dd0804e64b3b",
+  "agents/models.ts": "63e7b6e6a533e14efa84f6abe344a63f68483ae59114512c08604bdd3069d2c9",
+  "todo.ts": "af80697802882f01a30a0296b46edfa18c5c3da4573783c6e9678e2b0502ecdd",
+  "auto-ping.ts": "acf3bdc52cf60ee63baa878f85ec0c74d0a9620e40de0442d889329e6481014c",
   "review-interface.ts": "bd1fbc16cd1c59898374a7f95c3d9f9d9816c5df06739f9795bbfc9922d33127",
   "review-interface-consent.ts": "46de249d06d62280a9d596776097b5cc34c002d248a957dfe3544cbb8bbe81ae",
 };
@@ -186,9 +186,9 @@ describe("daemon MCP operation contracts", () => {
       (entry) =>
         `${entry.method} ${entry.path.replace(/\{([^}]+)\}/g, (_match, name: string) => (entry.catchAllPathParams?.includes(name) ? "{*}" : "{}"))}`,
     ).sort();
-    expect(routes).toHaveLength(153);
+    expect(routes).toHaveLength(154);
     expect(contracts).toEqual(routes);
-    expect(new Set(DAEMON_OPERATIONS.map((entry) => entry.operationId)).size).toBe(153);
+    expect(new Set(DAEMON_OPERATIONS.map((entry) => entry.operationId)).size).toBe(154);
     expect(getDaemonOperation("issue_auth_lease")).toBeUndefined();
     expect(getDaemonOperation("release_auth_lease")).toBeUndefined();
     expect(
@@ -199,6 +199,7 @@ describe("daemon MCP operation contracts", () => {
       "issue_auth_lease",
       "release_auth_lease",
       "rename_session_branch",
+      "send_held_message",
       "update_task_retention",
     ]);
     expect(getDaemonOperation("get_latest_snapshots_by_link")?.query).toContainEqual(
