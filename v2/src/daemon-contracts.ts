@@ -1576,7 +1576,12 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "/sessions/{sessionId}/opened",
     "Mark session as opened.",
   ),
-  operation("pause_session", "POST", "/sessions/{sessionId}/pause", "Pause session."),
+  operation(
+    "pause_session",
+    "POST",
+    "/sessions/{sessionId}/pause",
+    "Pause session. An unresolved handoff successor cannot be paused.",
+  ),
   operation(
     "clear_session_rate_limit",
     "POST",
@@ -2133,7 +2138,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "complete_session",
     "POST",
     "/sessions/{sessionId}/complete",
-    "Complete session or desk with explicit PR disposition and owned Telegram topic cleanup.",
+    "Complete session or desk with explicit PR disposition and owned Telegram topic cleanup. An unresolved handoff successor requires confirmed runtime exit.",
     {
       body: requestBodies.complete,
       examples: [
@@ -2146,13 +2151,13 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "self_destruct_session",
     "POST",
     "/sessions/{sessionId}/self-destruct",
-    "Perform session self-destruction.",
+    "Perform session self-destruction. An unresolved handoff successor requires confirmed runtime exit.",
   ),
   operation(
     "kill_session",
     "POST",
     "/sessions/{sessionId}/kill",
-    "Terminate session runtime and attempt owned Telegram topic deletion.",
+    "Terminate session runtime and attempt owned Telegram topic deletion. An unresolved handoff successor requires confirmed runtime exit, including with force.",
     {
       body: requestBodies.kill,
       examples: [{ body: { force: true, prAction: "leave_open" } }],
@@ -2162,7 +2167,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "restore_session",
     "POST",
     "/sessions/{sessionId}/restore",
-    "Restore stopped session runtime. An unresolved successor blocks predecessor activation. Recover an abandoned handoff through its predecessor.",
+    "Restore stopped session runtime. Inspect an interrupted prelaunch successor even on a busy task worktree. An unresolved successor blocks predecessor activation. Recover an abandoned handoff through its predecessor.",
     { body: restore, examples: [{ body: { force: false, overrideTokenBudget: false } }] },
   ),
   operation(

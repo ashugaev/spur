@@ -6,19 +6,26 @@ import {
   createTmuxSessionMock,
   createWorktreeMock,
   disposeSessionServiceHarness,
+  findForeignAgentProcessesForSessionMock,
+  getTmuxSessionPresenceMock,
   isolateSessionSlotTool,
+  killTmuxSessionMock,
   loadSessionServiceModule,
   logSpurEventMock,
   mockClaudeJsonlState,
   probeWorkspaceMock,
   readArchivedSessionMock,
   readGitWorkspaceRootMock,
+  readTmuxServerPidMock,
   withWorkspaceGitLockMock,
   removeWorktreeMock,
   reserveNextSessionIdMock,
   resetSessionServiceHarness,
   runningSession,
   sendMessageToTmuxMock,
+  sessionServiceInternals,
+  terminateAgentProcessesMock,
+  terminateDetachedSessionProcessesMock,
   TEST_DATA_DIR,
   tmuxSessionExistsMock,
   workspaceExistsMock,
@@ -38,7 +45,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as SessionTasksModule from "../../src/session-tasks.js";
 import * as taskStore from "../../src/task-store.js";
 import { runTaskTransaction } from "../../src/tasks.js";
-import type { SessionRecord, SpawnSessionRequest } from "../../src/types.js";
+import type { DurableSpawnIntent, SessionRecord, SpawnSessionRequest } from "../../src/types.js";
 
 let worktreeRoot = "";
 
@@ -643,6 +650,256 @@ describe("writer refusal on relaunch and handoff", () => {
     return { ...fixture, home, holder };
   }
 
+  function proveExit() {
+    tmuxSessionExistsMock.mockResolvedValue(false);
+    lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: null });
+    findForeignAgentProcessesForSessionMock.mockResolvedValue({ status: "ok", pids: [] });
+  }
+
+  function endSuccessor(
+    service: Awaited<ReturnType<typeof setup>>["service"],
+    id: string,
+    action: "kill" | "complete",
+  ) {
+    return action === "kill"
+      ? service.kill(id, { force: true, prAction: "leave_open" })
+      : service.complete(
+          id,
+          { prAction: "leave_open", skipRuntimeTeardown: true },
+          { todoActor: { kind: "human", origin: "cli" } },
+        );
+  }
+
+  it.each(["kill", "complete"] as const)(
+    "keeps the handoff ownership holds until %s proves successor exit",
+    async (action) => {
+      const { sessions, service, spawn, home, holder } = await seedUnconfirmedWriter();
+      proveExit();
+      createTmuxSessionMock.mockClear();
+      const refused = async () => {
+        await expect(endSuccessor(service, holder.id, action)).rejects.toMatchObject({
+          statusCode: 409,
+          message: expect.stringContaining(`Inspect successor ${holder.id}`),
+        });
+        expect(sessions.get(holder.id)).toEqual(holder);
+        expect(removeWorktreeMock).not.toHaveBeenCalled();
+        await expect(spawn()).rejects.toEqual(busyError(holder.id));
+        await expect(service.restore(home.id)).rejects.toThrow(`Inspect successor ${holder.id}`);
+        expect(createTmuxSessionMock).not.toHaveBeenCalled();
+      };
+      try {
+        terminateAgentProcessesMock.mockResolvedValueOnce({ status: "survivors", pids: [42] });
+        await refused();
+        terminateDetachedSessionProcessesMock.mockResolvedValueOnce({
+          status: "survivors",
+          matched: 1,
+          pids: [42],
+        });
+        await refused();
+        terminateDetachedSessionProcessesMock.mockResolvedValueOnce({ status: "unavailable" });
+        await refused();
+        readTmuxServerPidMock.mockResolvedValueOnce({ status: "unavailable" });
+        await refused();
+        findForeignAgentProcessesForSessionMock.mockResolvedValueOnce({ status: "unavailable" });
+        await refused();
+        expect(findForeignAgentProcessesForSessionMock).toHaveBeenCalledWith(
+          expect.objectContaining({ sessionId: holder.id, requireOwnershipProof: true }),
+        );
+
+        killTmuxSessionMock.mockClear();
+        terminateDetachedSessionProcessesMock.mockClear();
+        const terminal = action === "kill" ? "killed" : "completed";
+        await expect(endSuccessor(service, holder.id, action)).resolves.toMatchObject({
+          status: terminal,
+        });
+        expect(sessions.get(holder.id)).toMatchObject({ status: terminal });
+        expect(sessions.get(holder.id)).not.toHaveProperty("handoffLaunchUnconfirmed");
+        expect(killTmuxSessionMock).toHaveBeenCalledOnce();
+        expect(terminateDetachedSessionProcessesMock).toHaveBeenCalledOnce();
+        tmuxSessionExistsMock.mockResolvedValue(true);
+        const writer = await spawn();
+        expect(sessions.get(writer.id)?.worktreePath).toBe(home.worktreePath);
+      } finally {
+        service.dispose();
+      }
+    },
+  );
+
+  it.each(["kill", "complete"] as const)(
+    "guards spawning handoff successors with persisted launch evidence during %s",
+    async (action) => {
+      const { sessions, service, spawn, home, holder } = await seedUnconfirmedWriter();
+      const { handoffLaunchUnconfirmed: _marker, ...launched } = holder;
+      const spawning = { ...launched, status: "spawning", agentLaunchId: "launch-9" } as const;
+      const intent: DurableSpawnIntent = {
+        version: 1,
+        phase: "launching",
+        request: { project: "api", prompt: "go" },
+        defaultBranch: "main",
+        preflightBatchId: "preflight-9",
+        startupAttachments: [],
+        launchSelection: {},
+        submission: { state: "pending" },
+      };
+      const internals = sessionServiceInternals(service) as ReturnType<
+        typeof sessionServiceInternals
+      > & {
+        spawnsInFlight: Set<string>;
+      };
+      proveExit();
+      killTmuxSessionMock.mockClear();
+      terminateDetachedSessionProcessesMock.mockClear();
+      try {
+        sessions.set(holder.id, spawning);
+        for (const owner of [internals.spawnsInFlight, internals.launchesInFlight]) {
+          owner.add(holder.id);
+          await expect(endSuccessor(service, holder.id, action)).rejects.toThrow(
+            `Inspect successor ${holder.id}`,
+          );
+          expect(sessions.get(holder.id)).toEqual(spawning);
+          owner.delete(holder.id);
+        }
+        const durable = { ...spawning, spawnIntent: intent };
+        sessions.set(holder.id, durable);
+        await expect(endSuccessor(service, holder.id, action)).rejects.toThrow(
+          `Inspect successor ${holder.id}`,
+        );
+        expect(sessions.get(holder.id)).toEqual(durable);
+        expect(killTmuxSessionMock).not.toHaveBeenCalled();
+        expect(terminateDetachedSessionProcessesMock).not.toHaveBeenCalled();
+        expect(findForeignAgentProcessesForSessionMock).not.toHaveBeenCalled();
+
+        sessions.set(holder.id, spawning);
+        lookupTmuxPanePidMock.mockResolvedValueOnce({ status: "unavailable" });
+        await expect(endSuccessor(service, holder.id, action)).rejects.toThrow(
+          `Inspect successor ${holder.id}`,
+        );
+        expect(sessions.get(holder.id)).toEqual(spawning);
+        await expect(spawn()).rejects.toEqual(busyError(holder.id));
+        await expect(service.restore(home.id)).rejects.toThrow(`Inspect successor ${holder.id}`);
+        await expect(endSuccessor(service, holder.id, action)).resolves.toMatchObject({
+          status: action === "kill" ? "killed" : "completed",
+        });
+      } finally {
+        service.dispose();
+      }
+    },
+  );
+
+  it("inspects interrupted handoff restore while a different task writer is active", async () => {
+    const { sessions, service, spawn, home, holder } = await seedUnconfirmedWriter();
+    const { handoffLaunchUnconfirmed: _marker, agentLaunchId: _id, ...prelaunch } = holder;
+    const interrupted = { ...prelaunch, status: "spawning", launchCommand: "" } as const;
+    sessions.delete(holder.id);
+    const { id: writerId } = await spawn();
+    const writer = sessions.get(writerId);
+    sessions.set(holder.id, interrupted);
+    const launches = sessionServiceInternals(service).launchesInFlight;
+    createTmuxSessionMock.mockClear();
+    killTmuxSessionMock.mockClear();
+    try {
+      getTmuxSessionPresenceMock.mockImplementationOnce(async () => {
+        expect(launches.has(holder.id)).toBe(false);
+        return { present: true, unresponsive: false };
+      });
+      await expect(service.restore(holder.id)).rejects.toMatchObject({
+        statusCode: 409,
+        message: expect.stringContaining("Inspect its runtime"),
+      });
+      expect(sessions.get(holder.id)).toEqual(interrupted);
+
+      const changed = { ...interrupted, launchCommand: "claude", agentLaunchId: "new-launch" };
+      getTmuxSessionPresenceMock.mockImplementationOnce(async () => {
+        sessions.set(holder.id, changed);
+        return { present: false, unresponsive: false };
+      });
+      proveExit();
+      await expect(service.restore(holder.id)).rejects.toThrow(
+        "changed before restore reconciliation",
+      );
+      expect(sessions.get(holder.id)).toEqual(changed);
+      sessions.set(holder.id, interrupted);
+
+      await expect(service.restore(holder.id)).rejects.toMatchObject({
+        statusCode: 409,
+        payload: {
+          code: "session_not_restorable",
+          reason: expect.stringContaining(`predecessor ${home.id}`),
+        },
+      });
+      expect(sessions.get(holder.id)?.status).toBe("errored");
+      expect(
+        logSpurEventMock.mock.calls.filter(([, entry]) => entry.event === "session.spawn.failed"),
+      ).toHaveLength(1);
+      expect(sessions.get(writerId)).toEqual(writer);
+      await expect(service.restore(home.id)).rejects.toEqual(busyError(writerId));
+      expect(killTmuxSessionMock).not.toHaveBeenCalled();
+      expect(createTmuxSessionMock).not.toHaveBeenCalled();
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it("refuses to pause a spawning handoff successor with an active launch", async () => {
+    const { sessions, service, spawn, home, holder } = await seedUnconfirmedWriter();
+    const { handoffLaunchUnconfirmed: _marker, ...launched } = holder;
+    const spawning = { ...launched, status: "spawning", agentLaunchId: "launch-9" } as const;
+    sessions.set(holder.id, spawning);
+    sessionServiceInternals(service).launchesInFlight.add(holder.id);
+    killTmuxSessionMock.mockClear();
+    try {
+      await expect(service.pause(holder.id)).rejects.toMatchObject({
+        statusCode: 409,
+        message: expect.stringContaining(`Inspect successor ${holder.id}`),
+      });
+      expect(sessions.get(holder.id)).toEqual(spawning);
+      expect(killTmuxSessionMock).not.toHaveBeenCalled();
+      await expect(spawn()).rejects.toEqual(busyError(holder.id));
+      await expect(service.restore(home.id)).rejects.toThrow(`Inspect successor ${holder.id}`);
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it("retains a spawning handoff writer when reconciliation cannot prove detached exit", async () => {
+    const { sessions, service, spawn, home, holder } = await seedUnconfirmedWriter();
+    const { handoffLaunchUnconfirmed: _marker, ...launched } = holder;
+    const spawning = { ...launched, status: "spawning", agentLaunchId: "launch-9" } as const;
+    sessions.set(holder.id, spawning);
+    proveExit();
+    const reconcile = async () => {
+      const result = service.reconcileStoppedSessions();
+      await vi.advanceTimersByTimeAsync(250);
+      return result;
+    };
+    try {
+      findForeignAgentProcessesForSessionMock.mockResolvedValueOnce({ status: "unavailable" });
+      expect((await reconcile()).driftedSessions).toEqual([]);
+      expect(sessions.get(holder.id)).toEqual(spawning);
+      await expect(spawn()).rejects.toEqual(busyError(holder.id));
+      await expect(service.restore(home.id)).rejects.toThrow(`Inspect successor ${holder.id}`);
+
+      const changed = { ...spawning, agentLaunchId: "replacement-9" };
+      findForeignAgentProcessesForSessionMock.mockImplementationOnce(async () => {
+        sessions.set(holder.id, changed);
+        return { status: "ok", pids: [] };
+      });
+      expect((await reconcile()).driftedSessions).toEqual([]);
+      expect(sessions.get(holder.id)).toEqual(changed);
+
+      expect((await reconcile()).driftedSessions).toContainEqual({
+        id: holder.id,
+        project: holder.project,
+      });
+      expect(sessions.get(holder.id)).toMatchObject({
+        status: "stopped",
+        stopReason: "runtime_lost",
+      });
+    } finally {
+      service.dispose();
+    }
+  });
+
   it("keeps an unresolved handoff successor as task-home writer after restart", async () => {
     const { sessions, service, binder, taskId, home, holder } = await seedUnconfirmedWriter();
     service.dispose();
@@ -678,7 +935,7 @@ describe("writer refusal on relaunch and handoff", () => {
         restrictWrites: true,
         worktreePath: home.worktreePath,
       });
-      tmuxSessionExistsMock.mockResolvedValue(false);
+      proveExit();
       await restarted.kill(holder.id, { force: true });
       expect(sessions.get(holder.id)?.status).toBe("killed");
       tmuxSessionExistsMock.mockResolvedValue(true);

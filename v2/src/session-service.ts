@@ -31269,6 +31269,36 @@ export class SessionService {
     }
   }
 
+  private async proveHandoffSuccessorExit(
+    session: SessionRecord,
+  ): Promise<Extract<DetachedSweepOutcome, { status: "clear" }>> {
+    const retry = () =>
+      new SessionStartingError(
+        `Cannot confirm handoff successor ${session.id} exited. Inspect successor ${session.id} before retrying.`,
+      );
+    const assertCurrent = () => {
+      const latest = readSession(this.config.dataDir, session.id);
+      if (
+        !latest ||
+        !this.matchesHandoffRuntime(latest, session) ||
+        this.handoffStartupOwned(latest)
+      )
+        throw retry();
+    };
+    const { exitConfirmed } = await this.killAgentPaneAndConfirmExit(session, {
+      failOnSurvivors: false,
+      confirmExit: true,
+      assertCurrent,
+    });
+    assertCurrent();
+    if (!exitConfirmed) throw retry();
+    const detached = await this.terminateDetachedSessionProcesses(session);
+    assertCurrent();
+    if (detached?.status !== "clear" || (await this.handoffLaunchMayRemain(session))) throw retry();
+    assertCurrent();
+    return detached;
+  }
+
   private readOwnerRecord(sessionId: string): SessionRecord | null | "unreadable" {
     try {
       return (
@@ -31714,8 +31744,6 @@ export class SessionService {
       closeoutReport?: CloseoutReport;
     },
   ): Promise<SessionView | void> {
-    const reopenClaim = this.reopensInFlight.get(sessionId);
-    if (reopenClaim) reopenClaim.invalidated = true;
     const pauseReason = options?.stopReason ?? "manual_pause";
     const handoffCompletion = {
       ...(options?.handoffReceipt ? { handoffIdempotency: options.handoffReceipt } : {}),
@@ -31727,6 +31755,17 @@ export class SessionService {
     if (!currentSession) {
       throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
     }
+    if (
+      targetStatus === "stopped" &&
+      pauseReason === "manual_pause" &&
+      this.requiresHandoffExitProof(currentSession)
+    ) {
+      throw new SessionStartingError(
+        `${UNCONFIRMED_HANDOFF_LAUNCH} Inspect successor ${sessionId} before retrying.`,
+      );
+    }
+    const reopenClaim = this.reopensInFlight.get(sessionId);
+    if (reopenClaim) reopenClaim.invalidated = true;
     let session = currentSession;
     if (targetStatus === "stopped" && session.status === "paused") {
       const migrated: SessionRecord = {
@@ -31774,6 +31813,7 @@ export class SessionService {
     }
     const eventAction: ManualStatusAction =
       options?.eventAction ?? (targetStatus === "stopped" ? "pause" : "complete");
+    let confirmedDetached: Extract<DetachedSweepOutcome, { status: "clear" }> | undefined;
     const commitRecord = (source: SessionRecord): SessionRecord => {
       const record: SessionRecord = {
         ...source,
@@ -31781,6 +31821,7 @@ export class SessionService {
         updatedAt: nowIso(),
         ...handoffCompletion,
       };
+      if (confirmedDetached) delete record.handoffLaunchUnconfirmed;
       if (targetStatus === "completed" && eventAction === "handoff") {
         delete record.scheduledWake;
         delete record.intervalWake;
@@ -31810,6 +31851,9 @@ export class SessionService {
       if (targetStatus === "completed" && !request.skipPrCheck) {
         session = await this.applyOpenPrAction(session, request.prAction);
       }
+      if (targetStatus === "completed" && this.requiresHandoffExitProof(session)) {
+        confirmedDetached = await this.proveHandoffSuccessorExit(session);
+      }
       if (
         targetStatus === "completed" &&
         session.prAlertTransfer &&
@@ -31825,8 +31869,8 @@ export class SessionService {
           if (waiter.sessionId === sessionId) this.cancelSpawnAdmission(waiter, "killed");
         }
       }
-      let paneExitConfirmed = false;
-      if (!request.skipRuntimeTeardown) {
+      let paneExitConfirmed = confirmedDetached !== undefined;
+      if (!paneExitConfirmed && !request.skipRuntimeTeardown) {
         ({ exitConfirmed: paneExitConfirmed } = await this.killAgentPaneAndConfirmExit(session, {
           failOnSurvivors: options?.restoreOperation !== undefined,
           // Only a Codex tool dir has state left to trim.
@@ -31835,6 +31879,8 @@ export class SessionService {
             : {}),
           ...(options?.restoreOperation ? { operation: options.restoreOperation } : {}),
         }));
+      }
+      if (confirmedDetached || !request.skipRuntimeTeardown) {
         await this.cleanupSessionServices(session);
         if (targetStatus === "completed" && session.auth) {
           await this.revokeManagedAuthorization(session.id, session.auth);
@@ -31853,7 +31899,9 @@ export class SessionService {
         });
         // A live desk member keeps the anchor's shared tool dir whole.
         trimToolsAfterTeardown =
-          paneExitConfirmed && (ranCleanup || workspaceIdOf(session) !== sessionId);
+          session.agent === "codex" &&
+          paneExitConfirmed &&
+          (ranCleanup || workspaceIdOf(session) !== sessionId);
         // removeSessionArtifacts never preserves this session's own startup
         // ids when preserveStartup is unset (as here) — a live desk sibling
         // can only keep ITS OWN ids, not this session's. So whenever it ran
@@ -31895,7 +31943,7 @@ export class SessionService {
     }
     writeSession(this.config.dataDir, record);
     if (targetStatus === "completed") {
-      const detached = await this.terminateDetachedSessionProcesses(record);
+      const detached = confirmedDetached ?? (await this.terminateDetachedSessionProcesses(record));
       if (trimToolsAfterTeardown && detached?.status === "clear") {
         // Best-effort: the record is already written, and the sweep retries.
         try {
@@ -31969,6 +32017,7 @@ export class SessionService {
     await this.ensureKillDirtyWorktreeAllowed(session, request.force === true);
 
     let terminalSlots: SessionSlots | undefined;
+    let requiresExitProof = false;
 
     try {
       if (session.status !== "killed" && !request.skipPrCheck) {
@@ -31983,6 +32032,8 @@ export class SessionService {
           session = await this.applyOpenPrAction(session, request.prAction);
         }
       }
+      requiresExitProof = this.requiresHandoffExitProof(session);
+      if (requiresExitProof) await this.proveHandoffSuccessorExit(session);
       this.cancelWaitingHandoff(sessionId);
       const closeoutRecord = readSession(this.config.dataDir, sessionId);
       const closeoutTakenFrom =
@@ -32001,8 +32052,10 @@ export class SessionService {
       for (const waiter of this.spawnAdmissionWaiters) {
         if (waiter.sessionId === sessionId) this.cancelSpawnAdmission(waiter, "killed");
       }
-      await this.killAgentPaneAndConfirmExit(session, { failOnSurvivors: false });
-      await this.terminateDetachedSessionProcesses(session);
+      if (!requiresExitProof) {
+        await this.killAgentPaneAndConfirmExit(session, { failOnSurvivors: false });
+        await this.terminateDetachedSessionProcesses(session);
+      }
       await this.cleanupSessionServices(session);
       if (session.auth) await this.revokeManagedAuthorization(session.id, session.auth);
       if (currentSession.status !== "killed") terminalSlots = this.captureTerminalSlots(session);
@@ -32056,6 +32109,7 @@ export class SessionService {
     delete record.submitRequeuedMessage;
     delete record.submitFailedMessage;
     delete record.finalQuestionAnswers;
+    if (requiresExitProof) delete record.handoffLaunchUnconfirmed;
     if (record.spawnIntent) this.retireDurableSpawn(record);
     else writeSession(this.config.dataDir, record);
     await this.cleanupTerminalTelegram(record);
@@ -33231,7 +33285,7 @@ export class SessionService {
       hint.tmuxSession,
       async () => {
         let preparedAuthorization: RestoreAuthorizationPlan | undefined;
-        const claim = await this.withSessionLifecycleLocks(
+        const prepared = await this.withSessionLifecycleLocks(
           this.lifecycleIdsFor(hint),
           async () => {
             const current = readSession(this.config.dataDir, sessionId);
@@ -33240,8 +33294,11 @@ export class SessionService {
             }
             this.assertRestoreSpawnIsUnowned(current);
             this.assertHandoffActivationAllowed(sessionId);
-            if (request.restart === true || !this.isInterruptedHandoff(current))
-              this.assertHandoffSuccessorRecoverable(current);
+            if (request.restart !== true && this.isInterruptedHandoff(current)) {
+              if (this.handoffStartupOwned(current)) throw this.interruptedHandoffError(current);
+              return { interrupted: current };
+            }
+            this.assertHandoffSuccessorRecoverable(current);
             if (request.restart === true) {
               operation?.assertActive();
               if (current.queuedMessages?.coldInput) {
@@ -33281,19 +33338,21 @@ export class SessionService {
               const stopped = readSession(this.config.dataDir, sessionId);
               if (!stopped)
                 throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
-              return this.lifecycleStamp(stopped);
+              return { claim: this.lifecycleStamp(stopped) };
             }
-            return this.lifecycleStamp(current);
+            return { claim: this.lifecycleStamp(current) };
           },
           operation,
         );
+        if (prepared.interrupted)
+          return this.inspectInterruptedHandoffRestore(prepared.interrupted, operation);
         this.assertTaskWriterFree(taskHomes, readSession(this.config.dataDir, sessionId) ?? hint);
         try {
           this.launchesInFlight.add(sessionId);
           return await this.restoreLocked(
             sessionId,
             request,
-            claim,
+            prepared.claim,
             operation,
             preparedAuthorization,
           );
@@ -33301,6 +33360,39 @@ export class SessionService {
           this.launchesInFlight.delete(sessionId);
           this.coldRestoreConsentReplies.delete(sessionId);
         }
+      },
+      operation,
+    );
+  }
+
+  private async inspectInterruptedHandoffRestore(
+    session: SessionRecord,
+    operation?: RestoreOperationContext,
+  ): Promise<never> {
+    const wait = <T>(pending: Promise<T>): Promise<T> => operation?.wait(pending) ?? pending;
+    const presence = await wait(getTmuxSessionPresence(session.tmuxSession, { fresh: true }));
+    const mayRemain =
+      presence.present ||
+      presence.unresponsive ||
+      presence.diagnostic ||
+      (await wait(this.handoffDetachedAgentMayRemain(session)));
+    return this.withSessionLifecycleLocks(
+      this.lifecycleIdsFor(session),
+      async () => {
+        operation?.assertActive();
+        const latest = readSession(this.config.dataDir, session.id);
+        if (
+          !latest ||
+          this.reopensInFlight.get(session.id)?.invalidated ||
+          !this.matchesHandoffRuntime(latest, session) ||
+          !this.isInterruptedHandoff(latest)
+        )
+          throw new Error(`Session ${session.id} changed before restore reconciliation`);
+        if (mayRemain || this.handoffStartupOwned(latest))
+          throw this.interruptedHandoffError(latest);
+        const failure = this.unlaunchedHandoffRestoreError(latest);
+        this.failUnlaunchedHandoff(latest, failure.message);
+        throw failure;
       },
       operation,
     );
@@ -33410,25 +33502,6 @@ export class SessionService {
       throw new Error(`Session ${sessionId} changed before restore`);
     }
     this.assertRestoreSpawnIsUnowned(session);
-    if (this.isInterruptedHandoff(session)) {
-      const presence = await wait(getTmuxSessionPresence(session.tmuxSession, { fresh: true }));
-      const mayRemain =
-        presence.present ||
-        presence.unresponsive ||
-        presence.diagnostic ||
-        (await wait(this.handoffDetachedAgentMayRemain(session)));
-      await withLocks(async () => {
-        const latest = readSession(this.config.dataDir, sessionId);
-        if (!latest || reopenInvalidated() || !this.lifecycleStateMatches(latest, claim)) {
-          throw new Error(`Session ${sessionId} changed before restore reconciliation`);
-        }
-        this.assertRestoreSpawnIsUnowned(latest);
-        if (mayRemain) throw this.interruptedHandoffError(latest);
-        const failure = this.unlaunchedHandoffRestoreError(latest);
-        this.failUnlaunchedHandoff(latest, failure.message);
-        throw failure;
-      });
-    }
     this.assertHandoffSuccessorRecoverable(session);
     if (request.overrideTokenBudget === true) {
       session = await withLocks(async () => {
@@ -35751,17 +35824,50 @@ export class SessionService {
   ): void {
     const successor = records.find(
       (candidate) =>
-        candidate.handoffSourceId === sessionId &&
-        !isTerminalSessionStatus(candidate.status) &&
-        (candidate.handoffLaunchUnconfirmed ||
-          candidate.status === "spawning" ||
-          this.isInterruptedHandoff(candidate)),
+        candidate.handoffSourceId === sessionId && this.isUnconfirmedHandoffSuccessor(candidate),
     );
     if (successor) {
       throw new SessionStartingError(
         `${UNCONFIRMED_HANDOFF_LAUNCH} Inspect successor ${successor.id} before retrying.`,
       );
     }
+  }
+
+  private isUnconfirmedHandoffSuccessor(record: SessionRecord): boolean {
+    return (
+      Boolean(record.handoffSourceId) &&
+      !isTerminalSessionStatus(record.status) &&
+      (record.handoffLaunchUnconfirmed === true ||
+        record.status === "spawning" ||
+        this.isInterruptedHandoff(record))
+    );
+  }
+
+  private requiresHandoffExitProof(record: SessionRecord): boolean {
+    return (
+      Boolean(record.handoffSourceId) &&
+      (this.isUnconfirmedHandoffSuccessor(record) ||
+        this.isUnconfirmedHandoffSuccessor(readSession(this.config.dataDir, record.id) ?? record))
+    );
+  }
+
+  private handoffStartupOwned(record: SessionRecord): boolean {
+    return (
+      Boolean(record.spawnIntent) ||
+      this.spawnsInFlight.has(record.id) ||
+      this.launchesInFlight.has(record.id) ||
+      this.handoffSuccessors.has(record.id)
+    );
+  }
+
+  private matchesHandoffRuntime(latest: SessionRecord, expected: SessionRecord): boolean {
+    return (
+      this.lifecycleStampMatches(latest, this.lifecycleStamp(expected)) &&
+      sameSessionRuntimeOwner(latest, expected) &&
+      latest.agentLaunchId === expected.agentLaunchId &&
+      latest.handoffSourceId === expected.handoffSourceId &&
+      latest.handoffLaunchUnconfirmed === expected.handoffLaunchUnconfirmed
+    );
   }
 
   private assertHandoffActivationAllowed(sessionId: string): void {
@@ -38864,6 +38970,7 @@ export class SessionService {
     }
     const protectedRuntime = (ownedPane?: Promise<void>) =>
       this.spawnsInFlight.has(session.id) ||
+      this.handoffSuccessors.has(session.id) ||
       Boolean(session.spawnIntent && session.status === "spawning") ||
       this.launchesInFlight.has(session.id) ||
       this.lifecycle.snapshot(session.id).revision !== probeRevision ||
@@ -38995,18 +39102,28 @@ export class SessionService {
       }
     }
 
+    const unconfirmedHandoff = this.isUnconfirmedHandoffSuccessor(session);
     const handoffRuntimeMayRemain =
-      this.isInterruptedHandoff(session) &&
-      (confirmedRuntime.runtimeAlive || (await this.handoffDetachedAgentMayRemain(session)));
+      unconfirmedHandoff &&
+      (confirmedRuntime.runtimeAlive ||
+        confirmedRuntime.probeUnresponsive ||
+        (workspaceGone
+          ? await this.handoffLaunchMayRemain(session)
+          : await this.handoffDetachedAgentMayRemain(session)));
     const latest = readSession(this.config.dataDir, session.id);
     if (!latest) {
       return { session, runtime };
     }
-    if (protectedRuntime() || !runtimeOwnerMatches(latest)) {
+    if (
+      protectedRuntime() ||
+      !runtimeOwnerMatches(latest) ||
+      ((unconfirmedHandoff || this.isUnconfirmedHandoffSuccessor(latest)) &&
+        (!this.matchesHandoffRuntime(latest, session) || this.handoffStartupOwned(latest)))
+    ) {
       return { session: latest, runtime };
     }
+    if (handoffRuntimeMayRemain) return { session: latest, runtime: confirmedRuntime };
     if (this.isInterruptedHandoff(latest)) {
-      if (handoffRuntimeMayRemain) return { session: latest, runtime: confirmedRuntime };
       return {
         session: this.failUnlaunchedHandoff(
           latest,
