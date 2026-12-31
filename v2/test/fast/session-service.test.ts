@@ -41024,6 +41024,51 @@ describe("SessionService", () => {
     );
   });
 
+  it("reads native idle status from the managed Claude home without a recorded native id", async () => {
+    readSessionMock.mockReturnValue(
+      runningSession({
+        auth: {
+          sessionId: "api-1",
+          provider: "claude",
+          mode: "auto",
+          accountId: null,
+          effectiveAccountId: "primary",
+          generation: 1,
+        },
+      }),
+    );
+    getTmuxPanePidMock.mockResolvedValue(4242);
+    const sessionsDir = join(
+      TEST_DATA_DIR,
+      "session-tools",
+      "api-1",
+      "managed-claude-home",
+      "sessions",
+    );
+    readClaudeSessionStatusMock.mockImplementation(async (_, __, directory) =>
+      directory === sessionsDir
+        ? {
+            state: "waiting",
+            status: "idle",
+            filePath: join(sessionsDir, "4242.json"),
+            updatedMs: Date.now(),
+            pid: 4242,
+            kind: "interactive",
+            paneOwned: true,
+          }
+        : null,
+    );
+    const service = await createDisposedSessionService();
+
+    expect((await service.get("api-1")).state).toBe("waiting");
+    expect(readClaudeSessionStatusMock).toHaveBeenCalledWith(
+      "/tmp/spur-worktrees/api/api-1",
+      undefined,
+      sessionsDir,
+      { panePid: 4242, requireUniquePaneInteractive: true },
+    );
+  });
+
   it("passes the tmux pane pid to the status reader for process-tree binding", async () => {
     readSessionMock.mockReturnValue(runningSession());
     mockClaudeSessionStatus("waiting", "idle");
@@ -93575,6 +93620,81 @@ describe("SessionService", () => {
         expect(eventsNamed("session.agent_session_id.rotated")).toHaveLength(1);
         service.dispose();
       });
+
+      it.each([false, true])(
+        "consumes managed rotation idle evidence only after a fenced rebind (launch replaced: %s)",
+        async (replaceLaunch) => {
+          const sessions = createSessionStore();
+          const session = runningSession({
+            agentSessionId: "ses_1",
+            agentLaunchId: "managed-launch",
+            claudeStatusOwner: {
+              agentLaunchId: "managed-launch",
+              agentSessionId: "ses_1",
+              pid: 4242,
+              procStart: "777",
+            },
+            auth: {
+              sessionId: "api-1",
+              provider: "claude",
+              mode: "auto",
+              accountId: null,
+              effectiveAccountId: "primary",
+              generation: 1,
+            },
+          });
+          sessions.set(session.id, session);
+          getTmuxPanePidMock.mockResolvedValue(4242);
+          mockClaudeJsonlState("working");
+          const entered = deferred<undefined>();
+          const release = deferred<undefined>();
+          readClaudeSessionStatusMock.mockImplementationOnce(async () => {
+            entered.resolve(undefined);
+            await release.promise;
+            return {
+              state: "waiting",
+              status: "idle",
+              filePath: "/s/4242.json",
+              updatedMs: afterHold,
+              sessionId: "ses_2",
+              pid: 4242,
+              procStart: "777",
+              kind: "interactive",
+              paneOwned: true,
+            };
+          });
+          const service = await deferredService();
+          const observed = sessionServiceInternals(service).classifySessionRecord(session);
+          try {
+            await entered.promise;
+            if (replaceLaunch) {
+              sessions.set(session.id, { ...session, agentLaunchId: "replacement-launch" });
+            }
+            release.resolve(undefined);
+            expect((await observed).state).toBe(replaceLaunch ? "working" : "waiting");
+            expect(sessions.get(session.id)?.agentSessionId).toBe(
+              replaceLaunch ? "ses_1" : "ses_2",
+            );
+            expect(eventsNamed("session.agent_session_id.rotated")).toHaveLength(
+              replaceLaunch ? 0 : 1,
+            );
+            expect(readClaudeJsonlStateMock.mock.calls.some((call) => call[2] === "ses_2")).toBe(
+              !replaceLaunch,
+            );
+            expect(readClaudeSessionStatusMock).toHaveBeenCalledWith(
+              session.worktreePath,
+              "ses_1",
+              join(TEST_DATA_DIR, "session-tools", session.id, "managed-claude-home", "sessions"),
+              { panePid: 4242, boundInteractive: { canRotate: expect.any(Function) } },
+            );
+            expect(tmuxTexts()).toEqual([]);
+          } finally {
+            release.resolve(undefined);
+            await observed;
+            service.dispose();
+          }
+        },
+      );
 
       it.each([
         ["a reused pid (different procStart)", { procStart: "778" }],
