@@ -482,6 +482,8 @@ import {
   sendInterruptKeysToTmux,
   sendMessageToTmux,
   sendSensitiveMessageToTmux,
+  isSensitiveSubmitRejected,
+  isSensitiveSubmitUnknown,
   tmuxPaneDead,
   tmuxPaneDeadStatus,
   tmuxSessionExists,
@@ -27474,6 +27476,7 @@ export class SessionService {
     const interactive = options.entryPoint !== "deliver";
     const initialSession = readSession(this.config.dataDir, sessionId);
     const probeRevision = this.lifecycle.snapshot(sessionId).revision;
+    const observation = { sensitiveWriteObserved: false };
     try {
       if (!initialSession)
         throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
@@ -27510,7 +27513,16 @@ export class SessionService {
           ...(options.sensitive ? { sensitive: true as const } : {}),
           ...(options.allowDelivery ? { allowDelivery: options.allowDelivery } : {}),
           ...(options.beforeInput ? { beforeInput: options.beforeInput } : {}),
-          ...(options.observeDelivery ? { observeDelivery: options.observeDelivery } : {}),
+          ...(options.sensitive
+            ? {
+                observeDelivery: (stage: "input-started" | "accepted") => {
+                  if (stage === "accepted") observation.sensitiveWriteObserved = true;
+                  options.observeDelivery?.(stage);
+                },
+              }
+            : options.observeDelivery
+              ? { observeDelivery: options.observeDelivery }
+              : {}),
           ...(options.wakeClaim ? { wakeClaim: options.wakeClaim } : {}),
           ...(options.human ? { human: true as const } : {}),
         },
@@ -27562,7 +27574,15 @@ export class SessionService {
       };
     } catch (error) {
       if (options.wakeClaim && !this.scheduledWakeClaimCurrent(options.wakeClaim)) throw error;
-      if (initialSession && options.allowDelivery?.() === false) {
+      if (
+        initialSession &&
+        !observation.sensitiveWriteObserved &&
+        !(
+          options.sensitive &&
+          (isSensitiveSubmitUnknown(error) || isSensitiveSubmitRejected(error))
+        ) &&
+        options.allowDelivery?.() === false
+      ) {
         return this.enrich(readSession(this.config.dataDir, sessionId) ?? initialSession);
       }
       if (error instanceof TmuxProbeUnknownError && initialSession) {
@@ -39458,11 +39478,31 @@ export class SessionService {
           } = claudeJsonlFields(jsonlResult, session));
         }
         const panePid = await panePidPromise;
-        const statusResult = await readClaudeSessionStatus(
+        const managedStatusDir =
+          session.auth?.provider === "claude"
+            ? join(
+                managedClaudeHomePath(join(this.config.dataDir, "session-tools", session.id)),
+                "sessions",
+              )
+            : undefined;
+        const managedBound = managedStatusDir !== undefined && session.agentSessionId !== undefined;
+        let statusResult = await readClaudeSessionStatus(
           session.worktreePath,
           session.agentSessionId,
-          undefined,
-          panePid !== null ? { panePid } : {},
+          managedStatusDir,
+          {
+            ...(panePid !== null ? { panePid } : {}),
+            ...(managedBound
+              ? {
+                  boundInteractive: {
+                    canRotate: (owner: { pid: number; procStart?: string }) =>
+                      claudeStatusOwnerMatches(session, owner),
+                  },
+                }
+              : managedStatusDir
+                ? { requireUniquePaneInteractive: true }
+                : {}),
+          },
         );
         let rotated: SessionRecord | undefined;
         if (
@@ -39498,6 +39538,9 @@ export class SessionService {
               probeRevision,
             );
           }
+        }
+        if (managedBound && statusResult?.sessionId !== session.agentSessionId && !rotated) {
+          statusResult = null;
         }
         if (rotated) {
           effectiveSession = rotated;
