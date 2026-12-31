@@ -395,6 +395,27 @@ describe("spawn", () => {
     );
   });
 
+  it("skips the branch prompt for --task and sends no branch", async () => {
+    postJsonMock.mockResolvedValue(cardView);
+    const streams = [process.stdin, process.stdout];
+    const originals = streams.map((stream) => Object.getOwnPropertyDescriptor(stream, "isTTY"));
+    for (const stream of streams) {
+      Object.defineProperty(stream, "isTTY", { value: true, configurable: true });
+    }
+    try {
+      await parseCli(["spawn", "api", "ship it", "--task", "7"]);
+    } finally {
+      streams.forEach((stream, index) => {
+        const original = originals[index];
+        if (original) Object.defineProperty(stream, "isTTY", original);
+        else Reflect.deleteProperty(stream, "isTTY");
+      });
+    }
+    expect(postPreflightMock).not.toHaveBeenCalled();
+    expect(postJsonMock.mock.calls[0]?.[2]).toMatchObject({ taskId: "7" });
+    expect(postJsonMock.mock.calls[0]?.[2]).not.toHaveProperty("branch");
+  });
+
   it("omits idempotencyKey and the replay line by default", async () => {
     postJsonMock.mockResolvedValue(cardView);
     await parseCli(["spawn", "api", "ship it"]);
