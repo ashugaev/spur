@@ -808,12 +808,14 @@ function sameFingerprint(a: FileFingerprint, b: FileFingerprint): boolean {
   return a.ino === b.ino && a.mtimeMs === b.mtimeMs && a.size === b.size;
 }
 
-function readSessionFileCached(dataDir: string, path: string): SessionRecord {
+function readSessionFileCached(dataDir: string, path: string, readOnly = false): SessionRecord {
   // File vanished (or was never there) between readdir and this stat. Fall
   // through to the raw read so the caller sees today's exact error.
   const preStat = statFingerprint(path);
   if (!preStat) {
-    return readSessionFile(dataDir, path);
+    return readOnly
+      ? normalizeSessionRecord(readRawSessionFile(path))
+      : readSessionFile(dataDir, path);
   }
 
   const cached = sessionFileCache.get(path);
@@ -821,6 +823,9 @@ function readSessionFileCached(dataDir: string, path: string): SessionRecord {
     return cached.record;
   }
 
+  // Cleanup reads all projects and archived records. Keep misses out of the
+  // shared full-record cache and leave any legacy repair to a normal reader.
+  if (readOnly) return normalizeSessionRecord(readRawSessionFile(path));
   const record = readSessionFile(dataDir, path);
 
   // Cache keyed on the PRE-read fingerprint. writeJsonFile (the only writer
@@ -2706,17 +2711,39 @@ function listSessionDirJsonNames(dir: string): readonly string[] {
   return names;
 }
 
-export function listSessions(dataDir: string, projects: readonly string[] = []): SessionRecord[] {
-  return collectSessions(dataDir, projects, (path) => tryReadSessionFile(dataDir, path));
+interface SessionListingOptions {
+  strict: boolean;
+  select?: (session: SessionRecord) => boolean;
+}
+
+export function listSessions(
+  dataDir: string,
+  projects: readonly string[] = [],
+  options?: SessionListingOptions,
+): SessionRecord[] {
+  return collectSessions(
+    dataDir,
+    projects,
+    (path) =>
+      options?.strict
+        ? readSessionFileCached(dataDir, path, true)
+        : tryReadSessionFile(dataDir, path),
+    options?.strict,
+    options?.select,
+  );
 }
 
 function collectSessions(
   dataDir: string,
   projects: readonly string[],
   read: (path: string) => SessionRecord | null,
+  strict = false,
+  select?: (session: SessionRecord) => boolean,
 ): SessionRecord[] {
   const rootDir = join(dataDir, "sessions");
-  if (!existsSync(rootDir)) {
+  const readRoot = () => readdirSync(rootDir, { withFileTypes: true });
+  const entries = strict ? readUnlessVanished(readRoot) : existsSync(rootDir) ? readRoot() : null;
+  if (!entries) {
     pruneStaleSessionFileCacheEntries(rootDir, new Set());
     pruneStaleSessionDirListingEntries(rootDir, new Set());
     return [];
@@ -2725,16 +2752,19 @@ function collectSessions(
   const sessions: SessionRecord[] = [];
   const visited = new Set<string>();
   const visitedDirs = new Set<string>();
-  for (const entry of readdirSync(rootDir, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue;
+  for (const entry of entries) {
     if (projects.length && !projects.includes(entry.name)) continue;
+    if (strict && entry.isSymbolicLink()) {
+      throw new InvalidSessionMetadataError(`Unexpected session project symlink: ${entry.name}`);
+    }
+    if (!entry.isDirectory()) continue;
     const projectDir = join(rootDir, entry.name);
     visitedDirs.add(projectDir);
     for (const fileName of listSessionDirJsonNames(projectDir)) {
       const filePath = join(projectDir, fileName);
       visited.add(filePath);
       const session = read(filePath);
-      if (session) {
+      if (session && (!select || select(session))) {
         sessions.push(session);
       }
     }
@@ -2782,6 +2812,7 @@ export function listArchivedSessions(
   dataDir: string,
   include: (projectId: string, sessionId: string) => boolean,
   projects?: ReadonlySet<string>,
+  options?: SessionListingOptions,
 ): SessionRecord[] {
   const root = join(dataDir, "sessions-archive");
   const sessions: SessionRecord[] = [];
@@ -2789,8 +2820,13 @@ export function listArchivedSessions(
   const visitedDirs = new Set<string>();
   for (const projectEntry of readUnlessVanished(() => readdirSync(root, { withFileTypes: true })) ??
     []) {
-    if (!projectEntry.isDirectory()) continue;
     if (projects && !projects.has(projectEntry.name)) continue;
+    if (options?.strict && projectEntry.isSymbolicLink()) {
+      throw new InvalidSessionMetadataError(
+        `Unexpected archived session project symlink: ${projectEntry.name}`,
+      );
+    }
+    if (!projectEntry.isDirectory()) continue;
     const projectDir = join(root, projectEntry.name);
     visitedDirs.add(projectDir);
     for (const fileName of listSessionDirJsonNames(projectDir)) {
@@ -2798,9 +2834,15 @@ export function listArchivedSessions(
       visited.add(filePath);
       if (!include(projectEntry.name, fileName.slice(0, -".json".length))) continue;
       try {
-        sessions.push(readSessionFileCached(dataDir, filePath));
+        const session = readSessionFileCached(dataDir, filePath, options?.strict);
+        if (!options?.select || options.select(session)) sessions.push(session);
       } catch (error) {
-        if (!(error instanceof InvalidSessionMetadataError) && !isEnoentCause(error)) throw error;
+        if (
+          options?.strict ||
+          (!(error instanceof InvalidSessionMetadataError) && !isEnoentCause(error))
+        ) {
+          throw error;
+        }
       }
     }
   }
