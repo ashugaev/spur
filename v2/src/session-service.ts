@@ -5624,6 +5624,7 @@ export class SessionService {
     {
       token: symbol;
       phase: "waiting" | "activating";
+      pendingPrAlertRollback?: SessionRecord;
     }
   >();
   // Successor id -> source id while a handoff is in flight: the successor cannot be handed off
@@ -19002,6 +19003,17 @@ export class SessionService {
     drifted: number;
     driftedSessions: { id: string; project: string }[];
   }> {
+    let sessions: SessionRecord[] | undefined;
+    try {
+      const { sessions: listed, ...report } = await this.reconcileBootSessionRuntime();
+      sessions = listed;
+      return report;
+    } finally {
+      void this.trackBackgroundLoop(this.reconcileUnlaunchedHandoffPrAlerts(sessions));
+    }
+  }
+
+  private async reconcileBootSessionRuntime() {
     const candidates = listSessions(this.config.dataDir).filter(
       (session) =>
         session.status === "running" ||
@@ -19073,12 +19085,10 @@ export class SessionService {
     // restarts would
     // otherwise wait a full tick after every restart before an idle leak
     // from before the restart gets swept.
-    await this.collectAndExecuteSidecarReapPass(
-      listSessions(this.config.dataDir),
-      await listTmuxSessionNames(),
-    );
+    const sessions = listSessions(this.config.dataDir);
+    await this.collectAndExecuteSidecarReapPass(sessions, await listTmuxSessionNames());
 
-    return { scanned: candidates.length, alive, drifted, driftedSessions };
+    return { scanned: candidates.length, alive, drifted, driftedSessions, sessions };
   }
 
   // Reap orphaned Spur-owned built-in sidecar processes (reparented to init,
@@ -34049,13 +34059,7 @@ export class SessionService {
     session: SessionRecord,
     operation?: RestoreOperationContext,
   ): Promise<never> {
-    const wait = <T>(pending: Promise<T>): Promise<T> => operation?.wait(pending) ?? pending;
-    const presence = await wait(getTmuxSessionPresence(session.tmuxSession, { fresh: true }));
-    const mayRemain =
-      presence.present ||
-      presence.unresponsive ||
-      presence.diagnostic ||
-      (await wait(this.handoffDetachedAgentMayRemain(session)));
+    const mayRemain = await this.handoffInspectionMayRemain(session, operation);
     return this.withSessionLifecycleLocks(
       this.lifecycleIdsFor(session),
       async () => {
@@ -36149,10 +36153,16 @@ export class SessionService {
       );
     } finally {
       if (reservation !== undefined) this.admissionReservations.delete(reservation);
-      if (this.handoffsInFlight.get(sessionId)?.token === waiting.token) {
+      const handoff = this.handoffsInFlight.get(sessionId);
+      if (handoff?.token === waiting.token) {
         this.handoffsInFlight.delete(sessionId);
         for (const [successorId, sourceId] of this.handoffSuccessors) {
           if (sourceId === sessionId) this.handoffSuccessors.delete(successorId);
+        }
+        if (handoff.pendingPrAlertRollback) {
+          void this.trackBackgroundLoop(
+            this.reconcileUnlaunchedHandoffPrAlerts([handoff.pendingPrAlertRollback]),
+          );
         }
       }
     }
@@ -36656,10 +36666,92 @@ export class SessionService {
     );
   }
 
+  private hasPendingHandoffPrAlertRollback(
+    record: SessionRecord,
+  ): record is SessionRecord & { prAlertTransfer: PrAlertTransfer } {
+    return (
+      record.status === "errored" &&
+      record.stopReason === undefined &&
+      !record.handoffLaunchUnconfirmed &&
+      record.prAlertTransfer?.kind === "owner" &&
+      record.prAlertTransfer.predecessorSessionId === record.handoffSourceId &&
+      this.isPrelaunchHandoff(record)
+    );
+  }
+
+  private async reconcileUnlaunchedHandoffPrAlerts(
+    sessions?: readonly SessionRecord[],
+  ): Promise<void> {
+    if (this.admissionStopped) return;
+    const dataDir = this.config.dataDir;
+    try {
+      sessions ??= listSessions(dataDir);
+    } catch (error) {
+      this.logEvent("session.handoff.todo_reconcile_failed", {
+        level: "warn",
+        message: error instanceof Error ? error.message : String(error),
+      });
+      return;
+    }
+    for (const expected of sessions) {
+      if (!this.hasPendingHandoffPrAlertRollback(expected)) continue;
+      const transfer = expected.prAlertTransfer;
+      try {
+        await this.withPaneWriteLock(expected.tmuxSession, () =>
+          this.withSessionLifecycleLocks(this.lifecycleIdsFor(expected), async () => {
+            const revision = this.lifecycle.snapshot(expected.id).revision;
+            const readCurrent = (): SessionRecord | null => {
+              if (
+                this.admissionStopped ||
+                this.config.dataDir !== dataDir ||
+                this.handoffsInFlight.has(transfer.predecessorSessionId)
+              )
+                return null;
+              const lifecycle = this.lifecycle.snapshot(expected.id);
+              if (lifecycle.revision !== revision || lifecycle.operation?.phase === "pending")
+                return null;
+              const current = readSession(dataDir, expected.id);
+              return current &&
+                this.hasPendingHandoffPrAlertRollback(current) &&
+                this.matchesHandoffRuntime(current, expected) &&
+                isDeepStrictEqual(current.prAlertTransfer, transfer) &&
+                !this.handoffStartupOwned(current)
+                ? current
+                : null;
+            };
+            const current = readCurrent();
+            if (!current) return;
+            const readAuthorities = () => [
+              readPrAlertOwnership(dataDir, workspaceIdOf(expected)),
+              readPrAlertOwnership(dataDir, transfer.predecessorWorkspaceId),
+            ];
+            const authorities = readAuthorities();
+            const mayRemain = await this.handoffInspectionMayRemain(current);
+            const latest = readCurrent();
+            if (!latest) return;
+            if (mayRemain)
+              throw new Error("PR alert rollback requires confirmed handoff runtime absence");
+            if (!isDeepStrictEqual(readAuthorities(), authorities))
+              throw new Error("PR alert transfer changed during rollback; ownership held");
+            writeSession(dataDir, this.settlePrAlertTransferLocked(latest, "rollback"));
+          }),
+        );
+      } catch (error) {
+        this.logEvent("session.handoff.todo_reconcile_failed", {
+          level: "warn",
+          sessionId: expected.id,
+          projectId: expected.project,
+          message: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+  }
+
   private failUnlaunchedHandoff(
     record: SessionRecord,
     error: string,
     stage = "reconcile",
+    options?: { deferPrAlertRollback: boolean },
   ): SessionRecord {
     this.rollbackUnlaunchedHandoffCopy(record);
     const { stopReason: _stopReason, ...unlaunched } = record;
@@ -36679,27 +36771,11 @@ export class SessionService {
       message: `Failed to spawn ${record.id}: ${error}`,
       details: { stage },
     });
-    if (failed.prAlertTransfer) {
-      // The transfer is shared with the predecessor and needs its lifecycle locks.
-      // The failed successor is already durable while this cleanup waits.
-      void this.withWorkspaceLifecycleLocks(failed.id, async () => {
-        const current = readSession(this.config.dataDir, failed.id);
-        if (
-          !current ||
-          current.status !== "errored" ||
-          !this.isPrelaunchHandoff(current) ||
-          !current.prAlertTransfer
-        )
-          return;
-        writeSession(this.config.dataDir, this.settlePrAlertTransferLocked(current, "rollback"));
-      }).catch((error: unknown) => {
-        this.logEvent("session.handoff.todo_reconcile_failed", {
-          level: "warn",
-          sessionId: failed.id,
-          projectId: failed.project,
-          message: error instanceof Error ? error.message : String(error),
-        });
-      });
+    if (!options?.deferPrAlertRollback && this.hasPendingHandoffPrAlertRollback(failed)) {
+      const sourceId = this.handoffSuccessors.get(failed.id);
+      const handoff = sourceId ? this.handoffsInFlight.get(sourceId) : undefined;
+      if (handoff) handoff.pendingPrAlertRollback = failed;
+      else void this.trackBackgroundLoop(this.reconcileUnlaunchedHandoffPrAlerts([failed]));
     }
     return failed;
   }
@@ -39853,6 +39929,8 @@ export class SessionService {
         session: this.failUnlaunchedHandoff(
           latest,
           this.unlaunchedHandoffRestoreError(latest).message,
+          "reconcile",
+          { deferPrAlertRollback: reason === "boot" },
         ),
         runtime: confirmedRuntime,
       };
@@ -40468,6 +40546,20 @@ export class SessionService {
     } catch {
       return true;
     }
+  }
+
+  private async handoffInspectionMayRemain(
+    session: SessionRecord,
+    operation?: RestoreOperationContext,
+  ): Promise<boolean> {
+    const wait = <T>(pending: Promise<T>): Promise<T> => operation?.wait(pending) ?? pending;
+    const presence = await wait(getTmuxSessionPresence(session.tmuxSession, { fresh: true }));
+    return (
+      presence.present ||
+      presence.unresponsive ||
+      Boolean(presence.diagnostic) ||
+      (await wait(this.handoffDetachedAgentMayRemain(session)))
+    );
   }
 
   private async clearStoppedListWindowsAbort(
