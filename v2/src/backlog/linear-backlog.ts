@@ -148,7 +148,7 @@ export class LinearBacklogService {
       undefined,
       (tx) => {
         const claim = claimTaskIssue(tx, scope, issueId, intent);
-        if (claim.status === "conflict" || claim.status === "task_not_found") return claim.status;
+        if (!("receipt" in claim)) return claim.status;
         const task = viewOf(tx, project, claim.receipt.taskId);
         if (!task) throw taskNotFoundError(project, claim.receipt.taskId);
         return { status: claim.status, receipt: claim.receipt, task };
