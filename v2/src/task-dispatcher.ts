@@ -819,7 +819,7 @@ export class TaskDispatcher {
     const current = this.rows(tx, project, now).find((row) => row.state === "eligible");
     if (
       current?.taskId !== selected.taskId ||
-      !current?.agentId ||
+      current.agentId === undefined ||
       current.agentId !== selected.agentId ||
       current.occurrenceId !== selected.occurrenceId ||
       current.occurrenceId === undefined
@@ -939,7 +939,6 @@ export class TaskDispatcher {
     );
     if (projects.length > 0) await this.runtime.refresh?.();
     for (const project of projects) {
-      if (this.stopped || !this.deps.hasProject(project)) continue;
       try {
         await this.tickProject(project);
       } catch (error) {
@@ -949,6 +948,7 @@ export class TaskDispatcher {
   }
 
   private async tickProject(project: string): Promise<void> {
+    if (this.stopped || !this.deps.hasProject(project)) return;
     const decision = await this.transact(false, null, (tx) => {
       const { policy, activation } = queueProject(tx, project);
       if (!policy) return null;
@@ -983,7 +983,7 @@ export class TaskDispatcher {
     if (decision?.prepared) {
       const prepared = decision.prepared;
       await this.runtime.withAgent(project, prepared.agentId, () => this.launch(prepared));
-    } else if (decision?.selected?.agentId) {
+    } else if (decision?.selected.agentId) {
       const selected = decision.selected;
       await this.runtime.withAgent(project, decision.selected.agentId, async () => {
         const attempt = await this.transact(false, null, (tx) =>

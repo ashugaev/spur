@@ -166,10 +166,10 @@ it.each(["manual", "dispatch"] as const)(
     );
     await activate(dispatcher, 1);
     context.advance(60);
-    const entered = Promise.withResolvers<void>();
-    const birth = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<undefined>();
+    const birth = Promise.withResolvers<undefined>();
     const stallBirth = async () => {
-      entered.resolve();
+      entered.resolve(undefined);
       await birth.promise;
     };
     context.hooks.beforeManualBirth = first === "manual" ? stallBirth : async () => undefined;
@@ -184,7 +184,7 @@ it.each(["manual", "dispatch"] as const)(
             () => "started",
             (error: unknown) => error,
           );
-    birth.resolve();
+    birth.resolve(undefined);
     await leading;
     const outcome = await following;
     if (first === "manual") {
@@ -268,10 +268,10 @@ it("retires pending and prepared work on archive without requeueing it on unarch
   const dispatcher = context.makeDispatcher();
   await dispatcher.setPolicy(project, { expectedRevision: 0, rules: [schedule] }, authorization);
   await activate(dispatcher, 1);
-  const entered = Promise.withResolvers<void>();
-  const birth = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<undefined>();
+  const birth = Promise.withResolvers<undefined>();
   context.hooks.beforeDispatchBirth = async () => {
-    entered.resolve();
+    entered.resolve(undefined);
     await birth.promise;
   };
   context.advance(60);
@@ -332,7 +332,7 @@ it("retires pending and prepared work on archive without requeueing it on unarch
       authorization,
     );
   } finally {
-    birth.resolve();
+    birth.resolve(undefined);
     await tick;
   }
   expect((await dispatcher.list(project, new URLSearchParams())).occurrences).toEqual(
