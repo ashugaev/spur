@@ -986,7 +986,7 @@ describe("findForeignAgentProcessesForSession", () => {
       processMatchers: ["claude"],
       excludePanePids: [],
       requireOwnershipProof: true,
-    };
+    } satisfies Parameters<typeof findForeignAgentProcessesForSession>[0];
     expect(await findForeignAgentProcessesForSession(args)).toEqual({ status: "unavailable" });
     expect(snapshotProcessLivenessMock).not.toHaveBeenCalled();
     expect(await findForeignAgentProcessesForSession(args)).toEqual({ status: "ok", pids: [11] });
