@@ -362,6 +362,12 @@ import {
   type ListenerSnapshot,
 } from "./port-probe.js";
 import { readProcessCwd } from "./process-tree.js";
+import {
+  followProjectConfig,
+  observeProjectCheckouts,
+  ProjectCheckoutAlerts,
+  registryPathsInCheckout,
+} from "./project-checkout.js";
 import { sendDesktopNotification } from "./desktop-notify.js";
 import {
   claimTelegramTopicDeletion,
@@ -640,6 +646,7 @@ import {
   removeConfigRegistryPath,
   removeUnconfiguredProject,
   upsertConfigRegistryPath,
+  type RegistryDiagnostic,
   type RegistryScanResult,
   type UnconfiguredProjectEntry,
 } from "./registry.js";
@@ -1318,6 +1325,16 @@ const PROBE_UNRESPONSIVE_LOG_MAX_KEYS = 4096;
 // unbroken capture failure is a tmux-level fault, not a transient fork loss.
 const RATE_LIMIT_REACTIVATION_PANE_UNAVAILABLE_MAX_TICKS = 60;
 const REAP_INTERVAL_MS = 5 * 60 * 1000;
+/** Reload attempts per (config path, content hash): one per checkout tick, then give up. */
+const CONFIG_RELOAD_ATTEMPTS = 3;
+
+interface PendingConfigReload {
+  projectId: string;
+  hash: string;
+  attempts: number;
+  /** An emitted reload awaits its acknowledgement; the tick does not emit it again. */
+  inFlight: boolean;
+}
 // Fixed tick cadence for the session GC sweep; the actual sweep frequency is
 // gated inside the tick by sessionGc.intervalMinutes (re-read from
 // this.config on every tick, so a config-only reload takes effect without a
@@ -5165,6 +5182,13 @@ export class SessionService {
   /** Sessions whose latch a user send is releasing; automatic release skips them. */
   private readonly latchReleaseOwners = new Set<string>();
   private readonly authAlerts: AuthAlerts;
+  private readonly checkoutAlerts: ProjectCheckoutAlerts;
+  /** Registered spur.yaml paths a spawn fast-forward rewrote, drained by the checkout tick. */
+  private readonly pendingConfigChanges = new Map<string, PendingConfigReload>();
+  /** Content hash per path whose reload used up its attempts; the same content is never retried. */
+  private readonly abandonedConfigReloads = new Map<string, string>();
+  private projectCheckoutTickRunning = false;
+  private projectCheckoutFailure: string | undefined;
   private readonly authTerminals: AuthTerminalLogins;
   private authSnapshot: { at: number; run: Promise<AuthProxyState> } | undefined;
   private authLeaseClient: AuthLease | undefined;
@@ -5174,6 +5198,7 @@ export class SessionService {
   readonly startedAt: string;
   config: AppConfig;
   private registryPaths: string[];
+  private projectOwners: Record<string, string> = {};
   // Shared by boot and later rescans. Keeps path-local loads hot and bounds
   // registry warnings to one per canonical path for this daemon process.
   private readonly registryScanner = new ConfigRegistryScanner();
@@ -5267,6 +5292,16 @@ export class SessionService {
   private readonly codexMcpDialogOverrides = new Map<string, number>();
   /** Attention and answer events; sources (Telegram today) subscribe to render requests. */
   readonly attentionEvents = new EventBus<SessionAttentionEvent>();
+  /**
+   * A registered spur.yaml changed on disk when a spawn or reopen fast-forwarded the checkout. The
+   * server reloads the registry and calls `acknowledge(true)` once the config is current, or
+   * `acknowledge(false)` when the reload failed and was rolled back.
+   */
+  readonly projectConfigChanges = new EventBus<{
+    projectId: string;
+    configPath: string;
+    acknowledge: (reloaded: boolean) => void;
+  }>();
   /** Claude menu ids already answered this daemon run: a second click is stale. */
   private readonly answeredMenus = new Set<string>();
   private readonly codexPaneLimitObservedAt = new Map<string, number>();
@@ -5844,6 +5879,7 @@ export class SessionService {
       dataDir: this.config.dataDir,
       onOpened: (entry) => logAuthFailed(this.config.dataDir, entry),
     });
+    this.checkoutAlerts = new ProjectCheckoutAlerts({ dataDir: this.config.dataDir });
     this.authTerminals = new AuthTerminalLogins({
       dataDir: this.config.dataDir,
       homeDir: homedir(),
@@ -5870,7 +5906,7 @@ export class SessionService {
       join(this.config.dataDir, CURSOR_TURN_ENDED_STORE_FILE),
       resolveCursorBuild(resolveAgentExecutable("cursor").path),
     );
-    this.applyConfig(scan.config, scan.configPaths);
+    this.applyConfig(scan.config, scan.configPaths, { projectOwners: scan.projectOwners });
     if (!options.deferBackgroundLoops) this.startBackgroundLoops();
   }
 
@@ -5901,6 +5937,7 @@ export class SessionService {
     this.fullViewCacheReady = this.trackBackgroundLoop(this.warmFullViewCache());
     this.startBootErrorRepair();
     this.startDashboardCacheLoop();
+    void this.trackBackgroundLoop(this.runProjectCheckoutTick());
     this.startReaperLoop();
     this.startSessionGcLoop();
     this.startQuotaRecheckLoop();
@@ -8688,6 +8725,7 @@ export class SessionService {
     registryPaths: string[];
     changed: boolean;
     unconfiguredToRemove: string[];
+    projectOwners: Record<string, string>;
   } {
     if (!isAbsolute(configPath)) {
       throw new InvalidConfigPathError(`configPath must be absolute: ${configPath}`);
@@ -8718,6 +8756,8 @@ export class SessionService {
     registryPaths: string[];
     changed: boolean;
     unconfiguredToRemove: string[];
+    invalidConfigs: RegistryDiagnostic[];
+    projectOwners: Record<string, string>;
   } {
     this.registryScanner.invalidatePath(changedPath);
     return this.previewRegistryPaths(this.registryPaths);
@@ -8728,6 +8768,7 @@ export class SessionService {
     registryPaths: string[];
     changed: boolean;
     unconfiguredToRemove: string[];
+    projectOwners: Record<string, string>;
   } {
     if (!isAbsolute(configPath)) {
       throw new InvalidConfigPathError(`configPath must be absolute: ${configPath}`);
@@ -8741,6 +8782,8 @@ export class SessionService {
     registryPaths: string[];
     changed: boolean;
     unconfiguredToRemove: string[];
+    invalidConfigs: RegistryDiagnostic[];
+    projectOwners: Record<string, string>;
   } {
     const paths = dropWorktreeInternalPaths(nextRegistryPaths, this.config.worktreeDir);
     const scan = this.registryScanner.scan({
@@ -8761,10 +8804,13 @@ export class SessionService {
       changed:
         currentSignature !== nextSignature ||
         !isDeepStrictEqual(this.config.telegram, scan.config.telegram) ||
+        !isDeepStrictEqual(this.projectOwners, scan.projectOwners) ||
         scan.configPaths.length !== this.registryPaths.length ||
         scan.configPaths.some((path, index) => path !== this.registryPaths[index]) ||
         unconfiguredToRemove.length > 0,
       unconfiguredToRemove,
+      invalidConfigs: scan.invalidConfigs,
+      projectOwners: scan.projectOwners,
     };
   }
 
@@ -8781,8 +8827,9 @@ export class SessionService {
   applyConfig(
     config: AppConfig,
     registryPaths: string[],
-    options: { unconfiguredToRemove?: string[] } = {},
+    options: { unconfiguredToRemove?: string[]; projectOwners?: Record<string, string> } = {},
   ): void {
+    if (options.projectOwners) this.projectOwners = options.projectOwners;
     const nextRegistryPaths = [...new Set(registryPaths)];
     this.registryScanner.invalidateRemovedPaths(this.registryPaths, nextRegistryPaths);
     if (config.dataDir !== this.config.dataDir) {
@@ -8918,6 +8965,11 @@ export class SessionService {
       if (!this.admissionStopped) void this.trackBackgroundLoop(this.recoverHandoffTodo(sessions));
     });
     this.resumeSessionDelivery();
+  }
+
+  /** Project id -> config path that supplied it when the active config was applied. */
+  getProjectOwners(): Record<string, string> {
+    return { ...this.projectOwners };
   }
 
   getRegistryPaths(): string[] {
@@ -12518,8 +12570,89 @@ export class SessionService {
       this.compactTerminalSessionLogs();
       flushEventLogCollapse(this.config.dataDir);
       void this.runAutoUpdateTick();
+      void this.trackBackgroundLoop(this.runProjectCheckoutTick());
     }, REAP_INTERVAL_MS);
     this.reaperTimer.unref();
+  }
+
+  /**
+   * Spawn and reopen fast-forward the project checkout. A registered spur.yaml that the checkout's
+   * `merge --ff-only` rewrote is queued here and emitted by the checkout tick, never inside the
+   * spawn span.
+   */
+  private async createProjectWorktree(
+    input: Parameters<typeof createWorktree>[0],
+  ): Promise<string> {
+    const aroundFastForward = followProjectConfig(
+      await registryPathsInCheckout(input.repoPath, this.registryPaths),
+      (configPath, hash) => this.queueConfigReload(configPath, input.projectId, hash),
+    );
+    return createWorktree({ ...input, aroundFastForward });
+  }
+
+  private queueConfigReload(configPath: string, projectId: string, hash: string): void {
+    if (this.abandonedConfigReloads.get(configPath) === hash) return;
+    this.abandonedConfigReloads.delete(configPath);
+    if (this.pendingConfigChanges.get(configPath)?.hash === hash) return;
+    this.pendingConfigChanges.set(configPath, { projectId, hash, attempts: 0, inFlight: false });
+  }
+
+  /** A reload that failed stays pending for the next tick, up to CONFIG_RELOAD_ATTEMPTS per hash. */
+  private settleConfigReload(
+    configPath: string,
+    entry: PendingConfigReload,
+    reloaded: boolean,
+  ): void {
+    if (this.pendingConfigChanges.get(configPath) !== entry) return;
+    entry.inFlight = false;
+    if (reloaded) {
+      this.pendingConfigChanges.delete(configPath);
+      return;
+    }
+    entry.attempts += 1;
+    if (entry.attempts < CONFIG_RELOAD_ATTEMPTS) return;
+    this.pendingConfigChanges.delete(configPath);
+    this.abandonedConfigReloads.set(configPath, entry.hash);
+    this.logEvent("daemon.registry.warning", {
+      level: "warn",
+      projectId: entry.projectId,
+      message: `Registry reload after fast-forward of ${configPath} failed ${CONFIG_RELOAD_ATTEMPTS} times; giving up on this content`,
+    });
+  }
+
+  private async runProjectCheckoutTick(): Promise<void> {
+    if (this.projectCheckoutTickRunning || this.admissionStopped) return;
+    this.projectCheckoutTickRunning = true;
+    try {
+      // No listener yet (boot, before the server subscribes) or none left (shutdown): the entry
+      // stays pending for a later tick instead of being marked in flight with nobody to ack it.
+      for (const [configPath, entry] of this.pendingConfigChanges) {
+        if (entry.inFlight || !this.projectConfigChanges.hasListeners()) continue;
+        entry.inFlight = true;
+        this.projectConfigChanges.emit({
+          projectId: entry.projectId,
+          configPath,
+          acknowledge: (reloaded) => this.settleConfigReload(configPath, entry, reloaded),
+        });
+      }
+      await this.checkoutAlerts.evaluate(
+        await observeProjectCheckouts(this.config.projects, listSessions(this.config.dataDir)),
+        new Date(),
+      );
+      this.projectCheckoutFailure = undefined;
+    } catch (error) {
+      // One line per distinct failure; a repeating failure stays quiet until it clears or changes.
+      const message = error instanceof Error ? error.message : String(error);
+      if (message !== this.projectCheckoutFailure) {
+        this.projectCheckoutFailure = message;
+        this.logEvent("daemon.registry.warning", {
+          level: "warn",
+          message: `Project checkout check failed: ${message}`,
+        });
+      }
+    } finally {
+      this.projectCheckoutTickRunning = false;
+    }
   }
 
   // Gzips each terminal (killed/completed/stopped) session's live event-log
@@ -20325,7 +20458,7 @@ export class SessionService {
             },
           });
         } else {
-          workspacePath = await createWorktree({
+          workspacePath = await this.createProjectWorktree({
             repoPath: project.path,
             worktreeBaseDir: this.config.worktreeDir,
             projectId: request.project,
@@ -22741,7 +22874,7 @@ export class SessionService {
             },
           });
         } else {
-          workspacePath = await createWorktree({
+          workspacePath = await this.createProjectWorktree({
             repoPath: project.path,
             worktreeBaseDir: this.config.worktreeDir,
             projectId: request.project,
@@ -34900,7 +35033,7 @@ export class SessionService {
       }
       let created: string;
       try {
-        created = await createWorktree({
+        created = await this.createProjectWorktree({
           repoPath: project.path,
           worktreeBaseDir: this.config.worktreeDir,
           projectId: session.project,
