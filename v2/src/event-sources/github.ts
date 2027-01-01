@@ -33,6 +33,7 @@ import {
   readGitHubPollDisabled,
   readLifecycleBaselinedSessions,
   readReviewSourceSnapshots,
+  readPendingSendBatches,
   readWorkItemRegistry,
   recordGitHubPollDisabledSession,
   recordLifecycleBaselinedSession,
@@ -234,13 +235,19 @@ function parseResetDeadlineMs(text: string, nowMs: number): number | null {
 
 /**
  * The owner-gated signals a stored snapshot accounts for on this PR: its persisted baseline,
- * or for a legacy snapshot the gated entries of its signals.
+ * or for a legacy snapshot the gated entries of its signals. Read only for the identity it was
+ * written under: another identity never matches; an identity-less snapshot (not polled since
+ * the identity shipped) reads as legacy by number unless `exact` demands a recorded identity.
  */
 function storedGatedBaseline(
   stored: StoredReviewSnapshot | undefined,
   prNumber: number,
+  prIdentity: string,
+  exact = false,
 ): Map<string, ReviewSignal> | undefined {
   if (stored?.prNumber !== prNumber) return undefined;
+  const identity = stored.gatedBaselineIdentity ?? stored.labelEventsBaselined;
+  if (identity === undefined ? exact : identity !== prIdentity) return undefined;
   return (
     stored.gatedBaseline ??
     new Map([...stored.signals].filter(([, signal]) => isOwnerGatedSignal(signal)))
@@ -742,6 +749,49 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
       // session order.
       const cycleStartSnapshots = new Map(snapshots);
       const sessionsById = new Map(allSessions.map((record) => [record.id, record]));
+      // Read once per cycle, and only when a carry is consulted.
+      let pendingBatches: ReturnType<typeof readPendingSendBatches> | undefined;
+      const undeliveredKeys = (predecessorId: string, prIdentity: string): Set<string> => {
+        pendingBatches ??= readPendingSendBatches(deps.dataDir);
+        const keys = new Set<string>();
+        for (const pending of pendingBatches.values()) {
+          const batch = pending.batch;
+          if (
+            batch.kind !== "review" ||
+            batch.providerId !== "github" ||
+            batch.sessionId !== predecessorId ||
+            pending.projectId !== deps.projectId ||
+            pending.sourceId !== deps.sourceId ||
+            reviewPrIdentity(batch) !== prIdentity
+          ) {
+            continue;
+          }
+          const submission = pending.claim?.submission;
+          const confirmed = new Set<string>();
+          if (submission?.phase === "submitting" && submission.confirmed === true) {
+            for (const item of submission.items) {
+              try {
+                const parsed: unknown = JSON.parse(item.itemKey);
+                if (
+                  Array.isArray(parsed) &&
+                  parsed.length === 3 &&
+                  parsed[0] === "github" &&
+                  parsed[1] === batch.prNumber &&
+                  typeof parsed[2] === "string"
+                ) {
+                  confirmed.add(parsed[2]);
+                }
+              } catch {
+                // An unparsable entry stays undelivered: at worst one bounded duplicate.
+              }
+            }
+          }
+          for (const signal of batch.signals) {
+            if (isOwnerGatedSignal(signal) && !confirmed.has(signal.key)) keys.add(signal.key);
+          }
+        }
+        return keys;
+      };
       // A handoff successor has no snapshot on its first poll: its baseline is the nearest
       // predecessor's (same workspace, same PR), so a change that landed between the
       // predecessor's last poll and the successor's first is not swallowed.
@@ -758,12 +808,18 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
             return undefined;
           visited.add(predecessor.id);
           // Same number is not the same PR: a snapshot without the recorded identity never carries.
-          const stored = cycleStartSnapshots.get(predecessor.id);
-          const baseline =
-            stored?.labelEventsBaselined === prIdentity
-              ? storedGatedBaseline(stored, prNumber)
-              : undefined;
-          if (baseline) return baseline;
+          const baseline = storedGatedBaseline(
+            cycleStartSnapshots.get(predecessor.id),
+            prNumber,
+            prIdentity,
+            true,
+          );
+          if (baseline) {
+            // A key the predecessor still has queued is not delivered yet: the successor
+            // must see it as new, and the predecessor's copy is pruned once it is superseded.
+            const undelivered = undeliveredKeys(predecessor.id, prIdentity);
+            return new Map([...baseline].filter(([key]) => !undelivered.has(key)));
+          }
           current = predecessor;
         }
         return undefined;
@@ -852,11 +908,11 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
           // Owner-gated signals live apart from `signals`: `gatedBaseline` is what this session
           // has accounted for. It grows only at an owning poll or its first observation, and
           // otherwise only shrinks. A legacy snapshot (no baseline) counts as owned once.
-          const ownGated = storedGatedBaseline(priorSnapshot, collected.data.prNumber);
+          const ownGated = storedGatedBaseline(priorSnapshot, collected.data.prNumber, prIdentity);
           const gatedBase =
             ownGated ?? handoffBaseline(session, collected.data.prNumber, prIdentity);
           const ownedOnce =
-            ownPrevious !== undefined &&
+            ownGated !== undefined &&
             (priorSnapshot?.gatedOwnedOnce === true || priorSnapshot?.gatedBaseline === undefined);
           const owner = collected.ownsPr;
           // An unowned poll by a session holding baselined gated signals is a transient gap
@@ -964,6 +1020,7 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
             signals: next,
             labelEventsBaselined: prIdentity,
             gatedBaseline: nextGatedBaseline,
+            gatedBaselineIdentity: prIdentity,
             // An UNKNOWN poll replays nothing from fresh GitHub (a held conflict is the
             // session's own), so it keeps the replay for the poll that confirms mergeability.
             ...(ownedOnce || (owner && !collected.mergeableUnknown)

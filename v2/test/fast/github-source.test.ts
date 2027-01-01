@@ -13,6 +13,7 @@ const deleteReviewSourceSnapshotMock = vi.fn();
 const readGitHubMergeConflictRestoreReplayMock = vi.fn();
 const clearGitHubMergeConflictRestoreReplayMock = vi.fn();
 const readWorkItemRegistryMock = vi.fn();
+const readPendingSendBatchesMock = vi.fn();
 const recordWorkItemMock = vi.fn();
 const readCommentSeenRegistryMock = vi.fn();
 const readIgnoredGitHubFeedbackMock = vi.fn();
@@ -70,6 +71,7 @@ vi.mock("../../src/metadata.js", () => ({
   readGitHubPollDisabled: readGitHubPollDisabledMock,
   readGitHubReviewPagination: readGitHubReviewPaginationMock,
   readLifecycleBaselinedSessions: readLifecycleBaselinedSessionsMock,
+  readPendingSendBatches: readPendingSendBatchesMock,
   readReviewSourceSnapshots: readReviewSourceSnapshotsMock,
   readSession: readSessionMock,
   readWorkItemRegistry: readWorkItemRegistryMock,
@@ -295,6 +297,7 @@ describe("github source", () => {
     ghTransportMock.mockImplementation(legacyGhAdapter);
     readGitHubMergeConflictRestoreReplayMock.mockReturnValue(undefined);
     readWorkItemRegistryMock.mockReturnValue(new Set());
+    readPendingSendBatchesMock.mockReturnValue(new Map());
     readCommentSeenRegistryMock.mockReturnValue(new Set());
     readIgnoredGitHubFeedbackMock.mockReturnValue(new Set());
     listIgnoredGitHubFeedbackSessionsMock.mockReturnValue([]);
@@ -3225,6 +3228,206 @@ describe("github source", () => {
                 const confirmed = vi.fn();
                 await pollOnce(confirmed);
                 expect(conflictsFor(confirmed)).toHaveLength(1);
+              });
+
+              const OLD_IDENTITY = "github.com/acme/old#42";
+              const ownerOldSnapshot = (
+                extra: Partial<StoredReviewSnapshot>,
+              ): StoredReviewSnapshot => ({
+                ...storedSnapshot([]),
+                gatedBaseline: new Map([["merge_conflict", h1b1()]]),
+                gatedOwnedOnce: true,
+                ...extra,
+              });
+              const pollAsOwner = async (snapshot: StoredReviewSnapshot, view: string) => {
+                readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", snapshot]]));
+                listSessionsMock.mockReturnValue([makeSession()]);
+                mockLifecyclePoll(view);
+                const emit = vi.fn();
+                await pollOnce(emit);
+                return emit;
+              };
+
+              it("T35 (R8): a same-number rebind to another repository drops the old baseline", async () => {
+                seed();
+                const old: StoredReviewSnapshot = {
+                  ...storedSnapshot([]),
+                  labelEventsBaselined: OLD_IDENTITY,
+                  // Old repository's baseline lacks the request: carried, it would diff as new.
+                  gatedBaseline: new Map(),
+                  gatedOwnedOnce: true,
+                };
+                readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", old]]));
+                listSessionsMock.mockReturnValue([parked(), newer()]);
+                mockLifecyclePoll(crView());
+                const emit = vi.fn();
+                await pollOnce(emit);
+                expect(predecessorWrites().at(-1)?.gatedBaselineIdentity).toBe(IDENTITY);
+                // No identity-matched carry: the request is a silent first observation; the
+                // active conflict replays once at the first owning poll.
+                expect(emitsFor(emit, "github:changes_requested", "api-e5f6")).toHaveLength(0);
+                expect(emitsFor(emit, "github:merge_conflict", "api-e5f6")).toHaveLength(1);
+              });
+
+              it("T35b (R8): an own session rebound to another repository replays once", async () => {
+                const old = ownerOldSnapshot({ labelEventsBaselined: OLD_IDENTITY });
+                const first = await pollAsOwner(old, dirtyView());
+                expect(conflictsFor(first)).toHaveLength(1);
+                expect(lastSnapshot().gatedBaselineIdentity).toBe(IDENTITY);
+                restartFromLast();
+                mockLifecyclePoll(dirtyView());
+                const next = vi.fn();
+                await pollOnce(next);
+                expect(conflictsFor(next)).toHaveLength(0);
+              });
+
+              it("T35c (R8): an identity-less legacy snapshot is read by number", async () => {
+                const legacy = storedSnapshot([
+                  {
+                    key: "ci_failed",
+                    kind: "ci_failed",
+                    text: "CI is failing: build.",
+                    revision: "h1:build",
+                    ciRun: { head: "h1", checks: ["build"] },
+                  },
+                ]);
+                const failingAtH2 = prView({
+                  headRefOid: "h2",
+                  statusCheckRollup: [
+                    { name: "build", conclusion: "FAILURE", status: "COMPLETED" },
+                  ],
+                });
+                const first = await pollAsOwner(legacy, failingAtH2);
+                expect(emitsFor(first, "github:ci_failed")).toHaveLength(1);
+                expect(lastSnapshot().gatedBaselineIdentity).toBe(IDENTITY);
+                restartFromLast();
+                mockLifecyclePoll(failingAtH2);
+                const next = vi.fn();
+                await pollOnce(next);
+                expect(emitsFor(next, "github:ci_failed")).toHaveLength(0);
+              });
+
+              it("T35c2 (R8): an unchanged alert in an identity-less legacy snapshot stays silent", async () => {
+                const failing = prView({
+                  headRefOid: "h1",
+                  statusCheckRollup: [
+                    { name: "build", conclusion: "FAILURE", status: "COMPLETED" },
+                  ],
+                });
+                await pollAsOwner(storedSnapshot([]), failing);
+                const held = lastSnapshot().signals.get("ci_failed");
+                if (!held) throw new Error("expected ci_failed in the snapshot");
+                const emit = await pollAsOwner(storedSnapshot([held]), failing);
+                expect(emitsFor(emit, "github:ci_failed")).toHaveLength(0);
+              });
+
+              it("T35d (R8): the baseline identity outranks an absent label identity", async () => {
+                const old = ownerOldSnapshot({ gatedBaselineIdentity: OLD_IDENTITY });
+                const emit = await pollAsOwner(old, dirtyView());
+                expect(conflictsFor(emit)).toHaveLength(1);
+              });
+
+              describe("undelivered predecessor items at handoff (R8)", () => {
+                const pendingBatch = (
+                  batch: Record<string, unknown> = {},
+                  claim?: Record<string, unknown>,
+                  sourceId = "pr-watch",
+                ) =>
+                  new Map([
+                    [
+                      "queue",
+                      {
+                        queueKey: "queue",
+                        projectId: "api",
+                        triggerId: "trigger",
+                        sourceId,
+                        batch: {
+                          kind: "review",
+                          providerId: "github",
+                          projectId: "api",
+                          sourceId,
+                          sessionId: "api-a1b2",
+                          prNumber: 42,
+                          prUrl: "https://github.com/acme/api/pull/42",
+                          prTitle: "Fix",
+                          signals: [crStored],
+                          ...batch,
+                        },
+                        ...(claim ? { claim } : {}),
+                      },
+                    ],
+                  ]);
+                const confirmedClaim = (prNumber: number) => ({
+                  controllerId: "c",
+                  routeLeaseId: "r",
+                  claimId: "id",
+                  claimedAt: "2026-04-26T10:00:00.000Z",
+                  submission: {
+                    phase: "submitting",
+                    confirmed: true,
+                    items: [
+                      {
+                        itemKey: JSON.stringify(["github", prNumber, "changes_requested"]),
+                        fingerprint: "a".repeat(64),
+                      },
+                    ],
+                  },
+                });
+                const handoffPoll = async (
+                  pending: ReturnType<typeof pendingBatch> | undefined,
+                ) => {
+                  seedPredecessor(storedSnapshot([crStored]));
+                  readPendingSendBatchesMock.mockReturnValue(pending ?? new Map());
+                  const emit = vi.fn();
+                  listSessionsMock.mockReturnValue([parked(), newer()]);
+                  mockLifecyclePoll(crView());
+                  await pollOnce(emit);
+                  return emit;
+                };
+
+                it("T36: an undelivered predecessor request reaches the successor once", async () => {
+                  const emit = await handoffPoll(pendingBatch());
+                  expect(emitsFor(emit, "github:changes_requested", "api-e5f6")).toHaveLength(1);
+                  expect(gatedEmits(emit, "api-a1b2")).toHaveLength(0);
+                  restartFrom(["api-a1b2", "api-e5f6"]);
+                  mockLifecyclePoll(crView());
+                  const next = vi.fn();
+                  await pollOnce(next);
+                  expect(emitsFor(next, "github:changes_requested", "api-e5f6")).toHaveLength(0);
+                });
+
+                it("T36b: a delivered predecessor request is not re-emitted", async () => {
+                  const emit = await handoffPoll(undefined);
+                  expect(emitsFor(emit, "github:changes_requested", "api-e5f6")).toHaveLength(0);
+                });
+
+                it.each([
+                  ["a confirmed submission listing the key", 42, 0],
+                  ["a confirmed submission for another PR number", 43, 1],
+                ])("T36c: %s", async (_name, claimedNumber, expected) => {
+                  const emit = await handoffPoll(pendingBatch({}, confirmedClaim(claimedNumber)));
+                  expect(emitsFor(emit, "github:changes_requested", "api-e5f6")).toHaveLength(
+                    expected,
+                  );
+                });
+
+                it.each([
+                  ["another session", { sessionId: "api-other" }, "pr-watch"],
+                  [
+                    "another PR number",
+                    { prNumber: 43, prUrl: "https://github.com/acme/api/pull/43" },
+                    "pr-watch",
+                  ],
+                  [
+                    "the same number in another repository",
+                    { prUrl: "https://github.com/acme/old/pull/42" },
+                    "pr-watch",
+                  ],
+                  ["another source", {}, "other-source"],
+                ])("T36d: ignores a pending batch for %s", async (_name, batch, sourceId) => {
+                  const emit = await handoffPoll(pendingBatch(batch, undefined, sourceId));
+                  expect(emitsFor(emit, "github:changes_requested", "api-e5f6")).toHaveLength(0);
+                });
               });
 
               it("T34: a signal filtered by another session's claim emits once the claim lifts", async () => {

@@ -719,6 +719,7 @@ describe("work-item registry", () => {
       prNumber: 42,
       signals: new Map(),
       gatedBaseline: new Map([[conflict.key, conflict]]),
+      gatedBaselineIdentity: "github.com/acme/api#42",
       gatedOwnedOnce: true as const,
     };
     writeReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1", snapshot);
@@ -742,6 +743,17 @@ describe("work-item registry", () => {
       const read = readReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1");
       expect(read?.gatedOwnedOnce).toBeUndefined();
       expect(read?.gatedBaseline).toBeUndefined();
+    }
+    for (const value of ["", 7]) {
+      writeReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1", {
+        prNumber: 42,
+        signals: new Map(),
+        gatedBaselineIdentity: value as unknown as string,
+      });
+      expect(
+        readReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1")
+          ?.gatedBaselineIdentity,
+      ).toBeUndefined();
     }
   });
 

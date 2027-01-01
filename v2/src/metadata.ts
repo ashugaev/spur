@@ -1292,9 +1292,11 @@ function writePrivateJsonFile(path: string, value: unknown): void {
  * A persisted review snapshot. `gatedBaseline` is the session's owner-gated signals as last
  * observed for this PR: it grows only on owning polls or at first observation. `gatedOwnedOnce`
  * is set once an owning poll has replayed held alerts. Only the literal `true` persists.
+ * `gatedBaselineIdentity` is the PR identity the baseline was written under.
  */
 export type StoredReviewSnapshot = ReviewSnapshot & {
   gatedBaseline?: Map<string, ReviewSignal>;
+  gatedBaselineIdentity?: string;
   gatedOwnedOnce?: true;
 };
 
@@ -1340,6 +1342,9 @@ function parseReviewSnapshot(path: string): StoredReviewSnapshot {
             ),
           ),
         }
+      : {}),
+    ...(typeof envelope?.gatedBaselineIdentity === "string" && envelope.gatedBaselineIdentity
+      ? { gatedBaselineIdentity: envelope.gatedBaselineIdentity }
       : {}),
     ...(envelope?.gatedOwnedOnce === true ? { gatedOwnedOnce: true as const } : {}),
     signals: new Map(
@@ -3518,6 +3523,9 @@ export function writeReviewSourceSnapshot(
       : {}),
     ...(snapshot.gatedBaseline !== undefined
       ? { gatedBaseline: [...snapshot.gatedBaseline.values()] }
+      : {}),
+    ...(snapshot.gatedBaselineIdentity !== undefined
+      ? { gatedBaselineIdentity: snapshot.gatedBaselineIdentity }
       : {}),
     ...(snapshot.gatedOwnedOnce === true ? { gatedOwnedOnce: true } : {}),
   });
