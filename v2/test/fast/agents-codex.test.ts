@@ -1903,6 +1903,46 @@ describe("scanCodexRolloutForMessage", () => {
   );
 
   startupReceiptTest(
+    "proves Codex Restore input without weakening durable startup completion",
+    async ({
+      receipt,
+      meta,
+      start,
+      prompt,
+      complete,
+      record,
+      imageParts,
+      url,
+      image,
+      user,
+      check,
+    }) => {
+      const restore = { ...receipt, boundary: "input_received" as const };
+      const settings = record("event_msg", { type: "thread_settings_applied" }, 3);
+      await check("settings only", [meta, settings], false, restore);
+      await check("input lacks first task start", [meta, prompt], false, restore);
+      await check("confirmed first input", [meta, start, prompt], true, restore);
+      await check("durable launch still requires completion", [meta, start, prompt], false);
+      await check("durable launch accepts completion", [meta, start, prompt, complete], true);
+      await check("wrong prompt", [meta, start, prompt], false, {
+        ...restore,
+        message: "another task",
+      });
+      const imageOnly = user(imageParts(url(image.bytes)), 5);
+      await check("image-only without an empty text item", [meta, start, imageOnly], true, {
+        ...restore,
+        message: "",
+      });
+      await check(
+        "image-only requires the supplied bytes",
+        [meta, start, user(imageParts(url(Buffer.from("different"))), 5)],
+        false,
+        { ...restore, message: "" },
+      );
+    },
+  );
+
+  startupReceiptTest(
     "proves original Codex startup framing and image receipts",
     async ({
       actual,

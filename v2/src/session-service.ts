@@ -26502,6 +26502,63 @@ export class SessionService {
       return null;
     const workspace = workspaceIdOf(record);
     const { submission: _submission, ...launchIntent } = intent;
+    const captured = await this.captureCodexStartupImages(record, imageIds);
+    if (!captured) return null;
+    let pass: Awaited<ReturnType<typeof scanCodexStartupReceipt>> = null;
+    try {
+      pass = await scanCodexStartupReceipt(
+        this.codexSessionsDir(record.id),
+        {
+          nativeSessionId: record.agentSessionId,
+          worktreePath: captured.cwd,
+          offsets: ackBaseline.offsets,
+          uncertainAt,
+          message,
+          images: captured.images,
+          attemptIdentity: JSON.stringify([
+            record.id,
+            record.project,
+            workspace,
+            record.deskId,
+            record.status,
+            record.tmuxSession,
+            record.launchCommand,
+            record.agentLaunchId,
+            record.worktreePath,
+            record.spawnReceipt,
+            launchIntent,
+            record.auth,
+            lifecycle.instanceId,
+            lifecycle.revision,
+            imageIds,
+          ]),
+        },
+        this.startupReceiptAbort.signal,
+        progress,
+      );
+      if (!pass) return null;
+      const receipt = pass;
+      return {
+        ...receipt,
+        artifactsUnchanged: captured.artifactsUnchanged,
+        async close(): Promise<void> {
+          try {
+            await receipt.close();
+          } finally {
+            await captured.close();
+          }
+        },
+      };
+    } catch {
+      return null;
+    } finally {
+      if (!pass) await captured.close();
+    }
+  }
+
+  private async captureCodexStartupImages(record: SessionRecord, imageIds: readonly string[]) {
+    if (!imageIds.length || imageIds.length > MAX_ATTACHMENTS) return null;
+    const workspace = workspaceIdOf(record);
     const artifacts: { id: string; path: string; handle: FileHandle; identity: string }[] = [];
     const handles: FileHandle[] = [];
     const closeArtifacts = async () => {
@@ -26543,41 +26600,10 @@ export class SessionService {
         artifacts.push({ id, path: artifact.path, handle, identity });
         images.push({ path: artifact.path, bytes: bytes.subarray(0, offset), identity });
       }
-      const pass = await scanCodexStartupReceipt(
-        this.codexSessionsDir(record.id),
-        {
-          nativeSessionId: record.agentSessionId,
-          worktreePath: cwd,
-          offsets: ackBaseline.offsets,
-          uncertainAt,
-          message,
-          images,
-          attemptIdentity: JSON.stringify([
-            record.id,
-            record.project,
-            workspace,
-            record.deskId,
-            record.status,
-            record.tmuxSession,
-            record.launchCommand,
-            record.agentLaunchId,
-            record.worktreePath,
-            record.spawnReceipt,
-            launchIntent,
-            record.auth,
-            lifecycle.instanceId,
-            lifecycle.revision,
-            imageIds,
-          ]),
-        },
-        this.startupReceiptAbort.signal,
-        progress,
-      );
-      if (!pass) return null;
       retained = true;
       return {
-        outcome: pass.outcome,
-        revalidate: pass.revalidate,
+        cwd,
+        images,
         artifactsUnchanged: () => {
           try {
             return (
@@ -26592,13 +26618,7 @@ export class SessionService {
             return false;
           }
         },
-        async close(): Promise<void> {
-          try {
-            await pass.close();
-          } finally {
-            await closeArtifacts();
-          }
-        },
+        close: closeArtifacts,
       };
     } catch {
       return null;
@@ -37366,6 +37386,7 @@ export class SessionService {
     let authRegistration: AuthRegistration | undefined;
     const launchAttempt: {
       issued: boolean;
+      codexIssuedAt?: string;
       checkpoint?: SessionRecord["pendingRespawnArgvLaunch"];
     } = { issued: false };
     const compensateUnissuedRespawn = async (): Promise<void> => {
@@ -37436,6 +37457,48 @@ export class SessionService {
     let restoredAgentSessionId: string | undefined;
     let restoredCloseoutOwner = false;
     let launched = false;
+    let codexStartupImages: Awaited<ReturnType<SessionService["captureCodexStartupImages"]>> = null;
+    let codexStartupProof: Awaited<ReturnType<SessionService["waitForPrivateCodexLaunchReceipt"]>> =
+      null;
+    const closeCodexStartupEvidence = async () => {
+      try {
+        await codexStartupProof?.pass.close();
+      } finally {
+        await codexStartupImages?.close();
+      }
+    };
+    const verifyCodexStartupForeground = () => {
+      if (!restoreGeneration || !restoreAgentLaunchId || !codexStartupImages)
+        return Promise.resolve(false);
+      return wait(
+        verifyPaneAgentLaunch({
+          sessionId,
+          agentLaunchId: restoreAgentLaunchId,
+          sessionToolDir: slotToolDir(this.config.dataDir, sessionId),
+          panePid: restoreGeneration.panePid,
+          paneIdentity: String(restoreGeneration.processStarttime),
+          cwd: codexStartupImages.cwd,
+          processMatchers: sessionProcessMatchers({
+            agent: "codex",
+            launchCommand: restoredLaunchCommand,
+          }),
+        }),
+      );
+    };
+    const assertCodexStartupReceipt = async () => {
+      if (!(await verifyCodexStartupForeground()))
+        throw new SessionStartingError(`Cannot verify the Codex launch process for ${sessionId}.`);
+      if (!restoreGeneration || !(await this.paneGenerationMatches(current, restoreGeneration)))
+        throw this.unconfirmedRespawnArgvLaunch(current);
+      operation?.assertActive();
+      const latest = readSession(this.config.dataDir, sessionId);
+      if (
+        !codexStartupProof?.pass.revalidate() ||
+        !codexStartupImages?.artifactsUnchanged() ||
+        !isDeepStrictEqual(latest?.pendingRespawnArgvLaunch, launchAttempt.checkpoint)
+      )
+        throw new SessionStartingError(`Codex startup receipt changed for ${sessionId}.`);
+    };
 
     const assertCompletedSource = (source: CompletedRespawnSource): SessionRecord => {
       if (this.admissionStopped || reopenInvalidated())
@@ -37451,7 +37514,10 @@ export class SessionService {
       return this.requireCompletedRespawnSource(source);
     };
     let restoreAlertTransfer: PrAlertTransfer | undefined;
-    const writeRestoredSession = (record: SessionRecord, latest: SessionRecord): void => {
+    const writeRestoredSession = async (
+      record: SessionRecord,
+      latest: SessionRecord,
+    ): Promise<void> => {
       if (restoreAlertTransfer) {
         if (
           !completedSource ||
@@ -37460,6 +37526,10 @@ export class SessionService {
           !isDeepStrictEqual(latest.pendingRespawnArgvLaunch, launchAttempt.checkpoint)
         )
           throw new SessionStartingError(`PR alert transfer lineage changed for ${sessionId}.`);
+        if (codexStartupProof) {
+          await assertCodexStartupReceipt();
+          assertCompletedSource(completedSource);
+        }
         delete record.prAlertTransfer;
         delete record.pendingCompletedRespawnSource;
         delete record.pendingRespawnArgvLaunch;
@@ -37727,6 +37797,23 @@ export class SessionService {
       const openCodeArgvLaunch = neverLaunchedRespawn && current.agent === "opencode";
       const codexImageArgvLaunch =
         neverLaunchedRespawn && current.agent === "codex" && startupImagePaths.length > 0;
+      if (codexImageArgvLaunch) {
+        codexStartupImages = await this.captureCodexStartupImages(
+          current,
+          startupAttachments.filter(({ path }) => isImageArtifactPath(path)).map(({ id }) => id),
+        );
+        operation?.assertActive();
+        if (
+          !codexStartupImages ||
+          !isDeepStrictEqual(
+            codexStartupImages.images.map(({ path }) => path),
+            startupImagePaths,
+          )
+        )
+          throw new SessionStartingError(
+            `Cannot verify Codex startup attachments for ${sessionId}.`,
+          );
+      }
       if (completedSource && (openCodeArgvLaunch || codexImageArgvLaunch)) {
         const checkpoint = {
           agentLaunchId: restoreAgentLaunchId,
@@ -37767,6 +37854,13 @@ export class SessionService {
                         `Launch reservation changed for ${sessionId}.`,
                       );
                   }
+                  if (codexStartupImages) {
+                    if (!codexStartupImages.artifactsUnchanged())
+                      throw new SessionStartingError(
+                        `Codex startup attachments changed for ${sessionId}.`,
+                      );
+                    launchAttempt.codexIssuedAt ??= nowIso();
+                  }
                   launchAttempt.issued = true;
                 },
               }
@@ -37804,15 +37898,36 @@ export class SessionService {
             ...(operation ? { operation } : {}),
           }),
         );
-        const nativeId = await this.waitForPrivateCodexLaunchRollout(
+        if (
+          !codexStartupImages ||
+          !launchAttempt.codexIssuedAt ||
+          !(await verifyCodexStartupForeground())
+        )
+          throw new SessionStartingError(
+            `Cannot verify the Codex launch process for ${sessionId}.`,
+          );
+        codexStartupProof = await this.waitForPrivateCodexLaunchReceipt(
           sessionsDir,
           priorRollouts,
+          {
+            worktreePath: codexStartupImages.cwd,
+            uncertainAt: launchAttempt.codexIssuedAt,
+            message: freshLaunchPrompt.trim() ? freshLaunchPrompt : "",
+            images: codexStartupImages.images,
+            attemptIdentity: JSON.stringify([
+              sessionId,
+              launchAttempt.checkpoint,
+              restoreGeneration,
+            ]),
+          },
           operation,
         );
-        if (!nativeId) {
-          throw new SessionStartingError(`Codex did not confirm a new rollout for ${sessionId}.`);
+        if (!codexStartupProof) {
+          throw new SessionStartingError(
+            `Codex did not confirm the startup input for ${sessionId}.`,
+          );
         }
-        restoredAgentSessionId = nativeId;
+        restoredAgentSessionId = codexStartupProof.nativeSessionId;
       } else {
         await createPane();
         launched = true;
@@ -37857,6 +37972,7 @@ export class SessionService {
         operation?.assertActive();
         const persisted = retainColdQueue(provisional, readSession(this.config.dataDir, sessionId));
         if (completedSource) {
+          if (codexImageArgvLaunch) await assertCodexStartupReceipt();
           const source = assertCompletedSource(completedSource);
           if (
             launchAttempt.checkpoint &&
@@ -38093,6 +38209,7 @@ export class SessionService {
         }
       }
     } catch (error) {
+      await closeCodexStartupEvidence();
       // Drop the warmup set before startMcpSidecars: leaving it would make
       // classifySessionRecord report "working" with fabricated liveness for
       // the rest of RESTORE_WARMUP_MS. The success path after this block
@@ -38168,7 +38285,7 @@ export class SessionService {
           operation?.assertActive();
           const persistedRecovered = reconcileBoundRestore(candidate, latest);
           persistedRecovered.restoredAt = nowIso();
-          writeRestoredSession(persistedRecovered, latest);
+          await writeRestoredSession(persistedRecovered, latest);
           if (automatic) automatic.expected = persistedRecovered;
           await this.refreshDashboardCacheEntry(persistedRecovered);
           operation?.assertActive();
@@ -38328,7 +38445,7 @@ export class SessionService {
       );
       operation?.assertActive();
       const persistedRestored = reconcileBoundRestore(candidate, latestBeforeCommit);
-      writeRestoredSession(persistedRestored, latestBeforeCommit);
+      await writeRestoredSession(persistedRestored, latestBeforeCommit);
       if (automatic) automatic.expected = persistedRestored;
       await this.startAutoStartSidecars(
         persistedRestored,
@@ -38374,7 +38491,7 @@ export class SessionService {
         this.scheduleDeliveryRunner(restoredWithSidecars.id);
       }
       return this.enrich(restoredWithSidecars);
-    });
+    }).finally(closeCodexStartupEvidence);
   }
 
   // Brings a `completed` session back to life on the same id: rebuild the
@@ -41975,13 +42092,22 @@ export class SessionService {
     return new Set(await collectJsonlFiles(sessionsDir, 0, true));
   }
 
-  private async waitForPrivateCodexLaunchRollout(
+  private async waitForPrivateCodexLaunchReceipt(
     sessionsDir: string,
     priorRollouts: ReadonlySet<string>,
+    input: Omit<
+      Parameters<typeof scanCodexStartupReceipt>[1],
+      "nativeSessionId" | "offsets" | "boundary"
+    >,
     operation?: RestoreOperationContext,
-  ): Promise<string | null> {
+  ) {
     const wait = <T>(pending: Promise<T>): Promise<T> => operation?.wait(pending) ?? pending;
     const deadline = Date.now() + AGENT_SESSION_ID_INITIAL_WAIT_MS;
+    const signal = operation
+      ? AbortSignal.any([operation.signal, this.startupReceiptAbort.signal])
+      : this.startupReceiptAbort.signal;
+    const offsets = Object.fromEntries([...priorRollouts].map((path) => [path, 0]));
+    let progress: CodexStartupProgress | undefined;
     do {
       operation?.assertActive();
       const { rollout, threadId } = await wait(readCodexRolloutState(sessionsDir));
@@ -41995,8 +42121,25 @@ export class SessionService {
           !relativePath.startsWith(`..${sep}`) &&
           !priorRollouts.has(path) &&
           (await wait(lstat(path))).isFile()
-        )
-          return threadId;
+        ) {
+          const pass = await scanCodexStartupReceipt(
+            sessionsDir,
+            {
+              ...input,
+              nativeSessionId: threadId,
+              offsets,
+              boundary: "input_received",
+            },
+            signal,
+            progress,
+          );
+          if (pass?.outcome.kind === "confirmed" && pass.revalidate())
+            return { nativeSessionId: threadId, pass };
+          if (pass) {
+            if ("progress" in pass.outcome) progress = pass.outcome.progress;
+            await pass.close();
+          }
+        }
       }
       if (Date.now() >= deadline) return null;
       await wait(sleep(AGENT_SESSION_ID_POLL_INTERVAL_MS));

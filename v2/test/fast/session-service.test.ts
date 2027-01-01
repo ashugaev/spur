@@ -29349,119 +29349,239 @@ describe("SessionService", () => {
       },
     );
 
-    it.each(["verified-image", "uncertain-live", "uncertain-absent", "text"] as const)(
-      "guards the first Codex Respawn Restore with %s startup",
-      async (scenario) => {
-        seedManagedAccounts("codex");
-        const { source, successor, sessions } = pendingCompletedRespawnFixture("codex");
-        const codex = await vi.importActual<typeof codexModule>("../../src/agents/codex.js");
-        const hasImage = scenario !== "text";
-        const artifactId = "startup.png";
-        const imagePrompt = "Use the unique attached reference";
-        const { endpoint: _endpoint, token: _token, ...auth } = registration("codex");
-        const activeRegistration = { ...registration("codex"), generation: 2 };
-        authProxyRegisterSessionMock.mockResolvedValue(activeRegistration);
-        sessions.set(successor.id, {
-          ...successor,
-          auth,
-          prompt:
-            scenario === "verified-image"
-              ? imagePrompt
-              : hasImage
-                ? ""
-                : "Send this as normal Codex text",
-          ...(hasImage ? { startupAttachmentIds: [artifactId] } : {}),
+    it.each([
+      "verified-image",
+      "image-only",
+      "settings-only",
+      "changed-receipt",
+      "changed-foreground",
+      "changed-pane",
+      "uncertain-live",
+      "uncertain-absent",
+      "text",
+    ] as const)("guards the first Codex Respawn Restore with %s startup", async (scenario) => {
+      if (scenario === "settings-only") vi.useRealTimers();
+      seedManagedAccounts("codex");
+      const { source, successor, sessions } = pendingCompletedRespawnFixture("codex");
+      const codex = await vi.importActual<typeof codexModule>("../../src/agents/codex.js");
+      const hasImage = scenario !== "text";
+      let boundPaneChanged = false;
+      const artifactId = "startup.jpg";
+      const artifactPath = join(TEST_DATA_DIR, artifactId);
+      const imageBytes = Buffer.from("exact startup image");
+      const cwd = join(TEST_DATA_DIR, "codex-restore-worktree");
+      mkdirSync(cwd, { recursive: true });
+      const imagePrompt = "Use the unique attached reference";
+      const prompt =
+        scenario === "verified-image" || scenario === "changed-receipt"
+          ? imagePrompt
+          : hasImage
+            ? ""
+            : "Send this as normal Codex text";
+      const { endpoint: _endpoint, token: _token, ...auth } = registration("codex");
+      const activeRegistration = { ...registration("codex"), generation: 2 };
+      authProxyRegisterSessionMock.mockResolvedValue(activeRegistration);
+      sessions.set(successor.id, {
+        ...successor,
+        auth,
+        worktreePath: cwd,
+        prompt,
+        ...(hasImage ? { startupAttachmentIds: [artifactId] } : {}),
+      });
+      if (hasImage) {
+        writeFileSync(artifactPath, imageBytes);
+        verifyPaneAgentLaunchMock.mockResolvedValue(true);
+        if (scenario === "changed-foreground")
+          verifyPaneAgentLaunchMock.mockResolvedValueOnce(true).mockResolvedValue(false);
+        if (scenario === "changed-pane")
+          verifyPaneAgentLaunchMock.mockResolvedValueOnce(true).mockImplementationOnce(async () => {
+            boundPaneChanged = true;
+            return true;
+          });
+        readSessionArtifactMock.mockReturnValue({
+          id: artifactId,
+          path: artifactPath,
+          name: artifactId,
         });
+      }
+      mockOwnershipAgent("codex");
+      buildAgentLaunchPlanMock.mockImplementation((_agent, prompt, options) =>
+        codex.buildCodexPlan(prompt, options),
+      );
+      let paneCreated = false;
+      isProcessRunningInTmuxMock.mockImplementation(async () => paneCreated);
+      findAgentSessionIdMock.mockResolvedValue("global-sibling");
+      const root = join(TEST_DATA_DIR, "codex-argv-private");
+      codexHookHomePathMock.mockReturnValue(root);
+      const rolloutFile = join(root, "sessions", "rollout-new.jsonl");
+      if (scenario === "verified-image") {
+        mkdirSync(dirname(rolloutFile), { recursive: true });
+        const timestamp = new Date(0).toISOString();
+        writeFileSync(
+          join(dirname(rolloutFile), "rollout-old.jsonl"),
+          JSON.stringify({
+            type: "session_meta",
+            timestamp,
+            payload: { id: "older-private-thread", cwd, timestamp },
+          }) + "\n",
+        );
+      }
+      const privateId = "019d00e2-364b-7292-8e93-9bf5f1e0ad03";
+      const scan = vi.spyOn(await import("../../src/agents/codex.js"), "scanCodexStartupReceipt");
+      if (scenario === "changed-receipt") {
+        scan.mockImplementation(async (...args) => {
+          const pass = await codex.scanCodexStartupReceipt(...args);
+          if (pass?.outcome.kind !== "confirmed") return pass;
+          let changed = false;
+          return {
+            ...pass,
+            revalidate: () => {
+              const valid = pass.revalidate();
+              if (valid && !changed) {
+                changed = true;
+                appendFileSync(rolloutFile, "{}\n");
+              }
+              return valid;
+            },
+          };
+        });
+      }
+      createTmuxSessionMock.mockImplementation(async ({ beforeLaunch, launchCommand }) => {
+        expect(launchCommand.includes("--image")).toBe(hasImage);
+        if (scenario === "verified-image") expect(launchCommand.split(imagePrompt)).toHaveLength(2);
+        if (hasImage)
+          expect(sessions.get(successor.id)?.pendingRespawnArgvLaunch).toMatchObject({
+            launchCommand,
+            auth: { provider: "codex", generation: 2 },
+          });
+        else expect(sessions.get(successor.id)?.pendingRespawnArgvLaunch).toBeUndefined();
+        beforeLaunch?.();
+        if (scenario.startsWith("uncertain")) {
+          paneCreated = scenario === "uncertain-live";
+          throw new Error("tmux response lost after image startup");
+        }
+        paneCreated = true;
         if (hasImage) {
-          readSessionArtifactMock.mockReturnValue({
-            id: artifactId,
-            path: join(TEST_DATA_DIR, artifactId),
-            name: artifactId,
+          mkdirSync(dirname(rolloutFile), { recursive: true });
+          const timestamp = new Date().toISOString();
+          const records = [
+            { type: "session_meta", timestamp, payload: { id: privateId, cwd, timestamp } },
+            ...(scenario === "settings-only"
+              ? [{ type: "event_msg", timestamp, payload: { type: "thread_settings_applied" } }]
+              : [
+                  {
+                    type: "event_msg",
+                    timestamp,
+                    payload: { type: "task_started", turn_id: "first" },
+                  },
+                  {
+                    type: "response_item",
+                    timestamp,
+                    payload: {
+                      type: "message",
+                      role: "user",
+                      content: [
+                        {
+                          type: "input_text",
+                          text: `<image name=[Image #1] path="${artifactPath}">`,
+                        },
+                        {
+                          type: "input_image",
+                          image_url: `data:image/jpeg;base64,${imageBytes.toString("base64")}`,
+                        },
+                        { type: "input_text", text: "</image>" },
+                        ...(prompt ? [{ type: "input_text", text: prompt }] : []),
+                      ],
+                    },
+                  },
+                ]),
+          ];
+          writeFileSync(
+            rolloutFile,
+            records.map((record) => JSON.stringify(record)).join("\n") + "\n",
+          );
+          readCodexRolloutStateMock.mockResolvedValue({
+            rollout: { filePath: rolloutFile, state: "working" },
+            rateLimit: null,
+            threadId: privateId,
           });
         }
-        mockOwnershipAgent("codex");
-        buildAgentLaunchPlanMock.mockImplementation((_agent, prompt, options) =>
-          codex.buildCodexPlan(prompt, options),
+      });
+      const service = await createDisposedSessionService();
+      if (scenario === "changed-pane") {
+        vi.spyOn(
+          service as unknown as {
+            paneGenerationMatches(): Promise<boolean>;
+          },
+          "paneGenerationMatches",
+        ).mockImplementation(async () => !boundPaneChanged);
+      }
+      if (
+        scenario.startsWith("uncertain") ||
+        scenario === "settings-only" ||
+        scenario === "changed-receipt" ||
+        scenario === "changed-foreground" ||
+        scenario === "changed-pane"
+      ) {
+        await expect(service.restore(successor.id)).rejects.toThrow(
+          "Codex may have received the task",
         );
-        let paneCreated = false;
-        isProcessRunningInTmuxMock.mockImplementation(async () => paneCreated);
-        findAgentSessionIdMock.mockResolvedValue("global-sibling");
-        const root = join(TEST_DATA_DIR, "codex-argv-private");
-        codexHookHomePathMock.mockReturnValue(root);
-        const rolloutFile = join(root, "sessions", "rollout-new.jsonl");
-        if (scenario === "verified-image") {
-          mkdirSync(dirname(rolloutFile), { recursive: true });
-          writeFileSync(join(dirname(rolloutFile), "rollout-old.jsonl"), "");
-        }
-        const privateId = "019d00e2-364b-7292-8e93-9bf5f1e0ad03";
-        createTmuxSessionMock.mockImplementation(async ({ beforeLaunch, launchCommand }) => {
-          expect(launchCommand.includes("--image")).toBe(hasImage);
-          if (scenario === "verified-image")
-            expect(launchCommand.split(imagePrompt)).toHaveLength(2);
-          if (hasImage)
-            expect(sessions.get(successor.id)?.pendingRespawnArgvLaunch).toMatchObject({
-              launchCommand,
-              auth: { provider: "codex", generation: 2 },
-            });
-          else expect(sessions.get(successor.id)?.pendingRespawnArgvLaunch).toBeUndefined();
-          beforeLaunch?.();
-          if (scenario.startsWith("uncertain")) {
-            paneCreated = scenario === "uncertain-live";
-            throw new Error("tmux response lost after image startup");
-          }
-          paneCreated = true;
-          if (hasImage) {
-            mkdirSync(dirname(rolloutFile), { recursive: true });
-            writeFileSync(rolloutFile, "");
-            readCodexRolloutStateMock.mockResolvedValue({
-              rollout: { filePath: rolloutFile, state: "working" },
-              rateLimit: null,
-              threadId: privateId,
-            });
-          }
-        });
-        const service = await createDisposedSessionService();
-        if (scenario.startsWith("uncertain")) {
-          await expect(service.restore(successor.id)).rejects.toThrow(
-            "Codex may have received the task",
-          );
-          expect(authProxyRevokeSessionMock).not.toHaveBeenCalled();
-          expect(await service.getConversation(successor.id)).toMatchObject({ entries: [] });
-          service.dispose();
-          const restarted = await createDisposedSessionService();
-          await expect(restarted.restore(successor.id)).rejects.toThrow(
-            "Codex may have received the task",
-          );
-          await expect(restarted.respawn(source.id)).rejects.toThrow(
-            "Codex may have received the task",
-          );
-          if (scenario === "uncertain-absent") {
-            lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: null });
-            await expect(
-              restarted.kill(successor.id, { force: true, skipPrCheck: true }),
-            ).resolves.toMatchObject({ status: "killed" });
-            expect(authProxyRevokeSessionMock).toHaveBeenCalledExactlyOnceWith(successor.id);
-            expect(sessions.get(successor.id)?.pendingRespawnArgvLaunch).toBeUndefined();
-          }
-        } else {
-          await expect(service.restore(successor.id)).resolves.toMatchObject({ status: "running" });
+        expect(authProxyRevokeSessionMock).not.toHaveBeenCalled();
+        expect(await service.getConversation(successor.id)).toMatchObject({ entries: [] });
+        service.dispose();
+        const restarted = await createDisposedSessionService();
+        await expect(restarted.restore(successor.id)).rejects.toThrow(
+          "Codex may have received the task",
+        );
+        await expect(restarted.respawn(source.id)).rejects.toThrow(
+          "Codex may have received the task",
+        );
+        if (
+          scenario === "settings-only" ||
+          scenario === "changed-receipt" ||
+          scenario === "changed-foreground" ||
+          scenario === "changed-pane"
+        )
+          expect(scan).toHaveBeenCalled();
+        if (scenario === "changed-foreground" || scenario === "changed-pane")
+          expect(verifyPaneAgentLaunchMock).toHaveBeenCalledTimes(2);
+        if (scenario === "uncertain-absent") {
+          lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: null });
+          await expect(
+            restarted.kill(successor.id, { force: true, skipPrCheck: true }),
+          ).resolves.toMatchObject({ status: "killed" });
+          expect(authProxyRevokeSessionMock).toHaveBeenCalledExactlyOnceWith(successor.id);
           expect(sessions.get(successor.id)?.pendingRespawnArgvLaunch).toBeUndefined();
-          if (hasImage) {
-            expect(sessions.get(successor.id)?.agentSessionId).toBe(privateId);
-            expect(readCodexRolloutStateMock).toHaveBeenCalledWith(join(root, "sessions"));
-            expect(findAgentSessionIdMock).not.toHaveBeenCalled();
-            expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
-          } else {
-            expect(sendMessageToTmuxMock).toHaveBeenCalledWith(
-              successor.id,
-              expect.stringContaining("Send this as normal Codex text"),
-              expect.anything(),
-            );
-          }
         }
-        expect(createTmuxSessionMock).toHaveBeenCalledTimes(1);
-      },
-    );
+      } else {
+        await expect(service.restore(successor.id)).resolves.toMatchObject({ status: "running" });
+        expect(sessions.get(successor.id)?.pendingRespawnArgvLaunch).toBeUndefined();
+        if (hasImage) {
+          expect(sessions.get(successor.id)?.agentSessionId).toBe(privateId);
+          expect(readCodexRolloutStateMock).toHaveBeenCalledWith(join(root, "sessions"));
+          expect(scan).toHaveBeenCalledWith(
+            join(root, "sessions"),
+            expect.objectContaining({
+              nativeSessionId: privateId,
+              worktreePath: cwd,
+              message: prompt,
+              boundary: "input_received",
+            }),
+            expect.any(AbortSignal),
+            undefined,
+          );
+          expect(findAgentSessionIdMock).not.toHaveBeenCalled();
+          expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+        } else {
+          expect(sendMessageToTmuxMock).toHaveBeenCalledWith(
+            successor.id,
+            expect.stringContaining("Send this as normal Codex text"),
+            expect.anything(),
+          );
+        }
+      }
+      expect(createTmuxSessionMock).toHaveBeenCalledTimes(1);
+    });
 
     describe("handoff auth", () => {
       async function handoffTo(

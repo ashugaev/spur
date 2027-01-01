@@ -1239,6 +1239,7 @@ interface CodexStartupReceipt extends CodexSubmitAckScope {
   message: string;
   images: readonly { path: string; bytes: Buffer; identity?: string }[];
   attemptIdentity?: string;
+  boundary?: "input_received";
 }
 
 function parseStartupRolloutLine(line: string): Record<string, unknown> {
@@ -1665,10 +1666,21 @@ function codexStartupInput(
   content: unknown[],
   receipt: CodexStartupReceipt,
 ): CodexStartupImageEvidence[] | null {
-  const prompt = content.at(-1);
-  if (!isRecord(prompt) || prompt["type"] !== "input_text" || prompt["text"] !== receipt.message)
-    return null;
-  if (content.length !== receipt.images.length * 3 + 1) return null;
+  const imageParts = receipt.images.length * 3;
+  const imageOnly =
+    receipt.boundary === "input_received" &&
+    receipt.message === "" &&
+    content.length === imageParts;
+  if (!imageOnly) {
+    const prompt = content.at(-1);
+    if (
+      content.length !== imageParts + 1 ||
+      !isRecord(prompt) ||
+      prompt["type"] !== "input_text" ||
+      prompt["text"] !== receipt.message
+    )
+      return null;
+  }
   const evidence: CodexStartupImageEvidence[] = [];
   for (const [index, { path }] of receipt.images.entries()) {
     const [opening, image, closing] = content.slice(index * 3, index * 3 + 3);
@@ -1945,6 +1957,7 @@ async function firstCodexTurnReceivedStartup(
       if (!turnId) return false;
       images = codexStartupInput(content, receipt);
       if (!images) return false;
+      if (receipt.boundary === "input_received") return images;
       stage = "input";
     }
   }
@@ -2037,6 +2050,7 @@ export async function scanCodexStartupReceipt(
               receipt.worktreePath,
               receipt.uncertainAt,
               receipt.attemptIdentity,
+              receipt.boundary ?? "task_complete",
               receipt.message,
               Object.keys(receipt.offsets)
                 .sort()
