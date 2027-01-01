@@ -42,8 +42,8 @@ afterEach(async () => {
   await cleanupTrackedTempDirs();
 });
 
-function jiraIssue(id: string, key = `DEMO-${id}`) {
-  return { id, key, fields: { summary: `Issue ${id}` } };
+function jiraIssue(id: string, key = `DEMO-${id}`, summary = `Issue ${id}`) {
+  return { id, key, fields: { summary } };
 }
 
 function barrier() {
@@ -94,7 +94,13 @@ function writePrincipals(dataDir: string): Promise<void> {
   );
 }
 
-function jiraProject(repo: string, mode = "", project = "api", baseUrl = site): string {
+function jiraProject(
+  repo: string,
+  mode = "",
+  project = "api",
+  baseUrl = site,
+  backlogId = "triage",
+): string {
   return `
   ${project}:
     path: ${repo}
@@ -106,7 +112,7 @@ function jiraProject(repo: string, mode = "", project = "api", baseUrl = site): 
         token: fixture-only
         ${mode}
     backlog:
-      triage:
+      ${backlogId}:
         source: jira
         query: project = DEMO
 `;
@@ -210,7 +216,7 @@ it("verifies the backlog for each manual binding and preserves linked task field
 });
 
 it("requires a verified project operator for protected claims, including replay", async () => {
-  stubJira(() => Response.json({ issues: [jiraIssue("42"), jiraIssue("43")] }));
+  const search = stubJira(() => Response.json({ issues: [jiraIssue("42"), jiraIssue("43")] }));
   const { bind, boot, call, repo, dataDir } = await fixture();
   await writePrincipals(dataDir);
   await boot(jiraProject(repo));
@@ -218,22 +224,95 @@ it("requires a verified project operator for protected claims, including replay"
     await call("POST", "/tasks", { project: "api", title: "Enroll" }, operatorToken),
   ).toMatchObject({ status: 201 });
   for (const token of [undefined, memberToken, wrongProjectToken]) {
-    expect(await bind(take, token)).toMatchObject({
-      status: 403,
-      body: { code: "task_forbidden" },
-    });
+    for (const externalId of ["42", "absent"]) {
+      expect(await bind({ ...take, externalId }, token)).toMatchObject({
+        status: 403,
+        body: { code: "task_forbidden" },
+      });
+    }
   }
+  expect(search).not.toHaveBeenCalled();
   expect(await bind(take, operatorToken)).toMatchObject({ status: 201 });
   expect(await bind()).toMatchObject({ status: 403 });
+  expect(search).toHaveBeenCalledTimes(1);
   expect(await bind(take, operatorToken)).toMatchObject({ status: 200 });
   const link = { ...take, externalId: "43", action: "link", taskId: "1" };
   expect(await bind(link)).toMatchObject({ status: 403 });
+  expect(search).toHaveBeenCalledTimes(2);
   expect(await bind(link, operatorToken)).toMatchObject({ status: 201 });
   expect(
     readStore(dataDir, (tx) =>
       tx.db.prepare("SELECT task_id FROM task_queue_tasks WHERE enrolled = 1").all(),
     ),
   ).toEqual([{ task_id: "1" }]);
+});
+
+it("rechecks operator authority if the project becomes protected during a Jira search", async () => {
+  const started = barrier();
+  const respond = barrier();
+  stubJira(async () => {
+    started.release();
+    await respond.promise;
+    return Response.json({ issues: [jiraIssue("42")] });
+  });
+  const { bind, boot, call, repo, dataDir } = await fixture();
+  await writePrincipals(dataDir);
+  await boot(jiraProject(repo));
+  const pending = bind();
+  await started.promise;
+  try {
+    expect(TaskStore.exists(dataDir)).toBe(false);
+    expect(
+      await call("POST", "/tasks", { project: "api", title: "Protect" }, operatorToken),
+    ).toMatchObject({ status: 201 });
+  } finally {
+    respond.release();
+  }
+  expect(await pending).toMatchObject({ status: 403, body: { code: "task_forbidden" } });
+  expect(await call("GET", "/tasks?project=api")).toMatchObject({
+    status: 200,
+    body: { tasks: [{ id: "1", title: "Protect" }] },
+  });
+});
+
+it("accepts configured project and backlog IDs longer than 64 characters", async () => {
+  const search = stubJira(() => Response.json({ issues: [jiraIssue("42")] }));
+  const { bind, boot, repo } = await fixture();
+  const project = "project-".padEnd(80, "x");
+  const backlogId = "backlog-".padEnd(80, "x");
+  await boot(jiraProject(repo, "", project, site, backlogId));
+  expect(await bind({ ...take, project: "bad/project", backlogId })).toMatchObject({ status: 400 });
+  expect(await bind({ ...take, project, backlogId: "bad.backlog" })).toMatchObject({ status: 400 });
+  expect(search).not.toHaveBeenCalled();
+  expect(await bind({ ...take, project, backlogId })).toMatchObject({
+    status: 201,
+    body: { binding: { project, taskId: "1" } },
+  });
+});
+
+it("clips Jira task titles at whole code points for manual and source-created tasks", async () => {
+  const clipped = "a".repeat(199);
+  const exact = `${"b".repeat(198)}🙂`;
+  stubJira(() =>
+    Response.json({
+      issues: [
+        jiraIssue("42", "DEMO-42", `${clipped}🙂 extra`),
+        jiraIssue("43", "DEMO-43", `${clipped}🙂 extra`),
+        jiraIssue("44", "DEMO-44", `${exact} extra`),
+      ],
+    }),
+  );
+  const { bind, boot, repo, dataDir } = await fixture();
+  const manual = await boot(jiraProject(repo));
+  expect(await bind()).toMatchObject({ status: 201, body: { task: { title: clipped } } });
+  await manual.stop();
+  await boot(jiraProject(repo, "query: project = DEMO\n        taskIntake: true"));
+  await vi.waitFor(() => {
+    const titles = readStore(dataDir, (tx) =>
+      tx.db.prepare("SELECT title FROM tasks ORDER BY id").all(),
+    );
+    expect(titles).toEqual([{ title: clipped }, { title: clipped }, { title: exact }]);
+  });
 });
 
 it.each([2, 101])(

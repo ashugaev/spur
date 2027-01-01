@@ -1,14 +1,15 @@
 import { z } from "zod";
+import { PROJECT_ID_PATTERN } from "../config.js";
 import { isJiraIssueId, jiraSiteIdentity, type JiraIssue } from "../jira.js";
 import type { TaskAuthority } from "../task-authority.js";
 import { TASK_ID_PATTERN } from "../task-id.js";
 import { claimTaskIssue, type JiraIssueScope, type TaskIssueIntent } from "../task-issue-claims.js";
+import type { TaskTransaction } from "../task-store.js";
 import type { AppConfig, JiraSourceConfig } from "../types.js";
 import {
   assertTaskProject,
   createTaskInTransaction,
   effectiveStatusSet,
-  idSchema,
   logTaskCreated,
   parseBody,
   runTaskTransaction,
@@ -19,9 +20,12 @@ import {
 } from "../tasks.js";
 import { bindBacklogReader } from "./providers.js";
 
+const configuredId = z
+  .string()
+  .refine((value) => PROJECT_ID_PATTERN.test(value), "Expected a configured Jira identifier");
 const bindFields = {
-  project: idSchema,
-  backlogId: idSchema,
+  project: configuredId,
+  backlogId: configuredId,
   externalId: z.string().refine(isJiraIssueId, "Expected a Jira issue ID"),
 };
 const bindSchema = z.discriminatedUnion("action", [
@@ -48,7 +52,10 @@ function takeIssue(
         tx,
         project,
         {
-          title: issue.title.slice(0, TASK_TITLE_MAX).trimEnd(),
+          title: issue.title
+            .slice(0, TASK_TITLE_MAX)
+            .replace(/[\uD800-\uDBFF]$/u, "")
+            .trimEnd(),
           description: "",
           priority: "normal",
           source: { kind: "manual" },
@@ -102,6 +109,29 @@ export class JiraBacklogService {
       });
     }
 
+    const storeModule = await import("../task-store.js");
+    const assertActiveConfig = (): void => {
+      const active = this.deps.getConfig();
+      if (active.dataDir !== dataDir || active.projects[project] !== projectConfig) {
+        throw bindingConflict();
+      }
+    };
+    const assertAuthorized = (tx: TaskTransaction): void => {
+      if (
+        this.authority.protected(tx, project) &&
+        this.authority.resolve(tx, project, undefined, authorization)?.kind !== "operator"
+      ) {
+        throw new TaskError({
+          code: "task_forbidden",
+          error: "Jira binding requires a verified project operator",
+        });
+      }
+    };
+    assertActiveConfig();
+    if (storeModule.TaskStore.exists(dataDir)) {
+      runTaskTransaction(storeModule, dataDir, assertAuthorized);
+    }
+
     const { items } = await reader().catch(() => {
       throw new TaskError({ code: "jira_unavailable", error: "Jira Backlog is unavailable" });
     });
@@ -118,25 +148,10 @@ export class JiraBacklogService {
       request.action === "link"
         ? request
         : takeIssue(project, issue, "ordinary", new Date().toISOString());
-    const storeModule = await import("../task-store.js");
-    const assertActiveConfig = (): void => {
-      const active = this.deps.getConfig();
-      if (active.dataDir !== dataDir || active.projects[project] !== projectConfig) {
-        throw bindingConflict();
-      }
-    };
     assertActiveConfig();
     const bound = runTaskTransaction(storeModule, dataDir, (tx) => {
       assertActiveConfig();
-      if (
-        this.authority.protected(tx, project) &&
-        this.authority.resolve(tx, project, undefined, authorization)?.kind !== "operator"
-      ) {
-        throw new TaskError({
-          code: "task_forbidden",
-          error: "Jira binding requires a verified project operator",
-        });
-      }
+      assertAuthorized(tx);
       const claim = claimTaskIssue(tx, scope, issueId, intent);
       if (claim.status === "conflict") throw bindingConflict();
       if (!("receipt" in claim)) {

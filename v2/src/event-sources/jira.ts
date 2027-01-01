@@ -63,15 +63,19 @@ function startJiraSource(deps: SourceStartDeps<JiraSourceConfig>): Promise<Sourc
       deps,
       pollErrors,
       async () => {
+        const { signal } = deps;
         const issues = await fetchJiraIssues({
           baseUrl: deps.config.baseUrl,
           email: deps.config.email,
           token: deps.config.token,
           jql: query,
           maxResults: deps.config.maxResults,
-          intakeSignal: deps.signal,
+          intakeSignal: signal,
+        }).catch((error: unknown) => {
+          if (signal.aborted && error === signal.reason) return [];
+          throw error;
         });
-        if (!deps.signal.aborted && issues.length > 0) await intake(issues);
+        if (!signal.aborted && issues.length > 0) await intake(issues);
       },
       true,
     );
