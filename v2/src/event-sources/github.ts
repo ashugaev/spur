@@ -1121,11 +1121,10 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
             ...changedOwn.filter((signal) => !isOwnerGatedSignal(signal)),
             ...gatedCandidates,
           ];
-          if (recheckRollback) {
+          if (recheckRollback && !rollbackWaitsForHold) {
             for (const key of PR_ALERT_KINDS) {
               const active = gatedEff?.get(key);
               if (key === "ci_failed" && !active?.ciRun) continue;
-              if (unaccountedHolds.has(key)) continue;
               if (active && !candidates.some((candidate) => candidate.kind === active.kind))
                 candidates.push(active);
             }

@@ -3372,6 +3372,27 @@ describe("github source", () => {
                 ).toHaveLength(0);
               });
 
+              it("T44c (R11): a waiting rollback promotes nothing, then promotes once at the known poll", async () => {
+                holdSeed();
+                listSessionsMock.mockReturnValue([spawnNamed()]);
+                // The first owning poll baselines the active CI failure; the conflict stays held.
+                expect(
+                  emitsFor(await asOwnerAt(LIVE, () => unknownPoll(ciFailing)), "github:ci_failed"),
+                ).toHaveLength(1);
+                rollbackTo("rb-1");
+                for (let poll = 0; poll < 2; poll += 1) {
+                  const emit = await asOwnerAt(LIVE, () => unknownPoll(ciFailing));
+                  expect(gatedEmits(emit)).toHaveLength(0);
+                  expect(lastSnapshot().ownerRollbackId).toBeUndefined();
+                }
+                const known = await asOwnerAt(LIVE, () => knownPoll(dirtyView(ciFailing)));
+                expect(emitsFor(known, "github:ci_failed")).toHaveLength(1);
+                expect(conflictsFor(known)).toHaveLength(1);
+                expect(lastSnapshot().ownerRollbackId).toBe("rb-1");
+                const again = await asOwnerAt(LIVE, () => knownPoll(dirtyView(ciFailing)));
+                expect(gatedEmits(again)).toHaveLength(0);
+              });
+
               it("T44b (R11): an accounted conflict still rolls back under UNKNOWN", async () => {
                 holdSeed({ gatedOwnedOnce: true });
                 listSessionsMock.mockReturnValue([spawnNamed()]);
