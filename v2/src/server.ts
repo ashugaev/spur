@@ -1216,6 +1216,7 @@ export async function startServer(
   service.startTaskBindingSweep();
   const bus = new EventBus();
   const sendAdmissions: TriggerSendAdmissions = new Map();
+  const rebootRestoreProjects = new Map<string, string>();
   let triggers: TriggerGroupController | null = null;
   let sources: Awaited<ReturnType<typeof startConfiguredSources>> | null = null;
   service.setTelegramBotIdentityReader(
@@ -1263,6 +1264,12 @@ export async function startServer(
       autoPing,
       sendAdmissions,
       memoryHoldEngaged: () => service.memoryHoldEngaged(),
+      isRebootRestorePending: (sessionId) => {
+        const project = rebootRestoreProjects.get(sessionId);
+        return (
+          project !== undefined && service.config.projects[project]?.restoreAfterReboot === true
+        );
+      },
       noticeBlockedTrigger: (sessionId, triggerId) =>
         service.noticeBlockedTrigger(sessionId, triggerId),
       logger: {
@@ -4495,6 +4502,7 @@ export async function startServer(
       driftedSessions: drifteds,
     } = await service.reconcileStoppedSessions();
     driftedSessions = drifteds;
+    for (const { id, project } of drifteds) rebootRestoreProjects.set(id, project);
     logEvent("daemon.startup.reconciled", {
       level: "info",
       message: `Reconciled sessions at boot: scanned=${scanned}, alive=${alive}, drifted=${drifted}`,
@@ -4722,6 +4730,8 @@ export async function startServer(
       level: "warn",
       message: `Reboot restore at boot failed: ${message}`,
     });
+  } finally {
+    rebootRestoreProjects.clear();
   }
 
   // Fire-and-forget: the emitter is a background tick and must not wait on a reload. A queued

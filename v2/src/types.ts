@@ -336,6 +336,7 @@ export type WorkItemLifecycleRecord = WorkItemLifecycleBase &
     | {
         state: "failed";
         error: string;
+        retryExhausted?: true;
       }
     | {
         state: "completed";
@@ -347,7 +348,14 @@ export type WorkItemLifecycleRecord = WorkItemLifecycleBase &
 export type PersistedSpawnBlock =
   | { birthKey: string; state: "pending" }
   | { birthKey: string; state: "succeeded"; sessionId: string }
-  | { birthKey: string; state: "failed"; error: string; sessionId?: string };
+  | {
+      birthKey: string;
+      state: "failed";
+      error: string;
+      sessionId?: string;
+      attempts?: number;
+      retryAt?: number;
+    };
 
 export interface PersistedSpawnWork {
   workId: string;
