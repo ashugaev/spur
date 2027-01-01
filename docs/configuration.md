@@ -4,6 +4,7 @@
 
 Instance selection: `--config` > `SPUR_CONFIG` > private `~/.spur/installed-instance.json` (`0600`, `{configPath}`) > `~/.spur/config.yaml`; `v2/src/config.ts`, `v2/src/installed-instance.ts`.
 Project config: nearest `spur.yaml`/`spur.yml`, `projects:` only; merge/per-session resolution: `v2/src/config.ts`; voice: [voice.md](voice.md). A session worktree `spur.yaml` ignores `sources`, `triggers`, `backlog`; a file that fails any other field or lacks `projects.<id>` leaves the daemon project config in effect.
+Repository `landing` preview sidecar: `spur.yaml`, `scripts/spur-landing.sh`; [preview and origin](../CONTRIBUTING.md#setup).
 
 Spur ToDo is always on, no config field. See [todo](commands.md#todo-snapshot).
 OpenCode worker heartbeat expiry: session state `error`; `v2/src/agents/opencode.ts`, `v2/src/session-service.ts`.

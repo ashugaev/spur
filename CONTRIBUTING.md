@@ -28,6 +28,10 @@ Setting `PLAYWRIGHT_BASE_URL`, or running inside a Spur session with an `isolate
 
 Specs import `test`, `expect`, and `devices` from `./fixtures.js`, never `playwright/test` — ESLint enforces it, type-only imports excepted. The extended `test` aborts and records any `/api` request no spec mocked, then fails the test at teardown; app-shell routes (`runtime/*`, `tags`, `todo`, `conversation`, ...) carry neutral defaults a spec can override.
 
+Preview `landing/` with live reload: `"$SPUR_SESSION_TOOL_DIR/spur-sidecar" --name landing`. Read its reserved URL through [Sidecars](docs/commands.md#sidecars); configuration: `spur.yaml`, launcher: `scripts/spur-landing.sh`.
+
+Set the published origin with `node scripts/landing-set-origin.mjs https://<host>`; updates canonical, Open Graph, JSON-LD, `robots.txt` and `sitemap.xml` together.
+
 Manual footer screenshots: set `FOOTER_CAPTURE=1` and `SPUR_SESSION_ARTIFACTS_DIR` with `renderer.json` per [capture spec](packages/web/tests/footer.capture.spec.ts). Normal discovery skips captures; explicit capture rejects missing or invalid receipts.
 
 ## PR Checks

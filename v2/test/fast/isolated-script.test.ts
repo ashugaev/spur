@@ -180,6 +180,15 @@ describe("combined isolated sidecar", () => {
     });
     expect(combined?.env).toEqual(project.sidecars["isolated-ui"]?.env);
     expect(combined?.dependsOn).toBeUndefined();
+    const landing = project.sidecars["landing"];
+    expect(landing?.command).toBe("./scripts/spur-landing.sh");
+    expect(landing?.ports).toMatchObject({
+      landing: {
+        env: "SPUR_RESERVED_PORT_LANDING",
+        start: 5700,
+        end: 5749,
+      },
+    });
   });
 
   it(
