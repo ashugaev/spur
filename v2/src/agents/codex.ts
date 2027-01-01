@@ -7,6 +7,7 @@ import {
   fstatSync,
   lstatSync,
   opendirSync,
+  readSync,
   realpathSync,
   type Stats,
 } from "node:fs";
@@ -1222,11 +1223,15 @@ async function codexRolloutUnchanged(
   return sameCodexRolloutStat(current, observed) && sameCodexRolloutStat(held, observed);
 }
 
+function sameCodexRolloutFile(current: Stats, observed: Stats): boolean {
+  return (
+    current.dev === observed.dev && current.ino === observed.ino && current.mode === observed.mode
+  );
+}
+
 function sameCodexRolloutStat(current: Stats, observed: Stats): boolean {
   return (
-    current.dev === observed.dev &&
-    current.ino === observed.ino &&
-    current.mode === observed.mode &&
+    sameCodexRolloutFile(current, observed) &&
     current.size === observed.size &&
     current.mtimeMs === observed.mtimeMs &&
     current.ctimeMs === observed.ctimeMs
@@ -1986,7 +1991,7 @@ export async function scanCodexStartupReceipt(
     expired,
   };
   const snapshots = new Map<string, Stats>();
-  let target: { path: string; handle: FileHandle } | undefined;
+  let target: { path: string; handle: FileHandle; observed: Stats } | undefined;
   const close = async () => {
     await target?.handle.close().catch(() => {});
     discovery.directories.clear();
@@ -1997,7 +2002,9 @@ export async function scanCodexStartupReceipt(
     const canonicalRoot = resolve(sessionsDir);
     const rootStat = await lstat(sessionsDir);
     if (!rootStat.isDirectory() || (await realpath(sessionsDir)) !== canonicalRoot) return null;
-    let match: { images: CodexStartupImageEvidence[] | false; key: string } | undefined;
+    let match:
+      | { images: CodexStartupImageEvidence[] | false; key: string; extent: number; digest: string }
+      | undefined;
     for (const filePath of await collectJsonlFiles(sessionsDir, 0, true, discovery)) {
       if (expired()) return null;
       const rollout = await openCodexRollout(sessionsDir, filePath);
@@ -2026,7 +2033,7 @@ export async function scanCodexStartupReceipt(
         if (meta.threadId !== receipt.nativeSessionId) continue;
         if (match || meta.cwd !== receipt.worktreePath || Object.hasOwn(receipt.offsets, filePath))
           return null;
-        target = { path: filePath, handle };
+        target = { path: filePath, handle, observed };
         const images = await firstCodexTurnReceivedStartup(
           lines,
           header,
@@ -2034,6 +2041,7 @@ export async function scanCodexStartupReceipt(
           hookPath,
           signal,
         );
+        const digest = prefix.digest("hex");
         const key = createHash("sha256")
           .update(
             JSON.stringify([
@@ -2045,7 +2053,7 @@ export async function scanCodexStartupReceipt(
               observed.dev,
               observed.ino,
               extent,
-              prefix.digest("hex"),
+              digest,
               receipt.nativeSessionId,
               receipt.worktreePath,
               receipt.uncertainAt,
@@ -2064,7 +2072,7 @@ export async function scanCodexStartupReceipt(
             ]),
           )
           .digest("hex");
-        match = { images, key };
+        match = { images, key, extent, digest };
       } finally {
         await lines.return(undefined);
         if (target?.handle !== handle) await handle.close().catch(() => {});
@@ -2081,6 +2089,7 @@ export async function scanCodexStartupReceipt(
         )
       : { kind: "unverified" };
     if (signal?.aborted) return null;
+    let lastTargetStat = target?.observed;
     function revalidate(): boolean {
       try {
         if (
@@ -2104,10 +2113,48 @@ export async function scanCodexStartupReceipt(
           }
         }
         for (const [file, observed] of snapshots) {
-          if (!sameCodexRolloutStat(lstatSync(file), observed)) return false;
-          if (target?.path === file && !sameCodexRolloutStat(fstatSync(target.handle.fd), observed))
+          if (file !== target?.path && !sameCodexRolloutStat(lstatSync(file), observed))
             return false;
         }
+        const currentTarget = target && lstatSync(target.path);
+        if (target && currentTarget && lastTargetStat) {
+          const fd = target.handle.fd;
+          if (!sameCodexRolloutStat(fstatSync(fd), currentTarget)) return false;
+          if (!sameCodexRolloutStat(currentTarget, lastTargetStat)) {
+            if (
+              receipt.boundary !== "input_received" ||
+              outcome.kind !== "confirmed" ||
+              !match ||
+              !currentTarget.isFile() ||
+              !sameCodexRolloutFile(currentTarget, lastTargetStat) ||
+              currentTarget.size <= lastTargetStat.size
+            )
+              return false;
+            // Re-read the exact bounded prefix from the held descriptor after append.
+            const hash = createHash("sha256");
+            const buffer = Buffer.allocUnsafe(64 * 1024);
+            for (let offset = 0; offset < match.extent; ) {
+              if (expired()) return false;
+              const read = readSync(
+                fd,
+                buffer,
+                0,
+                Math.min(buffer.length, match.extent - offset),
+                offset,
+              );
+              if (!read) return false;
+              hash.update(buffer.subarray(0, read));
+              offset += read;
+            }
+            if (
+              hash.digest("hex") !== match.digest ||
+              !sameCodexRolloutStat(fstatSync(fd), currentTarget) ||
+              !sameCodexRolloutStat(lstatSync(target.path), currentTarget)
+            )
+              return false;
+          }
+        }
+        lastTargetStat = currentTarget;
         return true;
       } catch {
         return false;

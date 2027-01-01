@@ -1943,6 +1943,68 @@ describe("scanCodexRolloutForMessage", () => {
   );
 
   startupReceiptTest(
+    "allows only stable append growth for confirmed Codex Restore input",
+    async ({
+      actual,
+      realPromises,
+      base,
+      root,
+      file,
+      receipt,
+      rollout,
+      record,
+      writeRollout,
+      signal,
+    }) => {
+      const restore = { ...receipt, boundary: "input_received" as const };
+      const assistant =
+        record(
+          "response_item",
+          {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "Received." }],
+          },
+          9,
+        ) + "\n";
+      for (const change of ["append", "rewrite", "replacement", "truncate", "queued"] as const) {
+        await writeRollout(rollout);
+        const original = await realPromises.readFile(file, "utf8");
+        const pass = await actual.scanCodexStartupReceipt(
+          root,
+          change === "queued" ? receipt : restore,
+          signal,
+        );
+        if (!pass) throw new Error("Missing startup proof pass");
+        try {
+          expect(pass.outcome.kind, change).toBe("confirmed");
+          expect(pass.revalidate(), change).toBe(true);
+          if (change === "rewrite") {
+            const rewritten = original.replace(
+              JSON.stringify(receipt.message),
+              JSON.stringify("Another task"),
+            );
+            expect(rewritten).not.toBe(original);
+            await realPromises.writeFile(file, rewritten);
+          } else if (change === "replacement") {
+            const replacement = join(base, "replacement.jsonl");
+            await realPromises.writeFile(replacement, original);
+            await realPromises.rename(replacement, file);
+          }
+          await realPromises.appendFile(file, assistant);
+          if (change === "truncate") {
+            expect(pass.revalidate()).toBe(true);
+            await realPromises.truncate(file, Buffer.byteLength(original) + 1);
+          }
+          expect(pass.revalidate(), change).toBe(change === "append");
+        } finally {
+          await pass.close();
+        }
+      }
+    },
+  );
+
+  startupReceiptTest(
     "proves original Codex startup framing and image receipts",
     async ({
       actual,

@@ -29349,8 +29349,55 @@ describe("SessionService", () => {
       },
     );
 
+    it.each(["missing", "nonregular"] as const)(
+      "rejects a %s retained Codex startup attachment before completed-source teardown",
+      async (artifact) => {
+        seedManagedAccounts("codex");
+        const { source, successor, sessions } = pendingCompletedRespawnFixture("codex");
+        const { endpoint: _endpoint, token: _token, ...auth } = registration("codex");
+        const completedSource = requireFixtureValue(successor.pendingCompletedRespawnSource);
+        completedSource.panes = [{ pid: 101, starttime: 102 }];
+        const id = "startup.jpg";
+        sessions.set(successor.id, {
+          ...successor,
+          auth,
+          worktreePath: TEST_DATA_DIR,
+          startupAttachmentIds: [id],
+        });
+        authProxyRegisterSessionMock.mockResolvedValue({ ...registration("codex"), generation: 2 });
+        lookupTmuxSessionPanePidsMock.mockImplementation(async (name) => ({
+          status: "ok",
+          panePids: name === source.tmuxSession ? [101] : [],
+        }));
+        const reap = await import("../../src/sidecars/reap.js");
+        vi.spyOn(reap, "readProcessStarttime").mockImplementation(async (pid) => pid + 1);
+        if (artifact === "nonregular") {
+          const path = join(TEST_DATA_DIR, id);
+          mkdirSync(path);
+          readSessionArtifactMock.mockReturnValue({ id, path, name: id });
+        }
+
+        const service = await createDisposedSessionService();
+        const startMcp = vi.spyOn(
+          service as unknown as { startMcpSidecars(): Promise<unknown> },
+          "startMcpSidecars",
+        );
+        await expect(service.restore(successor.id)).rejects.toThrow(
+          "Cannot verify Codex startup attachments",
+        );
+        expect(startMcp).not.toHaveBeenCalled();
+        expect(killTmuxSessionMock).not.toHaveBeenCalled();
+        expect(terminateDetachedSessionProcessesMock).not.toHaveBeenCalled();
+        expect(createTmuxSessionMock).not.toHaveBeenCalled();
+        expect(authProxyRevokeSessionMock).toHaveBeenCalledExactlyOnceWith(successor.id);
+        expect(sessions.get(successor.id)?.pendingRespawnArgvLaunch).toBeUndefined();
+        expect(sessions.get(successor.id)?.pendingCompletedRespawnSource).toEqual(completedSource);
+      },
+    );
+
     it.each([
       "verified-image",
+      "assistant-append",
       "image-only",
       "settings-only",
       "changed-receipt",
@@ -29428,7 +29475,7 @@ describe("SessionService", () => {
       }
       const privateId = "019d00e2-364b-7292-8e93-9bf5f1e0ad03";
       const scan = vi.spyOn(await import("../../src/agents/codex.js"), "scanCodexStartupReceipt");
-      if (scenario === "changed-receipt") {
+      if (scenario === "changed-receipt" || scenario === "assistant-append") {
         scan.mockImplementation(async (...args) => {
           const pass = await codex.scanCodexStartupReceipt(...args);
           if (pass?.outcome.kind !== "confirmed") return pass;
@@ -29439,7 +29486,24 @@ describe("SessionService", () => {
               const valid = pass.revalidate();
               if (valid && !changed) {
                 changed = true;
-                appendFileSync(rolloutFile, "{}\n");
+                if (scenario === "changed-receipt") {
+                  writeFileSync(
+                    rolloutFile,
+                    readFileSync(rolloutFile, "utf8").replace(imagePrompt, "Rewritten task"),
+                  );
+                }
+                appendFileSync(
+                  rolloutFile,
+                  JSON.stringify({
+                    type: "response_item",
+                    timestamp: new Date().toISOString(),
+                    payload: {
+                      type: "message",
+                      role: "assistant",
+                      content: [{ type: "output_text", text: "I received the reference." }],
+                    },
+                  }) + "\n",
+                );
               }
               return valid;
             },

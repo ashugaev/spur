@@ -26502,7 +26502,7 @@ export class SessionService {
       return null;
     const workspace = workspaceIdOf(record);
     const { submission: _submission, ...launchIntent } = intent;
-    const captured = await this.captureCodexStartupImages(record, imageIds);
+    const captured = await this.captureCodexStartupAttachments(record, imageIds);
     if (!captured) return null;
     let pass: Awaited<ReturnType<typeof scanCodexStartupReceipt>> = null;
     try {
@@ -26556,8 +26556,12 @@ export class SessionService {
     }
   }
 
-  private async captureCodexStartupImages(record: SessionRecord, imageIds: readonly string[]) {
-    if (!imageIds.length || imageIds.length > MAX_ATTACHMENTS) return null;
+  private async captureCodexStartupAttachments(
+    record: SessionRecord,
+    attachmentIds: readonly string[],
+    imageIds: readonly string[] = attachmentIds,
+  ) {
+    if (!attachmentIds.length || attachmentIds.length > MAX_ATTACHMENTS) return null;
     const workspace = workspaceIdOf(record);
     const artifacts: { id: string; path: string; handle: FileHandle; identity: string }[] = [];
     const handles: FileHandle[] = [];
@@ -26568,7 +26572,7 @@ export class SessionService {
     try {
       const cwd = realpathSync(record.worktreePath);
       const images = [];
-      for (const id of imageIds) {
+      for (const id of attachmentIds) {
         const artifact = readSessionArtifact(this.config.dataDir, workspace, id);
         if (!artifact) return null;
         const handle = await open(
@@ -26584,6 +26588,8 @@ export class SessionService {
           startupArtifactIdentity(lstatSync(artifact.path)) !== identity
         )
           return null;
+        artifacts.push({ id, path: artifact.path, handle, identity });
+        if (!imageIds.includes(id)) continue;
         const bytes = Buffer.allocUnsafe(stat.size + 1);
         let offset = 0;
         while (offset < bytes.length) {
@@ -26597,12 +26603,12 @@ export class SessionService {
           startupArtifactIdentity(lstatSync(artifact.path)) !== identity
         )
           return null;
-        artifacts.push({ id, path: artifact.path, handle, identity });
         images.push({ path: artifact.path, bytes: bytes.subarray(0, offset), identity });
       }
       retained = true;
       return {
         cwd,
+        paths: artifacts.map(({ path }) => path),
         images,
         artifactsUnchanged: () => {
           try {
@@ -37457,18 +37463,28 @@ export class SessionService {
     let restoredAgentSessionId: string | undefined;
     let restoredCloseoutOwner = false;
     let launched = false;
-    let codexStartupImages: Awaited<ReturnType<SessionService["captureCodexStartupImages"]>> = null;
+    let codexStartupAttachments: Awaited<
+      ReturnType<SessionService["captureCodexStartupAttachments"]>
+    > = null;
     let codexStartupProof: Awaited<ReturnType<SessionService["waitForPrivateCodexLaunchReceipt"]>> =
       null;
     const closeCodexStartupEvidence = async () => {
+      const proof = codexStartupProof;
+      const attachments = codexStartupAttachments;
+      codexStartupProof = null;
+      codexStartupAttachments = null;
       try {
-        await codexStartupProof?.pass.close();
+        await proof?.pass.close();
       } finally {
-        await codexStartupImages?.close();
+        await attachments?.close();
       }
     };
+    const assertCodexStartupAttachments = () => {
+      if (codexStartupAttachments && !codexStartupAttachments.artifactsUnchanged())
+        throw new SessionStartingError(`Codex startup attachments changed for ${sessionId}.`);
+    };
     const verifyCodexStartupForeground = () => {
-      if (!restoreGeneration || !restoreAgentLaunchId || !codexStartupImages)
+      if (!restoreGeneration || !restoreAgentLaunchId || !codexStartupAttachments)
         return Promise.resolve(false);
       return wait(
         verifyPaneAgentLaunch({
@@ -37477,7 +37493,7 @@ export class SessionService {
           sessionToolDir: slotToolDir(this.config.dataDir, sessionId),
           panePid: restoreGeneration.panePid,
           paneIdentity: String(restoreGeneration.processStarttime),
-          cwd: codexStartupImages.cwd,
+          cwd: codexStartupAttachments.cwd,
           processMatchers: sessionProcessMatchers({
             agent: "codex",
             launchCommand: restoredLaunchCommand,
@@ -37494,7 +37510,7 @@ export class SessionService {
       const latest = readSession(this.config.dataDir, sessionId);
       if (
         !codexStartupProof?.pass.revalidate() ||
-        !codexStartupImages?.artifactsUnchanged() ||
+        !codexStartupAttachments?.artifactsUnchanged() ||
         !isDeepStrictEqual(latest?.pendingRespawnArgvLaunch, launchAttempt.checkpoint)
       )
         throw new SessionStartingError(`Codex startup receipt changed for ${sessionId}.`);
@@ -37539,36 +37555,6 @@ export class SessionService {
     };
 
     try {
-      const sessionToolDir = this.prepareSessionTools(current.id, current.agent, current.project);
-      const managedLaunch = await managedAuthLaunch(
-        authRegistration,
-        sessionToolDir,
-        restoreProjectConfig.codexArgs,
-        current.worktreePath,
-      );
-      operation?.assertActive();
-      const mcpStart = await this.startMcpSidecars(current, restoreProjectConfig, operation);
-      operation?.assertActive();
-      mcpSidecarUpdate = mcpStart.session;
-      const mcpBindings = mcpStart.mcpBindings;
-      const hookSetup = await setupSessionAgentHooks({
-        agent: current.agent,
-        ...launchSelection,
-        dataDir: this.config.dataDir,
-        sessionId: current.id,
-        worktreePath: current.worktreePath,
-        sessionToolDir,
-        ...(authRegistration ? { managedAuth: true } : {}),
-        ...nativeLaunch,
-        restrictWrites: resolveRestrictWrites(current),
-        modelsCacheHome: this.config.models.codexHome,
-        ...(mcpBindings.length > 0 ? { mcpBindings } : {}),
-        ...(restoreProjectConfig.mcp?.exclude.length
-          ? { mcpExclude: restoreProjectConfig.mcp.exclude }
-          : {}),
-      });
-      operation?.assertActive();
-      const sessionAgentConfig = this.sessionAgentConfig(current);
       const planMode = resolvePlanMode(current);
       const restrictWrites = resolveRestrictWrites(current);
       // Restore never re-resolves mode against the request > project-default
@@ -37604,12 +37590,15 @@ export class SessionService {
       const restorePrompt = shouldSendRestoreMessage
         ? buildRestorePrompt(current.prompt, planMode, restrictWrites, mode)
         : "";
-      const startupAttachments = neverLaunchedRespawn
-        ? (current.startupAttachmentIds ?? []).flatMap((id) => {
-            const file = readSessionArtifact(this.config.dataDir, workspaceIdOf(current), id);
-            return file ? [file] : [];
-          })
-        : [];
+      const retainedStartupIds = neverLaunchedRespawn ? (current.startupAttachmentIds ?? []) : [];
+      const codexRetainedStartup = neverLaunchedRespawn && current.agent === "codex";
+      const invalidCodexStartupAttachments = () =>
+        new SessionStartingError(`Cannot verify Codex startup attachments for ${sessionId}.`);
+      const startupAttachments = retainedStartupIds.flatMap((id) => {
+        const file = readSessionArtifact(this.config.dataDir, workspaceIdOf(current), id);
+        if (!file && codexRetainedStartup) throw invalidCodexStartupAttachments();
+        return file ? [file] : [];
+      });
       const { startupImagePaths, startupAttachmentLines } = this.partitionStartupAttachments(
         current.agent,
         startupAttachments,
@@ -37621,6 +37610,58 @@ export class SessionService {
               buildSessionPrompt(current.prompt, planMode, restrictWrites, mode),
             ].join("\n\n")
           : restorePrompt;
+      const codexImageArgvLaunch = codexRetainedStartup && startupImagePaths.length > 0;
+      if (codexRetainedStartup && retainedStartupIds.length > 0) {
+        codexStartupAttachments = await this.captureCodexStartupAttachments(
+          current,
+          retainedStartupIds,
+          startupAttachments.filter(({ path }) => isImageArtifactPath(path)).map(({ id }) => id),
+        );
+        operation?.assertActive();
+        if (
+          !codexStartupAttachments ||
+          !isDeepStrictEqual(
+            codexStartupAttachments.paths,
+            startupAttachments.map(({ path }) => path),
+          ) ||
+          !isDeepStrictEqual(
+            codexStartupAttachments.images.map(({ path }) => path),
+            startupImagePaths,
+          )
+        )
+          throw invalidCodexStartupAttachments();
+      }
+      const sessionToolDir = this.prepareSessionTools(current.id, current.agent, current.project);
+      const managedLaunch = await managedAuthLaunch(
+        authRegistration,
+        sessionToolDir,
+        restoreProjectConfig.codexArgs,
+        current.worktreePath,
+      );
+      operation?.assertActive();
+      assertCodexStartupAttachments();
+      const mcpStart = await this.startMcpSidecars(current, restoreProjectConfig, operation);
+      operation?.assertActive();
+      mcpSidecarUpdate = mcpStart.session;
+      const mcpBindings = mcpStart.mcpBindings;
+      const hookSetup = await setupSessionAgentHooks({
+        agent: current.agent,
+        ...launchSelection,
+        dataDir: this.config.dataDir,
+        sessionId: current.id,
+        worktreePath: current.worktreePath,
+        sessionToolDir,
+        ...(authRegistration ? { managedAuth: true } : {}),
+        ...nativeLaunch,
+        restrictWrites,
+        modelsCacheHome: this.config.models.codexHome,
+        ...(mcpBindings.length > 0 ? { mcpBindings } : {}),
+        ...(restoreProjectConfig.mcp?.exclude.length
+          ? { mcpExclude: restoreProjectConfig.mcp.exclude }
+          : {}),
+      });
+      operation?.assertActive();
+      const sessionAgentConfig = this.sessionAgentConfig(current);
       const planOptions = {
         ...withAgentModeOptions(
           withProjectAgentOptions(restoreProjectConfig, {
@@ -37723,6 +37764,7 @@ export class SessionService {
         if (!latest || reopenInvalidated() || !this.lifecycleStampMatches(latest, claim)) {
           throw new Error(`Session ${sessionId} changed during restore`);
         }
+        assertCodexStartupAttachments();
         await this.killAgentPaneAndConfirmExit(current, {
           failOnSurvivors: true,
           ...(operation ? { operation } : {}),
@@ -37766,7 +37808,11 @@ export class SessionService {
         await this.confirmCompletedRespawnSourceExit(
           completedSource,
           current,
-          () => assertCompletedSource(completedSource),
+          () => {
+            const source = assertCompletedSource(completedSource);
+            assertCodexStartupAttachments();
+            return source;
+          },
           operation,
         );
       }
@@ -37795,25 +37841,6 @@ export class SessionService {
       });
 
       const openCodeArgvLaunch = neverLaunchedRespawn && current.agent === "opencode";
-      const codexImageArgvLaunch =
-        neverLaunchedRespawn && current.agent === "codex" && startupImagePaths.length > 0;
-      if (codexImageArgvLaunch) {
-        codexStartupImages = await this.captureCodexStartupImages(
-          current,
-          startupAttachments.filter(({ path }) => isImageArtifactPath(path)).map(({ id }) => id),
-        );
-        operation?.assertActive();
-        if (
-          !codexStartupImages ||
-          !isDeepStrictEqual(
-            codexStartupImages.images.map(({ path }) => path),
-            startupImagePaths,
-          )
-        )
-          throw new SessionStartingError(
-            `Cannot verify Codex startup attachments for ${sessionId}.`,
-          );
-      }
       if (completedSource && (openCodeArgvLaunch || codexImageArgvLaunch)) {
         const checkpoint = {
           agentLaunchId: restoreAgentLaunchId,
@@ -37854,11 +37881,8 @@ export class SessionService {
                         `Launch reservation changed for ${sessionId}.`,
                       );
                   }
-                  if (codexStartupImages) {
-                    if (!codexStartupImages.artifactsUnchanged())
-                      throw new SessionStartingError(
-                        `Codex startup attachments changed for ${sessionId}.`,
-                      );
+                  assertCodexStartupAttachments();
+                  if (codexImageArgvLaunch) {
                     launchAttempt.codexIssuedAt ??= nowIso();
                   }
                   launchAttempt.issued = true;
@@ -37899,7 +37923,7 @@ export class SessionService {
           }),
         );
         if (
-          !codexStartupImages ||
+          !codexStartupAttachments ||
           !launchAttempt.codexIssuedAt ||
           !(await verifyCodexStartupForeground())
         )
@@ -37910,10 +37934,10 @@ export class SessionService {
           sessionsDir,
           priorRollouts,
           {
-            worktreePath: codexStartupImages.cwd,
+            worktreePath: codexStartupAttachments.cwd,
             uncertainAt: launchAttempt.codexIssuedAt,
             message: freshLaunchPrompt.trim() ? freshLaunchPrompt : "",
-            images: codexStartupImages.images,
+            images: codexStartupAttachments.images,
             attemptIdentity: JSON.stringify([
               sessionId,
               launchAttempt.checkpoint,
