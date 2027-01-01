@@ -3528,6 +3528,64 @@ projects:
     );
   });
 
+  describe("linearBacklog", () => {
+    const linearBlock = (extra = "", stateIds = "[ready, open]") => `
+projects:
+  backend:
+    path: $REPO_PATH
+    linearBacklog:
+      token: \${LINEAR_TOKEN}
+      organizationId: org-1
+      teamId: team-1
+      trackerProjectId: project-1
+      stateIds: ${stateIds}
+${extra}`;
+
+    it("parses a block with a resolved token and leaves it absent otherwise", async () => {
+      const configPath = await writeConfig(linearBlock());
+      await writeProjectEnv(configPath, "LINEAR_TOKEN=lin-secret\n");
+      expect(loadConfig(configPath).projects["backend"]?.linearBacklog).toEqual({
+        token: "lin-secret",
+        organizationId: "org-1",
+        teamId: "team-1",
+        trackerProjectId: "project-1",
+        stateIds: ["ready", "open"],
+      });
+      const plain = await writeConfig(`
+projects:
+  backend:
+    path: $REPO_PATH
+`);
+      expect(loadConfig(plain).projects["backend"]).not.toHaveProperty("linearBacklog");
+    });
+
+    it("rejects unknown keys, bad stateIds, whitespace ids and unresolved tokens", async () => {
+      const cases: [string, string][] = [
+        [linearBlock("      extra: 1\n"), "projects.backend.linearBacklog has unknown keys: extra"],
+        [linearBlock("", "[]"), "projects.backend.linearBacklog.stateIds"],
+        [linearBlock("", "[a, a]"), "projects.backend.linearBacklog.stateIds"],
+        [linearBlock("", '["a b"]'), "must not contain whitespace"],
+        [linearBlock().replace("org-1", '"org 1"'), "must not contain whitespace"],
+        [linearBlock().replace("      stateIds: [ready, open]\n", ""), "stateIds"],
+      ];
+      for (const [yaml, message] of cases) {
+        const configPath = await writeConfig(yaml);
+        await writeProjectEnv(configPath, "LINEAR_TOKEN=lin-secret\n");
+        expect(() => loadConfig(configPath)).toThrow(message);
+      }
+      const unresolved = await writeConfig(linearBlock());
+      expect(() => loadConfig(unresolved)).toThrow("could not be resolved from the environment");
+    });
+
+    it("is dropped by session-scoped loads", async () => {
+      const configPath = await writeConfig(linearBlock());
+      const project = loadProjectConfig(configPath, undefined, { sessionScoped: true }).projects[
+        "backend"
+      ];
+      expect(project).not.toHaveProperty("linearBacklog");
+    });
+  });
+
   it("accepts a sentry:issue.new trigger with autoComplete", async () => {
     const configPath = await writeConfig(`
 projects:

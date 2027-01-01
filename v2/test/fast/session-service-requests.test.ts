@@ -20,6 +20,7 @@ import {
   loadSessionServiceModule,
   logSpurEventMock,
   mockClaudeJsonlState,
+  mockClaudeSessionStatus,
   mockTimerPromisesSleepWithFakeTimers,
   readClaudeJsonlStateMock,
   readCursorJsonlStateMock,
@@ -3951,6 +3952,58 @@ describe("SessionService requests", () => {
         },
       };
     }
+
+    it("answers a handoff successor's pending consent while its agent is working", async () => {
+      createSessionStore(
+        runningSession({
+          id: "api-0",
+          status: "completed",
+          branch: "api-1",
+          worktreePath: "/tmp/spur-worktrees/api/api-1",
+        }),
+        runningSession({
+          agentLaunchId: "launch-a",
+          workspaceId: "api-0",
+          handoffSourceId: "api-0",
+        }),
+      );
+      allowConsent();
+      const service = await createService();
+      await service.writeTaskStatus("api-1", consentDeclaration);
+      const consent: InterfaceConsent | null = readInterfaceConsentMock();
+      if (!consent) throw new Error("missing fixture consent");
+      expect(consent).toMatchObject({ session: "api-1", authority: "api-0", decision: "pending" });
+      mockClaudeSessionStatus("working", "busy");
+      expect(await service.get("api-1")).toMatchObject({ state: "working" });
+      expect((await service.get("api-1")).request).toBeUndefined();
+
+      await expect(
+        service.answerRequest(
+          "api-1",
+          { kind: "consent_decision", challenge: "wrong", decision: "approved" },
+          "ui",
+        ),
+      ).rejects.toMatchObject({ name: "ConsentRejectedError" });
+      expect(readInterfaceConsentMock()).toMatchObject({ decision: "pending" });
+      await expect(
+        service.answerRequest(
+          "api-0",
+          { kind: "consent_decision", challenge: consent.challenge, decision: "approved" },
+          "ui",
+        ),
+      ).rejects.toMatchObject({
+        statusCode: 409,
+        message: "Session has ended (completed): api-0",
+      });
+      expect(readInterfaceConsentMock()).toMatchObject({ decision: "pending" });
+
+      await service.answerRequest(
+        "api-1",
+        { kind: "consent_decision", challenge: consent.challenge, decision: "approved" },
+        "ui",
+      );
+      expect(readInterfaceConsentMock()).toMatchObject({ decision: "approved" });
+    });
 
     it("prevents stale park while the current interface consent is pending", async () => {
       const f = await staleConsentFixture();

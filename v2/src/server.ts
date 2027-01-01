@@ -67,6 +67,7 @@ import {
   type UserActionOrigin,
 } from "./user-action-log.js";
 import { startConfiguredBacklogs } from "./backlog/index.js";
+import { LinearBacklogService } from "./backlog/linear-backlog.js";
 import { spawnableProjects, startConfiguredSources } from "./event-sources/index.js";
 import type { SourceWorkbench, SourceWorkSessionItem } from "./event-sources/types.js";
 import { flushGhPollCycles, initializeGhPath, setGhEventSink } from "./gh.js";
@@ -1136,6 +1137,11 @@ export async function startServer(
     service.taskGrantSession(id),
   );
   const tasks = new TaskService(taskDeps, taskAuthority);
+  const linearBacklog = new LinearBacklogService({
+    ...taskDeps,
+    getLinearBacklog: (project) => service.config.projects[project]?.linearBacklog,
+    transport: (url, init) => fetch(url, init),
+  });
   const taskAgents = new TaskAgentService({
     ...taskDeps,
     spawn: (spawnRequest) => service.spawnFromRequest(spawnRequest, "background"),
@@ -2077,6 +2083,16 @@ export async function startServer(
           200,
           project ? service.listUnworkedBacklog(project) : service.listAvailableBacklog(),
         );
+        return;
+      }
+
+      if (method === "GET" && path === "/backlog/linear") {
+        sendJson(response, 200, await linearBacklog.list(url.searchParams));
+        return;
+      }
+      if (method === "POST" && path === "/backlog/linear/bindings") {
+        const bound = await linearBacklog.bind(await readJsonBody<unknown>(request));
+        sendJson(response, bound.status, bound.body);
         return;
       }
 
