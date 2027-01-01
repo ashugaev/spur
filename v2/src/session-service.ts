@@ -2039,6 +2039,7 @@ type RestoreAuthorizationPlan = {
   selection: AuthorizationSelection | undefined;
   checkedCodexResumeId: string | null | undefined;
   nativeClaude?: NativeClaudeConfig;
+  requireNativeClaudeResume?: true;
 };
 type AttentionState = AttentionKind;
 /** `<attention>:<request id>`: a new question while already needs_input is a new edge. */
@@ -3347,7 +3348,7 @@ async function setupSessionAgentHooks(args: {
   // written at spawn time) falls back to homedir() inside setup().
   const session = readSession(args.dataDir, args.sessionId);
   const claudeConfigDir = args.nativeClaude
-    ? args.nativeClaude.configDir
+    ? (args.nativeClaude.configDir ?? args.nativeClaude.homeDir)
     : session && !session.auth && !args.managedAuth
       ? resolveClaudeAuthPlanOptions(args.dataDir, session).claudeConfigDir
       : undefined;
@@ -4165,6 +4166,38 @@ function currentNativeClaudeTranscriptOptions(
 ): { claudeConfigDir?: string } | undefined {
   const config = recordedNativeClaudeConfig(session);
   return config === "malformed" ? undefined : nativeClaudeTranscriptOptions(config);
+}
+
+async function nativeClaudeResumeOptions(
+  session: SessionRecord,
+): Promise<Pick<RestoreAuthorizationPlan, "nativeClaude" | "requireNativeClaudeResume">> {
+  if (!usesNativeClaude(session)) return {};
+  const nativeClaude = nativeClaudeConfigFromLaunchCommand(session.launchCommand);
+  if (nativeClaude === "malformed") {
+    throw new AuthorizationError("The recorded native Claude launch profile is malformed.", 400);
+  }
+  if (!nativeClaude) return nativeClaudeLaunchOptions(session);
+  const { claudeConfigDir } = nativeClaudeTranscriptOptions(nativeClaude);
+  if (claudeConfigDir && claudeOAuthOverridden(claudeConfigDir, {})) {
+    throw new AuthorizationError(
+      "Native Claude OAuth is overridden by the recorded profile settings.",
+      400,
+    );
+  }
+  if (
+    !session.agentSessionId ||
+    !(await claudeSessionFileForId(session.worktreePath, session.agentSessionId, claudeConfigDir))
+  ) {
+    throw missingNativeClaudeTranscript();
+  }
+  return { nativeClaude, requireNativeClaudeResume: true };
+}
+
+function missingNativeClaudeTranscript(): AuthorizationError {
+  return new AuthorizationError(
+    "The pinned Claude transcript is unavailable in its recorded launch profile.",
+    400,
+  );
 }
 
 // Retain native homes for legacy direct sessions; managed launches use auth-launch.ts.
@@ -11146,7 +11179,7 @@ export class SessionService {
       return {
         selection: selection ? { ...selection, sessionId: current.id } : undefined,
         checkedCodexResumeId,
-        ...nativeClaudeLaunchOptions(current),
+        ...(await wait(nativeClaudeResumeOptions(current))),
       };
     } catch (error) {
       this.logRestoreAuthorizationFailure(current, error);
@@ -20980,6 +21013,7 @@ export class SessionService {
     let authRegistration: AuthRegistration | undefined;
     let authorizationRollbackWarning: string | undefined;
     let launchCandidate: SessionRecord | undefined;
+    let startupAttachmentIds: string[] | undefined;
     let resolvedModel: string | undefined;
     let launchSelection: AgentLaunchSelection;
     let prompt = "";
@@ -21428,6 +21462,7 @@ export class SessionService {
         workspaceIdOf(placeholder),
         request.attachments,
       );
+      if (startupAttachments.length) startupAttachmentIds = startupAttachments.map(({ id }) => id);
       this.logUserInput(sessionId, request.project, {
         kind: inputKind,
         text: prompt,
@@ -21466,6 +21501,7 @@ export class SessionService {
       const budgetLimited = this.holdBudgetLimitedLaunch(
         {
           ...placeholder,
+          ...(startupAttachmentIds ? { startupAttachmentIds } : {}),
           ...(deferredClaudeEffort !== undefined
             ? { claudeEffort: { state: "deferred", effort: deferredClaudeEffort } }
             : {}),
@@ -21957,6 +21993,7 @@ export class SessionService {
           const sessionId = failedSessionId;
           const project = failedProject;
           const agent = failedAgent;
+          const completedSource = !launchCandidate ? options?.completedRespawnSource : undefined;
           if (options?.completedRespawnSource && !launchCandidate && authRegistration) {
             await this.revokeFailedRespawnAuthorization(sessionId, authRegistration);
           }
@@ -22004,10 +22041,9 @@ export class SessionService {
           }
           // Startup attachments are preserved for a respawn, so the ids come
           // from the persisted placeholder — they are out of scope here.
-          const persistedStartupIds = readSession(
-            this.config.dataDir,
-            sessionId,
-          )?.startupAttachmentIds;
+          const persistedStartupIds =
+            readSession(this.config.dataDir, sessionId)?.startupAttachmentIds ??
+            startupAttachmentIds;
           this.removeSessionArtifacts(
             {
               id: sessionId,
@@ -22018,6 +22054,7 @@ export class SessionService {
             { preserveStartup: true },
           );
           if (
+            !completedSource &&
             allocatedNewWorktree &&
             workspacePath &&
             !this.hasActiveWorktreePathPeers(
@@ -22067,9 +22104,10 @@ export class SessionService {
             tmuxSession: sessionId,
             launchCommand: "",
             status: "errored",
-            ...(options?.completedRespawnSource && !launchCandidate
+            ...(completedSource
               ? {
-                  pendingCompletedRespawnSource: options.completedRespawnSource,
+                  pendingCompletedRespawnSource: completedSource,
+                  ...(persistedStartupIds ? { startupAttachmentIds: persistedStartupIds } : {}),
                   closeoutOwner: false,
                 }
               : {}),
@@ -22218,6 +22256,7 @@ export class SessionService {
     workspacePath: string,
     finalFailure: boolean,
     agentLaunchId: string | undefined,
+    preserveRespawnWorkspace: boolean,
   ): Promise<void> {
     // Called from the background-spawn retry catch, which wraps every stage
     // from tmux.create through record.write — same rationale as the
@@ -22250,11 +22289,18 @@ export class SessionService {
       this.clearSidecarProcEntry(cleanupOwnerId, sidecarName);
     }
     if (finalFailure) {
-      this.removeSessionArtifacts(prepared.placeholder);
+      this.removeSessionArtifacts(prepared.placeholder, {
+        preserveStartup: preserveRespawnWorkspace,
+      });
     } else {
       this.resetSpawnAttemptArtifacts(prepared.sessionId);
     }
-    if (prepared.worktree && workspacePath && !prepared.reuseWorkspacePath) {
+    if (
+      !preserveRespawnWorkspace &&
+      prepared.worktree &&
+      workspacePath &&
+      !prepared.reuseWorkspacePath
+    ) {
       const peer = { id: prepared.sessionId, worktreePath: workspacePath };
       if (
         !this.hasActiveWorktreePathPeers(peer, { canonical: true }) &&
@@ -24659,11 +24705,15 @@ export class SessionService {
         this.spawnWasKilled(sessionId) ||
         attempt >= SPAWN_RETRY_ATTEMPTS ||
         initialPromptSent;
+      const completedSource = launchProvenAbsent
+        ? interrupted?.spawnIntent?.completedRespawnSource
+        : undefined;
       await this.cleanupBackgroundSpawnAttempt(
         prepared,
         workspacePath,
         finalAttempt,
         launchCandidate?.agentLaunchId,
+        finalAttempt && !killedBeforeRetention && completedSource !== undefined,
       );
       // Re-read after the cleanup await: a kill can land during it.
       const killed = this.spawnWasKilled(sessionId);
@@ -24713,9 +24763,9 @@ export class SessionService {
         ? null
         : this.carrySpawnQueue({
             ...prepared.placeholder,
-            ...(launchProvenAbsent && interrupted?.spawnIntent?.completedRespawnSource
+            ...(completedSource
               ? {
-                  pendingCompletedRespawnSource: interrupted.spawnIntent.completedRespawnSource,
+                  pendingCompletedRespawnSource: completedSource,
                   closeoutOwner: false,
                 }
               : {}),
@@ -34860,6 +34910,7 @@ export class SessionService {
         if (
           !prefilter ||
           prefilter === "unreadable" ||
+          prefilter.pendingRespawnOpenCodeLaunch ||
           !this.isDetachedSweepCandidate(prefilter.status)
         ) {
           continue;
@@ -34900,6 +34951,7 @@ export class SessionService {
       if (
         !record ||
         record === "unreadable" ||
+        record.pendingRespawnOpenCodeLaunch ||
         !this.isDetachedSweepCandidate(record.status) ||
         this.reopensInFlight.has(sessionId) ||
         this.isInRestoreWarmup(sessionId) ||
@@ -35143,6 +35195,8 @@ export class SessionService {
     if (!currentSession) {
       throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
     }
+    if (currentSession.pendingRespawnOpenCodeLaunch)
+      throw this.unconfirmedRespawnOpenCodeLaunch(currentSession);
     if (
       targetStatus === "stopped" &&
       pauseReason === "manual_pause" &&
@@ -35408,6 +35462,11 @@ export class SessionService {
     let requiresExitProof: boolean;
 
     try {
+      if (session.pendingRespawnOpenCodeLaunch && this.launchesInFlight.has(sessionId)) {
+        throw new SessionStartingError(
+          `Restore is still settling for ${sessionId}. Retry Kill after it settles.`,
+        );
+      }
       if (session.status !== "killed" && !request.skipPrCheck) {
         if (session.worktree && session.worktreePath && !workspaceExists(session.worktreePath)) {
           this.logEvent("session.kill.pr_action_skipped_missing_worktree", {
@@ -35441,8 +35500,19 @@ export class SessionService {
         if (waiter.sessionId === sessionId) this.cancelSpawnAdmission(waiter, "killed");
       }
       if (!requiresExitProof) {
-        await this.killAgentPaneAndConfirmExit(session, { failOnSurvivors: false });
-        await this.terminateDetachedSessionProcesses(session);
+        const pendingLaunch = session.pendingRespawnOpenCodeLaunch;
+        const runtime = pendingLaunch ? { ...session, ...pendingLaunch } : session;
+        const { exitConfirmed } = await this.killAgentPaneAndConfirmExit(runtime, {
+          failOnSurvivors: pendingLaunch !== undefined,
+          ...(pendingLaunch ? { confirmExit: true } : {}),
+        });
+        if (pendingLaunch && !exitConfirmed) throw this.unconfirmedRespawnOpenCodeLaunch(session);
+        const detached = await this.terminateDetachedSessionProcesses(
+          runtime,
+          pendingLaunch ? { agentLaunchId: pendingLaunch.agentLaunchId } : undefined,
+        );
+        if (pendingLaunch && detached?.status !== "clear")
+          throw this.unconfirmedRespawnOpenCodeLaunch(session);
       }
       await this.cleanupSessionServices(session);
       if (session.auth) await this.revokeManagedAuthorization(session.id, session.auth);
@@ -35498,6 +35568,7 @@ export class SessionService {
     delete record.submitFailedMessage;
     delete record.finalQuestionAnswers;
     delete record.submitInputReceipt;
+    delete record.pendingRespawnOpenCodeLaunch;
     if (requiresExitProof) delete record.handoffLaunchUnconfirmed;
     if (record.spawnIntent) this.retireDurableSpawn(record);
     else writeSession(this.config.dataDir, record);
@@ -36078,7 +36149,7 @@ export class SessionService {
       if (options?.wakeClaim?.stage === "unattempted") options.wakeClaim.stage = "input-started";
     };
     assertActive();
-    const nativeLaunch = nativeClaudeLaunchOptions(session);
+    const { requireNativeClaudeResume, ...nativeLaunch } = await nativeClaudeResumeOptions(session);
     const effortActivation = await this.resolveRecordedLaunchEffort(session, project);
     const launchSelection = effortActivation.selection;
     assertActive();
@@ -36448,7 +36519,7 @@ export class SessionService {
           await this.retainLaunchedError(failedAttempt, error, operation);
           throw error;
         }
-        if (!recoveryPlan || options?.coldInput) throw error;
+        if (!recoveryPlan || options?.coldInput || requireNativeClaudeResume) throw error;
 
         const failure = error instanceof Error ? error.message : String(error);
         this.logEvent("session.recover.resume_failed", {
@@ -36977,6 +37048,9 @@ export class SessionService {
     if (!isDeepStrictEqual(session.pendingCompletedRespawnSource, completedSource)) {
       throw new Error(`Session ${sessionId} changed before restore`);
     }
+    if (completedSource && (!session.worktreePath || !workspaceExists(session.worktreePath))) {
+      throw this.completedRespawnWorkspaceMissing(session, completedSource);
+    }
     this.assertRestoreSpawnIsUnowned(session);
     this.assertHandoffSuccessorRecoverable(session);
     if (request.overrideTokenBudget === true) {
@@ -37094,6 +37168,9 @@ export class SessionService {
     }
     operation?.assertActive();
     if (!isRestorableSession(current)) {
+      if (completedSource && !current.workspaceExists) {
+        throw this.completedRespawnWorkspaceMissing(current, completedSource);
+      }
       this.logEvent("session.restore.unrestorable", {
         level: "warn",
         sessionId,
@@ -37196,14 +37273,49 @@ export class SessionService {
     operation?.assertActive();
     if (current.agent === "cursor") this.cursorJsonlReaders.delete(sessionId);
     let authRegistration: AuthRegistration | undefined;
+    const launchAttempt: {
+      issued: boolean;
+      checkpoint?: SessionRecord["pendingRespawnOpenCodeLaunch"];
+    } = { issued: false };
+    const compensateUnissuedRespawn = async (): Promise<void> => {
+      if (!completedSource || launchAttempt.issued) return;
+      // The client operation may already be aborted. Keep the pane locks until
+      // this effect has settled and fence cleanup with the saved record.
+      await this.withSessionLifecycleLocks(lifecycleIds, async () => {
+        const latest = readSession(this.config.dataDir, sessionId);
+        if (
+          this.admissionStopped ||
+          this.spawnWasKilled(sessionId) ||
+          !latest ||
+          !this.lifecycleStampMatches(latest, claim) ||
+          !isDeepStrictEqual(latest.pendingCompletedRespawnSource, completedSource) ||
+          (latest.pendingRespawnOpenCodeLaunch &&
+            !isDeepStrictEqual(latest.pendingRespawnOpenCodeLaunch, launchAttempt.checkpoint))
+        )
+          return;
+        if (latest.pendingRespawnOpenCodeLaunch) {
+          delete latest.pendingRespawnOpenCodeLaunch;
+          writeSession(this.config.dataDir, latest);
+        }
+        if (authRegistration)
+          await this.revokeFailedRespawnAuthorization(sessionId, authRegistration);
+      }).catch((error: unknown) => {
+        this.logRestoreAuthorizationFailure(current, error);
+      });
+    };
     try {
-      authRegistration = authorization.selection
-        ? await wait(
-            this.registerAuthorization(authorization.selection, true, request.forceQuota === true),
-          )
-        : undefined;
+      if (authorization.selection) {
+        const pending = this.registerAuthorization(
+          authorization.selection,
+          true,
+          request.forceQuota === true,
+        );
+        authRegistration = await (completedSource ? pending : wait(pending));
+      }
       operation?.assertActive();
     } catch (error) {
+      await compensateUnissuedRespawn();
+      if (operation?.signal.aborted) throw operation.signal.reason;
       this.logRestoreAuthorizationFailure(current, error);
       throw error;
     }
@@ -37224,7 +37336,6 @@ export class SessionService {
     let restoreGeneration: PaneGeneration | null = null;
     let restoreAgentLaunchId: string | null = null;
     let launched = false;
-    const launchAttempt = { issued: false };
 
     const assertCompletedSource = (source: CompletedRespawnSource): SessionRecord => {
       if (this.admissionStopped || reopenInvalidated())
@@ -37232,7 +37343,7 @@ export class SessionService {
       const latest = readSession(this.config.dataDir, sessionId);
       if (
         !latest ||
-        !this.lifecycleStateMatches(latest, claim) ||
+        !this.lifecycleStampMatches(latest, claim) ||
         !isDeepStrictEqual(latest.pendingCompletedRespawnSource, source)
       ) {
         throw new SessionStartingError(`Session ${sessionId} changed before completing Respawn.`);
@@ -37306,9 +37417,22 @@ export class SessionService {
       const restorePrompt = shouldSendRestoreMessage
         ? buildRestorePrompt(current.prompt, planMode, restrictWrites, mode)
         : "";
+      const startupAttachments = neverLaunchedRespawn
+        ? (current.startupAttachmentIds ?? []).flatMap((id) => {
+            const file = readSessionArtifact(this.config.dataDir, workspaceIdOf(current), id);
+            return file ? [file] : [];
+          })
+        : [];
+      const { startupImagePaths, startupAttachmentLines } = this.partitionStartupAttachments(
+        current.agent,
+        startupAttachments,
+      );
       const freshLaunchPrompt =
         isPageSession || neverLaunchedRespawn
-          ? buildSessionPrompt(current.prompt, planMode, restrictWrites, mode)
+          ? [
+              ...startupAttachmentLines,
+              buildSessionPrompt(current.prompt, planMode, restrictWrites, mode),
+            ].join("\n\n")
           : restorePrompt;
       const planOptions = {
         ...withAgentModeOptions(
@@ -37330,6 +37454,7 @@ export class SessionService {
         neverLaunchedRespawn && current.agent === "claude" ? randomUUID() : undefined;
       const launchPlanOptions = {
         ...planOptions,
+        ...(startupImagePaths.length ? { startupImagePaths } : {}),
         ...(resolvedModel !== undefined ? { model: resolvedModel } : {}),
         // Restore agents with pinned native identity from that exact session.
         // Claude may fall back to a fresh launch with the same --session-id
@@ -37364,6 +37489,8 @@ export class SessionService {
                   launchPlanOptions,
                 ),
               );
+      if (authorization.requireNativeClaudeResume && !launchPlan)
+        throw missingNativeClaudeTranscript();
       const effectivePlan =
         launchPlan ?? buildAgentLaunchPlan(current.agent, freshLaunchPrompt, launchPlanOptions);
       operation?.assertActive();
@@ -37479,26 +37606,80 @@ export class SessionService {
         extraEnv: { ...sessionAgentConfig.env, ...managedLaunch.env },
       });
 
-      await createTmuxSession({
-        sessionName: current.tmuxSession,
-        cwd: current.worktreePath,
-        launchCommand: restoreLaunchCommand,
-        launchScriptDir: sessionToolDir,
-        ...(operation ? { operation } : {}),
-        ...(completedSource
-          ? {
-              beforeLaunch: () => {
-                assertCompletedSource(completedSource);
-                launchAttempt.issued = true;
-              },
+      if (completedSource && neverLaunchedRespawn && current.agent === "opencode") {
+        const checkpoint = {
+          agentLaunchId: restoreAgentLaunchId,
+          launchCommand: restoreLaunchCommand,
+        };
+        await withLocks(async () => {
+          assertCompletedSource(completedSource);
+          const latest = readSession(this.config.dataDir, sessionId);
+          if (!latest || latest.pendingRespawnOpenCodeLaunch) {
+            throw new SessionStartingError(`Cannot reserve the OpenCode launch for ${sessionId}.`);
+          }
+          launchAttempt.checkpoint = checkpoint;
+          writeSession(this.config.dataDir, {
+            ...latest,
+            pendingRespawnOpenCodeLaunch: checkpoint,
+          });
+        });
+      }
+
+      const createPane = () =>
+        createTmuxSession({
+          sessionName: current.tmuxSession,
+          cwd: current.worktreePath,
+          launchCommand: restoreLaunchCommand,
+          launchScriptDir: sessionToolDir,
+          ...(operation ? { operation } : {}),
+          ...(completedSource
+            ? {
+                beforeLaunch: () => {
+                  assertCompletedSource(completedSource);
+                  if (launchAttempt.checkpoint) {
+                    const latest = readSession(this.config.dataDir, sessionId);
+                    if (
+                      !isDeepStrictEqual(
+                        latest?.pendingRespawnOpenCodeLaunch,
+                        launchAttempt.checkpoint,
+                      )
+                    )
+                      throw new SessionStartingError(
+                        `OpenCode launch reservation changed for ${sessionId}.`,
+                      );
+                  }
+                  launchAttempt.issued = true;
+                },
+              }
+            : {}),
+          env,
+        });
+      if (launchAttempt.checkpoint) {
+        // The per-worktree identity lock must never enclose lifecycle locks.
+        await withOpenCodeLaunchIdentityLock(
+          current.worktreePath,
+          async () => {
+            const baseline = await wait(captureOpenCodeSessionBaseline(current.worktreePath));
+            await createPane();
+            launched = true;
+            restoreGeneration = await wait(this.capturePaneGeneration(current));
+            const nativeId = await wait(waitForNewOpenCodeSessionId(baseline));
+            if (!(await wait(waitForOpenCodeLaunchMessage(nativeId, current.worktreePath)))) {
+              throw new SessionStartingError(
+                `OpenCode did not confirm the launch prompt for ${sessionId}.`,
+              );
             }
-          : {}),
-        env,
-      });
+            restoredAgentSessionId = nativeId;
+          },
+          operation,
+        );
+      } else {
+        await createPane();
+        launched = true;
+      }
       this.warnSkippedLaunchEffort(current, effortActivation);
       operation?.assertActive();
-      launched = true;
-      restoreGeneration = await wait(this.capturePaneGeneration(current));
+      restoreGeneration ??= await wait(this.capturePaneGeneration(current));
       operation?.assertActive();
       const provisional = await withLocks(async () => {
         const latest = readSession(this.config.dataDir, sessionId);
@@ -37517,7 +37698,11 @@ export class SessionService {
             ...(effortActivation.outcome ? { claudeEffort: effortActivation.outcome } : {}),
             status: "running",
             ...(completedSource ? { closeoutOwner } : {}),
-            ...(freshClaudeSessionId ? { agentSessionId: freshClaudeSessionId } : {}),
+            ...(freshClaudeSessionId
+              ? { agentSessionId: freshClaudeSessionId }
+              : launchAttempt.checkpoint && restoredAgentSessionId
+                ? { agentSessionId: restoredAgentSessionId }
+                : {}),
             launchCommand: restoredLaunchCommand,
             ...(authRegistration ? { auth: publicAuthSession(authRegistration) } : {}),
             ...(restoreAgentLaunchId ? { agentLaunchId: restoreAgentLaunchId } : {}),
@@ -37532,8 +37717,19 @@ export class SessionService {
         operation?.assertActive();
         const persisted = retainColdQueue(provisional, readSession(this.config.dataDir, sessionId));
         if (completedSource) {
-          assertCompletedSource(completedSource);
+          const source = assertCompletedSource(completedSource);
+          if (
+            launchAttempt.checkpoint &&
+            (!restoredAgentSessionId ||
+              !isDeepStrictEqual(latest.pendingRespawnOpenCodeLaunch, launchAttempt.checkpoint))
+          )
+            throw this.unconfirmedRespawnOpenCodeLaunch(latest);
+          delete persisted.pendingRespawnOpenCodeLaunch;
           delete persisted.pendingCompletedRespawnSource;
+          const transfer = this.prAlertTransferFrom(source, "respawn");
+          if (transfer?.kind === "owner")
+            this.claimPrAlertsLocked({ ...persisted, prAlertTransfer: transfer }, "birth");
+          delete persisted.prAlertTransfer;
         }
         writeSession(this.config.dataDir, persisted);
         if (completedSource) this.clearCloseoutOwner(completedSource.id);
@@ -37602,7 +37798,7 @@ export class SessionService {
       }
       operation?.assertActive();
       const sendsLaunchMessage = isPageSession ? freshLaunchFallback : shouldSendRestoreMessage;
-      if (sendsLaunchMessage && effectivePlan.initialMessage.trim()) {
+      if (sendsLaunchMessage && !launchAttempt.checkpoint && effectivePlan.initialMessage.trim()) {
         const cold = provisional.queuedMessages?.coldInput;
         const contextInput = { withheld: false };
         const authorizeRestoreContextInput = (send: () => Promise<void>, initial: boolean) =>
@@ -37729,22 +37925,19 @@ export class SessionService {
       if (this.restoreWarmupUntil.get(sessionId) === warmupUntil) {
         this.restoreWarmupUntil.delete(sessionId);
       }
-      if (operation?.signal.aborted) throw operation.signal.reason;
       if (completedSource && !launched && !launchAttempt.issued) {
-        await withLocks(async () => {
-          if (this.admissionStopped) return;
-          const latest = readSession(this.config.dataDir, sessionId);
-          if (
-            authRegistration &&
-            latest &&
-            this.lifecycleStateMatches(latest, claim) &&
-            isDeepStrictEqual(latest.pendingCompletedRespawnSource, completedSource)
-          ) {
-            await this.revokeFailedRespawnAuthorization(sessionId, authRegistration);
-          }
-        });
+        await compensateUnissuedRespawn();
+        if (operation?.signal.aborted) throw operation.signal.reason;
         this.logRestoreAuthorizationFailure(current, error);
         throw error;
+      }
+      if (operation?.signal.aborted) throw operation.signal.reason;
+      if (launchAttempt.checkpoint && (launchAttempt.issued || launched)) {
+        const latest = readSession(this.config.dataDir, sessionId);
+        if (latest?.pendingRespawnOpenCodeLaunch) {
+          this.logRestoreAuthorizationFailure(current, error);
+          throw this.unconfirmedRespawnOpenCodeLaunch(latest);
+        }
       }
       if (error instanceof SubmitAckTimeoutError && error.processAlive) {
         return withLocks(async () => {
@@ -37901,6 +38094,7 @@ export class SessionService {
       const latestBeforeCommit = readSession(this.config.dataDir, sessionId);
       if (
         !latestBeforeCommit ||
+        !restoreGeneration ||
         this.reopensInFlight.get(sessionId)?.invalidated === true ||
         !this.lifecycleStateMatches(latestBeforeCommit, claim) ||
         !(await this.paneGenerationMatches(latestBeforeCommit, restoreGeneration))
@@ -38888,9 +39082,9 @@ export class SessionService {
     };
     return this.withPaneWriteLock(source.tmuxSession, () =>
       this.withSessionLifecycleLocks(this.lifecycleIdsFor(session), async () => {
-        this.requireCompletedRespawnSource(source);
+        this.assertNoUnconfirmedCompletedRespawn(this.requireCompletedRespawnSource(source));
         const panes = await this.readCompletedRespawnPanes(source.tmuxSession);
-        this.requireCompletedRespawnSource(source);
+        this.assertNoUnconfirmedCompletedRespawn(this.requireCompletedRespawnSource(source));
         return { ...source, panes };
       }),
     );
@@ -38906,6 +39100,7 @@ export class SessionService {
       [...this.lifecycleIdsFor(successor), source.id, source.workspaceId],
       async () => {
         const current = assertCurrent();
+        this.assertNoUnconfirmedCompletedRespawn(current, successor.id);
         const cannotConfirmExit = () =>
           new SessionStartingError(`Cannot confirm the completed source ${source.id} exited.`);
         const { exitConfirmed } = await this.killAgentPaneAndConfirmExit(current, {
@@ -38975,6 +39170,7 @@ export class SessionService {
       throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
     }
     this.assertCompletedRespawnRestoreOnly(session);
+    if (session.status === "completed") this.assertNoUnconfirmedCompletedRespawn(session);
     this.assertHandoffSuccessorRecoverable(session);
     if (!isRespawnableStatus(session.status)) {
       throw new Error(
@@ -39631,6 +39827,7 @@ export class SessionService {
   }
 
   private assertRestoreSpawnIsUnowned(record: SessionRecord): void {
+    if (record.pendingRespawnOpenCodeLaunch) throw this.unconfirmedRespawnOpenCodeLaunch(record);
     if (
       record.status === "spawning" &&
       (this.spawnsInFlight.has(record.id) || record.spawnIntent)
@@ -39642,11 +39839,48 @@ export class SessionService {
   }
 
   private assertCompletedRespawnRestoreOnly(record: SessionRecord): void {
-    if (record.pendingCompletedRespawnSource) {
+    if (record.pendingRespawnOpenCodeLaunch) throw this.unconfirmedRespawnOpenCodeLaunch(record);
+    const source = record.pendingCompletedRespawnSource;
+    if (source) {
+      if (record.status === "killed")
+        throw new SessionStartingError(`Retry Respawn from the completed source ${source.id}.`);
+      if (!record.worktreePath || !workspaceExists(record.worktreePath))
+        throw this.completedRespawnWorkspaceMissing(record, source);
       throw new SessionStartingError(
         `Use spur restore ${record.id} to finish the pending Respawn.`,
       );
     }
+  }
+
+  private completedRespawnWorkspaceMissing(
+    record: SessionRecord,
+    source: CompletedRespawnSource,
+  ): SessionNotRestorableError {
+    return new SessionNotRestorableError(
+      record.id,
+      `The checkout for ${record.id} is unavailable. Retry Respawn from the completed source ${source.id}.`,
+      ["force_kill"],
+    );
+  }
+
+  private unconfirmedRespawnOpenCodeLaunch(record: SessionRecord): SessionNotRestorableError {
+    const sourceId = record.pendingCompletedRespawnSource?.id;
+    return new SessionNotRestorableError(
+      record.id,
+      `OpenCode may have received the task for ${record.id}. Inspect or kill this session before retrying Respawn${sourceId ? ` from the completed source ${sourceId}` : ""}.`,
+      ["force_kill"],
+    );
+  }
+
+  private assertNoUnconfirmedCompletedRespawn(source: SessionRecord, successorId?: string): void {
+    const unresolved = listSessions(this.config.dataDir).find(
+      (record) =>
+        record.id !== successorId &&
+        record.pendingRespawnOpenCodeLaunch &&
+        record.pendingCompletedRespawnSource?.id === source.id &&
+        record.pendingCompletedRespawnSource.createdAt === source.createdAt,
+    );
+    if (unresolved) throw this.unconfirmedRespawnOpenCodeLaunch(unresolved);
   }
 
   private assertNoUnconfirmedHandoffSuccessor(
@@ -39736,6 +39970,8 @@ export class SessionService {
   private handoffRecoveryRestriction(
     record: SessionRecord,
   ): Pick<SessionView, "recoveryRestriction"> {
+    if (record.pendingRespawnOpenCodeLaunch)
+      return { recoveryRestriction: this.unconfirmedRespawnOpenCodeLaunch(record).payload };
     if (this.isInterruptedHandoff(record)) {
       return {
         recoveryRestriction: {
@@ -45108,6 +45344,7 @@ export class SessionService {
       blockedTriggerNotices: _blockedTriggerNotices,
       spawnIntent: _spawnIntent,
       pendingCompletedRespawnSource: _pendingCompletedRespawnSource,
+      pendingRespawnOpenCodeLaunch: _pendingRespawnOpenCodeLaunch,
       taskDispatchReceipt: _taskDispatchReceipt,
       sidecarLaunches: _sidecarLaunches,
       branchSource: _branchSource,
@@ -45810,6 +46047,7 @@ export class SessionService {
       blockedTriggerNotices: _blockedTriggerNotices,
       spawnIntent: _spawnIntent,
       pendingCompletedRespawnSource: _pendingCompletedRespawnSource,
+      pendingRespawnOpenCodeLaunch: _pendingRespawnOpenCodeLaunch,
       taskDispatchReceipt: _taskDispatchReceipt,
       sidecarLaunches: _sidecarLaunches,
       tokenUsage: _tokenUsage,

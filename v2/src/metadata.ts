@@ -2084,6 +2084,25 @@ function validateDurableSpawnFields(session: SessionRecord): void {
   if (session.pendingCompletedRespawnSource !== undefined) {
     validateCompletedRespawnSource(session, session.pendingCompletedRespawnSource);
   }
+  if (session.pendingRespawnOpenCodeLaunch !== undefined) {
+    const label = "pending Respawn OpenCode launch";
+    const issuance = durableObject(
+      session.pendingRespawnOpenCodeLaunch,
+      ["agentLaunchId", "launchCommand"],
+      label,
+    );
+    durableCheck(
+      session.agent === "opencode" &&
+        session.pendingCompletedRespawnSource !== undefined &&
+        session.spawnIntent === undefined &&
+        session.agentLaunchId === undefined &&
+        session.agentSessionId === undefined &&
+        session.launchCommand === "" &&
+        durableString(issuance["agentLaunchId"]) &&
+        durableString(issuance["launchCommand"]),
+      label,
+    );
+  }
   if (session.spawnIntent === undefined) return;
   durableCheck(
     session.spawnReceipt !== undefined && !isTerminalSessionStatus(session.status),
@@ -2622,6 +2641,9 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
       : {}),
     ...(normalizedSession.pendingCompletedRespawnSource !== undefined
       ? { pendingCompletedRespawnSource: normalizedSession.pendingCompletedRespawnSource }
+      : {}),
+    ...(normalizedSession.pendingRespawnOpenCodeLaunch !== undefined
+      ? { pendingRespawnOpenCodeLaunch: normalizedSession.pendingRespawnOpenCodeLaunch }
       : {}),
     ...(taskDispatchReceipt ? { taskDispatchReceipt } : {}),
     ...(normalizedSession.originalTaskPrompt

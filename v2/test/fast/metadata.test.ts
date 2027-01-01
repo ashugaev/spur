@@ -2142,6 +2142,85 @@ describe("durable spawn metadata", () => {
     },
   );
 
+  describe("pending OpenCode Respawn issuance", () => {
+    const issuance = {
+      agentLaunchId: "retry-launch",
+      launchCommand: "opencode run",
+    };
+
+    function pendingSession(): SessionRecord {
+      const { spawnIntent: _intent, claudeAccountId: _account, ...accepted } = acceptedSession();
+      return {
+        ...accepted,
+        agent: "opencode",
+        status: "errored",
+        errorSource: "other",
+        closeoutOwner: false,
+        pendingCompletedRespawnSource: completedRespawnSource,
+        pendingRespawnOpenCodeLaunch: issuance,
+      };
+    }
+
+    it("round-trips an unresolved launch without recording a verified launch", async () => {
+      const dataDir = await newDataDir();
+      const session = pendingSession();
+      writeSession(dataDir, session);
+
+      const stored = readSession(dataDir, session.id);
+      expect(stored).toMatchObject({
+        pendingCompletedRespawnSource: completedRespawnSource,
+        pendingRespawnOpenCodeLaunch: issuance,
+        launchCommand: "",
+      });
+      expect(stored).not.toHaveProperty("agentLaunchId");
+      expect(stored).not.toHaveProperty("agentSessionId");
+      expect(listSessions(dataDir)[0]?.pendingRespawnOpenCodeLaunch).toEqual(issuance);
+    });
+
+    const { spawnIntent: acceptedIntent } = acceptedSession();
+    const { claudeAccountId: _account, ...acceptedRequest } = acceptedIntent.request;
+    it.each([
+      {
+        label: "missing launch ID",
+        patch: { pendingRespawnOpenCodeLaunch: { launchCommand: issuance.launchCommand } },
+      },
+      {
+        label: "missing launch command",
+        patch: { pendingRespawnOpenCodeLaunch: { agentLaunchId: issuance.agentLaunchId } },
+      },
+      {
+        label: "invalid launch ID",
+        patch: { pendingRespawnOpenCodeLaunch: { ...issuance, agentLaunchId: 123 } },
+      },
+      {
+        label: "blank launch command",
+        patch: { pendingRespawnOpenCodeLaunch: { ...issuance, launchCommand: " " } },
+      },
+      { label: "wrong agent", patch: { agent: "codex" } },
+      { label: "missing source fence", patch: { pendingCompletedRespawnSource: undefined } },
+      { label: "verified launch ID", patch: { agentLaunchId: "already-launched" } },
+      { label: "verified agent session ID", patch: { agentSessionId: "provider-session" } },
+      { label: "verified launch command", patch: { launchCommand: "opencode run" } },
+      {
+        label: "active spawn intent",
+        patch: {
+          spawnIntent: { ...acceptedIntent, request: { ...acceptedRequest, agent: "opencode" } },
+        },
+      },
+    ])("rejects unresolved issuance with $label on write and recovery", async ({ patch }) => {
+      const dataDir = await newDataDir();
+      const session = pendingSession();
+      const corrupt = { ...session, ...patch };
+      const error = "Invalid durable spawn metadata: pending Respawn OpenCode launch";
+
+      expect(() => writeSession(dataDir, corrupt as SessionRecord)).toThrow(error);
+      writeSession(dataDir, session);
+      writeFileSync(sessionFilePath(dataDir, session.project, session.id), JSON.stringify(corrupt));
+      expect(() => readSession(dataDir, session.id)).toThrow(error);
+      expect(() => listSessions(dataDir)).toThrow(error);
+    });
+  });
+
   it.each([
     { label: "self predecessor", patch: { id: "api-1" } },
     {

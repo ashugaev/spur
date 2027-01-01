@@ -1562,6 +1562,8 @@ export interface SessionRecord {
   spawnReceipt?: DurableSpawnReceipt;
   /** A completed source whose successor has yet to launch. */
   pendingCompletedRespawnSource?: CompletedRespawnSource;
+  /** OpenCode may have received its first prompt on the launch command line. */
+  pendingRespawnOpenCodeLaunch?: { agentLaunchId: string; launchCommand: string };
   taskDispatchReceipt?: TaskDispatchReceipt;
   branch: string;
   branchSource?: BranchSource;
@@ -1834,6 +1836,7 @@ export interface SessionView extends Omit<
   | "blockedTriggerNotices"
   | "spawnIntent"
   | "pendingCompletedRespawnSource"
+  | "pendingRespawnOpenCodeLaunch"
   | "taskDispatchReceipt"
   | "sidecarLaunches"
   | "tokenUsage"
@@ -1948,6 +1951,7 @@ export type DashboardOmittedField =
   | "blockedTriggerNotices"
   | "spawnIntent"
   | "pendingCompletedRespawnSource"
+  | "pendingRespawnOpenCodeLaunch"
   | "sidecarLaunches"
   | "branchSource"
   | "tokenUsage"
