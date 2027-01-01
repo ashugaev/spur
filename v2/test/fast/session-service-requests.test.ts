@@ -2515,14 +2515,10 @@ describe("SessionService requests", () => {
 
         sendMessageInputMock.mockImplementationOnce(async () => {
           expect(f.current()).toMatchObject({
-            submitInputReceipt: {
-              requestId: f.requestId,
-              revision: originalBinding?.[0]?.revision,
-              at: f.current().submitUnconfirmedAt,
-            },
-            queuedMessages: { messages: [bundle] },
+            submitInputReceipt: { message: bundle, at: f.current().submitUnconfirmedAt },
             finalQuestionAnswers: originalBinding,
           });
+          expect(f.current().queuedMessages?.messages ?? []).not.toContain(bundle);
           expect(f.current().queuedMessageTyped).toBeUndefined();
           throw new Error("native input may have started");
         });
@@ -2540,20 +2536,15 @@ describe("SessionService requests", () => {
           };
           await recovery.recoverTypedQueuedMessage("api-1");
           expect(await recovery.tryDeliverQueuedMessage("api-1")).toBe(false);
-          await expect(restarted.flushQueuedMessage("api-1", bundle)).rejects.toThrow(
-            "Input placement is unconfirmed",
-          );
+          await expect(restarted.flushQueuedMessage("api-1", bundle)).rejects.toThrow();
           await expect(restarted.submitPendingLaunch("api-1")).rejects.toThrow(
-            "Input placement is unconfirmed",
+            "Delivery is unconfirmed",
           );
           for (const action of ["retry", "dismiss"] as const) {
             await expect(restarted.resolveSubmitFailure("api-1", action)).rejects.toThrow(
-              "Input placement is unconfirmed",
+              "Delivery is unconfirmed",
             );
           }
-          await expect(restarted.removeQueuedMessage("api-1", bundle)).rejects.toThrow(
-            "Input placement is unconfirmed",
-          );
           await restarted.send("api-1", { message: "unrelated" });
           await restarted.removeQueuedMessage("api-1", "unrelated");
           for (const view of [
@@ -2566,7 +2557,8 @@ describe("SessionService requests", () => {
           }
           expect(sendMessageInputMock).toHaveBeenCalledExactlyOnceWith(bundle);
           expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
-          expect(f.current().queuedMessages?.messages).toEqual([bundle]);
+          expect(f.current().queuedMessages?.messages ?? []).toEqual([]);
+          expect(f.current().submitInputReceipt).toMatchObject({ message: bundle });
           expect(f.current().finalQuestionAnswers).toEqual(originalBinding);
         } finally {
           restarted.dispose();
@@ -2627,9 +2619,8 @@ describe("SessionService requests", () => {
           expect(sendMessageInputMock).not.toHaveBeenCalled();
           if (committed) {
             expect(f.current()).toMatchObject({
-              submitInputReceipt: { requestId: f.requestId },
+              submitInputReceipt: { message: bundle },
               submitUnconfirmedAt: expect.any(String),
-              queuedMessages: original.queuedMessages,
               finalQuestionAnswers: original.finalQuestionAnswers,
             });
           } else {
@@ -2652,7 +2643,7 @@ describe("SessionService requests", () => {
           return true;
         });
         await expect(f.service.submitPendingLaunch("api-1")).rejects.toThrow(
-          "Input placement is unconfirmed",
+          "Delivery is unconfirmed",
         );
         expect(f.current().submitInputReceipt).toBeNull();
         expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
@@ -2671,11 +2662,14 @@ describe("SessionService requests", () => {
           if (record.submitInputReceipt) f.internals.lifecycle.begin("restore", ["api-1"]);
         });
         await expect(f.internals.deliverQueuedMessage(f.current(), bundle)).rejects.toThrow(
-          "Final question answer changed during delivery",
+          "changed during message delivery",
         );
         expect(sendMessageInputMock).not.toHaveBeenCalled();
-        expect(f.current().submitInputReceipt).toMatchObject({ requestId: f.requestId });
-        expect(f.current().queuedMessages?.messages).toEqual([bundle]);
+        expect(f.current()).toMatchObject({
+          submitInputReceipt: { message: bundle },
+          submitUnconfirmedAt: expect.any(String),
+        });
+        expect(f.current().queuedMessageTyped).toBeUndefined();
       } finally {
         f.service.dispose();
       }
@@ -2709,18 +2703,18 @@ describe("SessionService requests", () => {
         try {
           await Promise.race([scanning, delivery]);
           const placed = structuredClone(f.current());
+          const typedAt = placed.queuedMessageTyped?.typedAt;
           expect(placed).toMatchObject({
             queuedMessageTyped: { message: bundle, ackBaseline: f.baseline },
-            queuedMessages: { messages: [], awaitingPrompt: true },
             finalQuestionAnswers: [{ message: bundle, requestId: f.requestId }],
+            submitInputReceipt: { message: bundle, at: typedAt },
+            submitUnconfirmedAt: typedAt,
           });
-          expect(placed.submitInputReceipt).toBeUndefined();
-          expect(placed.submitUnconfirmedAt).toBeUndefined();
+          expect(placed.queuedMessages?.messages ?? []).toEqual([]);
           expect(await f.service.get("api-1")).not.toHaveProperty("submitInputUnknown");
           const dashboard = (await f.service.list({ view: "dashboard" }))[0];
           expect(dashboard).toBeDefined();
           expect(dashboard).not.toHaveProperty("submitInputUnknown");
-          expect(dashboard).not.toHaveProperty("submitUnconfirmedAt");
           await f.service.send("api-1", { message: "queued behind placed input" });
           expect(f.current().queuedMessageTyped).toEqual(placed.queuedMessageTyped);
           expect(f.current().queuedMessages?.messages).toEqual(["queued behind placed input"]);
@@ -2747,12 +2741,16 @@ describe("SessionService requests", () => {
         const current = f.current();
         const binding = current.finalQuestionAnswers?.[0];
         if (!binding) throw new Error("missing final answer binding");
-        const receipt = { requestId: f.requestId, revision: binding.revision, at };
+        const receipt = { message: binding.message, at };
         const unresolved: SessionRecord = {
           ...current,
           submitInputReceipt: receipt,
           submitUnconfirmedAt: at,
-          queuedMessageTyped: { message: bundle, typedAt: at, ackBaseline: f.baseline },
+          queuedMessageTyped: {
+            message: bundle,
+            typedAt: "2026-03-18T10:02:00.000Z",
+            ackBaseline: f.baseline,
+          },
         };
         f.store.set("api-1", unresolved);
         await f.internals.settleSubmitHold(unresolved, "waiting", new Date());
@@ -2771,7 +2769,7 @@ describe("SessionService requests", () => {
         });
         expect(f.current().queuedMessageTyped).toBeUndefined();
         await expect(f.service.flushQueuedMessage("api-1", bundle)).rejects.toThrow(
-          "Input placement is unconfirmed",
+          "Delivery is unconfirmed",
         );
         expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
       } finally {
@@ -2805,6 +2803,162 @@ describe("SessionService requests", () => {
         f.service.dispose();
       }
     });
+
+    it("refuses direct delivery of a bound answer and flushes only its owned entry", async () => {
+      const f = await fixture();
+      try {
+        await f.finish();
+        f.store.set("api-1", {
+          ...f.current(),
+          queuedMessages: { messages: ["earlier", bundle, "later"], awaitingPrompt: true },
+        });
+        const before = structuredClone(f.current());
+        await expect(
+          f.service.send("api-1", { message: bundle, queue: false, interrupt: true }),
+        ).rejects.toThrow("owned queue delivery");
+        expect(sendInterruptKeysToTmuxMock).not.toHaveBeenCalled();
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+        expect(f.current()).toEqual(before);
+        await f.service.flushQueuedMessage("api-1", bundle);
+        expect(sendMessageToTmuxMock.mock.calls.map((call) => call[1])).toEqual([bundle]);
+        expect(f.current().queuedMessages?.messages).toEqual(["earlier", "later"]);
+        expect(f.current().finalQuestionAnswers).toBeUndefined();
+      } finally {
+        f.service.dispose();
+      }
+    });
+
+    it.each(["preflight rejected", "lifecycle advanced"] as const)(
+      "leaves the bound queue intact when %s before native input",
+      async (failure) => {
+        const f = await fixture();
+        try {
+          await f.finish();
+          const before = structuredClone(f.current());
+          createAgentSubmitAckBindingMock.mockResolvedValueOnce({
+            baseline: f.baseline,
+            scan: f.scan,
+            markWriteStart: async () => {
+              expect(f.current()).toEqual(before);
+              if (failure === "preflight rejected") throw new Error("preflight rejected");
+              f.internals.lifecycle.begin("restore", ["api-1"]);
+            },
+          });
+          await expect(f.internals.deliverQueuedMessage(f.current(), bundle)).rejects.toThrow();
+          expect(sendInterruptKeysToTmuxMock).not.toHaveBeenCalled();
+          expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+          expect(f.current()).toEqual(before);
+          if (failure === "preflight rejected") {
+            await f.internals.deliverQueuedMessage(f.current(), bundle);
+            expect(sendMessageToTmuxMock.mock.calls.map((call) => call[1])).toEqual([bundle]);
+            expect(f.current().finalQuestionAnswers).toBeUndefined();
+          }
+        } finally {
+          f.service.dispose();
+        }
+      },
+    );
+
+    it("preserves a bound answer when busy flush interrupts but the paste preflight fails", async () => {
+      const f = await fixture();
+      try {
+        await f.finish();
+        f.store.set("api-1", {
+          ...f.current(),
+          queuedMessages: { messages: ["earlier", bundle, "later"], awaitingPrompt: true },
+        });
+        const before = structuredClone(f.current());
+        mockClaudeJsonlState("working");
+        createAgentSubmitAckBindingMock.mockResolvedValueOnce({
+          baseline: f.baseline,
+          scan: f.scan,
+          markWriteStart: async () => {
+            expect(sendInterruptKeysToTmuxMock).toHaveBeenCalledOnce();
+            expect(f.current()).toEqual(before);
+            throw new Error("paste preflight failed");
+          },
+        });
+        await expect(f.service.flushQueuedMessage("api-1", bundle)).rejects.toThrow(
+          "paste preflight failed",
+        );
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+        expect(f.current()).toEqual(before);
+
+        mockClaudeJsonlState("waiting");
+        await f.service.flushQueuedMessage("api-1", bundle);
+        expect(sendInterruptKeysToTmuxMock).toHaveBeenCalledOnce();
+        expect(sendMessageToTmuxMock.mock.calls.map((call) => call[1])).toEqual([bundle]);
+        expect(f.current().queuedMessages?.messages).toEqual(["earlier", "later"]);
+        expect(f.current().finalQuestionAnswers).toBeUndefined();
+      } finally {
+        f.service.dispose();
+      }
+    });
+
+    it("retains a weak completion until an exact acknowledgement clears the final hold", async () => {
+      const f = await fixture();
+      try {
+        await f.finish();
+        vi.spyOn(f.internals, "completeAgentMessage").mockResolvedValueOnce("submitted");
+        await f.internals.deliverQueuedMessage(f.current(), bundle);
+        expect(f.current()).toMatchObject({
+          queuedMessageTyped: { message: bundle },
+          submitUnconfirmedAt: expect.any(String),
+          finalQuestionAnswers: [{ message: bundle }],
+        });
+        expect(f.current().submitFailedMessage).toBeUndefined();
+        expect(f.current().queuedMessages?.messages ?? []).toEqual([]);
+        resumeAgentSubmitAckBindingMock.mockResolvedValue({ scan: f.scan });
+        await f.internals.settleSubmitHold(f.current(), "waiting", new Date());
+        expect(f.scan).toHaveBeenCalledWith(bundle);
+        expect(sendMessageToTmuxMock).toHaveBeenCalledOnce();
+        expect(f.current().submitUnconfirmedAt).toBeUndefined();
+        expect(f.current().queuedMessageTyped).toBeUndefined();
+        expect(f.current().finalQuestionAnswers).toBeUndefined();
+      } finally {
+        f.service.dispose();
+      }
+    });
+
+    it.each([false, true])(
+      "does not replay partial native input before the pane-written callback (prior notice: %s)",
+      async (priorNotice) => {
+        const f = await fixture();
+        try {
+          await f.finish();
+          const earlierFailure = { message: "earlier failure", at: new Date(0).toISOString() };
+          if (priorNotice) {
+            f.store.set("api-1", { ...f.current(), submitFailedMessage: earlierFailure });
+          }
+          sendMessageInputMock.mockRejectedValueOnce(new Error("partial native send"));
+          await expect(f.internals.deliverQueuedMessage(f.current(), bundle)).rejects.toThrow(
+            "partial native send",
+          );
+          expect(f.current()).toMatchObject({
+            submitUnconfirmedAt: expect.any(String),
+            finalQuestionAnswers: [{ message: bundle }],
+          });
+          expect(f.current().queuedMessageTyped).toBeUndefined();
+          expect(f.current().queuedMessages?.messages ?? []).toEqual(priorNotice ? [bundle] : []);
+          if (priorNotice) expect(f.current().submitFailedMessage).toEqual(earlierFailure);
+          await f.internals.settleSubmitHold(f.current(), "waiting", new Date());
+          const restarted = await createService();
+          try {
+            await (
+              restarted as unknown as { recoverTypedQueuedMessage(id: string): Promise<void> }
+            ).recoverTypedQueuedMessage("api-1");
+            expect(sendMessageToTmuxMock).toHaveBeenCalledOnce();
+            expect(f.current().finalQuestionAnswers).toHaveLength(1);
+            expect(f.current().submitUnconfirmedAt).toBeDefined();
+            if (priorNotice) expect(f.current().submitFailedMessage).toEqual(earlierFailure);
+          } finally {
+            restarted.dispose();
+          }
+        } finally {
+          f.service.dispose();
+        }
+      },
+    );
 
     it("preserves preceding queue order and rejects a colliding bundle before retirement", async () => {
       const f = await fixture();
@@ -3260,7 +3414,7 @@ describe("SessionService requests", () => {
           expect(store.get("api-1")?.taskStatus?.request?.id).toBe(request?.id);
           expect(store.get("api-1")?.taskStatusRevision).toBe(declaredRevision);
           expect(store.get("api-1")?.queuedMessageTyped).toBeUndefined();
-          // A restart finds no typed marker to recover: nothing is typed again.
+          // A restart finds no typed marker to recover and leaves the next entry queued.
           const restarted = await createService();
           try {
             await (
@@ -3268,6 +3422,7 @@ describe("SessionService requests", () => {
                 recoverTypedQueuedMessage(sessionId: string): Promise<void>;
               }
             ).recoverTypedQueuedMessage("api-1");
+            expect(sendMessageToTmuxMock.mock.calls.map((call) => call[1])).toEqual(["deliver me"]);
             expect(store.get("api-1")?.queuedMessages?.messages).toEqual(["held"]);
           } finally {
             restarted.dispose();
@@ -3842,7 +3997,7 @@ describe("SessionService requests", () => {
         store.set("api-1", { ...current, submitInputReceipt: null });
         await expect(
           service.answerRequest("api-1", { kind: "menu", menuId: "toolu_2", optionIndex: 1 }),
-        ).rejects.toThrow("Input placement is unconfirmed");
+        ).rejects.toThrow("Delivery is unconfirmed");
         expect((await service.get("api-1")).request).toMatchObject({ kind: "menu", id: "toolu_2" });
         expect(events).not.toContainEqual(expect.objectContaining({ kind: "request_answered" }));
         expect(sendMenuSelectionKeysMock).not.toHaveBeenCalled();
@@ -5720,7 +5875,7 @@ describe("SessionService requests", () => {
       try {
         await expect(
           service.deliver("api-1", "direct text", { dismissNativePrompt: true }),
-        ).rejects.toThrow("Input placement is unconfirmed");
+        ).rejects.toThrow("Delivery is unconfirmed");
         const result = await service.send("api-1", { message: "queued text" }, { human: true });
         expect(result.submitInputUnknown).toBe(true);
         expect(store.get("api-1")?.queuedMessages?.messages).toEqual(["queued text"]);

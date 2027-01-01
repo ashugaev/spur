@@ -915,6 +915,7 @@ vi.mock("../../src/metadata.js", async (importOriginal) => {
   actualMetadataModule = actual;
   return {
     observeSessionWrites: actual.observeSessionWrites,
+    consumeCommittedSessionWrite: actual.consumeCommittedSessionWrite,
     deletePendingSendBatch: actual.deletePendingSendBatch,
     deletePendingSendBatchConditional: actual.deletePendingSendBatchConditional,
     deletePendingSpawnWork: actual.deletePendingSpawnWork,

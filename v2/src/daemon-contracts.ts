@@ -1155,7 +1155,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "Read complete session state, lifecycle, services and artifacts. Active interface consent can coexist with nativePrompt.",
     {
       response:
-        "SessionView with optional submitInputUnknown:true and recoveryRestriction for an unresolved or abandoned prelaunch handoff successor",
+        "SessionView with optional submitInputUnknown:true for uncertain current input and recoveryRestriction for an unresolved or abandoned prelaunch handoff successor",
     },
   ),
   operation(
@@ -1412,7 +1412,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     {
       body: send,
       response:
-        "SessionView; explicit queue:false + interrupt:true adds sendOutcome: sent with interrupted:boolean, or queued with reason interrupt_guard (tail) / no_interrupt (head). Older queued messages follow a direct send; submitUnconfirmedAt means receipt is unconfirmed. Queued sends return 409 before cancelling a native dialog or storing attachments while interface consent awaits a decision. A human send (origin cli or ui, no caller header) on a Codex MCP permission dialog cancels the dialog and types directly; 409 code native_prompt_active when it stays up. Human wakeIfStopped:true returns {sessionId,queued:true} upon durable admission before native resume. An unresolved handoff successor blocks predecessor relaunch and keeps cold input queued. Retry a 409 for an in-flight queue head without a native acknowledgement baseline after that delivery ends.",
+        "SessionView or {sessionId,queued:true} on durable human wake admission before native resume. Success or error can carry request-local sendOutcome: queued with optional reason interrupt_guard (tail) / no_interrupt (head), sent with interrupted:boolean and optional confirmed:boolean, or unknown. Only confirmed:true proves exact native acknowledgement. Inspect unknown delivery before retrying. Older queued messages follow a direct send; submitUnconfirmedAt means receipt is unconfirmed. Queued sends return 409 before cancelling a native dialog or storing attachments while interface consent awaits a decision. A human send (origin cli or ui, no caller header) on a Codex MCP permission dialog cancels the dialog and types directly; 409 code native_prompt_active when it stays up. An unresolved handoff successor blocks predecessor relaunch, returning 409 for direct send and keeping cold input queued. Retry a 409 for an in-flight queue head without a native acknowledgement baseline after that delivery ends.",
       examples: [
         { body: { message: "Continue", queue: true } },
         {
@@ -1526,19 +1526,19 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "submit_launch",
     "POST",
     "/sessions/{sessionId}/launch/submit",
-    "Submit a pending prompt; held text returns 409 while interface consent awaits a decision.",
+    "Submit a pending prompt; returns 409 for uncertain input or held text while interface consent awaits a decision.",
   ),
   operation(
     "retry_submit",
     "POST",
     "/sessions/{sessionId}/submit-failed/retry",
-    "Retry failed prompt submission.",
+    "Retry failed prompt submission; returns 409 while current input is uncertain.",
   ),
   operation(
     "dismiss_submit",
     "POST",
     "/sessions/{sessionId}/submit-failed/dismiss",
-    "Dismiss failed prompt submission.",
+    "Dismiss failed prompt submission; returns 409 while current input is uncertain.",
   ),
   operation(
     "reply_to_source",
@@ -2688,7 +2688,8 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
         field("userGesture", "boolean", "Sent from a trusted user click; resets loop budgets."),
       ]),
       examples: [{ body: { message: "Suggest three films" } }],
-      response: "{sessionId:string}; 429 delivery budget, 503 page recovery budget.",
+      response:
+        "{sessionId:string,sendOutcome?:SendOutcome}. Success or error can carry unknown delivery; inspect the session before resending. No automatic replay. 429 delivery budget, 503 page recovery budget.",
       source: "v2/src/store-agent.ts",
     },
   ),

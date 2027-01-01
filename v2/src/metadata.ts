@@ -1569,31 +1569,24 @@ function normalizeFinalQuestionAnswers(value: unknown): SessionRecord["finalQues
   }));
 }
 
-function normalizeSubmitInputReceipt(
-  value: unknown,
-  finalAnswers: SessionRecord["finalQuestionAnswers"],
-  queue: SessionRecord["queuedMessages"],
-  holdAt: string | undefined,
-): SessionRecord["submitInputReceipt"] {
+// Malformed input custody stays fail-closed as null.
+function normalizeSubmitInputReceipt(value: unknown): SessionRecord["submitInputReceipt"] {
   if (value === undefined) return undefined;
   if (
     !isRecord(value) ||
+    typeof value.message !== "string" ||
     typeof value.at !== "string" ||
-    !Number.isFinite(Date.parse(value.at)) ||
-    value.at !== holdAt
+    !Number.isFinite(Date.parse(value.at))
   )
     return null;
-  const matches = (finalAnswers ?? []).filter(
-    (entry) => entry.requestId === value.requestId && entry.revision === value.revision,
-  );
-  const binding = matches[0];
-  if (
-    !binding ||
-    matches.length !== 1 ||
-    queue?.messages.filter((message) => message === binding.message).length !== 1
-  )
-    return null;
-  return { requestId: binding.requestId, revision: binding.revision, at: value.at };
+  return {
+    message: value.message,
+    at: value.at,
+    ...(typeof value.matchingFailedAt === "string"
+      ? { matchingFailedAt: value.matchingFailedAt }
+      : {}),
+    ...(value.restoreGenerationUnknown === true ? { restoreGenerationUnknown: true as const } : {}),
+  };
 }
 
 // Drop a malformed baseline while retaining the typed marker and its queue scope.
@@ -2455,12 +2448,7 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
   const queuedMessages = normalizedSession.queuedMessages
     ? normalizeQueuedMessagesState(normalizedSession.queuedMessages)
     : undefined;
-  const submitInputReceipt = normalizeSubmitInputReceipt(
-    normalizedSession.submitInputReceipt,
-    finalQuestionAnswers,
-    queuedMessages,
-    submitUnconfirmedAt,
-  );
+  const submitInputReceipt = normalizeSubmitInputReceipt(normalizedSession.submitInputReceipt);
   const workspaceId = workspaceIdOf(normalizedSession);
   const rawPrAlertTransfer: unknown = normalizedSession.prAlertTransfer;
   let prAlertTransfer: SessionRecord["prAlertTransfer"];
@@ -2749,6 +2737,23 @@ export function observeSessionWrites(dataDir: string, observer: SessionWriteObse
   };
 }
 
+const committedSessionWriteErrors = new WeakMap<
+  object,
+  { dataDir: string; session: SessionRecord }
+>();
+
+/** Consume proof for this exact attempted write; cached readback is not proof. */
+export function consumeCommittedSessionWrite(
+  error: unknown,
+  dataDir: string,
+  session: SessionRecord,
+): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const committed = committedSessionWriteErrors.get(error);
+  committedSessionWriteErrors.delete(error);
+  return committed?.dataDir === resolve(dataDir) && committed.session === session;
+}
+
 function writeSessionRecordLocked(
   dataDir: string,
   path: string,
@@ -2782,12 +2787,11 @@ function finishSessionWrite(
 
 export function writeSession(dataDir: string, session: SessionRecord): void {
   const path = sessionFilePath(dataDir, session.project, session.id);
-  const normalized = normalizeSessionRecord(session);
-  const queuedEdge = withSessionRecordLock(
-    dataDir,
-    normalized,
-    SESSION_RECORD_WRITE_WAIT_MS,
-    () => {
+  let normalized: SessionRecord;
+  let queuedEdge: boolean;
+  try {
+    normalized = normalizeSessionRecord(session);
+    queuedEdge = withSessionRecordLock(dataDir, normalized, SESSION_RECORD_WRITE_WAIT_MS, () => {
       let previous: SessionRecord | null = null;
       const live = lstatPresent(path);
       if (live) {
@@ -2805,9 +2809,18 @@ export function writeSession(dataDir: string, session: SessionRecord): void {
           throw new Error(`Session record has been archived: ${normalized.id}`);
       }
       return writeSessionRecordLocked(dataDir, path, previous, normalized);
-    },
-  );
-  finishSessionWrite(dataDir, path, normalized, queuedEdge);
+    });
+  } catch (error) {
+    if (typeof error === "object" && error !== null) committedSessionWriteErrors.delete(error);
+    throw error;
+  }
+  try {
+    finishSessionWrite(dataDir, path, normalized, queuedEdge);
+  } catch (error) {
+    if (typeof error === "object" && error !== null)
+      committedSessionWriteErrors.set(error, { dataDir: resolve(dataDir), session });
+    throw error;
+  }
 }
 
 function normalizeTaskDispatchEnvelope(session: SessionRecord): SessionRecord {

@@ -499,6 +499,32 @@ describe("final question answer metadata", () => {
     return { session, binding };
   }
 
+  it.each(["legacy", "captured", "unproved restore"] as const)(
+    "round-trips a private input receipt beside identical failure history (%s)",
+    async (mode) => {
+      const dataDir = await newDataDir();
+      const { session } = fixture(dataDir);
+      const submitInputReceipt = {
+        message: "repeated prompt",
+        at: session.updatedAt,
+        ...(mode === "legacy" ? {} : { matchingFailedAt: session.createdAt }),
+        ...(mode === "unproved restore" ? { restoreGenerationUnknown: true as const } : {}),
+      };
+      const submitFailedMessage = { message: submitInputReceipt.message, at: session.createdAt };
+      writeSession(dataDir, {
+        ...session,
+        submitUnconfirmedAt: submitInputReceipt.at,
+        submitInputReceipt,
+        submitFailedMessage,
+      });
+      const restored = readSession(dataDir, session.id);
+      expect(restored?.submitInputReceipt).toEqual(submitInputReceipt);
+      expect(restored?.submitFailedMessage).toEqual(submitFailedMessage);
+      expect(restored?.submitUnconfirmedAt).toBe(submitInputReceipt.at);
+      expect(restored?.queuedMessageTyped).toBeUndefined();
+    },
+  );
+
   it("keeps durable held-send stamps after the matching queue binding drains", async () => {
     const dataDir = await newDataDir();
     const { session } = fixture(dataDir);
@@ -587,24 +613,26 @@ describe("final question answer metadata", () => {
     expect(readSession(dataDir, session.id)?.finalQuestionAnswers).toBeNull();
   });
 
-  it.each(["exact", "wrong-binding", "missing-hold", "missing-queue", "invalid"] as const)(
+  it.each(["exact", "missing-message", "invalid-time", "invalid"] as const)(
     "retains bound input custody evidence through disk normalization: %s",
     async (state) => {
       const dataDir = await newDataDir();
       const { session, binding } = fixture(dataDir);
       const at = session.updatedAt;
-      const receipt = { requestId: binding.requestId, revision: binding.revision, at };
+      const receipt = { message: binding.message, at };
       writeRawSession(dataDir, session.id, {
         ...session,
         finalQuestionAnswers: [binding],
-        ...(state !== "missing-queue"
-          ? { queuedMessages: { messages: [binding.message], awaitingPrompt: true } }
-          : {}),
-        ...(state !== "missing-hold" ? { submitUnconfirmedAt: at } : {}),
+        queuedMessages: { messages: [binding.message], awaitingPrompt: true },
+        submitUnconfirmedAt: at,
         submitInputReceipt:
           state === "invalid"
             ? []
-            : { ...receipt, revision: state === "wrong-binding" ? 0 : receipt.revision },
+            : state === "missing-message"
+              ? { at }
+              : state === "invalid-time"
+                ? { ...receipt, at: "not a time" }
+                : receipt,
       });
       const stored = readSession(dataDir, session.id);
       if (!stored) throw new Error("missing fixture session");
