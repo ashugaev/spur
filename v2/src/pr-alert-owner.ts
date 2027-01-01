@@ -1,5 +1,9 @@
 import { readSession } from "./metadata.js";
-import { githubFeedbackIdentity, isLaneVerdictKey } from "./review-providers/github.js";
+import {
+  githubFeedbackIdentity,
+  isLaneVerdictKey,
+  type LiveBranchRole,
+} from "./review-providers/github.js";
 import { workspaceIdOf } from "./session-desk.js";
 import { readPrAlertOwnership, resolveWorkspaceState } from "./workspace-store.js";
 import type { PersistedSendBatch, ProjectConfig, ReviewEventData, SessionRecord } from "./types.js";
@@ -58,7 +62,7 @@ export function allowsPrAlertIdentity(
 }
 
 // The session's current workspace PR binding is the PR the signal is about.
-function isCurrentPr(
+export function isCurrentPr(
   dataDir: string,
   session: SessionRecord,
   identity: Pick<ReviewEventData, "prUrl" | "prNumber" | "repo">,
@@ -79,7 +83,7 @@ function isCurrentPr(
 }
 
 // The workspace founder, or a session handed off from it, directly or along a handoff chain.
-function isWorkspaceFounderLine(dataDir: string, session: SessionRecord): boolean {
+export function isWorkspaceFounderLine(dataDir: string, session: SessionRecord): boolean {
   const workspaceId = workspaceIdOf(session);
   const visited = new Set<string>();
   let current: SessionRecord | null = session;
@@ -105,6 +109,55 @@ export function allowsLaneVerdict(
   return readPrAlertOwnership(dataDir, workspaceIdOf(session)).state === "unclaimed"
     ? isWorkspaceFounderLine(dataDir, session) && isCurrentPr(dataDir, session, identity)
     : allowsPrAlertIdentity(dataDir, session, identity);
+}
+
+function passesLiveBranchChecks(dataDir: string, session: SessionRecord): boolean {
+  return (
+    session.worktree === true &&
+    session.restrictWrites !== true &&
+    session.pr !== undefined &&
+    allowsLaneVerdict(dataDir, session, {
+      prUrl: session.pr.url,
+      prNumber: session.pr.number,
+      repo: session.pr.repo,
+    })
+  );
+}
+
+/**
+ * The one session per PR-bound workspace that may prove PR head ownership through its live
+ * worktree branch: the newest (createdAt, then id) of `sessions` in the workspace that owns a
+ * writable Spur worktree and is the lane-verdict recipient. `winners` caches the result per
+ * workspace; pass one map per poll cycle. A session that passes the checks but lost to a newer
+ * member is "superseded": it never owns by live branch, yet its ownership is unproven, not denied.
+ */
+export function mayProvePrHeadByLiveBranch(
+  dataDir: string,
+  session: SessionRecord,
+  sessions: readonly SessionRecord[],
+  winners: Map<string, string | null>,
+): LiveBranchRole {
+  if (!passesLiveBranchChecks(dataDir, session)) return "ineligible";
+  const workspaceId = workspaceIdOf(session);
+  let winner = winners.get(workspaceId);
+  if (winner === undefined) {
+    let newest: SessionRecord | null = null;
+    for (const candidate of sessions) {
+      if (workspaceIdOf(candidate) !== workspaceId || !passesLiveBranchChecks(dataDir, candidate)) {
+        continue;
+      }
+      if (
+        !newest ||
+        candidate.createdAt > newest.createdAt ||
+        (candidate.createdAt === newest.createdAt && candidate.id > newest.id)
+      ) {
+        newest = candidate;
+      }
+    }
+    winner = newest?.id ?? null;
+    winners.set(workspaceId, winner);
+  }
+  return winner === session.id ? "owner" : "superseded";
 }
 
 function hasLaneVerdict(batch: PersistedSendBatch): boolean {

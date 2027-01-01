@@ -7204,6 +7204,76 @@ describe("startConfiguredTriggers", () => {
     }
   });
 
+  it("uses current permissions at admission, before native input, and on a later request", async () => {
+    readGitHubSourceSnapshotMock.mockReturnValue(commentSnapshot());
+    const get = vi.fn().mockResolvedValue({
+      id: "api-1",
+      status: "running",
+      state: "waiting",
+      lastActivityAt: staleActivity(),
+      workspaceExists: true,
+      allowedTriggers: [],
+    });
+    let allowed = false;
+    let revokeAtInput = true;
+    const input = vi.fn();
+    const notice = vi.fn();
+    const deliver = vi.fn(
+      async (
+        _id: string,
+        message: string,
+        options: {
+          allowDelivery: () => boolean;
+          observeDelivery: (stage: "accepted") => void;
+        },
+      ) => {
+        if (revokeAtInput) allowed = false;
+        if (options.allowDelivery()) {
+          input(message);
+          options.observeDelivery("accepted");
+        }
+      },
+    );
+    const { startConfiguredTriggers } = await loadTriggersModule();
+    const bus = new EventBus();
+    const policyDir = mkdtempSync(join(tmpdir(), "spur-trigger-policy-recheck-"));
+    const autoPing = new AutoPingService(policyDir);
+    const controller = startConfiguredTriggers({
+      config: config() as never,
+      bus,
+      autoPing,
+      sessionService: { get, deliver } as never,
+      isTriggerSendAllowed: () => allowed,
+      noticePrOwnerBlockedTrigger: notice,
+      logger: { warn: vi.fn() },
+    });
+    try {
+      bus.emit(githubEvent());
+      await vi.waitFor(() => expect(notice).toHaveBeenCalledTimes(1));
+      expect(deliver).not.toHaveBeenCalled();
+      expect(readPendingSendBatchesMock().size).toBe(0);
+
+      allowed = true;
+      bus.emit(githubEvent());
+      await advanceSendWindow();
+      expect(deliver).toHaveBeenCalledTimes(1);
+      expect(input).not.toHaveBeenCalled();
+      expect(notice).toHaveBeenCalledTimes(2);
+      expect(readPendingSendBatchesMock().size).toBe(0);
+
+      allowed = true;
+      revokeAtInput = false;
+      bus.emit(githubEvent());
+      await advanceSendWindow();
+      expect(input).toHaveBeenCalledTimes(1);
+      expect(notice).toHaveBeenCalledTimes(2);
+    } finally {
+      await controller.stop();
+      autoPing.dispose();
+      rmSync(policyDir, { recursive: true, force: true });
+    }
+  });
+
   describe("closeout notice", () => {
     const ownerSession = (overrides: Record<string, unknown> = {}) => ({
       id: "api-1",
@@ -9725,6 +9795,63 @@ describe("startConfiguredTriggers", () => {
         }
       } finally {
         await controller.stop();
+      }
+    });
+
+    it("drops a revoked interactive trigger at the dialog cancellation guard", async () => {
+      const get = vi.fn().mockResolvedValue({
+        ...waitingSession(staleActivity(), "needs_input"),
+        stateSource: "pane",
+        nativePrompt: "codex_mcp_permission",
+      });
+      let allowed = true;
+      const deliver = vi.fn(
+        async (
+          _id: string,
+          _text: string,
+          options: { dismissNativePrompt?: true; allowDelivery: () => boolean },
+        ) => {
+          expect(options.dismissNativePrompt).toBe(true);
+          allowed = false;
+          expect(options.allowDelivery()).toBe(false);
+          allowed = true;
+        },
+      );
+      const notice = vi.fn();
+      const { startConfiguredTriggers } = await loadTriggersModule();
+      const bus = new EventBus();
+      const policyDir = mkdtempSync(join(tmpdir(), "spur-trigger-prompt-guard-"));
+      const autoPing = new AutoPingService(policyDir);
+      const controller = startConfiguredTriggers({
+        config: telegramConfig() as never,
+        bus,
+        autoPing,
+        sessionService: { get, deliver } as never,
+        isTriggerSendAllowed: () => allowed,
+        noticePrOwnerBlockedTrigger: notice,
+        logger: { warn: vi.fn() },
+      });
+      try {
+        bus.emit(telegramEvent(1, "hello there"));
+        await vi.advanceTimersByTimeAsync(12_000);
+        expect(deliver).toHaveBeenCalledOnce();
+        expect(readPendingSendBatchesMock().size).toBe(0);
+        expect(notice).toHaveBeenCalledExactlyOnceWith(
+          "api-1",
+          "chat",
+          expect.objectContaining({ kind: "telegram" }),
+        );
+        expect(logSpurEventMock).toHaveBeenCalledWith(
+          DATA_DIR,
+          expect.objectContaining({
+            event: "trigger.send.dropped",
+            details: { reason: "trigger_not_allowed" },
+          }),
+        );
+      } finally {
+        await controller.stop();
+        autoPing.dispose();
+        rmSync(policyDir, { recursive: true, force: true });
       }
     });
 

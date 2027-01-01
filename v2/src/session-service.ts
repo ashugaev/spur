@@ -649,7 +649,13 @@ import {
   writeWorkspaceState,
   type WorkspaceState,
 } from "./workspace-store.js";
-import { assertPrAlertRoutes, PrAlertOwnerRequestError } from "./pr-alert-owner.js";
+import {
+  assertPrAlertRoutes,
+  isCurrentPr,
+  isWorkspaceFounderLine,
+  PrAlertOwnerRequestError,
+} from "./pr-alert-owner.js";
+import { effectiveAllowedTriggers, triggerSpawnIdentity } from "./trigger-permissions.js";
 import { normalizeSelfDestructConfig, withSelfDestructInstructions } from "./self-destruct.js";
 import {
   getSessionMemoryRecord,
@@ -902,6 +908,7 @@ import {
   type TaskStatusRequest,
   type TaskStatusView,
   type WorkSnapshotRead,
+  type PersistedSendBatch,
 } from "./types.js";
 import {
   clearTaskStatus,
@@ -5666,6 +5673,7 @@ export class SessionService {
   private readonly lastWrittenStatuses = new Map<string, SessionStatus>();
   // Bumped by applyConfig: an enrichment started before a reload never serves after it.
   private configGeneration = 0;
+  private triggerPermissionConfig: AppConfig | undefined;
   private reaperTimer: NodeJS.Timeout | null = null;
   private reaperRunning = false;
   // Round-robin offset into the terminal-session list, advanced by each
@@ -9417,6 +9425,44 @@ export class SessionService {
         message: diagnostic.message,
       });
     }
+  }
+
+  commitTriggerPermissions(): void {
+    const previous = this.triggerPermissionConfig;
+    const next = this.config;
+    if (previous === next) return;
+    const sessions = listSessions(next.dataDir);
+    this.triggerPermissionConfig = next;
+    for (const session of sessions) {
+      const before = effectiveAllowedTriggers(previous, session);
+      const after = effectiveAllowedTriggers(next, session);
+      if (before === after || isDeepStrictEqual(before && new Set(before), after && new Set(after)))
+        continue;
+      const identity = triggerSpawnIdentity(session);
+      if (!identity) continue;
+      this.logEvent("trigger.permissions.updated", {
+        level: "info",
+        sessionId: session.id,
+        projectId: session.project,
+        ...identity,
+        message: `Updated trigger permissions for ${session.id}`,
+        details: { before: before ?? null, after: after ?? null },
+      });
+    }
+  }
+
+  isTriggerSendAllowed(sessionId: string, triggerId: string): boolean {
+    const session = readSession(this.config.dataDir, sessionId);
+    if (!session) return false;
+    const allowed = effectiveAllowedTriggers(this.triggerPermissionConfig, session);
+    return allowed === undefined || allowed.includes(triggerId);
+  }
+
+  private withEffectiveTriggerPermissions(session: SessionRecord): SessionRecord {
+    const allowed = effectiveAllowedTriggers(this.triggerPermissionConfig, session);
+    if (allowed === session.allowedTriggers) return session;
+    const { allowedTriggers: _captured, ...record } = session;
+    return allowed === undefined ? record : { ...record, allowedTriggers: allowed };
   }
 
   applyConfig(
@@ -14944,6 +14990,77 @@ export class SessionService {
     if (telegram) void this.sendBlockedTriggerNotice(sessionId, triggerId);
   }
 
+  noticePrOwnerBlockedTrigger(
+    sessionId: string,
+    triggerId: string,
+    batch: PersistedSendBatch,
+  ): void {
+    const dataDir = this.config.dataDir;
+    const target = readSession(dataDir, sessionId);
+    if (!target) return;
+    const { pr } = resolveWorkspaceState(dataDir, target);
+    if (
+      !pr ||
+      (batch.kind === "review" &&
+        (batch.providerId !== "github" || !isCurrentPr(dataDir, target, batch)))
+    )
+      return;
+
+    const identity = { prUrl: pr.url, prNumber: pr.number, repo: pr.repo };
+    const explicit: SessionRecord[] = [];
+    const closeout: SessionRecord[] = [];
+    const founders: SessionRecord[] = [];
+    for (const candidate of listSessions(dataDir)) {
+      if (
+        resolveRestrictWrites(candidate) ||
+        isTerminalSessionStatus(candidate.status) ||
+        !isCurrentPr(dataDir, candidate, identity)
+      )
+        continue;
+      const ownership = readPrAlertOwnership(dataDir, workspaceIdOf(candidate));
+      if (ownership.state === "owned" && ownership.sessionId === candidate.id)
+        explicit.push(candidate);
+      if (ownership.state !== "unclaimed") continue;
+      if (candidate.closeoutOwner === true) closeout.push(candidate);
+      else if (isWorkspaceFounderLine(dataDir, candidate)) founders.push(candidate);
+    }
+    const candidates = explicit.length ? explicit : closeout.length ? closeout : founders;
+    const owner = candidates.length === 1 ? candidates[0] : undefined;
+    if (!owner) return;
+
+    const message =
+      `Spur blocked trigger ${triggerId} for session ${sessionId} on ${pr.url}. ` +
+      "Check the spawn rule's allowedTriggers, then request review again if needed.";
+    let queued = false;
+    let queueError: string | undefined;
+    try {
+      if (owner.status === "running") {
+        this.appendQueuedMessage(
+          owner,
+          { message, holdForConsent: true },
+          owner.queuedMessages?.awaitingPrompt === true,
+        );
+        this.scheduleDeliveryRunner(owner.id);
+        queued = true;
+      }
+    } catch (error) {
+      queueError = error instanceof Error ? error.message : String(error);
+    }
+    this.logEvent("trigger.send.blocked_notice", {
+      level: "warn",
+      sessionId: owner.id,
+      projectId: owner.project,
+      triggerId,
+      message,
+      details: {
+        targetSessionId: sessionId,
+        pr: pr.url,
+        queued,
+        ...(queueError ? { error: queueError } : {}),
+      },
+    });
+  }
+
   private async sendBlockedTriggerNotice(sessionId: string, triggerId: string): Promise<void> {
     try {
       const view = await this.get(sessionId);
@@ -18526,8 +18643,17 @@ export class SessionService {
       claudeAccounts,
       listing,
     );
+    const { allowedTriggers: _cached, ...unscoped } = omitRequestScoped(view);
+    const allowedTriggers = effectiveAllowedTriggers(
+      this.triggerPermissionConfig,
+      entry.source ?? record,
+    );
     return {
-      view: { ...omitRequestScoped(view), ...scoped },
+      view: {
+        ...unscoped,
+        ...scoped,
+        ...(allowedTriggers !== undefined ? { allowedTriggers } : {}),
+      },
       source: entry.source,
       receipt: this.lifecycle.snapshot(record.id),
     };
@@ -25774,7 +25900,7 @@ export class SessionService {
                     )
                       assertPrAlertRoutes(
                         this.getProject(current.project),
-                        current.allowedTriggers,
+                        effectiveAllowedTriggers(this.triggerPermissionConfig, current),
                       );
                     this.claimPrAlertsLocked(current, "resume");
                   }
@@ -25925,7 +26051,10 @@ export class SessionService {
     if (freshInPlace) await this.assertReservedInPlaceCheckout(record, project);
     if (intent.request.prAlertOwner === true || record.prAlertTransfer) {
       if (intent.request.prAlertOwner === true || record.prAlertTransfer?.kind === "owner")
-        assertPrAlertRoutes(project, record.allowedTriggers);
+        assertPrAlertRoutes(
+          project,
+          effectiveAllowedTriggers(this.triggerPermissionConfig, record),
+        );
       this.claimPrAlertsLocked(record, "resume");
     }
     const startupAttachments = intent.startupAttachments.map(({ id, name }) => {
@@ -25960,7 +26089,7 @@ export class SessionService {
       ...(intent.mode ? { mode: intent.mode } : {}),
       planMode: record.planMode === true,
       restrictWrites: record.restrictWrites === true,
-      ...(record.allowedTriggers ? { allowedTriggers: record.allowedTriggers } : {}),
+      ...(record.allowedTriggers !== undefined ? { allowedTriggers: record.allowedTriggers } : {}),
       ...(record.selfDestruct ? { selfDestruct: record.selfDestruct } : {}),
       worktree: record.worktree,
       defaultBranch: intent.defaultBranch,
@@ -28282,7 +28411,10 @@ export class SessionService {
         session?.status === "running" &&
         !session.queuedMessages?.coldInput &&
         !submitPending(session) &&
-        (await this.dismissCodexMcpPrompt(session, true, () => observe({ kind: "unknown" })))
+        (await this.dismissCodexMcpPrompt(session, {
+          queuedSend: true,
+          onInput: () => observe({ kind: "unknown" }),
+        })) === true
       ) {
         return (
           await this.sendWithAttempt(
@@ -29183,13 +29315,13 @@ export class SessionService {
    * Cancels a live Codex MCP permission dialog (option 4, Cancel) so typed
    * text lands as a user turn. No dialog on a fresh capture: no key. Dialog
    * still up after the window: throws NativePromptActiveError, nothing typed.
-   * Resolves true when a dialog was cancelled.
+   * Resolves true when a dialog was cancelled, or "denied" when delivery
+   * lost permission during dismissal.
    */
   private async dismissCodexMcpPrompt(
     session: SessionRecord,
-    queuedSend = false,
-    onInput?: () => void,
-  ): Promise<boolean> {
+    options?: { queuedSend?: true; allowDelivery?: () => boolean; onInput?: () => void },
+  ): Promise<boolean | "denied"> {
     if (session.agent !== "codex" || isInputConfirmationUnknown(session)) return false;
     const dialogShown = async () =>
       detectCodexMcpPermissionDialog(
@@ -29204,23 +29336,24 @@ export class SessionService {
         !sameSessionRuntimeOwner(current, session)
       )
         return false;
-      if (queuedSend) {
+      if (options?.queuedSend) {
         this.assertQueueConsent(current);
         if (current.status !== "running") return false;
       }
       if (
         current.queuedMessages?.coldInput ||
         isInputConfirmationUnknown(current) ||
-        (queuedSend && submitPending(current))
+        (options?.queuedSend && submitPending(current))
       )
         return false;
+      if (options?.allowDelivery?.() === false) return "denied" as const;
       const writeStartedAt = Date.now();
-      onInput?.();
+      options?.onInput?.();
       await sendMenuSelectionKeys(session.tmuxSession, CODEX_MCP_DIALOG_CANCEL_INDEX);
       this.recordPaneWrite(session, writeStartedAt);
       return true;
     };
-    const generation = queuedSend ? await this.capturePaneGeneration(session) : null;
+    const generation = options?.queuedSend ? await this.capturePaneGeneration(session) : null;
     const cancelled = generation
       ? await this.withPaneWriteLock(session.tmuxSession, () =>
           this.withWorkspaceLifecycleLocks(session.id, async () => {
@@ -29230,13 +29363,15 @@ export class SessionService {
           }),
         )
       : await cancel();
-    if (!cancelled) return false;
+    if (cancelled !== true) return cancelled;
     const deadline = Date.now() + NATIVE_PROMPT_DISMISS_TIMEOUT_MS;
-    while (Date.now() < deadline) {
+    for (;;) {
+      if (options?.allowDelivery?.() === false) return "denied";
+      if (Date.now() >= deadline) break;
       await sleep(NATIVE_PROMPT_DISMISS_POLL_MS);
       if (!(await dialogShown())) {
         this.codexMcpDialogOverrides.delete(session.id);
-        return true;
+        return options?.allowDelivery?.() === false ? "denied" : true;
       }
     }
     throw new NativePromptActiveError(session.id);
@@ -29481,7 +29616,11 @@ export class SessionService {
     }
     assertUnboundDirectDelivery(session, message);
     assertNoUnresolvedInput(session);
-    if (options?.dismissNativePrompt) await this.dismissCodexMcpPrompt(session);
+    if (
+      options?.dismissNativePrompt &&
+      (await this.dismissCodexMcpPrompt(session, options)) === "denied"
+    )
+      return this.enrich(readSession(this.config.dataDir, sessionId) ?? session);
 
     return this.deliverPrepared(sessionId, message, {
       ...(options?.interrupt !== undefined ? { interrupt: options.interrupt } : {}),
@@ -38653,13 +38792,16 @@ export class SessionService {
     const forceKillSource = request.forceKillSource === true;
     const prAlertOwnerTransfer = this.prAlertTransferFrom(session, "respawn");
     if (prAlertOwnerTransfer?.kind === "owner")
-      assertPrAlertRoutes(this.getProject(session.project), session.allowedTriggers);
+      assertPrAlertRoutes(
+        this.getProject(session.project),
+        effectiveAllowedTriggers(this.triggerPermissionConfig, session),
+      );
     const bootstrap = this.isUnconfiguredProjectId(session.project);
     // The successor keeps the source's task, also when the source predates task binding.
     const respawnTaskId = await this.taskBinder.taskIdFor(session);
-    const respawnSource: SessionRecord = respawnTaskId
-      ? { ...session, taskId: respawnTaskId }
-      : session;
+    const respawnSource = this.withEffectiveTriggerPermissions(
+      respawnTaskId ? { ...session, taskId: respawnTaskId } : session,
+    );
     // A source on its task's home checkout respawns into it; any other respawn stays plain.
     const sourceHome = session.worktree
       ? (await this.loadTaskHomes())?.homeAtPath(session.worktreePath)
@@ -38851,7 +38993,10 @@ export class SessionService {
       // A take may have landed while this call waited on the lock.
       this.assertNoHeldCloseoutTake(sessionId);
       if (this.prAlertTransferFrom(session, "handoff")?.kind === "owner")
-        assertPrAlertRoutes(this.getProject(session.project), session.allowedTriggers);
+        assertPrAlertRoutes(
+          this.getProject(session.project),
+          effectiveAllowedTriggers(this.triggerPermissionConfig, session),
+        );
       const agent = parseAgentName(request.agent);
       const token = Symbol(`handoff:${sessionId}`);
       this.handoffsInFlight.set(sessionId, {
@@ -39822,6 +39967,7 @@ export class SessionService {
       const continuation = this.prAlertTransferFrom(sourceForSpawn, "handoff");
       const prAlertOwnerTransfer = continuation?.kind === "owner" ? continuation : undefined;
       this.handoffTelegramRoute(sourceForSpawn, telegramRoute ?? null);
+      const handoffSource = this.withEffectiveTriggerPermissions(sourceForSpawn);
       return {
         inheritedTodo,
         handoffDetails,
@@ -39834,7 +39980,7 @@ export class SessionService {
         carryTags,
         admissionReservation,
         receiptToken,
-        spawnRequest: resolveHandoffSpawnRequest(sourceForSpawn, {
+        spawnRequest: resolveHandoffSpawnRequest(handoffSource, {
           prompt,
           agent,
           ...(model !== undefined ? { model } : {}),
@@ -45505,6 +45651,7 @@ export class SessionService {
       }
     }
     const queuedMessagesView = displayQueuedMessages(session);
+    const { allowedTriggers: _capturedAllowedTriggers, ...sessionForView } = session;
     const {
       launchCommand: _launchCommand,
       prompt: _prompt,
@@ -45551,7 +45698,7 @@ export class SessionService {
       authChangePing: _authChangePing,
       pipeline: _pipeline,
       ...sessionWithoutDetailFields
-    } = session;
+    } = sessionForView;
 
     const request = this.sessionRequestView(
       session,
@@ -45565,8 +45712,10 @@ export class SessionService {
         ? CODEX_REFUSAL_ERROR
         : projectReportingError(session, heldFailure);
     const currentSidecars = runtimeOwnerChanged ? [] : sidecars;
+    const allowedTriggers = effectiveAllowedTriggers(this.triggerPermissionConfig, session);
     const view: Omit<SessionListItemView, "lifecycle"> = {
       ...sessionWithoutDetailFields,
+      ...(allowedTriggers !== undefined ? { allowedTriggers } : {}),
       ...this.handoffRecoveryRestriction(
         marked.handoffSourceId ? (readSession(this.config.dataDir, marked.id) ?? marked) : marked,
       ),

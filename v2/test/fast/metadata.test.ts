@@ -763,6 +763,56 @@ describe("work-item registry", () => {
     ).toBeUndefined();
   });
 
+  it("round-trips the gated baseline and persists the owned-once marker only as the literal true", async () => {
+    const dataDir = await newDataDir();
+    const conflict = {
+      key: "merge_conflict",
+      kind: "merge_conflict" as const,
+      text: "conflict",
+      revision: "h1:b1",
+    };
+    const snapshot = {
+      prNumber: 42,
+      signals: new Map(),
+      gatedBaseline: new Map([[conflict.key, conflict]]),
+      gatedBaselineIdentity: "github.com/acme/api#42",
+      gatedOwnedOnce: true as const,
+    };
+    writeReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1", snapshot);
+    expect(readReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1")).toEqual(
+      snapshot,
+    );
+    writeReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1", {
+      prNumber: 42,
+      signals: new Map(),
+      gatedBaseline: new Map(),
+    });
+    const empty = readReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1");
+    expect(empty?.gatedBaseline).toEqual(new Map());
+    expect(empty?.gatedOwnedOnce).toBeUndefined();
+    for (const value of [false, "true", 1]) {
+      writeReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1", {
+        prNumber: 42,
+        signals: new Map(),
+        gatedOwnedOnce: value as unknown as true,
+      });
+      const read = readReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1");
+      expect(read?.gatedOwnedOnce).toBeUndefined();
+      expect(read?.gatedBaseline).toBeUndefined();
+    }
+    for (const value of ["", 7]) {
+      writeReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1", {
+        prNumber: 42,
+        signals: new Map(),
+        gatedBaselineIdentity: value as unknown as string,
+      });
+      expect(
+        readReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1")
+          ?.gatedBaselineIdentity,
+      ).toBeUndefined();
+    }
+  });
+
   it("round-trips confirmed conflict clear IDs and rejects malformed IDs", async () => {
     const dataDir = await newDataDir();
     const snapshot = {
