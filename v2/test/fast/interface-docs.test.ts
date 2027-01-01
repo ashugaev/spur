@@ -423,5 +423,11 @@ describe("published interface contracts", () => {
     expect(daemonApi).toContain("`POST /backlog/linear/bindings`");
     expect(configuration).toContain("projects.<id>.linearBacklog.");
     expect(configuration).toContain("linearBacklog");
+    const [skill, mirror] = await Promise.all([
+      readRepoFile(".claude/skills/spur/SKILL.md"),
+      readRepoFile(".agents/skills/spur/SKILL.md"),
+    ]);
+    expect(skill).toContain("projects.<id>.linearBacklog");
+    expect(skill).toBe(mirror);
   });
 });
