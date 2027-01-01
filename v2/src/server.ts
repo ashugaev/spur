@@ -1214,7 +1214,6 @@ export async function startServer(
   await service.initializeTaskDispatch(taskAuthority);
   service.startBackgroundLoops();
   service.startTaskBindingSweep();
-  const bus = new EventBus();
   const sendAdmissions: TriggerSendAdmissions = new Map();
   const rebootRestoreProjects = new Map<string, string>();
   let triggers: TriggerGroupController | null = null;
@@ -1263,13 +1262,23 @@ export async function startServer(
     if (isShuttingDown()) return;
     const generation = Symbol("automation");
     const config = service.config;
+    const bus = new EventBus();
+    // Sources can advance durable cursors during startup. Stage their work
+    // immediately and let trigger execution wait for the permission commit.
+    let activate!: (active: boolean) => void;
+    const activation = new Promise<boolean>((resolve) => {
+      activate = resolve;
+    });
     const nextTriggers = startConfiguredTriggers({
       config,
       bus,
       sessionService: service,
       autoPing,
       sendAdmissions,
+      activation,
       memoryHoldEngaged: () => service.memoryHoldEngaged(),
+      isTriggerSendAllowed: (sessionId, triggerId) =>
+        service.isTriggerSendAllowed(sessionId, triggerId),
       isRebootRestorePending: (sessionId) => {
         const project = rebootRestoreProjects.get(sessionId);
         return (
@@ -1278,6 +1287,8 @@ export async function startServer(
       },
       noticeBlockedTrigger: (sessionId, triggerId) =>
         service.noticeBlockedTrigger(sessionId, triggerId),
+      noticePrOwnerBlockedTrigger: (sessionId, triggerId, batch) =>
+        service.noticePrOwnerBlockedTrigger(sessionId, triggerId, batch),
       logger: {
         warn: logger.warn ?? writeStderr,
         ...(logger.info ? { info: logger.info } : {}),
@@ -1285,6 +1296,7 @@ export async function startServer(
     });
     let nextSources: typeof sources = null;
     let nextBacklogs: typeof backlogs = null;
+    let nextRuntimeLogs: typeof runtimeLogs = null;
     try {
       nextSources = await startConfiguredSources({
         config,
@@ -1328,16 +1340,21 @@ export async function startServer(
           ...(logger.warn ? { warn: logger.warn } : {}),
         },
       });
-      runtimeLogs = startRuntimeLogCollector(config);
+      nextRuntimeLogs = startRuntimeLogCollector(config);
+      service.commitTriggerPermissions();
       triggers = nextTriggers;
       sources = nextSources;
       backlogs = nextBacklogs;
+      runtimeLogs = nextRuntimeLogs;
       activeAutomation = generation;
+      activate(true);
     } catch (error) {
+      activate(false);
       await Promise.allSettled([
-        Promise.resolve().then(() => nextTriggers.stop()),
+        Promise.resolve().then(() => nextTriggers.stop({ drainAdmissions: true })),
         Promise.resolve().then(() => nextSources?.stop()),
         Promise.resolve().then(() => nextBacklogs?.stop()),
+        Promise.resolve().then(() => nextRuntimeLogs?.stop()),
       ]);
       throw error;
     }
