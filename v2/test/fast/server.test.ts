@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as hostMemory from "../../src/host-memory.js";
 import * as configuredSources from "../../src/event-sources/index.js";
+import * as configuredTriggers from "../../src/triggers.js";
 import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -936,6 +937,83 @@ describe("startServer", () => {
   it(
     "mutes, lists, resumes and records history for an actor-bound auto-ping handle",
     autoPingServerTest,
+  );
+
+  it.each(["skipped", "failed"])(
+    "exposes live reboot candidates to triggers until the restore batch is %s",
+    async (outcome) => {
+      const root = await mkdtemp(join(tmpdir(), "spur-server-reboot-candidates-"));
+      const configPath = join(root, "spur.yaml");
+      await writeFile(
+        configPath,
+        [
+          "server: {host: 127.0.0.1}",
+          `dataDir: ${join(root, "data")}`,
+          `worktreeDir: ${join(root, "worktrees")}`,
+          "projects:",
+          `  enabled: {path: ${root}, restoreAfterReboot: true}`,
+          `  disabled: {path: ${root}, restoreAfterReboot: false}`,
+        ].join("\n"),
+      );
+      const candidates = [
+        { id: "enabled-stopped", project: "enabled" },
+        { id: "disabled-stopped", project: "disabled" },
+      ];
+      const reconcile = vi.spyOn(SessionService.prototype, "reconcileStoppedSessions");
+      reconcile.mockResolvedValue({
+        scanned: 2,
+        drifted: 2,
+        alive: 0,
+        driftedSessions: candidates,
+      });
+      let releaseRestore!: () => void;
+      const restoreGate = new Promise<void>((resolve) => {
+        releaseRestore = resolve;
+      });
+      const restore = vi.spyOn(SessionService.prototype, "restoreRebootedSessions");
+      restore.mockImplementation(async () => {
+        await restoreGate;
+        if (outcome === "failed") throw new Error("fixture reboot restore failed");
+      });
+      const triggers = vi.spyOn(configuredTriggers, "startConfiguredTriggers");
+      const startup = startFixtureServer(configPath, { info() {}, warn() {} });
+      try {
+        await vi.waitFor(() => expect(restore).toHaveBeenCalledExactlyOnceWith(candidates));
+        const deps = triggers.mock.calls[0]?.[0];
+        if (!deps?.isRebootRestorePending) throw new Error("Missing reboot restore predicate");
+        const { isRebootRestorePending: pending, sessionService } = deps;
+        expect(pending("enabled-stopped")).toBe(true);
+        expect(pending("disabled-stopped")).toBe(false);
+        expect(pending("unknown")).toBe(false);
+
+        const { enabled, disabled } = sessionService.config.projects;
+        if (!enabled || !disabled) throw new Error("Missing fixture projects");
+        sessionService.config = {
+          ...sessionService.config,
+          projects: {
+            enabled: { ...enabled, restoreAfterReboot: false },
+            disabled: { ...disabled, restoreAfterReboot: true },
+          },
+        };
+        expect(pending("enabled-stopped")).toBe(false);
+        expect(pending("disabled-stopped")).toBe(true);
+
+        releaseRestore();
+        await startup;
+        expect(pending("enabled-stopped")).toBe(false);
+        expect(pending("disabled-stopped")).toBe(false);
+      } finally {
+        releaseRestore();
+        try {
+          await (await startup).server.stop();
+        } finally {
+          triggers.mockRestore();
+          restore.mockRestore();
+          reconcile.mockRestore();
+          await rm(root, { recursive: true, force: true });
+        }
+      }
+    },
   );
 
   it("POST /sidecars/sweep defaults to report-only — reap absent kills nothing", async () => {
