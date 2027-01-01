@@ -24713,7 +24713,11 @@ export class SessionService {
             outcome ? this.settlePrAlertTransferLocked(failure, outcome) : failure,
             completedRespawnRefusal,
           );
-          if (completedRespawnRefusal) this.spawnCompletions.get(sessionId)?.reject(error);
+          if (completedRespawnRefusal) {
+            this.spawnCompletions
+              .get(sessionId)
+              ?.reject(error instanceof Error ? error : new Error(message));
+          }
           if (takenFrom && outcome === "rollback") {
             this.returnTakenCloseout(sessionId, takenFrom);
           }
