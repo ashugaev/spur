@@ -48,7 +48,11 @@ import type { AgentDefinitionView, TaskRunResult } from "./task-agents.js";
 import type { OnDoneRule, TaskJournalEntry, TaskLink, TaskStatusDef } from "./task-store.js";
 import type { TaskCleanupPreview, TaskCleanupReport } from "./task-retention.js";
 import type { StatusSetView, TaskView } from "./tasks.js";
-import { currentQuestion, type RequestQuestion } from "./session-request.js";
+import {
+  currentQuestion,
+  type RequestQuestion,
+  type SessionRequestView,
+} from "./session-request.js";
 import { parseSourceInfoDiagnostics } from "./source-info-diagnostics.js";
 import {
   connectProjectConfig,
@@ -4575,34 +4579,46 @@ export function createProgram(cliEntrypoint: string): Command {
         if (challenge !== undefined && !challenge.trim())
           throw new Error("--challenge requires a nonempty interface approval challenge");
         const path = `/sessions/${encodeURIComponent(sessionId)}`;
-        const { request } = await getJson<SessionView>(cliEntrypoint, path, configPath);
-        if (challenge !== undefined && (request?.kind !== "consent" || request.id !== challenge))
-          throw new Error(`No pending interface approval for ${sessionId} matches --challenge`);
-        if (!request) throw new Error(`No pending question for ${sessionId}`);
-        const picked = options.option ?? [];
-        const question = request.kind === "question" ? currentQuestion(request) : undefined;
-        if (!question?.multiSelect && picked.length > 1)
-          throw new Error("--option repeats only on a multi-select question");
-        const [option] = picked;
+        let kind: SessionRequestView["kind"];
+        let current = 0;
+        let total = 1;
         let body: Record<string, string | number | string[]>;
-        if (request.kind === "question") {
-          const target = { requestId: request.id, questionIndex: request.current };
-          body =
-            option === undefined
-              ? { ...target, text }
-              : question?.multiSelect
-                ? { ...target, values: picked }
-                : { ...target, value: option };
-        } else if (option === undefined) {
-          throw new Error(`${sessionId} waits on a ${request.kind}; answer with --option`);
-        } else if (request.kind === "menu") {
-          const match = request.options.find((entry) => entry.text === option);
-          if (!match) throw new Error(`No menu option labeled ${option}`);
-          body = { menuId: request.id, optionIndex: match.index };
-        } else {
-          if (option !== "approved" && option !== "rejected")
+        if (challenge !== undefined) {
+          const [decision, ...extra] = options.option ?? [];
+          if (extra.length > 0 || (decision !== "approved" && decision !== "rejected"))
             throw new Error("Interface approval takes --option approved or --option rejected");
-          body = { challenge: challenge ?? request.id, decision: option };
+          kind = "consent";
+          body = { challenge, decision };
+        } else {
+          const { request } = await getJson<SessionView>(cliEntrypoint, path, configPath);
+          if (!request) throw new Error(`No pending question for ${sessionId}`);
+          const picked = options.option ?? [];
+          const question = request.kind === "question" ? currentQuestion(request) : undefined;
+          if (!question?.multiSelect && picked.length > 1)
+            throw new Error("--option repeats only on a multi-select question");
+          const [option] = picked;
+          kind = request.kind;
+          if (request.kind === "question") {
+            current = request.current;
+            total = request.questions.length;
+            const target = { requestId: request.id, questionIndex: request.current };
+            body =
+              option === undefined
+                ? { ...target, text }
+                : question?.multiSelect
+                  ? { ...target, values: picked }
+                  : { ...target, value: option };
+          } else if (option === undefined) {
+            throw new Error(`${sessionId} waits on a ${request.kind}; answer with --option`);
+          } else if (request.kind === "menu") {
+            const match = request.options.find((entry) => entry.text === option);
+            if (!match) throw new Error(`No menu option labeled ${option}`);
+            body = { menuId: request.id, optionIndex: match.index };
+          } else {
+            if (option !== "approved" && option !== "rejected")
+              throw new Error("Interface approval takes --option approved or --option rejected");
+            body = { challenge: request.id, decision: option };
+          }
         }
         const result = await postJson<{ ok: true }>(
           cliEntrypoint,
@@ -4613,9 +4629,9 @@ export function createProgram(cliEntrypoint: string): Command {
         if (options.json) printJson(result);
         else
           writeStdout(
-            request.kind === "question" && request.questions.length > 1
-              ? `Answered question ${request.current + 1}/${request.questions.length} for ${sessionId}\n`
-              : `Answered ${request.kind} for ${sessionId}\n`,
+            kind === "question" && total > 1
+              ? `Answered question ${current + 1}/${total} for ${sessionId}\n`
+              : `Answered ${kind} for ${sessionId}\n`,
           );
       },
     );
