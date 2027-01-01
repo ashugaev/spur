@@ -1141,6 +1141,7 @@ function readWorkItemLifecycleFile(path: string): Map<string, WorkItemLifecycleR
           ...base,
           state,
           error: raw.error,
+          ...(raw.retryExhausted === true ? { retryExhausted: true } : {}),
         });
         continue;
       }
@@ -4083,7 +4084,11 @@ export function readPendingSpawnWork(dataDir: string): Map<string, PersistedSpaw
         continue;
       if (
         (record.anchorSessionId !== undefined && typeof record.anchorSessionId !== "string") ||
-        (record.lastSessionId !== undefined && typeof record.lastSessionId !== "string")
+        (record.lastSessionId !== undefined && typeof record.lastSessionId !== "string") ||
+        (record.retryRounds !== undefined &&
+          (typeof record.retryRounds !== "number" ||
+            !Number.isSafeInteger(record.retryRounds) ||
+            record.retryRounds < 0))
       )
         continue;
       if (
@@ -4103,7 +4108,11 @@ export function readPendingSpawnWork(dataDir: string): Map<string, PersistedSpaw
               (outcome.state === "succeeded" && typeof outcome.sessionId === "string") ||
               (outcome.state === "failed" &&
                 typeof outcome.error === "string" &&
-                (outcome.sessionId === undefined || typeof outcome.sessionId === "string")))
+                (outcome.sessionId === undefined || typeof outcome.sessionId === "string") &&
+                (outcome.retryAt === undefined ||
+                  (typeof outcome.retryAt === "number" &&
+                    Number.isSafeInteger(outcome.retryAt) &&
+                    outcome.retryAt >= 0))))
           );
         })
       )

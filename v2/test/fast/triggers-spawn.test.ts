@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EventBus } from "../../src/event-bus.js";
 import { AutoPingService } from "../../src/auto-ping.js";
+import { AuthorizationCooldownError } from "../../src/auth-accounts.js";
 import {
   readPendingSpawnWork,
   writePendingSpawnWork,
@@ -56,6 +57,24 @@ function fixture(blocks = [{ prompt: "review" }]) {
       data: {},
     });
   return { dataDir, config, spawn, get, birth, deps, emit };
+}
+
+function workItemFixture(blocks?: { prompt: string }[]) {
+  const f = fixture(blocks);
+  const eventName = "github:work_item.new";
+  f.config.projects.test.sources.tick.type = "github";
+  f.config.projects.test.triggers.review.event = eventName;
+  const data = {
+    externalId: "acme/api#42",
+    url: "https://github.com/acme/api/pull/42",
+    number: 42,
+    title: "Review changes",
+    repo: "acme/api",
+  };
+  const emit = (occurrenceId = "work-item-1") =>
+    f.deps.bus.emit({ projectId: "test", sourceId: "tick", name: eventName, occurrenceId, data });
+  const readClaim = () => readWorkItemLifecycles(f.dataDir, "test", "tick").get(data.externalId);
+  return { ...f, data, emit, readClaim };
 }
 
 describe("parsed autoClose policy", () => {
@@ -274,6 +293,222 @@ ${configured === undefined ? "" : `          ${key}: ${configured}`}
 });
 
 describe("durable spawn admission", () => {
+  it("retries a cooled work item once and shares one desk despite overlapping occurrences", async () => {
+    const f = workItemFixture([{ prompt: "anchor" }, { prompt: "sibling" }]);
+    Object.assign(f.config.projects.test.triggers.review, { spawnDeskGroup: true });
+    Object.assign(f.config.projects.test.triggers, {
+      other: f.config.projects.test.triggers.review,
+    });
+    const cooldownUntil = new Date(Date.now() + 10_000).toISOString();
+    const cooldown = new AuthorizationCooldownError("no account is ready", "claude", cooldownUntil);
+    const anchor = Promise.withResolvers<{ id: string; status: string }>();
+    f.spawn
+      .mockRejectedValueOnce(cooldown)
+      .mockRejectedValueOnce(cooldown)
+      .mockReturnValueOnce(anchor.promise)
+      .mockResolvedValueOnce({ id: "test-2", status: "running" });
+    const controller = startConfiguredTriggers(f.deps);
+    try {
+      f.emit();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(f.spawn).toHaveBeenCalledTimes(2);
+      expect(f.readClaim()).toMatchObject({ state: "pending" });
+      expect([...readPendingSpawnWork(f.dataDir).values()]).toMatchObject([
+        { retryRounds: 1, notBeforeAt: Date.parse(cooldownUntil), nextBlockIndex: 0 },
+      ]);
+
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(f.spawn).toHaveBeenCalledTimes(3);
+      f.emit("overlapping-occurrence");
+      anchor.resolve({ id: "test-1", status: "running" });
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      expect(f.spawn).toHaveBeenCalledTimes(4);
+      expect(f.spawn.mock.calls[2]).toEqual(f.spawn.mock.calls[0]);
+      expect(f.spawn.mock.calls[3]).toEqual([
+        expect.objectContaining({ prompt: "sibling", reuseWorkspaceSessionId: "test-1" }),
+        f.spawn.mock.calls[1]?.[1],
+      ]);
+      expect(f.readClaim()).toMatchObject({ state: "running", sessionId: "test-2" });
+      expect(readPendingSpawnWork(f.dataDir).size).toBe(0);
+    } finally {
+      anchor.resolve({ id: "test-1", status: "running" });
+      await controller.stop();
+    }
+  });
+
+  it("keeps the work-item retry budget across restart and suppresses replays after exhaustion", async () => {
+    const f = workItemFixture();
+    f.spawn.mockRejectedValue(new Error("spawn failed"));
+    let controller = startConfiguredTriggers(f.deps);
+    try {
+      f.emit();
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(f.spawn).toHaveBeenCalledTimes(3);
+      expect([...readPendingSpawnWork(f.dataDir).values()]).toMatchObject([{ retryRounds: 3 }]);
+
+      await controller.stop();
+      controller = startConfiguredTriggers(f.deps);
+      await vi.advanceTimersByTimeAsync(700_000);
+      expect(f.spawn).toHaveBeenCalledTimes(8);
+      expect(f.readClaim()).toMatchObject({ state: "failed", retryExhausted: true });
+      expect(readPendingSpawnWork(f.dataDir).size).toBe(0);
+
+      await controller.stop();
+      controller = startConfiguredTriggers(f.deps);
+      f.emit("later-occurrence");
+      await vi.advanceTimersByTimeAsync(700_000);
+      expect(f.spawn).toHaveBeenCalledTimes(8);
+      expect(f.readClaim()).toMatchObject({ state: "failed", retryExhausted: true });
+      expect(readPendingSpawnWork(f.dataDir).size).toBe(0);
+    } finally {
+      await controller.stop();
+    }
+  });
+
+  it("does not wait for a longer cooldown when an earlier one has already elapsed", async () => {
+    const f = workItemFixture([{ prompt: "first" }, { prompt: "second" }]);
+    const startedAt = Date.now();
+    const short = new Date(startedAt + 1_000).toISOString();
+    const long = new Date(startedAt + 24 * 60 * 60_000).toISOString();
+    f.spawn
+      .mockRejectedValueOnce(new AuthorizationCooldownError("cooled", "claude", short))
+      .mockImplementationOnce(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 3_000));
+        throw new AuthorizationCooldownError("cooled", "codex", long);
+      });
+    const controller = startConfiguredTriggers(f.deps);
+    try {
+      f.emit();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect([...readPendingSpawnWork(f.dataDir).values()]).toMatchObject([
+        { notBeforeAt: startedAt + 8_000 },
+      ]);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(f.spawn).toHaveBeenCalledTimes(4);
+      expect(readPendingSpawnWork(f.dataDir).size).toBe(0);
+    } finally {
+      await controller.stop();
+    }
+  });
+
+  it("settles an exhausted terminal checkpoint after restart without spawning again", async () => {
+    const f = workItemFixture();
+    f.spawn.mockRejectedValue(new Error("spawn failed"));
+    let controller = startConfiguredTriggers(f.deps);
+    try {
+      f.emit();
+      await vi.advanceTimersByTimeAsync(0);
+      await controller.stop();
+      const [work] = readPendingSpawnWork(f.dataDir).values();
+      if (!work) throw new Error("Missing pending spawn");
+      expect(
+        writePendingSpawnWork(
+          f.dataDir,
+          {
+            ...work,
+            revision: work.revision + 1,
+            retryRounds: 7,
+            nextBlockIndex: 1,
+            notBeforeAt: 0,
+            blocks: work.blocks.map(({ birthKey }) => ({
+              birthKey,
+              state: "failed",
+              error: "spawn failed",
+              retryAt: 0,
+            })),
+          },
+          work.revision,
+        ),
+      ).toBe(true);
+
+      controller = startConfiguredTriggers(f.deps);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.spawn).toHaveBeenCalledTimes(1);
+      expect(f.readClaim()).toMatchObject({ state: "failed", retryExhausted: true });
+      expect(readPendingSpawnWork(f.dataDir).size).toBe(0);
+    } finally {
+      await controller.stop();
+    }
+  });
+
+  it("retires a changed work-item route before its cooldown elapses", async () => {
+    const f = workItemFixture();
+    const cooldownUntil = new Date(Date.now() + 24 * 60 * 60_000).toISOString();
+    f.spawn.mockRejectedValue(
+      new AuthorizationCooldownError("no account is ready", "claude", cooldownUntil),
+    );
+    let controller = startConfiguredTriggers(f.deps);
+    try {
+      f.emit();
+      await vi.advanceTimersByTimeAsync(0);
+      expect([...readPendingSpawnWork(f.dataDir).values()]).toMatchObject([
+        { notBeforeAt: Date.parse(cooldownUntil) },
+      ]);
+
+      await controller.stop();
+      f.config.projects.test.triggers.review.spawn.blocks[0] = { prompt: "changed" };
+      controller = startConfiguredTriggers({ ...f.deps, memoryHoldEngaged: () => true });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.spawn).toHaveBeenCalledTimes(1);
+      expect(f.readClaim()).toMatchObject({
+        state: "failed",
+        error: "Spawn route changed or removed",
+      });
+      expect(f.readClaim()).not.toHaveProperty("retryExhausted");
+      expect(readPendingSpawnWork(f.dataDir).size).toBe(0);
+    } finally {
+      await controller.stop();
+    }
+  });
+
+  it.each(["stopped", "live"])("fences a %s router's delayed work-item lookup", async (mode) => {
+    const f = workItemFixture();
+    const owner = {
+      ...f.data,
+      state: "running" as const,
+      sessionId: "test-old",
+      autoClose: false,
+      createdAt: new Date().toISOString(),
+    };
+    recordWorkItemLifecycle(f.dataDir, "test", "tick", owner);
+    const lookup = Promise.withResolvers<{ status: string }>();
+    f.get.mockReturnValueOnce(lookup.promise).mockResolvedValue({ status: "stopped" });
+    const launch = Promise.withResolvers<{ id: string; status: string }>();
+    f.spawn.mockReturnValue(launch.promise);
+    let controller = startConfiguredTriggers(f.deps);
+    let stopped: Promise<void> | undefined;
+    try {
+      f.emit();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.get).toHaveBeenCalledTimes(1);
+      if (mode === "stopped") {
+        stopped = controller.stop();
+        controller = startConfiguredTriggers(f.deps);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(f.spawn).toHaveBeenCalledTimes(1);
+        expect(f.readClaim()).toMatchObject({ state: "pending" });
+      } else {
+        recordWorkItemLifecycle(f.dataDir, "test", "tick", {
+          ...owner,
+          state: "completed",
+          completedAt: new Date().toISOString(),
+        });
+      }
+
+      const authoritativeClaim = f.readClaim();
+      lookup.reject(new Error("Session not found: test-old"));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.readClaim()).toEqual(authoritativeClaim);
+      expect(f.spawn).toHaveBeenCalledTimes(mode === "stopped" ? 1 : 0);
+    } finally {
+      lookup.resolve({ status: "stopped" });
+      launch.resolve({ id: "test-1", status: "running" });
+      await stopped;
+      await controller.stop();
+    }
+  });
+
   it("keeps equal-payload occurrences and routes distinct across disk reload", async () => {
     const f = fixture();
     Object.assign(f.config.projects.test.triggers, {

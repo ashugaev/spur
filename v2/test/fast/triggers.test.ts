@@ -7818,7 +7818,7 @@ describe("startConfiguredTriggers", () => {
     }
   });
 
-  it("leaves a failed work-item claim and retries on the next event", async () => {
+  it("holds the work-item claim and retries on the next eligible poll", async () => {
     const spawnMock = vi
       .fn()
       .mockRejectedValueOnce(new Error("spawn failed"))
@@ -7835,19 +7835,12 @@ describe("startConfiguredTriggers", () => {
 
     try {
       bus.emit(workItemEvent());
-      await vi.waitFor(() => {
-        expect(records.get("acme/api#42")).toEqual(
-          expect.objectContaining({
-            state: "failed",
-            error: "spawn failed",
-          }),
-        );
-      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(spawnMock).toHaveBeenCalledTimes(1);
+      expect(records.get("acme/api#42")).toMatchObject({ state: "pending" });
 
-      bus.emit(workItemEvent());
-      await vi.waitFor(() => {
-        expect(spawnMock).toHaveBeenCalledTimes(2);
-      });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(spawnMock).toHaveBeenCalledTimes(2);
       expect(records.get("acme/api#42")).toEqual(
         expect.objectContaining({
           state: "running",
@@ -7961,7 +7954,7 @@ describe("startConfiguredTriggers", () => {
     const { startConfiguredTriggers } = await loadTriggersModule();
     const bus = new EventBus();
     const controller = startConfiguredTriggers({
-      config: workItemSpawnConfig() as never,
+      config: workItemSpawnConfig({ autoClose: false }) as never,
       bus,
       sessionService: { get: getMock, spawn: spawnMock } as never,
       logger: { warn: vi.fn() },
