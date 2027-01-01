@@ -2142,11 +2142,20 @@ describe("durable spawn metadata", () => {
     },
   );
 
-  describe("pending OpenCode Respawn issuance", () => {
+  describe("pending Respawn argv issuance", () => {
     const issuance = {
       agentLaunchId: "retry-launch",
       launchCommand: "opencode run",
     };
+    const codexIssuance = { ...issuance, launchCommand: "codex" };
+    const codexAuth = {
+      sessionId: "api-1",
+      provider: "codex",
+      mode: "auto",
+      accountId: null,
+      effectiveAccountId: "account",
+      generation: 1,
+    } as const;
 
     function pendingSession(): SessionRecord {
       const { spawnIntent: _intent, claudeAccountId: _account, ...accepted } = acceptedSession();
@@ -2157,24 +2166,45 @@ describe("durable spawn metadata", () => {
         errorSource: "other",
         closeoutOwner: false,
         pendingCompletedRespawnSource: completedRespawnSource,
-        pendingRespawnOpenCodeLaunch: issuance,
+        pendingRespawnArgvLaunch: issuance,
       };
     }
 
-    it("round-trips an unresolved launch without recording a verified launch", async () => {
-      const dataDir = await newDataDir();
-      const session = pendingSession();
-      writeSession(dataDir, session);
+    it.each([
+      { agent: "opencode", launch: issuance },
+      { agent: "codex", launch: { ...codexIssuance, auth: codexAuth } },
+    ] as const)(
+      "round-trips $agent issuance without recording a verified launch or active authorization",
+      async ({ agent, launch }) => {
+        const dataDir = await newDataDir();
+        const session = { ...pendingSession(), agent, pendingRespawnArgvLaunch: launch };
+        writeSession(dataDir, session);
 
+        const stored = readSession(dataDir, session.id);
+        expect(stored).toMatchObject({
+          pendingCompletedRespawnSource: completedRespawnSource,
+          pendingRespawnArgvLaunch: launch,
+          launchCommand: "",
+        });
+        expect(stored).not.toHaveProperty("agentLaunchId");
+        expect(stored).not.toHaveProperty("agentSessionId");
+        expect(stored).not.toHaveProperty("auth");
+        expect(listSessions(dataDir)[0]?.pendingRespawnArgvLaunch).toEqual(launch);
+      },
+    );
+
+    it("normalizes a legacy OpenCode issuance to the private argv receipt on read", async () => {
+      const dataDir = await newDataDir();
+      const { pendingRespawnArgvLaunch: legacy, ...session } = pendingSession();
+      writeSession(dataDir, session);
+      writeFileSync(
+        sessionFilePath(dataDir, session.project, session.id),
+        JSON.stringify({ ...session, pendingRespawnOpenCodeLaunch: legacy }),
+      );
       const stored = readSession(dataDir, session.id);
-      expect(stored).toMatchObject({
-        pendingCompletedRespawnSource: completedRespawnSource,
-        pendingRespawnOpenCodeLaunch: issuance,
-        launchCommand: "",
-      });
-      expect(stored).not.toHaveProperty("agentLaunchId");
-      expect(stored).not.toHaveProperty("agentSessionId");
-      expect(listSessions(dataDir)[0]?.pendingRespawnOpenCodeLaunch).toEqual(issuance);
+      expect(stored?.pendingRespawnArgvLaunch).toEqual(issuance);
+      expect(stored).not.toHaveProperty("pendingRespawnOpenCodeLaunch");
+      expect(listSessions(dataDir)[0]?.pendingRespawnArgvLaunch).toEqual(issuance);
     });
 
     const { spawnIntent: acceptedIntent } = acceptedSession();
@@ -2182,21 +2212,54 @@ describe("durable spawn metadata", () => {
     it.each([
       {
         label: "missing launch ID",
-        patch: { pendingRespawnOpenCodeLaunch: { launchCommand: issuance.launchCommand } },
+        patch: { pendingRespawnArgvLaunch: { launchCommand: issuance.launchCommand } },
       },
       {
         label: "missing launch command",
-        patch: { pendingRespawnOpenCodeLaunch: { agentLaunchId: issuance.agentLaunchId } },
+        patch: { pendingRespawnArgvLaunch: { agentLaunchId: issuance.agentLaunchId } },
       },
       {
         label: "invalid launch ID",
-        patch: { pendingRespawnOpenCodeLaunch: { ...issuance, agentLaunchId: 123 } },
+        patch: { pendingRespawnArgvLaunch: { ...issuance, agentLaunchId: 123 } },
       },
       {
         label: "blank launch command",
-        patch: { pendingRespawnOpenCodeLaunch: { ...issuance, launchCommand: " " } },
+        patch: { pendingRespawnArgvLaunch: { ...issuance, launchCommand: " " } },
       },
-      { label: "wrong agent", patch: { agent: "codex" } },
+      { label: "wrong agent", patch: { agent: "claude" } },
+      {
+        label: "managed authorization on OpenCode",
+        patch: { pendingRespawnArgvLaunch: { ...issuance, auth: codexAuth } },
+      },
+      {
+        label: "authorization for another provider",
+        patch: {
+          agent: "codex",
+          pendingRespawnArgvLaunch: {
+            ...codexIssuance,
+            auth: { ...codexAuth, provider: "claude" },
+          },
+        },
+      },
+      {
+        label: "authorization for another session",
+        patch: {
+          agent: "codex",
+          pendingRespawnArgvLaunch: {
+            ...codexIssuance,
+            auth: { ...codexAuth, sessionId: completedRespawnSource.id },
+          },
+        },
+      },
+      { label: "duplicate legacy issuance", patch: { pendingRespawnOpenCodeLaunch: issuance } },
+      {
+        label: "legacy issuance on Codex",
+        patch: {
+          agent: "codex",
+          pendingRespawnArgvLaunch: undefined,
+          pendingRespawnOpenCodeLaunch: issuance,
+        },
+      },
       { label: "missing source fence", patch: { pendingCompletedRespawnSource: undefined } },
       { label: "verified launch ID", patch: { agentLaunchId: "already-launched" } },
       { label: "verified agent session ID", patch: { agentSessionId: "provider-session" } },
@@ -2211,7 +2274,7 @@ describe("durable spawn metadata", () => {
       const dataDir = await newDataDir();
       const session = pendingSession();
       const corrupt = { ...session, ...patch };
-      const error = "Invalid durable spawn metadata: pending Respawn OpenCode launch";
+      const error = "Invalid durable spawn metadata: pending Respawn argv launch";
 
       expect(() => writeSession(dataDir, corrupt as SessionRecord)).toThrow(error);
       writeSession(dataDir, session);

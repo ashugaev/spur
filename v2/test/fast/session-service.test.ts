@@ -1247,55 +1247,170 @@ describe("SessionService", () => {
       service.dispose();
     });
 
-    it("reclaims PR alert ownership when restoring a rolled-back completed Respawn", async () => {
-      const config = configurePrAlerts();
-      const source = runningSession({
-        id: "api-source",
-        tmuxSession: "api-source",
-        status: "completed",
-        closeoutOwner: true,
-      });
-      const successor = runningSession({
-        status: "errored",
-        error: "prelaunch source refusal",
-        errorSource: "other",
-        launchCommand: "",
-        pendingCompletedRespawnSource: {
-          id: source.id,
-          project: source.project,
-          workspaceId: source.id,
-          tmuxSession: source.tmuxSession,
-          createdAt: source.createdAt,
-          panes: [],
-        },
-      });
-      const sessions = createSessionStore(source, successor);
-      writeWorkspaceState(config.dataDir, source.id, {
-        prAlertOwner: { state: "owned", sessionId: source.id, ownerRollbackId: successor.id },
-      });
-      writeWorkspaceState(config.dataDir, successor.id, {
-        prAlertOwner: {
+    it.each(["success", "destination", "destination-retry", "final", "argv-final"] as const)(
+      "journals PR alert ownership during a completed Respawn Restore with outcome %s",
+      async (outcome) => {
+        const config = configurePrAlerts();
+        const source = runningSession({
+          id: "api-source",
+          tmuxSession: "api-source",
+          status: "completed",
+          closeoutOwner: true,
+        });
+        const successor = runningSession({
+          ...(outcome === "argv-final" ? { agent: "opencode" } : {}),
+          status: "errored",
+          error: "prelaunch source refusal",
+          errorSource: "other",
+          launchCommand: "",
+          pendingCompletedRespawnSource: {
+            id: source.id,
+            project: source.project,
+            workspaceId: source.id,
+            tmuxSession: source.tmuxSession,
+            createdAt: source.createdAt,
+            panes: [],
+          },
+        });
+        const sessions = createSessionStore(source, successor);
+        writeWorkspaceState(config.dataDir, source.id, {
+          prAlertOwner: { state: "owned", sessionId: source.id, ownerRollbackId: successor.id },
+        });
+        writeWorkspaceState(config.dataDir, successor.id, {
+          prAlertOwner: {
+            state: "retired",
+            successorWorkspaceId: source.id,
+            successorSessionId: source.id,
+          },
+        });
+        mockAbsentRespawnSourcePanes();
+        mockExitedThenRestoredProcess();
+        const service = await createDisposedSessionService();
+        const retiredSource = {
           state: "retired",
-          successorWorkspaceId: source.id,
-          successorSessionId: source.id,
-        },
-      });
-      mockAbsentRespawnSourcePanes();
-      mockExitedThenRestoredProcess();
-      const service = await createDisposedSessionService();
-      await expect(service.restore(successor.id)).resolves.toMatchObject({ status: "running" });
-      expect(readPrAlertOwnership(config.dataDir, source.id)).toEqual({
-        state: "retired",
-        successorWorkspaceId: successor.id,
-        successorSessionId: successor.id,
-      });
-      expect(readPrAlertOwnership(config.dataDir, successor.id)).toEqual({
-        state: "owned",
-        sessionId: successor.id,
-      });
-      expect(sessions.get(successor.id)?.pendingCompletedRespawnSource).toBeUndefined();
-      expect(sessions.get(source.id)?.closeoutOwner).toBe(false);
-    });
+          successorWorkspaceId: successor.id,
+          successorSessionId: successor.id,
+        };
+        const ownedSuccessor = {
+          state: "owned",
+          sessionId: successor.id,
+        };
+        if (outcome === "argv-final") {
+          const opencode = await vi.importActual<typeof openCodeModule>(
+            "../../src/agents/opencode.js",
+          );
+          mockOwnershipAgent("opencode");
+          buildAgentLaunchPlanMock.mockImplementation((_agent, prompt) =>
+            opencode.buildOpenCodePlan(prompt),
+          );
+          createTmuxSessionMock.mockImplementation(async ({ beforeLaunch }) => beforeLaunch?.());
+          isProcessRunningInTmuxMock.mockResolvedValue(true);
+        }
+        const authority = service as unknown as {
+          writePrAlertRoleLocked(
+            record: SessionRecord,
+            role: NonNullable<Parameters<typeof writeWorkspaceState>[2]["prAlertOwner"]>,
+          ): void;
+        };
+        const writeRole = authority.writePrAlertRoleLocked.bind(authority);
+        const journal = {
+          kind: "owner",
+          predecessorSessionId: source.id,
+          predecessorWorkspaceId: source.id,
+        };
+        const failure = "simulated Restore write failure";
+        let rejectDestination = outcome === "destination" || outcome === "destination-retry";
+        vi.spyOn(authority, "writePrAlertRoleLocked").mockImplementation((record, role) => {
+          if (role.state === "retired" && record.id === source.id)
+            expect(sessions.get(successor.id)?.prAlertTransfer).toEqual(journal);
+          if (rejectDestination && role.state === "owned" && record.id === successor.id) {
+            rejectDestination = false;
+            throw new Error(failure);
+          }
+          writeRole(record, role);
+        });
+        const write = requireFixtureValue(writeSessionMock.getMockImplementation());
+        writeSessionMock.mockImplementation((dataDir: string, record: SessionRecord) => {
+          if (record.id === successor.id && record.pendingRespawnArgvLaunch) {
+            expect(record.launchCommand).toBe("");
+            expect(record.agentLaunchId).toBeUndefined();
+            expect(record.agentSessionId).toBeUndefined();
+          }
+          if (
+            (outcome === "final" || outcome === "argv-final") &&
+            record.id === successor.id &&
+            record.status === "running" &&
+            !record.prAlertTransfer
+          )
+            throw new Error(failure);
+          write(dataDir, record);
+        });
+
+        if (outcome === "success") {
+          await expect(service.restore(successor.id)).resolves.toMatchObject({ status: "running" });
+          expect(readPrAlertOwnership(config.dataDir, source.id)).toEqual(retiredSource);
+          expect(readPrAlertOwnership(config.dataDir, successor.id)).toEqual(ownedSuccessor);
+          expect(sessions.get(successor.id)?.pendingCompletedRespawnSource).toBeUndefined();
+          expect(sessions.get(successor.id)?.prAlertTransfer).toBeUndefined();
+          expect(sessions.get(source.id)?.closeoutOwner).toBe(false);
+          return;
+        }
+
+        await expect(service.restore(successor.id)).rejects.toThrow(failure);
+        const pending = sessions.get(successor.id);
+        expect(pending?.prAlertTransfer).toEqual(journal);
+        expect(pending?.pendingCompletedRespawnSource).toEqual(
+          successor.pendingCompletedRespawnSource,
+        );
+        expect(readPrAlertOwnership(config.dataDir, source.id)).toEqual(retiredSource);
+        if (outcome === "destination-retry") {
+          mockExitedThenRestoredProcess();
+          await expect(service.restore(successor.id)).resolves.toMatchObject({ status: "running" });
+          expect(readPrAlertOwnership(config.dataDir, source.id)).toEqual(retiredSource);
+          expect(readPrAlertOwnership(config.dataDir, successor.id)).toEqual(ownedSuccessor);
+          expect(sessions.get(successor.id)?.pendingCompletedRespawnSource).toBeUndefined();
+          expect(sessions.get(successor.id)?.prAlertTransfer).toBeUndefined();
+          return;
+        }
+        if (outcome !== "destination")
+          expect(readPrAlertOwnership(config.dataDir, successor.id)).toEqual(ownedSuccessor);
+        if (outcome === "argv-final") expect(pending?.pendingRespawnArgvLaunch).toBeDefined();
+        await expect(service.complete(successor.id, { skipPrCheck: true })).rejects.toThrow();
+        await expect(service.pause(successor.id)).rejects.toThrow(
+          outcome === "argv-final"
+            ? "OpenCode may have received the task"
+            : "settle its PR alert transfer",
+        );
+        expect(sessions.get(successor.id)).toEqual(pending);
+
+        lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: null });
+        terminateDetachedSessionProcessesMock.mockClear();
+        terminateDetachedSessionProcessesMock.mockResolvedValueOnce({ status: "unavailable" });
+        await expect(
+          service.kill(successor.id, { force: true, skipPrCheck: true }),
+        ).rejects.toThrow();
+        expect(terminateDetachedSessionProcessesMock).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ sessionId: successor.id }),
+        );
+        expect(sessions.get(successor.id)).toEqual(pending);
+        expect(readPrAlertOwnership(config.dataDir, source.id)).toEqual(retiredSource);
+
+        terminateDetachedSessionProcessesMock.mockResolvedValue({ status: "clear", matched: 0 });
+        await expect(
+          service.kill(successor.id, { force: true, skipPrCheck: true }),
+        ).resolves.toMatchObject({
+          status: "killed",
+        });
+        expect(sessions.get(successor.id)?.prAlertTransfer).toBeUndefined();
+        expect(sessions.get(successor.id)?.pendingCompletedRespawnSource).toBeUndefined();
+        expect(sessions.get(successor.id)?.pendingRespawnArgvLaunch).toBeUndefined();
+        expect(readPrAlertOwnership(config.dataDir, source.id)).toEqual({
+          state: "owned",
+          sessionId: source.id,
+          ownerRollbackId: successor.id,
+        });
+      },
+    );
 
     it.each(["completed", "killed", "errored"] as const)(
       "carries effective links and configured tags from a %s source",
@@ -28995,7 +29110,7 @@ describe("SessionService", () => {
       expect(createTmuxSessionMock).not.toHaveBeenCalled();
     });
 
-    function pendingCompletedRespawnFixture(agent: "claude" | "opencode") {
+    function pendingCompletedRespawnFixture(agent: "claude" | "codex" | "opencode") {
       const source = runningSession({
         id: "api-source",
         tmuxSession: "api-source",
@@ -29095,6 +29210,56 @@ describe("SessionService", () => {
       expect(createTmuxSessionMock).not.toHaveBeenCalled();
     });
 
+    it("compensates a pending Respawn binding after a real MCP reservation changes updatedAt", async () => {
+      seedManagedAccounts("claude");
+      const config = baseConfig();
+      loadConfigMock.mockReturnValue({
+        ...config,
+        projects: {
+          api: {
+            ...config.projects.api,
+            sidecars: {
+              server: {
+                command: "pnpm mcp",
+                autoStart: true,
+                ports: { http: { env: "MCP_PORT", start: 8427, end: 8427 } },
+                mcp: { server: "server", portId: "http", path: "/mcp" },
+              },
+            },
+          },
+        },
+      });
+      const { successor, sessions } = pendingCompletedRespawnFixture("claude");
+      const { endpoint: _endpoint, token: _token, ...auth } = registration("claude");
+      sessions.set(successor.id, { ...successor, auth });
+      authProxyRegisterSessionMock.mockResolvedValue(registration("claude"));
+      let completeSidecar = () => {};
+      const startup = new Promise<void>((resolve) => {
+        completeSidecar = resolve;
+      });
+      createTmuxSidecarSessionMock.mockImplementation(() => startup);
+      const controller = new AbortController();
+      const service = await createDisposedSessionService();
+      const result = service
+        .restore(successor.id, {}, { signal: controller.signal })
+        .catch((error: unknown) => error);
+      await vi.waitFor(() => expect(createTmuxSidecarSessionMock).toHaveBeenCalledTimes(1));
+      expect(sessions.get(successor.id)?.updatedAt).not.toBe(successor.updatedAt);
+      expect(sessions.get(successor.id)?.sidecarPorts).toEqual({ server: { MCP_PORT: 8427 } });
+      expect(authProxyRegisterSessionMock).toHaveBeenCalledTimes(1);
+      controller.abort();
+      expect(await result).toMatchObject({ statusCode: 499, code: "restore_cancelled" });
+      expect(authProxyRevokeSessionMock).not.toHaveBeenCalled();
+      completeSidecar();
+      await vi.waitFor(() =>
+        expect(authProxyRevokeSessionMock).toHaveBeenCalledExactlyOnceWith(successor.id),
+      );
+      expect(sessions.get(successor.id)?.pendingCompletedRespawnSource).toEqual(
+        successor.pendingCompletedRespawnSource,
+      );
+      expect(createTmuxSessionMock).not.toHaveBeenCalled();
+    });
+
     it("names the completed source when a pending Respawn checkout is unavailable", async () => {
       const { source, successor, sessions } = pendingCompletedRespawnFixture("claude");
       workspaceExistsMock.mockReturnValue(false);
@@ -29125,7 +29290,7 @@ describe("SessionService", () => {
           expect(launchCommand).toContain("--prompt");
           expect(sessions.get(successor.id)).toMatchObject({
             launchCommand: "",
-            pendingRespawnOpenCodeLaunch: { launchCommand, agentLaunchId: expect.any(String) },
+            pendingRespawnArgvLaunch: { launchCommand, agentLaunchId: expect.any(String) },
           });
           if (outcome === "before-issue") throw new Error("launch script unavailable");
           beforeLaunch?.();
@@ -29143,7 +29308,7 @@ describe("SessionService", () => {
             agentSessionId: "ses_owned",
             status: "running",
           });
-          expect(sessions.get(successor.id)?.pendingRespawnOpenCodeLaunch).toBeUndefined();
+          expect(sessions.get(successor.id)?.pendingRespawnArgvLaunch).toBeUndefined();
           expect(sessions.get(successor.id)?.pendingCompletedRespawnSource).toBeUndefined();
           expect(waitForOpenCodeLaunchMessageMock).toHaveBeenCalledWith(
             "ses_owned",
@@ -29152,7 +29317,7 @@ describe("SessionService", () => {
           expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
         } else if (outcome === "before-issue") {
           await expect(service.restore(successor.id)).rejects.toThrow("launch script unavailable");
-          expect(sessions.get(successor.id)?.pendingRespawnOpenCodeLaunch).toBeUndefined();
+          expect(sessions.get(successor.id)?.pendingRespawnArgvLaunch).toBeUndefined();
           expect(sessions.get(successor.id)?.pendingCompletedRespawnSource).toEqual(
             successor.pendingCompletedRespawnSource,
           );
@@ -29160,10 +29325,8 @@ describe("SessionService", () => {
           await expect(service.restore(successor.id)).rejects.toThrow(
             "OpenCode may have received the task",
           );
-          expect(sessions.get(successor.id)?.pendingRespawnOpenCodeLaunch).toBeDefined();
-          expect(await service.get(successor.id)).not.toHaveProperty(
-            "pendingRespawnOpenCodeLaunch",
-          );
+          expect(sessions.get(successor.id)?.pendingRespawnArgvLaunch).toBeDefined();
+          expect(await service.get(successor.id)).not.toHaveProperty("pendingRespawnArgvLaunch");
           service.dispose();
           const restarted = await createDisposedSessionService();
           await expect(restarted.restore(successor.id)).rejects.toThrow(
@@ -29179,10 +29342,124 @@ describe("SessionService", () => {
             await expect(
               restarted.kill(successor.id, { force: true, skipPrCheck: true }),
             ).resolves.toMatchObject({ status: "killed" });
-            expect(sessions.get(successor.id)?.pendingRespawnOpenCodeLaunch).toBeUndefined();
+            expect(sessions.get(successor.id)?.pendingRespawnArgvLaunch).toBeUndefined();
             expect(createTmuxSessionMock).toHaveBeenCalledTimes(1);
           }
         }
+      },
+    );
+
+    it.each(["verified-image", "uncertain-live", "uncertain-absent", "text"] as const)(
+      "guards the first Codex Respawn Restore with %s startup",
+      async (scenario) => {
+        seedManagedAccounts("codex");
+        const { source, successor, sessions } = pendingCompletedRespawnFixture("codex");
+        const codex = await vi.importActual<typeof codexModule>("../../src/agents/codex.js");
+        const hasImage = scenario !== "text";
+        const artifactId = "startup.png";
+        const imagePrompt = "Use the unique attached reference";
+        const { endpoint: _endpoint, token: _token, ...auth } = registration("codex");
+        const activeRegistration = { ...registration("codex"), generation: 2 };
+        authProxyRegisterSessionMock.mockResolvedValue(activeRegistration);
+        sessions.set(successor.id, {
+          ...successor,
+          auth,
+          prompt:
+            scenario === "verified-image"
+              ? imagePrompt
+              : hasImage
+                ? ""
+                : "Send this as normal Codex text",
+          ...(hasImage ? { startupAttachmentIds: [artifactId] } : {}),
+        });
+        if (hasImage) {
+          readSessionArtifactMock.mockReturnValue({
+            id: artifactId,
+            path: join(TEST_DATA_DIR, artifactId),
+            name: artifactId,
+          });
+        }
+        mockOwnershipAgent("codex");
+        buildAgentLaunchPlanMock.mockImplementation((_agent, prompt, options) =>
+          codex.buildCodexPlan(prompt, options),
+        );
+        let paneCreated = false;
+        isProcessRunningInTmuxMock.mockImplementation(async () => paneCreated);
+        findAgentSessionIdMock.mockResolvedValue("global-sibling");
+        const root = join(TEST_DATA_DIR, "codex-argv-private");
+        codexHookHomePathMock.mockReturnValue(root);
+        const rolloutFile = join(root, "sessions", "rollout-new.jsonl");
+        if (scenario === "verified-image") {
+          mkdirSync(dirname(rolloutFile), { recursive: true });
+          writeFileSync(join(dirname(rolloutFile), "rollout-old.jsonl"), "");
+        }
+        const privateId = "019d00e2-364b-7292-8e93-9bf5f1e0ad03";
+        createTmuxSessionMock.mockImplementation(async ({ beforeLaunch, launchCommand }) => {
+          expect(launchCommand.includes("--image")).toBe(hasImage);
+          if (scenario === "verified-image")
+            expect(launchCommand.split(imagePrompt)).toHaveLength(2);
+          if (hasImage)
+            expect(sessions.get(successor.id)?.pendingRespawnArgvLaunch).toMatchObject({
+              launchCommand,
+              auth: { provider: "codex", generation: 2 },
+            });
+          else expect(sessions.get(successor.id)?.pendingRespawnArgvLaunch).toBeUndefined();
+          beforeLaunch?.();
+          if (scenario.startsWith("uncertain")) {
+            paneCreated = scenario === "uncertain-live";
+            throw new Error("tmux response lost after image startup");
+          }
+          paneCreated = true;
+          if (hasImage) {
+            mkdirSync(dirname(rolloutFile), { recursive: true });
+            writeFileSync(rolloutFile, "");
+            readCodexRolloutStateMock.mockResolvedValue({
+              rollout: { filePath: rolloutFile, state: "working" },
+              rateLimit: null,
+              threadId: privateId,
+            });
+          }
+        });
+        const service = await createDisposedSessionService();
+        if (scenario.startsWith("uncertain")) {
+          await expect(service.restore(successor.id)).rejects.toThrow(
+            "Codex may have received the task",
+          );
+          expect(authProxyRevokeSessionMock).not.toHaveBeenCalled();
+          expect(await service.getConversation(successor.id)).toMatchObject({ entries: [] });
+          service.dispose();
+          const restarted = await createDisposedSessionService();
+          await expect(restarted.restore(successor.id)).rejects.toThrow(
+            "Codex may have received the task",
+          );
+          await expect(restarted.respawn(source.id)).rejects.toThrow(
+            "Codex may have received the task",
+          );
+          if (scenario === "uncertain-absent") {
+            lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: null });
+            await expect(
+              restarted.kill(successor.id, { force: true, skipPrCheck: true }),
+            ).resolves.toMatchObject({ status: "killed" });
+            expect(authProxyRevokeSessionMock).toHaveBeenCalledExactlyOnceWith(successor.id);
+            expect(sessions.get(successor.id)?.pendingRespawnArgvLaunch).toBeUndefined();
+          }
+        } else {
+          await expect(service.restore(successor.id)).resolves.toMatchObject({ status: "running" });
+          expect(sessions.get(successor.id)?.pendingRespawnArgvLaunch).toBeUndefined();
+          if (hasImage) {
+            expect(sessions.get(successor.id)?.agentSessionId).toBe(privateId);
+            expect(readCodexRolloutStateMock).toHaveBeenCalledWith(join(root, "sessions"));
+            expect(findAgentSessionIdMock).not.toHaveBeenCalled();
+            expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+          } else {
+            expect(sendMessageToTmuxMock).toHaveBeenCalledWith(
+              successor.id,
+              expect.stringContaining("Send this as normal Codex text"),
+              expect.anything(),
+            );
+          }
+        }
+        expect(createTmuxSessionMock).toHaveBeenCalledTimes(1);
       },
     );
 

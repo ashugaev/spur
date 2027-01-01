@@ -2084,25 +2084,6 @@ function validateDurableSpawnFields(session: SessionRecord): void {
   if (session.pendingCompletedRespawnSource !== undefined) {
     validateCompletedRespawnSource(session, session.pendingCompletedRespawnSource);
   }
-  if (session.pendingRespawnOpenCodeLaunch !== undefined) {
-    const label = "pending Respawn OpenCode launch";
-    const issuance = durableObject(
-      session.pendingRespawnOpenCodeLaunch,
-      ["agentLaunchId", "launchCommand"],
-      label,
-    );
-    durableCheck(
-      session.agent === "opencode" &&
-        session.pendingCompletedRespawnSource !== undefined &&
-        session.spawnIntent === undefined &&
-        session.agentLaunchId === undefined &&
-        session.agentSessionId === undefined &&
-        session.launchCommand === "" &&
-        durableString(issuance["agentLaunchId"]) &&
-        durableString(issuance["launchCommand"]),
-      label,
-    );
-  }
   if (session.spawnIntent === undefined) return;
   durableCheck(
     session.spawnReceipt !== undefined && !isTerminalSessionStatus(session.status),
@@ -2437,8 +2418,46 @@ function normalizeClaudeStatusOwner(value: unknown): SessionRecord["claudeStatus
   };
 }
 
+function normalizePendingRespawnArgvLaunch(
+  session: SessionRecord,
+): SessionRecord["pendingRespawnArgvLaunch"] {
+  const legacy =
+    "pendingRespawnOpenCodeLaunch" in session ? session.pendingRespawnOpenCodeLaunch : undefined;
+  const value =
+    session.pendingRespawnArgvLaunch === undefined ? legacy : session.pendingRespawnArgvLaunch;
+  if (value === undefined) return undefined;
+  const label = "pending Respawn argv launch";
+  const issuance = durableObject(value, ["agentLaunchId", "launchCommand", "auth"], label);
+  const auth =
+    issuance["auth"] === undefined
+      ? undefined
+      : authSessionSchema.strict().safeParse(issuance["auth"]);
+  const launchId = issuance["agentLaunchId"];
+  const launchCommand = issuance["launchCommand"];
+  durableCheck(
+    (session.agent === "opencode" || session.agent === "codex") &&
+      (legacy === undefined ||
+        (session.agent === "opencode" && session.pendingRespawnArgvLaunch === undefined)) &&
+      session.pendingCompletedRespawnSource !== undefined &&
+      session.spawnIntent === undefined &&
+      session.agentLaunchId === undefined &&
+      session.agentSessionId === undefined &&
+      session.launchCommand === "" &&
+      (auth === undefined ||
+        (session.agent === "codex" &&
+          auth.success &&
+          auth.data.provider === "codex" &&
+          auth.data.sessionId === session.id)) &&
+      durableString(launchId) &&
+      durableString(launchCommand),
+    label,
+  );
+  return { agentLaunchId: launchId, launchCommand, ...(auth?.success ? { auth: auth.data } : {}) };
+}
+
 function normalizeSessionRecord(session: SessionRecord): SessionRecord {
   validateDurableSpawnFields(session);
+  const pendingRespawnArgvLaunch = normalizePendingRespawnArgvLaunch(session);
   const taskDispatchReceipt = validateTaskDispatchReceipt(session);
   const normalizedSession = normalizeSessionPrBinding(session);
   const heldSendStamps = normalizeHeldSendStamps(normalizedSession.heldSendStamps);
@@ -2642,9 +2661,7 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     ...(normalizedSession.pendingCompletedRespawnSource !== undefined
       ? { pendingCompletedRespawnSource: normalizedSession.pendingCompletedRespawnSource }
       : {}),
-    ...(normalizedSession.pendingRespawnOpenCodeLaunch !== undefined
-      ? { pendingRespawnOpenCodeLaunch: normalizedSession.pendingRespawnOpenCodeLaunch }
-      : {}),
+    ...(pendingRespawnArgvLaunch ? { pendingRespawnArgvLaunch } : {}),
     ...(taskDispatchReceipt ? { taskDispatchReceipt } : {}),
     ...(normalizedSession.originalTaskPrompt
       ? { originalTaskPrompt: normalizedSession.originalTaskPrompt }
