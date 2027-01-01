@@ -78,10 +78,11 @@ async function setup(overrides: Partial<Record<string, LinearBacklogConfig | und
     plain: undefined,
     ...overrides,
   };
+  const active = { dataDir };
   const service = (transportOverride = transport) =>
     new LinearBacklogService({
       hasProject: (project) => project in configs,
-      getDataDir: () => dataDir,
+      getDataDir: () => active.dataDir,
       getLinearBacklog: (project) => configs[project],
       transport: transportOverride,
     });
@@ -113,7 +114,7 @@ async function setup(overrides: Partial<Record<string, LinearBacklogConfig | und
         "2026-12-25T00:00:00.000Z",
       ),
     );
-  return { dataDir, transport, service, count, db, makeTask, configs };
+  return { dataDir, active, transport, service, count, db, makeTask, configs };
 }
 
 async function failure(promise: Promise<unknown>): Promise<TaskErrorPayload> {
@@ -381,4 +382,31 @@ it("writes nothing when the config scope changes between the Linear read and the
       ),
     ).toEqual([]);
   }
+});
+
+it("writes nothing when the task store changes between the Linear read and the commit", async () => {
+  const { service, active, dataDir, transport, count, db } = await setup();
+  const next = await createTempDir("spur-linear-backlog-next-");
+  roots.push(next);
+  const swapping = vi.fn(async (url: string, init: RequestInit) => {
+    const response = await transport(url, init);
+    if (String(init.body).includes("query Issues")) active.dataDir = next;
+    return response;
+  });
+  const payload = await failure(service(swapping).bind(take));
+  expect(payload.code).toBe("binding_conflict");
+  expect(count("tasks")).toBe(0);
+  expect(
+    db((reader) =>
+      reader.prepare("SELECT name FROM sqlite_schema WHERE name LIKE 'task_issue_claim%'").all(),
+    ),
+  ).toEqual([]);
+  expect(readdirSync(next)).toEqual([]);
+
+  const retry = await service().bind(take);
+  expect(retry.status).toBe(201);
+  expect(dataDir).not.toBe(next);
+  expect(runTaskTransaction(taskStore, next, (tx) => tx.list("api", { limit: 10 }))).toHaveLength(
+    1,
+  );
 });

@@ -147,9 +147,12 @@ export class LinearBacklogService {
       true,
       undefined,
       (tx) => {
-        // The read above awaited; a config reload may have changed the scope it verified.
+        // The read above awaited; a config reload may have changed the scope it verified
+        // or the store this transaction writes.
         const active = this.config(project);
-        if (scopeKey(active) !== scopeKey(config)) throw conflict();
+        if (bindingKey(this.deps.getDataDir(), active) !== bindingKey(dataDir, config)) {
+          throw conflict();
+        }
         const claim = claimTaskIssue(tx, scope, issueId, intent);
         if (!("receipt" in claim)) return claim.status;
         const task = viewOf(tx, project, claim.receipt.taskId);
@@ -198,8 +201,9 @@ export class LinearBacklogService {
   }
 }
 
-function scopeKey(config: LinearBacklogConfig): string {
+function bindingKey(dataDir: string, config: LinearBacklogConfig): string {
   return JSON.stringify([
+    dataDir,
     config.organizationId,
     config.teamId,
     config.trackerProjectId,
