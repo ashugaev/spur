@@ -215,31 +215,105 @@ describe("explicit PR alert policy", () => {
       ...overrides,
     });
 
+    const OLD = "2026-01-01T00:00:00Z";
+    const NEW = "2026-01-02T00:00:00Z";
+    const successor = (id: string, overrides: Partial<SessionRecord> = {}): SessionRecord =>
+      bound(id, { handoffSourceId: "api-1", createdAt: NEW, ...overrides });
+
+    // `pollable` is the cycle's candidate list; expected maps each member to its result.
     it.each([
-      ["founder", "api-1", {}, undefined, true],
-      ["handoff successor", "api-3", { handoffSourceId: "api-1" }, undefined, true],
-      ["reuse non-founder", "api-2", {}, undefined, false],
-      ["read-only founder", "api-1", { restrictWrites: true }, undefined, false],
-      ["founder without a worktree", "api-1", { worktree: false }, undefined, false],
-      ["claimed owner", "api-2", {}, "api-2", true],
-      ["founder of a workspace claimed by another", "api-1", {}, "api-2", false],
-    ] as const)("%s", async (_name, id, overrides, claimedBy, expected) => {
+      ["founder alone", [bound("api-1")], undefined, { "api-1": true }],
+      [
+        "reuse non-founder-line member",
+        [bound("api-1"), bound("api-2", { createdAt: NEW })],
+        undefined,
+        { "api-1": true, "api-2": false },
+      ],
+      [
+        "stale-parked founder and newer running successor",
+        [bound("api-1", { status: "stopped", stopReason: "stale_timeout" }), successor("api-3")],
+        undefined,
+        { "api-1": false, "api-3": true },
+      ],
+      [
+        "successor absent from the list (spawning)",
+        [bound("api-1")],
+        undefined,
+        { "api-1": true, "api-3": false },
+      ],
+      [
+        "two successors of one source: newest only",
+        [
+          bound("api-1"),
+          successor("api-3", { createdAt: "2026-01-02T00:00:00Z" }),
+          successor("api-4", { createdAt: "2026-01-03T00:00:00Z" }),
+        ],
+        undefined,
+        { "api-1": false, "api-3": false, "api-4": true },
+      ],
+      [
+        "createdAt outranks id",
+        [bound("api-1", { createdAt: NEW }), successor("api-3", { createdAt: OLD })],
+        undefined,
+        { "api-1": true, "api-3": false },
+      ],
+      [
+        "equal createdAt: higher id wins",
+        [bound("api-1"), successor("api-3"), successor("api-4")],
+        undefined,
+        { "api-1": false, "api-3": false, "api-4": true },
+      ],
+      [
+        "claimed workspace: owner only regardless of age",
+        [bound("api-1"), successor("api-3")],
+        "api-1",
+        { "api-1": true, "api-3": false },
+      ],
+      [
+        "claimed by a non-founder-line member",
+        [bound("api-1"), bound("api-2", { createdAt: OLD })],
+        "api-2",
+        { "api-1": false, "api-2": true },
+      ],
+      [
+        "read-only newest successor: predecessor keeps it",
+        [bound("api-1"), successor("api-3", { restrictWrites: true })],
+        undefined,
+        { "api-1": true, "api-3": false },
+      ],
+      [
+        "newest successor without a worktree: predecessor keeps it",
+        [bound("api-1"), successor("api-3", { worktree: false })],
+        undefined,
+        { "api-1": true, "api-3": false },
+      ],
+      [
+        "read-only founder alone",
+        [bound("api-1", { restrictWrites: true })],
+        undefined,
+        { "api-1": false },
+      ],
+    ] as const)("%s", async (_name, pollable, claimedBy, expected) => {
       const dataDir = await createTempDir("spur-live-branch-owner-");
       directories.push(dataDir);
-      for (const member of ["api-1", "api-2"]) writeSession(dataDir, bound(member));
-      writeSession(dataDir, bound("api-3", { handoffSourceId: "api-1" }));
+      for (const member of pollable) writeSession(dataDir, member);
       writeWorkspaceState(dataDir, "api-1", {
         pr,
         ...(claimedBy ? { prAlertOwner: { state: "owned", sessionId: claimedBy } } : {}),
       });
-      expect(mayProvePrHeadByLiveBranch(dataDir, bound(id, overrides))).toBe(expected);
+      const winners = new Map<string, string | null>();
+      for (const [id, result] of Object.entries(expected)) {
+        const member = pollable.find((candidate) => candidate.id === id) ?? bound(id);
+        expect(mayProvePrHeadByLiveBranch(dataDir, member, pollable, winners), id).toBe(result);
+      }
     });
 
     it("rejects a session with no bound PR", async () => {
       const dataDir = await createTempDir("spur-live-branch-owner-");
       directories.push(dataDir);
       writeWorkspaceState(dataDir, "api-1", { pr });
-      expect(mayProvePrHeadByLiveBranch(dataDir, session("api-1"))).toBe(false);
+      const founder = session("api-1");
+      expect(mayProvePrHeadByLiveBranch(dataDir, founder, [founder])).toBe(false);
     });
 
     it("rejects a founder whose workspace is bound to another PR", async () => {
@@ -248,7 +322,8 @@ describe("explicit PR alert policy", () => {
       writeWorkspaceState(dataDir, "api-1", {
         pr: { ...pr, number: 43, url: "https://github.com/example/repo/pull/43" },
       });
-      expect(mayProvePrHeadByLiveBranch(dataDir, bound("api-1"))).toBe(false);
+      const founder = bound("api-1");
+      expect(mayProvePrHeadByLiveBranch(dataDir, founder, [founder])).toBe(false);
     });
   });
 });

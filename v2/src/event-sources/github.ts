@@ -701,6 +701,7 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
         pollableSessions.push(session);
       }
 
+      const liveWinners = new Map<string, string | null>();
       const { results: collectedBySession, commit: commitReviewState } =
         await stageGitHubSignalsBatch(
           pollableSessions,
@@ -710,7 +711,7 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
           deps.config.maxReviewBatchTargets,
           deps.config.selfMarker,
           deps.config.ignoreChecks,
-          (candidate) => mayProvePrHeadByLiveBranch(deps.dataDir, candidate),
+          (candidate) => mayProvePrHeadByLiveBranch(deps.dataDir, candidate, sessions, liveWinners),
         );
       // The code below is synchronous, so this is its only abort point. An abandoned
       // poll must neither emit nor persist: a replacement generation may already hold a

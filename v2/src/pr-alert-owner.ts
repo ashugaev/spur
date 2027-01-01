@@ -107,11 +107,7 @@ export function allowsLaneVerdict(
     : allowsPrAlertIdentity(dataDir, session, identity);
 }
 
-/**
- * The one session per PR-bound workspace that may prove PR head ownership through its live
- * worktree branch: writable, owning a Spur worktree, and the lane-verdict recipient.
- */
-export function mayProvePrHeadByLiveBranch(dataDir: string, session: SessionRecord): boolean {
+function passesLiveBranchChecks(dataDir: string, session: SessionRecord): boolean {
   return (
     session.worktree === true &&
     session.restrictWrites !== true &&
@@ -122,6 +118,41 @@ export function mayProvePrHeadByLiveBranch(dataDir: string, session: SessionReco
       repo: session.pr.repo,
     })
   );
+}
+
+/**
+ * The one session per PR-bound workspace that may prove PR head ownership through its live
+ * worktree branch: the newest (createdAt, then id) of `sessions` in the workspace that owns a
+ * writable Spur worktree and is the lane-verdict recipient. `winners` caches the result per
+ * workspace; pass one map per poll cycle.
+ */
+export function mayProvePrHeadByLiveBranch(
+  dataDir: string,
+  session: SessionRecord,
+  sessions: readonly SessionRecord[],
+  winners: Map<string, string | null> = new Map(),
+): boolean {
+  if (!passesLiveBranchChecks(dataDir, session)) return false;
+  const workspaceId = workspaceIdOf(session);
+  let winner = winners.get(workspaceId);
+  if (winner === undefined) {
+    let newest: SessionRecord | null = null;
+    for (const candidate of sessions) {
+      if (workspaceIdOf(candidate) !== workspaceId || !passesLiveBranchChecks(dataDir, candidate)) {
+        continue;
+      }
+      if (
+        !newest ||
+        candidate.createdAt > newest.createdAt ||
+        (candidate.createdAt === newest.createdAt && candidate.id > newest.id)
+      ) {
+        newest = candidate;
+      }
+    }
+    winner = newest?.id ?? null;
+    winners.set(workspaceId, winner);
+  }
+  return winner === session.id;
 }
 
 function hasLaneVerdict(batch: PersistedSendBatch): boolean {

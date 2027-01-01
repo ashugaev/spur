@@ -2406,6 +2406,84 @@ describe("github source", () => {
           const emit = await run([successor]);
           expect(emitsFor(emit, "github:changes_requested", "api-e5f6")).toHaveLength(1);
         });
+
+        describe("handoff window", () => {
+          const parked = () =>
+            makeSession({
+              status: "stopped",
+              stopReason: "stale_timeout",
+              branch: "feature/spawn",
+              createdAt: "2026-04-26T09:00:00.000Z",
+            });
+          const newer = (status: SessionRecord["status"] = "running") =>
+            makeSession({
+              id: "api-e5f6",
+              workspaceId: "api-a1b2",
+              handoffSourceId: "api-a1b2",
+              branch: "feature/spawn",
+              createdAt: "2026-04-26T10:00:00.000Z",
+              status,
+            });
+          const crView = () => dirtyView({ reviewDecision: "CHANGES_REQUESTED" });
+          const seed = () => {
+            readSessionMock.mockImplementation((_dataDir: string, id: string) =>
+              id === "api-a1b2" ? parked() : null,
+            );
+            readReviewSourceSnapshotsMock.mockReturnValue(emptyFor("api-a1b2", "api-e5f6"));
+            readCurrentBranchMock.mockResolvedValue(LIVE);
+          };
+
+          it.each([false, true])(
+            "emits only to the running successor of a stale-parked predecessor (successor first: %s)",
+            async (successorFirst) => {
+              seed();
+              listSessionsMock.mockReturnValue(
+                successorFirst ? [newer(), parked()] : [parked(), newer()],
+              );
+              mockLifecyclePoll(crView());
+              const emit = vi.fn();
+              const handle = await startLifecycle(emit);
+              handle.stop();
+              expect(emitsFor(emit, "github:changes_requested", "api-e5f6")).toHaveLength(1);
+              expect(emitsFor(emit, "github:changes_requested", "api-a1b2")).toHaveLength(0);
+              expect(
+                emit.mock.calls.filter(([name]) => name === "github:changes_requested"),
+              ).toHaveLength(1);
+            },
+          );
+
+          it("returns ownership to the predecessor when the handoff aborts, once", async () => {
+            seed();
+            listSessionsMock.mockReturnValue([parked(), newer()]);
+            mockLifecyclePoll(crView());
+            const emit = vi.fn();
+            const handle = await startRepollable(emit);
+            handle.runOnStart?.();
+            await flushPollCycle();
+            expect(emitsFor(emit, "github:changes_requested", "api-e5f6")).toHaveLength(1);
+            expect(emitsFor(emit, "github:changes_requested", "api-a1b2")).toHaveLength(0);
+
+            listSessionsMock.mockReturnValue([parked(), newer("killed")]);
+            await repoll(handle, crView(), LIVE);
+            expect(emitsFor(emit, "github:changes_requested", "api-a1b2")).toHaveLength(1);
+
+            await repoll(handle, crView(), LIVE);
+            expect(emitsFor(emit, "github:changes_requested", "api-a1b2")).toHaveLength(1);
+            expect(emitsFor(emit, "github:changes_requested", "api-e5f6")).toHaveLength(1);
+            handle.stop();
+          });
+
+          it("keeps the predecessor as owner while the successor is still spawning", async () => {
+            seed();
+            listSessionsMock.mockReturnValue([parked(), newer("spawning")]);
+            mockLifecyclePoll(crView());
+            const emit = vi.fn();
+            const handle = await startLifecycle(emit);
+            handle.stop();
+            expect(emitsFor(emit, "github:changes_requested", "api-a1b2")).toHaveLength(1);
+            expect(gatedEmits(emit, "api-e5f6")).toHaveLength(0);
+          });
+        });
       });
     });
   });
