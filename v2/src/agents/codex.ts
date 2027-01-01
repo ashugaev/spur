@@ -2250,18 +2250,22 @@ export async function scanCodexStartupReceipt(
           path,
           handle: { fd },
         } = target;
-        let observed = lstatSync(path);
-        if (!sameCodexRolloutStat(fstatSync(fd), observed)) return false;
+        const allowsAppend = receipt.boundary === "input_received" && outcome.kind === "confirmed";
+        const follows = (prior: Stats, next: Stats) =>
+          sameCodexRolloutStat(next, prior) ||
+          (allowsAppend &&
+            next.isFile() &&
+            sameCodexRolloutFile(next, prior) &&
+            next.size > prior.size);
+        const sample = (prior: Stats): Stats | null => {
+          const held = fstatSync(fd);
+          const pathname = lstatSync(path);
+          return follows(prior, held) && follows(held, pathname) ? pathname : null;
+        };
+        let observed = sample(lastTargetStat);
+        if (!observed) return false;
         if (sameCodexRolloutStat(observed, lastTargetStat)) return true;
-        if (
-          receipt.boundary !== "input_received" ||
-          outcome.kind !== "confirmed" ||
-          !match ||
-          !observed.isFile() ||
-          !sameCodexRolloutFile(observed, lastTargetStat) ||
-          observed.size <= lastTargetStat.size
-        )
-          return false;
+        if (!match) return false;
         // Retry once if only append growth races the bounded descriptor read.
         for (let attempt = 0; attempt < 2; attempt++) {
           if (
@@ -2270,13 +2274,12 @@ export async function scanCodexStartupReceipt(
             expired()
           )
             return false;
-          const latest = lstatSync(path);
-          if (!sameCodexRolloutStat(fstatSync(fd), latest)) return false;
+          const latest = sample(observed);
+          if (!latest) return false;
           if (sameCodexRolloutStat(latest, observed)) {
             lastTargetStat = latest;
             return true;
           }
-          if (!sameCodexRolloutFile(latest, observed) || latest.size <= observed.size) return false;
           observed = latest;
         }
         return false;
