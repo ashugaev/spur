@@ -1250,6 +1250,7 @@ describe("SessionService", () => {
     it.each(["completed", "killed", "errored"] as const)(
       "carries effective links and configured tags from a %s source",
       async (status) => {
+        if (status === "completed") mockAbsentRespawnSourcePanes();
         loadConfigMock.mockReturnValue({
           ...baseConfig(),
           tags: [{ name: "feature", description: "feature work", color: "#3fb950" }],
