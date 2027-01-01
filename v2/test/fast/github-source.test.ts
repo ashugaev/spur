@@ -3079,6 +3079,24 @@ describe("github source", () => {
                 expect(clearGitHubMergeConflictRestoreReplayMock).toHaveBeenCalledTimes(1);
               });
 
+              it("T39: restore replay never emits an as-if-owner conflict for an unowned session", async () => {
+                readReviewSourceSnapshotsMock.mockReturnValue(
+                  new Map([["api-a1b2", storedSnapshot([h1b1()])]]),
+                );
+                listSessionsMock.mockReturnValue([makeSession()]);
+                readGitHubMergeConflictRestoreReplayMock.mockReturnValue("restore-1");
+                readBranchPushUrlMock.mockResolvedValue(null);
+                // The base moved: the held h1:b1 conflict is no longer reproduced, so holding
+                // ends while GitHub shows a different conflict (h1:b2) the session does not own.
+                mockLifecyclePoll(dirtyView(baseTip("b2")));
+                const emit = vi.fn();
+                await pollOnce(emit);
+                expect(conflictsFor(emit)).toHaveLength(0);
+                expect(lastSnapshot().signals.has("merge_conflict")).toBe(false);
+                expect(lastSnapshot().gatedBaseline?.has("merge_conflict")).toBe(false);
+                expect(clearGitHubMergeConflictRestoreReplayMock).toHaveBeenCalledTimes(1);
+              });
+
               it("T36: a never-owner's first poll writes an explicit empty baseline", async () => {
                 readReviewSourceSnapshotsMock.mockReturnValue(new Map());
                 listSessionsMock.mockReturnValue([makeSession()]);
