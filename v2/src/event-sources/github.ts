@@ -1053,9 +1053,14 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
           const conflictBefore = gatedEff
             ? priorActive?.has("merge_conflict") || ownGated?.has("merge_conflict")
             : ownPrevious?.has("merge_conflict");
-          // A clear is minted only on a known poll: UNKNOWN is not proof the conflict cleared.
+          // A clear is minted only on a known poll that shows no conflict: UNKNOWN is not proof
+          // the conflict cleared, and an unowned session with no gated view still asks what
+          // GitHub shows as if it owned the PR.
           const mergeConflictClearId =
-            !collected.mergeableUnknown && !conflictNow && (!priorClearId || conflictBefore)
+            !collected.mergeableUnknown &&
+            !conflictNow &&
+            (!priorClearId || conflictBefore) &&
+            !(gatedEff === undefined && collected.gatedIfOwned?.().has("merge_conflict"))
               ? randomUUID()
               : priorClearId;
           const nextSnapshot: StoredReviewSnapshot = {

@@ -3416,6 +3416,20 @@ describe("github source", () => {
                 expect(lastSnapshot().mergeConflictClearId).toBe(SEEDED_CLEAR_ID);
               });
 
+              it("T43b (R11): a known poll while still unreadable never mints a clear id over a shown conflict", async () => {
+                holdSeed({ gatedBaseline: new Map(), mergeConflictClearId: undefined });
+                listSessionsMock.mockReturnValue([makeSession()]);
+                readBranchPushUrlMock.mockResolvedValue(null);
+                expect(gatedEmits(await unknownPoll())).toHaveLength(0);
+                expect(lastSnapshot().mergeConflictClearId).toBeUndefined();
+                restartFromLast();
+                expect(gatedEmits(await knownPoll(dirtyView()))).toHaveLength(0);
+                expect(lastSnapshot().mergeConflictClearId).toBeUndefined();
+                restartFromLast();
+                expect(gatedEmits(await knownPoll(dirtyView()))).toHaveLength(0);
+                expect(lastSnapshot().mergeConflictClearId).toBeUndefined();
+              });
+
               it("T42 (R11): a restore during an unconfirmed hold replays once, at the first known poll", async () => {
                 holdSeed();
                 listSessionsMock.mockReturnValue([makeSession()]);
