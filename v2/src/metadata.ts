@@ -1141,6 +1141,7 @@ function readWorkItemLifecycleFile(path: string): Map<string, WorkItemLifecycleR
           ...base,
           state,
           error: raw.error,
+          ...(raw.retryExhausted === true ? { retryExhausted: true } : {}),
         });
         continue;
       }
@@ -4138,7 +4139,17 @@ export function readPendingSpawnWork(dataDir: string): Map<string, PersistedSpaw
               (outcome.state === "succeeded" && typeof outcome.sessionId === "string") ||
               (outcome.state === "failed" &&
                 typeof outcome.error === "string" &&
-                (outcome.sessionId === undefined || typeof outcome.sessionId === "string")))
+                (outcome.sessionId === undefined || typeof outcome.sessionId === "string") &&
+                (outcome.attempts === undefined ||
+                  (typeof outcome.attempts === "number" &&
+                    Number.isSafeInteger(outcome.attempts) &&
+                    outcome.attempts > 0)) &&
+                (outcome.retryAt === undefined ||
+                  (outcome.attempts !== undefined &&
+                    outcome.sessionId === undefined &&
+                    typeof outcome.retryAt === "number" &&
+                    Number.isSafeInteger(outcome.retryAt) &&
+                    outcome.retryAt >= 0))))
           );
         })
       )
@@ -4155,7 +4166,9 @@ export function readPendingSpawnWork(dataDir: string): Map<string, PersistedSpaw
         continue;
       const successful = work.blocks.filter((block) => block.state === "succeeded");
       if (
-        work.lastSessionId !== successful.at(-1)?.sessionId ||
+        (work.lastSessionId === undefined
+          ? successful.length > 0
+          : !successful.some((block) => block.sessionId === work.lastSessionId)) ||
         (work.anchorSessionId !== undefined &&
           !successful.some((block) => block.sessionId === work.anchorSessionId))
       )
