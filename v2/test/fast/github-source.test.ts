@@ -2511,7 +2511,9 @@ describe("github source", () => {
               writeReviewSourceSnapshotMock.mock.calls
                 .filter((call) => call[4] === "api-a1b2")
                 .map((call) => call[5] as StoredReviewSnapshot);
-            const pollOnce = async (emit: ReturnType<typeof vi.fn>): Promise<void> => {
+            const pollOnce = async (
+              emit: (name: string, data?: unknown) => void,
+            ): Promise<void> => {
               const handle = await startLifecycle(emit);
               handle.stop();
             };
