@@ -29395,6 +29395,65 @@ describe("SessionService", () => {
       },
     );
 
+    it.each(["sessions symlink", "home symlink", "nested symlink", "nonregular rollout"] as const)(
+      "rejects %s in the private Codex inventory before completed-source teardown",
+      async (invalid) => {
+        seedManagedAccounts("codex");
+        const { source, successor, sessions } = pendingCompletedRespawnFixture("codex");
+        const { endpoint: _endpoint, token: _token, ...auth } = registration("codex");
+        const completedSource = requireFixtureValue(successor.pendingCompletedRespawnSource);
+        completedSource.panes = [{ pid: 101, starttime: 102 }];
+        const id = "startup.jpg";
+        const path = join(TEST_DATA_DIR, id);
+        writeFileSync(path, "exact startup image");
+        readSessionArtifactMock.mockReturnValue({ id, path, name: id });
+        sessions.set(successor.id, {
+          ...successor,
+          auth,
+          worktreePath: TEST_DATA_DIR,
+          startupAttachmentIds: [id],
+        });
+        authProxyRegisterSessionMock.mockResolvedValue({ ...registration("codex"), generation: 2 });
+        lookupTmuxSessionPanePidsMock.mockImplementation(async (name) => ({
+          status: "ok",
+          panePids: name === source.tmuxSession ? [101] : [],
+        }));
+        const reap = await import("../../src/sidecars/reap.js");
+        vi.spyOn(reap, "readProcessStarttime").mockImplementation(async (pid) => pid + 1);
+        const home = join(TEST_DATA_DIR, "codex-private");
+        const rollouts = join(home, "sessions");
+        codexHookHomePathMock.mockReturnValue(home);
+        if (invalid === "nonregular rollout") {
+          mkdirSync(join(rollouts, "nested", "rollout.jsonl"), { recursive: true });
+        } else if (invalid === "nested symlink") {
+          mkdirSync(rollouts, { recursive: true });
+          symlinkSync(TEST_DATA_DIR, join(rollouts, "nested"));
+        } else {
+          const target = join(TEST_DATA_DIR, "unowned");
+          mkdirSync(join(target, "sessions"), { recursive: true });
+          if (invalid === "sessions symlink") mkdirSync(home);
+          symlinkSync(target, invalid === "home symlink" ? home : rollouts);
+        }
+
+        const service = await createDisposedSessionService();
+        const startMcp = vi.spyOn(
+          service as unknown as { startMcpSidecars(): Promise<unknown> },
+          "startMcpSidecars",
+        );
+        await expect(service.restore(successor.id)).rejects.toThrow(
+          "private Codex rollout inventory",
+        );
+        expect(ensureSessionSlotToolMock).not.toHaveBeenCalled();
+        expect(startMcp).not.toHaveBeenCalled();
+        expect(killTmuxSessionMock).not.toHaveBeenCalled();
+        expect(terminateDetachedSessionProcessesMock).not.toHaveBeenCalled();
+        expect(createTmuxSessionMock).not.toHaveBeenCalled();
+        expect(authProxyRevokeSessionMock).toHaveBeenCalledExactlyOnceWith(successor.id);
+        expect(sessions.get(successor.id)?.pendingRespawnArgvLaunch).toBeUndefined();
+        expect(sessions.get(successor.id)?.pendingCompletedRespawnSource).toEqual(completedSource);
+      },
+    );
+
     it.each([
       "verified-image",
       "assistant-append",
@@ -29403,6 +29462,7 @@ describe("SessionService", () => {
       "changed-receipt",
       "changed-foreground",
       "changed-pane",
+      "pre-argv-inventory-drift",
       "uncertain-live",
       "uncertain-absent",
       "text",
@@ -29461,6 +29521,9 @@ describe("SessionService", () => {
       const root = join(TEST_DATA_DIR, "codex-argv-private");
       codexHookHomePathMock.mockReturnValue(root);
       const rolloutFile = join(root, "sessions", "rollout-new.jsonl");
+      if (scenario === "image-only") mkdirSync(root);
+      if (scenario === "pre-argv-inventory-drift")
+        mkdirSync(dirname(rolloutFile), { recursive: true });
       if (scenario === "verified-image") {
         mkdirSync(dirname(rolloutFile), { recursive: true });
         const timestamp = new Date(0).toISOString();
@@ -29519,6 +29582,9 @@ describe("SessionService", () => {
             auth: { provider: "codex", generation: 2 },
           });
         else expect(sessions.get(successor.id)?.pendingRespawnArgvLaunch).toBeUndefined();
+        if (scenario === "pre-argv-inventory-drift") {
+          writeFileSync(rolloutFile, "{}\n");
+        }
         beforeLaunch?.();
         if (scenario.startsWith("uncertain")) {
           paneCreated = scenario === "uncertain-live";
@@ -29572,6 +29638,20 @@ describe("SessionService", () => {
         }
       });
       const service = await createDisposedSessionService();
+      if (scenario === "pre-argv-inventory-drift") {
+        await expect(service.restore(successor.id)).rejects.toThrow(
+          "private Codex rollout inventory",
+        );
+        expect(paneCreated).toBe(false);
+        expect(scan).not.toHaveBeenCalled();
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+        expect(authProxyRevokeSessionMock).toHaveBeenCalledExactlyOnceWith(successor.id);
+        expect(sessions.get(successor.id)?.pendingRespawnArgvLaunch).toBeUndefined();
+        expect(sessions.get(successor.id)?.pendingCompletedRespawnSource).toEqual(
+          successor.pendingCompletedRespawnSource,
+        );
+        return;
+      }
       if (scenario === "changed-pane") {
         vi.spyOn(
           service as unknown as {

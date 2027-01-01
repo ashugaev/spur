@@ -229,7 +229,7 @@ import {
 import {
   CODEX_HOME_DIR,
   CODEX_RESUME_KEEP,
-  collectJsonlFiles,
+  capturePrivateCodexLaunchInventory,
   codexArgsSelectProvider,
   codexCommand,
   codexHookHomePath,
@@ -37610,7 +37610,6 @@ export class SessionService {
               buildSessionPrompt(current.prompt, planMode, restrictWrites, mode),
             ].join("\n\n")
           : restorePrompt;
-      const codexImageArgvLaunch = codexRetainedStartup && startupImagePaths.length > 0;
       if (codexRetainedStartup && retainedStartupIds.length > 0) {
         codexStartupAttachments = await this.captureCodexStartupAttachments(
           current,
@@ -37631,6 +37630,22 @@ export class SessionService {
         )
           throw invalidCodexStartupAttachments();
       }
+      const requiresCodexStartupInventory = codexRetainedStartup && startupImagePaths.length > 0;
+      const codexImageArgvLaunch = requiresCodexStartupInventory
+        ? await wait(
+            capturePrivateCodexLaunchInventory(this.codexSessionsDir(sessionId), operation?.signal),
+          )
+        : null;
+      const invalidCodexStartupInventory = () =>
+        new SessionStartingError(
+          `Cannot verify the private Codex rollout inventory for ${sessionId}.`,
+        );
+      if (requiresCodexStartupInventory && !codexImageArgvLaunch)
+        throw invalidCodexStartupInventory();
+      const assertCodexStartupInventory = () => {
+        if (codexImageArgvLaunch && !codexImageArgvLaunch.revalidate())
+          throw invalidCodexStartupInventory();
+      };
       const sessionToolDir = this.prepareSessionTools(current.id, current.agent, current.project);
       const managedLaunch = await managedAuthLaunch(
         authRegistration,
@@ -37640,6 +37655,7 @@ export class SessionService {
       );
       operation?.assertActive();
       assertCodexStartupAttachments();
+      assertCodexStartupInventory();
       const mcpStart = await this.startMcpSidecars(current, restoreProjectConfig, operation);
       operation?.assertActive();
       mcpSidecarUpdate = mcpStart.session;
@@ -37765,6 +37781,7 @@ export class SessionService {
           throw new Error(`Session ${sessionId} changed during restore`);
         }
         assertCodexStartupAttachments();
+        assertCodexStartupInventory();
         await this.killAgentPaneAndConfirmExit(current, {
           failOnSurvivors: true,
           ...(operation ? { operation } : {}),
@@ -37811,6 +37828,7 @@ export class SessionService {
           () => {
             const source = assertCompletedSource(completedSource);
             assertCodexStartupAttachments();
+            assertCodexStartupInventory();
             return source;
           },
           operation,
@@ -37849,6 +37867,7 @@ export class SessionService {
         };
         await withLocks(async () => {
           assertCompletedSource(completedSource);
+          assertCodexStartupInventory();
           const latest = readSession(this.config.dataDir, sessionId);
           if (!latest || latest.pendingRespawnArgvLaunch) {
             throw new SessionStartingError(`Cannot reserve the launch for ${sessionId}.`);
@@ -37882,6 +37901,7 @@ export class SessionService {
                       );
                   }
                   assertCodexStartupAttachments();
+                  assertCodexStartupInventory();
                   if (codexImageArgvLaunch) {
                     launchAttempt.codexIssuedAt ??= nowIso();
                   }
@@ -37911,8 +37931,6 @@ export class SessionService {
           operation,
         );
       } else if (codexImageArgvLaunch) {
-        const sessionsDir = this.codexSessionsDir(sessionId);
-        const priorRollouts = await wait(this.privateCodexLaunchRollouts(sessionsDir));
         await createPane();
         launched = true;
         restoreGeneration = await wait(this.capturePaneGeneration(current));
@@ -37931,8 +37949,8 @@ export class SessionService {
             `Cannot verify the Codex launch process for ${sessionId}.`,
           );
         codexStartupProof = await this.waitForPrivateCodexLaunchReceipt(
-          sessionsDir,
-          priorRollouts,
+          codexImageArgvLaunch.sessionsDir,
+          codexImageArgvLaunch.priorRollouts,
           {
             worktreePath: codexStartupAttachments.cwd,
             uncertainAt: launchAttempt.codexIssuedAt,
@@ -42103,17 +42121,6 @@ export class SessionService {
       codexHookHomePath(join(this.config.dataDir, "session-tools", sessionId)),
       "sessions",
     );
-  }
-
-  private async privateCodexLaunchRollouts(sessionsDir: string): Promise<Set<string>> {
-    try {
-      if (!(await lstat(sessionsDir)).isDirectory())
-        throw new Error("Codex's private rollout directory is unavailable.");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return new Set();
-      throw error;
-    }
-    return new Set(await collectJsonlFiles(sessionsDir, 0, true));
   }
 
   private async waitForPrivateCodexLaunchReceipt(

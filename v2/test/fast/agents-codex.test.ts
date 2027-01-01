@@ -1784,7 +1784,15 @@ describe("scanCodexRolloutForMessage", () => {
       return realPromises.writeFile(path, records.join("\n") + "\n");
     };
 
-    vi.doMock("node:fs", () => realFs);
+    let afterPrefixRead: (() => void) | undefined;
+    vi.doMock("node:fs", () => ({
+      ...realFs,
+      readSync(fd: number, buffer: Buffer, offset: number, length: number, position: number) {
+        const count = realFs.readSync(fd, buffer, offset, length, position);
+        afterPrefixRead?.();
+        return count;
+      },
+    }));
     vi.doMock("node:fs/promises", () => realPromises);
     vi.doMock("node:readline", () => realReadline);
     vi.resetModules();
@@ -1830,7 +1838,11 @@ describe("scanCodexRolloutForMessage", () => {
         base,
         root,
         file,
+        realFs,
         realPromises,
+        onPrefixRead: (callback?: () => void) => {
+          afterPrefixRead = callback;
+        },
         image,
         at,
         record,
@@ -1998,6 +2010,75 @@ describe("scanCodexRolloutForMessage", () => {
           }
           expect(pass.revalidate(), change).toBe(change === "append");
         } finally {
+          await pass.close();
+        }
+      }
+    },
+  );
+
+  startupReceiptTest(
+    "retries one Codex Restore prefix read raced by append growth",
+    async ({
+      actual,
+      realFs,
+      base,
+      root,
+      file,
+      receipt,
+      rollout,
+      writeRollout,
+      onPrefixRead,
+      signal,
+    }) => {
+      const restore = { ...receipt, boundary: "input_received" as const };
+      for (const change of [
+        "once",
+        "ongoing",
+        "mutation",
+        "replacement",
+        "shrink",
+        "queued",
+      ] as const) {
+        await writeRollout(rollout);
+        const original = realFs.readFileSync(file, "utf8");
+        const pass = await actual.scanCodexStartupReceipt(
+          root,
+          change === "queued" ? receipt : restore,
+          signal,
+        );
+        if (!pass) throw new Error("Missing startup proof pass");
+        let reads = 0;
+        try {
+          expect(pass.outcome.kind, change).toBe("confirmed");
+          realFs.appendFileSync(file, "{}\n");
+          onPrefixRead(() => {
+            if (++reads === 1) {
+              if (change === "replacement") {
+                const replacement = join(base, "replacement.jsonl");
+                realFs.writeFileSync(replacement, original);
+                realFs.renameSync(replacement, file);
+              } else if (change === "shrink") {
+                realFs.truncateSync(file, Buffer.byteLength(original));
+                return;
+              } else if (change === "mutation") {
+                const rewritten = original.replace(
+                  JSON.stringify(receipt.message),
+                  JSON.stringify("a different task"),
+                );
+                expect(rewritten).not.toBe(original);
+                realFs.writeFileSync(file, rewritten + "{}\n");
+              }
+              realFs.appendFileSync(file, "{}\n");
+            } else if (change === "ongoing") {
+              realFs.appendFileSync(file, "{}\n");
+            }
+          });
+          expect(pass.revalidate(), change).toBe(change === "once");
+          expect(reads, change).toBe(
+            change === "queued" ? 0 : change === "replacement" || change === "shrink" ? 1 : 2,
+          );
+        } finally {
+          onPrefixRead();
           await pass.close();
         }
       }
