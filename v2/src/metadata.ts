@@ -1288,13 +1288,25 @@ function writePrivateJsonFile(path: string, value: unknown): void {
   renameSync(tmpPath, path);
 }
 
+/**
+ * A persisted review snapshot. `gatedBaseline` is the session's owner-gated signals as last
+ * observed for this PR: it grows only on owning polls or at first observation. `gatedOwnedOnce`
+ * is set once an owning poll has replayed held alerts. Only the literal `true` persists.
+ * `gatedBaselineIdentity` is the PR identity the baseline was written under.
+ */
+export type StoredReviewSnapshot = ReviewSnapshot & {
+  gatedBaseline?: Map<string, ReviewSignal>;
+  gatedBaselineIdentity?: string;
+  gatedOwnedOnce?: true;
+};
+
 // Discriminates the current envelope (`{prNumber, signals}`) from the legacy
 // on-disk shape (a bare `ReviewSignal[]`) purely on `Array.isArray` — no
 // `version` field, since nothing would ever read one. A legacy file carries
 // no PR identity, so it normalizes to `prNumber: null`, which by construction
 // matches no scoped terminal key and no fresh PR number: never a skip, always
 // a re-baseline on the next poll.
-function parseReviewSnapshot(path: string): ReviewSnapshot {
+function parseReviewSnapshot(path: string): StoredReviewSnapshot {
   const parsed = JSON.parse(readFileSync(path, "utf-8")) as unknown;
   const envelope = isRecord(parsed) ? parsed : null;
   const signalsRaw = (Array.isArray(parsed) ? parsed : envelope?.signals) as
@@ -1322,6 +1334,19 @@ function parseReviewSnapshot(path: string): ReviewSnapshot {
     ...(typeof envelope?.labelEventsBaselined === "string" && envelope.labelEventsBaselined
       ? { labelEventsBaselined: envelope.labelEventsBaselined }
       : {}),
+    ...(Array.isArray(envelope?.gatedBaseline)
+      ? {
+          gatedBaseline: new Map(
+            (envelope.gatedBaseline as ReviewSignal[]).map(
+              (signal) => [signal.key, signal] satisfies [string, ReviewSignal],
+            ),
+          ),
+        }
+      : {}),
+    ...(typeof envelope?.gatedBaselineIdentity === "string" && envelope.gatedBaselineIdentity
+      ? { gatedBaselineIdentity: envelope.gatedBaselineIdentity }
+      : {}),
+    ...(envelope?.gatedOwnedOnce === true ? { gatedOwnedOnce: true as const } : {}),
     signals: new Map(
       (signalsRaw ?? []).map((signal) => [signal.key, signal] satisfies [string, ReviewSignal]),
     ),
@@ -3505,11 +3530,11 @@ export function readReviewSourceSnapshots(
   providerId: ReviewProviderId,
   projectId: string,
   sourceId: string,
-): Map<string, ReviewSnapshot> {
+): Map<string, StoredReviewSnapshot> {
   const dir = reviewSnapshotDir(dataDir, providerId, projectId, sourceId);
   if (!existsSync(dir)) return new Map();
 
-  const snapshots = new Map<string, ReviewSnapshot>();
+  const snapshots = new Map<string, StoredReviewSnapshot>();
   for (const fileName of readJsonNames(dir) ?? []) {
     const sessionId = fileName.slice(0, -".json".length);
     const snapshot = readUnlessVanished(() => parseReviewSnapshot(join(dir, fileName)));
@@ -3524,7 +3549,7 @@ export function readReviewSourceSnapshot(
   projectId: string,
   sourceId: string,
   sessionId: string,
-): ReviewSnapshot | null {
+): StoredReviewSnapshot | null {
   const path = reviewSnapshotFilePath(dataDir, providerId, projectId, sourceId, sessionId);
   return existsSync(path) ? parseReviewSnapshot(path) : null;
 }
@@ -3535,7 +3560,7 @@ export function writeReviewSourceSnapshot(
   projectId: string,
   sourceId: string,
   sessionId: string,
-  snapshot: ReviewSnapshot,
+  snapshot: StoredReviewSnapshot,
 ): void {
   writeJsonFile(reviewSnapshotFilePath(dataDir, providerId, projectId, sourceId, sessionId), {
     prNumber: snapshot.prNumber,
@@ -3549,6 +3574,13 @@ export function writeReviewSourceSnapshot(
     ...(snapshot.labelEventsBaselined !== undefined
       ? { labelEventsBaselined: snapshot.labelEventsBaselined }
       : {}),
+    ...(snapshot.gatedBaseline !== undefined
+      ? { gatedBaseline: [...snapshot.gatedBaseline.values()] }
+      : {}),
+    ...(snapshot.gatedBaselineIdentity !== undefined
+      ? { gatedBaselineIdentity: snapshot.gatedBaselineIdentity }
+      : {}),
+    ...(snapshot.gatedOwnedOnce === true ? { gatedOwnedOnce: true } : {}),
   });
 }
 

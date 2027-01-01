@@ -1,6 +1,8 @@
+import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as ghModule from "../../src/gh.js";
 import { stateBody } from "../../src/review-state.js";
+import type { StoredReviewSnapshot } from "../../src/metadata.js";
 import type { ReviewSignal, ReviewSnapshot, SessionRecord } from "../../src/types.js";
 
 const ghMock = vi.fn();
@@ -12,6 +14,7 @@ const deleteReviewSourceSnapshotMock = vi.fn();
 const readGitHubMergeConflictRestoreReplayMock = vi.fn();
 const clearGitHubMergeConflictRestoreReplayMock = vi.fn();
 const readWorkItemRegistryMock = vi.fn();
+const readPendingSendBatchesMock = vi.fn();
 const recordWorkItemMock = vi.fn();
 const readCommentSeenRegistryMock = vi.fn();
 const readIgnoredGitHubFeedbackMock = vi.fn();
@@ -37,6 +40,7 @@ const resolveWorkspaceStateMock = vi.fn();
 const readPrAlertOwnershipMock = vi.fn();
 const reviewLaneActorMock = vi.fn();
 const readSessionMock = vi.fn();
+const readCurrentBranchMock = vi.fn();
 
 vi.mock("../../src/workspace-store.js", () => ({
   resolveWorkspaceState: resolveWorkspaceStateMock,
@@ -68,6 +72,7 @@ vi.mock("../../src/metadata.js", () => ({
   readGitHubPollDisabled: readGitHubPollDisabledMock,
   readGitHubReviewPagination: readGitHubReviewPaginationMock,
   readLifecycleBaselinedSessions: readLifecycleBaselinedSessionsMock,
+  readPendingSendBatches: readPendingSendBatchesMock,
   readReviewSourceSnapshots: readReviewSourceSnapshotsMock,
   readSession: readSessionMock,
   readWorkItemRegistry: readWorkItemRegistryMock,
@@ -81,7 +86,7 @@ vi.mock("../../src/metadata.js", () => ({
   writeGitHubReviewPagination: writeGitHubReviewPaginationMock,
 }));
 vi.mock("../../src/workspace.js", () => ({
-  readCurrentBranch: vi.fn(),
+  readCurrentBranch: readCurrentBranchMock,
   readBranchPushUrl: readBranchPushUrlMock,
   readRemoteUrls: vi.fn().mockResolvedValue(new Map([["origin", "git@github.com:acme/api.git"]])),
   isGitWorktree: isGitWorktreeMock,
@@ -288,9 +293,12 @@ describe("github source", () => {
       Promise.resolve(lane === "code" ? "spur-code-review[bot]" : "spur-ui-tester[bot]"),
     );
     readSessionMock.mockReturnValue(null);
+    // No live-branch proof unless a test supplies one.
+    readCurrentBranchMock.mockReset().mockResolvedValue("HEAD");
     ghTransportMock.mockImplementation(legacyGhAdapter);
     readGitHubMergeConflictRestoreReplayMock.mockReturnValue(undefined);
     readWorkItemRegistryMock.mockReturnValue(new Set());
+    readPendingSendBatchesMock.mockReturnValue(new Map());
     readCommentSeenRegistryMock.mockReturnValue(new Set());
     readIgnoredGitHubFeedbackMock.mockReturnValue(new Set());
     listIgnoredGitHubFeedbackSessionsMock.mockReturnValue([]);
@@ -1565,19 +1573,20 @@ describe("github source", () => {
     ).toBe(false);
   });
 
+  const conflictSignal = (extra: Partial<ReviewSignal> = {}): ReviewSignal => ({
+    key: "merge_conflict",
+    kind: "merge_conflict",
+    text: "Merge conflicts are blocking this PR.",
+    ...extra,
+  });
+  const lastSnapshot = (): StoredReviewSnapshot =>
+    writeReviewSourceSnapshotMock.mock.calls.at(-1)?.[5] as StoredReviewSnapshot;
+  const conflictEmits = (emit: ReturnType<typeof vi.fn>) =>
+    emit.mock.calls.filter(([name]) => name === "github:merge_conflict");
+  const baseTip = (oid: string) => ({ baseRef: { target: { oid } } });
+
   describe("merge conflict detection", () => {
-    const conflictSignal = (extra: Partial<ReviewSignal> = {}): ReviewSignal => ({
-      key: "merge_conflict",
-      kind: "merge_conflict",
-      text: "Merge conflicts are blocking this PR.",
-      ...extra,
-    });
-    const lastSnapshot = (): ReviewSnapshot =>
-      writeReviewSourceSnapshotMock.mock.calls.at(-1)?.[5] as ReviewSnapshot;
-    const conflictEmits = (emit: ReturnType<typeof vi.fn>) =>
-      emit.mock.calls.filter(([name]) => name === "github:merge_conflict");
     const unknownView = { mergeable: "UNKNOWN", mergeStateStatus: "UNKNOWN" };
-    const baseTip = (oid: string) => ({ baseRef: { target: { oid } } });
     const recheckView = (overrides: Record<string, unknown>) => JSON.stringify(overrides);
     const recheckCalls = () =>
       ghMock.mock.calls.filter(
@@ -2021,6 +2030,1927 @@ describe("github source", () => {
       expect(revisions[0]).toBe(revisions[1]);
       expect(revisions[2]).toBe(revisions[1]);
       expect(emit.mock.calls.filter(([name]) => name === "github:ci_failed")).toHaveLength(1);
+    });
+
+    describe("base moves under an unchanged head", () => {
+      const dirty = (base: string) =>
+        prView({ mergeable: "CONFLICTING", headRefOid: "h1", ...baseTip(base) });
+
+      it("emits once when the base tip moves under an unchanged head (CLEAN -> DIRTY)", async () => {
+        readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", storedSnapshot([])]]));
+        listSessionsMock.mockReturnValue([makeSession()]);
+        mockLifecyclePoll(prView({ headRefOid: "h1", ...baseTip("b1") }));
+        const emit = vi.fn();
+        const handle = await startRepollable(emit);
+        handle.runOnStart?.();
+        await flushPollCycle();
+        expect(conflictEmits(emit)).toHaveLength(0);
+
+        mockLifecyclePoll(dirty("b2"));
+        handle.runOnStart?.();
+        await flushPollCycle();
+        expect(conflictEmits(emit)).toHaveLength(1);
+        expect(lastSnapshot().signals.get("merge_conflict")?.revision).toBe("h1:b2");
+
+        mockLifecyclePoll(dirty("b2"));
+        handle.runOnStart?.();
+        await flushPollCycle();
+        expect(conflictEmits(emit)).toHaveLength(1);
+        handle.stop();
+      });
+
+      it("does not re-emit after restart at the same head and base tip", async () => {
+        readReviewSourceSnapshotsMock.mockReturnValue(
+          new Map([
+            [
+              "api-a1b2",
+              storedSnapshot([conflictSignal({ revision: "h1:b2", changeKey: "h1:b2" })]),
+            ],
+          ]),
+        );
+        listSessionsMock.mockReturnValue([makeSession()]);
+        mockLifecyclePoll(dirty("b2"));
+        const emit = vi.fn();
+        const handle = await startLifecycle(emit);
+        expect(conflictEmits(emit)).toHaveLength(0);
+        handle.stop();
+      });
+    });
+
+    describe("ownership through the live worktree branch", () => {
+      const LIVE = "feature/native-pr-binding";
+      const GATED = [
+        "github:merge_conflict",
+        "github:changes_requested",
+        "github:ci_failed",
+        "github:out_of_date",
+      ];
+      const dirtyView = (extra: Record<string, unknown> = {}) =>
+        prView({ mergeable: "CONFLICTING", headRefOid: "h1", ...baseTip("b1"), ...extra });
+      const emitsFor = (emit: ReturnType<typeof vi.fn>, name: string, sessionId = "api-a1b2") =>
+        emit.mock.calls.filter(
+          ([emitted, data]) =>
+            emitted === name && (data as { sessionId?: string }).sessionId === sessionId,
+        );
+      const gatedEmits = (emit: ReturnType<typeof vi.fn>, sessionId = "api-a1b2") =>
+        GATED.flatMap((name) => emitsFor(emit, name, sessionId));
+      const spawnNamed = () => makeSession({ branch: "feature/spawn-name" });
+      const repoll = async (
+        handle: Awaited<ReturnType<typeof startRepollable>>,
+        view: string,
+        liveBranch: string | Error,
+      ) => {
+        if (liveBranch instanceof Error) readCurrentBranchMock.mockRejectedValue(liveBranch);
+        else readCurrentBranchMock.mockResolvedValue(liveBranch);
+        mockLifecyclePoll(view);
+        handle.runOnStart?.();
+        await flushPollCycle();
+      };
+      const emptyFor = (...ids: string[]) =>
+        new Map(ids.map((id) => [id, storedSnapshot([])] as const));
+
+      it("emits the conflict for a session whose live branch is the PR head", async () => {
+        readReviewSourceSnapshotsMock.mockReturnValue(emptyFor("api-a1b2"));
+        listSessionsMock.mockReturnValue([spawnNamed()]);
+        readCurrentBranchMock.mockResolvedValue(LIVE);
+        mockLifecyclePoll(dirtyView());
+        const emit = vi.fn();
+        const handle = await startLifecycle(emit);
+        expect(conflictEmits(emit)).toHaveLength(1);
+        expect(readBranchPushUrlMock).toHaveBeenCalledWith("/tmp/spur-worktrees/api-a1b2", LIVE);
+        handle.stop();
+      });
+
+      it("skips the live-branch read when the spawn branch is the PR head", async () => {
+        readReviewSourceSnapshotsMock.mockReturnValue(emptyFor("api-a1b2"));
+        listSessionsMock.mockReturnValue([makeSession()]);
+        mockLifecyclePoll(dirtyView());
+        const emit = vi.fn();
+        const handle = await startLifecycle(emit);
+        expect(conflictEmits(emit)).toHaveLength(1);
+        expect(readCurrentBranchMock).not.toHaveBeenCalled();
+        handle.stop();
+      });
+
+      it.each([
+        ["a read-only shared-checkout reviewer", { worktree: false, restrictWrites: true }],
+        ["a writable worktree:false session", { worktree: false }],
+      ])("keeps %s unowned when the checkout is on the PR head", async (_name, flags) => {
+        const reviewer = makeSession({
+          id: "review-x",
+          workspaceId: "review-x",
+          branch: "feature/spawn-other",
+          branchSource: "shared_workspace",
+          worktreePath: "/tmp/spur-worktrees/review-x",
+          ...flags,
+        });
+        readReviewSourceSnapshotsMock.mockReturnValue(emptyFor("api-a1b2", "review-x"));
+        listSessionsMock.mockReturnValue([makeSession(), reviewer]);
+        readCurrentBranchMock.mockResolvedValue(LIVE);
+        mockLifecyclePoll(dirtyView({ reviewDecision: "CHANGES_REQUESTED" }));
+        const emit = vi.fn();
+        const handle = await startLifecycle(emit);
+        expect(emitsFor(emit, "github:merge_conflict")).toHaveLength(1);
+        expect(emitsFor(emit, "github:changes_requested")).toHaveLength(1);
+        expect(gatedEmits(emit, "review-x")).toHaveLength(0);
+        expect(readCurrentBranchMock).not.toHaveBeenCalled();
+        handle.stop();
+      });
+
+      it.each([false, true])(
+        "does not hand a writable worktree member's ownership to a read-only one (read-only first: %s)",
+        async (readOnlyFirst) => {
+          const shared = {
+            worktree: true,
+            branch: "feature/spawn",
+            worktreePath: "/tmp/spur-worktrees/shared",
+          };
+          const writable = makeSession({ id: "w", workspaceId: "w", ...shared });
+          const readOnly = makeSession({
+            id: "r",
+            workspaceId: "r",
+            restrictWrites: true,
+            ...shared,
+          });
+          readReviewSourceSnapshotsMock.mockReturnValue(emptyFor("w", "r"));
+          listSessionsMock.mockReturnValue(
+            readOnlyFirst ? [readOnly, writable] : [writable, readOnly],
+          );
+          readCurrentBranchMock.mockResolvedValue(LIVE);
+          mockLifecyclePoll(dirtyView({ reviewDecision: "CHANGES_REQUESTED" }));
+          const emit = vi.fn();
+          const handle = await startLifecycle(emit);
+          expect(emitsFor(emit, "github:merge_conflict", "w")).toHaveLength(1);
+          expect(emitsFor(emit, "github:changes_requested", "w")).toHaveLength(1);
+          expect(gatedEmits(emit, "r")).toHaveLength(0);
+          handle.stop();
+        },
+      );
+
+      describe.each([
+        ["detached HEAD", "HEAD"],
+        ["another branch", "main"],
+        ["an unreadable worktree", new Error("missing worktree")],
+      ])("while ownership is unproven (%s)", (_name, away) => {
+        it("holds owner-gated signals across the gap", async () => {
+          readReviewSourceSnapshotsMock.mockReturnValue(emptyFor("api-a1b2"));
+          listSessionsMock.mockReturnValue([spawnNamed()]);
+          readCurrentBranchMock.mockResolvedValue(LIVE);
+          mockLifecyclePoll(prView({ reviewDecision: "CHANGES_REQUESTED" }));
+          const emit = vi.fn();
+          const handle = await startRepollable(emit);
+          handle.runOnStart?.();
+          await flushPollCycle();
+          expect(emitsFor(emit, "github:changes_requested")).toHaveLength(1);
+
+          await repoll(handle, prView({ reviewDecision: "CHANGES_REQUESTED" }), away);
+          expect(lastSnapshot().signals.has("changes_requested")).toBe(true);
+          await repoll(handle, prView({ reviewDecision: "CHANGES_REQUESTED" }), LIVE);
+          expect(emitsFor(emit, "github:changes_requested")).toHaveLength(1);
+          handle.stop();
+        });
+      });
+
+      it("holds across restart while detached and stays silent once back on the head", async () => {
+        const held = [
+          conflictSignal({ revision: "h1:b1", changeKey: "h1:b1" }),
+          {
+            key: "changes_requested",
+            kind: "changes_requested",
+            text: "Changes requested in review.",
+          } satisfies ReviewSignal,
+        ];
+        readReviewSourceSnapshotsMock.mockReturnValue(
+          new Map([["api-a1b2", storedSnapshot(held)]]),
+        );
+        listSessionsMock.mockReturnValue([spawnNamed()]);
+        readCurrentBranchMock.mockResolvedValue("HEAD");
+        const view = dirtyView({ reviewDecision: "CHANGES_REQUESTED" });
+        mockLifecyclePoll(view);
+        const emit = vi.fn();
+        const handle = await startRepollable(emit);
+        handle.runOnStart?.();
+        await flushPollCycle();
+        expect(gatedEmits(emit)).toHaveLength(0);
+        expect([...lastSnapshot().signals.keys()]).toEqual(
+          expect.arrayContaining(["merge_conflict", "changes_requested"]),
+        );
+
+        await repoll(handle, view, LIVE);
+        expect(gatedEmits(emit)).toHaveLength(0);
+        handle.stop();
+      });
+
+      it("drops a held conflict that clears while detached", async () => {
+        readReviewSourceSnapshotsMock.mockReturnValue(emptyFor("api-a1b2"));
+        listSessionsMock.mockReturnValue([spawnNamed()]);
+        readCurrentBranchMock.mockResolvedValue(LIVE);
+        mockLifecyclePoll(dirtyView());
+        const emit = vi.fn();
+        const handle = await startRepollable(emit);
+        handle.runOnStart?.();
+        await flushPollCycle();
+        expect(conflictEmits(emit)).toHaveLength(1);
+        const clearIdBefore = lastSnapshot().mergeConflictClearId;
+
+        await repoll(handle, prView({ headRefOid: "h1", ...baseTip("b1") }), "HEAD");
+        expect(lastSnapshot().signals.has("merge_conflict")).toBe(false);
+        expect(lastSnapshot().mergeConflictClearId).toBeDefined();
+        expect(lastSnapshot().mergeConflictClearId).not.toBe(clearIdBefore);
+        await repoll(handle, prView({ headRefOid: "h1", ...baseTip("b1") }), LIVE);
+        expect(gatedEmits(emit)).toHaveLength(1);
+        handle.stop();
+      });
+
+      it("drops a held conflict whose revision moved while detached, then emits once", async () => {
+        readReviewSourceSnapshotsMock.mockReturnValue(emptyFor("api-a1b2"));
+        listSessionsMock.mockReturnValue([spawnNamed()]);
+        readCurrentBranchMock.mockResolvedValue(LIVE);
+        mockLifecyclePoll(dirtyView());
+        const emit = vi.fn();
+        const handle = await startRepollable(emit);
+        handle.runOnStart?.();
+        await flushPollCycle();
+        expect(conflictEmits(emit)).toHaveLength(1);
+
+        const moved = prView({ mergeable: "CONFLICTING", headRefOid: "h1", ...baseTip("b2") });
+        await repoll(handle, moved, "HEAD");
+        expect(lastSnapshot().signals.has("merge_conflict")).toBe(false);
+        expect(conflictEmits(emit)).toHaveLength(1);
+        await repoll(handle, moved, LIVE);
+        expect(conflictEmits(emit)).toHaveLength(2);
+        expect(lastSnapshot().signals.get("merge_conflict")?.revision).toBe("h1:b2");
+        handle.stop();
+      });
+
+      describe("restore replay and owner rollback while unproven", () => {
+        const heldConflict = () =>
+          new Map([
+            [
+              "api-a1b2",
+              storedSnapshot([conflictSignal({ revision: "h1:b1", changeKey: "h1:b1" })]),
+            ],
+          ]);
+        const clean = () => prView({ headRefOid: "h1", ...baseTip("b1") });
+
+        it("defers restore replay of a held conflict until ownership is proven", async () => {
+          readReviewSourceSnapshotsMock.mockReturnValue(heldConflict());
+          readGitHubMergeConflictRestoreReplayMock.mockReturnValue("restore-1");
+          listSessionsMock.mockReturnValue([spawnNamed()]);
+          readCurrentBranchMock.mockResolvedValue("HEAD");
+          mockLifecyclePoll(dirtyView());
+          const emit = vi.fn();
+          const handle = await startRepollable(emit);
+          handle.runOnStart?.();
+          await flushPollCycle();
+          expect(conflictEmits(emit)).toHaveLength(0);
+          expect(clearGitHubMergeConflictRestoreReplayMock).not.toHaveBeenCalled();
+
+          await repoll(handle, dirtyView(), LIVE);
+          const replays = conflictEmits(emit);
+          expect(replays).toHaveLength(1);
+          expect((replays[0]?.[1] as { signals: ReviewSignal[] }).signals[0]?.revision).toBe(
+            "h1:b1:restore:restore-1",
+          );
+          expect(clearGitHubMergeConflictRestoreReplayMock).toHaveBeenCalledTimes(1);
+          handle.stop();
+        });
+
+        it("keeps the marker through a detached clear, then clears it silently once proven", async () => {
+          readReviewSourceSnapshotsMock.mockReturnValue(heldConflict());
+          readGitHubMergeConflictRestoreReplayMock.mockReturnValue("restore-1");
+          listSessionsMock.mockReturnValue([spawnNamed()]);
+          readCurrentBranchMock.mockResolvedValue("HEAD");
+          mockLifecyclePoll(clean());
+          const emit = vi.fn();
+          const handle = await startRepollable(emit);
+          handle.runOnStart?.();
+          await flushPollCycle();
+          expect(lastSnapshot().signals.has("merge_conflict")).toBe(false);
+          expect(gatedEmits(emit)).toHaveLength(0);
+          expect(clearGitHubMergeConflictRestoreReplayMock).not.toHaveBeenCalled();
+
+          await repoll(handle, clean(), LIVE);
+          expect(gatedEmits(emit)).toHaveLength(0);
+          expect(clearGitHubMergeConflictRestoreReplayMock).toHaveBeenCalledTimes(1);
+          handle.stop();
+        });
+
+        it("does not promote held alerts on owner rollback while unproven", async () => {
+          const session = spawnNamed();
+          readReviewSourceSnapshotsMock.mockReturnValue(heldConflict());
+          listSessionsMock.mockReturnValue([session]);
+          readPrAlertOwnershipMock.mockReturnValue({
+            state: "owned",
+            sessionId: session.id,
+            ownerRollbackId: "rb-1",
+          });
+          readCurrentBranchMock.mockResolvedValue("HEAD");
+          mockLifecyclePoll(dirtyView());
+          const emit = vi.fn();
+          const handle = await startRepollable(emit);
+          handle.runOnStart?.();
+          await flushPollCycle();
+          expect(conflictEmits(emit)).toHaveLength(0);
+          expect(lastSnapshot().ownerRollbackId).toBeUndefined();
+
+          await repoll(handle, dirtyView(), LIVE);
+          expect(conflictEmits(emit)).toHaveLength(1);
+          expect(lastSnapshot().ownerRollbackId).toBe("rb-1");
+
+          await repoll(handle, dirtyView(), LIVE);
+          expect(conflictEmits(emit)).toHaveLength(1);
+          handle.stop();
+        });
+      });
+
+      describe("designated live-branch owner", () => {
+        const founder = () => makeSession({ branch: "feature/spawn" });
+        const reuse = () =>
+          makeSession({ id: "api-c3d4", workspaceId: "api-a1b2", branch: "feature/spawn" });
+        const run = async (sessions: SessionRecord[]) => {
+          readReviewSourceSnapshotsMock.mockReturnValue(
+            emptyFor(...sessions.map((member) => member.id)),
+          );
+          listSessionsMock.mockReturnValue(sessions);
+          readCurrentBranchMock.mockResolvedValue(LIVE);
+          mockLifecyclePoll(dirtyView({ reviewDecision: "CHANGES_REQUESTED" }));
+          const emit = vi.fn();
+          const handle = await startLifecycle(emit);
+          handle.stop();
+          return emit;
+        };
+
+        it.each([false, true])(
+          "gives live-branch ownership to the founder only (reuse first: %s)",
+          async (reuseFirst) => {
+            const emit = await run(reuseFirst ? [reuse(), founder()] : [founder(), reuse()]);
+            expect(emitsFor(emit, "github:changes_requested", "api-a1b2")).toHaveLength(1);
+            expect(emitsFor(emit, "github:merge_conflict", "api-a1b2")).toHaveLength(1);
+            expect(gatedEmits(emit, "api-c3d4")).toHaveLength(0);
+          },
+        );
+
+        it("gives it to the claimed owner only when the workspace is claimed", async () => {
+          readPrAlertOwnershipMock.mockReturnValue({ state: "owned", sessionId: "api-c3d4" });
+          const emit = await run([founder(), reuse()]);
+          expect(emitsFor(emit, "github:changes_requested", "api-c3d4")).toHaveLength(1);
+          expect(gatedEmits(emit, "api-a1b2")).toHaveLength(0);
+        });
+
+        it("gives it to a handoff successor of the founder", async () => {
+          const successor = makeSession({
+            id: "api-e5f6",
+            workspaceId: "api-a1b2",
+            handoffSourceId: "api-a1b2",
+            branch: "feature/spawn",
+          });
+          readSessionMock.mockImplementation((_dataDir: string, id: string) =>
+            id === "api-a1b2" ? founder() : null,
+          );
+          const emit = await run([successor]);
+          expect(emitsFor(emit, "github:changes_requested", "api-e5f6")).toHaveLength(1);
+        });
+
+        describe("handoff window", () => {
+          const parked = () =>
+            makeSession({
+              status: "stopped",
+              stopReason: "stale_timeout",
+              branch: "feature/spawn",
+              createdAt: "2026-04-26T09:00:00.000Z",
+            });
+          const newer = (status: SessionRecord["status"] = "running") =>
+            makeSession({
+              id: "api-e5f6",
+              workspaceId: "api-a1b2",
+              handoffSourceId: "api-a1b2",
+              branch: "feature/spawn",
+              createdAt: "2026-04-26T10:00:00.000Z",
+              status,
+            });
+          const crView = () => dirtyView({ reviewDecision: "CHANGES_REQUESTED" });
+          const seed = () => {
+            readSessionMock.mockImplementation((_dataDir: string, id: string) =>
+              id === "api-a1b2" ? parked() : null,
+            );
+            readReviewSourceSnapshotsMock.mockReturnValue(emptyFor("api-a1b2", "api-e5f6"));
+            readCurrentBranchMock.mockResolvedValue(LIVE);
+          };
+
+          it.each([false, true])(
+            "emits only to the running successor of a stale-parked predecessor (successor first: %s)",
+            async (successorFirst) => {
+              seed();
+              listSessionsMock.mockReturnValue(
+                successorFirst ? [newer(), parked()] : [parked(), newer()],
+              );
+              mockLifecyclePoll(crView());
+              const emit = vi.fn();
+              const handle = await startLifecycle(emit);
+              handle.stop();
+              expect(emitsFor(emit, "github:changes_requested", "api-e5f6")).toHaveLength(1);
+              expect(emitsFor(emit, "github:changes_requested", "api-a1b2")).toHaveLength(0);
+              expect(
+                emit.mock.calls.filter(([name]) => name === "github:changes_requested"),
+              ).toHaveLength(1);
+            },
+          );
+
+          it("returns ownership to the predecessor when the handoff aborts, once", async () => {
+            seed();
+            listSessionsMock.mockReturnValue([parked(), newer()]);
+            mockLifecyclePoll(crView());
+            const emit = vi.fn();
+            const handle = await startRepollable(emit);
+            handle.runOnStart?.();
+            await flushPollCycle();
+            expect(emitsFor(emit, "github:changes_requested", "api-e5f6")).toHaveLength(1);
+            expect(emitsFor(emit, "github:changes_requested", "api-a1b2")).toHaveLength(0);
+
+            listSessionsMock.mockReturnValue([parked(), newer("killed")]);
+            await repoll(handle, crView(), LIVE);
+            expect(emitsFor(emit, "github:changes_requested", "api-a1b2")).toHaveLength(1);
+
+            await repoll(handle, crView(), LIVE);
+            expect(emitsFor(emit, "github:changes_requested", "api-a1b2")).toHaveLength(1);
+            expect(emitsFor(emit, "github:changes_requested", "api-e5f6")).toHaveLength(1);
+            handle.stop();
+          });
+
+          it("keeps the predecessor as owner while the successor is still spawning", async () => {
+            seed();
+            listSessionsMock.mockReturnValue([parked(), newer("spawning")]);
+            mockLifecyclePoll(crView());
+            const emit = vi.fn();
+            const handle = await startLifecycle(emit);
+            handle.stop();
+            expect(emitsFor(emit, "github:changes_requested", "api-a1b2")).toHaveLength(1);
+            expect(gatedEmits(emit, "api-e5f6")).toHaveLength(0);
+          });
+
+          describe("handoff baseline carry", () => {
+            const crStored: ReviewSignal = {
+              key: "changes_requested",
+              kind: "changes_requested",
+              text: "Changes requested in review.",
+            };
+            // Identity of the polled PR: a carried baseline must record it.
+            const IDENTITY = "github.com/acme/api#42";
+            // The successor never has a snapshot of its own on its first poll.
+            const seedPredecessor = (
+              snapshot: ReviewSnapshot,
+              ...others: Array<[string, ReviewSnapshot]>
+            ) => {
+              seed();
+              // Written by the current writer: a carry needs the recorded identity and baseline.
+              const predecessor: StoredReviewSnapshot = {
+                labelEventsBaselined: IDENTITY,
+                gatedBaselineIdentity: IDENTITY,
+                gatedBaseline: new Map(
+                  [...snapshot.signals].filter(([key]) =>
+                    ["merge_conflict", "changes_requested", "ci_failed", "out_of_date"].includes(
+                      key,
+                    ),
+                  ),
+                ),
+                gatedOwnedOnce: true,
+                ...snapshot,
+              };
+              readReviewSourceSnapshotsMock.mockReturnValue(
+                new Map([["api-a1b2", predecessor], ...others]),
+              );
+            };
+            const successorWrites = () =>
+              writeReviewSourceSnapshotMock.mock.calls
+                .filter((call) => call[4] === "api-e5f6")
+                .map((call) => call[5] as StoredReviewSnapshot);
+            const predecessorWrites = () =>
+              writeReviewSourceSnapshotMock.mock.calls
+                .filter((call) => call[4] === "api-a1b2")
+                .map((call) => call[5] as StoredReviewSnapshot);
+            const pollOnce = async (
+              emit: (name: string, data?: unknown) => void,
+            ): Promise<void> => {
+              const handle = await startLifecycle(emit);
+              handle.stop();
+            };
+            const unknown = { mergeable: "UNKNOWN", mergeStateStatus: "UNKNOWN" };
+            const startCycle = async (
+              sessions: SessionRecord[],
+              view: string,
+            ): Promise<{
+              emit: ReturnType<typeof vi.fn>;
+              handle: Awaited<ReturnType<typeof startRepollable>>;
+            }> => {
+              listSessionsMock.mockReturnValue(sessions);
+              mockLifecyclePoll(view);
+              const emit = vi.fn();
+              const handle = await startRepollable(emit);
+              handle.runOnStart?.();
+              await flushPollCycle();
+              return { emit, handle };
+            };
+
+            it.each([false, true])(
+              "emits a flip that happened before the successor's first poll (successor first: %s)",
+              async (successorFirst) => {
+                seedPredecessor(storedSnapshot([]));
+                const members = successorFirst ? [newer(), parked()] : [parked(), newer()];
+                const poll = async () => {
+                  listSessionsMock.mockReturnValue(members);
+                  mockLifecyclePoll(crView());
+                  const emit = vi.fn();
+                  const handle = await startLifecycle(emit);
+                  handle.stop();
+                  return emit;
+                };
+                const first = await poll();
+                expect(emitsFor(first, "github:changes_requested", "api-e5f6")).toHaveLength(1);
+                expect(emitsFor(first, "github:changes_requested", "api-a1b2")).toHaveLength(0);
+                const written = (id: string) =>
+                  writeReviewSourceSnapshotMock.mock.calls
+                    .filter((call) => call[4] === id)
+                    .at(-1)?.[5] as ReviewSnapshot;
+                readReviewSourceSnapshotsMock.mockReturnValue(
+                  new Map([
+                    ["api-a1b2", written("api-a1b2")],
+                    ["api-e5f6", written("api-e5f6")],
+                  ]),
+                );
+                const second = await poll();
+                expect(gatedEmits(second)).toHaveLength(0);
+                expect(gatedEmits(second, "api-e5f6")).toHaveLength(0);
+              },
+            );
+
+            it.each([false, true])(
+              "does not re-emit a predecessor-held signal (successor first: %s)",
+              async (successorFirst) => {
+                seedPredecessor(storedSnapshot([crStored]));
+                const { emit, handle } = await startCycle(
+                  successorFirst ? [newer(), parked()] : [parked(), newer()],
+                  crView(),
+                );
+                expect(emitsFor(emit, "github:changes_requested", "api-e5f6")).toHaveLength(0);
+                handle.stop();
+              },
+            );
+
+            it("still replays the active conflict once to the successor", async () => {
+              seedPredecessor(
+                storedSnapshot([conflictSignal({ revision: "h1:b1", changeKey: "h1:b1" })]),
+              );
+              const { emit, handle } = await startCycle([parked(), newer()], dirtyView());
+              expect(emitsFor(emit, "github:merge_conflict", "api-e5f6")).toHaveLength(1);
+              handle.stop();
+            });
+
+            it("leaves a first observation without a handoff source silent", async () => {
+              readReviewSourceSnapshotsMock.mockReturnValue(new Map());
+              listSessionsMock.mockReturnValue([makeSession()]);
+              mockLifecyclePoll(crView());
+              const emit = vi.fn();
+              const handle = await startLifecycle(emit);
+              handle.stop();
+              expect(emitsFor(emit, "github:changes_requested")).toHaveLength(0);
+            });
+
+            it.each([
+              ["a baseline for another PR", "api-a1b2", "api-a1b2", 41],
+              ["a predecessor in another workspace", "other-ws", "api-e5f6", 42],
+            ])("ignores %s", async (_name, predecessorWorkspace, successorWorkspace, prNumber) => {
+              seed();
+              const predecessor = makeSession({
+                status: "stopped",
+                stopReason: "stale_timeout",
+                workspaceId: predecessorWorkspace,
+              });
+              const successor = makeSession({
+                id: "api-e5f6",
+                workspaceId: successorWorkspace,
+                handoffSourceId: "api-a1b2",
+                createdAt: "2026-04-26T10:00:00.000Z",
+              });
+              readReviewSourceSnapshotsMock.mockReturnValue(
+                new Map([["api-a1b2", storedSnapshot([], prNumber)]]),
+              );
+              listSessionsMock.mockReturnValue([predecessor, successor]);
+              mockLifecyclePoll(crView());
+              const emit = vi.fn();
+              const handle = await startLifecycle(emit);
+              handle.stop();
+              expect(emitsFor(emit, "github:changes_requested", "api-e5f6")).toHaveLength(0);
+            });
+
+            it("lets the predecessor regain ownership without re-emitting what it held", async () => {
+              seedPredecessor(storedSnapshot([crStored]));
+              const view = dirtyView({ reviewDecision: "CHANGES_REQUESTED" });
+              const { emit, handle } = await startCycle([parked(), newer()], view);
+              // The successor carries the delivered request and sees only the new conflict.
+              expect(emitsFor(emit, "github:changes_requested", "api-e5f6")).toHaveLength(0);
+              expect(emitsFor(emit, "github:merge_conflict", "api-e5f6")).toHaveLength(1);
+              // Superseded: gated history stays in its baseline, out of its saved signals.
+              expect(predecessorWrites().at(-1)?.gatedBaseline?.has("changes_requested")).toBe(
+                true,
+              );
+              expect(predecessorWrites().at(-1)?.signals.has("changes_requested")).toBe(false);
+              expect(gatedEmits(emit, "api-a1b2")).toHaveLength(0);
+              listSessionsMock.mockReturnValue([parked(), newer("killed")]);
+              await repoll(handle, view, LIVE);
+              expect(emitsFor(emit, "github:changes_requested", "api-a1b2")).toHaveLength(0);
+              expect(emitsFor(emit, "github:merge_conflict", "api-a1b2")).toHaveLength(1);
+              await repoll(handle, view, LIVE);
+              expect(gatedEmits(emit, "api-a1b2")).toHaveLength(1);
+              handle.stop();
+            });
+
+            it.each([
+              ["another repository's PR of the same number", "github.com/acme/old#42", 0],
+              ["a legacy snapshot without identity", undefined, 0],
+              ["the same PR", IDENTITY, 1],
+            ])("carries a baseline only for %s", async (_name, identity, expected) => {
+              seed();
+              const predecessor: StoredReviewSnapshot =
+                identity === undefined
+                  ? storedSnapshot([])
+                  : {
+                      ...storedSnapshot([]),
+                      labelEventsBaselined: identity,
+                      gatedBaselineIdentity: identity,
+                      gatedBaseline: new Map(),
+                    };
+              readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", predecessor]]));
+              listSessionsMock.mockReturnValue([parked(), newer()]);
+              mockLifecyclePoll(crView());
+              const emit = vi.fn();
+              const handle = await startLifecycle(emit);
+              handle.stop();
+              expect(emitsFor(emit, "github:changes_requested", "api-e5f6")).toHaveLength(expected);
+            });
+
+            const restartFrom = (ids: string[]) =>
+              readReviewSourceSnapshotsMock.mockReturnValue(
+                new Map(
+                  ids.map((id) => [
+                    id,
+                    writeReviewSourceSnapshotMock.mock.calls
+                      .filter((call) => call[4] === id)
+                      .at(-1)?.[5] as ReviewSnapshot,
+                  ]),
+                ),
+              );
+
+            it.each([false, true])(
+              "keeps carried history while the successor is detached (restart: %s)",
+              async (restart) => {
+                seedPredecessor(storedSnapshot([crStored]));
+                readCurrentBranchMock.mockResolvedValue("HEAD");
+                const view = crView();
+                let { emit, handle } = await startCycle([parked(), newer()], view);
+                expect(gatedEmits(emit, "api-e5f6")).toHaveLength(0);
+                expect(successorWrites().at(-1)?.gatedBaseline?.has("changes_requested")).toBe(
+                  true,
+                );
+                expect(successorWrites().at(-1)?.gatedOwnedOnce).toBeUndefined();
+                expect(predecessorWrites().at(-1)?.gatedBaseline?.has("changes_requested")).toBe(
+                  true,
+                );
+
+                const detachedConflict = dirtyView({ reviewDecision: "CHANGES_REQUESTED" });
+                await repoll(handle, detachedConflict, "HEAD");
+                expect(gatedEmits(emit, "api-e5f6")).toHaveLength(0);
+                expect(predecessorWrites().at(-1)?.gatedBaseline?.has("changes_requested")).toBe(
+                  true,
+                );
+                if (restart) {
+                  handle.stop();
+                  restartFrom(["api-a1b2", "api-e5f6"]);
+                  ({ emit, handle } = await startCycle([parked(), newer()], detachedConflict));
+                  expect(gatedEmits(emit, "api-e5f6")).toHaveLength(0);
+                }
+                await repoll(handle, detachedConflict, LIVE);
+                expect(emitsFor(emit, "github:changes_requested", "api-e5f6")).toHaveLength(0);
+                expect(emitsFor(emit, "github:merge_conflict", "api-e5f6")).toHaveLength(1);
+                expect(successorWrites().at(-1)?.gatedOwnedOnce).toBe(true);
+                await repoll(handle, detachedConflict, LIVE);
+                expect(gatedEmits(emit, "api-e5f6")).toHaveLength(1);
+                handle.stop();
+              },
+            );
+
+            it("records a silent gated first observation once a non-handoff session proves the head", async () => {
+              seed();
+              readReviewSourceSnapshotsMock.mockReturnValue(new Map());
+              listSessionsMock.mockReturnValue([spawnNamed()]);
+              readCurrentBranchMock.mockResolvedValue("HEAD");
+              mockLifecyclePoll(crView());
+              const first = vi.fn();
+              await pollOnce(first);
+              expect(gatedEmits(first)).toHaveLength(0);
+              const detached = writeReviewSourceSnapshotMock.mock.calls.at(
+                -1,
+              )?.[5] as StoredReviewSnapshot;
+              expect(detached.gatedBaseline?.has("changes_requested")).toBe(true);
+              expect(detached.gatedOwnedOnce).toBeUndefined();
+
+              readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", detached]]));
+              readCurrentBranchMock.mockResolvedValue(LIVE);
+              mockLifecyclePoll(crView());
+              const second = vi.fn();
+              await pollOnce(second);
+              // No carry: the request is a silent baseline; the active conflict replays once.
+              expect(emitsFor(second, "github:changes_requested")).toHaveLength(0);
+              expect(emitsFor(second, "github:merge_conflict")).toHaveLength(1);
+              expect(lastSnapshot().gatedOwnedOnce).toBe(true);
+              expect(lastSnapshot().signals.has("changes_requested")).toBe(true);
+            });
+
+            it("keeps the baseline unchanged through a poll whose ownership is disproven", async () => {
+              seedPredecessor(storedSnapshot([crStored]));
+              listSessionsMock.mockReturnValue([parked(), newer()]);
+              readCurrentBranchMock.mockResolvedValue(LIVE);
+              readBranchPushUrlMock.mockResolvedValue("git@github.com:elsewhere/fork.git");
+              mockLifecyclePoll(crView());
+              const emit = vi.fn();
+              await pollOnce(emit);
+              expect(gatedEmits(emit, "api-e5f6")).toHaveLength(0);
+              expect(successorWrites().at(-1)?.gatedBaseline?.has("changes_requested")).toBe(true);
+              expect(successorWrites().at(-1)?.gatedOwnedOnce).toBeUndefined();
+
+              restartFrom(["api-a1b2", "api-e5f6"]);
+              readBranchPushUrlMock.mockResolvedValue("git@github.com:acme/api.git");
+              mockLifecyclePoll(crView());
+              const proven = vi.fn();
+              await pollOnce(proven);
+              expect(emitsFor(proven, "github:changes_requested", "api-e5f6")).toHaveLength(0);
+              expect(successorWrites().at(-1)?.gatedOwnedOnce).toBe(true);
+            });
+
+            it("keeps the carried baseline when the push destination is wrong, and does not re-emit once corrected", async () => {
+              seedPredecessor(storedSnapshot([crStored]));
+              const onHead = { ...newer(), branch: LIVE };
+              listSessionsMock.mockReturnValue([parked(), onHead]);
+              readBranchPushUrlMock.mockResolvedValue("git@github.com:elsewhere/fork.git");
+              mockLifecyclePoll(crView());
+              const wrong = vi.fn();
+              await pollOnce(wrong);
+              expect(gatedEmits(wrong, "api-e5f6")).toHaveLength(0);
+              expect(successorWrites().at(-1)?.gatedBaseline?.has("changes_requested")).toBe(true);
+              expect(successorWrites().at(-1)?.gatedOwnedOnce).toBeUndefined();
+
+              restartFrom(["api-a1b2", "api-e5f6"]);
+              readBranchPushUrlMock.mockResolvedValue("git@github.com:acme/api.git");
+              mockLifecyclePoll(crView());
+              const fixed = vi.fn();
+              await pollOnce(fixed);
+              expect(emitsFor(fixed, "github:changes_requested", "api-e5f6")).toHaveLength(0);
+              expect(successorWrites().at(-1)?.gatedOwnedOnce).toBe(true);
+            });
+
+            it("carries through a predecessor that never proved ownership", async () => {
+              const middle = makeSession({
+                id: "api-c3d4",
+                workspaceId: "api-a1b2",
+                handoffSourceId: "api-a1b2",
+                branch: "feature/spawn",
+                status: "stopped",
+                stopReason: "stale_timeout",
+                createdAt: "2026-04-26T09:30:00.000Z",
+              });
+              const last = makeSession({
+                id: "api-e5f6",
+                workspaceId: "api-a1b2",
+                handoffSourceId: "api-c3d4",
+                branch: "feature/spawn",
+                createdAt: "2026-04-26T10:00:00.000Z",
+              });
+              seed();
+              readSessionMock.mockImplementation((_dataDir: string, id: string) =>
+                id === "api-a1b2" ? parked() : id === "api-c3d4" ? middle : null,
+              );
+              // The middle session never owned the head: it holds what it carried, in its baseline only.
+              const carriedMiddle: StoredReviewSnapshot = {
+                ...storedSnapshot([]),
+                labelEventsBaselined: IDENTITY,
+                gatedBaseline: new Map([["changes_requested", crStored]]),
+              };
+              readReviewSourceSnapshotsMock.mockReturnValue(
+                new Map([
+                  ["api-a1b2", { ...storedSnapshot([crStored]), labelEventsBaselined: IDENTITY }],
+                  ["api-c3d4", carriedMiddle],
+                ]),
+              );
+              listSessionsMock.mockReturnValue([parked(), middle, last]);
+              mockLifecyclePoll(crView());
+              const emit = vi.fn();
+              await pollOnce(emit);
+              expect(emitsFor(emit, "github:changes_requested", "api-e5f6")).toHaveLength(0);
+              expect(successorWrites().at(-1)?.gatedOwnedOnce).toBe(true);
+              expect(successorWrites().at(-1)?.signals.has("changes_requested")).toBe(true);
+            });
+
+            it("never defers non-gated kinds behind an unproven head", async () => {
+              seed();
+              readReviewSourceSnapshotsMock.mockReturnValue(new Map());
+              listSessionsMock.mockReturnValue([spawnNamed()]);
+              readCurrentBranchMock.mockResolvedValue("main");
+              mockLifecyclePoll(prView());
+              await pollOnce(vi.fn());
+              const written = writeReviewSourceSnapshotMock.mock.calls.at(
+                -1,
+              )?.[5] as StoredReviewSnapshot;
+              expect(written.gatedBaseline).toBeDefined();
+              expect(written.gatedOwnedOnce).toBeUndefined();
+
+              readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", written]]));
+              ghMock
+                .mockResolvedValueOnce(prView())
+                .mockResolvedValueOnce("[]")
+                .mockResolvedValueOnce("[]")
+                .mockResolvedValueOnce(
+                  JSON.stringify([{ id: 9001, body: "please look", user: { login: "grace" } }]),
+                )
+                .mockResolvedValueOnce("[]");
+              const emit = vi.fn();
+              await pollOnce(emit);
+              expect(emitsFor(emit, "github:comment")).toHaveLength(1);
+              expect(gatedEmits(emit)).toHaveLength(0);
+              expect(lastSnapshot().gatedOwnedOnce).toBeUndefined();
+            });
+
+            it("keeps restore marker and rollback id per session", async () => {
+              seedPredecessor({ ...storedSnapshot([]), ownerRollbackId: "rb-9" });
+              readGitHubMergeConflictRestoreReplayMock.mockImplementation(
+                (_dataDir: string, _projectId: string, _sourceId: string, id: string) =>
+                  id === "api-a1b2" ? "restore-1" : undefined,
+              );
+              const completed = { ...parked(), status: "completed" as const };
+              const { handle } = await startCycle([completed, newer()], crView());
+              handle.stop();
+              expect(clearGitHubMergeConflictRestoreReplayMock).not.toHaveBeenCalled();
+              expect(successorWrites().at(-1)?.ownerRollbackId).toBeUndefined();
+            });
+
+            it("ignores predecessor-authored feedback on the successor's first poll", async () => {
+              seedPredecessor(storedSnapshot([]));
+              listSessionsMock.mockReturnValue([parked(), newer()]);
+              // Ignored feedback is per session on disk; the default mock shares one Set.
+              readIgnoredGitHubFeedbackMock.mockImplementation(() => new Set());
+              const comments = JSON.stringify([
+                { id: 501, body: "done\nWritten by Spur · api-a1b2", user: { login: "grace" } },
+              ]);
+              const reviews = JSON.stringify([
+                {
+                  id: 601,
+                  state: "COMMENTED",
+                  body: "ok\nWritten by Spur · api-a1b2",
+                  user: { login: "grace" },
+                },
+              ]);
+              const poll = async () => {
+                ghMock
+                  .mockResolvedValueOnce(prView())
+                  .mockResolvedValueOnce("[]")
+                  .mockResolvedValueOnce("[]")
+                  .mockResolvedValueOnce(comments)
+                  .mockResolvedValueOnce(reviews);
+                const emit = vi.fn();
+                const handle = await startLifecycle(emit);
+                handle.stop();
+                return emit;
+              };
+              const first = await poll();
+              expect(emitsFor(first, "github:comment", "api-e5f6")).toHaveLength(0);
+              const written = successorWrites().at(-1);
+              expect(written?.signals.has("comment:501")).toBe(true);
+              readReviewSourceSnapshotsMock.mockReturnValue(
+                new Map([
+                  ["api-a1b2", storedSnapshot([])],
+                  ["api-e5f6", written as ReviewSnapshot],
+                ]),
+              );
+              const second = await poll();
+              expect(emitsFor(second, "github:comment", "api-e5f6")).toHaveLength(0);
+            });
+
+            it("does not emit a carried conflict while detached, then emits it once when proven", async () => {
+              seedPredecessor(
+                storedSnapshot([conflictSignal({ revision: "h1:b1", changeKey: "h1:b1" })]),
+              );
+              readCurrentBranchMock.mockResolvedValue("HEAD");
+              const { emit, handle } = await startCycle([parked(), newer()], dirtyView());
+              expect(emitsFor(emit, "github:merge_conflict", "api-e5f6")).toHaveLength(0);
+              // Detached: the carried conflict survives GitHub reproducing it, in the baseline
+              // and (detached owner) in the saved signals.
+              expect(successorWrites().at(-1)?.gatedBaseline?.has("merge_conflict")).toBe(true);
+              expect(successorWrites().at(-1)?.signals.has("merge_conflict")).toBe(true);
+              expect(successorWrites().at(-1)?.gatedOwnedOnce).toBeUndefined();
+              await repoll(handle, dirtyView(), LIVE);
+              const proven = emitsFor(emit, "github:merge_conflict", "api-e5f6");
+              expect(proven).toHaveLength(1);
+              expect((proven[0]?.[1] as { signals: ReviewSignal[] }).signals[0]?.revision).toBe(
+                "h1:b1",
+              );
+              expect(successorWrites().at(-1)?.gatedOwnedOnce).toBe(true);
+              await repoll(handle, dirtyView(), LIVE);
+              expect(emitsFor(emit, "github:merge_conflict", "api-e5f6")).toHaveLength(1);
+              handle.stop();
+            });
+
+            it("does not emit a carried conflict under UNKNOWN mergeability", async () => {
+              seedPredecessor(
+                storedSnapshot([conflictSignal({ revision: "h1:b1", changeKey: "h1:b1" })]),
+              );
+              const unknownView = prView({ ...unknown, headRefOid: "h1", ...baseTip("b1") });
+              listSessionsMock.mockReturnValue([parked(), newer()]);
+              mockLifecyclePoll(unknownView);
+              ghMock.mockResolvedValueOnce(JSON.stringify(unknown));
+              const emit = vi.fn();
+              const handle = await startRepollable(emit);
+              handle.runOnStart?.();
+              await flushPollCycle();
+              expect(emitsFor(emit, "github:merge_conflict", "api-e5f6")).toHaveLength(0);
+              expect(successorWrites().at(-1)?.signals.has("merge_conflict")).toBe(false);
+              await repoll(handle, dirtyView(), LIVE);
+              expect(emitsFor(emit, "github:merge_conflict", "api-e5f6")).toHaveLength(1);
+              handle.stop();
+            });
+
+            describe("persisted owner-gated baseline", () => {
+              const h1b1 = () => conflictSignal({ revision: "h1:b1", changeKey: "h1:b1" });
+              const conflictsFor = (emit: ReturnType<typeof vi.fn>) =>
+                emitsFor(emit, "github:merge_conflict");
+              const restartFromLast = () =>
+                readReviewSourceSnapshotsMock.mockReturnValue(
+                  new Map([["api-a1b2", lastSnapshot()]]),
+                );
+
+              it("T30: a request that lands while a founder is detached emits once at proof", async () => {
+                readReviewSourceSnapshotsMock.mockReturnValue(new Map());
+                readCurrentBranchMock.mockResolvedValue("HEAD");
+                const { emit, handle } = await startCycle([spawnNamed()], prView());
+                expect(gatedEmits(emit)).toHaveLength(0);
+                const requested = prView({ reviewDecision: "CHANGES_REQUESTED" });
+                await repoll(handle, requested, "HEAD");
+                expect(gatedEmits(emit)).toHaveLength(0);
+                await repoll(handle, requested, LIVE);
+                expect(emitsFor(emit, "github:changes_requested")).toHaveLength(1);
+                await repoll(handle, requested, LIVE);
+                expect(emitsFor(emit, "github:changes_requested")).toHaveLength(1);
+                handle.stop();
+              });
+
+              it("T31: a superseded predecessor saves its conflict in the baseline, not in signals", async () => {
+                seedPredecessor(storedSnapshot([h1b1()]));
+                const { handle } = await startCycle([parked(), newer()], dirtyView());
+                handle.stop();
+                const written = predecessorWrites().at(-1);
+                expect(written?.signals.has("merge_conflict")).toBe(false);
+                expect(written?.gatedBaseline?.has("merge_conflict")).toBe(true);
+              });
+
+              it("T32: a legacy snapshot upgrades without replaying what it held", async () => {
+                readReviewSourceSnapshotsMock.mockReturnValue(
+                  new Map([["api-a1b2", storedSnapshot([h1b1()])]]),
+                );
+                listSessionsMock.mockReturnValue([makeSession()]);
+                mockLifecyclePoll(dirtyView());
+                const emit = vi.fn();
+                await pollOnce(emit);
+                expect(conflictsFor(emit)).toHaveLength(0);
+                expect(lastSnapshot().gatedBaseline?.has("merge_conflict")).toBe(true);
+                expect(lastSnapshot().gatedOwnedOnce).toBe(true);
+              });
+
+              it("T32b: a legacy snapshot that lacked the conflict emits it once", async () => {
+                readReviewSourceSnapshotsMock.mockReturnValue(
+                  new Map([["api-a1b2", storedSnapshot([])]]),
+                );
+                listSessionsMock.mockReturnValue([makeSession()]);
+                mockLifecyclePoll(dirtyView());
+                const first = vi.fn();
+                await pollOnce(first);
+                expect(conflictsFor(first)).toHaveLength(1);
+                expect(lastSnapshot().gatedBaseline?.has("merge_conflict")).toBe(true);
+                expect(lastSnapshot().gatedOwnedOnce).toBe(true);
+                restartFromLast();
+                mockLifecyclePoll(dirtyView());
+                const second = vi.fn();
+                await pollOnce(second);
+                expect(conflictsFor(second)).toHaveLength(0);
+              });
+
+              it("T33: a detached owner keeps the gated signals GitHub still reproduces", async () => {
+                readReviewSourceSnapshotsMock.mockReturnValue(
+                  new Map([["api-a1b2", storedSnapshot([h1b1()])]]),
+                );
+                listSessionsMock.mockReturnValue([spawnNamed()]);
+                readCurrentBranchMock.mockResolvedValue("HEAD");
+                mockLifecyclePoll(dirtyView());
+                const emit = vi.fn();
+                await pollOnce(emit);
+                expect(conflictsFor(emit)).toHaveLength(0);
+                expect(lastSnapshot().signals.has("merge_conflict")).toBe(true);
+                expect(lastSnapshot().gatedBaseline?.has("merge_conflict")).toBe(true);
+              });
+
+              it("T35: a transient unowned poll keeps the delivered conflict alive and re-sends nothing", async () => {
+                readReviewSourceSnapshotsMock.mockReturnValue(
+                  new Map([["api-a1b2", storedSnapshot([])]]),
+                );
+                listSessionsMock.mockReturnValue([makeSession()]);
+                mockLifecyclePoll(dirtyView());
+                const owned = vi.fn();
+                await pollOnce(owned);
+                expect(conflictsFor(owned)).toHaveLength(1);
+                restartFromLast();
+                readBranchPushUrlMock.mockResolvedValue(null);
+                mockLifecyclePoll(dirtyView());
+                const transient = vi.fn();
+                await pollOnce(transient);
+                expect(conflictsFor(transient)).toHaveLength(0);
+                // Prune keeps a queued item by its key in the saved signals.
+                expect(lastSnapshot().signals.has("merge_conflict")).toBe(true);
+                expect(lastSnapshot().gatedBaseline?.has("merge_conflict")).toBe(true);
+                restartFromLast();
+                readBranchPushUrlMock.mockResolvedValue("git@github.com:acme/api.git");
+                mockLifecyclePoll(dirtyView());
+                const back = vi.fn();
+                await pollOnce(back);
+                expect(conflictsFor(back)).toHaveLength(0);
+              });
+
+              it("T38: a holding session shrinks its baseline when GitHub clears the conflict", async () => {
+                readReviewSourceSnapshotsMock.mockReturnValue(
+                  new Map([["api-a1b2", storedSnapshot([h1b1()])]]),
+                );
+                listSessionsMock.mockReturnValue([makeSession()]);
+                readBranchPushUrlMock.mockResolvedValue(null);
+                mockLifecyclePoll(dirtyView());
+                await pollOnce(vi.fn());
+                expect(lastSnapshot().signals.has("merge_conflict")).toBe(true);
+                expect(lastSnapshot().mergeConflictClearId).toBeUndefined();
+                restartFromLast();
+                readGitHubMergeConflictRestoreReplayMock.mockReturnValue("restore-1");
+                mockLifecyclePoll(prView());
+                const cleared = vi.fn();
+                await pollOnce(cleared);
+                expect(conflictsFor(cleared)).toHaveLength(0);
+                expect(lastSnapshot().signals.has("merge_conflict")).toBe(false);
+                expect(lastSnapshot().gatedBaseline?.has("merge_conflict")).toBe(false);
+                expect(lastSnapshot().mergeConflictClearId).toBeDefined();
+                // Holding ended with the empty baseline: the marker is consumed, nothing emits.
+                expect(clearGitHubMergeConflictRestoreReplayMock).toHaveBeenCalledTimes(1);
+              });
+
+              it("T39: restore replay never emits an as-if-owner conflict for an unowned session", async () => {
+                readReviewSourceSnapshotsMock.mockReturnValue(
+                  new Map([["api-a1b2", storedSnapshot([h1b1()])]]),
+                );
+                listSessionsMock.mockReturnValue([makeSession()]);
+                readGitHubMergeConflictRestoreReplayMock.mockReturnValue("restore-1");
+                readBranchPushUrlMock.mockResolvedValue(null);
+                // The base moved: the held h1:b1 conflict is no longer reproduced, so holding
+                // ends while GitHub shows a different conflict (h1:b2) the session does not own.
+                mockLifecyclePoll(dirtyView(baseTip("b2")));
+                const emit = vi.fn();
+                await pollOnce(emit);
+                expect(conflictsFor(emit)).toHaveLength(0);
+                expect(lastSnapshot().signals.has("merge_conflict")).toBe(false);
+                expect(lastSnapshot().gatedBaseline?.has("merge_conflict")).toBe(false);
+                expect(clearGitHubMergeConflictRestoreReplayMock).toHaveBeenCalledTimes(1);
+              });
+
+              it("T36: a never-owner's first poll records the identity but no baseline", async () => {
+                readReviewSourceSnapshotsMock.mockReturnValue(new Map());
+                listSessionsMock.mockReturnValue([makeSession()]);
+                readBranchPushUrlMock.mockResolvedValue(null);
+                mockLifecyclePoll(dirtyView());
+                await pollOnce(vi.fn());
+                expect(lastSnapshot().gatedBaseline).toBeUndefined();
+                expect(lastSnapshot().gatedBaselineIdentity).toBe(IDENTITY);
+                expect(lastSnapshot().gatedOwnedOnce).toBeUndefined();
+                restartFromLast();
+                readBranchPushUrlMock.mockResolvedValue("git@github.com:acme/api.git");
+                mockLifecyclePoll(dirtyView());
+                const owned = vi.fn();
+                await pollOnce(owned);
+                // First ownership delivers the active conflict once: diff and replay share one send.
+                expect(conflictsFor(owned)).toHaveLength(1);
+                expect(lastSnapshot().gatedOwnedOnce).toBe(true);
+              });
+
+              it("T37: a transient unowned poll keeps the restore marker", async () => {
+                readReviewSourceSnapshotsMock.mockReturnValue(
+                  new Map([["api-a1b2", storedSnapshot([h1b1()])]]),
+                );
+                listSessionsMock.mockReturnValue([makeSession()]);
+                readGitHubMergeConflictRestoreReplayMock.mockReturnValue("restore-1");
+                readBranchPushUrlMock.mockResolvedValue(null);
+                mockLifecyclePoll(dirtyView());
+                const transient = vi.fn();
+                await pollOnce(transient);
+                expect(conflictsFor(transient)).toHaveLength(0);
+                expect(clearGitHubMergeConflictRestoreReplayMock).not.toHaveBeenCalled();
+                restartFromLast();
+                readBranchPushUrlMock.mockResolvedValue("git@github.com:acme/api.git");
+                mockLifecyclePoll(dirtyView());
+                const back = vi.fn();
+                await pollOnce(back);
+                expect(conflictsFor(back)).toHaveLength(1);
+                expect(clearGitHubMergeConflictRestoreReplayMock).toHaveBeenCalledTimes(1);
+              });
+
+              it("T40: a destination proven to be another repository drops the saved conflict but keeps the baseline", async () => {
+                readReviewSourceSnapshotsMock.mockReturnValue(
+                  new Map([["api-a1b2", storedSnapshot([])]]),
+                );
+                listSessionsMock.mockReturnValue([makeSession()]);
+                mockLifecyclePoll(dirtyView());
+                const owned = vi.fn();
+                await pollOnce(owned);
+                expect(conflictsFor(owned)).toHaveLength(1);
+                restartFromLast();
+                readBranchPushUrlMock.mockResolvedValue("git@github.com:elsewhere/fork.git");
+                readGitHubMergeConflictRestoreReplayMock.mockReturnValue("restore-1");
+                mockLifecyclePoll(dirtyView());
+                const disproven = vi.fn();
+                await pollOnce(disproven);
+                expect(conflictsFor(disproven)).toHaveLength(0);
+                // No saved gated entry: prune drops a queued item. The baseline keeps it.
+                expect(lastSnapshot().signals.has("merge_conflict")).toBe(false);
+                expect(lastSnapshot().gatedBaseline?.has("merge_conflict")).toBe(true);
+                // Fenced like any unowned session: the marker is consumed, nothing replays.
+                expect(clearGitHubMergeConflictRestoreReplayMock).toHaveBeenCalledTimes(1);
+                restartFromLast();
+                readGitHubMergeConflictRestoreReplayMock.mockReturnValue(undefined);
+                readBranchPushUrlMock.mockResolvedValue("git@github.com:acme/api.git");
+                mockLifecyclePoll(dirtyView());
+                const corrected = vi.fn();
+                await pollOnce(corrected);
+                expect(conflictsFor(corrected)).toHaveLength(0);
+              });
+
+              // A silently baselined conflict, a session not yet owned once, mergeability UNKNOWN.
+              const unknownFirstOwning = async () => {
+                const silent: StoredReviewSnapshot = {
+                  ...storedSnapshot([]),
+                  labelEventsBaselined: IDENTITY,
+                  gatedBaselineIdentity: IDENTITY,
+                  gatedBaseline: new Map([["merge_conflict", h1b1()]]),
+                };
+                readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", silent]]));
+                listSessionsMock.mockReturnValue([makeSession()]);
+                const failing = {
+                  statusCheckRollup: [{ name: "a", conclusion: "FAILURE", status: "COMPLETED" }],
+                };
+                mockLifecyclePoll(
+                  prView({ ...unknown, headRefOid: "h1", ...baseTip("b1"), ...failing }),
+                );
+                ghMock.mockResolvedValueOnce(JSON.stringify(unknown));
+                const first = vi.fn();
+                await pollOnce(first);
+                return { first, failing };
+              };
+
+              it("T39 (R9): the first owning poll under UNKNOWN replays CI once and leaves the conflict to the known poll", async () => {
+                const { first, failing } = await unknownFirstOwning();
+                expect(emitsFor(first, "github:ci_failed")).toHaveLength(1);
+                expect(conflictsFor(first)).toHaveLength(0);
+                expect(lastSnapshot().gatedOwnedOnce).toBe(true);
+                // Held, not observed: out of the baseline, still saved so a queued prompt lives.
+                expect(lastSnapshot().gatedBaseline?.has("merge_conflict")).toBe(false);
+                expect(lastSnapshot().signals.has("merge_conflict")).toBe(true);
+                restartFromLast();
+                mockLifecyclePoll(dirtyView(failing));
+                const confirmed = vi.fn();
+                await pollOnce(confirmed);
+                expect(emitsFor(confirmed, "github:ci_failed")).toHaveLength(0);
+                expect(conflictsFor(confirmed)).toHaveLength(1);
+                restartFromLast();
+                mockLifecyclePoll(dirtyView(failing));
+                const again = vi.fn();
+                await pollOnce(again);
+                expect(conflictsFor(again)).toHaveLength(0);
+              });
+
+              const SEEDED_CLEAR_ID = "12345678-1234-1234-1234-123456789012";
+              const ciFailing = {
+                statusCheckRollup: [{ name: "a", conclusion: "FAILURE", status: "COMPLETED" }],
+              };
+              const unknownPoll = async (view = {}) => {
+                mockLifecyclePoll(
+                  prView({ ...unknown, headRefOid: "h1", ...baseTip("b1"), ...view }),
+                );
+                ghMock.mockResolvedValueOnce(JSON.stringify(unknown));
+                const emit = vi.fn();
+                await pollOnce(emit);
+                return emit;
+              };
+              const knownPoll = async (view: string) => {
+                mockLifecyclePoll(view);
+                const emit = vi.fn();
+                await pollOnce(emit);
+                return emit;
+              };
+              const holdSeed = (extra: Partial<StoredReviewSnapshot> = {}) =>
+                readReviewSourceSnapshotsMock.mockReturnValue(
+                  new Map([
+                    [
+                      "api-a1b2",
+                      {
+                        ...storedSnapshot([h1b1()]),
+                        labelEventsBaselined: IDENTITY,
+                        gatedBaselineIdentity: IDENTITY,
+                        gatedBaseline: new Map([["merge_conflict", h1b1()]]),
+                        mergeConflictClearId: SEEDED_CLEAR_ID,
+                        ...extra,
+                      } satisfies StoredReviewSnapshot,
+                    ],
+                  ]),
+                );
+
+              it("T40 (R10): a held conflict survives consecutive UNKNOWN polls and emits once when known", async () => {
+                holdSeed();
+                listSessionsMock.mockReturnValue([makeSession()]);
+                const first = await unknownPoll(ciFailing);
+                expect(emitsFor(first, "github:ci_failed")).toHaveLength(1);
+                expect(conflictsFor(first)).toHaveLength(0);
+                expect(lastSnapshot().signals.has("merge_conflict")).toBe(true);
+                expect(lastSnapshot().mergeConflictClearId).toBe(SEEDED_CLEAR_ID);
+                restartFromLast();
+                const second = await unknownPoll(ciFailing);
+                expect(gatedEmits(second)).toHaveLength(0);
+                expect(lastSnapshot().signals.has("merge_conflict")).toBe(true);
+                expect(lastSnapshot().gatedBaseline?.has("merge_conflict")).toBe(false);
+                expect(lastSnapshot().mergeConflictClearId).toBe(SEEDED_CLEAR_ID);
+                restartFromLast();
+                const known = await knownPoll(dirtyView(ciFailing));
+                expect(conflictsFor(known)).toHaveLength(1);
+                expect(emitsFor(known, "github:ci_failed")).toHaveLength(0);
+                restartFromLast();
+                const cleared = await knownPoll(prView({ headRefOid: "h1", ...ciFailing }));
+                expect(gatedEmits(cleared)).toHaveLength(0);
+                expect(lastSnapshot().mergeConflictClearId).not.toBe(SEEDED_CLEAR_ID);
+                expect(lastSnapshot().signals.has("merge_conflict")).toBe(false);
+              });
+
+              it("T40b (R10): an owner that delivered the conflict stays silent through UNKNOWN flaps", async () => {
+                holdSeed({ gatedOwnedOnce: true });
+                listSessionsMock.mockReturnValue([makeSession()]);
+                for (let poll = 0; poll < 3; poll += 1) {
+                  expect(gatedEmits(await unknownPoll())).toHaveLength(0);
+                  expect(lastSnapshot().gatedBaseline?.has("merge_conflict")).toBe(true);
+                  restartFromLast();
+                }
+                expect(gatedEmits(await knownPoll(dirtyView()))).toHaveLength(0);
+              });
+
+              it("T40c (R10): a conflict that cleared while held mints a clear id", async () => {
+                holdSeed();
+                listSessionsMock.mockReturnValue([makeSession()]);
+                await unknownPoll();
+                expect(lastSnapshot().mergeConflictClearId).toBe(SEEDED_CLEAR_ID);
+                expect(lastSnapshot().gatedBaseline?.has("merge_conflict")).toBe(false);
+                restartFromLast();
+                const cleared = await knownPoll(prView({ headRefOid: "h1" }));
+                expect(gatedEmits(cleared)).toHaveLength(0);
+                expect(lastSnapshot().mergeConflictClearId).not.toBe(SEEDED_CLEAR_ID);
+              });
+
+              const asOwner = (live: string) => readCurrentBranchMock.mockResolvedValue(live);
+              const asOwnerAt = async (
+                live: string,
+                poll: () => Promise<ReturnType<typeof vi.fn>>,
+              ) => {
+                asOwner(live);
+                const emit = await poll();
+                restartFromLast();
+                return emit;
+              };
+
+              it("T41 (R11): an unconfirmed hold survives detach and reattach and emits once when known", async () => {
+                holdSeed();
+                listSessionsMock.mockReturnValue([spawnNamed()]);
+                const unknownAt = (live: string) => asOwnerAt(live, () => unknownPoll());
+                expect(conflictsFor(await unknownAt(LIVE))).toHaveLength(0);
+                expect(lastSnapshot().signals.has("merge_conflict")).toBe(true);
+                for (let poll = 0; poll < 2; poll += 1) {
+                  expect(gatedEmits(await unknownAt("HEAD"))).toHaveLength(0);
+                  expect(lastSnapshot().signals.has("merge_conflict")).toBe(true);
+                  expect(lastSnapshot().mergeConflictClearId).toBe(SEEDED_CLEAR_ID);
+                }
+                const known = await asOwnerAt(LIVE, () => knownPoll(dirtyView()));
+                expect(conflictsFor(known)).toHaveLength(1);
+                expect(lastSnapshot().mergeConflictClearId).toBe(SEEDED_CLEAR_ID);
+                const again = await asOwnerAt(LIVE, () => knownPoll(dirtyView()));
+                expect(conflictsFor(again)).toHaveLength(0);
+              });
+
+              const rollbackTo = (id: string) =>
+                readPrAlertOwnershipMock.mockReturnValue({
+                  state: "owned",
+                  sessionId: "api-a1b2",
+                  ownerRollbackId: id,
+                });
+
+              it("T44 (R11): a rollback during an unconfirmed hold neither replays nor consumes its id", async () => {
+                holdSeed();
+                listSessionsMock.mockReturnValue([spawnNamed()]);
+                rollbackTo("rb-1");
+                for (let poll = 0; poll < 2; poll += 1) {
+                  expect(gatedEmits(await asOwnerAt(LIVE, () => unknownPoll()))).toHaveLength(0);
+                  expect(lastSnapshot().ownerRollbackId).toBeUndefined();
+                  expect(lastSnapshot().signals.has("merge_conflict")).toBe(true);
+                }
+                const known = await asOwnerAt(LIVE, () => knownPoll(dirtyView()));
+                expect(conflictsFor(known)).toHaveLength(1);
+                expect(lastSnapshot().ownerRollbackId).toBe("rb-1");
+                expect(
+                  conflictsFor(await asOwnerAt(LIVE, () => knownPoll(dirtyView()))),
+                ).toHaveLength(0);
+              });
+
+              it("T44c (R11): a waiting rollback promotes nothing, then promotes once at the known poll", async () => {
+                holdSeed();
+                listSessionsMock.mockReturnValue([spawnNamed()]);
+                // The first owning poll baselines the active CI failure; the conflict stays held.
+                expect(
+                  emitsFor(await asOwnerAt(LIVE, () => unknownPoll(ciFailing)), "github:ci_failed"),
+                ).toHaveLength(1);
+                rollbackTo("rb-1");
+                for (let poll = 0; poll < 2; poll += 1) {
+                  const emit = await asOwnerAt(LIVE, () => unknownPoll(ciFailing));
+                  expect(gatedEmits(emit)).toHaveLength(0);
+                  expect(lastSnapshot().ownerRollbackId).toBeUndefined();
+                }
+                const known = await asOwnerAt(LIVE, () => knownPoll(dirtyView(ciFailing)));
+                expect(emitsFor(known, "github:ci_failed")).toHaveLength(1);
+                expect(conflictsFor(known)).toHaveLength(1);
+                expect(lastSnapshot().ownerRollbackId).toBe("rb-1");
+                const again = await asOwnerAt(LIVE, () => knownPoll(dirtyView(ciFailing)));
+                expect(gatedEmits(again)).toHaveLength(0);
+              });
+
+              it("T44b (R11): an accounted conflict still rolls back under UNKNOWN", async () => {
+                holdSeed({ gatedOwnedOnce: true });
+                listSessionsMock.mockReturnValue([spawnNamed()]);
+                rollbackTo("rb-1");
+                const emit = await asOwnerAt(LIVE, () => unknownPoll());
+                expect(conflictsFor(emit)).toHaveLength(1);
+                expect(lastSnapshot().ownerRollbackId).toBe("rb-1");
+              });
+
+              it("T41b (R11): a reattach that is still UNKNOWN emits nothing, the known poll emits once", async () => {
+                holdSeed();
+                listSessionsMock.mockReturnValue([spawnNamed()]);
+                const unknownAt = (live: string) => asOwnerAt(live, () => unknownPoll());
+                await unknownAt(LIVE);
+                await unknownAt("HEAD");
+                await unknownAt("HEAD");
+                expect(gatedEmits(await unknownAt(LIVE))).toHaveLength(0);
+                expect(lastSnapshot().signals.has("merge_conflict")).toBe(true);
+                const known = await asOwnerAt(LIVE, () => knownPoll(dirtyView()));
+                expect(conflictsFor(known)).toHaveLength(1);
+              });
+
+              it("T41c (R11): a superseded session saves no hold and mints no clear id under UNKNOWN", async () => {
+                seed();
+                const predecessor: StoredReviewSnapshot = {
+                  ...storedSnapshot([h1b1()]),
+                  labelEventsBaselined: IDENTITY,
+                  gatedBaselineIdentity: IDENTITY,
+                  gatedBaseline: new Map(),
+                };
+                readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", predecessor]]));
+                listSessionsMock.mockReturnValue([parked(), newer()]);
+                const poll = async (view: () => Promise<ReturnType<typeof vi.fn>>) => {
+                  await view();
+                  restartFrom(["api-a1b2", "api-e5f6"]);
+                };
+                await poll(() => unknownPoll());
+                expect(predecessorWrites().at(-1)?.signals.has("merge_conflict")).toBe(false);
+                expect(predecessorWrites().at(-1)?.mergeConflictClearId).toBeUndefined();
+                await poll(() => unknownPoll());
+                expect(predecessorWrites().at(-1)?.mergeConflictClearId).toBeUndefined();
+                await poll(() => knownPoll(prView({ headRefOid: "h1" })));
+                expect(predecessorWrites().at(-1)?.mergeConflictClearId).toBeDefined();
+              });
+
+              it("T43 (R11): a holding session keeps an unconfirmed conflict hold after its baseline empties", async () => {
+                const ci = {
+                  key: "ci_failed",
+                  kind: "ci_failed" as const,
+                  text: "CI is failing: old.",
+                  revision: "h0:old",
+                  ciRun: { head: "h0", checks: ["old"] },
+                };
+                const stale: StoredReviewSnapshot = {
+                  ...storedSnapshot([h1b1()]),
+                  labelEventsBaselined: IDENTITY,
+                  gatedBaselineIdentity: IDENTITY,
+                  gatedBaseline: new Map([["ci_failed", ci]]),
+                  gatedOwnedOnce: true,
+                  mergeConflictClearId: SEEDED_CLEAR_ID,
+                };
+                readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", stale]]));
+                listSessionsMock.mockReturnValue([makeSession()]);
+                // Push destination unreadable: unowned, holding. The stale CI entry is not
+                // reproduced, so the baseline empties while the conflict hold stays unconfirmed.
+                readBranchPushUrlMock.mockResolvedValue(null);
+                const first = await unknownPoll();
+                expect(gatedEmits(first)).toHaveLength(0);
+                expect(lastSnapshot().gatedBaseline?.size).toBe(0);
+                expect(lastSnapshot().signals.has("merge_conflict")).toBe(true);
+                expect(lastSnapshot().mergeConflictClearId).toBe(SEEDED_CLEAR_ID);
+                restartFromLast();
+                const known = await knownPoll(dirtyView());
+                expect(gatedEmits(known)).toHaveLength(0);
+                expect(lastSnapshot().mergeConflictClearId).toBe(SEEDED_CLEAR_ID);
+              });
+
+              it("T43b (R11): a known poll while still unreadable never mints a clear id over a shown conflict", async () => {
+                const unminted: StoredReviewSnapshot = {
+                  ...storedSnapshot([h1b1()]),
+                  labelEventsBaselined: IDENTITY,
+                  gatedBaselineIdentity: IDENTITY,
+                  gatedBaseline: new Map(),
+                };
+                readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", unminted]]));
+                listSessionsMock.mockReturnValue([makeSession()]);
+                readBranchPushUrlMock.mockResolvedValue(null);
+                expect(gatedEmits(await unknownPoll())).toHaveLength(0);
+                expect(lastSnapshot().mergeConflictClearId).toBeUndefined();
+                restartFromLast();
+                expect(gatedEmits(await knownPoll(dirtyView()))).toHaveLength(0);
+                expect(lastSnapshot().mergeConflictClearId).toBeUndefined();
+                restartFromLast();
+                expect(gatedEmits(await knownPoll(dirtyView()))).toHaveLength(0);
+                expect(lastSnapshot().mergeConflictClearId).toBeUndefined();
+              });
+
+              it("T42 (R11): a restore during an unconfirmed hold replays once, at the first known poll", async () => {
+                holdSeed();
+                listSessionsMock.mockReturnValue([makeSession()]);
+                await unknownPoll();
+                restartFromLast();
+                readGitHubMergeConflictRestoreReplayMock.mockReturnValue("r1");
+                expect(gatedEmits(await unknownPoll())).toHaveLength(0);
+                expect(clearGitHubMergeConflictRestoreReplayMock).not.toHaveBeenCalled();
+                restartFromLast();
+                const known = await knownPoll(dirtyView());
+                const sent = conflictsFor(known);
+                expect(sent).toHaveLength(1);
+                expect((sent[0]?.[1] as { signals: ReviewSignal[] }).signals[0]?.revision).toBe(
+                  "h1:b1:restore:r1",
+                );
+                expect(clearGitHubMergeConflictRestoreReplayMock).toHaveBeenCalledTimes(1);
+                restartFromLast();
+                readGitHubMergeConflictRestoreReplayMock.mockReturnValue(undefined);
+                expect(conflictsFor(await knownPoll(dirtyView()))).toHaveLength(0);
+              });
+
+              it("T42b (R11): an accounted conflict still replays on restore while UNKNOWN", async () => {
+                holdSeed({ gatedOwnedOnce: true });
+                listSessionsMock.mockReturnValue([makeSession()]);
+                readGitHubMergeConflictRestoreReplayMock.mockReturnValue("r1");
+                expect(conflictsFor(await unknownPoll())).toHaveLength(1);
+              });
+
+              it("T39b (R9): a conflict that cleared before mergeability was known emits nothing", async () => {
+                const { first, failing } = await unknownFirstOwning();
+                expect(emitsFor(first, "github:ci_failed")).toHaveLength(1);
+                restartFromLast();
+                mockLifecyclePoll(prView({ headRefOid: "h1", ...failing }));
+                const clean = vi.fn();
+                await pollOnce(clean);
+                expect(conflictsFor(clean)).toHaveLength(0);
+                expect(emitsFor(clean, "github:ci_failed")).toHaveLength(0);
+              });
+
+              it("T39c (R9): an UNKNOWN flap of an owner already owned once emits nothing", async () => {
+                const owned: StoredReviewSnapshot = {
+                  ...storedSnapshot([h1b1()]),
+                  labelEventsBaselined: IDENTITY,
+                  gatedBaselineIdentity: IDENTITY,
+                  gatedBaseline: new Map([["merge_conflict", h1b1()]]),
+                  gatedOwnedOnce: true,
+                };
+                readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", owned]]));
+                listSessionsMock.mockReturnValue([makeSession()]);
+                mockLifecyclePoll(prView({ ...unknown, headRefOid: "h1", ...baseTip("b1") }));
+                ghMock.mockResolvedValueOnce(JSON.stringify(unknown));
+                const emit = vi.fn();
+                await pollOnce(emit);
+                expect(gatedEmits(emit)).toHaveLength(0);
+                expect(lastSnapshot().gatedBaseline?.has("merge_conflict")).toBe(true);
+              });
+
+              it("T42: the first-owner replay is not repeated while mergeability stays UNKNOWN", async () => {
+                const failing = {
+                  statusCheckRollup: [
+                    { name: "build", conclusion: "FAILURE", status: "COMPLETED" },
+                  ],
+                };
+                readReviewSourceSnapshotsMock.mockReturnValue(new Map());
+                listSessionsMock.mockReturnValue([makeSession()]);
+                const unknownPoll = async (): Promise<ReturnType<typeof vi.fn>> => {
+                  mockLifecyclePoll(
+                    prView({ ...unknown, headRefOid: "h1", ...baseTip("b1"), ...failing }),
+                  );
+                  ghMock.mockResolvedValueOnce(JSON.stringify(unknown));
+                  const emit = vi.fn();
+                  await pollOnce(emit);
+                  return emit;
+                };
+                const ciEmits = (emit: ReturnType<typeof vi.fn>) =>
+                  emitsFor(emit, "github:ci_failed");
+                const first = await unknownPoll();
+                expect(ciEmits(first)).toHaveLength(1);
+                for (let poll = 0; poll < 2; poll += 1) {
+                  restartFromLast();
+                  expect(ciEmits(await unknownPoll())).toHaveLength(0);
+                }
+                restartFromLast();
+                mockLifecyclePoll(dirtyView(failing));
+                const confirmed = vi.fn();
+                await pollOnce(confirmed);
+                expect(conflictsFor(confirmed)).toHaveLength(1);
+              });
+
+              const OLD_IDENTITY = "github.com/acme/old#42";
+              const ownerOldSnapshot = (
+                extra: Partial<StoredReviewSnapshot>,
+              ): StoredReviewSnapshot => ({
+                ...storedSnapshot([]),
+                gatedBaseline: new Map([["merge_conflict", h1b1()]]),
+                gatedOwnedOnce: true,
+                ...extra,
+              });
+              const pollAsOwner = async (snapshot: StoredReviewSnapshot, view: string) => {
+                readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", snapshot]]));
+                listSessionsMock.mockReturnValue([makeSession()]);
+                mockLifecyclePoll(view);
+                const emit = vi.fn();
+                await pollOnce(emit);
+                return emit;
+              };
+
+              it("T35 (R8): a same-number rebind to another repository drops the old baseline", async () => {
+                seed();
+                const old: StoredReviewSnapshot = {
+                  ...storedSnapshot([]),
+                  labelEventsBaselined: OLD_IDENTITY,
+                  // Old repository's baseline lacks the request: carried, it would diff as new.
+                  gatedBaseline: new Map(),
+                  gatedOwnedOnce: true,
+                };
+                readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", old]]));
+                listSessionsMock.mockReturnValue([parked(), newer()]);
+                mockLifecyclePoll(crView());
+                const emit = vi.fn();
+                await pollOnce(emit);
+                expect(predecessorWrites().at(-1)?.gatedBaselineIdentity).toBe(IDENTITY);
+                // No identity-matched carry: the request is a silent first observation; the
+                // active conflict replays once at the first owning poll.
+                expect(emitsFor(emit, "github:changes_requested", "api-e5f6")).toHaveLength(0);
+                expect(emitsFor(emit, "github:merge_conflict", "api-e5f6")).toHaveLength(1);
+              });
+
+              it("T35b (R8): an own session rebound to another repository replays once", async () => {
+                const old = ownerOldSnapshot({ labelEventsBaselined: OLD_IDENTITY });
+                const first = await pollAsOwner(old, dirtyView());
+                expect(conflictsFor(first)).toHaveLength(1);
+                expect(lastSnapshot().gatedBaselineIdentity).toBe(IDENTITY);
+                restartFromLast();
+                mockLifecyclePoll(dirtyView());
+                const next = vi.fn();
+                await pollOnce(next);
+                expect(conflictsFor(next)).toHaveLength(0);
+              });
+
+              it("T35c (R8): an identity-less legacy snapshot is read by number", async () => {
+                const legacy = storedSnapshot([
+                  {
+                    key: "ci_failed",
+                    kind: "ci_failed",
+                    text: "CI is failing: build.",
+                    revision: "h1:build",
+                    ciRun: { head: "h1", checks: ["build"] },
+                  },
+                ]);
+                const failingAtH2 = prView({
+                  headRefOid: "h2",
+                  statusCheckRollup: [
+                    { name: "build", conclusion: "FAILURE", status: "COMPLETED" },
+                  ],
+                });
+                const first = await pollAsOwner(legacy, failingAtH2);
+                expect(emitsFor(first, "github:ci_failed")).toHaveLength(1);
+                expect(lastSnapshot().gatedBaselineIdentity).toBe(IDENTITY);
+                restartFromLast();
+                mockLifecyclePoll(failingAtH2);
+                const next = vi.fn();
+                await pollOnce(next);
+                expect(emitsFor(next, "github:ci_failed")).toHaveLength(0);
+              });
+
+              it("T35c2 (R8): an unchanged alert in an identity-less legacy snapshot stays silent", async () => {
+                const failing = prView({
+                  headRefOid: "h1",
+                  statusCheckRollup: [
+                    { name: "build", conclusion: "FAILURE", status: "COMPLETED" },
+                  ],
+                });
+                await pollAsOwner(storedSnapshot([]), failing);
+                const held = lastSnapshot().signals.get("ci_failed");
+                if (!held) throw new Error("expected ci_failed in the snapshot");
+                const emit = await pollAsOwner(storedSnapshot([held]), failing);
+                expect(emitsFor(emit, "github:ci_failed")).toHaveLength(0);
+              });
+
+              it("T37 (R9): an unowned poll after a rebind mints no baseline, so nothing carries", async () => {
+                seed();
+                const old: StoredReviewSnapshot = {
+                  ...storedSnapshot([]),
+                  labelEventsBaselined: OLD_IDENTITY,
+                  gatedBaselineIdentity: OLD_IDENTITY,
+                  gatedBaseline: new Map([["changes_requested", crStored]]),
+                  gatedOwnedOnce: true,
+                };
+                readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", old]]));
+                // Ineligible to prove the head: no worktree.
+                listSessionsMock.mockReturnValue([{ ...parked(), worktree: false }]);
+                mockLifecyclePoll(crView());
+                await pollOnce(vi.fn());
+                expect(predecessorWrites().at(-1)?.gatedBaselineIdentity).toBe(IDENTITY);
+                expect(predecessorWrites().at(-1)?.gatedBaseline).toBeUndefined();
+                restartFrom(["api-a1b2"]);
+                listSessionsMock.mockReturnValue([parked(), newer()]);
+                mockLifecyclePoll(crView());
+                const emit = vi.fn();
+                await pollOnce(emit);
+                expect(emitsFor(emit, "github:changes_requested", "api-e5f6")).toHaveLength(0);
+                expect(emitsFor(emit, "github:merge_conflict", "api-e5f6")).toHaveLength(1);
+                restartFrom(["api-a1b2", "api-e5f6"]);
+                mockLifecyclePoll(crView());
+                const next = vi.fn();
+                await pollOnce(next);
+                expect(gatedEmits(next, "api-e5f6")).toHaveLength(0);
+              });
+
+              it("T37b (R9): a legacy predecessor never carries", async () => {
+                seed();
+                const legacy: StoredReviewSnapshot = {
+                  ...storedSnapshot([conflictSignal({ revision: "h0:b0", changeKey: "h0:b0" })]),
+                  labelEventsBaselined: IDENTITY,
+                };
+                readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", legacy]]));
+                listSessionsMock.mockReturnValue([parked(), newer()]);
+                mockLifecyclePoll(crView());
+                const emit = vi.fn();
+                await pollOnce(emit);
+                // An accepted carry would diff the request as new and emit it.
+                expect(emitsFor(emit, "github:changes_requested", "api-e5f6")).toHaveLength(0);
+              });
+
+              // Main diffs the first owning poll against a snapshot with no gated signals: every
+              // active alert is new to a session that only saw the PR unowned.
+              it("T37c (R9): a session unowned on its first polls emits every fresh alert once it owns", async () => {
+                readReviewSourceSnapshotsMock.mockReturnValue(new Map());
+                listSessionsMock.mockReturnValue([makeSession()]);
+                readBranchPushUrlMock.mockResolvedValue("git@github.com:elsewhere/fork.git");
+                const view = () => dirtyView({ reviewDecision: "CHANGES_REQUESTED", ...ciFailing });
+                for (let poll = 0; poll < 2; poll += 1) {
+                  mockLifecyclePoll(view());
+                  const foreign = vi.fn();
+                  await pollOnce(foreign);
+                  expect(gatedEmits(foreign)).toHaveLength(0);
+                  expect(lastSnapshot().gatedBaseline).toBeUndefined();
+                  restartFromLast();
+                }
+                readBranchPushUrlMock.mockResolvedValue("git@github.com:acme/api.git");
+                mockLifecyclePoll(view());
+                const owned = vi.fn();
+                await pollOnce(owned);
+                expect(emitsFor(owned, "github:changes_requested")).toHaveLength(1);
+                expect(emitsFor(owned, "github:ci_failed")).toHaveLength(1);
+                expect(conflictsFor(owned)).toHaveLength(1);
+                restartFromLast();
+                mockLifecyclePoll(view());
+                const next = vi.fn();
+                await pollOnce(next);
+                expect(gatedEmits(next)).toHaveLength(0);
+              });
+
+              it("T35d (R8): the baseline identity outranks an absent label identity", async () => {
+                const old = ownerOldSnapshot({ gatedBaselineIdentity: OLD_IDENTITY });
+                const emit = await pollAsOwner(old, dirtyView());
+                expect(conflictsFor(emit)).toHaveLength(1);
+              });
+
+              describe("undelivered predecessor items at handoff (R8)", () => {
+                const pendingBatch = (
+                  batch: Record<string, unknown> = {},
+                  record: Record<string, unknown> = {},
+                  sourceId = "pr-watch",
+                ) =>
+                  new Map([
+                    [
+                      "queue",
+                      {
+                        queueKey: "queue",
+                        projectId: "api",
+                        triggerId: "trigger",
+                        sourceId,
+                        batch: {
+                          kind: "review",
+                          providerId: "github",
+                          projectId: "api",
+                          sourceId,
+                          sessionId: "api-a1b2",
+                          prNumber: 42,
+                          prUrl: "https://github.com/acme/api/pull/42",
+                          prTitle: "Fix",
+                          signals: [crStored],
+                          ...batch,
+                        },
+                        ...record,
+                      },
+                    ],
+                  ]);
+                const claim = (submission?: Record<string, unknown>) => ({
+                  claim: {
+                    controllerId: "c",
+                    routeLeaseId: "r",
+                    claimId: "id",
+                    claimedAt: "2026-04-26T10:00:00.000Z",
+                    ...(submission ? { submission } : {}),
+                  },
+                });
+                // The queue's item identity: dedupe key plus a content fingerprint.
+                const crItem = () => ({
+                  itemKey: JSON.stringify(["github", 42, "changes_requested"]),
+                  fingerprint: createHash("sha256")
+                    .update(
+                      JSON.stringify([crStored.kind, crStored.text, crStored.revision ?? null]),
+                    )
+                    .digest("hex"),
+                });
+                const attempted = (deliveryAttempts: number) => ({
+                  ...crItem(),
+                  deliveryAttempts,
+                  nextAttemptAt: 0,
+                });
+                const handoffPoll = async (
+                  pending: ReturnType<typeof pendingBatch> | undefined,
+                ) => {
+                  seedPredecessor(storedSnapshot([crStored]));
+                  readPendingSendBatchesMock.mockReturnValue(pending ?? new Map());
+                  const emit = vi.fn();
+                  listSessionsMock.mockReturnValue([parked(), newer()]);
+                  mockLifecyclePoll(crView());
+                  await pollOnce(emit);
+                  return emit;
+                };
+
+                it("T36: an undelivered predecessor request reaches the successor once", async () => {
+                  const emit = await handoffPoll(pendingBatch());
+                  expect(emitsFor(emit, "github:changes_requested", "api-e5f6")).toHaveLength(1);
+                  expect(gatedEmits(emit, "api-a1b2")).toHaveLength(0);
+                  restartFrom(["api-a1b2", "api-e5f6"]);
+                  mockLifecyclePoll(crView());
+                  const next = vi.fn();
+                  await pollOnce(next);
+                  expect(emitsFor(next, "github:changes_requested", "api-e5f6")).toHaveLength(0);
+                });
+
+                it("T36b: a delivered predecessor request is not re-emitted", async () => {
+                  const emit = await handoffPoll(undefined);
+                  expect(emitsFor(emit, "github:changes_requested", "api-e5f6")).toHaveLength(0);
+                });
+
+                // Delivery may have started: never replayed to the successor.
+                it.each([
+                  [
+                    "T36c a confirmed submission",
+                    claim({ phase: "submitting", confirmed: true, items: [crItem()] }),
+                  ],
+                  ["T36e a preparing claim", claim({ phase: "preparing" })],
+                  [
+                    "T36f an unconfirmed submission",
+                    claim({ phase: "submitting", items: [crItem()] }),
+                  ],
+                ])("%s keeps the request fenced", async (_name, record) => {
+                  const emit = await handoffPoll(pendingBatch({}, record));
+                  expect(emitsFor(emit, "github:changes_requested", "api-e5f6")).toHaveLength(0);
+                });
+
+                // A definitely rejected item stays queued with no claim: the queue retries it
+                // for the predecessor, so the successor takes it over exactly once.
+                it("T36g: a rejected, unclaimed item with a charged attempt reaches the successor once", async () => {
+                  const emit = await handoffPoll(
+                    pendingBatch(
+                      {},
+                      {
+                        retryAccounting: [{ ...attempted(1), nextAttemptAt: Date.now() + 60_000 }],
+                      },
+                    ),
+                  );
+                  expect(emitsFor(emit, "github:changes_requested", "api-e5f6")).toHaveLength(1);
+                  restartFrom(["api-a1b2", "api-e5f6"]);
+                  mockLifecyclePoll(crView());
+                  const next = vi.fn();
+                  await pollOnce(next);
+                  expect(emitsFor(next, "github:changes_requested", "api-e5f6")).toHaveLength(0);
+                });
+
+                // The queue drops an exhausted item and keeps its retryable neighbour: only the
+                // neighbour is undelivered, the exhausted one stays fenced in the carry.
+                it("T36i: an exhausted item stays fenced while a retryable batch mate reaches the successor", async () => {
+                  const conflict = h1b1();
+                  const conflictItem = {
+                    itemKey: JSON.stringify(["github", 42, "merge_conflict"]),
+                    fingerprint: createHash("sha256")
+                      .update(
+                        JSON.stringify([conflict.kind, conflict.text, conflict.revision ?? null]),
+                      )
+                      .digest("hex"),
+                  };
+                  seedPredecessor(storedSnapshot([crStored, conflict]));
+                  readPendingSendBatchesMock.mockReturnValue(
+                    pendingBatch(
+                      { signals: [crStored, conflict] },
+                      {
+                        retryAccounting: [
+                          attempted(8),
+                          { ...conflictItem, deliveryAttempts: 1, nextAttemptAt: 0 },
+                        ],
+                      },
+                    ),
+                  );
+                  listSessionsMock.mockReturnValue([parked(), newer()]);
+                  mockLifecyclePoll(crView());
+                  const emit = vi.fn();
+                  await pollOnce(emit);
+                  expect(emitsFor(emit, "github:changes_requested", "api-e5f6")).toHaveLength(0);
+                  // The conflict is an alert kind: the successor's first owning poll replays it.
+                  expect(emitsFor(emit, "github:merge_conflict", "api-e5f6")).toHaveLength(1);
+                });
+
+                it("T36h: a queued item of another revision keeps the carried baseline", async () => {
+                  const older = { ...crStored, text: "Changes requested earlier." };
+                  const emit = await handoffPoll(pendingBatch({ signals: [older] }));
+                  expect(emitsFor(emit, "github:changes_requested", "api-e5f6")).toHaveLength(0);
+                });
+
+                it.each([
+                  ["another session", { sessionId: "api-other" }, "pr-watch"],
+                  [
+                    "another PR number",
+                    { prNumber: 43, prUrl: "https://github.com/acme/api/pull/43" },
+                    "pr-watch",
+                  ],
+                  [
+                    "the same number in another repository",
+                    { prUrl: "https://github.com/acme/old/pull/42" },
+                    "pr-watch",
+                  ],
+                  ["another source", {}, "other-source"],
+                ])("T36d: ignores a pending batch for %s", async (_name, batch, sourceId) => {
+                  const emit = await handoffPoll(pendingBatch(batch, {}, sourceId));
+                  expect(emitsFor(emit, "github:changes_requested", "api-e5f6")).toHaveLength(0);
+                });
+              });
+
+              it("T34: a signal filtered by another session's claim emits once the claim lifts", async () => {
+                readReviewSourceSnapshotsMock.mockReturnValue(
+                  new Map([["api-a1b2", storedSnapshot([])]]),
+                );
+                listSessionsMock.mockReturnValue([makeSession()]);
+                readPrAlertOwnershipMock.mockReturnValue({ state: "owned", sessionId: "other" });
+                mockLifecyclePoll(dirtyView());
+                const claimed = vi.fn();
+                await pollOnce(claimed);
+                expect(conflictsFor(claimed)).toHaveLength(0);
+                expect(lastSnapshot().gatedBaseline?.has("merge_conflict")).toBe(false);
+                restartFromLast();
+                readPrAlertOwnershipMock.mockReturnValue({ state: "unclaimed" });
+                mockLifecyclePoll(dirtyView());
+                const released = vi.fn();
+                await pollOnce(released);
+                expect(conflictsFor(released)).toHaveLength(1);
+                restartFromLast();
+                mockLifecyclePoll(dirtyView());
+                const again = vi.fn();
+                await pollOnce(again);
+                expect(conflictsFor(again)).toHaveLength(0);
+              });
+            });
+          });
+        });
+      });
     });
   });
 
