@@ -33,6 +33,7 @@ import {
 } from "./metadata.js";
 import {
   isStaleParked,
+  isTerminalSessionStatus,
   WORK_ITEM_NEW_EVENT_NAMES,
   SCRIPT_ITEM_NEW_EVENT,
   DELIVERY_MAX_ATTEMPTS,
@@ -108,6 +109,7 @@ interface StartConfiguredTriggersDeps {
   // dozens of fixtures build `sessionService` as `as never` and would pass
   // typecheck while throwing "is not a function" at runtime.
   memoryHoldEngaged?: () => boolean;
+  isRebootRestorePending?: (sessionId: string) => boolean;
   // Owner notice for a dropped send trigger; same optional-dep shape as
   // `memoryHoldEngaged`, default no-op.
   noticeBlockedTrigger?: (sessionId: string, triggerId: string) => void;
@@ -375,7 +377,13 @@ async function runSpawnTrigger(
   deskGroup: boolean | undefined,
   eventData: unknown,
   logger: TriggerLogger,
-  queue: { work: PersistedSpawnWork; current(): boolean; save(): boolean; retryIndex?: number },
+  queue: {
+    work: PersistedSpawnWork;
+    current(): boolean;
+    save(): boolean;
+    retryIndex?: number;
+    isRebootRestorePending(sessionId: string): boolean;
+  },
 ): Promise<void> {
   const { work, retryIndex } = queue;
   logTriggerEvent(dataDir, "trigger.spawn.matched", {
@@ -464,8 +472,18 @@ async function runSpawnTrigger(
           throw error;
         });
         if (!queue.current()) return;
-        if (anchor?.status !== "running" || !anchor.workspaceExists)
+        if (anchor?.status !== "running" || !anchor.workspaceExists) {
+          const operation = anchor?.lifecycle.operation;
+          if (
+            anchor &&
+            !isTerminalSessionStatus(anchor.status) &&
+            (queue.isRebootRestorePending(anchorSessionId) ||
+              (operation?.action === "restore" && operation.phase === "pending"))
+          ) {
+            return;
+          }
           throw new Error(`Desk anchor unavailable: ${anchorSessionId}`);
+        }
       }
       const isAnchorBlock = deskGroup === true && anchorSessionId === undefined;
       if (isAnchorBlock && blockIndex > 0) {
@@ -510,7 +528,7 @@ async function runSpawnTrigger(
         } catch (error) {
           const birth = service.getTriggerBirth(projectId, birthKey, spawnRequest);
           if (!birth) {
-            if (workItemData && (work.lastSessionId === undefined || retryIndex !== undefined)) {
+            if (workItemData && (work.lastSessionId === undefined || deskGroup === true)) {
               attempts = (previous.state === "failed" ? (previous.attempts ?? 0) : 0) + 1;
               const cooldownAt =
                 error instanceof AuthorizationCooldownError
@@ -965,6 +983,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
     rejectedSendsByPolicy.get(autoPing) ?? new Map<string, DefiniteSendRejection>();
   rejectedSendsByPolicy.set(autoPing, rejectedSends);
   const memoryHoldEngaged = deps.memoryHoldEngaged ?? (() => false);
+  const isRebootRestorePending = deps.isRebootRestorePending ?? (() => false);
   const noticeBlockedTrigger = deps.noticeBlockedTrigger ?? (() => {});
   const unsubscribers: Array<() => void> = [];
   const inFlight = new Set<Promise<void>>();
@@ -2185,7 +2204,13 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         trigger.spawnDeskGroup,
         work.eventData,
         logger,
-        { work, current, save, ...(retry ? { retryIndex: retry.blockIndex } : {}) },
+        {
+          work,
+          current,
+          save,
+          isRebootRestorePending,
+          ...(retry ? { retryIndex: retry.blockIndex } : {}),
+        },
       );
     }
     if (current() && work.nextBlockIndex === work.blocks.length && !nextSpawnRetry(work)) retire();

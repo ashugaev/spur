@@ -303,6 +303,158 @@ ${configured === undefined ? "" : `          ${key}: ${configured}`}
 });
 
 describe("durable spawn admission", () => {
+  it.each(["cooldown", "ordinary refusal"])(
+    "retries an initial work-item sibling against the accepted desk after %s",
+    async (reason) => {
+      const f = workItemFixture([{ prompt: "anchor" }, { prompt: "sibling" }]);
+      Object.assign(f.config.projects.test.triggers.review, { spawnDeskGroup: true });
+      const delay = reason === "cooldown" ? 15_000 : 5_000;
+      const retryAt = Date.now() + delay;
+      f.spawn
+        .mockResolvedValueOnce({ id: "test-anchor", status: "running" })
+        .mockRejectedValueOnce(
+          reason === "cooldown"
+            ? new AuthorizationCooldownError("cooled", "claude", new Date(retryAt).toISOString())
+            : new Error("spawn failed"),
+        )
+        .mockResolvedValueOnce({ id: "test-sibling", status: "running" });
+      const controller = startConfiguredTriggers(f.deps);
+      try {
+        f.emit();
+        await vi.advanceTimersByTimeAsync(delay - 1);
+        expect(f.spawn).toHaveBeenCalledTimes(2);
+        expect(f.readClaim()).toMatchObject({ state: "pending" });
+        expect([...readPendingSpawnWork(f.dataDir).values()]).toMatchObject([
+          {
+            anchorSessionId: "test-anchor",
+            blocks: [{ sessionId: "test-anchor" }, { attempts: 1, retryAt }],
+          },
+        ]);
+
+        await vi.advanceTimersByTimeAsync(1);
+        expect(f.spawn).toHaveBeenCalledTimes(3);
+        expect(f.spawn.mock.calls[2]).toEqual(f.spawn.mock.calls[1]);
+        expect(f.spawn.mock.calls[2]?.[0]).toMatchObject({
+          prompt: "sibling",
+          reuseWorkspaceSessionId: "test-anchor",
+        });
+        expect(f.readClaim()).toMatchObject({ state: "running", sessionId: "test-sibling" });
+        expect(readPendingSpawnWork(f.dataDir).size).toBe(0);
+      } finally {
+        await controller.stop();
+      }
+    },
+  );
+
+  it.each([
+    { reason: "restored", status: "stopped", workspaceExists: true, pending: true, joins: true },
+    {
+      reason: "still stopped",
+      status: "stopped",
+      workspaceExists: true,
+      pending: true,
+      joins: false,
+    },
+    {
+      reason: "no workspace",
+      status: "running",
+      workspaceExists: false,
+      pending: true,
+      joins: false,
+    },
+    { reason: "unlisted", status: "stopped", workspaceExists: true, pending: false, joins: false },
+    {
+      reason: "restoring after policy change",
+      status: "stopped",
+      workspaceExists: true,
+      pending: true,
+      joins: true,
+    },
+    { reason: "killed", status: "killed", workspaceExists: true, pending: false, joins: false },
+    {
+      reason: "completed",
+      status: "completed",
+      workspaceExists: true,
+      pending: false,
+      joins: false,
+    },
+  ])(
+    "recovers or retires a due sibling when its reboot anchor is $reason",
+    async ({ reason, status, workspaceExists, pending, joins }) => {
+      const f = workItemFixture([{ prompt: "anchor" }, { prompt: "sibling" }]);
+      Object.assign(f.config.projects.test.triggers.review, { spawnDeskGroup: true });
+      const retryAt = Date.now() + 5_000;
+      const anchorSessionId = "test-anchor";
+      f.spawn
+        .mockResolvedValueOnce({ id: anchorSessionId, status: "running" })
+        .mockRejectedValueOnce(
+          new AuthorizationCooldownError("cooled", "claude", new Date(retryAt).toISOString()),
+        )
+        .mockResolvedValueOnce({ id: "test-sibling", status: "running" });
+      let controller = startConfiguredTriggers(f.deps);
+      try {
+        f.emit();
+        await vi.advanceTimersByTimeAsync(0);
+        await controller.stop();
+        const checkpoint = [...readPendingSpawnWork(f.dataDir).values()];
+        const claim = f.readClaim();
+        expect(checkpoint).toMatchObject([
+          { anchorSessionId, blocks: [{ sessionId: anchorSessionId }, { attempts: 1, retryAt }] },
+        ]);
+        expect(claim).toMatchObject({ state: "pending" });
+
+        vi.setSystemTime(retryAt + 1);
+        const restoring = reason === "restoring after policy change";
+        f.get.mockResolvedValue({
+          id: anchorSessionId,
+          status,
+          workspaceExists,
+          lifecycle: { operation: restoring ? { action: "restore", phase: "pending" } : null },
+        });
+        const restoreCandidates = new Set(["another-candidate"]);
+        if (reason !== "unlisted" && !restoring) restoreCandidates.add(anchorSessionId);
+        const warnings = f.deps.logger.warn.mock.calls.length;
+        controller = startConfiguredTriggers({
+          ...f.deps,
+          isRebootRestorePending: (id) => restoreCandidates.has(id),
+        });
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(f.spawn).toHaveBeenCalledTimes(2);
+        if (pending) {
+          expect([...readPendingSpawnWork(f.dataDir).values()]).toEqual(checkpoint);
+          expect(f.readClaim()).toEqual(claim);
+          expect(f.deps.logger.warn).toHaveBeenCalledTimes(warnings);
+          if (joins) {
+            f.get.mockResolvedValue({
+              id: anchorSessionId,
+              status: "running",
+              workspaceExists: true,
+            });
+          } else {
+            restoreCandidates.clear();
+          }
+          await vi.advanceTimersByTimeAsync(5_000);
+        }
+
+        expect(f.spawn).toHaveBeenCalledTimes(joins ? 3 : 2);
+        if (joins) {
+          expect(f.spawn.mock.calls[2]).toEqual(f.spawn.mock.calls[1]);
+        } else {
+          expect(f.deps.logger.warn).toHaveBeenCalledWith(
+            expect.stringContaining(`Desk anchor unavailable: ${anchorSessionId}`),
+          );
+        }
+        expect(f.readClaim()).toMatchObject({
+          state: "running",
+          sessionId: joins ? "test-sibling" : anchorSessionId,
+        });
+        expect(readPendingSpawnWork(f.dataDir).size).toBe(0);
+      } finally {
+        await controller.stop();
+      }
+    },
+  );
+
   it("retries a cooled work item once and shares one desk despite overlapping occurrences", async () => {
     const f = workItemFixture([{ prompt: "anchor" }, { prompt: "sibling" }]);
     Object.assign(f.config.projects.test.triggers.review, { spawnDeskGroup: true });
@@ -498,7 +650,10 @@ describe("durable spawn admission", () => {
         } else {
           f.get.mockRejectedValue(new Error("Session not found: test-anchor"));
         }
-        controller = startConfiguredTriggers(f.deps);
+        controller = startConfiguredTriggers({
+          ...f.deps,
+          isRebootRestorePending: () => true,
+        });
         if (reason === "missing anchor") {
           f.emit("overlapping-occurrence");
           await vi.advanceTimersByTimeAsync(0);
