@@ -452,6 +452,7 @@ export interface JiraSourceConfig extends BaseSourceConfig {
   intervalMs: number;
   emitExisting: boolean;
   maxResults: number;
+  taskIntake?: boolean;
 }
 
 export interface BacklogConfig {

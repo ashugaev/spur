@@ -47,22 +47,32 @@ export function emitWorkItemBacklog<TData>(
 // seen registry, reentrancy/abort guards, interval, error logging, and the
 // runOnStart vs immediate-first-poll handling. The source supplies its poll
 // function and the labels used in the two failure log lines.
-export async function startWorkItemPoller<
-  TConfig extends WorkItemSourceConfig & { intervalMs: number },
->(
+export function startWorkItemPoller<TConfig extends WorkItemSourceConfig & { intervalMs: number }>(
   deps: SourceStartDeps<TConfig>,
   labels: { warn: string; event: string },
   poll: (deps: SourceStartDeps<TConfig>, seen: Set<string>) => Promise<void>,
 ): Promise<SourceHandle> {
   const seen = readWorkItemRegistry(deps.dataDir, deps.projectId, deps.sourceId);
+  return startWorkItemPolling(deps, labels, () => poll(deps, seen));
+}
+
+export async function startWorkItemPolling<
+  TConfig extends WorkItemSourceConfig & { intervalMs: number },
+>(
+  deps: SourceStartDeps<TConfig>,
+  labels: { warn: string; event: string },
+  poll: () => Promise<void>,
+  activateOnInstall = false,
+): Promise<SourceHandle> {
   let stopped = false;
   let polling = false;
+  let timer: ReturnType<typeof startInterval> | undefined;
 
   const sync = async (): Promise<void> => {
     if (stopped || deps.signal.aborted || polling) return;
     polling = true;
     try {
-      await poll(deps, seen);
+      await poll();
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       deps.logger.warn?.(`[source:${deps.projectId}/${deps.sourceId}] ${labels.warn}: ${message}`);
@@ -78,15 +88,14 @@ export async function startWorkItemPoller<
     }
   };
 
-  const timer = startInterval(() => {
-    void sync();
-  }, deps.config.intervalMs);
-
-  if (!deps.config.runOnStart) {
-    if (deps.deferInitialSync) {
-      void sync();
-    } else {
-      await sync();
+  const start = (): void => {
+    timer = startInterval(() => void sync(), deps.config.intervalMs);
+  };
+  if (!activateOnInstall) {
+    start();
+    if (!deps.config.runOnStart) {
+      if (deps.deferInitialSync) void sync();
+      else await sync();
     }
   }
 
@@ -95,12 +104,20 @@ export async function startWorkItemPoller<
       stopped = true;
       clearInterval(timer);
     },
-    ...(deps.config.runOnStart
+    ...(activateOnInstall
       ? {
-          runOnStart(): void {
+          activateJiraIntake(): void {
+            if (stopped || deps.signal.aborted || timer !== undefined) return;
+            start();
             void sync();
           },
         }
-      : {}),
+      : deps.config.runOnStart
+        ? {
+            runOnStart(): void {
+              void sync();
+            },
+          }
+        : {}),
   };
 }

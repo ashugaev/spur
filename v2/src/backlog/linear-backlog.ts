@@ -5,7 +5,7 @@ import {
   readTaskIssueReceipt,
   type TaskIssueIntent,
   type TaskIssueReceipt,
-  type TaskIssueScope,
+  type LinearIssueScope,
 } from "../task-issue-claims.js";
 import {
   assertTaskProject,
@@ -88,7 +88,7 @@ export class LinearBacklogService {
     const ids = parseLinearExternalId(request.externalId);
     if (!ids || ids.organizationId !== config.organizationId) throw notInBacklog();
     const { issueId } = ids;
-    const scope: TaskIssueScope = {
+    const scope: LinearIssueScope = {
       projectId: project,
       provider: PROVIDER,
       organizationId: config.organizationId,
@@ -138,7 +138,7 @@ export class LinearBacklogService {
                   dependsOn: [],
                   paused: false,
                 },
-                null,
+                "ordinary",
                 now,
               ).task,
           };
@@ -224,7 +224,7 @@ function viewOf(tx: TaskTransaction, project: string, taskId: string): TaskView 
 }
 
 function result(
-  scope: TaskIssueScope,
+  scope: LinearIssueScope,
   issueId: string,
   receipt: TaskIssueReceipt,
   task: TaskView,

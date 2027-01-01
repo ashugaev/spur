@@ -67,6 +67,7 @@ import {
   type UserActionOrigin,
 } from "./user-action-log.js";
 import { startConfiguredBacklogs } from "./backlog/index.js";
+import { JiraBacklogService } from "./backlog/jira-backlog.js";
 import { LinearBacklogService } from "./backlog/linear-backlog.js";
 import { spawnableProjects, startConfiguredSources } from "./event-sources/index.js";
 import type { SourceWorkbench, SourceWorkSessionItem } from "./event-sources/types.js";
@@ -1137,6 +1138,10 @@ export async function startServer(
     service.taskGrantSession(id),
   );
   const tasks = new TaskService(taskDeps, taskAuthority);
+  const jiraBacklog = new JiraBacklogService(
+    { ...taskDeps, getConfig: () => service.config },
+    taskAuthority,
+  );
   const linearBacklog = new LinearBacklogService({
     ...taskDeps,
     getLinearBacklog: (project) => service.config.projects[project]?.linearBacklog,
@@ -1214,6 +1219,9 @@ export async function startServer(
   const rebootRestoreProjects = new Map<string, string>();
   let triggers: TriggerGroupController | null = null;
   let sources: Awaited<ReturnType<typeof startConfiguredSources>> | null = null;
+  let activeAutomation: symbol | null = null;
+  let shuttingDown = false;
+  const isShuttingDown = (): boolean => shuttingDown;
   service.setTelegramBotIdentityReader(
     (projectId, sourceId) => sources?.telegramBotIdentity(projectId, sourceId) ?? null,
   );
@@ -1252,8 +1260,11 @@ export async function startServer(
     sendError(response, status, message);
   };
   const startAutomation = async (): Promise<void> => {
+    if (isShuttingDown()) return;
+    const generation = Symbol("automation");
+    const config = service.config;
     const nextTriggers = startConfiguredTriggers({
-      config: service.config,
+      config,
       bus,
       sessionService: service,
       autoPing,
@@ -1272,10 +1283,18 @@ export async function startServer(
         ...(logger.info ? { info: logger.info } : {}),
       },
     });
+    let nextSources: typeof sources = null;
+    let nextBacklogs: typeof backlogs = null;
     try {
-      const nextSources = await startConfiguredSources({
-        config: service.config,
+      nextSources = await startConfiguredSources({
+        config,
         bus,
+        intakeJiraIssues: (input) =>
+          jiraBacklog.intake({
+            ...input,
+            dataDir: config.dataDir,
+            isInstalled: () => activeAutomation === generation,
+          }),
         logger: {
           ...(logger.info ? { info: logger.info } : {}),
           ...(logger.warn ? { warn: logger.warn } : {}),
@@ -1301,23 +1320,28 @@ export async function startServer(
         },
         listProjects: async () => spawnableProjects(service.listProjects()),
       });
-      const nextBacklogs = startConfiguredBacklogs({
-        config: service.config,
+      if (isShuttingDown()) throw new Error("Spur is shutting down");
+      nextBacklogs = startConfiguredBacklogs({
+        config,
         logger: {
           ...(logger.info ? { info: logger.info } : {}),
           ...(logger.warn ? { warn: logger.warn } : {}),
         },
       });
+      runtimeLogs = startRuntimeLogCollector(config);
       triggers = nextTriggers;
       sources = nextSources;
       backlogs = nextBacklogs;
-      runtimeLogs = startRuntimeLogCollector(service.config);
+      activeAutomation = generation;
     } catch (error) {
-      await nextTriggers.stop();
-      backlogs?.stop();
-      backlogs = null;
+      await Promise.allSettled([
+        Promise.resolve().then(() => nextTriggers.stop()),
+        Promise.resolve().then(() => nextSources?.stop()),
+        Promise.resolve().then(() => nextBacklogs?.stop()),
+      ]);
       throw error;
     }
+    nextSources.activateJiraIntake();
   };
   const reloadAutomation = async (
     preview: ReturnType<SessionService["previewConfigConnect"]>,
@@ -1331,6 +1355,7 @@ export async function startServer(
     }
 
     ready = false;
+    activeAutomation = null;
     const previousConfig = service.config;
     const previousRegistryPaths = service.getRegistryPaths();
     const previousProjectOwners = service.getProjectOwners();
@@ -2099,6 +2124,15 @@ export async function startServer(
       }
       if (method === "POST" && path === "/backlog/linear/bindings") {
         const bound = await linearBacklog.bind(await readJsonBody<unknown>(request));
+        sendJson(response, bound.status, bound.body);
+        return;
+      }
+
+      if (method === "POST" && path === "/backlog/jira/bindings") {
+        const bound = await jiraBacklog.bind(
+          await readJsonBody<unknown>(request),
+          request.headers.authorization,
+        );
         sendJson(response, bound.status, bound.body);
         return;
       }
@@ -4571,6 +4605,8 @@ export async function startServer(
   const projectConfigSubscription: { unsubscribe?: () => void } = {};
   const shutdown = (exitProcess: boolean): Promise<void> => {
     if (shutdownPromise) return shutdownPromise;
+    shuttingDown = true;
+    activeAutomation = null;
     shutdownPromise = (async () => {
       // No fast-forward reload starts after shutdown begins; an already running reload still
       // races shutdown (#1749).
