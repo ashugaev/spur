@@ -3030,6 +3030,71 @@ describe("github source", () => {
                 expect(lastSnapshot().gatedBaseline?.has("merge_conflict")).toBe(true);
               });
 
+              it("T35: a transient unowned poll keeps the delivered conflict alive and re-sends nothing", async () => {
+                readReviewSourceSnapshotsMock.mockReturnValue(
+                  new Map([["api-a1b2", storedSnapshot([])]]),
+                );
+                listSessionsMock.mockReturnValue([makeSession()]);
+                mockLifecyclePoll(dirtyView());
+                const owned = vi.fn();
+                await pollOnce(owned);
+                expect(conflictsFor(owned)).toHaveLength(1);
+                restartFromLast();
+                readBranchPushUrlMock.mockResolvedValue(null);
+                mockLifecyclePoll(dirtyView());
+                const transient = vi.fn();
+                await pollOnce(transient);
+                expect(conflictsFor(transient)).toHaveLength(0);
+                // Prune keeps a queued item by its key in the saved signals.
+                expect(lastSnapshot().signals.has("merge_conflict")).toBe(true);
+                expect(lastSnapshot().gatedBaseline?.has("merge_conflict")).toBe(true);
+                restartFromLast();
+                readBranchPushUrlMock.mockResolvedValue("git@github.com:acme/api.git");
+                mockLifecyclePoll(dirtyView());
+                const back = vi.fn();
+                await pollOnce(back);
+                expect(conflictsFor(back)).toHaveLength(0);
+              });
+
+              it("T36: a never-owner's first poll writes an explicit empty baseline", async () => {
+                readReviewSourceSnapshotsMock.mockReturnValue(new Map());
+                listSessionsMock.mockReturnValue([makeSession()]);
+                readBranchPushUrlMock.mockResolvedValue(null);
+                mockLifecyclePoll(dirtyView());
+                await pollOnce(vi.fn());
+                expect(lastSnapshot().gatedBaseline).toEqual(new Map());
+                expect(lastSnapshot().gatedOwnedOnce).toBeUndefined();
+                restartFromLast();
+                readBranchPushUrlMock.mockResolvedValue("git@github.com:acme/api.git");
+                mockLifecyclePoll(dirtyView());
+                const owned = vi.fn();
+                await pollOnce(owned);
+                // First ownership delivers the active conflict once: diff and replay share one send.
+                expect(conflictsFor(owned)).toHaveLength(1);
+                expect(lastSnapshot().gatedOwnedOnce).toBe(true);
+              });
+
+              it("T37: a transient unowned poll keeps the restore marker", async () => {
+                readReviewSourceSnapshotsMock.mockReturnValue(
+                  new Map([["api-a1b2", storedSnapshot([h1b1()])]]),
+                );
+                listSessionsMock.mockReturnValue([makeSession()]);
+                readGitHubMergeConflictRestoreReplayMock.mockReturnValue("restore-1");
+                readBranchPushUrlMock.mockResolvedValue(null);
+                mockLifecyclePoll(dirtyView());
+                const transient = vi.fn();
+                await pollOnce(transient);
+                expect(conflictsFor(transient)).toHaveLength(0);
+                expect(clearGitHubMergeConflictRestoreReplayMock).not.toHaveBeenCalled();
+                restartFromLast();
+                readBranchPushUrlMock.mockResolvedValue("git@github.com:acme/api.git");
+                mockLifecyclePoll(dirtyView());
+                const back = vi.fn();
+                await pollOnce(back);
+                expect(conflictsFor(back)).toHaveLength(1);
+                expect(clearGitHubMergeConflictRestoreReplayMock).toHaveBeenCalledTimes(1);
+              });
+
               it("T34: a signal filtered by another session's claim emits once the claim lifts", async () => {
                 readReviewSourceSnapshotsMock.mockReturnValue(
                   new Map([["api-a1b2", storedSnapshot([])]]),

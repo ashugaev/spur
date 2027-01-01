@@ -868,9 +868,12 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
             alertReady && alertOwner.state === "owned" && alertOwner.sessionId === session.id
               ? alertOwner.ownerRollbackId
               : undefined;
+          // An unowned poll by a session holding baselined gated signals is a transient gap
+          // (for example a failed push-URL read): it holds like a detached owner.
+          const holding = !owner && !collected.ownerGated && (ownGated?.size ?? 0) > 0;
           // A non-owner promotes and replays nothing. One that may still own the head (unproven,
-          // superseded) also keeps the rollback id and restore marker for its owning poll.
-          const deferred = collected.ownerGated !== undefined;
+          // superseded, holding) also keeps the rollback id and restore marker for its owning poll.
+          const deferred = collected.ownerGated !== undefined || holding;
           const recheckRollback =
             owner && rollbackId !== undefined && rollbackId !== priorSnapshot?.ownerRollbackId;
           const observedRollbackId = deferred
@@ -907,7 +910,8 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
               gatedEff.delete("ci_failed");
             }
           }
-          let nextGatedBaseline = gatedBase;
+          // Explicit even when empty: an absent baseline reads as a legacy snapshot.
+          let nextGatedBaseline = gatedBase ?? new Map<string, ReviewSignal>();
           if (gatedEff) {
             nextGatedBaseline =
               !gatedBase || owner
@@ -923,10 +927,11 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
             [...collected.snapshot].filter(([, signal]) => !isOwnerGatedSignal(signal)),
           );
           // Saved gated signals drive prune and delivery liveness: the owner's own, a detached
-          // owner's reproduced history, and nothing for a superseded or unowned session.
+          // owner's reproduced history, a holding session's baseline, and nothing for a
+          // superseded or other unowned session.
           const savedGated = owner
             ? gatedEff
-            : collected.ownerGated?.superseded === false
+            : collected.ownerGated?.superseded === false || holding
               ? nextGatedBaseline
               : undefined;
           for (const [key, signal] of savedGated ?? []) next.set(key, signal);
@@ -951,7 +956,7 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
             prNumber: collected.data.prNumber,
             signals: next,
             labelEventsBaselined: prIdentity,
-            ...(nextGatedBaseline ? { gatedBaseline: nextGatedBaseline } : {}),
+            gatedBaseline: nextGatedBaseline,
             ...(ownedOnce || owner ? { gatedOwnedOnce: true as const } : {}),
             ...(mergeConflictClearId !== undefined ? { mergeConflictClearId } : {}),
             ...(observedRollbackId !== undefined ? { ownerRollbackId: observedRollbackId } : {}),
