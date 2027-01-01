@@ -52,18 +52,28 @@
 Project is a configured project id, the Shepherd project, a page project or an unconfigured bootstrap project, as for sessions; unknown or prototype name: `404 project_not_found`. Error bodies `{code, error, ...}`: `400 invalid_task|invalid_status|invalid_statuses|statuses_in_use|statuses_referenced|invalid_agent|unknown_dependency|dependency_cycle|no_changes_requested|missing_project`, `404 task_not_found|agent_not_found`, `409 revision_conflict` (`revision` = current), `409 copy_limit_reached|run_key_conflict`, `503 task_store_busy` (retry). `v2/src/tasks.ts`, `v2/src/task-agents.ts`.
 
 - `GET /tasks` — query `project` (required), `limit` (1..100, default 50), `cursor` (`nextCursor` of the previous page); `{tasks, nextCursor?}` newest first.
-- `POST /tasks` — body `project`, `title`, optional `description`, `priority`, `links`, `assignedAgent`, `dependsOn`, `paused`; `201 {task}` in the project's initial status.
+- `POST /tasks` — body `project`, `title`, optional `description`, `priority`, `links`, `assignedAgent`, `dependsOn`, `paused`; `201 {task}` in the project's initial status; verified operator creates enroll for dispatch; assigned creates in protected projects require authority.
+- `GET /tasks/:project/queue` — rank, dispatch state, blockers, next activation, selected task and dispatch history; `limit` 1..200 (default 50), `cursor`; stale cursor `409` — `v2/src/task-dispatcher.ts`.
+- `GET /tasks/:project/queue/policy` — stored policy and activation; both null without a policy — `v2/src/task-dispatcher.ts`.
+- `PUT /tasks/:project/queue/policy` — operator replacement at `expectedRevision` (0 before first policy), `order: priority|oldest` (default `priority`), optional `agingIntervalSeconds`, `rules: [{id,statuses,agents,trigger}]`; trigger kinds `create`, `status_entry` with `status`, and `interval` with `intervalSeconds`; rules start in shadow — `v2/src/task-dispatcher.ts`.
+- `POST /tasks/:project/queue/preview` — operator preview at `expectedRevision`; returns `previewId` and selected task — `v2/src/task-dispatcher.ts`.
+- `POST /tasks/:project/queue/activate` — operator activates future matches at `expectedRevision` with exact `previewId` and `trustedControlPlaneAttested: true` — `v2/src/task-dispatcher.ts`.
+- `POST /tasks/:project/queue/disable` — operator stops new dispatch at `expectedRevision` — `v2/src/task-dispatcher.ts`.
+- `PUT /tasks/:project/:taskId/queue-order` — operator promotes or clears promotion with `expectedRevision` and `promoted` — `v2/src/task-dispatcher.ts`.
+- `PUT /tasks/:project/:taskId/queue-enrollment` — operator verifies or removes eligibility with `expectedRevision` and `enrolled` — `v2/src/task-dispatcher.ts`.
+- `PUT /tasks/:project/:taskId/assignee` — operator or authorized writer sets `assignee: null|{kind: agent|member, id}` at `expectedRevision`; member must belong to project — `v2/src/tasks.ts`.
+- `GET /tasks/:project/assigned-to-me` — verified project member's assignments with task list pagination — `v2/src/tasks.ts`.
 - `GET /tasks/:project/statuses` — effective set: custom if stored, else [default](commands.md#task).
-- `POST /tasks/:project/statuses` — body `expectedRevision` (0 = none yet), `statuses`, `initialStatus`, `finalStatuses`; replaces the set; `400 statuses_referenced {references}` while an agent ON DONE rule names a removed status.
+- `POST /tasks/:project/statuses` — replace set with `expectedRevision` (0 = none yet), `statuses`, `initialStatus`, `finalStatuses`. Removing referenced statuses returns `400 statuses_referenced {references}` for ON DONE rules or `409 queue_conflict` for dispatch rules — `v2/src/tasks.ts`.
 - `GET /tasks/:project/agents` — `{project, agents}` agent definitions by id.
 - `GET /tasks/:project/agents/:agentId` — `{agent}`.
 - `PUT /tasks/:project/agents/:agentId` — body `expectedRevision` (0 creates), `name`, `runtime`, `prompt`, optional `model`, `mode`, `readOnly` (default false), `maxCopies` (1..50, default 1), `onDone` `[{from, to}]`; `201` created, `200` replaced; `400 invalid_agent {reason}`; 100 per project.
-- `DELETE /tasks/:project/agents/:agentId` — query `expectedRevision` (required); started runs keep their snapshot.
+- `DELETE /tasks/:project/agents/:agentId` — required query `expectedRevision`. A dispatch rule or active dispatch claim blocks deletion with `409 queue_conflict`. Started runs retain their snapshot — `v2/src/task-agents.ts`.
 - `POST /tasks/:project/:taskId/runs` — body `agent`, optional `idempotencyKey` (same key replays the run, `replayed: true`); `201 {run, session}` background session bound to the task; `409 copy_limit_reached {agent, limit, sessions}` at `maxCopies` non-terminal copies per project, handoff successors included; `409 run_key_conflict` for a key used by another task or agent, or whose session is archived or deleted; spawn errors as `POST /sessions/background`. The first completion of a run, handoff completions excluded, applies the matching `onDone` rule if the task is still in its start status; later completions of a reopened run never do.
-- `GET /tasks/:project/:taskId`
-- `PATCH /tasks/:project/:taskId` — body `expectedRevision` plus editable fields; status excluded.
-- `POST /tasks/:project/:taskId/status` — body `expectedRevision`, `status`.
-- `PATCH /tasks/:project/:taskId/retention` — archive final tasks or set retention days at `expectedRevision`, CLI or UI origin without a session caller, `v2/src/tasks.ts`.
+- `GET /tasks/:project/:taskId` — task view includes `assignee`; `assignedAgent` projects agent assignment.
+- `PATCH /tasks/:project/:taskId` — body `expectedRevision` plus editable fields; status excluded; protected projects require verified write authority.
+- `POST /tasks/:project/:taskId/status` — body `expectedRevision`, `status`; protected projects require verified write authority.
+- `PATCH /tasks/:project/:taskId/retention` — archive final tasks or set retention days at `expectedRevision`, CLI or UI origin without a session caller, operator bearer for protected projects. Archive retires unsent dispatches — `v2/src/tasks.ts`.
 - `POST /tasks/:project/:taskId/cleanup` — preview archived task history deletion or apply its token with CLI or UI origin without a session caller, `v2/src/task-retention.ts`.
 - `GET /tasks/:project/:taskId/journal` — `after` sequence, `limit` 1..200 (default 100), committed departures and reopens delayed by busy storage appear after recovery, `v2/src/tasks.ts`.
 - `POST /tasks/:project/:taskId/journal` — append a note, `v2/src/tasks.ts`.

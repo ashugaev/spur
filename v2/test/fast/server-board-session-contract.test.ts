@@ -1,15 +1,26 @@
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as AgentProcesses from "../../src/agent-processes.js";
-import { readSession, writeSession } from "../../src/metadata.js";
+import { publishTaskDispatchSession, readSession, writeSession } from "../../src/metadata.js";
 import type * as ProcessTree from "../../src/process-tree.js";
 import type * as RuntimeTmux from "../../src/runtime-tmux.js";
 import { startServer } from "../../src/server.js";
 import { SessionService } from "../../src/session-service.js";
+import { SessionTaskBinder } from "../../src/session-tasks.js";
 import type * as Playwright from "../../src/sidecars/playwright.js";
-import type { SessionRecord, SessionTransitionsResponse } from "../../src/types.js";
+import {
+  insertTaskDispatchPublication,
+  TASK_DISPATCH_BIRTH_PREFIX,
+} from "../../src/task-queue-store.js";
+import { TaskStore } from "../../src/task-store.js";
+import type {
+  SessionRecord,
+  SessionTransitionsResponse,
+  TaskDispatchReceipt,
+} from "../../src/types.js";
 import { startOnFreePort } from "../helpers/common.js";
 
 vi.mock("../../src/runtime-tmux.js", async (importOriginal) => ({
@@ -90,6 +101,14 @@ async function startFixture(root: string) {
   openServers.add(server);
   return {
     dataDir,
+    async registerQueued(record: SessionRecord) {
+      const runtime = server as unknown as {
+        registerDurableSpawn(record: SessionRecord): void;
+        refreshDashboardCacheEntry(record: SessionRecord): Promise<void>;
+      };
+      runtime.registerDurableSpawn(record);
+      await runtime.refreshDashboardCacheEntry(record);
+    },
     request: (path: string, init?: RequestInit) => fetch(`http://127.0.0.1:${port}${path}`, init),
     write(id: string, status: SessionRecord["status"], overrides?: Partial<SessionRecord>) {
       const at = new Date().toISOString();
@@ -121,6 +140,82 @@ async function json<T = unknown>(response: Response, status = 200): Promise<T> {
   const body: unknown = await response.json();
   expect(response.status, JSON.stringify(body)).toBe(status);
   return body as T;
+}
+
+async function preparePrivateDispatch(
+  dataDir: string,
+  record: SessionRecord & { taskDispatchReceipt: TaskDispatchReceipt },
+): Promise<() => void> {
+  const { runId, project, taskId, sessionId, plan } = record.taskDispatchReceipt;
+  const agentId = "worker";
+  const binder = new SessionTaskBinder(
+    () => dataDir,
+    () => {},
+  );
+  await binder.ready();
+  const store = new TaskStore(dataDir);
+  try {
+    store.transaction((tx) => {
+      const agent = tx.getAgent(project, agentId);
+      if (!agent) throw new Error("Missing dispatch fixture agent");
+      tx.insertRun({
+        projectId: project,
+        runId,
+        taskId,
+        agentId,
+        agentRevision: agent.revision,
+        sessionId: null,
+        fromStatus: "backlog",
+        onDoneTo: null,
+        requestKey: null,
+        createdAt: record.createdAt,
+        onDoneConsumedAt: null,
+      });
+      const occurrence = tx.db
+        .prepare(
+          `INSERT INTO task_queue_occurrences
+           (project_id, task_id, phase, generation, rule_id, edge, status_generation, due_at, root, state)
+           VALUES (?, ?, 'live', 1, 'fixture', 'create:0', 0, 0, 'fixture-root', 'taken')`,
+        )
+        .run(project, taskId);
+      tx.db
+        .prepare(
+          `INSERT INTO task_queue_attempts
+           (run_id, occurrence_id, project_id, task_id, epoch, rule_id, root, task_status,
+            agent_id, owner, request, state)
+           VALUES (?, ?, ?, ?, 1, 'fixture', 'fixture-root', 'backlog', ?, 'owner', ?, 'prepared')`,
+        )
+        .run(
+          runId,
+          occurrence.lastInsertRowid,
+          project,
+          taskId,
+          agentId,
+          JSON.stringify({ agent, prompt: record.prompt }),
+        );
+    });
+  } finally {
+    store.close();
+  }
+  return () =>
+    binder.dispatchTransaction((tx) => {
+      binder.bindExistingPlaceholder(tx, record, taskId, {
+        observed: plan.observed,
+        home: plan.homeId,
+      });
+      expect(tx.setRunSession(project, runId, sessionId)).toBe(true);
+      tx.db
+        .prepare("UPDATE task_queue_attempts SET state = 'owned', session_id = ? WHERE run_id = ?")
+        .run(sessionId, runId);
+      insertTaskDispatchPublication(tx, {
+        runId,
+        project,
+        taskId,
+        sessionId,
+        fresh: plan.kind === "fresh",
+        envelope: JSON.stringify(record),
+      });
+    });
 }
 
 describe("Board HTTP session contract", () => {
@@ -248,5 +343,173 @@ describe("Board HTTP session contract", () => {
     });
     expect(await json(await send("demo-done"), 409)).toMatchObject({ error: expect.any(String) });
     expect(readSession(fixture.dataDir, "demo-done")).not.toHaveProperty("queuedMessages");
+  });
+
+  it("keeps a private dispatch invisible and preserves published Session operations during store contention", async () => {
+    const root = await newFixtureRoot();
+    const fixture = await startFixture(root);
+    const requestBody = (method: "POST" | "PUT", body: object): RequestInit => ({
+      method,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const { task } = await json<{ task: { id: string } }>(
+      await fixture.request("/tasks", requestBody("POST", { project: "demo", title: "Dispatch" })),
+      201,
+    );
+    await json(
+      await fixture.request(
+        "/tasks/demo/agents/worker",
+        requestBody("PUT", {
+          expectedRevision: 0,
+          name: "Worker",
+          runtime: "claude",
+          prompt: "Work on dispatch",
+        }),
+      ),
+      201,
+    );
+    const id = "demo-dispatch";
+    const control = "demo-ordinary";
+    const missing = "demo-missing";
+    const runId = "0a3f552b-d42e-4fe5-9415-0188375897e4";
+    const at = new Date().toISOString();
+    const request = {
+      project: "demo",
+      taskId: task.id,
+      agent: "claude",
+      prompt: "Work on dispatch",
+    } as const;
+    const candidate: SessionRecord & { taskDispatchReceipt: TaskDispatchReceipt } = {
+      ...request,
+      id,
+      workspaceId: id,
+      triggerBirthKey: `${TASK_DISPATCH_BIRTH_PREFIX}${runId}`,
+      triggerBirthRequest: request,
+      taskDispatchReceipt: {
+        runId,
+        project: "demo",
+        taskId: task.id,
+        sessionId: id,
+        plan: { kind: "fresh", observed: null, homeId: id, branch: id },
+      },
+      spawnReceipt: { version: 1, acceptedAt: at },
+      spawnIntent: {
+        version: 1,
+        phase: "queued",
+        request,
+        defaultBranch: "main",
+        preflightBatchId: "fixture-batch",
+        startupAttachments: [],
+        launchSelection: {},
+        submission: { state: "pending" },
+      },
+      branch: id,
+      worktree: true,
+      worktreePath: join(root, "worktrees", "demo", id),
+      tmuxSession: id,
+      launchCommand: "",
+      status: "spawning",
+      createdAt: at,
+      updatedAt: at,
+    };
+    const callSession = (id: string, suffix = "", body?: object) =>
+      fixture.request(`/sessions/${id}${suffix}`, body && requestBody("POST", body));
+    const operations = [
+      ["", undefined],
+      ["/send", { message: "Queued operator input" }],
+      ["/restore", {}],
+      ["/handoff", { agent: "claude" }],
+    ] as const;
+    const assertPrivate = async () => {
+      expect(readSession(fixture.dataDir, id)).toBeNull();
+      for (const [suffix, body] of operations) {
+        const baseline = await json<{ error: string }>(
+          await callSession(missing, suffix, body),
+          404,
+        );
+        expect(await json(await callSession(id, suffix, body), 404)).toEqual({
+          ...baseline,
+          error: baseline.error.replace(missing, id),
+        });
+      }
+      expect(await json(await callSession(id, "/logs"))).toEqual([]);
+      expect(await json(await fixture.request("/sessions?includeCompleted=1"))).toEqual([]);
+      expect(await json(await fixture.request("/sessions?view=dashboard"))).toEqual([]);
+    };
+    const accept = await preparePrivateDispatch(fixture.dataDir, candidate);
+    await assertPrivate();
+    accept();
+    await assertPrivate();
+
+    const published = publishTaskDispatchSession(fixture.dataDir, candidate, () => {});
+    expect(published.kind).toBe("created");
+    await fixture.registerQueued(published.record);
+    const {
+      taskDispatchReceipt: _receipt,
+      triggerBirthKey: _key,
+      triggerBirthRequest: _birth,
+      ...ordinary
+    } = candidate;
+    const ordinaryQueued = {
+      ...ordinary,
+      id: control,
+      tmuxSession: control,
+      workspaceId: control,
+      branch: control,
+      worktreePath: join(root, "worktrees", "demo", control),
+    };
+    fixture.write(control, "spawning", ordinaryQueued);
+    await fixture.registerQueued(ordinaryQueued);
+    const lock = new DatabaseSync(join(fixture.dataDir, "tasks.sqlite"));
+    try {
+      lock.exec("BEGIN IMMEDIATE");
+      expect(await json(await fixture.request("/tasks?project=demo"), 503)).toMatchObject({
+        code: "task_store_busy",
+      });
+      expect(await json(await callSession(id))).toMatchObject({
+        id,
+        project: "demo",
+        taskId: task.id,
+        status: "spawning",
+      });
+      for (const suffix of ["", "?view=dashboard"]) {
+        const rows = await json<{ id: string }[]>(await fixture.request(`/sessions${suffix}`));
+        expect(rows.filter((row) => row.id === id)).toEqual([
+          expect.objectContaining({ id, project: "demo", taskId: task.id, status: "spawning" }),
+        ]);
+        expect(rows.find((row) => row.id === id)).not.toHaveProperty("taskDispatchReceipt");
+      }
+      expect(await json(await callSession(id))).not.toHaveProperty("taskDispatchReceipt");
+      const message = "Queued operator input";
+      for (const target of [control, id]) {
+        expect(await json(await callSession(target, "/send", { message }))).toMatchObject({
+          id: target,
+          status: "spawning",
+          queuedMessages: { messages: [message] },
+        });
+        expect(
+          await json(await callSession(target, "/restore", { restart: true }), 409),
+        ).toMatchObject({
+          error: `Session ${target} is still spawning. Retry after startup settles.`,
+        });
+        expect(await json(await callSession(target, "/handoff", { agent: "claude" }), 500)).toEqual(
+          { error: `Session ${target} has no reusable workspace for handoff` },
+        );
+      }
+      const normalRestore = await json<{ error: string }>(
+        await callSession(control, "/restore", {}),
+        409,
+      );
+      expect(await json(await callSession(id, "/restore", {}), 409)).toMatchObject({
+        error: normalRestore.error.replace(control, id),
+      });
+      expect(readSession(fixture.dataDir, id)).toMatchObject({
+        taskDispatchReceipt: candidate.taskDispatchReceipt,
+        queuedMessages: { messages: [message] },
+      });
+    } finally {
+      lock.close();
+    }
   });
 });

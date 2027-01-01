@@ -1,8 +1,13 @@
 import {
   chmodSync,
+  closeSync,
+  constants,
   existsSync,
+  fsyncSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
   readdirSync,
   realpathSync,
@@ -13,7 +18,7 @@ import {
 } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { authSessionSchema } from "./auth-proxy.js";
-import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { isCursorDeliveryId } from "./agents/cursor-submit-ack.js";
 import { appendEventLog } from "./event-log.js";
@@ -21,6 +26,7 @@ import { parseConsent, type InterfaceConsent } from "./review-interface-consent.
 import {
   isSessionState,
   isTerminalSessionStatus,
+  SESSION_STATUSES,
   AUTH_CHANGE_PING_MAX_ATTEMPTS,
   AUTOMATIC_REMINDER_MAX_ATTEMPTS,
   DELIVERY_MAX_ATTEMPTS,
@@ -43,6 +49,7 @@ import {
   type SessionStateSubscription,
   type SendBatchRetryEntry,
   type SidecarProcessIdentity,
+  type TaskDispatchReceipt,
   type TelegramBinding,
   type TelegramChoice,
   type TelegramMessageOwner,
@@ -58,11 +65,14 @@ import { normalizeSessionPrBinding, parseSessionPrBinding } from "./session-pr.j
 import { normalizeWorkspaceReuse, workspaceIdOf } from "./session-desk.js";
 import { sessionJournalEdge, writeSessionWithJournalEdge } from "./session-journal-edges.js";
 import {
+  isSessionRecordPathPart,
   lstatPresent,
   SESSION_RECORD_WRITE_WAIT_MS,
   SessionRecordBusyError,
   withSessionRecordLock,
 } from "./session-record-lock.js";
+import { TASK_ID_PATTERN } from "./task-id.js";
+import { TASK_DISPATCH_BIRTH_PREFIX } from "./task-queue-store.js";
 import { aggregateTokenUsage } from "./token-usage.js";
 import { normalizePreflightTotals } from "./preflight-usage-store.js";
 import { parseArtifactRelativePath } from "./session-artifacts.js";
@@ -712,10 +722,10 @@ function tryReadSessionFile(
   }
 }
 
-function readRawSessionFile(path: string): SessionRecord {
+function readRawSessionFile(path: string, fd?: number): SessionRecord {
   let text: string;
   try {
-    text = readFileSync(path, "utf-8");
+    text = readFileSync(fd ?? path, "utf-8");
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     throw new Error(`Invalid session metadata JSON at ${path}: ${message}`, {
@@ -1245,13 +1255,25 @@ function findSessionFilePath(dataDir: string, sessionId: string): string | null 
 // rename is never a cross-device copy: ino, mtimeMs and size all survive it.
 // Fingerprinting the tmp inode instead of the destination is what keeps a
 // foreign writer from pinning our object to their fingerprint forever.
-function writeJsonFile(path: string, value: unknown): FileFingerprint | null {
+function writeJsonFile(path: string, value: unknown, flush = false): FileFingerprint | null {
   mkdirSync(dirname(path), { recursive: true });
-  const tmpPath = `${path}.tmp.${process.pid}.${Date.now()}`;
-  writeFileSync(tmpPath, JSON.stringify(value, null, 2) + "\n", "utf-8");
-  const fingerprint = statFingerprint(tmpPath);
-  renameSync(tmpPath, path);
-  return fingerprint;
+  const suffix = flush ? randomUUID() : Date.now();
+  const tmpPath = `${path}.tmp.${process.pid}.${suffix}`;
+  const fd = flush ? openSync(tmpPath, "wx", 0o666) : undefined;
+  try {
+    try {
+      writeFileSync(fd ?? tmpPath, JSON.stringify(value, null, 2) + "\n", "utf-8");
+      if (fd !== undefined) fsyncSync(fd);
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
+    const fingerprint = statFingerprint(tmpPath);
+    renameSync(tmpPath, path);
+    return fingerprint;
+  } catch (error) {
+    if (fd !== undefined) rmSync(tmpPath, { force: true });
+    throw error;
+  }
 }
 
 function writePrivateJsonFile(path: string, value: unknown): void {
@@ -1873,6 +1895,66 @@ function durableEffort(value: unknown): boolean {
   );
 }
 
+function validateTaskDispatchReceipt(session: SessionRecord): TaskDispatchReceipt | undefined {
+  const receipt = session.taskDispatchReceipt;
+  if (receipt === undefined) return undefined;
+  const record = durableObject(
+    receipt,
+    ["runId", "project", "taskId", "sessionId", "plan"],
+    "task dispatch receipt",
+  );
+  durableCheck(
+    durableString(record["runId"]) &&
+      session.triggerBirthKey === `${TASK_DISPATCH_BIRTH_PREFIX}${record["runId"]}` &&
+      session.triggerBirthRequest?.project === session.project &&
+      session.triggerBirthRequest.taskId === session.taskId &&
+      (session.triggerBirthRequest.prompt === undefined ||
+        typeof session.triggerBirthRequest.prompt === "string") &&
+      record["project"] === session.project &&
+      isSessionRecordPathPart(session.project) &&
+      record["sessionId"] === session.id &&
+      isSessionRecordPathPart(session.id) &&
+      record["taskId"] === session.taskId &&
+      typeof record["taskId"] === "string" &&
+      TASK_ID_PATTERN.test(record["taskId"]) &&
+      SESSION_STATUSES.includes(session.status),
+    "task dispatch receipt identity",
+  );
+  const plan = durableObject(
+    record["plan"],
+    ["kind", "observed", "homeId", "branch", "workspacePath", "checkoutIdentity"],
+    "task dispatch worktree plan",
+  );
+  durableCheck(
+    durableString(plan["branch"]) &&
+      typeof plan["homeId"] === "string" &&
+      isSessionRecordPathPart(plan["homeId"]) &&
+      (plan["observed"] === null ||
+        (typeof plan["observed"] === "string" && isSessionRecordPathPart(plan["observed"]))),
+    "task dispatch worktree identity",
+  );
+  if (plan["kind"] === "fresh") {
+    durableCheck(
+      plan["homeId"] === session.id &&
+        !Object.hasOwn(plan, "workspacePath") &&
+        !Object.hasOwn(plan, "checkoutIdentity"),
+      "task dispatch fresh worktree plan",
+    );
+  } else {
+    durableCheck(
+      plan["kind"] === "join" &&
+        (plan["observed"] === null || plan["observed"] === plan["homeId"]) &&
+        typeof plan["workspacePath"] === "string" &&
+        isAbsolute(plan["workspacePath"]) &&
+        !plan["workspacePath"].includes("\0") &&
+        typeof plan["checkoutIdentity"] === "string" &&
+        /^\d+:\d+$/.test(plan["checkoutIdentity"]),
+      "task dispatch join worktree plan",
+    );
+  }
+  return receipt;
+}
+
 function validateDurableSpawnFields(session: SessionRecord): void {
   if (session.claudeEffort !== undefined) {
     const effort = durableObject(session.claudeEffort, ["state", "effort"], "Claude effort");
@@ -2228,6 +2310,7 @@ function normalizeClaudeStatusOwner(value: unknown): SessionRecord["claudeStatus
 
 function normalizeSessionRecord(session: SessionRecord): SessionRecord {
   validateDurableSpawnFields(session);
+  const taskDispatchReceipt = validateTaskDispatchReceipt(session);
   const normalizedSession = normalizeSessionPrBinding(session);
   const heldSendStamps = normalizeHeldSendStamps(normalizedSession.heldSendStamps);
   // The request is an equality fingerprint, never replayed as executable input.
@@ -2418,6 +2501,7 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     ...(normalizedSession.spawnReceipt !== undefined
       ? { spawnReceipt: normalizedSession.spawnReceipt }
       : {}),
+    ...(taskDispatchReceipt ? { taskDispatchReceipt } : {}),
     ...(normalizedSession.originalTaskPrompt
       ? { originalTaskPrompt: normalizedSession.originalTaskPrompt }
       : {}),
@@ -2604,9 +2688,39 @@ export function observeSessionWrites(dataDir: string, observer: SessionWriteObse
   };
 }
 
+function writeSessionRecordLocked(
+  dataDir: string,
+  path: string,
+  previous: SessionRecord | null,
+  record: SessionRecord,
+  flush = false,
+): boolean {
+  const edge = sessionJournalEdge(previous, record);
+  if (edge && record.taskId) {
+    const canonical = sessionFilePath(realpathSync(dataDir), record.project, record.id);
+    writeSessionWithJournalEdge(canonical, { ...record, taskId: record.taskId }, edge);
+    return true;
+  }
+  writeJsonFile(path, record, flush);
+  return false;
+}
+
+function finishSessionWrite(
+  dataDir: string,
+  path: string,
+  record: SessionRecord,
+  queuedEdge: boolean,
+): void {
+  const observers = sessionWriteObservers.get(resolve(dataDir));
+  for (const observer of observers ?? []) {
+    if (queuedEdge) observer(record, true);
+    else observer(record);
+  }
+  writeSessionIndexEntry(dataDir, record.id, path);
+}
+
 export function writeSession(dataDir: string, session: SessionRecord): void {
   const path = sessionFilePath(dataDir, session.project, session.id);
-  const observers = sessionWriteObservers.get(resolve(dataDir));
   const normalized = normalizeSessionRecord(session);
   const queuedEdge = withSessionRecordLock(
     dataDir,
@@ -2629,21 +2743,227 @@ export function writeSession(dataDir: string, session: SessionRecord): void {
         if (lstatPresent(archived))
           throw new Error(`Session record has been archived: ${normalized.id}`);
       }
-      const edge = sessionJournalEdge(previous, normalized);
-      if (edge && normalized.taskId) {
-        const canonical = sessionFilePath(realpathSync(dataDir), normalized.project, normalized.id);
-        writeSessionWithJournalEdge(canonical, { ...normalized, taskId: normalized.taskId }, edge);
-        return true;
-      }
-      writeJsonFile(path, normalized);
-      return false;
+      return writeSessionRecordLocked(dataDir, path, previous, normalized);
     },
   );
-  for (const observer of observers ?? []) {
-    if (queuedEdge) observer(normalized, true);
-    else observer(normalized);
+  finishSessionWrite(dataDir, path, normalized, queuedEdge);
+}
+
+function normalizeTaskDispatchEnvelope(session: SessionRecord): SessionRecord {
+  const record = normalizeSessionRecord(session);
+  const { spawnIntent: intent, taskDispatchReceipt: receipt } = record;
+  durableCheck(
+    receipt !== undefined &&
+      record.spawnReceipt !== undefined &&
+      record.status === "spawning" &&
+      record.worktree &&
+      isAbsolute(record.worktreePath) &&
+      !record.worktreePath.includes("\0") &&
+      record.branch === receipt.plan.branch &&
+      (receipt.plan.kind === "fresh" || receipt.plan.workspacePath === record.worktreePath) &&
+      record.tmuxSession === record.id &&
+      record.launchCommand === "" &&
+      record.agentLaunchId === undefined &&
+      Number.isFinite(Date.parse(record.createdAt)) &&
+      Number.isFinite(Date.parse(record.updatedAt)) &&
+      intent?.phase === "queued" &&
+      intent.request.taskId === receipt.taskId &&
+      intent.request.reuseWorkspaceSessionId === undefined &&
+      intent.request.prAlertOwner !== true &&
+      intent.startupAttachments.length === 0 &&
+      intent.pane === undefined &&
+      intent.submission.state === "pending" &&
+      intent.submission.ackBaseline === undefined,
+    "queued task dispatch envelope",
+  );
+  return record;
+}
+
+export function decodeTaskDispatchEnvelope(raw: string): SessionRecord {
+  let value: unknown;
+  try {
+    value = JSON.parse(raw) as unknown;
+  } catch {
+    throw new InvalidSessionMetadataError("Invalid task dispatch envelope JSON");
   }
-  writeSessionIndexEntry(dataDir, session.id, path);
+  if (!isSessionRecord(value))
+    throw new InvalidSessionMetadataError("Invalid task dispatch envelope shape");
+  return normalizeTaskDispatchEnvelope(value);
+}
+
+interface TaskDispatchPublicationFile {
+  record: SessionRecord;
+  stat: FileFingerprint & { dev: number };
+}
+
+function readTaskDispatchPublication(path: string): TaskDispatchPublicationFile | null {
+  const projectDir = dirname(path);
+  for (const dir of [dirname(projectDir), projectDir]) {
+    const stat = lstatPresent(dir);
+    if (!stat) return null;
+    if (!stat.isDirectory()) throw new Error("Invalid task dispatch publication directory");
+  }
+  const expected = lstatPresent(path);
+  if (!expected) return null;
+  if (!expected.isFile() || expected.nlink !== 1)
+    throw new Error("Invalid task dispatch publication file");
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const opened = fstatSync(fd);
+    if (
+      !opened.isFile() ||
+      opened.nlink !== 1 ||
+      opened.dev !== expected.dev ||
+      !sameFingerprint(opened, expected)
+    )
+      throw new Error("Task dispatch publication file changed while reading");
+    return { record: normalizeSessionRecord(readRawSessionFile(path, fd)), stat: opened };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function readTaskDispatchPublicationLocked(
+  path: string,
+  archivePath: string,
+  candidate: SessionRecord,
+): { kind: "live" | "archived"; publication: TaskDispatchPublicationFile } | null {
+  const live = readTaskDispatchPublication(path);
+  const archived = readTaskDispatchPublication(archivePath);
+  if (live && archived) throw new Error("Task dispatch session exists both live and archived");
+  const publication = live ?? archived;
+  if (!publication) return null;
+  if (!isDeepStrictEqual(publication.record.taskDispatchReceipt, candidate.taskDispatchReceipt))
+    throw new Error("Task dispatch session receipt mismatch");
+  return { kind: live ? "live" : "archived", publication };
+}
+
+function syncTaskDispatchEntry(
+  path: string,
+  directory: boolean,
+  expected?: TaskDispatchPublicationFile["stat"],
+): void {
+  const mode = directory ? constants.O_DIRECTORY : constants.O_NONBLOCK;
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | mode);
+  try {
+    const opened = fstatSync(fd);
+    const verify = (): void => {
+      const current = lstatSync(path);
+      if (
+        !(directory ? current.isDirectory() : current.isFile() && current.nlink === 1) ||
+        current.dev !== opened.dev ||
+        current.ino !== opened.ino ||
+        (expected && (opened.dev !== expected.dev || !sameFingerprint(current, expected)))
+      )
+        throw new Error("Task dispatch publication changed before durability confirmation");
+    };
+    verify();
+    fsyncSync(fd);
+    verify();
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function syncTaskDispatchPublication(
+  dataDir: string,
+  path: string,
+  publication: TaskDispatchPublicationFile,
+  formerLivePath?: string,
+): void {
+  syncTaskDispatchEntry(path, false, publication.stat);
+  const projectDir = dirname(path);
+  syncTaskDispatchEntry(projectDir, true);
+  syncTaskDispatchEntry(dirname(projectDir), true);
+  if (formerLivePath) {
+    // An archive is a cross-directory rename. Persist removal of the live name too.
+    const formerProject = dirname(formerLivePath);
+    const formerNamespace = dirname(formerProject);
+    if (lstatPresent(formerProject)) syncTaskDispatchEntry(formerProject, true);
+    if (lstatPresent(formerNamespace)) syncTaskDispatchEntry(formerNamespace, true);
+  }
+  syncTaskDispatchEntry(dataDir, true);
+}
+
+/** Inspect an exact receipt without confirming durability for outbox acknowledgment. */
+export function inspectTaskDispatchSession(
+  dataDir: string,
+  candidate: SessionRecord,
+): { kind: "live" | "archived"; record: SessionRecord } | null {
+  const normalized = normalizeTaskDispatchEnvelope(candidate);
+  const dataRoot = realpathSync(dataDir);
+  const path = sessionFilePath(dataRoot, normalized.project, normalized.id);
+  const archivePath = archivedSessionFilePath(dataRoot, normalized.project, normalized.id);
+  return withSessionRecordLock(dataRoot, normalized, SESSION_RECORD_WRITE_WAIT_MS, () => {
+    const existing = readTaskDispatchPublicationLocked(path, archivePath, normalized);
+    return existing && { kind: existing.kind, record: existing.publication.record };
+  });
+}
+
+/** Publish the owned outbox record once without rewriting a live or archived successor state. */
+export function publishTaskDispatchSession(
+  dataDir: string,
+  candidate: SessionRecord,
+  beforeCreate?: () => false,
+): { kind: "live" | "archived"; record: SessionRecord } | null;
+export function publishTaskDispatchSession<T extends undefined | false>(
+  dataDir: string,
+  candidate: SessionRecord,
+  beforeCreate: () => T,
+):
+  | { kind: "created" | "live" | "archived"; record: SessionRecord }
+  | (false extends T ? null : never);
+export function publishTaskDispatchSession(
+  dataDir: string,
+  candidate: SessionRecord,
+  beforeCreate: () => void,
+): { kind: "created" | "live" | "archived"; record: SessionRecord };
+export function publishTaskDispatchSession(
+  dataDir: string,
+  candidate: SessionRecord,
+  beforeCreate?: () => unknown,
+): { kind: "created" | "live" | "archived"; record: SessionRecord } | null {
+  const normalized = normalizeTaskDispatchEnvelope(candidate);
+  const dataRoot = realpathSync(dataDir);
+  const path = sessionFilePath(dataRoot, normalized.project, normalized.id);
+  const archivePath = archivedSessionFilePath(dataRoot, normalized.project, normalized.id);
+  const result = withSessionRecordLock(dataRoot, normalized, SESSION_RECORD_WRITE_WAIT_MS, () => {
+    const existing = readTaskDispatchPublicationLocked(path, archivePath, normalized);
+    if (existing) {
+      const live = existing.kind === "live";
+      syncTaskDispatchPublication(
+        dataRoot,
+        live ? path : archivePath,
+        existing.publication,
+        live ? undefined : path,
+      );
+      return { kind: existing.kind, record: existing.publication.record };
+    }
+    if (!beforeCreate || beforeCreate() === false) return null;
+    const queuedEdge = writeSessionRecordLocked(dataRoot, path, null, normalized, true);
+    const published = readTaskDispatchPublication(path);
+    if (
+      !published ||
+      !isDeepStrictEqual(published.record.taskDispatchReceipt, normalized.taskDispatchReceipt)
+    )
+      throw new Error("Task dispatch publication was not written");
+    syncTaskDispatchPublication(dataRoot, path, published);
+    return {
+      kind: "created" as const,
+      record: normalized,
+      queuedEdge,
+    };
+  });
+  if (!result) return null;
+  const { kind, record, queuedEdge } = result;
+  if (kind === "created")
+    finishSessionWrite(
+      dataDir,
+      sessionFilePath(dataDir, record.project, record.id),
+      record,
+      queuedEdge,
+    );
+  return { kind, record };
 }
 
 // Deletes cache entries under rootDir that weren't in this listing's visited

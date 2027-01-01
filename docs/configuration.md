@@ -13,6 +13,8 @@ Session-state subscriptions accept `completed` for retained task completion; lif
 Reviewer App JSON `repositories`, `receiptRoot`, `code|browser.{appId,keyPath}`: caller-owned `--app-config` file; `v2/src/review-app.ts`.
 `SPUR_REVIEW_APP_CONFIG`: daemon-side reviewer App JSON; `repositories` allowlist required for interface requests/answers; full App config required to publish consent for the union of required lane scopes and for [lane BLOCKED wakes](#events) — `v2/src/review-interface-consent.ts`, `v2/src/review-app.ts`.
 Admission variables `SPUR_CODE_REVIEW_ACTOR`, `SPUR_BROWSER_REVIEW_ACTOR`: distinct bot actor IDs; `.github/workflows/ci-ready-admission.yml`.
+`dataDir/task-principals.json` stores the daemon-owner-only registry `{principals:[{id,verifier,projects:{<project>:member|project-operator}}]}` with a lowercase SHA-256 hex `verifier` for each out-of-band bearer token (atomic replacement followed by daemon restart) — `v2/src/task-authority.ts`.
+`SPUR_TASK_ACCESS_TOKEN` supplies the private bearer for [task commands](commands.md#task) over loopback (direct API over loopback or protected TLS termination, live activation on a trusted host with a confined legacy control plane) — `v2/src/client.ts`, `v2/src/task-authority.ts`.
 
 ## Config registry
 
@@ -85,9 +87,6 @@ Generated Telegram launch instructions require source `chatId<0` and a permitted
 ## Field reference
 
 - `telegram.defaultSource.{projectId,sourceId}` (instance only, optional): existing inline or registered Telegram forum source; omitted selects the sole eligible source, several require explicit selection, none disables unbound routing; valid bindings take precedence — `v2/src/config.ts`, `v2/src/telegram-routing.ts`.
-
-Type/constraint/default per key; full validation source `v2/src/config.ts`.
-
 - `server.host` (`127.0.0.1`), `server.port` (`4310`, non-default config path refuses to bind it — [`daemon`](commands.md#daemon)).
 - `dataDir` (`~/.spur`), `worktreeDir` (`~/.spur/worktrees`), `projectsRoot` (`<dataDir>/projects`).
 - `defaultAgent` (`claude|codex|cursor|opencode`, default `claude`).
