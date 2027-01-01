@@ -3384,6 +3384,38 @@ describe("github source", () => {
                 expect(predecessorWrites().at(-1)?.mergeConflictClearId).toBeDefined();
               });
 
+              it("T43 (R11): a holding session keeps an unconfirmed conflict hold after its baseline empties", async () => {
+                const ci = {
+                  key: "ci_failed",
+                  kind: "ci_failed" as const,
+                  text: "CI is failing: old.",
+                  revision: "h0:old",
+                  ciRun: { head: "h0", checks: ["old"] },
+                };
+                const stale: StoredReviewSnapshot = {
+                  ...storedSnapshot([h1b1()]),
+                  labelEventsBaselined: IDENTITY,
+                  gatedBaselineIdentity: IDENTITY,
+                  gatedBaseline: new Map([["ci_failed", ci]]),
+                  gatedOwnedOnce: true,
+                  mergeConflictClearId: SEEDED_CLEAR_ID,
+                };
+                readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", stale]]));
+                listSessionsMock.mockReturnValue([makeSession()]);
+                // Push destination unreadable: unowned, holding. The stale CI entry is not
+                // reproduced, so the baseline empties while the conflict hold stays unconfirmed.
+                readBranchPushUrlMock.mockResolvedValue(null);
+                const first = await unknownPoll();
+                expect(gatedEmits(first)).toHaveLength(0);
+                expect(lastSnapshot().gatedBaseline?.size).toBe(0);
+                expect(lastSnapshot().signals.has("merge_conflict")).toBe(true);
+                expect(lastSnapshot().mergeConflictClearId).toBe(SEEDED_CLEAR_ID);
+                restartFromLast();
+                const known = await knownPoll(dirtyView());
+                expect(gatedEmits(known)).toHaveLength(0);
+                expect(lastSnapshot().mergeConflictClearId).toBe(SEEDED_CLEAR_ID);
+              });
+
               it("T42 (R11): a restore during an unconfirmed hold replays once, at the first known poll", async () => {
                 holdSeed();
                 listSessionsMock.mockReturnValue([makeSession()]);

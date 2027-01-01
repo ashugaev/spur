@@ -925,7 +925,11 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
           // An unowned poll by a session holding baselined gated signals is a transient gap
           // (for example a failed push-URL read): it holds like a detached owner, shrinking
           // its baseline against what GitHub still reproduces.
-          const holdCandidate = !owner && !collected.ownerGated && (ownGated?.size ?? 0) > 0;
+          const holdCandidate =
+            !owner &&
+            !collected.ownerGated &&
+            ((ownGated?.size ?? 0) > 0 ||
+              ["merge_conflict", "out_of_date"].some((key) => priorActive?.has(key)));
           const gated = owner
             ? new Map([...collected.snapshot].filter(([, signal]) => isOwnerGatedSignal(signal)))
             : (collected.ownerGated?.signals ??
@@ -1015,7 +1019,7 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
           const holding =
             holdCandidate &&
             collected.pushUnreadable === true &&
-            (nextGatedBaseline?.size ?? 0) > 0;
+            ((nextGatedBaseline?.size ?? 0) > 0 || unaccountedHolds.size > 0);
           // A non-owner promotes and replays nothing. One that may still own the head (unproven,
           // superseded, holding) also keeps the rollback id and restore marker for its owning poll.
           const deferred = collected.ownerGated !== undefined || holding;
