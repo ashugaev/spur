@@ -1028,9 +1028,12 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
           // A non-owner promotes and replays nothing. One that may still own the head (unproven,
           // superseded, holding) also keeps the rollback id and restore marker for its owning poll.
           const deferred = collected.ownerGated !== undefined || holding;
-          const observedRollbackId = deferred
-            ? priorSnapshot?.ownerRollbackId
-            : (rollbackId ?? priorSnapshot?.ownerRollbackId);
+          // A rollback replay skips an unconfirmed hold and keeps its id for the known poll.
+          const rollbackWaitsForHold = recheckRollback && unaccountedHolds.size > 0;
+          const observedRollbackId =
+            deferred || rollbackWaitsForHold
+              ? priorSnapshot?.ownerRollbackId
+              : (rollbackId ?? priorSnapshot?.ownerRollbackId);
           const next = new Map(
             [...collected.snapshot].filter(([, signal]) => !isOwnerGatedSignal(signal)),
           );
@@ -1122,6 +1125,7 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
             for (const key of PR_ALERT_KINDS) {
               const active = gatedEff?.get(key);
               if (key === "ci_failed" && !active?.ciRun) continue;
+              if (unaccountedHolds.has(key)) continue;
               if (active && !candidates.some((candidate) => candidate.kind === active.kind))
                 candidates.push(active);
             }

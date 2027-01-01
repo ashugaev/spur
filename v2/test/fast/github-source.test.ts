@@ -3348,6 +3348,39 @@ describe("github source", () => {
                 expect(conflictsFor(again)).toHaveLength(0);
               });
 
+              const rollbackTo = (id: string) =>
+                readPrAlertOwnershipMock.mockReturnValue({
+                  state: "owned",
+                  sessionId: "api-a1b2",
+                  ownerRollbackId: id,
+                });
+
+              it("T44 (R11): a rollback during an unconfirmed hold neither replays nor consumes its id", async () => {
+                holdSeed();
+                listSessionsMock.mockReturnValue([spawnNamed()]);
+                rollbackTo("rb-1");
+                for (let poll = 0; poll < 2; poll += 1) {
+                  expect(gatedEmits(await asOwnerAt(LIVE, () => unknownPoll()))).toHaveLength(0);
+                  expect(lastSnapshot().ownerRollbackId).toBeUndefined();
+                  expect(lastSnapshot().signals.has("merge_conflict")).toBe(true);
+                }
+                const known = await asOwnerAt(LIVE, () => knownPoll(dirtyView()));
+                expect(conflictsFor(known)).toHaveLength(1);
+                expect(lastSnapshot().ownerRollbackId).toBe("rb-1");
+                expect(
+                  conflictsFor(await asOwnerAt(LIVE, () => knownPoll(dirtyView()))),
+                ).toHaveLength(0);
+              });
+
+              it("T44b (R11): an accounted conflict still rolls back under UNKNOWN", async () => {
+                holdSeed({ gatedOwnedOnce: true });
+                listSessionsMock.mockReturnValue([spawnNamed()]);
+                rollbackTo("rb-1");
+                const emit = await asOwnerAt(LIVE, () => unknownPoll());
+                expect(conflictsFor(emit)).toHaveLength(1);
+                expect(lastSnapshot().ownerRollbackId).toBe("rb-1");
+              });
+
               it("T41b (R11): a reattach that is still UNKNOWN emits nothing, the known poll emits once", async () => {
                 holdSeed();
                 listSessionsMock.mockReturnValue([spawnNamed()]);
