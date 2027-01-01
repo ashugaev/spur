@@ -3235,6 +3235,90 @@ describe("github source", () => {
                 expect(conflictsFor(again)).toHaveLength(0);
               });
 
+              const SEEDED_CLEAR_ID = "12345678-1234-1234-1234-123456789012";
+              const ciFailing = {
+                statusCheckRollup: [{ name: "a", conclusion: "FAILURE", status: "COMPLETED" }],
+              };
+              const unknownPoll = async (view = {}) => {
+                mockLifecyclePoll(
+                  prView({ ...unknown, headRefOid: "h1", ...baseTip("b1"), ...view }),
+                );
+                ghMock.mockResolvedValueOnce(JSON.stringify(unknown));
+                const emit = vi.fn();
+                await pollOnce(emit);
+                return emit;
+              };
+              const knownPoll = async (view: string) => {
+                mockLifecyclePoll(view);
+                const emit = vi.fn();
+                await pollOnce(emit);
+                return emit;
+              };
+              const holdSeed = (extra: Partial<StoredReviewSnapshot> = {}) =>
+                readReviewSourceSnapshotsMock.mockReturnValue(
+                  new Map([
+                    [
+                      "api-a1b2",
+                      {
+                        ...storedSnapshot([h1b1()]),
+                        labelEventsBaselined: IDENTITY,
+                        gatedBaselineIdentity: IDENTITY,
+                        gatedBaseline: new Map([["merge_conflict", h1b1()]]),
+                        mergeConflictClearId: SEEDED_CLEAR_ID,
+                        ...extra,
+                      } satisfies StoredReviewSnapshot,
+                    ],
+                  ]),
+                );
+
+              it("T40 (R10): a held conflict survives consecutive UNKNOWN polls and emits once when known", async () => {
+                holdSeed();
+                listSessionsMock.mockReturnValue([makeSession()]);
+                const first = await unknownPoll(ciFailing);
+                expect(emitsFor(first, "github:ci_failed")).toHaveLength(1);
+                expect(conflictsFor(first)).toHaveLength(0);
+                expect(lastSnapshot().signals.has("merge_conflict")).toBe(true);
+                expect(lastSnapshot().mergeConflictClearId).toBe(SEEDED_CLEAR_ID);
+                restartFromLast();
+                const second = await unknownPoll(ciFailing);
+                expect(gatedEmits(second)).toHaveLength(0);
+                expect(lastSnapshot().signals.has("merge_conflict")).toBe(true);
+                expect(lastSnapshot().gatedBaseline?.has("merge_conflict")).toBe(false);
+                expect(lastSnapshot().mergeConflictClearId).toBe(SEEDED_CLEAR_ID);
+                restartFromLast();
+                const known = await knownPoll(dirtyView(ciFailing));
+                expect(conflictsFor(known)).toHaveLength(1);
+                expect(emitsFor(known, "github:ci_failed")).toHaveLength(0);
+                restartFromLast();
+                const cleared = await knownPoll(prView({ headRefOid: "h1", ...ciFailing }));
+                expect(gatedEmits(cleared)).toHaveLength(0);
+                expect(lastSnapshot().mergeConflictClearId).not.toBe(SEEDED_CLEAR_ID);
+                expect(lastSnapshot().signals.has("merge_conflict")).toBe(false);
+              });
+
+              it("T40b (R10): an owner that delivered the conflict stays silent through UNKNOWN flaps", async () => {
+                holdSeed({ gatedOwnedOnce: true });
+                listSessionsMock.mockReturnValue([makeSession()]);
+                for (let poll = 0; poll < 3; poll += 1) {
+                  expect(gatedEmits(await unknownPoll())).toHaveLength(0);
+                  expect(lastSnapshot().gatedBaseline?.has("merge_conflict")).toBe(true);
+                  restartFromLast();
+                }
+                expect(gatedEmits(await knownPoll(dirtyView()))).toHaveLength(0);
+              });
+
+              it("T40c (R10): a conflict that cleared while held mints a clear id", async () => {
+                holdSeed();
+                listSessionsMock.mockReturnValue([makeSession()]);
+                await unknownPoll();
+                expect(lastSnapshot().mergeConflictClearId).toBe(SEEDED_CLEAR_ID);
+                expect(lastSnapshot().gatedBaseline?.has("merge_conflict")).toBe(false);
+                restartFromLast();
+                const cleared = await knownPoll(prView({ headRefOid: "h1" }));
+                expect(gatedEmits(cleared)).toHaveLength(0);
+                expect(lastSnapshot().mergeConflictClearId).not.toBe(SEEDED_CLEAR_ID);
+              });
+
               it("T39b (R9): a conflict that cleared before mergeability was known emits nothing", async () => {
                 const { first, failing } = await unknownFirstOwning();
                 expect(emitsFor(first, "github:ci_failed")).toHaveLength(1);
@@ -3553,17 +3637,28 @@ describe("github source", () => {
                     "T36f an unconfirmed submission",
                     claim({ phase: "submitting", items: [crItem()] }),
                   ],
-                  ["T36g a prior delivery attempt", { retryAccounting: [attempted(1)] }],
                 ])("%s keeps the request fenced", async (_name, record) => {
                   const emit = await handoffPoll(pendingBatch({}, record));
                   expect(emitsFor(emit, "github:changes_requested", "api-e5f6")).toHaveLength(0);
                 });
 
-                it("T36g2: a retry entry with no attempts still counts as never attempted", async () => {
+                // A definitely rejected item stays queued with no claim: the queue retries it
+                // for the predecessor, so the successor takes it over exactly once.
+                it("T36g: a rejected, unclaimed item with a charged attempt reaches the successor once", async () => {
                   const emit = await handoffPoll(
-                    pendingBatch({}, { retryAccounting: [attempted(0)] }),
+                    pendingBatch(
+                      {},
+                      {
+                        retryAccounting: [{ ...attempted(1), nextAttemptAt: Date.now() + 60_000 }],
+                      },
+                    ),
                   );
                   expect(emitsFor(emit, "github:changes_requested", "api-e5f6")).toHaveLength(1);
+                  restartFrom(["api-a1b2", "api-e5f6"]);
+                  mockLifecyclePoll(crView());
+                  const next = vi.fn();
+                  await pollOnce(next);
+                  expect(emitsFor(next, "github:changes_requested", "api-e5f6")).toHaveLength(0);
                 });
 
                 it("T36h: a queued item of another revision keeps the carried baseline", async () => {

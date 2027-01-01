@@ -759,9 +759,9 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
       const sessionsById = new Map(allSessions.map((record) => [record.id, record]));
       // Read once per cycle, and only when a carry is consulted.
       let pendingBatches: ReturnType<typeof readPendingSendBatches> | undefined;
-      // Queued items of the predecessor whose delivery never started: no claim and no prior
-      // attempt. A claimed or attempted item may have been delivered, so it is never replayed.
-      const neverAttemptedItems = (predecessorId: string, prIdentity: string): Set<string> => {
+      // Items the predecessor's queue will itself retry: queued with no claim (never sent or
+      // definitely rejected). A claimed item is in flight or of unknown outcome: never replayed.
+      const unclaimedItems = (predecessorId: string, prIdentity: string): Set<string> => {
         pendingBatches ??= readPendingSendBatches(deps.dataDir);
         const items = new Set<string>();
         for (const pending of pendingBatches.values()) {
@@ -779,13 +779,7 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
           }
           for (const signal of batch.signals) {
             const { itemKey, fingerprint } = reviewRetryIdentity("github", batch.prNumber, signal);
-            const attempted = pending.retryAccounting?.some(
-              (entry) =>
-                entry.itemKey === itemKey &&
-                entry.fingerprint === fingerprint &&
-                entry.deliveryAttempts > 0,
-            );
-            if (!attempted) items.add(JSON.stringify([itemKey, fingerprint]));
+            items.add(JSON.stringify([itemKey, fingerprint]));
           }
         }
         return items;
@@ -813,9 +807,9 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
             true,
           );
           if (baseline) {
-            // An item the predecessor queued but never attempted is not delivered: the
-            // successor must see it as new, and the predecessor's copy is pruned once superseded.
-            const pending = neverAttemptedItems(predecessor.id, prIdentity);
+            // An item the predecessor's queue would still retry is not delivered: the successor
+            // must see it as new, and the predecessor's copy is pruned once superseded.
+            const pending = unclaimedItems(predecessor.id, prIdentity);
             return new Map(
               [...baseline].filter(([, signal]) => {
                 const { itemKey, fingerprint } = reviewRetryIdentity("github", prNumber, signal);
@@ -918,9 +912,16 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
             ownGated !== undefined &&
             (priorSnapshot?.gatedOwnedOnce === true || priorSnapshot?.gatedBaseline === undefined);
           const owner = collected.ownsPr;
-          // The first owning poll under UNKNOWN mergeability baselines nothing it only held:
-          // a still-present conflict then reaches the owner once mergeability is known.
-          const firstOwningUnknown = owner && !ownedOnce && collected.mergeableUnknown;
+          // The gated entries this session's own saved signals still show as active.
+          const priorActive =
+            priorSnapshot?.prNumber === collected.data.prNumber &&
+            [priorSnapshot.gatedBaselineIdentity ?? priorSnapshot.labelEventsBaselined].every(
+              (identity) => identity === undefined || identity === prIdentity,
+            )
+              ? new Map(
+                  [...priorSnapshot.signals].filter(([, signal]) => isOwnerGatedSignal(signal)),
+                )
+              : undefined;
           // An unowned poll by a session holding baselined gated signals is a transient gap
           // (for example a failed push-URL read): it holds like a detached owner, shrinking
           // its baseline against what GitHub still reproduces.
@@ -942,10 +943,10 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
           const heldKeys = new Set<string>();
           if (gatedEff) {
             // UNKNOWN mergeability is not proof the conflict cleared: keep the session's own
-            // baselined signal so the flap neither re-emits it nor mints a clear id.
+            // signal (active, else baselined) so the flap neither re-emits it nor mints a clear id.
             if (collected.mergeableUnknown) {
               for (const key of ["merge_conflict", "out_of_date"]) {
-                const held = ownGated?.get(key);
+                const held = priorActive?.get(key) ?? ownGated?.get(key);
                 if (held && !gatedEff.has(key)) {
                   gatedEff.set(key, held);
                   heldKeys.add(key);
@@ -978,9 +979,19 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
           if (gatedEff) {
             nextGatedBaseline =
               !gatedBase || owner
-                ? firstOwningUnknown
-                  ? new Map([...gatedEff].filter(([key]) => !heldKeys.has(key)))
-                  : gatedEff
+                ? // A held entry is baselined only when this session already accounted for it as
+                  // owner; otherwise it stays out so a known poll emits it once.
+                  new Map(
+                    [...gatedEff].filter(([key, signal]) => {
+                      if (!heldKeys.has(key)) return true;
+                      const accounted = ownGated?.get(key);
+                      return (
+                        ownedOnce &&
+                        accounted !== undefined &&
+                        !reviewSignalChanged(accounted, signal)
+                      );
+                    }),
+                  )
                 : new Map(
                     [...gatedBase].filter(([key, signal]) => {
                       const current = gatedEff.get(key);
@@ -1026,7 +1037,7 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
               : undefined;
           const conflictNow = (gatedEff ?? next).has("merge_conflict");
           const conflictBefore = gatedEff
-            ? ownGated?.has("merge_conflict")
+            ? priorActive?.has("merge_conflict") || ownGated?.has("merge_conflict")
             : ownPrevious?.has("merge_conflict");
           const mergeConflictClearId =
             !conflictNow && (!priorClearId || conflictBefore) ? randomUUID() : priorClearId;
@@ -1070,7 +1081,8 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
           const changedOwn = ownPrevious ? changedAgainst(ownPrevious) : initial;
           let gatedCandidates: ReviewSignal[] = [];
           if (owner && gatedEff) {
-            const active = [...gatedEff.values()];
+            // A held entry is not fresh GitHub state: it never emits until a known poll shows it.
+            const active = [...gatedEff.values()].filter((signal) => !heldKeys.has(signal.key));
             gatedCandidates = gatedBase
               ? active.filter((signal) => reviewSignalChanged(gatedBase.get(signal.key), signal))
               : active.filter((signal) => emitInitial && !signal.resolvedThread);
