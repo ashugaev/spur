@@ -4084,11 +4084,7 @@ export function readPendingSpawnWork(dataDir: string): Map<string, PersistedSpaw
         continue;
       if (
         (record.anchorSessionId !== undefined && typeof record.anchorSessionId !== "string") ||
-        (record.lastSessionId !== undefined && typeof record.lastSessionId !== "string") ||
-        (record.retryRounds !== undefined &&
-          (typeof record.retryRounds !== "number" ||
-            !Number.isSafeInteger(record.retryRounds) ||
-            record.retryRounds < 0))
+        (record.lastSessionId !== undefined && typeof record.lastSessionId !== "string")
       )
         continue;
       if (
@@ -4109,8 +4105,14 @@ export function readPendingSpawnWork(dataDir: string): Map<string, PersistedSpaw
               (outcome.state === "failed" &&
                 typeof outcome.error === "string" &&
                 (outcome.sessionId === undefined || typeof outcome.sessionId === "string") &&
+                (outcome.attempts === undefined ||
+                  (typeof outcome.attempts === "number" &&
+                    Number.isSafeInteger(outcome.attempts) &&
+                    outcome.attempts > 0)) &&
                 (outcome.retryAt === undefined ||
-                  (typeof outcome.retryAt === "number" &&
+                  (outcome.attempts !== undefined &&
+                    outcome.sessionId === undefined &&
+                    typeof outcome.retryAt === "number" &&
                     Number.isSafeInteger(outcome.retryAt) &&
                     outcome.retryAt >= 0))))
           );
@@ -4129,7 +4131,9 @@ export function readPendingSpawnWork(dataDir: string): Map<string, PersistedSpaw
         continue;
       const successful = work.blocks.filter((block) => block.state === "succeeded");
       if (
-        work.lastSessionId !== successful.at(-1)?.sessionId ||
+        (work.lastSessionId === undefined
+          ? successful.length > 0
+          : !successful.some((block) => block.sessionId === work.lastSessionId)) ||
         (work.anchorSessionId !== undefined &&
           !successful.some((block) => block.sessionId === work.anchorSessionId))
       )
