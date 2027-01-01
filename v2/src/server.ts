@@ -1221,6 +1221,7 @@ export async function startServer(
   let sources: Awaited<ReturnType<typeof startConfiguredSources>> | null = null;
   let activeAutomation: symbol | null = null;
   let shuttingDown = false;
+  const isShuttingDown = (): boolean => shuttingDown;
   service.setTelegramBotIdentityReader(
     (projectId, sourceId) => sources?.telegramBotIdentity(projectId, sourceId) ?? null,
   );
@@ -1259,7 +1260,7 @@ export async function startServer(
     sendError(response, status, message);
   };
   const startAutomation = async (): Promise<void> => {
-    if (shuttingDown) return;
+    if (isShuttingDown()) return;
     const generation = Symbol("automation");
     const config = service.config;
     const nextTriggers = startConfiguredTriggers({
@@ -1319,7 +1320,7 @@ export async function startServer(
         },
         listProjects: async () => spawnableProjects(service.listProjects()),
       });
-      if (shuttingDown) throw new Error("Spur is shutting down");
+      if (isShuttingDown()) throw new Error("Spur is shutting down");
       nextBacklogs = startConfiguredBacklogs({
         config,
         logger: {

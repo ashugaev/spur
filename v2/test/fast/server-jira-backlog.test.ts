@@ -1,6 +1,7 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
+import type * as WebhookModule from "../../src/event-sources/webhook.js";
 import { startServer } from "../../src/server.js";
 import { taskTokenVerifier } from "../../src/task-authority.js";
 import { migrateTaskIssueClaims } from "../../src/task-issue-claims.js";
@@ -21,7 +22,7 @@ const block = vi.hoisted(() => ({
 }));
 
 vi.mock("../../src/event-sources/webhook.js", async (load) => {
-  const actual = await load<typeof import("../../src/event-sources/webhook.js")>();
+  const actual = await load<typeof WebhookModule>();
   return {
     ...actual,
     webhookSourceModule: {
