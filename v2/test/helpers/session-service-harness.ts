@@ -2326,6 +2326,7 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
   flushEventLogCollapseMock.mockReset();
   tryRotateMock.mockReset();
   sendDesktopNotificationMock.mockReset().mockResolvedValue(undefined);
+  codexHookHomePathMock.mockReset();
   findLatestCodexSessionFileMock.mockReset().mockResolvedValue(null);
   readCodexRolloutStateMock.mockReset().mockResolvedValue({ rollout: null, rateLimit: null });
   codexRateLimitPermissionMock.mockReset().mockReturnValue(null);
