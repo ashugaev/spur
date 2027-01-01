@@ -3715,24 +3715,30 @@ describe("github source", () => {
                 expect(emitsFor(emit, "github:changes_requested", "api-e5f6")).toHaveLength(0);
               });
 
-              it("T37c (R9): a session unowned on its first polls observes silently once it owns", async () => {
+              // Main diffs the first owning poll against a snapshot with no gated signals: every
+              // active alert is new to a session that only saw the PR unowned.
+              it("T37c (R9): a session unowned on its first polls emits every fresh alert once it owns", async () => {
                 readReviewSourceSnapshotsMock.mockReturnValue(new Map());
                 listSessionsMock.mockReturnValue([makeSession()]);
                 readBranchPushUrlMock.mockResolvedValue("git@github.com:elsewhere/fork.git");
+                const view = () => dirtyView({ reviewDecision: "CHANGES_REQUESTED", ...ciFailing });
                 for (let poll = 0; poll < 2; poll += 1) {
-                  mockLifecyclePoll(crView());
-                  await pollOnce(vi.fn());
+                  mockLifecyclePoll(view());
+                  const foreign = vi.fn();
+                  await pollOnce(foreign);
+                  expect(gatedEmits(foreign)).toHaveLength(0);
                   expect(lastSnapshot().gatedBaseline).toBeUndefined();
                   restartFromLast();
                 }
                 readBranchPushUrlMock.mockResolvedValue("git@github.com:acme/api.git");
-                mockLifecyclePoll(crView());
+                mockLifecyclePoll(view());
                 const owned = vi.fn();
                 await pollOnce(owned);
-                expect(emitsFor(owned, "github:changes_requested")).toHaveLength(0);
+                expect(emitsFor(owned, "github:changes_requested")).toHaveLength(1);
+                expect(emitsFor(owned, "github:ci_failed")).toHaveLength(1);
                 expect(conflictsFor(owned)).toHaveLength(1);
                 restartFromLast();
-                mockLifecyclePoll(crView());
+                mockLifecyclePoll(view());
                 const next = vi.fn();
                 await pollOnce(next);
                 expect(gatedEmits(next)).toHaveLength(0);

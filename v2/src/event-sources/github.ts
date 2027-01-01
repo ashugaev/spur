@@ -1113,8 +1113,17 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
           if (owner && gatedEff) {
             // A held entry is not fresh GitHub state: it never emits until a known poll shows it.
             const active = [...gatedEff.values()].filter((signal) => !heldKeys.has(signal.key));
-            gatedCandidates = gatedBase
-              ? active.filter((signal) => reviewSignalChanged(gatedBase.get(signal.key), signal))
+            // The session's own earlier unowned poll of this PR recorded no gated baseline: it
+            // observed nothing as owner, so everything active is new to it, as for a diff
+            // against a snapshot with no gated signals. Only the carry refuses such a snapshot.
+            const diffBase =
+              gatedBase ??
+              (priorSnapshot?.prNumber === collected.data.prNumber &&
+              priorSnapshot.gatedBaselineIdentity === prIdentity
+                ? new Map<string, ReviewSignal>()
+                : undefined);
+            gatedCandidates = diffBase
+              ? active.filter((signal) => reviewSignalChanged(diffBase.get(signal.key), signal))
               : active.filter((signal) => emitInitial && !signal.resolvedThread);
           }
           const candidates = [
