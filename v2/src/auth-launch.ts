@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { ensureAccountProjectsLink } from "./claude-accounts.js";
 import { resolveRepoPathFromWorktree } from "./workspace.js";
 import type { AuthRegistration, AuthSession } from "./auth-proxy.js";
+import { CLAUDE_OAUTH_OVERRIDE_ENV } from "./native-claude-config.js";
 
 export function managedClaudeHomePath(sessionToolDir: string): string {
   return join(sessionToolDir, "managed-claude-home");
@@ -55,22 +56,6 @@ function lstatOrUndefined(path: string): ReturnType<typeof lstatSync> | undefine
     throw error;
   }
 }
-
-const CLAUDE_OAUTH_OVERRIDE_ENV = [
-  "ANTHROPIC_API_KEY",
-  "ANTHROPIC_AUTH_TOKEN",
-  "ANTHROPIC_BASE_URL",
-  "ANTHROPIC_CUSTOM_HEADERS",
-  "ANTHROPIC_FOUNDRY_API_KEY",
-  "CLAUDE_CODE_OAUTH_TOKEN",
-  "CLAUDE_CODE_USE_BEDROCK",
-  "CLAUDE_CODE_USE_FOUNDRY",
-  "CLAUDE_CODE_USE_VERTEX",
-  "CLAUDE_CODE_SKIP_BEDROCK_AUTH",
-  "CLAUDE_CODE_SKIP_FOUNDRY_AUTH",
-  "CLAUDE_CODE_SKIP_VERTEX_AUTH",
-  "AWS_BEARER_TOKEN_BEDROCK",
-];
 
 // Managed sessions also strip every variable that could carry a user endpoint override.
 function steersAuthorization(key: string): boolean {

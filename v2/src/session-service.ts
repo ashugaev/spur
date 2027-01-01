@@ -119,6 +119,7 @@ import {
   publicAuthSession,
   scrubManagedClaudeHome,
 } from "./auth-launch.js";
+import { resolveNativeClaudeConfig, type NativeClaudeConfig } from "./native-claude-config.js";
 import { basename, isAbsolute, join, relative, resolve as resolvePath, sep } from "node:path";
 import { setImmediate as yieldToEventLoop, setTimeout as sleep } from "node:timers/promises";
 import {
@@ -2035,6 +2036,7 @@ type TaskDispatchAuthorizationResult =
 type RestoreAuthorizationPlan = {
   selection: AuthorizationSelection | undefined;
   checkedCodexResumeId: string | null | undefined;
+  nativeClaude?: NativeClaudeConfig;
 };
 type AttentionState = AttentionKind;
 /** `<attention>:<request id>`: a new question while already needs_input is a new edge. */
@@ -2099,7 +2101,14 @@ type ScheduledWakeClaim = {
 
 type AgentMessageTarget = Pick<
   SessionRecord,
-  "id" | "tmuxSession" | "agent" | "launchCommand" | "worktreePath" | "agentSessionId"
+  | "id"
+  | "tmuxSession"
+  | "agent"
+  | "launchCommand"
+  | "worktreePath"
+  | "agentSessionId"
+  | "auth"
+  | "useHostAuth"
 >;
 
 type StartedAgentMessage =
@@ -3322,6 +3331,7 @@ async function setupSessionAgentHooks(args: {
   restrictWrites: boolean;
   modelsCacheHome: string;
   managedAuth?: boolean;
+  nativeClaude?: NativeClaudeConfig;
   model?: string;
   reasoningEffort?: ProviderReasoningEffort;
   reasoningVariantNames?: string[];
@@ -3333,8 +3343,9 @@ async function setupSessionAgentHooks(args: {
   // servers below. Default (no bound account, or record not yet
   // written at spawn time) falls back to homedir() inside setup().
   const session = readSession(args.dataDir, args.sessionId);
-  const claudeConfigDir =
-    session && !session.auth && !args.managedAuth
+  const claudeConfigDir = args.nativeClaude
+    ? args.nativeClaude.configDir
+    : session && !session.auth && !args.managedAuth
       ? resolveClaudeAuthPlanOptions(args.dataDir, session).claudeConfigDir
       : undefined;
   const hookArgs = {
@@ -4101,6 +4112,50 @@ function removeFirstOccurrence(list: string[], value: string): string[] {
   return [...list.slice(0, index), ...list.slice(index + 1)];
 }
 
+function daemonNativeClaudeConfig(): NativeClaudeConfig | { error: string } {
+  const config = resolveNativeClaudeConfig(homedir(), process.env["CLAUDE_CONFIG_DIR"]);
+  if (!config) {
+    return { error: "Native Claude login is unavailable with a relative CLAUDE_CONFIG_DIR." };
+  }
+  if (claudeOAuthOverridden(config.configDir ?? join(config.homeDir, ".claude"))) {
+    return {
+      error: "Native Claude OAuth is overridden by the daemon environment or user settings.",
+    };
+  }
+  return config;
+}
+
+function nativeClaudeLaunchOptions(
+  session: Pick<SessionRecord, "agent" | "auth" | "useHostAuth">,
+): { nativeClaude?: NativeClaudeConfig } {
+  if (!usesNativeClaude(session)) return {};
+  const nativeClaude = daemonNativeClaudeConfig();
+  if ("error" in nativeClaude) throw new AuthorizationError(nativeClaude.error, 400);
+  return { nativeClaude };
+}
+
+function usesNativeClaude(session: Pick<SessionRecord, "agent" | "auth" | "useHostAuth">): boolean {
+  return session.agent === "claude" && session.useHostAuth === true && !session.auth;
+}
+
+function nativeClaudeTranscriptOptions(nativeClaude: NativeClaudeConfig | undefined): {
+  claudeConfigDir?: string;
+} {
+  return nativeClaude
+    ? { claudeConfigDir: nativeClaude.configDir ?? join(nativeClaude.homeDir, ".claude") }
+    : {};
+}
+
+function currentNativeClaudeTranscriptOptions(
+  session: Pick<SessionRecord, "agent" | "auth" | "useHostAuth">,
+): { claudeConfigDir?: string } {
+  return nativeClaudeTranscriptOptions(
+    usesNativeClaude(session)
+      ? resolveNativeClaudeConfig(homedir(), process.env["CLAUDE_CONFIG_DIR"])
+      : undefined,
+  );
+}
+
 // Retain native homes for legacy direct sessions; managed launches use auth-launch.ts.
 export function resolveClaudeAuthPlanOptions(
   dataDir: string,
@@ -4679,6 +4734,8 @@ async function waitForRestorePlan(
   options?: {
     agentSessionId?: string;
     claudeSettingsPath?: string;
+    nativeClaude?: NativeClaudeConfig;
+    claudeConfigDir?: string;
     codexHomePath?: string;
     cursorConfigDir?: string;
     codexArgs?: string[];
@@ -11031,7 +11088,7 @@ export class SessionService {
     try {
       // Under a lease a direct Codex session stays direct: its thread cannot move to spur_managed.
       const selection =
-        current.useHostAuth ||
+        (current.useHostAuth && !current.auth) ||
         (current.agent === "codex" && this.authLease && current.auth === undefined)
           ? undefined
           : await wait(
@@ -11078,6 +11135,7 @@ export class SessionService {
       return {
         selection: selection ? { ...selection, sessionId: current.id } : undefined,
         checkedCodexResumeId,
+        ...nativeClaudeLaunchOptions(current),
       };
     } catch (error) {
       this.logRestoreAuthorizationFailure(current, error);
@@ -20412,13 +20470,12 @@ export class SessionService {
 
   // The submit-ack scan context for a session's pane: shared by the live
   // send, the restart rebind, and the unconfirmed-hold settle.
-  private submitAckContext(
-    session: Pick<SessionRecord, "id" | "agent" | "worktreePath" | "agentSessionId">,
-  ): AgentSubmitAckContext {
+  private submitAckContext(session: AgentMessageTarget): AgentSubmitAckContext {
     return {
       worktreePath: session.worktreePath,
       codexSessionsDir: this.codexSessionsDir(session.id),
       ...(session.agentSessionId ? { agentSessionId: session.agentSessionId } : {}),
+      ...currentNativeClaudeTranscriptOptions(session),
       ...(session.agent === "cursor"
         ? { cursorConfigDir: cursorConfigDirForSession(this.config.dataDir, session.id) }
         : {}),
@@ -20950,8 +21007,9 @@ export class SessionService {
       checkout = reuseCtx ?? taskPlan?.join ?? null;
       const defaultBranch = resolveSpawnDefaultBranch({ project, worktree, overrides });
       agent = resolveSpawnAgent(request.agent, project, this.config);
-      if (request.useHostAuth && !options?.hostAuthAdmitted) {
-        await this.validateHostAuthorization(request, agent, project);
+      if (request.useHostAuth) {
+        if (options?.hostAuthAdmitted) nativeClaudeLaunchOptions({ agent, useHostAuth: true });
+        else await this.validateHostAuthorization(request, agent, project);
       }
       launchSelection =
         options?.validatedLaunchSelection ??
@@ -21400,6 +21458,7 @@ export class SessionService {
         this.activateLaunchEffort(launchSelection, workspacePath),
       );
       launchSelection = effortActivation.selection;
+      const nativeLaunch = authRegistration ? {} : nativeClaudeLaunchOptions(placeholder);
       const hookSetup = await waitPrelaunch(
         setupSessionAgentHooks({
           agent,
@@ -21410,6 +21469,7 @@ export class SessionService {
           restrictWrites,
           modelsCacheHome: this.config.models.codexHome,
           ...(authRegistration ? { managedAuth: true } : {}),
+          ...nativeLaunch,
           ...launchSelection,
           ...(mcpBindings.length > 0 ? { mcpBindings } : {}),
           ...(project.mcp?.exclude.length ? { mcpExclude: project.mcp.exclude } : {}),
@@ -21434,6 +21494,7 @@ export class SessionService {
       const claudeSessionId = agent === "claude" ? randomUUID() : undefined;
       const launchOptions = {
         ...planOptions,
+        ...nativeLaunch,
         ...(await waitPrelaunch(
           managedAuthLaunch(authRegistration, sessionToolDir, planOptions.codexArgs, workspacePath),
         )),
@@ -23233,8 +23294,9 @@ export class SessionService {
       checkout = reuseCtx ?? taskPlan?.join ?? null;
       const defaultBranch = resolveSpawnDefaultBranch({ project, worktree, overrides });
       agent = resolveSpawnAgent(request.agent, project, this.config);
-      if (request.useHostAuth && !options.hostAuthAdmitted) {
-        await this.validateHostAuthorization(request, agent, project);
+      if (request.useHostAuth) {
+        if (options.hostAuthAdmitted) nativeClaudeLaunchOptions({ agent, useHostAuth: true });
+        else await this.validateHostAuthorization(request, agent, project);
       }
       launchSelection =
         options.validatedLaunchSelection ??
@@ -23814,6 +23876,7 @@ export class SessionService {
           writeSession(this.config.dataDir, prepared.placeholder);
         }
       }
+      nativeClaudeLaunchOptions(prepared.placeholder);
       const telegramOrigin = prepared.placeholder.spawnIntent?.telegramOrigin;
       const telegramRoute = prepared.placeholder.spawnIntent?.telegramRoute;
       if (telegramOrigin) {
@@ -24116,6 +24179,7 @@ export class SessionService {
         project.codexArgs,
         workspacePath,
       );
+      const nativeLaunch = authRegistration ? {} : nativeClaudeLaunchOptions(prepared.placeholder);
       const effortActivation = await this.activateLaunchEffort(
         prepared.launchSelection,
         workspacePath,
@@ -24128,6 +24192,7 @@ export class SessionService {
         worktreePath: workspacePath,
         sessionToolDir,
         ...(authRegistration ? { managedAuth: true } : {}),
+        ...nativeLaunch,
         ...effortActivation.selection,
         restrictWrites,
         modelsCacheHome: this.config.models.codexHome,
@@ -24152,6 +24217,7 @@ export class SessionService {
           { planMode, restrictWrites },
         ),
         ...managedLaunch,
+        ...nativeLaunch,
         ...(prepared.placeholder.model !== undefined ? { model: prepared.placeholder.model } : {}),
         ...(startupImagePaths.length > 0 ? { startupImagePaths } : {}),
         ...(claudeSessionId ? { agentSessionId: claudeSessionId } : {}),
@@ -26564,6 +26630,7 @@ export class SessionService {
       if (intent.submission.state === "pending" && message !== undefined) {
         if (message.trim()) {
           const { readyMarkers, claudeRegistration } = buildAgentLaunchPlan(record.agent, "", {
+            ...nativeClaudeLaunchOptions(record),
             ...(record.agentSessionId ? { agentSessionId: record.agentSessionId } : {}),
             ...(record.auth?.provider === "claude"
               ? {
@@ -31627,13 +31694,14 @@ export class SessionService {
   }
 
   private async earlySubmitResendAllowed(
-    session: Pick<SessionRecord, "agent" | "tmuxSession" | "worktreePath" | "agentSessionId">,
+    session: AgentMessageTarget,
     message: string,
   ): Promise<boolean> {
     const panePid = await getTmuxPanePid(session.tmuxSession);
     return agentEarlySubmitResendAllowed(session.agent, {
       slashCommand: message.trimStart().startsWith("/"),
       worktreePath: session.worktreePath,
+      ...currentNativeClaudeTranscriptOptions(session),
       ...(session.agentSessionId ? { agentSessionId: session.agentSessionId } : {}),
       ...(panePid !== null ? { panePid } : {}),
     });
@@ -35467,9 +35535,11 @@ export class SessionService {
         : undefined;
     const deadline = Date.now() + Math.max(timeoutMs, 0);
     const sessionAgentConfig = this.sessionAgentConfig(session);
+    const claudeTranscript = currentNativeClaudeTranscriptOptions(session);
     while (Date.now() <= deadline) {
       operation?.assertActive();
       const pending = findAgentSessionId(session.agent, session.worktreePath, {
+        ...claudeTranscript,
         ...(codexSessionRootDir ? { codexSessionRootDir } : {}),
         ...(sessionAgentConfig.planOptions?.cursorConfigDir
           ? { cursorConfigDir: sessionAgentConfig.planOptions.cursorConfigDir }
@@ -35936,6 +36006,7 @@ export class SessionService {
       if (options?.wakeClaim?.stage === "unattempted") options.wakeClaim.stage = "input-started";
     };
     assertActive();
+    const nativeLaunch = nativeClaudeLaunchOptions(session);
     const effortActivation = await this.resolveRecordedLaunchEffort(session, project);
     const launchSelection = effortActivation.selection;
     assertActive();
@@ -35999,6 +36070,7 @@ export class SessionService {
       sessionToolDir,
       restrictWrites: resolveRestrictWrites(session),
       modelsCacheHome: this.config.models.codexHome,
+      ...nativeLaunch,
       ...(mcpBindings.length > 0 ? { mcpBindings } : {}),
       ...(project.mcp?.exclude.length ? { mcpExclude: project.mcp.exclude } : {}),
     });
@@ -36043,7 +36115,11 @@ export class SessionService {
         }),
         { planMode, restrictWrites },
       ),
-      ...(authRegistration ? managedLaunch : this.resolveClaudeAuthPlanOptions(session)),
+      ...(authRegistration
+        ? managedLaunch
+        : nativeLaunch.nativeClaude
+          ? nativeLaunch
+          : this.resolveClaudeAuthPlanOptions(session)),
     };
     const baseLaunchPlan = buildAgentLaunchPlan(
       session.agent,
@@ -36976,6 +37052,9 @@ export class SessionService {
       (await this.prepareRestoreAuthorization(current, restoreProjectConfig, operation));
     operation?.assertActive();
     const checkedCodexResumeId = authorization.checkedCodexResumeId;
+    const nativeLaunch = authorization.nativeClaude
+      ? { nativeClaude: authorization.nativeClaude }
+      : {};
     const expectedColdConversation = readSession(this.config.dataDir, sessionId)?.queuedMessages
       ?.coldInput?.agentSessionId;
     // Claude only resumes a pinned conversation if its transcript exists.
@@ -36985,6 +37064,7 @@ export class SessionService {
         ? await wait(
             waitForRestorePlan(current.agent, current.worktreePath, "", {
               agentSessionId: expectedColdConversation,
+              ...nativeLaunch,
             }),
           )
         : undefined;
@@ -37071,6 +37151,7 @@ export class SessionService {
         worktreePath: current.worktreePath,
         sessionToolDir,
         ...(authRegistration ? { managedAuth: true } : {}),
+        ...nativeLaunch,
         restrictWrites: resolveRestrictWrites(current),
         modelsCacheHome: this.config.models.codexHome,
         ...(mcpBindings.length > 0 ? { mcpBindings } : {}),
@@ -37127,7 +37208,11 @@ export class SessionService {
           }),
           { planMode, restrictWrites },
         ),
-        ...(authRegistration ? managedLaunch : this.resolveClaudeAuthPlanOptions(current)),
+        ...(authRegistration
+          ? managedLaunch
+          : nativeLaunch.nativeClaude
+            ? nativeLaunch
+            : this.resolveClaudeAuthPlanOptions(current)),
       };
       const resolvedModel = launchSelection.model;
       const launchPlanOptions = {
@@ -37186,6 +37271,7 @@ export class SessionService {
             : undefined;
         const discoveredAgentSessionId = await wait(
           findAgentSessionId(current.agent, current.worktreePath, {
+            ...nativeClaudeTranscriptOptions(authorization.nativeClaude),
             ...(codexSessionRootDir ? { codexSessionRootDir } : {}),
             ...(sessionAgentConfig.planOptions?.cursorConfigDir
               ? { cursorConfigDir: sessionAgentConfig.planOptions.cursorConfigDir }
@@ -38072,7 +38158,7 @@ export class SessionService {
     accounts: readonly AuthAccountSummary[],
   ): Promise<HostIdentity | { error: string }> {
     const home = homedir();
-    const claudeConfigDir = process.env["CLAUDE_CONFIG_DIR"] || undefined;
+    let claudeConfig: NativeClaudeConfig | undefined;
     if (provider === "codex") {
       if (this.config.authRotation.leaseUrl !== undefined) {
         return { error: "Native Codex login is unavailable with an authorization lease." };
@@ -38081,17 +38167,17 @@ export class SessionService {
         return { error: "Native login conflicts with the configured Codex provider." };
       }
     } else {
-      if (claudeConfigDir && !isAbsolute(claudeConfigDir)) {
-        return { error: "Native Claude login is unavailable with a relative CLAUDE_CONFIG_DIR." };
-      }
-      if (claudeOAuthOverridden(claudeConfigDir ?? join(home, ".claude"))) {
-        return {
-          error: "Native Claude OAuth is overridden by the daemon environment or user settings.",
-        };
-      }
+      const config = daemonNativeClaudeConfig();
+      if ("error" in config) return config;
+      claudeConfig = config;
     }
     return (
-      (await distinctHostIdentity(provider, home, accounts, claudeConfigDir)) ?? {
+      (await distinctHostIdentity(
+        provider,
+        claudeConfig?.homeDir ?? home,
+        accounts,
+        claudeConfig?.configDir,
+      )) ?? {
         error: `No distinct native ${provider} login is available. Choose Auto or a Spur profile.`,
       }
     );
@@ -38770,6 +38856,8 @@ export class SessionService {
         request.authAccountId,
         false,
       );
+    } else if (respawnRequest.useHostAuth) {
+      nativeClaudeLaunchOptions({ agent: respawnAgent, useHostAuth: true });
     }
     const taskWorkspacePath = session.worktreePath.trim();
     const workspacePath = !session.worktree
@@ -39752,6 +39840,7 @@ export class SessionService {
 
     try {
       const agent = parseAgentName(request.agent);
+      if (agent === session.agent) nativeClaudeLaunchOptions(session);
       if (oldSuccessor) await this.retireInterruptedHandoffTopic(session.id, oldSuccessor);
       const telegramRoute = this.handoffTelegramRoute(session);
       const launchSelection = waiting.launchSelection;

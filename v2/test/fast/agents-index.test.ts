@@ -609,25 +609,27 @@ describe("createAgentSubmitAckBinding", () => {
     );
   });
 
-  it("threads the pinned agentSessionId into claude baseline and scan", async () => {
+  it("threads the pinned native Claude session ID and config root into baseline and scan", async () => {
     captureClaudeSubmitBaselineMock.mockResolvedValue({ file: "/some/file.jsonl", size: 42 });
     scanClaudeJsonlForMessageMock.mockResolvedValue({
       found: true,
       scannedFile: "/some/file.jsonl",
     });
 
-    const pinnedCtx = { ...ctx, agentSessionId: "pinned-uuid" };
+    const configDir = "/checked/claude";
+    const pinnedCtx = { ...ctx, agentSessionId: "pinned-uuid", claudeConfigDir: configDir };
     const binding = await createAgentSubmitAckBinding("claude", pinnedCtx);
     await binding?.scan("hello");
     expect(captureClaudeSubmitBaselineMock).toHaveBeenCalledWith(ctx.worktreePath, "pinned-uuid", {
       freshLaunch: false,
+      configDir,
     });
     expect(scanClaudeJsonlForMessageMock).toHaveBeenCalledWith(
       { file: "/some/file.jsonl", size: 42 },
       "hello",
       ctx.worktreePath,
       "pinned-uuid",
-      undefined,
+      { configDir },
     );
   });
 
@@ -838,6 +840,23 @@ describe("agentSubmitAckPacing", () => {
     await expect(agentEarlySubmitResendAllowed("claude", ctx)).resolves.toBe(false);
     readClaudeSessionStatusMock.mockResolvedValueOnce(null);
     await expect(agentEarlySubmitResendAllowed("claude", ctx)).resolves.toBe(false);
+  });
+
+  it("checks the selected Claude status directory before an early Enter", async () => {
+    readClaudeSessionStatusMock.mockResolvedValueOnce({ state: "waiting" });
+    await expect(
+      agentEarlySubmitResendAllowed("claude", {
+        worktreePath: "/tmp/wt",
+        agentSessionId: "sid-1",
+        claudeConfigDir: "/checked/claude",
+      }),
+    ).resolves.toBe(true);
+    expect(readClaudeSessionStatusMock).toHaveBeenLastCalledWith(
+      "/tmp/wt",
+      "sid-1",
+      "/checked/claude/sessions",
+      {},
+    );
   });
 
   it("refuses the claude early Enter for a slash command without reading the status file", async () => {

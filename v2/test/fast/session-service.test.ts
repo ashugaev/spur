@@ -27104,6 +27104,47 @@ describe("SessionService", () => {
       },
     );
 
+    it.each([
+      ["spawn", false],
+      ["spawnInBackground", true],
+    ] as const)("%s pins the admitted native Claude root", async (method, customConfig) => {
+      seedManagedAccounts("claude");
+      const configDir = join(TEST_HOME, customConfig ? "custom-claude" : ".claude");
+      mkdirSync(configDir);
+      writeFileSync(
+        join(customConfig ? configDir : TEST_HOME, ".claude.json"),
+        JSON.stringify({ oauthAccount: { emailAddress: "native@example.test" } }),
+      );
+      vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
+      createSessionStore();
+      const service = await createDisposedSessionService();
+      await service[method]({
+        project: "api",
+        agent: "claude",
+        prompt: "hello",
+        useHostAuth: true,
+      });
+      await vi.waitFor(() => {
+        expect(createAgentSubmitAckBindingMock).toHaveBeenCalledWith(
+          "claude",
+          expect.objectContaining({ claudeConfigDir: configDir, freshLaunch: true }),
+        );
+      });
+      expect(buildAgentLaunchPlanMock).toHaveBeenCalledWith(
+        "claude",
+        expect.any(String),
+        expect.objectContaining({
+          nativeClaude: customConfig ? { homeDir: TEST_HOME, configDir } : { homeDir: TEST_HOME },
+        }),
+      );
+      if (customConfig) {
+        expect(setupAgentHooksMock).toHaveBeenCalledWith(
+          expect.objectContaining({ claudeConfigDir: configDir }),
+        );
+      }
+      expect(authProxyRegisterSessionMock).not.toHaveBeenCalled();
+    });
+
     it.each(["matching", "unknown", "leased", "conflicting"] as const)(
       "refuses %s native authorization before launching",
       async (reason) => {
@@ -28299,6 +28340,58 @@ describe("SessionService", () => {
           expect(sessions.get("api-1")?.useHostAuth).toBe(true);
         },
       );
+
+      it("rejects a relative native Claude root before restart teardown", async () => {
+        vi.stubEnv("CLAUDE_CONFIG_DIR", "relative-auth");
+        const source = runningSession({
+          agent: "claude",
+          agentSessionId: "native-claude-id",
+          useHostAuth: true,
+        });
+        const sessions = createSessionStore(source);
+        const service = await createDisposedSessionService();
+        await expect(service.restore(source.id, { restart: true })).rejects.toThrow(
+          "relative CLAUDE_CONFIG_DIR",
+        );
+        expect(sessions.get(source.id)?.status).toBe("running");
+        expect(killTmuxSessionMock).not.toHaveBeenCalled();
+        expect(createTmuxSessionMock).not.toHaveBeenCalled();
+      });
+
+      it("uses the admitted Claude root when restoring a native conversation", async () => {
+        const configDir = join(TEST_HOME, "restore-claude");
+        mkdirSync(configDir);
+        vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
+        const source = runningSession({
+          status: "stopped",
+          agent: "claude",
+          agentSessionId: "native-claude-id",
+          useHostAuth: true,
+        });
+        createSessionStore(source);
+        mockOwnershipAgent("claude");
+        mockExitedThenRestoredProcess();
+        const service = await createDisposedSessionService();
+        await service.restore(source.id);
+        const nativeClaude = { homeDir: TEST_HOME, configDir };
+        expect(buildAgentRestorePlanMock).toHaveBeenCalledWith(
+          "claude",
+          source.worktreePath,
+          expect.any(String),
+          expect.objectContaining({ agentSessionId: source.agentSessionId, nativeClaude }),
+        );
+        expect(buildAgentResumePlanMock).toHaveBeenCalledWith(
+          "claude",
+          source.agentSessionId,
+          expect.any(String),
+          expect.objectContaining({ nativeClaude }),
+        );
+        expect(createAgentSubmitAckBindingMock).toHaveBeenCalledWith(
+          "claude",
+          expect.objectContaining({ claudeConfigDir: configDir }),
+        );
+        expect(authProxyRegisterSessionMock).not.toHaveBeenCalled();
+      });
 
       it("keeps managed fresh fallback when no native identity exists", async () => {
         seedManagedAccounts("codex");
@@ -35861,46 +35954,66 @@ describe("SessionService", () => {
       });
     }
 
-    it("replays accepted native authorization without rechecking the account picker", async () => {
-      durableConfig();
-      setRecoveryMemory(7_000_000_000);
-      const nativeDirectory = join(TEST_HOME, ".codex");
-      mkdirSync(nativeDirectory, { recursive: true });
-      const claims = Buffer.from(JSON.stringify({ email: "native@example.test" })).toString(
-        "base64url",
-      );
-      const nativeAuth = join(nativeDirectory, "auth.json");
-      writeFileSync(
-        nativeAuth,
-        JSON.stringify({ tokens: { id_token: `header.${claims}.signature` } }),
-      );
-      const metadata = await vi.importActual<typeof metadataModule>("../../src/metadata.js");
-      readSessionMock.mockImplementation(metadata.readSession);
-      writeSessionMock.mockImplementation(metadata.writeSession);
-      listSessionsMock.mockImplementation(metadata.listSessions);
-      const first = await createDisposedSessionService();
-      const accepted = await first.spawnInBackground({
-        project: "api",
-        agent: "codex",
-        prompt: "replay native authorization",
-        useHostAuth: true,
-      });
-      expect(metadata.readSession(TEST_DATA_DIR, accepted.id)).toMatchObject({
-        useHostAuth: true,
-        spawnIntent: { phase: "queued", request: { useHostAuth: true } },
-      });
-      first.dispose();
-      await first.settleBackgroundSpawns();
-      rmSync(nativeAuth);
-      const restored = await createDisposedSessionService();
-      setRecoveryMemory(20_000_000_000);
-      await (restored as unknown as DurableService).runMemoryShedTick();
-      await restored.settleBackgroundSpawns();
-      const record = metadata.readSession(TEST_DATA_DIR, accepted.id);
-      expect(record).toMatchObject({ status: "running", useHostAuth: true });
-      expect(record?.spawnIntent).toBeUndefined();
-      expect(authProxyRegisterSessionMock).not.toHaveBeenCalled();
-    });
+    it.each(["claude", "codex"] as const)(
+      "replays accepted native authorization for %s without rechecking the account picker",
+      async (agent) => {
+        durableConfig();
+        setRecoveryMemory(7_000_000_000);
+        const nativeDirectory = join(TEST_HOME, agent === "claude" ? "native-claude" : ".codex");
+        mkdirSync(nativeDirectory, { recursive: true });
+        const nativeAuth = join(nativeDirectory, agent === "claude" ? ".claude.json" : "auth.json");
+        if (agent === "claude") {
+          vi.stubEnv("CLAUDE_CONFIG_DIR", nativeDirectory);
+          writeFileSync(
+            nativeAuth,
+            JSON.stringify({ oauthAccount: { emailAddress: "native@example.test" } }),
+          );
+        } else {
+          const claims = Buffer.from(JSON.stringify({ email: "native@example.test" })).toString(
+            "base64url",
+          );
+          writeFileSync(
+            nativeAuth,
+            JSON.stringify({ tokens: { id_token: `header.${claims}.signature` } }),
+          );
+        }
+        const metadata = await vi.importActual<typeof metadataModule>("../../src/metadata.js");
+        readSessionMock.mockImplementation(metadata.readSession);
+        writeSessionMock.mockImplementation(metadata.writeSession);
+        listSessionsMock.mockImplementation(metadata.listSessions);
+        const first = await createDisposedSessionService();
+        const accepted = await first.spawnInBackground({
+          project: "api",
+          agent,
+          prompt: "replay native authorization",
+          useHostAuth: true,
+        });
+        expect(metadata.readSession(TEST_DATA_DIR, accepted.id)).toMatchObject({
+          useHostAuth: true,
+          spawnIntent: { phase: "queued", request: { useHostAuth: true } },
+        });
+        first.dispose();
+        await first.settleBackgroundSpawns();
+        rmSync(nativeAuth);
+        const restored = await createDisposedSessionService();
+        setRecoveryMemory(20_000_000_000);
+        await (restored as unknown as DurableService).runMemoryShedTick();
+        await restored.settleBackgroundSpawns();
+        const record = metadata.readSession(TEST_DATA_DIR, accepted.id);
+        expect(record).toMatchObject({ status: "running", useHostAuth: true });
+        expect(record?.spawnIntent).toBeUndefined();
+        if (agent === "claude") {
+          expect(buildAgentLaunchPlanMock).toHaveBeenCalledWith(
+            "claude",
+            expect.any(String),
+            expect.objectContaining({
+              nativeClaude: { homeDir: TEST_HOME, configDir: nativeDirectory },
+            }),
+          );
+        }
+        expect(authProxyRegisterSessionMock).not.toHaveBeenCalled();
+      },
+    );
 
     it.each([
       ["deferred", "supported", undefined, ["high"]],

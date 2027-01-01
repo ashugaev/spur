@@ -23,6 +23,7 @@ import { detectClaudeUsageLimitMenu } from "../rate-limit-detect.js";
 import type { AgentModel } from "./models.js";
 import type { ProviderReasoningEffort } from "../types.js";
 import { withTimeout } from "../promise-timeout.js";
+import { CLAUDE_OAUTH_OVERRIDE_ENV, type NativeClaudeConfig } from "../native-claude-config.js";
 import { agentExecutableCommand, executablePathCandidates } from "./executable.js";
 
 export function claudeCommand(): string {
@@ -510,10 +511,13 @@ async function findLatestSessionFileForProjectDir(projectDir: string): Promise<s
   return files[0]?.path ?? null;
 }
 
-export async function findLatestSessionFile(worktreePath: string): Promise<string | null> {
+export async function findLatestSessionFile(
+  worktreePath: string,
+  configDir = join(homedir(), ".claude"),
+): Promise<string | null> {
   for (const candidate of await resolveWorktreePathCandidates(worktreePath)) {
     const sessionFile = await findLatestSessionFileForProjectDir(
-      join(homedir(), ".claude", "projects", toClaudeProjectPath(candidate)),
+      join(configDir, "projects", toClaudeProjectPath(candidate)),
     );
     if (sessionFile) {
       return sessionFile;
@@ -528,14 +532,12 @@ export async function findLatestSessionFile(worktreePath: string): Promise<strin
  * only once claude persists the session, so this is the expected path, not a
  * claim that it exists.
  */
-export function sessionFilePathForId(worktreePath: string, sessionId: string): string {
-  return join(
-    homedir(),
-    ".claude",
-    "projects",
-    toClaudeProjectPath(worktreePath),
-    `${sessionId}.jsonl`,
-  );
+export function sessionFilePathForId(
+  worktreePath: string,
+  sessionId: string,
+  configDir = join(homedir(), ".claude"),
+): string {
+  return join(configDir, "projects", toClaudeProjectPath(worktreePath), `${sessionId}.jsonl`);
 }
 
 /**
@@ -548,9 +550,10 @@ export function sessionFilePathForId(worktreePath: string, sessionId: string): s
 export async function sessionFileForId(
   worktreePath: string,
   sessionId: string,
+  configDir?: string,
 ): Promise<string | null> {
   for (const candidate of await resolveWorktreePathCandidates(worktreePath)) {
-    const filePath = sessionFilePathForId(candidate, sessionId);
+    const filePath = sessionFilePathForId(candidate, sessionId, configDir);
     try {
       await stat(filePath);
       return filePath;
@@ -561,13 +564,19 @@ export async function sessionFileForId(
   return null;
 }
 
-async function findLatestSessionId(worktreePath: string): Promise<string | null> {
-  const sessionFile = await findLatestSessionFile(worktreePath);
+async function findLatestSessionId(
+  worktreePath: string,
+  configDir?: string,
+): Promise<string | null> {
+  const sessionFile = await findLatestSessionFile(worktreePath, configDir);
   return sessionFile ? basename(sessionFile, ".jsonl") : null;
 }
 
-export async function findClaudeSessionId(worktreePath: string): Promise<string | null> {
-  return findLatestSessionId(worktreePath);
+export async function findClaudeSessionId(
+  worktreePath: string,
+  configDir?: string,
+): Promise<string | null> {
+  return findLatestSessionId(worktreePath, configDir);
 }
 
 interface ClaudePlanOptions {
@@ -577,15 +586,35 @@ interface ClaudePlanOptions {
   restrictWrites?: boolean;
   model?: string;
   claudeConfigDir?: string;
+  nativeClaude?: NativeClaudeConfig;
   sessionId?: string;
   reasoningEffort?: ProviderReasoningEffort;
 }
 
-function withClaudeConfigDir(command: string, configDir?: string): string {
-  if (!configDir) {
-    return command;
+const NATIVE_CLAUDE_ENV_PREFIX = `command env -u CLAUDE_CONFIG_DIR ${CLAUDE_OAUTH_OVERRIDE_ENV.map((key) => `-u ${key}`).join(" ")} `;
+
+/** Strip only Spur's native Claude wrapper before parsing the stored agent binary. */
+export function stripNativeClaudeEnvPrefix(command: string): string {
+  return command.startsWith(NATIVE_CLAUDE_ENV_PREFIX)
+    ? command.slice(NATIVE_CLAUDE_ENV_PREFIX.length)
+    : command;
+}
+
+function withClaudeConfigDir(command: string, options?: ClaudePlanOptions): string {
+  if (options?.claudeConfigDir) {
+    return `CLAUDE_CONFIG_DIR=${shellEscape(options.claudeConfigDir)} ${command}`;
   }
-  return `CLAUDE_CONFIG_DIR=${shellEscape(configDir)} ${command}`;
+  if (options?.nativeClaude) {
+    const { homeDir, configDir } = options.nativeClaude;
+    const config = configDir ? `CLAUDE_CONFIG_DIR=${shellEscape(configDir)} ` : "";
+    return `${NATIVE_CLAUDE_ENV_PREFIX}HOME=${shellEscape(homeDir)} ${config}${command}`;
+  }
+  return command;
+}
+
+function nativeClaudeConfigDir(options?: ClaudePlanOptions): string | undefined {
+  const native = options?.claudeConfigDir ? undefined : options?.nativeClaude;
+  return native?.configDir ?? (native ? join(native.homeDir, ".claude") : undefined);
 }
 
 // The sessions dir the launched claude writes its registration into: the
@@ -596,7 +625,10 @@ function claudeRegistrationFor(
   options?: ClaudePlanOptions,
 ): ClaudeLaunchRegistration {
   const configDir =
-    options?.claudeConfigDir || process.env["CLAUDE_CONFIG_DIR"] || join(homedir(), ".claude");
+    options?.claudeConfigDir ||
+    nativeClaudeConfigDir(options) ||
+    process.env["CLAUDE_CONFIG_DIR"] ||
+    join(homedir(), ".claude");
   return { sessionsDir: join(configDir, "sessions"), sessionId };
 }
 
@@ -660,10 +692,13 @@ export function buildClaudePlan(prompt: string, options?: ClaudePlanOptions): Ag
   const modelArg = options?.model ? ` --model ${shellEscape(options.model)}` : "";
   const sessionIdArg = options?.sessionId ? ` --session-id ${shellEscape(options.sessionId)}` : "";
   const reasoningEffortArg = options?.reasoningEffort ? ` --effort ${options.reasoningEffort}` : "";
+  const binary = claudeCommand();
+  const executable =
+    options?.nativeClaude && !options.claudeConfigDir ? shellEscape(binary) : binary;
   return {
     launchCommand: withClaudeConfigDir(
-      `${claudeCommand()} --dangerously-skip-permissions${planModeArg}${restrictWritesArg}${settingsArg}${mcpConfigArg}${modelArg}${sessionIdArg}${reasoningEffortArg}`,
-      options?.claudeConfigDir,
+      `${executable} --dangerously-skip-permissions${planModeArg}${restrictWritesArg}${settingsArg}${mcpConfigArg}${modelArg}${sessionIdArg}${reasoningEffortArg}`,
+      options,
     ),
     initialMessage: prompt,
     readyMarkers: ["Claude Code", "❯"],
@@ -688,7 +723,7 @@ export function buildClaudeResumePlan(
   return {
     launchCommand: withClaudeConfigDir(
       `${shellEscape(binary)} --resume ${shellEscape(sessionId)} --dangerously-skip-permissions${planModeArg}${restrictWritesArg}${settingsArg}${mcpConfigArg}${reasoningEffortArg}`,
-      options?.claudeConfigDir,
+      options,
     ),
     readyMarkers: ["❯"],
     claudeRegistration: claudeRegistrationFor(sessionId, options),
@@ -703,11 +738,12 @@ export async function buildClaudeRestorePlan(
   // Prefer resuming the pinned native session id when its transcript exists,
   // so a restored session rebinds to its own transcript. Fall back to the
   // newest-mtime scan for legacy sessions with no pinned id.
+  const configDir = nativeClaudeConfigDir(options);
   const sessionId = options?.sessionId
-    ? (await sessionFileForId(worktreePath, options.sessionId))
+    ? (await sessionFileForId(worktreePath, options.sessionId, configDir))
       ? options.sessionId
       : null
-    : await findClaudeSessionId(worktreePath);
+    : await findLatestSessionId(worktreePath, configDir);
   if (!sessionId) {
     return null;
   }

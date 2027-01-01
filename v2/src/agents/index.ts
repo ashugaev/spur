@@ -9,6 +9,7 @@ import {
   claudeCommand,
   ensureClaudeSettings,
   findClaudeSessionId,
+  stripNativeClaudeEnvPrefix,
 } from "./claude.js";
 import { captureClaudeSubmitBaseline, scanClaudeJsonlForMessage } from "./claude-submit-ack.js";
 import {
@@ -60,6 +61,7 @@ import { agentExecutableCommand, agentProcessNames } from "./executable.js";
 import { readClaudeTranscriptEntries } from "../claude-jsonl-state.js";
 import { readClaudeSessionStatus } from "../claude-session-status.js";
 import { readCursorTranscriptEntries } from "../cursor-jsonl-state.js";
+import type { NativeClaudeConfig } from "../native-claude-config.js";
 import type {
   AgentName,
   ProviderReasoningEffort,
@@ -75,6 +77,7 @@ interface AgentPlanOptions {
   claudeSettingsPath?: string;
   claudeMcpConfigPath?: string;
   claudeConfigDir?: string;
+  nativeClaude?: NativeClaudeConfig;
   codexHomePath?: string;
   codexArgs?: string[];
   reasoningEffort?: ProviderReasoningEffort;
@@ -90,6 +93,7 @@ interface AgentPlanOptions {
 }
 
 interface AgentSessionLookupOptions {
+  claudeConfigDir?: string;
   codexSessionRootDir?: string;
   cursorConfigDir?: string;
 }
@@ -152,6 +156,8 @@ export interface AgentSubmitAckContext {
   message?: string;
   worktreePath: string;
   codexSessionsDir: string;
+  /** Explicit native Claude config root for transcript acknowledgments. */
+  claudeConfigDir?: string;
   /** Pinned native session id, used to bind claude ack scanning by id. */
   agentSessionId?: string;
   /** Send goes to an agent that just launched and has no transcript yet. */
@@ -181,6 +187,7 @@ export interface SubmitAckPacing {
 export interface AgentEarlyResendContext {
   worktreePath: string;
   agentSessionId?: string;
+  claudeConfigDir?: string;
   panePid?: number;
   /** The text being sent is a slash command; a gated agent refuses the resend. */
   slashCommand?: boolean;
@@ -290,6 +297,7 @@ function claudePlanOptions(options?: AgentPlanOptions): {
   restrictWrites?: boolean;
   model?: string;
   claudeConfigDir?: string;
+  nativeClaude?: NativeClaudeConfig;
   sessionId?: string;
   reasoningEffort?: ProviderReasoningEffort;
 } {
@@ -300,6 +308,7 @@ function claudePlanOptions(options?: AgentPlanOptions): {
     ...(options?.restrictWrites ? { restrictWrites: true } : {}),
     ...(options?.model ? { model: options.model } : {}),
     ...(options?.claudeConfigDir ? { claudeConfigDir: options.claudeConfigDir } : {}),
+    ...(options?.nativeClaude ? { nativeClaude: options.nativeClaude } : {}),
     ...(options?.agentSessionId ? { sessionId: options.agentSessionId } : {}),
     ...(options?.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
   };
@@ -350,7 +359,7 @@ function openCodePlanOptions(options?: AgentPlanOptions): {
 }
 
 function derivedLaunchBinaryName(agent: AgentName, launchCommand: string): string {
-  return basename(extractCommandBinary(launchCommand, agentExecutableCommand(agent)));
+  return basename(agentCommandBinary(agent, launchCommand, agentExecutableCommand(agent)));
 }
 
 function defaultProcessMatchers(agent: AgentName, launchCommand: string): string[] {
@@ -480,7 +489,8 @@ const AGENT_ADAPTERS: Record<AgentName, AgentAdapter> = {
       buildClaudeRestorePlan(worktreePath, prompt, claudePlanOptions(options)),
     buildResumePlan: (agentSessionId, binary, options) =>
       buildClaudeResumePlan(agentSessionId, binary, claudePlanOptions(options)),
-    findSessionId: (worktreePath) => findClaudeSessionId(worktreePath),
+    findSessionId: (worktreePath, options) =>
+      findClaudeSessionId(worktreePath, options?.claudeConfigDir),
     readConversation: (ctx) => readClaudeTranscriptEntries(ctx.worktreePath, ctx.agentSessionId),
     setup: async ({
       worktreePath,
@@ -538,7 +548,7 @@ const AGENT_ADAPTERS: Record<AgentName, AgentAdapter> = {
       const status = await readClaudeSessionStatus(
         ctx.worktreePath,
         ctx.agentSessionId,
-        undefined,
+        ctx.claudeConfigDir ? join(ctx.claudeConfigDir, "sessions") : undefined,
         ctx.panePid !== undefined ? { panePid: ctx.panePid } : {},
       );
       return status?.state === "working" || status?.state === "waiting";
@@ -546,11 +556,13 @@ const AGENT_ADAPTERS: Record<AgentName, AgentAdapter> = {
     busyQueuedSendAwaitsPrompt: false,
     queuedSendPromptGraceMs: 15_000,
     submitAck: async (ctx, persisted) => {
+      const config = ctx.claudeConfigDir ? { configDir: ctx.claudeConfigDir } : undefined;
       const baseline =
         persisted?.agent === "claude"
           ? { file: persisted.file, size: persisted.size }
           : await captureClaudeSubmitBaseline(ctx.worktreePath, ctx.agentSessionId, {
               freshLaunch: ctx.freshLaunch === true,
+              ...config,
             });
       if (!baseline) {
         return null;
@@ -563,7 +575,9 @@ const AGENT_ADAPTERS: Record<AgentName, AgentAdapter> = {
             text,
             ctx.worktreePath,
             ctx.agentSessionId,
-            ctx.ackNotBeforeMs !== undefined ? { notBeforeMs: ctx.ackNotBeforeMs } : undefined,
+            ctx.ackNotBeforeMs !== undefined
+              ? { ...config, notBeforeMs: ctx.ackNotBeforeMs }
+              : config,
           );
           return { found: result.found, lastScannedFile: result.scannedFile };
         },
@@ -952,8 +966,19 @@ export function buildAgentResumePlan(
   launchCommand = "",
   options?: AgentPlanOptions,
 ): AgentResumePlan {
-  const binary = extractCommandBinary(launchCommand, agentAdapter(agent).command());
+  const binary = agentCommandBinary(agent, launchCommand, agentAdapter(agent).command());
   return agentAdapter(agent).buildResumePlan(agentSessionId, binary, options);
+}
+
+function agentCommandBinary(
+  agent: AgentName,
+  launchCommand: string,
+  fallbackBinary: string,
+): string {
+  return extractCommandBinary(
+    agent === "claude" ? stripNativeClaudeEnvPrefix(launchCommand) : launchCommand,
+    fallbackBinary,
+  );
 }
 
 export async function findAgentSessionId(
