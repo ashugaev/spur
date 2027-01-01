@@ -77,6 +77,16 @@ function workItemFixture(blocks?: { prompt: string }[]) {
   return { ...f, data, emit, readClaim };
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return { promise, resolve, reject };
+}
+
 describe("parsed autoClose policy", () => {
   it.each([
     {
@@ -301,7 +311,7 @@ describe("durable spawn admission", () => {
     });
     const cooldownUntil = new Date(Date.now() + 10_000).toISOString();
     const cooldown = new AuthorizationCooldownError("no account is ready", "claude", cooldownUntil);
-    const anchor = Promise.withResolvers<{ id: string; status: string }>();
+    const anchor = deferred<{ id: string; status: string }>();
     f.spawn
       .mockRejectedValueOnce(cooldown)
       .mockRejectedValueOnce(cooldown)
@@ -366,26 +376,99 @@ describe("durable spawn admission", () => {
     }
   });
 
-  it("does not wait for a longer cooldown when an earlier one has already elapsed", async () => {
-    const f = workItemFixture([{ prompt: "first" }, { prompt: "second" }]);
-    const startedAt = Date.now();
-    const short = new Date(startedAt + 1_000).toISOString();
-    const long = new Date(startedAt + 24 * 60 * 60_000).toISOString();
-    f.spawn
-      .mockRejectedValueOnce(new AuthorizationCooldownError("cooled", "claude", short))
-      .mockImplementationOnce(async () => {
-        await new Promise((resolve) => setTimeout(resolve, 3_000));
-        throw new AuthorizationCooldownError("cooled", "codex", long);
-      });
-    const controller = startConfiguredTriggers(f.deps);
+  it.each(["ordinary failure", "elapsed cooldown"])(
+    "uses backoff for an %s alongside a longer cooldown",
+    async (firstFailure) => {
+      const f = workItemFixture([{ prompt: "first" }, { prompt: "second" }]);
+      const startedAt = Date.now();
+      const short = new Date(startedAt + 1_000).toISOString();
+      const long = new Date(startedAt + 24 * 60 * 60_000).toISOString();
+      f.spawn
+        .mockRejectedValueOnce(
+          firstFailure === "ordinary failure"
+            ? new Error("spawn failed")
+            : new AuthorizationCooldownError("cooled", "claude", short),
+        )
+        .mockImplementationOnce(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 3_000));
+          throw new AuthorizationCooldownError("cooled", "codex", long);
+        });
+      const controller = startConfiguredTriggers(f.deps);
+      try {
+        f.emit();
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect([...readPendingSpawnWork(f.dataDir).values()]).toMatchObject([
+          { notBeforeAt: startedAt + 8_000 },
+        ]);
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(f.spawn).toHaveBeenCalledTimes(4);
+        expect(readPendingSpawnWork(f.dataDir).size).toBe(0);
+      } finally {
+        await controller.stop();
+      }
+    },
+  );
+
+  it("reclaims a legacy partial work-item round after restart and creates one desk", async () => {
+    const f = workItemFixture([{ prompt: "anchor" }, { prompt: "sibling" }]);
+    Object.assign(f.config.projects.test.triggers.review, { spawnDeskGroup: true });
+    let controller = startConfiguredTriggers({ ...f.deps, memoryHoldEngaged: () => true });
     try {
       f.emit();
+      await controller.stop();
+      const [work] = readPendingSpawnWork(f.dataDir).values();
+      const firstBlock = work?.blocks[0];
+      const secondBlock = work?.blocks[1];
+      if (!work || !firstBlock || !secondBlock) throw new Error("Missing pending spawn blocks");
+      const error = "legacy spawn failed";
+      expect(
+        writePendingSpawnWork(
+          f.dataDir,
+          {
+            ...work,
+            revision: work.revision + 1,
+            nextBlockIndex: 1,
+            failures: [error],
+            blocks: [{ birthKey: firstBlock.birthKey, state: "failed", error }, secondBlock],
+          },
+          work.revision,
+        ),
+      ).toBe(true);
+      recordWorkItemLifecycle(f.dataDir, "test", "tick", {
+        ...f.data,
+        autoClose: false,
+        createdAt: work.createdAt,
+        state: "failed",
+        error,
+      });
+
+      const cooldownUntil = new Date(Date.now() + 5_000).toISOString();
+      f.spawn
+        .mockRejectedValueOnce(new AuthorizationCooldownError("cooled", "claude", cooldownUntil))
+        .mockResolvedValueOnce({ id: "test-anchor", status: "running" })
+        .mockResolvedValueOnce({ id: "test-sibling", status: "running" });
+      controller = startConfiguredTriggers(f.deps);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.spawn).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ prompt: "sibling" }),
+        { triggerBirthKey: secondBlock.birthKey },
+      );
+      expect(f.readClaim()).toMatchObject({ state: "pending", spawnWorkId: work.workId });
+      f.emit("overlapping-occurrence");
       await vi.advanceTimersByTimeAsync(5_000);
-      expect([...readPendingSpawnWork(f.dataDir).values()]).toMatchObject([
-        { notBeforeAt: startedAt + 8_000 },
-      ]);
+      f.emit("later-occurrence");
       await vi.advanceTimersByTimeAsync(5_000);
-      expect(f.spawn).toHaveBeenCalledTimes(4);
+
+      expect(f.spawn).toHaveBeenCalledTimes(3);
+      expect(f.spawn).toHaveBeenNthCalledWith(2, expect.objectContaining({ prompt: "anchor" }), {
+        triggerBirthKey: firstBlock.birthKey,
+      });
+      expect(f.spawn).toHaveBeenNthCalledWith(
+        3,
+        expect.objectContaining({ prompt: "sibling", reuseWorkspaceSessionId: "test-anchor" }),
+        { triggerBirthKey: secondBlock.birthKey },
+      );
+      expect(f.readClaim()).toMatchObject({ state: "running", sessionId: "test-sibling" });
       expect(readPendingSpawnWork(f.dataDir).size).toBe(0);
     } finally {
       await controller.stop();
@@ -472,9 +555,9 @@ describe("durable spawn admission", () => {
       createdAt: new Date().toISOString(),
     };
     recordWorkItemLifecycle(f.dataDir, "test", "tick", owner);
-    const lookup = Promise.withResolvers<{ status: string }>();
+    const lookup = deferred<{ status: string }>();
     f.get.mockReturnValueOnce(lookup.promise).mockResolvedValue({ status: "stopped" });
-    const launch = Promise.withResolvers<{ id: string; status: string }>();
+    const launch = deferred<{ id: string; status: string }>();
     f.spawn.mockReturnValue(launch.promise);
     let controller = startConfiguredTriggers(f.deps);
     let stopped: Promise<void> | undefined;

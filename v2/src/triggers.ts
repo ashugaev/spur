@@ -373,14 +373,14 @@ async function runSpawnTrigger(
     if (autoClose && !workItemData) {
       throw new Error(`Cannot auto-complete ${eventName}: incompatible work-item payload`);
     }
-    if (workItemData && work.nextBlockIndex > 0) {
+    if (workItemData && work.lastSessionId !== undefined) {
       const claim = readWorkItemLifecycles(dataDir, projectId, sourceId).get(
         workItemData.externalId,
       );
       if (claim?.state === "pending" && claim.spawnWorkId !== work.workId)
         throw new Error("Work item claimed by another spawn intention");
     }
-    if (workItemData && work.nextBlockIndex === 0) {
+    if (workItemData && work.lastSessionId === undefined) {
       const suppressed = await shouldClaimWorkItemSpawn(
         dataDir,
         service,
@@ -2138,11 +2138,10 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
           const retryRounds = work.retryRounds ?? 0;
           if (retryable && retryRounds < WORK_ITEM_SPAWN_MAX_ROUNDS - 1) {
             const now = Date.now();
-            const cooldownAt = Math.min(...retryTimes.filter((retryAt) => retryAt > 0));
-            work.notBeforeAt =
-              Number.isFinite(cooldownAt) && cooldownAt > now
-                ? cooldownAt
-                : now + TRIGGER_POLL_MS * 2 ** retryRounds;
+            const backoffAt = now + TRIGGER_POLL_MS * 2 ** retryRounds;
+            work.notBeforeAt = Math.min(
+              ...retryTimes.map((retryAt) => (retryAt > now ? retryAt : backoffAt)),
+            );
             work.retryRounds = retryRounds + 1;
             work.nextBlockIndex = 0;
             work.admissionDenials = 0;
