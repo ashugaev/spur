@@ -5,6 +5,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { parse as parseYaml, parseDocument } from "yaml";
 import { Cron } from "croner";
 import { deriveMinimumIntervalMs } from "./event-sources/cron.js";
+import { JIRA_SEARCH_MAX_RESULTS, jiraSiteIdentity } from "./jira.js";
 import { CLOSEOUT_ROOTS } from "./closeout-archive.js";
 import { MAX_SNAPSHOT_BYTES_CEILING } from "./snapshots.js";
 import {
@@ -717,7 +718,7 @@ function expectedEventsForSource(source: SourceConfig): string[] {
     return [WEBHOOK_RECEIVED_EVENT];
   }
   if (source.type === "jira") {
-    return source.query !== undefined ? [JIRA_WORK_ITEM_NEW_EVENT] : [];
+    return source.query !== undefined && !source.taskIntake ? [JIRA_WORK_ITEM_NEW_EVENT] : [];
   }
   const events = VALID_REVIEW_SIGNAL_KINDS.map((kind) => `${source.type}:${kind}`);
   if (source.type === "github") {
@@ -955,19 +956,33 @@ function parseJiraSource(
 ): JiraSourceConfig {
   const label = `projects.${projectId}.sources.${sourceId}`;
   const query = asOptionalString(raw["query"], `${label}.query`);
+  const taskIntake = asOptionalBoolean(raw["taskIntake"], `${label}.taskIntake`) ?? false;
+  const baseUrl = asUrlString(
+    resolveRequiredEnvString(raw["baseUrl"], `${label}.baseUrl`, projectEnv),
+    `${label}.baseUrl`,
+  );
+  const maxResults =
+    asOptionalNumber(raw["maxResults"], `${label}.maxResults`) ?? JIRA_SEARCH_MAX_RESULTS;
+  if (taskIntake) {
+    if (query === undefined) throw new Error(`${label}.taskIntake requires a query`);
+    if (!jiraSiteIdentity(baseUrl))
+      throw new Error(
+        `${label}.taskIntake requires a Jira site URL without credentials, query, or fragment`,
+      );
+    if (!Number.isSafeInteger(maxResults))
+      throw new Error(`${label}.maxResults must be a positive safe integer for task intake`);
+  }
   return {
     type: "jira",
     runOnStart: asOptionalBoolean(raw["runOnStart"], `${label}.runOnStart`) ?? false,
-    baseUrl: asUrlString(
-      resolveRequiredEnvString(raw["baseUrl"], `${label}.baseUrl`, projectEnv),
-      `${label}.baseUrl`,
-    ),
+    baseUrl,
     email: resolveRequiredEnvString(raw["email"], `${label}.email`, projectEnv),
     token: resolveRequiredEnvString(raw["token"], `${label}.token`, projectEnv),
     ...(query !== undefined ? { query } : {}),
     intervalMs: asOptionalNumber(raw["intervalMs"], `${label}.intervalMs`) ?? 60_000,
     emitExisting: asOptionalBoolean(raw["emitExisting"], `${label}.emitExisting`) ?? false,
-    maxResults: asOptionalNumber(raw["maxResults"], `${label}.maxResults`) ?? 100,
+    maxResults,
+    ...(taskIntake ? { taskIntake } : {}),
   };
 }
 

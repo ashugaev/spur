@@ -1,14 +1,23 @@
 import type { Task, TaskTransaction } from "./task-store.js";
 
 /** The caller supplies the authorized project and verified provider scope. */
-export interface TaskIssueScope {
+interface IssueScope {
   projectId: string;
-  provider: string;
   organizationId: string;
+}
+
+export interface LinearIssueScope extends IssueScope {
+  provider: "linear";
   teamId: string;
   trackerProjectId: string;
   stateIds: readonly string[];
 }
+
+export interface JiraIssueScope extends IssueScope {
+  provider: "jira";
+}
+
+export type TaskIssueScope = LinearIssueScope | JiraIssueScope;
 
 export type TaskIssueIntent =
   | { action: "link"; taskId: string }
@@ -75,6 +84,7 @@ export function migrateTaskIssueClaims(tx: TaskTransaction): void {
 }
 
 function scopeStamp(scope: TaskIssueScope): string {
+  if (scope.provider === "jira") return "jira:site";
   return JSON.stringify([scope.teamId, scope.trackerProjectId, [...scope.stateIds].sort()]);
 }
 

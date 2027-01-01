@@ -427,6 +427,7 @@ describe("startServer", () => {
       `server: {host: 127.0.0.1}\ndataDir: ${join(root, "data")}\nworktreeDir: ${join(root, "worktrees")}\n`,
     );
     const sources = vi.spyOn(configuredSources, "startConfiguredSources").mockResolvedValue({
+      activateJiraIntake: vi.fn(),
       stop: vi.fn(),
       telegramBotIdentity: () => null,
       clearPollDisabledOverride: () => null,

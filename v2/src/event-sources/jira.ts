@@ -5,7 +5,13 @@ import {
   type JiraWorkItemEventData,
 } from "../types.js";
 import type { SourceHandle, SourceModule, SourceStartDeps } from "./types.js";
-import { emitWorkItemBacklog, startWorkItemPoller } from "./work-item-backlog.js";
+import {
+  emitWorkItemBacklog,
+  startWorkItemPoller,
+  startWorkItemPolling,
+} from "./work-item-backlog.js";
+
+const pollErrors = { warn: "issue poll failed", event: "Jira issue poll failed" };
 
 function issueNumber(key: string): number {
   const match = key.match(/(\d+)$/);
@@ -50,10 +56,28 @@ function startJiraSource(deps: SourceStartDeps<JiraSourceConfig>): Promise<Sourc
       `jira source ${deps.projectId}/${deps.sourceId} has no query; it should have been skipped as connection-only`,
     );
   }
-  return startWorkItemPoller(
-    deps,
-    { warn: "issue poll failed", event: "Jira issue poll failed" },
-    (pollDeps, seenIssues) => pollIssues(pollDeps, query, seenIssues),
+  if (deps.config.taskIntake) {
+    const intake = deps.intakeJiraIssues;
+    if (!intake) throw new Error("Jira task intake requires the daemon intake handler");
+    return startWorkItemPolling(
+      deps,
+      pollErrors,
+      async () => {
+        const issues = await fetchJiraIssues({
+          baseUrl: deps.config.baseUrl,
+          email: deps.config.email,
+          token: deps.config.token,
+          jql: query,
+          maxResults: deps.config.maxResults,
+          intakeSignal: deps.signal,
+        });
+        if (!deps.signal.aborted && issues.length > 0) await intake(issues);
+      },
+      true,
+    );
+  }
+  return startWorkItemPoller(deps, pollErrors, (pollDeps, seenIssues) =>
+    pollIssues(pollDeps, query, seenIssues),
   );
 }
 
