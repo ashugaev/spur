@@ -1112,7 +1112,7 @@ describe("Dashboard project create/delete", () => {
         return Response.json({ models: [{ id: "sonnet", label: "Sonnet" }] });
       if (url.startsWith("/api/projects/api/spawn-defaults"))
         return Response.json({ model: "sonnet", worktree: true });
-      if (url === "/api/auth-accounts")
+      if (url === "/api/auth-accounts?includeHost=true")
         return Response.json({
           accounts: [
             {
@@ -1165,7 +1165,7 @@ describe("Dashboard project create/delete", () => {
     await waitFor(() => expect(branchInput).toHaveValue("feature/from-auto"));
 
     fireEvent.blur(branch());
-    chooseSpawnAccount(/^Work(?: Pin account)?$/i, "Claude");
+    chooseSpawnAccount("Work", "Claude");
     expect(branch()).toHaveValue("");
     expect(dialog.getByText("Pre-flight tokens: 4")).toBeInTheDocument();
     await waitFor(() => expect(previews).toHaveLength(2));
@@ -1174,7 +1174,7 @@ describe("Dashboard project create/delete", () => {
       preflightBatchId: "account-batch",
     });
 
-    chooseSpawnAccount(/Default/i, "Claude");
+    chooseSpawnAccount("Claude Auto", "Claude");
     spawnOptions();
     previews[1]?.resolve(response("feature/stale-pin", 2));
     await dialog.findByText("Pre-flight tokens: 8");
@@ -1196,7 +1196,7 @@ describe("Dashboard project create/delete", () => {
     finishSpawn?.(Response.json({ error: "Synthetic refusal" }, { status: 422 }));
 
     await waitFor(() => expect(spawnAgentTrigger()).toBeEnabled());
-    chooseSpawnAccount(/^Work(?: Pin account)?$/i, "Claude");
+    chooseSpawnAccount("Work", "Claude");
     spawnOptions();
     await waitFor(() => expect(previews).toHaveLength(4));
     expect(previews[3]?.payload).toMatchObject({

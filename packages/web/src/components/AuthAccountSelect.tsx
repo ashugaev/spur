@@ -8,6 +8,7 @@ import { FOCUS_RING_CLASS } from "@/design/classes";
 import { AGENT_OPTIONS, type AgentName } from "@/lib/agents";
 import { autoAccount, isAuthProvider, quotaText, useAuthAccounts } from "@/lib/auth-accounts";
 import { cn } from "@/lib/cn";
+import { HOST_AUTH_CHOICE, type SpawnAuthChoice } from "@/lib/spawn-payload";
 import type { AuthAccountSummary, AuthAccountsResponse } from "@/lib/types";
 
 const ROW = `flex min-h-11 w-full min-w-0 items-center gap-2 px-3 py-1.5 text-left enabled:hover:bg-[var(--color-hover-overlay)] disabled:opacity-50 sm:min-h-7 sm:pointer-coarse:min-h-10 ${FOCUS_RING_CLASS}`;
@@ -49,7 +50,9 @@ export function useSpawnAuthAccounts(
   open: boolean,
   allowAccountSelection: boolean,
 ) {
-  const query = useAuthAccounts(allowAccountSelection && (isAuthProvider(agent) || open));
+  const query = useAuthAccounts(allowAccountSelection && (isAuthProvider(agent) || open), {
+    includeHost: true,
+  });
   return {
     accounts: allowAccountSelection ? query.data : undefined,
     loading: allowAccountSelection && query.isPending,
@@ -58,11 +61,12 @@ export function useSpawnAuthAccounts(
 }
 
 function accountChoices(accounts: AuthAccountsResponse | undefined, agent: AgentName) {
-  if (!isAuthProvider(agent)) return { identified: [], automatic: undefined };
+  if (!isAuthProvider(agent)) return { identified: [], automatic: undefined, host: undefined };
   const providerAccounts = accounts?.accounts.filter((account) => account.provider === agent) ?? [];
   return {
     identified: providerAccounts.filter((account) => account.identity !== undefined),
     automatic: autoAccount(providerAccounts, accounts?.pools[agent]),
+    host: accounts?.hostIdentities?.[agent],
   };
 }
 
@@ -78,7 +82,8 @@ function AccountQuota({ account }: { account?: AuthAccountSummary }) {
 
 export function AuthAccountSelect({
   agent,
-  accountId,
+  choice,
+  inheritedAccount,
   accounts,
   loading,
   unavailable,
@@ -88,30 +93,45 @@ export function AuthAccountSelect({
   disabled,
 }: {
   agent: AgentName;
-  accountId: string | null;
+  choice: SpawnAuthChoice;
+  /** Previous account ID, or null if Respawn can inherit without a known pin. */
+  inheritedAccount?: string | null;
   accounts?: AuthAccountsResponse;
   loading: boolean;
   unavailable: boolean;
   expanded: boolean;
   onExpand: (expanded: boolean) => void;
-  onSelect: (agent: AgentName, accountId: string | null) => void;
+  onSelect: (agent: AgentName, choice: SpawnAuthChoice) => void;
   disabled: boolean;
 }) {
   const headerRef = useRef<HTMLButtonElement>(null);
   const listId = useId();
   const selectionId = useId();
   const availableAccounts = unavailable ? undefined : accounts;
-  const { identified, automatic } = accountChoices(availableAccounts, agent);
+  const { identified, automatic, host } = accountChoices(availableAccounts, agent);
+  const usesHost = choice === HOST_AUTH_CHOICE;
+  const inherits = choice === undefined && inheritedAccount !== undefined;
+  const accountId = inherits ? inheritedAccount : choice;
   const selected =
-    accountId === null ? automatic : identified.find((account) => account.id === accountId);
+    typeof accountId === "string"
+      ? identified.find((account) => account.id === accountId)
+      : choice === null
+        ? automatic
+        : undefined;
   const managed = isAuthProvider(agent);
-  const unavailablePin = managed && unavailable && accountId !== null;
+  const unavailablePin = managed && unavailable && typeof accountId === "string";
   const pinnedLabel = unavailablePin
     ? (accounts?.accounts.find((account) => account.id === accountId && account.provider === agent)
         ?.displayName ?? "Pinned account")
     : undefined;
-  const select = (nextAgent: AgentName, nextAccountId: string | null) => {
-    onSelect(nextAgent, nextAccountId);
+  const selectedLabel =
+    pinnedLabel ??
+    (usesHost
+      ? (host?.email ?? "System default")
+      : (selected?.displayName ??
+        (inherits && managed ? "Use previous account" : AGENT_LABELS[agent])));
+  const select = (nextAgent: AgentName, nextChoice: SpawnAuthChoice) => {
+    onSelect(nextAgent, nextChoice);
     headerRef.current?.focus();
   };
 
@@ -136,7 +156,7 @@ export function AuthAccountSelect({
             <span
               className="min-w-0 flex-1 truncate font-bold"
               id={selectionId}
-              title={pinnedLabel ?? selected?.displayName}
+              title={selectedLabel}
             >
               {unavailablePin ? (
                 <>
@@ -146,7 +166,7 @@ export function AuthAccountSelect({
               ) : managed && unavailable ? (
                 "Accounts unavailable"
               ) : (
-                (selected?.displayName ?? AGENT_LABELS[agent])
+                selectedLabel
               )}
             </span>
             {managed && loading ? (
@@ -182,13 +202,14 @@ export function AuthAccountSelect({
           ) : null}
           {AGENT_OPTIONS.map((option) => {
             const label = AGENT_LABELS[option];
-            const { identified, automatic } = accountChoices(availableAccounts, option);
-            const isSelected = option === agent && accountId === null;
+            const { identified, host } = accountChoices(availableAccounts, option);
+            const current = option === agent;
+            const isSelected = current && (choice === null || (choice === undefined && !inherits));
             if (!isAuthProvider(option)) {
               return (
                 <button
-                  aria-checked={isSelected}
-                  className={cn(ROW, isSelected && SELECTED)}
+                  aria-checked={current}
+                  className={cn(ROW, current && SELECTED)}
                   disabled={disabled}
                   key={option}
                   onClick={() => select(option, null)}
@@ -214,28 +235,38 @@ export function AuthAccountSelect({
                   {label}
                 </div>
                 <div className="mb-1 ml-5 border-l border-[var(--color-border-default)]">
+                  {current && inheritedAccount !== undefined ? (
+                    <AccountChoice
+                      disabled={disabled}
+                      label="Use previous account"
+                      onClick={() => select(option, undefined)}
+                      selected={inherits}
+                    />
+                  ) : null}
                   <AccountChoice
-                    account={automatic}
                     disabled={disabled}
-                    label={automatic?.displayName ?? label}
+                    label={label}
                     onClick={() => select(option, null)}
                     selected={isSelected}
-                    tag="Default"
+                    tag="Auto"
                   />
+                  {host ? (
+                    <AccountChoice
+                      disabled={disabled}
+                      label={host.email}
+                      onClick={() => select(option, HOST_AUTH_CHOICE)}
+                      selected={current && usesHost}
+                      tag="System default"
+                    />
+                  ) : null}
                   {identified.map((account) => (
                     <AccountChoice
                       account={account}
                       disabled={disabled || !account.authenticated}
                       key={account.id}
                       label={account.displayName}
-                      selected={option === agent && accountId === account.id}
-                      tag={
-                        !account.authenticated
-                          ? "Signed out"
-                          : account.id === automatic?.id
-                            ? "Pin account"
-                            : undefined
-                      }
+                      selected={current && choice === account.id}
+                      tag={account.authenticated ? undefined : "Signed out"}
                       onClick={() => select(option, account.id)}
                     />
                   ))}

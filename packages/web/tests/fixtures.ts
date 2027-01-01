@@ -515,8 +515,12 @@ const APP_SHELL_ROUTES: {
   { pattern: "**/api/runtime/voice", body: { available: false } },
   { pattern: "**/api/runtime/resources", body: { available: false, daemonAlive: true } },
   { pattern: "**/api/tags", body: { tags: [] } },
-  // Footer ⋮ dot and Accounts panel load the managed account list on mount.
-  { pattern: "**/api/auth-accounts", method: "GET", body: { accounts: [], pools: {} } },
+  // The footer and composer use separate projections of the account list.
+  {
+    pattern: /\/api\/auth-accounts(?:\?includeHost=true)?$/,
+    method: "GET",
+    body: { accounts: [], pools: {} },
+  },
   // Footer quota slot loads usage on mount.
   {
     pattern: "**/api/usage",

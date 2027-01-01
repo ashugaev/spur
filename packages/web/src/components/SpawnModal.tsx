@@ -54,6 +54,7 @@ import {
   VOICE_TOGGLE_HINT,
 } from "@/lib/submit-hotkeys";
 import type { CarrySpawnModel, ResolvedSpawnDefaults } from "@/lib/spawn-defaults";
+import type { SpawnAuthChoice } from "@/lib/spawn-payload";
 import type { WorkspaceMode } from "@/lib/types";
 import styles from "./SpawnModal.module.css";
 
@@ -104,7 +105,7 @@ interface ProjectControl {
   placeholder?: string;
 }
 
-export type SpawnModalMode =
+export type SpawnModalMode = { auth?: FieldControl<SpawnAuthChoice> } & (
   | {
       kind: "spawn";
       project: ProjectControl;
@@ -114,8 +115,6 @@ export type SpawnModalMode =
         onChange: (next: string) => void;
         options: { value: string; label: string }[];
       };
-      /** Managed account for the spawned session; `null` is Auto. */
-      auth?: FieldControl<string | null>;
       branch: FieldControl<string>;
       workspaceMode: FieldControl<WorkspaceMode>;
       planMode: ToggleControl;
@@ -135,6 +134,7 @@ export type SpawnModalMode =
   | {
       kind: "respawn";
       model: ModelFieldControl;
+      inheritedAuthAccountId?: string | null;
       sourceLabel?: string;
       noteSlot?: ReactNode;
       artifactSlot?: ReactNode;
@@ -147,7 +147,8 @@ export type SpawnModalMode =
       branch: FieldControl<string>;
       planMode: ToggleControl;
       steps: StepsControl;
-    };
+    }
+);
 
 export interface SpawnModalProps {
   mode: SpawnModalMode;

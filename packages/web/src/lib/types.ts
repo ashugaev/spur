@@ -311,6 +311,7 @@ export interface AuthPool {
 export interface AuthAccountsResponse {
   accounts: AuthAccountSummary[];
   pools: Partial<Record<AuthProvider, AuthPool>>;
+  hostIdentities?: Partial<Record<AuthProvider, { email: string; organizationId?: string }>>;
 }
 
 /** Daemon login state; `url`/`userCode`/`prompt` drive the sign-in step. */

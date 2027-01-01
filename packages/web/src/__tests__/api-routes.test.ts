@@ -680,6 +680,32 @@ describe("Spur web API routes", () => {
     expect(body.authAccountId).toBe(forwarded);
   });
 
+  it("POST /api/spawn forwards explicit native authorization without discarding a conflict", async () => {
+    mockedSpurRequestJson.mockResolvedValue(sessionFixture());
+    for (const authAccountId of [undefined, null]) {
+      await spawnSession(
+        new NextRequest("http://localhost:3000/api/spawn", {
+          method: "POST",
+          body: JSON.stringify({
+            projectId: "api",
+            agent: "codex",
+            useHostAuth: true,
+            authAccountId,
+          }),
+        }),
+      );
+      const [path, init] = mockedSpurRequestJson.mock.lastCall ?? [];
+      expect(path).toBe("/sessions/background");
+      expect(JSON.parse(String(init?.body))).toEqual({
+        project: "api",
+        prompt: "",
+        agent: "codex",
+        useHostAuth: true,
+        ...(authAccountId === null ? { authAccountId } : {}),
+      });
+    }
+  });
+
   it("POST /api/spawn forwards reuseWorkspaceSessionId with overrides", async () => {
     mockedSpurRequestJson.mockResolvedValue(sessionFixture());
 
@@ -1858,6 +1884,22 @@ describe("Spur web API routes", () => {
   });
 
   // ── POST /api/sessions/:id/respawn ─────────────────────────────────────
+
+  it.each([{ authAccountId: null }, { authAccountId: "acc-1" }, { useHostAuth: true }])(
+    "POST /api/sessions/:id/respawn forwards account selection %o",
+    async (choice) => {
+      mockedSpurRequestJson.mockResolvedValue(sessionFixture());
+      const response = await respawnSession(
+        new Request("http://localhost:3000/api/sessions/api-a1/respawn", {
+          method: "POST",
+          body: JSON.stringify(choice),
+        }),
+        { params: Promise.resolve({ id: "api-a1" }) },
+      );
+      expect(response.status).toBe(200);
+      expect(JSON.parse(String(mockedSpurRequestJson.mock.lastCall?.[1]?.body))).toEqual(choice);
+    },
+  );
 
   it("POST /api/sessions/:id/respawn forwards terminateSessionId to daemon", async () => {
     mockedSpurRequestJson.mockResolvedValue(sessionFixture({ id: "api-b2" }));
@@ -5068,17 +5110,35 @@ describe("Spur web API routes", () => {
       };
       mockedSpurRequestJson.mockResolvedValue(result);
 
-      const response = await listAuthAccounts();
+      const response = await listAuthAccounts(
+        new Request("http://localhost:3000/api/auth-accounts"),
+      );
 
       expect(response.status).toBe(200);
       expect(mockedSpurRequestJson).toHaveBeenCalledWith("/auth-accounts");
       expect(await response.json()).toEqual(result);
     });
 
+    it("GET /api/auth-accounts projects native identities only on picker requests", async () => {
+      const result = {
+        accounts: [],
+        pools: {},
+        hostIdentities: { claude: { email: "native@example.test" } },
+      };
+      mockedSpurRequestJson.mockResolvedValue(result);
+      const response = await listAuthAccounts(
+        new Request("http://localhost:3000/api/auth-accounts?includeHost=true"),
+      );
+      expect(mockedSpurRequestJson).toHaveBeenCalledWith("/auth-accounts?includeHost=true");
+      expect(await response.json()).toEqual(result);
+    });
+
     it("GET /api/auth-accounts returns 502 when the daemon is unreachable", async () => {
       mockedSpurRequestJson.mockRejectedValue(new Error("daemon down"));
 
-      const response = await listAuthAccounts();
+      const response = await listAuthAccounts(
+        new Request("http://localhost:3000/api/auth-accounts"),
+      );
 
       expect(response.status).toBe(502);
       expect(((await response.json()) as { error: string }).error).toBe("daemon down");

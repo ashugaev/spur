@@ -31,10 +31,28 @@ export function isAuthProvider(value: string): value is AuthProvider {
 
 function isAuthAccountsResponse(value: unknown): value is AuthAccountsResponse {
   if (typeof value !== "object" || value === null) return false;
-  const record = value as { accounts?: unknown; pools?: unknown };
+  const record = value as { accounts?: unknown; pools?: unknown; hostIdentities?: unknown };
   return (
-    Array.isArray(record.accounts) && typeof record.pools === "object" && record.pools !== null
+    Array.isArray(record.accounts) &&
+    typeof record.pools === "object" &&
+    record.pools !== null &&
+    (record.hostIdentities === undefined || isHostIdentities(record.hostIdentities))
   );
+}
+
+function isHostIdentities(value: unknown): boolean {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  return Object.entries(value).every(([provider, identity]: [string, unknown]) => {
+    if (!isAuthProvider(provider) || typeof identity !== "object" || identity === null) {
+      return false;
+    }
+    const { email, organizationId } = identity as { email?: unknown; organizationId?: unknown };
+    return (
+      typeof email === "string" &&
+      email.trim().length > 0 &&
+      (organizationId === undefined || typeof organizationId === "string")
+    );
+  });
 }
 
 export function isAuthLogin(value: unknown): value is AuthLogin {
@@ -165,12 +183,20 @@ export function autoAccount(
   return accounts.find((account) => account.id === id && account.authenticated);
 }
 
-/** One shared cache of every managed account and pool, filtered per caller. `poll` refetches while a menu or dialog is open. */
-export function useAuthAccounts(enabled = true, options: { poll?: boolean } = {}) {
+/** Cache accounts and pools by projection. `poll` refetches while a menu or dialog is open. */
+export function useAuthAccounts(
+  enabled = true,
+  options: { poll?: boolean; includeHost?: boolean } = {},
+) {
   return useQuery<AuthAccountsResponse>({
-    queryKey: AUTH_ACCOUNTS_QUERY_KEY,
+    queryKey: options.includeHost
+      ? [...AUTH_ACCOUNTS_QUERY_KEY, "picker"]
+      : AUTH_ACCOUNTS_QUERY_KEY,
     queryFn: async ({ signal }) => {
-      const response = await fetch("/api/auth-accounts", { signal });
+      const url = options.includeHost
+        ? "/api/auth-accounts?includeHost=true"
+        : "/api/auth-accounts";
+      const response = await fetch(url, { signal });
       const payload = await readResponsePayload(response);
       if (!response.ok || !isAuthAccountsResponse(payload)) {
         throw new Error(responseErrorMessage(payload, "Failed to list authorization accounts"));

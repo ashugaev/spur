@@ -40,8 +40,7 @@ export function SpawnModelMenu({
   const selectionId = useId();
   const [query, setQuery] = useState("");
   const [accountsExpanded, setAccountsExpanded] = useState(false);
-  const { model } = mode;
-  const auth = mode.kind === "spawn" ? mode.auth : undefined;
+  const { model, auth } = mode;
   const accounts = useSpawnAuthAccounts(agent, open, Boolean(auth));
   const reasoningLabel =
     mode.kind === "respawn"
@@ -130,17 +129,22 @@ export function SpawnModelMenu({
       >
         <AuthAccountSelect
           {...accounts}
-          accountId={auth?.value ?? null}
+          choice={auth ? auth.value : null}
           agent={agent}
           disabled={submitting}
           expanded={accountsExpanded}
           onExpand={setAccountsExpanded}
-          onSelect={(next, accountId) => {
+          inheritedAccount={
+            auth && mode.kind === "respawn" && model.carry?.agent === agent
+              ? (mode.inheritedAuthAccountId ?? null)
+              : undefined
+          }
+          onSelect={(next, choice) => {
             if (next !== agent) {
               setQuery("");
               onAgentChange(next);
             }
-            if (next !== agent || accountId !== auth?.value) auth?.onChange(accountId);
+            if (next !== agent || choice !== auth?.value) auth?.onChange(choice);
             setAccountsExpanded(false);
           }}
         />

@@ -5,9 +5,11 @@ import type { AuthAccountSummary, AuthAccountsResponse } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 
-export async function GET() {
+export async function GET(request: Request) {
   try {
-    return NextResponse.json(await spurRequestJson<AuthAccountsResponse>("/auth-accounts"));
+    const includeHost = new URL(request.url).searchParams.get("includeHost") === "true";
+    const path = includeHost ? "/auth-accounts?includeHost=true" : "/auth-accounts";
+    return NextResponse.json(await spurRequestJson<AuthAccountsResponse>(path));
   } catch (error) {
     return spurErrorResponse(error, "Failed to list authorization accounts");
   }
