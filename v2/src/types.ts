@@ -986,6 +986,15 @@ export interface ProjectMcpConfig {
   exclude: string[];
 }
 
+/** Verified Linear Backlog scope for manual Task binding. */
+export interface LinearBacklogConfig {
+  token: string;
+  organizationId: string;
+  teamId: string;
+  trackerProjectId: string;
+  stateIds: string[];
+}
+
 export interface ProjectConfig {
   name?: string;
   path: string;
@@ -1007,6 +1016,7 @@ export interface ProjectConfig {
   mcp?: ProjectMcpConfig;
   sources: Record<string, SourceConfig>;
   backlog: Record<string, BacklogConfig>;
+  linearBacklog?: LinearBacklogConfig;
   triggers: Record<string, TriggerConfig>;
   maxLiveSessions?: number;
   tokenBudget?: number;
