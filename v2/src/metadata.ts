@@ -1948,6 +1948,22 @@ function durableEffort(value: unknown): boolean {
   );
 }
 
+function validateDurablePane(value: unknown, label: string): number {
+  const pane = durableObject(value, ["pid", "starttime"], label);
+  const pid = pane["pid"];
+  const starttime = pane["starttime"];
+  durableCheck(
+    typeof pid === "number" &&
+      Number.isSafeInteger(pid) &&
+      pid > 0 &&
+      typeof starttime === "number" &&
+      Number.isSafeInteger(starttime) &&
+      starttime >= 0,
+    label,
+  );
+  return pid;
+}
+
 function validateTaskDispatchReceipt(session: SessionRecord): TaskDispatchReceipt | undefined {
   const receipt = session.taskDispatchReceipt;
   if (receipt === undefined) return undefined;
@@ -2068,6 +2084,7 @@ function validateDurableSpawnFields(session: SessionRecord): void {
       "telegramOrigin",
       "telegramRoute",
       "closeoutTakenFrom",
+      "completedRespawnSource",
     ],
     "intent",
   );
@@ -2075,6 +2092,31 @@ function validateDurableSpawnFields(session: SessionRecord): void {
     intent["closeoutTakenFrom"] === undefined || durableStrings(intent["closeoutTakenFrom"]),
     "intent closeoutTakenFrom",
   );
+  if (intent["completedRespawnSource"] !== undefined) {
+    const label = "completed respawn source";
+    const source = durableObject(
+      intent["completedRespawnSource"],
+      ["id", "project", "workspaceId", "tmuxSession", "createdAt", "agentLaunchId", "panes"],
+      label,
+    );
+    const panes = source["panes"];
+    durableCheck(
+      durableString(source["id"]) &&
+        source["id"] !== session.id &&
+        session.taskDispatchReceipt === undefined &&
+        source["project"] === session.project &&
+        durableString(source["workspaceId"]) &&
+        durableString(source["tmuxSession"]) &&
+        source["tmuxSession"] !== session.tmuxSession &&
+        durableString(source["createdAt"]) &&
+        Number.isFinite(Date.parse(source["createdAt"])) &&
+        (source["agentLaunchId"] === undefined || durableString(source["agentLaunchId"])) &&
+        Array.isArray(panes),
+      label,
+    );
+    const pids = panes.map((pane: unknown) => validateDurablePane(pane, label));
+    durableCheck(new Set(pids).size === pids.length, label);
+  }
   durableCheck(
     intent["version"] === 1 &&
       typeof intent["phase"] === "string" &&
@@ -2302,16 +2344,7 @@ function validateDurableSpawnFields(session: SessionRecord): void {
     }
   }
   if (intent["pane"] !== undefined) {
-    const pane = durableObject(intent["pane"], ["pid", "starttime"], "pane");
-    durableCheck(
-      typeof pane["pid"] === "number" &&
-        Number.isSafeInteger(pane["pid"]) &&
-        pane["pid"] > 0 &&
-        typeof pane["starttime"] === "number" &&
-        Number.isSafeInteger(pane["starttime"]) &&
-        pane["starttime"] >= 0,
-      "pane identity",
-    );
+    validateDurablePane(intent["pane"], "pane identity");
   }
   if (intent["telegramRoute"] !== undefined) {
     durableCheck(isTelegramRouteSnapshot(intent["telegramRoute"]), "Telegram route");

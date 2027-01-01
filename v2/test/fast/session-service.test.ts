@@ -1212,6 +1212,7 @@ describe("SessionService", () => {
     });
 
     it("retires the old workspace on native respawn and never reacquires on same-ID reopen", async () => {
+      mockAbsentRespawnSourcePanes();
       const config = configurePrAlerts();
       const sessions = createSessionStore();
       const source = sessionRecord({
@@ -1575,6 +1576,7 @@ describe("SessionService", () => {
     it.each(["retired", "helper"] as const)(
       "preserves %s suppression and [] on respawn and its next descendant",
       async (lineage) => {
+        mockAbsentRespawnSourcePanes();
         const config = configurePrAlerts();
         const sessions = createSessionStore();
         const source = sessionRecord({
@@ -1639,6 +1641,7 @@ describe("SessionService", () => {
     });
 
     it("retains [] suppression through queued respawn and native restart recovery", async () => {
+      mockAbsentRespawnSourcePanes();
       const config = configurePrAlerts();
       config.projects.api.path = TEST_DATA_DIR;
       config.admission.maxLiveSessions = 2;
@@ -10706,6 +10709,7 @@ describe("SessionService", () => {
   );
 
   it("respawns with outbound capability while retaining the carried Telegram wrapper", async () => {
+    mockAbsentRespawnSourcePanes();
     mockClaudeJsonlState("waiting");
     loadConfigMock.mockReturnValue(
       configWithTelegram({
@@ -11054,6 +11058,7 @@ describe("SessionService", () => {
   });
 
   it("does not let a mode-less session pick up the project default on respawn", async () => {
+    mockAbsentRespawnSourcePanes();
     mockClaudeJsonlState("waiting");
     loadConfigMock.mockReturnValue(configWithModes());
     const sessions = createSessionStore();
@@ -11227,6 +11232,7 @@ describe("SessionService", () => {
   });
 
   it("degrades a stale carried mode to no-mode instead of throwing on respawn", async () => {
+    mockAbsentRespawnSourcePanes();
     mockClaudeJsonlState("waiting");
     loadConfigMock.mockReturnValue(configWithModes());
     const sessions = createSessionStore();
@@ -12883,6 +12889,7 @@ describe("SessionService", () => {
   it.each(["respawn", "handoff"] as const)(
     "preserves reasoning intent through %s preflight and actual spawn",
     async (action) => {
+      if (action === "respawn") mockAbsentRespawnSourcePanes();
       const config: ReturnType<typeof baseConfig> & {
         projects: { api: { reasoningEffort?: AppConfig["projects"][string]["reasoningEffort"] } };
       } = baseConfig();
@@ -12938,6 +12945,7 @@ describe("SessionService", () => {
   it.each(["respawn", "handoff"] as const)(
     "drops old reasoning on agent switch or explicit clear without a project default in %s",
     async (action) => {
+      if (action === "respawn") mockAbsentRespawnSourcePanes();
       mockClaudeJsonlState("waiting");
       workspaceExistsMock.mockReturnValue(true);
       const sessions = createSessionStore();
@@ -28429,6 +28437,137 @@ describe("SessionService", () => {
       expect(createTmuxSessionMock).not.toHaveBeenCalled();
     });
 
+    it.each([
+      ["foreground", false],
+      ["queued", false],
+      ["foreground", true],
+      ["queued", true],
+    ] as const)(
+      "gates completed Respawn on final %s authorization (quota refusal: %s)",
+      async (delivery, rejectQuota) => {
+        seedManagedAccounts("claude");
+        mockClaudeJsonlState("waiting");
+        const config = baseConfig();
+        loadConfigMock.mockReturnValue({
+          ...config,
+          admission: {
+            ...config.admission,
+            memoryGuard: { ...config.admission.memoryGuard, shedEnabled: false },
+          },
+          projects: {
+            ...config.projects,
+            api: { ...config.projects.api, worktree: true, preflight: { prompt: "Pick branch" } },
+          },
+        });
+        function setAvailableMemory(availableBytes: number) {
+          readHostMemoryMock.mockReturnValue({
+            totalBytes: 65_000_000 * 1024,
+            availableBytes,
+            swapTotalBytes: 0,
+            swapFreeBytes: 0,
+          });
+        }
+        setAvailableMemory(delivery === "queued" ? 7_000_000_000 : 20_000_000_000);
+        const source = runningSession({
+          id: "api-source",
+          tmuxSession: "api-source",
+          status: "completed",
+          closeoutOwner: true,
+        });
+        const sessions = createSessionStore(source);
+        let sourceAlive = true;
+        const order: string[] = [];
+        const reap = await import("../../src/sidecars/reap.js");
+        vi.spyOn(reap, "readProcessStarttime").mockImplementation(async (pid) => pid + 1);
+        lookupTmuxSessionPanePidsMock.mockImplementation(async (name) => ({
+          status: "ok",
+          panePids: name === source.tmuxSession && sourceAlive ? [101, 202] : [],
+        }));
+        killTmuxSessionMock.mockImplementation(async (name) => {
+          if (name === source.tmuxSession) {
+            order.push("source kill");
+            sourceAlive = false;
+          }
+        });
+        terminateDetachedSessionProcessesMock.mockImplementation(async ({ sessionId }) => {
+          if (sessionId === source.id) order.push("source sweep");
+          return { status: "clear", matched: 0 };
+        });
+        createTmuxSessionMock.mockImplementation(async ({ beforeLaunch }) => {
+          if (delivery === "queued") {
+            expect(sessions.get("api-1")?.spawnIntent).toMatchObject({
+              phase: "workspace_ready",
+              submission: { state: "pending" },
+            });
+          }
+          beforeLaunch?.();
+          if (delivery === "queued") {
+            expect(sessions.get("api-1")?.spawnIntent?.phase).toBe("launching");
+          }
+          order.push("successor launch");
+        });
+        runSpawnPreflightMock.mockImplementation(async () => {
+          order.push("preflight");
+          return { noProjectBranchRequirements: true };
+        });
+        const { AuthorizationCooldownError } = await import("../../src/auth-accounts.js");
+        authProxyRegisterSessionMock
+          .mockImplementationOnce(async () => {
+            order.push("initial auth");
+            return registration("claude");
+          })
+          .mockImplementation(async () => {
+            order.push("final auth");
+            if (rejectQuota) throw new AuthorizationCooldownError("Final authorization cooled");
+            return registration("claude");
+          });
+        const service = await createDisposedSessionService();
+        const respawn = service.respawn(source.id, { authAccountId: "primary" });
+        const result = respawn.catch((error: unknown) => error);
+        if (delivery === "queued") {
+          await vi.waitFor(() => expect(sessions.get("api-1")?.spawnIntent).toBeDefined());
+          expect(sessions.get("api-1")?.spawnIntent?.completedRespawnSource).toMatchObject({
+            id: source.id,
+            panes: [{ pid: 101 }, { pid: 202 }],
+          });
+          expect((await service.get("api-1")).spawnIntent).not.toHaveProperty(
+            "completedRespawnSource",
+          );
+          expect(order).toEqual(["initial auth"]);
+          setAvailableMemory(20_000_000_000);
+          await (service as unknown as { runMemoryShedTick(): Promise<void> }).runMemoryShedTick();
+        }
+        if (rejectQuota) {
+          expect(await result).toMatchObject({
+            statusCode: 409,
+            payload: { code: "account_cooldown", provider: "claude" },
+          });
+          expect(order).toEqual(["initial auth", "preflight", "final auth", "final auth"]);
+          expect(sessions.get(source.id)).toMatchObject({
+            status: "completed",
+            closeoutOwner: true,
+          });
+          expect(sourceAlive).toBe(true);
+          expect(authProxyRevokeSessionMock).not.toHaveBeenCalledWith(source.id);
+          if (delivery === "queued") {
+            expect(authProxyRevokeSessionMock).toHaveBeenCalledWith("api-1");
+            expect(sessions.get("api-1")?.spawnIntent).toBeUndefined();
+          }
+        } else {
+          expect(await result).toMatchObject({ id: "api-1", status: "running" });
+          expect(order).toEqual([
+            "initial auth",
+            "preflight",
+            "final auth",
+            "source kill",
+            "source sweep",
+            "successor launch",
+          ]);
+          expect(sourceAlive).toBe(false);
+        }
+      },
+    );
+
     describe("handoff auth", () => {
       async function handoffTo(
         agent: "claude" | "codex",
@@ -37737,6 +37876,7 @@ describe("SessionService", () => {
     });
 
     it("preserves transferred successor ownership through queued replay after respawn completion cleared predecessor", async () => {
+      mockAbsentRespawnSourcePanes();
       mockClaudeJsonlState("waiting");
       const config = baseConfig();
       config.projects.api.path = TEST_DATA_DIR;
@@ -37786,6 +37926,52 @@ describe("SessionService", () => {
       expect(sessions.get(accepted.id)?.closeoutOwner).toBe(true);
       expect(sessions.get(source.id)?.closeoutOwner).toBe(false);
       expect(reserveNextSessionIdMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("refuses a stale completed Respawn pane generation after queued recovery", async () => {
+      const config = baseConfig();
+      config.projects.api.path = TEST_DATA_DIR;
+      config.admission.memoryGuard.shedEnabled = false;
+      loadConfigMock.mockReturnValue(config);
+      setMemory(7_000_000_000);
+      const source = sessionRecord({
+        id: "api-source",
+        tmuxSession: "api-source",
+        status: "completed",
+        closeoutOwner: true,
+        worktreePath: TEST_DATA_DIR,
+      });
+      const sessions = createSessionStore(source);
+      const reap = await import("../../src/sidecars/reap.js");
+      const starttime = vi.spyOn(reap, "readProcessStarttime").mockResolvedValue(1);
+      lookupTmuxSessionPanePidsMock.mockImplementation(async (name) => ({
+        status: "ok",
+        panePids: name === source.tmuxSession ? [101] : [],
+      }));
+      const first = await createDisposedSessionService();
+      const respawn = first.respawn(source.id).catch((error: unknown) => error);
+      await vi.waitFor(() =>
+        expect(sessions.get("api-1")?.spawnIntent).toMatchObject({
+          phase: "queued",
+          completedRespawnSource: { panes: [{ pid: 101, starttime: 1 }] },
+        }),
+      );
+      first.dispose();
+      await first.settleBackgroundSpawns();
+      expect(await respawn).toBeInstanceOf(Error);
+      starttime.mockResolvedValue(2);
+      const recovered = await createDisposedSessionService();
+      setMemory(20_000_000_000);
+      await (recovered as unknown as { runMemoryShedTick(): Promise<void> }).runMemoryShedTick();
+      await recovered.settleBackgroundSpawns();
+      expect(sessions.get("api-1")).toMatchObject({
+        status: "errored",
+        error: expect.stringContaining("pane generation changed"),
+      });
+      expect(sessions.get("api-1")?.spawnIntent).toBeUndefined();
+      expect(sessions.get(source.id)).toMatchObject({ status: "completed", closeoutOwner: true });
+      expect(killTmuxSessionMock).not.toHaveBeenCalledWith(source.tmuxSession);
+      expect(createTmuxSessionMock).not.toHaveBeenCalled();
     });
 
     it("runs the actual OpenCode adapter without requesting an unpinned prelaunch submit binding", async () => {
@@ -68373,7 +68559,68 @@ describe("SessionService", () => {
     });
   });
 
+  function mockAbsentRespawnSourcePanes(): void {
+    lookupTmuxSessionPanePidsMock.mockResolvedValue({ status: "ok", panePids: [] });
+  }
+
   describe("respawn", () => {
+    beforeEach(() => {
+      mockAbsentRespawnSourcePanes();
+      reserveNextSessionIdMock.mockResolvedValue("api-2");
+    });
+    it.each(["new pane", "recycled PID", "unreadable probe"] as const)(
+      "refuses completed Respawn after a %s appears in the source fence",
+      async (change) => {
+        mockClaudeJsonlState("waiting");
+        const original = runningSession({ status: "completed", agentLaunchId: "initial" });
+        const sessions = createSessionStore(original);
+        reserveNextSessionIdMock.mockResolvedValue("api-2");
+        let changed = false;
+        const reap = await import("../../src/sidecars/reap.js");
+        vi.spyOn(reap, "readProcessStarttime").mockImplementation(async (pid) =>
+          changed && change === "recycled PID" && pid === 202 ? 2 : 1,
+        );
+        lookupTmuxSessionPanePidsMock.mockImplementation(async (name) => {
+          if (name !== original.tmuxSession) return { status: "ok", panePids: [] };
+          if (changed && change === "unreadable probe") return { status: "unavailable" };
+          return {
+            status: "ok",
+            panePids: changed && change === "new pane" ? [101, 202, 303] : [101, 202, 202],
+          };
+        });
+        createWorktreeMock.mockImplementationOnce(async () => {
+          changed = true;
+          return "/tmp/spur-worktrees/api/api-2";
+        });
+        const service = await createDisposedSessionService();
+        await expect(service.respawn(original.id)).rejects.toMatchObject({ statusCode: 409 });
+        expect(sessions.get(original.id)?.agentLaunchId).toBe("initial");
+        expect(killTmuxSessionMock).not.toHaveBeenCalledWith(original.tmuxSession);
+        expect(terminateDetachedSessionProcessesMock).not.toHaveBeenCalledWith(
+          expect.objectContaining({ sessionId: original.id }),
+        );
+        expect(createTmuxSessionMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it("cleans up a disposed foreground Respawn before mutating its completed source", async () => {
+      mockClaudeJsonlState("waiting");
+      const original = runningSession({ status: "completed", closeoutOwner: true });
+      const sessions = createSessionStore(original);
+      const service = await createDisposedSessionService();
+      createWorktreeMock.mockImplementationOnce(async () => {
+        service.dispose();
+        return "/tmp/spur-worktrees/api/api-2";
+      });
+      await expect(service.respawn(original.id)).rejects.toThrow(
+        "Spawn admission cancelled: disposed",
+      );
+      expect(sessions.get(original.id)).toMatchObject({ status: "completed", closeoutOwner: true });
+      expect(sessions.get("api-2")?.status).toBe("errored");
+      expect(killTmuxSessionMock).not.toHaveBeenCalledWith(original.tmuxSession);
+      expect(createTmuxSessionMock).not.toHaveBeenCalled();
+    });
+
     it.each([false, true])(
       "demotes a respawn source only after successful spawn (failure: %s)",
       async (fail) => {
@@ -68420,7 +68667,7 @@ describe("SessionService", () => {
 
       const result = await service.respawn("api-1");
 
-      expect(result.id).toBe("api-1");
+      expect(result.id).toBe("api-2");
       expect(result.status).toBe("running");
       expect(result.closeoutOwner).toBe(true);
       expect(createWorktreeMock).toHaveBeenCalled();
@@ -68466,7 +68713,7 @@ describe("SessionService", () => {
 
       const result = await service.respawn("api-1");
 
-      expect(result.id).toBe("api-1");
+      expect(result.id).toBe("api-2");
       expect(result.status).toBe("running");
     });
 
@@ -68681,6 +68928,7 @@ describe("SessionService", () => {
     });
 
     it("leaves an open pull request open when killing an errored respawn source", async () => {
+      createWorktreeMock.mockResolvedValue("/tmp/spur-worktrees/api/api-2");
       mockClaudeJsonlState("waiting");
       hasUncommittedChangesMock.mockResolvedValue(false);
       hasUnpushedCommitsMock.mockResolvedValue(false);
@@ -68756,7 +69004,13 @@ describe("SessionService", () => {
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
       const spawnOrder: string[] = [];
+      let sourceAlive = true;
+      lookupTmuxSessionPanePidsMock.mockImplementation(async (name) => ({
+        status: "ok",
+        panePids: sourceAlive && name === "api-1" ? [process.pid] : [],
+      }));
       killTmuxSessionMock.mockImplementationOnce(async () => {
+        sourceAlive = false;
         spawnOrder.push("kill");
       });
       createTmuxSessionMock.mockImplementationOnce(async () => {
@@ -83192,6 +83446,7 @@ describe("SessionService", () => {
   });
 
   describe("respawn bootstrap", () => {
+    beforeEach(mockAbsentRespawnSourcePanes);
     let projectDir: string;
 
     function seedUnconfigured(entries: registryModule.UnconfiguredProjectEntry[]) {
@@ -99714,6 +99969,7 @@ describe("SessionService", () => {
     });
 
     it("respawn of a completed session sweeps it before spawning the replacement", async () => {
+      mockAbsentRespawnSourcePanes();
       const sessions = createSessionStore();
       sessions.set("api-1", sessionRecord({ id: "api-1", status: "completed" }));
       reserveNextSessionIdMock.mockResolvedValue("api-2");

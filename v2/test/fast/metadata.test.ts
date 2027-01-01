@@ -1966,6 +1966,19 @@ describe("pending send batches", () => {
   });
 });
 
+const completedRespawnSource = {
+  id: "api-completed",
+  project: "api",
+  workspaceId: "api-desk",
+  tmuxSession: "api-completed",
+  createdAt: "2026-10-14T09:00:00.000Z",
+  agentLaunchId: "source-launch",
+  panes: [
+    { pid: 123, starttime: 456 },
+    { pid: 124, starttime: 457 },
+  ],
+} satisfies NonNullable<DurableSpawnIntent["completedRespawnSource"]>;
+
 describe("durable spawn metadata", () => {
   function acceptedSession(): SessionRecord & { spawnIntent: DurableSpawnIntent } {
     const at = "2026-10-14T10:00:00.000Z";
@@ -2084,6 +2097,50 @@ describe("durable spawn metadata", () => {
       expect(listSessions(dataDir)[0]?.spawnIntent).toEqual(session.spawnIntent);
     },
   );
+
+  it("round-trips the completed Respawn fence for a queued successor", async () => {
+    const dataDir = await newDataDir();
+    const session = acceptedSession();
+    session.spawnIntent.completedRespawnSource = completedRespawnSource;
+
+    writeSession(dataDir, session);
+
+    expect(readSession(dataDir, session.id)?.spawnIntent?.completedRespawnSource).toEqual(
+      completedRespawnSource,
+    );
+    expect(listSessions(dataDir)[0]?.spawnIntent?.completedRespawnSource).toEqual(
+      completedRespawnSource,
+    );
+  });
+
+  it.each([
+    { label: "invalid pane PID", panes: [{ pid: 0, starttime: 456 }] },
+    { label: "invalid pane starttime", panes: [{ pid: 123, starttime: -1 }] },
+    {
+      label: "duplicate pane PID",
+      panes: [
+        { pid: 123, starttime: 456 },
+        { pid: 123, starttime: 457 },
+      ],
+    },
+  ])("rejects a completed Respawn fence with $label on write and recovery", async ({ panes }) => {
+    const dataDir = await newDataDir();
+    const session = acceptedSession();
+    const corrupt = {
+      ...session,
+      spawnIntent: {
+        ...session.spawnIntent,
+        completedRespawnSource: { ...completedRespawnSource, panes },
+      },
+    };
+    const error = "Invalid durable spawn metadata: completed respawn source";
+
+    expect(() => writeSession(dataDir, corrupt)).toThrow(error);
+    writeSession(dataDir, session);
+    writeFileSync(sessionFilePath(dataDir, session.project, session.id), JSON.stringify(corrupt));
+    expect(() => readSession(dataDir, session.id)).toThrow(error);
+    expect(() => listSessions(dataDir)).toThrow(error);
+  });
 
   it.each(["owner", "suppressed"] as const)(
     "round-trips explicit PR alert intent and internal %s provenance",
@@ -2442,6 +2499,15 @@ describe("task dispatch publication", () => {
       },
     };
   }
+
+  it("rejects a completed Respawn fence on a task dispatch envelope", () => {
+    const session = queuedSession();
+    session.spawnIntent.completedRespawnSource = completedRespawnSource;
+
+    expect(() => decodeTaskDispatchEnvelope(JSON.stringify(session))).toThrow(
+      "Invalid durable spawn metadata: completed respawn source",
+    );
+  });
 
   it("decodes the immutable queued plan for both new and adopted homes", () => {
     const session = queuedSession();

@@ -1857,7 +1857,10 @@ export interface SessionView extends Omit<
     "todoResumeWake" | "consentHeld"
   >;
   authChangePing?: Omit<NonNullable<SessionRecord["authChangePing"]>, "clearPending">;
-  spawnIntent?: Omit<DurableSpawnIntent, "closeoutTakenFrom" | "telegramRoute">;
+  spawnIntent?: Omit<
+    DurableSpawnIntent,
+    "closeoutTakenFrom" | "telegramRoute" | "completedRespawnSource"
+  >;
   /** The stored pipeline without its retry bookkeeping (`stepNotLanded`). */
   pipeline?: Omit<SessionPipelineState, "stepNotLanded">;
   lifecycle: SessionLifecycleSnapshot;
@@ -2115,6 +2118,16 @@ export interface TaskDispatchReceipt {
   plan: TaskDispatchWorktreePlan;
 }
 
+export interface CompletedRespawnSource {
+  id: string;
+  project: string;
+  workspaceId: string;
+  tmuxSession: string;
+  createdAt: string;
+  agentLaunchId?: string;
+  panes: { pid: number; starttime: number }[];
+}
+
 export interface DurableSpawnIntent {
   version: 1;
   phase: "queued" | "workspace_ready" | "launching" | "submitted";
@@ -2137,6 +2150,7 @@ export interface DurableSpawnIntent {
   pane?: { pid: number; starttime: number };
   telegramOrigin?: TelegramSpawnOrigin;
   telegramRoute?: TelegramRouteSnapshot;
+  completedRespawnSource?: CompletedRespawnSource;
   /** Closeout owners this launch took; given back if the launch finally fails. */
   closeoutTakenFrom?: string[];
 }

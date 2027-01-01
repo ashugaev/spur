@@ -845,6 +845,7 @@ import {
   type RateLimitClearResult,
   type PrAlertTransfer,
   type DurableSpawnIntent,
+  type CompletedRespawnSource,
   type CursorRestoreBoundary,
   type SessionSlots,
   type SessionStatus,
@@ -4819,6 +4820,7 @@ interface SessionSpawnOptions {
   validatedLaunchSelection?: AgentLaunchSelection;
   /** Native choice already validated at admission or carried from the source. */
   hostAuthAdmitted?: true;
+  completedRespawnSource?: CompletedRespawnSource;
   closeoutOwnerTransfer?: boolean;
   prAlertOwnerTransfer?: PrAlertTransfer;
   receiptToken?: symbol;
@@ -4914,6 +4916,7 @@ interface BackgroundSpawnOptions {
   promptKind?: UserInputKind;
   validatedLaunchSelection?: AgentLaunchSelection;
   hostAuthAdmitted?: true;
+  completedRespawnSource?: CompletedRespawnSource;
   closeoutOwnerTransfer?: boolean;
   prAlertOwnerTransfer?: PrAlertTransfer;
   taskWorktree?: "claim";
@@ -5298,6 +5301,7 @@ function publicSpawnIntent(
 ): NonNullable<SessionView["spawnIntent"]> {
   const {
     closeoutTakenFrom: _closeoutTakenFrom,
+    completedRespawnSource: _completedRespawnSource,
     keepClaudePreflightAuthorization: _keepClaudePreflightAuthorization,
     telegramRoute: _telegramRoute,
     ...view
@@ -11118,6 +11122,21 @@ export class SessionService {
       }
     } else await this.authProxy.revokeSession(sessionId);
     scrubManagedClaudeHome(slotToolDir(this.config.dataDir, sessionId));
+  }
+
+  private async revokeFailedRespawnAuthorization(
+    sessionId: string,
+    auth: Pick<AuthSession, "leaseUrl">,
+  ): Promise<void> {
+    try {
+      await this.revokeManagedAuthorization(sessionId, auth);
+    } catch {
+      this.logEvent("session.respawn.auth_cleanup_failed", {
+        level: "warn",
+        sessionId,
+        message: "Could not revoke the failed Respawn authorization.",
+      });
+    }
   }
 
   /**
@@ -21479,7 +21498,7 @@ export class SessionService {
       });
       const launchAgent = agent;
       const launchSessionId = sessionId;
-      const launchAndBind = async (): Promise<void> => {
+      const launchAndBind = async (assertSource?: () => void): Promise<void> => {
         prelaunch?.assertActive();
         const openCodeSessionBaseline =
           launchAgent === "opencode"
@@ -21493,8 +21512,11 @@ export class SessionService {
           prelaunch,
         );
         prelaunch?.assertActive();
-        launchCandidate = runningRecord;
-        prAlertLaunchStarted = true;
+        assertSource?.();
+        if (!assertSource) {
+          launchCandidate = runningRecord;
+          prAlertLaunchStarted = true;
+        }
         // The prompt leaves with the process start when it rides the launch command, so the
         // launch evidence (`agentLaunchId`, read by handoff recovery) must be durable first.
         if (promptDeliveredOnLaunch)
@@ -21508,10 +21530,15 @@ export class SessionService {
           env: sessionEnv,
           ...(prelaunch ? { operation: prelaunch } : {}),
           beforeLaunch: () => {
+            assertSource?.();
             this.assertSpawnNotKilled(launchSessionId);
             this.assertTelegramHandoffRoute(runningRecord, options?.telegramRoute);
+            launchCandidate = runningRecord;
+            prAlertLaunchStarted = true;
           },
         });
+        launchCandidate = runningRecord;
+        prAlertLaunchStarted = true;
         await this.withWorkspaceLifecycleLocks(
           launchSessionId,
           async () => this.assertSpawnNotKilled(launchSessionId),
@@ -21565,12 +21592,20 @@ export class SessionService {
           this.writeSpawnRecord(runningRecord);
         }
       };
-      if (launchAgent === "opencode") {
-        stage = "opencode.identity";
-        await withOpenCodeLaunchIdentityLock(workspacePath, launchAndBind, prelaunch);
-      } else {
-        await launchAndBind();
-      }
+      await this.withCompletedRespawnLaunch(
+        options?.completedRespawnSource,
+        runningRecord,
+        (assertSource) => {
+          if (launchAgent !== "opencode") return launchAndBind(assertSource);
+          stage = "opencode.identity";
+          return withOpenCodeLaunchIdentityLock(
+            workspacePath,
+            () => launchAndBind(assertSource),
+            prelaunch,
+          );
+        },
+        prelaunch,
+      );
 
       this.assertSpawnNotKilled(sessionId);
       let firstStepSubmitted = false;
@@ -21796,7 +21831,11 @@ export class SessionService {
           rollbackInherited(failedId, request.project),
         );
       };
-      if (error instanceof SpawnAdmissionCancelledError) throw error;
+      if (
+        error instanceof SpawnAdmissionCancelledError &&
+        !(error.reason === "disposed" && options?.completedRespawnSource && !launchCandidate)
+      )
+        throw error;
       const failureReceipt = options?.receiptToken
         ? this.foregroundSpawnReceipts.get(options.receiptToken)
         : undefined;
@@ -21827,6 +21866,9 @@ export class SessionService {
           const sessionId = failedSessionId;
           const project = failedProject;
           const agent = failedAgent;
+          if (options?.completedRespawnSource && !launchCandidate && authRegistration) {
+            await this.revokeFailedRespawnAuthorization(sessionId, authRegistration);
+          }
           // This catch wraps every stage from tmux.create through record.write,
           // so the pane can already hold a real launched agent by the time we
           // get here (e.g. a waitForTmuxReady timeout or a sendAgentMessage
@@ -21975,6 +22017,12 @@ export class SessionService {
           });
 
           if (options?.handoffSourceId && error instanceof InvalidSourceReplyInputError) {
+            throw error;
+          }
+          if (
+            options?.completedRespawnSource &&
+            (error instanceof SessionStartingError || error instanceof SpawnAdmissionCancelledError)
+          ) {
             throw error;
           }
           throw new Error(`Failed to spawn ${sessionId}: ${message}`, { cause: error });
@@ -23436,6 +23484,9 @@ export class SessionService {
             submission: { state: "pending" },
             ...(options.telegramOrigin ? { telegramOrigin: options.telegramOrigin } : {}),
             ...(options.telegramRoute ? { telegramRoute: options.telegramRoute } : {}),
+            ...(options.completedRespawnSource
+              ? { completedRespawnSource: options.completedRespawnSource }
+              : {}),
           };
           if (startupAttachments.length > 0) {
             placeholder.startupAttachmentIds = startupAttachments.map(({ id }) => id);
@@ -24173,34 +24224,36 @@ export class SessionService {
               freshLaunch: true,
             })
           : null;
-      runningRecord = this.checkpointSpawn(
-        { ...runningRecord, status: "spawning" },
-        agent === "opencode" ? "workspace_ready" : "launching",
-        {
-          state: promptDeliveredOnLaunch && agent !== "opencode" ? "uncertain" : "pending",
-          ...(promptDeliveredOnLaunch && agent !== "opencode" ? { uncertainAt: nowIso() } : {}),
-          message: startupMessage,
-          ...(startupBinding ? { ackBaseline: startupBinding.baseline } : {}),
-        },
-      );
-      prepared.placeholder = runningRecord;
-      const launchAndBind = async (): Promise<void> => {
+      const launchAndBind = async (assertSource?: () => void): Promise<void> => {
+        assertSource?.();
+        const readyOnly = assertSource !== undefined || agent === "opencode";
+        const uncertain = !readyOnly && promptDeliveredOnLaunch;
+        runningRecord = this.checkpointSpawn(
+          { ...runningRecord, status: "spawning" },
+          readyOnly ? "workspace_ready" : "launching",
+          {
+            state: uncertain ? "uncertain" : "pending",
+            ...(uncertain ? { uncertainAt: nowIso() } : {}),
+            message: startupMessage,
+            ...(startupBinding ? { ackBaseline: startupBinding.baseline } : {}),
+          },
+        );
+        prepared.placeholder = runningRecord;
         const openCodeSessionBaseline =
           launchAgent === "opencode"
             ? await captureOpenCodeSessionBaseline(workspacePath)
             : undefined;
-        if (openCodeSessionBaseline) {
+        if (openCodeSessionBaseline && !assertSource) {
           runningRecord = this.checkpointSpawn(runningRecord, "launching", {
             ...runningRecord.spawnIntent?.submission,
             state: promptDeliveredOnLaunch ? "uncertain" : "pending",
             ...(promptDeliveredOnLaunch ? { uncertainAt: nowIso() } : {}),
           });
         }
-
         stage = attempt > 1 ? `retry.${attempt}.tmux.create` : "tmux.create";
         this.assertSpawnNotKilled(sessionId);
         this.assertTelegramHandoffRoute(runningRecord, telegramRoute);
-        launchCandidate = runningRecord;
+        if (!assertSource) launchCandidate = runningRecord;
         const taskLaunch = this.prepareOriginalTaskLaunch(runningRecord);
         const invoke = () =>
           createTmuxSession({
@@ -24211,9 +24264,23 @@ export class SessionService {
             env: sessionEnv,
             ...(taskLaunch?.access ? { taskAccess: taskLaunch.access } : {}),
             beforeLaunch: () => {
+              if (assertSource) {
+                if (!launchCandidate) stage = "respawn.source_exit";
+                assertSource();
+                if (!launchCandidate) {
+                  runningRecord = this.checkpointSpawn(runningRecord, "launching", {
+                    ...runningRecord.spawnIntent?.submission,
+                    state: promptDeliveredOnLaunch ? "uncertain" : "pending",
+                    ...(promptDeliveredOnLaunch ? { uncertainAt: nowIso() } : {}),
+                  });
+                  prepared.placeholder = runningRecord;
+                }
+              }
               this.assertSpawnNotKilled(launchSessionId);
               this.assertTelegramHandoffRoute(runningRecord, telegramRoute);
               taskLaunch?.issue();
+              stage = attempt > 1 ? `retry.${attempt}.tmux.create` : "tmux.create";
+              launchCandidate = runningRecord;
             },
           });
         if (runningRecord.taskDispatchReceipt?.plan.kind === "join") {
@@ -24224,6 +24291,7 @@ export class SessionService {
             }),
           );
         } else await invoke();
+        launchCandidate = runningRecord;
         this.warnSkippedLaunchEffort(runningRecord, effortActivation);
         this.assertSpawnNotKilled(launchSessionId);
         const current = readSession(this.config.dataDir, runningRecord.id);
@@ -24284,11 +24352,13 @@ export class SessionService {
           this.writeSpawnRecord(runningRecord);
         }
       };
-      if (launchAgent === "opencode") {
-        await withOpenCodeLaunchIdentityLock(workspacePath, launchAndBind);
-      } else {
-        await launchAndBind();
-      }
+      const source = prepared.placeholder.spawnIntent?.completedRespawnSource;
+      if (source) stage = "respawn.source_exit";
+      await this.withCompletedRespawnLaunch(source, runningRecord, (assertSource) =>
+        launchAgent === "opencode"
+          ? withOpenCodeLaunchIdentityLock(workspacePath, () => launchAndBind(assertSource))
+          : launchAndBind(assertSource),
+      );
 
       this.assertSpawnNotKilled(sessionId);
       let firstStepSubmitted = false;
@@ -24443,8 +24513,9 @@ export class SessionService {
         }
         return "completed";
       }
-      let launchProvenAbsent = false;
-      if (interrupted?.spawnIntent?.phase === "launching") {
+      let launchProvenAbsent =
+        interrupted?.spawnIntent?.completedRespawnSource !== undefined && !launchCandidate;
+      if (!launchProvenAbsent && interrupted?.spawnIntent?.phase === "launching") {
         const evidence = await this.observeDurableRuntime(interrupted);
         launchProvenAbsent =
           evidence.state === "absent" &&
@@ -24472,8 +24543,12 @@ export class SessionService {
         if (retained.status !== "killed") return "completed";
       }
       const terminalPreflightFailure = error instanceof SpawnPreflightError;
+      const completedRespawnRefusal =
+        interrupted?.spawnIntent?.completedRespawnSource !== undefined &&
+        (error instanceof AuthorizationCooldownError || stage === "respawn.source_exit");
       const finalAttempt =
         terminalPreflightFailure ||
+        completedRespawnRefusal ||
         this.spawnWasKilled(sessionId) ||
         attempt >= SPAWN_RETRY_ATTEMPTS ||
         initialPromptSent;
@@ -24542,6 +24617,10 @@ export class SessionService {
         await this.withSessionLifecycleLocks(this.lifecycleIdsFor(persistedFailure), async () => {
           const current = readSession(this.config.dataDir, persistedFailure.id);
           if (!current || isTerminalSessionStatus(current.status)) return;
+          if (completedRespawnRefusal) {
+            if (current.auth) await this.revokeFailedRespawnAuthorization(sessionId, current.auth);
+            if (this.admissionStopped) return;
+          }
           const failure = {
             ...current,
             ...persistedFailure,
@@ -24566,7 +24645,9 @@ export class SessionService {
           if (noRuntime) this.settleTaskDispatchFailure(failure);
           this.retireDurableSpawn(
             outcome ? this.settlePrAlertTransferLocked(failure, outcome) : failure,
+            completedRespawnRefusal,
           );
+          if (completedRespawnRefusal) this.spawnCompletions.get(sessionId)?.reject(error);
           if (takenFrom && outcome === "rollback") {
             this.returnTakenCloseout(sessionId, takenFrom);
           }
@@ -34179,6 +34260,7 @@ export class SessionService {
       operation?: RestoreOperationContext;
       assertCurrent?: () => void;
       settleOwnedProcesses?: () => boolean;
+      completedRespawnPanes?: CompletedRespawnSource["panes"];
     },
   ): Promise<{ exitConfirmed: boolean }> {
     const dataDir = this.config.dataDir;
@@ -34189,12 +34271,25 @@ export class SessionService {
     };
     assertActive();
     const wait = <T>(pending: Promise<T>): Promise<T> => operation?.wait(pending) ?? pending;
+    const expectedPanes = options.completedRespawnPanes;
     const paneLookup = await wait<TmuxSessionPanesLookup | TmuxPanePidLookup>(
-      session.agent === "codex"
-        ? this.lookupSessionPanePidsQuietly(session.tmuxSession, { fresh: true })
-        : this.lookupPanePidQuietly(session.tmuxSession, { fresh: true }),
+      expectedPanes
+        ? this.readCompletedRespawnPanes(session.tmuxSession, expectedPanes).then((panes) => ({
+            status: "ok" as const,
+            panePids: panes.map(({ pid }) => pid),
+          }))
+        : session.agent === "codex"
+          ? this.lookupSessionPanePidsQuietly(session.tmuxSession, { fresh: true })
+          : this.lookupPanePidQuietly(session.tmuxSession, { fresh: true }),
     );
     assertActive();
+    if (
+      expectedPanes &&
+      paneLookup.status === "ok" &&
+      "panePids" in paneLookup &&
+      paneLookup.panePids.length === 0
+    )
+      return { exitConfirmed: true };
     if (paneLookup.status === "unavailable") {
       // tmux could not be read, so P1 has nothing to verify against. Record
       // it: the alternative is a silent pass that reads exactly like a clean
@@ -34273,6 +34368,14 @@ export class SessionService {
         throw new Error(message);
       }
     }
+    if (expectedPanes) {
+      if (capture.status === "ok" && capture.processes.some(({ identity }) => identity === null)) {
+        throw new SessionStartingError(
+          `Cannot verify the completed source ${session.id} process generation.`,
+        );
+      }
+      await wait(this.readCompletedRespawnPanes(session.tmuxSession, expectedPanes));
+    }
     assertActive();
     let terminationStarted = false;
     let outcome: Awaited<ReturnType<typeof terminateAgentProcesses>>;
@@ -34348,19 +34451,25 @@ export class SessionService {
   // "absent". Never throws; survivors and unreadable inputs are logged only.
   private async terminateDetachedSessionProcesses(
     session: Pick<SessionRecord, "id">,
-    options?: { onlyOnTransition: true; signal: AbortSignal; agentLaunchId?: string },
+    options?: {
+      onlyOnTransition?: true;
+      signal?: AbortSignal;
+      agentLaunchId?: string;
+      assertCurrent?: () => void;
+    },
   ): Promise<DetachedSweepOutcome | null> {
     // The periodic sweep retries every tick: a failure repeats its event only
     // after the owner has been clear in between.
     const shouldLog = (kind: string): boolean => {
-      if (!options) return true;
+      if (!options?.onlyOnTransition) return true;
       const key = `${session.id}:${kind}`;
       if (this.detachedOrphanLogged.has(key)) return false;
       this.detachedOrphanLogged.add(key);
       return true;
     };
     const tmuxServer = await readTmuxServerPid();
-    if (options?.signal.aborted) return null;
+    options?.assertCurrent?.();
+    if (options?.signal?.aborted) return null;
     if (tmuxServer.status === "unavailable") {
       if (shouldLog("tmux")) {
         this.logEvent("session.agent_process.capture_unavailable", {
@@ -34378,11 +34487,13 @@ export class SessionService {
       tmuxServerPid: tmuxServer.status === "running" ? tmuxServer.pid : null,
       ...(options?.agentLaunchId === undefined ? {} : { agentLaunchId: options.agentLaunchId }),
     };
-    const outcome = options
+    const outcome = options?.signal
       ? await terminateDetachedSessionProcesses(input, { signal: options.signal })
       : await terminateDetachedSessionProcesses(input);
-    if (options?.signal.aborted) return null;
-    if (options && outcome.status === "clear") this.clearDetachedOrphanLatch(session.id);
+    options?.assertCurrent?.();
+    if (options?.signal?.aborted) return null;
+    if (options?.onlyOnTransition && outcome.status === "clear")
+      this.clearDetachedOrphanLatch(session.id);
     if (outcome.status === "unavailable") {
       if (!shouldLog("unavailable")) return outcome;
       this.logEvent("session.agent_process.capture_unavailable", {
@@ -38469,6 +38580,137 @@ export class SessionService {
     }
   }
 
+  private requireCompletedRespawnSource(
+    source: Omit<CompletedRespawnSource, "panes">,
+  ): SessionRecord {
+    const current = readSession(this.config.dataDir, source.id);
+    if (
+      !current ||
+      current.status !== "completed" ||
+      this.reopensInFlight.has(source.id) ||
+      current.project !== source.project ||
+      current.createdAt !== source.createdAt ||
+      current.tmuxSession !== source.tmuxSession ||
+      current.agentLaunchId !== source.agentLaunchId ||
+      workspaceIdOf(current) !== source.workspaceId
+    ) {
+      throw new SessionStartingError(`Completed source ${source.id} changed during Respawn.`);
+    }
+    return current;
+  }
+
+  private async readCompletedRespawnPanes(
+    tmuxSession: string,
+    expected?: CompletedRespawnSource["panes"],
+  ): Promise<CompletedRespawnSource["panes"]> {
+    const lookup = await this.lookupSessionPanePidsQuietly(tmuxSession, { fresh: true });
+    if (lookup.status !== "ok") {
+      throw new SessionStartingError(
+        `Cannot verify completed source pane ownership for ${tmuxSession}.`,
+      );
+    }
+    return Promise.all(
+      [...new Set(lookup.panePids)].map(async (pid) => {
+        const starttime = await readProcessStarttime(pid);
+        if (
+          starttime === null ||
+          (expected &&
+            !expected.some(
+              (candidate) => candidate.pid === pid && candidate.starttime === starttime,
+            ))
+        ) {
+          throw new SessionStartingError(
+            `Completed source pane generation changed for ${tmuxSession}.`,
+          );
+        }
+        return { pid, starttime };
+      }),
+    );
+  }
+
+  private captureCompletedRespawnSource(session: SessionRecord): Promise<CompletedRespawnSource> {
+    const source = {
+      id: session.id,
+      project: session.project,
+      workspaceId: workspaceIdOf(session),
+      createdAt: session.createdAt,
+      tmuxSession: session.tmuxSession,
+      ...(session.agentLaunchId ? { agentLaunchId: session.agentLaunchId } : {}),
+    };
+    return this.withPaneWriteLock(source.tmuxSession, () =>
+      this.withSessionLifecycleLocks(this.lifecycleIdsFor(session), async () => {
+        this.requireCompletedRespawnSource(source);
+        const panes = await this.readCompletedRespawnPanes(source.tmuxSession);
+        this.requireCompletedRespawnSource(source);
+        return { ...source, panes };
+      }),
+    );
+  }
+
+  private async withCompletedRespawnLaunch(
+    source: CompletedRespawnSource | undefined,
+    successor: SessionRecord,
+    launch: (assertSource?: () => void) => Promise<void>,
+    operation?: RestoreOperationContext,
+  ): Promise<void> {
+    if (!source) return launch();
+    const assertCurrent = () => {
+      operation?.assertActive();
+      if (this.admissionStopped) throw new SpawnAdmissionCancelledError("disposed");
+      this.assertSpawnNotKilled(successor.id);
+      const current = readSession(this.config.dataDir, successor.id);
+      if (
+        !current ||
+        current.status !== "spawning" ||
+        current.createdAt !== successor.createdAt ||
+        current.tmuxSession !== successor.tmuxSession ||
+        workspaceIdOf(current) !== workspaceIdOf(successor)
+      )
+        throw new SpawnAdmissionCancelledError("killed");
+      return this.requireCompletedRespawnSource(source);
+    };
+    await this.withPaneWriteLock(
+      source.tmuxSession,
+      async () => {
+        await this.withSessionLifecycleLocks(
+          [...this.lifecycleIdsFor(successor), source.id, source.workspaceId],
+          async () => {
+            const current = assertCurrent();
+            const cannotConfirmExit = () =>
+              new SessionStartingError(`Cannot confirm the completed source ${source.id} exited.`);
+            const { exitConfirmed } = await this.killAgentPaneAndConfirmExit(current, {
+              failOnSurvivors: true,
+              confirmExit: true,
+              completedRespawnPanes: source.panes,
+              assertCurrent,
+            });
+            assertCurrent();
+            if (!exitConfirmed) throw cannotConfirmExit();
+            const detached = await this.terminateDetachedSessionProcesses(current, {
+              ...(current.agentLaunchId ? { agentLaunchId: current.agentLaunchId } : {}),
+              assertCurrent,
+            });
+            const remaining = await this.lookupSessionPanePidsQuietly(source.tmuxSession, {
+              fresh: true,
+            });
+            assertCurrent();
+            if (
+              detached?.status !== "clear" ||
+              remaining.status !== "ok" ||
+              remaining.panePids.length > 0
+            )
+              throw cannotConfirmExit();
+          },
+          operation,
+        );
+        // OpenCode launch takes its identity lock after pane ownership, as in in-place relaunch.
+        assertCurrent();
+        await launch(assertCurrent);
+      },
+      operation,
+    );
+  }
+
   async respawn(sessionId: string, request: RespawnSessionRequest = {}): Promise<SessionView> {
     const session = readSession(this.config.dataDir, sessionId);
     if (!session) {
@@ -38572,14 +38814,11 @@ export class SessionService {
       });
     }
     const mergedAttachments = [...clonedAttachments, ...(request.attachments ?? [])];
-    // A completed record is never killed by the branch below (it's gated on
-    // status !== "completed"), so it can still legitimately own a live agent
-    // pane. Close that source out before spawning its replacement, or the
-    // fleet ends up with two live agents on the same original session id.
-    if (session.status === "completed") {
-      await this.killAgentPaneAndConfirmExit(session, { failOnSurvivors: false });
-      await this.terminateDetachedSessionProcesses(session);
-    }
+    // A completed session can still own a live pane. Defer teardown until launch authorization.
+    const completedRespawnSource =
+      session.status === "completed"
+        ? await this.captureCompletedRespawnSource(session)
+        : undefined;
     // Unlike handoff, respawn needs no replacingSessionId exclusion: the
     // status guard above requires completed/killed/errored, none of which
     // countLiveSessions treats as live, and the kill() below (source cleanup
@@ -38596,6 +38835,7 @@ export class SessionService {
         modeResolution: "carried",
         validatedLaunchSelection: launchSelection,
         ...(respawnRequest.useHostAuth ? { hostAuthAdmitted: true } : {}),
+        ...(completedRespawnSource ? { completedRespawnSource } : {}),
         closeoutOwnerTransfer: session.closeoutOwner === true,
         ...(respawnOnTaskHome ? { taskWorktree: "claim" } : {}),
         ...(prAlertOwnerTransfer ? { prAlertOwnerTransfer } : {}),
