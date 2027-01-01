@@ -2847,11 +2847,11 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     session?.status === "spawning" ||
     session?.lifecyclePending === "restore" ||
     session?.lifecyclePending === "reopen";
-  // The daemon refuses every immediate send (409) while the last prompt is
-  // unconfirmed; Queue stays, and PendingLaunchBanner submits the prompt.
-  const launchPending = Boolean(session?.submitUnconfirmedAt);
+  // The daemon holds immediate input while the last prompt is unconfirmed.
+  const inputUnknown = session?.submitInputUnknown === true;
+  const inputHeld = inputUnknown || Boolean(session?.submitUnconfirmedAt);
   const sendNowBlocked =
-    sessionStarting || launchPending || coldComposer || session?.queuedMessages.coldInputPending;
+    sessionStarting || inputHeld || coldComposer || session?.queuedMessages.coldInputPending;
   const hasSession = Boolean(session);
   const faviconLinkRef = useRef<HTMLLinkElement | null>(null);
 
@@ -3828,7 +3828,11 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                           })}
                         </ol>
                       ) : null}
-                      {session.queuedMessages.coldInputUnconfirmed ? (
+                      {inputUnknown ? (
+                        <p className="mt-2 text-[var(--color-text-secondary)]">
+                          Queued delivery is paused while the last input is unconfirmed.
+                        </p>
+                      ) : session.queuedMessages.coldInputUnconfirmed ? (
                         <p className="mt-2 text-[var(--color-text-secondary)]">
                           Agent has not confirmed the last prompt. Messages are held until it does.
                         </p>
@@ -3899,14 +3903,19 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                     </h2>
                     {(canSendMessage(session) || coldComposer) && !tokenBudgetBlocked ? (
                       <div className={phone ? "flex flex-col gap-2" : "space-y-2"}>
-                        {launchPending ? (
-                          <PendingLaunchBanner sessionId={sessionId} onSubmitted={loadSession} />
+                        {inputHeld ? (
+                          <PendingLaunchBanner
+                            sessionId={sessionId}
+                            onSubmitted={loadSession}
+                            inputUnknown={inputUnknown}
+                          />
                         ) : null}
                         {session.submitFailedMessage ? (
                           <SubmitFailedBanner
                             sessionId={sessionId}
                             message={session.submitFailedMessage.message}
                             onResolved={loadSession}
+                            inputUnknown={inputUnknown}
                           />
                         ) : null}
                         <FileAttachmentTextarea

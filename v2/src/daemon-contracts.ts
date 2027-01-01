@@ -888,7 +888,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
       ],
       examples: [{ query: { includeCompleted: "true", view: "full" } }],
       response:
-        "SessionListView[] or { sessions, nextCursor } for summary; x-spur-lifecycle-instance-id header. Full, dashboard and summary rows include recoveryRestriction for unresolved or abandoned prelaunch handoff successors.",
+        "SessionListView[] or { sessions, nextCursor } for summary; x-spur-lifecycle-instance-id header. Full and dashboard rows carry optional submitInputUnknown:true. Full, dashboard and summary rows include recoveryRestriction for unresolved or abandoned prelaunch handoff successors.",
     },
   ),
   operation(
@@ -1155,7 +1155,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "Read complete session state, lifecycle, services and artifacts. Active interface consent can coexist with nativePrompt.",
     {
       response:
-        "SessionView with recoveryRestriction for an unresolved or abandoned prelaunch handoff successor",
+        "SessionView with optional submitInputUnknown:true and recoveryRestriction for an unresolved or abandoned prelaunch handoff successor",
     },
   ),
   operation(

@@ -1243,6 +1243,7 @@ function launchHoldAttentionMinutes(
     | "stateSource"
     | "request"
     | "nativePrompt"
+    | "submitInputUnknown"
     | "submitUnconfirmedAt"
     | "queuedMessageTyped"
   >,
@@ -1250,6 +1251,7 @@ function launchHoldAttentionMinutes(
 ): number | undefined {
   return view.state === "needs_input" &&
     view.stateSource === "status" &&
+    !view.submitInputUnknown &&
     !view.request &&
     !view.nativePrompt
     ? overdueLaunchHoldMinutes(view, nowMs)
@@ -2064,7 +2066,7 @@ interface AgentMessageWriteOptions {
    * wait; gets the ack scan's baseline, null when the send waits on no ack,
    * and the paste start time (after any interrupt), the unconfirmed-hold time.
    */
-  onPaneWritten?: (ackBaseline: SubmitAckBaseline | null, pastedAt: number) => void;
+  onPaneWritten?: (ackBaseline: SubmitAckBaseline | null, pastedAt: number) => void | Promise<void>;
 }
 const SPAWN_PREFLIGHT_MAX_ATTEMPTS = 3;
 
@@ -2119,6 +2121,7 @@ type AgentMessageOptions = AgentMessageWriteOptions & {
   /** Text carries a credential: stdin-loaded, scrubbed buffer, never in argv. */
   sensitive?: true;
   authorizeInput?: (send: () => Promise<void>) => Promise<boolean>;
+  writeMessageInput?: (write: () => Promise<void>) => Promise<void>;
   verifyAgentLiveness?: (current: SessionRecord) => Promise<boolean>;
   withholdPaneWrite?: () => boolean;
   onInterrupt?: () => void;
@@ -2476,8 +2479,19 @@ function withoutFailedSubmit(
   return rest;
 }
 
-function submitPending(session: Pick<SessionRecord, "submitUnconfirmedAt">): boolean {
-  return session.submitUnconfirmedAt !== undefined;
+function submitPending(
+  session: Pick<SessionRecord, "submitUnconfirmedAt" | "submitInputReceipt">,
+): boolean {
+  return session.submitUnconfirmedAt !== undefined || session.submitInputReceipt !== undefined;
+}
+
+function assertNoUnresolvedInput(session: SessionRecord): void {
+  if (session.submitInputReceipt !== undefined) {
+    throw new LaunchPromptPendingError(
+      `Input placement is unconfirmed for ${session.id}`,
+      session.submitUnconfirmedAt,
+    );
+  }
 }
 
 function acceptsColdPrompt(session: SessionRecord): boolean {
@@ -2750,10 +2764,21 @@ function withoutFinalQuestionAnswer(session: SessionRecord, message: string): Se
   return remaining.length > 0 ? { ...base, finalQuestionAnswers: remaining } : base;
 }
 
-function retainFinalQuestionSubmit(target: SessionRecord, previous: SessionRecord): SessionRecord {
-  const { finalQuestionAnswers: targetAnswers, ...base } = target;
+function retainFinalQuestionSubmit(
+  target: SessionRecord,
+  previous: SessionRecord,
+  replacingPane = false,
+): SessionRecord {
+  const {
+    finalQuestionAnswers: targetAnswers,
+    submitInputReceipt: targetReceipt,
+    ...base
+  } = target;
   const pending = previous.finalQuestionAnswers;
-  if (pending === undefined && targetAnswers === undefined) return base;
+  const receipt = previous.submitInputReceipt;
+  if (targetReceipt && base.submitUnconfirmedAt === targetReceipt.at)
+    delete base.submitUnconfirmedAt;
+  if (pending === undefined && targetAnswers === undefined && receipt === undefined) return base;
   const knownBinding = (message: string) =>
     pending?.find((entry) => entry.message === message) ??
     targetAnswers?.find((entry) => entry.message === message);
@@ -2810,6 +2835,16 @@ function retainFinalQuestionSubmit(target: SessionRecord, previous: SessionRecor
     (targetFinalFailed || !targetFailed || bound(failed.message))
   )
     kept.submitFailedMessage = failed;
+  if (receipt !== undefined) {
+    kept.submitInputReceipt = receipt;
+    if (previous.submitUnconfirmedAt !== undefined)
+      kept.submitUnconfirmedAt = previous.submitUnconfirmedAt;
+    else delete kept.submitUnconfirmedAt;
+    if (replacingPane || !sameOwner) delete kept.queuedMessageTyped;
+    if (previous.submitFailedMessage !== undefined)
+      kept.submitFailedMessage = previous.submitFailedMessage;
+    else delete kept.submitFailedMessage;
+  }
 
   const held =
     pending === null
@@ -2826,6 +2861,7 @@ function retainFinalQuestionSubmit(target: SessionRecord, previous: SessionRecor
     [...missing, ...queue],
     missing.length > 0 || previous.queuedMessages?.awaitingPrompt === true,
     previous.queuedMessages?.todoResumeWakes ?? [],
+    previous.queuedMessages?.consentHeld ?? [],
   );
 }
 
@@ -10035,7 +10071,16 @@ export class SessionService {
     });
   }
 
-  private async finalizeLifecycleRows<T extends { id: string; slots?: SessionSlots }>(
+  private async finalizeLifecycleRows<
+    T extends {
+      id: string;
+      slots?: SessionSlots;
+      submitInputUnknown?: true;
+      submitUnconfirmedAt?: string;
+      queuedMessageTyped?: SessionView["queuedMessageTyped"];
+      submitFailedMessage?: SessionView["submitFailedMessage"];
+    },
+  >(
     rows: {
       view: T;
       source: SessionRecord | null;
@@ -10132,9 +10177,27 @@ export class SessionService {
           receipts.get(row.view.id) as SessionLifecycleSnapshot,
         ),
       );
+      const currentInputView = (row: (typeof rows)[number]): T => {
+        const record = current.get(row.view.id);
+        if (!row.view.submitInputUnknown && record?.submitInputReceipt === undefined)
+          return row.view;
+        // The hold can be written or converted without a lifecycle revision.
+        const view = { ...row.view };
+        delete view.submitInputUnknown;
+        delete view.submitUnconfirmedAt;
+        delete view.queuedMessageTyped;
+        delete view.submitFailedMessage;
+        if (record?.submitInputReceipt !== undefined) view.submitInputUnknown = true;
+        if (record?.submitUnconfirmedAt !== undefined)
+          view.submitUnconfirmedAt = record.submitUnconfirmedAt;
+        return Object.assign(
+          view,
+          publicSubmitState(record?.queuedMessageTyped, record?.submitFailedMessage),
+        );
+      };
       if (stale.length === 0 && pickup.length === 0) {
         return live.map((row) => ({
-          ...row.view,
+          ...currentInputView(row),
           lifecycle: receipts.get(row.view.id) as SessionLifecycleSnapshot,
         }));
       }
@@ -10143,7 +10206,7 @@ export class SessionService {
         (pass > 0 && Date.now() - startedAt >= LIFECYCLE_ASSEMBLY_BUDGET_MS)
       ) {
         if (options.onExhausted === "lastBuild") {
-          return live.map((row) => ({ ...row.view, lifecycle: row.receipt }));
+          return live.map((row) => ({ ...currentInputView(row), lifecycle: row.receipt }));
         }
         const refused = pickup[0]?.id ?? (stale[0] as (typeof stale)[number]).view.id;
         throw this.lifecycleSnapshotChanged(this.lifecycle.snapshot(refused));
@@ -10602,6 +10665,13 @@ export class SessionService {
     if (now - lastSentAt < USAGE_LIMIT_MENU_CONFIRM_COOLDOWN_MS) {
       return;
     }
+    const current = readSession(this.config.dataDir, session.id);
+    if (
+      !current ||
+      current.tmuxSession !== session.tmuxSession ||
+      current.submitInputReceipt !== undefined
+    )
+      return;
     this.usageMenuConfirmedAt.set(session.id, now);
     try {
       await sendSubmitKeyToTmux(session.tmuxSession);
@@ -14079,6 +14149,7 @@ export class SessionService {
       | "stateSource"
       | "request"
       | "nativePrompt"
+      | "submitInputUnknown"
       | "submitUnconfirmedAt"
       | "queuedMessageTyped"
     >,
@@ -14097,9 +14168,11 @@ export class SessionService {
         ? `${summary}${session.error ?? "Session errored."}\nRun \`spur list\` for details.`
         : attention === "rate_limited"
           ? `${summary}Agent hit a rate or usage limit.\nRun \`spur list\` for details.`
-          : launchHoldMinutes !== undefined
-            ? `${summary}Launch prompt not confirmed after ${launchHoldMinutes} min.\nPress Submit prompt in the web view, or pause and restore the session.`
-            : `${summary}Agent is waiting for a reply or approval.\nRun \`spur list\` to respond.`;
+          : session.submitInputUnknown
+            ? `${summary}The last answer's placement is unconfirmed.\nRun \`spur list\` for details.`
+            : launchHoldMinutes !== undefined
+              ? `${summary}Launch prompt not confirmed after ${launchHoldMinutes} min.\nPress Submit prompt in the web view, or pause and restore the session.`
+              : `${summary}Agent is waiting for a reply or approval.\nRun \`spur list\` to respond.`;
     await sendDesktopNotification({
       title,
       message,
@@ -20335,6 +20408,7 @@ export class SessionService {
     agentActivityAt: Date | null,
     mode: "normal" | "ack-only" = "normal",
   ): Promise<SessionRecord> {
+    if (session.submitInputReceipt !== undefined) return session;
     const holdAt = session.submitUnconfirmedAt;
     const ackOnly = mode === "ack-only";
     const typed = session.queuedMessageTyped;
@@ -20368,6 +20442,7 @@ export class SessionService {
       const latest = readSession(this.config.dataDir, session.id);
       if (
         !latest ||
+        latest.submitInputReceipt !== undefined ||
         latest.submitUnconfirmedAt !== holdAt ||
         !isDeepStrictEqual(latest.queuedMessageTyped?.todoResumeWake, todoResumeWake) ||
         (todoResumeWake && !isDeepStrictEqual(latest.queuedMessageTyped, typed))
@@ -20396,6 +20471,7 @@ export class SessionService {
         latest.workspaceId === observed.workspaceId &&
         latest.deskId === observed.deskId &&
         latest.agentLaunchId === observed.agentLaunchId &&
+        latest.submitInputReceipt === undefined &&
         latest.submitUnconfirmedAt === holdAt &&
         latest.queuedMessageTyped?.typedAt === originalTyped.typedAt &&
         latest.queuedMessageTyped.message === originalTyped.message &&
@@ -20446,8 +20522,12 @@ export class SessionService {
         },
         originalTyped.ackBaseline,
       );
-      if (qualifiedObservation && !matchesObservation(readSession(this.config.dataDir, session.id)))
-        return readSession(this.config.dataDir, session.id) ?? session;
+      const latest = readSession(this.config.dataDir, session.id);
+      if (
+        latest?.submitInputReceipt !== undefined ||
+        (qualifiedObservation && !matchesObservation(latest))
+      )
+        return latest ?? session;
       const scan = binding ? await binding.scan(originalTyped.message) : undefined;
       acked = scan?.found ?? false;
       qualifiedNoMatch = scan?.qualifiedNoMatch === true;
@@ -20469,6 +20549,7 @@ export class SessionService {
     const latest = readSession(this.config.dataDir, session.id);
     if (
       !latest ||
+      latest.submitInputReceipt !== undefined ||
       latest.submitUnconfirmedAt !== holdAt ||
       latest.queuedMessageTyped?.typedAt !== typed.typedAt ||
       !isDeepStrictEqual(latest.queuedMessageTyped.todoResumeWake, typed.todoResumeWake) ||
@@ -28360,6 +28441,25 @@ export class SessionService {
         : this.appendQueuedMessage(session, staged, true, undefined, undefined, false, human);
       return { view: await this.enrich(queued), attempt: null };
     }
+    if (session.submitInputReceipt !== undefined) {
+      const held = await this.withWorkspaceLifecycleLocks(sessionId, async () => {
+        const current = readSession(this.config.dataDir, sessionId);
+        if (!current) throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
+        if (current.submitInputReceipt === undefined) return null;
+        assertSendableStatus(current);
+        this.assertTokenBudgetAllowsActivation(current);
+        return this.appendQueuedMessage(
+          current,
+          this.stageQueuedMessage(current, request),
+          true,
+          wakeClaim,
+          undefined,
+          false,
+          human,
+        );
+      });
+      if (held) return { view: await this.enrich(held), attempt: null };
+    }
     if (session.queuedMessages?.coldInput) {
       if (session.status !== "running")
         throw new SessionStartingError("Cold prompts are queued. Inspect or restore the session.");
@@ -28434,6 +28534,7 @@ export class SessionService {
     parentOperation?.assertActive();
     const hint = readSession(this.config.dataDir, sessionId);
     if (!hint) throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
+    if (hint.submitInputReceipt !== undefined) return;
     const head = queuedMessages(hint)[0];
     const finalAnswer = assertFinalQuestionAnswerOwner(hint, head ?? "");
     const preparationRevision = this.lifecycle.snapshot(sessionId).revision;
@@ -28830,6 +28931,7 @@ export class SessionService {
       if (!session) {
         throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
       }
+      assertNoUnresolvedInput(session);
       const failed = session.submitFailedMessage;
       if (!failed) {
         throw new LaunchPromptPendingError(`No failed prompt for ${sessionId}`);
@@ -28908,6 +29010,7 @@ export class SessionService {
         const session = readSession(this.config.dataDir, sessionId);
         if (!session) throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
         assertSendableStatus(session);
+        assertNoUnresolvedInput(session);
         if (!submitPending(session)) {
           throw new LaunchPromptPendingError(`No unconfirmed prompt for ${sessionId}`);
         }
@@ -28938,12 +29041,25 @@ export class SessionService {
           ) {
             throw new Error(`Session ${sessionId} changed before pending prompt submission`);
           }
-          if (current.queuedMessageTyped?.todoResumeWake)
+          const latest = readSession(this.config.dataDir, sessionId);
+          if (
+            !latest ||
+            !this.lifecycleStateMatches(latest, prepared.stamp) ||
+            latest.agentLaunchId !== current.agentLaunchId ||
+            !sameSessionRuntimeOwner(latest, current)
+          ) {
+            throw new Error(`Session ${sessionId} changed before pending prompt submission`);
+          }
+          assertNoUnresolvedInput(latest);
+          if (latest.submitUnconfirmedAt !== current.submitUnconfirmedAt) {
+            throw new Error(`Session ${sessionId} changed before pending prompt submission`);
+          }
+          if (latest.queuedMessageTyped?.todoResumeWake)
             throw new LaunchPromptPendingError(
               "The ToDo resume wake awaits acknowledgement. Inspect the queue before retrying.",
-              current.submitUnconfirmedAt,
+              latest.submitUnconfirmedAt,
             );
-          if (current.queuedMessageTyped?.consentHeld) this.assertQueueConsent(current);
+          if (latest.queuedMessageTyped?.consentHeld) this.assertQueueConsent(latest);
           const writeStartedAt = Date.now();
           await sendSubmitKeyToTmux(current.tmuxSession);
           this.recordPaneWrite(current, writeStartedAt);
@@ -28969,6 +29085,7 @@ export class SessionService {
       throw new Error("Interactive answering is only supported for claude sessions");
     }
     assertSendableStatus(session);
+    assertNoUnresolvedInput(session);
     if (!Number.isInteger(optionIndex) || optionIndex < 0) {
       throw new Error("optionIndex must be a non-negative integer");
     }
@@ -28988,7 +29105,7 @@ export class SessionService {
     session: SessionRecord,
     options?: { queuedSend?: true; allowDelivery?: () => boolean },
   ): Promise<boolean | "denied"> {
-    if (session.agent !== "codex") return false;
+    if (session.agent !== "codex" || session.submitInputReceipt !== undefined) return false;
     const dialogShown = async () =>
       detectCodexMcpPermissionDialog(
         await captureTmuxPaneOrEmpty(session.tmuxSession, 200, { fresh: true }),
@@ -28996,17 +29113,18 @@ export class SessionService {
     if (!(await dialogShown())) return false;
     const cancel = async () => {
       const current = readSession(this.config.dataDir, session.id);
+      if (
+        !current ||
+        current.submitInputReceipt !== undefined ||
+        current.agentLaunchId !== session.agentLaunchId ||
+        !sameSessionRuntimeOwner(current, session)
+      )
+        return false;
       if (options?.queuedSend) {
-        if (!current) return false;
         this.assertQueueConsent(current);
-        if (
-          current.status !== "running" ||
-          !sameSessionRuntimeOwner(current, session) ||
-          current.agentLaunchId !== session.agentLaunchId
-        )
-          return false;
+        if (current.status !== "running") return false;
       }
-      if (current?.queuedMessages?.coldInput) return false;
+      if (current.queuedMessages?.coldInput) return false;
       if (options?.allowDelivery?.() === false) return "denied" as const;
       const writeStartedAt = Date.now();
       await sendMenuSelectionKeys(session.tmuxSession, CODEX_MCP_DIALOG_CANCEL_INDEX);
@@ -29054,6 +29172,8 @@ export class SessionService {
         throw new RequestSupersededError("Question already answered or changed");
       if (!request.options.some((option) => option.index === answer.optionIndex))
         throw new InvalidRequestAnswerError("optionIndex is not an option of this menu");
+      const current = readSession(this.config.dataDir, sessionId);
+      if (current) assertNoUnresolvedInput(current);
       this.answeredMenus.add(answer.menuId);
       this.attentionEvents.emit({ kind: "request_answered", sessionId, requestId: answer.menuId });
       await this.answerQuestion(sessionId, answer.optionIndex);
@@ -29272,6 +29392,7 @@ export class SessionService {
     if (!isRestorableStatus(session.status)) {
       throw new Error(`Session is not running: ${sessionId}`);
     }
+    assertNoUnresolvedInput(session);
     if (
       options?.dismissNativePrompt &&
       (await this.dismissCodexMcpPrompt(session, options)) === "denied"
@@ -29315,6 +29436,19 @@ export class SessionService {
 
   async removeQueuedMessage(sessionId: string, message: string): Promise<SessionView> {
     const session = this.readSessionWithQueuedMessage(sessionId, message);
+    const receipt = session.submitInputReceipt;
+    if (
+      receipt === null ||
+      (receipt &&
+        session.finalQuestionAnswers?.some(
+          (entry) =>
+            entry.requestId === receipt.requestId &&
+            entry.revision === receipt.revision &&
+            entry.message === message,
+        ))
+    ) {
+      assertNoUnresolvedInput(session);
+    }
     // A drain between its claim and its pane write, or a flush already in
     // flight, may be typing the CURRENT head into the pane — removing that
     // exact text now would report "removed unsent" even though the pane
@@ -29394,6 +29528,7 @@ export class SessionService {
   // for flush.
   async flushQueuedMessage(sessionId: string, message: string): Promise<SessionView> {
     const session = this.readSessionWithQueuedMessage(sessionId, message);
+    assertNoUnresolvedInput(session);
     if (session.queuedMessages?.consentHeld?.includes(message)) this.assertQueueConsent(session);
     if (session.queuedMessages?.coldInput)
       throw new QueueDeliveryInFlightError(
@@ -29497,6 +29632,7 @@ export class SessionService {
     )
       this.assertQueueConsent(current);
     this.assertTokenBudgetAllowsActivation(current);
+    assertNoUnresolvedInput(current);
     const cold = current.queuedMessages?.coldInput;
     if (cold?.attempt || (cold && intent.kind !== "queued-drain")) {
       throw new QueueDeliveryInFlightError(
@@ -29608,6 +29744,7 @@ export class SessionService {
       if (allowWrite?.() === false) return retainAfterInvalidation(latest);
       if (
         !latest ||
+        latest.submitInputReceipt !== undefined ||
         workspaceIdOf(latest) !== workspaceIdOf(prepared.session) ||
         latest.tmuxSession !== beforeProbe.tmuxSession ||
         latest.agentLaunchId !== beforeProbe.agentLaunchId
@@ -29787,9 +29924,13 @@ export class SessionService {
     const forceQuota = intent.kind === "direct" && intent.forceQuota === true;
     const hint = readSession(this.config.dataDir, sessionId);
     if (!hint) throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
+    assertNoUnresolvedInput(hint);
     const todoResumeWake =
       intent.kind === "direct" ? undefined : queuedTodoResumeWake(hint, message);
     const finalAnswer = assertFinalQuestionAnswerOwner(hint, message);
+    if (finalAnswer && options?.sensitive) {
+      throw new Error("Final question answers use the bound delivery path");
+    }
     const deliveryRevision = this.lifecycle.snapshot(sessionId).revision;
     if (finalAnswer && this.lifecycle.snapshot(sessionId).operation?.phase === "pending")
       throw new Error("Final question answer awaits the current lifecycle operation");
@@ -29857,6 +29998,7 @@ export class SessionService {
           if (
             !current ||
             current.status !== "running" ||
+            current.submitInputReceipt !== undefined ||
             !submitPending(current) ||
             this.lifecycle.snapshot(sessionId).revision !== deliveryRevision ||
             !this.lifecycleStateMatches(current, this.lifecycleStamp(hint)) ||
@@ -30176,6 +30318,7 @@ export class SessionService {
         retainedAfterWrite: boolean;
         wakeDiscarded: boolean;
         attempt?: ColdQueuedInput["attempt"];
+        receipt?: NonNullable<SessionRecord["submitInputReceipt"]>;
       } = {
         typed: null,
         written: false,
@@ -30198,7 +30341,7 @@ export class SessionService {
           }
           if (options?.allowDelivery?.() === false) return false;
           const latest = readSession(this.config.dataDir, sessionId);
-          if (!latest) return false;
+          if (!latest || latest.submitInputReceipt !== undefined) return false;
           if (promoted() || (intent.kind === "queued-drain" && latest.queuedMessages?.coldInput))
             return false;
           // Keep scanning the existing write for an ack without pressing Enter again.
@@ -30211,6 +30354,74 @@ export class SessionService {
         });
       let recovered: SubmitAckTimeoutError | null = null;
       let interrupted = false;
+      const ownsBoundEntry = (current: SessionRecord): boolean => {
+        const queue = queuedMessages(current);
+        const cold = current.queuedMessages?.coldInput;
+        return (
+          finalAnswer !== undefined &&
+          Boolean(cold) === coldQueue &&
+          !cold?.attempt &&
+          (!cold || (!this.memoryHold.engaged && !this.hasColdInputRequest(current))) &&
+          !this.isDeliveryStopped() &&
+          options?.allowDelivery?.() !== false &&
+          this.lifecycleStateMatches(current, prepared.stamp) &&
+          this.lifecycle.snapshot(sessionId).revision === deliveryRevision &&
+          this.lifecycle.snapshot(sessionId).operation?.phase !== "pending" &&
+          finalQuestionAnswerMatches(current, finalAnswer) &&
+          queue.filter((entry) => entry === message).length === 1 &&
+          (intent.kind !== "queued-drain" || queue[0] === message)
+        );
+      };
+      const boundPaneMatches = async (): Promise<boolean> => {
+        const current = readSession(this.config.dataDir, sessionId);
+        return Boolean(
+          current &&
+          ownsBoundEntry(current) &&
+          (await this.paneGenerationMatches(current, prepared.generation)),
+        );
+      };
+      const readBoundEntry = (generationMatches: boolean): SessionRecord => {
+        const latest = readSession(this.config.dataDir, sessionId);
+        if (generationMatches && latest && ownsBoundEntry(latest)) return latest;
+        throw new Error(`Final question answer changed during delivery: ${sessionId}`);
+      };
+      const placeBoundInput = async (typed: NonNullable<SessionRecord["queuedMessageTyped"]>) => {
+        const latest = readBoundEntry(await boundPaneMatches());
+        if (
+          !pane.receipt ||
+          !isDeepStrictEqual(latest.submitInputReceipt, pane.receipt) ||
+          latest.submitUnconfirmedAt !== pane.receipt.at
+        ) {
+          throw new Error(`Final question answer placement ownership changed: ${sessionId}`);
+        }
+        const { submitInputReceipt: _receipt, submitUnconfirmedAt: _hold, ...base } = latest;
+        const placed = withQueuedMessages(
+          { ...base, status: "running", updatedAt: typed.typedAt, queuedMessageTyped: typed },
+          this.queueWithoutFlushed(latest, message),
+          true,
+        );
+        try {
+          writeSession(this.config.dataDir, placed);
+        } catch (error) {
+          const committed = readSession(this.config.dataDir, sessionId);
+          if (
+            !committed ||
+            !finalAnswer ||
+            !finalQuestionAnswerMatches(committed, finalAnswer) ||
+            this.lifecycle.snapshot(sessionId).revision !== deliveryRevision ||
+            committed.submitInputReceipt !== undefined ||
+            committed.submitUnconfirmedAt !== undefined ||
+            !isDeepStrictEqual(committed.queuedMessageTyped, typed) ||
+            queuedMessages(committed).includes(message)
+          )
+            throw error;
+        }
+        pane.typed = typed;
+        pane.written = true;
+        this.queuedDeliveryTyped.add(sessionId);
+        this.notifyQueuedPaneWrite(sessionId);
+        options?.observeDelivery?.("accepted");
+      };
       try {
         const submission = await this.beginAgentMessage(prepared.session, typedMessage, {
           interrupt,
@@ -30225,7 +30436,43 @@ export class SessionService {
           interactive: options?.interactive === true,
           ...(coldQueue ? { strictSubmitAck: true as const } : {}),
           ...(options?.sensitive ? { sensitive: true as const } : {}),
-          ...(queuedHead || todoResumeWake
+          ...(finalAnswer
+            ? {
+                writeMessageInput: async (write: () => Promise<void>) => {
+                  const latest = readBoundEntry(await boundPaneMatches());
+                  assertNoUnresolvedInput(latest);
+                  if (intent.kind === "queued-drain" || isHeldFlush(latest))
+                    this.assertQueueConsent(latest);
+                  if (submitPending(latest))
+                    throw new LaunchPromptPendingError(
+                      `Cannot place final question answer for ${sessionId}`,
+                    );
+                  const receipt = {
+                    requestId: finalAnswer.requestId,
+                    revision: finalAnswer.revision,
+                    at: nowIso(),
+                  };
+                  this.stateCache.delete(sessionId);
+                  writeSession(this.config.dataDir, {
+                    ...latest,
+                    submitInputReceipt: receipt,
+                    submitUnconfirmedAt: receipt.at,
+                  });
+                  pane.receipt = receipt;
+                  const fenced = readBoundEntry(true);
+                  if (
+                    !isDeepStrictEqual(fenced.submitInputReceipt, receipt) ||
+                    fenced.submitUnconfirmedAt !== receipt.at
+                  )
+                    throw new Error(`Final question answer input ownership changed: ${sessionId}`);
+                  if (intent.kind === "queued-drain" || isHeldFlush(fenced))
+                    this.assertQueueConsent(fenced);
+                  options?.observeDelivery?.("input-started");
+                  await write();
+                },
+              }
+            : {}),
+          ...(!finalAnswer && (queuedHead || todoResumeWake)
             ? {
                 beforePaneWrite: (ackBaseline: SubmitAckBaseline | null, pastedAt: number) => {
                   const current = readSession(this.config.dataDir, sessionId);
@@ -30240,6 +30487,7 @@ export class SessionService {
                   }
                   if (
                     !current ||
+                    current.submitInputReceipt !== undefined ||
                     queue?.messages[0] !== message ||
                     Boolean(cold) !== coldQueue ||
                     !this.lifecycleStateMatches(current, prepared.stamp) ||
@@ -30296,12 +30544,13 @@ export class SessionService {
                   pane.attempt = attempt;
                 },
               }
-            : options?.beforeInput
+            : !finalAnswer && options?.beforeInput
               ? {
                   beforePaneWrite: () => {
                     const current = readSession(this.config.dataDir, sessionId);
                     if (
                       !current ||
+                      current.submitInputReceipt !== undefined ||
                       !this.lifecycleStateMatches(current, prepared.stamp) ||
                       options.allowDelivery?.() === false ||
                       current.queuedMessages?.coldInput ||
@@ -30312,8 +30561,10 @@ export class SessionService {
                 }
               : {}),
           onPaneWritten: (ackBaseline, pastedAt) => {
-            options?.observeDelivery?.("accepted");
-            pane.written = true;
+            if (!finalAnswer) {
+              options?.observeDelivery?.("accepted");
+              pane.written = true;
+            }
             if (todoResumeWake) {
               this.notifyQueuedPaneWrite(sessionId);
               return;
@@ -30333,8 +30584,9 @@ export class SessionService {
                 ? { consentHeld: true as const }
                 : {}),
             };
+            if (finalAnswer) return placeBoundInput(typed);
             pane.typed = typed;
-            if (intent.kind !== "queued-drain" && !finalAnswer) return;
+            if (intent.kind !== "queued-drain") return;
             if (!latest) return;
             const writing = this.ordinaryQueueWrites.get(sessionId);
             if (
@@ -30352,12 +30604,6 @@ export class SessionService {
                 latest.agentLaunchId !== prepared.session.agentLaunchId)
             )
               throw new Error(`Session ${sessionId} changed during message delivery`);
-            if (
-              finalAnswer &&
-              (!finalQuestionAnswerMatches(latest, finalAnswer) ||
-                this.lifecycle.snapshot(sessionId).revision !== deliveryRevision)
-            )
-              return;
             const written = withQueuedMessages(
               {
                 ...latest,
@@ -30370,8 +30616,7 @@ export class SessionService {
             );
             // A cold follower arrived during the native write. Confirm under
             // the cold fence instead of using the ordinary live ACK matcher.
-            pane.retainedAfterWrite =
-              !coldQueue && !finalAnswer && this.retainColdQueueAttempt(written, typed);
+            pane.retainedAfterWrite = !coldQueue && this.retainColdQueueAttempt(written, typed);
             if (!pane.retainedAfterWrite) writeSession(this.config.dataDir, written);
             this.queuedDeliveryTyped.add(sessionId);
             this.notifyQueuedPaneWrite(sessionId);
@@ -30394,7 +30639,13 @@ export class SessionService {
               }
               if (options?.allowDelivery?.() === false) return false;
               const latest = readSession(this.config.dataDir, sessionId);
-              if (!latest || !this.lifecycleStateMatches(latest, prepared.stamp)) return false;
+              if (
+                !latest ||
+                latest.submitInputReceipt !== undefined ||
+                !this.lifecycleStateMatches(latest, prepared.stamp) ||
+                (finalAnswer && !ownsBoundEntry(latest))
+              )
+                return false;
               if (
                 intent.kind !== "direct" &&
                 !isDeepStrictEqual(queuedTodoResumeWake(latest, message), todoResumeWake)
@@ -30435,7 +30686,7 @@ export class SessionService {
                 !retireTaskRevision(latest)
               )
                 return false;
-              options?.observeDelivery?.("input-started");
+              if (!finalAnswer) options?.observeDelivery?.("input-started");
               await send();
               return true;
             }),
@@ -30635,6 +30886,7 @@ export class SessionService {
       typed.todoResumeWake ||
       !queue ||
       !cold ||
+      session.submitInputReceipt !== undefined ||
       isTerminalSessionStatus(session.status) ||
       !sameSessionRuntimeOwner(session, owner) ||
       session.agentLaunchId !== owner.agentLaunchId ||
@@ -31182,10 +31434,15 @@ export class SessionService {
     >,
     message: string,
     options?: AgentMessageWriteOptions,
+    respectInputHold = false,
   ): Promise<AgentSendOutcome> {
-    return this.withPaneWriteLock(session.tmuxSession, () =>
-      this.writeAgentMessage(session, message, options),
-    );
+    return this.withPaneWriteLock(session.tmuxSession, () => {
+      if (respectInputHold) {
+        const current = readSession(this.config.dataDir, session.id);
+        if (current) assertNoUnresolvedInput(current);
+      }
+      return this.writeAgentMessage(session, message, options);
+    });
   }
 
   private async sendAgentMessageWithGeneration(
@@ -31385,6 +31642,7 @@ export class SessionService {
           agent: session.agent,
           ...(options?.operation ? { operation: options.operation } : {}),
           ...(options?.verifyPlacement ? { verifyPlacement: true as const } : {}),
+          ...(options?.writeMessageInput ? { writeMessageInput: options.writeMessageInput } : {}),
           ...(session.agent === "codex" && options?.interrupt === false
             ? { interrupt: false as const }
             : {}),
@@ -31392,7 +31650,8 @@ export class SessionService {
       }
       options?.operation?.assertActive();
       this.recordPaneWrite(session, pastedAt);
-      options?.onPaneWritten?.(binding?.baseline ?? null, pastedAt);
+      const placement = options?.onPaneWritten?.(binding?.baseline ?? null, pastedAt);
+      if (placement) await placement;
     };
     if (options?.authorizeInput) {
       if (!(await options.authorizeInput(send))) {
@@ -34947,6 +35206,7 @@ export class SessionService {
     delete record.submitRequeuedMessage;
     delete record.submitFailedMessage;
     delete record.finalQuestionAnswers;
+    delete record.submitInputReceipt;
     if (requiresExitProof) delete record.handoffLaunchUnconfirmed;
     if (record.spawnIntent) this.retireDurableSpawn(record);
     else writeSession(this.config.dataDir, record);
@@ -36368,6 +36628,30 @@ export class SessionService {
     const lifecycleIds = this.lifecycleIdsFor(session);
     const withLocks = <T>(task: () => Promise<T>): Promise<T> =>
       this.withSessionLifecycleLocks(lifecycleIds, task, operation);
+    const reconcileBoundRestore = (candidate: SessionRecord, observed: SessionRecord) => {
+      const latest = readSession(this.config.dataDir, sessionId);
+      const queued = retainColdQueue(candidate, latest);
+      if (
+        observed.submitInputReceipt === undefined &&
+        candidate.submitInputReceipt === undefined &&
+        latest?.submitInputReceipt === undefined
+      )
+        return queued;
+      if (
+        !latest ||
+        reopenInvalidated() ||
+        !this.lifecycleStateMatches(latest, claim) ||
+        latest.agentLaunchId !== observed.agentLaunchId ||
+        latest.launchCommand !== observed.launchCommand ||
+        latest.agent !== observed.agent ||
+        latest.project !== observed.project ||
+        latest.worktreePath !== observed.worktreePath ||
+        (latest.agentSessionId !== observed.agentSessionId &&
+          latest.agentSessionId !== candidate.agentSessionId)
+      )
+        throw new Error(`Session ${sessionId} changed during restore`);
+      return retainFinalQuestionSubmit(queued, latest, true);
+    };
     if (reopenInvalidated() || !this.lifecycleStateMatches(session, claim)) {
       throw new Error(`Session ${sessionId} changed before restore`);
     }
@@ -36852,7 +37136,7 @@ export class SessionService {
         ) {
           throw new Error(`Session ${sessionId} changed during restore launch`);
         }
-        const provisional = this.applyReservedSidecars(
+        const candidate = this.applyReservedSidecars(
           {
             ...latest,
             ...(effortActivation.outcome ? { claudeEffort: effortActivation.outcome } : {}),
@@ -36864,6 +37148,10 @@ export class SessionService {
           },
           mcpSidecarUpdate,
         );
+        const provisional =
+          latest.submitInputReceipt !== undefined
+            ? retainFinalQuestionSubmit(candidate, latest, true)
+            : candidate;
         operation?.assertActive();
         const persisted = retainColdQueue(provisional, readSession(this.config.dataDir, sessionId));
         writeSession(this.config.dataDir, persisted);
@@ -37092,8 +37380,8 @@ export class SessionService {
           delete recovered.queuedMessageTyped;
           delete recovered.submitRequeuedMessage;
           delete recovered.submitFailedMessage;
-          let persistedRecovered = await this.captureAgentSessionId(
-            retainFinalQuestionSubmit(recovered, latest),
+          const candidate = await this.captureAgentSessionId(
+            retainFinalQuestionSubmit(recovered, latest, true),
             AGENT_SESSION_ID_REFRESH_WAIT_MS,
             operation,
             undefined,
@@ -37104,10 +37392,7 @@ export class SessionService {
               : undefined,
           );
           operation?.assertActive();
-          persistedRecovered = retainColdQueue(
-            persistedRecovered,
-            readSession(this.config.dataDir, sessionId),
-          );
+          const persistedRecovered = reconcileBoundRestore(candidate, latest);
           persistedRecovered.restoredAt = nowIso();
           writeSession(this.config.dataDir, persistedRecovered);
           if (automatic) automatic.expected = persistedRecovered;
@@ -37151,10 +37436,14 @@ export class SessionService {
       if (!launched) launched = await this.launchResourcesMayRemain(launchCandidate);
       await withLocks(async () => {
         const latest = readSession(this.config.dataDir, sessionId);
+        const boundInput =
+          latest?.submitInputReceipt !== undefined || current.submitInputReceipt !== undefined;
         if (
           !latest ||
           this.reopensInFlight.get(sessionId)?.invalidated === true ||
-          !this.lifecycleStampMatches(latest, claim)
+          !(boundInput
+            ? this.lifecycleStateMatches(latest, claim)
+            : this.lifecycleStampMatches(latest, claim))
         )
           return;
         let cleanupGeneration = restoreGeneration;
@@ -37169,7 +37458,12 @@ export class SessionService {
           return;
         }
         if (launched) {
-          await this.retainLaunchedError(launchCandidate, error, automatic ? operation : undefined);
+          await this.retainLaunchedError(
+            launchCandidate,
+            error,
+            boundInput || automatic ? operation : undefined,
+            boundInput ? latest : undefined,
+          );
         } else if (cleanupGeneration) {
           await this.killAgentPaneAndConfirmExit(launchCandidate, {
             failOnSurvivors: false,
@@ -37237,8 +37531,8 @@ export class SessionService {
       delete restored.queuedMessageTyped;
       delete restored.submitRequeuedMessage;
       delete restored.submitFailedMessage;
-      let persistedRestored = await this.captureAgentSessionId(
-        retainFinalQuestionSubmit(restored, latestBeforeCommit),
+      const candidate = await this.captureAgentSessionId(
+        retainFinalQuestionSubmit(restored, latestBeforeCommit, true),
         AGENT_SESSION_ID_REFRESH_WAIT_MS,
         operation,
         undefined,
@@ -37249,10 +37543,7 @@ export class SessionService {
           : undefined,
       );
       operation?.assertActive();
-      persistedRestored = retainColdQueue(
-        persistedRestored,
-        readSession(this.config.dataDir, sessionId),
-      );
+      const persistedRestored = reconcileBoundRestore(candidate, latestBeforeCommit);
       writeSession(this.config.dataDir, persistedRestored);
       if (automatic) automatic.expected = persistedRestored;
       await this.startAutoStartSidecars(
@@ -39305,6 +39596,7 @@ export class SessionService {
 
   private resumeSessionDelivery(): void {
     for (const session of listSessions(this.config.dataDir)) {
+      if (session.submitInputReceipt !== undefined) continue;
       if (session.queuedMessageTyped) {
         // Arms the runner itself once the typed message is settled.
         void this.recoverTypedQueuedMessage(session.id).catch((error: unknown) => {
@@ -39323,7 +39615,7 @@ export class SessionService {
   }
 
   private shouldRunDelivery(session: SessionRecord | null): session is SessionRecord {
-    if (!session) return false;
+    if (!session || session.submitInputReceipt !== undefined) return false;
     if (session.status !== "running") {
       const cold = session.queuedMessages?.coldInput;
       return Boolean(
@@ -39717,6 +40009,7 @@ export class SessionService {
       return;
     }
     if (
+      latest.submitInputReceipt !== undefined ||
       latest.finalQuestionAnswers === null ||
       latest.finalQuestionAnswers?.some((entry) => entry.message === message)
     )
@@ -39752,6 +40045,7 @@ export class SessionService {
       if (
         !session ||
         !typed ||
+        session.submitInputReceipt !== undefined ||
         (submitPending(session) && !session.queuedMessages?.coldInput && !todoResumeWake) ||
         this.queuedDeliveryTyped.has(sessionId) ||
         this.queueDeliveryInFlight.has(sessionId)
@@ -39800,11 +40094,13 @@ export class SessionService {
             typed.ackBaseline,
           )
         : null;
+      if (readSession(this.config.dataDir, sessionId)?.submitInputReceipt !== undefined) return;
       const acked = binding ? (await binding.scan(typed.message)).found : false;
       if (finalAnswer) {
         const latest = readSession(this.config.dataDir, sessionId);
         if (
           !latest ||
+          latest.submitInputReceipt !== undefined ||
           !finalQuestionAnswerMatches(latest, finalAnswer) ||
           this.lifecycle.snapshot(sessionId).revision !== answerRevision ||
           !isDeepStrictEqual(latest.queuedMessageTyped, typed)
@@ -39820,6 +40116,7 @@ export class SessionService {
       }
       if (acked) {
         const latest = readSession(this.config.dataDir, sessionId) ?? session;
+        if (latest.submitInputReceipt !== undefined) return;
         const { queuedMessageTyped: _typed, ...cleared } = latest;
         writeSession(this.config.dataDir, cleared);
         return;
@@ -39863,6 +40160,7 @@ export class SessionService {
         const latest = readSession(this.config.dataDir, session.id);
         if (
           !latest ||
+          latest.submitInputReceipt !== undefined ||
           latest.tmuxSession !== session.tmuxSession ||
           latest.agentSessionId !== cold.agentSessionId ||
           !isDeepStrictEqual(latest.queuedMessages?.coldInput?.attempt, attempt)
@@ -39956,6 +40254,7 @@ export class SessionService {
             continue;
           }
           const latest = readSession(this.config.dataDir, sessionId);
+          if (latest?.submitInputReceipt !== undefined) return;
           if (latest?.queuedMessages?.awaitingPrompt) {
             writeSession(
               this.config.dataDir,
@@ -40026,6 +40325,7 @@ export class SessionService {
           }
           if (waitOutcome === "ready") {
             const latest = readSession(this.config.dataDir, sessionId);
+            if (latest?.submitInputReceipt !== undefined) return;
             if (
               !latest?.pipeline ||
               latest.status !== "running" ||
@@ -40203,8 +40503,10 @@ export class SessionService {
               : agentPastePlacement(session.agent) !== undefined
                 ? { verifyPlacement: true }
                 : undefined,
+            true,
           );
         } catch (error) {
+          if (error instanceof LaunchPromptPendingError) return;
           if (error instanceof SubmitOnlyNotLandedError) {
             // The pane moved on before Enter: nothing was sent, inspect again.
             await sleep(PIPELINE_POLL_INTERVAL_MS);
@@ -40279,6 +40581,7 @@ export class SessionService {
       const session = readSession(this.config.dataDir, sessionId);
       if (
         !session?.pipeline ||
+        session.submitInputReceipt !== undefined ||
         session.status !== "running" ||
         session.pipeline.status !== "running"
       ) {
@@ -40324,7 +40627,7 @@ export class SessionService {
         return "stopped";
       }
       const session = readSession(this.config.dataDir, sessionId);
-      if (!session || session.status !== "running") {
+      if (!session || session.status !== "running" || session.submitInputReceipt !== undefined) {
         return "stopped";
       }
       if (!session.queuedMessages?.awaitingPrompt) {
@@ -42559,6 +42862,7 @@ export class SessionService {
     session: SessionRecord,
     error: unknown,
     operation?: RestoreOperationContext,
+    restoreInputSource?: SessionRecord,
   ): Promise<SessionRecord> {
     operation?.assertActive();
     const processProbe = error instanceof AgentProcessProbeUnknownError;
@@ -42583,6 +42887,15 @@ export class SessionService {
     const runtime = psDeadline ? null : await this.readRuntimeSnapshot(session).catch(() => null);
     operation?.assertActive();
     const latest = readSession(this.config.dataDir, session.id);
+    if (
+      restoreInputSource &&
+      (!latest ||
+        this.lifecycle.snapshot(session.id).revision !== probeRevision ||
+        !this.lifecycleStateMatches(latest, this.lifecycleStamp(restoreInputSource)) ||
+        !sameSessionRuntimeOwner(latest, restoreInputSource) ||
+        latest.agentLaunchId !== restoreInputSource.agentLaunchId)
+    )
+      return latest ?? restoreInputSource;
     if (
       current &&
       (!latest ||
@@ -42631,7 +42944,18 @@ export class SessionService {
       errorSource: processProbe ? "runtime_probe" : "other",
       updatedAt: nowIso(),
     };
-    writeSession(this.config.dataDir, retained);
+    const record =
+      restoreInputSource && latest
+        ? retainFinalQuestionSubmit(
+            {
+              ...retained,
+              ...(session.agentLaunchId ? { agentLaunchId: session.agentLaunchId } : {}),
+            },
+            latest,
+            true,
+          )
+        : retained;
+    writeSession(this.config.dataDir, record);
     this.stateCache.delete(session.id);
     this.restoreWarmupUntil.delete(session.id);
     this.logEvent("session.runtime.errored", {
@@ -42640,7 +42964,7 @@ export class SessionService {
       projectId: session.project,
       message,
     });
-    return retained;
+    return record;
   }
 
   private async launchResourcesMayRemain(session: SessionRecord): Promise<boolean> {
@@ -43890,6 +44214,7 @@ export class SessionService {
       !runtime.probeUnresponsive &&
       effectiveSession.status === "running" &&
       taskStatusView(effectiveSession).state === undefined &&
+      effectiveSession.submitInputReceipt === undefined &&
       overdueLaunchHoldMinutes(effectiveSession, Date.now()) !== undefined
     ) {
       state = "needs_input";
@@ -44106,6 +44431,7 @@ export class SessionService {
       queuedMessageTyped,
       submitFailedMessage,
       finalQuestionAnswers: _finalQuestionAnswers,
+      submitInputReceipt: _submitInputReceipt,
       heldSendStamps: _heldSendStamps,
       pipeline: _pipeline,
       sidecarNames: _sidecarNames,
@@ -44172,6 +44498,7 @@ export class SessionService {
       ...(prior && !abortSuperseded && !lateAbortSuperseded ? { psDeadline: true } : {}),
       view: {
         ...dashboardSession,
+        ...(session.submitInputReceipt !== undefined ? { submitInputUnknown: true as const } : {}),
         ...this.handoffRecoveryRestriction(marked),
         ...publicSubmitState(queuedMessageTyped, submitFailedMessage),
         ...(session.authChangePing
@@ -44844,6 +45171,7 @@ export class SessionService {
       queuedMessageTyped,
       submitFailedMessage,
       finalQuestionAnswers: _finalQuestionAnswers,
+      submitInputReceipt: _submitInputReceipt,
       heldSendStamps: _heldSendStamps,
       error: canonicalError,
       errorSource: _errorSource,
@@ -44875,6 +45203,7 @@ export class SessionService {
     const view: Omit<SessionListItemView, "lifecycle"> = {
       ...sessionWithoutDetailFields,
       ...(allowedTriggers !== undefined ? { allowedTriggers } : {}),
+      ...(session.submitInputReceipt !== undefined ? { submitInputUnknown: true } : {}),
       ...this.handoffRecoveryRestriction(
         marked.handoffSourceId ? (readSession(this.config.dataDir, marked.id) ?? marked) : marked,
       ),

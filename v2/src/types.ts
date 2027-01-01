@@ -1609,6 +1609,8 @@ export interface SessionRecord {
   heldSendStamps?: Array<{ keyDigest: string; messageDigest: string }> | null;
   /** Internal final-answer fences; null retains malformed metadata fail-closed. */
   finalQuestionAnswers?: FinalQuestionAnswerBinding[] | null;
+  /** A bound answer may have entered the pane, but placement is unproved. */
+  submitInputReceipt?: { requestId: string; revision: number; at: string } | null;
   /**
    * ISO time of a launch or send whose submit never confirmed. Every typed
    * send holds while set. A launch hold clears on the first transcript
@@ -1810,6 +1812,7 @@ export interface SessionView extends Omit<
   | "queuedMessageTyped"
   | "submitFailedMessage"
   | "finalQuestionAnswers"
+  | "submitInputReceipt"
   | "prAlertTransfer"
   | "agentLaunchId"
   | "claudeEffort"
@@ -1888,6 +1891,8 @@ export interface SessionView extends Omit<
    * not waiting.
    */
   queuedAheadReason?: "no_interrupt";
+  /** An unresolved pane write makes manual submit unsafe. */
+  submitInputUnknown?: true;
   /** Explicit immediate-interrupt send response only; never persisted. */
   sendOutcome?:
     | { kind: "sent"; interrupted: boolean }
@@ -1906,6 +1911,7 @@ export type DashboardOmittedField =
   | "queuedMessageTyped"
   | "submitFailedMessage"
   | "finalQuestionAnswers"
+  | "submitInputReceipt"
   | "prAlertTransfer"
   | "cursorRestoreBoundary"
   | "codexRestoreStartedAt"
@@ -1949,6 +1955,7 @@ export interface DashboardSessionView extends Omit<SessionRecord, DashboardOmitt
   submitFailedMessage?: SessionView["submitFailedMessage"];
   authChangePing?: SessionView["authChangePing"];
   spawnIntent?: SessionView["spawnIntent"];
+  submitInputUnknown?: true;
   lifecycle: SessionLifecycleSnapshot;
   runtimeAlive: boolean;
   workspaceExists: boolean;
