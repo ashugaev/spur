@@ -73,7 +73,15 @@ export type TaskErrorPayload =
       error: string;
     }
   | { code: "run_key_conflict"; runId: string; error: string }
-  | { code: "linear_not_configured" | "issue_not_in_backlog" | "binding_conflict"; error: string }
+  | {
+      code:
+        | "linear_not_configured"
+        | "jira_backlog_not_configured"
+        | "jira_unavailable"
+        | "issue_not_in_backlog"
+        | "binding_conflict";
+      error: string;
+    }
   | { code: "linear_unavailable"; reason: string; error: string };
 
 const TASK_ERROR_STATUS: Partial<Record<TaskErrorPayload["code"], 403 | 404 | 409 | 503>> = {
@@ -93,6 +101,8 @@ const TASK_ERROR_STATUS: Partial<Record<TaskErrorPayload["code"], 403 | 404 | 40
   task_forbidden: 403,
   queue_conflict: 409,
   linear_not_configured: 404,
+  jira_backlog_not_configured: 404,
+  jira_unavailable: 503,
   issue_not_in_backlog: 404,
   binding_conflict: 409,
   linear_unavailable: 503,
@@ -502,21 +512,19 @@ export function logTaskCreated(
   });
 }
 
-/** Creates a task in the project's initial status; only an operator actor enrolls it in dispatch. */
+/** Creates a task in the project's initial status and enrolls trusted creation in dispatch. */
 export function createTaskInTransaction(
   tx: TaskTransaction,
   project: string,
   input: Omit<TaskInput, "status">,
-  actor: TaskActor | null,
+  origin: "ordinary" | "operator" | "configured-intake",
   now: string,
 ): { task: Task; view: TaskView } {
   const set = effectiveStatusSet(tx, project);
   const task = tx.create(project, { ...input, status: set.initialStatus }, now);
-  if (actor?.kind === "operator") {
-    protectTaskProject(tx, project);
-    setQueueEnrollment(tx, task, true);
-  }
-  recordQueueEdge(tx, task, "create", now, actor?.kind === "operator" ? randomUUID() : null);
+  if (origin === "operator") protectTaskProject(tx, project);
+  if (origin !== "ordinary") setQueueEnrollment(tx, task, true);
+  recordQueueEdge(tx, task, "create", now, origin === "ordinary" ? null : randomUUID());
   return { task, view: taskView(task, set) };
 }
 
@@ -636,7 +644,7 @@ export class TaskService {
           dependsOn,
           paused: fields.paused ?? false,
         },
-        actor ?? null,
+        actor?.kind === "operator" ? "operator" : "ordinary",
         now,
       );
       return { task: view };

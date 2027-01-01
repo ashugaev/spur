@@ -53,10 +53,11 @@ vi.mock("../../src/event-sources/index.js", async (importOriginal) => {
       capturedSourceDeps.deps = deps;
       const controller = await actual.startConfiguredSources(deps);
       if (hangingSourcesStop.enabled) {
-        return { stop: () => new Promise<void>(() => undefined) };
+        return { ...controller, stop: () => new Promise<void>(() => undefined) };
       }
       if (delayedSourcesStop.enabled) {
         return {
+          ...controller,
           stop: () =>
             new Promise<void>((resolve) => setTimeout(resolve, delayedSourcesStop.delayMs)),
         };
