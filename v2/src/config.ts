@@ -32,6 +32,7 @@ import {
   type GitHubSourceConfig,
   type GitLabSourceConfig,
   type JiraSourceConfig,
+  type LinearBacklogConfig,
   type ProjectBranchNamingConfig,
   type ProjectCloseoutConfig,
   type ProjectConfig,
@@ -1007,6 +1008,38 @@ function parseBacklog(
     hideLinkedTasksAfterClose:
       asOptionalBoolean(raw["hideLinkedTasksAfterClose"], `${label}.hideLinkedTasksAfterClose`) ??
       false,
+  };
+}
+
+const LINEAR_BACKLOG_KEYS = ["token", "organizationId", "teamId", "trackerProjectId", "stateIds"];
+
+function parseLinearBacklog(
+  projectId: string,
+  value: unknown,
+  projectEnv: Record<string, string>,
+): LinearBacklogConfig | undefined {
+  if (value === undefined) return undefined;
+  const label = `projects.${projectId}.linearBacklog`;
+  const raw = asObject(value, label);
+  const extraKeys = Object.keys(raw).filter((key) => !LINEAR_BACKLOG_KEYS.includes(key));
+  if (extraKeys.length > 0) {
+    throw new Error(`${label} has unknown keys: ${extraKeys.join(", ")}`);
+  }
+  const id = (value: unknown, field: string): string => {
+    const text = asString(value, field);
+    if (/\s/.test(text)) throw new Error(`${field} must not contain whitespace`);
+    return text;
+  };
+  const stateIds = asOptionalArray(raw["stateIds"], `${label}.stateIds`, "strings", id);
+  if (!stateIds?.length || new Set(stateIds).size !== stateIds.length) {
+    throw new Error(`${label}.stateIds must be a non-empty array of unique strings`);
+  }
+  return {
+    token: resolveRequiredEnvString(raw["token"], `${label}.token`, projectEnv),
+    organizationId: id(raw["organizationId"], `${label}.organizationId`),
+    teamId: id(raw["teamId"], `${label}.teamId`),
+    trackerProjectId: id(raw["trackerProjectId"], `${label}.trackerProjectId`),
+    stateIds,
   };
 }
 
@@ -2103,6 +2136,7 @@ function parseProject(configDir: string, projectId: string, value: unknown): Pro
   for (const [backlogId, backlogValue] of Object.entries(backlogRaw)) {
     backlog[backlogId] = parseBacklog(projectId, backlogId, backlogValue, sources);
   }
+  const linearBacklog = parseLinearBacklog(projectId, raw["linearBacklog"], projectEnv);
   const triggersRaw = raw["triggers"] ? asObject(raw["triggers"], `${label}.triggers`) : {};
   const triggers: Record<string, TriggerConfig> = {};
   const skippedTriggerIds = new Set<string>();
@@ -2203,6 +2237,7 @@ function parseProject(configDir: string, projectId: string, value: unknown): Pro
     ...(modes !== undefined ? { modes } : {}),
     sources,
     backlog,
+    ...(linearBacklog !== undefined ? { linearBacklog } : {}),
     triggers,
     ...(maxLiveSessions !== undefined ? { maxLiveSessions } : {}),
     ...(tokenBudget !== undefined ? { tokenBudget } : {}),
@@ -2762,7 +2797,11 @@ function parseConfigDocument(
       sessionScoped && projectValue && typeof projectValue === "object"
         ? Object.fromEntries(
             Object.entries(projectValue).filter(
-              ([key]) => key !== "sources" && key !== "triggers" && key !== "backlog",
+              ([key]) =>
+                key !== "sources" &&
+                key !== "triggers" &&
+                key !== "backlog" &&
+                key !== "linearBacklog",
             ),
           )
         : projectValue,

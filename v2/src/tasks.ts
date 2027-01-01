@@ -72,7 +72,9 @@ export type TaskErrorPayload =
       sessions: string[];
       error: string;
     }
-  | { code: "run_key_conflict"; runId: string; error: string };
+  | { code: "run_key_conflict"; runId: string; error: string }
+  | { code: "linear_not_configured" | "issue_not_in_backlog" | "binding_conflict"; error: string }
+  | { code: "linear_unavailable"; reason: string; error: string };
 
 const TASK_ERROR_STATUS: Partial<Record<TaskErrorPayload["code"], 403 | 404 | 409 | 503>> = {
   project_not_found: 404,
@@ -90,6 +92,10 @@ const TASK_ERROR_STATUS: Partial<Record<TaskErrorPayload["code"], 403 | 404 | 40
   task_store_busy: 503,
   task_forbidden: 403,
   queue_conflict: 409,
+  linear_not_configured: 404,
+  issue_not_in_backlog: 404,
+  binding_conflict: 409,
+  linear_unavailable: 503,
 };
 
 export class TaskError extends Error {
@@ -362,7 +368,7 @@ function setView(project: string, stored: StoredStatusSet | null): StatusSetView
   };
 }
 
-function taskView(task: Task, set: TaskStatusSetInput): TaskView {
+export function taskView(task: Task, set: TaskStatusSetInput): TaskView {
   return {
     project: task.projectId,
     id: task.id,
@@ -496,6 +502,24 @@ export function logTaskCreated(
   });
 }
 
+/** Creates a task in the project's initial status; only an operator actor enrolls it in dispatch. */
+export function createTaskInTransaction(
+  tx: TaskTransaction,
+  project: string,
+  input: Omit<TaskInput, "status">,
+  actor: TaskActor | null,
+  now: string,
+): { task: Task; view: TaskView } {
+  const set = effectiveStatusSet(tx, project);
+  const task = tx.create(project, { ...input, status: set.initialStatus }, now);
+  if (actor?.kind === "operator") {
+    protectTaskProject(tx, project);
+    setQueueEnrollment(tx, task, true);
+  }
+  recordQueueEdge(tx, task, "create", now, actor?.kind === "operator" ? randomUUID() : null);
+  return { task, view: taskView(task, set) };
+}
+
 /** Opens the store, runs fn in one transaction, closes. Busy maps to TaskError task_store_busy. */
 export function runTaskTransaction<T>(
   storeModule: Pick<typeof TaskStoreModule, "TaskStore" | "TaskStoreBusyError">,
@@ -590,7 +614,6 @@ export class TaskService {
     const fields = definedFields(request);
     const now = new Date().toISOString();
     const result = await this.write((tx): { task: TaskView } => {
-      const set = effectiveStatusSet(tx, project);
       const actor = this.authority?.resolve(tx, project, undefined, authorization);
       if (
         fields.assignedAgent !== undefined &&
@@ -600,12 +623,12 @@ export class TaskService {
         this.forbidden();
       const dependsOn = fields.dependsOn ?? [];
       this.assertDependenciesExist(tx, project, dependsOn);
-      const task = tx.create(
+      const { view } = createTaskInTransaction(
+        tx,
         project,
         {
           title: request.title,
           description: fields.description ?? "",
-          status: set.initialStatus,
           priority: fields.priority ?? "normal",
           source: { kind: "manual" },
           links: fields.links ?? [],
@@ -613,14 +636,10 @@ export class TaskService {
           dependsOn,
           paused: fields.paused ?? false,
         },
+        actor ?? null,
         now,
       );
-      if (actor?.kind === "operator") {
-        protectTaskProject(tx, project);
-        setQueueEnrollment(tx, task, true);
-      }
-      recordQueueEdge(tx, task, "create", now, actor?.kind === "operator" ? randomUUID() : null);
-      return { task: taskView(task, set) };
+      return { task: view };
     });
     logTaskCreated(this.deps.getDataDir(), project, result.task);
     return result;
