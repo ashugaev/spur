@@ -12,6 +12,7 @@ import { logSpurEvent, logUserInputEvent, type SpurLogEntry } from "./event-log.
 import {
   createSendBatchParser,
   isGitHubEventData,
+  isRetryEntryExhausted,
   restoreSendBatch,
   type SendBatch,
   type SendBatchItem,
@@ -923,10 +924,6 @@ function isChargedSubmission(
   );
 }
 
-function exhausted(entry: SendBatchRetryEntry): boolean {
-  return entry.deliveryAttempts >= DELIVERY_MAX_ATTEMPTS;
-}
-
 function deliveryRetryDelay(attempts: number): number {
   return DELIVERY_RETRY_BASE_MS * 2 ** (attempts - 1);
 }
@@ -1148,7 +1145,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         const charged = new Map(next.retryAccounting.map((entry) => [entry.itemKey, entry]));
         keep = remaining.retryItems().some((item) => {
           const entry = charged.get(item.itemKey);
-          return entry !== undefined && !exhausted(entry);
+          return entry !== undefined && !isRetryEntryExhausted(entry);
         });
       } else {
         const retired = new Set(
@@ -1354,7 +1351,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       submission.filterItems((item) => {
         const entry = accounting.get(item.itemKey);
         if (!entry) return false;
-        if (exhausted(entry)) {
+        if (isRetryEntryExhausted(entry)) {
           logSuppressed(batch, "budget_exhausted", item, { attempts: entry.deliveryAttempts });
           return false;
         }
@@ -1381,7 +1378,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
           const entry = batch.retryAccounting.find(
             (candidate) => candidate.itemKey === item.itemKey,
           );
-          return !entry || exhausted(entry);
+          return !entry || isRetryEntryExhausted(entry);
         });
       const dropTerminal = (claim?: { revision: number; claimId: string }): void => {
         const attempts = Math.max(
@@ -1766,7 +1763,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
                 );
                 const exhaustedVerdicts = new Set(
                   batch.retryAccounting
-                    .filter((entry) => verdicts.has(entry.itemKey) && exhausted(entry))
+                    .filter((entry) => verdicts.has(entry.itemKey) && isRetryEntryExhausted(entry))
                     .map((entry) => entry.itemKey),
                 );
                 const stripped = stripForeignLaneVerdicts(

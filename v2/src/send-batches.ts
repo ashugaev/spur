@@ -5,17 +5,24 @@ import { githubFeedbackIdentity } from "./review-providers/github.js";
 import { reviewPrIdentity } from "./review-providers/shared.js";
 import type { ReviewSignalRefreshResult } from "./review-providers/types.js";
 import type { AutoPingMuteMatch } from "./auto-ping.js";
-import type {
-  AutoPingMuteItem,
-  PersistedSendBatch,
-  ReviewEventData,
-  ReviewProviderId,
-  ReviewSignal,
-  SessionPrBinding,
-  ServiceProblemEventData,
-  SourceType,
-  TelegramMessageEventData,
+import {
+  DELIVERY_MAX_ATTEMPTS,
+  type AutoPingMuteItem,
+  type PersistedSendBatch,
+  type ReviewEventData,
+  type ReviewProviderId,
+  type ReviewSignal,
+  type SendBatchRetryEntry,
+  type SessionPrBinding,
+  type ServiceProblemEventData,
+  type SourceType,
+  type TelegramMessageEventData,
 } from "./types.js";
+
+/** An item whose delivery budget is spent: the queue drops it instead of retrying. */
+export function isRetryEntryExhausted(entry: SendBatchRetryEntry): boolean {
+  return entry.deliveryAttempts >= DELIVERY_MAX_ATTEMPTS;
+}
 
 export interface SendBatch {
   readonly sessionId: string;

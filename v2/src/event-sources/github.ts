@@ -52,7 +52,7 @@ import {
   stageGitHubSignalsBatch,
 } from "../review-providers/github.js";
 import { reviewPrIdentity, reviewSignalChanged } from "../review-providers/shared.js";
-import { reviewRetryIdentity } from "../send-batches.js";
+import { isRetryEntryExhausted, reviewRetryIdentity } from "../send-batches.js";
 import { readPrAlertOwnership, resolveWorkspaceState } from "../workspace-store.js";
 import { workspaceIdOf } from "../session-desk.js";
 import {
@@ -779,6 +779,11 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
           }
           for (const signal of batch.signals) {
             const { itemKey, fingerprint } = reviewRetryIdentity("github", batch.prNumber, signal);
+            // An exhausted item is dropped by the queue, never retried: it stays carried.
+            const accounted = (pending.retryAccounting ?? []).find(
+              (entry) => entry.itemKey === itemKey && entry.fingerprint === fingerprint,
+            );
+            if (accounted && isRetryEntryExhausted(accounted)) continue;
             items.add(JSON.stringify([itemKey, fingerprint]));
           }
         }

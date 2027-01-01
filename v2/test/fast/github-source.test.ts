@@ -3806,6 +3806,39 @@ describe("github source", () => {
                   expect(emitsFor(next, "github:changes_requested", "api-e5f6")).toHaveLength(0);
                 });
 
+                // The queue drops an exhausted item and keeps its retryable neighbour: only the
+                // neighbour is undelivered, the exhausted one stays fenced in the carry.
+                it("T36i: an exhausted item stays fenced while a retryable batch mate reaches the successor", async () => {
+                  const conflict = h1b1();
+                  const conflictItem = {
+                    itemKey: JSON.stringify(["github", 42, "merge_conflict"]),
+                    fingerprint: createHash("sha256")
+                      .update(
+                        JSON.stringify([conflict.kind, conflict.text, conflict.revision ?? null]),
+                      )
+                      .digest("hex"),
+                  };
+                  seedPredecessor(storedSnapshot([crStored, conflict]));
+                  readPendingSendBatchesMock.mockReturnValue(
+                    pendingBatch(
+                      { signals: [crStored, conflict] },
+                      {
+                        retryAccounting: [
+                          attempted(8),
+                          { ...conflictItem, deliveryAttempts: 1, nextAttemptAt: 0 },
+                        ],
+                      },
+                    ),
+                  );
+                  listSessionsMock.mockReturnValue([parked(), newer()]);
+                  mockLifecyclePoll(crView());
+                  const emit = vi.fn();
+                  await pollOnce(emit);
+                  expect(emitsFor(emit, "github:changes_requested", "api-e5f6")).toHaveLength(0);
+                  // The conflict is an alert kind: the successor's first owning poll replays it.
+                  expect(emitsFor(emit, "github:merge_conflict", "api-e5f6")).toHaveLength(1);
+                });
+
                 it("T36h: a queued item of another revision keeps the carried baseline", async () => {
                   const older = { ...crStored, text: "Changes requested earlier." };
                   const emit = await handoffPoll(pendingBatch({ signals: [older] }));
