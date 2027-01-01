@@ -1287,13 +1287,20 @@ function writePrivateJsonFile(path: string, value: unknown): void {
   renameSync(tmpPath, path);
 }
 
+/**
+ * A persisted review snapshot. `gatedBaselinePending` is set while the session's owner-gated
+ * signals still await their first observation: written by a poll that could not own the PR head,
+ * cleared by the first poll that does. Only the literal `true` persists.
+ */
+export type StoredReviewSnapshot = ReviewSnapshot & { gatedBaselinePending?: true };
+
 // Discriminates the current envelope (`{prNumber, signals}`) from the legacy
 // on-disk shape (a bare `ReviewSignal[]`) purely on `Array.isArray` — no
 // `version` field, since nothing would ever read one. A legacy file carries
 // no PR identity, so it normalizes to `prNumber: null`, which by construction
 // matches no scoped terminal key and no fresh PR number: never a skip, always
 // a re-baseline on the next poll.
-function parseReviewSnapshot(path: string): ReviewSnapshot {
+function parseReviewSnapshot(path: string): StoredReviewSnapshot {
   const parsed = JSON.parse(readFileSync(path, "utf-8")) as unknown;
   const envelope = isRecord(parsed) ? parsed : null;
   const signalsRaw = (Array.isArray(parsed) ? parsed : envelope?.signals) as
@@ -1321,6 +1328,7 @@ function parseReviewSnapshot(path: string): ReviewSnapshot {
     ...(typeof envelope?.labelEventsBaselined === "string" && envelope.labelEventsBaselined
       ? { labelEventsBaselined: envelope.labelEventsBaselined }
       : {}),
+    ...(envelope?.gatedBaselinePending === true ? { gatedBaselinePending: true as const } : {}),
     signals: new Map(
       (signalsRaw ?? []).map((signal) => [signal.key, signal] satisfies [string, ReviewSignal]),
     ),
@@ -3451,11 +3459,11 @@ export function readReviewSourceSnapshots(
   providerId: ReviewProviderId,
   projectId: string,
   sourceId: string,
-): Map<string, ReviewSnapshot> {
+): Map<string, StoredReviewSnapshot> {
   const dir = reviewSnapshotDir(dataDir, providerId, projectId, sourceId);
   if (!existsSync(dir)) return new Map();
 
-  const snapshots = new Map<string, ReviewSnapshot>();
+  const snapshots = new Map<string, StoredReviewSnapshot>();
   for (const fileName of readJsonNames(dir) ?? []) {
     const sessionId = fileName.slice(0, -".json".length);
     const snapshot = readUnlessVanished(() => parseReviewSnapshot(join(dir, fileName)));
@@ -3470,7 +3478,7 @@ export function readReviewSourceSnapshot(
   projectId: string,
   sourceId: string,
   sessionId: string,
-): ReviewSnapshot | null {
+): StoredReviewSnapshot | null {
   const path = reviewSnapshotFilePath(dataDir, providerId, projectId, sourceId, sessionId);
   return existsSync(path) ? parseReviewSnapshot(path) : null;
 }
@@ -3481,7 +3489,7 @@ export function writeReviewSourceSnapshot(
   projectId: string,
   sourceId: string,
   sessionId: string,
-  snapshot: ReviewSnapshot,
+  snapshot: StoredReviewSnapshot,
 ): void {
   writeJsonFile(reviewSnapshotFilePath(dataDir, providerId, projectId, sourceId, sessionId), {
     prNumber: snapshot.prNumber,
@@ -3495,6 +3503,7 @@ export function writeReviewSourceSnapshot(
     ...(snapshot.labelEventsBaselined !== undefined
       ? { labelEventsBaselined: snapshot.labelEventsBaselined }
       : {}),
+    ...(snapshot.gatedBaselinePending === true ? { gatedBaselinePending: true } : {}),
   });
 }
 

@@ -12,7 +12,6 @@ import {
   type GitHubSourceConfig,
   type ReviewEventData,
   type ReviewSignal,
-  type ReviewSnapshot,
   type SessionRecord,
   type WorkItemEventData,
 } from "../types.js";
@@ -41,6 +40,7 @@ import {
   writeGitHubPollDisabled,
   writeReviewSourceSnapshot,
   type GitHubPollDisabledEntry,
+  type StoredReviewSnapshot,
 } from "../metadata.js";
 import { hasRecentSessionUserAction } from "../user-action-log.js";
 import {
@@ -733,6 +733,7 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
       const handoffBaseline = (
         session: SessionRecord,
         prNumber: number,
+        prIdentity: string,
       ): Map<string, ReviewSignal> | undefined => {
         const visited = new Set<string>([session.id]);
         let current: SessionRecord = session;
@@ -741,10 +742,12 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
           if (!predecessor || workspaceIdOf(predecessor) !== workspaceIdOf(session))
             return undefined;
           visited.add(predecessor.id);
-          const baseline = reviewSnapshotBaseline(
-            cycleStartSnapshots.get(predecessor.id),
-            prNumber,
-          );
+          // Same number is not the same PR: a snapshot without the recorded identity never carries.
+          const stored = cycleStartSnapshots.get(predecessor.id);
+          const baseline =
+            stored?.labelEventsBaselined === prIdentity
+              ? reviewSnapshotBaseline(stored, prNumber)
+              : undefined;
           if (baseline) return baseline;
           current = predecessor;
         }
@@ -828,14 +831,17 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
             });
           }
 
-          const ownPrevious = reviewSnapshotBaseline(
-            snapshots.get(session.id),
-            collected.data.prNumber,
-          );
-          const carried = ownPrevious
-            ? undefined
-            : handoffBaseline(session, collected.data.prNumber);
-          const previous = ownPrevious ?? carried;
+          const priorSnapshot = snapshots.get(session.id);
+          const prIdentity = reviewPrIdentity(collected.data);
+          const ownPrevious = reviewSnapshotBaseline(priorSnapshot, collected.data.prNumber);
+          // Owner-gated kinds get a first observation until the session owns the PR head: on
+          // its first snapshot, and while a poll that could not own it left the marker set.
+          // Other kinds always diff against the session's own snapshot.
+          const gatedFirst = !ownPrevious || priorSnapshot?.gatedBaselinePending === true;
+          const carried = gatedFirst
+            ? handoffBaseline(session, collected.data.prNumber, prIdentity)
+            : undefined;
+          const gatedPrevious = gatedFirst ? carried : ownPrevious;
           const next = new Map(collected.snapshot);
           // UNKNOWN mergeability is not proof the conflict cleared: keep the prior
           // signal so the flap neither re-emits it nor mints a clear id. Holds read only
@@ -864,7 +870,6 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
             alertReady && alertOwner.state === "owned" && alertOwner.sessionId === session.id
               ? alertOwner.ownerRollbackId
               : undefined;
-          const priorSnapshot = snapshots.get(session.id);
           // Unproven ownership: every owner-gated entry in next is a held one, so no path
           // may promote or replay it, and neither the rollback id nor the restore marker
           // is consumed until ownership is proven.
@@ -887,14 +892,15 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
           if (
             firstCi &&
             !firstCi.ciRun &&
-            !previous?.has("ci_failed") &&
+            !gatedPrevious?.has("ci_failed") &&
             readPrAlertOwnership(deps.dataDir, workspaceIdOf(session)).state === "owned"
           ) {
             next.delete("ci_failed");
           }
-          const changed = [...next.values()].filter((signal) =>
-            reviewSignalChanged(previous?.get(signal.key), signal),
-          );
+          const changedAgainst = (baseline: Map<string, ReviewSignal>) =>
+            [...next.values()].filter((signal) =>
+              reviewSignalChanged(baseline.get(signal.key), signal),
+            );
 
           // Built once, handed to both the in-memory map and the on-disk write so
           // the two copies cannot desync.
@@ -906,11 +912,16 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
             !next.has("merge_conflict") && (!priorClearId || ownPrevious?.has("merge_conflict"))
               ? randomUUID()
               : priorClearId;
-          const prIdentity = reviewPrIdentity(collected.data);
-          const nextSnapshot: ReviewSnapshot = {
+          // Set by a gated-first poll that could not own the head; kept until a poll owns it.
+          const gatedBaselinePending =
+            !collected.ownsPr &&
+            ((gatedFirst && ownerUnproven) ||
+              (ownPrevious !== undefined && priorSnapshot?.gatedBaselinePending === true));
+          const nextSnapshot: StoredReviewSnapshot = {
             prNumber: collected.data.prNumber,
             signals: next,
             labelEventsBaselined: prIdentity,
+            ...(gatedBaselinePending ? { gatedBaselinePending: true as const } : {}),
             ...(mergeConflictClearId !== undefined ? { mergeConflictClearId } : {}),
             ...(observedRollbackId !== undefined ? { ownerRollbackId: observedRollbackId } : {}),
           };
@@ -941,14 +952,18 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
           const initial = emitInitial
             ? [...next.values()].filter((signal) => !signal.resolvedThread)
             : [];
-          const candidates = ownPrevious
-            ? changed
-            : carried
-              ? [
-                  ...changed.filter(isOwnerGatedSignal),
-                  ...initial.filter((signal) => !isOwnerGatedSignal(signal)),
-                ]
-              : initial;
+          const changedOwn = ownPrevious ? changedAgainst(ownPrevious) : initial;
+          let gatedCandidates: ReviewSignal[] = [];
+          if (!gatedFirst) gatedCandidates = changedOwn.filter(isOwnerGatedSignal);
+          else if (collected.ownsPr) {
+            gatedCandidates = (carried ? changedAgainst(carried) : initial).filter(
+              isOwnerGatedSignal,
+            );
+          }
+          const candidates = [
+            ...changedOwn.filter((signal) => !isOwnerGatedSignal(signal)),
+            ...gatedCandidates,
+          ];
           if (recheckRollback) {
             for (const key of PR_ALERT_KINDS) {
               const active = next.get(key);
@@ -960,7 +975,7 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
           // A conflict or CI failure present at the first observation (no snapshot,
           // rebind, dropped snapshot) pings even when the source does not emit initial
           // state. Auto-ping dedupe bounds replays after restart.
-          if (!ownPrevious) {
+          if (gatedFirst && !ownerUnproven) {
             for (const key of PR_ALERT_KINDS) {
               const first = next.get(key);
               // CI without a head commit has no dedupe key: never replay it unguarded.

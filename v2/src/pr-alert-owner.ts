@@ -1,5 +1,9 @@
 import { readSession } from "./metadata.js";
-import { githubFeedbackIdentity, isLaneVerdictKey } from "./review-providers/github.js";
+import {
+  githubFeedbackIdentity,
+  isLaneVerdictKey,
+  type LiveBranchRole,
+} from "./review-providers/github.js";
 import { workspaceIdOf } from "./session-desk.js";
 import { readPrAlertOwnership, resolveWorkspaceState } from "./workspace-store.js";
 import type { PersistedSendBatch, ProjectConfig, ReviewEventData, SessionRecord } from "./types.js";
@@ -124,15 +128,16 @@ function passesLiveBranchChecks(dataDir: string, session: SessionRecord): boolea
  * The one session per PR-bound workspace that may prove PR head ownership through its live
  * worktree branch: the newest (createdAt, then id) of `sessions` in the workspace that owns a
  * writable Spur worktree and is the lane-verdict recipient. `winners` caches the result per
- * workspace; pass one map per poll cycle.
+ * workspace; pass one map per poll cycle. A session that passes the checks but lost to a newer
+ * member is "superseded": it never owns by live branch, yet its ownership is unproven, not denied.
  */
 export function mayProvePrHeadByLiveBranch(
   dataDir: string,
   session: SessionRecord,
   sessions: readonly SessionRecord[],
   winners: Map<string, string | null>,
-): boolean {
-  if (!passesLiveBranchChecks(dataDir, session)) return false;
+): LiveBranchRole {
+  if (!passesLiveBranchChecks(dataDir, session)) return "ineligible";
   const workspaceId = workspaceIdOf(session);
   let winner = winners.get(workspaceId);
   if (winner === undefined) {
@@ -152,7 +157,7 @@ export function mayProvePrHeadByLiveBranch(
     winner = newest?.id ?? null;
     winners.set(workspaceId, winner);
   }
-  return winner === session.id;
+  return winner === session.id ? "owner" : "superseded";
 }
 
 function hasLaneVerdict(batch: PersistedSendBatch): boolean {

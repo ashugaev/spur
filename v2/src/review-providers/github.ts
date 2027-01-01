@@ -316,6 +316,8 @@ export type GitHubCollectedSignals = {
   ciCheckFetchFailed: boolean;
   /** Mergeability still UNKNOWN after the recheck: absence of a conflict is not proof. */
   mergeableUnknown: boolean;
+  /** The session owns the PR head (or has no bound PR), so owner-gated signals are in `snapshot`. */
+  ownsPr: boolean;
   /**
    * Set only while ownership of the PR head is unproven (detached HEAD, unreadable or other
    * branch): the owner-gated signals an owner would see now, so a held signal is kept only
@@ -340,7 +342,8 @@ export function isOwnerGatedSignal(signal: ReviewSignal): boolean {
 type ExpectedHead = PrRepoSlug | "unproven" | null;
 
 /** Whether a session may prove PR head ownership through its live worktree branch. */
-export type LiveBranchOwner = (session: SessionRecord) => boolean;
+export type LiveBranchRole = "owner" | "superseded" | "ineligible";
+export type LiveBranchOwner = (session: SessionRecord) => LiveBranchRole;
 
 /** Per-cycle git facts only; ownership is derived per session, never cached. */
 type HeadProofCache = {
@@ -1549,6 +1552,7 @@ function collectSignalsForOwnership(
     ciActive: hasActiveChecks(checks),
     ciCheckFetchFailed: false,
     mergeableUnknown: isMergeabilityUnknown(pr) && !hasMergeConflict(pr),
+    ownsPr,
   };
 }
 
@@ -2408,7 +2412,11 @@ async function runReviewRepoBatch(
         let branchToProve: string | null = session.branch === headRefName ? session.branch : null;
         // Only the caller-designated session may prove the head by its live branch; the
         // predicate reads disk, so ask it only when the spawn branch does not prove the head.
-        if (branchToProve === null && liveBranchOwner?.(session)) {
+        const role = branchToProve === null ? (liveBranchOwner?.(session) ?? "ineligible") : null;
+        if (role === "superseded") {
+          // A newer workspace member owns the head: keep only the history GitHub still reproduces.
+          expectedHead = "unproven";
+        } else if (role === "owner") {
           let liveBranch = proofs.liveBranches.get(session.worktreePath);
           if (!liveBranch) {
             liveBranch = readCurrentBranch(session.worktreePath).then(

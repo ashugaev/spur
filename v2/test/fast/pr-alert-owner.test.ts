@@ -222,24 +222,24 @@ describe("explicit PR alert policy", () => {
 
     // `pollable` is the cycle's candidate list; expected maps each member to its result.
     it.each([
-      ["founder alone", [bound("api-1")], undefined, { "api-1": true }],
+      ["founder alone", [bound("api-1")], undefined, { "api-1": "owner" }],
       [
         "reuse non-founder-line member",
         [bound("api-1"), bound("api-2", { createdAt: NEW })],
         undefined,
-        { "api-1": true, "api-2": false },
+        { "api-1": "owner", "api-2": "ineligible" },
       ],
       [
         "stale-parked founder and newer running successor",
         [bound("api-1", { status: "stopped", stopReason: "stale_timeout" }), successor("api-3")],
         undefined,
-        { "api-1": false, "api-3": true },
+        { "api-1": "superseded", "api-3": "owner" },
       ],
       [
         "successor absent from the list (spawning)",
         [bound("api-1")],
         undefined,
-        { "api-1": true, "api-3": false },
+        { "api-1": "owner", "api-3": "ineligible" },
       ],
       [
         "two successors of one source: newest only",
@@ -249,49 +249,49 @@ describe("explicit PR alert policy", () => {
           successor("api-4", { createdAt: "2026-01-03T00:00:00Z" }),
         ],
         undefined,
-        { "api-1": false, "api-3": false, "api-4": true },
+        { "api-1": "superseded", "api-3": "superseded", "api-4": "owner" },
       ],
       [
         "createdAt outranks id",
         [bound("api-1", { createdAt: NEW }), successor("api-3", { createdAt: OLD })],
         undefined,
-        { "api-1": true, "api-3": false },
+        { "api-1": "owner", "api-3": "superseded" },
       ],
       [
         "equal createdAt: higher id wins",
         [bound("api-1"), successor("api-3"), successor("api-4")],
         undefined,
-        { "api-1": false, "api-3": false, "api-4": true },
+        { "api-1": "superseded", "api-3": "superseded", "api-4": "owner" },
       ],
       [
         "claimed workspace: owner only regardless of age",
         [bound("api-1"), successor("api-3")],
         "api-1",
-        { "api-1": true, "api-3": false },
+        { "api-1": "owner", "api-3": "ineligible" },
       ],
       [
         "claimed by a non-founder-line member",
         [bound("api-1"), bound("api-2", { createdAt: OLD })],
         "api-2",
-        { "api-1": false, "api-2": true },
+        { "api-1": "ineligible", "api-2": "owner" },
       ],
       [
         "read-only newest successor: predecessor keeps it",
         [bound("api-1"), successor("api-3", { restrictWrites: true })],
         undefined,
-        { "api-1": true, "api-3": false },
+        { "api-1": "owner", "api-3": "ineligible" },
       ],
       [
         "newest successor without a worktree: predecessor keeps it",
         [bound("api-1"), successor("api-3", { worktree: false })],
         undefined,
-        { "api-1": true, "api-3": false },
+        { "api-1": "owner", "api-3": "ineligible" },
       ],
       [
         "read-only founder alone",
         [bound("api-1", { restrictWrites: true })],
         undefined,
-        { "api-1": false },
+        { "api-1": "ineligible" },
       ],
     ] as const)("%s", async (_name, pollable, claimedBy, expected) => {
       const dataDir = await createTempDir("spur-live-branch-owner-");
@@ -313,7 +313,7 @@ describe("explicit PR alert policy", () => {
       directories.push(dataDir);
       writeWorkspaceState(dataDir, "api-1", { pr });
       const founder = session("api-1");
-      expect(mayProvePrHeadByLiveBranch(dataDir, founder, [founder], new Map())).toBe(false);
+      expect(mayProvePrHeadByLiveBranch(dataDir, founder, [founder], new Map())).toBe("ineligible");
     });
 
     it("rejects a founder whose workspace is bound to another PR", async () => {
@@ -323,7 +323,7 @@ describe("explicit PR alert policy", () => {
         pr: { ...pr, number: 43, url: "https://github.com/example/repo/pull/43" },
       });
       const founder = bound("api-1");
-      expect(mayProvePrHeadByLiveBranch(dataDir, founder, [founder], new Map())).toBe(false);
+      expect(mayProvePrHeadByLiveBranch(dataDir, founder, [founder], new Map())).toBe("ineligible");
     });
   });
 });

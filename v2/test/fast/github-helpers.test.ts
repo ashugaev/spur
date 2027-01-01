@@ -1941,8 +1941,10 @@ describe("GitHub review batching", () => {
       ...(case_.restrictWrites !== undefined ? { restrictWrites: case_.restrictWrites } : {}),
       ...(case_.worktree !== undefined ? { worktree: case_.worktree } : {}),
     };
-    const mayProve = (candidate: SessionRecord): boolean =>
-      case_.liveOwner ?? (candidate.worktree === true && candidate.restrictWrites !== true);
+    const mayProve = (candidate: SessionRecord): "owner" | "ineligible" =>
+      (case_.liveOwner ?? (candidate.worktree === true && candidate.restrictWrites !== true))
+        ? "owner"
+        : "ineligible";
     const result = await collectGitHubSignalsBatch(
       [session],
       dataDir,
@@ -1960,7 +1962,7 @@ describe("GitHub review batching", () => {
       expect(collected.collected.snapshot.has(key), key).toBe(case_.owns);
     }
     expect(collected.collected.snapshot.has("comment:1")).toBe(true);
-    if (!mayProve(session)) {
+    if (mayProve(session) === "ineligible") {
       expect(readCurrentBranchMock).not.toHaveBeenCalled();
     }
     expect(ghMock.mock.calls[0]?.join(" ")).toContain("headRepository{nameWithOwner}");
@@ -1987,7 +1989,7 @@ describe("GitHub review batching", () => {
           },
         }),
       );
-      const liveBranchOwner = vi.fn(() => true);
+      const liveBranchOwner = vi.fn((): "owner" => "owner");
       await collectGitHubSignalsBatch(
         [sourceSession("/tmp/api-1")],
         dataDir,

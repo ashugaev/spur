@@ -707,6 +707,26 @@ describe("work-item registry", () => {
     ).toBeUndefined();
   });
 
+  it("round-trips the pending gated baseline marker and persists only the literal true", async () => {
+    const dataDir = await newDataDir();
+    const snapshot = { prNumber: 42, signals: new Map(), gatedBaselinePending: true as const };
+    writeReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1", snapshot);
+    expect(readReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1")).toEqual(
+      snapshot,
+    );
+    for (const value of [false, "true", 1]) {
+      writeReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1", {
+        prNumber: 42,
+        signals: new Map(),
+        gatedBaselinePending: value as unknown as true,
+      });
+      expect(
+        readReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1")
+          ?.gatedBaselinePending,
+      ).toBeUndefined();
+    }
+  });
+
   it("round-trips confirmed conflict clear IDs and rejects malformed IDs", async () => {
     const dataDir = await newDataDir();
     const snapshot = {
