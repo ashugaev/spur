@@ -3417,7 +3417,13 @@ describe("github source", () => {
               });
 
               it("T43b (R11): a known poll while still unreadable never mints a clear id over a shown conflict", async () => {
-                holdSeed({ gatedBaseline: new Map(), mergeConflictClearId: undefined });
+                const unminted: StoredReviewSnapshot = {
+                  ...storedSnapshot([h1b1()]),
+                  labelEventsBaselined: IDENTITY,
+                  gatedBaselineIdentity: IDENTITY,
+                  gatedBaseline: new Map(),
+                };
+                readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", unminted]]));
                 listSessionsMock.mockReturnValue([makeSession()]);
                 readBranchPushUrlMock.mockResolvedValue(null);
                 expect(gatedEmits(await unknownPoll())).toHaveLength(0);
