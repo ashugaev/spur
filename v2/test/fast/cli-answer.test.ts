@@ -171,9 +171,9 @@ describe("answer CLI", () => {
   });
 
   it("posts the approved decision with the supplied reviewed challenge", async () => {
-    getJsonMock.mockResolvedValue({ id: "api-1", request: consent });
     postJsonMock.mockResolvedValue({ ok: true });
     await run("--session", "api-1", "--option", "approved", "--challenge", "chal-1");
+    expect(getJsonMock).not.toHaveBeenCalled();
     expect(postJsonMock).toHaveBeenCalledExactlyOnceWith(
       "/tmp/dist/cli.js",
       "/sessions/api-1/answer",
@@ -183,18 +183,41 @@ describe("answer CLI", () => {
     expect(stdout).toHaveBeenCalledWith("Answered consent for api-1\n");
   });
 
-  it.each([
-    ["replacement consent", { ...consent, id: "chal-2" }],
-    ["no request", undefined],
-    ["question with the same id", { ...question, id: "chal-1" }],
-    ["menu with the same id", { kind: "menu", id: "chal-1", options: [] }],
-  ])("refuses a reviewed challenge against %s without posting", async (_label, request) => {
-    getJsonMock.mockResolvedValue({ id: "api-1", request });
+  it("posts a reviewed challenge while the session is working without a visible request", async () => {
+    getJsonMock.mockResolvedValue({ id: "api-1", state: "working" });
+    postJsonMock.mockResolvedValue({ ok: true });
+    await run("--session", "api-1", "--option", "approved", "--challenge", "chal-1");
+    expect(getJsonMock).not.toHaveBeenCalled();
+    expect(postJsonMock).toHaveBeenCalledExactlyOnceWith(
+      "/tmp/dist/cli.js",
+      "/sessions/api-1/answer",
+      { challenge: "chal-1", decision: "approved" },
+      "/tmp/answer.yaml",
+    );
+  });
+
+  it("surfaces the daemon refusal of a mismatched challenge", async () => {
+    const retired = Object.assign(new Error("Interface approval request retired"), {
+      statusCode: 409,
+    });
+    postJsonMock.mockRejectedValue(retired);
     await expect(
-      run("--session", "api-1", "--option", "approved", "--challenge", "chal-1"),
-    ).rejects.toThrow("No pending interface approval for api-1 matches --challenge");
-    expect(postJsonMock).not.toHaveBeenCalled();
+      run("--session", "api-1", "--option", "approved", "--challenge", "chal-2"),
+    ).rejects.toThrow("Interface approval request retired");
+    expect(postJsonMock).toHaveBeenCalledTimes(1);
     expect(stdout).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["text", ["free text"]],
+    ["an invalid option", ["--option", "revoked"]],
+    ["repeated options", ["--option", "approved", "--option", "approved"]],
+  ])("refuses a reviewed challenge with %s before any request", async (_label, args) => {
+    await expect(run("--session", "api-1", "--challenge", "chal-1", ...args)).rejects.toThrow(
+      "approved or --option rejected",
+    );
+    expect(getJsonMock).not.toHaveBeenCalled();
+    expect(postJsonMock).not.toHaveBeenCalled();
   });
 
   it.each(["", " "])("refuses an empty challenge %j without looking up a request", async (id) => {
@@ -205,8 +228,7 @@ describe("answer CLI", () => {
     expect(postJsonMock).not.toHaveBeenCalled();
   });
 
-  it("reports a daemon conflict after lookup without retrying or acknowledging approval", async () => {
-    getJsonMock.mockResolvedValue({ id: "api-1", request: consent });
+  it("reports a daemon conflict without lookup, retrying or acknowledging approval", async () => {
     const superseded = Object.assign(new Error("Interface approval challenge was superseded"), {
       statusCode: 409,
     });
@@ -214,7 +236,7 @@ describe("answer CLI", () => {
     await expect(
       run("--session", "api-1", "--option", "approved", "--challenge", "chal-1"),
     ).rejects.toBe(superseded);
-    expect(getJsonMock).toHaveBeenCalledTimes(1);
+    expect(getJsonMock).not.toHaveBeenCalled();
     expect(postJsonMock).toHaveBeenCalledExactlyOnceWith(
       "/tmp/dist/cli.js",
       "/sessions/api-1/answer",
