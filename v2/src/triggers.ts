@@ -101,6 +101,7 @@ interface StartConfiguredTriggersDeps {
   sessionService: SessionService;
   autoPing: AutoPingService;
   sendAdmissions?: TriggerSendAdmissions;
+  activation?: Promise<boolean>;
   logger?: TriggerLogger;
   // Read-only predicate for the host-wide memory-guard hold (see
   // session-service.ts's updateMemoryHold). Optional with a default of
@@ -109,10 +110,16 @@ interface StartConfiguredTriggersDeps {
   // dozens of fixtures build `sessionService` as `as never` and would pass
   // typecheck while throwing "is not a function" at runtime.
   memoryHoldEngaged?: () => boolean;
+  isTriggerSendAllowed?: (sessionId: string, triggerId: string) => boolean;
   isRebootRestorePending?: (sessionId: string) => boolean;
   // Owner notice for a dropped send trigger; same optional-dep shape as
   // `memoryHoldEngaged`, default no-op.
   noticeBlockedTrigger?: (sessionId: string, triggerId: string) => void;
+  noticePrOwnerBlockedTrigger?: (
+    sessionId: string,
+    triggerId: string,
+    batch: PersistedSendBatch,
+  ) => void;
 }
 
 interface PendingBatch {
@@ -985,6 +992,8 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
   const memoryHoldEngaged = deps.memoryHoldEngaged ?? (() => false);
   const isRebootRestorePending = deps.isRebootRestorePending ?? (() => false);
   const noticeBlockedTrigger = deps.noticeBlockedTrigger ?? (() => {});
+  const allowsSend = (session: Pick<SessionView, "id" | "allowedTriggers">, triggerId: string) =>
+    deps.isTriggerSendAllowed?.(session.id, triggerId) ?? isSendTriggerAllowed(session, triggerId);
   const unsubscribers: Array<() => void> = [];
   const inFlight = new Set<Promise<void>>();
   const pendingBatches = new Map<string, PendingBatch>();
@@ -1002,6 +1011,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
   let autoCloseTimer: NodeJS.Timeout | null = null;
   let stopPromise: Promise<void> | undefined;
   let stopped = false;
+  let automationReady = deps.activation === undefined;
   let restorePending = true;
   const interactiveFlushTimers = new Set<NodeJS.Timeout>();
   const isStopped = (): boolean => stopped;
@@ -1614,16 +1624,25 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       };
       let accepted = false;
       let denied = false;
+      let permissionDenied = false;
       const ownerGated = isOwnerGatedBatch(batch.eventName, submission.serialize());
       const laneVerdictBatch = ownerGated && !isPrAlertEvent(batch.eventName);
       const recipient = () => readSession(deps.config.dataDir, submission.sessionId) ?? session;
       // A label wake is bound to the PR it was queued on: recheck the session's binding at submission.
       const labelWake = submission.holdsLabelWake?.() === true;
-      const guarded = ownerGated || labelWake;
+      const guarded = ownerGated || labelWake || deps.isTriggerSendAllowed !== undefined;
       const allowDelivery = () => {
+        const permission =
+          deps.isTriggerSendAllowed?.(submission.sessionId, batch.triggerId) ??
+          isSendTriggerAllowed(recipient(), batch.triggerId);
+        if (!permission) {
+          permissionDenied = true;
+          denied = true;
+          return false;
+        }
+        if (!ownerGated && !labelWake) return true;
         const current = recipient();
         const allowed =
-          isSendTriggerAllowed(current, batch.triggerId) &&
           (!ownerGated ||
             allowsPrAlertBatch(deps.config.dataDir, current, submission.serialize())) &&
           (!labelWake ||
@@ -1741,7 +1760,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
                   claimed = { ...latest, claim: latest.claim };
                   claimedRevision = latest.revision ?? 0;
                 }
-                if (!laneVerdictBatch) {
+                if (permissionDenied || !laneVerdictBatch) {
                   if (moved) {
                     refundSubmitted();
                     persistResult();
@@ -1753,6 +1772,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
                     })
                   ) {
                     clearBatch(queueKey, batch, { deletePersisted: false });
+                    if (permissionDenied) logPermissionDrop(batch, recipient());
                   }
                   return { status: "suppressed" };
                 }
@@ -1776,10 +1796,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
                   exhaustedVerdicts,
                 );
                 // One path, merged or not: verdicts stay charged, the rest was never sent.
-                if (
-                  !batch.batch.isEmpty() &&
-                  (stripped || isSendTriggerAllowed(current, batch.triggerId))
-                ) {
+                if (!batch.batch.isEmpty() && (stripped || allowsSend(current, batch.triggerId))) {
                   refundAttemptsExcept(verdicts);
                   persistResult();
                 } else if (
@@ -2094,7 +2111,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       !stopped &&
       pendingSpawns.get(work.workId) === work &&
       readPendingSpawnWork(deps.config.dataDir).get(work.workId)?.revision === work.revision;
-    if (!current()) return;
+    if (!automationReady || !current()) return;
     const data = work.eventData;
     const externalId =
       WORK_ITEM_NEW_EVENT_NAMES.has(work.eventName) && isWorkItemEventData(data)
@@ -2274,29 +2291,32 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
     }
   };
 
-  const dropNotAllowed = (
-    queueKey: string,
+  const logPermissionDrop = (
     batch: PendingBatch,
-    session: SessionView,
-    ids: { sessionId: string; projectId: string; sourceId: string; triggerId: string },
+    session: Pick<SessionView, "id" | "closeoutOwner">,
   ): void => {
-    clearBatch(queueKey, batch);
+    const { projectId, sourceId, triggerId } = batch;
+    const sessionId = session.id;
     logTriggerEvent(deps.config.dataDir, "trigger.send.dropped", {
       level: "warn",
-      ...ids,
-      message: `Dropped queued trigger update for ${ids.sessionId}: trigger ${ids.triggerId} is not allowed`,
+      sessionId,
+      projectId,
+      sourceId,
+      triggerId,
+      message: `Dropped queued trigger update for ${sessionId}: trigger ${triggerId} is not allowed`,
       details: {
         reason: "trigger_not_allowed",
       },
     });
     logger.warn(
-      `[trigger:${ids.projectId}/${ids.triggerId}] dropped queued update: trigger not allowed for ${ids.sessionId}`,
+      `[trigger:${projectId}/${triggerId}] dropped queued update: trigger not allowed for ${sessionId}`,
     );
-    if (session.closeoutOwner === true) noticeBlockedTrigger(ids.sessionId, ids.triggerId);
+    deps.noticePrOwnerBlockedTrigger?.(sessionId, triggerId, batch.batch.serialize());
+    if (session.closeoutOwner === true) noticeBlockedTrigger(sessionId, triggerId);
   };
 
   const flushPending = async (queueKey: string, batch: PendingBatch): Promise<void> => {
-    if (stopped || sendAdmissions.has(queueKey)) return;
+    if (stopped || !automationReady || sendAdmissions.has(queueKey)) return;
     const ready = await autoPing.withRouteLock(batch.routeFingerprint, async () =>
       readReadyBatch(queueKey, batch),
     );
@@ -2337,13 +2357,8 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       return;
     }
 
-    if (!isSendTriggerAllowed(session, batch.triggerId)) {
-      dropNotAllowed(queueKey, batch, session, {
-        sessionId: batch.batch.sessionId,
-        projectId: batch.projectId,
-        sourceId: batch.sourceId,
-        triggerId: batch.triggerId,
-      });
+    if (!allowsSend(session, batch.triggerId)) {
+      if (clearBatch(queueKey, batch)) logPermissionDrop(batch, session);
       return;
     }
 
@@ -2573,7 +2588,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         merged,
       },
     });
-    if (storageOnly || isStopped()) return;
+    if (storageOnly || (!automationReady && !(await deps.activation)) || isStopped()) return;
     scheduleFlushLoop();
     if (activeClaim) return;
 
@@ -2618,13 +2633,8 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       return;
     }
 
-    if (!isSendTriggerAllowed(session, triggerId)) {
-      dropNotAllowed(queueKey, batch, session, {
-        sessionId: sendBatch.sessionId,
-        projectId,
-        sourceId: trigger.source,
-        triggerId,
-      });
+    if (!allowsSend(session, triggerId)) {
+      if (clearBatch(queueKey, batch)) logPermissionDrop(batch, session);
       return;
     }
 
@@ -2821,7 +2831,6 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
   autoPing.setConfiguredRouteAuthorities(configuredRouteAuthorities);
   reloadPendingBatches();
   for (const queueKey of sendAdmissions.keys()) scheduleAdmission(queueKey);
-  for (const work of pendingSpawns.values()) enqueue(spawnQueueKey(work), () => flushSpawn(work));
   scheduleFlushLoop();
 
   for (const [projectId, project] of Object.entries(deps.config.projects)) {
@@ -2927,16 +2936,24 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
     }
   }
 
-  if (autoCloseChecks.length > 0) {
-    for (const check of autoCloseChecks) {
-      check();
-    }
-    autoCloseTimer = setInterval(() => {
+  const startExecution = (): void => {
+    if (stopped) return;
+    automationReady = true;
+    for (const work of pendingSpawns.values()) enqueue(spawnQueueKey(work), () => flushSpawn(work));
+    if (autoCloseChecks.length === 0) return;
+    const checkAutoClose = (): void => {
       if (stopped) return;
-      for (const check of autoCloseChecks) {
-        check();
-      }
-    }, WORK_ITEM_AUTO_COMPLETE_CHECK_INTERVAL_MS);
+      for (const check of autoCloseChecks) check();
+    };
+    checkAutoClose();
+    autoCloseTimer = setInterval(checkAutoClose, WORK_ITEM_AUTO_COMPLETE_CHECK_INTERVAL_MS);
+  };
+  if (deps.activation) {
+    void deps.activation.then((active) => {
+      if (active) startExecution();
+    });
+  } else {
+    startExecution();
   }
 
   const drainRejections = async (): Promise<void> => {

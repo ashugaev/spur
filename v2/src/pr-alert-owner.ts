@@ -58,7 +58,7 @@ export function allowsPrAlertIdentity(
 }
 
 // The session's current workspace PR binding is the PR the signal is about.
-function isCurrentPr(
+export function isCurrentPr(
   dataDir: string,
   session: SessionRecord,
   identity: Pick<ReviewEventData, "prUrl" | "prNumber" | "repo">,
@@ -79,7 +79,7 @@ function isCurrentPr(
 }
 
 // The workspace founder, or a session handed off from it, directly or along a handoff chain.
-function isWorkspaceFounderLine(dataDir: string, session: SessionRecord): boolean {
+export function isWorkspaceFounderLine(dataDir: string, session: SessionRecord): boolean {
   const workspaceId = workspaceIdOf(session);
   const visited = new Set<string>();
   let current: SessionRecord | null = session;
