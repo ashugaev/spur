@@ -84314,6 +84314,58 @@ describe("SessionService", () => {
       },
     );
 
+    it.each(["committed", "launched error"] as const)(
+      "restore input custody holds a malformed unknown receipt on the new pane (%s)",
+      async (mode) => {
+        mockClaudeJsonlState("waiting");
+        mockExitedThenRestoredProcess();
+        const service = await createDisposedSessionService();
+        const at = new Date(Date.now() + 1_000).toISOString();
+        const failed = { message: "old input", at: "2026-03-18T09:00:00Z" };
+        const prior = runningSession({
+          status: "stopped",
+          agentSessionId: "native",
+          agentLaunchId: "old-launch",
+          submitUnconfirmedAt: at,
+          submitInputReceipt: null,
+          submitFailedMessage: failed,
+          queuedMessageTyped: { message: "old input", typedAt: at },
+          queuedMessages: { messages: ["old input", "independent"], awaitingPrompt: false },
+        });
+        const sessions = createSessionStore(prior);
+        if (mode === "launched error") {
+          waitForTmuxReadyMock.mockRejectedValueOnce(new Error("post-provisional failed"));
+          await expect(service.restore(prior.id)).rejects.toThrow("post-provisional failed");
+        } else {
+          await service.restore(prior.id);
+        }
+        const restored = await service.get(prior.id);
+        const stored = requireFixtureValue(sessions.get(prior.id));
+        expect(stored.agentLaunchId).not.toBe(prior.agentLaunchId);
+        expect(stored.submitUnconfirmedAt).toBe(at);
+        expect(stored.submitInputReceipt).toBeNull();
+        expect(stored.queuedMessageTyped).toBeUndefined();
+        expect(stored.submitFailedMessage).toEqual(failed);
+        expect(stored.queuedMessages).toEqual({
+          messages: ["old input", "independent"],
+          awaitingPrompt: true,
+        });
+        expect(restored.submitInputUnknown).toBe(true);
+        expect(sendMessageToTmuxMock.mock.calls.map((call) => call[1])).not.toContain("old input");
+        sendMessageToTmuxMock.mockClear();
+        sendSubmitKeyToTmuxMock.mockClear();
+        await expect(service.submitPendingLaunch(prior.id)).rejects.toThrow("inspect the session");
+        await expect(service.resolveSubmitFailure(prior.id, "retry")).rejects.toThrow(
+          "inspect the session",
+        );
+        await expect(service.resolveSubmitFailure(prior.id, "dismiss")).rejects.toThrow(
+          "inspect the session",
+        );
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+        expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+      },
+    );
+
     it.each([
       "normal",
       "live timeout",

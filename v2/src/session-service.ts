@@ -2509,6 +2509,13 @@ function submitPending(
   return session.submitUnconfirmedAt !== undefined || session.submitInputReceipt === null;
 }
 
+// Active and malformed receipts both hold old-pane input across a restore.
+function holdsRestoreInput(
+  session: Pick<SessionRecord, "submitUnconfirmedAt" | "submitInputReceipt">,
+): boolean {
+  return session.submitInputReceipt === null || activeInputReceipt(session) !== undefined;
+}
+
 function assertNoUnresolvedInput(session: SessionRecord): void {
   if (isInputConfirmationUnknown(session)) {
     throw new LaunchPromptPendingError(
@@ -35545,7 +35552,6 @@ export class SessionService {
     delete record.submitRequeuedMessage;
     delete record.submitFailedMessage;
     delete record.finalQuestionAnswers;
-    delete record.submitInputReceipt;
     if (requiresExitProof) delete record.handoffLaunchUnconfirmed;
     if (record.spawnIntent) this.retireDurableSpawn(record);
     else writeSession(this.config.dataDir, record);
@@ -37215,18 +37221,28 @@ export class SessionService {
     let restorePredecessor: SessionRecord | undefined;
     let preserveRestoreFailureNotice = false;
     const transferRestoreInput = (previous: SessionRecord): SessionRecord => {
-      const receipt = activeInputReceipt(previous);
-      if (!receipt) return previous;
+      if (!holdsRestoreInput(previous)) return previous;
       preserveRestoreFailureNotice = true;
       const queue = queuedMessages(previous);
-      const carriesInput = (text: string): boolean =>
-        queuedEntryCarries(text, receipt.message) || queuedEntryCarries(receipt.message, text);
       const {
         queuedMessageTyped: typed,
-        submitUnconfirmedAt: _hold,
+        submitUnconfirmedAt: hold,
         submitInputReceipt: _receipt,
         ...base
       } = previous;
+      const receipt = activeInputReceipt(previous);
+      if (!receipt)
+        return withQueuedMessages(
+          {
+            ...base,
+            ...(hold !== undefined ? { submitUnconfirmedAt: hold } : {}),
+            submitInputReceipt: null,
+          },
+          queue,
+          true,
+        );
+      const carriesInput = (text: string): boolean =>
+        queuedEntryCarries(text, receipt.message) || queuedEntryCarries(receipt.message, text);
       const canRetire =
         restorePredecessor !== undefined &&
         isDeepStrictEqual(activeInputReceipt(restorePredecessor), receipt) &&
@@ -37252,11 +37268,20 @@ export class SessionService {
       const withNotice = previous.submitFailedMessage
         ? { ...base, submitFailedMessage: previous.submitFailedMessage }
         : base;
+      const withUnknown: SessionRecord =
+        previous.submitInputReceipt === null
+          ? {
+              ...withNotice,
+              ...(previous.submitUnconfirmedAt !== undefined
+                ? { submitUnconfirmedAt: previous.submitUnconfirmedAt }
+                : {}),
+              submitInputReceipt: null,
+            }
+          : withNotice;
       return withQueuedMessages(
-        withNotice,
+        withUnknown,
         queuedMessages(previous),
-        activeInputReceipt(previous) !== undefined ||
-          previous.queuedMessages?.awaitingPrompt === true,
+        holdsRestoreInput(previous) || previous.queuedMessages?.awaitingPrompt === true,
       );
     };
 
@@ -37417,7 +37442,7 @@ export class SessionService {
           throw new Error(`Session ${sessionId} changed during restore`);
         }
         restorePredecessor = structuredClone(latest);
-        preserveRestoreFailureNotice = activeInputReceipt(latest) !== undefined;
+        preserveRestoreFailureNotice = holdsRestoreInput(latest);
         await this.killAgentPaneAndConfirmExit(current, {
           failOnSurvivors: true,
           ...(operation ? { operation } : {}),
@@ -37831,8 +37856,8 @@ export class SessionService {
         }
         const hasRestoreCustody =
           preserveRestoreFailureNotice ||
-          activeInputReceipt(restorePredecessor ?? current) !== undefined ||
-          activeInputReceipt(latest) !== undefined;
+          holdsRestoreInput(restorePredecessor ?? current) ||
+          holdsRestoreInput(latest);
         const cleanupGenerationMatches =
           cleanupGeneration !== null &&
           (await this.paneGenerationMatches(latest, cleanupGeneration));
