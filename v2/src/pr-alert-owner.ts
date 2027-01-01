@@ -130,7 +130,7 @@ export function mayProvePrHeadByLiveBranch(
   dataDir: string,
   session: SessionRecord,
   sessions: readonly SessionRecord[],
-  winners: Map<string, string | null> = new Map(),
+  winners: Map<string, string | null>,
 ): boolean {
   if (!passesLiveBranchChecks(dataDir, session)) return false;
   const workspaceId = workspaceIdOf(session);

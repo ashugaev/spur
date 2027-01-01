@@ -313,7 +313,7 @@ describe("explicit PR alert policy", () => {
       directories.push(dataDir);
       writeWorkspaceState(dataDir, "api-1", { pr });
       const founder = session("api-1");
-      expect(mayProvePrHeadByLiveBranch(dataDir, founder, [founder])).toBe(false);
+      expect(mayProvePrHeadByLiveBranch(dataDir, founder, [founder], new Map())).toBe(false);
     });
 
     it("rejects a founder whose workspace is bound to another PR", async () => {
@@ -323,7 +323,7 @@ describe("explicit PR alert policy", () => {
         pr: { ...pr, number: 43, url: "https://github.com/example/repo/pull/43" },
       });
       const founder = bound("api-1");
-      expect(mayProvePrHeadByLiveBranch(dataDir, founder, [founder])).toBe(false);
+      expect(mayProvePrHeadByLiveBranch(dataDir, founder, [founder], new Map())).toBe(false);
     });
   });
 });
