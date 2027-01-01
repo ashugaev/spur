@@ -707,23 +707,41 @@ describe("work-item registry", () => {
     ).toBeUndefined();
   });
 
-  it("round-trips the pending gated baseline marker and persists only the literal true", async () => {
+  it("round-trips the gated baseline and persists the owned-once marker only as the literal true", async () => {
     const dataDir = await newDataDir();
-    const snapshot = { prNumber: 42, signals: new Map(), gatedBaselinePending: true as const };
+    const conflict = {
+      key: "merge_conflict",
+      kind: "merge_conflict" as const,
+      text: "conflict",
+      revision: "h1:b1",
+    };
+    const snapshot = {
+      prNumber: 42,
+      signals: new Map(),
+      gatedBaseline: new Map([[conflict.key, conflict]]),
+      gatedOwnedOnce: true as const,
+    };
     writeReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1", snapshot);
     expect(readReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1")).toEqual(
       snapshot,
     );
+    writeReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1", {
+      prNumber: 42,
+      signals: new Map(),
+      gatedBaseline: new Map(),
+    });
+    const empty = readReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1");
+    expect(empty?.gatedBaseline).toEqual(new Map());
+    expect(empty?.gatedOwnedOnce).toBeUndefined();
     for (const value of [false, "true", 1]) {
       writeReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1", {
         prNumber: 42,
         signals: new Map(),
-        gatedBaselinePending: value as unknown as true,
+        gatedOwnedOnce: value as unknown as true,
       });
-      expect(
-        readReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1")
-          ?.gatedBaselinePending,
-      ).toBeUndefined();
+      const read = readReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1");
+      expect(read?.gatedOwnedOnce).toBeUndefined();
+      expect(read?.gatedBaseline).toBeUndefined();
     }
   });
 

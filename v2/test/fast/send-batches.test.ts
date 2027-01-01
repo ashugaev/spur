@@ -493,6 +493,20 @@ describe("GitHub batch", () => {
     expect(formatted).not.toContain("CI");
   });
 
+  it("prune() drops a queued gated signal kept only in the snapshot's gated baseline", async () => {
+    const { readGitHubSourceSnapshot } = await import("../../src/metadata.js");
+    const conflict = { key: "merge_conflict", kind: "merge_conflict" as const, text: "conflict" };
+    const batch = makeBatch({ signals: [conflict] });
+    const snapshot = {
+      ...storedSnapshot([]),
+      gatedBaseline: new Map([[conflict.key, conflict]]),
+    };
+    vi.mocked(readGitHubSourceSnapshot).mockReturnValue(snapshot);
+
+    batch.prune("/data");
+    expect(batch.isEmpty()).toBe(true);
+  });
+
   it("prune() with null snapshot removes all signals", async () => {
     const { readGitHubSourceSnapshot } = await import("../../src/metadata.js");
     vi.mocked(readGitHubSourceSnapshot).mockReturnValue(null);

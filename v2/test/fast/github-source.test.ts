@@ -2630,7 +2630,11 @@ describe("github source", () => {
               // The successor carries the delivered request and sees only the new conflict.
               expect(emitsFor(emit, "github:changes_requested", "api-e5f6")).toHaveLength(0);
               expect(emitsFor(emit, "github:merge_conflict", "api-e5f6")).toHaveLength(1);
-              expect(predecessorWrites().at(-1)?.signals.has("changes_requested")).toBe(true);
+              // Superseded: gated history stays in its baseline, out of its saved signals.
+              expect(predecessorWrites().at(-1)?.gatedBaseline?.has("changes_requested")).toBe(
+                true,
+              );
+              expect(predecessorWrites().at(-1)?.signals.has("changes_requested")).toBe(false);
               expect(gatedEmits(emit, "api-a1b2")).toHaveLength(0);
               listSessionsMock.mockReturnValue([parked(), newer("killed")]);
               await repoll(handle, view, LIVE);
@@ -2680,13 +2684,20 @@ describe("github source", () => {
                 const view = crView();
                 let { emit, handle } = await startCycle([parked(), newer()], view);
                 expect(gatedEmits(emit, "api-e5f6")).toHaveLength(0);
-                expect(successorWrites().at(-1)?.gatedBaselinePending).toBe(true);
-                expect(predecessorWrites().at(-1)?.signals.has("changes_requested")).toBe(true);
+                expect(successorWrites().at(-1)?.gatedBaseline?.has("changes_requested")).toBe(
+                  true,
+                );
+                expect(successorWrites().at(-1)?.gatedOwnedOnce).toBeUndefined();
+                expect(predecessorWrites().at(-1)?.gatedBaseline?.has("changes_requested")).toBe(
+                  true,
+                );
 
                 const detachedConflict = dirtyView({ reviewDecision: "CHANGES_REQUESTED" });
                 await repoll(handle, detachedConflict, "HEAD");
                 expect(gatedEmits(emit, "api-e5f6")).toHaveLength(0);
-                expect(predecessorWrites().at(-1)?.signals.has("changes_requested")).toBe(true);
+                expect(predecessorWrites().at(-1)?.gatedBaseline?.has("changes_requested")).toBe(
+                  true,
+                );
                 if (restart) {
                   handle.stop();
                   restartFrom(["api-a1b2", "api-e5f6"]);
@@ -2696,7 +2707,7 @@ describe("github source", () => {
                 await repoll(handle, detachedConflict, LIVE);
                 expect(emitsFor(emit, "github:changes_requested", "api-e5f6")).toHaveLength(0);
                 expect(emitsFor(emit, "github:merge_conflict", "api-e5f6")).toHaveLength(1);
-                expect(successorWrites().at(-1)?.gatedBaselinePending).toBeUndefined();
+                expect(successorWrites().at(-1)?.gatedOwnedOnce).toBe(true);
                 await repoll(handle, detachedConflict, LIVE);
                 expect(gatedEmits(emit, "api-e5f6")).toHaveLength(1);
                 handle.stop();
@@ -2715,7 +2726,8 @@ describe("github source", () => {
               const detached = writeReviewSourceSnapshotMock.mock.calls.at(
                 -1,
               )?.[5] as StoredReviewSnapshot;
-              expect(detached.gatedBaselinePending).toBe(true);
+              expect(detached.gatedBaseline?.has("changes_requested")).toBe(true);
+              expect(detached.gatedOwnedOnce).toBeUndefined();
 
               readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", detached]]));
               readCurrentBranchMock.mockResolvedValue(LIVE);
@@ -2725,23 +2737,12 @@ describe("github source", () => {
               // No carry: the request is a silent baseline; the active conflict replays once.
               expect(emitsFor(second, "github:changes_requested")).toHaveLength(0);
               expect(emitsFor(second, "github:merge_conflict")).toHaveLength(1);
-              expect(lastSnapshot().gatedBaselinePending).toBeUndefined();
+              expect(lastSnapshot().gatedOwnedOnce).toBe(true);
               expect(lastSnapshot().signals.has("changes_requested")).toBe(true);
             });
 
-            it("keeps the pending marker through a poll whose ownership is disproven", async () => {
+            it("keeps the baseline unchanged through a poll whose ownership is disproven", async () => {
               seedPredecessor(storedSnapshot([crStored]));
-              const pending: StoredReviewSnapshot = {
-                ...storedSnapshot([]),
-                labelEventsBaselined: IDENTITY,
-                gatedBaselinePending: true,
-              };
-              readReviewSourceSnapshotsMock.mockReturnValue(
-                new Map([
-                  ["api-a1b2", { ...storedSnapshot([crStored]), labelEventsBaselined: IDENTITY }],
-                  ["api-e5f6", pending],
-                ]),
-              );
               listSessionsMock.mockReturnValue([parked(), newer()]);
               readCurrentBranchMock.mockResolvedValue(LIVE);
               readBranchPushUrlMock.mockResolvedValue("git@github.com:elsewhere/fork.git");
@@ -2749,7 +2750,8 @@ describe("github source", () => {
               const emit = vi.fn();
               await pollOnce(emit);
               expect(gatedEmits(emit, "api-e5f6")).toHaveLength(0);
-              expect(successorWrites().at(-1)?.gatedBaselinePending).toBe(true);
+              expect(successorWrites().at(-1)?.gatedBaseline?.has("changes_requested")).toBe(true);
+              expect(successorWrites().at(-1)?.gatedOwnedOnce).toBeUndefined();
 
               restartFrom(["api-a1b2", "api-e5f6"]);
               readBranchPushUrlMock.mockResolvedValue("git@github.com:acme/api.git");
@@ -2757,10 +2759,10 @@ describe("github source", () => {
               const proven = vi.fn();
               await pollOnce(proven);
               expect(emitsFor(proven, "github:changes_requested", "api-e5f6")).toHaveLength(0);
-              expect(successorWrites().at(-1)?.gatedBaselinePending).toBeUndefined();
+              expect(successorWrites().at(-1)?.gatedOwnedOnce).toBe(true);
             });
 
-            it("marks the baseline pending when the push destination is wrong, and does not re-emit once corrected", async () => {
+            it("keeps the carried baseline when the push destination is wrong, and does not re-emit once corrected", async () => {
               seedPredecessor(storedSnapshot([crStored]));
               const onHead = { ...newer(), branch: LIVE };
               listSessionsMock.mockReturnValue([parked(), onHead]);
@@ -2769,7 +2771,8 @@ describe("github source", () => {
               const wrong = vi.fn();
               await pollOnce(wrong);
               expect(gatedEmits(wrong, "api-e5f6")).toHaveLength(0);
-              expect(successorWrites().at(-1)?.gatedBaselinePending).toBe(true);
+              expect(successorWrites().at(-1)?.gatedBaseline?.has("changes_requested")).toBe(true);
+              expect(successorWrites().at(-1)?.gatedOwnedOnce).toBeUndefined();
 
               restartFrom(["api-a1b2", "api-e5f6"]);
               readBranchPushUrlMock.mockResolvedValue("git@github.com:acme/api.git");
@@ -2777,7 +2780,7 @@ describe("github source", () => {
               const fixed = vi.fn();
               await pollOnce(fixed);
               expect(emitsFor(fixed, "github:changes_requested", "api-e5f6")).toHaveLength(0);
-              expect(successorWrites().at(-1)?.gatedBaselinePending).toBeUndefined();
+              expect(successorWrites().at(-1)?.gatedOwnedOnce).toBe(true);
             });
 
             it("carries through a predecessor that never proved ownership", async () => {
@@ -2801,15 +2804,16 @@ describe("github source", () => {
               readSessionMock.mockImplementation((_dataDir: string, id: string) =>
                 id === "api-a1b2" ? parked() : id === "api-c3d4" ? middle : null,
               );
-              const pendingMiddle: StoredReviewSnapshot = {
+              // The middle session never owned the head: it holds what it carried, in its baseline only.
+              const carriedMiddle: StoredReviewSnapshot = {
                 ...storedSnapshot([]),
                 labelEventsBaselined: IDENTITY,
-                gatedBaselinePending: true,
+                gatedBaseline: new Map([["changes_requested", crStored]]),
               };
               readReviewSourceSnapshotsMock.mockReturnValue(
                 new Map([
                   ["api-a1b2", { ...storedSnapshot([crStored]), labelEventsBaselined: IDENTITY }],
-                  ["api-c3d4", pendingMiddle],
+                  ["api-c3d4", carriedMiddle],
                 ]),
               );
               listSessionsMock.mockReturnValue([parked(), middle, last]);
@@ -2817,7 +2821,7 @@ describe("github source", () => {
               const emit = vi.fn();
               await pollOnce(emit);
               expect(emitsFor(emit, "github:changes_requested", "api-e5f6")).toHaveLength(0);
-              expect(successorWrites().at(-1)?.gatedBaselinePending).toBeUndefined();
+              expect(successorWrites().at(-1)?.gatedOwnedOnce).toBe(true);
               expect(successorWrites().at(-1)?.signals.has("changes_requested")).toBe(true);
             });
 
@@ -2831,7 +2835,8 @@ describe("github source", () => {
               const written = writeReviewSourceSnapshotMock.mock.calls.at(
                 -1,
               )?.[5] as StoredReviewSnapshot;
-              expect(written.gatedBaselinePending).toBe(true);
+              expect(written.gatedBaseline).toBeDefined();
+              expect(written.gatedOwnedOnce).toBeUndefined();
 
               readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", written]]));
               ghMock
@@ -2846,7 +2851,7 @@ describe("github source", () => {
               await pollOnce(emit);
               expect(emitsFor(emit, "github:comment")).toHaveLength(1);
               expect(gatedEmits(emit)).toHaveLength(0);
-              expect(lastSnapshot().gatedBaselinePending).toBe(true);
+              expect(lastSnapshot().gatedOwnedOnce).toBeUndefined();
             });
 
             it("keeps restore marker and rollback id per session", async () => {
@@ -2911,15 +2916,18 @@ describe("github source", () => {
               readCurrentBranchMock.mockResolvedValue("HEAD");
               const { emit, handle } = await startCycle([parked(), newer()], dirtyView());
               expect(emitsFor(emit, "github:merge_conflict", "api-e5f6")).toHaveLength(0);
-              expect(successorWrites().at(-1)?.signals.has("merge_conflict")).toBe(false);
-              expect(successorWrites().at(-1)?.gatedBaselinePending).toBe(true);
+              // Detached: the carried conflict survives GitHub reproducing it, in the baseline
+              // and (detached owner) in the saved signals.
+              expect(successorWrites().at(-1)?.gatedBaseline?.has("merge_conflict")).toBe(true);
+              expect(successorWrites().at(-1)?.signals.has("merge_conflict")).toBe(true);
+              expect(successorWrites().at(-1)?.gatedOwnedOnce).toBeUndefined();
               await repoll(handle, dirtyView(), LIVE);
               const proven = emitsFor(emit, "github:merge_conflict", "api-e5f6");
               expect(proven).toHaveLength(1);
               expect((proven[0]?.[1] as { signals: ReviewSignal[] }).signals[0]?.revision).toBe(
                 "h1:b1",
               );
-              expect(successorWrites().at(-1)?.gatedBaselinePending).toBeUndefined();
+              expect(successorWrites().at(-1)?.gatedOwnedOnce).toBe(true);
               await repoll(handle, dirtyView(), LIVE);
               expect(emitsFor(emit, "github:merge_conflict", "api-e5f6")).toHaveLength(1);
               handle.stop();
@@ -2942,6 +2950,109 @@ describe("github source", () => {
               await repoll(handle, dirtyView(), LIVE);
               expect(emitsFor(emit, "github:merge_conflict", "api-e5f6")).toHaveLength(1);
               handle.stop();
+            });
+
+            describe("persisted owner-gated baseline", () => {
+              const h1b1 = () => conflictSignal({ revision: "h1:b1", changeKey: "h1:b1" });
+              const conflictsFor = (emit: ReturnType<typeof vi.fn>) =>
+                emitsFor(emit, "github:merge_conflict");
+              const restartFromLast = () =>
+                readReviewSourceSnapshotsMock.mockReturnValue(
+                  new Map([["api-a1b2", lastSnapshot()]]),
+                );
+
+              it("T30: a request that lands while a founder is detached emits once at proof", async () => {
+                readReviewSourceSnapshotsMock.mockReturnValue(new Map());
+                readCurrentBranchMock.mockResolvedValue("HEAD");
+                const { emit, handle } = await startCycle([spawnNamed()], prView());
+                expect(gatedEmits(emit)).toHaveLength(0);
+                const requested = prView({ reviewDecision: "CHANGES_REQUESTED" });
+                await repoll(handle, requested, "HEAD");
+                expect(gatedEmits(emit)).toHaveLength(0);
+                await repoll(handle, requested, LIVE);
+                expect(emitsFor(emit, "github:changes_requested")).toHaveLength(1);
+                await repoll(handle, requested, LIVE);
+                expect(emitsFor(emit, "github:changes_requested")).toHaveLength(1);
+                handle.stop();
+              });
+
+              it("T31: a superseded predecessor saves its conflict in the baseline, not in signals", async () => {
+                seedPredecessor(storedSnapshot([h1b1()]));
+                const { handle } = await startCycle([parked(), newer()], dirtyView());
+                handle.stop();
+                const written = predecessorWrites().at(-1);
+                expect(written?.signals.has("merge_conflict")).toBe(false);
+                expect(written?.gatedBaseline?.has("merge_conflict")).toBe(true);
+              });
+
+              it("T32: a legacy snapshot upgrades without replaying what it held", async () => {
+                readReviewSourceSnapshotsMock.mockReturnValue(
+                  new Map([["api-a1b2", storedSnapshot([h1b1()])]]),
+                );
+                listSessionsMock.mockReturnValue([makeSession()]);
+                mockLifecyclePoll(dirtyView());
+                const emit = vi.fn();
+                await pollOnce(emit);
+                expect(conflictsFor(emit)).toHaveLength(0);
+                expect(lastSnapshot().gatedBaseline?.has("merge_conflict")).toBe(true);
+                expect(lastSnapshot().gatedOwnedOnce).toBe(true);
+              });
+
+              it("T32b: a legacy snapshot that lacked the conflict emits it once", async () => {
+                readReviewSourceSnapshotsMock.mockReturnValue(
+                  new Map([["api-a1b2", storedSnapshot([])]]),
+                );
+                listSessionsMock.mockReturnValue([makeSession()]);
+                mockLifecyclePoll(dirtyView());
+                const first = vi.fn();
+                await pollOnce(first);
+                expect(conflictsFor(first)).toHaveLength(1);
+                expect(lastSnapshot().gatedBaseline?.has("merge_conflict")).toBe(true);
+                expect(lastSnapshot().gatedOwnedOnce).toBe(true);
+                restartFromLast();
+                mockLifecyclePoll(dirtyView());
+                const second = vi.fn();
+                await pollOnce(second);
+                expect(conflictsFor(second)).toHaveLength(0);
+              });
+
+              it("T33: a detached owner keeps the gated signals GitHub still reproduces", async () => {
+                readReviewSourceSnapshotsMock.mockReturnValue(
+                  new Map([["api-a1b2", storedSnapshot([h1b1()])]]),
+                );
+                listSessionsMock.mockReturnValue([spawnNamed()]);
+                readCurrentBranchMock.mockResolvedValue("HEAD");
+                mockLifecyclePoll(dirtyView());
+                const emit = vi.fn();
+                await pollOnce(emit);
+                expect(conflictsFor(emit)).toHaveLength(0);
+                expect(lastSnapshot().signals.has("merge_conflict")).toBe(true);
+                expect(lastSnapshot().gatedBaseline?.has("merge_conflict")).toBe(true);
+              });
+
+              it("T34: a signal filtered by another session's claim emits once the claim lifts", async () => {
+                readReviewSourceSnapshotsMock.mockReturnValue(
+                  new Map([["api-a1b2", storedSnapshot([])]]),
+                );
+                listSessionsMock.mockReturnValue([makeSession()]);
+                readPrAlertOwnershipMock.mockReturnValue({ state: "owned", sessionId: "other" });
+                mockLifecyclePoll(dirtyView());
+                const claimed = vi.fn();
+                await pollOnce(claimed);
+                expect(conflictsFor(claimed)).toHaveLength(0);
+                expect(lastSnapshot().gatedBaseline?.has("merge_conflict")).toBe(false);
+                restartFromLast();
+                readPrAlertOwnershipMock.mockReturnValue({ state: "unclaimed" });
+                mockLifecyclePoll(dirtyView());
+                const released = vi.fn();
+                await pollOnce(released);
+                expect(conflictsFor(released)).toHaveLength(1);
+                restartFromLast();
+                mockLifecyclePoll(dirtyView());
+                const again = vi.fn();
+                await pollOnce(again);
+                expect(conflictsFor(again)).toHaveLength(0);
+              });
             });
           });
         });

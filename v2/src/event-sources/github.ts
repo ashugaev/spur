@@ -232,6 +232,21 @@ function parseResetDeadlineMs(text: string, nowMs: number): number | null {
   return null;
 }
 
+/**
+ * The owner-gated signals a stored snapshot accounts for on this PR: its persisted baseline,
+ * or for a legacy snapshot the gated entries of its signals.
+ */
+function storedGatedBaseline(
+  stored: StoredReviewSnapshot | undefined,
+  prNumber: number,
+): Map<string, ReviewSignal> | undefined {
+  if (stored?.prNumber !== prNumber) return undefined;
+  return (
+    stored.gatedBaseline ??
+    new Map([...stored.signals].filter(([, signal]) => isOwnerGatedSignal(signal)))
+  );
+}
+
 function emitSignalsByKind(
   deps: SourceStartDeps<GitHubSourceConfig>,
   data: Omit<ReviewEventData, "signals">,
@@ -742,12 +757,11 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
           if (!predecessor || workspaceIdOf(predecessor) !== workspaceIdOf(session))
             return undefined;
           visited.add(predecessor.id);
-          // Same number is not the same PR: a snapshot without the recorded identity never
-          // carries. A pending snapshot holds no established gated baseline: keep walking up.
+          // Same number is not the same PR: a snapshot without the recorded identity never carries.
           const stored = cycleStartSnapshots.get(predecessor.id);
           const baseline =
-            stored?.labelEventsBaselined === prIdentity && stored.gatedBaselinePending !== true
-              ? reviewSnapshotBaseline(stored, prNumber)
+            stored?.labelEventsBaselined === prIdentity
+              ? storedGatedBaseline(stored, prNumber)
               : undefined;
           if (baseline) return baseline;
           current = predecessor;
@@ -835,69 +849,87 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
           const priorSnapshot = snapshots.get(session.id);
           const prIdentity = reviewPrIdentity(collected.data);
           const ownPrevious = reviewSnapshotBaseline(priorSnapshot, collected.data.prNumber);
-          // Owner-gated kinds get a first observation until the session owns the PR head: on
-          // its first snapshot, and while a poll that could not own it left the marker set.
-          // Other kinds always diff against the session's own snapshot.
-          const gatedFirst = !ownPrevious || priorSnapshot?.gatedBaselinePending === true;
-          const carried = gatedFirst
-            ? handoffBaseline(session, collected.data.prNumber, prIdentity)
-            : undefined;
-          const gatedPrevious = gatedFirst ? carried : ownPrevious;
-          const next = new Map(collected.snapshot);
-          // UNKNOWN mergeability is not proof the conflict cleared: keep the prior
-          // signal so the flap neither re-emits it nor mints a clear id. Holds read only
-          // the session's own snapshot: a carried signal would be written as its own.
-          const heldConflict = ownPrevious?.get("merge_conflict");
-          if (collected.mergeableUnknown && !next.has("merge_conflict") && heldConflict) {
-            next.set("merge_conflict", heldConflict);
-          }
-          const heldOutOfDate = ownPrevious?.get("out_of_date");
-          if (collected.mergeableUnknown && !next.has("out_of_date") && heldOutOfDate) {
-            next.set("out_of_date", heldOutOfDate);
-          }
-          // Ownership unproven (detached HEAD, other branch): keep a prior owner-gated
-          // signal only while GitHub still yields it for an owner with the same text and
-          // revision. Anything else drops silently; the owner re-emits it once proven.
-          if (collected.ownerGatedIfOwned) {
-            for (const [key, signal] of ownPrevious ?? []) {
-              if (next.has(key) || !isOwnerGatedSignal(signal)) continue;
-              const candidate = collected.ownerGatedIfOwned.get(key);
-              if (candidate && !reviewSignalChanged(signal, candidate)) next.set(key, signal);
-            }
-          }
+          // Owner-gated signals live apart from `signals`: `gatedBaseline` is what this session
+          // has accounted for. It grows only at an owning poll or its first observation, and
+          // otherwise only shrinks. A legacy snapshot (no baseline) counts as owned once.
+          const ownGated = storedGatedBaseline(priorSnapshot, collected.data.prNumber);
+          const gatedBase =
+            ownGated ?? handoffBaseline(session, collected.data.prNumber, prIdentity);
+          const ownedOnce =
+            ownPrevious !== undefined &&
+            (priorSnapshot?.gatedOwnedOnce === true || priorSnapshot?.gatedBaseline === undefined);
+          const owner = collected.ownsPr;
+          const gated = owner
+            ? new Map([...collected.snapshot].filter(([, signal]) => isOwnerGatedSignal(signal)))
+            : collected.ownerGated?.signals;
           const alertReady = allowsPrAlertIdentity(deps.dataDir, session, collected.data);
           const alertOwner = readPrAlertOwnership(deps.dataDir, workspaceIdOf(session));
           const rollbackId =
             alertReady && alertOwner.state === "owned" && alertOwner.sessionId === session.id
               ? alertOwner.ownerRollbackId
               : undefined;
-          // Unproven ownership: every owner-gated entry in next is a held one, so no path
-          // may promote or replay it, and neither the rollback id nor the restore marker
-          // is consumed until ownership is proven.
-          const ownerUnproven = collected.ownerGatedIfOwned !== undefined;
+          // A non-owner promotes and replays nothing. One that may still own the head (unproven,
+          // superseded) also keeps the rollback id and restore marker for its owning poll.
+          const deferred = collected.ownerGated !== undefined;
           const recheckRollback =
-            !ownerUnproven &&
-            rollbackId !== undefined &&
-            rollbackId !== priorSnapshot?.ownerRollbackId;
-          const observedRollbackId = ownerUnproven
+            owner && rollbackId !== undefined && rollbackId !== priorSnapshot?.ownerRollbackId;
+          const observedRollbackId = deferred
             ? priorSnapshot?.ownerRollbackId
             : (rollbackId ?? priorSnapshot?.ownerRollbackId);
-          if (!alertReady) {
-            for (const kind of PR_ALERT_KINDS) next.delete(kind);
+          // G_eff: the gated signals after the UNKNOWN hold and the per-session filters.
+          const gatedEff = gated ? new Map(gated) : undefined;
+          if (gatedEff) {
+            // UNKNOWN mergeability is not proof the conflict cleared: keep the session's own
+            // baselined signal so the flap neither re-emits it nor mints a clear id.
+            if (collected.mergeableUnknown) {
+              for (const key of ["merge_conflict", "out_of_date"]) {
+                const held = ownGated?.get(key);
+                if (held && !gatedEff.has(key)) gatedEff.set(key, held);
+              }
+            }
+            if (!alertReady) {
+              for (const kind of PR_ALERT_KINDS) gatedEff.delete(kind);
+            }
+            const verdictKeys = [...gatedEff.keys()].filter(isLaneVerdictKey);
+            if (
+              verdictKeys.length > 0 &&
+              !allowsLaneVerdict(deps.dataDir, session, collected.data)
+            ) {
+              for (const key of verdictKeys) gatedEff.delete(key);
+            }
+            const firstCi = gatedEff.get("ci_failed");
+            if (
+              firstCi &&
+              !firstCi.ciRun &&
+              !gatedBase?.has("ci_failed") &&
+              alertOwner.state === "owned"
+            ) {
+              gatedEff.delete("ci_failed");
+            }
           }
-          const verdictKeys = [...next.keys()].filter(isLaneVerdictKey);
-          if (verdictKeys.length > 0 && !allowsLaneVerdict(deps.dataDir, session, collected.data)) {
-            for (const key of verdictKeys) next.delete(key);
+          let nextGatedBaseline = gatedBase;
+          if (gatedEff) {
+            nextGatedBaseline =
+              !gatedBase || owner
+                ? gatedEff
+                : new Map(
+                    [...gatedBase].filter(([key, signal]) => {
+                      const current = gatedEff.get(key);
+                      return current !== undefined && !reviewSignalChanged(signal, current);
+                    }),
+                  );
           }
-          const firstCi = next.get("ci_failed");
-          if (
-            firstCi &&
-            !firstCi.ciRun &&
-            !gatedPrevious?.has("ci_failed") &&
-            readPrAlertOwnership(deps.dataDir, workspaceIdOf(session)).state === "owned"
-          ) {
-            next.delete("ci_failed");
-          }
+          const next = new Map(
+            [...collected.snapshot].filter(([, signal]) => !isOwnerGatedSignal(signal)),
+          );
+          // Saved gated signals drive prune and delivery liveness: the owner's own, a detached
+          // owner's reproduced history, and nothing for a superseded or unowned session.
+          const savedGated = owner
+            ? gatedEff
+            : collected.ownerGated?.superseded === false
+              ? nextGatedBaseline
+              : undefined;
+          for (const [key, signal] of savedGated ?? []) next.set(key, signal);
           const changedAgainst = (baseline: Map<string, ReviewSignal>) =>
             [...next.values()].filter((signal) =>
               reviewSignalChanged(baseline.get(signal.key), signal),
@@ -909,18 +941,18 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
             priorSnapshot?.prNumber === collected.data.prNumber
               ? priorSnapshot.mergeConflictClearId
               : undefined;
+          const conflictNow = (gatedEff ?? next).has("merge_conflict");
+          const conflictBefore = gatedEff
+            ? ownGated?.has("merge_conflict")
+            : ownPrevious?.has("merge_conflict");
           const mergeConflictClearId =
-            !next.has("merge_conflict") && (!priorClearId || ownPrevious?.has("merge_conflict"))
-              ? randomUUID()
-              : priorClearId;
-          // Set by a gated-first poll that does not own the head (unproven, disproven or
-          // ineligible); kept until a poll owns it.
-          const gatedBaselinePending = gatedFirst && !collected.ownsPr;
+            !conflictNow && (!priorClearId || conflictBefore) ? randomUUID() : priorClearId;
           const nextSnapshot: StoredReviewSnapshot = {
             prNumber: collected.data.prNumber,
             signals: next,
             labelEventsBaselined: prIdentity,
-            ...(gatedBaselinePending ? { gatedBaselinePending: true as const } : {}),
+            ...(nextGatedBaseline ? { gatedBaseline: nextGatedBaseline } : {}),
+            ...(ownedOnce || owner ? { gatedOwnedOnce: true as const } : {}),
             ...(mergeConflictClearId !== undefined ? { mergeConflictClearId } : {}),
             ...(observedRollbackId !== undefined ? { ownerRollbackId: observedRollbackId } : {}),
           };
@@ -946,18 +978,18 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
             );
             lifecycleBaselined.add(session.id);
           }
-          // A carried baseline only covers owner-gated signals: own-feedback filtering is
-          // per session id, so predecessor-authored feedback would diff as new here.
+          // Own-feedback filtering is per session id, so predecessor-authored feedback would
+          // diff as new here: only owner-gated signals diff against a carried baseline.
           const initial = emitInitial
             ? [...next.values()].filter((signal) => !signal.resolvedThread)
             : [];
           const changedOwn = ownPrevious ? changedAgainst(ownPrevious) : initial;
           let gatedCandidates: ReviewSignal[] = [];
-          if (!gatedFirst) gatedCandidates = changedOwn.filter(isOwnerGatedSignal);
-          else if (collected.ownsPr) {
-            gatedCandidates = (carried ? changedAgainst(carried) : initial).filter(
-              isOwnerGatedSignal,
-            );
+          if (owner && gatedEff) {
+            const active = [...gatedEff.values()];
+            gatedCandidates = gatedBase
+              ? active.filter((signal) => reviewSignalChanged(gatedBase.get(signal.key), signal))
+              : active.filter((signal) => emitInitial && !signal.resolvedThread);
           }
           const candidates = [
             ...changedOwn.filter((signal) => !isOwnerGatedSignal(signal)),
@@ -965,18 +997,18 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
           ];
           if (recheckRollback) {
             for (const key of PR_ALERT_KINDS) {
-              const active = next.get(key);
+              const active = gatedEff?.get(key);
               if (key === "ci_failed" && !active?.ciRun) continue;
               if (active && !candidates.some((candidate) => candidate.kind === active.kind))
                 candidates.push(active);
             }
           }
-          // A conflict or CI failure present at the first observation (no snapshot,
-          // rebind, dropped snapshot) pings even when the source does not emit initial
-          // state. Auto-ping dedupe bounds replays after restart.
-          if (gatedFirst && !ownerUnproven) {
+          // A conflict or CI failure present at the session's first owning poll pings even
+          // when the source does not emit initial state. Auto-ping dedupe bounds replays
+          // after restart.
+          if (owner && !ownedOnce) {
             for (const key of PR_ALERT_KINDS) {
-              const first = next.get(key);
+              const first = gated?.has(key) ? gatedEff?.get(key) : undefined;
               // CI without a head commit has no dedupe key: never replay it unguarded.
               if (key === "ci_failed" && !first?.ciRun) continue;
               if (first && !candidates.includes(first)) candidates.push(first);
@@ -991,8 +1023,8 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
               (baselined || !LIFECYCLE_KINDS.has(signal.kind)) &&
               (labelsBaselined || !LABEL_KINDS.has(signal.kind)),
           );
-          if (restoreReplayId && !ownerUnproven) {
-            const mergeConflictSignal = next.get("merge_conflict");
+          if (restoreReplayId && !deferred) {
+            const mergeConflictSignal = gatedEff?.get("merge_conflict");
             if (mergeConflictSignal) {
               // A restore re-delivers the active conflict once: the stored restore id makes
               // a per-restore revision that passes the (head, base) dedupe; a marker that

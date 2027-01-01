@@ -319,11 +319,10 @@ export type GitHubCollectedSignals = {
   /** The session owns the PR head (or has no bound PR), so owner-gated signals are in `snapshot`. */
   ownsPr: boolean;
   /**
-   * Set only while ownership of the PR head is unproven (detached HEAD, unreadable or other
-   * branch): the owner-gated signals an owner would see now, so a held signal is kept only
-   * when GitHub still reproduces it.
+   * Set only for a session that does not own the head but may (unproven live branch, or
+   * superseded by a newer workspace member): the owner-gated signals an owner would see now.
    */
-  ownerGatedIfOwned?: Map<string, ReviewSignal>;
+  ownerGated?: { signals: Map<string, ReviewSignal>; superseded: boolean };
 };
 
 /** Snapshot kinds produced only for the session that owns the PR head. */
@@ -338,8 +337,11 @@ export function isOwnerGatedSignal(signal: ReviewSignal): boolean {
   return OWNER_GATED_KINDS.has(signal.kind) || isLaneVerdictKey(signal.key);
 }
 
-/** Resolved head repository of the session's branch, or "unproven" when the live branch is unknown. */
-type ExpectedHead = PrRepoSlug | "unproven" | null;
+/**
+ * Resolved head repository of the session's branch; "unproven" when the live branch is unknown,
+ * "superseded" when a newer workspace member owns the head.
+ */
+type ExpectedHead = PrRepoSlug | "unproven" | "superseded" | null;
 
 /** Whether a session may prove PR head ownership through its live worktree branch. */
 export type LiveBranchRole = "owner" | "superseded" | "ineligible";
@@ -1337,6 +1339,7 @@ function collectSignalsFromNode(
   const matchingHead =
     expectedHead !== null &&
     expectedHead !== "unproven" &&
+    expectedHead !== "superseded" &&
     expectedHead.host.toLowerCase() === prHost.toLowerCase() &&
     headParts?.length === 2 &&
     headParts[0]?.toLowerCase() === expectedHead.owner.toLowerCase() &&
@@ -1358,14 +1361,15 @@ function collectSignalsFromNode(
       ignoreChecks,
     );
   const collected = collect(ownsPr, staged);
-  if (expectedHead !== "unproven") return collected;
+  if (expectedHead !== "unproven" && expectedHead !== "superseded") return collected;
   // Scratch staging: the second pass re-derives the same ignored feedback keys.
   const ifOwned = collect(true, { pagination: null, ignoredFeedback: [] });
   return {
     ...collected,
-    ownerGatedIfOwned: new Map(
-      [...ifOwned.snapshot].filter(([, signal]) => isOwnerGatedSignal(signal)),
-    ),
+    ownerGated: {
+      signals: new Map([...ifOwned.snapshot].filter(([, signal]) => isOwnerGatedSignal(signal))),
+      superseded: expectedHead === "superseded",
+    },
   };
 }
 
@@ -2414,8 +2418,7 @@ async function runReviewRepoBatch(
         // predicate reads disk, so ask it only when the spawn branch does not prove the head.
         const role = branchToProve === null ? (liveBranchOwner?.(session) ?? "ineligible") : null;
         if (role === "superseded") {
-          // A newer workspace member owns the head: keep only the history GitHub still reproduces.
-          expectedHead = "unproven";
+          expectedHead = "superseded";
         } else if (role === "owner") {
           let liveBranch = proofs.liveBranches.get(session.worktreePath);
           if (!liveBranch) {

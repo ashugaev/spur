@@ -1288,11 +1288,14 @@ function writePrivateJsonFile(path: string, value: unknown): void {
 }
 
 /**
- * A persisted review snapshot. `gatedBaselinePending` is set while the session's owner-gated
- * signals still await their first observation: written by a poll that could not own the PR head,
- * cleared by the first poll that does. Only the literal `true` persists.
+ * A persisted review snapshot. `gatedBaseline` is the session's owner-gated signals as last
+ * observed for this PR: it grows only on owning polls or at first observation. `gatedOwnedOnce`
+ * is set once an owning poll has replayed held alerts. Only the literal `true` persists.
  */
-export type StoredReviewSnapshot = ReviewSnapshot & { gatedBaselinePending?: true };
+export type StoredReviewSnapshot = ReviewSnapshot & {
+  gatedBaseline?: Map<string, ReviewSignal>;
+  gatedOwnedOnce?: true;
+};
 
 // Discriminates the current envelope (`{prNumber, signals}`) from the legacy
 // on-disk shape (a bare `ReviewSignal[]`) purely on `Array.isArray` — no
@@ -1328,7 +1331,16 @@ function parseReviewSnapshot(path: string): StoredReviewSnapshot {
     ...(typeof envelope?.labelEventsBaselined === "string" && envelope.labelEventsBaselined
       ? { labelEventsBaselined: envelope.labelEventsBaselined }
       : {}),
-    ...(envelope?.gatedBaselinePending === true ? { gatedBaselinePending: true as const } : {}),
+    ...(Array.isArray(envelope?.gatedBaseline)
+      ? {
+          gatedBaseline: new Map(
+            (envelope.gatedBaseline as ReviewSignal[]).map(
+              (signal) => [signal.key, signal] satisfies [string, ReviewSignal],
+            ),
+          ),
+        }
+      : {}),
+    ...(envelope?.gatedOwnedOnce === true ? { gatedOwnedOnce: true as const } : {}),
     signals: new Map(
       (signalsRaw ?? []).map((signal) => [signal.key, signal] satisfies [string, ReviewSignal]),
     ),
@@ -3503,7 +3515,10 @@ export function writeReviewSourceSnapshot(
     ...(snapshot.labelEventsBaselined !== undefined
       ? { labelEventsBaselined: snapshot.labelEventsBaselined }
       : {}),
-    ...(snapshot.gatedBaselinePending === true ? { gatedBaselinePending: true } : {}),
+    ...(snapshot.gatedBaseline !== undefined
+      ? { gatedBaseline: [...snapshot.gatedBaseline.values()] }
+      : {}),
+    ...(snapshot.gatedOwnedOnce === true ? { gatedOwnedOnce: true } : {}),
   });
 }
 
