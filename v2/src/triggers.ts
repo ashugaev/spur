@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { AuthorizationCooldownError } from "./auth-accounts.js";
 import { autoPingRouteFingerprint, type AutoPingService } from "./auto-ping.js";
 import { writeStderr } from "./io.js";
 import { allowsPrAlertBatch, isOwnerGatedBatch, isPrAlertEvent } from "./pr-alert-owner.js";
@@ -31,6 +33,7 @@ import {
 } from "./metadata.js";
 import {
   isStaleParked,
+  isTerminalSessionStatus,
   WORK_ITEM_NEW_EVENT_NAMES,
   SCRIPT_ITEM_NEW_EVENT,
   DELIVERY_MAX_ATTEMPTS,
@@ -44,6 +47,7 @@ import {
   type TriggerSpawnBlockConfig,
   type SpawnTriggerConfig,
   type WorkItemEventData,
+  type WorkItemLifecycleRecord,
   type PersistedSpawnWork,
 } from "./types.js";
 import type { EventBus } from "./event-bus.js";
@@ -107,6 +111,7 @@ interface StartConfiguredTriggersDeps {
   // typecheck while throwing "is not a function" at runtime.
   memoryHoldEngaged?: () => boolean;
   isTriggerSendAllowed?: (sessionId: string, triggerId: string) => boolean;
+  isRebootRestorePending?: (sessionId: string) => boolean;
   // Owner notice for a dropped send trigger; same optional-dep shape as
   // `memoryHoldEngaged`, default no-op.
   noticeBlockedTrigger?: (sessionId: string, triggerId: string) => void;
@@ -167,6 +172,8 @@ const DEFAULT_TRIGGER_LOGGER: TriggerLogger = {
 // busy pane, queue behind another send's withPaneWriteLock (session-service.ts),
 // so worst case elapsed time is unbounded, not just the backoff sum.
 const DELIVERY_RETRY_BASE_MS = 10_000;
+const TRIGGER_POLL_MS = 5_000;
+const WORK_ITEM_SPAWN_MAX_ATTEMPTS = 8;
 // A person is waiting on an interactive batch (Telegram): it waits for the
 // agent to be idle this long, not the 30s review window. Two seconds still
 // merges a message split into several by the client.
@@ -251,6 +258,7 @@ function sessionAllowsWorkItemReplacement(session: SessionView): boolean {
 type WorkItemSuppressReason =
   | "work_item_pending"
   | "work_item_completed"
+  | "work_item_retry_exhausted"
   | "owner_completed"
   | "owner_active"
   | "owner_not_replaceable"
@@ -266,60 +274,100 @@ async function shouldClaimWorkItemSpawn(
   dataDir: string,
   service: SessionService,
   projectId: string,
-  triggerId: string,
   sourceId: string,
   workItemData: WorkItemEventData,
   autoClose: boolean,
-  spawnWorkId?: string,
+  spawnWorkId: string,
+  current: () => boolean,
 ): Promise<WorkItemSuppressed | null> {
-  const existing = readWorkItemLifecycles(dataDir, projectId, sourceId).get(
-    workItemData.externalId,
-  );
-  if (existing?.state === "pending") {
-    if (spawnWorkId !== undefined && existing.spawnWorkId === spawnWorkId) return null;
-    return { reason: "work_item_pending" };
-  }
-  if (existing?.state === "completed") {
-    return { reason: "work_item_completed", ownerSessionId: existing.sessionId };
-  }
-  if (existing?.state === "running") {
-    try {
-      const session = await service.get(existing.sessionId);
-      if (session.status === "completed") {
-        recordWorkItemLifecycle(dataDir, projectId, sourceId, {
-          ...existing,
-          state: "completed",
-          completedAt: new Date().toISOString(),
-        });
-        return { reason: "owner_completed", ownerSessionId: existing.sessionId };
-      }
-      if (
-        session.status === "running" &&
-        (ACTIVE_WORK_ITEM_STATES.has(session.state) || isLiveServerErrorWedge(session))
-      ) {
-        return { reason: "owner_active", ownerSessionId: existing.sessionId };
-      }
-      if (!sessionAllowsWorkItemReplacement(session)) {
-        return { reason: "owner_not_replaceable", ownerSessionId: existing.sessionId };
-      }
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      if (!isSessionNotFoundError(message)) {
-        return {
-          reason: "owner_load_failed",
-          ownerSessionId: existing.sessionId,
-          error: message,
-        };
-      }
+  const readClaim = () =>
+    readWorkItemLifecycles(dataDir, projectId, sourceId).get(workItemData.externalId);
+  let existing = readClaim();
+  while (existing) {
+    if (existing.state === "pending") {
+      return existing.spawnWorkId === spawnWorkId ? null : { reason: "work_item_pending" };
     }
+    if (existing.state === "completed") {
+      return { reason: "work_item_completed", ownerSessionId: existing.sessionId };
+    }
+    if (existing.state === "failed") {
+      if (existing.retryExhausted) return { reason: "work_item_retry_exhausted" };
+      break;
+    }
+    const ownerSessionId = existing.sessionId;
+    const result = await service.get(ownerSessionId).then(
+      (session) => ({ session }),
+      (error: unknown) => ({ error }),
+    );
+    if (!current()) return null;
+    const latest = readClaim();
+    if (!isDeepStrictEqual(existing, latest)) {
+      existing = latest;
+      continue;
+    }
+    if ("error" in result) {
+      const message = result.error instanceof Error ? result.error.message : String(result.error);
+      if (!isSessionNotFoundError(message)) {
+        return { reason: "owner_load_failed", ownerSessionId, error: message };
+      }
+      break;
+    }
+    const { session } = result;
+    if (session.status === "completed") {
+      recordWorkItemLifecycle(dataDir, projectId, sourceId, {
+        ...existing,
+        state: "completed",
+        completedAt: new Date().toISOString(),
+      });
+      return { reason: "owner_completed", ownerSessionId };
+    }
+    if (
+      session.status === "running" &&
+      (ACTIVE_WORK_ITEM_STATES.has(session.state) || isLiveServerErrorWedge(session))
+    ) {
+      return { reason: "owner_active", ownerSessionId };
+    }
+    if (!sessionAllowsWorkItemReplacement(session)) {
+      return { reason: "owner_not_replaceable", ownerSessionId };
+    }
+    break;
   }
 
   recordWorkItemLifecycle(dataDir, projectId, sourceId, {
     ...createWorkItemLifecycleBase(workItemData, autoClose),
     state: "pending",
-    ...(spawnWorkId !== undefined ? { spawnWorkId } : {}),
+    spawnWorkId,
   });
   return null;
+}
+
+function nextSpawnRetry(work: PersistedSpawnWork): { blockIndex: number; at: number } | undefined {
+  if (
+    work.anchorSessionId === undefined &&
+    (work.lastSessionId !== undefined ||
+      work.blocks.some((block) => block.state === "failed" && block.sessionId !== undefined))
+  ) {
+    return undefined;
+  }
+  let next: { blockIndex: number; at: number } | undefined;
+  for (const [blockIndex, block] of work.blocks.entries()) {
+    if (
+      block.state === "failed" &&
+      block.retryAt !== undefined &&
+      (!next || block.retryAt < next.at)
+    )
+      next = { blockIndex, at: block.retryAt };
+  }
+  return next;
+}
+
+function retireUnsettledSpawnBlocks(work: PersistedSpawnWork, error: string): void {
+  for (const [index, block] of work.blocks.entries()) {
+    if (block.state === "pending")
+      work.blocks[index] = { birthKey: block.birthKey, state: "failed", error };
+    if (block.state === "failed") delete block.retryAt;
+  }
+  work.nextBlockIndex = work.blocks.length;
 }
 
 async function runSpawnTrigger(
@@ -336,9 +384,15 @@ async function runSpawnTrigger(
   deskGroup: boolean | undefined,
   eventData: unknown,
   logger: TriggerLogger,
-  queue: { work: PersistedSpawnWork; current(): boolean; save(): boolean },
+  queue: {
+    work: PersistedSpawnWork;
+    current(): boolean;
+    save(): boolean;
+    retryIndex?: number;
+    isRebootRestorePending(sessionId: string): boolean;
+  },
 ): Promise<void> {
-  const { work } = queue;
+  const { work, retryIndex } = queue;
   logTriggerEvent(dataDir, "trigger.spawn.matched", {
     level: "info",
     projectId,
@@ -364,24 +418,25 @@ async function runSpawnTrigger(
     if (autoClose && !workItemData) {
       throw new Error(`Cannot auto-complete ${eventName}: incompatible work-item payload`);
     }
-    if (workItemData && work.nextBlockIndex > 0) {
+    if (workItemData && work.lastSessionId !== undefined) {
       const claim = readWorkItemLifecycles(dataDir, projectId, sourceId).get(
         workItemData.externalId,
       );
       if (claim?.state === "pending" && claim.spawnWorkId !== work.workId)
         throw new Error("Work item claimed by another spawn intention");
     }
-    if (workItemData && work.nextBlockIndex === 0) {
+    if (workItemData && work.lastSessionId === undefined) {
       const suppressed = await shouldClaimWorkItemSpawn(
         dataDir,
         service,
         projectId,
-        triggerId,
         sourceId,
         workItemData,
         autoClose === true,
         work.workId,
+        queue.current,
       );
+      if (!queue.current()) return;
       if (suppressed) {
         logTriggerEvent(dataDir, "trigger.spawn.suppressed", {
           level: suppressed.reason === "owner_load_failed" ? "warn" : "info",
@@ -404,24 +459,38 @@ async function runSpawnTrigger(
             `[trigger:${projectId}/${triggerId}] suppressed work item ${workItemData.externalId}: ${suppressed.error}`,
           );
         }
-        work.nextBlockIndex = work.blocks.length;
-        for (const block of work.blocks)
-          if (block.state === "pending")
-            Object.assign(block, { state: "failed", error: suppressed.reason });
+        retireUnsettledSpawnBlocks(work, suppressed.reason);
         queue.save();
         return;
       }
     }
 
-    let anchorSessionId = work.anchorSessionId;
-    for (const [blockIndex, block] of blocks.entries()) {
-      if (blockIndex < work.nextBlockIndex) continue;
+    const firstBlockIndex = retryIndex ?? work.nextBlockIndex;
+    const endBlockIndex = retryIndex === undefined ? blocks.length : retryIndex + 1;
+    for (let blockIndex = firstBlockIndex; blockIndex < endBlockIndex; blockIndex += 1) {
+      const block = blocks[blockIndex];
+      const previous = work.blocks[blockIndex];
+      if (!block || !previous) throw new Error(`Missing spawn block ${blockIndex}`);
       if (!queue.current()) return;
+      const anchorSessionId = work.anchorSessionId;
       if (anchorSessionId !== undefined) {
-        const anchor = await service.get(anchorSessionId);
+        const anchor = await service.get(anchorSessionId).catch((error: unknown) => {
+          if (error instanceof Error && isSessionNotFoundError(error.message)) return null;
+          throw error;
+        });
         if (!queue.current()) return;
-        if (anchor.status !== "running" || !anchor.workspaceExists)
+        if (anchor?.status !== "running" || !anchor.workspaceExists) {
+          const operation = anchor?.lifecycle.operation;
+          if (
+            anchor &&
+            !isTerminalSessionStatus(anchor.status) &&
+            (queue.isRebootRestorePending(anchorSessionId) ||
+              (operation?.action === "restore" && operation.phase === "pending"))
+          ) {
+            return;
+          }
           throw new Error(`Desk anchor unavailable: ${anchorSessionId}`);
+        }
       }
       const isAnchorBlock = deskGroup === true && anchorSessionId === undefined;
       if (isAnchorBlock && blockIndex > 0) {
@@ -429,6 +498,10 @@ async function runSpawnTrigger(
           `[trigger:${projectId}/${triggerId}] promoting spawn block ${blockIndex} to desk anchor: earlier anchor spawn failed`,
         );
       }
+      const { birthKey } = previous;
+      let attempts: number | undefined;
+      let retryAt: number | undefined;
+      let retainedSessionId: string | undefined;
       try {
         const renderedPrompt = renderSpawnPrompt(block.prompt, eventData);
         const blockRestrictWrites = block.restrictWrites ?? restrictWrites;
@@ -455,32 +528,44 @@ async function runSpawnTrigger(
             : {}),
         };
         if (!queue.current()) return;
-        const birthKey = `${work.workId}:${blockIndex}`;
         let session: SessionView;
         let spawnFailure: { error: unknown } | undefined;
         try {
           session = await service.spawn(spawnRequest, { triggerBirthKey: birthKey });
         } catch (error) {
           const birth = service.getTriggerBirth(projectId, birthKey, spawnRequest);
-          if (!birth) throw error;
+          if (!birth) {
+            if (workItemData && (work.lastSessionId === undefined || deskGroup === true)) {
+              attempts = (previous.state === "failed" ? (previous.attempts ?? 0) : 0) + 1;
+              const cooldownAt =
+                error instanceof AuthorizationCooldownError
+                  ? Date.parse(error.cooldownUntil ?? "")
+                  : NaN;
+              if (attempts < WORK_ITEM_SPAWN_MAX_ATTEMPTS) {
+                const now = Date.now();
+                retryAt =
+                  cooldownAt > now ? cooldownAt : now + TRIGGER_POLL_MS * 2 ** (attempts - 1);
+              }
+            }
+            throw error;
+          }
+          retainedSessionId = birth.id;
           spawnFailure = { error };
           session = await service.get(birth.id);
         }
         if (!queue.current()) return;
         const birth = service.getTriggerBirth(projectId, birthKey, spawnRequest);
         if (session.status === "killed" || birth?.status === "killed") {
+          retainedSessionId = session.id;
           if (spawnFailure) throw spawnFailure.error;
           throw new Error(`Spawn cancelled for ${session.id}`);
         }
         work.blocks[blockIndex] = { birthKey, state: "succeeded", sessionId: session.id };
-        work.nextBlockIndex = blockIndex + 1;
+        if (retryIndex === undefined) work.nextBlockIndex = blockIndex + 1;
         work.lastSessionId = session.id;
-        if (isAnchorBlock) {
-          anchorSessionId = session.id;
-          work.anchorSessionId = session.id;
-        }
+        if (isAnchorBlock) work.anchorSessionId = session.id;
         if (!queue.save()) return;
-        if (workItemData) {
+        if (workItemData && !deskGroup) {
           recordWorkItemLifecycle(dataDir, projectId, sourceId, {
             ...createWorkItemLifecycleBase(workItemData, autoClose === true),
             state: "running",
@@ -516,20 +601,16 @@ async function runSpawnTrigger(
         }
         const message = error instanceof Error ? error.message : String(error);
         work.blocks[blockIndex] = {
-          birthKey: `${work.workId}:${blockIndex}`,
+          birthKey,
           state: "failed",
           error: message,
+          ...(attempts !== undefined ? { attempts } : {}),
+          ...(retryAt !== undefined ? { retryAt } : {}),
+          ...(retainedSessionId !== undefined ? { sessionId: retainedSessionId } : {}),
         };
-        work.nextBlockIndex = blockIndex + 1;
+        if (retryIndex === undefined) work.nextBlockIndex = blockIndex + 1;
         work.failures.push(message);
         if (!queue.save()) return;
-        if (workItemData && work.lastSessionId === undefined) {
-          recordWorkItemLifecycle(dataDir, projectId, sourceId, {
-            ...createWorkItemLifecycleBase(workItemData, autoClose === true),
-            state: "failed",
-            error: message,
-          });
-        }
         logTriggerEvent(dataDir, "trigger.spawn.failed", {
           level: "error",
           projectId,
@@ -551,29 +632,9 @@ async function runSpawnTrigger(
   } catch (error) {
     if (!queue.current()) return;
     const message = error instanceof Error ? error.message : String(error);
-    for (let index = work.nextBlockIndex; index < work.blocks.length; index += 1)
-      work.blocks[index] = {
-        birthKey: `${work.workId}:${index}`,
-        state: "failed",
-        error: message,
-      };
-    work.nextBlockIndex = work.blocks.length;
+    retireUnsettledSpawnBlocks(work, message);
     work.failures.push(message);
     if (!queue.save()) return;
-    const claim = workItemData
-      ? readWorkItemLifecycles(dataDir, projectId, sourceId).get(workItemData.externalId)
-      : undefined;
-    if (
-      workItemData &&
-      work.lastSessionId === undefined &&
-      (claim === undefined || (claim.state === "pending" && claim.spawnWorkId === work.workId))
-    ) {
-      recordWorkItemLifecycle(dataDir, projectId, sourceId, {
-        ...createWorkItemLifecycleBase(workItemData, autoClose === true),
-        state: "failed",
-        error: message,
-      });
-    }
     logTriggerEvent(dataDir, "trigger.spawn.failed", {
       level: "error",
       projectId,
@@ -929,6 +990,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
     rejectedSendsByPolicy.get(autoPing) ?? new Map<string, DefiniteSendRejection>();
   rejectedSendsByPolicy.set(autoPing, rejectedSends);
   const memoryHoldEngaged = deps.memoryHoldEngaged ?? (() => false);
+  const isRebootRestorePending = deps.isRebootRestorePending ?? (() => false);
   const noticeBlockedTrigger = deps.noticeBlockedTrigger ?? (() => {});
   const allowsSend = (session: Pick<SessionView, "id" | "allowedTriggers">, triggerId: string) =>
     deps.isTriggerSendAllowed?.(session.id, triggerId) ?? isSendTriggerAllowed(session, triggerId);
@@ -2013,7 +2075,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         });
       }
       stopFlushIfIdle();
-    }, 5_000);
+    }, TRIGGER_POLL_MS);
   };
 
   const enqueue = (queueKey: string, task: () => Promise<void>): void => {
@@ -2041,7 +2103,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
   const spawnQueueKey = (work: PersistedSpawnWork): string => {
     const data = work.eventData;
     return WORK_ITEM_NEW_EVENT_NAMES.has(work.eventName) && isWorkItemEventData(data)
-      ? `${work.projectId}:${work.triggerId}:${work.sourceId}:work-item:${data.externalId}`
+      ? `work-item:${JSON.stringify([work.projectId, work.sourceId, data.externalId])}`
       : `spawn:${work.workId}`;
   };
   const flushSpawn = async (work: PersistedSpawnWork): Promise<void> => {
@@ -2049,8 +2111,65 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       !stopped &&
       pendingSpawns.get(work.workId) === work &&
       readPendingSpawnWork(deps.config.dataDir).get(work.workId)?.revision === work.revision;
-    if (!automationReady || !current() || work.notBeforeAt > Date.now() || memoryHoldEngaged())
-      return;
+    if (!automationReady || !current()) return;
+    const data = work.eventData;
+    const externalId =
+      WORK_ITEM_NEW_EVENT_NAMES.has(work.eventName) && isWorkItemEventData(data)
+        ? data.externalId
+        : undefined;
+    const readClaim = () =>
+      externalId === undefined
+        ? undefined
+        : readWorkItemLifecycles(deps.config.dataDir, work.projectId, work.sourceId).get(
+            externalId,
+          );
+    // Older routers wrote a failed lifecycle before trying the next desk block.
+    const legacyErrors =
+      work.lastSessionId === undefined
+        ? []
+        : work.blocks.flatMap((block) =>
+            block.state === "failed" && block.attempts === undefined ? [block.error] : [],
+          );
+    const matchesLegacyFailure = (claim: WorkItemLifecycleRecord): boolean =>
+      claim.state === "failed" && !claim.retryExhausted && legacyErrors.includes(claim.error);
+    const retire = (routeError?: string): void => {
+      const claim = readClaim();
+      if (claim) {
+        const ownsClaim =
+          claim.state === "pending"
+            ? claim.spawnWorkId === work.workId
+            : claim.state === "running" &&
+              work.blocks.some(
+                (block) => block.state === "succeeded" && block.sessionId === claim.sessionId,
+              );
+        if (ownsClaim || matchesLegacyFailure(claim)) {
+          const exhausted =
+            routeError === undefined &&
+            work.blocks.some(
+              (block) =>
+                block.state === "failed" && block.attempts === WORK_ITEM_SPAWN_MAX_ATTEMPTS,
+            );
+          recordWorkItemLifecycle(
+            deps.config.dataDir,
+            work.projectId,
+            work.sourceId,
+            work.lastSessionId !== undefined
+              ? { ...claim, state: "running", sessionId: work.lastSessionId }
+              : {
+                  ...claim,
+                  state: "failed",
+                  error:
+                    routeError ??
+                    work.failures.at(-1) ??
+                    "Spawn intention completed without a session",
+                  ...(exhausted ? { retryExhausted: true } : {}),
+                },
+          );
+        }
+      }
+      deletePendingSpawnWork(deps.config.dataDir, work.workId, work.revision);
+      pendingSpawns.delete(work.workId);
+    };
     const trigger = deps.config.projects[work.projectId]?.triggers[work.triggerId];
     if (
       !trigger ||
@@ -2061,78 +2180,57 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         work.routeFingerprint ||
       trigger.spawn.blocks.length !== work.blocks.length
     ) {
-      const data = work.eventData;
-      if (isWorkItemEventData(data)) {
-        const claim = readWorkItemLifecycles(
-          deps.config.dataDir,
-          work.projectId,
-          work.sourceId,
-        ).get(data.externalId);
-        if (claim?.state === "pending" && claim.spawnWorkId === work.workId)
-          recordWorkItemLifecycle(deps.config.dataDir, work.projectId, work.sourceId, {
-            ...claim,
-            state: "failed",
-            error: "Spawn route changed or removed",
-          });
-      }
-      deletePendingSpawnWork(deps.config.dataDir, work.workId, work.revision);
-      pendingSpawns.delete(work.workId);
+      retire("Spawn route changed or removed");
       return;
     }
-    const save = (): boolean => {
-      if (!current()) return false;
-      const revision = work.revision;
-      work.revision += 1;
-      return writePendingSpawnWork(deps.config.dataDir, work, revision);
-    };
-    await runSpawnTrigger(
-      deps.config.dataDir,
-      deps.sessionService,
-      work.projectId,
-      work.triggerId,
-      work.sourceId,
-      work.eventName,
-      trigger.spawn.blocks,
-      trigger.spawn.autoClose,
-      trigger.spawn.restrictWrites,
-      trigger.spawn.allowedTriggers,
-      trigger.spawnDeskGroup,
-      work.eventData,
-      logger,
-      { work, current, save },
-    );
-    if (current() && work.nextBlockIndex === work.blocks.length) {
-      const data = work.eventData;
-      if (WORK_ITEM_NEW_EVENT_NAMES.has(work.eventName) && isWorkItemEventData(data)) {
-        const claim = readWorkItemLifecycles(
-          deps.config.dataDir,
-          work.projectId,
-          work.sourceId,
-        ).get(data.externalId);
-        const ownsClaim =
-          claim?.state === "pending"
-            ? claim.spawnWorkId === work.workId
-            : claim?.state === "running" &&
-              work.blocks.some(
-                (block) => block.state === "succeeded" && block.sessionId === claim.sessionId,
-              );
-        if (claim && ownsClaim)
+    const initial = work.nextBlockIndex < work.blocks.length;
+    const retry = initial ? undefined : nextSpawnRetry(work);
+    if (initial || retry) {
+      if (work.lastSessionId !== undefined && legacyErrors.length > 0) {
+        const claim = readClaim();
+        if (claim && matchesLegacyFailure(claim)) {
           recordWorkItemLifecycle(
             deps.config.dataDir,
             work.projectId,
             work.sourceId,
-            work.lastSessionId !== undefined
-              ? { ...claim, state: "running", sessionId: work.lastSessionId }
-              : {
-                  ...claim,
-                  state: "failed",
-                  error: work.failures.at(-1) ?? "Spawn intention completed without a session",
-                },
+            trigger.spawnDeskGroup
+              ? { ...claim, state: "pending", spawnWorkId: work.workId }
+              : { ...claim, state: "running", sessionId: work.lastSessionId },
           );
+        }
       }
-      deletePendingSpawnWork(deps.config.dataDir, work.workId, work.revision);
-      pendingSpawns.delete(work.workId);
+      const now = Date.now();
+      if (work.notBeforeAt > now || (retry && retry.at > now) || memoryHoldEngaged()) return;
+      const save = (): boolean => {
+        if (!current()) return false;
+        const revision = work.revision;
+        work.revision += 1;
+        return writePendingSpawnWork(deps.config.dataDir, work, revision);
+      };
+      await runSpawnTrigger(
+        deps.config.dataDir,
+        deps.sessionService,
+        work.projectId,
+        work.triggerId,
+        work.sourceId,
+        work.eventName,
+        trigger.spawn.blocks,
+        trigger.spawn.autoClose,
+        trigger.spawn.restrictWrites,
+        trigger.spawn.allowedTriggers,
+        trigger.spawnDeskGroup,
+        work.eventData,
+        logger,
+        {
+          work,
+          current,
+          save,
+          isRebootRestorePending,
+          ...(retry ? { retryIndex: retry.blockIndex } : {}),
+        },
+      );
     }
+    if (current() && work.nextBlockIndex === work.blocks.length && !nextSpawnRetry(work)) retire();
   };
 
   // One timer per new interactive batch: flush as soon as the send window and

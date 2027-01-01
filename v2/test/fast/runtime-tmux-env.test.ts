@@ -77,6 +77,14 @@ describe("buildPaneEnv", () => {
     expect(buildPaneEnv({ EMPTY_VAR: "" }).EMPTY_VAR).toBe("");
   });
 
+  it("strips task credentials from ordinary agent and command pane environments", () => {
+    const input = { SPUR_TASK_ACCESS_TOKEN: "unapproved-fixture-credential", OTHER: "kept" };
+    for (const env of [buildPaneEnv(input), buildCommandSessionEnv(input)]) {
+      expect(env["SPUR_TASK_ACCESS_TOKEN"]).toBeUndefined();
+      expect(env["OTHER"]).toBe("kept");
+    }
+  });
+
   it("throws on a NUL value naming the key, never the value", () => {
     expect(() => buildPaneEnv({ NUL_VAR: "secret\0tail" })).toThrow(/NUL_VAR/);
     expect(() => buildPaneEnv({ NUL_VAR: "secret\0tail" })).not.toThrow(/secret/);

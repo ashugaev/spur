@@ -2,8 +2,15 @@ import { existsSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import type { EventBus } from "../event-bus.js";
 import { logSpurEvent } from "../event-log.js";
+import type { JiraIssue } from "../jira.js";
 import { resolveWebBaseUrl } from "../ports.js";
-import type { AppConfig, ProjectListEntry, SourceConfig, SourceType } from "../types.js";
+import type {
+  AppConfig,
+  JiraSourceConfig,
+  ProjectListEntry,
+  SourceConfig,
+  SourceType,
+} from "../types.js";
 import { cronSourceModule } from "./cron.js";
 import { githubCiSourceModule } from "./github-ci.js";
 import { githubSourceModule } from "./github.js";
@@ -38,6 +45,13 @@ interface StartConfiguredSourcesDeps {
   listProjects?(): Promise<SourceProjectListItem[]>;
   workbench?: SourceWorkbench;
   telegramConversations?: SourceStartDeps["telegramConversations"];
+  intakeJiraIssues?(input: {
+    projectId: string;
+    sourceId: string;
+    source: JiraSourceConfig;
+    signal: AbortSignal;
+    issues: readonly JiraIssue[];
+  }): Promise<void>;
 }
 
 /**
@@ -99,6 +113,7 @@ export async function startConfiguredSources(
 ): Promise<SourceGroupController> {
   const logger = deps.logger ?? {};
   const startedSources: StartedSource[] = [];
+  const intakeJiraIssues = deps.intakeJiraIssues;
 
   // Receipt-backed isolated UI can stop or change port; resolve each use.
   // Production and legacy helper results retain successful-resolution cache.
@@ -152,6 +167,18 @@ export async function startConfiguredSources(
             : {}),
           ...(deps.answerRequest ? { answerRequest: deps.answerRequest } : {}),
           ...(deps.listProjects ? { listProjects: deps.listProjects } : {}),
+          ...(source.type === "jira" && source.taskIntake && intakeJiraIssues
+            ? {
+                intakeJiraIssues: (issues: readonly JiraIssue[]) =>
+                  intakeJiraIssues({
+                    projectId,
+                    sourceId,
+                    source,
+                    signal: abortController.signal,
+                    issues,
+                  }),
+              }
+            : {}),
           emit(name: string, data?: unknown): void {
             const sessionId = extractSessionId(data);
             logSpurEvent(deps.config.dataDir, {
@@ -214,6 +241,9 @@ export async function startConfiguredSources(
   }
 
   return {
+    activateJiraIntake() {
+      for (const source of startedSources) source.handle.activateJiraIntake?.();
+    },
     telegramBotIdentity(projectId, sourceId) {
       return (
         startedSources.find((entry) => entry.projectId === projectId && entry.sourceId === sourceId)

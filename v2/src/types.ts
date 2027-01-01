@@ -336,6 +336,7 @@ export type WorkItemLifecycleRecord = WorkItemLifecycleBase &
     | {
         state: "failed";
         error: string;
+        retryExhausted?: true;
       }
     | {
         state: "completed";
@@ -347,7 +348,14 @@ export type WorkItemLifecycleRecord = WorkItemLifecycleBase &
 export type PersistedSpawnBlock =
   | { birthKey: string; state: "pending" }
   | { birthKey: string; state: "succeeded"; sessionId: string }
-  | { birthKey: string; state: "failed"; error: string; sessionId?: string };
+  | {
+      birthKey: string;
+      state: "failed";
+      error: string;
+      sessionId?: string;
+      attempts?: number;
+      retryAt?: number;
+    };
 
 export interface PersistedSpawnWork {
   workId: string;
@@ -444,6 +452,7 @@ export interface JiraSourceConfig extends BaseSourceConfig {
   intervalMs: number;
   emitExisting: boolean;
   maxResults: number;
+  taskIntake?: boolean;
 }
 
 export interface BacklogConfig {
@@ -978,6 +987,15 @@ export interface ProjectMcpConfig {
   exclude: string[];
 }
 
+/** Verified Linear Backlog scope for manual Task binding. */
+export interface LinearBacklogConfig {
+  token: string;
+  organizationId: string;
+  teamId: string;
+  trackerProjectId: string;
+  stateIds: string[];
+}
+
 export interface ProjectConfig {
   name?: string;
   path: string;
@@ -999,6 +1017,7 @@ export interface ProjectConfig {
   mcp?: ProjectMcpConfig;
   sources: Record<string, SourceConfig>;
   backlog: Record<string, BacklogConfig>;
+  linearBacklog?: LinearBacklogConfig;
   triggers: Record<string, TriggerConfig>;
   maxLiveSessions?: number;
   tokenBudget?: number;
@@ -1539,6 +1558,7 @@ export interface SessionRecord {
   startupAttachmentIds?: string[];
   spawnIntent?: DurableSpawnIntent & { keepClaudePreflightAuthorization?: boolean };
   spawnReceipt?: DurableSpawnReceipt;
+  taskDispatchReceipt?: TaskDispatchReceipt;
   branch: string;
   branchSource?: BranchSource;
   pr?: SessionPrBinding;
@@ -1806,6 +1826,7 @@ export interface SessionView extends Omit<
   | "handoffLaunchUnconfirmed"
   | "blockedTriggerNotices"
   | "spawnIntent"
+  | "taskDispatchReceipt"
   | "sidecarLaunches"
   | "tokenUsage"
   | "preflightTokenUsage"
@@ -2060,6 +2081,25 @@ export interface SpawnSessionResponse extends SessionView {
 export interface DurableSpawnReceipt {
   version: 1;
   acceptedAt: string;
+}
+
+export type TaskDispatchWorktreePlan =
+  | { kind: "fresh"; observed: string | null; homeId: string; branch: string }
+  | {
+      kind: "join";
+      observed: string | null;
+      homeId: string;
+      workspacePath: string;
+      checkoutIdentity: string;
+      branch: string;
+    };
+
+export interface TaskDispatchReceipt {
+  runId: string;
+  project: string;
+  taskId: string;
+  sessionId: string;
+  plan: TaskDispatchWorktreePlan;
 }
 
 export interface DurableSpawnIntent {

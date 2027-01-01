@@ -3,7 +3,7 @@
 > Scope: config layers, fields, sources, triggers, events — names and defaults only. Schema/validation, merge order, and every behavioral rule not stated here: `v2/src/config.ts`. Any config or interface change updates this file in the same change.
 
 Instance selection: `--config` > `SPUR_CONFIG` > private `~/.spur/installed-instance.json` (`0600`, `{configPath}`) > `~/.spur/config.yaml`; `v2/src/config.ts`, `v2/src/installed-instance.ts`.
-Project config: nearest `spur.yaml`/`spur.yml`, `projects:` only; merge/per-session resolution: `v2/src/config.ts`; voice: [voice.md](voice.md). A session worktree `spur.yaml` ignores `sources`, `triggers`, `backlog`; a file that fails any other field or lacks `projects.<id>` leaves the daemon project config in effect.
+Project config: nearest `spur.yaml`/`spur.yml`, `projects:` only; merge/per-session resolution: `v2/src/config.ts`; voice: [voice.md](voice.md). A session worktree `spur.yaml` ignores `sources`, `triggers`, `backlog`, `linearBacklog`; a file that fails any other field or lacks `projects.<id>` leaves the daemon project config in effect.
 
 Spur ToDo is always on, no config field. See [todo](commands.md#todo-snapshot).
 OpenCode worker heartbeat expiry: session state `error`; `v2/src/agents/opencode.ts`, `v2/src/session-service.ts`.
@@ -11,8 +11,10 @@ Session-state subscriptions accept `completed` for retained task completion; lif
 `mcp.port` (instance-only, `1..65535`, loopback, default first port from `4311` distinct from daemon/UI): `v2/src/config.ts`, `v2/src/ports.ts`; [MCP](mcp.md).
 `SPUR_MCP_TUNNEL_PROFILE`, `CONTROL_PLANE_API_KEY`, `SPUR_MCP_TUNNEL_ENV_FILE`: `v2/src/mcp-tunnel.ts`; [tunnel setup](mcp.md#connect-openai-products).
 Reviewer App JSON `repositories`, `receiptRoot`, `code|browser.{appId,keyPath}`: caller-owned `--app-config` file; `v2/src/review-app.ts`.
-`SPUR_REVIEW_APP_CONFIG`: daemon-side reviewer App JSON; `repositories` allowlist required for interface requests/answers; full App config required for publication and for [lane BLOCKED wakes](#events) — `v2/src/review-interface-consent.ts`, `v2/src/review-app.ts`.
+`SPUR_REVIEW_APP_CONFIG`: daemon-side reviewer App JSON; `repositories` allowlist required for interface requests/answers; full App config required to publish consent for the union of required lane scopes and for [lane BLOCKED wakes](#events) — `v2/src/review-interface-consent.ts`, `v2/src/review-app.ts`.
 Admission variables `SPUR_CODE_REVIEW_ACTOR`, `SPUR_BROWSER_REVIEW_ACTOR`: distinct bot actor IDs; `.github/workflows/ci-ready-admission.yml`.
+`dataDir/task-principals.json` stores the daemon-owner-only registry `{principals:[{id,verifier,projects:{<project>:member|project-operator}}]}` with a lowercase SHA-256 hex `verifier` for each out-of-band bearer token (atomic replacement followed by daemon restart) — `v2/src/task-authority.ts`.
+`SPUR_TASK_ACCESS_TOKEN` supplies the private bearer for [task commands](commands.md#task) over loopback (direct API over loopback or protected TLS termination, live activation on a trusted host with a confined legacy control plane) — `v2/src/client.ts`, `v2/src/task-authority.ts`.
 
 ## Config registry
 
@@ -85,9 +87,6 @@ Generated Telegram launch instructions require source `chatId<0` and a permitted
 ## Field reference
 
 - `telegram.defaultSource.{projectId,sourceId}` (instance only, optional): existing inline or registered Telegram forum source; omitted selects the sole eligible source, several require explicit selection, none disables unbound routing; valid bindings take precedence — `v2/src/config.ts`, `v2/src/telegram-routing.ts`.
-
-Type/constraint/default per key; full validation source `v2/src/config.ts`.
-
 - `server.host` (`127.0.0.1`), `server.port` (`4310`, non-default config path refuses to bind it — [`daemon`](commands.md#daemon)).
 - `dataDir` (`~/.spur`), `worktreeDir` (`~/.spur/worktrees`), `projectsRoot` (`<dataDir>/projects`).
 - `defaultAgent` (`claude|codex|cursor|opencode`, default `claude`).
@@ -147,8 +146,9 @@ Type/constraint/default per key; full validation source `v2/src/config.ts`.
 - `spawn[].{prompt,steps,agent,model,reasoningEffort,mode,selfDestruct,branch,overrides.worktree,overrides.defaultBranch,restrictWrites}`, `spawn.allowedTriggers` (spawn level; project trigger IDs; omitted = all sends, `[]` = none; retained sessions use matching spawn rule at startup and successful reload, captured list if unmatched), `spawnDeskGroup`: `model` requires `agent` in the same block, overrides `defaultModels`; effort overrides project default; `v2/src/config.ts`, `v2/src/trigger-permissions.ts`; see [Desk groups](#desk-groups), [selfDestruct](#selfdestruct-steps).
 - `spawn.autoClose` (optional boolean): work-item session closure policy; deprecated `autoComplete` alias accepted indefinitely, equal aliases accepted, opposite aliases rejected; types, supported events, multi-block/desk guards: `v2/src/config.ts`; current/retained opt-in and age gate: `v2/src/triggers.ts`; compatible registry output: `v2/src/metadata.ts`; manual spawn [selfDestruct](#selfdestruct-steps) remains separate.
 - `send.{interrupt false, prompt}`. `false` opens a send window (default 30s, `SPUR_IDLE_WAIT_BEFORE_FLUSH_MS`; `telegram:message` batches use 2s, never above the env value), counted from the agent's last activity.
-- `projects.<id>.backlog.<backlogId>.{source,query,intervalMs 60000,runOnStart false}` (`.spawn` parsed, ignored — wire a `jira:work_item.new` trigger instead).
-- `projects.<id>.backlog.<backlogId>.hideLinkedTasksAfterClose` (default `false`) hides Jira issues explicitly linked to retained, launched sessions in the same project, including closed sessions. [Source](../v2/src/session-service.ts).
+- `projects.<id>.backlog.<backlogId>.{source,query,intervalMs 60000,runOnStart false,hideLinkedTasksAfterClose false}`; `hideLinkedTasksAfterClose` hides issues linked to retained launched sessions including closed sessions; `.spawn` is ignored, use a `jira:work_item.new` trigger for legacy launch; `v2/src/session-service.ts`.
+- `projects.<id>.sources.<sourceId>.taskIntake` (Jira, `false`): requires `query`, optional `maxResults` takes a positive integer; imports first-page matches into T6 from the first poll and excludes legacy triggers; `v2/src/event-sources/jira.ts`.
+- `projects.<id>.linearBacklog.{token,organizationId,teamId,trackerProjectId,stateIds}` (all required; absent = Linear off): `v2/src/config.ts`.
 - Launch UI (spawn, respawn, handoff, desk spawn): agent/model-supported Reasoning choices; Default inherits live project effort; same-agent respawn/handoff carries current effort until Default clears it; [API](daemon-api.md).
 
 ## Admission control
@@ -211,7 +211,7 @@ Cursor input correlation: [send, queue](commands.md#send-queue); retained baseli
 
 Sources emit events; triggers `spawn` or `send`. Auto-ping mute modes: [commands.md#auto-ping](commands.md#auto-ping). Until-change mutes need `github` or `gitlab` pings; `telegram` and `service` pings offer `--for` and `--forever` only. `cron`, `github-ci`, `sentry`, `jira`, `script` carry no auto-ping controls at all (spawn-only sources). Retry/backoff and poll-cost mechanics: `v2/src/event-sources/*.ts`.
 
-Trigger spawn retry: cap/memory denials persist across restarts, preserve successful desk members; source-type/trigger changes or removal discard pending work (`v2/src/triggers.ts`).
+Trigger spawn retries preserve cap and memory holds and per-block work-item budgets across restarts, let deferred blocks join an accepted desk, and discard pending work when the source type or trigger changes or is removed (`v2/src/triggers.ts`).
 
 Event names by source:
 
@@ -221,7 +221,7 @@ Event names by source:
 - `github:comment`: skips PR issue comments authored by a GitHub App or Actions bot, except a review lane BLOCKED state comment for the current head posted by that lane's `SPUR_REVIEW_APP_CONFIG` App (github.com, repo in `repositories`), delivered as `lane-verdict:<id>` to one head-branch session: the [PR alert owner](#pr-alert-ownership), else the workspace founder or its handoff successor, while its workspace stays bound to that PR; rechecked at delivery, where a lost recipient drops only the verdict (`trigger.send.dropped` reason `lane_verdict_owner_changed`; a recipient lost during delivery and back retries the verdict on its own attempt budget, other items uncharged; budget spent drops the verdict alone with reason `lane_verdict_retry_exhausted`); lane App unavailable: that lane ignored, retried after 10 min, logs `source.review_lanes.unavailable` once per failure streak — `v2/src/review-providers/github.ts`, `v2/src/pr-alert-owner.ts`.
 - `github:out_of_date`: session-owned open PR, `mergeStateStatus` `BEHIND`, mergeability known; `merge_conflict` wins — `v2/src/review-providers/github.ts`.
 - `github:label_added`, `github:label_removed`: one per PR timeline label event (last 50), label name in the signal, sent to every bound session incl. the owner; open PRs only; first observation of a PR is silent — `v2/src/review-providers/github.ts`, `v2/src/event-sources/github.ts`.
-- `github:approved`: per-login signals; initial lifecycle suppression — `v2/src/review-providers/github.ts`, `v2/src/event-sources/github.ts`.
+- `github:approved`: per-login signals; initial lifecycle suppression — `v2/src/review-providers/github.ts`, `v2/src/event-sources/github.ts`; Spur project merge workflow — `spur.yaml`.
 - `github-ci`: `github-ci:run.completed`.
 - `gitlab`: `gitlab:changes_requested`, `ci_failed`, `comment`, `merge_conflict`.
 - `jira`: `jira:work_item.new` (with `query`; else connection-only, backs `projects.<id>.backlog`). Template: `{{key}}` plus inherited `{{url}} {{number}} {{title}} {{repo}} {{externalId}}`.

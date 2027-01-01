@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import type { JiraIssue } from "../jira.js";
 import type { RequestAnswer } from "../session-request.js";
 import {
   isStaleParked,
@@ -103,6 +104,7 @@ export interface SourceStartDeps<TConfig extends SourceConfig = SourceConfig> {
   dataDir: string;
   config: TConfig;
   deferInitialSync?: boolean;
+  intakeJiraIssues?(issues: readonly JiraIssue[]): Promise<void>;
   listSessions?(): Promise<SourceSessionListItem[]>;
   /** One session by id, same inclusion as listSessions. */
   getSession?(sessionId: string): Promise<SourceSessionListItem | null>;
@@ -147,6 +149,7 @@ export interface SourceHandle {
   telegramBotIdentity?: TelegramBotIdentity;
   stop(): void | Promise<void>;
   runOnStart?(): void;
+  activateJiraIntake?(): void;
   /**
    * github-source-specific: drops sessionId's entry from the handle's
    * in-process pending-poll-disabled override (see github.ts
@@ -165,6 +168,7 @@ export interface SourceModule<TConfig extends SourceConfig = SourceConfig> {
 }
 
 export interface SourceGroupController {
+  activateJiraIntake(): void;
   telegramBotIdentity(projectId: string, sourceId: string): TelegramBotIdentity | null;
   stop(): void | Promise<void>;
   /**
