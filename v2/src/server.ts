@@ -1064,12 +1064,12 @@ function parseRequestedAuthAccount(value: unknown): string | null | undefined {
 }
 
 function assertHostAuthRequest(
-  body: Pick<SpawnSessionRequest, "useHostAuth" | "authAccountId" | "claudeAccountId">,
+  useHostAuth: unknown,
   origin: UserActionOrigin,
   callerHeader: string | string[] | undefined,
 ): void {
-  if (body.useHostAuth === undefined) return;
-  if (body.useHostAuth !== true) {
+  if (useHostAuth === undefined) return;
+  if (useHostAuth !== true) {
     throw new AuthorizationError("useHostAuth must be true when supplied", 400);
   }
   if (isAgentCaller(origin, callerHeader)) {
@@ -2805,7 +2805,7 @@ export async function startServer(
 
       if (method === "POST" && path === "/sessions") {
         const body = await readJsonBody<SpawnSessionRequest>(request, 15_000_000);
-        assertHostAuthRequest(body, origin, request.headers["x-spur-caller-session"]);
+        assertHostAuthRequest(body.useHostAuth, origin, request.headers["x-spur-caller-session"]);
         if (hasInvalidForceQuota(body)) {
           failRequest(response, 400, "forceQuota must be a boolean", { method, path });
           return;
@@ -2824,7 +2824,7 @@ export async function startServer(
 
       if (method === "POST" && path === "/sessions/background") {
         const body = await readJsonBody<SpawnSessionRequest>(request, 15_000_000);
-        assertHostAuthRequest(body, origin, request.headers["x-spur-caller-session"]);
+        assertHostAuthRequest(body.useHostAuth, origin, request.headers["x-spur-caller-session"]);
         if (
           body.backlogUrl !== undefined &&
           (typeof body.backlogUrl !== "string" || !body.backlogUrl.trim())
@@ -3396,7 +3396,7 @@ export async function startServer(
       const respawnSessionId = path.match(/^\/sessions\/([^/]+)\/respawn$/)?.[1];
       if (method === "POST" && respawnSessionId) {
         const body = await readJsonBody<RespawnSessionRequest>(request, 15_000_000);
-        assertHostAuthRequest(body, origin, request.headers["x-spur-caller-session"]);
+        assertHostAuthRequest(body.useHostAuth, origin, request.headers["x-spur-caller-session"]);
         const accountId = parseRequestedAuthAccount(body.authAccountId);
         if (hasInvalidForceQuota(body)) {
           failRequest(response, 400, "forceQuota must be a boolean", { method, path });

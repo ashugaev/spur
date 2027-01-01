@@ -4973,10 +4973,10 @@ export function resolveRespawnRequest(
         : undefined;
   const hasAuthOverride = options?.authAccountId !== undefined || options?.useHostAuth === true;
   const authAccountId = hasAuthOverride
-    ? options?.authAccountId
+    ? options.authAccountId
     : carriedAuthAccountId(session, agent);
   const useHostAuth = hasAuthOverride
-    ? options?.useHostAuth
+    ? options.useHostAuth
     : agent === session.agent
       ? session.useHostAuth
       : undefined;

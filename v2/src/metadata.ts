@@ -1984,9 +1984,10 @@ function validateTaskDispatchReceipt(session: SessionRecord): TaskDispatchReceip
 }
 
 function validateDurableSpawnFields(session: SessionRecord): void {
-  if (session.useHostAuth !== undefined) {
+  const useHostAuth: unknown = session.useHostAuth;
+  if (useHostAuth !== undefined) {
     durableCheck(
-      session.useHostAuth === true &&
+      useHostAuth === true &&
         (session.agent === "claude" || session.agent === "codex") &&
         session.auth === undefined &&
         session.claudeAccountId === undefined,
