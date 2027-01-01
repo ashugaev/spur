@@ -133,21 +133,21 @@ vi.mock("../../src/session-service.js", async (importOriginal) => {
 
 // Review metadata before re-pinning declarations/DTOs; implementation-only edits keep pins.
 const reviewedFingerprints = {
-  "server.ts": "3fb047b27fd461db6a612d0dd5ed99f85ac3114c81edae6abc32aeb441be0dfe",
-  "types.ts": "fde2f42d2bcab33e915d798fcf6661f15588d735cc808eb1005933fe118d7942",
-  "cron-job-editor.ts": "18083c02e143e341dee0acc5429f5a70cf6b054f2c4c50af7b35adea58d4a3a2",
-  "session-service.ts": "1a6303f50bf79d3ae590ac1da261e7eacad63ee73360d5cab05d913095e34da1",
-  "session-summary.ts": "bd8200ee818fe0861be633504e1160de2160022ba902914d61c4b59c83d2e235",
-  "session-transitions.ts": "368517651fdf9cbdc7fa51edb0cf2b27d1222fb1582e5c8f66b3ed68d9c205f3",
-  "session-slots.ts": "d24401f3fd1a4b7f4da3fd4b9866176a739ae4d4930930a5bc56496102a4bcfd",
-  "task-status.ts": "41afef55e0547b293cf68f205ad8481901d69b9357e0762fbd8cb4bd3c8a5a1a",
-  "session-lifecycle.ts": "3937fab233f88d38cb61b2aa9b9ef7bd25c2c7df4c4c81ee942dc078510952a8",
-  "session-memory.ts": "57d81dc1da387a13eafe96326e0cbaf71b25162c4e002c3b85a6f1535ad8e80f",
-  "shared-memory.ts": "22539142fb73cc812459a0ca2394c35e78d78018e94b656a9e8069b4e9981ac1",
+  "server.ts": "ebb5945247de2500c51b970f68a304f6ef55370d90b096985afe8bc1cec5da40",
+  "types.ts": "b32b6bbc50506fccc1aed415f08b1c3a7d888920aaaabc7906f9c298e833fcb6",
+  "cron-job-editor.ts": "5bf5c013b5bab59dfdddf2d12510d996224a385c32cda1efd2719eec4bafb1dd",
+  "session-service.ts": "bf1f0e6c2b4155c578f6d19058c80282b669f53cf561559b67cca5e071e65cf9",
+  "session-summary.ts": "64aca374fc6fa03c26b954430dae0e46798c3e5121fdee3c79f78eeb33fda639",
+  "session-transitions.ts": "42d6f838ce295ae8ee8adeaaf5a6a11fc086f5cd0a943ed9e5bb0724c94a6566",
+  "session-slots.ts": "f21e800b64e67ca909e0e3ab5e5542240abad338d9849f2d766c612e3385005c",
+  "task-status.ts": "0cf204932401511bc9afe4f9668a535a70e453a97264add65f4b341391fc0c8e",
+  "session-lifecycle.ts": "d2379779618aa0e9493547078e83f6e52b604336166b57ca6c39af10b7fbd0b6",
+  "session-memory.ts": "796a8f8f136944f49053c6fd80231accb76d229269ac52a92f7ee2ddc64e976f",
+  "shared-memory.ts": "4a04650078709219592d86fd02e85055babda10dd15320bb0da2112f6fa5f7f9",
   "wake-schedule.ts": "003b784810cde4eb8867082a93515a70a205c368832777c66c32fea27d302581",
-  "agents/models.ts": "a71e8f7a067814c079966776f6d404f20f48028861968f5f4b8dd39e875f14ce",
-  "todo.ts": "96566e626c719800a9a6924194125299cf4612da6911156505d4ce89353ffb3d",
-  "auto-ping.ts": "8bb7a7589e0091caa13fc93ae87a0d50f76313999bd353493aafc1a371796fed",
+  "agents/models.ts": "b3fcaa9946ce9c7ac16b529f2eb1b19fcd16029bb52189d4fd81c2af3e3169b2",
+  "todo.ts": "567a17fa3a3af5196bf145ebf50a21efbfb21dc528ea9048459f0b04deb74509",
+  "auto-ping.ts": "9d29c742c1e95e8ade2e6ba285b7e10fe1785f95a6f65662b598bf72f112826a",
   "review-interface.ts": "bd1fbc16cd1c59898374a7f95c3d9f9d9816c5df06739f9795bbfc9922d33127",
   "review-interface-consent.ts": "46de249d06d62280a9d596776097b5cc34c002d248a957dfe3544cbb8bbe81ae",
 };
@@ -269,7 +269,7 @@ describe("daemon MCP operation contracts", () => {
     },
   );
 
-  it("exposes optional state provenance and recovery restrictions in session views", async () => {
+  it("exposes state provenance, unresolved input and recovery restrictions in session views", async () => {
     const types = await source("types.ts");
     const parsed = ts.createSourceFile("types.ts", types, ts.ScriptTarget.Latest, true);
     for (const dto of ["SessionView", "DashboardSessionView"]) {
@@ -289,6 +289,17 @@ describe("daemon MCP operation contracts", () => {
       );
       expect(recovery?.questionToken, dto).toBeDefined();
       expect(recovery?.type?.getText(parsed), dto).toBe("SessionNotRestorablePayload");
+      const unknownInput = declaration?.members.find(
+        (member): member is ts.PropertySignature =>
+          ts.isPropertySignature(member) && member.name.getText(parsed) === "submitInputUnknown",
+      );
+      expect(unknownInput?.questionToken, dto).toBeDefined();
+      expect(unknownInput?.type?.getText(parsed), dto).toBe("true");
+    }
+    for (const route of ["get_session", "list_sessions"]) {
+      expect(getDaemonOperation(route)?.responses[0]?.description).toContain(
+        "optional submitInputUnknown:true",
+      );
     }
     expect(getDaemonOperation("get_session")?.responses[0]?.description).toContain("SessionView");
     expect(getDaemonOperation("get_session")?.responses[0]?.description).toContain(
