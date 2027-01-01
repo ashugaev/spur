@@ -742,10 +742,11 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
           if (!predecessor || workspaceIdOf(predecessor) !== workspaceIdOf(session))
             return undefined;
           visited.add(predecessor.id);
-          // Same number is not the same PR: a snapshot without the recorded identity never carries.
+          // Same number is not the same PR: a snapshot without the recorded identity never
+          // carries. A pending snapshot holds no established gated baseline: keep walking up.
           const stored = cycleStartSnapshots.get(predecessor.id);
           const baseline =
-            stored?.labelEventsBaselined === prIdentity
+            stored?.labelEventsBaselined === prIdentity && stored.gatedBaselinePending !== true
               ? reviewSnapshotBaseline(stored, prNumber)
               : undefined;
           if (baseline) return baseline;
@@ -912,11 +913,9 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
             !next.has("merge_conflict") && (!priorClearId || ownPrevious?.has("merge_conflict"))
               ? randomUUID()
               : priorClearId;
-          // Set by a gated-first poll that could not own the head; kept until a poll owns it.
-          const gatedBaselinePending =
-            !collected.ownsPr &&
-            ((gatedFirst && ownerUnproven) ||
-              (ownPrevious !== undefined && priorSnapshot?.gatedBaselinePending === true));
+          // Set by a gated-first poll that does not own the head (unproven, disproven or
+          // ineligible); kept until a poll owns it.
+          const gatedBaselinePending = gatedFirst && !collected.ownsPr;
           const nextSnapshot: StoredReviewSnapshot = {
             prNumber: collected.data.prNumber,
             signals: next,

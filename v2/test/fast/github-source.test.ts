@@ -2760,6 +2760,67 @@ describe("github source", () => {
               expect(successorWrites().at(-1)?.gatedBaselinePending).toBeUndefined();
             });
 
+            it("marks the baseline pending when the push destination is wrong, and does not re-emit once corrected", async () => {
+              seedPredecessor(storedSnapshot([crStored]));
+              const onHead = { ...newer(), branch: LIVE };
+              listSessionsMock.mockReturnValue([parked(), onHead]);
+              readBranchPushUrlMock.mockResolvedValue("git@github.com:elsewhere/fork.git");
+              mockLifecyclePoll(crView());
+              const wrong = vi.fn();
+              await pollOnce(wrong);
+              expect(gatedEmits(wrong, "api-e5f6")).toHaveLength(0);
+              expect(successorWrites().at(-1)?.gatedBaselinePending).toBe(true);
+
+              restartFrom(["api-a1b2", "api-e5f6"]);
+              readBranchPushUrlMock.mockResolvedValue("git@github.com:acme/api.git");
+              mockLifecyclePoll(crView());
+              const fixed = vi.fn();
+              await pollOnce(fixed);
+              expect(emitsFor(fixed, "github:changes_requested", "api-e5f6")).toHaveLength(0);
+              expect(successorWrites().at(-1)?.gatedBaselinePending).toBeUndefined();
+            });
+
+            it("carries through a predecessor that never proved ownership", async () => {
+              const middle = makeSession({
+                id: "api-c3d4",
+                workspaceId: "api-a1b2",
+                handoffSourceId: "api-a1b2",
+                branch: "feature/spawn",
+                status: "stopped",
+                stopReason: "stale_timeout",
+                createdAt: "2026-04-26T09:30:00.000Z",
+              });
+              const last = makeSession({
+                id: "api-e5f6",
+                workspaceId: "api-a1b2",
+                handoffSourceId: "api-c3d4",
+                branch: "feature/spawn",
+                createdAt: "2026-04-26T10:00:00.000Z",
+              });
+              seed();
+              readSessionMock.mockImplementation((_dataDir: string, id: string) =>
+                id === "api-a1b2" ? parked() : id === "api-c3d4" ? middle : null,
+              );
+              const pendingMiddle: StoredReviewSnapshot = {
+                ...storedSnapshot([]),
+                labelEventsBaselined: IDENTITY,
+                gatedBaselinePending: true,
+              };
+              readReviewSourceSnapshotsMock.mockReturnValue(
+                new Map([
+                  ["api-a1b2", { ...storedSnapshot([crStored]), labelEventsBaselined: IDENTITY }],
+                  ["api-c3d4", pendingMiddle],
+                ]),
+              );
+              listSessionsMock.mockReturnValue([parked(), middle, last]);
+              mockLifecyclePoll(crView());
+              const emit = vi.fn();
+              await pollOnce(emit);
+              expect(emitsFor(emit, "github:changes_requested", "api-e5f6")).toHaveLength(0);
+              expect(successorWrites().at(-1)?.gatedBaselinePending).toBeUndefined();
+              expect(successorWrites().at(-1)?.signals.has("changes_requested")).toBe(true);
+            });
+
             it("never defers non-gated kinds behind an unproven head", async () => {
               seed();
               readReviewSourceSnapshotsMock.mockReturnValue(new Map());
