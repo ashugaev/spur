@@ -75,10 +75,12 @@ import {
   AuthorizationError,
   AuthAccounts,
   authDisplayNames,
+  authProviderSchema,
   withCompanionIdentity,
   type AuthProvider,
   type AuthAccountSummary,
 } from "./auth-accounts.js";
+import { distinctHostIdentity, type HostIdentity } from "./host-identity.js";
 import {
   AuthQuota,
   GATE_MIN_INTERVAL_MS,
@@ -4807,6 +4809,8 @@ interface SessionSpawnOptions {
   replacingSessionId?: string;
   admissionReservation?: symbol;
   validatedLaunchSelection?: AgentLaunchSelection;
+  /** Native choice already validated at admission or carried from the source. */
+  hostAuthAdmitted?: true;
   closeoutOwnerTransfer?: boolean;
   prAlertOwnerTransfer?: PrAlertTransfer;
   receiptToken?: symbol;
@@ -4901,6 +4905,7 @@ interface BackgroundSpawnOptions {
   telegramRoute?: TelegramRouteSnapshot;
   promptKind?: UserInputKind;
   validatedLaunchSelection?: AgentLaunchSelection;
+  hostAuthAdmitted?: true;
   closeoutOwnerTransfer?: boolean;
   prAlertOwnerTransfer?: PrAlertTransfer;
   taskWorktree?: "claim";
@@ -4915,10 +4920,19 @@ function resolveCarriedSpawnModel(
   return explicitModel ?? (targetAgent === session.agent ? session.model : undefined);
 }
 
+const HOST_AUTH = Symbol("hostAuth");
+type RequestedAuthAccount = string | null | undefined | typeof HOST_AUTH;
+
 function requestedAuthAccount(
-  request: Pick<SpawnSessionRequest, "authAccountId" | "claudeAccountId">,
+  request: Pick<SpawnSessionRequest, "authAccountId" | "claudeAccountId" | "useHostAuth">,
   agent: AgentName,
-): string | null | undefined {
+): RequestedAuthAccount {
+  if (request.useHostAuth) {
+    if (request.authAccountId !== undefined || request.claudeAccountId !== undefined) {
+      throw new AuthorizationError("useHostAuth cannot be combined with a saved account", 400);
+    }
+    return HOST_AUTH;
+  }
   if (
     request.authAccountId === undefined &&
     request.claudeAccountId !== undefined &&
@@ -4947,7 +4961,7 @@ export function resolveRespawnRequest(
     reasoningEffort?: ProviderReasoningEffort | null;
     bootstrap?: boolean;
     links?: SessionSlots["links"];
-  },
+  } & Pick<RespawnSessionRequest, "authAccountId" | "useHostAuth">,
 ): SpawnSessionRequest {
   const agent = options?.agent ?? session.agent;
   const model = resolveCarriedSpawnModel(session, agent, options?.model);
@@ -4957,7 +4971,15 @@ export function resolveRespawnRequest(
       : agent === session.agent
         ? session.reasoningEffort
         : undefined;
-  const authAccountId = carriedAuthAccountId(session, agent);
+  const hasAuthOverride = options?.authAccountId !== undefined || options?.useHostAuth === true;
+  const authAccountId = hasAuthOverride
+    ? options?.authAccountId
+    : carriedAuthAccountId(session, agent);
+  const useHostAuth = hasAuthOverride
+    ? options?.useHostAuth
+    : agent === session.agent
+      ? session.useHostAuth
+      : undefined;
   return {
     project: session.project,
     prompt: options?.prompt ?? session.prompt,
@@ -4966,10 +4988,11 @@ export function resolveRespawnRequest(
     agent,
     ...(model !== undefined ? { model } : {}),
     ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
-    ...(session.claudeAccountId && !session.auth && agent === "claude"
+    ...(!hasAuthOverride && session.claudeAccountId && !session.auth && agent === "claude"
       ? { claudeAccountId: session.claudeAccountId }
       : {}),
     ...(authAccountId !== undefined ? { authAccountId } : {}),
+    ...(useHostAuth ? { useHostAuth } : {}),
     ...(session.taskId ? { taskId: session.taskId } : {}),
     ...(session.mode !== undefined ? { mode: session.mode } : {}),
     ...(session.planMode !== undefined && { planMode: session.planMode }),
@@ -5027,6 +5050,7 @@ function resolveHandoffSpawnRequest(
     ...(options.model !== undefined ? { model: options.model } : {}),
     ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
     ...(options.authAccountId !== undefined ? { authAccountId: options.authAccountId } : {}),
+    ...(session.useHostAuth && session.agent === options.agent ? { useHostAuth: true } : {}),
     reuseWorkspaceSessionId: session.id,
     originalTaskPrompt: options.originalTaskPrompt,
     ...(session.project === SHEPHERD_PROJECT_ID ? { bareSpawnMessage: true } : {}),
@@ -10831,7 +10855,7 @@ export class SessionService {
     sessionId: string,
     agent: AgentName,
     project: ProjectConfig,
-    accountId: string | null | undefined,
+    accountId: RequestedAuthAccount,
     managedBinding: boolean,
     forceQuota: boolean,
     privateBirth = false,
@@ -10890,11 +10914,12 @@ export class SessionService {
   private async selectSessionAuthorization(
     agent: AgentName,
     project: ProjectConfig,
-    accountId: string | null | undefined,
+    accountId: RequestedAuthAccount,
     managedBinding: boolean,
     sessionId?: string,
     leaseScope?: SessionAuthorizationScope,
   ): Promise<Pick<AuthorizationSelection, "provider" | "accountId"> | undefined> {
+    if (accountId === HOST_AUTH) return undefined;
     if (agent !== "claude" && agent !== "codex") {
       if (accountId !== undefined && accountId !== null) {
         throw new AuthorizationError(`Saved authorization is not supported for ${agent}`, 400);
@@ -10951,7 +10976,8 @@ export class SessionService {
     try {
       // Under a lease a direct Codex session stays direct: its thread cannot move to spur_managed.
       const selection =
-        current.agent === "codex" && this.authLease && current.auth === undefined
+        current.useHostAuth ||
+        (current.agent === "codex" && this.authLease && current.auth === undefined)
           ? undefined
           : await wait(
               this.selectSessionAuthorization(
@@ -20774,6 +20800,9 @@ export class SessionService {
       checkout = reuseCtx ?? taskPlan?.join ?? null;
       const defaultBranch = resolveSpawnDefaultBranch({ project, worktree, overrides });
       agent = resolveSpawnAgent(request.agent, project, this.config);
+      if (request.useHostAuth && !options?.hostAuthAdmitted) {
+        await this.validateHostAuthorization(request, agent, project);
+      }
       launchSelection =
         options?.validatedLaunchSelection ??
         (await this.resolveSpawnRequestLaunchSelection(request, project, agent, {
@@ -20801,6 +20830,7 @@ export class SessionService {
           const accepted = await this.acceptBackgroundSpawn(request, {
             ...options,
             ...(triggerBirthRequest ? { triggerBirthRequest } : {}),
+            ...(request.useHostAuth ? { hostAuthAdmitted: true } : {}),
             validatedLaunchSelection: launchSelection,
           });
           if (options?.acceptQueued) return accepted.session;
@@ -20991,6 +21021,7 @@ export class SessionService {
         ...(options?.prAlertOwnerTransfer ? { prAlertTransfer: options.prAlertOwnerTransfer } : {}),
         ...(options?.handoffSourceId ? { handoffSourceId: options.handoffSourceId } : {}),
         ...(authRegistration ? { auth: publicAuthSession(authRegistration) } : {}),
+        ...(request.useHostAuth ? { useHostAuth: true } : {}),
         ...(allowedTriggers !== undefined ? { allowedTriggers } : {}),
         prompt,
         branch: resolvedBranch.branch,
@@ -21741,6 +21772,7 @@ export class SessionService {
           const erroredRecord: SessionRecord = {
             id: sessionId,
             project: request.project,
+            ...(request.useHostAuth ? { useHostAuth: true } : {}),
             ...(authRegistration
               ? {
                   auth:
@@ -23022,6 +23054,9 @@ export class SessionService {
       checkout = reuseCtx ?? taskPlan?.join ?? null;
       const defaultBranch = resolveSpawnDefaultBranch({ project, worktree, overrides });
       agent = resolveSpawnAgent(request.agent, project, this.config);
+      if (request.useHostAuth && !options.hostAuthAdmitted) {
+        await this.validateHostAuthorization(request, agent, project);
+      }
       launchSelection =
         options.validatedLaunchSelection ??
         (await this.resolveSpawnRequestLaunchSelection(request, project, agent, {
@@ -23185,6 +23220,7 @@ export class SessionService {
         worktree,
         worktreePath: placeholderWorktreePath,
         ...(authRegistration ? { auth: publicAuthSession(authRegistration) } : {}),
+        ...(request.useHostAuth ? { useHostAuth: true } : {}),
         tmuxSession: sessionId,
         launchCommand: "",
         status: "spawning",
@@ -23424,6 +23460,7 @@ export class SessionService {
         const failedRecord: SessionRecord = {
           id: sessionId,
           project: request.project,
+          ...(request.useHostAuth ? { useHostAuth: true } : {}),
           ...(options.prAlertOwnerTransfer
             ? { prAlertTransfer: options.prAlertOwnerTransfer }
             : {}),
@@ -37752,16 +37789,42 @@ export class SessionService {
     return this.enrich(updated);
   }
 
+  private async validateHostAuthorization(
+    request: Pick<SpawnSessionRequest, "authAccountId" | "claudeAccountId" | "useHostAuth">,
+    agent: AgentName,
+    project: ProjectConfig,
+  ): Promise<void> {
+    requestedAuthAccount(request, agent);
+    if (agent !== "claude" && agent !== "codex") {
+      throw new AuthorizationError(`Native authorization is not supported for ${agent}`, 400);
+    }
+    if (
+      agent === "codex" &&
+      (codexArgsSelectProvider(project.codexArgs ?? []) ||
+        codexUsesCustomProvider(await readCodexUserConfig()))
+    ) {
+      throw new AuthorizationError("Native login conflicts with the explicit Codex provider", 400);
+    }
+    const { hostIdentities } = await this.listAuthorizationAccounts(agent, { includeHost: true });
+    if (!hostIdentities?.[agent]) {
+      throw new AuthorizationError(
+        `No distinct native ${agent} login is available. Refresh the account picker.`,
+        400,
+      );
+    }
+  }
+
   /**
    * Managed accounts with status, identity and display name. Quota rides only on opts.quota: it is
    * read from the cache and never waits on a provider, and session list paths must not start usage reads.
    */
   async listAuthorizationAccounts(
     provider?: AuthProvider,
-    opts?: { quota?: boolean },
+    opts?: { quota?: boolean; includeHost?: boolean },
   ): Promise<{
     accounts: AuthAccountSummary[];
     pools: ReturnType<AuthAccounts["read"]>["pools"];
+    hostIdentities?: Partial<Record<AuthProvider, HostIdentity>>;
   }> {
     const state = this.authAccounts.read();
     const statuses =
@@ -37799,6 +37862,23 @@ export class SessionService {
         )
       : undefined;
     const quotaErrors = quotas ? this.authQuota.lastErrors() : undefined;
+    const hostIdentities: Partial<Record<AuthProvider, HostIdentity>> | undefined =
+      opts?.includeHost ? {} : undefined;
+    if (hostIdentities) {
+      const providers = provider ? [provider] : authProviderSchema.options;
+      await Promise.all(
+        providers.map(async (item) => {
+          if (item === "codex" && this.config.authRotation.leaseUrl !== undefined) return;
+          const identity = await distinctHostIdentity(
+            item,
+            homedir(),
+            identified,
+            process.env["CLAUDE_CONFIG_DIR"],
+          );
+          if (identity) hostIdentities[item] = identity;
+        }),
+      );
+    }
     return {
       accounts: all
         .filter((account) => !provider || account.provider === provider)
@@ -37809,6 +37889,7 @@ export class SessionService {
           return quotaError ? { ...account, quotaError } : account;
         }),
       pools: state.pools,
+      ...(hostIdentities ? { hostIdentities } : {}),
     };
   }
 
@@ -38261,8 +38342,21 @@ export class SessionService {
       ...(request.reasoningEffort !== undefined
         ? { reasoningEffort: request.reasoningEffort }
         : {}),
+      ...(request.authAccountId !== undefined ? { authAccountId: request.authAccountId } : {}),
+      ...(request.useHostAuth ? { useHostAuth: true } : {}),
     });
     const respawnProject = this.resolveSpawnTarget(respawnRequest, "carried").project;
+    const respawnAgent = respawnRequest.agent ?? session.agent;
+    if (request.useHostAuth) {
+      await this.validateHostAuthorization(respawnRequest, respawnAgent, respawnProject);
+    } else if (request.authAccountId !== undefined) {
+      await this.selectSessionAuthorization(
+        respawnAgent,
+        respawnProject,
+        request.authAccountId,
+        false,
+      );
+    }
     const taskWorkspacePath = session.worktreePath.trim();
     const workspacePath = !session.worktree
       ? respawnProject.path
@@ -38272,7 +38366,7 @@ export class SessionService {
     const launchSelection = await this.resolveSpawnRequestLaunchSelection(
       respawnRequest,
       respawnProject,
-      respawnRequest.agent ?? session.agent,
+      respawnAgent,
       { workspacePath },
     );
     if (session.status !== "completed") {
@@ -38321,22 +38415,15 @@ export class SessionService {
     // already succeeded — so admission never counts the source twice.
     const spawned = await this.spawn(
       {
-        ...resolveRespawnRequest(respawnSource, {
-          ...(sourceSlots?.links.length ? { links: sourceSlots.links } : {}),
-          ...(bootstrap ? { bootstrap: true } : {}),
-          ...(!bootstrap && request.prompt !== undefined ? { prompt: request.prompt } : {}),
-          ...(mergedAttachments.length > 0 ? { attachments: mergedAttachments } : {}),
-          ...(request.agent ? { agent: parseAgentName(request.agent) } : {}),
-          ...(request.model !== undefined ? { model: request.model } : {}),
-          ...(request.reasoningEffort !== undefined
-            ? { reasoningEffort: request.reasoningEffort }
-            : {}),
-        }),
+        ...respawnRequest,
+        ...(!bootstrap && request.prompt !== undefined ? { prompt: request.prompt } : {}),
+        ...(mergedAttachments.length > 0 ? { attachments: mergedAttachments } : {}),
         ...(request.forceQuota === true ? { forceQuota: true } : {}),
       },
       {
         modeResolution: "carried",
         validatedLaunchSelection: launchSelection,
+        ...(respawnRequest.useHostAuth ? { hostAuthAdmitted: true } : {}),
         closeoutOwnerTransfer: session.closeoutOwner === true,
         ...(respawnOnTaskHome ? { taskWorktree: "claim" } : {}),
         ...(prAlertOwnerTransfer ? { prAlertOwnerTransfer } : {}),
@@ -39433,6 +39520,9 @@ export class SessionService {
         }),
         spawnOptions: {
           replacingSessionId: session.id,
+          ...(sourceForSpawn.useHostAuth && sourceForSpawn.agent === agent
+            ? { hostAuthAdmitted: true }
+            : {}),
           admissionReservation,
           modeResolution: "carried",
           closeoutOwnerTransfer: sourceForSpawn.closeoutOwner === true,
@@ -44329,6 +44419,7 @@ export class SessionService {
       taskReminder: _taskReminder,
       todoHoldWakes: _todoHoldWakes,
       authChangePing: _authChangePing,
+      useHostAuth: _useHostAuth,
       rateLimitedAt: _oldLimit,
       rateLimitResetAt: _oldReset,
       ...dashboardSession
@@ -45002,6 +45093,7 @@ export class SessionService {
       agentLaunchId: _agentLaunchId,
       claudeStatusOwner: _claudeStatusOwner,
       claudeEffort: _claudeEffort,
+      useHostAuth: _useHostAuth,
       taskStatus: _taskStatus,
       taskStatusRevision: _taskStatusRevision,
       notifiedDeclaration: _notifiedDeclaration,

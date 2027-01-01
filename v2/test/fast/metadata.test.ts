@@ -2140,6 +2140,25 @@ describe("durable spawn metadata", () => {
     },
   );
 
+  it("round-trips explicit native authorization in the record and accepted spawn intent", async () => {
+    const dataDir = await newDataDir();
+    const session = acceptedSession();
+    delete session.claudeAccountId;
+    delete session.spawnIntent.request.claudeAccountId;
+    session.useHostAuth = true;
+    session.spawnIntent.request.useHostAuth = true;
+    writeSession(dataDir, session);
+    expect(readSession(dataDir, session.id)).toMatchObject({
+      useHostAuth: true,
+      spawnIntent: { request: { useHostAuth: true } },
+    });
+    expect(listSessions(dataDir)[0]?.useHostAuth).toBe(true);
+    session.spawnIntent.request.authAccountId = null;
+    expect(() => writeSession(dataDir, session)).toThrow(
+      "Invalid durable spawn metadata: request native authorization",
+    );
+  });
+
   it.each(["", "   ", 1, false, {}, []])(
     "rejects invalid managed account selection %j before write and on recovery",
     async (authAccountId) => {

@@ -208,6 +208,11 @@ const spawn = body("SpawnSessionRequest", [
   field("claudeAccountId", "string", "Claude account ID used for launch."),
   field("authAccountId", "string|null", "Saved provider account; omitted/null uses Auto."),
   field(
+    "useHostAuth",
+    "true",
+    "Human-only selection of a distinct native login. Excludes saved accounts and leased Codex.",
+  ),
+  field(
     "subscriptions",
     '{targetSessionId:string,states:("working"|"waiting"|"completed"|"needs_input"|"rate_limited"|"stale"|"stopped"|"error"|"killed")[],message?:string}[]',
     "At most 20 state subscriptions; referenced sessions must exist.",
@@ -462,6 +467,8 @@ const requestBodies = {
     agent,
     model,
     nullableEffort,
+    field("authAccountId", "string|null", "Saved account or null for Auto; omission inherits."),
+    field("useHostAuth", "true", "Use a distinct native login instead of inheriting. Human-only."),
     forceQuota,
   ]),
   handoff: body("HandoffSessionRequest", [
@@ -622,9 +629,12 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "list_auth_accounts",
     "GET",
     "/auth-accounts",
-    "Saved provider authorization accounts and pools; each account carries identity, displayName and cached quota.",
+    "Saved provider accounts and pools. With includeHost=true, hostIdentities contains distinct native logins by provider.",
     {
-      query: [field("agent", '"claude"|"codex"', "Optional provider filter.")],
+      query: [
+        field("agent", '"claude"|"codex"', "Optional provider filter."),
+        field("includeHost", '"true"', "Include distinct native login identities."),
+      ],
     },
   ),
   operation(

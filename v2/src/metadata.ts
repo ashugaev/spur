@@ -1984,6 +1984,15 @@ function validateTaskDispatchReceipt(session: SessionRecord): TaskDispatchReceip
 }
 
 function validateDurableSpawnFields(session: SessionRecord): void {
+  if (session.useHostAuth !== undefined) {
+    durableCheck(
+      session.useHostAuth === true &&
+        (session.agent === "claude" || session.agent === "codex") &&
+        session.auth === undefined &&
+        session.claudeAccountId === undefined,
+      "native authorization",
+    );
+  }
   if (session.claudeEffort !== undefined) {
     const effort = durableObject(session.claudeEffort, ["state", "effort"], "Claude effort");
     durableCheck(
@@ -2076,6 +2085,7 @@ function validateDurableSpawnFields(session: SessionRecord): void {
       "selfDestruct",
       "bootstrap",
       "authAccountId",
+      "useHostAuth",
       "claudeAccountId",
       "subscriptions",
     ],
@@ -2087,6 +2097,12 @@ function validateDurableSpawnFields(session: SessionRecord): void {
       request["authAccountId"] === null ||
       durableString(request["authAccountId"]),
     "request authAccountId",
+  );
+  durableCheck(
+    request["useHostAuth"] === session.useHostAuth &&
+      (!session.useHostAuth ||
+        (request["authAccountId"] === undefined && request["claudeAccountId"] === undefined)),
+    "request native authorization",
   );
   for (const key of [
     "model",
@@ -2682,6 +2698,7 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
       ? { claudeAccountId: normalizedSession.claudeAccountId }
       : {}),
     ...(auth ? { auth } : {}),
+    ...(normalizedSession.useHostAuth ? { useHostAuth: normalizedSession.useHostAuth } : {}),
     ...(stateSubscriptions ? { stateSubscriptions } : {}),
     ...(normalizedSession.error ? { error: normalizedSession.error } : {}),
     ...(normalizedSession.error &&

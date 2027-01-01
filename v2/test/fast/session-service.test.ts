@@ -26880,6 +26880,127 @@ describe("SessionService", () => {
       });
     }
 
+    function seedHostCodexIdentity(email = "host@example.test"): void {
+      const directory = join(TEST_HOME, ".codex");
+      mkdirSync(directory, { recursive: true });
+      const claims = Buffer.from(JSON.stringify({ email })).toString("base64url");
+      writeFileSync(
+        join(directory, "auth.json"),
+        JSON.stringify({ tokens: { id_token: `header.${claims}.signature` } }),
+      );
+    }
+
+    it("projects only distinct native identities alongside Spur profiles", async () => {
+      seedManagedAccounts("codex");
+      seedHostCodexIdentity("same@example.test");
+      authProxyGetStateMock.mockResolvedValue({
+        accounts: [
+          {
+            id: "primary",
+            provider: "codex",
+            status: "ready",
+            identity: { email: "SAME@example.test" },
+          },
+        ],
+        sessions: [],
+      });
+      const service = await createDisposedSessionService();
+      expect(await service.listAuthorizationAccounts("codex")).not.toHaveProperty("hostIdentities");
+      const matching = await service.listAuthorizationAccounts("codex", { includeHost: true });
+      expect(matching.hostIdentities).toEqual({});
+      expect(matching.accounts).toContainEqual(
+        expect.objectContaining({ id: "primary", identity: { email: "SAME@example.test" } }),
+      );
+
+      seedHostCodexIdentity();
+      const distinct = await service.listAuthorizationAccounts("codex", { includeHost: true });
+      expect(distinct.accounts).toEqual(matching.accounts);
+      expect(distinct.hostIdentities).toEqual({ codex: { email: "host@example.test" } });
+    });
+
+    it.each(["spawn", "spawnInBackground"] as const)(
+      "%s selects a distinct native login beside a ready managed pool",
+      async (method) => {
+        seedManagedAccounts("codex");
+        seedHostCodexIdentity();
+        const sessions = createSessionStore();
+        const service = await createDisposedSessionService();
+        const view = await service[method]({
+          project: "api",
+          prompt: "hello",
+          agent: "codex",
+          useHostAuth: true,
+        });
+        await vi.waitFor(() => expect(createTmuxSessionMock).toHaveBeenCalled());
+        expect(sessions.get("api-1")?.useHostAuth).toBe(true);
+        expect(view).not.toHaveProperty("useHostAuth");
+        expect(view).not.toHaveProperty("auth");
+        expect(authProxyRegisterSessionMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(["matching", "unknown", "leased", "conflicting"] as const)(
+      "refuses %s native authorization before launching",
+      async (reason) => {
+        seedManagedAccounts("codex");
+        if (reason !== "unknown") seedHostCodexIdentity();
+        if (reason === "matching") {
+          authProxyGetStateMock.mockResolvedValue({
+            accounts: [
+              {
+                id: "primary",
+                provider: "codex",
+                status: "ready",
+                identity: { email: "host@example.test" },
+              },
+            ],
+            sessions: [],
+          });
+        }
+        if (reason === "leased") {
+          loadConfigMock.mockReturnValue({
+            ...baseConfig(),
+            authRotation: { ...baseConfig().authRotation, leaseUrl: "http://127.0.0.1:4320" },
+          });
+        }
+        const sessions = createSessionStore();
+        const service = await createDisposedSessionService();
+        await expect(
+          service.spawn({
+            project: "api",
+            prompt: "hello",
+            agent: "codex",
+            useHostAuth: true,
+            ...(reason === "conflicting" ? { authAccountId: null } : {}),
+          }),
+        ).rejects.toThrow(reason === "conflicting" ? "cannot be combined" : "No distinct native");
+        expect(sessions.size).toBe(0);
+        expect(createTmuxSessionMock).not.toHaveBeenCalled();
+        expect(authProxyRegisterSessionMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it("retains the admitted native choice on launch failure for a later Respawn", async () => {
+      seedManagedAccounts("codex");
+      seedHostCodexIdentity();
+      const sessions = createSessionStore();
+      createTmuxSessionMock.mockRejectedValueOnce(new Error("native launch refused"));
+      tmuxSessionExistsMock.mockResolvedValue(false);
+      const service = await createDisposedSessionService();
+      await expect(
+        service.spawn({
+          project: "api",
+          prompt: "hello",
+          agent: "codex",
+          useHostAuth: true,
+        }),
+      ).rejects.toThrow("native launch refused");
+      const failed = requireFixtureValue(sessions.get("api-1"));
+      expect(failed).toMatchObject({ status: "errored", useHostAuth: true });
+      const { resolveRespawnRequest } = await loadSessionServiceModule();
+      expect(resolveRespawnRequest(failed)).toHaveProperty("useHostAuth", true);
+    });
+
     it("keeps native direct launch when no managed pool exists", async () => {
       createSessionStore();
       mockClaudeJsonlState("waiting");
@@ -27980,6 +28101,34 @@ describe("SessionService", () => {
         service.dispose();
       });
 
+      it.each([false, true])(
+        "keeps a selected native login with a ready managed pool on restore (restart=%s)",
+        async (restart) => {
+          seedManagedAccounts("codex");
+          const fixture = nativeFixture("openai");
+          const sessions = createSessionStore(
+            runningSession({
+              agent: "codex",
+              agentSessionId: "native-thread",
+              status: restart ? "running" : "stopped",
+              useHostAuth: true,
+            }),
+          );
+          if (!restart) mockExitedThenRestoredProcess();
+          const service = await createDisposedSessionService();
+          await service.restore("api-1", { restart });
+          expect(authProxyRegisterSessionMock).not.toHaveBeenCalled();
+          expect(buildAgentResumePlanMock).toHaveBeenCalledWith(
+            "codex",
+            "native-thread",
+            expect.any(String),
+            expect.anything(),
+          );
+          expect(readFileSync(fixture.path, "utf8")).toBe(fixture.contents);
+          expect(sessions.get("api-1")?.useHostAuth).toBe(true);
+        },
+      );
+
       it("keeps managed fresh fallback when no native identity exists", async () => {
         seedManagedAccounts("codex");
         createSessionStore(
@@ -28086,6 +28235,37 @@ describe("SessionService", () => {
       );
     });
 
+    it("keeps inherited native authorization or replaces it with the Respawn choice", async () => {
+      const { resolveRespawnRequest } = await loadSessionServiceModule();
+      const native = runningSession({ status: "completed", useHostAuth: true });
+      expect(resolveRespawnRequest(native)).toHaveProperty("useHostAuth", true);
+      expect(resolveRespawnRequest(native, { agent: "codex" })).not.toHaveProperty("useHostAuth");
+      for (const authAccountId of ["backup", null]) {
+        const request = resolveRespawnRequest(native, { authAccountId });
+        expect(request).toHaveProperty("authAccountId", authAccountId);
+        expect(request).not.toHaveProperty("useHostAuth");
+      }
+      const legacy = runningSession({ status: "completed", claudeAccountId: "legacy" });
+      const request = resolveRespawnRequest(legacy, { useHostAuth: true });
+      expect(request).toHaveProperty("useHostAuth", true);
+      expect(request).not.toHaveProperty("claudeAccountId");
+    });
+
+    it("validates an explicit Respawn account before stopping the completed source", async () => {
+      seedManagedAccounts("codex");
+      const source = runningSession({ status: "completed", agent: "codex" });
+      createSessionStore(source);
+      const service = await createDisposedSessionService();
+      await expect(service.respawn(source.id, { authAccountId: "missing" })).rejects.toThrow(
+        "Unknown codex authorization account: missing",
+      );
+      await expect(service.respawn(source.id, { useHostAuth: true })).rejects.toThrow(
+        "No distinct native",
+      );
+      expect(killTmuxSessionMock).not.toHaveBeenCalled();
+      expect(createTmuxSessionMock).not.toHaveBeenCalled();
+    });
+
     describe("handoff auth", () => {
       async function handoffTo(
         agent: "claude" | "codex",
@@ -28121,6 +28301,27 @@ describe("SessionService", () => {
         const { endpoint: _endpoint, token: _token, ...auth } = registration("claude", "backup");
         return auth;
       })();
+
+      it.each(["claude", "codex"] as const)(
+        "carries native authorization only for a same-provider %s handoff",
+        async (agent) => {
+          seedManagedAccounts("claude");
+          mockClaudeJsonlState("waiting");
+          const sessions = createSessionStore(runningSession({ useHostAuth: true }));
+          workspaceExistsMock.mockReturnValue(true);
+          reserveNextSessionIdMock.mockResolvedValue("api-2");
+          const service = await createDisposedSessionService();
+          const successor = await service.handoff(
+            "api-1",
+            { agent },
+            { todoActor: { kind: "human", origin: "cli" } },
+          );
+          expect(sessions.get(successor.id)?.useHostAuth).toBe(
+            agent === "claude" ? true : undefined,
+          );
+          expect(authProxyRegisterSessionMock).not.toHaveBeenCalled();
+        },
+      );
 
       it("carries a pinned account to a same-provider successor", async () => {
         const service = await handoffTo("claude", pinned);
@@ -35357,6 +35558,47 @@ describe("SessionService", () => {
         swapFreeBytes: 0,
       });
     }
+
+    it("replays accepted native authorization without rechecking the account picker", async () => {
+      durableConfig();
+      setRecoveryMemory(7_000_000_000);
+      const nativeDirectory = join(TEST_HOME, ".codex");
+      mkdirSync(nativeDirectory, { recursive: true });
+      const claims = Buffer.from(JSON.stringify({ email: "native@example.test" })).toString(
+        "base64url",
+      );
+      const nativeAuth = join(nativeDirectory, "auth.json");
+      writeFileSync(
+        nativeAuth,
+        JSON.stringify({ tokens: { id_token: `header.${claims}.signature` } }),
+      );
+      const metadata = await vi.importActual<typeof metadataModule>("../../src/metadata.js");
+      readSessionMock.mockImplementation(metadata.readSession);
+      writeSessionMock.mockImplementation(metadata.writeSession);
+      listSessionsMock.mockImplementation(metadata.listSessions);
+      const first = await createDisposedSessionService();
+      const accepted = await first.spawnInBackground({
+        project: "api",
+        agent: "codex",
+        prompt: "replay native authorization",
+        useHostAuth: true,
+      });
+      expect(metadata.readSession(TEST_DATA_DIR, accepted.id)).toMatchObject({
+        useHostAuth: true,
+        spawnIntent: { phase: "queued", request: { useHostAuth: true } },
+      });
+      first.dispose();
+      await first.settleBackgroundSpawns();
+      rmSync(nativeAuth);
+      const restored = await createDisposedSessionService();
+      setRecoveryMemory(20_000_000_000);
+      await (restored as unknown as DurableService).runMemoryShedTick();
+      await restored.settleBackgroundSpawns();
+      const record = metadata.readSession(TEST_DATA_DIR, accepted.id);
+      expect(record).toMatchObject({ status: "running", useHostAuth: true });
+      expect(record?.spawnIntent).toBeUndefined();
+      expect(authProxyRegisterSessionMock).not.toHaveBeenCalled();
+    });
 
     it.each([
       ["deferred", "supported", undefined, ["high"]],

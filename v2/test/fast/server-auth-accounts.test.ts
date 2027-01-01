@@ -48,6 +48,56 @@ describe("managed authorization HTTP boundary", () => {
     expect(list).not.toHaveBeenCalled();
   });
 
+  it("only requests native identity with the picker query", async () => {
+    const data = {
+      accounts: [],
+      pools: {},
+      hostIdentities: { codex: { email: "native@example.test" } },
+    };
+    const list = vi
+      .spyOn(SessionService.prototype, "listAuthorizationAccounts")
+      .mockResolvedValue(data);
+    const base = await fixture();
+    const response = await fetch(`${base}/auth-accounts?agent=codex&includeHost=true`);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual(data);
+    expect(list).toHaveBeenCalledExactlyOnceWith("codex", { quota: true, includeHost: true });
+  });
+
+  it("forwards native account choices only from human callers", async () => {
+    const view = { id: "demo-1" } as SessionView;
+    const spawn = vi.spyOn(SessionService.prototype, "spawnFromRequest").mockResolvedValue(view);
+    const respawn = vi.spyOn(SessionService.prototype, "respawn").mockResolvedValue(view);
+    const base = await fixture();
+    const paths = ["/sessions", "/sessions/background", "/sessions/demo-1/respawn"];
+    const request = (path: string, origin: string, useHostAuth: unknown, caller?: string) =>
+      fetch(`${base}${path}`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-spur-origin": origin,
+          ...(caller ? { "x-spur-caller-session": caller } : {}),
+        },
+        body: JSON.stringify({ useHostAuth }),
+      });
+    for (const path of paths) {
+      expect((await request(path, "mcp", true)).status).toBe(403);
+      expect((await request(path, "cli", true, "demo-2")).status).toBe(403);
+      expect((await request(path, "ui", false)).status).toBe(400);
+    }
+    expect(spawn).not.toHaveBeenCalled();
+    expect(respawn).not.toHaveBeenCalled();
+
+    expect((await request("/sessions", "ui", true)).status).toBe(201);
+    expect((await request("/sessions/background", "ui", true)).status).toBe(201);
+    expect((await request("/sessions/demo-1/respawn", "ui", true)).status).toBe(200);
+    expect(spawn.mock.calls).toEqual([
+      [{ useHostAuth: true }, "foreground"],
+      [{ useHostAuth: true }, "background"],
+    ]);
+    expect(respawn).toHaveBeenCalledExactlyOnceWith("demo-1", { useHostAuth: true });
+  });
+
   it("validates login input and forwards explicit cancellation without treating files as ready", async () => {
     const input = vi
       .spyOn(SessionService.prototype, "authorizationLoginInput")

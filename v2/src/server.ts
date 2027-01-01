@@ -1063,6 +1063,20 @@ function parseRequestedAuthAccount(value: unknown): string | null | undefined {
   return account.data;
 }
 
+function assertHostAuthRequest(
+  body: Pick<SpawnSessionRequest, "useHostAuth" | "authAccountId" | "claudeAccountId">,
+  origin: UserActionOrigin,
+  callerHeader: string | string[] | undefined,
+): void {
+  if (body.useHostAuth === undefined) return;
+  if (body.useHostAuth !== true) {
+    throw new AuthorizationError("useHostAuth must be true when supplied", 400);
+  }
+  if (isAgentCaller(origin, callerHeader)) {
+    throw new AuthorizationError("Agent session cannot select native authorization", 403);
+  }
+}
+
 function mergeSpawnStateSubscriptions(body: SpawnSessionRequest): SpawnSessionRequest {
   const accountId = parseRequestedAuthAccount(body.authAccountId);
   const subscriptions = parseSpawnStateSubscriptions(body.subscriptions);
@@ -1735,10 +1749,14 @@ export async function startServer(
           .optional()
           .safeParse(url.searchParams.get("agent") ?? undefined);
         if (!provider.success) throw new AuthorizationError("agent must be claude or codex", 400);
+        const includeHost = url.searchParams.get("includeHost") === "true";
         sendJson(
           response,
           200,
-          await service.listAuthorizationAccounts(provider.data, { quota: true }),
+          await service.listAuthorizationAccounts(provider.data, {
+            quota: true,
+            ...(includeHost ? { includeHost } : {}),
+          }),
         );
         return;
       }
@@ -2787,6 +2805,7 @@ export async function startServer(
 
       if (method === "POST" && path === "/sessions") {
         const body = await readJsonBody<SpawnSessionRequest>(request, 15_000_000);
+        assertHostAuthRequest(body, origin, request.headers["x-spur-caller-session"]);
         if (hasInvalidForceQuota(body)) {
           failRequest(response, 400, "forceQuota must be a boolean", { method, path });
           return;
@@ -2805,6 +2824,7 @@ export async function startServer(
 
       if (method === "POST" && path === "/sessions/background") {
         const body = await readJsonBody<SpawnSessionRequest>(request, 15_000_000);
+        assertHostAuthRequest(body, origin, request.headers["x-spur-caller-session"]);
         if (
           body.backlogUrl !== undefined &&
           (typeof body.backlogUrl !== "string" || !body.backlogUrl.trim())
@@ -3376,6 +3396,8 @@ export async function startServer(
       const respawnSessionId = path.match(/^\/sessions\/([^/]+)\/respawn$/)?.[1];
       if (method === "POST" && respawnSessionId) {
         const body = await readJsonBody<RespawnSessionRequest>(request, 15_000_000);
+        assertHostAuthRequest(body, origin, request.headers["x-spur-caller-session"]);
+        const accountId = parseRequestedAuthAccount(body.authAccountId);
         if (hasInvalidForceQuota(body)) {
           failRequest(response, 400, "forceQuota must be a boolean", { method, path });
           return;
@@ -3384,7 +3406,10 @@ export async function startServer(
           failRequest(response, 403, AGENT_QUOTA_OVERRIDE_ERROR, { method, path });
           return;
         }
-        const respawned = await service.respawn(respawnSessionId, body);
+        const respawned = await service.respawn(respawnSessionId, {
+          ...body,
+          ...(accountId !== undefined ? { authAccountId: accountId } : {}),
+        });
         sendJson(response, 200, respawned);
         const terminateSessionId = body.terminateSessionId?.trim();
         if (

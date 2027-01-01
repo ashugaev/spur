@@ -1545,6 +1545,8 @@ export interface SessionRecord {
   prAlertTransfer?: PrAlertTransfer;
   claudeAccountId?: string;
   auth?: AuthSession;
+  /** Native authorization explicitly selected at launch. */
+  useHostAuth?: true;
   allowedTriggers?: string[];
   /** Send trigger ids already announced to the owner; one notice per id. */
   blockedTriggerNotices?: string[];
@@ -1843,6 +1845,7 @@ export interface SessionView extends Omit<
   | "taskReminder"
   | "todoHoldWakes"
   | "authChangePing"
+  | "useHostAuth"
   | "pipeline"
 > {
   queuedMessageTyped?: Omit<
@@ -1948,7 +1951,8 @@ export type DashboardOmittedField =
   | "runtimeRecovery"
   | "taskReminder"
   | "todoHoldWakes"
-  | "authChangePing";
+  | "authChangePing"
+  | "useHostAuth";
 
 export interface DashboardSessionView extends Omit<SessionRecord, DashboardOmittedField> {
   queuedMessageTyped?: SessionView["queuedMessageTyped"];
@@ -2073,6 +2077,8 @@ export interface SpawnSessionRequest {
   bootstrap?: boolean;
   /** Saved provider account; omitted or null selects the managed Auto pool. */
   authAccountId?: string | null;
+  /** Human selection of a distinct native Claude or Codex login. */
+  useHostAuth?: true;
   /** Compatibility alias for a Claude profile. */
   claudeAccountId?: string;
   subscriptions?: SubscribeSessionStatesRequest[];
@@ -2565,6 +2571,10 @@ export interface RespawnSessionRequest {
   agent?: AgentName;
   model?: string;
   reasoningEffort?: ProviderReasoningEffort | null;
+  /** Saved account or null for Auto. Omission preserves the source choice. */
+  authAccountId?: string | null;
+  /** Human selection of a distinct native Claude or Codex login. */
+  useHostAuth?: true;
   /** Human override: start on an account in quota cooldown and clear that cooldown. */
   forceQuota?: boolean;
 }
