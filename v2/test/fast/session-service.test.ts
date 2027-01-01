@@ -1567,6 +1567,7 @@ describe("SessionService", () => {
     it.each(["hold", "private record", "retired predecessor", "promotion"] as const)(
       "keeps one recipient across injected cross-workspace %s write failure",
       async (phase) => {
+        mockAbsentRespawnSourcePanes();
         const config = configurePrAlerts();
         const sessions = createSessionStore();
         sessions.set("api-1", sessionRecord({ id: "api-1", status: "completed" }));
@@ -1639,7 +1640,8 @@ describe("SessionService", () => {
       },
     );
 
-    it("tombstones a failed cross-workspace successor before restoring predecessor rights", async () => {
+    it("returns alert rights after prelaunch failure and transfers them on successful Restore", async () => {
+      mockAbsentRespawnSourcePanes();
       const config = configurePrAlerts();
       const sessions = createSessionStore();
       sessions.set("api-1", sessionRecord({ id: "api-1", status: "completed" }));
@@ -1671,16 +1673,22 @@ describe("SessionService", () => {
         restored = true;
       });
       await service.restore("api-2");
-      expect(readPrAlertOwnership(config.dataDir, "api-2").state).toBe("retired");
       expect(readPrAlertOwnership(config.dataDir, "api-1")).toEqual({
-        state: "owned",
-        sessionId: "api-1",
-        ownerRollbackId: "api-2",
+        state: "retired",
+        successorWorkspaceId: "api-2",
+        successorSessionId: "api-2",
       });
+      expect(readPrAlertOwnership(config.dataDir, "api-2")).toEqual({
+        state: "owned",
+        sessionId: "api-2",
+      });
+      expect(sessions.get("api-2")?.pendingCompletedRespawnSource).toBeUndefined();
+      expect(sessions.get("api-2")?.prAlertTransfer).toBeUndefined();
       service.dispose();
     });
 
     it("retains successor alert rights after accepted startup followed by sidecar failure", async () => {
+      mockAbsentRespawnSourcePanes();
       const config = configurePrAlerts();
       const sessions = createSessionStore();
       sessions.set("api-1", sessionRecord({ id: "api-1", status: "completed" }));
@@ -1711,6 +1719,7 @@ describe("SessionService", () => {
     });
 
     it("holds foreground transfer provenance without launch intent after restart", async () => {
+      mockAbsentRespawnSourcePanes();
       const config = configurePrAlerts();
       const sessions = createSessionStore();
       sessions.set("api-1", sessionRecord({ id: "api-1", status: "completed" }));
@@ -1719,7 +1728,10 @@ describe("SessionService", () => {
       });
       reserveNextSessionIdMock.mockResolvedValue("api-2");
       workspaceExistsMock.mockReturnValue(true);
-      createTmuxSessionMock.mockRejectedValueOnce(new Error("uncertain native launch"));
+      createTmuxSessionMock.mockImplementationOnce(async ({ beforeLaunch }) => {
+        beforeLaunch?.();
+        throw new Error("uncertain native launch");
+      });
       const first = await createDisposedSessionService();
       await expect(first.respawn("api-1")).rejects.toThrow("uncertain native launch");
       expect(sessions.get("api-2")?.spawnIntent).toBeUndefined();
@@ -1863,6 +1875,7 @@ describe("SessionService", () => {
     });
 
     it("settles pending cross-workspace transfer through completeDesk's sorted lock union", async () => {
+      mockAbsentRespawnSourcePanes();
       const config = configurePrAlerts();
       config.admission.maxLiveSessions = 1;
       const sessions = createSessionStore();
@@ -1994,6 +2007,7 @@ describe("SessionService", () => {
     ] as const)(
       "retains successor authority through $action after $submission native submission",
       async ({ action, submission }) => {
+        mockAbsentRespawnSourcePanes();
         const config = configurePrAlerts();
         config.admission.maxLiveSessions = 1;
         const sessions = createSessionStore();
@@ -2101,6 +2115,7 @@ describe("SessionService", () => {
     it.each(recoveryRaces)(
       "never steals queued transfer authority on restart: %s",
       async (race) => {
+        mockAbsentRespawnSourcePanes();
         const config = configurePrAlerts();
         config.admission.maxLiveSessions = 1;
         const sessions = createSessionStore();
@@ -52038,6 +52053,7 @@ describe("SessionService", () => {
         ),
       ).toContain("api-2");
 
+      if (action === "complete") mockAbsentRespawnSourcePanes();
       const successor = await service.respawn("api-1");
       expect(successor.slots?.links).toEqual([original, { label: "pr", url: pr.url }]);
       service.dispose();
@@ -64643,7 +64659,7 @@ describe("SessionService", () => {
     expect(sessions.get("api-1")?.error).toBeUndefined();
   });
 
-  it("startSidecar heals a stale errored session even when the agent transcript read rejects", async () => {
+  it("startSidecar heals a stale errored session before reading the agent transcript", async () => {
     loadConfigMock.mockReturnValue({
       ...baseConfig(),
       projects: {
@@ -64667,31 +64683,27 @@ describe("SessionService", () => {
     tmuxSessionExistsMock.mockResolvedValue(true);
     tmuxPaneDeadMock.mockResolvedValue(false);
     isProcessRunningInTmuxMock.mockResolvedValue(true);
-    // The transcript readers swallow their own read errors but not their
-    // `finally { await fd?.close() }` (claude-jsonl-state.ts, cursor-jsonl-state.ts),
-    // so a close failure rejects out of the read. Reject only inside the heal
-    // window — before the sidecar pane exists — and let the post-start enrich
-    // read normally, so this pins the heal alone. Probing decides the heal, and
-    // nothing fallible may run between the promotion write and the status
-    // guard: a heal routed through classifySessionRecord reads the transcript
-    // right after that write, loses this rejection to the fail-closed catch,
-    // and refuses on its stale `errored` snapshot while disk reads `running`.
+    // A transcript close failure before startup must never be on the heal path.
     readClaudeJsonlStateMock.mockImplementation(() =>
       createTmuxSidecarSessionMock.mock.calls.length === 0
         ? Promise.reject(new Error("EIO: i/o error, close"))
         : Promise.resolve(null),
     );
 
-    const { SessionService } = await loadSessionServiceModule();
-    const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+    createTmuxSidecarSessionMock.mockImplementationOnce(
+      async (input: { onCreated?: () => void }) => {
+        expect(readClaudeJsonlStateMock).not.toHaveBeenCalled();
+        input.onCreated?.();
+      },
+    );
+    const service = await createDisposedSessionService();
 
     await service.startSidecar("api-1", "dev");
 
     expect(createTmuxSidecarSessionMock).toHaveBeenCalledTimes(1);
+    expect(readClaudeJsonlStateMock).toHaveBeenCalled();
     expect(sessions.get("api-1")?.status).toBe("running");
-    expect(sessions.get("api-1")?.error).toBe(
-      "Session status detection failed: EIO: i/o error, close",
-    );
+    expect(sessions.get("api-1")?.error).toBeUndefined();
   });
 
   it("startSidecar refuses an errored session whose agent process is gone even when the pane is usable", async () => {
