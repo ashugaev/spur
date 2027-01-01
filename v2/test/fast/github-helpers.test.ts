@@ -1966,6 +1966,42 @@ describe("GitHub review batching", () => {
     expect(ghMock.mock.calls[0]?.join(" ")).toContain("headRepository{nameWithOwner}");
   });
 
+  it.each([
+    ["equals", "feature/test", 0],
+    ["differs from", "feature/other", 1],
+  ])(
+    "asks the live-branch owner predicate only when the spawn branch %s the PR head",
+    async (_name, headRefName, calls) => {
+      const dataDir = await makeDataDir();
+      readBranchPushUrlMock.mockResolvedValue("git@github.com:acme/api.git");
+      ghMock.mockResolvedValueOnce(
+        JSON.stringify({
+          data: {
+            rateLimit: { cost: 1, remaining: 4_900, resetAt: "2099-08-04T18:00:00.000Z" },
+            r: {
+              a0: fullPrNode(42, {
+                headRefName,
+                headRepository: { nameWithOwner: "acme/api" },
+              }),
+            },
+          },
+        }),
+      );
+      const liveBranchOwner = vi.fn(() => true);
+      await collectGitHubSignalsBatch(
+        [sourceSession("/tmp/api-1")],
+        dataDir,
+        "api",
+        "pr-watch",
+        undefined,
+        undefined,
+        undefined,
+        liveBranchOwner,
+      );
+      expect(liveBranchOwner).toHaveBeenCalledTimes(calls);
+    },
+  );
+
   it("checks two sessions bound to one PR against their own push destinations", async () => {
     const dataDir = await makeDataDir();
     readBranchPushUrlMock.mockImplementation((path: string) =>

@@ -2405,10 +2405,10 @@ async function runReviewRepoBatch(
       let expectedHead: ExpectedHead = null;
       if (session.pr && session.branch && session.worktreePath) {
         const headRefName = readString(selected.node.headRefName);
-        // Only the caller-designated session may prove the head by its live branch.
-        const mayUseLiveBranch = liveBranchOwner?.(session) ?? false;
         let branchToProve: string | null = session.branch === headRefName ? session.branch : null;
-        if (branchToProve === null && mayUseLiveBranch) {
+        // Only the caller-designated session may prove the head by its live branch; the
+        // predicate reads disk, so ask it only when the spawn branch does not prove the head.
+        if (branchToProve === null && liveBranchOwner?.(session)) {
           let liveBranch = proofs.liveBranches.get(session.worktreePath);
           if (!liveBranch) {
             liveBranch = readCurrentBranch(session.worktreePath).then(
