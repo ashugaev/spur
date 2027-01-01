@@ -722,6 +722,34 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
       // Cursors advance with the emit below: committed earlier, an abort between would skip
       // pages no generation delivered.
       commitReviewState();
+      // The loop below replaces entries of `snapshots`, never mutates them, so a shallow
+      // copy is the exact cycle-start state: a handoff baseline is then independent of
+      // session order.
+      const cycleStartSnapshots = new Map(snapshots);
+      const sessionsById = new Map(allSessions.map((record) => [record.id, record]));
+      // A handoff successor has no snapshot on its first poll: its baseline is the nearest
+      // predecessor's (same workspace, same PR), so a change that landed between the
+      // predecessor's last poll and the successor's first is not swallowed.
+      const handoffBaseline = (
+        session: SessionRecord,
+        prNumber: number,
+      ): Map<string, ReviewSignal> | undefined => {
+        const visited = new Set<string>([session.id]);
+        let current: SessionRecord | undefined = session;
+        while (current?.handoffSourceId && !visited.has(current.handoffSourceId)) {
+          const predecessor = sessionsById.get(current.handoffSourceId);
+          if (!predecessor || workspaceIdOf(predecessor) !== workspaceIdOf(session))
+            return undefined;
+          visited.add(predecessor.id);
+          const baseline = reviewSnapshotBaseline(
+            cycleStartSnapshots.get(predecessor.id),
+            prNumber,
+          );
+          if (baseline) return baseline;
+          current = predecessor;
+        }
+        return undefined;
+      };
       for (const session of pollableSessions) {
         try {
           const restoreReplayId = readGitHubMergeConflictRestoreReplay(
@@ -800,18 +828,23 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
             });
           }
 
-          const previous = reviewSnapshotBaseline(
+          const ownPrevious = reviewSnapshotBaseline(
             snapshots.get(session.id),
             collected.data.prNumber,
           );
+          const carried = ownPrevious
+            ? undefined
+            : handoffBaseline(session, collected.data.prNumber);
+          const previous = ownPrevious ?? carried;
           const next = new Map(collected.snapshot);
           // UNKNOWN mergeability is not proof the conflict cleared: keep the prior
-          // signal so the flap neither re-emits it nor mints a clear id.
-          const heldConflict = previous?.get("merge_conflict");
+          // signal so the flap neither re-emits it nor mints a clear id. Holds read only
+          // the session's own snapshot: a carried signal would be written as its own.
+          const heldConflict = ownPrevious?.get("merge_conflict");
           if (collected.mergeableUnknown && !next.has("merge_conflict") && heldConflict) {
             next.set("merge_conflict", heldConflict);
           }
-          const heldOutOfDate = previous?.get("out_of_date");
+          const heldOutOfDate = ownPrevious?.get("out_of_date");
           if (collected.mergeableUnknown && !next.has("out_of_date") && heldOutOfDate) {
             next.set("out_of_date", heldOutOfDate);
           }
@@ -819,7 +852,7 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
           // signal only while GitHub still yields it for an owner with the same text and
           // revision. Anything else drops silently; the owner re-emits it once proven.
           if (collected.ownerGatedIfOwned) {
-            for (const [key, signal] of previous ?? []) {
+            for (const [key, signal] of ownPrevious ?? []) {
               if (next.has(key) || !isOwnerGatedSignal(signal)) continue;
               const candidate = collected.ownerGatedIfOwned.get(key);
               if (candidate && !reviewSignalChanged(signal, candidate)) next.set(key, signal);
@@ -870,7 +903,7 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
               ? priorSnapshot.mergeConflictClearId
               : undefined;
           const mergeConflictClearId =
-            !next.has("merge_conflict") && (!priorClearId || previous?.has("merge_conflict"))
+            !next.has("merge_conflict") && (!priorClearId || ownPrevious?.has("merge_conflict"))
               ? randomUUID()
               : priorClearId;
           const prIdentity = reviewPrIdentity(collected.data);
@@ -903,11 +936,19 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
             );
             lifecycleBaselined.add(session.id);
           }
-          const candidates = previous
+          // A carried baseline only covers owner-gated signals: own-feedback filtering is
+          // per session id, so predecessor-authored feedback would diff as new here.
+          const initial = emitInitial
+            ? [...next.values()].filter((signal) => !signal.resolvedThread)
+            : [];
+          const candidates = ownPrevious
             ? changed
-            : emitInitial
-              ? [...next.values()].filter((signal) => !signal.resolvedThread)
-              : [];
+            : carried
+              ? [
+                  ...changed.filter(isOwnerGatedSignal),
+                  ...initial.filter((signal) => !isOwnerGatedSignal(signal)),
+                ]
+              : initial;
           if (recheckRollback) {
             for (const key of PR_ALERT_KINDS) {
               const active = next.get(key);
@@ -919,7 +960,7 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
           // A conflict or CI failure present at the first observation (no snapshot,
           // rebind, dropped snapshot) pings even when the source does not emit initial
           // state. Auto-ping dedupe bounds replays after restart.
-          if (!previous) {
+          if (!ownPrevious) {
             for (const key of PR_ALERT_KINDS) {
               const first = next.get(key);
               // CI without a head commit has no dedupe key: never replay it unguarded.

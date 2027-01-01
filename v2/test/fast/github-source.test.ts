@@ -2483,6 +2483,240 @@ describe("github source", () => {
             expect(emitsFor(emit, "github:changes_requested", "api-a1b2")).toHaveLength(1);
             expect(gatedEmits(emit, "api-e5f6")).toHaveLength(0);
           });
+
+          describe("handoff baseline carry", () => {
+            const crStored: ReviewSignal = {
+              key: "changes_requested",
+              kind: "changes_requested",
+              text: "Changes requested in review.",
+            };
+            // The successor never has a snapshot of its own on its first poll.
+            const seedPredecessor = (
+              snapshot: ReviewSnapshot,
+              ...others: Array<[string, ReviewSnapshot]>
+            ) => {
+              seed();
+              readReviewSourceSnapshotsMock.mockReturnValue(
+                new Map([["api-a1b2", snapshot], ...others]),
+              );
+            };
+            const successorWrites = () =>
+              writeReviewSourceSnapshotMock.mock.calls
+                .filter((call) => call[4] === "api-e5f6")
+                .map((call) => call[5] as ReviewSnapshot);
+            const unknown = { mergeable: "UNKNOWN", mergeStateStatus: "UNKNOWN" };
+            const startCycle = async (
+              sessions: SessionRecord[],
+              view: string,
+            ): Promise<{
+              emit: ReturnType<typeof vi.fn>;
+              handle: Awaited<ReturnType<typeof startRepollable>>;
+            }> => {
+              listSessionsMock.mockReturnValue(sessions);
+              mockLifecyclePoll(view);
+              const emit = vi.fn();
+              const handle = await startRepollable(emit);
+              handle.runOnStart?.();
+              await flushPollCycle();
+              return { emit, handle };
+            };
+
+            it.each([false, true])(
+              "emits a flip that happened before the successor's first poll (successor first: %s)",
+              async (successorFirst) => {
+                seedPredecessor(storedSnapshot([]));
+                const members = successorFirst ? [newer(), parked()] : [parked(), newer()];
+                const poll = async () => {
+                  listSessionsMock.mockReturnValue(members);
+                  mockLifecyclePoll(crView());
+                  const emit = vi.fn();
+                  const handle = await startLifecycle(emit);
+                  handle.stop();
+                  return emit;
+                };
+                const first = await poll();
+                expect(emitsFor(first, "github:changes_requested", "api-e5f6")).toHaveLength(1);
+                expect(emitsFor(first, "github:changes_requested", "api-a1b2")).toHaveLength(0);
+                const written = (id: string) =>
+                  writeReviewSourceSnapshotMock.mock.calls
+                    .filter((call) => call[4] === id)
+                    .at(-1)?.[5] as ReviewSnapshot;
+                readReviewSourceSnapshotsMock.mockReturnValue(
+                  new Map([
+                    ["api-a1b2", written("api-a1b2")],
+                    ["api-e5f6", written("api-e5f6")],
+                  ]),
+                );
+                const second = await poll();
+                expect(gatedEmits(second)).toHaveLength(0);
+                expect(gatedEmits(second, "api-e5f6")).toHaveLength(0);
+              },
+            );
+
+            it.each([false, true])(
+              "does not re-emit a predecessor-held signal (successor first: %s)",
+              async (successorFirst) => {
+                seedPredecessor(storedSnapshot([crStored]));
+                const { emit, handle } = await startCycle(
+                  successorFirst ? [newer(), parked()] : [parked(), newer()],
+                  crView(),
+                );
+                expect(emitsFor(emit, "github:changes_requested", "api-e5f6")).toHaveLength(0);
+                handle.stop();
+              },
+            );
+
+            it("still replays the active conflict once to the successor", async () => {
+              seedPredecessor(
+                storedSnapshot([conflictSignal({ revision: "h1:b1", changeKey: "h1:b1" })]),
+              );
+              const { emit, handle } = await startCycle([parked(), newer()], dirtyView());
+              expect(emitsFor(emit, "github:merge_conflict", "api-e5f6")).toHaveLength(1);
+              handle.stop();
+            });
+
+            it("leaves a first observation without a handoff source silent", async () => {
+              readReviewSourceSnapshotsMock.mockReturnValue(new Map());
+              listSessionsMock.mockReturnValue([makeSession()]);
+              mockLifecyclePoll(crView());
+              const emit = vi.fn();
+              const handle = await startLifecycle(emit);
+              handle.stop();
+              expect(emitsFor(emit, "github:changes_requested")).toHaveLength(0);
+            });
+
+            it.each([
+              ["a baseline for another PR", "api-a1b2", "api-a1b2", 41],
+              ["a predecessor in another workspace", "other-ws", "api-e5f6", 42],
+            ])("ignores %s", async (_name, predecessorWorkspace, successorWorkspace, prNumber) => {
+              seed();
+              const predecessor = makeSession({
+                status: "stopped",
+                stopReason: "stale_timeout",
+                workspaceId: predecessorWorkspace,
+              });
+              const successor = makeSession({
+                id: "api-e5f6",
+                workspaceId: successorWorkspace,
+                handoffSourceId: "api-a1b2",
+                createdAt: "2026-04-26T10:00:00.000Z",
+              });
+              readReviewSourceSnapshotsMock.mockReturnValue(
+                new Map([["api-a1b2", storedSnapshot([], prNumber)]]),
+              );
+              listSessionsMock.mockReturnValue([predecessor, successor]);
+              mockLifecyclePoll(crView());
+              const emit = vi.fn();
+              const handle = await startLifecycle(emit);
+              handle.stop();
+              expect(emitsFor(emit, "github:changes_requested", "api-e5f6")).toHaveLength(0);
+            });
+
+            it("lets the predecessor regain ownership once, when the successor is gone", async () => {
+              seedPredecessor(storedSnapshot([]));
+              const { emit, handle } = await startCycle([parked(), newer()], crView());
+              expect(emitsFor(emit, "github:changes_requested", "api-e5f6")).toHaveLength(1);
+              listSessionsMock.mockReturnValue([parked(), newer("killed")]);
+              await repoll(handle, crView(), LIVE);
+              expect(emitsFor(emit, "github:changes_requested", "api-a1b2")).toHaveLength(1);
+              await repoll(handle, crView(), LIVE);
+              expect(emitsFor(emit, "github:changes_requested", "api-a1b2")).toHaveLength(1);
+              handle.stop();
+            });
+
+            it("keeps restore marker and rollback id per session", async () => {
+              seedPredecessor({ ...storedSnapshot([]), ownerRollbackId: "rb-9" });
+              readGitHubMergeConflictRestoreReplayMock.mockImplementation(
+                (_dataDir: string, _projectId: string, _sourceId: string, id: string) =>
+                  id === "api-a1b2" ? "restore-1" : undefined,
+              );
+              const completed = { ...parked(), status: "completed" as const };
+              const { handle } = await startCycle([completed, newer()], crView());
+              handle.stop();
+              expect(clearGitHubMergeConflictRestoreReplayMock).not.toHaveBeenCalled();
+              expect(successorWrites().at(-1)?.ownerRollbackId).toBeUndefined();
+            });
+
+            it("ignores predecessor-authored feedback on the successor's first poll", async () => {
+              seedPredecessor(storedSnapshot([]));
+              listSessionsMock.mockReturnValue([parked(), newer()]);
+              // Ignored feedback is per session on disk; the default mock shares one Set.
+              readIgnoredGitHubFeedbackMock.mockImplementation(() => new Set());
+              const comments = JSON.stringify([
+                { id: 501, body: "done\nWritten by Spur · api-a1b2", user: { login: "grace" } },
+              ]);
+              const reviews = JSON.stringify([
+                {
+                  id: 601,
+                  state: "COMMENTED",
+                  body: "ok\nWritten by Spur · api-a1b2",
+                  user: { login: "grace" },
+                },
+              ]);
+              const poll = async () => {
+                ghMock
+                  .mockResolvedValueOnce(prView())
+                  .mockResolvedValueOnce("[]")
+                  .mockResolvedValueOnce("[]")
+                  .mockResolvedValueOnce(comments)
+                  .mockResolvedValueOnce(reviews);
+                const emit = vi.fn();
+                const handle = await startLifecycle(emit);
+                handle.stop();
+                return emit;
+              };
+              const first = await poll();
+              expect(emitsFor(first, "github:comment", "api-e5f6")).toHaveLength(0);
+              const written = successorWrites().at(-1);
+              expect(written?.signals.has("comment:501")).toBe(true);
+              readReviewSourceSnapshotsMock.mockReturnValue(
+                new Map([
+                  ["api-a1b2", storedSnapshot([])],
+                  ["api-e5f6", written as ReviewSnapshot],
+                ]),
+              );
+              const second = await poll();
+              expect(emitsFor(second, "github:comment", "api-e5f6")).toHaveLength(0);
+            });
+
+            it("does not emit a carried conflict while detached, then emits it once when proven", async () => {
+              seedPredecessor(
+                storedSnapshot([conflictSignal({ revision: "h1:b1", changeKey: "h1:b1" })]),
+              );
+              readCurrentBranchMock.mockResolvedValue("HEAD");
+              const { emit, handle } = await startCycle([parked(), newer()], dirtyView());
+              expect(emitsFor(emit, "github:merge_conflict", "api-e5f6")).toHaveLength(0);
+              expect(successorWrites().at(-1)?.signals.has("merge_conflict")).toBe(false);
+              await repoll(handle, dirtyView(), LIVE);
+              const proven = emitsFor(emit, "github:merge_conflict", "api-e5f6");
+              expect(proven).toHaveLength(1);
+              expect((proven[0]?.[1] as { signals: ReviewSignal[] }).signals[0]?.revision).toBe(
+                "h1:b1",
+              );
+              await repoll(handle, dirtyView(), LIVE);
+              expect(emitsFor(emit, "github:merge_conflict", "api-e5f6")).toHaveLength(1);
+              handle.stop();
+            });
+
+            it("does not emit a carried conflict under UNKNOWN mergeability", async () => {
+              seedPredecessor(
+                storedSnapshot([conflictSignal({ revision: "h1:b1", changeKey: "h1:b1" })]),
+              );
+              const unknownView = prView({ ...unknown, headRefOid: "h1", ...baseTip("b1") });
+              listSessionsMock.mockReturnValue([parked(), newer()]);
+              mockLifecyclePoll(unknownView);
+              ghMock.mockResolvedValueOnce(JSON.stringify(unknown));
+              const emit = vi.fn();
+              const handle = await startRepollable(emit);
+              handle.runOnStart?.();
+              await flushPollCycle();
+              expect(emitsFor(emit, "github:merge_conflict", "api-e5f6")).toHaveLength(0);
+              expect(successorWrites().at(-1)?.signals.has("merge_conflict")).toBe(false);
+              await repoll(handle, dirtyView(), LIVE);
+              expect(emitsFor(emit, "github:merge_conflict", "api-e5f6")).toHaveLength(1);
+              handle.stop();
+            });
+          });
         });
       });
     });
