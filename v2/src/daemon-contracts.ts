@@ -629,11 +629,20 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "list_auth_accounts",
     "GET",
     "/auth-accounts",
-    "Saved provider accounts and pools. With includeHost=true, hostIdentities contains distinct native logins by provider.",
+    "Saved provider accounts and pools. With includeHost=true and a known project, hostIdentities contains selectable native logins by provider.",
     {
       query: [
         field("agent", '"claude"|"codex"', "Optional provider filter."),
-        field("includeHost", '"true"', "Include distinct native login identities."),
+        field(
+          "includeHost",
+          '"true"',
+          "Include selectable native login identities for the project.",
+        ),
+        field(
+          "project",
+          "string",
+          "Target project ID. Omitted or unknown returns managed profiles only.",
+        ),
       ],
     },
   ),

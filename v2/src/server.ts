@@ -1767,12 +1767,14 @@ export async function startServer(
           .safeParse(url.searchParams.get("agent") ?? undefined);
         if (!provider.success) throw new AuthorizationError("agent must be claude or codex", 400);
         const includeHost = url.searchParams.get("includeHost") === "true";
+        const project = url.searchParams.get("project")?.trim();
         sendJson(
           response,
           200,
           await service.listAuthorizationAccounts(provider.data, {
             quota: true,
             ...(includeHost ? { includeHost } : {}),
+            ...(project ? { project } : {}),
           }),
         );
         return;

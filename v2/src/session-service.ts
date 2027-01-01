@@ -113,6 +113,7 @@ import {
   type AuthRotation,
 } from "./auth-proxy.js";
 import {
+  claudeOAuthOverridden,
   managedAuthLaunch,
   managedClaudeHomePath,
   publicAuthSession,
@@ -4929,6 +4930,14 @@ function resolveCarriedSpawnModel(
 
 const HOST_AUTH = Symbol("hostAuth");
 type RequestedAuthAccount = string | null | undefined | typeof HOST_AUTH;
+type HostAuthorizationProject = Pick<ProjectConfig, "codexArgs">;
+
+async function codexUsesConfiguredProvider(project: HostAuthorizationProject): Promise<boolean> {
+  return (
+    codexArgsSelectProvider(project.codexArgs ?? []) ||
+    codexUsesCustomProvider(await readCodexUserConfig())
+  );
+}
 
 function requestedAuthAccount(
   request: Pick<SpawnSessionRequest, "authAccountId" | "claudeAccountId" | "useHostAuth">,
@@ -10981,11 +10990,7 @@ export class SessionService {
     if (!leased && !state.pools[agent] && (accountId === null || accountId === undefined)) {
       return undefined;
     }
-    if (
-      agent === "codex" &&
-      (codexArgsSelectProvider(project.codexArgs ?? []) ||
-        codexUsesCustomProvider(await readCodexUserConfig()))
-    ) {
+    if (agent === "codex" && (await codexUsesConfiguredProvider(project))) {
       if (accountId !== null && accountId !== undefined) {
         throw new AuthorizationError(
           "Saved authorization conflicts with the explicit Codex provider",
@@ -37935,20 +37940,50 @@ export class SessionService {
     if (agent !== "claude" && agent !== "codex") {
       throw new AuthorizationError(`Native authorization is not supported for ${agent}`, 400);
     }
-    if (
-      agent === "codex" &&
-      (codexArgsSelectProvider(project.codexArgs ?? []) ||
-        codexUsesCustomProvider(await readCodexUserConfig()))
-    ) {
-      throw new AuthorizationError("Native login conflicts with the explicit Codex provider", 400);
+    const { accounts } = await this.listAuthorizationAccounts(agent);
+    const choice = await this.eligibleHostAuthorization(agent, project, accounts);
+    if ("error" in choice) throw new AuthorizationError(choice.error, 400);
+  }
+
+  private authorizationProject(project: string): HostAuthorizationProject | undefined {
+    try {
+      return this.getProject(project);
+    } catch (error) {
+      if (!(error instanceof SessionResourceNotFoundError)) throw error;
+      // Registered bootstrap projects use no provider flags.
+      return this.isUnconfiguredProjectId(project) ? {} : undefined;
     }
-    const { hostIdentities } = await this.listAuthorizationAccounts(agent, { includeHost: true });
-    if (!hostIdentities?.[agent]) {
-      throw new AuthorizationError(
-        `No distinct native ${agent} login is available. Refresh the account picker.`,
-        400,
-      );
+  }
+
+  private async eligibleHostAuthorization(
+    provider: AuthProvider,
+    project: HostAuthorizationProject,
+    accounts: readonly AuthAccountSummary[],
+  ): Promise<HostIdentity | { error: string }> {
+    const home = homedir();
+    const claudeConfigDir = process.env["CLAUDE_CONFIG_DIR"] || undefined;
+    if (provider === "codex") {
+      if (this.config.authRotation.leaseUrl !== undefined) {
+        return { error: "Native Codex login is unavailable with an authorization lease." };
+      }
+      if (await codexUsesConfiguredProvider(project)) {
+        return { error: "Native login conflicts with the configured Codex provider." };
+      }
+    } else {
+      if (claudeConfigDir && !isAbsolute(claudeConfigDir)) {
+        return { error: "Native Claude login is unavailable with a relative CLAUDE_CONFIG_DIR." };
+      }
+      if (claudeOAuthOverridden(claudeConfigDir ?? join(home, ".claude"))) {
+        return {
+          error: "Native Claude OAuth is overridden by the daemon environment or user settings.",
+        };
+      }
     }
+    return (
+      (await distinctHostIdentity(provider, home, accounts, claudeConfigDir)) ?? {
+        error: `No distinct native ${provider} login is available. Choose Auto or a Spur profile.`,
+      }
+    );
   }
 
   /**
@@ -37957,7 +37992,7 @@ export class SessionService {
    */
   async listAuthorizationAccounts(
     provider?: AuthProvider,
-    opts?: { quota?: boolean; includeHost?: boolean },
+    opts?: { quota?: boolean; includeHost?: boolean; project?: string },
   ): Promise<{
     accounts: AuthAccountSummary[];
     pools: ReturnType<AuthAccounts["read"]>["pools"];
@@ -37999,20 +38034,17 @@ export class SessionService {
         )
       : undefined;
     const quotaErrors = quotas ? this.authQuota.lastErrors() : undefined;
-    const hostIdentities: Partial<Record<AuthProvider, HostIdentity>> | undefined =
-      opts?.includeHost ? {} : undefined;
-    if (hostIdentities) {
+    const project =
+      opts?.includeHost && opts.project ? this.authorizationProject(opts.project) : undefined;
+    const hostIdentities: Partial<Record<AuthProvider, HostIdentity>> | undefined = project
+      ? {}
+      : undefined;
+    if (project && hostIdentities) {
       const providers = provider ? [provider] : authProviderSchema.options;
       await Promise.all(
         providers.map(async (item) => {
-          if (item === "codex" && this.config.authRotation.leaseUrl !== undefined) return;
-          const identity = await distinctHostIdentity(
-            item,
-            homedir(),
-            identified,
-            process.env["CLAUDE_CONFIG_DIR"],
-          );
-          if (identity) hostIdentities[item] = identity;
+          const choice = await this.eligibleHostAuthorization(item, project, all);
+          if (!("error" in choice)) hostIdentities[item] = choice;
         }),
       );
     }

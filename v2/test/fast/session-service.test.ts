@@ -287,7 +287,8 @@ import type * as CloseoutArchive from "../../src/closeout-archive.js";
 import { writeCloseoutArchive } from "../../src/closeout-archive.js";
 import { allowsPrAlertBatch } from "../../src/pr-alert-owner.js";
 import { formatPipelineStepMessage } from "../../src/pipeline.js";
-import { createPage } from "../../src/pages.js";
+import { createPage, pageProjectId } from "../../src/pages.js";
+import { SHEPHERD_PROJECT_ID, shepherdWorkspacePath } from "../../src/shepherd.js";
 import { isSpurReminder, snapshotRequestMessage } from "../../src/snapshots.js";
 import {
   DEFAULT_DAILY_WAKE_MESSAGE,
@@ -26848,6 +26849,7 @@ describe("SessionService", () => {
 
   describe("managed authorization lifecycle", () => {
     beforeEach(isolateSessionSlotTool);
+    afterEach(() => vi.unstubAllEnvs());
 
     function registration(provider: "claude" | "codex", accountId = "primary"): AuthRegistration {
       return {
@@ -26906,17 +26908,172 @@ describe("SessionService", () => {
       });
       const service = await createDisposedSessionService();
       expect(await service.listAuthorizationAccounts("codex")).not.toHaveProperty("hostIdentities");
-      const matching = await service.listAuthorizationAccounts("codex", { includeHost: true });
+      const opts = { includeHost: true, project: "api" };
+      const matching = await service.listAuthorizationAccounts("codex", opts);
       expect(matching.hostIdentities).toEqual({});
       expect(matching.accounts).toContainEqual(
         expect.objectContaining({ id: "primary", identity: { email: "SAME@example.test" } }),
       );
 
       seedHostCodexIdentity();
-      const distinct = await service.listAuthorizationAccounts("codex", { includeHost: true });
+      const distinct = await service.listAuthorizationAccounts("codex", opts);
       expect(distinct.accounts).toEqual(matching.accounts);
       expect(distinct.hostIdentities).toEqual({ codex: { email: "host@example.test" } });
     });
+
+    it("offers and admits a matching native login when the Spur profile is signed out", async () => {
+      seedManagedAccounts("codex");
+      seedHostCodexIdentity();
+      authProxyGetStateMock.mockResolvedValue({
+        accounts: [
+          {
+            id: "primary",
+            provider: "codex",
+            status: "sign-in-required",
+            identity: { email: "host@example.test" },
+          },
+          {
+            id: "backup",
+            provider: "codex",
+            status: "ready",
+            identity: { email: "other@example.test" },
+          },
+        ],
+        sessions: [],
+      });
+      const sessions = createSessionStore();
+      const service = await createDisposedSessionService();
+      const catalog = await service.listAuthorizationAccounts("codex", {
+        includeHost: true,
+        project: "api",
+      });
+      expect(catalog.accounts).toContainEqual(
+        expect.objectContaining({
+          id: "primary",
+          authenticated: false,
+          identity: { email: "host@example.test" },
+        }),
+      );
+      expect(catalog.hostIdentities).toEqual({ codex: { email: "host@example.test" } });
+      await service.spawn({ project: "api", prompt: "hello", agent: "codex", useHostAuth: true });
+      expect(sessions.get("api-1")?.useHostAuth).toBe(true);
+      expect(authProxyRegisterSessionMock).not.toHaveBeenCalled();
+    });
+
+    it("scopes native account reads to configured, bootstrap, Shepherd and page targets", async () => {
+      seedManagedAccounts("codex");
+      seedHostCodexIdentity();
+      const bootstrapPath = join(TEST_DATA_DIR, "not-created");
+      readConfigRegistryFileMock.mockReturnValue({
+        configPaths: ["/tmp/spur.yaml"],
+        unconfiguredProjects: [{ id: "bootstrap", prefix: "bt", path: bootstrapPath }],
+      });
+      const page = createPage(TEST_DATA_DIR, { id: "account-picker", title: "Account picker" });
+      const service = await createDisposedSessionService();
+      const managedOnly = await service.listAuthorizationAccounts("codex");
+      expect(await service.listAuthorizationAccounts("codex", { includeHost: true })).toEqual(
+        managedOnly,
+      );
+      expect(
+        await service.listAuthorizationAccounts("codex", {
+          includeHost: true,
+          project: "missing",
+        }),
+      ).toEqual(managedOnly);
+      for (const project of ["api", "bootstrap", SHEPHERD_PROJECT_ID, pageProjectId(page.id)]) {
+        expect(
+          await service.listAuthorizationAccounts("codex", { includeHost: true, project }),
+        ).toEqual({ ...managedOnly, hostIdentities: { codex: { email: "host@example.test" } } });
+      }
+      expect(existsSync(bootstrapPath)).toBe(false);
+      expect(existsSync(shepherdWorkspacePath(TEST_DATA_DIR))).toBe(false);
+    });
+
+    it.each(["project flags", "global config"] as const)(
+      "hides and refuses the native Codex login with custom provider from %s",
+      async (source) => {
+        seedManagedAccounts("codex");
+        seedHostCodexIdentity();
+        if (source === "project flags") {
+          const config = baseConfig();
+          loadConfigMock.mockReturnValue({
+            ...config,
+            projects: {
+              ...config.projects,
+              api: { ...config.projects.api, codexArgs: ["--oss"] },
+            },
+          });
+        } else {
+          const { readCodexUserConfig } = await import("../../src/agents/codex.js");
+          vi.mocked(readCodexUserConfig).mockResolvedValue('model_provider = "custom"');
+        }
+        const service = await createDisposedSessionService();
+        const catalog = await service.listAuthorizationAccounts("codex", {
+          includeHost: true,
+          project: "api",
+        });
+        expect(catalog.accounts).toHaveLength(2);
+        expect(catalog.hostIdentities).toEqual({});
+        await expect(
+          service.spawn({
+            project: "api",
+            prompt: "hello",
+            agent: "codex",
+            useHostAuth: true,
+          }),
+        ).rejects.toThrow("configured Codex provider");
+        expect(createTmuxSessionMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(["environment", "settings helper", "settings environment", "relative config"] as const)(
+      "hides and refuses the native Claude login with %s overrides",
+      async (source) => {
+        seedManagedAccounts("claude");
+        const configDir = join(TEST_HOME, "claude-config");
+        mkdirSync(configDir);
+        writeFileSync(
+          join(configDir, ".claude.json"),
+          JSON.stringify({
+            oauthAccount: { emailAddress: "host@example.test" },
+          }),
+        );
+        vi.stubEnv("CLAUDE_CONFIG_DIR", source === "relative config" ? "claude-config" : configDir);
+        if (source === "environment") vi.stubEnv("ANTHROPIC_API_KEY", "fixture");
+        if (source === "settings helper") {
+          writeFileSync(
+            join(configDir, "settings.json"),
+            JSON.stringify({ apiKeyHelper: "/bin/fixture" }),
+          );
+        }
+        if (source === "settings environment") {
+          writeFileSync(
+            join(configDir, "settings.json"),
+            JSON.stringify({
+              env: { ANTHROPIC_AUTH_TOKEN: "fixture" },
+            }),
+          );
+        }
+        const service = await createDisposedSessionService();
+        const catalog = await service.listAuthorizationAccounts("claude", {
+          includeHost: true,
+          project: "api",
+        });
+        expect(catalog.accounts).toHaveLength(2);
+        expect(catalog.hostIdentities).toEqual({});
+        await expect(
+          service.spawn({
+            project: "api",
+            prompt: "hello",
+            agent: "claude",
+            useHostAuth: true,
+          }),
+        ).rejects.toThrow(
+          source === "relative config" ? "relative CLAUDE_CONFIG_DIR" : "OAuth is overridden",
+        );
+        expect(createTmuxSessionMock).not.toHaveBeenCalled();
+      },
+    );
 
     it.each(["spawn", "spawnInBackground"] as const)(
       "%s selects a distinct native login beside a ready managed pool",
@@ -26973,7 +27130,13 @@ describe("SessionService", () => {
             useHostAuth: true,
             ...(reason === "conflicting" ? { authAccountId: null } : {}),
           }),
-        ).rejects.toThrow(reason === "conflicting" ? "cannot be combined" : "No distinct native");
+        ).rejects.toThrow(
+          reason === "conflicting"
+            ? "cannot be combined"
+            : reason === "leased"
+              ? "authorization lease"
+              : "No distinct native",
+        );
         expect(sessions.size).toBe(0);
         expect(createTmuxSessionMock).not.toHaveBeenCalled();
         expect(authProxyRegisterSessionMock).not.toHaveBeenCalled();

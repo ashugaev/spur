@@ -58,10 +58,14 @@ describe("managed authorization HTTP boundary", () => {
       .spyOn(SessionService.prototype, "listAuthorizationAccounts")
       .mockResolvedValue(data);
     const base = await fixture();
-    const response = await fetch(`${base}/auth-accounts?agent=codex&includeHost=true`);
+    const response = await fetch(`${base}/auth-accounts?agent=codex&includeHost=true&project=api`);
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual(data);
-    expect(list).toHaveBeenCalledExactlyOnceWith("codex", { quota: true, includeHost: true });
+    expect(list).toHaveBeenCalledExactlyOnceWith("codex", {
+      quota: true,
+      includeHost: true,
+      project: "api",
+    });
   });
 
   it("forwards native account choices only from human callers", async () => {

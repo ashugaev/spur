@@ -133,10 +133,10 @@ vi.mock("../../src/session-service.js", async (importOriginal) => {
 
 // Review metadata before re-pinning declarations/DTOs; implementation-only edits keep pins.
 const reviewedFingerprints = {
-  "server.ts": "de02c72bed0fffd8385a689ea9d38a14c5ed13bb90a5464eaa8b1b366fffb36e",
+  "server.ts": "c95b47c33de06e20ca256f1f2f12e8274d8e256b620cf3b6b08a3b3cd16a07f9",
   "types.ts": "abc70892f073bb67e58926e918e1a4868a2730586a69b3d4477ae3c87a31ea72",
   "cron-job-editor.ts": "f482ab8e3efaca0ff0a2123f995c9088b231e2fe515667a8f415e043c3625449",
-  "session-service.ts": "c0873e90faa942ddc9aa9766b765f9ee24458aaf0d646e201e89baf785efb69e",
+  "session-service.ts": "de6c2e704aecdff9114696e86ac8839fcf52d1bbe22dfb6099e940a20eb1296a",
   "session-summary.ts": "68641648c075918b27aab52405562039bc81fce51a785b01027c5e6683ff25cb",
   "session-transitions.ts": "10eac090002a896a81b16e20d72fe7644d5414b6e31ae6d024be3159c2cf90ae",
   "session-slots.ts": "0a1d597cf615590155dd752e05e6ce4c90531e2f1c385c60f9a61dcf66aedbee",
@@ -928,6 +928,9 @@ describe("catalog examples at the real daemon router", () => {
   it("describes optional native login projection and launch choice", () => {
     expect(getDaemonOperation("list_auth_accounts")?.query).toContainEqual(
       expect.objectContaining({ name: "includeHost", type: '"true"' }),
+    );
+    expect(getDaemonOperation("list_auth_accounts")?.query).toContainEqual(
+      expect.objectContaining({ name: "project", type: "string" }),
     );
     for (const id of ["spawn_session", "spawn_background_session", "respawn_session"]) {
       expect(getDaemonOperation(id)?.body?.fields).toContainEqual(

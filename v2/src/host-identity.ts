@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { AuthAccount, AuthProvider } from "./auth-accounts.js";
+import type { AuthAccountSummary, AuthProvider } from "./auth-accounts.js";
 
 /** Display metadata from the native CLI login. */
 export interface HostIdentity {
@@ -68,11 +68,14 @@ async function readCodexIdentity(homeDir: string): Promise<HostIdentity | undefi
   );
 }
 
-/** Prefer a managed profile of the same provider, email and known organization. */
+/** Prefer a selectable OAuth profile of the same provider, email and known organization. */
 export async function distinctHostIdentity(
   provider: AuthProvider,
   homeDir: string,
-  managed: readonly Pick<AuthAccount, "provider" | "identity">[],
+  managed: readonly Pick<
+    AuthAccountSummary,
+    "provider" | "identity" | "authenticated" | "credential"
+  >[],
   claudeConfigDir?: string,
 ): Promise<HostIdentity | undefined> {
   const host =
@@ -83,7 +86,13 @@ export async function distinctHostIdentity(
   const email = host.email.toLowerCase();
   const duplicate = managed.some((account) => {
     const identity = account.identity;
-    if (account.provider !== provider || identity?.email?.trim().toLowerCase() !== email) {
+    if (
+      !account.authenticated ||
+      account.provider !== provider ||
+      account.credential === "api_key" ||
+      identity?.keyHint !== undefined ||
+      identity?.email?.trim().toLowerCase() !== email
+    ) {
       return false;
     }
     const organization = text(identity.organizationId);

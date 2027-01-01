@@ -25,6 +25,7 @@ describe("distinct native login identity", () => {
     const profile = {
       provider: "claude",
       identity: { email: "TEAM@example.test ", organizationId: "org" },
+      authenticated: true,
     } as const;
     expect(await distinctHostIdentity("claude", home, [profile])).toBeUndefined();
     expect(
@@ -42,6 +43,9 @@ describe("distinct native login identity", () => {
         { ...profile, identity: { email: "team@example.test" } },
       ]),
     ).toBeUndefined();
+    expect(
+      await distinctHostIdentity("claude", home, [{ ...profile, authenticated: false }]),
+    ).toEqual({ email: "team@example.test", organizationId: "org" });
   });
 
   it("reads only native Codex identity and keeps distinct providers and API-key profiles separate", async () => {
@@ -62,12 +66,19 @@ describe("distinct native login identity", () => {
     const identity = { email: "native@example.test", organizationId: "account" };
     expect(
       await distinctHostIdentity("codex", home, [
-        { provider: "claude", identity },
-        { provider: "codex", identity: { keyHint: "1234" } },
+        { provider: "claude", identity, authenticated: true },
+        {
+          provider: "codex",
+          identity: { ...identity, keyHint: "1234" },
+          authenticated: true,
+        },
+        { provider: "codex", identity, authenticated: true, credential: "api_key" },
       ]),
     ).toEqual(identity);
     expect(
-      await distinctHostIdentity("codex", home, [{ provider: "codex", identity }]),
+      await distinctHostIdentity("codex", home, [
+        { provider: "codex", identity, authenticated: true },
+      ]),
     ).toBeUndefined();
   });
 

@@ -37,7 +37,9 @@ An explicit profile stays pinned; omission uses Auto when the provider pool has 
 Omission with no ready account launches with host authorization.
 
 Spawn, Respawn and Desk list Spur profiles alongside any distinct system login.
-Matching provider and identity keeps the Spur profile.
+Matching provider and identity keeps the Spur profile when signed in.
+Custom or leased Codex authorization hides the Codex system login.
+Daemon environment or user settings that override Claude OAuth hide the Claude system login.
 Auto routes through the managed pool when ready.
 Selecting a system login uses native authorization for the session and its same-provider successors.
 
