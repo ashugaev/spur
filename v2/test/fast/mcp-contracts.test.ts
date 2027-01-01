@@ -133,21 +133,21 @@ vi.mock("../../src/session-service.js", async (importOriginal) => {
 
 // Review metadata before re-pinning declarations/DTOs; implementation-only edits keep pins.
 const reviewedFingerprints = {
-  "server.ts": "73619d1ca048dcc60313958fd4a6360039dc3b61103e516c1a94a18e1e81a774",
-  "types.ts": "6efd3fc48390ffea7d4d772fd49cc53af4ac5a68419cd874e025d1b4279da18d",
-  "cron-job-editor.ts": "e73efd14a153062073c1f130eb49eccb47ccb798125899386e7eb479e20b2b0b",
-  "session-service.ts": "16c567221dc313320fb5d15e27be3f18b9f42b463be90b3eeb446dfd04dda723",
-  "session-summary.ts": "78dc946ef29766c49c27e8db5395c9cc9579aae980f1d99f7798d411b369cef1",
-  "session-transitions.ts": "9c00047e5c255dfd3d5992cd2cb8a628fa77b97dfc2794ee04140ba37dccf829",
-  "session-slots.ts": "84bbe02fef4db601bf2dcde794764f042278560e8acc0183c33464c5332b3186",
-  "task-status.ts": "4aed53f2892d01c9849e5030cc390fc8a35a34c5bb66dca1817f72e062026490",
-  "session-lifecycle.ts": "ff7b9b14a1dba62d4fd671e3fd2793d263942c939b956dab74a47178106afc8d",
-  "session-memory.ts": "a86af70499f157ea3ba2d658c15270466ca2ed263f96bf5f412be47bb37e9d08",
-  "shared-memory.ts": "db42430ab7d13e2a16ae6df23ed9e5fd033762435a70df3816e2d0d86ca98fc7",
+  "server.ts": "87da68c384c46bc244b6c28cdff1c48cd2a212c3c5c4c943707f56de71d50fca",
+  "types.ts": "9514edb777b42ea9a4c89bd437dee18d7ae6e1cebb482cd71510ad48afc2f9c4",
+  "cron-job-editor.ts": "6d26eaf89b4150019937689e6f4db04c08ec94d716a2a5ce2365a5443dbbd7c2",
+  "session-service.ts": "bce56fa41f082fbbc1dbe54ed1174446226a6910b0b80c20b13d7ebbf56e7ae6",
+  "session-summary.ts": "927fb7accd64a83492e30d94a3ca85081fa0d2a6c5010b924b7c532bd8905b31",
+  "session-transitions.ts": "7affbd29aabd45fb88abeeab53bb04ee3b13f5dd60dbc04fc8f75de870636ff5",
+  "session-slots.ts": "30a2411071a8d3aba45f73ccf5a502e6f61c087346df7f7672d6e6bc33330d83",
+  "task-status.ts": "7d8f99c701d1cc01e235c3a88b9708960d330d1bd6179a9e254fbffac0851f79",
+  "session-lifecycle.ts": "f50ce06e354d4e27fc87248ffec28c9a3a39b049c82c235f9169c43c66c9c9b9",
+  "session-memory.ts": "c302888b43ab339f81467511ce53bd6a8f42b5913688f2c213edbb8723225e8d",
+  "shared-memory.ts": "71ec9a2f205c84aa7c50a1cc86fbe6f588a3b4861421bdf62350fa26ec49cb10",
   "wake-schedule.ts": "003b784810cde4eb8867082a93515a70a205c368832777c66c32fea27d302581",
-  "agents/models.ts": "c7910b9402b95b92e069f81391ab3696bd40c53c219db509f92b38a6aa05e5b8",
-  "todo.ts": "305d7bc1620f9a11f49681b048ca7b3e4f885093affa52d995d5d09a014ebd38",
-  "auto-ping.ts": "c86431cd8791b8e628e2bb5d6b73348eacbea580a4be0320fe52a95b95d773e5",
+  "agents/models.ts": "d74b1efb29053e465f4fbdfb51aa50a89f4f11f1263d097fc2d2714c0aab2efb",
+  "todo.ts": "d9acd0e781b8e49228049378fddaad84fb5f98fa06c9610331d3b38270c4d242",
+  "auto-ping.ts": "216f5f0dc53997e64f23db6f0477b9b9bb68c4cbc71bea29d473d05121680ab8",
   "review-interface.ts": "bd1fbc16cd1c59898374a7f95c3d9f9d9816c5df06739f9795bbfc9922d33127",
   "review-interface-consent.ts": "46de249d06d62280a9d596776097b5cc34c002d248a957dfe3544cbb8bbe81ae",
 };
@@ -283,18 +283,18 @@ describe("daemon MCP operation contracts", () => {
       );
       expect(provenance?.questionToken, dto).toBeDefined();
       expect(provenance?.type?.getText(parsed), dto).toBe("StateSource");
-      const recovery = declaration?.members.find(
-        (member): member is ts.PropertySignature =>
-          ts.isPropertySignature(member) && member.name.getText(parsed) === "recoveryRestriction",
-      );
-      expect(recovery?.questionToken, dto).toBeDefined();
-      expect(recovery?.type?.getText(parsed), dto).toBe("SessionNotRestorablePayload");
       const unknownInput = declaration?.members.find(
         (member): member is ts.PropertySignature =>
           ts.isPropertySignature(member) && member.name.getText(parsed) === "submitInputUnknown",
       );
       expect(unknownInput?.questionToken, dto).toBeDefined();
       expect(unknownInput?.type?.getText(parsed), dto).toBe("true");
+      const recovery = declaration?.members.find(
+        (member): member is ts.PropertySignature =>
+          ts.isPropertySignature(member) && member.name.getText(parsed) === "recoveryRestriction",
+      );
+      expect(recovery?.questionToken, dto).toBeDefined();
+      expect(recovery?.type?.getText(parsed), dto).toBe("SessionNotRestorablePayload");
     }
     for (const route of ["get_session", "list_sessions"]) {
       expect(getDaemonOperation(route)?.responses[0]?.description).toContain(
@@ -620,11 +620,21 @@ describe("daemon MCP operation contracts", () => {
     }
   });
 
-  it("exposes interrupt send outcomes in the successful response contract", () => {
+  it("exposes request-local outcomes, cold admission and handoff restrictions for send", () => {
     const response = getDaemonOperation("send_message")?.responses.find(
       ({ status }) => status === 200,
     );
-    for (const field of ["sendOutcome", "interrupted", "interrupt_guard", "no_interrupt"])
+    for (const field of [
+      "sendOutcome",
+      "interrupted",
+      "confirmed",
+      "unknown",
+      "interrupt_guard",
+      "no_interrupt",
+      "{sessionId,queued:true}",
+      "unresolved handoff successor",
+      "keeping cold input queued",
+    ])
       expect(response?.description).toContain(field);
   });
 

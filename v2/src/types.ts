@@ -1615,8 +1615,6 @@ export interface SessionRecord {
   heldSendStamps?: Array<{ keyDigest: string; messageDigest: string }> | null;
   /** Internal final-answer fences; null retains malformed metadata fail-closed. */
   finalQuestionAnswers?: FinalQuestionAnswerBinding[] | null;
-  /** A bound answer may have entered the pane, but placement is unproved. */
-  submitInputReceipt?: { requestId: string; revision: number; at: string } | null;
   /**
    * ISO time of a launch or send whose submit never confirmed. Every typed
    * send holds while set. A launch hold clears on the first transcript
@@ -1626,6 +1624,16 @@ export interface SessionRecord {
    * `launchUnconfirmedAt` on older records.
    */
   submitUnconfirmedAt?: string;
+  /**
+   * Internal association between the active hold and its requested input.
+   * Null retains malformed metadata fail-closed as unresolved input.
+   */
+  submitInputReceipt?: {
+    message: string;
+    at: string;
+    matchingFailedAt?: string;
+    restoreGenerationUnknown?: true;
+  } | null;
   /**
    * A message already typed into the pane (and so off the queue) whose
    * submit ack is still pending, or never came (with `submitUnconfirmedAt`).
@@ -1876,6 +1884,8 @@ export interface SessionView extends Omit<
   recoveryRestriction?: SessionNotRestorablePayload;
   state: SessionState;
   stateSource?: StateSource;
+  /** The current input hold cannot safely be submitted. */
+  submitInputUnknown?: true;
   /** Pending question, Claude menu or interface consent the session waits on. */
   request?: SessionRequestView;
   /** Detected native dialog a human message cancels before delivery. */
@@ -1903,13 +1913,14 @@ export interface SessionView extends Omit<
    * not waiting.
    */
   queuedAheadReason?: "no_interrupt";
-  /** An unresolved pane write makes manual submit unsafe. */
-  submitInputUnknown?: true;
-  /** Explicit immediate-interrupt send response only; never persisted. */
-  sendOutcome?:
-    | { kind: "sent"; interrupted: boolean }
-    | { kind: "queued"; reason: "interrupt_guard" | "no_interrupt" };
+  /** Request-local delivery evidence; never persisted. */
+  sendOutcome?: SendOutcome;
 }
+
+export type SendOutcome =
+  | { kind: "sent"; interrupted: boolean; confirmed?: boolean }
+  | { kind: "queued"; reason?: "interrupt_guard" | "no_interrupt" }
+  | { kind: "unknown" };
 
 /**
  * Fields enrichDashboard strips: the runtime detail the dashboard listing never
@@ -1970,13 +1981,13 @@ export interface DashboardSessionView extends Omit<SessionRecord, DashboardOmitt
   submitFailedMessage?: SessionView["submitFailedMessage"];
   authChangePing?: SessionView["authChangePing"];
   spawnIntent?: SessionView["spawnIntent"];
-  submitInputUnknown?: true;
   lifecycle: SessionLifecycleSnapshot;
   runtimeAlive: boolean;
   workspaceExists: boolean;
   recoveryRestriction?: SessionNotRestorablePayload;
   state: SessionState;
   stateSource?: StateSource;
+  submitInputUnknown?: true;
   request?: SessionRequestView;
   nativePrompt?: "codex_mcp_permission";
   hasUnseenAttention?: boolean;

@@ -1,26 +1,31 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { BusyContent } from "@/components/BusyContent";
 import { readApiErrorMessage } from "@/lib/json-payload";
 
 interface PendingLaunchBannerProps {
   sessionId: string;
   onSubmitted: () => Promise<unknown>;
-  inputUnknown: boolean;
+  typed?: boolean;
+  uncertain?: boolean;
 }
 
-// The daemon holds immediate input. Submit presses Enter over a known prompt.
+// A public hold need not identify what reached the composer. The daemon owns
+// authorization for the manual submit key.
 export function PendingLaunchBanner({
   sessionId,
   onSubmitted,
-  inputUnknown,
+  typed,
+  uncertain,
 }: PendingLaunchBannerProps) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const submitting = useRef(false);
 
   const submit = async () => {
-    if (inputUnknown) return;
+    if (uncertain || submitting.current) return;
+    submitting.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -34,6 +39,7 @@ export function PendingLaunchBanner({
     } catch (submitError) {
       setError(submitError instanceof Error ? submitError.message : "Failed to submit the prompt");
     } finally {
+      submitting.current = false;
       setBusy(false);
     }
   };
@@ -44,12 +50,13 @@ export function PendingLaunchBanner({
       className="flex flex-wrap items-center justify-between gap-2 border border-[var(--color-status-attention)] px-2.5 py-1.5 text-[var(--color-text-secondary)]"
     >
       <span className="min-w-0 flex-1">
-        {inputUnknown
-          ? "Delivery unconfirmed. Inspect the session to check its status."
-          : "Agent has not confirmed the last prompt. Messages are held until it does."}
+        {typed
+          ? "Input was placed in the agent’s composer. The agent has not confirmed it."
+          : "Delivery unconfirmed. Inspect the session to check its status."}{" "}
+        Messages are held pending confirmation.
         {error ? <span className="block text-[var(--color-status-error)]">{error}</span> : null}
       </span>
-      {!inputUnknown ? (
+      {!uncertain ? (
         <button
           type="button"
           aria-busy={busy || undefined}

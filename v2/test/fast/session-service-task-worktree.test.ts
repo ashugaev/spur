@@ -26,6 +26,7 @@ import {
   runningSession,
   sendMessageToTmuxMock,
   sessionServiceInternals,
+  setSessionArtifactUserAddedMock,
   terminateAgentProcessesMock,
   terminateDetachedSessionProcessesMock,
   TEST_DATA_DIR,
@@ -44,6 +45,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { sendErrorOutcome } from "../../src/send-outcome.js";
 import type * as SessionTasksModule from "../../src/session-tasks.js";
 import * as taskStore from "../../src/task-store.js";
 import { runTaskTransaction } from "../../src/tasks.js";
@@ -691,6 +693,35 @@ describe("task worktree holds and writer checks", () => {
 });
 
 describe("writer refusal on relaunch and handoff", () => {
+  it.each([
+    { mode: "queued", queue: true, attachment: false },
+    { mode: "immediate", queue: false, attachment: false },
+    { mode: "immediate with attachment", queue: false, attachment: true },
+  ])(
+    "refuses a $mode send that would relaunch a stopped home while another session writes",
+    async ({ queue, attachment }) => {
+      const { sessions, service, spawn } = await setup();
+      await spawn();
+      const home = sessions.get("api-1") as SessionRecord;
+      sessions.set("api-1", { ...home, status: "stopped", stopReason: "manual_pause" });
+      await spawn();
+      tmuxSessionExistsMock.mockResolvedValue(false);
+      const error = await service
+        .send("api-1", {
+          message: "resume",
+          queue,
+          ...(attachment ? { attachments: [{ name: "note.txt", data: "bm90ZQ==" }] } : {}),
+        })
+        .catch((error: unknown) => error);
+      expect(error).toEqual(busyError("api-2"));
+      expect(sendErrorOutcome(error)).toEqual(attachment ? { kind: "unknown" } : undefined);
+      expect(setSessionArtifactUserAddedMock).toHaveBeenCalledTimes(attachment ? 1 : 0);
+      expect(sessions.get("api-1")?.queuedMessages).toEqual(home.queuedMessages);
+      expect(sessions.get("api-1")?.status).toBe("stopped");
+      service.dispose();
+    },
+  );
+
   async function seedUnconfirmedWriter() {
     const fixture = await setup();
     await fixture.spawn();
@@ -1036,17 +1067,54 @@ describe("writer refusal on relaunch and handoff", () => {
     }
   });
 
-  it("refuses a send that would relaunch a stopped home while another session writes", async () => {
-    const { sessions, service, spawn } = await setup();
-    await spawn();
-    const home = sessions.get("api-1") as SessionRecord;
-    sessions.set("api-1", { ...home, status: "stopped", stopReason: "manual_pause" });
-    await spawn();
-    tmuxSessionExistsMock.mockResolvedValue(false);
-    await expect(service.send("api-1", { message: "resume" })).rejects.toEqual(busyError("api-2"));
-    expect(sessions.get("api-1")?.status).toBe("stopped");
-    service.dispose();
-  });
+  it.each(["predecessor", "unlaunched successor"] as const)(
+    "gives an actionable send refusal for the %s before accepting input",
+    async (target) => {
+      const { sessions, service, home, holder } = await seedUnconfirmedWriter();
+      const { agentLaunchId: _launch, handoffLaunchUnconfirmed: _marker, ...unlaunched } = holder;
+      const source = sessions.get(home.id);
+      const successor: SessionRecord =
+        target === "predecessor"
+          ? holder
+          : { ...unlaunched, status: "stopped", stopReason: "manual_pause", launchCommand: "" };
+      sessions.set(holder.id, successor);
+      proveExit();
+      createTmuxSessionMock.mockClear();
+      sendMessageToTmuxMock.mockClear();
+      const sessionId = target === "predecessor" ? home.id : holder.id;
+      const guidance =
+        target === "predecessor"
+          ? `Inspect successor ${holder.id}`
+          : `Restore or retry handoff from predecessor ${home.id}`;
+      try {
+        for (const queue of [true, false]) {
+          const error = await service
+            .send(sessionId, { message: "resume", queue })
+            .catch((error: unknown) => error);
+          expect(error).toMatchObject({
+            statusCode: 409,
+            message: expect.stringContaining(guidance),
+          });
+          if (target === "unlaunched successor") {
+            expect(error).toMatchObject({
+              payload: {
+                code: "session_not_restorable",
+                sessionId,
+                availableActions: ["force_kill"],
+              },
+            });
+          }
+          expect(sendErrorOutcome(error)).toBeUndefined();
+          expect(sessions.get(home.id)).toEqual(source);
+          expect(sessions.get(holder.id)).toEqual(successor);
+          expect(createTmuxSessionMock).not.toHaveBeenCalled();
+          expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+        }
+      } finally {
+        service.dispose();
+      }
+    },
+  );
 
   it("lets a handoff replace the writer it succeeds", async () => {
     const { sessions, service, spawn } = await setup();

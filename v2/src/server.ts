@@ -10,6 +10,7 @@ import {
   SessionLifecycleError,
   RestoreOperationError,
 } from "./session-lifecycle.js";
+import { sendErrorOutcome } from "./send-outcome.js";
 import { parseAgentName } from "./agents/index.js";
 import { z } from "zod";
 import {
@@ -169,6 +170,7 @@ import {
   type UpdateSessionWakeMessageRequest,
   type WakeTarget,
   type SendMessageRequest,
+  type SendOutcome,
   type SourceReplyRequest,
   type StartSidecarRequest,
   type SpawnSessionRequest,
@@ -554,10 +556,13 @@ function parseStoreListQuery(params: URLSearchParams): StoreQuery {
 }
 
 const lifecycleErrors = new WeakMap<ServerResponse, SessionLifecycleSnapshot>();
+const sendErrors = new WeakMap<ServerResponse, SendOutcome>();
 
 function sendJson(response: ServerResponse, statusCode: number, payload: unknown): void {
   const lifecycle = lifecycleErrors.get(response);
   if (lifecycle && isRecord(payload)) payload = { ...payload, lifecycle };
+  const sendOutcome = sendErrors.get(response);
+  if (sendOutcome && isRecord(payload)) payload = { ...payload, sendOutcome };
   // Compact, not pretty-printed: the listing payloads run to megabytes and the
   // 2-space indent was ~10% of every one of them, re-serialized on each poll.
   const body = Buffer.from(JSON.stringify(payload) + "\n", "utf8");
@@ -4226,6 +4231,8 @@ export async function startServer(
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       errorMessage = message;
+      const sendOutcome = sendErrorOutcome(error);
+      if (sendOutcome) sendErrors.set(response, sendOutcome);
       const lifecycle = lifecycleErrorReceipt(error);
       if (lifecycle) lifecycleErrors.set(response, lifecycle);
       if (error instanceof SessionLifecycleError) {
