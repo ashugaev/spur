@@ -5,6 +5,7 @@ import {
   isTelegramMessageEventData,
   createSendBatchParser,
   restoreSendBatch,
+  reviewRetryIdentity,
 } from "../../src/send-batches.js";
 import type { GitHubPrLabelKind, GitHubSignal, ReviewSnapshot } from "../../src/types.js";
 import type * as ghModule from "../../src/gh.js";
@@ -491,6 +492,39 @@ describe("GitHub batch", () => {
     const formatted = batch.format();
     expect(formatted).toContain("comment one");
     expect(formatted).not.toContain("CI");
+  });
+
+  it("prune() drops a queued gated signal kept only in the snapshot's gated baseline", async () => {
+    const { readGitHubSourceSnapshot } = await import("../../src/metadata.js");
+    const conflict = { key: "merge_conflict", kind: "merge_conflict" as const, text: "conflict" };
+    const batch = makeBatch({ signals: [conflict] });
+    const snapshot = {
+      ...storedSnapshot([]),
+      gatedBaseline: new Map([[conflict.key, conflict]]),
+    };
+    vi.mocked(readGitHubSourceSnapshot).mockReturnValue(snapshot);
+
+    batch.prune("/data");
+    expect(batch.isEmpty()).toBe(true);
+  });
+
+  it("retryItems() uses the exported review retry identity", () => {
+    const signal = {
+      key: "merge_conflict",
+      kind: "merge_conflict" as const,
+      text: "conflict",
+      revision: "h1:b1",
+    };
+    const batch = makeBatch({ signals: [signal] });
+    const item = batch.retryItems()[0];
+    const identity = reviewRetryIdentity("github", 42, signal);
+    expect(item?.itemKey).toBe(identity.itemKey);
+    expect(item?.itemKey).toBe(JSON.stringify(["github", 42, "merge_conflict"]));
+    expect(item?.fingerprint).toBe(identity.fingerprint);
+    expect(identity.fingerprint).toMatch(/^[a-f0-9]{64}$/);
+    expect(reviewRetryIdentity("github", 42, { ...signal, text: "changed" }).fingerprint).not.toBe(
+      identity.fingerprint,
+    );
   });
 
   it("prune() with null snapshot removes all signals", async () => {
