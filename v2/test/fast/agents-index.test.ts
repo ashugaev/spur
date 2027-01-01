@@ -4,6 +4,7 @@ import type * as OpenCodeModule from "../../src/agents/opencode.js";
 import type * as CursorSubmitAckModule from "../../src/agents/cursor-submit-ack.js";
 import type * as CursorModule from "../../src/agents/cursor.js";
 import type * as CursorJsonlStateModule from "../../src/cursor-jsonl-state.js";
+import type * as ClaudeJsonlStateModule from "../../src/claude-jsonl-state.js";
 
 vi.mock("../../src/cursor-token-usage.js", () => ({
   ensureCursorTokenUsageHook: vi.fn(() => true),
@@ -22,6 +23,7 @@ const {
   captureCursorSubmitBaselineMock,
   scanCursorJsonlForMessageMock,
   readClaudeSessionStatusMock,
+  readClaudeTranscriptEntriesMock,
   findCursorSessionIdMock,
   findLatestCursorTranscriptFileMock,
   readCursorTranscriptEntriesMock,
@@ -31,6 +33,7 @@ const {
   findLatestCursorTranscriptFileMock: vi.fn(),
   readCursorTranscriptEntriesMock: vi.fn(),
   readClaudeSessionStatusMock: vi.fn(),
+  readClaudeTranscriptEntriesMock: vi.fn(),
   ensureCodexHooksConfigMock: vi.fn(),
   ensureClaudeSettingsMock: vi.fn(),
   captureCodexRolloutBaselineMock: vi.fn(),
@@ -98,6 +101,11 @@ vi.mock("../../src/claude-session-status.js", () => ({
   readClaudeSessionStatus: readClaudeSessionStatusMock,
 }));
 
+vi.mock("../../src/claude-jsonl-state.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof ClaudeJsonlStateModule>()),
+  readClaudeTranscriptEntries: readClaudeTranscriptEntriesMock,
+}));
+
 vi.mock("../../src/agents/cursor-submit-ack.js", async (importOriginal) => ({
   ...(await importOriginal<typeof CursorSubmitAckModule>()),
   captureCursorSubmitBaseline: captureCursorSubmitBaselineMock,
@@ -139,6 +147,27 @@ beforeEach(() => {
   readCursorTranscriptEntriesMock.mockReset().mockResolvedValue(null);
   readCursorStableOffsetMock.mockReset().mockRejectedValue(new Error("ENOENT"));
   findCursorAckTranscriptFileMock.mockReset();
+  readClaudeTranscriptEntriesMock.mockReset();
+});
+
+describe("readAgentConversation Claude", () => {
+  it("forwards the selected native config root and pinned session to the transcript reader", async () => {
+    const entries = [{ kind: "message", role: "user", text: "hello" }];
+    readClaudeTranscriptEntriesMock.mockResolvedValue(entries);
+
+    const result = await readAgentConversation("claude", {
+      worktreePath: "/repo",
+      agentSessionId: "pinned",
+      claudeConfigDir: "/checked/claude",
+    });
+
+    expect(result).toEqual(entries);
+    expect(readClaudeTranscriptEntriesMock).toHaveBeenCalledWith(
+      "/repo",
+      "pinned",
+      "/checked/claude",
+    );
+  });
 });
 
 describe("readAgentConversation cursor", () => {

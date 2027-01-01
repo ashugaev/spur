@@ -1560,6 +1560,8 @@ export interface SessionRecord {
   startupAttachmentIds?: string[];
   spawnIntent?: DurableSpawnIntent & { keepClaudePreflightAuthorization?: boolean };
   spawnReceipt?: DurableSpawnReceipt;
+  /** A completed source whose successor has yet to launch. */
+  pendingCompletedRespawnSource?: CompletedRespawnSource;
   taskDispatchReceipt?: TaskDispatchReceipt;
   branch: string;
   branchSource?: BranchSource;
@@ -1831,6 +1833,7 @@ export interface SessionView extends Omit<
   | "handoffLaunchUnconfirmed"
   | "blockedTriggerNotices"
   | "spawnIntent"
+  | "pendingCompletedRespawnSource"
   | "taskDispatchReceipt"
   | "sidecarLaunches"
   | "tokenUsage"
@@ -1944,6 +1947,7 @@ export type DashboardOmittedField =
   | "handoffLaunchUnconfirmed"
   | "blockedTriggerNotices"
   | "spawnIntent"
+  | "pendingCompletedRespawnSource"
   | "sidecarLaunches"
   | "branchSource"
   | "tokenUsage"

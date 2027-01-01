@@ -203,6 +203,7 @@ export interface SubmitAckBinding {
 
 export interface ConversationReadContext {
   worktreePath: string;
+  claudeConfigDir?: string;
   codexSessionsDir?: string;
   agentSessionId?: string;
   cursorConfigDir?: string;
@@ -491,7 +492,8 @@ const AGENT_ADAPTERS: Record<AgentName, AgentAdapter> = {
       buildClaudeResumePlan(agentSessionId, binary, claudePlanOptions(options)),
     findSessionId: (worktreePath, options) =>
       findClaudeSessionId(worktreePath, options?.claudeConfigDir),
-    readConversation: (ctx) => readClaudeTranscriptEntries(ctx.worktreePath, ctx.agentSessionId),
+    readConversation: (ctx) =>
+      readClaudeTranscriptEntries(ctx.worktreePath, ctx.agentSessionId, ctx.claudeConfigDir),
     setup: async ({
       worktreePath,
       sessionToolDir,

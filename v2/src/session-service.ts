@@ -215,6 +215,8 @@ import {
 } from "./branch-name.js";
 import {
   findLatestSessionFile as findLatestClaudeSessionFile,
+  nativeClaudeConfigFromLaunchCommand,
+  sessionFileForId as claudeSessionFileForId,
   DEFAULT_CLAUDE_MODEL,
   claudeCommand,
 } from "./agents/claude.js";
@@ -2509,6 +2511,7 @@ function assertNoUnresolvedInput(session: SessionRecord): void {
 
 function acceptsColdPrompt(session: SessionRecord): boolean {
   return (
+    !session.pendingCompletedRespawnSource &&
     (session.status === "running" ||
       (session.status === "errored" && session.errorSource === "inferred_runtime_exit") ||
       (session.status === "stopped" &&
@@ -4146,14 +4149,22 @@ function nativeClaudeTranscriptOptions(nativeClaude: NativeClaudeConfig | undefi
     : {};
 }
 
-function currentNativeClaudeTranscriptOptions(
-  session: Pick<SessionRecord, "agent" | "auth" | "useHostAuth">,
-): { claudeConfigDir?: string } {
-  return nativeClaudeTranscriptOptions(
-    usesNativeClaude(session)
-      ? resolveNativeClaudeConfig(homedir(), process.env["CLAUDE_CONFIG_DIR"])
-      : undefined,
+function recordedNativeClaudeConfig(
+  session: Pick<SessionRecord, "agent" | "auth" | "useHostAuth" | "launchCommand">,
+): NativeClaudeConfig | "malformed" | undefined {
+  if (!usesNativeClaude(session)) return undefined;
+  return (
+    nativeClaudeConfigFromLaunchCommand(session.launchCommand) ??
+    resolveNativeClaudeConfig(homedir(), process.env["CLAUDE_CONFIG_DIR"]) ??
+    "malformed"
   );
+}
+
+function currentNativeClaudeTranscriptOptions(
+  session: Pick<SessionRecord, "agent" | "auth" | "useHostAuth" | "launchCommand">,
+): { claudeConfigDir?: string } | undefined {
+  const config = recordedNativeClaudeConfig(session);
+  return config === "malformed" ? undefined : nativeClaudeTranscriptOptions(config);
 }
 
 // Retain native homes for legacy direct sessions; managed launches use auth-launch.ts.
@@ -10547,11 +10558,7 @@ export class SessionService {
       return ordinals;
     }
     if (session.agent === "claude") {
-      const result = await readClaudeJsonlState(
-        session.worktreePath,
-        this.claudeJsonlReaderFor(session),
-        session.agentSessionId,
-      );
+      const result = await this.readSessionClaudeJsonl(session, this.claudeJsonlReaderFor(session));
       if (!result) throw new RateLimitClearError(`Rate-limit source unavailable for ${session.id}`);
       this.cacheClaudeJsonlReader(session, result.reader);
       if (result.reader.rateLimitCounts && Object.keys(result.reader.rateLimitCounts).length > 0)
@@ -11086,10 +11093,14 @@ export class SessionService {
   ): Promise<RestoreAuthorizationPlan> {
     const wait = <T>(pending: Promise<T>): Promise<T> => operation?.wait(pending) ?? pending;
     try {
+      const neverLaunchedRespawn = current.pendingCompletedRespawnSource && !current.launchCommand;
       // Under a lease a direct Codex session stays direct: its thread cannot move to spur_managed.
       const selection =
         (current.useHostAuth && !current.auth) ||
-        (current.agent === "codex" && this.authLease && current.auth === undefined)
+        (current.agent === "codex" &&
+          this.authLease &&
+          current.auth === undefined &&
+          !neverLaunchedRespawn)
           ? undefined
           : await wait(
               this.selectSessionAuthorization(
@@ -11102,7 +11113,7 @@ export class SessionService {
             );
       operation?.assertActive();
       let checkedCodexResumeId: string | null | undefined;
-      if (selection && current.agent === "codex") {
+      if (selection && current.agent === "codex" && !neverLaunchedRespawn) {
         const sessionRootDir = join(
           codexHookHomePath(slotToolDir(this.config.dataDir, current.id)),
           "sessions",
@@ -12221,11 +12232,17 @@ export class SessionService {
     );
   }
 
-  private holdBudgetLimitedLaunch(session: SessionRecord): SessionRecord | undefined {
+  private holdBudgetLimitedLaunch(
+    session: SessionRecord,
+    completedSource?: CompletedRespawnSource,
+  ): SessionRecord | undefined {
     if (!this.tokenBudgetActivationError(session)) return undefined;
     this.assertSpawnNotKilled(session.id);
     const limited: SessionRecord = {
       ...session,
+      ...(completedSource
+        ? { pendingCompletedRespawnSource: completedSource, closeoutOwner: false }
+        : {}),
       status: "budget_limited",
       stopReason: "token_budget",
       updatedAt: nowIso(),
@@ -14198,10 +14215,9 @@ export class SessionService {
         declaration.revision !== taskStatusView(observed).revision
       )
         return false;
-      const transcript = await readClaudeJsonlState(
-        current.worktreePath,
+      const transcript = await this.readSessionClaudeJsonl(
+        current,
         this.claudeJsonlReaderFor(current),
-        current.agentSessionId,
       );
       if (!transcript || pendingClaudeMenu(transcript.reader.tailRecords)?.id !== request.id)
         return false;
@@ -19428,8 +19444,11 @@ export class SessionService {
   }
 
   private async readFullConversationEntries(session: SessionRecord): Promise<TranscriptEntry[]> {
+    const claude = currentNativeClaudeTranscriptOptions(session);
+    if (!claude) return [];
     const result = await readAgentConversation(session.agent, {
       worktreePath: session.worktreePath,
+      ...claude,
       ...(session.agent === "codex" ? { codexSessionsDir: this.codexSessionsDir(session.id) } : {}),
       ...(session.agent === "cursor"
         ? { cursorConfigDir: cursorConfigDirForSession(this.config.dataDir, session.id) }
@@ -19524,10 +19543,13 @@ export class SessionService {
     startIndex: number;
   } | null> {
     return this.serializeConversationRead(session.id, async (isLive) => {
+      const claude = currentNativeClaudeTranscriptOptions(session);
+      if (!claude) return null;
       const result = await readClaudeConversationTail(
         session.worktreePath,
         this.conversationReaders.get(session.id),
         session.agentSessionId,
+        claude.claudeConfigDir,
       );
       if (!result) return null;
       const { reader, hasMore: _hasMore, ...conversation } = result;
@@ -20471,11 +20493,16 @@ export class SessionService {
   // The submit-ack scan context for a session's pane: shared by the live
   // send, the restart rebind, and the unconfirmed-hold settle.
   private submitAckContext(session: AgentMessageTarget): AgentSubmitAckContext {
+    const claude = currentNativeClaudeTranscriptOptions(session);
+    if (!claude)
+      throw new SessionStartingError(
+        `Native Claude transcript root is unavailable for ${session.id}.`,
+      );
     return {
       worktreePath: session.worktreePath,
       codexSessionsDir: this.codexSessionsDir(session.id),
       ...(session.agentSessionId ? { agentSessionId: session.agentSessionId } : {}),
-      ...currentNativeClaudeTranscriptOptions(session),
+      ...claude,
       ...(session.agent === "cursor"
         ? { cursorConfigDir: cursorConfigDirForSession(this.config.dataDir, session.id) }
         : {}),
@@ -21436,15 +21463,18 @@ export class SessionService {
             githubPostInstructions(project, sessionId),
           );
       const deferredClaudeEffort = launchSelection.deferredClaudeEffort;
-      const budgetLimited = this.holdBudgetLimitedLaunch({
-        ...placeholder,
-        ...(deferredClaudeEffort !== undefined
-          ? { claudeEffort: { state: "deferred", effort: deferredClaudeEffort } }
-          : {}),
-        worktreePath: workspacePath,
-        status: "running",
-        updatedAt: nowIso(),
-      });
+      const budgetLimited = this.holdBudgetLimitedLaunch(
+        {
+          ...placeholder,
+          ...(deferredClaudeEffort !== undefined
+            ? { claudeEffort: { state: "deferred", effort: deferredClaudeEffort } }
+            : {}),
+          worktreePath: workspacePath,
+          status: "running",
+          updatedAt: nowIso(),
+        },
+        options?.completedRespawnSource,
+      );
       if (budgetLimited) return await this.enrich(budgetLimited);
 
       stage = "sidecars.start";
@@ -22037,6 +22067,12 @@ export class SessionService {
             tmuxSession: sessionId,
             launchCommand: "",
             status: "errored",
+            ...(options?.completedRespawnSource && !launchCandidate
+              ? {
+                  pendingCompletedRespawnSource: options.completedRespawnSource,
+                  closeoutOwner: false,
+                }
+              : {}),
             preflightTokenUsage,
             createdAt: createdAt ?? nowIso(),
             updatedAt: nowIso(),
@@ -22261,6 +22297,7 @@ export class SessionService {
     if (!parent) {
       throw new Error(`reuseWorkspaceSessionId: unknown session ${raw}`);
     }
+    this.assertCompletedRespawnRestoreOnly(parent);
     if (parent.project !== request.project) {
       throw new Error("reuseWorkspaceSessionId: project mismatch");
     }
@@ -23483,7 +23520,7 @@ export class SessionService {
         placeholder,
         request.prAlertOwner === true,
         reuseCtx,
-        !restrictWrites && worktree,
+        !restrictWrites && worktree && !options.completedRespawnSource,
         (takenFrom) => {
           placeholderState.written = true;
           placeholderState.taskId = placeholder.taskId;
@@ -23864,6 +23901,7 @@ export class SessionService {
     let initialPromptSent = false;
     let launchedRecord: SessionRecord | undefined;
     let launchCandidate: SessionRecord | undefined;
+    let authRegistration: AuthRegistration | undefined;
     try {
       this.assertSpawnNotKilled(sessionId);
       const current = readSession(this.config.dataDir, sessionId);
@@ -24139,14 +24177,17 @@ export class SessionService {
         status: "running",
         updatedAt: nowIso(),
       };
-      const budgetLimited = this.holdBudgetLimitedLaunch(budgetCandidate);
+      const budgetLimited = this.holdBudgetLimitedLaunch(
+        budgetCandidate,
+        prepared.placeholder.spawnIntent?.completedRespawnSource,
+      );
       if (budgetLimited) {
         prepared.placeholder = this.retireDurableSpawn(budgetLimited);
         return "completed";
       }
 
       const joinedDispatch = prepared.placeholder.taskDispatchReceipt?.plan.kind === "join";
-      let authRegistration = joinedDispatch
+      authRegistration = joinedDispatch
         ? await this.resumePublishedJoinedAuthorization(prepared)
         : undefined;
       if (joinedDispatch) this.assertSpawnNotKilled(sessionId);
@@ -24672,6 +24713,12 @@ export class SessionService {
         ? null
         : this.carrySpawnQueue({
             ...prepared.placeholder,
+            ...(launchProvenAbsent && interrupted?.spawnIntent?.completedRespawnSource
+              ? {
+                  pendingCompletedRespawnSource: interrupted.spawnIntent.completedRespawnSource,
+                  closeoutOwner: false,
+                }
+              : {}),
             worktreePath: workspacePath || prepared.placeholder.worktreePath,
             launchCommand: "",
             status: "errored",
@@ -24683,9 +24730,12 @@ export class SessionService {
         await this.withSessionLifecycleLocks(this.lifecycleIdsFor(persistedFailure), async () => {
           const current = readSession(this.config.dataDir, persistedFailure.id);
           if (!current || isTerminalSessionStatus(current.status)) return;
-          if (completedRespawnRefusal) {
-            if (current.auth) await this.revokeFailedRespawnAuthorization(sessionId, current.auth);
-            if (this.admissionStopped) return;
+          if (completedRespawnRefusal && !launchCandidate) {
+            const cancelled = () => this.admissionStopped || this.spawnWasKilled(sessionId);
+            if (cancelled()) return;
+            const auth = authRegistration ?? current.auth;
+            if (auth) await this.revokeFailedRespawnAuthorization(sessionId, auth);
+            if (cancelled()) return;
           }
           const failure = {
             ...current,
@@ -26633,8 +26683,13 @@ export class SessionService {
       const message = intent.submission.message;
       if (intent.submission.state === "pending" && message !== undefined) {
         if (message.trim()) {
+          const nativeClaude = recordedNativeClaudeConfig(record);
+          if (nativeClaude === "malformed")
+            throw new SessionStartingError(
+              `Native Claude launch root is unavailable for ${record.id}.`,
+            );
           const { readyMarkers, claudeRegistration } = buildAgentLaunchPlan(record.agent, "", {
-            ...nativeClaudeLaunchOptions(record),
+            ...(nativeClaude ? { nativeClaude } : {}),
             ...(record.agentSessionId ? { agentSessionId: record.agentSessionId } : {}),
             ...(record.auth?.provider === "claude"
               ? {
@@ -28370,6 +28425,7 @@ export class SessionService {
   ): Promise<ColdPromptReceipt> {
     const current = readSession(this.config.dataDir, sessionId);
     if (!current) throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
+    this.assertCompletedRespawnRestoreOnly(current);
     if (
       checked &&
       (!sameSessionRuntimeOwner(current, checked.owner) ||
@@ -31449,11 +31505,16 @@ export class SessionService {
     return { attachments, missingIds };
   }
 
-  private async findAgentHistoryFile(
-    session: Pick<SessionRecord, "agent" | "id" | "worktreePath">,
-  ): Promise<string | null> {
+  private async findAgentHistoryFile(session: SessionRecord): Promise<string | null> {
     if (session.agent === "claude") {
-      return findLatestClaudeSessionFile(session.worktreePath);
+      const claude = currentNativeClaudeTranscriptOptions(session);
+      if (!claude) return null;
+      const { claudeConfigDir } = claude;
+      return claudeConfigDir
+        ? session.agentSessionId
+          ? claudeSessionFileForId(session.worktreePath, session.agentSessionId, claudeConfigDir)
+          : findLatestClaudeSessionFile(session.worktreePath, claudeConfigDir)
+        : findLatestClaudeSessionFile(session.worktreePath);
     }
     return findLatestCodexSessionFile({ sessionRootDir: this.codexSessionsDir(session.id) });
   }
@@ -31701,11 +31762,13 @@ export class SessionService {
     session: AgentMessageTarget,
     message: string,
   ): Promise<boolean> {
+    const claude = currentNativeClaudeTranscriptOptions(session);
+    if (!claude) return false;
     const panePid = await getTmuxPanePid(session.tmuxSession);
     return agentEarlySubmitResendAllowed(session.agent, {
       slashCommand: message.trimStart().startsWith("/"),
       worktreePath: session.worktreePath,
-      ...currentNativeClaudeTranscriptOptions(session),
+      ...claude,
       ...(session.agentSessionId ? { agentSessionId: session.agentSessionId } : {}),
       ...(panePid !== null ? { panePid } : {}),
     });
@@ -32921,10 +32984,13 @@ export class SessionService {
       const mtimeMs = this.conversationReaders.get(session.id)?.lastMtimeMs;
       return tail && mtimeMs !== undefined ? { ...tail, mtimeMs } : null;
     }
+    const claude = currentNativeClaudeTranscriptOptions(session);
+    if (!claude) return null;
     const result = await readClaudeConversationTail(
       session.worktreePath,
       undefined,
       session.agentSessionId,
+      claude.claudeConfigDir,
     );
     return result && { ...result, mtimeMs: result.reader.lastMtimeMs };
   }
@@ -35540,6 +35606,7 @@ export class SessionService {
     const deadline = Date.now() + Math.max(timeoutMs, 0);
     const sessionAgentConfig = this.sessionAgentConfig(session);
     const claudeTranscript = currentNativeClaudeTranscriptOptions(session);
+    if (!claudeTranscript) return session;
     while (Date.now() <= deadline) {
       operation?.assertActive();
       const pending = findAgentSessionId(session.agent, session.worktreePath, {
@@ -35760,6 +35827,7 @@ export class SessionService {
         throw new WakeDispatchConflictError(`Wake target "scheduled" changed for ${session.id}`);
     };
     assertActive();
+    this.assertCompletedRespawnRestoreOnly(session);
     const probeRevision = this.lifecycle.snapshot(session.id).revision;
     this.assertTokenBudgetAllowsActivation(session);
     // Same probeUnresponsive gate as reconcileUnexpectedStop — readRuntimeSnapshot
@@ -36577,6 +36645,7 @@ export class SessionService {
     if (!initial) {
       throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
     }
+    if (options?.automaticRecovery) this.assertCompletedRespawnRestoreOnly(initial);
     this.assertRestoreSpawnIsUnowned(initial);
     this.assertHandoffActivationAllowed(sessionId);
     const automatic = options?.automaticRecovery;
@@ -36640,90 +36709,102 @@ export class SessionService {
     const hint = readSession(this.config.dataDir, sessionId);
     if (!hint) throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
     const taskHomes = await this.loadTaskHomes();
-    return this.withPaneWriteLock(
-      hint.tmuxSession,
-      async () => {
-        let preparedAuthorization: RestoreAuthorizationPlan | undefined;
-        const prepared = await this.withSessionLifecycleLocks(
-          this.lifecycleIdsFor(hint),
-          async () => {
-            const current = readSession(this.config.dataDir, sessionId);
-            if (!current || current.tmuxSession !== hint.tmuxSession) {
-              throw new Error(`Session ${sessionId} changed before restore`);
-            }
-            this.assertRestoreSpawnIsUnowned(current);
-            this.assertHandoffActivationAllowed(sessionId);
-            if (request.restart !== true && this.isInterruptedHandoff(current)) {
-              if (this.handoffStartupOwned(current)) throw this.interruptedHandoffError(current);
-              return { interrupted: current };
-            }
-            this.assertHandoffSuccessorRecoverable(current);
-            if (request.restart === true) {
-              operation?.assertActive();
-              if (current.queuedMessages?.coldInput) {
-                throw new SessionStartingError(
-                  "Cold prompts are queued. Let them settle or remove them before restarting.",
-                );
+    const source = hint.pendingCompletedRespawnSource;
+    const restoreTarget = () =>
+      this.withPaneWriteLock(
+        hint.tmuxSession,
+        async () => {
+          let preparedAuthorization: RestoreAuthorizationPlan | undefined;
+          const prepared = await this.withSessionLifecycleLocks(
+            this.lifecycleIdsFor(hint),
+            async () => {
+              const current = readSession(this.config.dataDir, sessionId);
+              if (
+                !current ||
+                current.tmuxSession !== hint.tmuxSession ||
+                !isDeepStrictEqual(current.pendingCompletedRespawnSource, source)
+              ) {
+                throw new Error(`Session ${sessionId} changed before restore`);
               }
-              if (current.status !== "running") {
-                throw new SessionNotRestorableError(
+              this.assertRestoreSpawnIsUnowned(current);
+              this.assertHandoffActivationAllowed(sessionId);
+              if (request.restart !== true && this.isInterruptedHandoff(current)) {
+                if (this.handoffStartupOwned(current)) throw this.interruptedHandoffError(current);
+                return { interrupted: current };
+              }
+              this.assertHandoffSuccessorRecoverable(current);
+              if (request.restart === true) {
+                operation?.assertActive();
+                if (current.queuedMessages?.coldInput) {
+                  throw new SessionStartingError(
+                    "Cold prompts are queued. Let them settle or remove them before restarting.",
+                  );
+                }
+                if (current.status !== "running") {
+                  throw new SessionNotRestorableError(
+                    sessionId,
+                    `Session ${sessionId} is not running`,
+                    restoreRecoveryActions(current.status),
+                  );
+                }
+                this.assertTokenBudgetAllowsActivation(current);
+                this.assertAdmissible(current.project, "restore", {
+                  replacingSessionId: current.id,
+                });
+                const sourceStamp = this.lifecycleStamp(current);
+                preparedAuthorization = await this.prepareRestoreAuthorization(
+                  current,
+                  this.getProject(current.project),
+                  operation,
+                );
+                operation?.assertActive();
+                const latest = readSession(this.config.dataDir, sessionId);
+                if (!latest || !this.lifecycleStampMatches(latest, sourceStamp)) {
+                  const error = new Error(`Session ${sessionId} changed before restart teardown`);
+                  this.logRestoreAuthorizationFailure(current, error);
+                  throw error;
+                }
+                await this.applyManualStatusLocked(
                   sessionId,
-                  `Session ${sessionId} is not running`,
-                  restoreRecoveryActions(current.status),
+                  "stopped",
+                  {},
+                  { skipEnrichment: true, ...(operation ? { restoreOperation: operation } : {}) },
                 );
+                operation?.assertActive();
+                const stopped = readSession(this.config.dataDir, sessionId);
+                if (!stopped)
+                  throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
+                return { claim: this.lifecycleStamp(stopped) };
               }
-              this.assertTokenBudgetAllowsActivation(current);
-              this.assertAdmissible(current.project, "restore", { replacingSessionId: current.id });
-              const sourceStamp = this.lifecycleStamp(current);
-              preparedAuthorization = await this.prepareRestoreAuthorization(
-                current,
-                this.getProject(current.project),
-                operation,
-              );
-              operation?.assertActive();
-              const latest = readSession(this.config.dataDir, sessionId);
-              if (!latest || !this.lifecycleStampMatches(latest, sourceStamp)) {
-                const error = new Error(`Session ${sessionId} changed before restart teardown`);
-                this.logRestoreAuthorizationFailure(current, error);
-                throw error;
-              }
-              await this.applyManualStatusLocked(
-                sessionId,
-                "stopped",
-                {},
-                { skipEnrichment: true, ...(operation ? { restoreOperation: operation } : {}) },
-              );
-              operation?.assertActive();
-              const stopped = readSession(this.config.dataDir, sessionId);
-              if (!stopped)
-                throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
-              return { claim: this.lifecycleStamp(stopped) };
-            }
-            return { claim: this.lifecycleStamp(current) };
-          },
-          operation,
-        );
-        if (prepared.interrupted)
-          return this.inspectInterruptedHandoffRestore(prepared.interrupted, operation);
-        this.assertTaskWriterFree(taskHomes, readSession(this.config.dataDir, sessionId) ?? hint);
-        try {
-          this.launchesInFlight.add(sessionId);
-          return await this.restoreLocked(
-            sessionId,
-            request,
-            prepared.claim,
+              return { claim: this.lifecycleStamp(current) };
+            },
             operation,
-            preparedAuthorization,
-            launchMessage,
-            automatic,
           );
-        } finally {
-          this.launchesInFlight.delete(sessionId);
-          this.coldRestoreConsentReplies.delete(sessionId);
-        }
-      },
-      operation,
-    );
+          if (prepared.interrupted)
+            return this.inspectInterruptedHandoffRestore(prepared.interrupted, operation);
+          this.assertTaskWriterFree(taskHomes, readSession(this.config.dataDir, sessionId) ?? hint);
+          try {
+            this.launchesInFlight.add(sessionId);
+            return await this.restoreLocked(
+              sessionId,
+              request,
+              prepared.claim,
+              operation,
+              preparedAuthorization,
+              launchMessage,
+              automatic,
+              source,
+            );
+          } finally {
+            this.launchesInFlight.delete(sessionId);
+            this.coldRestoreConsentReplies.delete(sessionId);
+          }
+        },
+        operation,
+      );
+    return source
+      ? this.withPaneWriteLock(source.tmuxSession, restoreTarget, operation)
+      : restoreTarget();
   }
 
   private async inspectInterruptedHandoffRestore(
@@ -36847,6 +36928,7 @@ export class SessionService {
     preparedAuthorization?: RestoreAuthorizationPlan,
     launchMessage: RestoreLaunchMessage = "default",
     automatic?: RuntimeRecoveryClaim,
+    completedSource?: CompletedRespawnSource,
   ): Promise<SessionView> {
     operation?.assertActive();
     const wait = <T>(pending: Promise<T>): Promise<T> => operation?.wait(pending) ?? pending;
@@ -36858,7 +36940,11 @@ export class SessionService {
       operation?.assertActive();
       return this.reopensInFlight.get(sessionId)?.invalidated === true;
     };
-    const lifecycleIds = this.lifecycleIdsFor(session);
+    const lifecycleIds = [
+      ...this.lifecycleIdsFor(session),
+      ...(completedSource ? [completedSource.id, completedSource.workspaceId] : []),
+    ];
+    const neverLaunchedRespawn = completedSource !== undefined && !session.launchCommand;
     const withLocks = <T>(task: () => Promise<T>): Promise<T> =>
       this.withSessionLifecycleLocks(lifecycleIds, task, operation);
     const reconcileBoundRestore = (candidate: SessionRecord, observed: SessionRecord) => {
@@ -36886,6 +36972,9 @@ export class SessionService {
       return retainFinalQuestionSubmit(queued, latest, true);
     };
     if (reopenInvalidated() || !this.lifecycleStateMatches(session, claim)) {
+      throw new Error(`Session ${sessionId} changed before restore`);
+    }
+    if (!isDeepStrictEqual(session.pendingCompletedRespawnSource, completedSource)) {
       throw new Error(`Session ${sessionId} changed before restore`);
     }
     this.assertRestoreSpawnIsUnowned(session);
@@ -37098,7 +37187,9 @@ export class SessionService {
       });
     }
     const cursorRestoreChatId =
-      current.agent === "cursor" ? await this.cursorTranscriptId(current) : null;
+      current.agent === "cursor" && !neverLaunchedRespawn
+        ? await this.cursorTranscriptId(current)
+        : null;
     const cursorRestoreBoundary: CursorRestoreBoundary | null = cursorRestoreChatId
       ? await captureCursorRestoreBoundary(current.worktreePath, cursorRestoreChatId)
       : null;
@@ -37133,6 +37224,21 @@ export class SessionService {
     let restoreGeneration: PaneGeneration | null = null;
     let restoreAgentLaunchId: string | null = null;
     let launched = false;
+    const launchAttempt = { issued: false };
+
+    const assertCompletedSource = (source: CompletedRespawnSource): SessionRecord => {
+      if (this.admissionStopped || reopenInvalidated())
+        throw new SpawnAdmissionCancelledError("disposed");
+      const latest = readSession(this.config.dataDir, sessionId);
+      if (
+        !latest ||
+        !this.lifecycleStateMatches(latest, claim) ||
+        !isDeepStrictEqual(latest.pendingCompletedRespawnSource, source)
+      ) {
+        throw new SessionStartingError(`Session ${sessionId} changed before completing Respawn.`);
+      }
+      return this.requireCompletedRespawnSource(source);
+    };
 
     try {
       const sessionToolDir = this.prepareSessionTools(current.id, current.agent, current.project);
@@ -37200,9 +37306,10 @@ export class SessionService {
       const restorePrompt = shouldSendRestoreMessage
         ? buildRestorePrompt(current.prompt, planMode, restrictWrites, mode)
         : "";
-      const freshLaunchPrompt = isPageSession
-        ? buildSessionPrompt(current.prompt, planMode, restrictWrites, mode)
-        : restorePrompt;
+      const freshLaunchPrompt =
+        isPageSession || neverLaunchedRespawn
+          ? buildSessionPrompt(current.prompt, planMode, restrictWrites, mode)
+          : restorePrompt;
       const planOptions = {
         ...withAgentModeOptions(
           withProjectAgentOptions(restoreProjectConfig, {
@@ -37219,6 +37326,8 @@ export class SessionService {
             : this.resolveClaudeAuthPlanOptions(current)),
       };
       const resolvedModel = launchSelection.model;
+      const freshClaudeSessionId =
+        neverLaunchedRespawn && current.agent === "claude" ? randomUUID() : undefined;
       const launchPlanOptions = {
         ...planOptions,
         ...(resolvedModel !== undefined ? { model: resolvedModel } : {}),
@@ -37226,9 +37335,11 @@ export class SessionService {
         // Claude may fall back to a fresh launch with the same --session-id
         // when its transcript is gone. OpenCode must never replace its stored
         // ses_ id with newest-session discovery from a shared worktree.
-        ...((current.agent === "claude" || current.agent === "opencode") && current.agentSessionId
-          ? { agentSessionId: current.agentSessionId }
-          : {}),
+        ...(freshClaudeSessionId
+          ? { agentSessionId: freshClaudeSessionId }
+          : (current.agent === "claude" || current.agent === "opencode") && current.agentSessionId
+            ? { agentSessionId: current.agentSessionId }
+            : {}),
       };
       claim = await withLocks(async () => {
         const latest = readSession(this.config.dataDir, sessionId);
@@ -37239,18 +37350,20 @@ export class SessionService {
       });
       const pinnedCodexId =
         current.agent === "codex" ? (checkedCodexResumeId ?? current.agentSessionId) : undefined;
-      const launchPlan = coldClaudePlan
-        ? { ...coldClaudePlan, initialMessage: restorePrompt }
-        : pinnedCodexId || checkedCodexResumeId === null
-          ? null
-          : await wait(
-              waitForRestorePlan(
-                current.agent,
-                current.worktreePath,
-                restorePrompt,
-                launchPlanOptions,
-              ),
-            );
+      const launchPlan = neverLaunchedRespawn
+        ? null
+        : coldClaudePlan
+          ? { ...coldClaudePlan, initialMessage: restorePrompt }
+          : pinnedCodexId || checkedCodexResumeId === null
+            ? null
+            : await wait(
+                waitForRestorePlan(
+                  current.agent,
+                  current.worktreePath,
+                  restorePrompt,
+                  launchPlanOptions,
+                ),
+              );
       const effectivePlan =
         launchPlan ?? buildAgentLaunchPlan(current.agent, freshLaunchPrompt, launchPlanOptions);
       operation?.assertActive();
@@ -37335,6 +37448,17 @@ export class SessionService {
       restoredLaunchCommand = restoreLaunchCommand;
       const taskId = await this.taskBinder.taskIdFor(current);
       operation?.assertActive();
+      if (completedSource) {
+        await this.confirmCompletedRespawnSourceExit(
+          completedSource,
+          current,
+          () => assertCompletedSource(completedSource),
+          operation,
+        );
+      }
+      const closeoutOwner = completedSource
+        ? assertCompletedSource(completedSource).closeoutOwner === true && !restrictWrites
+        : current.closeoutOwner === true;
       const restoreProject = this.config.projects[current.project];
       const restoreSidecarNames = manualSidecarNames(
         resolveSessionSidecars(current, restoreProject),
@@ -37349,7 +37473,7 @@ export class SessionService {
         dataDir: this.config.dataDir,
         repoPath: this.getProject(current.project).path,
         symlinks: this.getProject(current.project).symlinks,
-        closeoutOwner: current.closeoutOwner === true,
+        closeoutOwner,
         agentLaunchId: restoreAgentLaunchId,
         ...(taskId ? { taskId } : {}),
         extraEnv: { ...sessionAgentConfig.env, ...managedLaunch.env },
@@ -37361,6 +37485,14 @@ export class SessionService {
         launchCommand: restoreLaunchCommand,
         launchScriptDir: sessionToolDir,
         ...(operation ? { operation } : {}),
+        ...(completedSource
+          ? {
+              beforeLaunch: () => {
+                assertCompletedSource(completedSource);
+                launchAttempt.issued = true;
+              },
+            }
+          : {}),
         env,
       });
       this.warnSkippedLaunchEffort(current, effortActivation);
@@ -37384,6 +37516,8 @@ export class SessionService {
             ...latest,
             ...(effortActivation.outcome ? { claudeEffort: effortActivation.outcome } : {}),
             status: "running",
+            ...(completedSource ? { closeoutOwner } : {}),
+            ...(freshClaudeSessionId ? { agentSessionId: freshClaudeSessionId } : {}),
             launchCommand: restoredLaunchCommand,
             ...(authRegistration ? { auth: publicAuthSession(authRegistration) } : {}),
             ...(restoreAgentLaunchId ? { agentLaunchId: restoreAgentLaunchId } : {}),
@@ -37397,7 +37531,12 @@ export class SessionService {
             : candidate;
         operation?.assertActive();
         const persisted = retainColdQueue(provisional, readSession(this.config.dataDir, sessionId));
+        if (completedSource) {
+          assertCompletedSource(completedSource);
+          delete persisted.pendingCompletedRespawnSource;
+        }
         writeSession(this.config.dataDir, persisted);
+        if (completedSource) this.clearCloseoutOwner(completedSource.id);
         const normalized = readSession(this.config.dataDir, sessionId);
         if (!normalized) throw new Error(`Session ${sessionId} disappeared during restore launch`);
         if (automatic) automatic.expected = normalized;
@@ -37514,7 +37653,11 @@ export class SessionService {
         // ownership; the exact restored generation is revalidated around input.
         const restoreSubmission = await wait(
           this.beginAgentMessage(
-            { ...current, launchCommand: restoreLaunchCommand },
+            {
+              ...current,
+              launchCommand: restoreLaunchCommand,
+              ...(freshClaudeSessionId ? { agentSessionId: freshClaudeSessionId } : {}),
+            },
             restoreInitialMessage,
             {
               freshLaunch: freshLaunchFallback,
@@ -37587,6 +37730,22 @@ export class SessionService {
         this.restoreWarmupUntil.delete(sessionId);
       }
       if (operation?.signal.aborted) throw operation.signal.reason;
+      if (completedSource && !launched && !launchAttempt.issued) {
+        await withLocks(async () => {
+          if (this.admissionStopped) return;
+          const latest = readSession(this.config.dataDir, sessionId);
+          if (
+            authRegistration &&
+            latest &&
+            this.lifecycleStateMatches(latest, claim) &&
+            isDeepStrictEqual(latest.pendingCompletedRespawnSource, completedSource)
+          ) {
+            await this.revokeFailedRespawnAuthorization(sessionId, authRegistration);
+          }
+        });
+        this.logRestoreAuthorizationFailure(current, error);
+        throw error;
+      }
       if (error instanceof SubmitAckTimeoutError && error.processAlive) {
         return withLocks(async () => {
           const latest = readSession(this.config.dataDir, sessionId);
@@ -38737,6 +38896,45 @@ export class SessionService {
     );
   }
 
+  private async confirmCompletedRespawnSourceExit(
+    source: CompletedRespawnSource,
+    successor: SessionRecord,
+    assertCurrent: () => SessionRecord,
+    operation?: RestoreOperationContext,
+  ): Promise<void> {
+    await this.withSessionLifecycleLocks(
+      [...this.lifecycleIdsFor(successor), source.id, source.workspaceId],
+      async () => {
+        const current = assertCurrent();
+        const cannotConfirmExit = () =>
+          new SessionStartingError(`Cannot confirm the completed source ${source.id} exited.`);
+        const { exitConfirmed } = await this.killAgentPaneAndConfirmExit(current, {
+          failOnSurvivors: true,
+          confirmExit: true,
+          completedRespawnPanes: source.panes,
+          assertCurrent,
+        });
+        assertCurrent();
+        if (!exitConfirmed) throw cannotConfirmExit();
+        const detached = await this.terminateDetachedSessionProcesses(current, {
+          ...(current.agentLaunchId ? { agentLaunchId: current.agentLaunchId } : {}),
+          assertCurrent,
+        });
+        const remaining = await this.lookupSessionPanePidsQuietly(source.tmuxSession, {
+          fresh: true,
+        });
+        assertCurrent();
+        if (
+          detached?.status !== "clear" ||
+          remaining.status !== "ok" ||
+          remaining.panePids.length > 0
+        )
+          throw cannotConfirmExit();
+      },
+      operation,
+    );
+  }
+
   private async withCompletedRespawnLaunch(
     source: CompletedRespawnSource | undefined,
     successor: SessionRecord,
@@ -38762,37 +38960,7 @@ export class SessionService {
     await this.withPaneWriteLock(
       source.tmuxSession,
       async () => {
-        await this.withSessionLifecycleLocks(
-          [...this.lifecycleIdsFor(successor), source.id, source.workspaceId],
-          async () => {
-            const current = assertCurrent();
-            const cannotConfirmExit = () =>
-              new SessionStartingError(`Cannot confirm the completed source ${source.id} exited.`);
-            const { exitConfirmed } = await this.killAgentPaneAndConfirmExit(current, {
-              failOnSurvivors: true,
-              confirmExit: true,
-              completedRespawnPanes: source.panes,
-              assertCurrent,
-            });
-            assertCurrent();
-            if (!exitConfirmed) throw cannotConfirmExit();
-            const detached = await this.terminateDetachedSessionProcesses(current, {
-              ...(current.agentLaunchId ? { agentLaunchId: current.agentLaunchId } : {}),
-              assertCurrent,
-            });
-            const remaining = await this.lookupSessionPanePidsQuietly(source.tmuxSession, {
-              fresh: true,
-            });
-            assertCurrent();
-            if (
-              detached?.status !== "clear" ||
-              remaining.status !== "ok" ||
-              remaining.panePids.length > 0
-            )
-              throw cannotConfirmExit();
-          },
-          operation,
-        );
+        await this.confirmCompletedRespawnSourceExit(source, successor, assertCurrent, operation);
         // OpenCode launch takes its identity lock after pane ownership, as in in-place relaunch.
         assertCurrent();
         await launch(assertCurrent);
@@ -38806,6 +38974,7 @@ export class SessionService {
     if (!session) {
       throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
     }
+    this.assertCompletedRespawnRestoreOnly(session);
     this.assertHandoffSuccessorRecoverable(session);
     if (!isRespawnableStatus(session.status)) {
       throw new Error(
@@ -38949,7 +39118,8 @@ export class SessionService {
         ...(slots ? { slots } : {}),
       });
     }
-    this.clearCloseoutOwner(session.id);
+    if (!readSession(this.config.dataDir, spawned.id)?.pendingCompletedRespawnSource)
+      this.clearCloseoutOwner(session.id);
     if (session.status !== "completed") {
       await this.kill(session.id, { force: forceKillSource, prAction: "leave_open" });
     }
@@ -39334,6 +39504,7 @@ export class SessionService {
     if (!session) {
       throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
     }
+    this.assertCompletedRespawnRestoreOnly(session);
     this.assertHandoffSuccessorRecoverable(session);
     if (
       session.status !== "running" &&
@@ -39466,6 +39637,14 @@ export class SessionService {
     ) {
       throw new SessionStartingError(
         `Session ${record.id} is still spawning. Retry after startup settles.`,
+      );
+    }
+  }
+
+  private assertCompletedRespawnRestoreOnly(record: SessionRecord): void {
+    if (record.pendingCompletedRespawnSource) {
+      throw new SessionStartingError(
+        `Use spur restore ${record.id} to finish the pending Respawn.`,
       );
     }
   }
@@ -43043,15 +43222,29 @@ export class SessionService {
     );
   }
 
+  private async readSessionClaudeJsonl(
+    session: SessionRecord,
+    reader?: ClaudeJsonlReaderState,
+  ): Promise<Awaited<ReturnType<typeof readClaudeJsonlState>>> {
+    const claude = currentNativeClaudeTranscriptOptions(session);
+    return claude
+      ? readClaudeJsonlState(
+          session.worktreePath,
+          reader,
+          session.agentSessionId,
+          claude.claudeConfigDir,
+        )
+      : null;
+  }
+
   private async readFinalTokenUsage(
     session: SessionRecord,
     runtime: SessionRuntimeSnapshot,
   ): Promise<Pick<SessionStateResult, "tokenUsage" | "tokenUsages">> {
     if (session.agent === "claude") {
-      const result = await readClaudeJsonlState(
-        session.worktreePath,
+      const result = await this.readSessionClaudeJsonl(
+        session,
         this.claudeJsonlReaderFor(session),
-        session.agentSessionId,
       ).catch(() => null);
       if (result) this.cacheClaudeJsonlReader(session, result.reader);
       return result?.tokenUsage ? { tokenUsage: result.tokenUsage } : {};
@@ -43981,10 +44174,11 @@ export class SessionService {
         // Independent I/O (tmux exec vs. file read): fetch the pane pid
         // concurrently with the jsonl read so it stays off the critical path.
         const panePidPromise = getTmuxPanePid(session.tmuxSession);
-        let jsonlResult = await readClaudeJsonlState(
-          session.worktreePath,
+        const claude = currentNativeClaudeTranscriptOptions(session);
+        const claudeConfigDir = claude?.claudeConfigDir;
+        let jsonlResult = await this.readSessionClaudeJsonl(
+          session,
           this.claudeJsonlReaderFor(session),
-          session.agentSessionId,
         );
         const claudeJsonlFields = (result: typeof jsonlResult, record: SessionRecord) => {
           let evidence: "error" | "recovered" | undefined;
@@ -44035,24 +44229,26 @@ export class SessionService {
               )
             : undefined;
         const managedBound = managedStatusDir !== undefined && session.agentSessionId !== undefined;
-        let statusResult = await readClaudeSessionStatus(
-          session.worktreePath,
-          session.agentSessionId,
-          managedStatusDir,
-          {
-            ...(panePid !== null ? { panePid } : {}),
-            ...(managedBound
-              ? {
-                  boundInteractive: {
-                    canRotate: (owner: { pid: number; procStart?: string }) =>
-                      claudeStatusOwnerMatches(session, owner),
-                  },
-                }
-              : managedStatusDir
-                ? { requireUniquePaneInteractive: true }
-                : {}),
-          },
-        );
+        let statusResult = claude
+          ? await readClaudeSessionStatus(
+              session.worktreePath,
+              session.agentSessionId,
+              managedStatusDir ?? (claudeConfigDir ? join(claudeConfigDir, "sessions") : undefined),
+              {
+                ...(panePid !== null ? { panePid } : {}),
+                ...(managedBound
+                  ? {
+                      boundInteractive: {
+                        canRotate: (owner: { pid: number; procStart?: string }) =>
+                          claudeStatusOwnerMatches(session, owner),
+                      },
+                    }
+                  : managedStatusDir
+                    ? { requireUniquePaneInteractive: true }
+                    : {}),
+              },
+            )
+          : null;
         let rotated: SessionRecord | undefined;
         if (
           statusResult?.paneOwned === true &&
@@ -44094,11 +44290,7 @@ export class SessionService {
         if (rotated) {
           effectiveSession = rotated;
           // The id is already rebound: a failed read counts as no transcript.
-          jsonlResult = await readClaudeJsonlState(
-            rotated.worktreePath,
-            undefined,
-            rotated.agentSessionId,
-          ).catch(() => null);
+          jsonlResult = await this.readSessionClaudeJsonl(rotated).catch(() => null);
           if (jsonlResult) this.cacheClaudeJsonlReader(rotated, jsonlResult.reader);
           ({
             rateLimit,
@@ -44915,6 +45107,7 @@ export class SessionService {
       handoffLaunchUnconfirmed: _handoffLaunchUnconfirmed,
       blockedTriggerNotices: _blockedTriggerNotices,
       spawnIntent: _spawnIntent,
+      pendingCompletedRespawnSource: _pendingCompletedRespawnSource,
       taskDispatchReceipt: _taskDispatchReceipt,
       sidecarLaunches: _sidecarLaunches,
       branchSource: _branchSource,
@@ -45616,6 +45809,7 @@ export class SessionService {
       handoffLaunchUnconfirmed: _handoffLaunchUnconfirmed,
       blockedTriggerNotices: _blockedTriggerNotices,
       spawnIntent: _spawnIntent,
+      pendingCompletedRespawnSource: _pendingCompletedRespawnSource,
       taskDispatchReceipt: _taskDispatchReceipt,
       sidecarLaunches: _sidecarLaunches,
       tokenUsage: _tokenUsage,

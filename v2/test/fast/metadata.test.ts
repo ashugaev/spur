@@ -2113,6 +2113,68 @@ describe("durable spawn metadata", () => {
     );
   });
 
+  it.each(["budget_limited", "errored"] as const)(
+    "keeps the pending completed Respawn fence after retiring a %s successor's intent",
+    async (status) => {
+      const dataDir = await newDataDir();
+      const { spawnIntent: _intent, ...accepted } = acceptedSession();
+      const session: SessionRecord = {
+        ...accepted,
+        status,
+        ...(status === "budget_limited"
+          ? { stopReason: "token_budget" }
+          : { error: "Replacement launch refused", errorSource: "other" }),
+        closeoutOwner: false,
+        pendingCompletedRespawnSource: completedRespawnSource,
+      };
+
+      writeSession(dataDir, session);
+
+      const stored = readSession(dataDir, session.id);
+      expect(stored).toMatchObject({
+        status,
+        pendingCompletedRespawnSource: completedRespawnSource,
+      });
+      expect(stored).not.toHaveProperty("spawnIntent");
+      expect(listSessions(dataDir)[0]?.pendingCompletedRespawnSource).toEqual(
+        completedRespawnSource,
+      );
+    },
+  );
+
+  it.each([
+    { label: "self predecessor", patch: { id: "api-1" } },
+    {
+      label: "duplicate pane PID",
+      patch: {
+        panes: [
+          { pid: 123, starttime: 456 },
+          { pid: 123, starttime: 457 },
+        ],
+      },
+    },
+  ])("rejects a pending completed Respawn fence with $label", async ({ patch }) => {
+    const dataDir = await newDataDir();
+    const { spawnIntent: _intent, ...accepted } = acceptedSession();
+    const session: SessionRecord = {
+      ...accepted,
+      status: "budget_limited",
+      stopReason: "token_budget",
+      closeoutOwner: false,
+    };
+    const corrupt = {
+      ...session,
+      pendingCompletedRespawnSource: { ...completedRespawnSource, ...patch },
+    };
+    const error = "Invalid durable spawn metadata: completed respawn source";
+
+    expect(() => writeSession(dataDir, corrupt)).toThrow(error);
+    writeSession(dataDir, session);
+    writeFileSync(sessionFilePath(dataDir, session.project, session.id), JSON.stringify(corrupt));
+    expect(() => readSession(dataDir, session.id)).toThrow(error);
+    expect(() => listSessions(dataDir)).toThrow(error);
+  });
+
   it.each([
     { label: "invalid pane PID", panes: [{ pid: 0, starttime: 456 }] },
     { label: "invalid pane starttime", panes: [{ pid: 123, starttime: -1 }] },
@@ -2507,6 +2569,24 @@ describe("task dispatch publication", () => {
     expect(() => decodeTaskDispatchEnvelope(JSON.stringify(session))).toThrow(
       "Invalid durable spawn metadata: completed respawn source",
     );
+  });
+
+  it("rejects a pending completed Respawn fence on a retired task dispatch record", async () => {
+    const dataDir = await newDataDir();
+    const { spawnIntent: _intent, ...accepted } = queuedSession();
+    const session: SessionRecord = {
+      ...accepted,
+      status: "errored",
+      errorSource: "other",
+      closeoutOwner: false,
+    };
+    const corrupt = { ...session, pendingCompletedRespawnSource: completedRespawnSource };
+    const error = "Invalid durable spawn metadata: completed respawn source";
+
+    expect(() => writeSession(dataDir, corrupt)).toThrow(error);
+    writeSession(dataDir, session);
+    writeFileSync(sessionFilePath(dataDir, session.project, session.id), JSON.stringify(corrupt));
+    expect(() => readSession(dataDir, session.id)).toThrow(error);
   });
 
   it("decodes the immutable queued plan for both new and adopted homes", () => {

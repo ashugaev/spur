@@ -68,6 +68,7 @@ export interface ParsedRecord {
 
 export interface ClaudeJsonlReaderState {
   filePath: string;
+  configDir?: string;
   lastOffset: number;
   lastMtimeMs: number;
   /** Hash of every consumed byte before lastOffset. */
@@ -729,10 +730,23 @@ async function readClaudePrefixHash(filePath: string, endOffset: number): Promis
   }
 }
 
+function resolveClaudeTranscript(
+  worktreePath: string,
+  agentSessionId?: string,
+  configDir?: string,
+): Promise<string | null> {
+  // A pinned session always resolves its own transcript. An unpinned legacy
+  // session uses the newest transcript in the same config root.
+  return agentSessionId
+    ? sessionFileForId(worktreePath, agentSessionId, configDir)
+    : findLatestSessionFile(worktreePath, configDir);
+}
+
 export async function readClaudeJsonlState(
   worktreePath: string,
   reader?: ClaudeJsonlReaderState,
   agentSessionId?: string,
+  configDir?: string,
 ): Promise<{
   state: SessionState;
   reader: ClaudeJsonlReaderState;
@@ -741,14 +755,9 @@ export async function readClaudeJsonlState(
   liveModel?: string;
   tokenUsage?: ProviderTokenUsageSample;
 } | null> {
-  // With a pinned id, resolve the transcript by id and never fall back to the
-  // newest-mtime scan (which could cross-bind to a sibling session sharing the
-  // worktree). Legacy sessions with no pinned id keep the mtime scan.
   const filePath =
-    reader?.filePath ??
-    (agentSessionId
-      ? await sessionFileForId(worktreePath, agentSessionId)
-      : await findLatestSessionFile(worktreePath));
+    (reader?.configDir === configDir ? reader?.filePath : undefined) ??
+    (await resolveClaudeTranscript(worktreePath, agentSessionId, configDir));
   if (!filePath) {
     return null;
   }
@@ -762,6 +771,7 @@ export async function readClaudeJsonlState(
 
   const candidateReuse =
     reader !== undefined &&
+    reader.configDir === configDir &&
     reader.filePath === filePath &&
     reader.fileIno === fileStat.ino &&
     fileStat.size >= reader.lastOffset &&
@@ -951,6 +961,7 @@ export async function readClaudeJsonlState(
   const combined = retainStateTail([...currentReader.tailRecords, ...newRecords]);
   const nextReader: ClaudeJsonlReaderState = {
     filePath,
+    ...(configDir !== undefined ? { configDir } : {}),
     lastOffset: readOffset + chunk.consumedBytes,
     lastMtimeMs: fileStat.mtimeMs,
     prefixHash: prefixHasher.digest("hex"),
@@ -1109,10 +1120,9 @@ export function parseConversationBatch(
 export async function readClaudeTranscriptEntries(
   worktreePath: string,
   agentSessionId?: string,
+  configDir?: string,
 ): Promise<TranscriptEntry[] | null> {
-  const filePath = agentSessionId
-    ? await sessionFileForId(worktreePath, agentSessionId)
-    : await findLatestSessionFile(worktreePath);
+  const filePath = await resolveClaudeTranscript(worktreePath, agentSessionId, configDir);
   if (!filePath) return null;
 
   let fileText: string;
@@ -1132,6 +1142,7 @@ export async function readClaudeConversationTail(
   worktreePath: string,
   reader?: ClaudeConversationReaderState,
   agentSessionId?: string,
+  configDir?: string,
 ): Promise<{
   entries: TranscriptEntry[];
   state: SessionState;
@@ -1140,11 +1151,8 @@ export async function readClaudeConversationTail(
   hasMore: boolean;
   reader: ClaudeConversationReaderState;
 } | null> {
-  // Re-resolve each poll: a pinned id binds to its own transcript, else fall
-  // back to the newest-mtime scan (legacy sessions with no pinned id).
-  const filePath = agentSessionId
-    ? await sessionFileForId(worktreePath, agentSessionId)
-    : await findLatestSessionFile(worktreePath);
+  // Re-resolve each poll so a cached reader cannot retain another root.
+  const filePath = await resolveClaudeTranscript(worktreePath, agentSessionId, configDir);
   if (!filePath) return null;
 
   let fileStat: { size: number; mtimeMs: number; ino: number };

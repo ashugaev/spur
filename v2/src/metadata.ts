@@ -2024,6 +2024,32 @@ function validateTaskDispatchReceipt(session: SessionRecord): TaskDispatchReceip
   return receipt;
 }
 
+function validateCompletedRespawnSource(session: SessionRecord, value: unknown): void {
+  const label = "completed respawn source";
+  const source = durableObject(
+    value,
+    ["id", "project", "workspaceId", "tmuxSession", "createdAt", "agentLaunchId", "panes"],
+    label,
+  );
+  const panes = source["panes"];
+  durableCheck(
+    durableString(source["id"]) &&
+      source["id"] !== session.id &&
+      session.taskDispatchReceipt === undefined &&
+      source["project"] === session.project &&
+      durableString(source["workspaceId"]) &&
+      durableString(source["tmuxSession"]) &&
+      source["tmuxSession"] !== session.tmuxSession &&
+      durableString(source["createdAt"]) &&
+      Number.isFinite(Date.parse(source["createdAt"])) &&
+      (source["agentLaunchId"] === undefined || durableString(source["agentLaunchId"])) &&
+      Array.isArray(panes),
+    label,
+  );
+  const pids = panes.map((pane: unknown) => validateDurablePane(pane, label));
+  durableCheck(new Set(pids).size === pids.length, label);
+}
+
 function validateDurableSpawnFields(session: SessionRecord): void {
   const useHostAuth: unknown = session.useHostAuth;
   if (useHostAuth !== undefined) {
@@ -2054,6 +2080,9 @@ function validateDurableSpawnFields(session: SessionRecord): void {
         Number.isFinite(Date.parse(receipt["acceptedAt"])),
       "receipt version/time",
     );
+  }
+  if (session.pendingCompletedRespawnSource !== undefined) {
+    validateCompletedRespawnSource(session, session.pendingCompletedRespawnSource);
   }
   if (session.spawnIntent === undefined) return;
   durableCheck(
@@ -2093,29 +2122,7 @@ function validateDurableSpawnFields(session: SessionRecord): void {
     "intent closeoutTakenFrom",
   );
   if (intent["completedRespawnSource"] !== undefined) {
-    const label = "completed respawn source";
-    const source = durableObject(
-      intent["completedRespawnSource"],
-      ["id", "project", "workspaceId", "tmuxSession", "createdAt", "agentLaunchId", "panes"],
-      label,
-    );
-    const panes = source["panes"];
-    durableCheck(
-      durableString(source["id"]) &&
-        source["id"] !== session.id &&
-        session.taskDispatchReceipt === undefined &&
-        source["project"] === session.project &&
-        durableString(source["workspaceId"]) &&
-        durableString(source["tmuxSession"]) &&
-        source["tmuxSession"] !== session.tmuxSession &&
-        durableString(source["createdAt"]) &&
-        Number.isFinite(Date.parse(source["createdAt"])) &&
-        (source["agentLaunchId"] === undefined || durableString(source["agentLaunchId"])) &&
-        Array.isArray(panes),
-      label,
-    );
-    const pids = panes.map((pane: unknown) => validateDurablePane(pane, label));
-    durableCheck(new Set(pids).size === pids.length, label);
+    validateCompletedRespawnSource(session, intent["completedRespawnSource"]);
   }
   durableCheck(
     intent["version"] === 1 &&
@@ -2612,6 +2619,9 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
       : {}),
     ...(normalizedSession.spawnReceipt !== undefined
       ? { spawnReceipt: normalizedSession.spawnReceipt }
+      : {}),
+    ...(normalizedSession.pendingCompletedRespawnSource !== undefined
+      ? { pendingCompletedRespawnSource: normalizedSession.pendingCompletedRespawnSource }
       : {}),
     ...(taskDispatchReceipt ? { taskDispatchReceipt } : {}),
     ...(normalizedSession.originalTaskPrompt

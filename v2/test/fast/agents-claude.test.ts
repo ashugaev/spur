@@ -33,6 +33,7 @@ import {
   ensureClaudeSettings,
   findLatestSessionFile,
   findClaudeSessionId,
+  nativeClaudeConfigFromLaunchCommand,
   sessionFileForId,
 } from "../../src/agents/claude.js";
 
@@ -609,6 +610,42 @@ describe("claudeRegistration", () => {
       sessionsDir: "/managed/home/sessions",
       sessionId: "sid-3",
     });
+  });
+});
+
+describe("nativeClaudeConfigFromLaunchCommand", () => {
+  it.each([
+    { homeDir: "/checked/home" },
+    { homeDir: "/checked/O'Neil home", configDir: "/checked/O'Neil Claude profile" },
+  ])("recovers the config from generated launch and resume plans for $homeDir", (nativeClaude) => {
+    process.env["SPUR_CLAUDE_BIN"] = "/custom/O'Neil bin/claude";
+    for (const command of [
+      buildClaudePlan("prompt", { nativeClaude }).launchCommand,
+      buildClaudeResumePlan("pinned", claudeCommand(), { nativeClaude }).launchCommand,
+    ]) {
+      expect(nativeClaudeConfigFromLaunchCommand(command)).toEqual(nativeClaude);
+    }
+  });
+
+  it("distinguishes legacy commands from malformed native wrappers", () => {
+    expect(
+      nativeClaudeConfigFromLaunchCommand("HOME='/home/old' claude --resume sid"),
+    ).toBeUndefined();
+    expect(nativeClaudeConfigFromLaunchCommand("env -u CLAUDE_CONFIG_DIR claude")).toBeUndefined();
+
+    const { launchCommand } = buildClaudePlan("prompt", {
+      nativeClaude: { homeDir: "/checked/home", configDir: "/checked/config" },
+    });
+    for (const malformed of [
+      launchCommand.replace("HOME='/checked/home'", "HOME='relative'"),
+      launchCommand.replace("HOME='/checked/home'", 'HOME="/checked/home"'),
+      launchCommand.replace("CLAUDE_CONFIG_DIR='/checked/config'", "CLAUDE_CONFIG_DIR='relative'"),
+      launchCommand.replace("CLAUDE_CONFIG_DIR='/checked/config'", "CLAUDE_CONFIG_DIR='/broken"),
+      launchCommand.replace("-u ANTHROPIC_API_KEY ", ""),
+      launchCommand.replace("'claude' --dangerously-skip-permissions", "sh -c 'claude'"),
+    ]) {
+      expect(nativeClaudeConfigFromLaunchCommand(malformed)).toBe("malformed");
+    }
   });
 });
 

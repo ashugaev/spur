@@ -591,13 +591,49 @@ interface ClaudePlanOptions {
   reasoningEffort?: ProviderReasoningEffort;
 }
 
-const NATIVE_CLAUDE_ENV_PREFIX = `command env -u CLAUDE_CONFIG_DIR ${CLAUDE_OAUTH_OVERRIDE_ENV.map((key) => `-u ${key}`).join(" ")} `;
+const NATIVE_CLAUDE_ENV_START = "command env -u CLAUDE_CONFIG_DIR ";
+const NATIVE_CLAUDE_ENV_PREFIX = `${NATIVE_CLAUDE_ENV_START}${CLAUDE_OAUTH_OVERRIDE_ENV.map((key) => `-u ${key}`).join(" ")} `;
 
 /** Strip only Spur's native Claude wrapper before parsing the stored agent binary. */
 export function stripNativeClaudeEnvPrefix(command: string): string {
   return command.startsWith(NATIVE_CLAUDE_ENV_PREFIX)
     ? command.slice(NATIVE_CLAUDE_ENV_PREFIX.length)
     : command;
+}
+
+function readNativeClaudeQuotedWord(command: string): { value: string; rest: string } | undefined {
+  // shellEscape writes a single-quoted word and rejoins each literal quote
+  // with an escaped quote between two quoted chunks.
+  const [word, escaped] = /^'((?:[^']|'\\'')*)' /.exec(command) ?? [];
+  if (word === undefined || escaped === undefined) return undefined;
+  return { value: escaped.replaceAll("'\\''", "'"), rest: command.slice(word.length) };
+}
+
+/** Recover only the config pinned by Spur's generated native Claude command. */
+export function nativeClaudeConfigFromLaunchCommand(
+  command: string,
+): NativeClaudeConfig | "malformed" | undefined {
+  if (!command.startsWith(NATIVE_CLAUDE_ENV_START)) return undefined;
+  const prefix = `${NATIVE_CLAUDE_ENV_PREFIX}HOME=`;
+  if (!command.startsWith(prefix)) return "malformed";
+
+  const home = readNativeClaudeQuotedWord(command.slice(prefix.length));
+  if (!home || !isAbsolute(home.value) || home.value.includes("\0")) return "malformed";
+
+  const configPrefix = "CLAUDE_CONFIG_DIR=";
+  const hasConfig = home.rest.startsWith(configPrefix);
+  const config = hasConfig
+    ? readNativeClaudeQuotedWord(home.rest.slice(configPrefix.length))
+    : undefined;
+  if (hasConfig && (!config || !isAbsolute(config.value) || config.value.includes("\0"))) {
+    return "malformed";
+  }
+
+  const binary = readNativeClaudeQuotedWord(config?.rest ?? home.rest);
+  if (!binary?.value || !/^(?:--dangerously-skip-permissions(?: |$)|--resume )/.test(binary.rest)) {
+    return "malformed";
+  }
+  return { homeDir: home.value, ...(config ? { configDir: config.value } : {}) };
 }
 
 function withClaudeConfigDir(command: string, options?: ClaudePlanOptions): string {
