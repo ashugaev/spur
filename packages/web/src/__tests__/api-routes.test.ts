@@ -5119,7 +5119,7 @@ describe("Spur web API routes", () => {
       expect(await response.json()).toEqual(result);
     });
 
-    it("GET /api/auth-accounts projects native identities only on picker requests", async () => {
+    it("GET /api/auth-accounts forwards the encoded picker project only", async () => {
       const result = {
         accounts: [],
         pools: {},
@@ -5127,10 +5127,23 @@ describe("Spur web API routes", () => {
       };
       mockedSpurRequestJson.mockResolvedValue(result);
       const response = await listAuthAccounts(
+        new Request(
+          "http://localhost:3000/api/auth-accounts?includeHost=true&project=api%26provider%3Dcodex&extra=ignored",
+        ),
+      );
+      expect(mockedSpurRequestJson).toHaveBeenCalledWith(
+        "/auth-accounts?includeHost=true&project=api%26provider%3Dcodex",
+      );
+      expect(await response.json()).toEqual(result);
+    });
+
+    it("GET /api/auth-accounts keeps unresolved picker requests managed-only", async () => {
+      mockedSpurRequestJson.mockResolvedValue({ accounts: [], pools: {} });
+      const response = await listAuthAccounts(
         new Request("http://localhost:3000/api/auth-accounts?includeHost=true"),
       );
-      expect(mockedSpurRequestJson).toHaveBeenCalledWith("/auth-accounts?includeHost=true");
-      expect(await response.json()).toEqual(result);
+      expect(mockedSpurRequestJson).toHaveBeenCalledWith("/auth-accounts");
+      expect(await response.json()).toEqual({ accounts: [], pools: {} });
     });
 
     it("GET /api/auth-accounts returns 502 when the daemon is unreachable", async () => {

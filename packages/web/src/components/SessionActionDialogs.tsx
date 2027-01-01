@@ -943,6 +943,7 @@ export function useSessionActionDialogs({
             sourceLabel: session.branch || session.id,
             inheritedAuthAccountId: session.auth?.accountId ?? null,
             auth: {
+              projectId: session.projectId,
               value: respawnAuthChoice,
               onChange: (next) => {
                 setRespawnAuthChoice(next);
@@ -1065,6 +1066,7 @@ export function useSessionActionDialogs({
             phone: phoneSpawn,
             sourceLabel: session.branch || session.id,
             auth: {
+              projectId: session.projectId,
               value: deskAuthChoice,
               onChange: (next) => {
                 setDeskAuthChoice(next);

@@ -517,7 +517,7 @@ const APP_SHELL_ROUTES: {
   { pattern: "**/api/tags", body: { tags: [] } },
   // The footer and composer use separate projections of the account list.
   {
-    pattern: /\/api\/auth-accounts(?:\?includeHost=true)?$/,
+    pattern: /\/api\/auth-accounts(?:\?includeHost=true&project=[^&]+)?$/,
     method: "GET",
     body: { accounts: [], pools: {} },
   },

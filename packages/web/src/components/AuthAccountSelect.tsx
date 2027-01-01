@@ -48,15 +48,19 @@ export function focusNextModelMenuItem(event: KeyboardEvent<HTMLElement>) {
 export function useSpawnAuthAccounts(
   agent: AgentName,
   open: boolean,
-  allowAccountSelection: boolean,
+  auth?: { projectId: string },
 ) {
-  const query = useAuthAccounts(allowAccountSelection && (isAuthProvider(agent) || open), {
-    includeHost: true,
+  const query = useAuthAccounts(Boolean(auth) && (isAuthProvider(agent) || open), {
+    pickerProjectId: auth?.projectId,
   });
+  const accounts = auth ? query.data : undefined;
   return {
-    accounts: allowAccountSelection ? query.data : undefined,
-    loading: allowAccountSelection && query.isPending,
-    unavailable: allowAccountSelection && query.isError,
+    accounts:
+      accounts?.hostIdentities && !auth?.projectId
+        ? { accounts: accounts.accounts, pools: accounts.pools }
+        : accounts,
+    loading: Boolean(auth) && query.isPending,
+    unavailable: Boolean(auth) && query.isError,
   };
 }
 
@@ -110,6 +114,7 @@ export function AuthAccountSelect({
   const availableAccounts = unavailable ? undefined : accounts;
   const { identified, automatic, host } = accountChoices(availableAccounts, agent);
   const usesHost = choice === HOST_AUTH_CHOICE;
+  const hostUnavailable = usesHost && !host && !loading && !unavailable;
   const inherits = choice === undefined && inheritedAccount !== undefined;
   const accountId = inherits ? inheritedAccount : choice;
   const selected =
@@ -127,7 +132,7 @@ export function AuthAccountSelect({
   const selectedLabel =
     pinnedLabel ??
     (usesHost
-      ? (host?.email ?? "System default")
+      ? (host?.email ?? (hostUnavailable ? "System default unavailable" : "System default"))
       : (selected?.displayName ??
         (inherits && managed ? "Use previous account" : AGENT_LABELS[agent])));
   const select = (nextAgent: AgentName, nextChoice: SpawnAuthChoice) => {
@@ -193,6 +198,11 @@ export function AuthAccountSelect({
           {unavailable ? (
             <div className={cn(META, "px-3 py-1.5")} role="status">
               Accounts unavailable{unavailablePin ? ". Your account stays pinned." : null}
+            </div>
+          ) : null}
+          {hostUnavailable ? (
+            <div className={cn(META, "px-3 py-1.5")} role="status">
+              System default unavailable. Choose another account.
             </div>
           ) : null}
           {loading ? (

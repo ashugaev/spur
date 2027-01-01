@@ -68,7 +68,7 @@ async function mockAccounts(
   page: Page,
   reply: () => { status: number; body: unknown } = () => ({ status: 200, body: ACCOUNTS }),
 ) {
-  await page.route(/\/api\/auth-accounts(?:\?includeHost=true)?$/, async (route) => {
+  await page.route(/\/api\/auth-accounts(?:\?includeHost=true&project=[^&]+)?$/, async (route) => {
     if (route.request().method() !== "GET") return route.fallback();
     const { status, body } = reply();
     await route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) });

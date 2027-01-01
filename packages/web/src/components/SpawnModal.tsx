@@ -105,7 +105,7 @@ interface ProjectControl {
   placeholder?: string;
 }
 
-export type SpawnModalMode = { auth?: FieldControl<SpawnAuthChoice> } & (
+export type SpawnModalMode = { auth?: FieldControl<SpawnAuthChoice> & { projectId: string } } & (
   | {
       kind: "spawn";
       project: ProjectControl;

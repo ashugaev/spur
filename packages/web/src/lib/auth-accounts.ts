@@ -186,15 +186,15 @@ export function autoAccount(
 /** Cache accounts and pools by projection. `poll` refetches while a menu or dialog is open. */
 export function useAuthAccounts(
   enabled = true,
-  options: { poll?: boolean; includeHost?: boolean } = {},
+  { poll, pickerProjectId }: { poll?: boolean; pickerProjectId?: string } = {},
 ) {
   return useQuery<AuthAccountsResponse>({
-    queryKey: options.includeHost
-      ? [...AUTH_ACCOUNTS_QUERY_KEY, "picker"]
+    queryKey: pickerProjectId
+      ? [...AUTH_ACCOUNTS_QUERY_KEY, "picker", pickerProjectId]
       : AUTH_ACCOUNTS_QUERY_KEY,
     queryFn: async ({ signal }) => {
-      const url = options.includeHost
-        ? "/api/auth-accounts?includeHost=true"
+      const url = pickerProjectId
+        ? `/api/auth-accounts?includeHost=true&project=${encodeURIComponent(pickerProjectId)}`
         : "/api/auth-accounts";
       const response = await fetch(url, { signal });
       const payload = await readResponsePayload(response);
@@ -205,7 +205,7 @@ export function useAuthAccounts(
     },
     enabled,
     staleTime: 30_000,
-    ...(options.poll ? { refetchInterval: AUTH_ALERTS_POLL_INTERVAL_MS } : {}),
+    ...(poll ? { refetchInterval: AUTH_ALERTS_POLL_INTERVAL_MS } : {}),
   });
 }
 

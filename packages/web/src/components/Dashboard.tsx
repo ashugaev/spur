@@ -2039,6 +2039,9 @@ export function Dashboard() {
     spawnTrackerUrl !== null && (!projectsKnown || !isValidSpawnProject(spawnProjectId));
   const spawnTakeProjectBound = spawnTrackerUrl !== null && spawnProjectId.trim().length > 0;
   const spawnTargetProjectId = spawnTakeNeedsProject ? "" : spawnProjectId.trim();
+  useLayoutEffect(() => {
+    setSpawnAuthChoice((choice) => (choice === HOST_AUTH_CHOICE ? null : choice));
+  }, [spawnTargetProjectId]);
   const completeSpawnModelHistory =
     spawnOpen &&
     !isPlaceholderData &&
@@ -3966,6 +3969,7 @@ export function Dashboard() {
                     }
                   : {}),
                 auth: {
+                  projectId: spawnTargetProjectId,
                   value: spawnAuthChoice,
                   onChange: (next) => {
                     if (spawnAgent === "claude") invalidateSpawnAccountPreview();

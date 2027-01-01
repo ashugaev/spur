@@ -1,4 +1,5 @@
 import {
+  act,
   fireEvent,
   render as rtlRender,
   screen,
@@ -11,6 +12,7 @@ import { type ReactElement, type ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Dashboard } from "@/components/Dashboard";
 import { writeSpawnDraft } from "@/lib/spawn-draft";
+import type { AuthAccountsResponse } from "@/lib/types";
 import {
   chooseSpawnAccount,
   selectSpawnProject,
@@ -1112,7 +1114,7 @@ describe("Dashboard project create/delete", () => {
         return Response.json({ models: [{ id: "sonnet", label: "Sonnet" }] });
       if (url.startsWith("/api/projects/api/spawn-defaults"))
         return Response.json({ model: "sonnet", worktree: true });
-      if (url === "/api/auth-accounts?includeHost=true")
+      if (url === "/api/auth-accounts?includeHost=true&project=api")
         return Response.json({
           accounts: [
             {
@@ -1207,6 +1209,112 @@ describe("Dashboard project create/delete", () => {
     await dialog.findByText("Pre-flight tokens: 16");
     expect(branch()).toHaveValue("feature/typed");
   });
+
+  it("scopes native selection to the submitted project and keeps managed pins across project changes", async () => {
+    const accounts: AuthAccountsResponse["accounts"] = [
+      {
+        id: "saved",
+        provider: "claude",
+        authenticated: true,
+        identity: { email: "saved@example.test" },
+        displayName: "saved@example.test",
+        status: "ready",
+        limited: false,
+        createdAt: "2026-01-01T00:00:00.000Z",
+      },
+    ];
+    let spawnBody: unknown;
+    let finishWeb: ((response: AuthAccountsResponse) => void) | undefined;
+    const webAccounts = new Promise<AuthAccountsResponse>((resolve) => {
+      finishWeb = resolve;
+    });
+    const fetch = vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url === "/api/sessions") {
+        return Response.json({
+          projects: [
+            { id: "api", name: "API", configured: true, prefix: "api", path: "/repo/api" },
+            { id: "web", name: "Web", configured: true, prefix: "web", path: "/repo/web" },
+          ],
+          lifecycleInstanceId: "test-instance",
+          sessions: [],
+        });
+      }
+      if (url.startsWith("/api/models")) {
+        return Response.json({ models: [{ id: "sonnet", label: "Sonnet" }] });
+      }
+      if (url.includes("/spawn-defaults"))
+        return Response.json({ model: "sonnet", worktree: false });
+      if (url === "/api/auth-accounts?includeHost=true&project=api") {
+        return Response.json({
+          accounts,
+          pools: {},
+          hostIdentities: { claude: { email: "api-native@example.test" } },
+        });
+      }
+      if (url === "/api/auth-accounts?includeHost=true&project=web") {
+        return Response.json(await webAccounts);
+      }
+      if (url === "/api/auth-accounts") return Response.json({ accounts, pools: {} });
+      if (url.endsWith("/preflight-batches"))
+        return Response.json({ preflightBatchId: "web-batch" });
+      if (url === "/api/spawn") {
+        spawnBody = JSON.parse(String(init?.body)) as unknown;
+        return Response.json({ error: "Synthetic refusal" }, { status: 422 });
+      }
+      return Response.json({ available: false });
+    });
+    function showAccounts() {
+      const trigger = spawnAgentTrigger();
+      if (trigger.getAttribute("aria-expanded") !== "true") fireEvent.click(trigger);
+      fireEvent.click(screen.getByRole("button", { name: "Agent and account" }));
+      return within(screen.getByRole("group", { name: "Claude" }));
+    }
+
+    render(<Dashboard />);
+    fireEvent.click((await screen.findAllByRole("button", { name: "Spawn Session" }))[0]!);
+    const initial = showAccounts();
+    fireEvent.click(await initial.findByRole("menuitemradio", { name: /api-native@example.test/ }));
+
+    selectSpawnProject("Web");
+    const web = showAccounts();
+    expect(web.getByRole("menuitemradio", { name: "Claude Auto" })).toBeChecked();
+    expect(web.queryByRole("menuitemradio", { name: /api-native@example.test/ })).toBeNull();
+    await waitFor(() =>
+      expect(fetch).toHaveBeenCalledWith(
+        "/api/auth-accounts?includeHost=true&project=web",
+        expect.anything(),
+      ),
+    );
+    fireEvent.click(spawnAgentTrigger());
+    await waitFor(() => expect(spawnSubmit()).toBeEnabled());
+    fireEvent.click(spawnSubmit());
+    expect(await screen.findByText("Synthetic refusal")).toBeVisible();
+    expect(spawnBody).toMatchObject({ projectId: "web" });
+    expect(spawnBody).not.toHaveProperty("useHostAuth");
+
+    selectSpawnProject("API");
+    const back = showAccounts();
+    await act(async () => {
+      finishWeb?.({
+        accounts,
+        pools: {},
+        hostIdentities: { claude: { email: "web-native@example.test" } },
+      });
+    });
+    expect(
+      await back.findByRole("menuitemradio", { name: /api-native@example.test/ }),
+    ).toBeEnabled();
+    expect(back.queryByRole("menuitemradio", { name: /web-native@example.test/ })).toBeNull();
+    expect(back.getByRole("menuitemradio", { name: "Claude Auto" })).toBeChecked();
+    fireEvent.click(back.getByRole("menuitemradio", { name: /saved@example.test/ }));
+
+    selectSpawnProject("Web");
+    const managed = await showAccounts().findByRole("menuitemradio", {
+      name: /saved@example.test/,
+    });
+    expect(managed).toBeChecked();
+  }, 15_000);
 
   it("shows preview loading and failure beside recorded token usage", async () => {
     let resolvePreview: ((response: Response) => void) | undefined;
