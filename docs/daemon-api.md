@@ -53,6 +53,8 @@ Project is a configured project id, the Shepherd project, a page project or an u
 
 - `GET /tasks` — query `project` (required), `limit` (1..100, default 50), `cursor` (`nextCursor` of the previous page); `{tasks, nextCursor?}` newest first.
 - `POST /tasks` — body `project`, `title`, optional `description`, `priority`, `links`, `assignedAgent`, `dependsOn`, `paused`; `201 {task}` in the project's initial status; verified operator creates enroll for dispatch; assigned creates in protected projects require authority.
+- `GET /backlog/linear` — query `project` (required, needs `linearBacklog`); Linear Backlog issues — `v2/src/backlog/linear-backlog.ts`.
+- `POST /backlog/linear/bindings` — body `project`, `externalId`, `action: link|take`, `taskId` (link); binds an issue to an existing or new task, no session — `v2/src/backlog/linear-backlog.ts`.
 - `GET /tasks/:project/queue` — rank, dispatch state, blockers, next activation, selected task and dispatch history; `limit` 1..200 (default 50), `cursor`; stale cursor `409` — `v2/src/task-dispatcher.ts`.
 - `GET /tasks/:project/queue/policy` — stored policy and activation; both null without a policy — `v2/src/task-dispatcher.ts`.
 - `PUT /tasks/:project/queue/policy` — operator replacement at `expectedRevision` (0 before first policy), `order: priority|oldest` (default `priority`), optional `agingIntervalSeconds`, `rules: [{id,statuses,agents,trigger}]`; trigger kinds `create`, `status_entry` with `status`, and `interval` with `intervalSeconds`; rules start in shadow — `v2/src/task-dispatcher.ts`.
