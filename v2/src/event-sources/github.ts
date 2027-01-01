@@ -735,8 +735,8 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
         prNumber: number,
       ): Map<string, ReviewSignal> | undefined => {
         const visited = new Set<string>([session.id]);
-        let current: SessionRecord | undefined = session;
-        while (current?.handoffSourceId && !visited.has(current.handoffSourceId)) {
+        let current: SessionRecord = session;
+        while (current.handoffSourceId && !visited.has(current.handoffSourceId)) {
           const predecessor = sessionsById.get(current.handoffSourceId);
           if (!predecessor || workspaceIdOf(predecessor) !== workspaceIdOf(session))
             return undefined;
