@@ -111,6 +111,17 @@ describe("queue CLI", () => {
     queuedMessageTyped: { message: "x", typedAt: holdAt },
   });
 
+  it("list advises inspection for unresolved input without a hold time", async () => {
+    getJsonMock.mockResolvedValue({ ...sessionWithQueue(["first"]), submitInputUnknown: true });
+
+    await parseQueue(["queue", "api-1", "list"]);
+
+    const text = writeStdoutMock.mock.calls.map((call) => String(call[0])).join("\n");
+    expect(text).toContain("Delivery is unconfirmed; inspect the session");
+    expect(text).toContain("#1");
+    expect(text).not.toContain("Submit prompt");
+  });
+
   it("list prints the typed hold line above the entries", async () => {
     getJsonMock.mockResolvedValue(typedHeld());
 

@@ -1544,6 +1544,26 @@ function normalizeFinalQuestionAnswers(value: unknown): SessionRecord["finalQues
   }));
 }
 
+// Malformed input custody stays fail-closed as null.
+function normalizeSubmitInputReceipt(value: unknown): SessionRecord["submitInputReceipt"] {
+  if (value === undefined) return undefined;
+  if (
+    !isRecord(value) ||
+    typeof value.message !== "string" ||
+    typeof value.at !== "string" ||
+    !Number.isFinite(Date.parse(value.at))
+  )
+    return null;
+  return {
+    message: value.message,
+    at: value.at,
+    ...(typeof value.matchingFailedAt === "string"
+      ? { matchingFailedAt: value.matchingFailedAt }
+      : {}),
+    ...(value.restoreGenerationUnknown === true ? { restoreGenerationUnknown: true as const } : {}),
+  };
+}
+
 // Drop a malformed baseline while retaining the typed marker and its queue scope.
 function normalizeRuntimeRecovery(value: unknown): { runtimeRecovery?: RuntimeRecoveryRecord } {
   if (value === null || typeof value !== "object") return {};
@@ -2400,6 +2420,10 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
   const submitUnconfirmedAt =
     normalizedSession.submitUnconfirmedAt ??
     (typeof legacyUnconfirmed === "string" ? legacyUnconfirmed : undefined);
+  const queuedMessages = normalizedSession.queuedMessages
+    ? normalizeQueuedMessagesState(normalizedSession.queuedMessages)
+    : undefined;
+  const submitInputReceipt = normalizeSubmitInputReceipt(normalizedSession.submitInputReceipt);
   const workspaceId = workspaceIdOf(normalizedSession);
   const rawPrAlertTransfer: unknown = normalizedSession.prAlertTransfer;
   let prAlertTransfer: SessionRecord["prAlertTransfer"];
@@ -2548,28 +2572,11 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     ...(normalizedSession.pipeline
       ? { pipeline: normalizePipelineState(normalizedSession.pipeline) }
       : {}),
-    ...(normalizedSession.queuedMessages
-      ? { queuedMessages: normalizeQueuedMessagesState(normalizedSession.queuedMessages) }
-      : {}),
+    ...(queuedMessages ? { queuedMessages } : {}),
     ...(heldSendStamps !== undefined ? { heldSendStamps } : {}),
     ...(finalQuestionAnswers !== undefined ? { finalQuestionAnswers } : {}),
+    ...(submitInputReceipt !== undefined ? { submitInputReceipt } : {}),
     ...(submitUnconfirmedAt ? { submitUnconfirmedAt } : {}),
-    ...(normalizedSession.submitInputReceipt &&
-    typeof normalizedSession.submitInputReceipt.message === "string" &&
-    typeof normalizedSession.submitInputReceipt.at === "string"
-      ? {
-          submitInputReceipt: {
-            message: normalizedSession.submitInputReceipt.message,
-            at: normalizedSession.submitInputReceipt.at,
-            ...(typeof normalizedSession.submitInputReceipt.matchingFailedAt === "string"
-              ? { matchingFailedAt: normalizedSession.submitInputReceipt.matchingFailedAt }
-              : {}),
-            ...(normalizedSession.submitInputReceipt.restoreGenerationUnknown === true
-              ? { restoreGenerationUnknown: true as const }
-              : {}),
-          },
-        }
-      : {}),
     ...(typeof normalizedSession.submitRequeuedMessage === "string"
       ? { submitRequeuedMessage: normalizedSession.submitRequeuedMessage }
       : {}),

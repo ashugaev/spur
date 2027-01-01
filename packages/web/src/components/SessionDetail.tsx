@@ -2966,8 +2966,8 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     session?.lifecyclePending === "reopen";
   // The daemon refuses every immediate send (409) while the last prompt is
   // unconfirmed; Queue stays, and PendingLaunchBanner submits the prompt.
-  const launchPending = Boolean(session?.submitUnconfirmedAt);
   const inputConfirmationUnknown = session !== null && isInputConfirmationUnknown(session);
+  const launchPending = inputConfirmationUnknown || Boolean(session?.submitUnconfirmedAt);
   const sendNowBlocked =
     sessionStarting || launchPending || coldComposer || session?.queuedMessages.coldInputPending;
   const hasSession = Boolean(session);
@@ -3947,7 +3947,11 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                           })}
                         </ol>
                       ) : null}
-                      {session.queuedMessages.coldInputUnconfirmed ? (
+                      {inputConfirmationUnknown ? (
+                        <p className="mt-2 text-[var(--color-text-secondary)]">
+                          Queued delivery is paused while the last input is unconfirmed.
+                        </p>
+                      ) : session.queuedMessages.coldInputUnconfirmed ? (
                         <p className="mt-2 text-[var(--color-text-secondary)]">
                           Agent has not confirmed the last prompt. Messages are held until it does.
                         </p>

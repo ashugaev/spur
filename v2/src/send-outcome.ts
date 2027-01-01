@@ -2,7 +2,7 @@ import type { SendOutcome, SessionRecord } from "./types.js";
 
 export function activeInputReceipt(
   session: Pick<SessionRecord, "submitUnconfirmedAt" | "submitInputReceipt">,
-): SessionRecord["submitInputReceipt"] {
+): NonNullable<SessionRecord["submitInputReceipt"]> | undefined {
   const receipt = session.submitInputReceipt;
   return receipt && receipt.at === session.submitUnconfirmedAt ? receipt : undefined;
 }
@@ -13,6 +13,7 @@ export function isInputConfirmationUnknown(
     "submitUnconfirmedAt" | "submitInputReceipt" | "submitFailedMessage" | "queuedMessageTyped"
   >,
 ): boolean {
+  if (session.submitInputReceipt === null) return true;
   const receipt = activeInputReceipt(session);
   if (receipt)
     return (

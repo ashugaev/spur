@@ -1618,13 +1618,16 @@ export interface SessionRecord {
    * `launchUnconfirmedAt` on older records.
    */
   submitUnconfirmedAt?: string;
-  /** Internal association between the active hold and its requested input. */
+  /**
+   * Internal association between the active hold and its requested input.
+   * Null retains malformed metadata fail-closed as unresolved input.
+   */
   submitInputReceipt?: {
     message: string;
     at: string;
     matchingFailedAt?: string;
     restoreGenerationUnknown?: true;
-  };
+  } | null;
   /**
    * A message already typed into the pane (and so off the queue) whose
    * submit ack is still pending, or never came (with `submitUnconfirmedAt`).

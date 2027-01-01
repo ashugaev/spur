@@ -5832,7 +5832,10 @@ describe("SessionDetail voice input", () => {
       options: {
         evidence?: Pick<
           SpurSessionView,
-          "queuedMessageTyped" | "submitFailedMessage" | "submitInputUnknown"
+          | "queuedMessageTyped"
+          | "submitFailedMessage"
+          | "submitInputUnknown"
+          | "submitUnconfirmedAt"
         >;
         refusalStatus?: 404 | 409;
       } = {},
@@ -5884,6 +5887,7 @@ describe("SessionDetail voice input", () => {
       expect(
         await screen.findByText(/Delivery unconfirmed\. Inspect the session to check its status/),
       ).toBeInTheDocument();
+      expect(screen.getByText(/queued messages will send automatically/i)).toBeInTheDocument();
       const textarea = screen.getByPlaceholderText(/^Message\.\.\./);
       fireEvent.change(textarea, { target: { value: "Later" } });
       expect(screen.getByRole("button", { name: /Send now/ })).toBeDisabled();
@@ -6044,6 +6048,66 @@ describe("SessionDetail voice input", () => {
         expect(banner).not.toHaveTextContent("Typed text");
         expect(banner).not.toHaveTextContent("Held follow-up");
         expect(screen.getByRole("button", { name: "Submit prompt" })).toBeEnabled();
+      },
+    );
+
+    it.each([holdAt, undefined])(
+      "holds unresolved input on reload and clears the flag from a fresh poll (hold %s)",
+      async (initialHold) => {
+        const evidence: Pick<
+          SpurSessionView,
+          "submitFailedMessage" | "submitInputUnknown" | "submitUnconfirmedAt"
+        > = {
+          submitFailedMessage: { message: "Prior input", at: "2026-04-02T10:00:00.000Z" },
+          submitInputUnknown: true,
+          submitUnconfirmedAt: initialHold,
+        };
+        mockPendingLaunchFetch({ evidence });
+        vi.useFakeTimers();
+        try {
+          render(<SessionDetail sessionId="api-a1" />);
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(0);
+          });
+          fireEvent.click(screen.getByRole("tab", { name: "Chat", exact: true }));
+          const banner = screen.getByText(/Delivery unconfirmed/).closest('[role="status"]');
+          expect(banner).not.toHaveTextContent("Held follow-up");
+          expect(banner).not.toHaveTextContent("Prior input");
+          expect(screen.getByText("Held follow-up")).toBeVisible();
+          expect(
+            screen.getByText("Queued delivery is paused while the last input is unconfirmed."),
+          ).toBeVisible();
+          expect(screen.queryByText(/queued messages will send automatically/i)).toBeNull();
+          expect(screen.getByText(/Previous unconfirmed message: “Prior input”/)).toBeVisible();
+          for (const name of ["Submit prompt", "Retry", "Dismiss"]) {
+            expect(screen.queryByRole("button", { name, exact: true })).not.toBeInTheDocument();
+          }
+          fireEvent.change(screen.getByPlaceholderText(/^Message\.\.\./), {
+            target: { value: "A new draft" },
+          });
+          expect(screen.getByRole("button", { name: /Send now/ })).toBeDisabled();
+          expect(screen.getByRole("button", { name: "Send queued message #1 now" })).toBeDisabled();
+          expect(screen.getByRole("button", { name: "Remove queued message #1" })).toBeEnabled();
+          expect(screen.getByRole("button", { name: "Queue" })).toBeEnabled();
+
+          delete evidence.submitInputUnknown;
+          evidence.submitUnconfirmedAt = undefined;
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(4_000);
+          });
+          expect(screen.queryByText(/Delivery unconfirmed/)).not.toBeInTheDocument();
+          expect(
+            screen.queryByText("Queued delivery is paused while the last input is unconfirmed."),
+          ).toBeNull();
+          expect(screen.getByText(/queued messages will send automatically/i)).toBeVisible();
+          expect(screen.queryByRole("button", { name: "Submit prompt" })).not.toBeInTheDocument();
+          expect(screen.getByRole("button", { name: /Send now/ })).toBeEnabled();
+          expect(screen.getByRole("button", { name: "Send queued message #1 now" })).toBeEnabled();
+          expect(screen.getByRole("button", { name: "Retry", exact: true })).toBeEnabled();
+          expect(screen.getByRole("button", { name: "Dismiss", exact: true })).toBeEnabled();
+        } finally {
+          vi.useRealTimers();
+        }
       },
     );
   });

@@ -1244,6 +1244,7 @@ function launchHoldAttentionMinutes(
     | "stateSource"
     | "request"
     | "nativePrompt"
+    | "submitInputUnknown"
     | "submitUnconfirmedAt"
     | "queuedMessageTyped"
   >,
@@ -1251,6 +1252,7 @@ function launchHoldAttentionMinutes(
 ): number | undefined {
   return view.state === "needs_input" &&
     view.stateSource === "status" &&
+    !view.submitInputUnknown &&
     !view.request &&
     !view.nativePrompt
     ? overdueLaunchHoldMinutes(view, nowMs)
@@ -2129,6 +2131,7 @@ type AgentMessageOptions = AgentMessageWriteOptions & {
   /** Text carries a credential: stdin-loaded, scrubbed buffer, never in argv. */
   sensitive?: true;
   authorizeInput?: (send: () => Promise<void>, input: "interrupt" | "message") => Promise<boolean>;
+  /** Bound input: provider preflight first, then the input fence at the first text write. */
   captureAckBeforeInputFence?: true;
   verifyAgentLiveness?: (current: SessionRecord) => Promise<boolean>;
   withholdPaneWrite?: () => boolean;
@@ -2493,8 +2496,19 @@ function withoutFailedSubmit(
   return rest;
 }
 
-function submitPending(session: Pick<SessionRecord, "submitUnconfirmedAt">): boolean {
-  return session.submitUnconfirmedAt !== undefined;
+function submitPending(
+  session: Pick<SessionRecord, "submitUnconfirmedAt" | "submitInputReceipt">,
+): boolean {
+  return session.submitUnconfirmedAt !== undefined || session.submitInputReceipt === null;
+}
+
+function assertNoUnresolvedInput(session: SessionRecord): void {
+  if (isInputConfirmationUnknown(session)) {
+    throw new LaunchPromptPendingError(
+      `Delivery is unconfirmed for ${session.id}; inspect the session before submitting input`,
+      session.submitUnconfirmedAt,
+    );
+  }
 }
 
 function isDefiniteSendPreparationRefusal(error: unknown): boolean {
@@ -2884,6 +2898,7 @@ function retainFinalQuestionSubmit(target: SessionRecord, previous: SessionRecor
     [...missing, ...queue],
     missing.length > 0 || previous.queuedMessages?.awaitingPrompt === true,
     previous.queuedMessages?.todoResumeWakes ?? [],
+    previous.queuedMessages?.consentHeld ?? [],
   );
 }
 
@@ -3894,8 +3909,16 @@ function hasQueuedMessages(session: SessionRecord): boolean {
   return queuedMessages(session).length > 0;
 }
 
-function retainColdQueue(target: SessionRecord, current: SessionRecord | null): SessionRecord {
-  if (!current || !(current.queuedMessages?.coldInput || target.queuedMessages?.coldInput))
+// Input custody keeps every concurrent queue edit, not only the cold queue.
+function retainColdQueue(
+  target: SessionRecord,
+  current: SessionRecord | null,
+  inputCustody = false,
+): SessionRecord {
+  if (
+    !current ||
+    (!inputCustody && !(current.queuedMessages?.coldInput || target.queuedMessages?.coldInput))
+  )
     return target;
   const { queuedMessages: _replaced, ...base } = target;
   return {
@@ -10156,27 +10179,27 @@ export class SessionService {
           receipts.get(row.view.id) as SessionLifecycleSnapshot,
         ),
       );
+      const currentInputView = (row: (typeof rows)[number]): T => {
+        // Hold changes can occur without a lifecycle revision or a cache rebuild.
+        const view = { ...row.view };
+        delete view.submitUnconfirmedAt;
+        delete view.submitInputUnknown;
+        delete view.queuedMessageTyped;
+        delete view.submitFailedMessage;
+        return Object.assign(view, submitHoldView(current.get(view.id) as SessionRecord));
+      };
       if (stale.length === 0 && pickup.length === 0) {
-        return live.map((row) => {
-          // Hold changes can occur without a lifecycle revision or a cache rebuild.
-          const view = { ...row.view };
-          delete view.submitUnconfirmedAt;
-          delete view.submitInputUnknown;
-          delete view.queuedMessageTyped;
-          delete view.submitFailedMessage;
-          return {
-            ...view,
-            ...submitHoldView(current.get(view.id) as SessionRecord),
-            lifecycle: receipts.get(view.id) as SessionLifecycleSnapshot,
-          };
-        });
+        return live.map((row) => ({
+          ...currentInputView(row),
+          lifecycle: receipts.get(row.view.id) as SessionLifecycleSnapshot,
+        }));
       }
       if (
         pass === LIFECYCLE_REBUILD_PASSES ||
         (pass > 0 && Date.now() - startedAt >= LIFECYCLE_ASSEMBLY_BUDGET_MS)
       ) {
         if (options.onExhausted === "lastBuild") {
-          return live.map((row) => ({ ...row.view, lifecycle: row.receipt }));
+          return live.map((row) => ({ ...currentInputView(row), lifecycle: row.receipt }));
         }
         const refused = pickup[0]?.id ?? (stale[0] as (typeof stale)[number]).view.id;
         throw this.lifecycleSnapshotChanged(this.lifecycle.snapshot(refused));
@@ -10635,6 +10658,13 @@ export class SessionService {
     if (now - lastSentAt < USAGE_LIMIT_MENU_CONFIRM_COOLDOWN_MS) {
       return;
     }
+    const current = readSession(this.config.dataDir, session.id);
+    if (
+      !current ||
+      current.tmuxSession !== session.tmuxSession ||
+      isInputConfirmationUnknown(current)
+    )
+      return;
     this.usageMenuConfirmedAt.set(session.id, now);
     try {
       await sendSubmitKeyToTmux(session.tmuxSession);
@@ -14112,6 +14142,7 @@ export class SessionService {
       | "stateSource"
       | "request"
       | "nativePrompt"
+      | "submitInputUnknown"
       | "submitUnconfirmedAt"
       | "queuedMessageTyped"
     >,
@@ -14130,9 +14161,11 @@ export class SessionService {
         ? `${summary}${session.error ?? "Session errored."}\nRun \`spur list\` for details.`
         : attention === "rate_limited"
           ? `${summary}Agent hit a rate or usage limit.\nRun \`spur list\` for details.`
-          : launchHoldMinutes !== undefined
-            ? `${summary}Launch prompt not confirmed after ${launchHoldMinutes} min.\nPress Submit prompt in the web view, or pause and restore the session.`
-            : `${summary}Agent is waiting for a reply or approval.\nRun \`spur list\` to respond.`;
+          : session.submitInputUnknown
+            ? `${summary}The last input's delivery is unconfirmed.\nRun \`spur list\` for details.`
+            : launchHoldMinutes !== undefined
+              ? `${summary}Launch prompt not confirmed after ${launchHoldMinutes} min.\nPress Submit prompt in the web view, or pause and restore the session.`
+              : `${summary}Agent is waiting for a reply or approval.\nRun \`spur list\` to respond.`;
     await sendDesktopNotification({
       title,
       message,
@@ -20420,8 +20453,12 @@ export class SessionService {
         },
         originalTyped.ackBaseline,
       );
-      if (qualifiedObservation && !matchesObservation(readSession(this.config.dataDir, session.id)))
-        return readSession(this.config.dataDir, session.id) ?? session;
+      const latest = readSession(this.config.dataDir, session.id);
+      if (
+        (latest && isInputConfirmationUnknown(latest)) ||
+        (qualifiedObservation && !matchesObservation(latest))
+      )
+        return latest ?? session;
       const scan = binding ? await binding.scan(originalTyped.message) : undefined;
       acked = scan?.found ?? false;
       qualifiedNoMatch = scan?.qualifiedNoMatch === true;
@@ -28419,6 +28456,26 @@ export class SessionService {
       observe?.({ kind: "queued" });
       return { view: await this.enrich(queued), attempt: null };
     }
+    if (isInputConfirmationUnknown(session)) {
+      const held = await this.withWorkspaceLifecycleLocks(sessionId, async () => {
+        const current = readSession(this.config.dataDir, sessionId);
+        if (!current) throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
+        if (!isInputConfirmationUnknown(current)) return null;
+        assertSendableStatus(current);
+        this.assertTokenBudgetAllowsActivation(current);
+        return this.appendQueuedMessage(
+          current,
+          this.stageQueuedMessage(current, request),
+          true,
+          wakeClaim,
+          undefined,
+          false,
+          human,
+          observe,
+        );
+      });
+      if (held) return { view: await this.enrich(held), attempt: null };
+    }
     if (session.queuedMessages?.coldInput) {
       if (session.status !== "running")
         throw new SessionStartingError("Cold prompts are queued. Inspect or restore the session.");
@@ -28518,6 +28575,7 @@ export class SessionService {
     parentOperation?.assertActive();
     const hint = readSession(this.config.dataDir, sessionId);
     if (!hint) throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
+    if (isInputConfirmationUnknown(hint)) return;
     const head = queuedMessages(hint)[0];
     const finalAnswer = assertFinalQuestionAnswerOwner(hint, head ?? "");
     const preparationRevision = this.lifecycle.snapshot(sessionId).revision;
@@ -29036,14 +29094,10 @@ export class SessionService {
         const session = readSession(this.config.dataDir, sessionId);
         if (!session) throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
         assertSendableStatus(session);
+        assertNoUnresolvedInput(session);
         if (!submitPending(session)) {
           throw new LaunchPromptPendingError(`No unconfirmed prompt for ${sessionId}`);
         }
-        if (isInputConfirmationUnknown(session))
-          throw new LaunchPromptPendingError(
-            `Delivery is unconfirmed for ${sessionId}; inspect the session before submitting input`,
-            session.submitUnconfirmedAt,
-          );
         if (session.tmuxSession !== hint.tmuxSession) {
           throw new Error(`Session ${sessionId} changed before pending prompt submission`);
         }
@@ -29073,11 +29127,7 @@ export class SessionService {
             throw new Error(`Session ${sessionId} changed before pending prompt submission`);
           }
           const latest = readSession(this.config.dataDir, sessionId);
-          if (latest && isInputConfirmationUnknown(latest))
-            throw new LaunchPromptPendingError(
-              `Delivery is unconfirmed for ${sessionId}; inspect the session before submitting input`,
-              latest.submitUnconfirmedAt,
-            );
+          if (latest) assertNoUnresolvedInput(latest);
           if (
             !latest ||
             latest.submitUnconfirmedAt !== prepared.session.submitUnconfirmedAt ||
@@ -29120,6 +29170,7 @@ export class SessionService {
       throw new Error("Interactive answering is only supported for claude sessions");
     }
     assertSendableStatus(session);
+    assertNoUnresolvedInput(session);
     if (!Number.isInteger(optionIndex) || optionIndex < 0) {
       throw new Error("optionIndex must be a non-negative integer");
     }
@@ -29139,7 +29190,7 @@ export class SessionService {
     queuedSend = false,
     onInput?: () => void,
   ): Promise<boolean> {
-    if (session.agent !== "codex") return false;
+    if (session.agent !== "codex" || isInputConfirmationUnknown(session)) return false;
     const dialogShown = async () =>
       detectCodexMcpPermissionDialog(
         await captureTmuxPaneOrEmpty(session.tmuxSession, 200, { fresh: true }),
@@ -29147,21 +29198,20 @@ export class SessionService {
     if (!(await dialogShown())) return false;
     const cancel = async () => {
       const current = readSession(this.config.dataDir, session.id);
+      if (
+        !current ||
+        current.agentLaunchId !== session.agentLaunchId ||
+        !sameSessionRuntimeOwner(current, session)
+      )
+        return false;
       if (queuedSend) {
-        if (!current) return false;
         this.assertQueueConsent(current);
-        if (
-          current.status !== "running" ||
-          !sameSessionRuntimeOwner(current, session) ||
-          current.agentLaunchId !== session.agentLaunchId
-        )
-          return false;
+        if (current.status !== "running") return false;
       }
       if (
-        current &&
-        (current.queuedMessages?.coldInput ||
-          isInputConfirmationUnknown(current) ||
-          (queuedSend && submitPending(current)))
+        current.queuedMessages?.coldInput ||
+        isInputConfirmationUnknown(current) ||
+        (queuedSend && submitPending(current))
       )
         return false;
       const writeStartedAt = Date.now();
@@ -29209,6 +29259,8 @@ export class SessionService {
         throw new RequestSupersededError("Question already answered or changed");
       if (!request.options.some((option) => option.index === answer.optionIndex))
         throw new InvalidRequestAnswerError("optionIndex is not an option of this menu");
+      const current = readSession(this.config.dataDir, sessionId);
+      if (current) assertNoUnresolvedInput(current);
       this.answeredMenus.add(answer.menuId);
       this.attentionEvents.emit({ kind: "request_answered", sessionId, requestId: answer.menuId });
       await this.answerQuestion(sessionId, answer.optionIndex);
@@ -29428,6 +29480,7 @@ export class SessionService {
       throw new Error(`Session is not running: ${sessionId}`);
     }
     assertUnboundDirectDelivery(session, message);
+    assertNoUnresolvedInput(session);
     if (options?.dismissNativePrompt) await this.dismissCodexMcpPrompt(session);
 
     return this.deliverPrepared(sessionId, message, {
@@ -29467,6 +29520,8 @@ export class SessionService {
 
   async removeQueuedMessage(sessionId: string, message: string): Promise<SessionView> {
     const session = this.readSessionWithQueuedMessage(sessionId, message);
+    if (session.submitInputReceipt === null || activeInputReceipt(session)?.message === message)
+      assertNoUnresolvedInput(session);
     // A drain between its claim and its pane write, or a flush already in
     // flight, may be typing the CURRENT head into the pane — removing that
     // exact text now would report "removed unsent" even though the pane
@@ -29541,6 +29596,7 @@ export class SessionService {
   // preflight passes, then record its input fence before the pane write.
   async flushQueuedMessage(sessionId: string, message: string): Promise<SessionView> {
     const session = this.readSessionWithQueuedMessage(sessionId, message);
+    assertNoUnresolvedInput(session);
     if (session.queuedMessages?.consentHeld?.includes(message)) this.assertQueueConsent(session);
     if (session.queuedMessages?.coldInput)
       throw new QueueDeliveryInFlightError(
@@ -29644,6 +29700,8 @@ export class SessionService {
     )
       this.assertQueueConsent(current);
     this.assertTokenBudgetAllowsActivation(current);
+    if (intent.kind === "queued-drain" && isInputConfirmationUnknown(current)) return null;
+    assertNoUnresolvedInput(current);
     const cold = current.queuedMessages?.coldInput;
     if (cold?.attempt || (cold && intent.kind !== "queued-drain")) {
       throw new QueueDeliveryInFlightError(
@@ -29762,6 +29820,7 @@ export class SessionService {
       if (allowWrite?.() === false) return retainAfterInvalidation(latest);
       if (
         !latest ||
+        isInputConfirmationUnknown(latest) ||
         workspaceIdOf(latest) !== workspaceIdOf(prepared.session) ||
         latest.tmuxSession !== beforeProbe.tmuxSession ||
         latest.agentLaunchId !== beforeProbe.agentLaunchId
@@ -29997,6 +30056,9 @@ export class SessionService {
     const todoResumeWake =
       intent.kind === "direct" ? undefined : queuedTodoResumeWake(hint, message);
     const finalAnswer = assertFinalQuestionAnswerOwner(hint, message);
+    if (finalAnswer && options?.sensitive) {
+      throw new Error("Final question answers use the bound delivery path");
+    }
     const deliveryRevision = this.lifecycle.snapshot(sessionId).revision;
     if (finalAnswer && this.lifecycle.snapshot(sessionId).operation?.phase === "pending")
       throw new Error("Final question answer awaits the current lifecycle operation");
@@ -30512,6 +30574,10 @@ export class SessionService {
           retained ? undefined : queueRemoval,
         );
         pane.fence = { ...receipt, revision, retained: inserted };
+        // A lifecycle change during the fence write leaves the hold and types nothing.
+        const fenced = readSession(this.config.dataDir, sessionId);
+        if (!fenced || !ownsPreparedInput(fenced) || !ownsInputFence(fenced))
+          throw new Error(`Session ${sessionId} changed during message delivery`);
       };
       try {
         const submission = await this.beginAgentMessage(prepared.session, typedMessage, {
@@ -30974,6 +31040,7 @@ export class SessionService {
       typed.todoResumeWake ||
       !queue ||
       !cold ||
+      isInputConfirmationUnknown(session) ||
       isTerminalSessionStatus(session.status) ||
       !sameSessionRuntimeOwner(session, owner) ||
       session.agentLaunchId !== owner.agentLaunchId ||
@@ -31547,10 +31614,15 @@ export class SessionService {
     >,
     message: string,
     options?: AgentMessageWriteOptions,
+    respectInputHold = false,
   ): Promise<AgentSendOutcome> {
-    return this.withPaneWriteLock(session.tmuxSession, () =>
-      this.writeAgentMessage(session, message, options),
-    );
+    return this.withPaneWriteLock(session.tmuxSession, () => {
+      if (respectInputHold) {
+        const current = readSession(this.config.dataDir, session.id);
+        if (current) assertNoUnresolvedInput(current);
+      }
+      return this.writeAgentMessage(session, message, options);
+    });
   }
 
   private async sendAgentMessageWithGeneration(
@@ -31741,7 +31813,11 @@ export class SessionService {
         }
         options.operation?.assertActive();
       }
-      options?.beforePaneWrite?.(binding?.baseline ?? null, pastedAt);
+      const beforePaneWrite = () => options?.beforePaneWrite?.(binding?.baseline ?? null, pastedAt);
+      // Bound input fences at the first text write: buffer setup failure leaves no hold.
+      const fenceAtTextWrite =
+        options?.captureAckBeforeInputFence && !options.sensitive && !options.submitOnly;
+      if (!fenceAtTextWrite) beforePaneWrite();
       if (options?.sensitive) {
         await sendSensitiveMessageToTmux(session.tmuxSession, binding?.inputText ?? message, {
           agent: session.agent,
@@ -31753,6 +31829,14 @@ export class SessionService {
           agent: session.agent,
           ...(options?.operation ? { operation: options.operation } : {}),
           ...(options?.verifyPlacement ? { verifyPlacement: true as const } : {}),
+          ...(fenceAtTextWrite
+            ? {
+                writeMessageInput: async (write: () => Promise<void>) => {
+                  beforePaneWrite();
+                  await write();
+                },
+              }
+            : {}),
           ...(session.agent === "codex" && options?.interrupt === false
             ? { interrupt: false as const }
             : {}),
@@ -35322,6 +35406,7 @@ export class SessionService {
     delete record.submitRequeuedMessage;
     delete record.submitFailedMessage;
     delete record.finalQuestionAnswers;
+    delete record.submitInputReceipt;
     if (requiresExitProof) delete record.handoffLaunchUnconfirmed;
     if (record.spawnIntent) this.retireDurableSpawn(record);
     else writeSession(this.config.dataDir, record);
@@ -37545,6 +37630,7 @@ export class SessionService {
           persistedRecovered = retainColdQueue(
             persistedRecovered,
             readSession(this.config.dataDir, sessionId),
+            preserveRestoreFailureNotice,
           );
           persistedRecovered.restoredAt = nowIso();
           writeSession(this.config.dataDir, persistedRecovered);
@@ -37734,6 +37820,7 @@ export class SessionService {
       persistedRestored = retainColdQueue(
         persistedRestored,
         readSession(this.config.dataDir, sessionId),
+        preserveRestoreFailureNotice,
       );
       writeSession(this.config.dataDir, persistedRestored);
       if (automatic) automatic.expected = persistedRestored;
@@ -39780,6 +39867,7 @@ export class SessionService {
 
   private resumeSessionDelivery(): void {
     for (const session of listSessions(this.config.dataDir)) {
+      if (isInputConfirmationUnknown(session)) continue;
       if (session.queuedMessageTyped) {
         // Arms the runner itself once the typed message is settled.
         void this.recoverTypedQueuedMessage(session.id).catch((error: unknown) => {
@@ -39798,7 +39886,7 @@ export class SessionService {
   }
 
   private shouldRunDelivery(session: SessionRecord | null): session is SessionRecord {
-    if (!session) return false;
+    if (!session || isInputConfirmationUnknown(session)) return false;
     if (session.status !== "running") {
       const cold = session.queuedMessages?.coldInput;
       return Boolean(
@@ -40204,6 +40292,7 @@ export class SessionService {
       return;
     }
     if (
+      isInputConfirmationUnknown(latest) ||
       latest.finalQuestionAnswers === null ||
       latest.finalQuestionAnswers?.some((entry) => entry.message === message)
     )
@@ -40239,6 +40328,7 @@ export class SessionService {
       if (
         !session ||
         !typed ||
+        isInputConfirmationUnknown(session) ||
         (submitPending(session) && !session.queuedMessages?.coldInput && !todoResumeWake) ||
         this.queuedDeliveryTyped.has(sessionId) ||
         this.queueDeliveryInFlight.has(sessionId)
@@ -40287,11 +40377,14 @@ export class SessionService {
             typed.ackBaseline,
           )
         : null;
+      const beforeScan = readSession(this.config.dataDir, sessionId);
+      if (beforeScan && isInputConfirmationUnknown(beforeScan)) return;
       const acked = binding ? (await binding.scan(typed.message)).found : false;
       if (finalAnswer) {
         const latest = readSession(this.config.dataDir, sessionId);
         if (
           !latest ||
+          isInputConfirmationUnknown(latest) ||
           !finalQuestionAnswerMatches(latest, finalAnswer) ||
           this.lifecycle.snapshot(sessionId).revision !== answerRevision ||
           !isDeepStrictEqual(latest.queuedMessageTyped, typed)
@@ -40306,6 +40399,7 @@ export class SessionService {
       }
       if (acked) {
         const latest = readSession(this.config.dataDir, sessionId) ?? session;
+        if (isInputConfirmationUnknown(latest)) return;
         const { queuedMessageTyped: _typed, ...cleared } = latest;
         writeSession(this.config.dataDir, cleared);
         return;
@@ -40349,6 +40443,7 @@ export class SessionService {
         const latest = readSession(this.config.dataDir, session.id);
         if (
           !latest ||
+          isInputConfirmationUnknown(latest) ||
           latest.tmuxSession !== session.tmuxSession ||
           latest.agentSessionId !== cold.agentSessionId ||
           !isDeepStrictEqual(latest.queuedMessages?.coldInput?.attempt, attempt)
@@ -40442,6 +40537,7 @@ export class SessionService {
             continue;
           }
           const latest = readSession(this.config.dataDir, sessionId);
+          if (latest && isInputConfirmationUnknown(latest)) return;
           if (latest?.queuedMessages?.awaitingPrompt) {
             writeSession(
               this.config.dataDir,
@@ -40512,6 +40608,7 @@ export class SessionService {
           }
           if (waitOutcome === "ready") {
             const latest = readSession(this.config.dataDir, sessionId);
+            if (latest && isInputConfirmationUnknown(latest)) return;
             if (
               !latest?.pipeline ||
               latest.status !== "running" ||
@@ -40689,8 +40786,10 @@ export class SessionService {
               : agentPastePlacement(session.agent) !== undefined
                 ? { verifyPlacement: true }
                 : undefined,
+            true,
           );
         } catch (error) {
+          if (error instanceof LaunchPromptPendingError) return;
           if (error instanceof SubmitOnlyNotLandedError) {
             // The pane moved on before Enter: nothing was sent, inspect again.
             await sleep(PIPELINE_POLL_INTERVAL_MS);
@@ -40765,6 +40864,7 @@ export class SessionService {
       const session = readSession(this.config.dataDir, sessionId);
       if (
         !session?.pipeline ||
+        isInputConfirmationUnknown(session) ||
         session.status !== "running" ||
         session.pipeline.status !== "running"
       ) {
@@ -40810,7 +40910,7 @@ export class SessionService {
         return "stopped";
       }
       const session = readSession(this.config.dataDir, sessionId);
-      if (!session || session.status !== "running") {
+      if (!session || session.status !== "running" || isInputConfirmationUnknown(session)) {
         return "stopped";
       }
       if (!session.queuedMessages?.awaitingPrompt) {
@@ -44480,6 +44580,7 @@ export class SessionService {
       !runtime.probeUnresponsive &&
       effectiveSession.status === "running" &&
       taskStatusView(effectiveSession).state === undefined &&
+      !isInputConfirmationUnknown(effectiveSession) &&
       overdueLaunchHoldMinutes(effectiveSession, Date.now()) !== undefined
     ) {
       state = "needs_input";

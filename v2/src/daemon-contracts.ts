@@ -888,7 +888,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
       ],
       examples: [{ query: { includeCompleted: "true", view: "full" } }],
       response:
-        "SessionListView[] or { sessions, nextCursor } for summary; x-spur-lifecycle-instance-id header. Full and dashboard rows can include submitInputUnknown:true. Full, dashboard and summary rows include recoveryRestriction for unresolved or abandoned prelaunch handoff successors.",
+        "SessionListView[] or { sessions, nextCursor } for summary; x-spur-lifecycle-instance-id header. Full and dashboard rows carry optional submitInputUnknown:true. Full, dashboard and summary rows include recoveryRestriction for unresolved or abandoned prelaunch handoff successors.",
     },
   ),
   operation(

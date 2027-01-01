@@ -457,15 +457,15 @@ function renderSessionMemoryRecord(record: SessionMemoryRecord): string {
 
 function submitHoldLine(session: SessionView): string | undefined {
   const heldAt = session.submitUnconfirmedAt;
+  if (
+    session.submitInputUnknown ||
+    (heldAt &&
+      (session.sendOutcome?.kind === "unknown" || session.queuedMessageTyped?.typedAt !== heldAt))
+  )
+    return "Delivery is unconfirmed; inspect the session before sending or submitting input again.";
   if (!heldAt) {
     return undefined;
   }
-  if (
-    session.submitInputUnknown ||
-    session.sendOutcome?.kind === "unknown" ||
-    session.queuedMessageTyped?.typedAt !== heldAt
-  )
-    return "Delivery is unconfirmed; inspect the session before sending or submitting input again.";
   const hold = `Held behind an unconfirmed message typed at ${heldAt}`;
   return session.runtimeAlive
     ? `${hold}; press Submit prompt in the web view to submit it.`
@@ -4348,8 +4348,10 @@ export function createProgram(cliEntrypoint: string): Command {
           return [
             line,
             submitHoldLine(session),
-            failed && outcome?.kind !== "unknown" && historyCanResolve
-              ? `Agent did not confirm: "${failed.message}". Retry or dismiss it in the web view.`
+            failed &&
+            outcome?.kind !== "unknown" &&
+            (historyCanResolve || session.submitInputUnknown)
+              ? `Agent did not confirm: "${failed.message}".${historyCanResolve ? " Retry or dismiss it in the web view." : ""}`
               : undefined,
           ]
             .filter((part) => part !== undefined)

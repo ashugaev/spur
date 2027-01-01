@@ -20,6 +20,12 @@ describe("send outcome evidence", () => {
       }),
     ).toBe(false);
   });
+  it("holds malformed input custody as unknown, with or without a hold", () => {
+    expect(isInputConfirmationUnknown({ submitInputReceipt: null })).toBe(true);
+    expect(
+      isInputConfirmationUnknown({ submitInputReceipt: null, submitUnconfirmedAt: "at" }),
+    ).toBe(true);
+  });
   it("preserves specialized errors and the original outcome", () => {
     const failure = Object.assign(new Error("quota held"), {
       statusCode: 409,
