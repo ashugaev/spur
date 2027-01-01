@@ -919,8 +919,11 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
                     }),
                   );
           }
-          // Holding ends once the baseline shrinks to nothing.
-          const holding = holdCandidate && nextGatedBaseline.size > 0;
+          // Holding covers only an unreadable push destination and ends once the baseline
+          // shrinks to nothing. A readable destination for another repository is disproven:
+          // the baseline still shrinks, but nothing is saved or fenced.
+          const holding =
+            holdCandidate && collected.pushUnreadable === true && nextGatedBaseline.size > 0;
           // A non-owner promotes and replays nothing. One that may still own the head (unproven,
           // superseded, holding) also keeps the rollback id and restore marker for its owning poll.
           const deferred = collected.ownerGated !== undefined || holding;
@@ -961,7 +964,11 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
             signals: next,
             labelEventsBaselined: prIdentity,
             gatedBaseline: nextGatedBaseline,
-            ...(ownedOnce || owner ? { gatedOwnedOnce: true as const } : {}),
+            // An UNKNOWN poll replays nothing from fresh GitHub (a held conflict is the
+            // session's own), so it keeps the replay for the poll that confirms mergeability.
+            ...(ownedOnce || (owner && !collected.mergeableUnknown)
+              ? { gatedOwnedOnce: true as const }
+              : {}),
             ...(mergeConflictClearId !== undefined ? { mergeConflictClearId } : {}),
             ...(observedRollbackId !== undefined ? { ownerRollbackId: observedRollbackId } : {}),
           };

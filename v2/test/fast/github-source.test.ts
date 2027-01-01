@@ -3138,6 +3138,63 @@ describe("github source", () => {
                 expect(clearGitHubMergeConflictRestoreReplayMock).toHaveBeenCalledTimes(1);
               });
 
+              it("T40: a destination proven to be another repository drops the saved conflict but keeps the baseline", async () => {
+                readReviewSourceSnapshotsMock.mockReturnValue(
+                  new Map([["api-a1b2", storedSnapshot([])]]),
+                );
+                listSessionsMock.mockReturnValue([makeSession()]);
+                mockLifecyclePoll(dirtyView());
+                const owned = vi.fn();
+                await pollOnce(owned);
+                expect(conflictsFor(owned)).toHaveLength(1);
+                restartFromLast();
+                readBranchPushUrlMock.mockResolvedValue("git@github.com:elsewhere/fork.git");
+                readGitHubMergeConflictRestoreReplayMock.mockReturnValue("restore-1");
+                mockLifecyclePoll(dirtyView());
+                const disproven = vi.fn();
+                await pollOnce(disproven);
+                expect(conflictsFor(disproven)).toHaveLength(0);
+                // No saved gated entry: prune drops a queued item. The baseline keeps it.
+                expect(lastSnapshot().signals.has("merge_conflict")).toBe(false);
+                expect(lastSnapshot().gatedBaseline?.has("merge_conflict")).toBe(true);
+                // Fenced like any unowned session: the marker is consumed, nothing replays.
+                expect(clearGitHubMergeConflictRestoreReplayMock).toHaveBeenCalledTimes(1);
+                restartFromLast();
+                readGitHubMergeConflictRestoreReplayMock.mockReturnValue(undefined);
+                readBranchPushUrlMock.mockResolvedValue("git@github.com:acme/api.git");
+                mockLifecyclePoll(dirtyView());
+                const corrected = vi.fn();
+                await pollOnce(corrected);
+                expect(conflictsFor(corrected)).toHaveLength(0);
+              });
+
+              it("T41: an UNKNOWN owning poll keeps the first-owner replay for the confirming poll", async () => {
+                const held: StoredReviewSnapshot = {
+                  ...storedSnapshot([]),
+                  labelEventsBaselined: IDENTITY,
+                  gatedBaseline: new Map([["merge_conflict", h1b1()]]),
+                };
+                readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", held]]));
+                listSessionsMock.mockReturnValue([makeSession()]);
+                mockLifecyclePoll(prView({ ...unknown, headRefOid: "h1", ...baseTip("b1") }));
+                ghMock.mockResolvedValueOnce(JSON.stringify(unknown));
+                const first = vi.fn();
+                await pollOnce(first);
+                expect(conflictsFor(first)).toHaveLength(0);
+                expect(lastSnapshot().gatedOwnedOnce).toBeUndefined();
+                restartFromLast();
+                mockLifecyclePoll(dirtyView());
+                const confirmed = vi.fn();
+                await pollOnce(confirmed);
+                expect(conflictsFor(confirmed)).toHaveLength(1);
+                expect(lastSnapshot().gatedOwnedOnce).toBe(true);
+                restartFromLast();
+                mockLifecyclePoll(dirtyView());
+                const again = vi.fn();
+                await pollOnce(again);
+                expect(conflictsFor(again)).toHaveLength(0);
+              });
+
               it("T34: a signal filtered by another session's claim emits once the claim lifts", async () => {
                 readReviewSourceSnapshotsMock.mockReturnValue(
                   new Map([["api-a1b2", storedSnapshot([])]]),

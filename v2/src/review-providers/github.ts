@@ -325,6 +325,8 @@ export type GitHubCollectedSignals = {
   ownerGated?: { signals: Map<string, ReviewSignal>; superseded: boolean };
   /** Set for an unowned session: derives the owner-gated signals lazily, so only holders pay. */
   gatedIfOwned?: () => Map<string, ReviewSignal>;
+  /** The push destination could not be read: a transient gap, not proof of another repository. */
+  pushUnreadable?: true;
 };
 
 /** Snapshot kinds produced only for the session that owns the PR head. */
@@ -341,9 +343,10 @@ export function isOwnerGatedSignal(signal: ReviewSignal): boolean {
 
 /**
  * Resolved head repository of the session's branch; "unproven" when the live branch is unknown,
- * "superseded" when a newer workspace member owns the head.
+ * "superseded" when a newer workspace member owns the head, "unreadable" when the push
+ * destination could not be read (a readable one that differs from the head is `null`).
  */
-type ExpectedHead = PrRepoSlug | "unproven" | "superseded" | null;
+type ExpectedHead = PrRepoSlug | "unproven" | "superseded" | "unreadable" | null;
 
 /** Whether a session may prove PR head ownership through its live worktree branch. */
 export type LiveBranchRole = "owner" | "superseded" | "ineligible";
@@ -354,7 +357,7 @@ type HeadProofCache = {
   /** worktreePath -> trimmed live branch, null when detached or unreadable. */
   liveBranches: Map<string, Promise<string | null>>;
   /** [worktreePath, branch] -> push destination of that branch. */
-  pushTargets: Map<string, Promise<PrRepoSlug | null>>;
+  pushTargets: Map<string, Promise<PrRepoSlug | "unreadable" | null>>;
 };
 
 export type GitHubSignalBatchResult =
@@ -1342,6 +1345,7 @@ function collectSignalsFromNode(
     expectedHead !== null &&
     expectedHead !== "unproven" &&
     expectedHead !== "superseded" &&
+    expectedHead !== "unreadable" &&
     expectedHead.host.toLowerCase() === prHost.toLowerCase() &&
     headParts?.length === 2 &&
     headParts[0]?.toLowerCase() === expectedHead.owner.toLowerCase() &&
@@ -1377,7 +1381,13 @@ function collectSignalsFromNode(
     };
   }
   // Unowned: only a session still holding baselined signals asks for the second pass.
-  return ownsPr ? collected : { ...collected, gatedIfOwned };
+  return ownsPr
+    ? collected
+    : {
+        ...collected,
+        gatedIfOwned,
+        ...(expectedHead === "unreadable" ? { pushUnreadable: true } : {}),
+      };
 }
 
 function collectSignalsForOwnership(
@@ -2444,7 +2454,7 @@ async function runReviewRepoBatch(
           let pending = proofs.pushTargets.get(key);
           if (!pending) {
             pending = readBranchPushUrl(session.worktreePath, branchToProve).then((url) =>
-              url ? parseRepoSlugFromRemoteUrl(url) : null,
+              url ? parseRepoSlugFromRemoteUrl(url) : "unreadable",
             );
             proofs.pushTargets.set(key, pending);
           }
