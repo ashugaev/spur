@@ -999,6 +999,16 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
                     }),
                   );
           }
+          // Still-active alerts GitHub has not confirmed (UNKNOWN hold) that this session has not
+          // accounted for as owner: kept alive in saved signals, never replayed, never cleared.
+          const unaccountedHolds = new Map<string, ReviewSignal>();
+          for (const key of heldKeys) {
+            const held = gatedEff?.get(key);
+            const accounted = nextGatedBaseline?.get(key);
+            if (held && !(accounted && !reviewSignalChanged(accounted, held))) {
+              unaccountedHolds.set(key, held);
+            }
+          }
           // Holding covers only an unreadable push destination and ends once the baseline
           // shrinks to nothing. A readable destination for another repository is disproven:
           // the baseline still shrinks, but nothing is saved or fenced.
@@ -1016,12 +1026,12 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
             [...collected.snapshot].filter(([, signal]) => !isOwnerGatedSignal(signal)),
           );
           // Saved gated signals drive prune and delivery liveness: the owner's own, a detached
-          // owner's reproduced history, a holding session's baseline, and nothing for a
-          // superseded or other unowned session.
+          // owner's reproduced history, a holding session's baseline (both plus their
+          // unaccounted holds), and nothing for a superseded or other unowned session.
           const savedGated = owner
             ? gatedEff
             : collected.ownerGated?.superseded === false || holding
-              ? nextGatedBaseline
+              ? new Map([...(nextGatedBaseline ?? []), ...unaccountedHolds])
               : undefined;
           for (const [key, signal] of savedGated ?? []) next.set(key, signal);
           const changedAgainst = (baseline: Map<string, ReviewSignal>) =>
@@ -1039,8 +1049,11 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
           const conflictBefore = gatedEff
             ? priorActive?.has("merge_conflict") || ownGated?.has("merge_conflict")
             : ownPrevious?.has("merge_conflict");
+          // A clear is minted only on a known poll: UNKNOWN is not proof the conflict cleared.
           const mergeConflictClearId =
-            !conflictNow && (!priorClearId || conflictBefore) ? randomUUID() : priorClearId;
+            !collected.mergeableUnknown && !conflictNow && (!priorClearId || conflictBefore)
+              ? randomUUID()
+              : priorClearId;
           const nextSnapshot: StoredReviewSnapshot = {
             prNumber: collected.data.prNumber,
             signals: next,
@@ -1119,7 +1132,8 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
               (baselined || !LIFECYCLE_KINDS.has(signal.kind)) &&
               (labelsBaselined || !LABEL_KINDS.has(signal.kind)),
           );
-          if (restoreReplayId && !deferred) {
+          // An unconfirmed conflict hold is no replay source: the marker waits for a known poll.
+          if (restoreReplayId && !deferred && !unaccountedHolds.has("merge_conflict")) {
             const mergeConflictSignal = owner ? gatedEff?.get("merge_conflict") : undefined;
             if (mergeConflictSignal) {
               // A restore re-delivers the active conflict once: the stored restore id makes

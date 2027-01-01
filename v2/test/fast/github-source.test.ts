@@ -3319,6 +3319,99 @@ describe("github source", () => {
                 expect(lastSnapshot().mergeConflictClearId).not.toBe(SEEDED_CLEAR_ID);
               });
 
+              const asOwner = (live: string) => readCurrentBranchMock.mockResolvedValue(live);
+              const asOwnerAt = async (
+                live: string,
+                poll: () => Promise<ReturnType<typeof vi.fn>>,
+              ) => {
+                asOwner(live);
+                const emit = await poll();
+                restartFromLast();
+                return emit;
+              };
+
+              it("T41 (R11): an unconfirmed hold survives detach and reattach and emits once when known", async () => {
+                holdSeed();
+                listSessionsMock.mockReturnValue([spawnNamed()]);
+                const unknownAt = (live: string) => asOwnerAt(live, () => unknownPoll());
+                expect(conflictsFor(await unknownAt(LIVE))).toHaveLength(0);
+                expect(lastSnapshot().signals.has("merge_conflict")).toBe(true);
+                for (let poll = 0; poll < 2; poll += 1) {
+                  expect(gatedEmits(await unknownAt("HEAD"))).toHaveLength(0);
+                  expect(lastSnapshot().signals.has("merge_conflict")).toBe(true);
+                  expect(lastSnapshot().mergeConflictClearId).toBe(SEEDED_CLEAR_ID);
+                }
+                const known = await asOwnerAt(LIVE, () => knownPoll(dirtyView()));
+                expect(conflictsFor(known)).toHaveLength(1);
+                expect(lastSnapshot().mergeConflictClearId).toBe(SEEDED_CLEAR_ID);
+                const again = await asOwnerAt(LIVE, () => knownPoll(dirtyView()));
+                expect(conflictsFor(again)).toHaveLength(0);
+              });
+
+              it("T41b (R11): a reattach that is still UNKNOWN emits nothing, the known poll emits once", async () => {
+                holdSeed();
+                listSessionsMock.mockReturnValue([spawnNamed()]);
+                const unknownAt = (live: string) => asOwnerAt(live, () => unknownPoll());
+                await unknownAt(LIVE);
+                await unknownAt("HEAD");
+                await unknownAt("HEAD");
+                expect(gatedEmits(await unknownAt(LIVE))).toHaveLength(0);
+                expect(lastSnapshot().signals.has("merge_conflict")).toBe(true);
+                const known = await asOwnerAt(LIVE, () => knownPoll(dirtyView()));
+                expect(conflictsFor(known)).toHaveLength(1);
+              });
+
+              it("T41c (R11): a superseded session saves no hold and mints no clear id under UNKNOWN", async () => {
+                seed();
+                const predecessor: StoredReviewSnapshot = {
+                  ...storedSnapshot([h1b1()]),
+                  labelEventsBaselined: IDENTITY,
+                  gatedBaselineIdentity: IDENTITY,
+                  gatedBaseline: new Map(),
+                };
+                readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", predecessor]]));
+                listSessionsMock.mockReturnValue([parked(), newer()]);
+                const poll = async (view: () => Promise<ReturnType<typeof vi.fn>>) => {
+                  await view();
+                  restartFrom(["api-a1b2", "api-e5f6"]);
+                };
+                await poll(() => unknownPoll());
+                expect(predecessorWrites().at(-1)?.signals.has("merge_conflict")).toBe(false);
+                expect(predecessorWrites().at(-1)?.mergeConflictClearId).toBeUndefined();
+                await poll(() => unknownPoll());
+                expect(predecessorWrites().at(-1)?.mergeConflictClearId).toBeUndefined();
+                await poll(() => knownPoll(prView({ headRefOid: "h1" })));
+                expect(predecessorWrites().at(-1)?.mergeConflictClearId).toBeDefined();
+              });
+
+              it("T42 (R11): a restore during an unconfirmed hold replays once, at the first known poll", async () => {
+                holdSeed();
+                listSessionsMock.mockReturnValue([makeSession()]);
+                await unknownPoll();
+                restartFromLast();
+                readGitHubMergeConflictRestoreReplayMock.mockReturnValue("r1");
+                expect(gatedEmits(await unknownPoll())).toHaveLength(0);
+                expect(clearGitHubMergeConflictRestoreReplayMock).not.toHaveBeenCalled();
+                restartFromLast();
+                const known = await knownPoll(dirtyView());
+                const sent = conflictsFor(known);
+                expect(sent).toHaveLength(1);
+                expect((sent[0]?.[1] as { signals: ReviewSignal[] }).signals[0]?.revision).toBe(
+                  "h1:b1:restore:r1",
+                );
+                expect(clearGitHubMergeConflictRestoreReplayMock).toHaveBeenCalledTimes(1);
+                restartFromLast();
+                readGitHubMergeConflictRestoreReplayMock.mockReturnValue(undefined);
+                expect(conflictsFor(await knownPoll(dirtyView()))).toHaveLength(0);
+              });
+
+              it("T42b (R11): an accounted conflict still replays on restore while UNKNOWN", async () => {
+                holdSeed({ gatedOwnedOnce: true });
+                listSessionsMock.mockReturnValue([makeSession()]);
+                readGitHubMergeConflictRestoreReplayMock.mockReturnValue("r1");
+                expect(conflictsFor(await unknownPoll())).toHaveLength(1);
+              });
+
               it("T39b (R9): a conflict that cleared before mergeability was known emits nothing", async () => {
                 const { first, failing } = await unknownFirstOwning();
                 expect(emitsFor(first, "github:ci_failed")).toHaveLength(1);
