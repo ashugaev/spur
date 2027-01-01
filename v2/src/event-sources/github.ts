@@ -1027,6 +1027,17 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
               const first = gated?.has(key) ? gatedEff?.get(key) : undefined;
               // CI without a head commit has no dedupe key: never replay it unguarded.
               if (key === "ci_failed" && !first?.ciRun) continue;
+              // While mergeability stays UNKNOWN the stretch never ends: an alert already in
+              // the baseline at the same revision was replayed or baselined, so it is not re-sent.
+              const known = ownGated?.get(key);
+              if (
+                collected.mergeableUnknown &&
+                first &&
+                known &&
+                !reviewSignalChanged(known, first)
+              ) {
+                continue;
+              }
               if (first && !candidates.includes(first)) candidates.push(first);
             }
           }

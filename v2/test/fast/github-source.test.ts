@@ -3195,6 +3195,38 @@ describe("github source", () => {
                 expect(conflictsFor(again)).toHaveLength(0);
               });
 
+              it("T42: the first-owner replay is not repeated while mergeability stays UNKNOWN", async () => {
+                const failing = {
+                  statusCheckRollup: [
+                    { name: "build", conclusion: "FAILURE", status: "COMPLETED" },
+                  ],
+                };
+                readReviewSourceSnapshotsMock.mockReturnValue(new Map());
+                listSessionsMock.mockReturnValue([makeSession()]);
+                const unknownPoll = async (): Promise<ReturnType<typeof vi.fn>> => {
+                  mockLifecyclePoll(
+                    prView({ ...unknown, headRefOid: "h1", ...baseTip("b1"), ...failing }),
+                  );
+                  ghMock.mockResolvedValueOnce(JSON.stringify(unknown));
+                  const emit = vi.fn();
+                  await pollOnce(emit);
+                  return emit;
+                };
+                const ciEmits = (emit: ReturnType<typeof vi.fn>) =>
+                  emitsFor(emit, "github:ci_failed");
+                const first = await unknownPoll();
+                expect(ciEmits(first)).toHaveLength(1);
+                for (let poll = 0; poll < 2; poll += 1) {
+                  restartFromLast();
+                  expect(ciEmits(await unknownPoll())).toHaveLength(0);
+                }
+                restartFromLast();
+                mockLifecyclePoll(dirtyView(failing));
+                const confirmed = vi.fn();
+                await pollOnce(confirmed);
+                expect(conflictsFor(confirmed)).toHaveLength(1);
+              });
+
               it("T34: a signal filtered by another session's claim emits once the claim lifts", async () => {
                 readReviewSourceSnapshotsMock.mockReturnValue(
                   new Map([["api-a1b2", storedSnapshot([])]]),
