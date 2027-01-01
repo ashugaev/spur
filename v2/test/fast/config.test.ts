@@ -3442,6 +3442,51 @@ projects:
     );
   });
 
+  const jiraIntake = (options: string) => `
+projects:
+  backend:
+    path: $REPO_PATH
+    sources:
+      jira:
+        type: jira
+        baseUrl: https://jira.example.com
+        email: bot@example.com
+        token: fixture-only
+        taskIntake: true
+${options}`;
+
+  it("opts Jira into task intake with a query and a default page size", async () => {
+    const path = await writeConfig(jiraIntake('        query: "project = WEBDEV"'));
+    expect(loadConfig(path).projects["backend"]?.sources["jira"]).toMatchObject({
+      taskIntake: true,
+      maxResults: 100,
+    });
+  });
+
+  it.each([
+    ["", "taskIntake requires a query"],
+    ['        query: "project = WEBDEV"\n        maxResults: 2.5', "positive safe integer"],
+    [
+      '        query: "project = WEBDEV"\n        maxResults: 9007199254740992',
+      "positive safe integer",
+    ],
+    ['        query: "project = WEBDEV"\n        maxResults: 0', "positive number"],
+    ['        query: "project = WEBDEV"\n        maxResults: -1', "positive number"],
+    [
+      `        query: "project = WEBDEV"
+    triggers:
+      pickup:
+        source: jira
+        event: jira:work_item.new
+        spawn:
+          prompt: "start work"`,
+      "unsupported event",
+    ],
+  ])("rejects invalid intake config %s", async (options, error) => {
+    const path = await writeConfig(jiraIntake(options));
+    expect(() => loadConfig(path)).toThrow(error);
+  });
+
   it("rejects a jira source whose auth cannot be resolved", async () => {
     const configPath = await writeConfig(`
 projects:

@@ -1000,6 +1000,27 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     ],
   }),
   operation(
+    "bind_jira_issue",
+    "POST",
+    "/backlog/jira/bindings",
+    "Bind an issue in a configured Jira Backlog to an existing or new task.",
+    {
+      body: body("BindJiraIssueRequest", [
+        field("project", "string", "Project containing the Jira backlog.", true),
+        field("backlogId", "string", "Backlog ID from list_backlog.", true),
+        field("externalId", "string", "Native Jira issue ID from list_backlog.", true),
+        field("action", '"link"|"take"', "link binds an existing task; take creates one.", true),
+        field("taskId", "string", "Task to bind; required for link, rejected for take."),
+      ]),
+      status: 201,
+      examples: [],
+      response:
+        '{binding:{provider:"jira",issueId,project,taskId,action},task:TaskView,replayed:boolean}. 200 replay, 201 first bind, 403 task_forbidden, 404 jira_backlog_not_configured|issue_not_in_backlog|task_not_found, 409 binding_conflict, 503 jira_unavailable|task_store_busy.',
+      source: "v2/src/backlog/jira-backlog.ts",
+      agentHidden: true,
+    },
+  ),
+  operation(
     "list_linear_backlog",
     "GET",
     "/backlog/linear",
