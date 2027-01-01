@@ -6,6 +6,7 @@ import {
   allowsPrAlertIdentity,
   isOwnerGatedBatch,
   isPrAlertEvent,
+  mayProvePrHeadByLiveBranch,
   PrAlertOwnerRequestError,
 } from "../../src/pr-alert-owner.js";
 import { writeSession } from "../../src/metadata.js";
@@ -204,5 +205,50 @@ describe("explicit PR alert policy", () => {
     });
     expect(allowsPrAlertBatch(dataDir, founder, batch([verdict]))).toBe(false);
     expect(allowsPrAlertBatch(dataDir, sibling, batch([verdict]))).toBe(true);
+  });
+
+  describe("mayProvePrHeadByLiveBranch", () => {
+    const pr = { number: 42, repo: "example/repo", url: "https://github.com/example/repo/pull/42" };
+    const bound = (id: string, overrides: Partial<SessionRecord> = {}): SessionRecord => ({
+      ...session(id),
+      pr,
+      ...overrides,
+    });
+
+    it.each([
+      ["founder", "api-1", {}, undefined, true],
+      ["handoff successor", "api-3", { handoffSourceId: "api-1" }, undefined, true],
+      ["reuse non-founder", "api-2", {}, undefined, false],
+      ["read-only founder", "api-1", { restrictWrites: true }, undefined, false],
+      ["founder without a worktree", "api-1", { worktree: false }, undefined, false],
+      ["claimed owner", "api-2", {}, "api-2", true],
+      ["founder of a workspace claimed by another", "api-1", {}, "api-2", false],
+    ] as const)("%s", async (_name, id, overrides, claimedBy, expected) => {
+      const dataDir = await createTempDir("spur-live-branch-owner-");
+      directories.push(dataDir);
+      for (const member of ["api-1", "api-2"]) writeSession(dataDir, bound(member));
+      writeSession(dataDir, bound("api-3", { handoffSourceId: "api-1" }));
+      writeWorkspaceState(dataDir, "api-1", {
+        pr,
+        ...(claimedBy ? { prAlertOwner: { state: "owned", sessionId: claimedBy } } : {}),
+      });
+      expect(mayProvePrHeadByLiveBranch(dataDir, bound(id, overrides))).toBe(expected);
+    });
+
+    it("rejects a session with no bound PR", async () => {
+      const dataDir = await createTempDir("spur-live-branch-owner-");
+      directories.push(dataDir);
+      writeWorkspaceState(dataDir, "api-1", { pr });
+      expect(mayProvePrHeadByLiveBranch(dataDir, session("api-1"))).toBe(false);
+    });
+
+    it("rejects a founder whose workspace is bound to another PR", async () => {
+      const dataDir = await createTempDir("spur-live-branch-owner-");
+      directories.push(dataDir);
+      writeWorkspaceState(dataDir, "api-1", {
+        pr: { ...pr, number: 43, url: "https://github.com/example/repo/pull/43" },
+      });
+      expect(mayProvePrHeadByLiveBranch(dataDir, bound("api-1"))).toBe(false);
+    });
   });
 });

@@ -57,6 +57,7 @@ import {
   allowsLaneVerdict,
   allowsPrAlertIdentity,
   isPrAlertEvent,
+  mayProvePrHeadByLiveBranch,
   PR_ALERT_KINDS,
 } from "../pr-alert-owner.js";
 import { emitWorkItemBacklog } from "./work-item-backlog.js";
@@ -709,6 +710,7 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
           deps.config.maxReviewBatchTargets,
           deps.config.selfMarker,
           deps.config.ignoreChecks,
+          (candidate) => mayProvePrHeadByLiveBranch(deps.dataDir, candidate),
         );
       // The code below is synchronous, so this is its only abort point. An abandoned
       // poll must neither emit nor persist: a replacement generation may already hold a
@@ -829,9 +831,17 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
               ? alertOwner.ownerRollbackId
               : undefined;
           const priorSnapshot = snapshots.get(session.id);
+          // Unproven ownership: every owner-gated entry in next is a held one, so no path
+          // may promote or replay it, and neither the rollback id nor the restore marker
+          // is consumed until ownership is proven.
+          const ownerUnproven = collected.ownerGatedIfOwned !== undefined;
           const recheckRollback =
-            rollbackId !== undefined && rollbackId !== priorSnapshot?.ownerRollbackId;
-          const observedRollbackId = rollbackId ?? priorSnapshot?.ownerRollbackId;
+            !ownerUnproven &&
+            rollbackId !== undefined &&
+            rollbackId !== priorSnapshot?.ownerRollbackId;
+          const observedRollbackId = ownerUnproven
+            ? priorSnapshot?.ownerRollbackId
+            : (rollbackId ?? priorSnapshot?.ownerRollbackId);
           if (!alertReady) {
             for (const kind of PR_ALERT_KINDS) next.delete(kind);
           }
@@ -925,7 +935,7 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
               (baselined || !LIFECYCLE_KINDS.has(signal.kind)) &&
               (labelsBaselined || !LABEL_KINDS.has(signal.kind)),
           );
-          if (restoreReplayId) {
+          if (restoreReplayId && !ownerUnproven) {
             const mergeConflictSignal = next.get("merge_conflict");
             if (mergeConflictSignal) {
               // A restore re-delivers the active conflict once: the stored restore id makes

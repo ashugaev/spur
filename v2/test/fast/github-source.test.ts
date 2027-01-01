@@ -2277,6 +2277,136 @@ describe("github source", () => {
         expect(lastSnapshot().signals.get("merge_conflict")?.revision).toBe("h1:b2");
         handle.stop();
       });
+
+      describe("restore replay and owner rollback while unproven", () => {
+        const heldConflict = () =>
+          new Map([
+            [
+              "api-a1b2",
+              storedSnapshot([conflictSignal({ revision: "h1:b1", changeKey: "h1:b1" })]),
+            ],
+          ]);
+        const clean = () => prView({ headRefOid: "h1", ...baseTip("b1") });
+
+        it("defers restore replay of a held conflict until ownership is proven", async () => {
+          readReviewSourceSnapshotsMock.mockReturnValue(heldConflict());
+          readGitHubMergeConflictRestoreReplayMock.mockReturnValue("restore-1");
+          listSessionsMock.mockReturnValue([spawnNamed()]);
+          readCurrentBranchMock.mockResolvedValue("HEAD");
+          mockLifecyclePoll(dirtyView());
+          const emit = vi.fn();
+          const handle = await startRepollable(emit);
+          handle.runOnStart?.();
+          await flushPollCycle();
+          expect(conflictEmits(emit)).toHaveLength(0);
+          expect(clearGitHubMergeConflictRestoreReplayMock).not.toHaveBeenCalled();
+
+          await repoll(handle, dirtyView(), LIVE);
+          const replays = conflictEmits(emit);
+          expect(replays).toHaveLength(1);
+          expect((replays[0]?.[1] as { signals: ReviewSignal[] }).signals[0]?.revision).toBe(
+            "h1:b1:restore:restore-1",
+          );
+          expect(clearGitHubMergeConflictRestoreReplayMock).toHaveBeenCalledTimes(1);
+          handle.stop();
+        });
+
+        it("keeps the marker through a detached clear, then clears it silently once proven", async () => {
+          readReviewSourceSnapshotsMock.mockReturnValue(heldConflict());
+          readGitHubMergeConflictRestoreReplayMock.mockReturnValue("restore-1");
+          listSessionsMock.mockReturnValue([spawnNamed()]);
+          readCurrentBranchMock.mockResolvedValue("HEAD");
+          mockLifecyclePoll(clean());
+          const emit = vi.fn();
+          const handle = await startRepollable(emit);
+          handle.runOnStart?.();
+          await flushPollCycle();
+          expect(lastSnapshot().signals.has("merge_conflict")).toBe(false);
+          expect(gatedEmits(emit)).toHaveLength(0);
+          expect(clearGitHubMergeConflictRestoreReplayMock).not.toHaveBeenCalled();
+
+          await repoll(handle, clean(), LIVE);
+          expect(gatedEmits(emit)).toHaveLength(0);
+          expect(clearGitHubMergeConflictRestoreReplayMock).toHaveBeenCalledTimes(1);
+          handle.stop();
+        });
+
+        it("does not promote held alerts on owner rollback while unproven", async () => {
+          const session = spawnNamed();
+          readReviewSourceSnapshotsMock.mockReturnValue(heldConflict());
+          listSessionsMock.mockReturnValue([session]);
+          readPrAlertOwnershipMock.mockReturnValue({
+            state: "owned",
+            sessionId: session.id,
+            ownerRollbackId: "rb-1",
+          });
+          readCurrentBranchMock.mockResolvedValue("HEAD");
+          mockLifecyclePoll(dirtyView());
+          const emit = vi.fn();
+          const handle = await startRepollable(emit);
+          handle.runOnStart?.();
+          await flushPollCycle();
+          expect(conflictEmits(emit)).toHaveLength(0);
+          expect(lastSnapshot().ownerRollbackId).toBeUndefined();
+
+          await repoll(handle, dirtyView(), LIVE);
+          expect(conflictEmits(emit)).toHaveLength(1);
+          expect(lastSnapshot().ownerRollbackId).toBe("rb-1");
+
+          await repoll(handle, dirtyView(), LIVE);
+          expect(conflictEmits(emit)).toHaveLength(1);
+          handle.stop();
+        });
+      });
+
+      describe("designated live-branch owner", () => {
+        const founder = () => makeSession({ branch: "feature/spawn" });
+        const reuse = () =>
+          makeSession({ id: "api-c3d4", workspaceId: "api-a1b2", branch: "feature/spawn" });
+        const run = async (sessions: SessionRecord[]) => {
+          readReviewSourceSnapshotsMock.mockReturnValue(
+            emptyFor(...sessions.map((member) => member.id)),
+          );
+          listSessionsMock.mockReturnValue(sessions);
+          readCurrentBranchMock.mockResolvedValue(LIVE);
+          mockLifecyclePoll(dirtyView({ reviewDecision: "CHANGES_REQUESTED" }));
+          const emit = vi.fn();
+          const handle = await startLifecycle(emit);
+          handle.stop();
+          return emit;
+        };
+
+        it.each([false, true])(
+          "gives live-branch ownership to the founder only (reuse first: %s)",
+          async (reuseFirst) => {
+            const emit = await run(reuseFirst ? [reuse(), founder()] : [founder(), reuse()]);
+            expect(emitsFor(emit, "github:changes_requested", "api-a1b2")).toHaveLength(1);
+            expect(emitsFor(emit, "github:merge_conflict", "api-a1b2")).toHaveLength(1);
+            expect(gatedEmits(emit, "api-c3d4")).toHaveLength(0);
+          },
+        );
+
+        it("gives it to the claimed owner only when the workspace is claimed", async () => {
+          readPrAlertOwnershipMock.mockReturnValue({ state: "owned", sessionId: "api-c3d4" });
+          const emit = await run([founder(), reuse()]);
+          expect(emitsFor(emit, "github:changes_requested", "api-c3d4")).toHaveLength(1);
+          expect(gatedEmits(emit, "api-a1b2")).toHaveLength(0);
+        });
+
+        it("gives it to a handoff successor of the founder", async () => {
+          const successor = makeSession({
+            id: "api-e5f6",
+            workspaceId: "api-a1b2",
+            handoffSourceId: "api-a1b2",
+            branch: "feature/spawn",
+          });
+          readSessionMock.mockImplementation((_dataDir: string, id: string) =>
+            id === "api-a1b2" ? founder() : null,
+          );
+          const emit = await run([successor]);
+          expect(emitsFor(emit, "github:changes_requested", "api-e5f6")).toHaveLength(1);
+        });
+      });
     });
   });
 

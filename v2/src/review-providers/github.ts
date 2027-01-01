@@ -339,6 +339,9 @@ export function isOwnerGatedSignal(signal: ReviewSignal): boolean {
 /** Resolved head repository of the session's branch, or "unproven" when the live branch is unknown. */
 type ExpectedHead = PrRepoSlug | "unproven" | null;
 
+/** Whether a session may prove PR head ownership through its live worktree branch. */
+export type LiveBranchOwner = (session: SessionRecord) => boolean;
+
 /** Per-cycle git facts only; ownership is derived per session, never cached. */
 type HeadProofCache = {
   /** worktreePath -> trimmed live branch, null when detached or unreadable. */
@@ -2161,6 +2164,7 @@ async function runReviewRepoBatch(
   staged: GitHubStagedState,
   selfMarker?: string,
   ignoreChecks?: readonly string[],
+  liveBranchOwner?: LiveBranchOwner,
 ): Promise<Map<string, GitHubSignalBatchResult>> {
   const results = new Map<string, GitHubSignalBatchResult>();
   const slug = targets[0]?.slug;
@@ -2401,8 +2405,8 @@ async function runReviewRepoBatch(
       let expectedHead: ExpectedHead = null;
       if (session.pr && session.branch && session.worktreePath) {
         const headRefName = readString(selected.node.headRefName);
-        // Only the writable session owning a Spur worktree may prove the head by its live branch.
-        const mayUseLiveBranch = session.worktree === true && session.restrictWrites !== true;
+        // Only the caller-designated session may prove the head by its live branch.
+        const mayUseLiveBranch = liveBranchOwner?.(session) ?? false;
         let branchToProve: string | null = session.branch === headRefName ? session.branch : null;
         if (branchToProve === null && mayUseLiveBranch) {
           let liveBranch = proofs.liveBranches.get(session.worktreePath);
@@ -2468,6 +2472,7 @@ export async function stageGitHubSignalsBatch(
   maxTargets?: number,
   selfMarker?: string,
   ignoreChecks?: readonly string[],
+  liveBranchOwner?: LiveBranchOwner,
 ): Promise<GitHubStagedBatch> {
   const staged: GitHubStagedState = { pagination: null, ignoredFeedback: [] };
   const results = new Map<string, GitHubSignalBatchResult>();
@@ -2570,6 +2575,7 @@ export async function stageGitHubSignalsBatch(
             staged,
             selfMarker,
             ignoreChecks,
+            liveBranchOwner,
           ),
         );
         if (admission.status === "blocked") {

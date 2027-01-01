@@ -1851,6 +1851,15 @@ describe("GitHub review batching", () => {
       live: "feature/test",
     },
     {
+      name: "live branch on PR head, session not the designated owner",
+      head: "acme/api",
+      pushUrl: "git@github.com:acme/api.git",
+      owns: false,
+      sessionBranch: "feature/other-spawn",
+      live: "feature/test",
+      liveOwner: false,
+    },
+    {
       name: "live branch differs from PR head",
       head: "acme/api",
       pushUrl: "git@github.com:acme/api.git",
@@ -1932,7 +1941,18 @@ describe("GitHub review batching", () => {
       ...(case_.restrictWrites !== undefined ? { restrictWrites: case_.restrictWrites } : {}),
       ...(case_.worktree !== undefined ? { worktree: case_.worktree } : {}),
     };
-    const result = await collectGitHubSignalsBatch([session], dataDir, "api", "pr-watch");
+    const mayProve = (candidate: SessionRecord): boolean =>
+      case_.liveOwner ?? (candidate.worktree === true && candidate.restrictWrites !== true);
+    const result = await collectGitHubSignalsBatch(
+      [session],
+      dataDir,
+      "api",
+      "pr-watch",
+      undefined,
+      undefined,
+      undefined,
+      mayProve,
+    );
     const collected = result.get("api-1");
     expect(collected?.status).toBe("ok");
     if (collected?.status !== "ok" || !collected.collected) throw new Error("missing result");
@@ -1940,7 +1960,7 @@ describe("GitHub review batching", () => {
       expect(collected.collected.snapshot.has(key), key).toBe(case_.owns);
     }
     expect(collected.collected.snapshot.has("comment:1")).toBe(true);
-    if (case_.restrictWrites || case_.worktree === false) {
+    if (!mayProve(session)) {
       expect(readCurrentBranchMock).not.toHaveBeenCalled();
     }
     expect(ghMock.mock.calls[0]?.join(" ")).toContain("headRepository{nameWithOwner}");
@@ -4123,6 +4143,7 @@ describe("github source rearm", () => {
           number: 42,
           title: "Keep branch mergeable",
           url: "https://github.com/acme/api/pull/42",
+          headRefName: "feature/test",
           reviewDecision: null,
           mergeable: "MERGEABLE",
           mergeStateStatus: "CLEAN",

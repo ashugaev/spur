@@ -107,6 +107,23 @@ export function allowsLaneVerdict(
     : allowsPrAlertIdentity(dataDir, session, identity);
 }
 
+/**
+ * The one session per PR-bound workspace that may prove PR head ownership through its live
+ * worktree branch: writable, owning a Spur worktree, and the lane-verdict recipient.
+ */
+export function mayProvePrHeadByLiveBranch(dataDir: string, session: SessionRecord): boolean {
+  return (
+    session.worktree === true &&
+    session.restrictWrites !== true &&
+    session.pr !== undefined &&
+    allowsLaneVerdict(dataDir, session, {
+      prUrl: session.pr.url,
+      prNumber: session.pr.number,
+      repo: session.pr.repo,
+    })
+  );
+}
+
 function hasLaneVerdict(batch: PersistedSendBatch): boolean {
   return (
     batch.kind === "review" &&
