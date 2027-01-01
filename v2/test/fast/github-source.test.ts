@@ -3056,6 +3056,29 @@ describe("github source", () => {
                 expect(conflictsFor(back)).toHaveLength(0);
               });
 
+              it("T38: a holding session shrinks its baseline when GitHub clears the conflict", async () => {
+                readReviewSourceSnapshotsMock.mockReturnValue(
+                  new Map([["api-a1b2", storedSnapshot([h1b1()])]]),
+                );
+                listSessionsMock.mockReturnValue([makeSession()]);
+                readBranchPushUrlMock.mockResolvedValue(null);
+                mockLifecyclePoll(dirtyView());
+                await pollOnce(vi.fn());
+                expect(lastSnapshot().signals.has("merge_conflict")).toBe(true);
+                expect(lastSnapshot().mergeConflictClearId).toBeUndefined();
+                restartFromLast();
+                readGitHubMergeConflictRestoreReplayMock.mockReturnValue("restore-1");
+                mockLifecyclePoll(prView());
+                const cleared = vi.fn();
+                await pollOnce(cleared);
+                expect(conflictsFor(cleared)).toHaveLength(0);
+                expect(lastSnapshot().signals.has("merge_conflict")).toBe(false);
+                expect(lastSnapshot().gatedBaseline?.has("merge_conflict")).toBe(false);
+                expect(lastSnapshot().mergeConflictClearId).toBeDefined();
+                // Holding ended with the empty baseline: the marker is consumed, nothing emits.
+                expect(clearGitHubMergeConflictRestoreReplayMock).toHaveBeenCalledTimes(1);
+              });
+
               it("T36: a never-owner's first poll writes an explicit empty baseline", async () => {
                 readReviewSourceSnapshotsMock.mockReturnValue(new Map());
                 listSessionsMock.mockReturnValue([makeSession()]);

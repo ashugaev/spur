@@ -859,26 +859,22 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
             ownPrevious !== undefined &&
             (priorSnapshot?.gatedOwnedOnce === true || priorSnapshot?.gatedBaseline === undefined);
           const owner = collected.ownsPr;
+          // An unowned poll by a session holding baselined gated signals is a transient gap
+          // (for example a failed push-URL read): it holds like a detached owner, shrinking
+          // its baseline against what GitHub still reproduces.
+          const holdCandidate = !owner && !collected.ownerGated && (ownGated?.size ?? 0) > 0;
           const gated = owner
             ? new Map([...collected.snapshot].filter(([, signal]) => isOwnerGatedSignal(signal)))
-            : collected.ownerGated?.signals;
+            : (collected.ownerGated?.signals ??
+              (holdCandidate ? collected.gatedIfOwned?.() : undefined));
           const alertReady = allowsPrAlertIdentity(deps.dataDir, session, collected.data);
           const alertOwner = readPrAlertOwnership(deps.dataDir, workspaceIdOf(session));
           const rollbackId =
             alertReady && alertOwner.state === "owned" && alertOwner.sessionId === session.id
               ? alertOwner.ownerRollbackId
               : undefined;
-          // An unowned poll by a session holding baselined gated signals is a transient gap
-          // (for example a failed push-URL read): it holds like a detached owner.
-          const holding = !owner && !collected.ownerGated && (ownGated?.size ?? 0) > 0;
-          // A non-owner promotes and replays nothing. One that may still own the head (unproven,
-          // superseded, holding) also keeps the rollback id and restore marker for its owning poll.
-          const deferred = collected.ownerGated !== undefined || holding;
           const recheckRollback =
             owner && rollbackId !== undefined && rollbackId !== priorSnapshot?.ownerRollbackId;
-          const observedRollbackId = deferred
-            ? priorSnapshot?.ownerRollbackId
-            : (rollbackId ?? priorSnapshot?.ownerRollbackId);
           // G_eff: the gated signals after the UNKNOWN hold and the per-session filters.
           const gatedEff = gated ? new Map(gated) : undefined;
           if (gatedEff) {
@@ -923,6 +919,14 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
                     }),
                   );
           }
+          // Holding ends once the baseline shrinks to nothing.
+          const holding = holdCandidate && nextGatedBaseline.size > 0;
+          // A non-owner promotes and replays nothing. One that may still own the head (unproven,
+          // superseded, holding) also keeps the rollback id and restore marker for its owning poll.
+          const deferred = collected.ownerGated !== undefined || holding;
+          const observedRollbackId = deferred
+            ? priorSnapshot?.ownerRollbackId
+            : (rollbackId ?? priorSnapshot?.ownerRollbackId);
           const next = new Map(
             [...collected.snapshot].filter(([, signal]) => !isOwnerGatedSignal(signal)),
           );
@@ -1029,7 +1033,7 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
               (labelsBaselined || !LABEL_KINDS.has(signal.kind)),
           );
           if (restoreReplayId && !deferred) {
-            const mergeConflictSignal = gatedEff?.get("merge_conflict");
+            const mergeConflictSignal = owner ? gatedEff?.get("merge_conflict") : undefined;
             if (mergeConflictSignal) {
               // A restore re-delivers the active conflict once: the stored restore id makes
               // a per-restore revision that passes the (head, base) dedupe; a marker that

@@ -323,6 +323,8 @@ export type GitHubCollectedSignals = {
    * superseded by a newer workspace member): the owner-gated signals an owner would see now.
    */
   ownerGated?: { signals: Map<string, ReviewSignal>; superseded: boolean };
+  /** Set for an unowned session: derives the owner-gated signals lazily, so only holders pay. */
+  gatedIfOwned?: () => Map<string, ReviewSignal>;
 };
 
 /** Snapshot kinds produced only for the session that owns the PR head. */
@@ -1361,16 +1363,21 @@ function collectSignalsFromNode(
       ignoreChecks,
     );
   const collected = collect(ownsPr, staged);
-  if (expectedHead !== "unproven" && expectedHead !== "superseded") return collected;
   // Scratch staging: the second pass re-derives the same ignored feedback keys.
-  const ifOwned = collect(true, { pagination: null, ignoredFeedback: [] });
-  return {
-    ...collected,
-    ownerGated: {
-      signals: new Map([...ifOwned.snapshot].filter(([, signal]) => isOwnerGatedSignal(signal))),
-      superseded: expectedHead === "superseded",
-    },
-  };
+  const gatedIfOwned = (): Map<string, ReviewSignal> =>
+    new Map(
+      [...collect(true, { pagination: null, ignoredFeedback: [] }).snapshot].filter(([, signal]) =>
+        isOwnerGatedSignal(signal),
+      ),
+    );
+  if (expectedHead === "unproven" || expectedHead === "superseded") {
+    return {
+      ...collected,
+      ownerGated: { signals: gatedIfOwned(), superseded: expectedHead === "superseded" },
+    };
+  }
+  // Unowned: only a session still holding baselined signals asks for the second pass.
+  return ownsPr ? collected : { ...collected, gatedIfOwned };
 }
 
 function collectSignalsForOwnership(
