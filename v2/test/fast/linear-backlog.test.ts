@@ -363,3 +363,22 @@ it("rejects malformed bodies as invalid_task", async () => {
     expect((await failure(service().bind(body))).code).toBe("invalid_task");
   }
 });
+
+it("writes nothing when the config scope changes between the Linear read and the commit", async () => {
+  for (const next of [undefined, { ...config, stateIds: ["ready", "open", "triage"] }]) {
+    const { service, configs, transport, count, db } = await setup();
+    const swapping = vi.fn(async (url: string, init: RequestInit) => {
+      const response = await transport(url, init);
+      if (String(init.body).includes("query Issues")) configs["api"] = next;
+      return response;
+    });
+    const payload = await failure(service(swapping).bind(take));
+    expect(payload.code).toBe(next ? "binding_conflict" : "linear_not_configured");
+    expect(count("tasks")).toBe(0);
+    expect(
+      db((reader) =>
+        reader.prepare("SELECT name FROM sqlite_schema WHERE name LIKE 'task_issue_claim%'").all(),
+      ),
+    ).toEqual([]);
+  }
+});

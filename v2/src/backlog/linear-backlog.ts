@@ -147,6 +147,9 @@ export class LinearBacklogService {
       true,
       undefined,
       (tx) => {
+        // The read above awaited; a config reload may have changed the scope it verified.
+        const active = this.config(project);
+        if (scopeKey(active) !== scopeKey(config)) throw conflict();
         const claim = claimTaskIssue(tx, scope, issueId, intent);
         if (!("receipt" in claim)) return claim.status;
         const task = viewOf(tx, project, claim.receipt.taskId);
@@ -193,6 +196,15 @@ export class LinearBacklogService {
     }
     return read;
   }
+}
+
+function scopeKey(config: LinearBacklogConfig): string {
+  return JSON.stringify([
+    config.organizationId,
+    config.teamId,
+    config.trackerProjectId,
+    [...config.stateIds].sort(),
+  ]);
 }
 
 function matches(receipt: TaskIssueReceipt, request: z.output<typeof bindSchema>): boolean {
