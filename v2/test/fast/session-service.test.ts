@@ -29395,7 +29395,14 @@ describe("SessionService", () => {
       },
     );
 
-    it.each(["sessions symlink", "home symlink", "nested symlink", "nonregular rollout"] as const)(
+    it.each([
+      "sessions symlink",
+      "home symlink",
+      "nested symlink",
+      "nonregular rollout",
+      "invalid-prior-header",
+      "empty-prior-rollout",
+    ] as const)(
       "rejects %s in the private Codex inventory before completed-source teardown",
       async (invalid) => {
         seedManagedAccounts("codex");
@@ -29425,6 +29432,13 @@ describe("SessionService", () => {
         codexHookHomePathMock.mockReturnValue(home);
         if (invalid === "nonregular rollout") {
           mkdirSync(join(rollouts, "nested", "rollout.jsonl"), { recursive: true });
+        } else if (invalid === "invalid-prior-header" || invalid === "empty-prior-rollout") {
+          mkdirSync(rollouts, { recursive: true });
+          const header = JSON.stringify({ type: "session_meta", payload: { cwd: TEST_DATA_DIR } });
+          writeFileSync(
+            join(rollouts, "rollout-prior.jsonl"),
+            invalid === "invalid-prior-header" ? `${header}\n` : "",
+          );
         } else if (invalid === "nested symlink") {
           mkdirSync(rollouts, { recursive: true });
           symlinkSync(TEST_DATA_DIR, join(rollouts, "nested"));
@@ -29521,6 +29535,7 @@ describe("SessionService", () => {
       const root = join(TEST_DATA_DIR, "codex-argv-private");
       codexHookHomePathMock.mockReturnValue(root);
       const rolloutFile = join(root, "sessions", "rollout-new.jsonl");
+      const priorRollout = join(dirname(rolloutFile), "rollout-old.jsonl");
       if (scenario === "image-only") mkdirSync(root);
       if (scenario === "pre-argv-inventory-drift")
         mkdirSync(dirname(rolloutFile), { recursive: true });
@@ -29528,7 +29543,7 @@ describe("SessionService", () => {
         mkdirSync(dirname(rolloutFile), { recursive: true });
         const timestamp = new Date(0).toISOString();
         writeFileSync(
-          join(dirname(rolloutFile), "rollout-old.jsonl"),
+          priorRollout,
           JSON.stringify({
             type: "session_meta",
             timestamp,
@@ -29710,6 +29725,7 @@ describe("SessionService", () => {
               worktreePath: cwd,
               message: prompt,
               boundary: "input_received",
+              offsets: scenario === "verified-image" ? { [priorRollout]: 0 } : {},
             }),
             expect.any(AbortSignal),
             undefined,

@@ -1312,9 +1312,16 @@ export async function capturePrivateCodexLaunchInventory(
         if (expired()) return null;
         const rollout = await openCodexRollout(sessionsDir, path);
         if (!rollout) return null;
+        const lines = readCodexStartupRolloutLines(path, rollout, expired);
         try {
+          if (
+            !(await readCodexStartupHeader(lines)) ||
+            !(await codexRolloutUnchanged(path, rollout.handle, rollout.observed))
+          )
+            return null;
           files.set(path, rollout.observed);
         } finally {
+          await lines.return(undefined);
           await rollout.handle.close();
         }
       }
@@ -1413,6 +1420,32 @@ const CODEX_STARTUP_RESIZE_PIXELS = 2 * (CODEX_ORIGINAL_PIXELS + CODEX_PREPARED_
 const CODEX_STARTUP_IMAGE_DEADLINE_MS = 30_000;
 const CODEX_STARTUP_ROLLOUT_ENTRIES = 512;
 const CODEX_RESIZE_RETRY_MS = 30_000;
+
+function readCodexStartupRolloutLines(
+  path: string,
+  rollout: { handle: FileHandle; observed: Stats },
+  expired: () => boolean,
+  onBytes?: (bytes: Buffer) => void,
+): AsyncGenerator<string> {
+  return readRolloutLines(path, 0, {
+    handle: rollout.handle,
+    end: Math.min(rollout.observed.size, CODEX_STARTUP_ROLLOUT_BYTES),
+    maxLineBytes: CODEX_STARTUP_LINE_BYTES,
+    onBytes: (bytes) => {
+      if (expired()) throw new Error("Startup rollout read timed out");
+      onBytes?.(bytes);
+    },
+  });
+}
+
+async function readCodexStartupHeader(lines: AsyncGenerator<string>) {
+  const first = await lines.next();
+  if (first.done) return null;
+  const header = parseStartupRolloutLine(first.value);
+  if (isExplicitSubagentSessionMeta(header)) return { kind: "subagent" as const };
+  const meta = strictSessionMeta(header);
+  return meta ? { kind: "session" as const, header, meta } : null;
+}
 
 export interface CodexStartupProgress {
   key: string;
@@ -2136,23 +2169,15 @@ export async function scanCodexStartupReceipt(
       snapshots.set(filePath, observed);
       const prefix = createHash("sha256");
       let extent = 0;
-      const lines = readRolloutLines(filePath, 0, {
-        handle,
-        end: Math.min(observed.size, CODEX_STARTUP_ROLLOUT_BYTES),
-        maxLineBytes: CODEX_STARTUP_LINE_BYTES,
-        onBytes: (bytes) => {
-          if (expired()) throw new Error("Startup rollout read timed out");
-          prefix.update(bytes);
-          extent += bytes.length;
-        },
+      const lines = readCodexStartupRolloutLines(filePath, rollout, expired, (bytes) => {
+        prefix.update(bytes);
+        extent += bytes.length;
       });
       try {
-        const first = await lines.next();
-        if (first.done) return null;
-        const header = parseStartupRolloutLine(first.value);
-        if (isExplicitSubagentSessionMeta(header)) continue;
-        const meta = strictSessionMeta(header);
-        if (!meta) return null;
+        const first = await readCodexStartupHeader(lines);
+        if (!first) return null;
+        if (first.kind === "subagent") continue;
+        const { header, meta } = first;
         if (meta.threadId !== receipt.nativeSessionId) continue;
         if (match || meta.cwd !== receipt.worktreePath || Object.hasOwn(receipt.offsets, filePath))
           return null;
