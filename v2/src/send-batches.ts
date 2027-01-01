@@ -57,6 +57,18 @@ function semanticFingerprint(values: readonly unknown[]): string {
   return createHash("sha256").update(JSON.stringify(values)).digest("hex");
 }
 
+/** Retry identity of one review item: the queue's dedupe key and its content fingerprint. */
+export function reviewRetryIdentity(
+  providerId: string,
+  prNumber: number,
+  signal: ReviewSignal,
+): { itemKey: string; fingerprint: string } {
+  return {
+    itemKey: JSON.stringify([providerId, prNumber, signal.key]),
+    fingerprint: semanticFingerprint([signal.kind, signal.text, signal.revision ?? null]),
+  };
+}
+
 const MUTE_COMMAND = (handle: string, flags = ""): string =>
   `"$SPUR_SESSION_TOOL_DIR/spur" auto-ping mute ${handle}${flags}`;
 
@@ -384,8 +396,7 @@ class ReviewSendBatch extends AutoPingAwareBatch implements SendBatch {
   retryItems(): SendBatchItem[] {
     return [...this.signals.values()].map((signal) => ({
       key: signal.key,
-      itemKey: JSON.stringify([this.providerId, this.prNumber, signal.key]),
-      fingerprint: semanticFingerprint([signal.kind, signal.text, signal.revision ?? null]),
+      ...reviewRetryIdentity(this.providerId, this.prNumber, signal),
       ...(this.providerId === "github" && signal.kind === "comment"
         ? { refreshComment: true }
         : {}),

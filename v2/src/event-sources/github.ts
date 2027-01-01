@@ -52,6 +52,7 @@ import {
   stageGitHubSignalsBatch,
 } from "../review-providers/github.js";
 import { reviewPrIdentity, reviewSignalChanged } from "../review-providers/shared.js";
+import { reviewRetryIdentity } from "../send-batches.js";
 import { readPrAlertOwnership, resolveWorkspaceState } from "../workspace-store.js";
 import { workspaceIdOf } from "../session-desk.js";
 import {
@@ -235,9 +236,9 @@ function parseResetDeadlineMs(text: string, nowMs: number): number | null {
 
 /**
  * The owner-gated signals a stored snapshot accounts for on this PR: its persisted baseline,
- * or for a legacy snapshot the gated entries of its signals. Read only for the identity it was
- * written under: another identity never matches; an identity-less snapshot (not polled since
- * the identity shipped) reads as legacy by number unless `exact` demands a recorded identity.
+ * or for a legacy snapshot (no baseline identity) the gated entries of its signals. Read only
+ * for the identity it was written under. `exact` is the handoff carry: it needs a recorded
+ * identity and a stored baseline, so a legacy snapshot never carries.
  */
 function storedGatedBaseline(
   stored: StoredReviewSnapshot | undefined,
@@ -246,8 +247,15 @@ function storedGatedBaseline(
   exact = false,
 ): Map<string, ReviewSignal> | undefined {
   if (stored?.prNumber !== prNumber) return undefined;
-  const identity = stored.gatedBaselineIdentity ?? stored.labelEventsBaselined;
-  if (identity === undefined ? exact : identity !== prIdentity) return undefined;
+  // A recorded baseline identity is the format marker: its baseline is exact, and absent
+  // means never observed, never a legacy read of `signals`.
+  if (stored.gatedBaselineIdentity !== undefined) {
+    return stored.gatedBaselineIdentity === prIdentity ? stored.gatedBaseline : undefined;
+  }
+  if (exact) return undefined;
+  if (stored.labelEventsBaselined !== undefined && stored.labelEventsBaselined !== prIdentity) {
+    return undefined;
+  }
   return (
     stored.gatedBaseline ??
     new Map([...stored.signals].filter(([, signal]) => isOwnerGatedSignal(signal)))
@@ -751,9 +759,11 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
       const sessionsById = new Map(allSessions.map((record) => [record.id, record]));
       // Read once per cycle, and only when a carry is consulted.
       let pendingBatches: ReturnType<typeof readPendingSendBatches> | undefined;
-      const undeliveredKeys = (predecessorId: string, prIdentity: string): Set<string> => {
+      // Queued items of the predecessor whose delivery never started: no claim and no prior
+      // attempt. A claimed or attempted item may have been delivered, so it is never replayed.
+      const neverAttemptedItems = (predecessorId: string, prIdentity: string): Set<string> => {
         pendingBatches ??= readPendingSendBatches(deps.dataDir);
-        const keys = new Set<string>();
+        const items = new Set<string>();
         for (const pending of pendingBatches.values()) {
           const batch = pending.batch;
           if (
@@ -762,35 +772,23 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
             batch.sessionId !== predecessorId ||
             pending.projectId !== deps.projectId ||
             pending.sourceId !== deps.sourceId ||
+            pending.claim !== undefined ||
             reviewPrIdentity(batch) !== prIdentity
           ) {
             continue;
           }
-          const submission = pending.claim?.submission;
-          const confirmed = new Set<string>();
-          if (submission?.phase === "submitting" && submission.confirmed === true) {
-            for (const item of submission.items) {
-              try {
-                const parsed: unknown = JSON.parse(item.itemKey);
-                if (
-                  Array.isArray(parsed) &&
-                  parsed.length === 3 &&
-                  parsed[0] === "github" &&
-                  parsed[1] === batch.prNumber &&
-                  typeof parsed[2] === "string"
-                ) {
-                  confirmed.add(parsed[2]);
-                }
-              } catch {
-                // An unparsable entry stays undelivered: at worst one bounded duplicate.
-              }
-            }
-          }
           for (const signal of batch.signals) {
-            if (isOwnerGatedSignal(signal) && !confirmed.has(signal.key)) keys.add(signal.key);
+            const { itemKey, fingerprint } = reviewRetryIdentity("github", batch.prNumber, signal);
+            const attempted = pending.retryAccounting?.some(
+              (entry) =>
+                entry.itemKey === itemKey &&
+                entry.fingerprint === fingerprint &&
+                entry.deliveryAttempts > 0,
+            );
+            if (!attempted) items.add(JSON.stringify([itemKey, fingerprint]));
           }
         }
-        return keys;
+        return items;
       };
       // A handoff successor has no snapshot on its first poll: its baseline is the nearest
       // predecessor's (same workspace, same PR), so a change that landed between the
@@ -815,10 +813,15 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
             true,
           );
           if (baseline) {
-            // A key the predecessor still has queued is not delivered yet: the successor
-            // must see it as new, and the predecessor's copy is pruned once it is superseded.
-            const undelivered = undeliveredKeys(predecessor.id, prIdentity);
-            return new Map([...baseline].filter(([key]) => !undelivered.has(key)));
+            // An item the predecessor queued but never attempted is not delivered: the
+            // successor must see it as new, and the predecessor's copy is pruned once superseded.
+            const pending = neverAttemptedItems(predecessor.id, prIdentity);
+            return new Map(
+              [...baseline].filter(([, signal]) => {
+                const { itemKey, fingerprint } = reviewRetryIdentity("github", prNumber, signal);
+                return !pending.has(JSON.stringify([itemKey, fingerprint]));
+              }),
+            );
           }
           current = predecessor;
         }
@@ -915,6 +918,9 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
             ownGated !== undefined &&
             (priorSnapshot?.gatedOwnedOnce === true || priorSnapshot?.gatedBaseline === undefined);
           const owner = collected.ownsPr;
+          // The first owning poll under UNKNOWN mergeability baselines nothing it only held:
+          // a still-present conflict then reaches the owner once mergeability is known.
+          const firstOwningUnknown = owner && !ownedOnce && collected.mergeableUnknown;
           // An unowned poll by a session holding baselined gated signals is a transient gap
           // (for example a failed push-URL read): it holds like a detached owner, shrinking
           // its baseline against what GitHub still reproduces.
@@ -933,13 +939,17 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
             owner && rollbackId !== undefined && rollbackId !== priorSnapshot?.ownerRollbackId;
           // G_eff: the gated signals after the UNKNOWN hold and the per-session filters.
           const gatedEff = gated ? new Map(gated) : undefined;
+          const heldKeys = new Set<string>();
           if (gatedEff) {
             // UNKNOWN mergeability is not proof the conflict cleared: keep the session's own
             // baselined signal so the flap neither re-emits it nor mints a clear id.
             if (collected.mergeableUnknown) {
               for (const key of ["merge_conflict", "out_of_date"]) {
                 const held = ownGated?.get(key);
-                if (held && !gatedEff.has(key)) gatedEff.set(key, held);
+                if (held && !gatedEff.has(key)) {
+                  gatedEff.set(key, held);
+                  heldKeys.add(key);
+                }
               }
             }
             if (!alertReady) {
@@ -962,12 +972,15 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
               gatedEff.delete("ci_failed");
             }
           }
-          // Explicit even when empty: an absent baseline reads as a legacy snapshot.
-          let nextGatedBaseline = gatedBase ?? new Map<string, ReviewSignal>();
+          // A baseline is created only by a poll that observed the gated state (gatedEff) or by
+          // an identity-exact carry; an unowned poll without either leaves it absent.
+          let nextGatedBaseline = gatedBase;
           if (gatedEff) {
             nextGatedBaseline =
               !gatedBase || owner
-                ? gatedEff
+                ? firstOwningUnknown
+                  ? new Map([...gatedEff].filter(([key]) => !heldKeys.has(key)))
+                  : gatedEff
                 : new Map(
                     [...gatedBase].filter(([key, signal]) => {
                       const current = gatedEff.get(key);
@@ -979,7 +992,9 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
           // shrinks to nothing. A readable destination for another repository is disproven:
           // the baseline still shrinks, but nothing is saved or fenced.
           const holding =
-            holdCandidate && collected.pushUnreadable === true && nextGatedBaseline.size > 0;
+            holdCandidate &&
+            collected.pushUnreadable === true &&
+            (nextGatedBaseline?.size ?? 0) > 0;
           // A non-owner promotes and replays nothing. One that may still own the head (unproven,
           // superseded, holding) also keeps the rollback id and restore marker for its owning poll.
           const deferred = collected.ownerGated !== undefined || holding;
@@ -1019,13 +1034,9 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
             prNumber: collected.data.prNumber,
             signals: next,
             labelEventsBaselined: prIdentity,
-            gatedBaseline: nextGatedBaseline,
+            ...(nextGatedBaseline ? { gatedBaseline: nextGatedBaseline } : {}),
             gatedBaselineIdentity: prIdentity,
-            // An UNKNOWN poll replays nothing from fresh GitHub (a held conflict is the
-            // session's own), so it keeps the replay for the poll that confirms mergeability.
-            ...(ownedOnce || (owner && !collected.mergeableUnknown)
-              ? { gatedOwnedOnce: true as const }
-              : {}),
+            ...(ownedOnce || owner ? { gatedOwnedOnce: true as const } : {}),
             ...(mergeConflictClearId !== undefined ? { mergeConflictClearId } : {}),
             ...(observedRollbackId !== undefined ? { ownerRollbackId: observedRollbackId } : {}),
           };
@@ -1084,17 +1095,6 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
               const first = gated?.has(key) ? gatedEff?.get(key) : undefined;
               // CI without a head commit has no dedupe key: never replay it unguarded.
               if (key === "ci_failed" && !first?.ciRun) continue;
-              // While mergeability stays UNKNOWN the stretch never ends: an alert already in
-              // the baseline at the same revision was replayed or baselined, so it is not re-sent.
-              const known = ownGated?.get(key);
-              if (
-                collected.mergeableUnknown &&
-                first &&
-                known &&
-                !reviewSignalChanged(known, first)
-              ) {
-                continue;
-              }
               if (first && !candidates.includes(first)) candidates.push(first);
             }
           }
