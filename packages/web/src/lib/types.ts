@@ -311,6 +311,7 @@ export interface AuthPool {
 export interface AuthAccountsResponse {
   accounts: AuthAccountSummary[];
   pools: Partial<Record<AuthProvider, AuthPool>>;
+  hostIdentities?: Partial<Record<AuthProvider, { email: string; organizationId?: string }>>;
 }
 
 /** Daemon login state; `url`/`userCode`/`prompt` drive the sign-in step. */
@@ -862,6 +863,8 @@ export interface SpurSessionView {
   };
   /** Set while the agent has not confirmed the last prompt; sends are held. */
   submitUnconfirmedAt?: string;
+  submitInputUnknown?: true;
+  queuedMessageTyped?: { message: string; typedAt: string };
   /** A send the agent never confirmed after its retry; shown until retried or dismissed. */
   submitFailedMessage?: { message: string; at: string };
   scheduledWake?: SessionWakeState;
@@ -1333,6 +1336,8 @@ export interface DashboardSession {
     coldInputUnconfirmed?: true;
   };
   submitUnconfirmedAt?: string;
+  submitInputUnknown?: true;
+  queuedMessageTyped?: { message: string; typedAt: string };
   submitFailedMessage?: { message: string; at: string };
   scheduledWake?: SessionWakeState;
   intervalWake?: SessionIntervalWakeState;
@@ -1439,6 +1444,8 @@ export function toDashboardSession(
     ...(session.artifactsTruncated ? { artifactsTruncated: true } : {}),
     queuedMessages,
     ...(session.submitUnconfirmedAt ? { submitUnconfirmedAt: session.submitUnconfirmedAt } : {}),
+    ...(session.submitInputUnknown === true ? { submitInputUnknown: true } : {}),
+    ...(session.queuedMessageTyped ? { queuedMessageTyped: session.queuedMessageTyped } : {}),
     ...(session.submitFailedMessage ? { submitFailedMessage: session.submitFailedMessage } : {}),
     scheduledWake: session.scheduledWake,
     intervalWake: session.intervalWake,

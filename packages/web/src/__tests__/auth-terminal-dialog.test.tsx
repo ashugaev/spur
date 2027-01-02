@@ -1,6 +1,6 @@
 import { fireEvent, render as rtlRender, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { type ReactNode, StrictMode } from "react";
+import { type ReactNode, StrictMode, useLayoutEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AuthTerminalDialog } from "@/components/AuthTerminalDialog";
 import type { SignInAccount } from "@/components/AuthLoginDialog";
@@ -17,16 +17,21 @@ vi.mock("@/components/DirectTerminal", () => ({
     agentInputEnabled?: boolean;
     hideHeader?: boolean;
     keyBar?: boolean;
-  }) => (
-    <div
-      data-hide-header={String(hideHeader)}
-      data-key-bar={String(keyBar)}
-      data-input={String(agentInputEnabled)}
-      data-testid="direct-terminal"
-    >
-      {sessionId}
-    </div>
-  ),
+  }) => {
+    useLayoutEffect(() => {
+      onTerminalMount?.();
+    }, []);
+    return (
+      <div
+        data-hide-header={String(hideHeader)}
+        data-key-bar={String(keyBar)}
+        data-input={String(agentInputEnabled)}
+        data-testid="direct-terminal"
+      >
+        {sessionId}
+      </div>
+    );
+  },
 }));
 
 const ID = "auth-login-claude-work";
@@ -40,6 +45,7 @@ interface Call {
 let calls: Call[];
 // Holds every POST response until resolved; null answers immediately.
 let postGate: Promise<void> | null;
+let onTerminalMount: (() => void) | undefined;
 let responses: Record<string, () => { status?: number; payload: unknown }>;
 const onClose = vi.fn();
 
@@ -68,6 +74,7 @@ function render(
   target: { accountId: string } | { host: "claude" | "codex" } = { accountId: "claude-work" },
   strict = false,
   account: SignInAccount | undefined = "host" in target ? undefined : ACCOUNT,
+  close: () => void = onClose,
 ) {
   // Strict runs use the app's own query defaults: the stranding bug only showed with them.
   const client = new QueryClient({
@@ -85,7 +92,7 @@ function render(
       {...(account ? { account } : {})}
       provider="claude"
       target={target}
-      onClose={onClose}
+      onClose={close}
     />,
     { wrapper: strict ? StrictWrapper(Wrapper) : Wrapper },
   );
@@ -109,6 +116,7 @@ beforeEach(() => {
   calls = [];
   responses = {};
   postGate = null;
+  onTerminalMount = undefined;
   onClose.mockReset();
   vi.stubGlobal(
     "fetch",
@@ -373,6 +381,24 @@ describe("AuthTerminalDialog", () => {
 
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
     expect(calls.some((call) => call.method === "DELETE" && call.url.endsWith(ID))).toBe(true);
+  });
+
+  it("stops the newly mounted terminal before closing if Close precedes passive effects", async () => {
+    const stopUrl = `/api/auth-terminal-logins/${ID}`;
+    const effects: string[] = [];
+    reply("POST /api/auth-terminal-logins", "running");
+    reply(`GET ${stopUrl}`, "running");
+    responses[`DELETE ${stopUrl}`] = () => {
+      effects.push("stop");
+      return { payload: { stopped: ID } };
+    };
+    onTerminalMount = () => screen.getByRole("button", { name: "Close" }).click();
+    render(undefined, false, ACCOUNT, () => effects.push("close"));
+
+    await waitFor(() => expect(effects).toEqual(["stop", "close"]));
+    expect(calls.filter((call) => call.method === "DELETE")).toEqual([
+      { url: stopUrl, method: "DELETE", body: undefined },
+    ]);
   });
 
   it("closes even when the stop request fails", async () => {

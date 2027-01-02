@@ -17,7 +17,7 @@ One SDK file, two transports. Page: injected into served HTML, fetch plus one ev
 - `db.collection(c).doc(id)`: `get()` (`null` when missing), `set(data, {expectedRev?})`, `update(patch, {expectedRev?})` (JSON merge patch), `delete()`. Query ops and limits: [stores.md](stores.md).
 - `state.get()`, `state.set(value)`: `_state` doc in the data store, up to 64 KiB, throws `RangeError` over it, saved 500 ms after the last change. Page doc `page`; snippet doc `snippet-<12 hex sha256(owner)>-<snippetId>`, reset when `instanceId` changes.
 - `agent.invoke(action, payload)`, `agent.retry()`: [Invoke](#invoke).
-- `agent.send(text)`: message to the store owner. Resolves `{ok: true, sessionId}` or `{ok: false, reason, error?}`.
+- `agent.send(text)`: message to store owner; resolves `{ok: true, sessionId, sendOutcome?}` or `{ok: false, reason, error?, sendOutcome?}`; repeated pending message returns `busy`, unknown delivery blocks repeating that message until owner changes; inspect agent before resending; confirmation: [daemon-api.md](daemon-api.md#session-routes).
 - `agent.onMessage(cb)`: `{index, role, kind, text, timestampMs?, textTruncated?}`, polled every 2 s; returns unsubscribe. `kind`: `chat` (sent by `agent.send` or `spur-chat`), `action` (this store's `[spur-action v1]`, `text` = label), `reply` (agent). Other messages to the agent are omitted. Only the latest 100 distinct sends count as `chat`; older user lines drop from the history after a reload while replies stay.
 - `agent.status()`: `{state, sessionId}`; `state`: `none`, `working`, `idle`, `recovering`, `error`, `rate_limited`.
 - `on(event, handler)`, `once(...)`: `action`, `agent`, `message`, `theme`, `fullscreen`, `availability`. Returns unsubscribe.
@@ -46,7 +46,7 @@ Writes an `_actions` doc in the agent store; the owner gets one `[spur-action v1
 - `<spur-button action form payload variant="primary|secondary|danger" type="submit">`: static `payload` JSON merged under form fields; inside a toolbar adds the selection under `field`.
 - `[data-spur-action="<id>"][data-spur-payload='<json>']`: any element invokes on click.
 - `<spur-status>`: action status, Retry, rejection text. Without one, a rejection renders one `<spur-error data-spur-fallback>` at the end of `body`.
-- `<spur-chat placeholder>`: message log, agent status, multiline draft (20,000 chars); SEND uses `agent.send`. Text renders as plain text.
+- `<spur-chat placeholder>`: message log, agent status, multiline draft (20,000 chars); SEND uses `agent.send`, unconfirmed delivery retains draft and blocks duplicate sends; text renders as plain text.
 - Chat voice inserts into the editable draft; SEND stays explicit. Microphones sit inside eligible Page/snippet inputs; snippet capture stays in the trusted parent. Recording/transcription failures preserve text; failed audio can be retried or discarded. Voice providers: [voice.md](voice.md).
 - `<spur-loader aria-label>`, `<spur-empty>`, `<spur-error>`.
 - Fields with an `id` persist their value through `state`.

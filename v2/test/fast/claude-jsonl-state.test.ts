@@ -1,5 +1,6 @@
 import {
   appendFile,
+  mkdir,
   mkdtemp,
   readFile,
   rename,
@@ -29,6 +30,7 @@ import {
   type ParsedRecord,
 } from "../../src/claude-jsonl-state.js";
 import type { TranscriptEntry } from "../../src/types.js";
+import type * as ClaudeModule from "../../src/agents/claude.js";
 
 // Path resolution is mocked so the tail reader tests can point at temp files.
 // The readClaudeJsonlState tests below pass a concrete `reader.filePath`, so
@@ -1974,7 +1976,10 @@ describe("readClaudeTranscriptEntries", () => {
     expect(entries).not.toBeNull();
     if (!entries) throw new Error("expected entries");
 
-    expect(findLatestSessionFileMock).toHaveBeenCalledWith("/tmp/spur-worktrees/api/spur-6e9a");
+    expect(findLatestSessionFileMock).toHaveBeenCalledWith(
+      "/tmp/spur-worktrees/api/spur-6e9a",
+      undefined,
+    );
 
     const question = entries.find(isQuestion);
     expect(question).toBeDefined();
@@ -2011,6 +2016,7 @@ describe("readClaudeTranscriptEntries", () => {
     expect(sessionFileForIdMock).toHaveBeenCalledWith(
       "/tmp/spur-worktrees/api/spur-6e9a",
       "pinned-session-id",
+      undefined,
     );
     expect(findLatestSessionFileMock).not.toHaveBeenCalled();
     expect(entries).not.toBeNull();
@@ -2394,12 +2400,72 @@ describe("readClaudeConversationTail", () => {
 
       sessionFileForIdMock.mockResolvedValue(filePath);
       await readClaudeConversationTail(tempDir, undefined, "sess-1");
-      expect(sessionFileForIdMock).toHaveBeenCalledWith(tempDir, "sess-1");
+      expect(sessionFileForIdMock).toHaveBeenCalledWith(tempDir, "sess-1", undefined);
       expect(findLatestSessionFileMock).not.toHaveBeenCalled();
 
       findLatestSessionFileMock.mockResolvedValue(filePath);
       await readClaudeConversationTail(tempDir);
-      expect(findLatestSessionFileMock).toHaveBeenCalledWith(tempDir);
+      expect(findLatestSessionFileMock).toHaveBeenCalledWith(tempDir, undefined);
+    });
+  });
+
+  it("keeps full, tail and state reads in the selected native Claude root", async () => {
+    const claude = await vi.importActual<typeof ClaudeModule>("../../src/agents/claude.js");
+    await withTempFile(async (worktreePath) => {
+      const defaultRoot = join(worktreePath, "default-config");
+      const selectedRoot = join(worktreePath, "selected-config");
+      const sessionId = "sess-1";
+      const createTranscript = async (root: string, line: string) => {
+        const file = claude.sessionFilePathForId(worktreePath, sessionId, root);
+        await mkdir(dirname(file), { recursive: true });
+        await writeFile(file, line + "\n", "utf8");
+        return file;
+      };
+      const decoy = await createTranscript(defaultRoot, userLine("default account"));
+      const selected = await createTranscript(selectedRoot, assistantLine("selected account"));
+      sessionFileForIdMock.mockImplementation((path: string, id: string, root?: string) =>
+        claude.sessionFileForId(path, id, root ?? defaultRoot),
+      );
+      findLatestSessionFileMock.mockImplementation((path: string, root?: string) =>
+        claude.findLatestSessionFile(path, root ?? defaultRoot),
+      );
+
+      const defaultState = await readClaudeJsonlState(worktreePath, undefined, sessionId);
+      const defaultTail = await readClaudeConversationTail(worktreePath, undefined, sessionId);
+      expect(defaultState?.reader.filePath).toBe(decoy);
+      expect(defaultTail?.reader.filePath).toBe(decoy);
+
+      const full = await readClaudeTranscriptEntries(worktreePath, sessionId, selectedRoot);
+      expect(messagesOf(full ?? []).map((message) => message.text)).toEqual(["selected account"]);
+      const unpinned = await readClaudeTranscriptEntries(worktreePath, undefined, selectedRoot);
+      expect(unpinned).toEqual(full);
+
+      const tail = await readClaudeConversationTail(
+        worktreePath,
+        defaultTail?.reader,
+        sessionId,
+        selectedRoot,
+      );
+      expect(tail?.entries).toEqual(full);
+      expect(tail?.reader.filePath).toBe(selected);
+
+      const state = await readClaudeJsonlState(
+        worktreePath,
+        defaultState?.reader,
+        sessionId,
+        selectedRoot,
+      );
+      expect(state?.state).toBe("waiting");
+      expect(state?.reader.filePath).toBe(selected);
+      expect(await readClaudeJsonlState(worktreePath, state?.reader, sessionId)).toMatchObject({
+        reader: { filePath: decoy },
+      });
+
+      const missingRoot = join(worktreePath, "missing");
+      expect(await readClaudeTranscriptEntries(worktreePath, sessionId, missingRoot)).toBeNull();
+      expect(
+        await readClaudeJsonlState(worktreePath, state?.reader, sessionId, missingRoot),
+      ).toBeNull();
     });
   });
 

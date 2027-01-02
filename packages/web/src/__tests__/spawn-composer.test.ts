@@ -3,6 +3,7 @@ import {
   buildDeskSpawnPayload,
   buildRespawnSessionPayload,
   buildSpawnSessionPayload,
+  HOST_AUTH_CHOICE,
   type SpawnPayloadFields,
 } from "@/lib/spawn-payload";
 
@@ -23,7 +24,7 @@ function composer(overrides: Partial<SpawnPayloadFields>): SpawnPayloadFields {
     trackerUrl: null,
     workspaceMode: "worktree",
     preflightBatchId: null,
-    authAccountId: null,
+    authChoice: null,
     ...overrides,
   };
 }
@@ -66,7 +67,7 @@ describe("spawn composer payload builders", () => {
           ],
           trackerUrl: "https://example.com/issues/42",
           workspaceMode: "worktree",
-          authAccountId: "acc-work",
+          authChoice: "acc-work",
         }),
       ),
     ).toEqual({
@@ -92,6 +93,30 @@ describe("spawn composer payload builders", () => {
     expect(buildSpawnSessionPayload(composer({ branch: "feature/PROJ_123" })).branch).toBe(
       "feature/PROJ_123",
     );
+  });
+
+  it("serializes explicit native authorization in all three composer modes", () => {
+    const fields = composer({ authChoice: HOST_AUTH_CHOICE });
+    const payloads = [
+      buildSpawnSessionPayload(fields),
+      buildRespawnSessionPayload({ ...fields, startupAttachmentIds: [] }, "claude", false),
+      buildDeskSpawnPayload(fields, { id: "source", projectId: "api", worktree: true }),
+    ];
+    for (const payload of payloads) {
+      expect(payload).toHaveProperty("useHostAuth", true);
+      expect(payload).not.toHaveProperty("authAccountId");
+    }
+  });
+
+  it("sends explicit Respawn Auto separately from an inherited account", () => {
+    const fields = { ...composer({}), startupAttachmentIds: [] };
+    expect(buildRespawnSessionPayload(fields, "claude", false)).toHaveProperty(
+      "authAccountId",
+      null,
+    );
+    expect(
+      buildRespawnSessionPayload({ ...fields, authChoice: undefined }, "claude", false),
+    ).not.toHaveProperty("authAccountId");
   });
 
   it("builds respawn payload without agent unless changed", () => {

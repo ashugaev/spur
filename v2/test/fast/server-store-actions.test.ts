@@ -5,7 +5,7 @@ import { writeSession } from "../../src/metadata.js";
 import { startServer } from "../../src/server.js";
 import { SessionService } from "../../src/session-service.js";
 import { StoreService } from "../../src/stores.js";
-import type { SessionRecord } from "../../src/types.js";
+import type { SendOutcome, SessionRecord } from "../../src/types.js";
 import { createTempDir, findFreePort } from "../helpers/common.js";
 
 const roots: string[] = [];
@@ -38,7 +38,7 @@ function sessionRecord(
   };
 }
 
-async function boot() {
+async function boot(sendOutcome?: SendOutcome) {
   const root = await createTempDir("spur-server-actions-");
   roots.push(root);
   const repoDir = join(root, "repo");
@@ -65,7 +65,7 @@ async function boot() {
   const sends: Array<{ sessionId: string; message: string; queue: boolean | undefined }> = [];
   vi.spyOn(SessionService.prototype, "send").mockImplementation(async (sessionId, request) => {
     sends.push({ sessionId, message: request.message, queue: request.queue });
-    return {} as Awaited<ReturnType<SessionService["send"]>>;
+    return { sendOutcome } as Awaited<ReturnType<SessionService["send"]>>;
   });
   const server = await startServer(configPath, { info: () => undefined, warn: () => undefined });
   stops.push(() => server.stop());
@@ -92,6 +92,23 @@ const invoke = (id: string) => ({
 });
 
 describe("store actions over HTTP", () => {
+  it("send outcome relays HTTP 200 unknown to chat and leaves a store action pending", async () => {
+    const { call, sends } = await boot({ kind: "unknown" });
+    const chat = await call("POST", "/stores/session%3Ademo-1/agent/send", {
+      message: "uncertain",
+    });
+    expect(chat).toEqual({
+      status: 200,
+      body: { sessionId: "demo-1", sendOutcome: { kind: "unknown" } },
+    });
+    expect(sends).toEqual([{ sessionId: "demo-1", message: "uncertain", queue: true }]);
+
+    const action = await call("POST", "/stores/session%3Ademo-1/actions", invoke("act-00000001"));
+    expect(action.status).toBe(200);
+    expect(action.body).toMatchObject({ id: "act-00000001", data: { status: "pending" } });
+    expect(sends).toHaveLength(2);
+  });
+
   it("round-trips a session-store action: invoke, envelope to the owner, complete, change row", async () => {
     const { call, sends } = await boot();
     const invoked = await call("POST", "/stores/session%3Ademo-1/actions", invoke("act-00000001"));

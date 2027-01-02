@@ -1784,7 +1784,21 @@ describe("scanCodexRolloutForMessage", () => {
       return realPromises.writeFile(path, records.join("\n") + "\n");
     };
 
-    vi.doMock("node:fs", () => realFs);
+    let afterPrefixRead: (() => void) | undefined;
+    let afterHeldStat: (() => void) | undefined;
+    vi.doMock("node:fs", () => ({
+      ...realFs,
+      fstatSync(fd: number) {
+        const stat = realFs.fstatSync(fd);
+        afterHeldStat?.();
+        return stat;
+      },
+      readSync(fd: number, buffer: Buffer, offset: number, length: number, position: number) {
+        const count = realFs.readSync(fd, buffer, offset, length, position);
+        afterPrefixRead?.();
+        return count;
+      },
+    }));
     vi.doMock("node:fs/promises", () => realPromises);
     vi.doMock("node:readline", () => realReadline);
     vi.resetModules();
@@ -1830,7 +1844,14 @@ describe("scanCodexRolloutForMessage", () => {
         base,
         root,
         file,
+        realFs,
         realPromises,
+        onPrefixRead: (callback?: () => void) => {
+          afterPrefixRead = callback;
+        },
+        onHeldStat: (callback?: () => void) => {
+          afterHeldStat = callback;
+        },
         image,
         at,
         record,
@@ -1900,6 +1921,252 @@ describe("scanCodexRolloutForMessage", () => {
   const transparentPng = Buffer.from(
     "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAACddGYaAAAAHElEQVR4nGMQW3jqPwMDA4PYwlP/GWEMBgYGBgBtkQeCGN9UdQAAAABJRU5ErkJggg==",
     "base64",
+  );
+
+  startupReceiptTest(
+    "proves Codex Restore input without weakening durable startup completion",
+    async ({
+      receipt,
+      meta,
+      start,
+      prompt,
+      complete,
+      record,
+      imageParts,
+      url,
+      image,
+      user,
+      check,
+    }) => {
+      const restore = { ...receipt, boundary: "input_received" as const };
+      const settings = record("event_msg", { type: "thread_settings_applied" }, 3);
+      await check("settings only", [meta, settings], false, restore);
+      await check("input lacks first task start", [meta, prompt], false, restore);
+      await check("confirmed first input", [meta, start, prompt], true, restore);
+      await check("durable launch still requires completion", [meta, start, prompt], false);
+      await check("durable launch accepts completion", [meta, start, prompt, complete], true);
+      await check("wrong prompt", [meta, start, prompt], false, {
+        ...restore,
+        message: "another task",
+      });
+      const imageOnly = user(imageParts(url(image.bytes)), 5);
+      await check("image-only without an empty text item", [meta, start, imageOnly], true, {
+        ...restore,
+        message: "",
+      });
+      await check(
+        "image-only requires the supplied bytes",
+        [meta, start, user(imageParts(url(Buffer.from("different"))), 5)],
+        false,
+        { ...restore, message: "" },
+      );
+    },
+  );
+
+  startupReceiptTest(
+    "allows only stable append growth for confirmed Codex Restore input",
+    async ({
+      actual,
+      realPromises,
+      base,
+      root,
+      file,
+      receipt,
+      rollout,
+      record,
+      writeRollout,
+      signal,
+    }) => {
+      const restore = { ...receipt, boundary: "input_received" as const };
+      const assistant =
+        record(
+          "response_item",
+          {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "Received." }],
+          },
+          9,
+        ) + "\n";
+      for (const change of ["append", "rewrite", "replacement", "truncate", "queued"] as const) {
+        await writeRollout(rollout);
+        const original = await realPromises.readFile(file, "utf8");
+        const pass = await actual.scanCodexStartupReceipt(
+          root,
+          change === "queued" ? receipt : restore,
+          signal,
+        );
+        if (!pass) throw new Error("Missing startup proof pass");
+        try {
+          expect(pass.outcome.kind, change).toBe("confirmed");
+          expect(pass.revalidate(), change).toBe(true);
+          if (change === "rewrite") {
+            const rewritten = original.replace(
+              JSON.stringify(receipt.message),
+              JSON.stringify("Another task"),
+            );
+            expect(rewritten).not.toBe(original);
+            await realPromises.writeFile(file, rewritten);
+          } else if (change === "replacement") {
+            const replacement = join(base, "replacement.jsonl");
+            await realPromises.writeFile(replacement, original);
+            await realPromises.rename(replacement, file);
+          }
+          await realPromises.appendFile(file, assistant);
+          if (change === "truncate") {
+            expect(pass.revalidate()).toBe(true);
+            await realPromises.truncate(file, Buffer.byteLength(original) + 1);
+          }
+          expect(pass.revalidate(), change).toBe(change === "append");
+        } finally {
+          await pass.close();
+        }
+      }
+    },
+  );
+
+  startupReceiptTest(
+    "retries one Codex Restore prefix read raced by append growth",
+    async ({
+      actual,
+      realFs,
+      base,
+      root,
+      file,
+      receipt,
+      rollout,
+      writeRollout,
+      onPrefixRead,
+      signal,
+    }) => {
+      const restore = { ...receipt, boundary: "input_received" as const };
+      for (const change of [
+        "once",
+        "ongoing",
+        "mutation",
+        "replacement",
+        "shrink",
+        "queued",
+      ] as const) {
+        await writeRollout(rollout);
+        const original = realFs.readFileSync(file, "utf8");
+        const pass = await actual.scanCodexStartupReceipt(
+          root,
+          change === "queued" ? receipt : restore,
+          signal,
+        );
+        if (!pass) throw new Error("Missing startup proof pass");
+        let reads = 0;
+        try {
+          expect(pass.outcome.kind, change).toBe("confirmed");
+          realFs.appendFileSync(file, "{}\n");
+          onPrefixRead(() => {
+            if (++reads === 1) {
+              if (change === "replacement") {
+                const replacement = join(base, "replacement.jsonl");
+                realFs.writeFileSync(replacement, original);
+                realFs.renameSync(replacement, file);
+              } else if (change === "shrink") {
+                realFs.truncateSync(file, Buffer.byteLength(original));
+                return;
+              } else if (change === "mutation") {
+                const rewritten = original.replace(
+                  JSON.stringify(receipt.message),
+                  JSON.stringify("a different task"),
+                );
+                expect(rewritten).not.toBe(original);
+                realFs.writeFileSync(file, rewritten + "{}\n");
+              }
+              realFs.appendFileSync(file, "{}\n");
+            } else if (change === "ongoing") {
+              realFs.appendFileSync(file, "{}\n");
+            }
+          });
+          expect(pass.revalidate(), change).toBe(change === "once");
+          expect(reads, change).toBe(
+            change === "queued" ? 0 : change === "replacement" || change === "shrink" ? 1 : 2,
+          );
+        } finally {
+          onPrefixRead();
+          await pass.close();
+        }
+      }
+    },
+  );
+
+  startupReceiptTest(
+    "samples Codex Restore append growth between held and pathname stats",
+    async ({
+      actual,
+      realFs,
+      base,
+      root,
+      file,
+      receipt,
+      rollout,
+      writeRollout,
+      onPrefixRead,
+      onHeldStat,
+      signal,
+    }) => {
+      const restore = { ...receipt, boundary: "input_received" as const };
+      const cases = [
+        { change: "initial", valid: true, reads: 1 },
+        { change: "post-hash", valid: true, reads: 2 },
+        { change: "ongoing", valid: false, reads: 2 },
+        { change: "rewrite", valid: false, reads: 1 },
+        { change: "same-size", valid: false, reads: 0 },
+        { change: "replacement", valid: false, reads: 0 },
+        { change: "queued", valid: false, reads: 0 },
+      ] as const;
+      for (const { change, valid, reads } of cases) {
+        await writeRollout(rollout);
+        const original = realFs.readFileSync(file, "utf8");
+        const pass = await actual.scanCodexStartupReceipt(
+          root,
+          change === "queued" ? receipt : restore,
+          signal,
+        );
+        if (!pass) throw new Error("Missing startup proof pass");
+        let actualReads = 0;
+        let samples = 0;
+        try {
+          expect(pass.outcome.kind, change).toBe("confirmed");
+          const duringHash = change === "post-hash" || change === "ongoing";
+          if (duringHash) realFs.appendFileSync(file, "{}\n");
+          onPrefixRead(() => actualReads++);
+          onHeldStat(() => {
+            samples++;
+            if (duringHash && samples === 1) return;
+            if (samples > (duringHash ? 2 : 1) && change !== "ongoing") return;
+
+            if (change === "replacement") {
+              const replacement = join(base, "replacement.jsonl");
+              realFs.writeFileSync(replacement, original + "{}\n");
+              realFs.renameSync(replacement, file);
+              return;
+            }
+            if (change === "rewrite" || change === "same-size") {
+              const rewritten = original.replace("exact prompt", "edited input");
+              expect(rewritten).not.toBe(original);
+              expect(Buffer.byteLength(rewritten)).toBe(Buffer.byteLength(original));
+              realFs.writeFileSync(file, rewritten);
+              if (change === "same-size") {
+                realFs.utimesSync(file, 0, 0);
+                return;
+              }
+            }
+            realFs.appendFileSync(file, "{}\n");
+          });
+          expect(pass.revalidate(), change).toBe(valid);
+          expect(actualReads, change).toBe(reads);
+        } finally {
+          onPrefixRead();
+          onHeldStat();
+          await pass.close();
+        }
+      }
+    },
   );
 
   startupReceiptTest(

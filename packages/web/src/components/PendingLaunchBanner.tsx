@@ -1,23 +1,31 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { BusyContent } from "@/components/BusyContent";
 import { readApiErrorMessage } from "@/lib/json-payload";
 
 interface PendingLaunchBannerProps {
   sessionId: string;
   onSubmitted: () => Promise<unknown>;
+  typed?: boolean;
+  uncertain?: boolean;
 }
 
-// Shown while the daemon reports submitUnconfirmedAt: the last prompt (the
-// launch prompt or a Send now) may sit unsubmitted in the agent's composer, so
-// Spur holds every send. The one action presses the submit key over that
-// prompt; it never types.
-export function PendingLaunchBanner({ sessionId, onSubmitted }: PendingLaunchBannerProps) {
+// A public hold need not identify what reached the composer. The daemon owns
+// authorization for the manual submit key.
+export function PendingLaunchBanner({
+  sessionId,
+  onSubmitted,
+  typed,
+  uncertain,
+}: PendingLaunchBannerProps) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const submitting = useRef(false);
 
   const submit = async () => {
+    if (uncertain || submitting.current) return;
+    submitting.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -31,6 +39,7 @@ export function PendingLaunchBanner({ sessionId, onSubmitted }: PendingLaunchBan
     } catch (submitError) {
       setError(submitError instanceof Error ? submitError.message : "Failed to submit the prompt");
     } finally {
+      submitting.current = false;
       setBusy(false);
     }
   };
@@ -41,18 +50,23 @@ export function PendingLaunchBanner({ sessionId, onSubmitted }: PendingLaunchBan
       className="flex flex-wrap items-center justify-between gap-2 border border-[var(--color-status-attention)] px-2.5 py-1.5 text-[var(--color-text-secondary)]"
     >
       <span className="min-w-0 flex-1">
-        Agent has not confirmed the last prompt. Messages are held until it does.
+        {typed
+          ? "Input was placed in the agent’s composer. The agent has not confirmed it."
+          : "Delivery unconfirmed. Inspect the session to check its status."}{" "}
+        Messages are held pending confirmation.
         {error ? <span className="block text-[var(--color-status-error)]">{error}</span> : null}
       </span>
-      <button
-        type="button"
-        aria-busy={busy || undefined}
-        disabled={busy}
-        onClick={() => void submit()}
-        className="inline-flex items-center gap-2 border border-[var(--color-border-strong)] px-3 py-1.5 font-bold uppercase text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)] disabled:opacity-50"
-      >
-        <BusyContent busy={busy}>Submit prompt</BusyContent>
-      </button>
+      {!uncertain ? (
+        <button
+          type="button"
+          aria-busy={busy || undefined}
+          disabled={busy}
+          onClick={() => void submit()}
+          className="inline-flex items-center gap-2 border border-[var(--color-border-strong)] px-3 py-1.5 font-bold uppercase text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)] disabled:opacity-50"
+        >
+          <BusyContent busy={busy}>Submit prompt</BusyContent>
+        </button>
+      ) : null}
     </div>
   );
 }

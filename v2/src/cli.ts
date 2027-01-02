@@ -41,13 +41,18 @@ import { cancel, isCancel, log, text } from "@clack/prompts";
 import { Command, Option, type Help } from "commander";
 import { registerReviewApp } from "./review-app.js";
 import type { TaskKnowledge } from "./task-data.js";
+import type { QueueRow, TaskDispatcher, TaskQueueView } from "./task-dispatcher.js";
 import { TASK_ID_PATTERN } from "./task-id.js";
 import { parseTaskStatusRequest } from "./task-status.js";
 import type { AgentDefinitionView, TaskRunResult } from "./task-agents.js";
 import type { OnDoneRule, TaskJournalEntry, TaskLink, TaskStatusDef } from "./task-store.js";
 import type { TaskCleanupPreview, TaskCleanupReport } from "./task-retention.js";
 import type { StatusSetView, TaskView } from "./tasks.js";
-import { currentQuestion, type RequestQuestion } from "./session-request.js";
+import {
+  currentQuestion,
+  type RequestQuestion,
+  type SessionRequestView,
+} from "./session-request.js";
 import { parseSourceInfoDiagnostics } from "./source-info-diagnostics.js";
 import {
   connectProjectConfig,
@@ -111,9 +116,9 @@ import {
   isForeignAgentProcessMessage,
   isKillConfirmationRequiredMessage,
   isRestorableSession,
-  overdueLaunchHoldMinutes,
 } from "./session-service.js";
 import { normalizeSlotLinks } from "./session-slots.js";
+import { sendErrorOutcome } from "./send-outcome.js";
 import { writeFileAtomic } from "./session-memory.js";
 import { sidecarCallerContextFromEnv, startSidecarRequestFromEnv } from "./sidecar-runtime.js";
 import type { SidecarSweepResult } from "./sidecars/reap.js";
@@ -452,17 +457,16 @@ function renderSessionMemoryRecord(record: SessionMemoryRecord): string {
 
 function submitHoldLine(session: SessionView): string | undefined {
   const heldAt = session.submitUnconfirmedAt;
+  if (
+    session.submitInputUnknown ||
+    (heldAt &&
+      (session.sendOutcome?.kind === "unknown" || session.queuedMessageTyped?.typedAt !== heldAt))
+  )
+    return "Delivery is unconfirmed; inspect the session before sending or submitting input again.";
   if (!heldAt) {
     return undefined;
   }
-  const overdueMinutes =
-    session.state === "needs_input" ? overdueLaunchHoldMinutes(session, Date.now()) : undefined;
-  const hold =
-    session.queuedMessageTyped?.typedAt === heldAt
-      ? `Held behind an unconfirmed message typed at ${heldAt}`
-      : overdueMinutes !== undefined
-        ? `Held behind the unconfirmed launch prompt sent at ${heldAt}, unconfirmed for ${overdueMinutes} min; the session shows needs_input`
-        : `Held behind the unconfirmed launch prompt sent at ${heldAt}`;
+  const hold = `Held behind an unconfirmed message typed at ${heldAt}`;
   return session.runtimeAlive
     ? `${hold}; press Submit prompt in the web view to submit it.`
     : `${hold}.`;
@@ -557,7 +561,7 @@ function parseDbInteger(value: unknown, flag: string): number {
   return Number.parseInt(text, 10);
 }
 
-function parseDbJson(text: string, what: string): unknown {
+function parseCliJson(text: string, what: string): unknown {
   try {
     return JSON.parse(text) as unknown;
   } catch {
@@ -4314,29 +4318,40 @@ export function createProgram(cliEntrypoint: string): Command {
           postJson<SessionView>(cliEntrypoint, `/sessions/${sessionId}/send`, payload, configPath),
         success: (session) => {
           const pending = queuedMessageCount(session);
-          const outcome = options.interrupt ? session.sendOutcome : undefined;
+          const outcome = session.sendOutcome;
           const line =
             outcome?.kind === "queued"
               ? outcome.reason === "interrupt_guard"
                 ? `Queued message for ${session.id} (${pending} pending); interrupt guard suppressed a repeat.`
-                : `Queued message for ${session.id} at the head; the agent has no interrupt key.`
+                : outcome.reason === "no_interrupt"
+                  ? `Queued message for ${session.id} at the head; the agent has no interrupt key.`
+                  : `Queued message for ${session.id} (${pending} pending).`
               : outcome?.kind === "sent"
-                ? session.submitUnconfirmedAt
+                ? outcome.confirmed !== true
                   ? `Sent message to ${session.id}${outcome.interrupted ? " after interrupting the turn" : " without interrupting"}; the agent has not confirmed it yet.`
                   : outcome.interrupted
                     ? `Interrupted turn and delivered message to ${session.id}.`
                     : `Delivered message to ${session.id} without interrupting.`
-                : pending > 0
-                  ? `Queued message for ${session.id} (${pending} pending).`
-                  : session.submitUnconfirmedAt
-                    ? `Sent message to ${session.id}; the agent has not confirmed it yet.`
-                    : `Delivered message to ${session.id}.`;
+                : outcome?.kind === "unknown"
+                  ? `Message confirmation unavailable for ${session.id}; check the session before sending again.`
+                  : pending > 0
+                    ? `Queued message for ${session.id} (${pending} pending).`
+                    : session.submitUnconfirmedAt
+                      ? `Sent message to ${session.id}; the agent has not confirmed it yet.`
+                      : `Message confirmation unavailable for ${session.id}; check the session before sending again.`;
           const failed = session.submitFailedMessage;
+          const historyCanResolve =
+            !session.submitInputUnknown &&
+            (session.submitUnconfirmedAt === undefined ||
+              (session.queuedMessageTyped?.typedAt === session.submitUnconfirmedAt &&
+                session.queuedMessageTyped.message !== failed?.message));
           return [
             line,
             submitHoldLine(session),
-            failed
-              ? `Agent did not confirm: "${failed.message}". Retry or dismiss it in the web view.`
+            failed &&
+            outcome?.kind !== "unknown" &&
+            (historyCanResolve || session.submitInputUnknown)
+              ? `Agent did not confirm: "${failed.message}".${historyCanResolve ? " Retry or dismiss it in the web view." : ""}`
               : undefined,
           ]
             .filter((part) => part !== undefined)
@@ -4551,6 +4566,7 @@ export function createProgram(cliEntrypoint: string): Command {
     .description("Answer the session's pending question, Claude menu or interface approval.")
     .argument("[text...]", "Free-text answer to a question")
     .option("--session <id>", "Session id; defaults to SPUR_SESSION")
+    .option("--challenge <id>", "Require this exact pending interface approval challenge")
     .option(
       "--option <value>",
       "Option value of the current question (repeat on a multi-select question), menu option label, or approved/rejected for interface approval",
@@ -4560,7 +4576,7 @@ export function createProgram(cliEntrypoint: string): Command {
     .action(
       async (
         words: string[],
-        options: { session?: string; option?: string[]; json?: boolean },
+        options: { session?: string; option?: string[]; challenge?: string; json?: boolean },
         command: Command,
       ) => {
         const configPath = prepareInstanceConfig(command.parent as Command).configPath;
@@ -4569,33 +4585,50 @@ export function createProgram(cliEntrypoint: string): Command {
         const text = words.join(" ").trim();
         if ((options.option === undefined) === !text)
           throw new Error("answer takes either text or --option <value>");
+        const challenge = options.challenge;
+        if (challenge !== undefined && !challenge.trim())
+          throw new Error("--challenge requires a nonempty interface approval challenge");
         const path = `/sessions/${encodeURIComponent(sessionId)}`;
-        const { request } = await getJson<SessionView>(cliEntrypoint, path, configPath);
-        if (!request) throw new Error(`No pending question for ${sessionId}`);
-        const picked = options.option ?? [];
-        const question = request.kind === "question" ? currentQuestion(request) : undefined;
-        if (!question?.multiSelect && picked.length > 1)
-          throw new Error("--option repeats only on a multi-select question");
-        const [option] = picked;
+        let kind: SessionRequestView["kind"];
+        let current = 0;
+        let total = 1;
         let body: Record<string, string | number | string[]>;
-        if (request.kind === "question") {
-          const target = { requestId: request.id, questionIndex: request.current };
-          body =
-            option === undefined
-              ? { ...target, text }
-              : question?.multiSelect
-                ? { ...target, values: picked }
-                : { ...target, value: option };
-        } else if (option === undefined) {
-          throw new Error(`${sessionId} waits on a ${request.kind}; answer with --option`);
-        } else if (request.kind === "menu") {
-          const match = request.options.find((entry) => entry.text === option);
-          if (!match) throw new Error(`No menu option labeled ${option}`);
-          body = { menuId: request.id, optionIndex: match.index };
-        } else {
-          if (option !== "approved" && option !== "rejected")
+        if (challenge !== undefined) {
+          const [decision, ...extra] = options.option ?? [];
+          if (extra.length > 0 || (decision !== "approved" && decision !== "rejected"))
             throw new Error("Interface approval takes --option approved or --option rejected");
-          body = { challenge: request.id, decision: option };
+          kind = "consent";
+          body = { challenge, decision };
+        } else {
+          const { request } = await getJson<SessionView>(cliEntrypoint, path, configPath);
+          if (!request) throw new Error(`No pending question for ${sessionId}`);
+          const picked = options.option ?? [];
+          const question = request.kind === "question" ? currentQuestion(request) : undefined;
+          if (!question?.multiSelect && picked.length > 1)
+            throw new Error("--option repeats only on a multi-select question");
+          const [option] = picked;
+          kind = request.kind;
+          if (request.kind === "question") {
+            current = request.current;
+            total = request.questions.length;
+            const target = { requestId: request.id, questionIndex: request.current };
+            body =
+              option === undefined
+                ? { ...target, text }
+                : question?.multiSelect
+                  ? { ...target, values: picked }
+                  : { ...target, value: option };
+          } else if (option === undefined) {
+            throw new Error(`${sessionId} waits on a ${request.kind}; answer with --option`);
+          } else if (request.kind === "menu") {
+            const match = request.options.find((entry) => entry.text === option);
+            if (!match) throw new Error(`No menu option labeled ${option}`);
+            body = { menuId: request.id, optionIndex: match.index };
+          } else {
+            if (option !== "approved" && option !== "rejected")
+              throw new Error("Interface approval takes --option approved or --option rejected");
+            body = { challenge: request.id, decision: option };
+          }
         }
         const result = await postJson<{ ok: true }>(
           cliEntrypoint,
@@ -4606,9 +4639,9 @@ export function createProgram(cliEntrypoint: string): Command {
         if (options.json) printJson(result);
         else
           writeStdout(
-            request.kind === "question" && request.questions.length > 1
-              ? `Answered question ${request.current + 1}/${request.questions.length} for ${sessionId}\n`
-              : `Answered ${request.kind} for ${sessionId}\n`,
+            kind === "question" && total > 1
+              ? `Answered question ${current + 1}/${total} for ${sessionId}\n`
+              : `Answered ${kind} for ${sessionId}\n`,
           );
       },
     );
@@ -4756,6 +4789,14 @@ export function createProgram(cliEntrypoint: string): Command {
   };
   const renderTaskLine = ({ task }: { task: TaskView }): string =>
     `${task.project}/${task.id} ${task.status} rev ${task.revision}`;
+  const renderTaskPage = (page: { tasks: TaskView[]; nextCursor?: string }): string =>
+    [
+      ...page.tasks.map(
+        (task) =>
+          `${task.id}  ${task.status}  ${task.priority}${task.paused ? "  paused" : ""}  ${task.title}`,
+      ),
+      ...(page.nextCursor ? [`next: ${page.nextCursor}`] : []),
+    ].join("\n") || "No tasks.";
   const renderTaskRetention = ({ task }: { task: TaskView }): string =>
     [
       renderTaskLine({ task }),
@@ -5004,14 +5045,7 @@ export function createProgram(cliEntrypoint: string): Command {
             `/tasks?${query.toString()}`,
             configPath,
           ),
-        (page) =>
-          [
-            ...page.tasks.map(
-              (task) =>
-                `${task.id}  ${task.status}  ${task.priority}${task.paused ? "  paused" : ""}  ${task.title}`,
-            ),
-            ...(page.nextCursor ? [`next: ${page.nextCursor}`] : []),
-          ].join("\n") || "No tasks.",
+        renderTaskPage,
       );
     });
   taskCommand
@@ -5502,6 +5536,300 @@ export function createProgram(cliEntrypoint: string): Command {
             configPath,
           ),
         ({ run, session }) => `${run.project}/${run.taskId} run ${run.runId} session ${session.id}`,
+      );
+    });
+
+  const taskQueue = taskCommand.command("queue").description("Manage a project's task dispatch.");
+  const queueOptions = (command: Command): Command =>
+    command.option(projectOption, projectDescription).option("--json", "Print raw JSON");
+  const queuePageOptions = (command: Command): Command =>
+    queueOptions(command)
+      .option("--limit <n>", "Page size")
+      .option("--cursor <cursor>", "nextCursor of the previous page");
+  const pageQuery = (options: { limit?: string; cursor?: string }): string => {
+    const query = new URLSearchParams();
+    if (options.limit !== undefined) query.set("limit", options.limit);
+    if (options.cursor !== undefined) query.set("cursor", options.cursor);
+    return query.size ? `?${query}` : "";
+  };
+  const queuePath = (options: { project?: string }, suffix = ""): string =>
+    `/tasks/${encodeURIComponent(taskProject(options))}/queue${suffix}`;
+  const renderQueueRow = (row: QueueRow): string =>
+    [
+      `#${row.position} task ${row.taskId} ${row.status}`,
+      row.assignee ? `assignee ${row.assignee.kind}:${row.assignee.id}` : "unassigned",
+      row.reason ? `${row.state} (${row.reason})` : row.state,
+      row.ruleId ? `rule ${row.ruleId}` : undefined,
+      row.agentId ? `agent ${row.agentId}` : undefined,
+      row.nextAt === undefined ? undefined : `at ${new Date(row.nextAt).toISOString()}`,
+    ]
+      .filter((part) => part !== undefined)
+      .join("  ");
+  const renderQueueNext = (row: QueueRow | null): string =>
+    row ? `Next eligible: ${renderQueueRow(row)}` : "No eligible task.";
+  queuePageOptions(taskQueue.command("list"))
+    .description("Show queue position, dispatch state and blockers.")
+    .action(async (options, command) => {
+      const configPath = taskConfigPath(command);
+      const path = queuePath(options) + pageQuery(options);
+      await runTask(
+        options,
+        "loading task queue",
+        () => getJson<TaskQueueView>(cliEntrypoint, path, configPath),
+        ({ rows, selectedNext, nextCursor }) =>
+          [
+            renderQueueNext(selectedNext),
+            ...rows.map(renderQueueRow),
+            ...(nextCursor ? [`next: ${nextCursor}`] : []),
+          ].join("\n"),
+      );
+    });
+
+  type PolicyView = Awaited<ReturnType<TaskDispatcher["policy"]>>;
+  queueOptions(taskQueue.command("policy"))
+    .description("Show the current dispatch policy.")
+    .action(async (options, command) => {
+      const configPath = taskConfigPath(command);
+      const path = queuePath(options, "/policy");
+      await runTask(
+        options,
+        "loading task queue policy",
+        () => getJson<PolicyView>(cliEntrypoint, path, configPath),
+        ({ policy, activation }) =>
+          policy
+            ? [
+                activation ? `Active epoch ${activation.epoch}` : "Shadow",
+                JSON.stringify(policy, null, 2),
+              ].join("\n")
+            : "No queue policy.",
+      );
+    });
+
+  queueOptions(taskQueue.command("set"))
+    .requiredOption("--file <path|->", "JSON policy file or - for stdin")
+    .option("--revision <n>", "Expected policy revision; default current, or 0 without a policy")
+    .description("Replace dispatch policy and start shadow observation.")
+    .action(async (options, command) => {
+      const configPath = taskConfigPath(command);
+      const path = queuePath(options, "/policy");
+      const file = options.file as string;
+      const policy = parseCliJson(readFileSync(file === "-" ? 0 : file, "utf8"), "Queue policy");
+      if (!policy || typeof policy !== "object" || Array.isArray(policy)) {
+        throw new Error("Queue policy must be a JSON object");
+      }
+      const revision = parseTaskRevision(options.revision as string | undefined);
+      await runTask(
+        options,
+        "saving task queue policy",
+        async () => {
+          const expectedRevision =
+            revision ??
+            (await getJson<PolicyView>(cliEntrypoint, path, configPath)).policy?.revision ??
+            0;
+          return putJson<Awaited<ReturnType<TaskDispatcher["setPolicy"]>>>(
+            cliEntrypoint,
+            path,
+            { ...policy, expectedRevision },
+            configPath,
+          );
+        },
+        (result) => `Queue policy rev ${result.policy.revision} in shadow`,
+      );
+    });
+
+  const queueRevisionOptions = (command: Command): Command =>
+    queueOptions(command).requiredOption(
+      "--revision <n>",
+      "Expected policy revision",
+      parseTaskRevision,
+    );
+  queueRevisionOptions(taskQueue.command("preview"))
+    .description("Preview the exact policy revision before activation.")
+    .action(async (options, command) => {
+      const configPath = taskConfigPath(command);
+      const path = queuePath(options, "/preview");
+      await runTask(
+        options,
+        "previewing task queue",
+        () =>
+          postJson<Awaited<ReturnType<TaskDispatcher["preview"]>>>(
+            cliEntrypoint,
+            path,
+            { expectedRevision: options.revision as number },
+            configPath,
+          ),
+        ({ revision, previewId, selectedNext }) =>
+          `Queue policy rev ${revision} preview ${previewId}\n${renderQueueNext(selectedNext)}`,
+      );
+    });
+  queueRevisionOptions(taskQueue.command("activate"))
+    .requiredOption("--preview <id>", "Preview id for this policy revision")
+    .option(
+      "--attest-trusted-control-plane",
+      "Attest that the legacy daemon control plane is confined to trusted callers",
+    )
+    .description("Activate future dispatch for a previewed policy.")
+    .action(async (options, command) => {
+      const configPath = taskConfigPath(command);
+      const path = queuePath(options, "/activate");
+      await runTask(
+        options,
+        "activating task queue",
+        () =>
+          postJson<Awaited<ReturnType<TaskDispatcher["activate"]>>>(
+            cliEntrypoint,
+            path,
+            {
+              expectedRevision: options.revision as number,
+              previewId: options.preview as string,
+              trustedControlPlaneAttested: Boolean(options.attestTrustedControlPlane),
+            },
+            configPath,
+          ),
+        ({ revision, epoch }) => `Queue policy rev ${revision} active epoch ${epoch}`,
+      );
+    });
+  queueRevisionOptions(taskQueue.command("disable"))
+    .description("Stop new dispatch under the current policy.")
+    .action(async (options, command) => {
+      const configPath = taskConfigPath(command);
+      const path = queuePath(options, "/disable");
+      await runTask(
+        options,
+        "disabling task queue",
+        () =>
+          postJson<Awaited<ReturnType<TaskDispatcher["disable"]>>>(
+            cliEntrypoint,
+            path,
+            { expectedRevision: options.revision as number },
+            configPath,
+          ),
+        ({ revision }) => `Queue policy rev ${revision} disabled`,
+      );
+    });
+
+  interface QueueTaskOptions {
+    project?: string;
+    task?: string;
+    revision?: string;
+    json?: boolean;
+  }
+  const queueTaskOptions = (command: Command): Command =>
+    taskDataOptions(command)
+      .argument("[taskId]", "Task id; default --task or $SPUR_TASK")
+      .option("--revision <n>", revisionDescription);
+  const putQueueTask = async <T>(
+    taskId: string | undefined,
+    options: QueueTaskOptions,
+    command: Command,
+    route: string,
+    fields: { promoted: boolean } | { enrolled: boolean } | { assignee: TaskView["assignee"] },
+  ): Promise<T> => {
+    if (taskId !== undefined && options.task !== undefined) {
+      throw new Error("Pass the task id as an argument or with --task");
+    }
+    const path = taskDataPath(taskId === undefined ? options : { ...options, task: taskId });
+    const configPath = taskConfigPath(command);
+    const expectedRevision =
+      parseTaskRevision(options.revision) ??
+      (await getJson<{ task: TaskView }>(cliEntrypoint, path, configPath)).task.revision;
+    return putJson<T>(
+      cliEntrypoint,
+      `${path}/${route}`,
+      { ...fields, expectedRevision },
+      configPath,
+    );
+  };
+  for (const [verb, promoted] of [
+    ["raise", true],
+    ["clear", false],
+  ] as const) {
+    queueTaskOptions(taskQueue.command(verb))
+      .description(
+        promoted ? "Promote a task to the front of the queue." : "Clear a task's queue promotion.",
+      )
+      .action(async (taskId: string | undefined, options, command) => {
+        await runTask(
+          options,
+          "changing task queue order",
+          () =>
+            putQueueTask<Awaited<ReturnType<TaskDispatcher["promote"]>>>(
+              taskId,
+              options,
+              command,
+              "queue-order",
+              { promoted },
+            ),
+          (result) =>
+            `${result.taskId} ${result.promoted ? "promoted" : "promotion cleared"} rev ${result.revision}`,
+        );
+      });
+  }
+  for (const [verb, enrolled] of [
+    ["enroll", true],
+    ["unenroll", false],
+  ] as const) {
+    queueTaskOptions(taskQueue.command(verb))
+      .description(
+        enrolled ? "Verify a task for future dispatch." : "Remove a task from automatic dispatch.",
+      )
+      .action(async (taskId: string | undefined, options, command) => {
+        await runTask(
+          options,
+          "changing task queue enrollment",
+          () =>
+            putQueueTask<Awaited<ReturnType<TaskDispatcher["enroll"]>>>(
+              taskId,
+              options,
+              command,
+              "queue-enrollment",
+              { enrolled },
+            ),
+          (result) =>
+            `${result.taskId} ${result.enrolled ? "enrolled" : "unenrolled"} rev ${result.revision}`,
+        );
+      });
+  }
+  queueTaskOptions(taskCommand.command("assign"))
+    .option("--agent <id>", "Agent definition id")
+    .option("--member <id>", "Verified project member id")
+    .option("--clear", "Clear the assignee")
+    .description("Set or clear a task's single assignee.")
+    .action(async (taskId: string | undefined, options, command) => {
+      const { agent, member, clear } = options as {
+        agent?: string;
+        member?: string;
+        clear?: boolean;
+      };
+      if (
+        [agent !== undefined, member !== undefined, Boolean(clear)].filter(Boolean).length !== 1
+      ) {
+        throw new Error("Pass exactly one of --agent, --member or --clear");
+      }
+      const assignee =
+        agent !== undefined
+          ? { kind: "agent" as const, id: agent }
+          : member !== undefined
+            ? { kind: "member" as const, id: member }
+            : null;
+      await runTask(
+        options,
+        "assigning task",
+        () => putQueueTask<{ task: TaskView }>(taskId, options, command, "assignee", { assignee }),
+        ({ task }) =>
+          `${renderTaskLine({ task })} ${task.assignee ? `${task.assignee.kind}:${task.assignee.id}` : "unassigned"}`,
+      );
+    });
+  queuePageOptions(taskCommand.command("mine"))
+    .description("List tasks assigned to the authenticated project member.")
+    .action(async (options, command) => {
+      const configPath = taskConfigPath(command);
+      const path = `/tasks/${encodeURIComponent(taskProject(options))}/assigned-to-me${pageQuery(options)}`;
+      await runTask(
+        options,
+        "loading assigned tasks",
+        () => getJson<{ tasks: TaskView[]; nextCursor?: string }>(cliEntrypoint, path, configPath),
+        renderTaskPage,
       );
     });
 
@@ -6316,7 +6644,7 @@ export function createProgram(cliEntrypoint: string): Command {
       }
       if (op === "query") {
         const [collection, queryJson] = take(2, "<collection> '<query-json>'") as [string, string];
-        const query = parseDbJson(queryJson, "query");
+        const query = parseCliJson(queryJson, "query");
         await outputResult({
           json,
           label: `querying ${collection}`,
@@ -6333,7 +6661,7 @@ export function createProgram(cliEntrypoint: string): Command {
       }
       if (op === "add") {
         const [collection, dataJson] = take(2, "<collection> '<json>'") as [string, string];
-        const data = parseDbJson(dataJson, "document");
+        const data = parseCliJson(dataJson, "document");
         await outputResult({
           json,
           label: `adding to ${collection}`,
@@ -6350,7 +6678,7 @@ export function createProgram(cliEntrypoint: string): Command {
           string,
           string,
         ];
-        const payload = { data: parseDbJson(dataJson, "document"), ...expected };
+        const payload = { data: parseCliJson(dataJson, "document"), ...expected };
         await outputResult({
           json,
           label: `${op === "set" ? "writing" : "updating"} ${collection}/${docId}`,
@@ -6391,7 +6719,7 @@ export function createProgram(cliEntrypoint: string): Command {
           payload = {
             status: "done",
             ...(options.result !== undefined
-              ? { result: parseDbJson(String(options.result), "--result") }
+              ? { result: parseCliJson(String(options.result), "--result") }
               : {}),
           };
         } else {
@@ -7400,8 +7728,28 @@ export async function run(argv = process.argv): Promise<void> {
     const separator = argv.indexOf("--");
     const json = (separator === -1 ? argv : argv.slice(0, separator)).includes("--json");
     // --json callers parse output; errors use the daemon's `{ "error": message }` body shape.
-    if (json) writeStderr(`${JSON.stringify({ error: message })}\n`);
-    else log.error(message, { output: process.stderr, symbol: brandMark(), withGuide: false });
+    const sendOutcome = sendErrorOutcome(error);
+    if (json)
+      writeStderr(
+        `${JSON.stringify({ error: message, ...(sendOutcome ? { sendOutcome } : {}) })}\n`,
+      );
+    else {
+      const pending =
+        sendOutcome?.kind === "queued"
+          ? "Message accepted in queue; confirmation pending. "
+          : sendOutcome?.kind === "sent"
+            ? sendOutcome.confirmed === true
+              ? "Message acknowledged; status refresh failed. "
+              : "Message written; agent confirmation pending. "
+            : sendOutcome
+              ? "Message delivery is unconfirmed; check the session before sending again. "
+              : "";
+      log.error(`${pending}${message}`, {
+        output: process.stderr,
+        symbol: brandMark(),
+        withGuide: false,
+      });
+    }
     process.exitCode = 1;
   }
 }

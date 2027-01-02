@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  claudeOAuthOverridden,
   managedAuthLaunch,
   publicAuthSession,
   scrubManagedClaudeHome,
@@ -127,6 +128,28 @@ describe("managed native authorization launch", () => {
     expect(JSON.parse(readFileSync(join(claudeConfigDir!, ".claude.json"), "utf8"))).toEqual({
       hasCompletedOnboarding: true,
     });
+  });
+
+  it("detects Claude OAuth overrides without treating logging or model preferences as credentials", () => {
+    const configDir = join(home, ".claude");
+    mkdirSync(configDir);
+    const settings = join(configDir, "settings.json");
+    writeFileSync(
+      settings,
+      JSON.stringify({
+        apiKeyHelper: "",
+        env: { ANTHROPIC_LOG: "debug", ANTHROPIC_MODEL: "opus" },
+      }),
+    );
+    expect(claudeOAuthOverridden(configDir, { ANTHROPIC_LOG: "debug" })).toBe(false);
+    expect(claudeOAuthOverridden(configDir, { CLAUDE_CODE_OAUTH_TOKEN: "fixture" })).toBe(true);
+    writeFileSync(settings, JSON.stringify({ apiKeyHelper: "/bin/fixture" }));
+    expect(claudeOAuthOverridden(configDir, {})).toBe(true);
+    writeFileSync(
+      settings,
+      JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://example.test" } }),
+    );
+    expect(claudeOAuthOverridden(configDir, {})).toBe(true);
   });
 
   it("replaces host settings that steer authorization with a sanitized private copy", async () => {

@@ -31,7 +31,11 @@ import {
   type ReasoningIntent,
 } from "@/lib/reasoning-effort";
 import { useResolvedSpawnDefaults } from "@/lib/spawn-defaults";
-import { buildDeskSpawnPayload, buildRespawnSessionPayload } from "@/lib/spawn-payload";
+import {
+  buildDeskSpawnPayload,
+  buildRespawnSessionPayload,
+  type SpawnAuthChoice,
+} from "@/lib/spawn-payload";
 import {
   isPrimarySubmitHotkey,
   isVoiceToggleHotkey,
@@ -249,6 +253,7 @@ export function useSessionActionDialogs({
   const [respawnOpen, setRespawnOpen] = useState(false);
   const [respawnPrompt, setRespawnPrompt] = useState("");
   const [respawnAgent, setRespawnAgent] = useState<AgentName | null>(null);
+  const [respawnAuthChoice, setRespawnAuthChoice] = useState<SpawnAuthChoice>(undefined);
   const [respawnModel, setRespawnModel] = useState<string | null>(null);
   const [respawnReasoningIntent, setRespawnReasoningIntent] = useState<ReasoningIntent>(
     initialReasoningIntent(false),
@@ -285,6 +290,7 @@ export function useSessionActionDialogs({
   const [deskSpawnOpen, setDeskSpawnOpen] = useState(false);
   const [deskSpawnPrompt, setDeskSpawnPrompt] = useState("");
   const [deskSpawnAgent, setDeskSpawnAgent] = useState<AgentName>("claude");
+  const [deskAuthChoice, setDeskAuthChoice] = useState<SpawnAuthChoice>(null);
   const [deskSpawnModel, setDeskSpawnModel] = useState<string | null>(null);
   const [deskSpawnReasoningIntent, setDeskSpawnReasoningIntent] = useState<ReasoningIntent>(
     initialReasoningIntent(false),
@@ -407,6 +413,7 @@ export function useSessionActionDialogs({
     respawnUploads.reset();
     setRespawnFailure(null);
     setRespawnAgent(target.agent);
+    setRespawnAuthChoice(undefined);
     // Not target.model directly: that would seed an unfiltered value ahead
     // of ModelSelect's resolver, bypassing the isListed() check the `carry`
     // rung otherwise applies. Passing carry lets the resolver re-derive the
@@ -448,6 +455,7 @@ export function useSessionActionDialogs({
     deskSpawnReturnFocusRef.current = returnFocus ?? null;
     setTarget(target);
     setDeskSpawnAgent(target.agent);
+    setDeskAuthChoice(null);
     setDeskSpawnModel(null);
     setDeskSpawnReasoningIntent(initialReasoningIntent(false));
     setDeskSpawnModelResolved(false);
@@ -560,6 +568,7 @@ export function useSessionActionDialogs({
         {
           prompt: nextPrompt,
           agent: respawnAgent,
+          authChoice: respawnAuthChoice,
           model: respawnModel,
           reasoningIntent: respawnReasoningIntent,
           attachments: respawnUploads.getAttachments(),
@@ -683,6 +692,7 @@ export function useSessionActionDialogs({
         {
           prompt: nextPrompt,
           agent: deskSpawnAgent,
+          authChoice: deskAuthChoice,
           model: deskSpawnModel,
           reasoningIntent: deskSpawnReasoningIntent,
           attachments: deskUploads.getAttachments(),
@@ -931,6 +941,15 @@ export function useSessionActionDialogs({
           mode={{
             kind: "respawn",
             sourceLabel: session.branch || session.id,
+            inheritedAuthAccountId: session.auth?.accountId ?? null,
+            auth: {
+              projectId: session.projectId,
+              value: respawnAuthChoice,
+              onChange: (next) => {
+                setRespawnAuthChoice(next);
+                setRespawnFailure(null);
+              },
+            },
             model: {
               value: respawnModel,
               reasoningIntent: respawnReasoningIntent,
@@ -1046,6 +1065,14 @@ export function useSessionActionDialogs({
             kind: "desk",
             phone: phoneSpawn,
             sourceLabel: session.branch || session.id,
+            auth: {
+              projectId: session.projectId,
+              value: deskAuthChoice,
+              onChange: (next) => {
+                setDeskAuthChoice(next);
+                setDeskFailure(null);
+              },
+            },
             model: {
               value: deskSpawnModel,
               reasoningIntent: deskSpawnReasoningIntent,
