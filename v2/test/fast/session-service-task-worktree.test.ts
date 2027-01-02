@@ -3,6 +3,7 @@ import {
   captureAgentProcessesForLaunchMock,
   createSessionStore,
   lookupTmuxPanePidMock,
+  lookupTmuxSessionPanePidsMock,
   createTmuxSessionMock,
   createWorktreeMock,
   disposeSessionServiceHarness,
@@ -593,6 +594,7 @@ describe("task worktree holds and writer checks", () => {
     tmuxSessionExistsMock.mockResolvedValue(false);
     await service.complete("api-1");
     tmuxSessionExistsMock.mockResolvedValue(true);
+    lookupTmuxSessionPanePidsMock.mockResolvedValue({ status: "ok", panePids: [] });
 
     const successor = await service.respawn("api-1");
     expect(createWorktreeMock).toHaveBeenCalledTimes(1);

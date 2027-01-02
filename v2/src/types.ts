@@ -1545,6 +1545,8 @@ export interface SessionRecord {
   prAlertTransfer?: PrAlertTransfer;
   claudeAccountId?: string;
   auth?: AuthSession;
+  /** Native authorization explicitly selected at launch. */
+  useHostAuth?: true;
   allowedTriggers?: string[];
   /** Send trigger ids already announced to the owner; one notice per id. */
   blockedTriggerNotices?: string[];
@@ -1558,6 +1560,10 @@ export interface SessionRecord {
   startupAttachmentIds?: string[];
   spawnIntent?: DurableSpawnIntent & { keepClaudePreflightAuthorization?: boolean };
   spawnReceipt?: DurableSpawnReceipt;
+  /** A completed source whose successor has yet to launch. */
+  pendingCompletedRespawnSource?: CompletedRespawnSource;
+  /** A successor may have received its startup input on the launch command line. */
+  pendingRespawnArgvLaunch?: { agentLaunchId: string; launchCommand: string; auth?: AuthSession };
   taskDispatchReceipt?: TaskDispatchReceipt;
   branch: string;
   branchSource?: BranchSource;
@@ -1837,6 +1843,8 @@ export interface SessionView extends Omit<
   | "handoffLaunchUnconfirmed"
   | "blockedTriggerNotices"
   | "spawnIntent"
+  | "pendingCompletedRespawnSource"
+  | "pendingRespawnArgvLaunch"
   | "taskDispatchReceipt"
   | "sidecarLaunches"
   | "tokenUsage"
@@ -1851,6 +1859,7 @@ export interface SessionView extends Omit<
   | "taskReminder"
   | "todoHoldWakes"
   | "authChangePing"
+  | "useHostAuth"
   | "pipeline"
 > {
   queuedMessageTyped?: Omit<
@@ -1862,7 +1871,10 @@ export interface SessionView extends Omit<
     "todoResumeWake" | "consentHeld"
   >;
   authChangePing?: Omit<NonNullable<SessionRecord["authChangePing"]>, "clearPending">;
-  spawnIntent?: Omit<DurableSpawnIntent, "closeoutTakenFrom" | "telegramRoute">;
+  spawnIntent?: Omit<
+    DurableSpawnIntent,
+    "closeoutTakenFrom" | "telegramRoute" | "completedRespawnSource"
+  >;
   /** The stored pipeline without its retry bookkeeping (`stepNotLanded`). */
   pipeline?: Omit<SessionPipelineState, "stepNotLanded">;
   lifecycle: SessionLifecycleSnapshot;
@@ -1949,6 +1961,8 @@ export type DashboardOmittedField =
   | "handoffLaunchUnconfirmed"
   | "blockedTriggerNotices"
   | "spawnIntent"
+  | "pendingCompletedRespawnSource"
+  | "pendingRespawnArgvLaunch"
   | "sidecarLaunches"
   | "branchSource"
   | "tokenUsage"
@@ -1959,7 +1973,8 @@ export type DashboardOmittedField =
   | "runtimeRecovery"
   | "taskReminder"
   | "todoHoldWakes"
-  | "authChangePing";
+  | "authChangePing"
+  | "useHostAuth";
 
 export interface DashboardSessionView extends Omit<SessionRecord, DashboardOmittedField> {
   queuedMessageTyped?: SessionView["queuedMessageTyped"];
@@ -2084,6 +2099,8 @@ export interface SpawnSessionRequest {
   bootstrap?: boolean;
   /** Saved provider account; omitted or null selects the managed Auto pool. */
   authAccountId?: string | null;
+  /** Human selection of a distinct native Claude or Codex login. */
+  useHostAuth?: true;
   /** Compatibility alias for a Claude profile. */
   claudeAccountId?: string;
   subscriptions?: SubscribeSessionStatesRequest[];
@@ -2120,6 +2137,16 @@ export interface TaskDispatchReceipt {
   plan: TaskDispatchWorktreePlan;
 }
 
+export interface CompletedRespawnSource {
+  id: string;
+  project: string;
+  workspaceId: string;
+  tmuxSession: string;
+  createdAt: string;
+  agentLaunchId?: string;
+  panes: { pid: number; starttime: number }[];
+}
+
 export interface DurableSpawnIntent {
   version: 1;
   phase: "queued" | "workspace_ready" | "launching" | "submitted";
@@ -2142,6 +2169,7 @@ export interface DurableSpawnIntent {
   pane?: { pid: number; starttime: number };
   telegramOrigin?: TelegramSpawnOrigin;
   telegramRoute?: TelegramRouteSnapshot;
+  completedRespawnSource?: CompletedRespawnSource;
   /** Closeout owners this launch took; given back if the launch finally fails. */
   closeoutTakenFrom?: string[];
 }
@@ -2576,6 +2604,10 @@ export interface RespawnSessionRequest {
   agent?: AgentName;
   model?: string;
   reasoningEffort?: ProviderReasoningEffort | null;
+  /** Saved account or null for Auto. Omission preserves the source choice. */
+  authAccountId?: string | null;
+  /** Human selection of a distinct native Claude or Codex login. */
+  useHostAuth?: true;
   /** Human override: start on an account in quota cooldown and clear that cooldown. */
   forceQuota?: boolean;
 }

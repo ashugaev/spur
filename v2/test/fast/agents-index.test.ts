@@ -4,6 +4,7 @@ import type * as OpenCodeModule from "../../src/agents/opencode.js";
 import type * as CursorSubmitAckModule from "../../src/agents/cursor-submit-ack.js";
 import type * as CursorModule from "../../src/agents/cursor.js";
 import type * as CursorJsonlStateModule from "../../src/cursor-jsonl-state.js";
+import type * as ClaudeJsonlStateModule from "../../src/claude-jsonl-state.js";
 
 vi.mock("../../src/cursor-token-usage.js", () => ({
   ensureCursorTokenUsageHook: vi.fn(() => true),
@@ -22,6 +23,7 @@ const {
   captureCursorSubmitBaselineMock,
   scanCursorJsonlForMessageMock,
   readClaudeSessionStatusMock,
+  readClaudeTranscriptEntriesMock,
   findCursorSessionIdMock,
   findLatestCursorTranscriptFileMock,
   readCursorTranscriptEntriesMock,
@@ -31,6 +33,7 @@ const {
   findLatestCursorTranscriptFileMock: vi.fn(),
   readCursorTranscriptEntriesMock: vi.fn(),
   readClaudeSessionStatusMock: vi.fn(),
+  readClaudeTranscriptEntriesMock: vi.fn(),
   ensureCodexHooksConfigMock: vi.fn(),
   ensureClaudeSettingsMock: vi.fn(),
   captureCodexRolloutBaselineMock: vi.fn(),
@@ -98,6 +101,11 @@ vi.mock("../../src/claude-session-status.js", () => ({
   readClaudeSessionStatus: readClaudeSessionStatusMock,
 }));
 
+vi.mock("../../src/claude-jsonl-state.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof ClaudeJsonlStateModule>()),
+  readClaudeTranscriptEntries: readClaudeTranscriptEntriesMock,
+}));
+
 vi.mock("../../src/agents/cursor-submit-ack.js", async (importOriginal) => ({
   ...(await importOriginal<typeof CursorSubmitAckModule>()),
   captureCursorSubmitBaseline: captureCursorSubmitBaselineMock,
@@ -139,6 +147,27 @@ beforeEach(() => {
   readCursorTranscriptEntriesMock.mockReset().mockResolvedValue(null);
   readCursorStableOffsetMock.mockReset().mockRejectedValue(new Error("ENOENT"));
   findCursorAckTranscriptFileMock.mockReset();
+  readClaudeTranscriptEntriesMock.mockReset();
+});
+
+describe("readAgentConversation Claude", () => {
+  it("forwards the selected native config root and pinned session to the transcript reader", async () => {
+    const entries = [{ kind: "message", role: "user", text: "hello" }];
+    readClaudeTranscriptEntriesMock.mockResolvedValue(entries);
+
+    const result = await readAgentConversation("claude", {
+      worktreePath: "/repo",
+      agentSessionId: "pinned",
+      claudeConfigDir: "/checked/claude",
+    });
+
+    expect(result).toEqual(entries);
+    expect(readClaudeTranscriptEntriesMock).toHaveBeenCalledWith(
+      "/repo",
+      "pinned",
+      "/checked/claude",
+    );
+  });
 });
 
 describe("readAgentConversation cursor", () => {
@@ -609,25 +638,27 @@ describe("createAgentSubmitAckBinding", () => {
     );
   });
 
-  it("threads the pinned agentSessionId into claude baseline and scan", async () => {
+  it("threads the pinned native Claude session ID and config root into baseline and scan", async () => {
     captureClaudeSubmitBaselineMock.mockResolvedValue({ file: "/some/file.jsonl", size: 42 });
     scanClaudeJsonlForMessageMock.mockResolvedValue({
       found: true,
       scannedFile: "/some/file.jsonl",
     });
 
-    const pinnedCtx = { ...ctx, agentSessionId: "pinned-uuid" };
+    const configDir = "/checked/claude";
+    const pinnedCtx = { ...ctx, agentSessionId: "pinned-uuid", claudeConfigDir: configDir };
     const binding = await createAgentSubmitAckBinding("claude", pinnedCtx);
     await binding?.scan("hello");
     expect(captureClaudeSubmitBaselineMock).toHaveBeenCalledWith(ctx.worktreePath, "pinned-uuid", {
       freshLaunch: false,
+      configDir,
     });
     expect(scanClaudeJsonlForMessageMock).toHaveBeenCalledWith(
       { file: "/some/file.jsonl", size: 42 },
       "hello",
       ctx.worktreePath,
       "pinned-uuid",
-      undefined,
+      { configDir },
     );
   });
 
@@ -838,6 +869,23 @@ describe("agentSubmitAckPacing", () => {
     await expect(agentEarlySubmitResendAllowed("claude", ctx)).resolves.toBe(false);
     readClaudeSessionStatusMock.mockResolvedValueOnce(null);
     await expect(agentEarlySubmitResendAllowed("claude", ctx)).resolves.toBe(false);
+  });
+
+  it("checks the selected Claude status directory before an early Enter", async () => {
+    readClaudeSessionStatusMock.mockResolvedValueOnce({ state: "waiting" });
+    await expect(
+      agentEarlySubmitResendAllowed("claude", {
+        worktreePath: "/tmp/wt",
+        agentSessionId: "sid-1",
+        claudeConfigDir: "/checked/claude",
+      }),
+    ).resolves.toBe(true);
+    expect(readClaudeSessionStatusMock).toHaveBeenLastCalledWith(
+      "/tmp/wt",
+      "sid-1",
+      "/checked/claude/sessions",
+      {},
+    );
   });
 
   it("refuses the claude early Enter for a slash command without reading the status file", async () => {

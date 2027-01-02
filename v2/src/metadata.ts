@@ -1941,6 +1941,22 @@ function durableEffort(value: unknown): boolean {
   );
 }
 
+function validateDurablePane(value: unknown, label: string): number {
+  const pane = durableObject(value, ["pid", "starttime"], label);
+  const pid = pane["pid"];
+  const starttime = pane["starttime"];
+  durableCheck(
+    typeof pid === "number" &&
+      Number.isSafeInteger(pid) &&
+      pid > 0 &&
+      typeof starttime === "number" &&
+      Number.isSafeInteger(starttime) &&
+      starttime >= 0,
+    label,
+  );
+  return pid;
+}
+
 function validateTaskDispatchReceipt(session: SessionRecord): TaskDispatchReceipt | undefined {
   const receipt = session.taskDispatchReceipt;
   if (receipt === undefined) return undefined;
@@ -2001,7 +2017,43 @@ function validateTaskDispatchReceipt(session: SessionRecord): TaskDispatchReceip
   return receipt;
 }
 
+function validateCompletedRespawnSource(session: SessionRecord, value: unknown): void {
+  const label = "completed respawn source";
+  const source = durableObject(
+    value,
+    ["id", "project", "workspaceId", "tmuxSession", "createdAt", "agentLaunchId", "panes"],
+    label,
+  );
+  const panes = source["panes"];
+  durableCheck(
+    durableString(source["id"]) &&
+      source["id"] !== session.id &&
+      session.taskDispatchReceipt === undefined &&
+      source["project"] === session.project &&
+      durableString(source["workspaceId"]) &&
+      durableString(source["tmuxSession"]) &&
+      source["tmuxSession"] !== session.tmuxSession &&
+      durableString(source["createdAt"]) &&
+      Number.isFinite(Date.parse(source["createdAt"])) &&
+      (source["agentLaunchId"] === undefined || durableString(source["agentLaunchId"])) &&
+      Array.isArray(panes),
+    label,
+  );
+  const pids = panes.map((pane: unknown) => validateDurablePane(pane, label));
+  durableCheck(new Set(pids).size === pids.length, label);
+}
+
 function validateDurableSpawnFields(session: SessionRecord): void {
+  const useHostAuth: unknown = session.useHostAuth;
+  if (useHostAuth !== undefined) {
+    durableCheck(
+      useHostAuth === true &&
+        (session.agent === "claude" || session.agent === "codex") &&
+        session.auth === undefined &&
+        session.claudeAccountId === undefined,
+      "native authorization",
+    );
+  }
   if (session.claudeEffort !== undefined) {
     const effort = durableObject(session.claudeEffort, ["state", "effort"], "Claude effort");
     durableCheck(
@@ -2021,6 +2073,9 @@ function validateDurableSpawnFields(session: SessionRecord): void {
         Number.isFinite(Date.parse(receipt["acceptedAt"])),
       "receipt version/time",
     );
+  }
+  if (session.pendingCompletedRespawnSource !== undefined) {
+    validateCompletedRespawnSource(session, session.pendingCompletedRespawnSource);
   }
   if (session.spawnIntent === undefined) return;
   durableCheck(
@@ -2051,6 +2106,7 @@ function validateDurableSpawnFields(session: SessionRecord): void {
       "telegramOrigin",
       "telegramRoute",
       "closeoutTakenFrom",
+      "completedRespawnSource",
     ],
     "intent",
   );
@@ -2058,6 +2114,9 @@ function validateDurableSpawnFields(session: SessionRecord): void {
     intent["closeoutTakenFrom"] === undefined || durableStrings(intent["closeoutTakenFrom"]),
     "intent closeoutTakenFrom",
   );
+  if (intent["completedRespawnSource"] !== undefined) {
+    validateCompletedRespawnSource(session, intent["completedRespawnSource"]);
+  }
   durableCheck(
     intent["version"] === 1 &&
       typeof intent["phase"] === "string" &&
@@ -2094,6 +2153,7 @@ function validateDurableSpawnFields(session: SessionRecord): void {
       "selfDestruct",
       "bootstrap",
       "authAccountId",
+      "useHostAuth",
       "claudeAccountId",
       "subscriptions",
     ],
@@ -2105,6 +2165,12 @@ function validateDurableSpawnFields(session: SessionRecord): void {
       request["authAccountId"] === null ||
       durableString(request["authAccountId"]),
     "request authAccountId",
+  );
+  durableCheck(
+    request["useHostAuth"] === session.useHostAuth &&
+      (!session.useHostAuth ||
+        (request["authAccountId"] === undefined && request["claudeAccountId"] === undefined)),
+    "request native authorization",
   );
   for (const key of [
     "model",
@@ -2278,16 +2344,7 @@ function validateDurableSpawnFields(session: SessionRecord): void {
     }
   }
   if (intent["pane"] !== undefined) {
-    const pane = durableObject(intent["pane"], ["pid", "starttime"], "pane");
-    durableCheck(
-      typeof pane["pid"] === "number" &&
-        Number.isSafeInteger(pane["pid"]) &&
-        pane["pid"] > 0 &&
-        typeof pane["starttime"] === "number" &&
-        Number.isSafeInteger(pane["starttime"]) &&
-        pane["starttime"] >= 0,
-      "pane identity",
-    );
+    validateDurablePane(intent["pane"], "pane identity");
   }
   if (intent["telegramRoute"] !== undefined) {
     durableCheck(isTelegramRouteSnapshot(intent["telegramRoute"]), "Telegram route");
@@ -2354,8 +2411,46 @@ function normalizeClaudeStatusOwner(value: unknown): SessionRecord["claudeStatus
   };
 }
 
+function normalizePendingRespawnArgvLaunch(
+  session: SessionRecord,
+): SessionRecord["pendingRespawnArgvLaunch"] {
+  const legacy =
+    "pendingRespawnOpenCodeLaunch" in session ? session.pendingRespawnOpenCodeLaunch : undefined;
+  const value =
+    session.pendingRespawnArgvLaunch === undefined ? legacy : session.pendingRespawnArgvLaunch;
+  if (value === undefined) return undefined;
+  const label = "pending Respawn argv launch";
+  const issuance = durableObject(value, ["agentLaunchId", "launchCommand", "auth"], label);
+  const auth =
+    issuance["auth"] === undefined
+      ? undefined
+      : authSessionSchema.strict().safeParse(issuance["auth"]);
+  const launchId = issuance["agentLaunchId"];
+  const launchCommand = issuance["launchCommand"];
+  durableCheck(
+    (session.agent === "opencode" || session.agent === "codex") &&
+      (legacy === undefined ||
+        (session.agent === "opencode" && session.pendingRespawnArgvLaunch === undefined)) &&
+      session.pendingCompletedRespawnSource !== undefined &&
+      session.spawnIntent === undefined &&
+      session.agentLaunchId === undefined &&
+      session.agentSessionId === undefined &&
+      session.launchCommand === "" &&
+      (auth === undefined ||
+        (session.agent === "codex" &&
+          auth.success &&
+          auth.data.provider === "codex" &&
+          auth.data.sessionId === session.id)) &&
+      durableString(launchId) &&
+      durableString(launchCommand),
+    label,
+  );
+  return { agentLaunchId: launchId, launchCommand, ...(auth?.success ? { auth: auth.data } : {}) };
+}
+
 function normalizeSessionRecord(session: SessionRecord): SessionRecord {
   validateDurableSpawnFields(session);
+  const pendingRespawnArgvLaunch = normalizePendingRespawnArgvLaunch(session);
   const taskDispatchReceipt = validateTaskDispatchReceipt(session);
   const normalizedSession = normalizeSessionPrBinding(session);
   const heldSendStamps = normalizeHeldSendStamps(normalizedSession.heldSendStamps);
@@ -2551,6 +2646,10 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     ...(normalizedSession.spawnReceipt !== undefined
       ? { spawnReceipt: normalizedSession.spawnReceipt }
       : {}),
+    ...(normalizedSession.pendingCompletedRespawnSource !== undefined
+      ? { pendingCompletedRespawnSource: normalizedSession.pendingCompletedRespawnSource }
+      : {}),
+    ...(pendingRespawnArgvLaunch ? { pendingRespawnArgvLaunch } : {}),
     ...(taskDispatchReceipt ? { taskDispatchReceipt } : {}),
     ...(normalizedSession.originalTaskPrompt
       ? { originalTaskPrompt: normalizedSession.originalTaskPrompt }
@@ -2695,6 +2794,7 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
       ? { claudeAccountId: normalizedSession.claudeAccountId }
       : {}),
     ...(auth ? { auth } : {}),
+    ...(normalizedSession.useHostAuth ? { useHostAuth: normalizedSession.useHostAuth } : {}),
     ...(stateSubscriptions ? { stateSubscriptions } : {}),
     ...(normalizedSession.error ? { error: normalizedSession.error } : {}),
     ...(normalizedSession.error &&

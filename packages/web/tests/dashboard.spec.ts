@@ -790,7 +790,7 @@ test.describe("D1: Header renders correctly", () => {
     await panel.getByRole("button", { name: "Agent and account", exact: true }).click();
     await expect(
       panel.getByRole("group", { name: "Claude", exact: true }).getByRole("menuitemradio", {
-        name: /\bDefault\b/,
+        name: "Claude Auto",
       }),
     ).toHaveAttribute("aria-checked", "true");
   });
@@ -3102,7 +3102,7 @@ test.describe("D7: Spawn modal", () => {
     for (const agent of ["Claude", "Codex"]) {
       await expect(
         accounts.getByRole("group", { name: agent, exact: true }).getByRole("menuitemradio", {
-          name: /\bDefault\b/,
+          name: `${agent} Auto`,
         }),
       ).toBeVisible();
     }

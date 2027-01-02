@@ -42,7 +42,12 @@ import { toneColor } from "@/design/tone";
 import { useFooterPopover } from "@/lib/footer-popover";
 import { useInputHistory } from "@/hooks/useInputHistory";
 import { MOBILE_BREAKPOINT, useMediaQuery } from "@/hooks/useMediaQuery";
-import { buildSpawnOverrides, buildSpawnSessionPayload } from "@/lib/spawn-payload";
+import {
+  buildSpawnOverrides,
+  buildSpawnSessionPayload,
+  HOST_AUTH_CHOICE,
+  type SpawnAuthChoice,
+} from "@/lib/spawn-payload";
 import { initialReasoningIntent, type ReasoningIntent } from "@/lib/reasoning-effort";
 import { useToasts } from "@/hooks/useToasts";
 import { useSpawnAttachments } from "@/hooks/useSpawnAttachments";
@@ -1122,7 +1127,7 @@ export function Dashboard() {
   const [spawnPinnedProjectId, setSpawnPinnedProjectId] = useState<string | null>(null);
   const [spawnPrompt, setSpawnPrompt] = useState("");
   const [spawnAgent, setSpawnAgent] = useState<AgentName>("claude");
-  const [spawnAuthAccountId, setSpawnAuthAccountId] = useState<string | null>(null);
+  const [spawnAuthChoice, setSpawnAuthChoice] = useState<SpawnAuthChoice>(null);
   const [spawnModel, setSpawnModel] = useState<string | null>(null);
   const [spawnModelExplicit, setSpawnModelExplicit] = useState(false);
   const [spawnReasoningIntent, setSpawnReasoningIntent] = useState<ReasoningIntent>(
@@ -2034,6 +2039,9 @@ export function Dashboard() {
     spawnTrackerUrl !== null && (!projectsKnown || !isValidSpawnProject(spawnProjectId));
   const spawnTakeProjectBound = spawnTrackerUrl !== null && spawnProjectId.trim().length > 0;
   const spawnTargetProjectId = spawnTakeNeedsProject ? "" : spawnProjectId.trim();
+  useLayoutEffect(() => {
+    setSpawnAuthChoice((choice) => (choice === HOST_AUTH_CHOICE ? null : choice));
+  }, [spawnTargetProjectId]);
   const completeSpawnModelHistory =
     spawnOpen &&
     !isPlaceholderData &&
@@ -2133,7 +2141,7 @@ export function Dashboard() {
     setSpawnProjectId(nextProjectId);
     setSpawnPrompt(draft?.prompt ?? "");
     setSpawnAgent(agent);
-    setSpawnAuthAccountId(null);
+    setSpawnAuthChoice(null);
     const draftModel = draft?.automaticModelProjectId ? null : (draft?.model ?? null);
     setSpawnModel(draftModel);
     setSpawnModelExplicit(draftModel !== null);
@@ -2471,7 +2479,8 @@ export function Dashboard() {
     setSpawnSteps((prev) => prev.map((s) => (s.id === id ? { ...s, value } : s)));
   };
 
-  const spawnPreviewAccountId = spawnAgent === "claude" ? spawnAuthAccountId : undefined;
+  const spawnPreviewAccountId =
+    spawnAgent === "claude" && spawnAuthChoice !== HOST_AUTH_CHOICE ? spawnAuthChoice : undefined;
 
   useEffect(() => {
     const project = spawnTargetProjectId;
@@ -2780,7 +2789,7 @@ export function Dashboard() {
         workspaceMode: spawnWorkspaceMode,
         defaultBranch: spawnDefaultBranch,
         preflightBatchId: spawnPreflightBatchIdRef.current,
-        authAccountId: spawnAuthAccountId,
+        authChoice: spawnAuthChoice,
       });
 
       const read = lifecycleRef.current.beginRead();
@@ -3960,11 +3969,11 @@ export function Dashboard() {
                     }
                   : {}),
                 auth: {
-                  value: spawnAuthAccountId,
+                  projectId: spawnTargetProjectId,
+                  value: spawnAuthChoice,
                   onChange: (next) => {
-                    if (next === spawnAuthAccountId) return;
                     if (spawnAgent === "claude") invalidateSpawnAccountPreview();
-                    setSpawnAuthAccountId(next);
+                    setSpawnAuthChoice(next);
                     clearSpawnQuotaRefusal();
                   },
                 },
@@ -4070,7 +4079,7 @@ export function Dashboard() {
                 setSpawnAgent(next);
                 updateSpawnModelResolution(false, null);
                 setDismissedSpawnModelError(null);
-                setSpawnAuthAccountId(null);
+                setSpawnAuthChoice(null);
                 setSpawnModel(null);
                 setSpawnModelExplicit(false);
                 setSpawnReasoningIntent(initialReasoningIntent(false));

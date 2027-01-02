@@ -1994,6 +1994,19 @@ describe("pending send batches", () => {
   });
 });
 
+const completedRespawnSource = {
+  id: "api-completed",
+  project: "api",
+  workspaceId: "api-desk",
+  tmuxSession: "api-completed",
+  createdAt: "2026-10-14T09:00:00.000Z",
+  agentLaunchId: "source-launch",
+  panes: [
+    { pid: 123, starttime: 456 },
+    { pid: 124, starttime: 457 },
+  ],
+} satisfies NonNullable<DurableSpawnIntent["completedRespawnSource"]>;
+
 describe("durable spawn metadata", () => {
   function acceptedSession(): SessionRecord & { spawnIntent: DurableSpawnIntent } {
     const at = "2026-10-14T10:00:00.000Z";
@@ -2113,6 +2126,254 @@ describe("durable spawn metadata", () => {
     },
   );
 
+  it("round-trips the completed Respawn fence for a queued successor", async () => {
+    const dataDir = await newDataDir();
+    const session = acceptedSession();
+    session.spawnIntent.completedRespawnSource = completedRespawnSource;
+
+    writeSession(dataDir, session);
+
+    expect(readSession(dataDir, session.id)?.spawnIntent?.completedRespawnSource).toEqual(
+      completedRespawnSource,
+    );
+    expect(listSessions(dataDir)[0]?.spawnIntent?.completedRespawnSource).toEqual(
+      completedRespawnSource,
+    );
+  });
+
+  it.each(["budget_limited", "errored"] as const)(
+    "keeps the pending completed Respawn fence after retiring a %s successor's intent",
+    async (status) => {
+      const dataDir = await newDataDir();
+      const { spawnIntent: _intent, ...accepted } = acceptedSession();
+      const session: SessionRecord = {
+        ...accepted,
+        status,
+        ...(status === "budget_limited"
+          ? { stopReason: "token_budget" }
+          : { error: "Replacement launch refused", errorSource: "other" }),
+        closeoutOwner: false,
+        pendingCompletedRespawnSource: completedRespawnSource,
+      };
+
+      writeSession(dataDir, session);
+
+      const stored = readSession(dataDir, session.id);
+      expect(stored).toMatchObject({
+        status,
+        pendingCompletedRespawnSource: completedRespawnSource,
+      });
+      expect(stored).not.toHaveProperty("spawnIntent");
+      expect(listSessions(dataDir)[0]?.pendingCompletedRespawnSource).toEqual(
+        completedRespawnSource,
+      );
+    },
+  );
+
+  describe("pending Respawn argv issuance", () => {
+    const issuance = {
+      agentLaunchId: "retry-launch",
+      launchCommand: "opencode run",
+    };
+    const codexIssuance = { ...issuance, launchCommand: "codex" };
+    const codexAuth = {
+      sessionId: "api-1",
+      provider: "codex",
+      mode: "auto",
+      accountId: null,
+      effectiveAccountId: "account",
+      generation: 1,
+    } as const;
+
+    function pendingSession(): SessionRecord {
+      const { spawnIntent: _intent, claudeAccountId: _account, ...accepted } = acceptedSession();
+      return {
+        ...accepted,
+        agent: "opencode",
+        status: "errored",
+        errorSource: "other",
+        closeoutOwner: false,
+        pendingCompletedRespawnSource: completedRespawnSource,
+        pendingRespawnArgvLaunch: issuance,
+      };
+    }
+
+    it.each([
+      { agent: "opencode", launch: issuance },
+      { agent: "codex", launch: { ...codexIssuance, auth: codexAuth } },
+    ] as const)(
+      "round-trips $agent issuance without recording a verified launch or active authorization",
+      async ({ agent, launch }) => {
+        const dataDir = await newDataDir();
+        const session = { ...pendingSession(), agent, pendingRespawnArgvLaunch: launch };
+        writeSession(dataDir, session);
+
+        const stored = readSession(dataDir, session.id);
+        expect(stored).toMatchObject({
+          pendingCompletedRespawnSource: completedRespawnSource,
+          pendingRespawnArgvLaunch: launch,
+          launchCommand: "",
+        });
+        expect(stored).not.toHaveProperty("agentLaunchId");
+        expect(stored).not.toHaveProperty("agentSessionId");
+        expect(stored).not.toHaveProperty("auth");
+        expect(listSessions(dataDir)[0]?.pendingRespawnArgvLaunch).toEqual(launch);
+      },
+    );
+
+    it("normalizes a legacy OpenCode issuance to the private argv receipt on read", async () => {
+      const dataDir = await newDataDir();
+      const { pendingRespawnArgvLaunch: legacy, ...session } = pendingSession();
+      writeSession(dataDir, session);
+      writeFileSync(
+        sessionFilePath(dataDir, session.project, session.id),
+        JSON.stringify({ ...session, pendingRespawnOpenCodeLaunch: legacy }),
+      );
+      const stored = readSession(dataDir, session.id);
+      expect(stored?.pendingRespawnArgvLaunch).toEqual(issuance);
+      expect(stored).not.toHaveProperty("pendingRespawnOpenCodeLaunch");
+      expect(listSessions(dataDir)[0]?.pendingRespawnArgvLaunch).toEqual(issuance);
+    });
+
+    const { spawnIntent: acceptedIntent } = acceptedSession();
+    const { claudeAccountId: _account, ...acceptedRequest } = acceptedIntent.request;
+    it.each([
+      {
+        label: "missing launch ID",
+        patch: { pendingRespawnArgvLaunch: { launchCommand: issuance.launchCommand } },
+      },
+      {
+        label: "missing launch command",
+        patch: { pendingRespawnArgvLaunch: { agentLaunchId: issuance.agentLaunchId } },
+      },
+      {
+        label: "invalid launch ID",
+        patch: { pendingRespawnArgvLaunch: { ...issuance, agentLaunchId: 123 } },
+      },
+      {
+        label: "blank launch command",
+        patch: { pendingRespawnArgvLaunch: { ...issuance, launchCommand: " " } },
+      },
+      { label: "wrong agent", patch: { agent: "claude" } },
+      {
+        label: "managed authorization on OpenCode",
+        patch: { pendingRespawnArgvLaunch: { ...issuance, auth: codexAuth } },
+      },
+      {
+        label: "authorization for another provider",
+        patch: {
+          agent: "codex",
+          pendingRespawnArgvLaunch: {
+            ...codexIssuance,
+            auth: { ...codexAuth, provider: "claude" },
+          },
+        },
+      },
+      {
+        label: "authorization for another session",
+        patch: {
+          agent: "codex",
+          pendingRespawnArgvLaunch: {
+            ...codexIssuance,
+            auth: { ...codexAuth, sessionId: completedRespawnSource.id },
+          },
+        },
+      },
+      { label: "duplicate legacy issuance", patch: { pendingRespawnOpenCodeLaunch: issuance } },
+      {
+        label: "legacy issuance on Codex",
+        patch: {
+          agent: "codex",
+          pendingRespawnArgvLaunch: undefined,
+          pendingRespawnOpenCodeLaunch: issuance,
+        },
+      },
+      { label: "missing source fence", patch: { pendingCompletedRespawnSource: undefined } },
+      { label: "verified launch ID", patch: { agentLaunchId: "already-launched" } },
+      { label: "verified agent session ID", patch: { agentSessionId: "provider-session" } },
+      { label: "verified launch command", patch: { launchCommand: "opencode run" } },
+      {
+        label: "active spawn intent",
+        patch: {
+          spawnIntent: { ...acceptedIntent, request: { ...acceptedRequest, agent: "opencode" } },
+        },
+      },
+    ])("rejects unresolved issuance with $label on write and recovery", async ({ patch }) => {
+      const dataDir = await newDataDir();
+      const session = pendingSession();
+      const corrupt = { ...session, ...patch };
+      const error = "Invalid durable spawn metadata: pending Respawn argv launch";
+
+      expect(() => writeSession(dataDir, corrupt as SessionRecord)).toThrow(error);
+      writeSession(dataDir, session);
+      writeFileSync(sessionFilePath(dataDir, session.project, session.id), JSON.stringify(corrupt));
+      expect(() => readSession(dataDir, session.id)).toThrow(error);
+      expect(() => listSessions(dataDir)).toThrow(error);
+    });
+  });
+
+  it.each([
+    { label: "self predecessor", patch: { id: "api-1" } },
+    {
+      label: "duplicate pane PID",
+      patch: {
+        panes: [
+          { pid: 123, starttime: 456 },
+          { pid: 123, starttime: 457 },
+        ],
+      },
+    },
+  ])("rejects a pending completed Respawn fence with $label", async ({ patch }) => {
+    const dataDir = await newDataDir();
+    const { spawnIntent: _intent, ...accepted } = acceptedSession();
+    const session: SessionRecord = {
+      ...accepted,
+      status: "budget_limited",
+      stopReason: "token_budget",
+      closeoutOwner: false,
+    };
+    const corrupt = {
+      ...session,
+      pendingCompletedRespawnSource: { ...completedRespawnSource, ...patch },
+    };
+    const error = "Invalid durable spawn metadata: completed respawn source";
+
+    expect(() => writeSession(dataDir, corrupt)).toThrow(error);
+    writeSession(dataDir, session);
+    writeFileSync(sessionFilePath(dataDir, session.project, session.id), JSON.stringify(corrupt));
+    expect(() => readSession(dataDir, session.id)).toThrow(error);
+    expect(() => listSessions(dataDir)).toThrow(error);
+  });
+
+  it.each([
+    { label: "invalid pane PID", panes: [{ pid: 0, starttime: 456 }] },
+    { label: "invalid pane starttime", panes: [{ pid: 123, starttime: -1 }] },
+    {
+      label: "duplicate pane PID",
+      panes: [
+        { pid: 123, starttime: 456 },
+        { pid: 123, starttime: 457 },
+      ],
+    },
+  ])("rejects a completed Respawn fence with $label on write and recovery", async ({ panes }) => {
+    const dataDir = await newDataDir();
+    const session = acceptedSession();
+    const corrupt = {
+      ...session,
+      spawnIntent: {
+        ...session.spawnIntent,
+        completedRespawnSource: { ...completedRespawnSource, panes },
+      },
+    };
+    const error = "Invalid durable spawn metadata: completed respawn source";
+
+    expect(() => writeSession(dataDir, corrupt)).toThrow(error);
+    writeSession(dataDir, session);
+    writeFileSync(sessionFilePath(dataDir, session.project, session.id), JSON.stringify(corrupt));
+    expect(() => readSession(dataDir, session.id)).toThrow(error);
+    expect(() => listSessions(dataDir)).toThrow(error);
+  });
+
   it.each(["owner", "suppressed"] as const)(
     "round-trips explicit PR alert intent and internal %s provenance",
     async (kind) => {
@@ -2217,6 +2478,25 @@ describe("durable spawn metadata", () => {
       }
     },
   );
+
+  it("round-trips explicit native authorization in the record and accepted spawn intent", async () => {
+    const dataDir = await newDataDir();
+    const session = acceptedSession();
+    delete session.claudeAccountId;
+    delete session.spawnIntent.request.claudeAccountId;
+    session.useHostAuth = true;
+    session.spawnIntent.request.useHostAuth = true;
+    writeSession(dataDir, session);
+    expect(readSession(dataDir, session.id)).toMatchObject({
+      useHostAuth: true,
+      spawnIntent: { request: { useHostAuth: true } },
+    });
+    expect(listSessions(dataDir)[0]?.useHostAuth).toBe(true);
+    session.spawnIntent.request.authAccountId = null;
+    expect(() => writeSession(dataDir, session)).toThrow(
+      "Invalid durable spawn metadata: request native authorization",
+    );
+  });
 
   it.each(["", "   ", 1, false, {}, []])(
     "rejects invalid managed account selection %j before write and on recovery",
@@ -2451,6 +2731,33 @@ describe("task dispatch publication", () => {
       },
     };
   }
+
+  it("rejects a completed Respawn fence on a task dispatch envelope", () => {
+    const session = queuedSession();
+    session.spawnIntent.completedRespawnSource = completedRespawnSource;
+
+    expect(() => decodeTaskDispatchEnvelope(JSON.stringify(session))).toThrow(
+      "Invalid durable spawn metadata: completed respawn source",
+    );
+  });
+
+  it("rejects a pending completed Respawn fence on a retired task dispatch record", async () => {
+    const dataDir = await newDataDir();
+    const { spawnIntent: _intent, ...accepted } = queuedSession();
+    const session: SessionRecord = {
+      ...accepted,
+      status: "errored",
+      errorSource: "other",
+      closeoutOwner: false,
+    };
+    const corrupt = { ...session, pendingCompletedRespawnSource: completedRespawnSource };
+    const error = "Invalid durable spawn metadata: completed respawn source";
+
+    expect(() => writeSession(dataDir, corrupt)).toThrow(error);
+    writeSession(dataDir, session);
+    writeFileSync(sessionFilePath(dataDir, session.project, session.id), JSON.stringify(corrupt));
+    expect(() => readSession(dataDir, session.id)).toThrow(error);
+  });
 
   it("decodes the immutable queued plan for both new and adopted homes", () => {
     const session = queuedSession();

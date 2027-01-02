@@ -288,7 +288,8 @@ import type * as CloseoutArchive from "../../src/closeout-archive.js";
 import { writeCloseoutArchive } from "../../src/closeout-archive.js";
 import { allowsPrAlertBatch } from "../../src/pr-alert-owner.js";
 import { formatPipelineStepMessage } from "../../src/pipeline.js";
-import { createPage } from "../../src/pages.js";
+import { createPage, pageProjectId } from "../../src/pages.js";
+import { SHEPHERD_PROJECT_ID, shepherdWorkspacePath } from "../../src/shepherd.js";
 import { isSpurReminder, snapshotRequestMessage } from "../../src/snapshots.js";
 import {
   DEFAULT_DAILY_WAKE_MESSAGE,
@@ -1243,6 +1244,7 @@ describe("SessionService", () => {
     });
 
     it("retires the old workspace on native respawn and never reacquires on same-ID reopen", async () => {
+      mockAbsentRespawnSourcePanes();
       const config = configurePrAlerts();
       const sessions = createSessionStore();
       const source = sessionRecord({
@@ -1277,9 +1279,175 @@ describe("SessionService", () => {
       service.dispose();
     });
 
+    it.each(["success", "destination", "destination-retry", "final", "argv-final"] as const)(
+      "journals PR alert ownership during a completed Respawn Restore with outcome %s",
+      async (outcome) => {
+        const config = configurePrAlerts();
+        const source = runningSession({
+          id: "api-source",
+          tmuxSession: "api-source",
+          status: "completed",
+          closeoutOwner: true,
+        });
+        const successor = runningSession({
+          ...(outcome === "argv-final" ? { agent: "opencode" } : {}),
+          status: "errored",
+          error: "prelaunch source refusal",
+          errorSource: "other",
+          launchCommand: "",
+          pendingCompletedRespawnSource: {
+            id: source.id,
+            project: source.project,
+            workspaceId: source.id,
+            tmuxSession: source.tmuxSession,
+            createdAt: source.createdAt,
+            panes: [],
+          },
+        });
+        const sessions = createSessionStore(source, successor);
+        writeWorkspaceState(config.dataDir, source.id, {
+          prAlertOwner: { state: "owned", sessionId: source.id, ownerRollbackId: successor.id },
+        });
+        writeWorkspaceState(config.dataDir, successor.id, {
+          prAlertOwner: {
+            state: "retired",
+            successorWorkspaceId: source.id,
+            successorSessionId: source.id,
+          },
+        });
+        mockAbsentRespawnSourcePanes();
+        mockExitedThenRestoredProcess();
+        const service = await createDisposedSessionService();
+        const retiredSource = {
+          state: "retired",
+          successorWorkspaceId: successor.id,
+          successorSessionId: successor.id,
+        };
+        const ownedSuccessor = {
+          state: "owned",
+          sessionId: successor.id,
+        };
+        if (outcome === "argv-final") {
+          const opencode = await vi.importActual<typeof openCodeModule>(
+            "../../src/agents/opencode.js",
+          );
+          mockOwnershipAgent("opencode");
+          buildAgentLaunchPlanMock.mockImplementation((_agent, prompt) =>
+            opencode.buildOpenCodePlan(prompt),
+          );
+          createTmuxSessionMock.mockImplementation(async ({ beforeLaunch }) => beforeLaunch?.());
+          isProcessRunningInTmuxMock.mockResolvedValue(true);
+        }
+        const authority = service as unknown as {
+          writePrAlertRoleLocked(
+            record: SessionRecord,
+            role: NonNullable<Parameters<typeof writeWorkspaceState>[2]["prAlertOwner"]>,
+          ): void;
+        };
+        const writeRole = authority.writePrAlertRoleLocked.bind(authority);
+        const journal = {
+          kind: "owner",
+          predecessorSessionId: source.id,
+          predecessorWorkspaceId: source.id,
+        };
+        const failure = "simulated Restore write failure";
+        let rejectDestination = outcome === "destination" || outcome === "destination-retry";
+        vi.spyOn(authority, "writePrAlertRoleLocked").mockImplementation((record, role) => {
+          if (role.state === "retired" && record.id === source.id)
+            expect(sessions.get(successor.id)?.prAlertTransfer).toEqual(journal);
+          if (rejectDestination && role.state === "owned" && record.id === successor.id) {
+            rejectDestination = false;
+            throw new Error(failure);
+          }
+          writeRole(record, role);
+        });
+        const write = requireFixtureValue(writeSessionMock.getMockImplementation());
+        writeSessionMock.mockImplementation((dataDir: string, record: SessionRecord) => {
+          if (record.id === successor.id && record.pendingRespawnArgvLaunch) {
+            expect(record.launchCommand).toBe("");
+            expect(record.agentLaunchId).toBeUndefined();
+            expect(record.agentSessionId).toBeUndefined();
+          }
+          if (
+            (outcome === "final" || outcome === "argv-final") &&
+            record.id === successor.id &&
+            record.status === "running" &&
+            !record.prAlertTransfer
+          )
+            throw new Error(failure);
+          write(dataDir, record);
+        });
+
+        if (outcome === "success") {
+          await expect(service.restore(successor.id)).resolves.toMatchObject({ status: "running" });
+          expect(readPrAlertOwnership(config.dataDir, source.id)).toEqual(retiredSource);
+          expect(readPrAlertOwnership(config.dataDir, successor.id)).toEqual(ownedSuccessor);
+          expect(sessions.get(successor.id)?.pendingCompletedRespawnSource).toBeUndefined();
+          expect(sessions.get(successor.id)?.prAlertTransfer).toBeUndefined();
+          expect(sessions.get(source.id)?.closeoutOwner).toBe(false);
+          return;
+        }
+
+        await expect(service.restore(successor.id)).rejects.toThrow(failure);
+        const pending = sessions.get(successor.id);
+        expect(pending?.prAlertTransfer).toEqual(journal);
+        expect(pending?.pendingCompletedRespawnSource).toEqual(
+          successor.pendingCompletedRespawnSource,
+        );
+        expect(readPrAlertOwnership(config.dataDir, source.id)).toEqual(retiredSource);
+        if (outcome === "destination-retry") {
+          mockExitedThenRestoredProcess();
+          await expect(service.restore(successor.id)).resolves.toMatchObject({ status: "running" });
+          expect(readPrAlertOwnership(config.dataDir, source.id)).toEqual(retiredSource);
+          expect(readPrAlertOwnership(config.dataDir, successor.id)).toEqual(ownedSuccessor);
+          expect(sessions.get(successor.id)?.pendingCompletedRespawnSource).toBeUndefined();
+          expect(sessions.get(successor.id)?.prAlertTransfer).toBeUndefined();
+          return;
+        }
+        if (outcome !== "destination")
+          expect(readPrAlertOwnership(config.dataDir, successor.id)).toEqual(ownedSuccessor);
+        if (outcome === "argv-final") expect(pending?.pendingRespawnArgvLaunch).toBeDefined();
+        await expect(service.complete(successor.id, { skipPrCheck: true })).rejects.toThrow();
+        await expect(service.pause(successor.id)).rejects.toThrow(
+          outcome === "argv-final"
+            ? "OpenCode may have received the task"
+            : "settle its PR alert transfer",
+        );
+        expect(sessions.get(successor.id)).toEqual(pending);
+
+        lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: null });
+        terminateDetachedSessionProcessesMock.mockClear();
+        terminateDetachedSessionProcessesMock.mockResolvedValueOnce({ status: "unavailable" });
+        await expect(
+          service.kill(successor.id, { force: true, skipPrCheck: true }),
+        ).rejects.toThrow();
+        expect(terminateDetachedSessionProcessesMock).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ sessionId: successor.id }),
+        );
+        expect(sessions.get(successor.id)).toEqual(pending);
+        expect(readPrAlertOwnership(config.dataDir, source.id)).toEqual(retiredSource);
+
+        terminateDetachedSessionProcessesMock.mockResolvedValue({ status: "clear", matched: 0 });
+        await expect(
+          service.kill(successor.id, { force: true, skipPrCheck: true }),
+        ).resolves.toMatchObject({
+          status: "killed",
+        });
+        expect(sessions.get(successor.id)?.prAlertTransfer).toBeUndefined();
+        expect(sessions.get(successor.id)?.pendingCompletedRespawnSource).toBeUndefined();
+        expect(sessions.get(successor.id)?.pendingRespawnArgvLaunch).toBeUndefined();
+        expect(readPrAlertOwnership(config.dataDir, source.id)).toEqual({
+          state: "owned",
+          sessionId: source.id,
+          ownerRollbackId: successor.id,
+        });
+      },
+    );
+
     it.each(["completed", "killed", "errored"] as const)(
       "carries effective links and configured tags from a %s source",
       async (status) => {
+        if (status === "completed") mockAbsentRespawnSourcePanes();
         loadConfigMock.mockReturnValue({
           ...baseConfig(),
           tags: [{ name: "feature", description: "feature work", color: "#3fb950" }],
@@ -1431,6 +1599,7 @@ describe("SessionService", () => {
     it.each(["hold", "private record", "retired predecessor", "promotion"] as const)(
       "keeps one recipient across injected cross-workspace %s write failure",
       async (phase) => {
+        mockAbsentRespawnSourcePanes();
         const config = configurePrAlerts();
         const sessions = createSessionStore();
         sessions.set("api-1", sessionRecord({ id: "api-1", status: "completed" }));
@@ -1503,7 +1672,8 @@ describe("SessionService", () => {
       },
     );
 
-    it("tombstones a failed cross-workspace successor before restoring predecessor rights", async () => {
+    it("returns alert rights after prelaunch failure and transfers them on successful Restore", async () => {
+      mockAbsentRespawnSourcePanes();
       const config = configurePrAlerts();
       const sessions = createSessionStore();
       sessions.set("api-1", sessionRecord({ id: "api-1", status: "completed" }));
@@ -1535,16 +1705,22 @@ describe("SessionService", () => {
         restored = true;
       });
       await service.restore("api-2");
-      expect(readPrAlertOwnership(config.dataDir, "api-2").state).toBe("retired");
       expect(readPrAlertOwnership(config.dataDir, "api-1")).toEqual({
-        state: "owned",
-        sessionId: "api-1",
-        ownerRollbackId: "api-2",
+        state: "retired",
+        successorWorkspaceId: "api-2",
+        successorSessionId: "api-2",
       });
+      expect(readPrAlertOwnership(config.dataDir, "api-2")).toEqual({
+        state: "owned",
+        sessionId: "api-2",
+      });
+      expect(sessions.get("api-2")?.pendingCompletedRespawnSource).toBeUndefined();
+      expect(sessions.get("api-2")?.prAlertTransfer).toBeUndefined();
       service.dispose();
     });
 
     it("retains successor alert rights after accepted startup followed by sidecar failure", async () => {
+      mockAbsentRespawnSourcePanes();
       const config = configurePrAlerts();
       const sessions = createSessionStore();
       sessions.set("api-1", sessionRecord({ id: "api-1", status: "completed" }));
@@ -1575,6 +1751,7 @@ describe("SessionService", () => {
     });
 
     it("holds foreground transfer provenance without launch intent after restart", async () => {
+      mockAbsentRespawnSourcePanes();
       const config = configurePrAlerts();
       const sessions = createSessionStore();
       sessions.set("api-1", sessionRecord({ id: "api-1", status: "completed" }));
@@ -1583,7 +1760,10 @@ describe("SessionService", () => {
       });
       reserveNextSessionIdMock.mockResolvedValue("api-2");
       workspaceExistsMock.mockReturnValue(true);
-      createTmuxSessionMock.mockRejectedValueOnce(new Error("uncertain native launch"));
+      createTmuxSessionMock.mockImplementationOnce(async ({ beforeLaunch }) => {
+        beforeLaunch?.();
+        throw new Error("uncertain native launch");
+      });
       const first = await createDisposedSessionService();
       await expect(first.respawn("api-1")).rejects.toThrow("uncertain native launch");
       expect(sessions.get("api-2")?.spawnIntent).toBeUndefined();
@@ -1606,6 +1786,7 @@ describe("SessionService", () => {
     it.each(["retired", "helper"] as const)(
       "preserves %s suppression and [] on respawn and its next descendant",
       async (lineage) => {
+        mockAbsentRespawnSourcePanes();
         const config = configurePrAlerts();
         const sessions = createSessionStore();
         const source = sessionRecord({
@@ -1670,6 +1851,7 @@ describe("SessionService", () => {
     });
 
     it("retains [] suppression through queued respawn and native restart recovery", async () => {
+      mockAbsentRespawnSourcePanes();
       const config = configurePrAlerts();
       config.projects.api.path = TEST_DATA_DIR;
       config.admission.maxLiveSessions = 2;
@@ -1725,6 +1907,7 @@ describe("SessionService", () => {
     });
 
     it("settles pending cross-workspace transfer through completeDesk's sorted lock union", async () => {
+      mockAbsentRespawnSourcePanes();
       const config = configurePrAlerts();
       config.admission.maxLiveSessions = 1;
       const sessions = createSessionStore();
@@ -1856,6 +2039,7 @@ describe("SessionService", () => {
     ] as const)(
       "retains successor authority through $action after $submission native submission",
       async ({ action, submission }) => {
+        mockAbsentRespawnSourcePanes();
         const config = configurePrAlerts();
         config.admission.maxLiveSessions = 1;
         const sessions = createSessionStore();
@@ -1963,6 +2147,7 @@ describe("SessionService", () => {
     it.each(recoveryRaces)(
       "never steals queued transfer authority on restart: %s",
       async (race) => {
+        mockAbsentRespawnSourcePanes();
         const config = configurePrAlerts();
         config.admission.maxLiveSessions = 1;
         const sessions = createSessionStore();
@@ -5946,6 +6131,7 @@ describe("SessionService", () => {
             session.worktreePath,
             undefined,
             session.agentSessionId,
+            undefined,
           );
           expect(firstWorkCache.has(session.id)).toBe(false);
           service.dispose();
@@ -10737,6 +10923,7 @@ describe("SessionService", () => {
   );
 
   it("respawns with outbound capability while retaining the carried Telegram wrapper", async () => {
+    mockAbsentRespawnSourcePanes();
     mockClaudeJsonlState("waiting");
     loadConfigMock.mockReturnValue(
       configWithTelegram({
@@ -11085,6 +11272,7 @@ describe("SessionService", () => {
   });
 
   it("does not let a mode-less session pick up the project default on respawn", async () => {
+    mockAbsentRespawnSourcePanes();
     mockClaudeJsonlState("waiting");
     loadConfigMock.mockReturnValue(configWithModes());
     const sessions = createSessionStore();
@@ -11258,6 +11446,7 @@ describe("SessionService", () => {
   });
 
   it("degrades a stale carried mode to no-mode instead of throwing on respawn", async () => {
+    mockAbsentRespawnSourcePanes();
     mockClaudeJsonlState("waiting");
     loadConfigMock.mockReturnValue(configWithModes());
     const sessions = createSessionStore();
@@ -12914,6 +13103,7 @@ describe("SessionService", () => {
   it.each(["respawn", "handoff"] as const)(
     "preserves reasoning intent through %s preflight and actual spawn",
     async (action) => {
+      if (action === "respawn") mockAbsentRespawnSourcePanes();
       const config: ReturnType<typeof baseConfig> & {
         projects: { api: { reasoningEffort?: AppConfig["projects"][string]["reasoningEffort"] } };
       } = baseConfig();
@@ -12969,6 +13159,7 @@ describe("SessionService", () => {
   it.each(["respawn", "handoff"] as const)(
     "drops old reasoning on agent switch or explicit clear without a project default in %s",
     async (action) => {
+      if (action === "respawn") mockAbsentRespawnSourcePanes();
       mockClaudeJsonlState("waiting");
       workspaceExistsMock.mockReturnValue(true);
       const sessions = createSessionStore();
@@ -28319,6 +28510,7 @@ describe("SessionService", () => {
 
   describe("managed authorization lifecycle", () => {
     beforeEach(isolateSessionSlotTool);
+    afterEach(() => vi.unstubAllEnvs());
 
     function registration(provider: "claude" | "codex", accountId = "primary"): AuthRegistration {
       return {
@@ -28350,6 +28542,329 @@ describe("SessionService", () => {
         sessions: [],
       });
     }
+
+    function seedHostCodexIdentity(email = "host@example.test"): void {
+      const directory = join(TEST_HOME, ".codex");
+      mkdirSync(directory, { recursive: true });
+      const claims = Buffer.from(JSON.stringify({ email })).toString("base64url");
+      writeFileSync(
+        join(directory, "auth.json"),
+        JSON.stringify({ tokens: { id_token: `header.${claims}.signature` } }),
+      );
+    }
+
+    it("projects only distinct native identities alongside Spur profiles", async () => {
+      seedManagedAccounts("codex");
+      seedHostCodexIdentity("same@example.test");
+      authProxyGetStateMock.mockResolvedValue({
+        accounts: [
+          {
+            id: "primary",
+            provider: "codex",
+            status: "ready",
+            identity: { email: "SAME@example.test" },
+          },
+        ],
+        sessions: [],
+      });
+      const service = await createDisposedSessionService();
+      expect(await service.listAuthorizationAccounts("codex")).not.toHaveProperty("hostIdentities");
+      const opts = { includeHost: true, project: "api" };
+      const matching = await service.listAuthorizationAccounts("codex", opts);
+      expect(matching.hostIdentities).toEqual({});
+      expect(matching.accounts).toContainEqual(
+        expect.objectContaining({ id: "primary", identity: { email: "SAME@example.test" } }),
+      );
+
+      seedHostCodexIdentity();
+      const distinct = await service.listAuthorizationAccounts("codex", opts);
+      expect(distinct.accounts).toEqual(matching.accounts);
+      expect(distinct.hostIdentities).toEqual({ codex: { email: "host@example.test" } });
+    });
+
+    it("offers and admits a matching native login when the Spur profile is signed out", async () => {
+      seedManagedAccounts("codex");
+      seedHostCodexIdentity();
+      authProxyGetStateMock.mockResolvedValue({
+        accounts: [
+          {
+            id: "primary",
+            provider: "codex",
+            status: "sign-in-required",
+            identity: { email: "host@example.test" },
+          },
+          {
+            id: "backup",
+            provider: "codex",
+            status: "ready",
+            identity: { email: "other@example.test" },
+          },
+        ],
+        sessions: [],
+      });
+      const sessions = createSessionStore();
+      const service = await createDisposedSessionService();
+      const catalog = await service.listAuthorizationAccounts("codex", {
+        includeHost: true,
+        project: "api",
+      });
+      expect(catalog.accounts).toContainEqual(
+        expect.objectContaining({
+          id: "primary",
+          authenticated: false,
+          identity: { email: "host@example.test" },
+        }),
+      );
+      expect(catalog.hostIdentities).toEqual({ codex: { email: "host@example.test" } });
+      await service.spawn({ project: "api", prompt: "hello", agent: "codex", useHostAuth: true });
+      expect(sessions.get("api-1")?.useHostAuth).toBe(true);
+      expect(authProxyRegisterSessionMock).not.toHaveBeenCalled();
+    });
+
+    it("scopes native account reads to configured, bootstrap, Shepherd and page targets", async () => {
+      seedManagedAccounts("codex");
+      seedHostCodexIdentity();
+      const bootstrapPath = join(TEST_DATA_DIR, "not-created");
+      readConfigRegistryFileMock.mockReturnValue({
+        configPaths: ["/tmp/spur.yaml"],
+        unconfiguredProjects: [{ id: "bootstrap", prefix: "bt", path: bootstrapPath }],
+      });
+      const page = createPage(TEST_DATA_DIR, { id: "account-picker", title: "Account picker" });
+      const service = await createDisposedSessionService();
+      const managedOnly = await service.listAuthorizationAccounts("codex");
+      expect(await service.listAuthorizationAccounts("codex", { includeHost: true })).toEqual(
+        managedOnly,
+      );
+      expect(
+        await service.listAuthorizationAccounts("codex", {
+          includeHost: true,
+          project: "missing",
+        }),
+      ).toEqual(managedOnly);
+      for (const project of ["api", "bootstrap", SHEPHERD_PROJECT_ID, pageProjectId(page.id)]) {
+        expect(
+          await service.listAuthorizationAccounts("codex", { includeHost: true, project }),
+        ).toEqual({ ...managedOnly, hostIdentities: { codex: { email: "host@example.test" } } });
+      }
+      expect(existsSync(bootstrapPath)).toBe(false);
+      expect(existsSync(shepherdWorkspacePath(TEST_DATA_DIR))).toBe(false);
+    });
+
+    it.each(["project flags", "global config"] as const)(
+      "hides and refuses the native Codex login with custom provider from %s",
+      async (source) => {
+        seedManagedAccounts("codex");
+        seedHostCodexIdentity();
+        if (source === "project flags") {
+          const config = baseConfig();
+          loadConfigMock.mockReturnValue({
+            ...config,
+            projects: {
+              ...config.projects,
+              api: { ...config.projects.api, codexArgs: ["--oss"] },
+            },
+          });
+        } else {
+          const { readCodexUserConfig } = await import("../../src/agents/codex.js");
+          vi.mocked(readCodexUserConfig).mockResolvedValue('model_provider = "custom"');
+        }
+        const service = await createDisposedSessionService();
+        const catalog = await service.listAuthorizationAccounts("codex", {
+          includeHost: true,
+          project: "api",
+        });
+        expect(catalog.accounts).toHaveLength(2);
+        expect(catalog.hostIdentities).toEqual({});
+        await expect(
+          service.spawn({
+            project: "api",
+            prompt: "hello",
+            agent: "codex",
+            useHostAuth: true,
+          }),
+        ).rejects.toThrow("configured Codex provider");
+        expect(createTmuxSessionMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(["environment", "settings helper", "settings environment", "relative config"] as const)(
+      "hides and refuses the native Claude login with %s overrides",
+      async (source) => {
+        seedManagedAccounts("claude");
+        const configDir = join(TEST_HOME, "claude-config");
+        mkdirSync(configDir);
+        writeFileSync(
+          join(configDir, ".claude.json"),
+          JSON.stringify({
+            oauthAccount: { emailAddress: "host@example.test" },
+          }),
+        );
+        vi.stubEnv("CLAUDE_CONFIG_DIR", source === "relative config" ? "claude-config" : configDir);
+        if (source === "environment") vi.stubEnv("ANTHROPIC_API_KEY", "fixture");
+        if (source === "settings helper") {
+          writeFileSync(
+            join(configDir, "settings.json"),
+            JSON.stringify({ apiKeyHelper: "/bin/fixture" }),
+          );
+        }
+        if (source === "settings environment") {
+          writeFileSync(
+            join(configDir, "settings.json"),
+            JSON.stringify({
+              env: { ANTHROPIC_AUTH_TOKEN: "fixture" },
+            }),
+          );
+        }
+        const service = await createDisposedSessionService();
+        const catalog = await service.listAuthorizationAccounts("claude", {
+          includeHost: true,
+          project: "api",
+        });
+        expect(catalog.accounts).toHaveLength(2);
+        expect(catalog.hostIdentities).toEqual({});
+        await expect(
+          service.spawn({
+            project: "api",
+            prompt: "hello",
+            agent: "claude",
+            useHostAuth: true,
+          }),
+        ).rejects.toThrow(
+          source === "relative config" ? "relative CLAUDE_CONFIG_DIR" : "OAuth is overridden",
+        );
+        expect(createTmuxSessionMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(["spawn", "spawnInBackground"] as const)(
+      "%s selects a distinct native login beside a ready managed pool",
+      async (method) => {
+        seedManagedAccounts("codex");
+        seedHostCodexIdentity();
+        const sessions = createSessionStore();
+        const service = await createDisposedSessionService();
+        const view = await service[method]({
+          project: "api",
+          prompt: "hello",
+          agent: "codex",
+          useHostAuth: true,
+        });
+        await vi.waitFor(() => expect(createTmuxSessionMock).toHaveBeenCalled());
+        expect(sessions.get("api-1")?.useHostAuth).toBe(true);
+        expect(view).not.toHaveProperty("useHostAuth");
+        expect(view).not.toHaveProperty("auth");
+        expect(authProxyRegisterSessionMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      ["spawn", false],
+      ["spawnInBackground", true],
+    ] as const)("%s pins the admitted native Claude root", async (method, customConfig) => {
+      seedManagedAccounts("claude");
+      const configDir = join(TEST_HOME, customConfig ? "custom-claude" : ".claude");
+      mkdirSync(configDir);
+      writeFileSync(
+        join(customConfig ? configDir : TEST_HOME, ".claude.json"),
+        JSON.stringify({ oauthAccount: { emailAddress: "native@example.test" } }),
+      );
+      vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
+      createSessionStore();
+      const service = await createDisposedSessionService();
+      await service[method]({
+        project: "api",
+        agent: "claude",
+        prompt: "hello",
+        useHostAuth: true,
+      });
+      await vi.waitFor(() => {
+        expect(createAgentSubmitAckBindingMock).toHaveBeenCalledWith(
+          "claude",
+          expect.objectContaining({ claudeConfigDir: configDir, freshLaunch: true }),
+        );
+      });
+      expect(buildAgentLaunchPlanMock).toHaveBeenCalledWith(
+        "claude",
+        expect.any(String),
+        expect.objectContaining({
+          nativeClaude: customConfig ? { homeDir: TEST_HOME, configDir } : { homeDir: TEST_HOME },
+        }),
+      );
+      if (customConfig) {
+        expect(setupAgentHooksMock).toHaveBeenCalledWith(
+          expect.objectContaining({ claudeConfigDir: configDir }),
+        );
+      }
+      expect(authProxyRegisterSessionMock).not.toHaveBeenCalled();
+    });
+
+    it.each(["matching", "unknown", "leased", "conflicting"] as const)(
+      "refuses %s native authorization before launching",
+      async (reason) => {
+        seedManagedAccounts("codex");
+        if (reason !== "unknown") seedHostCodexIdentity();
+        if (reason === "matching") {
+          authProxyGetStateMock.mockResolvedValue({
+            accounts: [
+              {
+                id: "primary",
+                provider: "codex",
+                status: "ready",
+                identity: { email: "host@example.test" },
+              },
+            ],
+            sessions: [],
+          });
+        }
+        if (reason === "leased") {
+          loadConfigMock.mockReturnValue({
+            ...baseConfig(),
+            authRotation: { ...baseConfig().authRotation, leaseUrl: "http://127.0.0.1:4320" },
+          });
+        }
+        const sessions = createSessionStore();
+        const service = await createDisposedSessionService();
+        await expect(
+          service.spawn({
+            project: "api",
+            prompt: "hello",
+            agent: "codex",
+            useHostAuth: true,
+            ...(reason === "conflicting" ? { authAccountId: null } : {}),
+          }),
+        ).rejects.toThrow(
+          reason === "conflicting"
+            ? "cannot be combined"
+            : reason === "leased"
+              ? "authorization lease"
+              : "No distinct native",
+        );
+        expect(sessions.size).toBe(0);
+        expect(createTmuxSessionMock).not.toHaveBeenCalled();
+        expect(authProxyRegisterSessionMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it("retains the admitted native choice on launch failure for a later Respawn", async () => {
+      seedManagedAccounts("codex");
+      seedHostCodexIdentity();
+      const sessions = createSessionStore();
+      createTmuxSessionMock.mockRejectedValueOnce(new Error("native launch refused"));
+      tmuxSessionExistsMock.mockResolvedValue(false);
+      const service = await createDisposedSessionService();
+      await expect(
+        service.spawn({
+          project: "api",
+          prompt: "hello",
+          agent: "codex",
+          useHostAuth: true,
+        }),
+      ).rejects.toThrow("native launch refused");
+      const failed = requireFixtureValue(sessions.get("api-1"));
+      expect(failed).toMatchObject({ status: "errored", useHostAuth: true });
+      const { resolveRespawnRequest } = await loadSessionServiceModule();
+      expect(resolveRespawnRequest(failed)).toHaveProperty("useHostAuth", true);
+    });
 
     it("keeps native direct launch when no managed pool exists", async () => {
       createSessionStore();
@@ -29451,6 +29966,162 @@ describe("SessionService", () => {
         service.dispose();
       });
 
+      it.each([false, true])(
+        "keeps a selected native login with a ready managed pool on restore (restart=%s)",
+        async (restart) => {
+          seedManagedAccounts("codex");
+          const fixture = nativeFixture("openai");
+          const sessions = createSessionStore(
+            runningSession({
+              agent: "codex",
+              agentSessionId: "native-thread",
+              status: restart ? "running" : "stopped",
+              useHostAuth: true,
+            }),
+          );
+          if (!restart) mockExitedThenRestoredProcess();
+          const service = await createDisposedSessionService();
+          await service.restore("api-1", { restart });
+          expect(authProxyRegisterSessionMock).not.toHaveBeenCalled();
+          expect(buildAgentResumePlanMock).toHaveBeenCalledWith(
+            "codex",
+            "native-thread",
+            expect.any(String),
+            expect.anything(),
+          );
+          expect(readFileSync(fixture.path, "utf8")).toBe(fixture.contents);
+          expect(sessions.get("api-1")?.useHostAuth).toBe(true);
+        },
+      );
+
+      it("rejects a relative native Claude root before restart teardown", async () => {
+        vi.stubEnv("CLAUDE_CONFIG_DIR", "relative-auth");
+        const source = runningSession({
+          agent: "claude",
+          agentSessionId: "native-claude-id",
+          useHostAuth: true,
+        });
+        const sessions = createSessionStore(source);
+        const service = await createDisposedSessionService();
+        await expect(service.restore(source.id, { restart: true })).rejects.toThrow(
+          "relative CLAUDE_CONFIG_DIR",
+        );
+        expect(sessions.get(source.id)?.status).toBe("running");
+        expect(killTmuxSessionMock).not.toHaveBeenCalled();
+        expect(createTmuxSessionMock).not.toHaveBeenCalled();
+      });
+
+      it("uses the admitted Claude root when restoring a native conversation", async () => {
+        const configDir = join(TEST_HOME, "restore-claude");
+        mkdirSync(configDir);
+        vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
+        const source = runningSession({
+          status: "stopped",
+          agent: "claude",
+          agentSessionId: "native-claude-id",
+          useHostAuth: true,
+        });
+        createSessionStore(source);
+        mockOwnershipAgent("claude");
+        mockExitedThenRestoredProcess();
+        const service = await createDisposedSessionService();
+        await service.restore(source.id);
+        const nativeClaude = { homeDir: TEST_HOME, configDir };
+        expect(buildAgentRestorePlanMock).toHaveBeenCalledWith(
+          "claude",
+          source.worktreePath,
+          expect.any(String),
+          expect.objectContaining({ agentSessionId: source.agentSessionId, nativeClaude }),
+        );
+        expect(buildAgentResumePlanMock).toHaveBeenCalledWith(
+          "claude",
+          source.agentSessionId,
+          expect.any(String),
+          expect.objectContaining({ nativeClaude }),
+        );
+        expect(createAgentSubmitAckBindingMock).toHaveBeenCalledWith(
+          "claude",
+          expect.objectContaining({ claudeConfigDir: configDir }),
+        );
+        expect(authProxyRegisterSessionMock).not.toHaveBeenCalled();
+      });
+
+      it.each(["restore", "restart", "relaunch"] as const)(
+        "uses the recorded native Claude launch profile during %s",
+        async (action) => {
+          const nativeClaude = {
+            homeDir: TEST_HOME,
+            configDir: join(TEST_HOME, "original-claude"),
+          };
+          const claude = await vi.importActual<typeof claudeModule>("../../src/agents/claude.js");
+          const agentSessionId = "recorded-claude-id";
+          const source = runningSession({
+            status: action === "restore" ? "stopped" : "running",
+            agent: "claude",
+            agentSessionId,
+            useHostAuth: true,
+            launchCommand: claude.buildClaudePlan("", { nativeClaude, sessionId: agentSessionId })
+              .launchCommand,
+          });
+          const file = claude.sessionFilePathForId(
+            source.worktreePath,
+            agentSessionId,
+            nativeClaude.configDir,
+          );
+          mkdirSync(dirname(file), { recursive: true });
+          writeFileSync(file, "");
+          vi.stubEnv("CLAUDE_CONFIG_DIR", join(TEST_HOME, "different-daemon-claude"));
+          createSessionStore(source);
+          mockOwnershipAgent("claude");
+          if (action !== "restart") mockExitedThenRestoredProcess();
+          const service = await createDisposedSessionService();
+          if (action === "relaunch") {
+            await service.send(source.id, { message: "continue", queue: false });
+          } else {
+            await service.restore(source.id, { restart: action === "restart" });
+          }
+          expect(buildAgentResumePlanMock).toHaveBeenCalledWith(
+            "claude",
+            agentSessionId,
+            expect.any(String),
+            expect.objectContaining({ nativeClaude }),
+          );
+          expect(authProxyRegisterSessionMock).not.toHaveBeenCalled();
+        },
+      );
+
+      it.each(["missing", "malformed"] as const)(
+        "refuses Restart before teardown with a %s recorded native Claude profile",
+        async (fault) => {
+          const claude = await vi.importActual<typeof claudeModule>("../../src/agents/claude.js");
+          const source = runningSession({
+            agent: "claude",
+            agentSessionId: "missing-pinned-id",
+            useHostAuth: true,
+            launchCommand:
+              fault === "malformed"
+                ? "command env -u CLAUDE_CONFIG_DIR claude"
+                : claude.buildClaudePlan("", {
+                    nativeClaude: {
+                      homeDir: TEST_HOME,
+                      configDir: join(TEST_HOME, "missing-claude"),
+                    },
+                    sessionId: "missing-pinned-id",
+                  }).launchCommand,
+          });
+          const sessions = createSessionStore(source);
+          const service = await createDisposedSessionService();
+          await expect(service.restore(source.id, { restart: true })).rejects.toThrow(
+            fault === "malformed"
+              ? "profile is malformed"
+              : "pinned Claude transcript is unavailable",
+          );
+          expect(sessions.get(source.id)?.status).toBe("running");
+          expect(killTmuxSessionMock).not.toHaveBeenCalled();
+          expect(createTmuxSessionMock).not.toHaveBeenCalled();
+        },
+      );
+
       it("keeps managed fresh fallback when no native identity exists", async () => {
         seedManagedAccounts("codex");
         createSessionStore(
@@ -29557,6 +30228,1007 @@ describe("SessionService", () => {
       );
     });
 
+    it("keeps inherited native authorization or replaces it with the Respawn choice", async () => {
+      const { resolveRespawnRequest } = await loadSessionServiceModule();
+      const native = runningSession({ status: "completed", useHostAuth: true });
+      expect(resolveRespawnRequest(native)).toHaveProperty("useHostAuth", true);
+      expect(resolveRespawnRequest(native, { agent: "codex" })).not.toHaveProperty("useHostAuth");
+      for (const authAccountId of ["backup", null]) {
+        const request = resolveRespawnRequest(native, { authAccountId });
+        expect(request).toHaveProperty("authAccountId", authAccountId);
+        expect(request).not.toHaveProperty("useHostAuth");
+      }
+      const legacy = runningSession({ status: "completed", claudeAccountId: "legacy" });
+      const request = resolveRespawnRequest(legacy, { useHostAuth: true });
+      expect(request).toHaveProperty("useHostAuth", true);
+      expect(request).not.toHaveProperty("claudeAccountId");
+    });
+
+    it("validates an explicit Respawn account before stopping the completed source", async () => {
+      seedManagedAccounts("codex");
+      const source = runningSession({ status: "completed", agent: "codex" });
+      createSessionStore(source);
+      const service = await createDisposedSessionService();
+      await expect(service.respawn(source.id, { authAccountId: "missing" })).rejects.toThrow(
+        "Unknown codex authorization account: missing",
+      );
+      await expect(service.respawn(source.id, { useHostAuth: true })).rejects.toThrow(
+        "No distinct native",
+      );
+      expect(killTmuxSessionMock).not.toHaveBeenCalled();
+      expect(createTmuxSessionMock).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["foreground", false],
+      ["queued", false],
+      ["foreground", true],
+      ["queued", true],
+    ] as const)(
+      "gates completed Respawn on final %s authorization (quota refusal: %s)",
+      async (delivery, rejectQuota) => {
+        seedManagedAccounts("claude");
+        mockClaudeJsonlState("waiting");
+        const config = baseConfig();
+        loadConfigMock.mockReturnValue({
+          ...config,
+          admission: {
+            ...config.admission,
+            memoryGuard: { ...config.admission.memoryGuard, shedEnabled: false },
+          },
+          projects: {
+            ...config.projects,
+            api: { ...config.projects.api, worktree: true, preflight: { prompt: "Pick branch" } },
+          },
+        });
+        function setAvailableMemory(availableBytes: number) {
+          readHostMemoryMock.mockReturnValue({
+            totalBytes: 65_000_000 * 1024,
+            availableBytes,
+            swapTotalBytes: 0,
+            swapFreeBytes: 0,
+          });
+        }
+        setAvailableMemory(delivery === "queued" ? 7_000_000_000 : 20_000_000_000);
+        const source = runningSession({
+          id: "api-source",
+          tmuxSession: "api-source",
+          status: "completed",
+          closeoutOwner: true,
+        });
+        const sessions = createSessionStore(source);
+        let sourceAlive = true;
+        const order: string[] = [];
+        const reap = await import("../../src/sidecars/reap.js");
+        vi.spyOn(reap, "readProcessStarttime").mockImplementation(async (pid) => pid + 1);
+        lookupTmuxSessionPanePidsMock.mockImplementation(async (name) => ({
+          status: "ok",
+          panePids: name === source.tmuxSession && sourceAlive ? [101, 202] : [],
+        }));
+        killTmuxSessionMock.mockImplementation(async (name) => {
+          if (name === source.tmuxSession) {
+            order.push("source kill");
+            sourceAlive = false;
+          }
+        });
+        terminateDetachedSessionProcessesMock.mockImplementation(async ({ sessionId }) => {
+          if (sessionId === source.id) order.push("source sweep");
+          return { status: "clear", matched: 0 };
+        });
+        createTmuxSessionMock.mockImplementation(async ({ beforeLaunch }) => {
+          if (delivery === "queued") {
+            expect(sessions.get("api-1")?.spawnIntent).toMatchObject({
+              phase: "workspace_ready",
+              submission: { state: "pending" },
+            });
+          }
+          beforeLaunch?.();
+          if (delivery === "queued") {
+            expect(sessions.get("api-1")?.spawnIntent?.phase).toBe("launching");
+          }
+          order.push("successor launch");
+        });
+        runSpawnPreflightMock.mockImplementation(async () => {
+          order.push("preflight");
+          return { noProjectBranchRequirements: true };
+        });
+        const { AuthorizationCooldownError } = await import("../../src/auth-accounts.js");
+        authProxyRegisterSessionMock
+          .mockImplementationOnce(async () => {
+            order.push("initial auth");
+            return registration("claude");
+          })
+          .mockImplementation(async () => {
+            order.push("final auth");
+            if (rejectQuota) throw new AuthorizationCooldownError("Final authorization cooled");
+            return registration("claude");
+          });
+        const service = await createDisposedSessionService();
+        const respawn = service.respawn(source.id, {
+          authAccountId: "primary",
+          ...(rejectQuota && delivery === "queued"
+            ? {
+                attachments: [
+                  { name: "retry.txt", data: Buffer.from("keep for restore").toString("base64") },
+                ],
+              }
+            : {}),
+        });
+        const result = respawn.catch((error: unknown) => error);
+        if (delivery === "queued") {
+          await vi.waitFor(() => expect(sessions.get("api-1")?.spawnIntent).toBeDefined());
+          expect(sessions.get("api-1")?.spawnIntent?.completedRespawnSource).toMatchObject({
+            id: source.id,
+            panes: [{ pid: 101 }, { pid: 202 }],
+          });
+          expect((await service.get("api-1")).spawnIntent).not.toHaveProperty(
+            "completedRespawnSource",
+          );
+          expect(order).toEqual(["initial auth"]);
+          setAvailableMemory(20_000_000_000);
+          await (service as unknown as { runMemoryShedTick(): Promise<void> }).runMemoryShedTick();
+        }
+        if (rejectQuota) {
+          expect(await result).toMatchObject({
+            statusCode: 409,
+            payload: { code: "account_cooldown", provider: "claude" },
+          });
+          expect(order).toEqual(["initial auth", "preflight", "final auth", "final auth"]);
+          expect(sessions.get(source.id)).toMatchObject({
+            status: "completed",
+            closeoutOwner: true,
+          });
+          expect(sourceAlive).toBe(true);
+          expect(authProxyRevokeSessionMock).not.toHaveBeenCalledWith(source.id);
+          if (delivery === "queued") {
+            const failed = sessions.get("api-1");
+            expect(failed?.pendingCompletedRespawnSource?.id).toBe(source.id);
+            expect(failed?.startupAttachmentIds).toHaveLength(1);
+            expect(removeWorktreeMock).not.toHaveBeenCalled();
+            expect(
+              existsSync(
+                join(artifactDirForSession("api-1"), failed?.startupAttachmentIds?.[0] ?? ""),
+              ),
+            ).toBe(true);
+            expect(authProxyRevokeSessionMock).toHaveBeenCalledWith("api-1");
+            expect(sessions.get("api-1")?.spawnIntent).toBeUndefined();
+          }
+        } else {
+          expect(await result).toMatchObject({ id: "api-1", status: "running" });
+          expect(order).toEqual([
+            "initial auth",
+            "preflight",
+            "final auth",
+            "source kill",
+            "source sweep",
+            "successor launch",
+          ]);
+          expect(sourceAlive).toBe(false);
+        }
+      },
+    );
+
+    it.each(["foreground", "queued"] as const)(
+      "guards a budget-held completed Respawn on %s Restore",
+      async (delivery) => {
+        seedManagedAccounts("claude");
+        mockClaudeJsonlState("waiting");
+        const config = baseConfig();
+        config.admission.memoryGuard.shedEnabled = false;
+        loadConfigMock.mockReturnValue({
+          ...config,
+          projects: {
+            ...config.projects,
+            api: {
+              ...config.projects.api,
+              worktree: true,
+              preflight: { prompt: "Pick branch" },
+              tokenBudget: 50,
+            },
+          },
+        });
+        function setMemory(availableBytes: number) {
+          readHostMemoryMock.mockReturnValue({
+            totalBytes: 65_000_000 * 1024,
+            availableBytes,
+            swapTotalBytes: 0,
+            swapFreeBytes: 0,
+          });
+        }
+        setMemory(delivery === "queued" ? 7_000_000_000 : 20_000_000_000);
+        const source = runningSession({
+          id: "api-source",
+          tmuxSession: "api-source",
+          status: "completed",
+          closeoutOwner: true,
+          agentSessionId: "source-transcript",
+        });
+        const sessions = createSessionStore(source);
+        let sourceAlive = true;
+        let successorAlive = false;
+        const order: string[] = [];
+        const reap = await import("../../src/sidecars/reap.js");
+        const starttime = vi
+          .spyOn(reap, "readProcessStarttime")
+          .mockImplementation(async (pid) => pid + 1);
+        lookupTmuxSessionPanePidsMock.mockImplementation(async (name) => ({
+          status: "ok",
+          panePids: name === source.tmuxSession && sourceAlive ? [101] : [],
+        }));
+        killTmuxSessionMock.mockImplementation(async (name) => {
+          if (name === source.tmuxSession) {
+            order.push("source kill");
+            sourceAlive = false;
+          }
+        });
+        terminateDetachedSessionProcessesMock.mockImplementation(async ({ sessionId }) => {
+          if (sessionId === source.id) order.push("source sweep");
+          return { status: "clear", matched: 0 };
+        });
+        createTmuxSessionMock.mockImplementation(async ({ beforeLaunch }) => {
+          expect(beforeLaunch).toBeTypeOf("function");
+          beforeLaunch?.();
+          expect(sourceAlive).toBe(false);
+          order.push("successor launch");
+          successorAlive = true;
+        });
+        isProcessRunningInTmuxMock.mockImplementation(async () => successorAlive);
+        authProxyRegisterSessionMock.mockResolvedValue(registration("claude"));
+        runSpawnPreflightMock.mockResolvedValue({
+          noProjectBranchRequirements: true,
+          usage: { inputTokens: 45, outputTokens: 5, totalTokens: 50 },
+        });
+        const initial = await createDisposedSessionService();
+        const respawn = initial
+          .respawn(source.id, { authAccountId: "primary" })
+          .catch((error: unknown) => error);
+        if (delivery === "queued") {
+          await vi.waitFor(() => expect(sessions.get("api-1")?.spawnIntent?.phase).toBe("queued"));
+          setMemory(20_000_000_000);
+          await (initial as unknown as { runMemoryShedTick(): Promise<void> }).runMemoryShedTick();
+        }
+        await respawn;
+        await initial.settleBackgroundSpawns();
+        const held = sessions.get("api-1");
+        expect(held).toMatchObject({
+          status: "budget_limited",
+          closeoutOwner: false,
+          pendingCompletedRespawnSource: { id: source.id, panes: [{ pid: 101, starttime: 102 }] },
+        });
+        expect(held?.spawnIntent).toBeUndefined();
+        expect(sessions.get(source.id)?.closeoutOwner).toBe(true);
+        expect(order).toEqual([]);
+        expect(await initial.get("api-1")).not.toHaveProperty("pendingCompletedRespawnSource");
+        initial.dispose();
+        const service = await createDisposedSessionService();
+        await expect(service.restore("api-1")).rejects.toThrow("exhausted its token budget");
+        expect(order).toEqual([]);
+        expect(sessions.get(source.id)?.closeoutOwner).toBe(true);
+
+        const { AuthorizationCooldownError } = await import("../../src/auth-accounts.js");
+        authProxyRegisterSessionMock.mockRejectedValue(
+          new AuthorizationCooldownError("Restore quota cooled"),
+        );
+        await expect(service.restore("api-1", { overrideTokenBudget: true })).rejects.toMatchObject(
+          {
+            payload: { code: "account_cooldown", provider: "claude" },
+          },
+        );
+        expect(order).toEqual([]);
+        expect(sessions.get("api-1")?.pendingCompletedRespawnSource).toEqual(
+          held?.pendingCompletedRespawnSource,
+        );
+
+        authProxyRegisterSessionMock.mockResolvedValue(registration("claude"));
+        starttime.mockImplementation(async (pid) => pid + 2);
+        await expect(service.restore("api-1")).rejects.toThrow("pane generation changed");
+        expect(authProxyRevokeSessionMock).toHaveBeenCalledExactlyOnceWith("api-1");
+        expect(order).toEqual([]);
+        expect(sessions.get(source.id)?.closeoutOwner).toBe(true);
+        expect(sessions.get("api-1")?.pendingCompletedRespawnSource).toEqual(
+          held?.pendingCompletedRespawnSource,
+        );
+
+        starttime.mockImplementation(async (pid) => pid + 1);
+        authProxyRegisterSessionMock.mockImplementation(async () => {
+          order.push("successor auth");
+          return registration("claude");
+        });
+        await expect(service.restore("api-1")).resolves.toMatchObject({
+          status: "running",
+          closeoutOwner: true,
+        });
+        expect(order).toEqual([
+          "successor auth",
+          "source kill",
+          "source sweep",
+          "successor launch",
+        ]);
+        expect(sessions.get("api-1")?.pendingCompletedRespawnSource).toBeUndefined();
+        expect(sessions.get(source.id)?.closeoutOwner).toBe(false);
+        expect(buildAgentRestorePlanMock).not.toHaveBeenCalled();
+        expect(buildAgentResumePlanMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it("retains the foreground Respawn checkout and startup files after a source fence refusal", async () => {
+      const config = baseConfig();
+      config.projects.api.worktree = true;
+      loadConfigMock.mockReturnValue(config);
+      const source = runningSession({
+        id: "api-source",
+        tmuxSession: "api-source",
+        status: "completed",
+      });
+      const sessions = createSessionStore(source);
+      let sourcePanePid = 101;
+      const reap = await import("../../src/sidecars/reap.js");
+      vi.spyOn(reap, "readProcessStarttime").mockImplementation(async (pid) => pid + 1);
+      lookupTmuxSessionPanePidsMock.mockImplementation(async (name) => ({
+        status: "ok",
+        panePids: name === source.tmuxSession ? [sourcePanePid] : [],
+      }));
+      const worktreePath = join(TEST_DATA_DIR, "successor-checkout");
+      mkdirSync(worktreePath);
+      createWorktreeMock.mockImplementation(async () => {
+        sourcePanePid = 202;
+        return worktreePath;
+      });
+      const service = await createDisposedSessionService();
+      await expect(
+        service.respawn(source.id, {
+          attachments: [
+            { name: "retry.txt", data: Buffer.from("keep for restore").toString("base64") },
+          ],
+        }),
+      ).rejects.toThrow("pane generation changed");
+      const failed = sessions.get("api-1");
+      expect(failed).toMatchObject({
+        worktreePath,
+        pendingCompletedRespawnSource: { id: source.id },
+        startupAttachmentIds: [expect.any(String)],
+      });
+      expect(
+        existsSync(join(artifactDirForSession("api-1"), failed?.startupAttachmentIds?.[0] ?? "")),
+      ).toBe(true);
+      expect(removeWorktreeMock).not.toHaveBeenCalled();
+      expect(killTmuxSessionMock).not.toHaveBeenCalledWith(source.tmuxSession);
+      expect(createTmuxSessionMock).not.toHaveBeenCalled();
+    });
+
+    function pendingCompletedRespawnFixture(agent: "claude" | "codex" | "opencode") {
+      const source = runningSession({
+        id: "api-source",
+        tmuxSession: "api-source",
+        status: "completed",
+        closeoutOwner: true,
+      });
+      const successor = runningSession({
+        agent,
+        status: "errored",
+        error: "initial launch refused",
+        errorSource: "other",
+        launchCommand: "",
+        pendingCompletedRespawnSource: {
+          id: source.id,
+          project: source.project,
+          createdAt: source.createdAt,
+          workspaceId: source.id,
+          tmuxSession: source.tmuxSession,
+          panes: [],
+        },
+      });
+      mockAbsentRespawnSourcePanes();
+      isProcessRunningInTmuxMock.mockResolvedValue(false);
+      return { source, successor, sessions: createSessionStore(source, successor) };
+    }
+
+    it("compensates a pending Respawn binding acquired after Restore disconnects", async () => {
+      seedManagedAccounts("claude");
+      const { successor, sessions } = pendingCompletedRespawnFixture("claude");
+      const { endpoint: _endpoint, token: _token, ...auth } = registration("claude");
+      sessions.set(successor.id, { ...successor, auth });
+      let grant: (registration: AuthRegistration) => void = () => {};
+      const registrationResult = new Promise<AuthRegistration>((resolve) => {
+        grant = resolve;
+      });
+      authProxyRegisterSessionMock.mockImplementation(() => registrationResult);
+      const controller = new AbortController();
+      const connectionLost = new Error("Restore client disconnected");
+      const service = await createDisposedSessionService();
+      const result = service
+        .restore(successor.id, {}, { signal: controller.signal })
+        .catch((error: unknown) => error);
+      await Promise.race([
+        vi.waitFor(() => expect(authProxyRegisterSessionMock).toHaveBeenCalledTimes(1)),
+        result.then((error) => {
+          throw error;
+        }),
+      ]);
+      controller.abort(connectionLost);
+      expect(await result).toMatchObject({ statusCode: 499, code: "restore_cancelled" });
+      expect(authProxyRevokeSessionMock).not.toHaveBeenCalled();
+      grant(registration("claude"));
+      await vi.waitFor(() =>
+        expect(authProxyRevokeSessionMock).toHaveBeenCalledExactlyOnceWith(successor.id),
+      );
+      expect(sessions.get(successor.id)?.pendingCompletedRespawnSource).toEqual(
+        successor.pendingCompletedRespawnSource,
+      );
+      expect(createTmuxSessionMock).not.toHaveBeenCalled();
+    });
+
+    it("compensates a pending Respawn binding when Restore disconnects during source teardown", async () => {
+      seedManagedAccounts("claude");
+      const { source, successor, sessions } = pendingCompletedRespawnFixture("claude");
+      const { endpoint: _endpoint, token: _token, ...auth } = registration("claude");
+      const completedSource = requireFixtureValue(successor.pendingCompletedRespawnSource);
+      completedSource.panes = [{ pid: 101, starttime: 102 }];
+      sessions.set(successor.id, { ...successor, auth });
+      authProxyRegisterSessionMock.mockResolvedValue(registration("claude"));
+      const reap = await import("../../src/sidecars/reap.js");
+      vi.spyOn(reap, "readProcessStarttime").mockImplementation(async (pid) => pid + 1);
+      lookupTmuxSessionPanePidsMock.mockImplementation(async (name) => ({
+        status: "ok",
+        panePids: name === source.tmuxSession ? [101] : [],
+      }));
+      let settleKill = () => {};
+      const sourceKill = new Promise<void>((resolve) => {
+        settleKill = resolve;
+      });
+      killTmuxSessionMock.mockImplementation(async (name) => {
+        if (name === source.tmuxSession) await sourceKill;
+      });
+      const controller = new AbortController();
+      const service = await createDisposedSessionService();
+      const result = service
+        .restore(successor.id, {}, { signal: controller.signal })
+        .catch((error: unknown) => error);
+      await vi.waitFor(() => expect(killTmuxSessionMock).toHaveBeenCalledWith(source.tmuxSession));
+      expect(authProxyRegisterSessionMock).toHaveBeenCalledTimes(1);
+      controller.abort();
+      expect(await result).toMatchObject({ statusCode: 499, code: "restore_cancelled" });
+      settleKill();
+      await vi.waitFor(() =>
+        expect(authProxyRevokeSessionMock).toHaveBeenCalledExactlyOnceWith(successor.id),
+      );
+      expect(sessions.get(successor.id)?.pendingCompletedRespawnSource).toEqual(completedSource);
+      expect(createTmuxSessionMock).not.toHaveBeenCalled();
+    });
+
+    it("compensates a pending Respawn binding after a real MCP reservation changes updatedAt", async () => {
+      seedManagedAccounts("claude");
+      const config = baseConfig();
+      loadConfigMock.mockReturnValue({
+        ...config,
+        projects: {
+          api: {
+            ...config.projects.api,
+            sidecars: {
+              server: {
+                command: "pnpm mcp",
+                autoStart: true,
+                ports: { http: { env: "MCP_PORT", start: 8427, end: 8427 } },
+                mcp: { server: "server", portId: "http", path: "/mcp" },
+              },
+            },
+          },
+        },
+      });
+      const { successor, sessions } = pendingCompletedRespawnFixture("claude");
+      const { endpoint: _endpoint, token: _token, ...auth } = registration("claude");
+      sessions.set(successor.id, { ...successor, auth });
+      authProxyRegisterSessionMock.mockResolvedValue(registration("claude"));
+      let completeSidecar = () => {};
+      const startup = new Promise<void>((resolve) => {
+        completeSidecar = resolve;
+      });
+      createTmuxSidecarSessionMock.mockImplementation(() => startup);
+      const controller = new AbortController();
+      const service = await createDisposedSessionService();
+      const result = service
+        .restore(successor.id, {}, { signal: controller.signal })
+        .catch((error: unknown) => error);
+      await vi.waitFor(() => expect(createTmuxSidecarSessionMock).toHaveBeenCalledTimes(1));
+      expect(sessions.get(successor.id)?.updatedAt).not.toBe(successor.updatedAt);
+      expect(sessions.get(successor.id)?.sidecarPorts).toEqual({ server: { MCP_PORT: 8427 } });
+      expect(authProxyRegisterSessionMock).toHaveBeenCalledTimes(1);
+      controller.abort();
+      expect(await result).toMatchObject({ statusCode: 499, code: "restore_cancelled" });
+      expect(authProxyRevokeSessionMock).not.toHaveBeenCalled();
+      completeSidecar();
+      await vi.waitFor(() =>
+        expect(authProxyRevokeSessionMock).toHaveBeenCalledExactlyOnceWith(successor.id),
+      );
+      expect(sessions.get(successor.id)?.pendingCompletedRespawnSource).toEqual(
+        successor.pendingCompletedRespawnSource,
+      );
+      expect(createTmuxSessionMock).not.toHaveBeenCalled();
+    });
+
+    it("names the completed source when a pending Respawn checkout is unavailable", async () => {
+      const { source, successor, sessions } = pendingCompletedRespawnFixture("claude");
+      workspaceExistsMock.mockReturnValue(false);
+      const service = await createDisposedSessionService();
+      await expect(service.restore(successor.id)).rejects.toThrow(
+        `Retry Respawn from the completed source ${source.id}`,
+      );
+      expect(sessions.get(successor.id)?.pendingCompletedRespawnSource).toEqual(
+        successor.pendingCompletedRespawnSource,
+      );
+      expect(createTmuxSessionMock).not.toHaveBeenCalled();
+    });
+
+    it.each(["bound", "uncertain-live", "uncertain-absent", "before-issue"] as const)(
+      "guards the first OpenCode Respawn Restore when startup is %s",
+      async (outcome) => {
+        const { source, successor, sessions } = pendingCompletedRespawnFixture("opencode");
+        const opencode = await vi.importActual<typeof openCodeModule>(
+          "../../src/agents/opencode.js",
+        );
+        mockOwnershipAgent("opencode");
+        buildAgentLaunchPlanMock.mockImplementation((_agent, prompt) =>
+          opencode.buildOpenCodePlan(prompt),
+        );
+        let paneCreated = false;
+        isProcessRunningInTmuxMock.mockImplementation(async () => paneCreated);
+        createTmuxSessionMock.mockImplementation(async ({ beforeLaunch, launchCommand }) => {
+          expect(launchCommand).toContain("--prompt");
+          expect(sessions.get(successor.id)).toMatchObject({
+            launchCommand: "",
+            pendingRespawnArgvLaunch: { launchCommand, agentLaunchId: expect.any(String) },
+          });
+          if (outcome === "before-issue") throw new Error("launch script unavailable");
+          beforeLaunch?.();
+          beforeLaunch?.();
+          if (outcome.startsWith("uncertain")) {
+            paneCreated = outcome === "uncertain-live";
+            throw new Error("tmux stopped responding after launch");
+          }
+          paneCreated = true;
+        });
+        const service = await createDisposedSessionService();
+        if (outcome === "bound") {
+          await expect(service.restore(successor.id)).resolves.toMatchObject({ status: "running" });
+          expect(sessions.get(successor.id)).toMatchObject({
+            agentSessionId: "ses_owned",
+            status: "running",
+          });
+          expect(sessions.get(successor.id)?.pendingRespawnArgvLaunch).toBeUndefined();
+          expect(sessions.get(successor.id)?.pendingCompletedRespawnSource).toBeUndefined();
+          expect(waitForOpenCodeLaunchMessageMock).toHaveBeenCalledWith(
+            "ses_owned",
+            successor.worktreePath,
+          );
+          expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+        } else if (outcome === "before-issue") {
+          await expect(service.restore(successor.id)).rejects.toThrow("launch script unavailable");
+          expect(sessions.get(successor.id)?.pendingRespawnArgvLaunch).toBeUndefined();
+          expect(sessions.get(successor.id)?.pendingCompletedRespawnSource).toEqual(
+            successor.pendingCompletedRespawnSource,
+          );
+        } else {
+          await expect(service.restore(successor.id)).rejects.toThrow(
+            "OpenCode may have received the task",
+          );
+          expect(sessions.get(successor.id)?.pendingRespawnArgvLaunch).toBeDefined();
+          expect(await service.get(successor.id)).not.toHaveProperty("pendingRespawnArgvLaunch");
+          service.dispose();
+          const restarted = await createDisposedSessionService();
+          await expect(restarted.restore(successor.id)).rejects.toThrow(
+            "OpenCode may have received the task",
+          );
+          await expect(restarted.respawn(source.id)).rejects.toThrow(
+            "OpenCode may have received the task",
+          );
+          expect(createTmuxSessionMock).toHaveBeenCalledTimes(1);
+          expect(resolveNewOpenCodeSessionIdMock).not.toHaveBeenCalled();
+          if (outcome === "uncertain-absent") {
+            lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: null });
+            await expect(
+              restarted.kill(successor.id, { force: true, skipPrCheck: true }),
+            ).resolves.toMatchObject({ status: "killed" });
+            expect(sessions.get(successor.id)?.pendingRespawnArgvLaunch).toBeUndefined();
+            expect(createTmuxSessionMock).toHaveBeenCalledTimes(1);
+          }
+        }
+      },
+    );
+
+    it.each(["missing", "nonregular"] as const)(
+      "rejects a %s retained Codex startup attachment before completed-source teardown",
+      async (artifact) => {
+        seedManagedAccounts("codex");
+        const { source, successor, sessions } = pendingCompletedRespawnFixture("codex");
+        const { endpoint: _endpoint, token: _token, ...auth } = registration("codex");
+        const completedSource = requireFixtureValue(successor.pendingCompletedRespawnSource);
+        completedSource.panes = [{ pid: 101, starttime: 102 }];
+        const id = "startup.jpg";
+        sessions.set(successor.id, {
+          ...successor,
+          auth,
+          worktreePath: TEST_DATA_DIR,
+          startupAttachmentIds: [id],
+        });
+        authProxyRegisterSessionMock.mockResolvedValue({ ...registration("codex"), generation: 2 });
+        lookupTmuxSessionPanePidsMock.mockImplementation(async (name) => ({
+          status: "ok",
+          panePids: name === source.tmuxSession ? [101] : [],
+        }));
+        const reap = await import("../../src/sidecars/reap.js");
+        vi.spyOn(reap, "readProcessStarttime").mockImplementation(async (pid) => pid + 1);
+        if (artifact === "nonregular") {
+          const path = join(TEST_DATA_DIR, id);
+          mkdirSync(path);
+          readSessionArtifactMock.mockReturnValue({ id, path, name: id });
+        }
+
+        const service = await createDisposedSessionService();
+        const startMcp = vi.spyOn(
+          service as unknown as { startMcpSidecars(): Promise<unknown> },
+          "startMcpSidecars",
+        );
+        await expect(service.restore(successor.id)).rejects.toThrow(
+          "Cannot verify Codex startup attachments",
+        );
+        expect(startMcp).not.toHaveBeenCalled();
+        expect(killTmuxSessionMock).not.toHaveBeenCalled();
+        expect(terminateDetachedSessionProcessesMock).not.toHaveBeenCalled();
+        expect(createTmuxSessionMock).not.toHaveBeenCalled();
+        expect(authProxyRevokeSessionMock).toHaveBeenCalledExactlyOnceWith(successor.id);
+        expect(sessions.get(successor.id)?.pendingRespawnArgvLaunch).toBeUndefined();
+        expect(sessions.get(successor.id)?.pendingCompletedRespawnSource).toEqual(completedSource);
+      },
+    );
+
+    it.each([
+      "sessions symlink",
+      "home symlink",
+      "nested symlink",
+      "nonregular rollout",
+      "invalid-prior-header",
+      "empty-prior-rollout",
+    ] as const)(
+      "rejects %s in the private Codex inventory before completed-source teardown",
+      async (invalid) => {
+        seedManagedAccounts("codex");
+        const { source, successor, sessions } = pendingCompletedRespawnFixture("codex");
+        const { endpoint: _endpoint, token: _token, ...auth } = registration("codex");
+        const completedSource = requireFixtureValue(successor.pendingCompletedRespawnSource);
+        completedSource.panes = [{ pid: 101, starttime: 102 }];
+        const id = "startup.jpg";
+        const path = join(TEST_DATA_DIR, id);
+        writeFileSync(path, "exact startup image");
+        readSessionArtifactMock.mockReturnValue({ id, path, name: id });
+        sessions.set(successor.id, {
+          ...successor,
+          auth,
+          worktreePath: TEST_DATA_DIR,
+          startupAttachmentIds: [id],
+        });
+        authProxyRegisterSessionMock.mockResolvedValue({ ...registration("codex"), generation: 2 });
+        lookupTmuxSessionPanePidsMock.mockImplementation(async (name) => ({
+          status: "ok",
+          panePids: name === source.tmuxSession ? [101] : [],
+        }));
+        const reap = await import("../../src/sidecars/reap.js");
+        vi.spyOn(reap, "readProcessStarttime").mockImplementation(async (pid) => pid + 1);
+        const home = join(TEST_DATA_DIR, "codex-private");
+        const rollouts = join(home, "sessions");
+        codexHookHomePathMock.mockReturnValue(home);
+        if (invalid === "nonregular rollout") {
+          mkdirSync(join(rollouts, "nested", "rollout.jsonl"), { recursive: true });
+        } else if (invalid === "invalid-prior-header" || invalid === "empty-prior-rollout") {
+          mkdirSync(rollouts, { recursive: true });
+          const header = JSON.stringify({ type: "session_meta", payload: { cwd: TEST_DATA_DIR } });
+          writeFileSync(
+            join(rollouts, "rollout-prior.jsonl"),
+            invalid === "invalid-prior-header" ? `${header}\n` : "",
+          );
+        } else if (invalid === "nested symlink") {
+          mkdirSync(rollouts, { recursive: true });
+          symlinkSync(TEST_DATA_DIR, join(rollouts, "nested"));
+        } else {
+          const target = join(TEST_DATA_DIR, "unowned");
+          mkdirSync(join(target, "sessions"), { recursive: true });
+          if (invalid === "sessions symlink") mkdirSync(home);
+          symlinkSync(target, invalid === "home symlink" ? home : rollouts);
+        }
+
+        const service = await createDisposedSessionService();
+        const startMcp = vi.spyOn(
+          service as unknown as { startMcpSidecars(): Promise<unknown> },
+          "startMcpSidecars",
+        );
+        await expect(service.restore(successor.id)).rejects.toThrow(
+          "private Codex rollout inventory",
+        );
+        expect(ensureSessionSlotToolMock).not.toHaveBeenCalled();
+        expect(startMcp).not.toHaveBeenCalled();
+        expect(killTmuxSessionMock).not.toHaveBeenCalled();
+        expect(terminateDetachedSessionProcessesMock).not.toHaveBeenCalled();
+        expect(createTmuxSessionMock).not.toHaveBeenCalled();
+        expect(authProxyRevokeSessionMock).toHaveBeenCalledExactlyOnceWith(successor.id);
+        expect(sessions.get(successor.id)?.pendingRespawnArgvLaunch).toBeUndefined();
+        expect(sessions.get(successor.id)?.pendingCompletedRespawnSource).toEqual(completedSource);
+      },
+    );
+
+    it.each([
+      "verified-image",
+      "assistant-append",
+      "image-only",
+      "settings-only",
+      "changed-receipt",
+      "changed-foreground",
+      "changed-pane",
+      "pre-argv-inventory-drift",
+      "uncertain-live",
+      "uncertain-absent",
+      "text",
+    ] as const)("guards the first Codex Respawn Restore with %s startup", async (scenario) => {
+      if (scenario === "settings-only") vi.useRealTimers();
+      seedManagedAccounts("codex");
+      const { source, successor, sessions } = pendingCompletedRespawnFixture("codex");
+      const codex = await vi.importActual<typeof codexModule>("../../src/agents/codex.js");
+      const hasImage = scenario !== "text";
+      let boundPaneChanged = false;
+      const artifactId = "startup.jpg";
+      const artifactPath = join(TEST_DATA_DIR, artifactId);
+      const imageBytes = Buffer.from("exact startup image");
+      const cwd = join(TEST_DATA_DIR, "codex-restore-worktree");
+      mkdirSync(cwd, { recursive: true });
+      const imagePrompt = "Use the unique attached reference";
+      const prompt =
+        scenario === "verified-image" || scenario === "changed-receipt"
+          ? imagePrompt
+          : hasImage
+            ? ""
+            : "Send this as normal Codex text";
+      const { endpoint: _endpoint, token: _token, ...auth } = registration("codex");
+      const activeRegistration = { ...registration("codex"), generation: 2 };
+      authProxyRegisterSessionMock.mockResolvedValue(activeRegistration);
+      sessions.set(successor.id, {
+        ...successor,
+        auth,
+        worktreePath: cwd,
+        prompt,
+        ...(hasImage ? { startupAttachmentIds: [artifactId] } : {}),
+      });
+      if (hasImage) {
+        writeFileSync(artifactPath, imageBytes);
+        verifyPaneAgentLaunchMock.mockResolvedValue(true);
+        if (scenario === "changed-foreground")
+          verifyPaneAgentLaunchMock.mockResolvedValueOnce(true).mockResolvedValue(false);
+        if (scenario === "changed-pane")
+          verifyPaneAgentLaunchMock.mockResolvedValueOnce(true).mockImplementationOnce(async () => {
+            boundPaneChanged = true;
+            return true;
+          });
+        readSessionArtifactMock.mockReturnValue({
+          id: artifactId,
+          path: artifactPath,
+          name: artifactId,
+        });
+      }
+      mockOwnershipAgent("codex");
+      buildAgentLaunchPlanMock.mockImplementation((_agent, prompt, options) =>
+        codex.buildCodexPlan(prompt, options),
+      );
+      let paneCreated = false;
+      isProcessRunningInTmuxMock.mockImplementation(async () => paneCreated);
+      findAgentSessionIdMock.mockResolvedValue("global-sibling");
+      const root = join(TEST_DATA_DIR, "codex-argv-private");
+      codexHookHomePathMock.mockReturnValue(root);
+      const rolloutFile = join(root, "sessions", "rollout-new.jsonl");
+      const priorRollout = join(dirname(rolloutFile), "rollout-old.jsonl");
+      if (scenario === "image-only") mkdirSync(root);
+      if (scenario === "pre-argv-inventory-drift")
+        mkdirSync(dirname(rolloutFile), { recursive: true });
+      if (scenario === "verified-image") {
+        mkdirSync(dirname(rolloutFile), { recursive: true });
+        const timestamp = new Date(0).toISOString();
+        writeFileSync(
+          priorRollout,
+          JSON.stringify({
+            type: "session_meta",
+            timestamp,
+            payload: { id: "older-private-thread", cwd, timestamp },
+          }) + "\n",
+        );
+      }
+      const privateId = "019d00e2-364b-7292-8e93-9bf5f1e0ad03";
+      const scan = vi.spyOn(await import("../../src/agents/codex.js"), "scanCodexStartupReceipt");
+      if (scenario === "changed-receipt" || scenario === "assistant-append") {
+        scan.mockImplementation(async (...args) => {
+          const pass = await codex.scanCodexStartupReceipt(...args);
+          if (pass?.outcome.kind !== "confirmed") return pass;
+          let changed = false;
+          return {
+            ...pass,
+            revalidate: () => {
+              const valid = pass.revalidate();
+              if (valid && !changed) {
+                changed = true;
+                if (scenario === "changed-receipt") {
+                  writeFileSync(
+                    rolloutFile,
+                    readFileSync(rolloutFile, "utf8").replace(imagePrompt, "Rewritten task"),
+                  );
+                }
+                appendFileSync(
+                  rolloutFile,
+                  JSON.stringify({
+                    type: "response_item",
+                    timestamp: new Date().toISOString(),
+                    payload: {
+                      type: "message",
+                      role: "assistant",
+                      content: [{ type: "output_text", text: "I received the reference." }],
+                    },
+                  }) + "\n",
+                );
+              }
+              return valid;
+            },
+          };
+        });
+      }
+      createTmuxSessionMock.mockImplementation(async ({ beforeLaunch, launchCommand }) => {
+        expect(launchCommand.includes("--image")).toBe(hasImage);
+        if (scenario === "verified-image") expect(launchCommand.split(imagePrompt)).toHaveLength(2);
+        if (hasImage)
+          expect(sessions.get(successor.id)?.pendingRespawnArgvLaunch).toMatchObject({
+            launchCommand,
+            auth: { provider: "codex", generation: 2 },
+          });
+        else expect(sessions.get(successor.id)?.pendingRespawnArgvLaunch).toBeUndefined();
+        if (scenario === "pre-argv-inventory-drift") {
+          writeFileSync(rolloutFile, "{}\n");
+        }
+        beforeLaunch?.();
+        if (scenario.startsWith("uncertain")) {
+          paneCreated = scenario === "uncertain-live";
+          throw new Error("tmux response lost after image startup");
+        }
+        paneCreated = true;
+        if (hasImage) {
+          mkdirSync(dirname(rolloutFile), { recursive: true });
+          const timestamp = new Date().toISOString();
+          const records = [
+            { type: "session_meta", timestamp, payload: { id: privateId, cwd, timestamp } },
+            ...(scenario === "settings-only"
+              ? [{ type: "event_msg", timestamp, payload: { type: "thread_settings_applied" } }]
+              : [
+                  {
+                    type: "event_msg",
+                    timestamp,
+                    payload: { type: "task_started", turn_id: "first" },
+                  },
+                  {
+                    type: "response_item",
+                    timestamp,
+                    payload: {
+                      type: "message",
+                      role: "user",
+                      content: [
+                        {
+                          type: "input_text",
+                          text: `<image name=[Image #1] path="${artifactPath}">`,
+                        },
+                        {
+                          type: "input_image",
+                          image_url: `data:image/jpeg;base64,${imageBytes.toString("base64")}`,
+                        },
+                        { type: "input_text", text: "</image>" },
+                        ...(prompt ? [{ type: "input_text", text: prompt }] : []),
+                      ],
+                    },
+                  },
+                ]),
+          ];
+          writeFileSync(
+            rolloutFile,
+            records.map((record) => JSON.stringify(record)).join("\n") + "\n",
+          );
+          readCodexRolloutStateMock.mockResolvedValue({
+            rollout: { filePath: rolloutFile, state: "working" },
+            rateLimit: null,
+            threadId: privateId,
+          });
+        }
+      });
+      const service = await createDisposedSessionService();
+      if (scenario === "pre-argv-inventory-drift") {
+        await expect(service.restore(successor.id)).rejects.toThrow(
+          "private Codex rollout inventory",
+        );
+        expect(paneCreated).toBe(false);
+        expect(scan).not.toHaveBeenCalled();
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+        expect(authProxyRevokeSessionMock).toHaveBeenCalledExactlyOnceWith(successor.id);
+        expect(sessions.get(successor.id)?.pendingRespawnArgvLaunch).toBeUndefined();
+        expect(sessions.get(successor.id)?.pendingCompletedRespawnSource).toEqual(
+          successor.pendingCompletedRespawnSource,
+        );
+        return;
+      }
+      if (scenario === "changed-pane") {
+        vi.spyOn(
+          service as unknown as {
+            paneGenerationMatches(): Promise<boolean>;
+          },
+          "paneGenerationMatches",
+        ).mockImplementation(async () => !boundPaneChanged);
+      }
+      if (
+        scenario.startsWith("uncertain") ||
+        scenario === "settings-only" ||
+        scenario === "changed-receipt" ||
+        scenario === "changed-foreground" ||
+        scenario === "changed-pane"
+      ) {
+        await expect(service.restore(successor.id)).rejects.toThrow(
+          "Codex may have received the task",
+        );
+        expect(authProxyRevokeSessionMock).not.toHaveBeenCalled();
+        expect(await service.getConversation(successor.id)).toMatchObject({ entries: [] });
+        service.dispose();
+        const restarted = await createDisposedSessionService();
+        await expect(restarted.restore(successor.id)).rejects.toThrow(
+          "Codex may have received the task",
+        );
+        await expect(restarted.respawn(source.id)).rejects.toThrow(
+          "Codex may have received the task",
+        );
+        if (
+          scenario === "settings-only" ||
+          scenario === "changed-receipt" ||
+          scenario === "changed-foreground" ||
+          scenario === "changed-pane"
+        )
+          expect(scan).toHaveBeenCalled();
+        if (scenario === "changed-foreground" || scenario === "changed-pane")
+          expect(verifyPaneAgentLaunchMock).toHaveBeenCalledTimes(2);
+        if (scenario === "uncertain-absent") {
+          lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: null });
+          await expect(
+            restarted.kill(successor.id, { force: true, skipPrCheck: true }),
+          ).resolves.toMatchObject({ status: "killed" });
+          expect(authProxyRevokeSessionMock).toHaveBeenCalledExactlyOnceWith(successor.id);
+          expect(sessions.get(successor.id)?.pendingRespawnArgvLaunch).toBeUndefined();
+        }
+      } else {
+        await expect(service.restore(successor.id)).resolves.toMatchObject({ status: "running" });
+        expect(sessions.get(successor.id)?.pendingRespawnArgvLaunch).toBeUndefined();
+        if (hasImage) {
+          expect(sessions.get(successor.id)?.agentSessionId).toBe(privateId);
+          expect(readCodexRolloutStateMock).toHaveBeenCalledWith(join(root, "sessions"));
+          expect(scan).toHaveBeenCalledWith(
+            join(root, "sessions"),
+            expect.objectContaining({
+              nativeSessionId: privateId,
+              worktreePath: cwd,
+              message: prompt,
+              boundary: "input_received",
+              offsets: scenario === "verified-image" ? { [priorRollout]: 0 } : {},
+            }),
+            expect.any(AbortSignal),
+            undefined,
+          );
+          expect(findAgentSessionIdMock).not.toHaveBeenCalled();
+          expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+        } else {
+          expect(sendMessageToTmuxMock).toHaveBeenCalledWith(
+            successor.id,
+            expect.stringContaining("Send this as normal Codex text"),
+            expect.anything(),
+          );
+        }
+      }
+      expect(createTmuxSessionMock).toHaveBeenCalledTimes(1);
+    });
+
     describe("handoff auth", () => {
       async function handoffTo(
         agent: "claude" | "codex",
@@ -29592,6 +31264,27 @@ describe("SessionService", () => {
         const { endpoint: _endpoint, token: _token, ...auth } = registration("claude", "backup");
         return auth;
       })();
+
+      it.each(["claude", "codex"] as const)(
+        "carries native authorization only for a same-provider %s handoff",
+        async (agent) => {
+          seedManagedAccounts("claude");
+          mockClaudeJsonlState("waiting");
+          const sessions = createSessionStore(runningSession({ useHostAuth: true }));
+          workspaceExistsMock.mockReturnValue(true);
+          reserveNextSessionIdMock.mockResolvedValue("api-2");
+          const service = await createDisposedSessionService();
+          const successor = await service.handoff(
+            "api-1",
+            { agent },
+            { todoActor: { kind: "human", origin: "cli" } },
+          );
+          expect(sessions.get(successor.id)?.useHostAuth).toBe(
+            agent === "claude" ? true : undefined,
+          );
+          expect(authProxyRegisterSessionMock).not.toHaveBeenCalled();
+        },
+      );
 
       it("carries a pinned account to a same-provider successor", async () => {
         const service = await handoffTo("claude", pinned);
@@ -36829,6 +38522,67 @@ describe("SessionService", () => {
       });
     }
 
+    it.each(["claude", "codex"] as const)(
+      "replays accepted native authorization for %s without rechecking the account picker",
+      async (agent) => {
+        durableConfig();
+        setRecoveryMemory(7_000_000_000);
+        const nativeDirectory = join(TEST_HOME, agent === "claude" ? "native-claude" : ".codex");
+        mkdirSync(nativeDirectory, { recursive: true });
+        const nativeAuth = join(nativeDirectory, agent === "claude" ? ".claude.json" : "auth.json");
+        if (agent === "claude") {
+          vi.stubEnv("CLAUDE_CONFIG_DIR", nativeDirectory);
+          writeFileSync(
+            nativeAuth,
+            JSON.stringify({ oauthAccount: { emailAddress: "native@example.test" } }),
+          );
+        } else {
+          const claims = Buffer.from(JSON.stringify({ email: "native@example.test" })).toString(
+            "base64url",
+          );
+          writeFileSync(
+            nativeAuth,
+            JSON.stringify({ tokens: { id_token: `header.${claims}.signature` } }),
+          );
+        }
+        const metadata = await vi.importActual<typeof metadataModule>("../../src/metadata.js");
+        readSessionMock.mockImplementation(metadata.readSession);
+        writeSessionMock.mockImplementation(metadata.writeSession);
+        listSessionsMock.mockImplementation(metadata.listSessions);
+        const first = await createDisposedSessionService();
+        const accepted = await first.spawnInBackground({
+          project: "api",
+          agent,
+          prompt: "replay native authorization",
+          useHostAuth: true,
+        });
+        expect(metadata.readSession(TEST_DATA_DIR, accepted.id)).toMatchObject({
+          useHostAuth: true,
+          spawnIntent: { phase: "queued", request: { useHostAuth: true } },
+        });
+        first.dispose();
+        await first.settleBackgroundSpawns();
+        rmSync(nativeAuth);
+        const restored = await createDisposedSessionService();
+        setRecoveryMemory(20_000_000_000);
+        await (restored as unknown as DurableService).runMemoryShedTick();
+        await restored.settleBackgroundSpawns();
+        const record = metadata.readSession(TEST_DATA_DIR, accepted.id);
+        expect(record).toMatchObject({ status: "running", useHostAuth: true });
+        expect(record?.spawnIntent).toBeUndefined();
+        if (agent === "claude") {
+          expect(buildAgentLaunchPlanMock).toHaveBeenCalledWith(
+            "claude",
+            expect.any(String),
+            expect.objectContaining({
+              nativeClaude: { homeDir: TEST_HOME, configDir: nativeDirectory },
+            }),
+          );
+        }
+        expect(authProxyRegisterSessionMock).not.toHaveBeenCalled();
+      },
+    );
+
     it.each([
       ["deferred", "supported", undefined, ["high"]],
       ["deferred", "unsupported", "high", ["low"]],
@@ -38803,6 +40557,7 @@ describe("SessionService", () => {
     });
 
     it("preserves transferred successor ownership through queued replay after respawn completion cleared predecessor", async () => {
+      mockAbsentRespawnSourcePanes();
       mockClaudeJsonlState("waiting");
       const config = baseConfig();
       config.projects.api.path = TEST_DATA_DIR;
@@ -38852,6 +40607,80 @@ describe("SessionService", () => {
       expect(sessions.get(accepted.id)?.closeoutOwner).toBe(true);
       expect(sessions.get(source.id)?.closeoutOwner).toBe(false);
       expect(reserveNextSessionIdMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("revokes authorization acquired after queue acceptance when completed Respawn refuses a stale pane after recovery", async () => {
+      const config = baseConfig();
+      config.projects.api.path = TEST_DATA_DIR;
+      config.admission.memoryGuard.shedEnabled = false;
+      loadConfigMock.mockReturnValue(config);
+      setMemory(7_000_000_000);
+      const source = sessionRecord({
+        id: "api-source",
+        tmuxSession: "api-source",
+        agent: "claude",
+        status: "completed",
+        closeoutOwner: true,
+        worktreePath: TEST_DATA_DIR,
+      });
+      const sessions = createSessionStore(source);
+      const reap = await import("../../src/sidecars/reap.js");
+      const starttime = vi.spyOn(reap, "readProcessStarttime").mockResolvedValue(1);
+      lookupTmuxSessionPanePidsMock.mockImplementation(async (name) => ({
+        status: "ok",
+        panePids: name === source.tmuxSession ? [101] : [],
+      }));
+      const first = await createDisposedSessionService();
+      const respawn = first.respawn(source.id).catch((error: unknown) => error);
+      await vi.waitFor(() =>
+        expect(sessions.get("api-1")?.spawnIntent).toMatchObject({
+          phase: "queued",
+          completedRespawnSource: { panes: [{ pid: 101, starttime: 1 }] },
+        }),
+      );
+      first.dispose();
+      await first.settleBackgroundSpawns();
+      expect(await respawn).toBeInstanceOf(Error);
+      expect(sessions.get("api-1")?.auth).toBeUndefined();
+      expect(authProxyRegisterSessionMock).not.toHaveBeenCalled();
+      authAccountsReadMock.mockReturnValue({
+        schema: 1,
+        accounts: [{ id: "primary", provider: "claude", createdAt: "2026-03-18T09:00:00.000Z" }],
+        pools: { claude: { defaultAccountId: "primary", defaultGeneration: 0, autoRotate: true } },
+      });
+      authProxyGetStateMock.mockResolvedValue({
+        accounts: [{ id: "primary", provider: "claude", status: "ready" }],
+        sessions: [],
+      });
+      authProxyRegisterSessionMock.mockResolvedValue({
+        sessionId: "api-1",
+        provider: "claude",
+        mode: "auto",
+        accountId: null,
+        effectiveAccountId: "primary",
+        generation: 1,
+        endpoint: "http://127.0.0.1:9999",
+        token: "fixture-routing-key",
+      });
+      starttime.mockResolvedValue(2);
+      const recovered = await createDisposedSessionService();
+      setMemory(20_000_000_000);
+      await (recovered as unknown as { runMemoryShedTick(): Promise<void> }).runMemoryShedTick();
+      await recovered.settleBackgroundSpawns();
+      expect(sessions.get("api-1")).toMatchObject({
+        status: "errored",
+        error: expect.stringContaining("pane generation changed"),
+      });
+      expect(sessions.get("api-1")?.spawnIntent).toBeUndefined();
+      expect(sessions.get(source.id)).toMatchObject({ status: "completed", closeoutOwner: true });
+      expect(authProxyRegisterSessionMock).toHaveBeenCalledExactlyOnceWith({
+        sessionId: "api-1",
+        provider: "claude",
+        accountId: null,
+      });
+      expect(authProxyRevokeSessionMock).toHaveBeenCalledExactlyOnceWith("api-1");
+      expect(killTmuxSessionMock).not.toHaveBeenCalledWith(source.tmuxSession);
+      expect(createTmuxSessionMock).not.toHaveBeenCalled();
     });
 
     it("runs the actual OpenCode adapter without requesting an unpinned prelaunch submit binding", async () => {
@@ -43084,6 +44913,7 @@ describe("SessionService", () => {
       "/tmp/spur-worktrees/api/api-1",
       undefined,
       undefined,
+      undefined,
     );
   });
 
@@ -43103,6 +44933,73 @@ describe("SessionService", () => {
       undefined,
       {},
     );
+  });
+
+  it("reads selected native Claude conversation and status from its custom root", async () => {
+    const configDir = join(TEST_HOME, "native-transcripts");
+    const claude = await vi.importActual<typeof claudeModule>("../../src/agents/claude.js");
+    const { launchCommand } = claude.buildClaudePlan("", {
+      sessionId: "native-session-1",
+      nativeClaude: { homeDir: TEST_HOME, configDir },
+    });
+    const session = runningSession({
+      agentSessionId: "native-session-1",
+      useHostAuth: true,
+      launchCommand,
+    });
+    vi.stubEnv("CLAUDE_CONFIG_DIR", join(TEST_HOME, "daemon-root-after-restart"));
+    vi.stubEnv("ANTHROPIC_API_KEY", "changed-after-launch");
+    createSessionStore(session);
+    mockClaudeJsonlState("waiting");
+    mockClaudeSessionStatus("waiting", "idle");
+    readClaudeConversationTailMock.mockResolvedValue(null);
+    const entry = { kind: "message", role: "assistant", text: "native root entry", timestampMs: 1 };
+    readAgentConversationMock.mockResolvedValue([entry]);
+    const service = await createDisposedSessionService();
+
+    expect(await service.getConversation(session.id)).toMatchObject({ entries: [entry] });
+    expect((await service.get(session.id)).state).toBe("waiting");
+    expect(readClaudeConversationTailMock).toHaveBeenCalledWith(
+      session.worktreePath,
+      undefined,
+      session.agentSessionId,
+      configDir,
+    );
+    expect(readAgentConversationMock).toHaveBeenCalledWith("claude", {
+      worktreePath: session.worktreePath,
+      agentSessionId: session.agentSessionId,
+      claudeConfigDir: configDir,
+    });
+    expect(readClaudeJsonlStateMock).toHaveBeenCalledWith(
+      session.worktreePath,
+      undefined,
+      session.agentSessionId,
+      configDir,
+    );
+    expect(readClaudeSessionStatusMock).toHaveBeenCalledWith(
+      session.worktreePath,
+      session.agentSessionId,
+      join(configDir, "sessions"),
+      {},
+    );
+  });
+
+  it("omits Claude transcript and status when the recorded native wrapper is malformed", async () => {
+    const session = runningSession({
+      launchCommand: "command env -u CLAUDE_CONFIG_DIR claude",
+      agentSessionId: "native-session-1",
+      useHostAuth: true,
+    });
+    vi.stubEnv("CLAUDE_CONFIG_DIR", join(TEST_HOME, "daemon-root-after-restart"));
+    createSessionStore(session);
+    const service = await createDisposedSessionService();
+
+    expect(await service.getConversation(session.id)).toMatchObject({ entries: [] });
+    await service.get(session.id);
+    expect(readClaudeConversationTailMock).not.toHaveBeenCalled();
+    expect(readAgentConversationMock).not.toHaveBeenCalled();
+    expect(readClaudeJsonlStateMock).not.toHaveBeenCalled();
+    expect(readClaudeSessionStatusMock).not.toHaveBeenCalled();
   });
 
   it("reads native idle status from the managed Claude home without a recorded native id", async () => {
@@ -51851,6 +53748,7 @@ describe("SessionService", () => {
         ),
       ).toContain("api-2");
 
+      if (action === "complete") mockAbsentRespawnSourcePanes();
       const successor = await service.respawn("api-1");
       expect(successor.slots?.links).toEqual([original, { label: "pr", url: pr.url }]);
       service.dispose();
@@ -64456,7 +66354,7 @@ describe("SessionService", () => {
     expect(sessions.get("api-1")?.error).toBeUndefined();
   });
 
-  it("startSidecar heals a stale errored session even when the agent transcript read rejects", async () => {
+  it("startSidecar heals a stale errored session before reading the agent transcript", async () => {
     loadConfigMock.mockReturnValue({
       ...baseConfig(),
       projects: {
@@ -64480,31 +66378,27 @@ describe("SessionService", () => {
     tmuxSessionExistsMock.mockResolvedValue(true);
     tmuxPaneDeadMock.mockResolvedValue(false);
     isProcessRunningInTmuxMock.mockResolvedValue(true);
-    // The transcript readers swallow their own read errors but not their
-    // `finally { await fd?.close() }` (claude-jsonl-state.ts, cursor-jsonl-state.ts),
-    // so a close failure rejects out of the read. Reject only inside the heal
-    // window — before the sidecar pane exists — and let the post-start enrich
-    // read normally, so this pins the heal alone. Probing decides the heal, and
-    // nothing fallible may run between the promotion write and the status
-    // guard: a heal routed through classifySessionRecord reads the transcript
-    // right after that write, loses this rejection to the fail-closed catch,
-    // and refuses on its stale `errored` snapshot while disk reads `running`.
+    // A transcript close failure before startup must never be on the heal path.
     readClaudeJsonlStateMock.mockImplementation(() =>
       createTmuxSidecarSessionMock.mock.calls.length === 0
         ? Promise.reject(new Error("EIO: i/o error, close"))
         : Promise.resolve(null),
     );
 
-    const { SessionService } = await loadSessionServiceModule();
-    const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+    createTmuxSidecarSessionMock.mockImplementationOnce(
+      async (input: { onCreated?: () => void }) => {
+        expect(readClaudeJsonlStateMock).not.toHaveBeenCalled();
+        input.onCreated?.();
+      },
+    );
+    const service = await createDisposedSessionService();
 
     await service.startSidecar("api-1", "dev");
 
     expect(createTmuxSidecarSessionMock).toHaveBeenCalledTimes(1);
+    expect(readClaudeJsonlStateMock).toHaveBeenCalled();
     expect(sessions.get("api-1")?.status).toBe("running");
-    expect(sessions.get("api-1")?.error).toBe(
-      "Session status detection failed: EIO: i/o error, close",
-    );
+    expect(sessions.get("api-1")?.error).toBeUndefined();
   });
 
   it("startSidecar refuses an errored session whose agent process is gone even when the pane is usable", async () => {
@@ -69663,7 +71557,68 @@ describe("SessionService", () => {
     });
   });
 
+  function mockAbsentRespawnSourcePanes(): void {
+    lookupTmuxSessionPanePidsMock.mockResolvedValue({ status: "ok", panePids: [] });
+  }
+
   describe("respawn", () => {
+    beforeEach(() => {
+      mockAbsentRespawnSourcePanes();
+      reserveNextSessionIdMock.mockResolvedValue("api-2");
+    });
+    it.each(["new pane", "recycled PID", "unreadable probe"] as const)(
+      "refuses completed Respawn after a %s appears in the source fence",
+      async (change) => {
+        mockClaudeJsonlState("waiting");
+        const original = runningSession({ status: "completed", agentLaunchId: "initial" });
+        const sessions = createSessionStore(original);
+        reserveNextSessionIdMock.mockResolvedValue("api-2");
+        let changed = false;
+        const reap = await import("../../src/sidecars/reap.js");
+        vi.spyOn(reap, "readProcessStarttime").mockImplementation(async (pid) =>
+          changed && change === "recycled PID" && pid === 202 ? 2 : 1,
+        );
+        lookupTmuxSessionPanePidsMock.mockImplementation(async (name) => {
+          if (name !== original.tmuxSession) return { status: "ok", panePids: [] };
+          if (changed && change === "unreadable probe") return { status: "unavailable" };
+          return {
+            status: "ok",
+            panePids: changed && change === "new pane" ? [101, 202, 303] : [101, 202, 202],
+          };
+        });
+        createWorktreeMock.mockImplementationOnce(async () => {
+          changed = true;
+          return "/tmp/spur-worktrees/api/api-2";
+        });
+        const service = await createDisposedSessionService();
+        await expect(service.respawn(original.id)).rejects.toMatchObject({ statusCode: 409 });
+        expect(sessions.get(original.id)?.agentLaunchId).toBe("initial");
+        expect(killTmuxSessionMock).not.toHaveBeenCalledWith(original.tmuxSession);
+        expect(terminateDetachedSessionProcessesMock).not.toHaveBeenCalledWith(
+          expect.objectContaining({ sessionId: original.id }),
+        );
+        expect(createTmuxSessionMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it("cleans up a disposed foreground Respawn before mutating its completed source", async () => {
+      mockClaudeJsonlState("waiting");
+      const original = runningSession({ status: "completed", closeoutOwner: true });
+      const sessions = createSessionStore(original);
+      const service = await createDisposedSessionService();
+      createWorktreeMock.mockImplementationOnce(async () => {
+        service.dispose();
+        return "/tmp/spur-worktrees/api/api-2";
+      });
+      await expect(service.respawn(original.id)).rejects.toThrow(
+        "Spawn admission cancelled: disposed",
+      );
+      expect(sessions.get(original.id)).toMatchObject({ status: "completed", closeoutOwner: true });
+      expect(sessions.get("api-2")?.status).toBe("errored");
+      expect(killTmuxSessionMock).not.toHaveBeenCalledWith(original.tmuxSession);
+      expect(createTmuxSessionMock).not.toHaveBeenCalled();
+    });
+
     it.each([false, true])(
       "demotes a respawn source only after successful spawn (failure: %s)",
       async (fail) => {
@@ -69710,7 +71665,7 @@ describe("SessionService", () => {
 
       const result = await service.respawn("api-1");
 
-      expect(result.id).toBe("api-1");
+      expect(result.id).toBe("api-2");
       expect(result.status).toBe("running");
       expect(result.closeoutOwner).toBe(true);
       expect(createWorktreeMock).toHaveBeenCalled();
@@ -69756,7 +71711,7 @@ describe("SessionService", () => {
 
       const result = await service.respawn("api-1");
 
-      expect(result.id).toBe("api-1");
+      expect(result.id).toBe("api-2");
       expect(result.status).toBe("running");
     });
 
@@ -69971,6 +71926,7 @@ describe("SessionService", () => {
     });
 
     it("leaves an open pull request open when killing an errored respawn source", async () => {
+      createWorktreeMock.mockResolvedValue("/tmp/spur-worktrees/api/api-2");
       mockClaudeJsonlState("waiting");
       hasUncommittedChangesMock.mockResolvedValue(false);
       hasUnpushedCommitsMock.mockResolvedValue(false);
@@ -70046,7 +72002,13 @@ describe("SessionService", () => {
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
       const spawnOrder: string[] = [];
+      let sourceAlive = true;
+      lookupTmuxSessionPanePidsMock.mockImplementation(async (name) => ({
+        status: "ok",
+        panePids: sourceAlive && name === "api-1" ? [process.pid] : [],
+      }));
       killTmuxSessionMock.mockImplementationOnce(async () => {
+        sourceAlive = false;
         spawnOrder.push("kill");
       });
       createTmuxSessionMock.mockImplementationOnce(async () => {
@@ -73952,6 +75914,7 @@ describe("SessionService", () => {
         "/tmp/spur-worktrees/api/api-1",
         undefined,
         "sess-abc",
+        undefined,
       );
     });
 
@@ -73976,6 +75939,7 @@ describe("SessionService", () => {
       expect(readClaudeConversationTailMock).toHaveBeenLastCalledWith(
         "/tmp/spur-worktrees/api/api-1",
         readerA,
+        undefined,
         undefined,
       );
     });
@@ -74018,6 +75982,7 @@ describe("SessionService", () => {
       expect(readClaudeConversationTailMock).toHaveBeenLastCalledWith(
         "/tmp/spur-worktrees/api/api-1",
         expect.objectContaining({ lastOffset: 100, totalEntries: 5 }),
+        undefined,
         undefined,
       );
     });
@@ -84845,6 +86810,7 @@ describe("SessionService", () => {
   });
 
   describe("respawn bootstrap", () => {
+    beforeEach(mockAbsentRespawnSourcePanes);
     let projectDir: string;
 
     function seedUnconfigured(entries: registryModule.UnconfiguredProjectEntry[]) {
@@ -96867,6 +98833,7 @@ describe("SessionService", () => {
           record?.worktreePath,
           undefined,
           "ses_2",
+          undefined,
         );
         expect(contexts).toEqual([
           expect.objectContaining({
@@ -101450,6 +103417,7 @@ describe("SessionService", () => {
     });
 
     it("respawn of a completed session sweeps it before spawning the replacement", async () => {
+      mockAbsentRespawnSourcePanes();
       const sessions = createSessionStore();
       sessions.set("api-1", sessionRecord({ id: "api-1", status: "completed" }));
       reserveNextSessionIdMock.mockResolvedValue("api-2");
