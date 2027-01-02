@@ -4447,11 +4447,15 @@ describe("SessionService requests", () => {
             { kind: "consent", id: readInterfaceConsentMock().challenge },
           ]);
           const choices = actual.readTelegramChoices(TEST_DATA_DIR, "api", "agentChat");
-          expect(choices).toHaveLength(2);
+          expect(choices).toEqual([]);
           service.config.projects.api.sources.agentChat = telegramSource;
           await notify();
           expect(fetch).toHaveBeenCalledTimes(2);
           expect(actual.readTelegramChoices(TEST_DATA_DIR, "api", "agentChat")).toEqual(choices);
+          expect(readTelegramConsentRetries(TEST_DATA_DIR, "api-1")).toEqual([]);
+          expect(readTelegramReplyTargetMock().attemptedNotices).toEqual([
+            { kind: "consent", id: readInterfaceConsentMock().challenge },
+          ]);
         } finally {
           service.dispose();
           await service.settleBackgroundSpawns();
@@ -5424,7 +5428,7 @@ describe("SessionService requests", () => {
       });
 
       it.each(["unknown", "429"] as const)(
-        "keeps a staged ordinary keyboard pending after photo progress and keyboard %s",
+        "settles only the ordinary keyboard after photo progress and keyboard %s",
         async (failure) => {
           const service = await telegramService();
           try {
@@ -5447,21 +5451,42 @@ describe("SessionService requests", () => {
                 return Response.json({ ok: true, result: { message_id: 55 } });
               });
             await useRealTelegramReplies();
+            const transport = await vi.importActual<typeof telegramSourceStateModule>(
+              "../../src/telegram-source-state.js",
+            );
+            const errors = await import("../../src/telegram-reply-error.js");
+            const producer = sendTelegramReplyMock.getMockImplementation();
+            if (!producer) throw new Error("missing real reply fixture");
+            let produced: unknown;
+            sendTelegramReplyMock.mockImplementation((source, target, text, options) =>
+              producer(source, target, text, options).catch((error: unknown) => {
+                produced = error;
+                throw error;
+              }),
+            );
             const posting = service.replyToSource("api-1", {
               message: "ordinary reply",
               buttons: [{ text: "Yes", value: "yes" }],
               images: [{ name: "a.png", data: png(10, 10).toString("base64") }],
             });
-            const assertion = expect(posting).rejects.toMatchObject({ messageIds: [55] });
+            const observed = posting.catch((error: unknown) => error);
             await vi.advanceTimersByTimeAsync(10);
-            await assertion;
+            const error = await observed;
+            expect(error).toBe(produced);
+            expect(error).toBeInstanceOf(transport.TelegramReplyPartialError);
+            expect(error).not.toBeInstanceOf(errors.TelegramReplyRateLimitError);
+            expect(error).toMatchObject({ messageIds: [55] });
+            if (!(error instanceof Error)) throw new Error("missing partial failure");
+            if (failure === "429")
+              expect(error.cause).toBeInstanceOf(errors.TelegramReplyKeyboardRejectedError);
+            else expect(error.cause).not.toBeInstanceOf(errors.TelegramReplyKeyboardRejectedError);
             expect(fetch).toHaveBeenCalledTimes(failure === "unknown" ? 2 : 4);
             const offered = writeTelegramOfferMock.mock.calls[0]?.[3] as TelegramChoice[];
-            expect(actual.readTelegramChoices(TEST_DATA_DIR, "api", "agentChat")).toEqual([
-              ...live,
-              ...offered,
-            ]);
+            expect(actual.readTelegramChoices(TEST_DATA_DIR, "api", "agentChat")).toEqual(
+              failure === "429" ? live : [...live, ...offered],
+            );
             expect(readTelegramConsentRetries(TEST_DATA_DIR, "api-1")).toEqual([]);
+            expect(readTelegramReplyTargetMock().attemptedNotices).toBeUndefined();
             const calls = fetch.mock.calls.length;
             await service.settleBackgroundSpawns();
             expect(fetch).toHaveBeenCalledTimes(calls);
@@ -5471,6 +5496,227 @@ describe("SessionService requests", () => {
           }
         },
       );
+
+      it("retires only rejected consent keyboard choices after photo progress without granting replay", async () => {
+        allowConsent();
+        const dir = await useRealArtifacts();
+        writeFileSync(join(dir, "a.png"), png(10, 10));
+        const service = await telegramService();
+        try {
+          const actual = await vi.importActual<typeof metadata>("../../src/metadata.js");
+          const errors = await import("../../src/telegram-reply-error.js");
+          writeTelegramOfferMock.mockImplementation(actual.writeTelegramOffer);
+          const live = [unrelatedOffer("live")];
+          actual.writeTelegramOffer(TEST_DATA_DIR, "api", "agentChat", live);
+          await service.writeTaskStatus("api-1", {
+            ...consentDeclaration,
+            questions: [{ ...consentDeclaration.questions[0], images: ["a.png"] }],
+          });
+          const challenge = readInterfaceConsentMock().challenge;
+          const fetch = vi
+            .spyOn(globalThis, "fetch")
+            .mockImplementation(async (_input, init) =>
+              init?.body instanceof FormData
+                ? Response.json({ ok: true, result: { message_id: 55 } })
+                : Response.json({ ok: false, parameters: { retry_after: 0 } }, { status: 429 }),
+            );
+          await useRealTelegramReplies();
+          const transport = await vi.importActual<typeof telegramSourceStateModule>(
+            "../../src/telegram-source-state.js",
+          );
+          const producer = sendTelegramReplyMock.getMockImplementation();
+          if (!producer) throw new Error("missing real reply fixture");
+          let produced: unknown;
+          sendTelegramReplyMock.mockImplementation((source, target, text, options) =>
+            producer(source, target, text, options).catch((error: unknown) => {
+              produced = error;
+              throw error;
+            }),
+          );
+          const notify = await consentNotice(service);
+          const posting = notify();
+          await vi.advanceTimersByTimeAsync(10);
+          await posting;
+          expect(produced).toBeInstanceOf(transport.TelegramReplyPartialError);
+          expect(produced).not.toBeInstanceOf(errors.TelegramReplyRateLimitError);
+          expect(produced).toMatchObject({
+            messageIds: [55],
+            cause: expect.any(errors.TelegramReplyKeyboardRejectedError),
+          });
+          expect(actual.readTelegramChoices(TEST_DATA_DIR, "api", "agentChat")).toEqual(live);
+          expect(readTelegramReplyTargetMock().attemptedNotices).toEqual([
+            { kind: "consent", id: challenge },
+          ]);
+          expect(readTelegramConsentRetries(TEST_DATA_DIR, "api-1")).toEqual([]);
+          expect(fetch).toHaveBeenCalledTimes(4);
+          await notify();
+          await notify();
+          expect(fetch).toHaveBeenCalledTimes(4);
+          expect(readTelegramConsentRetries(TEST_DATA_DIR, "api-1")).toEqual([]);
+          expect(readTelegramReplyTargetMock().attemptedNotices).toEqual([
+            { kind: "consent", id: challenge },
+          ]);
+        } finally {
+          service.dispose();
+          await service.settleBackgroundSpawns();
+        }
+      });
+
+      it.each(["photo", "chunks"] as const)(
+        "retires repeated keyboard rejections after accepted %s without retrying the partial reply",
+        async (kind) => {
+          const service = await telegramService();
+          try {
+            const actual = await vi.importActual<typeof metadata>("../../src/metadata.js");
+            const transport = await vi.importActual<typeof telegramSourceStateModule>(
+              "../../src/telegram-source-state.js",
+            );
+            const errors = await import("../../src/telegram-reply-error.js");
+            writeTelegramOfferMock.mockImplementation(actual.writeTelegramOffer);
+            const live = Array.from({ length: 1000 }, (_, index) => unrelatedOffer(String(index)));
+            const newer = { ...unrelatedOffer("newer"), sessionId: "api-later" };
+            actual.writeTelegramOffer(TEST_DATA_DIR, "api", "agentChat", live);
+            let newerWritten = false;
+            let accepted: number[] = [];
+            let id = 54;
+            const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+              if (typeof init?.body === "string" && init.body.includes('"reply_markup"')) {
+                if (!newerWritten) {
+                  actual.writeTelegramOffer(TEST_DATA_DIR, "api", "agentChat", [newer], true);
+                  newerWritten = true;
+                }
+                return Response.json(
+                  { ok: false, parameters: { retry_after: 0 } },
+                  { status: 429 },
+                );
+              }
+              accepted.push(++id);
+              return Response.json({ ok: true, result: { message_id: id } });
+            });
+            await useRealTelegramReplies();
+            for (let attempt = 0; attempt < 3; attempt += 1) {
+              accepted = [];
+              const before = fetch.mock.calls.length;
+              const observed = service
+                .replyToSource("api-1", {
+                  message: kind === "chunks" ? "x".repeat(9000) : "ordinary reply",
+                  buttons: [{ text: "Yes", value: "yes" }],
+                  ...(kind === "photo"
+                    ? { images: [{ name: "a.png", data: png(10, 10).toString("base64") }] }
+                    : {}),
+                })
+                .catch((error: unknown) => error);
+              await vi.advanceTimersByTimeAsync(10);
+              const error = await observed;
+              expect(error).toBeInstanceOf(transport.TelegramReplyPartialError);
+              expect(error).not.toBeInstanceOf(errors.TelegramReplyRateLimitError);
+              expect(error).toMatchObject({
+                messageIds: accepted,
+                cause: expect.any(errors.TelegramReplyKeyboardRejectedError),
+              });
+              expect(accepted).toHaveLength(kind === "photo" ? 1 : 2);
+              expect(fetch.mock.calls.length - before).toBe(accepted.length + 3);
+              expect(writeTelegramOfferMock).toHaveBeenCalledTimes(attempt + 1);
+              expect(actual.readTelegramChoices(TEST_DATA_DIR, "api", "agentChat")).toEqual([
+                ...live,
+                newer,
+              ]);
+              expect(readTelegramConsentRetries(TEST_DATA_DIR, "api-1")).toEqual([]);
+              expect(readTelegramReplyTargetMock().attemptedNotices).toBeUndefined();
+            }
+            const calls = fetch.mock.calls.length;
+            await service.settleBackgroundSpawns();
+            expect(fetch).toHaveBeenCalledTimes(calls);
+          } finally {
+            service.dispose();
+            await service.settleBackgroundSpawns();
+          }
+        },
+      );
+
+      it("retires a rejected keyboard after partial progress and a later credential fence", async () => {
+        const service = await telegramService();
+        try {
+          const actual = await vi.importActual<typeof metadata>("../../src/metadata.js");
+          const errors = await import("../../src/telegram-reply-error.js");
+          writeTelegramOfferMock.mockImplementation(actual.writeTelegramOffer);
+          const live = [unrelatedOffer("live")];
+          actual.writeTelegramOffer(TEST_DATA_DIR, "api", "agentChat", live);
+          const fetch = vi
+            .spyOn(globalThis, "fetch")
+            .mockRejectedValue(new Error("unexpected request"))
+            .mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 55 } }))
+            .mockImplementationOnce(async () => {
+              service.config.projects.api.sources.agentChat = {
+                ...telegramSource,
+                token: "rotated",
+              };
+              return Response.json({ ok: false, parameters: { retry_after: 1 } }, { status: 429 });
+            });
+          await useRealTelegramReplies();
+          const observed = service
+            .replyToSource("api-1", {
+              message: "ordinary reply",
+              buttons: [{ text: "Yes", value: "yes" }],
+              images: [{ name: "a.png", data: png(10, 10).toString("base64") }],
+            })
+            .catch((error: unknown) => error);
+          await vi.advanceTimersByTimeAsync(1000);
+          expect(await observed).toMatchObject({
+            messageIds: [55],
+            cause: expect.any(errors.TelegramReplyKeyboardRejectedError),
+          });
+          expect(await observed).not.toBeInstanceOf(errors.TelegramReplyRateLimitError);
+          expect(fetch).toHaveBeenCalledTimes(2);
+          expect(actual.readTelegramChoices(TEST_DATA_DIR, "api", "agentChat")).toEqual(live);
+          expect(readTelegramConsentRetries(TEST_DATA_DIR, "api-1")).toEqual([]);
+          expect(readTelegramReplyTargetMock().attemptedNotices).toBeUndefined();
+          await service.settleBackgroundSpawns();
+          expect(fetch).toHaveBeenCalledTimes(2);
+        } finally {
+          service.dispose();
+          await service.settleBackgroundSpawns();
+        }
+      });
+
+      it("commits an accepted ordinary keyboard when later placeholder cleanup is unknown", async () => {
+        const service = await telegramService();
+        try {
+          const actual = await vi.importActual<typeof metadata>("../../src/metadata.js");
+          writeTelegramOfferMock.mockImplementation(actual.writeTelegramOffer);
+          readTelegramReplyTargetMock.mockReturnValue({
+            ...readTelegramReplyTargetMock(),
+            statusMessageId: 77,
+          });
+          const live = Array.from({ length: 1000 }, (_, index) => unrelatedOffer(String(index)));
+          actual.writeTelegramOffer(TEST_DATA_DIR, "api", "agentChat", live);
+          let id = 54;
+          const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+            if (String(input).endsWith("/deleteMessage")) throw new Error("cleanup response lost");
+            return Response.json({ ok: true, result: { message_id: ++id } });
+          });
+          await useRealTelegramReplies();
+          await expect(
+            service.replyToSource("api-1", {
+              message: "ordinary reply",
+              buttons: [
+                { text: "Yes", value: "yes" },
+                { text: "No", value: "no" },
+              ],
+              images: [{ name: "a.png", data: png(10, 10).toString("base64") }],
+            }),
+          ).resolves.toMatchObject({ ok: true });
+          const offered = writeTelegramOfferMock.mock.calls[0]?.[3] as TelegramChoice[];
+          expect(actual.readTelegramChoices(TEST_DATA_DIR, "api", "agentChat")).toEqual([
+            ...live.slice(2),
+            ...offered,
+          ]);
+          expect(fetch).toHaveBeenCalledTimes(3);
+        } finally {
+          service.dispose();
+          await service.settleBackgroundSpawns();
+        }
+      });
 
       it("preserves the original ordinary rate limit when exact-offer cleanup fails", async () => {
         const service = await telegramService();

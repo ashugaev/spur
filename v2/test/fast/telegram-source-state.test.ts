@@ -13,7 +13,10 @@ import {
   TelegramReplyPartialError,
   telegramTopicIsDeleting,
 } from "../../src/telegram-source-state.js";
-import { TelegramReplyRateLimitError } from "../../src/telegram-reply-error.js";
+import {
+  TelegramReplyKeyboardRejectedError,
+  TelegramReplyRateLimitError,
+} from "../../src/telegram-reply-error.js";
 import { presentConsent, proposeConsent } from "../../src/review-interface-consent.js";
 
 describe("terminal Telegram cleanup transport", () => {
@@ -739,6 +742,224 @@ describe("Telegram message acceptance uncertainty", () => {
 
   const shortRateLimit = () =>
     Response.json({ ok: false, parameters: { retry_after: 1 } }, { status: 429 });
+
+  it.each(["photo", "album", "chunks", "placeholder"] as const)(
+    "preserves %s progress while proving only the keyboard was rejected",
+    async (kind) => {
+      vi.useFakeTimers();
+      const accepted: number[] = [];
+      let id = 10;
+      vi.mocked(fetch).mockImplementation(async (input, init) => {
+        if (typeof init?.body === "string" && init.body.includes('"reply_markup"'))
+          return Response.json({ ok: false, parameters: { retry_after: 0 } }, { status: 429 });
+        if (kind === "album" && init?.body instanceof FormData) {
+          accepted.push(11, 12);
+          return Response.json({ ok: true, result: [{ message_id: 11 }, { message_id: 12 }] });
+        }
+        const messageId = String(input).endsWith("/editMessageText") ? 77 : ++id;
+        accepted.push(messageId);
+        return Response.json({ ok: true, result: { message_id: messageId } });
+      });
+      const result = sendTelegramReply(
+        config,
+        {
+          chatId: -1001,
+          messageThreadId: 7,
+          ...(kind === "placeholder" ? { statusMessageId: 77 } : {}),
+        },
+        kind === "chunks" || kind === "placeholder" ? "x".repeat(9000) : "Approve?",
+        {
+          lifecycle: true,
+          buttons: [{ text: "Approve", callbackData: "approve" }],
+          ...(kind === "photo" || kind === "album"
+            ? { images: kind === "album" ? [photo, photo] : [photo] }
+            : {}),
+        },
+      ).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(10);
+      const error = await result;
+      expect(error).toBeInstanceOf(TelegramReplyPartialError);
+      expect(error).not.toBeInstanceOf(TelegramReplyRateLimitError);
+      expect(accepted.length).toBeGreaterThan(0);
+      expect(error).toMatchObject({
+        messageIds: accepted,
+        cause: expect.any(TelegramReplyKeyboardRejectedError),
+      });
+      if (!(error instanceof Error) || !(error.cause instanceof TelegramReplyKeyboardRejectedError))
+        throw new Error("missing keyboard rejection proof");
+      expect(error.cause.cause).toBeInstanceOf(Error);
+      expect(error).not.toHaveProperty("retryAfterMs");
+    },
+  );
+
+  it("proves keyboard rejection after a definite HTML parse fallback", async () => {
+    vi.useFakeTimers();
+    vi.mocked(fetch)
+      .mockImplementation(async () =>
+        Response.json({ ok: false, parameters: { retry_after: 0 } }, { status: 429 }),
+      )
+      .mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 11 } }))
+      .mockResolvedValueOnce(
+        Response.json(
+          { ok: false, description: "Bad Request: can't parse entities" },
+          { status: 400 },
+        ),
+      );
+    const result = sendTelegramReply(config, { chatId: -1001, messageThreadId: 7 }, "Approve?", {
+      lifecycle: true,
+      images: [photo],
+      buttons: [{ text: "Approve", callbackData: "approve" }],
+    }).catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(await result).toBeInstanceOf(TelegramReplyPartialError);
+    expect(await result).toMatchObject({
+      messageIds: [11],
+      cause: expect.any(TelegramReplyKeyboardRejectedError),
+    });
+    expect(fetch).toHaveBeenCalledTimes(5);
+    expect(vi.mocked(fetch).mock.calls.at(-1)?.[1]?.body).not.toContain('"parse_mode"');
+  });
+
+  it.each(["throw", "retire"] as const)(
+    "retains keyboard-only rejection across a later pre-HTTP guard %s",
+    async (kind) => {
+      vi.useFakeTimers();
+      vi.mocked(fetch)
+        .mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 11 } }))
+        .mockResolvedValueOnce(shortRateLimit());
+      let guards = 0;
+      const result = sendTelegramReply(config, { chatId: -1001, messageThreadId: 7 }, "Approve?", {
+        lifecycle: true,
+        images: [photo],
+        buttons: [{ text: "Approve", callbackData: "approve" }],
+        startRequest: async (start, _signal, keyboard) => {
+          if (keyboard && ++guards > 1) {
+            if (kind === "retire") return null;
+            throw new Error("keyboard authority changed");
+          }
+          return { request: start() };
+        },
+      }).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(await result).toBeInstanceOf(TelegramReplyPartialError);
+      expect(await result).toMatchObject({
+        messageIds: [11],
+        cause: expect.any(TelegramReplyKeyboardRejectedError),
+      });
+      expect(await result).not.toBeInstanceOf(TelegramReplyRateLimitError);
+      expect(fetch).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it.each(["network", "body timeout", "5xx", "malformed"] as const)(
+    "clears keyboard rejection certainty when new keyboard HTTP ends with %s",
+    async (failure) => {
+      vi.useFakeTimers();
+      let release: (value: unknown) => void = () => {};
+      const held = new Promise<unknown>((resolve) => {
+        release = resolve;
+      });
+      const response = Response.json({ ok: true, result: { message_id: 12 } });
+      if (failure === "body timeout") vi.spyOn(response, "json").mockReturnValue(held);
+      vi.mocked(fetch)
+        .mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 11 } }))
+        .mockResolvedValueOnce(shortRateLimit())
+        .mockImplementationOnce(async () => {
+          if (failure === "network") throw new Error("response lost");
+          if (failure === "5xx") return Response.json({ ok: false }, { status: 503 });
+          if (failure === "malformed") return Response.json({ ok: true, result: {} });
+          return response;
+        });
+      try {
+        const result = sendTelegramReply(
+          config,
+          { chatId: -1001, messageThreadId: 7 },
+          "Approve?",
+          {
+            lifecycle: true,
+            images: [photo],
+            buttons: [{ text: "Approve", callbackData: "approve" }],
+          },
+        ).catch((error: unknown) => error);
+        await vi.advanceTimersByTimeAsync(11_000);
+        const error = await result;
+        expect(error).toBeInstanceOf(TelegramReplyPartialError);
+        expect(error).toMatchObject({ messageIds: [11] });
+        if (!(error instanceof Error)) throw new Error("missing partial failure");
+        expect(error.cause).not.toBeInstanceOf(TelegramReplyKeyboardRejectedError);
+        expect(error).not.toBeInstanceOf(TelegramReplyRateLimitError);
+        expect(fetch).toHaveBeenCalledTimes(3);
+      } finally {
+        release({ ok: true, result: { message_id: 12 } });
+        await vi.advanceTimersByTimeAsync(0);
+      }
+    },
+  );
+
+  it("does not treat an early non-keyboard 429 as keyboard rejection", async () => {
+    vi.useFakeTimers();
+    vi.mocked(fetch)
+      .mockImplementation(async () =>
+        Response.json({ ok: false, parameters: { retry_after: 0 } }, { status: 429 }),
+      )
+      .mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 11 } }));
+    const result = sendTelegramReply(
+      config,
+      { chatId: -1001, messageThreadId: 7 },
+      "x".repeat(9000),
+      {
+        lifecycle: true,
+        buttons: [{ text: "Approve", callbackData: "approve" }],
+      },
+    ).catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(10);
+    const error = await result;
+    expect(error).toBeInstanceOf(TelegramReplyPartialError);
+    expect(error).toMatchObject({ messageIds: [11] });
+    if (!(error instanceof Error)) throw new Error("missing partial failure");
+    expect(error.cause).not.toBeInstanceOf(TelegramReplyKeyboardRejectedError);
+  });
+
+  it("keeps accepted keyboard authority when later placeholder cleanup fails", async () => {
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 11 } }))
+      .mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 12 } }))
+      .mockRejectedValueOnce(new Error("placeholder cleanup response lost"));
+    const result = await sendTelegramReply(
+      config,
+      { chatId: -1001, messageThreadId: 7, statusMessageId: 77 },
+      "Approve?",
+      {
+        images: [photo],
+        buttons: [{ text: "Approve", callbackData: "approve" }],
+      },
+    );
+    expect(result).toMatchObject({ messageIds: [11, 12], keyboardAccepted: true });
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it("proves only keyboard rejection without a finite retry permission deadline", async () => {
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 11 } }))
+      .mockResolvedValueOnce(Response.json({ ok: false }, { status: 429 }));
+    const error: unknown = await sendTelegramReply(
+      config,
+      { chatId: -1001, messageThreadId: 7 },
+      "Approve?",
+      {
+        images: [photo],
+        buttons: [{ text: "Approve", callbackData: "approve" }],
+      },
+    ).catch((failure: unknown) => failure);
+    expect(error).toBeInstanceOf(TelegramReplyPartialError);
+    expect(error).not.toBeInstanceOf(TelegramReplyRateLimitError);
+    expect(error).toMatchObject({
+      messageIds: [11],
+      cause: expect.any(TelegramReplyKeyboardRejectedError),
+    });
+    expect(error).not.toHaveProperty("retryAfterMs");
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
 
   it.each(["throw", "retire"] as const)(
     "retains a short definite rejection when the next guard chooses %s before HTTP",

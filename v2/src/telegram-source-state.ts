@@ -1,6 +1,9 @@
 import { escapeTelegramHtml, renderTelegramHtml } from "./telegram-markdown.js";
 import type { TelegramReplyTarget, TelegramSourceConfig } from "./types.js";
-import { TelegramReplyRateLimitError } from "./telegram-reply-error.js";
+import {
+  TelegramReplyKeyboardRejectedError,
+  TelegramReplyRateLimitError,
+} from "./telegram-reply-error.js";
 
 interface TelegramApiResponse<T> {
   ok: boolean;
@@ -195,6 +198,12 @@ function telegramMutationWasRejected(error: unknown): boolean {
   );
 }
 
+function telegramRateLimitWasRejected(error: unknown): error is TelegramApiError {
+  return (
+    error instanceof TelegramApiError && error.status === 429 && telegramMutationWasRejected(error)
+  );
+}
+
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
@@ -298,9 +307,7 @@ async function callTelegram<T>(
       } catch (error) {
         if (
           options.rejectionOnlyRetry &&
-          error instanceof TelegramApiError &&
-          telegramMutationWasRejected(error) &&
-          error.status === 429 &&
+          telegramRateLimitWasRejected(error) &&
           error.retryAfterMs !== undefined &&
           Number.isFinite(error.retryAfterMs) &&
           error.retryAfterMs >= 0
@@ -715,9 +722,7 @@ export async function sendTelegramReply(
     // Accepted earlier chunks/photos become PartialError below. A raw 429
     // reaches here only after definite rejections with no accepted mutation.
     if (
-      error instanceof TelegramApiError &&
-      telegramMutationWasRejected(error) &&
-      error.status === 429 &&
+      telegramRateLimitWasRejected(error) &&
       error.retryAfterMs !== undefined &&
       Number.isFinite(error.retryAfterMs) &&
       error.retryAfterMs >= 0
@@ -759,6 +764,7 @@ async function sendTelegramReplyWithTransport(
   const chunkMarkup = (index: number): TelegramInlineKeyboard | undefined =>
     index === chunks.length - 1 ? keyboard : undefined;
   const firstChunkMarkup = chunkMarkup(0);
+  let currentMarkup: TelegramInlineKeyboard | undefined;
   const messageIds: number[] = [];
   let keyboardAccepted = false;
   const replyResult = (): TelegramReplySendResult => ({
@@ -780,7 +786,12 @@ async function sendTelegramReplyWithTransport(
     return new TelegramReplyPartialError(
       `Telegram reply failed after ${images.length} photo(s) were sent (message ids: ${messageIds.join(", ")}); later text may have been accepted; nothing resent: ${cause}`,
       messageIds,
-      { cause: error },
+      {
+        cause:
+          !keyboardAccepted && currentMarkup && telegramRateLimitWasRejected(error)
+            ? new TelegramReplyKeyboardRejectedError(error)
+            : error,
+      },
     );
   };
   if (target.statusMessageId !== undefined && images.length === 0) {
@@ -828,17 +839,18 @@ async function sendTelegramReplyWithTransport(
     }
     try {
       for (const [index, chunk] of chunks.slice(1).entries()) {
+        currentMarkup = chunkMarkup(index + 1);
         collect(
           await sendTelegramMessage(
             config,
             target.chatId,
             chunk,
             target.messageThreadId,
-            chunkMarkup(index + 1),
+            currentMarkup,
             transport,
           ),
         );
-        if (chunkMarkup(index + 1)) keyboardAccepted = true;
+        if (currentMarkup) keyboardAccepted = true;
       }
     } catch (error) {
       if (error instanceof TelegramNoticeRetired)
@@ -864,17 +876,18 @@ async function sendTelegramReplyWithTransport(
   }
   try {
     for (const [index, chunk] of chunks.entries()) {
+      currentMarkup = chunkMarkup(index);
       collect(
         await sendTelegramMessage(
           config,
           target.chatId,
           chunk,
           messageThreadId,
-          chunkMarkup(index),
+          currentMarkup,
           transport,
         ),
       );
-      if (chunkMarkup(index)) keyboardAccepted = true;
+      if (currentMarkup) keyboardAccepted = true;
     }
   } catch (error) {
     if (error instanceof TelegramNoticeRetired) return settlePlaceholder();

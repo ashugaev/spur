@@ -404,7 +404,10 @@ import {
   TelegramReplyPartialError,
   type TelegramReplySendResult,
 } from "./telegram-source-state.js";
-import { TelegramReplyRateLimitError } from "./telegram-reply-error.js";
+import {
+  TelegramReplyKeyboardRejectedError,
+  TelegramReplyRateLimitError,
+} from "./telegram-reply-error.js";
 import {
   consumeTelegramConsentRetry,
   pruneTelegramConsentRetries,
@@ -1647,6 +1650,10 @@ const TELEGRAM_CONSENT_CREATE_RETRY_MS = 60_000;
 
 function telegramConsentRetryServerHeld(retry: TelegramConsentRetry): boolean {
   return (retry.kind === "delivery" ? retry.retryAt : (retry.serverRetryAt ?? 0)) > Date.now();
+}
+
+function telegramKeyboardWasRejected(error: unknown): boolean {
+  return error instanceof Error && error.cause instanceof TelegramReplyKeyboardRejectedError;
 }
 const TELEGRAM_FALLBACK_NOTICE_LIMIT = 50;
 const TELEGRAM_FALLBACK_LABEL_MAX = 200;
@@ -15633,28 +15640,30 @@ export class SessionService {
           consentPost &&
           consentRoute &&
           noticeState.started &&
-          error instanceof TelegramReplyRateLimitError
+          (error instanceof TelegramReplyRateLimitError || telegramKeyboardWasRejected(error))
         ) {
           await this.withWorkspaceLifecycleLocks(sessionId, async () => {
-            const previous = readTelegramReplyTarget(choiceDataDir, sessionId)?.attemptedNotices;
-            if (previous?.some((entry) => entry.kind === attempt.kind && entry.id === attempt.id))
-              recordTelegramConsentRetry(choiceDataDir, {
-                kind: "delivery",
-                sessionId,
-                requestId: attempt.id,
-                route: consentRoute,
-                retryAt: Date.now() + error.retryAfterMs,
-                ...(target.statusMessageId !== undefined
-                  ? {
-                      placeholder: {
-                        messageId: target.statusMessageId,
-                        ...(target.messageThreadId !== undefined
-                          ? { messageThreadId: target.messageThreadId }
-                          : {}),
-                      },
-                    }
-                  : {}),
-              });
+            if (error instanceof TelegramReplyRateLimitError) {
+              const previous = readTelegramReplyTarget(choiceDataDir, sessionId)?.attemptedNotices;
+              if (previous?.some((entry) => entry.kind === attempt.kind && entry.id === attempt.id))
+                recordTelegramConsentRetry(choiceDataDir, {
+                  kind: "delivery",
+                  sessionId,
+                  requestId: attempt.id,
+                  route: consentRoute,
+                  retryAt: Date.now() + error.retryAfterMs,
+                  ...(target.statusMessageId !== undefined
+                    ? {
+                        placeholder: {
+                          messageId: target.statusMessageId,
+                          ...(target.messageThreadId !== undefined
+                            ? { messageThreadId: target.messageThreadId }
+                            : {}),
+                        },
+                      }
+                    : {}),
+                });
+            }
             this.retireCapturedTelegramOffer(choiceDataDir, target, choices[0]);
           });
         }
@@ -28831,7 +28840,10 @@ export class SessionService {
         : {}),
       ...(images.length > 0 ? { images } : {}),
     }).catch(async (error: unknown) => {
-      if (error instanceof TelegramReplyRateLimitError && offerState.staged)
+      if (
+        offerState.staged &&
+        (error instanceof TelegramReplyRateLimitError || telegramKeyboardWasRejected(error))
+      )
         await this.withWorkspaceLifecycleLocks(sessionId, async () => {
           this.retireCapturedTelegramOffer(choiceDataDir, target, choices[0]);
         }).catch((cleanupError: unknown) => {
