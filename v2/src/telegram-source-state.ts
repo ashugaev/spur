@@ -20,6 +20,8 @@ export interface TelegramReplySendResult {
   statusMessageIdConsumed?: boolean;
   /** Ids of every message the reply produced or edited, in send order. */
   messageIds: number[];
+  /** The keyboard-bearing mutation returned a valid acceptance result. */
+  keyboardAccepted?: true;
 }
 
 export class TelegramReplyPartialError extends Error {
@@ -722,15 +724,20 @@ async function sendTelegramReplyWithTransport(
     index === chunks.length - 1 ? keyboard : undefined;
   const firstChunkMarkup = chunkMarkup(0);
   const messageIds: number[] = [];
+  let keyboardAccepted = false;
+  const replyResult = (): TelegramReplySendResult => ({
+    messageIds,
+    ...(keyboardAccepted ? { keyboardAccepted: true } : {}),
+  });
   const collect = (id: number | undefined): void => {
     if (id !== undefined) messageIds.push(id);
   };
   const images = options.images ?? [];
   const settlePlaceholder = async (): Promise<TelegramReplySendResult> => {
-    if (target.statusMessageId === undefined) return { messageIds };
+    if (target.statusMessageId === undefined) return replyResult();
     // A leftover placeholder never fails a delivered reply.
     await deleteTelegramMessage(config, target.chatId, target.statusMessageId).catch(() => {});
-    return { statusMessageIdConsumed: true, messageIds };
+    return { ...replyResult(), statusMessageIdConsumed: true };
   };
   const partialFailure = (error: unknown): Error => {
     const cause = error instanceof Error ? error.message : String(error);
@@ -753,11 +760,13 @@ async function sendTelegramReplyWithTransport(
       );
       messageIds.push(target.statusMessageId);
       placeholderEdited = true;
+      keyboardAccepted = firstChunkMarkup !== undefined;
     } catch (error) {
       if (error instanceof TelegramNoticeRetired) return settlePlaceholder();
       if (isNotModifiedError(error)) {
         messageIds.push(target.statusMessageId);
         placeholderEdited = true;
+        keyboardAccepted = firstChunkMarkup !== undefined;
       } else {
         if (!telegramMutationWasRejected(error)) throw error;
         if (error instanceof TelegramApiError && error.status === 429) throw error;
@@ -774,6 +783,7 @@ async function sendTelegramReplyWithTransport(
               transport,
             ),
           );
+          keyboardAccepted = firstChunkMarkup !== undefined;
         } catch (fallbackError) {
           if (fallbackError instanceof TelegramNoticeRetired) return settlePlaceholder();
           throw fallbackError;
@@ -792,15 +802,16 @@ async function sendTelegramReplyWithTransport(
             transport,
           ),
         );
+        if (chunkMarkup(index + 1)) keyboardAccepted = true;
       }
     } catch (error) {
       if (error instanceof TelegramNoticeRetired)
         return placeholderEdited
-          ? { statusMessageIdConsumed: true, messageIds }
+          ? { ...replyResult(), statusMessageIdConsumed: true }
           : settlePlaceholder();
       throw partialFailure(error);
     }
-    return { statusMessageIdConsumed: true, messageIds };
+    return { ...replyResult(), statusMessageIdConsumed: true };
   }
 
   // Photos go first, the text below them in the same thread. A placeholder
@@ -827,6 +838,7 @@ async function sendTelegramReplyWithTransport(
           transport,
         ),
       );
+      if (chunkMarkup(index)) keyboardAccepted = true;
     }
   } catch (error) {
     if (error instanceof TelegramNoticeRetired) return settlePlaceholder();
@@ -834,5 +846,5 @@ async function sendTelegramReplyWithTransport(
     throw partialFailure(error);
   }
   if (target.statusMessageId !== undefined) return settlePlaceholder();
-  return messageThreadId !== undefined ? { messageThreadId, messageIds } : { messageIds };
+  return messageThreadId !== undefined ? { ...replyResult(), messageThreadId } : replyResult();
 }

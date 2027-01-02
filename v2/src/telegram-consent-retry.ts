@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { writePersistedEntries } from "./persisted-alerts.js";
-import type { TelegramRouteSnapshot } from "./types.js";
+import type { TelegramRouteSnapshot, TelegramTopicAllocation } from "./types.js";
 
 const proofSchema = z
   .object({
@@ -119,6 +119,26 @@ export function recordTelegramConsentRetry(
     proof,
   ]);
   return proof;
+}
+
+export function pruneTelegramConsentRetries(
+  dataDir: string,
+  sessionId: string,
+  currentRequestId: string | undefined,
+  allocation: TelegramTopicAllocation | null,
+): void {
+  const entries = readTelegramConsentRetries(dataDir, sessionId);
+  const now = Date.now();
+  const kept = entries.filter(
+    (entry) =>
+      entry.requestId === currentRequestId ||
+      entry.retryAt > now ||
+      (entry.kind === "create" &&
+        (allocation?.phase === "creating" || allocation?.phase === "unknown") &&
+        entry.allocationAttemptId === allocation.attemptId &&
+        sameTelegramConsentRetryRoute(entry.route, allocation.route)),
+  );
+  if (kept.length !== entries.length) writePersistedEntries(retryPath(dataDir, sessionId), kept);
 }
 
 export function consumeTelegramConsentRetry(

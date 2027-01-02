@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as persistence from "../../src/persisted-alerts.js";
 import {
   consumeTelegramConsentRetry,
+  pruneTelegramConsentRetries,
   readTelegramConsentRetries,
   recordTelegramConsentRetry,
 } from "../../src/telegram-consent-retry.js";
@@ -87,6 +88,117 @@ describe("durable Telegram consent retry authority", () => {
     expect(readTelegramConsentRetries(dataDir, "api-1")).toEqual([newer]);
   });
 
+  it("prunes stale history while retaining current permission, deadlines and exact unresolved evidence", () => {
+    const template = recordTelegramConsentRetry(dataDir, delivery());
+    writeFileSync(
+      path(),
+      JSON.stringify({
+        schema: 1,
+        entries: Array.from({ length: 100 }, (_, index) => ({
+          ...template,
+          id: `old-${index}`,
+          requestId: `old-${index}`,
+          retryAt: Date.now() - 1,
+        })),
+      }),
+    );
+    const current = recordTelegramConsentRetry(dataDir, { ...delivery(), retryAt: Date.now() - 1 });
+    const oldCredential = recordTelegramConsentRetry(dataDir, {
+      ...delivery(),
+      route: { ...route, credentialHash: "b".repeat(64) },
+      retryAt: Date.now() - 1,
+    });
+    const createHold = recordTelegramConsentRetry(dataDir, {
+      ...delivery(),
+      requestId: "old-create",
+      kind: "create",
+      allocationAttemptId: "rejected",
+      serverRetryAt: Date.now() + 120_000,
+    });
+    const deliveryHold = recordTelegramConsentRetry(dataDir, {
+      ...delivery(),
+      requestId: "old-delivery",
+    });
+    const unresolved = recordTelegramConsentRetry(dataDir, {
+      ...delivery(),
+      requestId: "old-unresolved",
+      kind: "create",
+      allocationAttemptId: "unresolved",
+      retryAt: Date.now() - 1,
+    });
+    const journal = {
+      sessionId: "api-1",
+      attemptId: "unresolved",
+      route,
+      phase: "creating" as const,
+    };
+    pruneTelegramConsentRetries(dataDir, "api-1", "challenge-a", journal);
+    expect(readTelegramConsentRetries(dataDir, "api-1")).toEqual([
+      current,
+      oldCredential,
+      createHold,
+      deliveryHold,
+      unresolved,
+    ]);
+    vi.setSystemTime(Date.now() + 120_000);
+    pruneTelegramConsentRetries(dataDir, "api-1", "challenge-a", { ...journal, phase: "unknown" });
+    expect(readTelegramConsentRetries(dataDir, "api-1")).toEqual([
+      current,
+      oldCredential,
+      unresolved,
+    ]);
+    pruneTelegramConsentRetries(dataDir, "api-1", undefined, null);
+    expect(readTelegramConsentRetries(dataDir, "api-1")).toEqual([]);
+  });
+
+  it("never lets late old rejection recording prune newer current permission", () => {
+    const newer = recordTelegramConsentRetry(dataDir, {
+      ...delivery(),
+      requestId: "new-current",
+      retryAt: Date.now() - 1,
+    });
+    pruneTelegramConsentRetries(dataDir, "api-1", "new-current", null);
+    const late = recordTelegramConsentRetry(dataDir, delivery());
+    pruneTelegramConsentRetries(dataDir, "api-1", "new-current", null);
+    expect(readTelegramConsentRetries(dataDir, "api-1")).toEqual([newer, late]);
+    vi.setSystemTime(Date.now() + 120_000);
+    pruneTelegramConsentRetries(dataDir, "api-1", "new-current", null);
+    expect(readTelegramConsentRetries(dataDir, "api-1")).toEqual([newer]);
+  });
+
+  it.each(["attempt", "route"] as const)(
+    "does not retain stale evidence for a different journal %s",
+    (change) => {
+      recordTelegramConsentRetry(dataDir, {
+        ...delivery(),
+        kind: "create",
+        allocationAttemptId: "old-attempt",
+        retryAt: Date.now() - 1,
+      });
+      pruneTelegramConsentRetries(dataDir, "api-1", "new-current", {
+        sessionId: "api-1",
+        attemptId: change === "attempt" ? "other-attempt" : "old-attempt",
+        route: change === "route" ? { ...route, chatId: -2002 } : route,
+        phase: "creating",
+      });
+      expect(readTelegramConsentRetries(dataDir, "api-1")).toEqual([]);
+    },
+  );
+
+  it("keeps storage untouched on failed pruning and avoids no-op writes", () => {
+    const current = recordTelegramConsentRetry(dataDir, { ...delivery(), retryAt: Date.now() - 1 });
+    const before = readFileSync(path(), "utf8");
+    const write = vi.spyOn(persistence, "writePersistedEntries").mockImplementation(() => {
+      throw new Error("prune unavailable");
+    });
+    pruneTelegramConsentRetries(dataDir, "api-1", current.requestId, null);
+    expect(write).not.toHaveBeenCalled();
+    expect(() => pruneTelegramConsentRetries(dataDir, "api-1", "new-current", null)).toThrow(
+      "prune unavailable",
+    );
+    expect(readFileSync(path(), "utf8")).toBe(before);
+  });
+
   it("retains route and credential deadlines without shortening an existing hold", () => {
     recordTelegramConsentRetry(dataDir, delivery());
     recordTelegramConsentRetry(dataDir, { ...delivery(), retryAt: Date.now() + 60_000 });
@@ -139,6 +251,9 @@ describe("durable Telegram consent retry authority", () => {
     writeFileSync(path(), kind === "malformed JSON" ? "{" : JSON.stringify({ schema: 1, entries }));
     expect(() => readTelegramConsentRetries(dataDir, "api-1")).toThrow(/consent retry proof/);
     expect(() => consumeTelegramConsentRetry(dataDir, proof)).toThrow(/consent retry proof/);
+    expect(() => pruneTelegramConsentRetries(dataDir, "api-1", undefined, null)).toThrow(
+      /consent retry proof/,
+    );
   });
 
   it("fails closed when the canonical proof cannot be read", () => {

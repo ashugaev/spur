@@ -407,6 +407,7 @@ import {
 import { TelegramReplyRateLimitError } from "./telegram-reply-error.js";
 import {
   consumeTelegramConsentRetry,
+  pruneTelegramConsentRetries,
   readTelegramConsentRetries,
   recordTelegramConsentRetry,
   sameTelegramConsentRetryRoute,
@@ -1643,6 +1644,10 @@ class TelegramCreateRejectedError extends InvalidSourceReplyInputError {
 }
 
 const TELEGRAM_CONSENT_CREATE_RETRY_MS = 60_000;
+
+function telegramConsentRetryServerHeld(retry: TelegramConsentRetry): boolean {
+  return (retry.kind === "delivery" ? retry.retryAt : (retry.serverRetryAt ?? 0)) > Date.now();
+}
 const TELEGRAM_FALLBACK_NOTICE_LIMIT = 50;
 const TELEGRAM_FALLBACK_LABEL_MAX = 200;
 
@@ -14467,8 +14472,19 @@ export class SessionService {
     const posting = Promise.resolve()
       .then(async () => {
         if (this.isDeliveryStopped()) return;
-        const session = readSession(this.config.dataDir, sessionId);
-        if (!session || isTerminalSessionStatus(session.status)) return;
+        const session = await this.withWorkspaceLifecycleLocks(sessionId, async () => {
+          if (this.isDeliveryStopped()) return null;
+          const current = readSession(this.config.dataDir, sessionId);
+          if (!current || isTerminalSessionStatus(current.status)) return null;
+          pruneTelegramConsentRetries(
+            this.config.dataDir,
+            sessionId,
+            currentConsentChallenge(current),
+            readTelegramAllocation(this.config.dataDir, sessionId),
+          );
+          return current;
+        });
+        if (!session) return;
         const request = this.sessionRequestView(session, "needs_input", "task_status", undefined);
         if (request?.kind !== "consent") return;
         try {
@@ -14477,9 +14493,8 @@ export class SessionService {
             readTelegramConsentRetries(this.config.dataDir, sessionId).some(
               (retry) =>
                 retry.retryAt > Date.now() &&
-                ((retry.kind === "create" && (retry.serverRetryAt ?? 0) > Date.now()) ||
-                  (retry.requestId === request.id &&
-                    (retry.kind === "delivery" || topic?.messageThreadId === undefined))) &&
+                (telegramConsentRetryServerHeld(retry) ||
+                  (retry.requestId === request.id && topic?.messageThreadId === undefined)) &&
                 this.telegramConsentRouteMatches(session, retry.route),
             )
           )
@@ -15451,8 +15466,7 @@ export class SessionService {
           if (
             readTelegramConsentRetries(this.config.dataDir, sessionId).some(
               (retry) =>
-                retry.kind === "create" &&
-                (retry.serverRetryAt ?? 0) > Date.now() &&
+                telegramConsentRetryServerHeld(retry) &&
                 sameTelegramConsentRetryRoute(retry.route, consentRoute),
             )
           )
@@ -15503,6 +15517,7 @@ export class SessionService {
       if (!resolved) return;
       const { target, source, choices, choiceDataDir, consentRoute, deliveryRetry } = resolved;
       let deliveryRetryConsumed = false;
+      const noticeState = { started: false };
       let result: TelegramReplySendResult | undefined;
       try {
         result = await sendTelegramReply(source, target, text, {
@@ -15557,6 +15572,7 @@ export class SessionService {
                   throw new Error("Telegram consent authority changed before request");
               }
               // The lock owns request initiation; the transport awaits the response outside it.
+              noticeState.started = true;
               return { request: start() };
             }),
           ...(choices.length > 0
@@ -15569,7 +15585,7 @@ export class SessionService {
             : {}),
           ...(options.images?.length ? { images: options.images } : {}),
         });
-        if (result.messageIds.length > 0 && attempt?.kind === "consent") {
+        if (result.keyboardAccepted && attempt?.kind === "consent") {
           const cleanup = await this.withWorkspaceLifecycleLocks(sessionId, async () => {
             const offered = choices[0];
             if (offered)
@@ -15615,6 +15631,7 @@ export class SessionService {
           attempt?.kind === "consent" &&
           consentPost &&
           consentRoute &&
+          noticeState.started &&
           error instanceof TelegramReplyRateLimitError
         ) {
           await this.withWorkspaceLifecycleLocks(sessionId, async () => {
@@ -15640,27 +15657,10 @@ export class SessionService {
                   offered.chatId,
                 );
             }
-            if (
-              !(await requestIsCurrent()) ||
-              this.isDeliveryStopped() ||
-              this.telegramConsentPosts.get(sessionId) !== consentPost ||
-              !this.telegramAssignmentMatches(sessionId, target)
-            )
-              return;
-            const current = readSession(this.config.dataDir, sessionId);
-            if (
-              !current ||
-              this.currentInterfaceConsent(current)?.challenge !== attempt.id ||
-              !this.telegramConsentRouteMatches(current, consentRoute)
-            )
-              return;
-            const previous = readTelegramReplyTarget(
-              this.config.dataDir,
-              sessionId,
-            )?.attemptedNotices;
+            const previous = readTelegramReplyTarget(choiceDataDir, sessionId)?.attemptedNotices;
             if (!previous?.some((entry) => entry.kind === attempt.kind && entry.id === attempt.id))
               return;
-            recordTelegramConsentRetry(this.config.dataDir, {
+            recordTelegramConsentRetry(choiceDataDir, {
               kind: "delivery",
               sessionId,
               requestId: attempt.id,
@@ -28333,8 +28333,7 @@ export class SessionService {
       consent &&
       readTelegramConsentRetries(dataDir, sessionId).some(
         (retry) =>
-          retry.kind === "create" &&
-          (retry.serverRetryAt ?? 0) > Date.now() &&
+          telegramConsentRetryServerHeld(retry) &&
           sameTelegramConsentRetryRoute(retry.route, allocationRoute),
       )
     )

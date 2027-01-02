@@ -564,7 +564,11 @@ describe("sendTelegramReply images", () => {
       message_thread_id: 7,
       reply_markup: { inline_keyboard: [[{ text: "Approve", callback_data: "approve" }]] },
     });
-    expect(result).toEqual({ messageThreadId: 7, messageIds: [10, 11, 12, 13] });
+    expect(result).toEqual({
+      messageThreadId: 7,
+      messageIds: [10, 11, 12, 13],
+      keyboardAccepted: true,
+    });
   });
 
   it("posts the photos into the target topic, same thread as the text", async () => {
@@ -674,6 +678,89 @@ describe("Telegram message acceptance uncertainty", () => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
   });
+
+  it.each(["photo", "album", "chunks", "placeholder"] as const)(
+    "never claims keyboard acceptance when the guard retires after accepted %s",
+    async (kind) => {
+      const id = kind === "placeholder" ? 77 : 10;
+      vi.mocked(fetch).mockResolvedValue(
+        Response.json({
+          ok: true,
+          result: kind === "album" ? [{ message_id: 10 }, { message_id: 11 }] : { message_id: id },
+        }),
+      );
+      let admitted = false;
+      const startRequest = vi.fn(async (start: () => Promise<Response>) => {
+        if (admitted) return null;
+        admitted = true;
+        return { request: start() };
+      });
+      const result = await sendTelegramReply(
+        config,
+        {
+          chatId: -1001,
+          messageThreadId: 7,
+          ...(kind === "placeholder" ? { statusMessageId: 77 } : {}),
+        },
+        kind === "chunks" || kind === "placeholder" ? "x".repeat(5000) : "Approve?",
+        {
+          images: kind === "album" ? [photo, photo] : kind === "photo" ? [photo] : [],
+          buttons: [{ text: "Approve", callbackData: "approve" }],
+          startRequest,
+        },
+      );
+      expect(result.messageIds).toEqual(kind === "album" ? [10, 11] : [id]);
+      expect(result).not.toHaveProperty("keyboardAccepted");
+      expect(fetch).toHaveBeenCalledOnce();
+      expect(startRequest).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it.each(["send", "edit", "not modified", "fallback", "parse fallback"] as const)(
+    "records keyboard acceptance only after the %s mutation is acknowledged",
+    async (kind) => {
+      const fetchMock = vi.mocked(fetch);
+      if (kind === "not modified")
+        fetchMock.mockResolvedValueOnce(
+          Response.json(
+            { ok: false, description: "Bad Request: message is not modified" },
+            { status: 400 },
+          ),
+        );
+      else {
+        if (kind === "fallback" || kind === "parse fallback")
+          fetchMock.mockResolvedValueOnce(
+            Response.json(
+              {
+                ok: false,
+                description:
+                  kind === "fallback"
+                    ? "Bad Request: message unavailable"
+                    : "Bad Request: can't parse entities",
+              },
+              { status: 400 },
+            ),
+          );
+        fetchMock.mockResolvedValueOnce(
+          Response.json({
+            ok: true,
+            result: { message_id: kind === "send" || kind === "fallback" ? 55 : 77 },
+          }),
+        );
+      }
+      const result = await sendTelegramReply(
+        config,
+        { chatId: -1001, messageThreadId: 7, ...(kind === "send" ? {} : { statusMessageId: 77 }) },
+        "Approve?",
+        { buttons: [{ text: "Approve", callbackData: "approve" }] },
+      );
+      expect(result.keyboardAccepted).toBe(true);
+      expect(result.messageIds).toEqual([kind === "send" || kind === "fallback" ? 55 : 77]);
+      expect(fetchMock).toHaveBeenCalledTimes(
+        kind === "fallback" || kind === "parse fallback" ? 2 : 1,
+      );
+    },
+  );
 
   it.each([
     { method: "sendMessage", images: [], lifecycle: false },
@@ -1083,7 +1170,11 @@ describe("sendTelegramReply formatting", () => {
       parse_mode: "HTML",
       reply_markup: { inline_keyboard: [[{ text: "Yes", callback_data: "spur_choice:t0" }]] },
     });
-    expect(result).toEqual({ statusMessageIdConsumed: true, messageIds: [77] });
+    expect(result).toEqual({
+      statusMessageIdConsumed: true,
+      messageIds: [77],
+      keyboardAccepted: true,
+    });
   });
   it.each([
     { mode: "outside forum", chatId: 123, statusMessageId: undefined },
