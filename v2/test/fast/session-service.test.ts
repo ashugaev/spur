@@ -15397,10 +15397,14 @@ describe("SessionService", () => {
 
     sendTelegramReplyMock.mockImplementation(async (_source, _target, _text, options) => {
       if (!options?.startRequest) throw new Error("missing request admission fixture");
-      const admitted = await options.startRequest(() => {
-        expect(writeTelegramOfferMock).toHaveBeenCalledOnce();
-        return Promise.resolve(Response.json({ ok: true, result: { message_id: 55 } }));
-      });
+      const admitted = await options.startRequest(
+        () => {
+          expect(writeTelegramOfferMock).toHaveBeenCalledOnce();
+          return Promise.resolve(Response.json({ ok: true, result: { message_id: 55 } }));
+        },
+        undefined,
+        true,
+      );
       if (!admitted) throw new Error("unexpected retired request fixture");
       await admitted.request;
       return { messageIds: [55] };

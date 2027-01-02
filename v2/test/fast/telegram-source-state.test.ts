@@ -679,6 +679,64 @@ describe("Telegram message acceptance uncertainty", () => {
     vi.unstubAllGlobals();
   });
 
+  it.each(["photo", "album", "chunks", "placeholder", "fallback", "plain"] as const)(
+    "identifies only actual keyboard-bearing HTTP admission for %s",
+    async (kind) => {
+      let id = 76;
+      const fetchMock = vi
+        .mocked(fetch)
+        .mockImplementation(async () => Response.json({ ok: true, result: { message_id: ++id } }));
+      if (kind === "album")
+        fetchMock.mockResolvedValueOnce(
+          Response.json({ ok: true, result: [{ message_id: 11 }, { message_id: 12 }] }),
+        );
+      if (kind === "fallback")
+        fetchMock.mockResolvedValueOnce(
+          Response.json(
+            { ok: false, description: "Bad Request: can't parse entities" },
+            { status: 400 },
+          ),
+        );
+      const flags: (true | undefined)[] = [];
+      const result = await sendTelegramReply(
+        config,
+        {
+          chatId: -1001,
+          messageThreadId: 7,
+          ...(kind === "placeholder" ? { statusMessageId: 77 } : {}),
+        },
+        kind === "chunks" ? "x".repeat(9000) : "Approve?",
+        {
+          ...(kind !== "plain" ? { buttons: [{ text: "Approve", callbackData: "approve" }] } : {}),
+          ...(kind === "photo" || kind === "album"
+            ? { images: kind === "album" ? [photo, photo] : [photo] }
+            : {}),
+          startRequest: async (start, _signal, keyboard) => {
+            flags.push(keyboard);
+            const request = start();
+            const body = fetchMock.mock.calls.at(-1)?.[1]?.body;
+            expect(keyboard).toBe(
+              typeof body === "string" && body.includes('"reply_markup"') ? true : undefined,
+            );
+            return { request };
+          },
+        },
+      );
+      expect(flags).toEqual(
+        kind === "photo" || kind === "album"
+          ? [undefined, true]
+          : kind === "chunks"
+            ? [undefined, undefined, true]
+            : kind === "fallback"
+              ? [true, true]
+              : kind === "plain"
+                ? [undefined]
+                : [true],
+      );
+      expect(result.keyboardAccepted).toBe(kind === "plain" ? undefined : true);
+    },
+  );
+
   const shortRateLimit = () =>
     Response.json({ ok: false, parameters: { retry_after: 1 } }, { status: 429 });
 

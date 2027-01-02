@@ -15655,28 +15655,7 @@ export class SessionService {
                     }
                   : {}),
               });
-            const offered = choices[0];
-            if (offered) {
-              const stored = findTelegramChoice(
-                choiceDataDir,
-                target.projectId,
-                target.sourceId,
-                offered.token,
-                offered.chatId,
-              );
-              if (
-                stored?.offerId === offered.offerId &&
-                stored.sessionId === offered.sessionId &&
-                stored.messageThreadId === offered.messageThreadId
-              )
-                takeTelegramChoice(
-                  choiceDataDir,
-                  target.projectId,
-                  target.sourceId,
-                  offered.token,
-                  offered.chatId,
-                );
-            }
+            this.retireCapturedTelegramOffer(choiceDataDir, target, choices[0]);
           });
         }
         if (questionMarker !== undefined && error instanceof TelegramReplyPartialError)
@@ -15926,6 +15905,27 @@ export class SessionService {
     };
     writeTelegramReplyTarget(this.config.dataDir, merged);
     return { ...merged, updatedAt: nowIso() };
+  }
+
+  private retireCapturedTelegramOffer(
+    dataDir: string,
+    target: Pick<TelegramReplyTarget, "projectId" | "sourceId">,
+    offered: TelegramChoice | undefined,
+  ): void {
+    if (!offered) return;
+    const stored = findTelegramChoice(
+      dataDir,
+      target.projectId,
+      target.sourceId,
+      offered.token,
+      offered.chatId,
+    );
+    if (
+      stored?.offerId === offered.offerId &&
+      stored.sessionId === offered.sessionId &&
+      stored.messageThreadId === offered.messageThreadId
+    )
+      takeTelegramChoice(dataDir, target.projectId, target.sourceId, offered.token, offered.chatId);
   }
 
   /**
@@ -28786,8 +28786,9 @@ export class SessionService {
     const choiceDataDir = this.config.dataDir;
     const offerId = choices[0]?.offerId;
     let prepared = false;
+    const offerState = { staged: false };
     const result = await sendTelegramReply(source, target, message, {
-      startRequest: (start, signal) =>
+      startRequest: (start, signal, keyboard) =>
         this.withWorkspaceLifecycleLocks(sessionId, async () => {
           const current = readSession(this.config.dataDir, sessionId);
           if (
@@ -28804,12 +28805,16 @@ export class SessionService {
           const holdError = this.telegramRetryHoldError(sessionId, replyRoute);
           if (holdError) throw holdError;
           signal?.throwIfAborted();
+          if (
+            !prepared &&
+            this.telegramReplyTarget(current)?.statusMessageId !== target.statusMessageId
+          )
+            throw new InvalidSourceReplyInputError("Telegram placeholder changed before reply");
+          if (keyboard && !offerState.staged && choices.length > 0) {
+            writeTelegramOffer(choiceDataDir, target.projectId, target.sourceId, choices, true);
+            offerState.staged = true;
+          }
           if (!prepared) {
-            if (this.telegramReplyTarget(current)?.statusMessageId !== target.statusMessageId)
-              throw new InvalidSourceReplyInputError("Telegram placeholder changed before reply");
-            // Stage the captured keyboard and claim its placeholder only when HTTP is admitted.
-            if (choices.length > 0)
-              writeTelegramOffer(choiceDataDir, target.projectId, target.sourceId, choices, true);
             this.claimTelegramPlaceholder(sessionId, target);
             prepared = true;
           }
@@ -28825,6 +28830,18 @@ export class SessionService {
           }
         : {}),
       ...(images.length > 0 ? { images } : {}),
+    }).catch(async (error: unknown) => {
+      if (error instanceof TelegramReplyRateLimitError && offerState.staged)
+        await this.withWorkspaceLifecycleLocks(sessionId, async () => {
+          this.retireCapturedTelegramOffer(choiceDataDir, target, choices[0]);
+        }).catch((cleanupError: unknown) => {
+          this.logTelegramNoticeFailure(
+            sessionId,
+            "rejected offer retirement",
+            telegramErrorDetail(cleanupError, source.token),
+          );
+        });
+      throw error;
     });
     const settledTarget = await this.withWorkspaceLifecycleLocks(sessionId, async () => {
       if (result.keyboardAccepted && offerId !== undefined)

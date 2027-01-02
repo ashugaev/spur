@@ -87,6 +87,7 @@ export function claimTelegramTopicDeletion(
 type TelegramRequestStart = (
   start: () => Promise<Response>,
   signal?: AbortSignal,
+  keyboard?: true,
 ) => Promise<{ request: Promise<Response> } | null>;
 
 interface TelegramTransport {
@@ -268,7 +269,9 @@ async function callTelegram<T>(
         };
         let request: Promise<Response> | undefined;
         if (options.transport?.startRequest) {
-          const guarded = options.transport.startRequest(start, signal);
+          const keyboard =
+            !(body instanceof FormData) && body["reply_markup"] !== undefined ? true : undefined;
+          const guarded = options.transport.startRequest(start, signal, keyboard);
           request = (await (signal ? abortable(guarded, signal) : guarded))?.request;
         } else request = start();
         if (!request) throw new TelegramNoticeRetired();
