@@ -413,4 +413,24 @@ describe("published interface contracts", () => {
     for (const event of ["task.agent.{saved,deleted}", "task.run.{started,on_done_skipped}"])
       expect(configuration).toContain(event);
   });
+
+  it("documents Jira and Linear Backlog binding surfaces", async () => {
+    const [configuration, daemonApi] = await Promise.all([
+      readRepoFile("docs/configuration.md"),
+      readRepoFile("docs/daemon-api.md"),
+    ]);
+    expect(daemonApi).toContain("`GET /backlog/linear`");
+    expect(daemonApi).toContain("`POST /backlog/linear/bindings`");
+    expect(daemonApi).toContain("`POST /backlog/jira/bindings`");
+    expect(configuration).toContain("projects.<id>.linearBacklog.");
+    expect(configuration).toContain("linearBacklog");
+    expect(configuration).toContain("projects.<id>.sources.<sourceId>.taskIntake");
+    const [skill, mirror] = await Promise.all([
+      readRepoFile(".claude/skills/spur/SKILL.md"),
+      readRepoFile(".agents/skills/spur/SKILL.md"),
+    ]);
+    expect(skill).toContain("projects.<id>.linearBacklog");
+    expect(skill).toContain("taskIntake");
+    expect(skill).toBe(mirror);
+  });
 });

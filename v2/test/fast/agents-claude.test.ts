@@ -1,4 +1,7 @@
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import type * as OsModule from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 
@@ -14,7 +17,8 @@ vi.mock("../../src/agents/worktree-path.js", () => ({
   resolveWorktreePathCandidates: vi.fn(),
 }));
 
-vi.mock("node:os", () => ({
+vi.mock("node:os", async (importOriginal) => ({
+  ...(await importOriginal<typeof OsModule>()),
   homedir: vi.fn(() => "/home/testuser"),
 }));
 
@@ -29,6 +33,7 @@ import {
   ensureClaudeSettings,
   findLatestSessionFile,
   findClaudeSessionId,
+  nativeClaudeConfigFromLaunchCommand,
   sessionFileForId,
 } from "../../src/agents/claude.js";
 
@@ -111,6 +116,53 @@ describe("buildClaudePlan", () => {
     expect(plan.launchCommand).toContain("/opt/claude-bin");
     expect(plan.launchCommand).not.toContain("'claude'");
   });
+
+  it.each([undefined, "/checked/custom claude"])(
+    "uses native OAuth config %s after the interactive shell starts",
+    (configDir) => {
+      const dir = mkdtempSync(join(tmpdir(), "spur-native-claude-"));
+      try {
+        const binary = join(dir, "fake claude");
+        const rc = join(dir, "shell.rc");
+        writeFileSync(
+          binary,
+          '#!/bin/sh\nprintf "%s\\n" "$HOME" "${CLAUDE_CONFIG_DIR-unset}" "${ANTHROPIC_API_KEY-unset}" "${CLAUDE_CODE_OAUTH_TOKEN-unset}"\n',
+          { mode: 0o700 },
+        );
+        writeFileSync(
+          rc,
+          "export HOME=/wrong-home CLAUDE_CONFIG_DIR=/wrong-config ANTHROPIC_API_KEY=fake CLAUDE_CODE_OAUTH_TOKEN=fake\n",
+        );
+        process.env["SPUR_CLAUDE_BIN"] = binary;
+        const plan = buildClaudePlan("prompt", {
+          nativeClaude: { homeDir: "/checked/home", ...(configDir ? { configDir } : {}) },
+          sessionId: "pinned",
+        });
+
+        const output = execFileSync(
+          "bash",
+          ["--noprofile", "--rcfile", rc, "-ic", plan.launchCommand],
+          {
+            env: { PATH: process.env["PATH"], HOME: "/checked/home" },
+            encoding: "utf8",
+            stdio: ["ignore", "pipe", "pipe"],
+          },
+        );
+        expect(output.trim().split("\n")).toEqual([
+          "/checked/home",
+          configDir ?? "unset",
+          "unset",
+          "unset",
+        ]);
+        expect(plan.claudeRegistration).toEqual({
+          sessionsDir: join(configDir ?? "/checked/home/.claude", "sessions"),
+          sessionId: "pinned",
+        });
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("shell-escapes settingsPath with single quotes in the path", () => {
     const plan = buildClaudePlan("prompt", { settingsPath: "/path/with'quote/settings.json" });
@@ -489,6 +541,25 @@ describe("buildClaudeRestorePlan", () => {
     expect(result?.launchCommand).toContain("--permission-mode plan");
     expect(result?.launchCommand).toContain("--effort max");
   });
+
+  it("looks up a pinned transcript in the selected native configuration", async () => {
+    mockResolveWorktreePathCandidates.mockResolvedValue(["/worktree/path"]);
+    mockStat.mockResolvedValue({ mtimeMs: 1000 });
+
+    const result = await buildClaudeRestorePlan("/worktree/path", "prompt", {
+      nativeClaude: { homeDir: "/checked/home", configDir: "/checked/config" },
+      sessionId: "pinned",
+    });
+
+    expect(mockStat).toHaveBeenCalledWith("/checked/config/projects/-worktree-path/pinned.jsonl");
+    expect(result?.launchCommand).toContain(
+      "CLAUDE_CONFIG_DIR='/checked/config' 'claude' --resume 'pinned'",
+    );
+    expect(result?.claudeRegistration).toEqual({
+      sessionsDir: "/checked/config/sessions",
+      sessionId: "pinned",
+    });
+  });
 });
 
 describe("claudeRegistration", () => {
@@ -539,6 +610,42 @@ describe("claudeRegistration", () => {
       sessionsDir: "/managed/home/sessions",
       sessionId: "sid-3",
     });
+  });
+});
+
+describe("nativeClaudeConfigFromLaunchCommand", () => {
+  it.each([
+    { homeDir: "/checked/home" },
+    { homeDir: "/checked/O'Neil home", configDir: "/checked/O'Neil Claude profile" },
+  ])("recovers the config from generated launch and resume plans for $homeDir", (nativeClaude) => {
+    process.env["SPUR_CLAUDE_BIN"] = "/custom/O'Neil bin/claude";
+    for (const command of [
+      buildClaudePlan("prompt", { nativeClaude }).launchCommand,
+      buildClaudeResumePlan("pinned", claudeCommand(), { nativeClaude }).launchCommand,
+    ]) {
+      expect(nativeClaudeConfigFromLaunchCommand(command)).toEqual(nativeClaude);
+    }
+  });
+
+  it("distinguishes legacy commands from malformed native wrappers", () => {
+    expect(
+      nativeClaudeConfigFromLaunchCommand("HOME='/home/old' claude --resume sid"),
+    ).toBeUndefined();
+    expect(nativeClaudeConfigFromLaunchCommand("env -u CLAUDE_CONFIG_DIR claude")).toBeUndefined();
+
+    const { launchCommand } = buildClaudePlan("prompt", {
+      nativeClaude: { homeDir: "/checked/home", configDir: "/checked/config" },
+    });
+    for (const malformed of [
+      launchCommand.replace("HOME='/checked/home'", "HOME='relative'"),
+      launchCommand.replace("HOME='/checked/home'", 'HOME="/checked/home"'),
+      launchCommand.replace("CLAUDE_CONFIG_DIR='/checked/config'", "CLAUDE_CONFIG_DIR='relative'"),
+      launchCommand.replace("CLAUDE_CONFIG_DIR='/checked/config'", "CLAUDE_CONFIG_DIR='/broken"),
+      launchCommand.replace("-u ANTHROPIC_API_KEY ", ""),
+      launchCommand.replace("'claude' --dangerously-skip-permissions", "sh -c 'claude'"),
+    ]) {
+      expect(nativeClaudeConfigFromLaunchCommand(malformed)).toBe("malformed");
+    }
   });
 });
 

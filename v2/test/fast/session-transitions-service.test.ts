@@ -16,7 +16,7 @@ import {
   enrichedIds as harnessEnrichedIds,
   probeWorkspaceMock,
 } from "../helpers/session-service-harness.js";
-import { appendFileSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { appendFileSync, readFileSync, readdirSync, renameSync, rmSync } from "node:fs";
 import type * as Fs from "node:fs";
 import { join, sep } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -40,7 +40,11 @@ const realClock = process.hrtime.bigint;
 
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof Fs>();
-  return { ...actual, appendFileSync: vi.fn(actual.appendFileSync) };
+  return {
+    ...actual,
+    appendFileSync: vi.fn(actual.appendFileSync),
+    renameSync: vi.fn(actual.renameSync),
+  };
 });
 
 function failJournalAppends(dataDir = TEST_DATA_DIR): () => void {
@@ -100,6 +104,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   vi.mocked(appendFileSync).mockRestore();
+  vi.mocked(renameSync).mockRestore();
   await disposeSessionServiceHarness();
 });
 
@@ -420,6 +425,48 @@ describe("session transitions service", () => {
       ),
     ).toHaveLength(1);
     expect(enrich.ids).toEqual([]);
+  });
+
+  it("refuses subscription delivery when the durable claim fails before rename", async () => {
+    const subscriberRecord = record({ id: "subscriber" });
+    metadata.writeSession(TEST_DATA_DIR, record());
+    metadata.writeSession(TEST_DATA_DIR, subscriberRecord);
+    await service.get("api-1");
+    const subscriber = await service.get(subscriberRecord.id);
+    const sent = vi.spyOn(service, "send").mockResolvedValue(subscriber);
+    service.subscribeToSessionStates(subscriberRecord.id, {
+      targetSessionId: "api-1",
+      states: ["killed"],
+    });
+    const previous = metadata.readSession(TEST_DATA_DIR, subscriberRecord.id)?.stateSubscriptions;
+    expect(previous).toHaveLength(1);
+    const path = metadata.sessionFilePath(
+      TEST_DATA_DIR,
+      subscriberRecord.project,
+      subscriberRecord.id,
+    );
+    const rename = vi.mocked(renameSync);
+    const original = rename.getMockImplementation();
+    if (!original) throw new Error("Missing rename implementation");
+    rename.mockImplementation((source, destination) => {
+      if (destination === path) throw new Error("subscriber claim rename denied");
+      original(source, destination);
+    });
+
+    metadata.writeSession(TEST_DATA_DIR, record({ status: "killed" }));
+    await vi.waitFor(() =>
+      expect(logSpurEventMock).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          event: "session.subscription.delivery_failed",
+          message: expect.stringContaining("subscriber claim rename denied"),
+        }),
+      ),
+    );
+    expect(sent).not.toHaveBeenCalled();
+    expect(metadata.readSession(TEST_DATA_DIR, subscriberRecord.id)?.stateSubscriptions).toEqual(
+      previous,
+    );
   });
 
   it("observes a structured reset on the first read and projects identical GET/full-list/dashboard markers", async () => {

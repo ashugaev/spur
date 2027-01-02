@@ -430,7 +430,7 @@ describe("page transport", () => {
     const r = await pageRig("<spur-chat></spur-chat>");
     r.respond((method, url) =>
       method === "POST" && url === "/p/films/_spur/agent/send"
-        ? [503, { error: "Agent is down" }]
+        ? [409, { error: "Agent is down" }]
         : undefined,
     );
     // Hold the send response so the pending state is observable.

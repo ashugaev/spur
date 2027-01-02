@@ -2,7 +2,12 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AuthAccounts } from "../../src/auth-accounts.js";
+import {
+  AuthAccounts,
+  AuthorizationCooldownError,
+  AuthorizationError,
+} from "../../src/auth-accounts.js";
+import { AuthLease } from "../../src/auth-lease.js";
 import { AuthProxy } from "../../src/auth-proxy.js";
 import { startServer, type StartedServer } from "../../src/server.js";
 import { SessionService } from "../../src/session-service.js";
@@ -41,6 +46,60 @@ describe("managed authorization HTTP boundary", () => {
     list.mockClear();
     expect((await fetch(`${base}/auth-accounts?agent=cursor`)).status).toBe(400);
     expect(list).not.toHaveBeenCalled();
+  });
+
+  it("only requests native identity with the picker query", async () => {
+    const data = {
+      accounts: [],
+      pools: {},
+      hostIdentities: { codex: { email: "native@example.test" } },
+    };
+    const list = vi
+      .spyOn(SessionService.prototype, "listAuthorizationAccounts")
+      .mockResolvedValue(data);
+    const base = await fixture();
+    const response = await fetch(`${base}/auth-accounts?agent=codex&includeHost=true&project=api`);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual(data);
+    expect(list).toHaveBeenCalledExactlyOnceWith("codex", {
+      quota: true,
+      includeHost: true,
+      project: "api",
+    });
+  });
+
+  it("forwards native account choices only from human callers", async () => {
+    const view = { id: "demo-1" } as SessionView;
+    const spawn = vi.spyOn(SessionService.prototype, "spawnFromRequest").mockResolvedValue(view);
+    const respawn = vi.spyOn(SessionService.prototype, "respawn").mockResolvedValue(view);
+    const base = await fixture();
+    const paths = ["/sessions", "/sessions/background", "/sessions/demo-1/respawn"];
+    const request = (path: string, origin: string, useHostAuth: unknown, caller?: string) =>
+      fetch(`${base}${path}`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-spur-origin": origin,
+          ...(caller ? { "x-spur-caller-session": caller } : {}),
+        },
+        body: JSON.stringify({ useHostAuth }),
+      });
+    for (const path of paths) {
+      expect((await request(path, "mcp", true)).status).toBe(403);
+      expect((await request(path, "cli", true, "demo-2")).status).toBe(403);
+      expect((await request(path, "ui", false)).status).toBe(400);
+    }
+    expect(spawn).not.toHaveBeenCalled();
+    expect(respawn).not.toHaveBeenCalled();
+
+    expect((await request("/sessions", "ui", true)).status).toBe(201);
+    expect((await request("/sessions/background", "ui", true)).status).toBe(201);
+    expect((await request("/sessions/demo-1/respawn", "ui", true)).status).toBe(200);
+    expect(spawn.mock.calls).toEqual([
+      [{ useHostAuth: true }, "foreground"],
+      [{ useHostAuth: true }, "background"],
+    ]);
+    expect(respawn).toHaveBeenCalledExactlyOnceWith("demo-1", { useHostAuth: true });
   });
 
   it("validates login input and forwards explicit cancellation without treating files as ready", async () => {
@@ -313,6 +372,43 @@ describe("managed authorization HTTP boundary", () => {
     expect(released.status).toBe(200);
     expect(await released.json()).toEqual({ released: leaseId });
     expect(release).toHaveBeenCalledExactlyOnceWith(leaseId);
+  });
+
+  it.each([
+    new AuthorizationCooldownError("Cooling down", "codex", "2026-12-08T00:00:00.000Z"),
+    new AuthorizationError("At most 32 authorization leases", 409),
+    new AuthorizationError("No ready codex account to lease", 409),
+    new AuthorizationError("Lease owner not running", 400),
+  ])("round-trips lender refusal $message", async (refusal) => {
+    const issue = vi
+      .spyOn(SessionService.prototype, "leaseAuthorization")
+      .mockRejectedValue(refusal);
+    const release = vi.spyOn(SessionService.prototype, "releaseAuthorization");
+    const base = await fixture();
+    if (!directory) throw new Error("Missing test directory");
+    const lease = new AuthLease(base, join(directory, "data"), join(directory, "config.yaml"));
+    const leaseId = lease.leaseIdFor("fixture-session");
+    const response = await post(base, "/auth-leases", {
+      provider: "codex",
+      leaseId,
+      ownerDir: directory,
+    });
+    expect(response.status).toBe(refusal.statusCode);
+    const typed = refusal instanceof AuthorizationCooldownError;
+    expect(await response.json()).toEqual(typed ? refusal.payload : { error: refusal.message });
+    const decoded = await lease
+      .register("fixture-session", { preserveCooldown: true })
+      .catch((error: unknown) => error);
+    expect(decoded).toBeInstanceOf(AuthorizationCooldownError);
+    expect(decoded).toMatchObject({
+      provider: "codex",
+      cooldownUntil: typed ? refusal.cooldownUntil : null,
+    });
+    expect(issue.mock.calls).toEqual([
+      ["codex", leaseId, directory],
+      ["codex", leaseId, directory],
+    ]);
+    expect(release).not.toHaveBeenCalled();
   });
 
   it.each([

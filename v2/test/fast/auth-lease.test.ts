@@ -13,9 +13,12 @@ import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AuthorizationError } from "../../src/auth-accounts.js";
+import { AuthorizationCooldownError, AuthorizationError } from "../../src/auth-accounts.js";
 import {
+  AUTH_LEASE_CAPACITY_REFUSAL,
+  AUTH_LEASE_OWNER_NOT_RUNNING,
   AuthLease,
+  NO_READY_CODEX_LEASE_ACCOUNT,
   ownerAlive,
   readAuthLeaseStore,
   writeAuthLeaseStore,
@@ -110,6 +113,54 @@ describe("AuthLease client", () => {
     });
   });
 
+  it("registers and revokes the captured identity after the instance paths change", async () => {
+    const original = fixture();
+    const replacement = fixture();
+    const leaseUrl = "http://127.0.0.1:4320";
+    const sessionId = "sp-1";
+    const initial = new AuthLease(leaseUrl, original.dataDir, original.configPath);
+    const capturedOwnerDir = initial.ownerDir();
+    const capturedLeaseId = initial.leaseIdFor(sessionId);
+    const fetchMock = vi.fn<typeof fetch>(async (_url, init) => {
+      if (init?.method === "DELETE") return json(200, { released: capturedLeaseId });
+      const { leaseId } = JSON.parse(String(init?.body)) as { leaseId: string };
+      return json(201, registration(leaseId));
+    });
+    const lease = new AuthLease(leaseUrl, replacement.dataDir, replacement.configPath, fetchMock);
+    await expect(
+      lease.register(sessionId, {
+        capturedLeaseId,
+        capturedOwnerDir,
+        durableCleanup: true,
+        preserveCooldown: true,
+      }),
+    ).resolves.toMatchObject({ sessionId, leaseUrl });
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
+      provider: "codex",
+      ownerDir: original.ownerDir,
+      leaseId: capturedLeaseId,
+    });
+
+    await lease.revoke(sessionId, capturedLeaseId);
+    expect(String(fetchMock.mock.calls[1]?.[0])).toBe(`${leaseUrl}/auth-leases/${capturedLeaseId}`);
+    expect(fetchMock.mock.calls[1]?.[1]).toMatchObject({ method: "DELETE", redirect: "error" });
+    expect(lease.leaseIdFor(sessionId)).not.toBe(capturedLeaseId);
+    expect(lease.ownerDir()).not.toBe(capturedOwnerDir);
+  });
+
+  it("rejects malformed captured identity before contacting the lender", async () => {
+    const { configPath, dataDir } = fixture();
+    const fetchMock = vi.fn<typeof fetch>();
+    const lease = new AuthLease("http://127.0.0.1:4320", dataDir, configPath, fetchMock);
+    await expect(lease.register("sp-1", { capturedOwnerDir: "relative" })).rejects.toThrow(
+      "owner directory must be absolute and normalized",
+    );
+    await expect(lease.revoke("sp-1", "untrusted/lease-id")).rejects.toThrow(
+      "Invalid captured authorization lease id",
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it.each([404, 409, 400])("rejects HTTP %i without a release call", async (status) => {
     const { dataDir, configPath } = fixture();
     const fetchMock = vi.fn<typeof fetch>(async () =>
@@ -121,6 +172,99 @@ describe("AuthLease client", () => {
     expect((failure as Error).message).toContain(`HTTP ${status}`);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
+
+  it.each([null, "2026-12-08T00:00:00.000Z"])(
+    "preserves a hosted cooldown with deadline %s only for opted-in binds",
+    async (cooldownUntil) => {
+      const { dataDir, configPath } = fixture();
+      const provider = cooldownUntil ? "codex" : null;
+      const fetchMock = vi.fn<typeof fetch>(async () =>
+        json(409, { code: "account_cooldown", error: "Cooling down", provider, cooldownUntil }),
+      );
+      const lease = new AuthLease("http://127.0.0.1:4320", dataDir, configPath, fetchMock);
+      const cooled = await lease
+        .register("sp-1", { preserveCooldown: true })
+        .catch((error: unknown) => error);
+      expect(cooled).toBeInstanceOf(AuthorizationCooldownError);
+      expect(cooled).toMatchObject({ provider, cooldownUntil });
+      const ordinary = await lease.register("sp-1").catch((error: unknown) => error);
+      expect(ordinary).toBeInstanceOf(AuthorizationError);
+      expect(ordinary).not.toBeInstanceOf(AuthorizationCooldownError);
+      expect((ordinary as Error).message).toBe(
+        "Host authorization lease refused: HTTP 409: Cooling down",
+      );
+      expect(fetchMock.mock.calls.map(([, init]) => init?.method)).toEqual(["POST", "POST"]);
+    },
+  );
+
+  it.each([
+    [409, NO_READY_CODEX_LEASE_ACCOUNT],
+    [409, AUTH_LEASE_CAPACITY_REFUSAL],
+    [400, AUTH_LEASE_OWNER_NOT_RUNNING],
+  ])("preserves exact legacy refusal %s %s only for opted-in binds", async (status, error) => {
+    const { dataDir, configPath } = fixture();
+    const fetchMock = vi.fn<typeof fetch>(async () => json(status, { error }));
+    const lease = new AuthLease("http://127.0.0.1:4320", dataDir, configPath, fetchMock);
+    const cooldown = await lease
+      .register("sp-1", { preserveCooldown: true, durableCleanup: true })
+      .catch((error: unknown) => error);
+    expect(cooldown).toBeInstanceOf(AuthorizationCooldownError);
+    expect(cooldown).toMatchObject({ provider: "codex", cooldownUntil: null });
+    const ordinary = await lease.register("sp-1").catch((error: unknown) => error);
+    expect(ordinary).toBeInstanceOf(AuthorizationError);
+    expect(ordinary).not.toBeInstanceOf(AuthorizationCooldownError);
+    expect(ordinary).toHaveProperty(
+      "message",
+      `Host authorization lease refused: HTTP ${status}: ${error}`,
+    );
+    expect(fetchMock.mock.calls.map(([, init]) => init?.method)).toEqual(["POST", "POST"]);
+    expect(fetchMock.mock.calls.map(([, init]) => init?.redirect)).toEqual(["error", undefined]);
+  });
+
+  it.each([
+    [404, { error: NO_READY_CODEX_LEASE_ACCOUNT }],
+    [500, { error: NO_READY_CODEX_LEASE_ACCOUNT }],
+    [409, { error: `${NO_READY_CODEX_LEASE_ACCOUNT}.` }],
+    [409, { error: NO_READY_CODEX_LEASE_ACCOUNT, retryable: true }],
+    [409, [NO_READY_CODEX_LEASE_ACCOUNT]],
+    [400, { error: AUTH_LEASE_CAPACITY_REFUSAL }],
+    [409, { error: AUTH_LEASE_OWNER_NOT_RUNNING }],
+    [500, { error: AUTH_LEASE_CAPACITY_REFUSAL }],
+    [400, { error: "Lease owner not running yet" }],
+    [400, { error: AUTH_LEASE_OWNER_NOT_RUNNING, retryable: true }],
+    [400, { error: "Owner directory is malformed" }],
+  ])("keeps near-match legacy refusals generic (%s %j)", async (status, body) => {
+    const { dataDir, configPath } = fixture();
+    const fetchMock = vi.fn<typeof fetch>(async () => json(status, body));
+    const lease = new AuthLease("http://127.0.0.1:4320", dataDir, configPath, fetchMock);
+    const failure = await lease
+      .register("sp-1", { preserveCooldown: true, durableCleanup: true })
+      .catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(AuthorizationError);
+    expect(failure).not.toBeInstanceOf(AuthorizationCooldownError);
+    expect(fetchMock.mock.calls.map(([, init]) => init?.method)).toEqual(["POST"]);
+  });
+
+  it.each([
+    [400, "codex", null],
+    [409, "claude", null],
+    [409, "codex", "invalid date"],
+  ] as const)(
+    "keeps nonmatching cooldown responses generic (%s %s %s)",
+    async (status, provider, cooldownUntil) => {
+      const { dataDir, configPath } = fixture();
+      const fetchMock = vi.fn<typeof fetch>(async () =>
+        json(status, { code: "account_cooldown", error: "Cooldown", provider, cooldownUntil }),
+      );
+      const lease = new AuthLease("http://127.0.0.1:4320", dataDir, configPath, fetchMock);
+      const error = await lease
+        .register("sp-1", { preserveCooldown: true })
+        .catch((error: unknown) => error);
+      expect(error).toBeInstanceOf(AuthorizationError);
+      expect(error).not.toBeInstanceOf(AuthorizationCooldownError);
+      expect(fetchMock).toHaveBeenCalledOnce();
+    },
+  );
 
   it.each([
     ["non-loopback endpoint", { endpoint: "http://10.0.0.1:9911" }],
@@ -154,6 +298,25 @@ describe("AuthLease client", () => {
     expect(fetchMock.mock.calls.map(([, init]) => init?.method)).toEqual(["POST", "DELETE"]);
   });
 
+  it("leaves cleanup to the durable caller after an ambiguous captured POST", async () => {
+    const { dataDir, configPath } = fixture();
+    const fetchMock = vi.fn<typeof fetch>(async () => {
+      throw new Error("response lost");
+    });
+    const lease = new AuthLease("http://127.0.0.1:4320", dataDir, configPath, fetchMock);
+    const error = await lease
+      .register("sp-1", {
+        capturedOwnerDir: lease.ownerDir(),
+        capturedLeaseId: lease.leaseIdFor("sp-1"),
+        durableCleanup: true,
+        preserveCooldown: true,
+      })
+      .catch((error: unknown) => error);
+    expect(error).toBeInstanceOf(AuthorizationError);
+    expect(error).not.toBeInstanceOf(AuthorizationCooldownError);
+    expect(fetchMock.mock.calls.map(([, init]) => init?.method)).toEqual(["POST"]);
+  });
+
   it("revokes with DELETE and tolerates 404 only", async () => {
     const { dataDir, configPath } = fixture();
     const fetchMock = vi.fn<typeof fetch>(async () => json(404, { error: "Not found" }));
@@ -162,8 +325,53 @@ describe("AuthLease client", () => {
     expect(String(fetchMock.mock.calls[0]?.[0])).toBe(
       `http://127.0.0.1:4320/auth-leases/${lease.leaseIdFor("sp-1")}`,
     );
+    expect(fetchMock.mock.calls[0]?.[1]).not.toHaveProperty("redirect");
     fetchMock.mockResolvedValueOnce(json(500, { error: "boom" }));
     await expect(lease.revoke("sp-1")).rejects.toThrow("HTTP 500");
+  });
+
+  it("requires a captured lease release result from the original lender", async () => {
+    const { dataDir, configPath } = fixture();
+    const fetchMock = vi.fn<typeof fetch>();
+    const lease = new AuthLease("http://127.0.0.1:4320", dataDir, configPath, fetchMock);
+    const leaseId = lease.leaseIdFor("sp-1");
+    const release = () => lease.revoke("sp-1", leaseId);
+
+    fetchMock.mockRejectedValueOnce(new Error("Redirect refused"));
+    await expect(release()).rejects.toThrow("Redirect refused");
+    const forwarded = json(200, { released: leaseId });
+    Object.defineProperty(forwarded, "redirected", { value: true });
+    fetchMock.mockResolvedValueOnce(forwarded);
+    await expect(release()).rejects.toThrow("Host authorization lease release followed a redirect");
+    fetchMock.mockResolvedValueOnce(json(302, {}));
+    await expect(release()).rejects.toThrow("HTTP 302");
+    fetchMock.mockResolvedValueOnce(json(404, { error: "Not found" }));
+    await expect(release()).rejects.toThrow("HTTP 404");
+    expect(fetchMock.mock.calls).toHaveLength(4);
+    expect(fetchMock.mock.calls.every(([, init]) => init?.redirect === "error")).toBe(true);
+  });
+
+  it("requires an exact HTTP 200 JSON receipt for the captured lease", async () => {
+    const { dataDir, configPath } = fixture();
+    const fetchMock = vi.fn<typeof fetch>();
+    const lease = new AuthLease("http://127.0.0.1:4320", dataDir, configPath, fetchMock);
+    const leaseId = lease.leaseIdFor("sp-1");
+    const release = () => lease.revoke("sp-1", leaseId);
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await expect(release()).rejects.toThrow("HTTP 204");
+    for (const response of [
+      json(200, {}),
+      json(200, { released: "other" }),
+      json(200, { released: leaseId, details: {} }),
+      new Response("{"),
+    ]) {
+      fetchMock.mockResolvedValueOnce(response);
+      await expect(release()).rejects.toThrow(
+        "Host authorization lease release returned an invalid receipt",
+      );
+    }
+    fetchMock.mockResolvedValueOnce(json(200, { released: leaseId }));
+    await expect(release()).resolves.toBeUndefined();
   });
 });
 

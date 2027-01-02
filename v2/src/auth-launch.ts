@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { ensureAccountProjectsLink } from "./claude-accounts.js";
 import { resolveRepoPathFromWorktree } from "./workspace.js";
 import type { AuthRegistration, AuthSession } from "./auth-proxy.js";
+import { CLAUDE_OAUTH_OVERRIDE_ENV } from "./native-claude-config.js";
 
 export function managedClaudeHomePath(sessionToolDir: string): string {
   return join(sessionToolDir, "managed-claude-home");
@@ -56,14 +57,13 @@ function lstatOrUndefined(path: string): ReturnType<typeof lstatSync> | undefine
   }
 }
 
-// Settings that would replace the proxy endpoint or credentials of a managed session.
+// Managed sessions also strip every variable that could carry a user endpoint override.
 function steersAuthorization(key: string): boolean {
   return (
+    CLAUDE_OAUTH_OVERRIDE_ENV.includes(key) ||
     (key.startsWith("ANTHROPIC_") && !key.endsWith("_MODEL")) ||
     key.startsWith("CLAUDE_CODE_USE_") ||
-    /^CLAUDE_CODE_SKIP_[A-Z]+_AUTH$/.test(key) ||
-    key === "CLAUDE_CODE_OAUTH_TOKEN" ||
-    key === "AWS_BEARER_TOKEN_BEDROCK"
+    /^CLAUDE_CODE_SKIP_[A-Z]+_AUTH$/.test(key)
   );
 }
 const AUTH_SETTINGS = ["apiKeyHelper", "awsAuthRefresh", "awsCredentialExport"];
@@ -106,6 +106,21 @@ function sanitizedHostSettings(path: string): Record<string, unknown> | undefine
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function claudeOAuthOverridden(
+  configDir: string,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const configured = (value: unknown) => typeof value === "string" && value !== "";
+  if (CLAUDE_OAUTH_OVERRIDE_ENV.some((key) => configured(env[key]))) return true;
+  const settings = readJsonObject(join(configDir, "settings.json"));
+  if (!settings) return false;
+  const settingsEnv = settings["env"];
+  return (
+    AUTH_SETTINGS.some((key) => configured(settings[key])) ||
+    (isRecord(settingsEnv) && CLAUDE_OAUTH_OVERRIDE_ENV.some((key) => configured(settingsEnv[key])))
+  );
 }
 
 function linkHostClaudeConfig(

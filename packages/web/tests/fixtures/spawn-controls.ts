@@ -31,7 +31,7 @@ export async function chooseSpawnAgent(page: Page, provider: AgentName, agentLab
       name: provider === "claude" ? "Claude" : "Codex",
       exact: true,
     });
-    await group.getByRole("menuitemradio", { name: /\bDefault\b/ }).click();
+    await group.getByRole("menuitemradio", { name: /^(Claude|Codex) Auto$/ }).click();
   } else {
     await choices
       .getByRole("menuitemradio", {

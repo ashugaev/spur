@@ -18,6 +18,8 @@ interface RespawnBody {
   model?: string;
   reasoningEffort?: string | null;
   forceQuota?: boolean;
+  authAccountId?: string | null;
+  useHostAuth?: true;
 }
 
 export async function POST(request: Request, context: RouteContext) {
@@ -26,6 +28,8 @@ export async function POST(request: Request, context: RouteContext) {
     const body = (await request.json().catch(() => ({}))) as RespawnBody;
     const payload: Record<string, unknown> = {};
     if (body.reasoningEffort !== undefined) payload.reasoningEffort = body.reasoningEffort;
+    if (body.authAccountId !== undefined) payload.authAccountId = body.authAccountId;
+    if (body.useHostAuth !== undefined) payload.useHostAuth = body.useHostAuth;
     if (typeof body.prompt === "string") payload.prompt = body.prompt;
     if (Array.isArray(body.attachments) && body.attachments.length > 0) {
       payload.attachments = body.attachments;

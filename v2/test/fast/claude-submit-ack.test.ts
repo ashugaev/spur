@@ -5,9 +5,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { findLatestSessionFileMock, sessionFileForIdMock, sessionFilePathForIdMock } = vi.hoisted(
   () => ({
-    findLatestSessionFileMock: vi.fn<(worktreePath: string) => Promise<string | null>>(),
-    sessionFileForIdMock: vi.fn<(worktreePath: string, id: string) => Promise<string | null>>(),
-    sessionFilePathForIdMock: vi.fn<(worktreePath: string, id: string) => string>(),
+    findLatestSessionFileMock:
+      vi.fn<(worktreePath: string, configDir?: string) => Promise<string | null>>(),
+    sessionFileForIdMock:
+      vi.fn<(worktreePath: string, id: string, configDir?: string) => Promise<string | null>>(),
+    sessionFilePathForIdMock:
+      vi.fn<(worktreePath: string, id: string, configDir?: string) => string>(),
   }),
 );
 
@@ -112,6 +115,31 @@ describe("captureClaudeSubmitBaseline", () => {
 });
 
 describe("scanClaudeJsonlForMessage", () => {
+  it("uses the selected native root to baseline and re-resolve a fresh pinned transcript", async () => {
+    const worktreePath = "/fixture/worktree";
+    const configDir = "/checked/claude";
+    const expected = { file: "/checked/claude/projects/-fixture-worktree/pinned.jsonl", size: 0 };
+    sessionFilePathForIdMock.mockReturnValue(expected.file);
+
+    const baseline = await captureClaudeSubmitBaseline(worktreePath, "pinned", {
+      configDir,
+      freshLaunch: true,
+    });
+    expect(baseline).toEqual(expected);
+    expect(sessionFileForIdMock).toHaveBeenCalledWith(worktreePath, "pinned", configDir);
+    expect(sessionFilePathForIdMock).toHaveBeenCalledWith(worktreePath, "pinned", configDir);
+
+    const transcript = await makeJsonl("pinned.jsonl", [
+      { type: "user", message: { role: "user", content: "hello" } },
+    ]);
+    sessionFileForIdMock.mockImplementation(async (_worktree, _id, root) =>
+      root === configDir ? transcript : null,
+    );
+    expect(
+      await scanClaudeJsonlForResult(expected, "hello", worktreePath, "pinned", { configDir }),
+    ).toEqual({ found: true, scannedFile: transcript });
+  });
+
   // Shapes copied from live claude transcripts (content redacted): a skill
   // writes message/name/args, a built-in command name/message/args indented.
   it.each([

@@ -12,7 +12,6 @@ import {
   type GitHubSourceConfig,
   type ReviewEventData,
   type ReviewSignal,
-  type ReviewSnapshot,
   type SessionRecord,
   type WorkItemEventData,
 } from "../types.js";
@@ -34,6 +33,7 @@ import {
   readGitHubPollDisabled,
   readLifecycleBaselinedSessions,
   readReviewSourceSnapshots,
+  readPendingSendBatches,
   readWorkItemRegistry,
   recordGitHubPollDisabledSession,
   recordLifecycleBaselinedSession,
@@ -41,21 +41,25 @@ import {
   writeGitHubPollDisabled,
   writeReviewSourceSnapshot,
   type GitHubPollDisabledEntry,
+  type StoredReviewSnapshot,
 } from "../metadata.js";
 import { hasRecentSessionUserAction } from "../user-action-log.js";
 import {
   GitHubReviewBatchError,
   hasTerminalSignal,
   isLaneVerdictKey,
+  isOwnerGatedSignal,
   stageGitHubSignalsBatch,
 } from "../review-providers/github.js";
 import { reviewPrIdentity, reviewSignalChanged } from "../review-providers/shared.js";
+import { isRetryEntryExhausted, reviewRetryIdentity } from "../send-batches.js";
 import { readPrAlertOwnership, resolveWorkspaceState } from "../workspace-store.js";
 import { workspaceIdOf } from "../session-desk.js";
 import {
   allowsLaneVerdict,
   allowsPrAlertIdentity,
   isPrAlertEvent,
+  mayProvePrHeadByLiveBranch,
   PR_ALERT_KINDS,
 } from "../pr-alert-owner.js";
 import { emitWorkItemBacklog } from "./work-item-backlog.js";
@@ -228,6 +232,34 @@ function parseResetDeadlineMs(text: string, nowMs: number): number | null {
     }
   }
   return null;
+}
+
+/**
+ * The owner-gated signals a stored snapshot accounts for on this PR: its persisted baseline,
+ * or for a legacy snapshot (no baseline identity) the gated entries of its signals. Read only
+ * for the identity it was written under. `exact` is the handoff carry: it needs a recorded
+ * identity and a stored baseline, so a legacy snapshot never carries.
+ */
+function storedGatedBaseline(
+  stored: StoredReviewSnapshot | undefined,
+  prNumber: number,
+  prIdentity: string,
+  exact = false,
+): Map<string, ReviewSignal> | undefined {
+  if (stored?.prNumber !== prNumber) return undefined;
+  // A recorded baseline identity is the format marker: its baseline is exact, and absent
+  // means never observed, never a legacy read of `signals`.
+  if (stored.gatedBaselineIdentity !== undefined) {
+    return stored.gatedBaselineIdentity === prIdentity ? stored.gatedBaseline : undefined;
+  }
+  if (exact) return undefined;
+  if (stored.labelEventsBaselined !== undefined && stored.labelEventsBaselined !== prIdentity) {
+    return undefined;
+  }
+  return (
+    stored.gatedBaseline ??
+    new Map([...stored.signals].filter(([, signal]) => isOwnerGatedSignal(signal)))
+  );
 }
 
 function emitSignalsByKind(
@@ -699,6 +731,7 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
         pollableSessions.push(session);
       }
 
+      const liveWinners = new Map<string, string | null>();
       const { results: collectedBySession, commit: commitReviewState } =
         await stageGitHubSignalsBatch(
           pollableSessions,
@@ -708,6 +741,7 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
           deps.config.maxReviewBatchTargets,
           deps.config.selfMarker,
           deps.config.ignoreChecks,
+          (candidate) => mayProvePrHeadByLiveBranch(deps.dataDir, candidate, sessions, liveWinners),
         );
       // The code below is synchronous, so this is its only abort point. An abandoned
       // poll must neither emit nor persist: a replacement generation may already hold a
@@ -718,6 +752,80 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
       // Cursors advance with the emit below: committed earlier, an abort between would skip
       // pages no generation delivered.
       commitReviewState();
+      // The loop below replaces entries of `snapshots`, never mutates them, so a shallow
+      // copy is the exact cycle-start state: a handoff baseline is then independent of
+      // session order.
+      const cycleStartSnapshots = new Map(snapshots);
+      const sessionsById = new Map(allSessions.map((record) => [record.id, record]));
+      // Read once per cycle, and only when a carry is consulted.
+      let pendingBatches: ReturnType<typeof readPendingSendBatches> | undefined;
+      // Items the predecessor's queue will itself retry: queued with no claim (never sent or
+      // definitely rejected). A claimed item is in flight or of unknown outcome: never replayed.
+      const unclaimedItems = (predecessorId: string, prIdentity: string): Set<string> => {
+        pendingBatches ??= readPendingSendBatches(deps.dataDir);
+        const items = new Set<string>();
+        for (const pending of pendingBatches.values()) {
+          const batch = pending.batch;
+          if (
+            batch.kind !== "review" ||
+            batch.providerId !== "github" ||
+            batch.sessionId !== predecessorId ||
+            pending.projectId !== deps.projectId ||
+            pending.sourceId !== deps.sourceId ||
+            pending.claim !== undefined ||
+            reviewPrIdentity(batch) !== prIdentity
+          ) {
+            continue;
+          }
+          for (const signal of batch.signals) {
+            const { itemKey, fingerprint } = reviewRetryIdentity("github", batch.prNumber, signal);
+            // An exhausted item is dropped by the queue, never retried: it stays carried.
+            const accounted = (pending.retryAccounting ?? []).find(
+              (entry) => entry.itemKey === itemKey && entry.fingerprint === fingerprint,
+            );
+            if (accounted && isRetryEntryExhausted(accounted)) continue;
+            items.add(JSON.stringify([itemKey, fingerprint]));
+          }
+        }
+        return items;
+      };
+      // A handoff successor has no snapshot on its first poll: its baseline is the nearest
+      // predecessor's (same workspace, same PR), so a change that landed between the
+      // predecessor's last poll and the successor's first is not swallowed.
+      const handoffBaseline = (
+        session: SessionRecord,
+        prNumber: number,
+        prIdentity: string,
+      ): Map<string, ReviewSignal> | undefined => {
+        const visited = new Set<string>([session.id]);
+        let current: SessionRecord = session;
+        while (current.handoffSourceId && !visited.has(current.handoffSourceId)) {
+          const predecessor = sessionsById.get(current.handoffSourceId);
+          if (!predecessor || workspaceIdOf(predecessor) !== workspaceIdOf(session))
+            return undefined;
+          visited.add(predecessor.id);
+          // Same number is not the same PR: a snapshot without the recorded identity never carries.
+          const baseline = storedGatedBaseline(
+            cycleStartSnapshots.get(predecessor.id),
+            prNumber,
+            prIdentity,
+            true,
+          );
+          if (baseline) {
+            // An item the predecessor's queue would still retry is not delivered: the successor
+            // must see it as new, and the predecessor's copy is pruned once superseded.
+            const pending = unclaimedItems(predecessor.id, prIdentity);
+            return new Map(
+              [...baseline].filter(([, signal]) => {
+                const { itemKey, fingerprint } = reviewRetryIdentity("github", prNumber, signal);
+                return !pending.has(JSON.stringify([itemKey, fingerprint]));
+              }),
+            );
+          }
+          current = predecessor;
+        }
+        return undefined;
+      };
       for (const session of pollableSessions) {
         try {
           const restoreReplayId = readGitHubMergeConflictRestoreReplay(
@@ -796,50 +904,152 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
             });
           }
 
-          const previous = reviewSnapshotBaseline(
-            snapshots.get(session.id),
-            collected.data.prNumber,
-          );
-          const next = new Map(collected.snapshot);
-          // UNKNOWN mergeability is not proof the conflict cleared: keep the prior
-          // signal so the flap neither re-emits it nor mints a clear id.
-          const heldConflict = previous?.get("merge_conflict");
-          if (collected.mergeableUnknown && !next.has("merge_conflict") && heldConflict) {
-            next.set("merge_conflict", heldConflict);
-          }
-          const heldOutOfDate = previous?.get("out_of_date");
-          if (collected.mergeableUnknown && !next.has("out_of_date") && heldOutOfDate) {
-            next.set("out_of_date", heldOutOfDate);
-          }
+          const priorSnapshot = snapshots.get(session.id);
+          const prIdentity = reviewPrIdentity(collected.data);
+          const ownPrevious = reviewSnapshotBaseline(priorSnapshot, collected.data.prNumber);
+          // Owner-gated signals live apart from `signals`: `gatedBaseline` is what this session
+          // has accounted for. It grows only at an owning poll or its first observation, and
+          // otherwise only shrinks. A legacy snapshot (no baseline) counts as owned once.
+          const ownGated = storedGatedBaseline(priorSnapshot, collected.data.prNumber, prIdentity);
+          const gatedBase =
+            ownGated ?? handoffBaseline(session, collected.data.prNumber, prIdentity);
+          const ownedOnce =
+            ownGated !== undefined &&
+            (priorSnapshot?.gatedOwnedOnce === true || priorSnapshot?.gatedBaseline === undefined);
+          const owner = collected.ownsPr;
+          // The gated entries this session's own saved signals still show as active.
+          const priorActive =
+            priorSnapshot?.prNumber === collected.data.prNumber &&
+            [priorSnapshot.gatedBaselineIdentity ?? priorSnapshot.labelEventsBaselined].every(
+              (identity) => identity === undefined || identity === prIdentity,
+            )
+              ? new Map(
+                  [...priorSnapshot.signals].filter(([, signal]) => isOwnerGatedSignal(signal)),
+                )
+              : undefined;
+          // An unowned poll by a session holding baselined gated signals is a transient gap
+          // (for example a failed push-URL read): it holds like a detached owner, shrinking
+          // its baseline against what GitHub still reproduces.
+          const holdCandidate =
+            !owner &&
+            !collected.ownerGated &&
+            ((ownGated?.size ?? 0) > 0 ||
+              ["merge_conflict", "out_of_date"].some((key) => priorActive?.has(key)));
+          const gated = owner
+            ? new Map([...collected.snapshot].filter(([, signal]) => isOwnerGatedSignal(signal)))
+            : (collected.ownerGated?.signals ??
+              (holdCandidate ? collected.gatedIfOwned?.() : undefined));
           const alertReady = allowsPrAlertIdentity(deps.dataDir, session, collected.data);
           const alertOwner = readPrAlertOwnership(deps.dataDir, workspaceIdOf(session));
           const rollbackId =
             alertReady && alertOwner.state === "owned" && alertOwner.sessionId === session.id
               ? alertOwner.ownerRollbackId
               : undefined;
-          const priorSnapshot = snapshots.get(session.id);
           const recheckRollback =
-            rollbackId !== undefined && rollbackId !== priorSnapshot?.ownerRollbackId;
-          const observedRollbackId = rollbackId ?? priorSnapshot?.ownerRollbackId;
-          if (!alertReady) {
-            for (const kind of PR_ALERT_KINDS) next.delete(kind);
+            owner && rollbackId !== undefined && rollbackId !== priorSnapshot?.ownerRollbackId;
+          // G_eff: the gated signals after the UNKNOWN hold and the per-session filters.
+          const gatedEff = gated ? new Map(gated) : undefined;
+          const heldKeys = new Set<string>();
+          if (gatedEff) {
+            // UNKNOWN mergeability is not proof the conflict cleared: keep the session's own
+            // signal (active, else baselined) so the flap neither re-emits it nor mints a clear id.
+            if (collected.mergeableUnknown) {
+              for (const key of ["merge_conflict", "out_of_date"]) {
+                const held = priorActive?.get(key) ?? ownGated?.get(key);
+                if (held && !gatedEff.has(key)) {
+                  gatedEff.set(key, held);
+                  heldKeys.add(key);
+                }
+              }
+            }
+            if (!alertReady) {
+              for (const kind of PR_ALERT_KINDS) gatedEff.delete(kind);
+            }
+            const verdictKeys = [...gatedEff.keys()].filter(isLaneVerdictKey);
+            if (
+              verdictKeys.length > 0 &&
+              !allowsLaneVerdict(deps.dataDir, session, collected.data)
+            ) {
+              for (const key of verdictKeys) gatedEff.delete(key);
+            }
+            const firstCi = gatedEff.get("ci_failed");
+            if (
+              firstCi &&
+              !firstCi.ciRun &&
+              !gatedBase?.has("ci_failed") &&
+              alertOwner.state === "owned"
+            ) {
+              gatedEff.delete("ci_failed");
+            }
           }
-          const verdictKeys = [...next.keys()].filter(isLaneVerdictKey);
-          if (verdictKeys.length > 0 && !allowsLaneVerdict(deps.dataDir, session, collected.data)) {
-            for (const key of verdictKeys) next.delete(key);
+          // A baseline is created only by a poll that observed the gated state (gatedEff) or by
+          // an identity-exact carry; an unowned poll without either leaves it absent.
+          let nextGatedBaseline = gatedBase;
+          if (gatedEff) {
+            nextGatedBaseline =
+              !gatedBase || owner
+                ? // A held entry is baselined only when this session already accounted for it as
+                  // owner; otherwise it stays out so a known poll emits it once.
+                  new Map(
+                    [...gatedEff].filter(([key, signal]) => {
+                      if (!heldKeys.has(key)) return true;
+                      const accounted = ownGated?.get(key);
+                      return (
+                        ownedOnce &&
+                        accounted !== undefined &&
+                        !reviewSignalChanged(accounted, signal)
+                      );
+                    }),
+                  )
+                : new Map(
+                    [...gatedBase].filter(([key, signal]) => {
+                      const current = gatedEff.get(key);
+                      return current !== undefined && !reviewSignalChanged(signal, current);
+                    }),
+                  );
           }
-          const firstCi = next.get("ci_failed");
-          if (
-            firstCi &&
-            !firstCi.ciRun &&
-            !previous?.has("ci_failed") &&
-            readPrAlertOwnership(deps.dataDir, workspaceIdOf(session)).state === "owned"
-          ) {
-            next.delete("ci_failed");
+          // Still-active alerts GitHub has not confirmed (UNKNOWN hold) that this session has not
+          // accounted for as owner: kept alive in saved signals, never replayed, never cleared.
+          const unaccountedHolds = new Map<string, ReviewSignal>();
+          for (const key of heldKeys) {
+            const held = gatedEff?.get(key);
+            const accounted = nextGatedBaseline?.get(key);
+            if (held && !(accounted && !reviewSignalChanged(accounted, held))) {
+              unaccountedHolds.set(key, held);
+            }
           }
-          const changed = [...next.values()].filter((signal) =>
-            reviewSignalChanged(previous?.get(signal.key), signal),
+          // Holding covers only an unreadable push destination and ends once the baseline
+          // shrinks to nothing. A readable destination for another repository is disproven:
+          // the baseline still shrinks, but nothing is saved or fenced.
+          const holding =
+            holdCandidate &&
+            collected.pushUnreadable === true &&
+            ((nextGatedBaseline?.size ?? 0) > 0 || unaccountedHolds.size > 0);
+          // A non-owner promotes and replays nothing. One that may still own the head (unproven,
+          // superseded, holding) also keeps the rollback id and restore marker for its owning poll.
+          const deferred = collected.ownerGated !== undefined || holding;
+          // A rollback replay skips an unconfirmed hold and keeps its id for the known poll.
+          const rollbackWaitsForHold = recheckRollback && unaccountedHolds.size > 0;
+          const observedRollbackId =
+            deferred || rollbackWaitsForHold
+              ? priorSnapshot?.ownerRollbackId
+              : (rollbackId ?? priorSnapshot?.ownerRollbackId);
+          const next = new Map(
+            [...collected.snapshot].filter(([, signal]) => !isOwnerGatedSignal(signal)),
           );
+          // Saved gated signals drive prune and delivery liveness: the owner's own, a detached
+          // owner's reproduced history, a holding session's baseline (both plus their
+          // unaccounted holds), and nothing for a superseded or other unowned session.
+          const savedGated = owner
+            ? gatedEff
+            : collected.ownerGated?.superseded === false || holding
+              ? new Map([...(nextGatedBaseline ?? []), ...unaccountedHolds])
+              : undefined;
+          for (const [key, signal] of savedGated ?? []) next.set(key, signal);
+          const changedAgainst = (baseline: Map<string, ReviewSignal>) =>
+            [...next.values()].filter((signal) =>
+              reviewSignalChanged(baseline.get(signal.key), signal),
+            );
 
           // Built once, handed to both the in-memory map and the on-disk write so
           // the two copies cannot desync.
@@ -847,15 +1057,27 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
             priorSnapshot?.prNumber === collected.data.prNumber
               ? priorSnapshot.mergeConflictClearId
               : undefined;
+          const conflictNow = (gatedEff ?? next).has("merge_conflict");
+          const conflictBefore = gatedEff
+            ? priorActive?.has("merge_conflict") || ownGated?.has("merge_conflict")
+            : ownPrevious?.has("merge_conflict");
+          // A clear is minted only on a known poll that shows no conflict: UNKNOWN is not proof
+          // the conflict cleared, and an unowned session with no gated view still asks what
+          // GitHub shows as if it owned the PR.
           const mergeConflictClearId =
-            !next.has("merge_conflict") && (!priorClearId || previous?.has("merge_conflict"))
+            !collected.mergeableUnknown &&
+            !conflictNow &&
+            (!priorClearId || conflictBefore) &&
+            !(gatedEff === undefined && collected.gatedIfOwned?.().has("merge_conflict"))
               ? randomUUID()
               : priorClearId;
-          const prIdentity = reviewPrIdentity(collected.data);
-          const nextSnapshot: ReviewSnapshot = {
+          const nextSnapshot: StoredReviewSnapshot = {
             prNumber: collected.data.prNumber,
             signals: next,
             labelEventsBaselined: prIdentity,
+            ...(nextGatedBaseline ? { gatedBaseline: nextGatedBaseline } : {}),
+            gatedBaselineIdentity: prIdentity,
+            ...(ownedOnce || owner ? { gatedOwnedOnce: true as const } : {}),
             ...(mergeConflictClearId !== undefined ? { mergeConflictClearId } : {}),
             ...(observedRollbackId !== undefined ? { ownerRollbackId: observedRollbackId } : {}),
           };
@@ -881,25 +1103,47 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
             );
             lifecycleBaselined.add(session.id);
           }
-          const candidates = previous
-            ? changed
-            : emitInitial
-              ? [...next.values()].filter((signal) => !signal.resolvedThread)
-              : [];
-          if (recheckRollback) {
+          // Own-feedback filtering is per session id, so predecessor-authored feedback would
+          // diff as new here: only owner-gated signals diff against a carried baseline.
+          const initial = emitInitial
+            ? [...next.values()].filter((signal) => !signal.resolvedThread)
+            : [];
+          const changedOwn = ownPrevious ? changedAgainst(ownPrevious) : initial;
+          let gatedCandidates: ReviewSignal[] = [];
+          if (owner && gatedEff) {
+            // A held entry is not fresh GitHub state: it never emits until a known poll shows it.
+            const active = [...gatedEff.values()].filter((signal) => !heldKeys.has(signal.key));
+            // The session's own earlier unowned poll of this PR recorded no gated baseline: it
+            // observed nothing as owner, so everything active is new to it, as for a diff
+            // against a snapshot with no gated signals. Only the carry refuses such a snapshot.
+            const diffBase =
+              gatedBase ??
+              (priorSnapshot?.prNumber === collected.data.prNumber &&
+              priorSnapshot.gatedBaselineIdentity === prIdentity
+                ? new Map<string, ReviewSignal>()
+                : undefined);
+            gatedCandidates = diffBase
+              ? active.filter((signal) => reviewSignalChanged(diffBase.get(signal.key), signal))
+              : active.filter((signal) => emitInitial && !signal.resolvedThread);
+          }
+          const candidates = [
+            ...changedOwn.filter((signal) => !isOwnerGatedSignal(signal)),
+            ...gatedCandidates,
+          ];
+          if (recheckRollback && !rollbackWaitsForHold) {
             for (const key of PR_ALERT_KINDS) {
-              const active = next.get(key);
+              const active = gatedEff?.get(key);
               if (key === "ci_failed" && !active?.ciRun) continue;
               if (active && !candidates.some((candidate) => candidate.kind === active.kind))
                 candidates.push(active);
             }
           }
-          // A conflict or CI failure present at the first observation (no snapshot,
-          // rebind, dropped snapshot) pings even when the source does not emit initial
-          // state. Auto-ping dedupe bounds replays after restart.
-          if (!previous) {
+          // A conflict or CI failure present at the session's first owning poll pings even
+          // when the source does not emit initial state. Auto-ping dedupe bounds replays
+          // after restart.
+          if (owner && !ownedOnce) {
             for (const key of PR_ALERT_KINDS) {
-              const first = next.get(key);
+              const first = gated?.has(key) ? gatedEff?.get(key) : undefined;
               // CI without a head commit has no dedupe key: never replay it unguarded.
               if (key === "ci_failed" && !first?.ciRun) continue;
               if (first && !candidates.includes(first)) candidates.push(first);
@@ -914,8 +1158,9 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
               (baselined || !LIFECYCLE_KINDS.has(signal.kind)) &&
               (labelsBaselined || !LABEL_KINDS.has(signal.kind)),
           );
-          if (restoreReplayId) {
-            const mergeConflictSignal = next.get("merge_conflict");
+          // An unconfirmed conflict hold is no replay source: the marker waits for a known poll.
+          if (restoreReplayId && !deferred && !unaccountedHolds.has("merge_conflict")) {
+            const mergeConflictSignal = owner ? gatedEff?.get("merge_conflict") : undefined;
             if (mergeConflictSignal) {
               // A restore re-delivers the active conflict once: the stored restore id makes
               // a per-restore revision that passes the (head, base) dedupe; a marker that
