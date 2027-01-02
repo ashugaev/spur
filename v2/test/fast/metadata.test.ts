@@ -81,6 +81,7 @@ import {
   recordTelegramMessages,
   takeTelegramChoice,
   writeTelegramOffer,
+  commitTelegramOffer,
   writeTelegramBindings,
   writeTelegramReplyTarget,
   writeSession,
@@ -1263,6 +1264,107 @@ describe("work-item lifecycle registry", () => {
 });
 
 describe("telegram source state", () => {
+  describe("pending Telegram offers", () => {
+    const pending = (id: string) => choice({ token: id, offerId: id, sessionId: "api-pending" });
+
+    it("preserves 1000 live choices across repeated rejected tentative offers", async () => {
+      const dataDir = await newDataDir();
+      const live = Array.from({ length: 1000 }, (_, index) =>
+        choice({ token: `live-${index}`, offerId: `live-${index}` }),
+      );
+      writeTelegramOffer(dataDir, "api", "tg", live);
+      for (let index = 0; index < 3; index += 1) {
+        const offer = pending(`pending-${index}`);
+        writeTelegramOffer(dataDir, "api", "tg", [offer], true);
+        expect(readTelegramChoices(dataDir, "api", "tg")).toHaveLength(1001);
+        takeTelegramChoice(dataDir, "api", "tg", offer.token, offer.chatId);
+        expect(readTelegramChoices(dataDir, "api", "tg")).toEqual(live);
+      }
+    });
+
+    it("caps accepted offers while preserving another pending offer", async () => {
+      const dataDir = await newDataDir();
+      writeTelegramOffer(
+        dataDir,
+        "api",
+        "tg",
+        Array.from({ length: 1000 }, (_, index) =>
+          choice({ token: `live-${index}`, offerId: `live-${index}` }),
+        ),
+      );
+      writeTelegramOffer(dataDir, "api", "tg", [pending("first"), pending("second")], true);
+      commitTelegramOffer(dataDir, "api", "tg", "first");
+      const stored = readTelegramChoices(dataDir, "api", "tg");
+      expect(stored).toHaveLength(1001);
+      expect(stored.some((entry) => entry.token === "live-0")).toBe(false);
+      expect(stored.some((entry) => entry.token === "first")).toBe(true);
+      expect(stored.some((entry) => entry.token === "second")).toBe(true);
+    });
+
+    it.each(["append", "take", "request", "session", "legacy", "prune"] as const)(
+      "preserves another pending offer through %s writes",
+      async (mutation) => {
+        const dataDir = await newDataDir();
+        writeTelegramOffer(dataDir, "api", "tg", [pending("protected")], true);
+        const removed = choice({
+          token: "removed",
+          offerId: "removed",
+          requestId: "request-a",
+          chatId: 123,
+        });
+        writeTelegramOffer(dataDir, "api", "tg", [removed], true);
+        if (mutation === "append")
+          writeTelegramOffer(dataDir, "api", "tg", [choice({ token: "new", offerId: "new" })]);
+        if (mutation === "take") takeTelegramChoice(dataDir, "api", "tg", "removed", 123);
+        if (mutation === "request")
+          retireTelegramRequestChoices(dataDir, "api", "tg", "api-1", "request-a");
+        if (mutation === "session")
+          retireTelegramSessionChoices(dataDir, "api", "tg", "api-1", 123);
+        if (mutation === "legacy") retireTelegramLegacyState(dataDir, "api", "tg", "api-1");
+        if (mutation === "prune") deleteTelegramSourceStateForSession(dataDir, "api", "api-1");
+        const path = join(dataDir, "source-state", "telegram", "api", "choices", "tg.json");
+        expect(JSON.parse(readFileSync(path, "utf8")).pendingOfferIds).toContain("protected");
+        expect(findTelegramChoice(dataDir, "api", "tg", "protected", -1001)).toMatchObject({
+          token: "protected",
+          offerId: "protected",
+        });
+      },
+    );
+
+    it("never recreates a clicked or expired offer when delivery commits", async () => {
+      const dataDir = await newDataDir();
+      writeTelegramOffer(dataDir, "api", "tg", [pending("clicked")], true);
+      takeTelegramChoice(dataDir, "api", "tg", "clicked", -1001);
+      commitTelegramOffer(dataDir, "api", "tg", "clicked");
+      writeTelegramOffer(
+        dataDir,
+        "api",
+        "tg",
+        [{ ...pending("expired"), expiresAt: new Date(0).toISOString() }],
+        true,
+      );
+      commitTelegramOffer(dataDir, "api", "tg", "expired");
+      expect(readTelegramChoices(dataDir, "api", "tg")).toEqual([]);
+    });
+
+    const invalidPending: { value: unknown }[] = [{ value: 42 }, { value: [""] }];
+    it.each(invalidPending)("rejects invalid pending-offer metadata $value", async ({ value }) => {
+      const dataDir = await newDataDir();
+      writeTelegramOffer(dataDir, "api", "tg", [pending("protected")], true);
+      const path = join(dataDir, "source-state", "telegram", "api", "choices", "tg.json");
+      writeFileSync(
+        path,
+        JSON.stringify({ choices: [pending("protected")], pendingOfferIds: value }),
+      );
+      expect(() => readTelegramChoices(dataDir, "api", "tg")).toThrow(
+        "Invalid pending Telegram offers",
+      );
+      expect(() => writeTelegramOffer(dataDir, "api", "tg", [pending("new")], true)).toThrow(
+        "Invalid pending Telegram offers",
+      );
+    });
+  });
+
   it("retires own legacy bindings/offers while preserving forum cleanup ownership and other sessions", async () => {
     const dataDir = await newDataDir();
     writeTelegramBindings(
