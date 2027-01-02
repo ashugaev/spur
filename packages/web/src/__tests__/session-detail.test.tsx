@@ -9,11 +9,12 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useEffect, useState, type ReactElement, type ReactNode, type RefObject } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import * as RecoverDialog from "@/components/RecoverActionDialog";
 import { SessionDetail } from "@/components/SessionDetail";
 import styles from "@/components/SessionHeader.module.css";
 import { requestAnswers } from "@/lib/request-answers";
 import { setInline } from "@/lib/snippets/snippet-dialog";
-import type { SpurSessionView } from "@/lib/types";
+import type { SessionNotRestorablePayload, SpurSessionView } from "@/lib/types";
 import { DEFAULT_SELF_DESTRUCT_CONDITION } from "@/lib/self-destruct";
 
 // SessionDetail now reads the tag catalog via react-query (useTagCatalog), so
@@ -5150,9 +5151,18 @@ describe("SessionDetail voice input", () => {
     });
   });
 
-  it.each(["unchanged", "different", "recomposed", "attachment", "oversized attachment"])(
-    "queues a cold prompt once and preserves a newer draft (%s)",
-    async (draft) => {
+  it.each([
+    { draft: "unchanged", outcome: "legacy" },
+    { draft: "different", outcome: "legacy" },
+    { draft: "recomposed", outcome: "legacy" },
+    { draft: "attachment", outcome: "legacy" },
+    { draft: "oversized attachment", outcome: "legacy" },
+    { draft: "unchanged", outcome: "queued" },
+    { draft: "attachment", outcome: "queued" },
+    { draft: "unchanged", outcome: "unknown" },
+  ])(
+    "queues a cold prompt once and preserves draft ownership ($draft, $outcome)",
+    async ({ draft, outcome }) => {
       let respond!: (response: Response) => void;
       const reply = new Promise<Response>((resolve) => {
         respond = resolve;
@@ -5201,8 +5211,19 @@ describe("SessionDetail voice input", () => {
         fireEvent.change(textarea, { target: { value: "" } });
         fireEvent.change(textarea, { target: { value: nextDraft } });
       }
-      respond(Response.json({ sessionId: "api-a1", queued: true }));
+      respond(
+        outcome === "legacy"
+          ? Response.json({ sessionId: "api-a1", queued: true })
+          : Response.json({ sendOutcome: { kind: outcome } }, { status: 500 }),
+      );
       await waitFor(() => expect(queue).not.toHaveAttribute("aria-busy"));
+      if (outcome === "unknown") {
+        expect(textarea).toHaveValue(nextDraft);
+        expect(queue).toBeDisabled();
+        fireEvent.keyDown(textarea, { key: "Enter", metaKey: true });
+        expect(requests).toHaveLength(1);
+        return;
+      }
       await waitFor(() =>
         expect(textarea).toHaveValue(
           draft === "unchanged" || draft === "oversized attachment" ? "" : nextDraft,
@@ -5716,7 +5737,7 @@ describe("SessionDetail voice input", () => {
       await renderChat(<SessionDetail sessionId="api-a1" />);
 
       expect(
-        await screen.findByText("Agent did not confirm: “/pr-comments-fix 986”"),
+        await screen.findByText("Previous unconfirmed message: “/pr-comments-fix 986”"),
       ).toBeInTheDocument();
       fireEvent.click(
         screen.getByRole("button", { name: action === "retry" ? "Retry" : "Dismiss" }),
@@ -5725,7 +5746,7 @@ describe("SessionDetail voice input", () => {
         expect(posts).toEqual([`/api/sessions/api-a1/submit-failed/${action}`]);
       });
       await waitFor(() => {
-        expect(screen.queryByText(/Agent did not confirm/)).not.toBeInTheDocument();
+        expect(screen.queryByText(/Previous unconfirmed message/)).not.toBeInTheDocument();
       });
     },
   );
@@ -5806,7 +5827,19 @@ describe("SessionDetail voice input", () => {
   });
 
   describe("while the launch prompt is pending", () => {
-    function mockPendingLaunchFetch() {
+    const holdAt = "2026-04-02T10:00:05.000Z";
+    function mockPendingLaunchFetch(
+      options: {
+        evidence?: Pick<
+          SpurSessionView,
+          | "queuedMessageTyped"
+          | "submitFailedMessage"
+          | "submitInputUnknown"
+          | "submitUnconfirmedAt"
+        >;
+        refusalStatus?: 404 | 409;
+      } = {},
+    ) {
       let pending = true;
       const fetchMock = vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
         const url = typeof input === "string" ? input : input.url;
@@ -5816,7 +5849,7 @@ describe("SessionDetail voice input", () => {
               sessionFixture({
                 state: "waiting",
                 queuedMessages: { messages: ["Held follow-up"], awaitingPrompt: true },
-                ...(pending ? { submitUnconfirmedAt: "2026-04-02T10:00:05.000Z" } : {}),
+                ...(pending ? { submitUnconfirmedAt: holdAt, ...options.evidence } : {}),
               }),
             ),
             { status: 200 },
@@ -5831,6 +5864,11 @@ describe("SessionDetail voice input", () => {
           });
         }
         if (url === "/api/sessions/api-a1/launch/submit" && init?.method === "POST") {
+          if (options.refusalStatus)
+            return Response.json(
+              { error: "Inspect the session before submitting input" },
+              { status: options.refusalStatus },
+            );
           pending = false;
           return new Response(JSON.stringify(sessionFixture()), { status: 200 });
         }
@@ -5847,8 +5885,9 @@ describe("SessionDetail voice input", () => {
       await renderChat(<SessionDetail sessionId="api-a1" />);
 
       expect(
-        await screen.findByText(/Agent has not confirmed the last prompt/),
+        await screen.findByText(/Delivery unconfirmed\. Inspect the session to check its status/),
       ).toBeInTheDocument();
+      expect(screen.getByText(/queued messages will send automatically/i)).toBeInTheDocument();
       const textarea = screen.getByPlaceholderText(/^Message\.\.\./);
       fireEvent.change(textarea, { target: { value: "Later" } });
       expect(screen.getByRole("button", { name: /Send now/ })).toBeDisabled();
@@ -5865,7 +5904,7 @@ describe("SessionDetail voice input", () => {
       });
     });
 
-    it("submits the pending prompt from the banner and clears the hold", async () => {
+    it("submits a genuine pending launch without an UNKNOWN flag and clears the hold", async () => {
       const fetchMock = mockPendingLaunchFetch();
       await renderChat(<SessionDetail sessionId="api-a1" />);
 
@@ -5877,12 +5916,200 @@ describe("SessionDetail voice input", () => {
         });
       });
       await waitFor(() => {
-        expect(screen.queryByText(/Agent has not confirmed the last prompt/)).toBeNull();
+        expect(
+          screen.queryByText(/Delivery unconfirmed\. Inspect the session to check its status/),
+        ).toBeNull();
       });
       expect(
         fetchMock.mock.calls.some(([url]) => String(url) === "/api/sessions/api-a1/send"),
       ).toBe(false);
     });
+
+    it("hides Submit after reload for a proven UNKNOWN hold without failure history", async () => {
+      mockPendingLaunchFetch({ evidence: { submitInputUnknown: true } });
+      await renderChat(<SessionDetail sessionId="api-a1" />);
+
+      const banner = (
+        await screen.findByText(/Delivery unconfirmed\. Inspect the session to check its status/)
+      ).closest('[role="status"]');
+      expect(banner).not.toHaveTextContent("Held follow-up");
+      expect(screen.queryByText(/Previous unconfirmed message/)).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Submit prompt" })).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /Send now/ })).toBeDisabled();
+    });
+
+    it("clears the UNKNOWN flag when the next authoritative read omits it", async () => {
+      const evidence: Pick<SpurSessionView, "submitInputUnknown"> = { submitInputUnknown: true };
+      mockPendingLaunchFetch({ evidence });
+      vi.useFakeTimers();
+      try {
+        render(<SessionDetail sessionId="api-a1" />);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(0);
+        });
+        fireEvent.click(screen.getByRole("tab", { name: "Chat", exact: true }));
+        expect(screen.getByText(/Delivery unconfirmed\. Inspect the session/)).toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "Submit prompt" })).not.toBeInTheDocument();
+
+        delete evidence.submitInputUnknown;
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(4_000);
+        });
+        expect(screen.getByRole("button", { name: "Submit prompt" })).toBeEnabled();
+        expect(screen.getByRole("button", { name: /Send now/ })).toBeDisabled();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it.each([404, 409] as const)(
+      "keeps an ambiguous hold when manual submit is refused with %i",
+      async (refusalStatus) => {
+        const fetchMock = mockPendingLaunchFetch({ refusalStatus });
+        await renderChat(<SessionDetail sessionId="api-a1" />);
+
+        fireEvent.click(await screen.findByRole("button", { name: "Submit prompt" }));
+
+        const refusal = await screen.findByText("Inspect the session before submitting input");
+        expect(refusal.closest('[role="status"]')).toHaveTextContent("Delivery unconfirmed");
+        expect(screen.getByRole("button", { name: /Send now/ })).toBeDisabled();
+        expect(
+          fetchMock.mock.calls
+            .filter(([, init]) => init?.method === "POST")
+            .map(([path]) => path)
+            .filter((path) => /\/(?:launch\/submit|send)$/.test(String(path))),
+        ).toEqual(["/api/sessions/api-a1/launch/submit"]);
+      },
+    );
+
+    it("separates a previous failure from current uncertainty and suppresses its actions", async () => {
+      mockPendingLaunchFetch({
+        evidence: {
+          submitFailedMessage: {
+            message: "Older failed input",
+            at: "2026-04-02T10:00:00.000Z",
+          },
+        },
+      });
+      await renderChat(<SessionDetail sessionId="api-a1" />);
+
+      const current = (
+        await screen.findByText(/Delivery unconfirmed\. Inspect the session to check its status/)
+      ).closest('[role="status"]');
+      expect(current).not.toHaveTextContent("Older failed input");
+      expect(current).not.toHaveTextContent("Held follow-up");
+      expect(
+        screen.getByText(/Previous unconfirmed message: “Older failed input”/),
+      ).toBeInTheDocument();
+      for (const name of ["Submit prompt", "Retry", "Dismiss"]) {
+        expect(screen.queryByRole("button", { name, exact: true })).not.toBeInTheDocument();
+      }
+    });
+
+    it.each([
+      { failed: "Typed text", typedAt: holdAt, actions: false },
+      { failed: "Older failed input", typedAt: holdAt, actions: true },
+      { failed: "Older failed input", typedAt: "2026-04-02T10:00:00.000Z", actions: false },
+    ])(
+      "shows failure actions ($actions) for $failed with typed marker $typedAt",
+      async ({ failed, typedAt, actions }) => {
+        mockPendingLaunchFetch({
+          evidence: {
+            queuedMessageTyped: { message: "Typed text", typedAt },
+            submitFailedMessage: { message: failed, at: "2026-04-02T09:59:00.000Z" },
+          },
+        });
+        await renderChat(<SessionDetail sessionId="api-a1" />);
+
+        expect(await screen.findByRole("button", { name: "Submit prompt" })).toBeEnabled();
+        for (const name of ["Retry", "Dismiss"]) {
+          const action = screen.queryByRole("button", { name, exact: true });
+          if (actions) expect(action).toBeEnabled();
+          else expect(action).not.toBeInTheDocument();
+        }
+      },
+    );
+
+    it.each([
+      { typedAt: holdAt, message: /Input was placed in the agent’s composer/ },
+      {
+        typedAt: "2026-04-02T10:00:00.000Z",
+        message: /Delivery unconfirmed\. Inspect the session to check its status/,
+      },
+    ])(
+      "describes typed input only for a marker matching the current hold: $typedAt",
+      async ({ typedAt, message }) => {
+        mockPendingLaunchFetch({
+          evidence: { queuedMessageTyped: { message: "Typed text", typedAt } },
+        });
+        await renderChat(<SessionDetail sessionId="api-a1" />);
+
+        const banner = (await screen.findByText(message)).closest('[role="status"]');
+        expect(banner).not.toHaveTextContent("Typed text");
+        expect(banner).not.toHaveTextContent("Held follow-up");
+        expect(screen.getByRole("button", { name: "Submit prompt" })).toBeEnabled();
+      },
+    );
+
+    it.each([holdAt, undefined])(
+      "holds unresolved input on reload and clears the flag from a fresh poll (hold %s)",
+      async (initialHold) => {
+        const evidence: Pick<
+          SpurSessionView,
+          "submitFailedMessage" | "submitInputUnknown" | "submitUnconfirmedAt"
+        > = {
+          submitFailedMessage: { message: "Prior input", at: "2026-04-02T10:00:00.000Z" },
+          submitInputUnknown: true,
+          submitUnconfirmedAt: initialHold,
+        };
+        mockPendingLaunchFetch({ evidence });
+        vi.useFakeTimers();
+        try {
+          render(<SessionDetail sessionId="api-a1" />);
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(0);
+          });
+          fireEvent.click(screen.getByRole("tab", { name: "Chat", exact: true }));
+          const banner = screen.getByText(/Delivery unconfirmed/).closest('[role="status"]');
+          expect(banner).not.toHaveTextContent("Held follow-up");
+          expect(banner).not.toHaveTextContent("Prior input");
+          expect(screen.getByText("Held follow-up")).toBeVisible();
+          expect(
+            screen.getByText("Queued delivery is paused while the last input is unconfirmed."),
+          ).toBeVisible();
+          expect(screen.queryByText(/queued messages will send automatically/i)).toBeNull();
+          expect(screen.getByText(/Previous unconfirmed message: “Prior input”/)).toBeVisible();
+          for (const name of ["Submit prompt", "Retry", "Dismiss"]) {
+            expect(screen.queryByRole("button", { name, exact: true })).not.toBeInTheDocument();
+          }
+          fireEvent.change(screen.getByPlaceholderText(/^Message\.\.\./), {
+            target: { value: "A new draft" },
+          });
+          expect(screen.getByRole("button", { name: /Send now/ })).toBeDisabled();
+          expect(screen.getByRole("button", { name: "Send queued message #1 now" })).toBeDisabled();
+          expect(screen.getByRole("button", { name: "Remove queued message #1" })).toBeEnabled();
+          expect(screen.getByRole("button", { name: "Queue" })).toBeEnabled();
+
+          delete evidence.submitInputUnknown;
+          evidence.submitUnconfirmedAt = undefined;
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(4_000);
+          });
+          expect(screen.queryByText(/Delivery unconfirmed/)).not.toBeInTheDocument();
+          expect(
+            screen.queryByText("Queued delivery is paused while the last input is unconfirmed."),
+          ).toBeNull();
+          expect(screen.getByText(/queued messages will send automatically/i)).toBeVisible();
+          expect(screen.queryByRole("button", { name: "Submit prompt" })).not.toBeInTheDocument();
+          expect(screen.getByRole("button", { name: /Send now/ })).toBeEnabled();
+          expect(screen.getByRole("button", { name: "Send queued message #1 now" })).toBeEnabled();
+          expect(screen.getByRole("button", { name: "Retry", exact: true })).toBeEnabled();
+          expect(screen.getByRole("button", { name: "Dismiss", exact: true })).toBeEnabled();
+        } finally {
+          vi.useRealTimers();
+        }
+      },
+    );
   });
 
   describe("while the session is spawning", () => {
@@ -10773,20 +11000,38 @@ describe("SessionDetail links", () => {
     expect(screen.queryByRole("link", { name: "github pr" })).not.toBeInTheDocument();
   });
 
-  it("shows Recover instead of Restore when the workspace is gone and opens the dialog", async () => {
+  const abandonedRecovery: SessionNotRestorablePayload = {
+    code: "session_not_restorable",
+    sessionId: "api-a1",
+    reason: "Restore or retry handoff from predecessor api-a0.",
+    availableActions: ["force_kill"],
+  };
+  const inspectionRecovery: SessionNotRestorablePayload = {
+    code: "session_not_restorable",
+    sessionId: "api-a1",
+    reason:
+      "Cannot confirm handoff successor api-a1 failed to launch. Inspect its runtime before restoring or retrying handoff from predecessor api-a0.",
+    availableActions: [],
+  };
+
+  it.each([
+    { name: "ordinary", restriction: undefined },
+    { name: "abandoned", restriction: abandonedRecovery },
+    { name: "unresolved", restriction: inspectionRecovery },
+  ])("opens Direct Recover for a missing workspace ($name)", async ({ restriction }) => {
+    const unresolved = restriction === inspectionRecovery;
+    const mutations: string[] = [];
     vi.spyOn(global, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input.url;
       if (url === "/api/sessions/api-a1") {
-        return new Response(
-          JSON.stringify(
-            sessionFixture({
-              status: "errored",
-              state: "error",
-              runtimeAlive: false,
-              workspaceExists: false,
-            }),
-          ),
-          { status: 200 },
+        return Response.json(
+          sessionFixture({
+            status: unresolved ? "stopped" : "errored",
+            state: unresolved ? "stopped" : "error",
+            runtimeAlive: false,
+            workspaceExists: false,
+            recoveryRestriction: restriction,
+          }),
         );
       }
       if (url === "/api/sessions/api-a1/conversation") {
@@ -10795,6 +11040,7 @@ describe("SessionDetail links", () => {
       if (url === "/api/runtime/voice") {
         return new Response(JSON.stringify({ available: false, modelPath: "" }), { status: 200 });
       }
+      if (url.endsWith("/kill") || url.endsWith("/respawn")) mutations.push(url);
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
@@ -10805,14 +11051,82 @@ describe("SessionDetail links", () => {
 
     fireEvent.click(recoverButton);
 
-    expect(screen.getByRole("dialog", { name: "Recover Session" })).toBeInTheDocument();
-    expect(screen.getByText("Session api-a1 is not restorable")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Force Kill" })).toBeInTheDocument();
-    // Respawn renders regardless of availableActions (canForceKill gates Force Kill instead).
-    expect(screen.getByRole("button", { name: "Respawn" })).toBeInTheDocument();
+    const dialog = screen.getByRole("dialog", { name: "Recover Session" });
+    expect(dialog).toHaveTextContent(restriction?.reason ?? "Session api-a1 is not restorable");
+    expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeEnabled();
+    expect(
+      within(dialog).getByRole("button", { name: "Dismiss recover session dialog" }),
+    ).toBeEnabled();
+    const forceKill = within(dialog).queryByRole("button", { name: "Force Kill" });
+    if (unresolved) expect(forceKill).not.toBeInTheDocument();
+    else expect(forceKill).toBeEnabled();
+    const respawn = within(dialog).queryByRole("button", { name: "Respawn" });
+    if (restriction) expect(respawn).not.toBeInTheDocument();
+    else expect(respawn).toBeEnabled();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(dialog).not.toBeInTheDocument();
+    expect(mutations).toEqual([]);
   });
 
-  it("opens the recover dialog when restore returns a 409 not-restorable conflict", async () => {
+  it("rejects a captured Direct Recover action after policy revocation", async () => {
+    let restricted = false;
+    const mutations: string[] = [];
+    const recover = vi.spyOn(RecoverDialog, "RecoverActionDialog");
+    vi.spyOn(global, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url === "/api/sessions/api-a1") {
+        return Response.json(
+          sessionFixture({
+            status: restricted ? "stopped" : "errored",
+            state: restricted ? "stopped" : "error",
+            runtimeAlive: false,
+            workspaceExists: false,
+            ...(restricted
+              ? {
+                  updatedAt: "2026-04-02T10:00:01.000Z",
+                  recoveryRestriction: inspectionRecovery,
+                }
+              : {}),
+          }),
+        );
+      }
+      if (url === "/api/sessions/api-a1/conversation") return Response.json(conversationFixture());
+      if (url === "/api/runtime/voice") return Response.json({ available: false, modelPath: "" });
+      if (url.endsWith("/kill") || url.endsWith("/respawn")) {
+        mutations.push(url);
+        return Response.json({ error: "Unexpected mutation" }, { status: 409 });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    vi.useFakeTimers();
+    try {
+      render(<SessionDetail sessionId="api-a1" />);
+      await act(async () => vi.advanceTimersByTimeAsync(0));
+      fireEvent.click(screen.getByRole("button", { name: "Recover" }));
+      const dialog = screen.getByRole("dialog", { name: "Recover Session" });
+      expect(within(dialog).getByRole("button", { name: "Respawn" })).toBeEnabled();
+      expect(within(dialog).getByRole("button", { name: "Force Kill" })).toBeEnabled();
+      const staleActions = recover.mock.lastCall?.[0];
+      if (!staleActions) throw new Error("Expected rendered recovery callbacks");
+      const renders = recover.mock.calls.length;
+      restricted = true;
+      await act(async () => vi.advanceTimersByTimeAsync(4_000));
+      expect(recover.mock.calls.length).toBeGreaterThan(renders);
+      expect(dialog).toHaveTextContent(inspectionRecovery.reason);
+      await act(async () => staleActions.onRespawn());
+      expect(mutations).toEqual([]);
+      await act(async () => staleActions.onForceKill());
+      expect(mutations).toEqual([]);
+      expect(screen.queryByRole("dialog", { name: "Respawn" })).not.toBeInTheDocument();
+      expect(within(dialog).queryByRole("button", { name: "Respawn" })).not.toBeInTheDocument();
+      expect(within(dialog).queryByRole("button", { name: "Force Kill" })).not.toBeInTheDocument();
+    } finally {
+      recover.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows only Force Kill for an abandoned handoff Restore conflict", async () => {
     vi.spyOn(global, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input.url;
       if (url === "/api/sessions/api-a1") {
@@ -10834,8 +11148,8 @@ describe("SessionDetail links", () => {
           JSON.stringify({
             code: "session_not_restorable",
             sessionId: "api-a1",
-            reason: "Session api-a1 is not restorable",
-            availableActions: ["respawn"],
+            reason: "Restore or retry handoff from predecessor api-a0.",
+            availableActions: ["force_kill"],
           }),
           { status: 409 },
         );
@@ -10850,12 +11164,11 @@ describe("SessionDetail links", () => {
     await waitFor(() => {
       expect(screen.getByRole("dialog", { name: "Recover Session" })).toBeInTheDocument();
     });
-    expect(screen.getByText("Session api-a1 is not restorable")).toBeInTheDocument();
-    // The daemon narrowed availableActions to ["respawn"] for this status, but the
-    // dialog's buttons follow web's own handlers (canForceKill), not the wire payload:
-    // the session under test is "stopped" (non-terminal), so Force Kill still renders.
+    expect(
+      screen.getByText("Restore or retry handoff from predecessor api-a0."),
+    ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Force Kill" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Respawn" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Respawn" })).not.toBeInTheDocument();
   });
 
   it("pins the canForceKill wiring: hides Force Kill in an already-open recover dialog once the polled session turns terminal", async () => {
@@ -10911,7 +11224,7 @@ describe("SessionDetail links", () => {
       });
       expect(screen.getByRole("dialog", { name: "Recover Session" })).toBeInTheDocument();
       expect(screen.getByRole("button", { name: "Force Kill" })).toBeInTheDocument();
-      expect(screen.getByRole("button", { name: "Respawn" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Respawn" })).toBeEnabled();
 
       status = "killed";
       // Matches SessionDetail's internal POLL_INTERVAL_MS for the session refetch.
@@ -10921,7 +11234,8 @@ describe("SessionDetail links", () => {
 
       expect(screen.getByRole("dialog", { name: "Recover Session" })).toBeInTheDocument();
       expect(screen.queryByRole("button", { name: "Force Kill" })).not.toBeInTheDocument();
-      expect(screen.getByRole("button", { name: "Respawn" })).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Respawn" }));
+      expect(screen.getByPlaceholderText("Initial message...")).toBeInTheDocument();
     } finally {
       vi.useRealTimers();
     }
@@ -12551,6 +12865,10 @@ describe("SessionDetail usage limit override", () => {
     window.history.replaceState(null, "", "/sessions/api-a1");
   });
 
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   function mockFetch(
     action: "send" | "restore",
     session: ReturnType<typeof sessionFixture>,
@@ -12580,6 +12898,219 @@ describe("SessionDetail usage limit override", () => {
     return bodies;
   }
 
+  it.each(["queued", "unknown"] as const)(
+    "send outcome %s takes precedence over quota replay controls",
+    async (kind) => {
+      const bodies = mockFetch("send", sessionFixture(), {
+        code: "session_rate_limited",
+        error: "late quota response",
+        sendOutcome: { kind },
+      });
+      await renderChat(<SessionDetail sessionId="api-a1" />);
+      const input = await screen.findByPlaceholderText(/^Message\.\.\./);
+      fireEvent.change(input, { target: { value: "once" } });
+      fireEvent.click(screen.getByRole("button", { name: "Send now" }));
+      await waitFor(() => expect(bodies).toHaveLength(1));
+      if (kind === "queued") await waitFor(() => expect(input).toHaveValue(""));
+      else {
+        await screen.findAllByText(
+          "Delivery unconfirmed. Check the session before sending this message again.",
+        );
+        expect(input).toHaveValue("once");
+        expect(screen.getByRole("button", { name: "Send now" })).toBeDisabled();
+        fireEvent.change(input, { target: { value: "fresh draft" } });
+        expect(screen.getByRole("button", { name: "Send now" })).toBeEnabled();
+      }
+      expect(screen.queryByRole("dialog", { name: "Usage limit" })).not.toBeInTheDocument();
+      expect(bodies).toHaveLength(1);
+    },
+  );
+
+  it("send outcome keeps a transport-loss draft unknown without replay", async () => {
+    const bodies = mockFetch("send", sessionFixture(), {});
+    const original = vi.mocked(global.fetch).getMockImplementation()!;
+    vi.mocked(global.fetch).mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url.endsWith("/send")) {
+        bodies.push({ message: "once" });
+        throw new TypeError("response lost");
+      }
+      return original(input, init);
+    });
+    await renderChat(<SessionDetail sessionId="api-a1" />);
+    const input = await screen.findByPlaceholderText(/^Message\.\.\./);
+    fireEvent.change(input, { target: { value: "once" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send now" }));
+    await screen.findAllByText(
+      "Delivery unconfirmed. Check the session before sending this message again.",
+    );
+    expect(input).toHaveValue("once");
+    expect(screen.getByRole("button", { name: "Send now" })).toBeDisabled();
+    expect(bodies).toHaveLength(1);
+  });
+
+  it.each(["resolved", "transport loss"] as const)(
+    "send outcome fences restored content and retains earlier attempts after %s",
+    async (mode) => {
+      mockFetch("send", sessionFixture(), {});
+      const original = vi.mocked(global.fetch).getMockImplementation()!;
+      const posts: unknown[] = [];
+      vi.mocked(global.fetch).mockImplementation(async (input, init) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (!url.endsWith("/send")) return original(input, init);
+        posts.push(JSON.parse(String(init?.body)));
+        if (mode === "transport loss") throw new TypeError("response lost");
+        return Response.json({ sendOutcome: { kind: "unknown" } });
+      });
+
+      await renderChat(<SessionDetail sessionId="api-a1" />);
+      const input = await screen.findByPlaceholderText(/^Message\.\.\./);
+      const queue = () => screen.getByRole("button", { name: "Queue", exact: true });
+      const send = () => screen.getByRole("button", { name: "Send now" });
+      const edit = (value: string) => fireEvent.change(input, { target: { value } });
+      const attach = async (bytes: string) => {
+        fireEvent.paste(input, {
+          clipboardData: { files: [new File([bytes], "proof.png", { type: "image/png" })] },
+        });
+        await screen.findByRole("button", { name: "Remove proof.png" });
+      };
+      const remove = () =>
+        fireEvent.click(screen.getByRole("button", { name: "Remove proof.png" }));
+
+      edit("  once  ");
+      await attach("first");
+      fireEvent.click(send());
+      await waitFor(() => expect(send()).toBeDisabled());
+      expect(posts).toEqual([
+        {
+          message: "once",
+          queue: false,
+          interrupt: true,
+          attachments: [{ name: "proof.png", data: "Zmlyc3Q=" }],
+        },
+      ]);
+      edit("another draft");
+      remove();
+      edit("once");
+      await attach("second");
+      expect(send()).toBeEnabled();
+      fireEvent.click(queue());
+      await waitFor(() => expect(queue()).toBeDisabled());
+      expect(posts).toHaveLength(2);
+
+      remove();
+      await attach("first");
+      expect(queue()).toBeDisabled();
+      expect(send()).toBeDisabled();
+      fireEvent.click(queue());
+      fireEvent.click(send());
+      expect(posts).toHaveLength(2);
+      remove();
+      await attach("second");
+      expect(send()).toBeDisabled();
+    },
+  );
+
+  it.each(["same", "replacement"] as const)(
+    "send outcome records a late uncertainty only for the %s lifecycle owner",
+    async (owner) => {
+      vi.useFakeTimers();
+      mockFetch("send", sessionFixture(), {});
+      const original = vi.mocked(global.fetch).getMockImplementation()!;
+      let row = sessionFixture();
+      let finish!: (response: Response) => void;
+      const pending = new Promise<Response>((resolve) => {
+        finish = resolve;
+      });
+      const deliver = vi.fn(() => pending);
+      vi.mocked(global.fetch).mockImplementation(async (input, init) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url.endsWith("/send")) return deliver();
+        if (url === "/api/sessions/api-a1") return Response.json(row);
+        return original(input, init);
+      });
+      await act(async () => {
+        render(<SessionDetail sessionId="api-a1" />);
+      });
+      fireEvent.click(screen.getByRole("tab", { name: "Chat", exact: true }));
+      const input = screen.getByPlaceholderText(/^Message\.\.\./);
+      const send = () => screen.getByRole("button", { name: "Send now" });
+      fireEvent.change(input, { target: { value: "old draft" } });
+      fireEvent.click(send());
+      fireEvent.change(input, { target: { value: "new draft" } });
+      row = sessionFixture({
+        slots: { title: "Fresh read", links: [] },
+        lifecycle: {
+          instanceId: owner === "same" ? "test-instance" : "replacement",
+          revision: 1,
+          operation: {
+            operationId: "restored",
+            action: "restore",
+            phase: "succeeded",
+            targetIds: ["api-a1"],
+            outcomes: [{ sessionId: "api-a1", phase: "succeeded" }],
+          },
+        },
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4_000);
+      });
+      expect(document.title).toBe("Fresh read");
+      await act(async () => {
+        finish(Response.json({ sendOutcome: { kind: "unknown" } }));
+        await pending;
+      });
+      expect(input).toHaveValue("new draft");
+      expect(send()).toBeEnabled();
+      fireEvent.change(input, { target: { value: "old draft" } });
+      if (owner === "same") {
+        expect(send()).toBeDisabled();
+        fireEvent.click(send());
+        expect(deliver).toHaveBeenCalledTimes(1);
+      } else {
+        expect(send()).toBeEnabled();
+      }
+    },
+  );
+
+  it.each([false, true])(
+    "send outcome cannot consume a newer draft after route change %s",
+    async (changeRoute) => {
+      mockFetch("send", sessionFixture(), {});
+      const original = vi.mocked(global.fetch).getMockImplementation()!;
+      let finish: (response: Response) => void = () => {};
+      const pending = new Promise<Response>((resolve) => {
+        finish = resolve;
+      });
+      vi.mocked(global.fetch).mockImplementation(async (input, init) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url.endsWith("/send")) return pending;
+        if (url === "/api/sessions/api-b2")
+          return new Response(JSON.stringify(sessionFixture({ id: "api-b2" })));
+        if (url === "/api/sessions/api-b2/conversation")
+          return new Response(JSON.stringify(conversationFixture()));
+        return original(input, init);
+      });
+      const { rerender } = await renderChat(<SessionDetail sessionId="api-a1" />);
+      let input = await screen.findByPlaceholderText(/^Message\.\.\./);
+      fireEvent.change(input, { target: { value: "old draft" } });
+      fireEvent.click(screen.getByRole("button", { name: "Send now" }));
+      await waitFor(() => expect(screen.getByRole("button", { name: /Sending/ })).toBeDisabled());
+      if (changeRoute) {
+        rerender(<SessionDetail sessionId="api-b2" />);
+        await selectChat();
+        input = await screen.findByPlaceholderText(/^Message\.\.\./);
+      }
+      fireEvent.change(input, { target: { value: "fresh draft" } });
+      await act(async () => {
+        finish(new Response(JSON.stringify({ sendOutcome: { kind: "queued" } }), { status: 500 }));
+        await pending;
+      });
+      expect(input).toHaveValue("fresh draft");
+      await waitFor(() => expect(screen.getByRole("button", { name: "Send now" })).toBeEnabled());
+    },
+  );
+
   it("opens the usage limit dialog on a refused send and retries with forceQuota", async () => {
     const bodies = mockFetch("send", sessionFixture(), {
       code: "session_rate_limited",
@@ -12600,6 +13131,88 @@ describe("SessionDetail usage limit override", () => {
     );
     expect(bodies.at(-1)).toMatchObject({ message: "continue", forceQuota: true });
     expect(bodies[0]).not.toHaveProperty("forceQuota");
+  });
+
+  it("send outcome fences the submitted quota override and preserves a newer draft", async () => {
+    const bodies = mockFetch("send", sessionFixture(), {
+      code: "session_rate_limited",
+      error: "Session api-a1 is rate limited",
+      sessionId: "api-a1",
+      resetAt: null,
+    });
+    const original = vi.mocked(global.fetch).getMockImplementation()!;
+    vi.mocked(global.fetch).mockImplementation(async (input, init) => {
+      const response = await original(input, init);
+      if (response.ok && bodies.at(-1)?.forceQuota === true && String(input).endsWith("/send"))
+        return Response.json({ sendOutcome: { kind: "unknown" } });
+      return response;
+    });
+    await renderChat(<SessionDetail sessionId="api-a1" />);
+    const input = await screen.findByPlaceholderText(/^Message\.\.\./);
+    const send = () => screen.getByRole("button", { name: "Send now" });
+    fireEvent.change(input, { target: { value: "submit anyway" } });
+    fireEvent.click(send());
+    await screen.findByRole("dialog", { name: "Usage limit" });
+    fireEvent.change(input, { target: { value: "new draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send anyway" }));
+    await waitFor(() => expect(send()).toBeEnabled());
+    expect(input).toHaveValue("new draft");
+    expect(bodies.at(-1)).toMatchObject({ message: "submit anyway", forceQuota: true });
+    fireEvent.change(input, { target: { value: " submit anyway " } });
+    expect(send()).toBeDisabled();
+    fireEvent.click(send());
+    expect(bodies).toHaveLength(2);
+  });
+
+  it("send outcome drops an old quota challenge after a replacement daemon reports missing", async () => {
+    vi.useFakeTimers();
+    const bodies = mockFetch("send", sessionFixture(), {
+      code: "session_rate_limited",
+      error: "Session api-a1 is rate limited",
+      sessionId: "api-a1",
+      resetAt: null,
+    });
+    const original = vi.mocked(global.fetch).getMockImplementation()!;
+    let phase: "original" | "missing" | "replacement" = "original";
+    const baseline = vi.fn(() => Response.json({ lifecycleInstanceId: "replacement" }));
+    vi.mocked(global.fetch).mockImplementation(async (input, init) => {
+      if (input === "/api/runtime/info") return baseline();
+      if (input === "/api/sessions/api-a1" && phase === "missing")
+        return new Response(null, { status: 404 });
+      if (input === "/api/sessions/api-a1" && phase === "replacement")
+        return Response.json(
+          sessionFixture({
+            lifecycle: { instanceId: "replacement", revision: 0, operation: null },
+            slots: { title: "Replacement", links: [] },
+          }),
+        );
+      return original(input, init);
+    });
+    await act(async () => {
+      render(<SessionDetail sessionId="api-a1" />);
+    });
+    fireEvent.click(screen.getByRole("tab", { name: "Chat", exact: true }));
+    fireEvent.change(screen.getByPlaceholderText(/^Message\.\.\./), {
+      target: { value: "original draft" },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send now" }));
+    });
+    const oldConfirmation = screen.getByRole("button", { name: "Send anyway" });
+    phase = "missing";
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4_000);
+    });
+    expect(baseline).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("session-load-failed")).toBeInTheDocument();
+    phase = "replacement";
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    });
+    expect(document.title).toBe("Replacement");
+    expect(screen.queryByRole("dialog", { name: "Usage limit" })).not.toBeInTheDocument();
+    fireEvent.click(oldConfirmation);
+    expect(bodies).toEqual([{ message: "original draft", queue: false, interrupt: true }]);
   });
 
   it("cancels the restore dialog without a second request", async () => {

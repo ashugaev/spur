@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
-import { bindLinearReader } from "../../src/backlog/linear.js";
+import {
+  bindLinearReader,
+  linearExternalId,
+  parseLinearExternalId,
+} from "../../src/backlog/linear.js";
 
 const filter = {
   organizationId: "org",
@@ -324,5 +328,36 @@ describe("bound Linear reader", () => {
     expect(transport.mock.calls[0]?.[1].signal?.aborted).toBe(true);
     expect(await read()).toEqual(cancelled);
     expect(transport).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("Linear external id", () => {
+  const encode = (value: unknown) =>
+    "linear:v1:" + Buffer.from(JSON.stringify(value)).toString("base64url");
+
+  it("round-trips organization and issue ids", () => {
+    const value = linearExternalId("org", "issue-1");
+    expect(parseLinearExternalId(value)).toEqual({ organizationId: "org", issueId: "issue-1" });
+  });
+
+  it("rejects malformed values", () => {
+    const canonical = linearExternalId("org", "issue-1");
+    for (const value of [
+      "",
+      canonical.replace("linear:v1:", "linear:v2:"),
+      canonical.slice("linear:v1:".length),
+      canonical + "=",
+      "linear:v1:!!!",
+      "linear:v1:" + Buffer.from("not json").toString("base64url"),
+      encode(["org"]),
+      encode(["org", "issue", "extra"]),
+      encode(["org", 1]),
+      encode(["org", "bad id"]),
+      encode(["", "issue"]),
+      encode({ 0: "org", 1: "issue" }),
+      "linear:v1:" + Buffer.from('["org", "issue"]').toString("base64url"),
+    ]) {
+      expect(parseLinearExternalId(value)).toBeNull();
+    }
   });
 });

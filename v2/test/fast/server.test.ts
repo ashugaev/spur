@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as hostMemory from "../../src/host-memory.js";
 import * as configuredSources from "../../src/event-sources/index.js";
+import * as configuredTriggers from "../../src/triggers.js";
 import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -85,6 +86,23 @@ async function startFixtureServer(
       return configPath;
     },
   );
+}
+
+function seedSendTarget(dataDir: string, repoDir: string): void {
+  writeSession(dataDir, {
+    id: "demo-1",
+    project: "demo",
+    agent: "claude",
+    prompt: "fixture",
+    branch: "main",
+    worktree: false,
+    worktreePath: repoDir,
+    tmuxSession: "demo-1",
+    launchCommand: "claude",
+    status: "stopped",
+    createdAt: "2026-04-15T00:00:00.000Z",
+    updatedAt: "2026-04-15T00:00:00.000Z",
+  });
 }
 
 describe("startServer", () => {
@@ -426,6 +444,7 @@ describe("startServer", () => {
       `server: {host: 127.0.0.1}\ndataDir: ${join(root, "data")}\nworktreeDir: ${join(root, "worktrees")}\n`,
     );
     const sources = vi.spyOn(configuredSources, "startConfiguredSources").mockResolvedValue({
+      activateJiraIntake: vi.fn(),
       stop: vi.fn(),
       telegramBotIdentity: () => null,
       clearPollDisabledOverride: () => null,
@@ -817,7 +836,11 @@ describe("startServer", () => {
       };
       expect(created.created).toBe(true);
 
+      // The owner check reads the record only; no full session view per request.
+      const fullView = vi.spyOn(SessionService.prototype, "get");
       const list = await fetch(base, { headers });
+      expect(fullView).not.toHaveBeenCalled();
+      fullView.mockRestore();
       expect(list.status).toBe(200);
       const listed = (await list.json()) as Record<string, unknown>;
       expect(listed).toMatchObject({
@@ -932,6 +955,83 @@ describe("startServer", () => {
   it(
     "mutes, lists, resumes and records history for an actor-bound auto-ping handle",
     autoPingServerTest,
+  );
+
+  it.each(["skipped", "failed"])(
+    "exposes live reboot candidates to triggers until the restore batch is %s",
+    async (outcome) => {
+      const root = await mkdtemp(join(tmpdir(), "spur-server-reboot-candidates-"));
+      const configPath = join(root, "spur.yaml");
+      await writeFile(
+        configPath,
+        [
+          "server: {host: 127.0.0.1}",
+          `dataDir: ${join(root, "data")}`,
+          `worktreeDir: ${join(root, "worktrees")}`,
+          "projects:",
+          `  enabled: {path: ${root}, restoreAfterReboot: true}`,
+          `  disabled: {path: ${root}, restoreAfterReboot: false}`,
+        ].join("\n"),
+      );
+      const candidates = [
+        { id: "enabled-stopped", project: "enabled" },
+        { id: "disabled-stopped", project: "disabled" },
+      ];
+      const reconcile = vi.spyOn(SessionService.prototype, "reconcileStoppedSessions");
+      reconcile.mockResolvedValue({
+        scanned: 2,
+        drifted: 2,
+        alive: 0,
+        driftedSessions: candidates,
+      });
+      let releaseRestore!: () => void;
+      const restoreGate = new Promise<void>((resolve) => {
+        releaseRestore = resolve;
+      });
+      const restore = vi.spyOn(SessionService.prototype, "restoreRebootedSessions");
+      restore.mockImplementation(async () => {
+        await restoreGate;
+        if (outcome === "failed") throw new Error("fixture reboot restore failed");
+      });
+      const triggers = vi.spyOn(configuredTriggers, "startConfiguredTriggers");
+      const startup = startFixtureServer(configPath, { info() {}, warn() {} });
+      try {
+        await vi.waitFor(() => expect(restore).toHaveBeenCalledExactlyOnceWith(candidates));
+        const deps = triggers.mock.calls[0]?.[0];
+        if (!deps?.isRebootRestorePending) throw new Error("Missing reboot restore predicate");
+        const { isRebootRestorePending: pending, sessionService } = deps;
+        expect(pending("enabled-stopped")).toBe(true);
+        expect(pending("disabled-stopped")).toBe(false);
+        expect(pending("unknown")).toBe(false);
+
+        const { enabled, disabled } = sessionService.config.projects;
+        if (!enabled || !disabled) throw new Error("Missing fixture projects");
+        sessionService.config = {
+          ...sessionService.config,
+          projects: {
+            enabled: { ...enabled, restoreAfterReboot: false },
+            disabled: { ...disabled, restoreAfterReboot: true },
+          },
+        };
+        expect(pending("enabled-stopped")).toBe(false);
+        expect(pending("disabled-stopped")).toBe(true);
+
+        releaseRestore();
+        await startup;
+        expect(pending("enabled-stopped")).toBe(false);
+        expect(pending("disabled-stopped")).toBe(false);
+      } finally {
+        releaseRestore();
+        try {
+          await (await startup).server.stop();
+        } finally {
+          triggers.mockRestore();
+          restore.mockRestore();
+          reconcile.mockRestore();
+          await rm(root, { recursive: true, force: true });
+        }
+      }
+    },
   );
 
   it("POST /sidecars/sweep defaults to report-only — reap absent kills nothing", async () => {
@@ -2370,11 +2470,11 @@ describe("startServer", () => {
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
     await mkdir(repoDir, { recursive: true });
+    seedSendTarget(dataDir, repoDir);
 
-    const originalSend = SessionService.prototype.send;
-    SessionService.prototype.send = async function mockSend(_sessionId, _body) {
+    const send = vi.spyOn(SessionService.prototype, "send").mockImplementation(async () => {
       throw new SessionRateLimitedError("Session demo-1 is rate limited", "demo-1");
-    };
+    });
 
     const { server, port } = await startOnFreePort(
       (_port, configPath) =>
@@ -2400,15 +2500,25 @@ describe("startServer", () => {
       },
     );
 
-    try {
-      const response = await fetch(`http://127.0.0.1:${port}/sessions/demo-1/send`, {
+    const postSend = (sessionId: string) =>
+      fetch(`http://127.0.0.1:${port}/sessions/${sessionId}/send`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ message: "hi", queue: false }),
       });
+    try {
+      const missing = await postSend("demo-missing");
+      expect(missing.status).toBe(404);
+      await expect(missing.json()).resolves.toMatchObject({
+        error: "Session not found: demo-missing",
+      });
+      expect(send).not.toHaveBeenCalled();
+
+      const response = await postSend("demo-1");
       expect(response.status).toBe(409);
+      expect(send).toHaveBeenCalledOnce();
     } finally {
-      SessionService.prototype.send = originalSend;
+      send.mockRestore();
       await server.stop();
     }
   });
@@ -2482,6 +2592,7 @@ describe("startServer", () => {
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
     await mkdir(repoDir, { recursive: true });
+    seedSendTarget(dataDir, repoDir);
 
     const originalSend = SessionService.prototype.send;
     const originalFlush = SessionService.prototype.flushQueuedMessage;
@@ -2572,7 +2683,9 @@ describe("startServer", () => {
   it("routes /answer by body shape, maps request errors, and marks human sends", async () => {
     const root = await mkdtemp(join(tmpdir(), "spur-server-test-"));
     const repoDir = join(root, "repo");
+    const dataDir = join(root, "data");
     await mkdir(repoDir, { recursive: true });
+    seedSendTarget(dataDir, repoDir);
     const originalSend = SessionService.prototype.send;
     const originalAnswer = SessionService.prototype.answerQuestion;
     const originalRequest = SessionService.prototype.answerRequest;
@@ -2612,7 +2725,7 @@ describe("startServer", () => {
             "  host: 127.0.0.1",
             `  port: ${port}`,
             `tmux: {socketName: ${basename(root)}}`,
-            `dataDir: ${join(root, "data")}`,
+            `dataDir: ${dataDir}`,
             `worktreeDir: ${join(root, "worktrees")}`,
             "projects:",
             "  demo:",

@@ -133,21 +133,21 @@ vi.mock("../../src/session-service.js", async (importOriginal) => {
 
 // Review metadata before re-pinning declarations/DTOs; implementation-only edits keep pins.
 const reviewedFingerprints = {
-  "server.ts": "37ba8f51ebc6e098b7e5acd861532e915be34da3249764afd1dc59e999d9b528",
-  "types.ts": "b8190e9193cde18cc370a2c4216534c945b093535246681198474d8642dff288",
-  "cron-job-editor.ts": "9be61e69426a527160c5a7850f0d34509fe02d45437d85dcabc03a647aa14038",
-  "session-service.ts": "a6bcb6126a9b5f8a99c9eef715a3a316823f1546d43456818d82429f60b929c8",
-  "session-summary.ts": "c9bc47ff810a9c73375d8b05a0aee005afb9e5098f8cb234d79886f28d13d039",
-  "session-transitions.ts": "5387bb6d030018fbb9e20b4bb5efc223d2f273acd433a8c7720f4582e4ac520a",
-  "session-slots.ts": "1df945ae5ff6b7b1222bc2c9ef8e49b6af94243e9a75ad12dbd237648e3af131",
-  "task-status.ts": "6f30781e7652d223ff209032271d0b7e13ccdb60617fe85dd69bb762ab5d0aad",
-  "session-lifecycle.ts": "30b4695809e35d34aeffcb91b3e56422079959c00d38635e47cd1dfc52cc0f20",
-  "session-memory.ts": "13bd0d4fe792adeadba6d95609a963037cf58cd12aa8de5d2db5db561ca09df0",
-  "shared-memory.ts": "4c0181cc8bac64ca5cb1b253dc88476c5313a6698d5cbf65f31d817366db3ece",
+  "server.ts": "87da68c384c46bc244b6c28cdff1c48cd2a212c3c5c4c943707f56de71d50fca",
+  "types.ts": "9514edb777b42ea9a4c89bd437dee18d7ae6e1cebb482cd71510ad48afc2f9c4",
+  "cron-job-editor.ts": "6d26eaf89b4150019937689e6f4db04c08ec94d716a2a5ce2365a5443dbbd7c2",
+  "session-service.ts": "bce56fa41f082fbbc1dbe54ed1174446226a6910b0b80c20b13d7ebbf56e7ae6",
+  "session-summary.ts": "927fb7accd64a83492e30d94a3ca85081fa0d2a6c5010b924b7c532bd8905b31",
+  "session-transitions.ts": "7affbd29aabd45fb88abeeab53bb04ee3b13f5dd60dbc04fc8f75de870636ff5",
+  "session-slots.ts": "30a2411071a8d3aba45f73ccf5a502e6f61c087346df7f7672d6e6bc33330d83",
+  "task-status.ts": "7d8f99c701d1cc01e235c3a88b9708960d330d1bd6179a9e254fbffac0851f79",
+  "session-lifecycle.ts": "f50ce06e354d4e27fc87248ffec28c9a3a39b049c82c235f9169c43c66c9c9b9",
+  "session-memory.ts": "c302888b43ab339f81467511ce53bd6a8f42b5913688f2c213edbb8723225e8d",
+  "shared-memory.ts": "71ec9a2f205c84aa7c50a1cc86fbe6f588a3b4861421bdf62350fa26ec49cb10",
   "wake-schedule.ts": "003b784810cde4eb8867082a93515a70a205c368832777c66c32fea27d302581",
-  "agents/models.ts": "581e577d477f9a32585d91cb08fd181387cc7ea3d8949a432aa853331f0da605",
-  "todo.ts": "5b905d423aa8152cc84ebec875509f67a158e526d15f6ab16e8755a7f04e6248",
-  "auto-ping.ts": "35ca14ea392908fd80fedeff5e2dc6bbf55ad571c2d21297f6c1715073b8e6d0",
+  "agents/models.ts": "d74b1efb29053e465f4fbdfb51aa50a89f4f11f1263d097fc2d2714c0aab2efb",
+  "todo.ts": "d9acd0e781b8e49228049378fddaad84fb5f98fa06c9610331d3b38270c4d242",
+  "auto-ping.ts": "216f5f0dc53997e64f23db6f0477b9b9bb68c4cbc71bea29d473d05121680ab8",
   "review-interface.ts": "bd1fbc16cd1c59898374a7f95c3d9f9d9816c5df06739f9795bbfc9922d33127",
   "review-interface-consent.ts": "46de249d06d62280a9d596776097b5cc34c002d248a957dfe3544cbb8bbe81ae",
 };
@@ -186,9 +186,9 @@ describe("daemon MCP operation contracts", () => {
       (entry) =>
         `${entry.method} ${entry.path.replace(/\{([^}]+)\}/g, (_match, name: string) => (entry.catchAllPathParams?.includes(name) ? "{*}" : "{}"))}`,
     ).sort();
-    expect(routes).toHaveLength(154);
+    expect(routes).toHaveLength(167);
     expect(contracts).toEqual(routes);
-    expect(new Set(DAEMON_OPERATIONS.map((entry) => entry.operationId)).size).toBe(154);
+    expect(new Set(DAEMON_OPERATIONS.map((entry) => entry.operationId)).size).toBe(167);
     expect(getDaemonOperation("issue_auth_lease")).toBeUndefined();
     expect(getDaemonOperation("release_auth_lease")).toBeUndefined();
     expect(
@@ -196,10 +196,21 @@ describe("daemon MCP operation contracts", () => {
         .map((entry) => entry.operationId)
         .sort(),
     ).toEqual([
+      "activate_task_queue",
+      "assign_task",
+      "bind_jira_issue",
+      "bind_linear_issue",
+      "disable_task_queue",
       "issue_auth_lease",
+      "list_linear_backlog",
+      "list_my_tasks",
+      "preview_task_queue",
       "release_auth_lease",
       "rename_session_branch",
       "send_held_message",
+      "set_task_queue_enrollment",
+      "set_task_queue_order",
+      "set_task_queue_policy",
       "update_task_retention",
     ]);
     expect(getDaemonOperation("get_latest_snapshots_by_link")?.query).toContainEqual(
@@ -258,7 +269,7 @@ describe("daemon MCP operation contracts", () => {
     },
   );
 
-  it("exposes optional state provenance through session detail and list contracts", async () => {
+  it("exposes state provenance, unresolved input and recovery restrictions in session views", async () => {
     const types = await source("types.ts");
     const parsed = ts.createSourceFile("types.ts", types, ts.ScriptTarget.Latest, true);
     for (const dto of ["SessionView", "DashboardSessionView"]) {
@@ -272,10 +283,33 @@ describe("daemon MCP operation contracts", () => {
       );
       expect(provenance?.questionToken, dto).toBeDefined();
       expect(provenance?.type?.getText(parsed), dto).toBe("StateSource");
+      const unknownInput = declaration?.members.find(
+        (member): member is ts.PropertySignature =>
+          ts.isPropertySignature(member) && member.name.getText(parsed) === "submitInputUnknown",
+      );
+      expect(unknownInput?.questionToken, dto).toBeDefined();
+      expect(unknownInput?.type?.getText(parsed), dto).toBe("true");
+      const recovery = declaration?.members.find(
+        (member): member is ts.PropertySignature =>
+          ts.isPropertySignature(member) && member.name.getText(parsed) === "recoveryRestriction",
+      );
+      expect(recovery?.questionToken, dto).toBeDefined();
+      expect(recovery?.type?.getText(parsed), dto).toBe("SessionNotRestorablePayload");
     }
-    expect(getDaemonOperation("get_session")?.responses[0]?.description).toBe("SessionView");
-    expect(getDaemonOperation("list_sessions")?.responses[0]?.description).toBe(
+    for (const route of ["get_session", "list_sessions"]) {
+      expect(getDaemonOperation(route)?.responses[0]?.description).toContain(
+        "optional submitInputUnknown:true",
+      );
+    }
+    expect(getDaemonOperation("get_session")?.responses[0]?.description).toContain("SessionView");
+    expect(getDaemonOperation("get_session")?.responses[0]?.description).toContain(
+      "recoveryRestriction",
+    );
+    expect(getDaemonOperation("list_sessions")?.responses[0]?.description).toContain(
       "SessionListView[] or { sessions, nextCursor } for summary; x-spur-lifecycle-instance-id header",
+    );
+    expect(getDaemonOperation("list_sessions")?.responses[0]?.description).toContain(
+      "recoveryRestriction",
     );
     expect(getDaemonOperation("list_sessions")?.query).toContainEqual(
       expect.objectContaining({
@@ -586,11 +620,21 @@ describe("daemon MCP operation contracts", () => {
     }
   });
 
-  it("exposes interrupt send outcomes in the successful response contract", () => {
+  it("exposes request-local outcomes, cold admission and handoff restrictions for send", () => {
     const response = getDaemonOperation("send_message")?.responses.find(
       ({ status }) => status === 200,
     );
-    for (const field of ["sendOutcome", "interrupted", "interrupt_guard", "no_interrupt"])
+    for (const field of [
+      "sendOutcome",
+      "interrupted",
+      "confirmed",
+      "unknown",
+      "interrupt_guard",
+      "no_interrupt",
+      "{sessionId,queued:true}",
+      "unresolved handoff successor",
+      "keeping cold input queued",
+    ])
       expect(response?.description).toContain(field);
   });
 
@@ -706,7 +750,7 @@ describe("daemon MCP operation contracts", () => {
         nextOffset?: number;
       } = describeDaemonOperations({ offset, limit: 7 });
       ids.push(...page.operations.map((entry) => entry.operationId));
-      expect(page.total).toBe(149);
+      expect(page.total).toBe(151);
       expect(
         page.operations.every(
           (entry) => Object.keys(entry).sort().join(",") === "method,operationId,path,summary",
@@ -889,6 +933,23 @@ describe("catalog examples at the real daemon router", () => {
     } finally {
       await server.stop();
     }
+  });
+
+  it("describes optional native login projection and launch choice", () => {
+    expect(getDaemonOperation("list_auth_accounts")?.query).toContainEqual(
+      expect.objectContaining({ name: "includeHost", type: '"true"' }),
+    );
+    expect(getDaemonOperation("list_auth_accounts")?.query).toContainEqual(
+      expect.objectContaining({ name: "project", type: "string" }),
+    );
+    for (const id of ["spawn_session", "spawn_background_session", "respawn_session"]) {
+      expect(getDaemonOperation(id)?.body?.fields).toContainEqual(
+        expect.objectContaining({ name: "useHostAuth", type: "true" }),
+      );
+    }
+    expect(getDaemonOperation("respawn_session")?.body?.fields).toContainEqual(
+      expect.objectContaining({ name: "authAccountId", type: "string|null" }),
+    );
   });
 
   it("lists forceQuota on the override routes and the human-only clear-limit operation", () => {

@@ -50,6 +50,24 @@ async function start(
   });
 }
 
+async function startIntake(signal: AbortSignal) {
+  const warn = vi.fn();
+  const intake = vi.fn();
+  const handle = await jiraSourceModule.start({
+    sourceId: "jira",
+    projectId: "backend",
+    dataDir: "/tmp/spur-data",
+    config: config({ taskIntake: true }),
+    emit: vi.fn(),
+    signal,
+    logger: { warn },
+    intakeJiraIssues: intake,
+    resolveWebBaseUrl: () => Promise.resolve(null),
+  });
+  handle.activateJiraIntake?.();
+  return { handle, warn, intake };
+}
+
 describe("jira source", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -189,5 +207,56 @@ describe("jira source", () => {
     });
 
     handle.stop();
+  });
+
+  it("skips failure logging for deliberate cancellation of a Jira intake fetch", async () => {
+    const controller = new AbortController();
+    const reason = new DOMException("Fixture source stopped", "AbortError");
+    fetchJiraIssuesMock.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          controller.signal.addEventListener("abort", () => reject(reason), { once: true });
+        }),
+    );
+    const { handle, warn, intake } = await startIntake(controller.signal);
+    try {
+      expect(fetchJiraIssuesMock).toHaveBeenCalledOnce();
+      controller.abort(reason);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(warn).not.toHaveBeenCalled();
+      expect(logSpurEventMock).not.toHaveBeenCalled();
+      expect(intake).not.toHaveBeenCalled();
+    } finally {
+      handle.stop();
+    }
+  });
+
+  it.each([
+    new DOMException("Jira timeout", "TimeoutError"),
+    new DOMException("Unrelated transport abort", "AbortError"),
+    new Error("Jira unavailable"),
+  ])("logs Jira intake fetch failure %s even when the source stops", async (failure) => {
+    const controller = new AbortController();
+    let fail = (_failure: Error): void => {};
+    fetchJiraIssuesMock.mockReturnValueOnce(
+      new Promise((_resolve, reject) => {
+        fail = reject;
+      }),
+    );
+    const { handle, warn, intake } = await startIntake(controller.signal);
+    try {
+      controller.abort();
+      fail(failure);
+      await vi.waitFor(() =>
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining(failure.message)),
+      );
+      expect(logSpurEventMock).toHaveBeenCalledWith(
+        "/tmp/spur-data",
+        expect.objectContaining({ event: "source.work_item_poll.error" }),
+      );
+      expect(intake).not.toHaveBeenCalled();
+    } finally {
+      handle.stop();
+    }
   });
 });

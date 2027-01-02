@@ -10,6 +10,7 @@ import {
   SessionLifecycleError,
   RestoreOperationError,
 } from "./session-lifecycle.js";
+import { sendErrorOutcome } from "./send-outcome.js";
 import { parseAgentName } from "./agents/index.js";
 import { z } from "zod";
 import {
@@ -67,6 +68,8 @@ import {
   type UserActionOrigin,
 } from "./user-action-log.js";
 import { startConfiguredBacklogs } from "./backlog/index.js";
+import { JiraBacklogService } from "./backlog/jira-backlog.js";
+import { LinearBacklogService } from "./backlog/linear-backlog.js";
 import { spawnableProjects, startConfiguredSources } from "./event-sources/index.js";
 import type { SourceWorkbench, SourceWorkSessionItem } from "./event-sources/types.js";
 import { flushGhPollCycles, initializeGhPath, setGhEventSink } from "./gh.js";
@@ -79,7 +82,9 @@ import {
   SessionTransitionsCursorError,
 } from "./session-transitions.js";
 import { ACTIONS_COLLECTION, StoreError, StoreService, type StoreQuery } from "./stores.js";
-import { TaskAgentService } from "./task-agents.js";
+import { activeTaskAgentRoots, taskAgentPrompt, TaskAgentService } from "./task-agents.js";
+import { TaskAuthority } from "./task-authority.js";
+import { TaskDispatcher } from "./task-dispatcher.js";
 import { taskCleanupSchema } from "./task-retention.js";
 import { decodeTaskSegment, parseBody, TaskError, TaskService } from "./tasks.js";
 import { SseHub, acceptsEventStream } from "./sse.js";
@@ -165,6 +170,7 @@ import {
   type UpdateSessionWakeMessageRequest,
   type WakeTarget,
   type SendMessageRequest,
+  type SendOutcome,
   type SourceReplyRequest,
   type StartSidecarRequest,
   type SpawnSessionRequest,
@@ -401,14 +407,14 @@ export async function resolveTodoMutationActor(args: {
   throw new Invalid("Request origin is invalid");
 }
 
-async function authorizeAutoPingTarget(args: {
+function authorizeAutoPingTarget(args: {
   origin: UserActionOrigin;
   callerHeader: string | string[] | undefined;
   targetSessionId: string;
-  lookup: (sessionId: string) => Promise<{ id: string }>;
-}): Promise<void> {
+  lookup: (sessionId: string) => { id: string };
+}): void {
   try {
-    await args.lookup(args.targetSessionId);
+    args.lookup(args.targetSessionId);
   } catch {
     throw new AutoPingError("session_not_found", 404, "Auto-ping target session not found");
   }
@@ -550,10 +556,13 @@ function parseStoreListQuery(params: URLSearchParams): StoreQuery {
 }
 
 const lifecycleErrors = new WeakMap<ServerResponse, SessionLifecycleSnapshot>();
+const sendErrors = new WeakMap<ServerResponse, SendOutcome>();
 
 function sendJson(response: ServerResponse, statusCode: number, payload: unknown): void {
   const lifecycle = lifecycleErrors.get(response);
   if (lifecycle && isRecord(payload)) payload = { ...payload, lifecycle };
+  const sendOutcome = sendErrors.get(response);
+  if (sendOutcome && isRecord(payload)) payload = { ...payload, sendOutcome };
   // Compact, not pretty-printed: the listing payloads run to megabytes and the
   // 2-space indent was ~10% of every one of them, re-serialized on each poll.
   const body = Buffer.from(JSON.stringify(payload) + "\n", "utf8");
@@ -1059,6 +1068,20 @@ function parseRequestedAuthAccount(value: unknown): string | null | undefined {
   return account.data;
 }
 
+function assertHostAuthRequest(
+  useHostAuth: unknown,
+  origin: UserActionOrigin,
+  callerHeader: string | string[] | undefined,
+): void {
+  if (useHostAuth === undefined) return;
+  if (useHostAuth !== true) {
+    throw new AuthorizationError("useHostAuth must be true when supplied", 400);
+  }
+  if (isAgentCaller(origin, callerHeader)) {
+    throw new AuthorizationError("Agent session cannot select native authorization", 403);
+  }
+}
+
 function mergeSpawnStateSubscriptions(body: SpawnSessionRequest): SpawnSessionRequest {
   const accountId = parseRequestedAuthAccount(body.authAccountId);
   const subscriptions = parseSpawnStateSubscriptions(body.subscriptions);
@@ -1126,16 +1149,45 @@ export async function startServer(
     },
     readSession: (sessionId) => readSession(service.config.dataDir, sessionId),
   });
-  const tasks = new TaskService({
+  const taskDeps = {
     hasProject: (project) => service.hasProject(project),
     getDataDir: () => service.config.dataDir,
+  } satisfies ConstructorParameters<typeof TaskService>[0];
+  const taskAuthority = new TaskAuthority(taskDeps.getDataDir, (id) =>
+    service.taskGrantSession(id),
+  );
+  const tasks = new TaskService(taskDeps, taskAuthority);
+  const jiraBacklog = new JiraBacklogService(
+    { ...taskDeps, getConfig: () => service.config },
+    taskAuthority,
+  );
+  const linearBacklog = new LinearBacklogService({
+    ...taskDeps,
+    getLinearBacklog: (project) => service.config.projects[project]?.linearBacklog,
+    transport: (url, init) => fetch(url, init),
   });
   const taskAgents = new TaskAgentService({
-    hasProject: (project) => service.hasProject(project),
-    getDataDir: () => service.config.dataDir,
+    ...taskDeps,
     spawn: (spawnRequest) => service.spawnFromRequest(spawnRequest, "background"),
     findSpawn: (project, key) => service.getTriggerBirth(project, `api:${key}`),
     getSession: (sessionId) => service.get(sessionId),
+  });
+  const dispatcher = new TaskDispatcher(taskDeps, taskAuthority, {
+    refresh: () => service.refreshTaskDispatchAvailability(),
+    availability: (project, task, agent) => service.taskDispatchAvailability(project, task, agent),
+    activeTask: (project, taskId) => service.taskDispatchActive(project, taskId),
+    activeAgentRoots: (project, agent, roots) =>
+      new Set(activeTaskAgentRoots(taskDeps.getDataDir(), project, agent, new Set(roots)).keys()),
+    lifecycle: (attempt) => service.taskDispatchLifecycle(attempt),
+    withAgent: (project, agent, fn) => taskAgents.withAgent(project, agent, fn),
+    prompt: taskAgentPrompt,
+    launch: (attempt, agent, prompt) => service.launchTaskDispatch(attempt, agent, prompt),
+    error: (error) =>
+      logSpurEvent(taskDeps.getDataDir(), {
+        event: "task.queue.tick_failed",
+        level: "warn",
+        message: error instanceof Error ? error.message : String(error),
+      }),
   });
   const sseHub = new SseHub();
   const pageSources = new PageSourceSync(() => service.config.dataDir);
@@ -1178,12 +1230,16 @@ export async function startServer(
   };
   applyLogConfigs(service.config);
   await service.recoverManagedAuthorization();
+  await service.initializeTaskDispatch(taskAuthority);
   service.startBackgroundLoops();
   service.startTaskBindingSweep();
-  const bus = new EventBus();
   const sendAdmissions: TriggerSendAdmissions = new Map();
+  const rebootRestoreProjects = new Map<string, string>();
   let triggers: TriggerGroupController | null = null;
   let sources: Awaited<ReturnType<typeof startConfiguredSources>> | null = null;
+  let activeAutomation: symbol | null = null;
+  let shuttingDown = false;
+  const isShuttingDown = (): boolean => shuttingDown;
   service.setTelegramBotIdentityReader(
     (projectId, sourceId) => sources?.telegramBotIdentity(projectId, sourceId) ?? null,
   );
@@ -1222,24 +1278,54 @@ export async function startServer(
     sendError(response, status, message);
   };
   const startAutomation = async (): Promise<void> => {
+    if (isShuttingDown()) return;
+    const generation = Symbol("automation");
+    const config = service.config;
+    const bus = new EventBus();
+    // Sources can advance durable cursors during startup. Stage their work
+    // immediately and let trigger execution wait for the permission commit.
+    let activate!: (active: boolean) => void;
+    const activation = new Promise<boolean>((resolve) => {
+      activate = resolve;
+    });
     const nextTriggers = startConfiguredTriggers({
-      config: service.config,
+      config,
       bus,
       sessionService: service,
       autoPing,
       sendAdmissions,
+      activation,
       memoryHoldEngaged: () => service.memoryHoldEngaged(),
+      isTriggerSendAllowed: (sessionId, triggerId) =>
+        service.isTriggerSendAllowed(sessionId, triggerId),
+      isRebootRestorePending: (sessionId) => {
+        const project = rebootRestoreProjects.get(sessionId);
+        return (
+          project !== undefined && service.config.projects[project]?.restoreAfterReboot === true
+        );
+      },
       noticeBlockedTrigger: (sessionId, triggerId) =>
         service.noticeBlockedTrigger(sessionId, triggerId),
+      noticePrOwnerBlockedTrigger: (sessionId, triggerId, batch) =>
+        service.noticePrOwnerBlockedTrigger(sessionId, triggerId, batch),
       logger: {
         warn: logger.warn ?? writeStderr,
         ...(logger.info ? { info: logger.info } : {}),
       },
     });
+    let nextSources: typeof sources = null;
+    let nextBacklogs: typeof backlogs = null;
+    let nextRuntimeLogs: typeof runtimeLogs = null;
     try {
-      const nextSources = await startConfiguredSources({
-        config: service.config,
+      nextSources = await startConfiguredSources({
+        config,
         bus,
+        intakeJiraIssues: (input) =>
+          jiraBacklog.intake({
+            ...input,
+            dataDir: config.dataDir,
+            isInstalled: () => activeAutomation === generation,
+          }),
         logger: {
           ...(logger.info ? { info: logger.info } : {}),
           ...(logger.warn ? { warn: logger.warn } : {}),
@@ -1265,23 +1351,33 @@ export async function startServer(
         },
         listProjects: async () => spawnableProjects(service.listProjects()),
       });
-      const nextBacklogs = startConfiguredBacklogs({
-        config: service.config,
+      if (isShuttingDown()) throw new Error("Spur is shutting down");
+      nextBacklogs = startConfiguredBacklogs({
+        config,
         logger: {
           ...(logger.info ? { info: logger.info } : {}),
           ...(logger.warn ? { warn: logger.warn } : {}),
         },
       });
+      nextRuntimeLogs = startRuntimeLogCollector(config);
+      service.commitTriggerPermissions();
       triggers = nextTriggers;
       sources = nextSources;
       backlogs = nextBacklogs;
-      runtimeLogs = startRuntimeLogCollector(service.config);
+      runtimeLogs = nextRuntimeLogs;
+      activeAutomation = generation;
+      activate(true);
     } catch (error) {
-      await nextTriggers.stop();
-      backlogs?.stop();
-      backlogs = null;
+      activate(false);
+      await Promise.allSettled([
+        Promise.resolve().then(() => nextTriggers.stop({ drainAdmissions: true })),
+        Promise.resolve().then(() => nextSources?.stop()),
+        Promise.resolve().then(() => nextBacklogs?.stop()),
+        Promise.resolve().then(() => nextRuntimeLogs?.stop()),
+      ]);
       throw error;
     }
+    nextSources.activateJiraIntake();
   };
   const reloadAutomation = async (
     preview: ReturnType<SessionService["previewConfigConnect"]>,
@@ -1295,6 +1391,7 @@ export async function startServer(
     }
 
     ready = false;
+    activeAutomation = null;
     const previousConfig = service.config;
     const previousRegistryPaths = service.getRegistryPaths();
     const previousProjectOwners = service.getProjectOwners();
@@ -1674,10 +1771,16 @@ export async function startServer(
           .optional()
           .safeParse(url.searchParams.get("agent") ?? undefined);
         if (!provider.success) throw new AuthorizationError("agent must be claude or codex", 400);
+        const includeHost = url.searchParams.get("includeHost") === "true";
+        const project = url.searchParams.get("project")?.trim();
         sendJson(
           response,
           200,
-          await service.listAuthorizationAccounts(provider.data, { quota: true }),
+          await service.listAuthorizationAccounts(provider.data, {
+            quota: true,
+            ...(includeHost ? { includeHost } : {}),
+            ...(project ? { project } : {}),
+          }),
         );
         return;
       }
@@ -2054,6 +2157,25 @@ export async function startServer(
           200,
           project ? service.listUnworkedBacklog(project) : service.listAvailableBacklog(),
         );
+        return;
+      }
+
+      if (method === "GET" && path === "/backlog/linear") {
+        sendJson(response, 200, await linearBacklog.list(url.searchParams));
+        return;
+      }
+      if (method === "POST" && path === "/backlog/linear/bindings") {
+        const bound = await linearBacklog.bind(await readJsonBody<unknown>(request));
+        sendJson(response, bound.status, bound.body);
+        return;
+      }
+
+      if (method === "POST" && path === "/backlog/jira/bindings") {
+        const bound = await jiraBacklog.bind(
+          await readJsonBody<unknown>(request),
+          request.headers.authorization,
+        );
+        sendJson(response, bound.status, bound.body);
         return;
       }
 
@@ -2605,11 +2727,11 @@ export async function startServer(
       const autoPingListMatch = path.match(/^\/sessions\/([^/]+)\/auto-ping-suppressions$/);
       if (method === "GET" && autoPingListMatch?.[1]) {
         const targetSessionId = decodeAutoPingPathSegment(autoPingListMatch[1]);
-        await authorizeAutoPingTarget({
+        authorizeAutoPingTarget({
           origin,
           callerHeader: request.headers["x-spur-caller-session"],
           targetSessionId,
-          lookup: (sessionId) => service.get(sessionId),
+          lookup: (sessionId) => service.getSessionIdentity(sessionId),
         });
         sendJson(response, 200, {
           records: autoPing.list(targetSessionId),
@@ -2623,11 +2745,11 @@ export async function startServer(
       const autoPingMuteMatch = path.match(/^\/sessions\/([^/]+)\/auto-ping-suppressions\/mute$/);
       if (method === "POST" && autoPingMuteMatch?.[1]) {
         const targetSessionId = decodeAutoPingPathSegment(autoPingMuteMatch[1]);
-        await authorizeAutoPingTarget({
+        authorizeAutoPingTarget({
           origin,
           callerHeader: request.headers["x-spur-caller-session"],
           targetSessionId,
-          lookup: (sessionId) => service.get(sessionId),
+          lookup: (sessionId) => service.getSessionIdentity(sessionId),
         });
         const body = await readJsonBody<unknown>(request).catch(() => {
           throw new AutoPingError("invalid_request", 400, "Auto-ping body must be valid JSON");
@@ -2659,11 +2781,11 @@ export async function startServer(
       );
       if (method === "POST" && autoPingResumeMatch?.[1]) {
         const targetSessionId = decodeAutoPingPathSegment(autoPingResumeMatch[1]);
-        await authorizeAutoPingTarget({
+        authorizeAutoPingTarget({
           origin,
           callerHeader: request.headers["x-spur-caller-session"],
           targetSessionId,
-          lookup: (sessionId) => service.get(sessionId),
+          lookup: (sessionId) => service.getSessionIdentity(sessionId),
         });
         const body = await readJsonBody<unknown>(request).catch(() => {
           throw new AutoPingError("invalid_request", 400, "Auto-ping body must be valid JSON");
@@ -2707,6 +2829,7 @@ export async function startServer(
 
       if (method === "POST" && path === "/sessions") {
         const body = await readJsonBody<SpawnSessionRequest>(request, 15_000_000);
+        assertHostAuthRequest(body.useHostAuth, origin, request.headers["x-spur-caller-session"]);
         if (hasInvalidForceQuota(body)) {
           failRequest(response, 400, "forceQuota must be a boolean", { method, path });
           return;
@@ -2725,6 +2848,7 @@ export async function startServer(
 
       if (method === "POST" && path === "/sessions/background") {
         const body = await readJsonBody<SpawnSessionRequest>(request, 15_000_000);
+        assertHostAuthRequest(body.useHostAuth, origin, request.headers["x-spur-caller-session"]);
         if (
           body.backlogUrl !== undefined &&
           (typeof body.backlogUrl !== "string" || !body.backlogUrl.trim())
@@ -3288,13 +3412,16 @@ export async function startServer(
               }),
             }
           : humanTodoOptions(origin, callerHeader);
-        sendJson(response, 200, await service.handoff(handoffSessionId, body, todoOptions));
+        const successor = await service.handoff(handoffSessionId, body, todoOptions);
+        if (!response.destroyed) sendJson(response, 200, successor);
         return;
       }
 
       const respawnSessionId = path.match(/^\/sessions\/([^/]+)\/respawn$/)?.[1];
       if (method === "POST" && respawnSessionId) {
         const body = await readJsonBody<RespawnSessionRequest>(request, 15_000_000);
+        assertHostAuthRequest(body.useHostAuth, origin, request.headers["x-spur-caller-session"]);
+        const accountId = parseRequestedAuthAccount(body.authAccountId);
         if (hasInvalidForceQuota(body)) {
           failRequest(response, 400, "forceQuota must be a boolean", { method, path });
           return;
@@ -3303,7 +3430,10 @@ export async function startServer(
           failRequest(response, 403, AGENT_QUOTA_OVERRIDE_ERROR, { method, path });
           return;
         }
-        const respawned = await service.respawn(respawnSessionId, body);
+        const respawned = await service.respawn(respawnSessionId, {
+          ...body,
+          ...(accountId !== undefined ? { authAccountId: accountId } : {}),
+        });
         sendJson(response, 200, respawned);
         const terminateSessionId = body.terminateSessionId?.trim();
         if (
@@ -3427,7 +3557,135 @@ export async function startServer(
         return;
       }
       if (method === "POST" && path === "/tasks") {
-        sendJson(response, 201, await tasks.create(await readJsonBody<unknown>(request)));
+        sendJson(
+          response,
+          201,
+          await tasks.create(await readJsonBody<unknown>(request), request.headers.authorization),
+        );
+        return;
+      }
+      const taskQueueMatch = path.match(/^\/tasks\/([^/]+)\/queue$/);
+      if (method === "GET" && taskQueueMatch?.[1]) {
+        sendJson(
+          response,
+          200,
+          await dispatcher.list(decodeTaskSegment(taskQueueMatch[1]), url.searchParams),
+        );
+        return;
+      }
+      const taskQueuePolicyMatch = path.match(/^\/tasks\/([^/]+)\/queue\/policy$/);
+      if (method === "GET" && taskQueuePolicyMatch?.[1]) {
+        sendJson(
+          response,
+          200,
+          await dispatcher.policy(decodeTaskSegment(taskQueuePolicyMatch[1])),
+        );
+        return;
+      }
+      if (method === "PUT" && taskQueuePolicyMatch?.[1]) {
+        sendJson(
+          response,
+          200,
+          await dispatcher.setPolicy(
+            decodeTaskSegment(taskQueuePolicyMatch[1]),
+            await readJsonBody<unknown>(request),
+            request.headers.authorization,
+          ),
+        );
+        return;
+      }
+      const taskQueuePreviewMatch = path.match(/^\/tasks\/([^/]+)\/queue\/preview$/);
+      if (method === "POST" && taskQueuePreviewMatch?.[1]) {
+        sendJson(
+          response,
+          200,
+          await dispatcher.preview(
+            decodeTaskSegment(taskQueuePreviewMatch[1]),
+            await readJsonBody<unknown>(request),
+            request.headers.authorization,
+          ),
+        );
+        return;
+      }
+      const taskQueueActivateMatch = path.match(/^\/tasks\/([^/]+)\/queue\/activate$/);
+      if (method === "POST" && taskQueueActivateMatch?.[1]) {
+        sendJson(
+          response,
+          200,
+          await dispatcher.activate(
+            decodeTaskSegment(taskQueueActivateMatch[1]),
+            await readJsonBody<unknown>(request),
+            request.headers.authorization,
+          ),
+        );
+        return;
+      }
+      const taskQueueDisableMatch = path.match(/^\/tasks\/([^/]+)\/queue\/disable$/);
+      if (method === "POST" && taskQueueDisableMatch?.[1]) {
+        sendJson(
+          response,
+          200,
+          await dispatcher.disable(
+            decodeTaskSegment(taskQueueDisableMatch[1]),
+            await readJsonBody<unknown>(request),
+            request.headers.authorization,
+          ),
+        );
+        return;
+      }
+      const taskQueueOrderMatch = path.match(/^\/tasks\/([^/]+)\/([^/]+)\/queue-order$/);
+      if (method === "PUT" && taskQueueOrderMatch?.[1] && taskQueueOrderMatch[2]) {
+        sendJson(
+          response,
+          200,
+          await dispatcher.promote(
+            decodeTaskSegment(taskQueueOrderMatch[1]),
+            decodeTaskSegment(taskQueueOrderMatch[2]),
+            await readJsonBody<unknown>(request),
+            request.headers.authorization,
+          ),
+        );
+        return;
+      }
+      const taskQueueEnrollmentMatch = path.match(/^\/tasks\/([^/]+)\/([^/]+)\/queue-enrollment$/);
+      if (method === "PUT" && taskQueueEnrollmentMatch?.[1] && taskQueueEnrollmentMatch[2]) {
+        sendJson(
+          response,
+          200,
+          await dispatcher.enroll(
+            decodeTaskSegment(taskQueueEnrollmentMatch[1]),
+            decodeTaskSegment(taskQueueEnrollmentMatch[2]),
+            await readJsonBody<unknown>(request),
+            request.headers.authorization,
+          ),
+        );
+        return;
+      }
+      const taskAssigneeMatch = path.match(/^\/tasks\/([^/]+)\/([^/]+)\/assignee$/);
+      if (method === "PUT" && taskAssigneeMatch?.[1] && taskAssigneeMatch[2]) {
+        sendJson(
+          response,
+          200,
+          await tasks.assign(
+            decodeTaskSegment(taskAssigneeMatch[1]),
+            decodeTaskSegment(taskAssigneeMatch[2]),
+            await readJsonBody<unknown>(request),
+            request.headers.authorization,
+          ),
+        );
+        return;
+      }
+      const taskAssignedToMeMatch = path.match(/^\/tasks\/([^/]+)\/assigned-to-me$/);
+      if (method === "GET" && taskAssignedToMeMatch?.[1]) {
+        sendJson(
+          response,
+          200,
+          await tasks.assignedToMe(
+            decodeTaskSegment(taskAssignedToMeMatch[1]),
+            url.searchParams,
+            request.headers.authorization,
+          ),
+        );
         return;
       }
       const taskStatusesMatch = path.match(/^\/tasks\/([^/]+)\/statuses$/);
@@ -3507,6 +3765,7 @@ export async function startServer(
             decodeTaskSegment(taskStatusChangeMatch[1]),
             decodeTaskSegment(taskStatusChangeMatch[2]),
             body,
+            request.headers.authorization,
           ),
         );
         return;
@@ -3633,7 +3892,11 @@ export async function startServer(
         const project = decodeTaskSegment(taskRetentionMatch[1]);
         const taskId = decodeTaskSegment(taskRetentionMatch[2]);
         const body = await readJsonBody<unknown>(request);
-        sendJson(response, 200, await tasks.updateRetention(project, taskId, body));
+        sendJson(
+          response,
+          200,
+          await tasks.updateRetention(project, taskId, body, request.headers.authorization),
+        );
         return;
       }
       const taskCleanupMatch = path.match(/^\/tasks\/([^/]+)\/([^/]+)\/cleanup$/);
@@ -3678,6 +3941,7 @@ export async function startServer(
             decodeTaskSegment(taskMatch[1]),
             decodeTaskSegment(taskMatch[2]),
             body,
+            request.headers.authorization,
           ),
         );
         return;
@@ -3967,6 +4231,8 @@ export async function startServer(
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       errorMessage = message;
+      const sendOutcome = sendErrorOutcome(error);
+      if (sendOutcome) sendErrors.set(response, sendOutcome);
       const lifecycle = lifecycleErrorReceipt(error);
       if (lifecycle) lifecycleErrors.set(response, lifecycle);
       if (error instanceof SessionLifecycleError) {
@@ -4314,6 +4580,7 @@ export async function startServer(
       driftedSessions: drifteds,
     } = await service.reconcileStoppedSessions();
     driftedSessions = drifteds;
+    for (const { id, project } of drifteds) rebootRestoreProjects.set(id, project);
     logEvent("daemon.startup.reconciled", {
       level: "info",
       message: `Reconciled sessions at boot: scanned=${scanned}, alive=${alive}, drifted=${drifted}`,
@@ -4374,6 +4641,7 @@ export async function startServer(
   }
 
   ready = true;
+  dispatcher.start();
   logEvent("daemon.started", {
     level: "info",
     message: `Spur daemon listening on ${service.config.server.host}:${service.config.server.port}`,
@@ -4388,6 +4656,8 @@ export async function startServer(
   const projectConfigSubscription: { unsubscribe?: () => void } = {};
   const shutdown = (exitProcess: boolean): Promise<void> => {
     if (shutdownPromise) return shutdownPromise;
+    shuttingDown = true;
+    activeAutomation = null;
     shutdownPromise = (async () => {
       // No fast-forward reload starts after shutdown begins; an already running reload still
       // races shutdown (#1749).
@@ -4440,7 +4710,9 @@ export async function startServer(
         // await, so no tick can re-enter teardown or hold the loop open behind it.
         // It also retires the per-session delivery loops, which park on their own
         // poll sleep and would otherwise keep typing into panes after shutdown.
+        const dispatchStopped = dispatcher.stop();
         service.dispose();
+        await awaitBounded("daemon.shutdown.dispatch_timeout", "dispatcher.stop", dispatchStopped);
         autoPing.dispose();
         const closePromise = closeServer();
         const sourceController = sources;
@@ -4538,6 +4810,8 @@ export async function startServer(
       level: "warn",
       message: `Reboot restore at boot failed: ${message}`,
     });
+  } finally {
+    rebootRestoreProjects.clear();
   }
 
   // Fire-and-forget: the emitter is a background tick and must not wait on a reload. A queued

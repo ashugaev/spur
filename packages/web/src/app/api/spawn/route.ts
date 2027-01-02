@@ -26,7 +26,8 @@ interface SpawnBody {
   slots?: { links?: Array<{ label: string; url: string }> };
   backlogUrl?: string;
   preflightBatchId?: string;
-  authAccountId?: string;
+  authAccountId?: string | null;
+  useHostAuth?: true;
   forceQuota?: boolean;
 }
 
@@ -65,7 +66,13 @@ export async function POST(request: NextRequest) {
     if (body.reasoningEffort !== undefined) payload.reasoningEffort = body.reasoningEffort;
     if (body.preflightBatchId?.trim()) payload.preflightBatchId = body.preflightBatchId.trim();
     if (body.mode?.trim()) payload.mode = body.mode.trim();
-    if (body.authAccountId?.trim()) payload.authAccountId = body.authAccountId.trim();
+    if (typeof body.authAccountId === "string" && body.useHostAuth === undefined) {
+      const accountId = body.authAccountId.trim();
+      if (accountId) payload.authAccountId = accountId;
+    } else if (body.authAccountId !== undefined) {
+      payload.authAccountId = body.authAccountId;
+    }
+    if (body.useHostAuth !== undefined) payload.useHostAuth = body.useHostAuth;
     if (body.branch?.trim()) payload.branch = body.branch.trim();
     if (body.planMode === true) payload.planMode = true;
     if (body.forceQuota === true) payload.forceQuota = true;

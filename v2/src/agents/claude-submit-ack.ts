@@ -12,11 +12,11 @@ export interface ClaudeSubmitBaseline {
 export async function captureClaudeSubmitBaseline(
   worktreePath: string,
   agentSessionId?: string,
-  options?: { freshLaunch?: boolean },
+  options?: { freshLaunch?: boolean; configDir?: string },
 ): Promise<ClaudeSubmitBaseline | null> {
   const file = agentSessionId
-    ? await sessionFileForId(worktreePath, agentSessionId)
-    : await findLatestSessionFile(worktreePath);
+    ? await sessionFileForId(worktreePath, agentSessionId, options?.configDir)
+    : await findLatestSessionFile(worktreePath, options?.configDir);
   if (file) {
     try {
       const fileStat = await stat(file);
@@ -33,7 +33,7 @@ export async function captureClaudeSubmitBaseline(
   // against — exactly when the ack matters. Bind to the path the pinned id will
   // create; `scanClaudeJsonlForMessage` tolerates a file that is not there yet
   // and re-resolves the id when this candidate never appears.
-  return { file: sessionFilePathForId(worktreePath, agentSessionId), size: 0 };
+  return { file: sessionFilePathForId(worktreePath, agentSessionId, options.configDir), size: 0 };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -176,7 +176,7 @@ export async function scanClaudeJsonlForMessage(
   text: string,
   worktreePath: string,
   agentSessionId?: string,
-  options?: { notBeforeMs?: number },
+  options?: { notBeforeMs?: number; configDir?: string },
 ): Promise<SubmitAckFileScanResult> {
   const normalizedTarget = normalize(text);
 
@@ -187,8 +187,8 @@ export async function scanClaudeJsonlForMessage(
   // When a pinned id exists, stay bound to its transcript; otherwise fall back
   // to the newest-mtime scan for legacy sessions.
   const latest = agentSessionId
-    ? await sessionFileForId(worktreePath, agentSessionId)
-    : await findLatestSessionFile(worktreePath);
+    ? await sessionFileForId(worktreePath, agentSessionId, options?.configDir)
+    : await findLatestSessionFile(worktreePath, options?.configDir);
   if (!latest || latest === baseline.file) {
     return { found: false, scannedFile: baseline.file };
   }

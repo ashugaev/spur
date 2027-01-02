@@ -16,6 +16,7 @@ import { shellEscape } from "./agents/shell-escape.js";
 import { NPM_PIN_SANITIZE_ENV_KEYS } from "./npm-prefix.js";
 import { killProcessTree } from "./process-tree.js";
 import { resolveTempDir } from "./temp-dir.js";
+import { TASK_ACCESS_ENV } from "./task-authority.js";
 import type { AgentName } from "./types.js";
 
 // ── Session survival across daemon restarts ──
@@ -898,6 +899,7 @@ function buildPaneEnv(env?: Record<string, string>): Record<string, string> {
     if (
       CLAUDE_IDENTITY_ENV_KEYS.has(key) ||
       TMUX_MANAGED_ENV_KEYS.has(key) ||
+      key === TASK_ACCESS_ENV ||
       !SH_IDENTIFIER.test(key)
     ) {
       continue;
@@ -918,11 +920,16 @@ export const _buildPaneEnvForTests = buildPaneEnv;
 // the pane command. `command export` because a readonly name (PPID) makes a
 // bare `export` exit a POSIX-mode shell. Unique name + wx, so nothing ever
 // reuses or rewrites the path; chmod makes the mode umask-proof.
-function writePaneEnvFile(dir: string, paneEnv: Record<string, string>): string {
+function writePaneEnvFile(
+  dir: string,
+  paneEnv: Record<string, string>,
+  privateName?: string,
+): string {
   mkdirSync(dir, { recursive: true });
-  const envFile = join(dir, `${PANE_ENV_FILE_PREFIX}${randomUUID()}`);
+  const envFile = join(dir, privateName ?? `${PANE_ENV_FILE_PREFIX}${randomUUID()}`);
   const lines = [
-    `rm -f -- ${shellEscape(envFile)}`,
+    privateName ? `rm -- ${shellEscape(envFile)} || exit 1` : `rm -f -- ${shellEscape(envFile)}`,
+    `unset ${TASK_ACCESS_ENV}`,
     ...Object.entries(paneEnv).map(([key, value]) => `command export ${key}=${shellEscape(value)}`),
     'exec "$@"',
   ];
@@ -1449,6 +1456,12 @@ export async function createTmuxSession(input: {
   /** Session tool dir; holds the launch script, removed with the session. */
   launchScriptDir: string;
   env?: Record<string, string>;
+  taskAccess?: {
+    token: string | undefined;
+    directory: string;
+    filename: string;
+    onLaunchFailure: () => void;
+  };
   operation?: RestoreOperationContext;
   beforeLaunch?: () => void;
 }): Promise<void> {
@@ -1457,7 +1470,13 @@ export async function createTmuxSession(input: {
   const scriptPath = writeAgentLaunchScript(input.launchScriptDir, input.launchCommand);
   // Env file lives in the session tool dir, so it goes away with the session
   // if the pane never starts; the pane deletes it on start otherwise.
-  const envFile = writePaneEnvFile(input.launchScriptDir, paneEnv);
+  const access = input.taskAccess;
+  if (access?.token) paneEnv[TASK_ACCESS_ENV] = access.token;
+  const envFile = writePaneEnvFile(
+    access?.directory ?? input.launchScriptDir,
+    paneEnv,
+    access?.filename,
+  );
   try {
     await runTmuxNewSession(
       [
@@ -1477,7 +1496,8 @@ export async function createTmuxSession(input: {
     );
   } catch (error) {
     try {
-      rmSync(envFile, { force: true });
+      if (access) access.onLaunchFailure();
+      else rmSync(envFile, { force: true });
     } catch {
       // Preserve the launch/authorization failure when local cleanup also fails.
     }
@@ -1624,11 +1644,14 @@ export async function createTmuxCommandSession(input: {
   }
 }
 
+type WriteMessageInput = (write: () => Promise<void>) => Promise<void>;
+
 async function pasteLiteral(
   sessionName: string,
   payload: string,
   bracketed = false,
   operation?: RestoreOperationContext,
+  writeMessageInput?: WriteMessageInput,
 ): Promise<void> {
   operation?.assertActive();
   const target = exactPaneTarget(sessionName);
@@ -1641,7 +1664,9 @@ async function pasteLiteral(
     if (bracketed) {
       args.splice(1, 0, "-p");
     }
-    await mutateTmux(operation, ...args);
+    const write = () => mutateTmux(operation, ...args);
+    if (writeMessageInput) await writeMessageInput(write);
+    else await write();
   } finally {
     try {
       unlinkSync(tempPath);
@@ -1660,6 +1685,7 @@ async function sendLiteral(
   sessionName: string,
   message: string,
   operation?: RestoreOperationContext,
+  writeMessageInput?: WriteMessageInput,
 ): Promise<void> {
   const target = exactPaneTarget(sessionName);
   if (message.includes("\n") || message.length > 200) {
@@ -1667,11 +1693,13 @@ async function sendLiteral(
     // that enabled bracketed paste gets one paste event, so an embedded newline
     // never submits a partial turn; tmux sends plain text to panes that did not
     // enable it.
-    await pasteLiteral(sessionName, message, true, operation);
+    await pasteLiteral(sessionName, message, true, operation, writeMessageInput);
     return;
   }
 
-  await mutateTmux(operation, "send-keys", "-t", target, "-l", message);
+  const write = () => mutateTmux(operation, "send-keys", "-t", target, "-l", message);
+  if (writeMessageInput) await writeMessageInput(write);
+  else await write();
 }
 
 const DEFAULT_SUBMIT_DELAY_MS = 300;
@@ -2037,6 +2065,8 @@ export async function sendMessageToTmux(
     agent?: AgentName;
     interrupt?: false;
     operation?: RestoreOperationContext;
+    /** Wrap the first command that can put message text into the pane. */
+    writeMessageInput?: WriteMessageInput;
     // Pipeline steps only: look at the pane after the paste and send no Enter
     // when the text did not reach the composer.
     verifyPlacement?: true;
@@ -2066,14 +2096,14 @@ export async function sendMessageToTmux(
     // runs on plain tmux input to avoid losing the first resumed prompt send.
     // Submit with a real Enter key so delivery does not depend on newline characters
     // inside the pasted payload or on Codex's paste-burst heuristics.
-    await pasteLiteral(sessionName, message, true, operation);
+    await pasteLiteral(sessionName, message, true, operation, options.writeMessageInput);
     if (placeholder !== undefined && before !== null) {
       await assertPasteLanded(sessionName, message, placeholder, before, operation);
     }
     await mutateTmux(operation, "send-keys", "-t", target, "Enter");
     return;
   }
-  await sendLiteral(sessionName, message, operation);
+  await sendLiteral(sessionName, message, operation, options?.writeMessageInput);
   await waitMs(DEFAULT_SUBMIT_DELAY_MS, operation);
   if (placeholder !== undefined && before !== null) {
     await assertPasteLanded(sessionName, message, placeholder, before, operation);

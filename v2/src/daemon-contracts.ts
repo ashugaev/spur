@@ -116,7 +116,11 @@ const taskDependsOn = field(
 const taskPaused = field("paused", "boolean", "Stored pause flag.");
 const taskDescription = field("description", "string", "At most 20000 chars.");
 const taskViewResponse =
-  'TaskView {project,id,revision,title,description,status,final:boolean,priority,source:{kind:"manual"}|{kind:"linear",externalId:string,url:string},links,assignedAgent:string|null,dependsOn:string[],paused,createdAt,updatedAt,archivedAt:string|null,retentionDays:integer|null}. 503 task_store_busy when the task store is locked; retry.';
+  'TaskView {project,id,revision,title,description,status,final:boolean,priority,source:{kind:"manual"}|{kind:"linear",externalId:string,url:string},links,assignedAgent:string|null,assignee:null|{kind:"agent"|"member",id:string},dependsOn:string[],paused,createdAt,updatedAt,archivedAt:string|null,retentionDays:integer|null}. 503 task_store_busy when the task store is locked; retry.';
+const taskOperatorAuth = "Verified project operator bearer required.";
+const taskWriteAuth = "Protected projects require verified task write authority.";
+const taskQueuePolicyResponse =
+  "{policy,activation?} with policy revision, rules and activation epoch.";
 const taskStatusSetResponse =
   "StatusSetView {project,custom:boolean,revision (0 when default),statuses:{id,name,color?,order}[] by order,initialStatus,finalStatuses}. 503 task_store_busy when the task store is locked; retry.";
 const agentDefinitionResponse =
@@ -203,6 +207,11 @@ const spawn = body("SpawnSessionRequest", [
   field("bootstrap", "boolean", "Bootstrap session workspace."),
   field("claudeAccountId", "string", "Claude account ID used for launch."),
   field("authAccountId", "string|null", "Saved provider account; omitted/null uses Auto."),
+  field(
+    "useHostAuth",
+    "true",
+    "Human-only selection of a distinct native login. Excludes saved accounts and leased Codex.",
+  ),
   field(
     "subscriptions",
     '{targetSessionId:string,states:("working"|"waiting"|"completed"|"needs_input"|"rate_limited"|"stale"|"stopped"|"error"|"killed")[],message?:string}[]',
@@ -458,6 +467,8 @@ const requestBodies = {
     agent,
     model,
     nullableEffort,
+    field("authAccountId", "string|null", "Saved account or null for Auto; omission inherits."),
+    field("useHostAuth", "true", "Use a distinct native login instead of inheriting. Human-only."),
     forceQuota,
   ]),
   handoff: body("HandoffSessionRequest", [
@@ -618,9 +629,21 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "list_auth_accounts",
     "GET",
     "/auth-accounts",
-    "Saved provider authorization accounts and pools; each account carries identity, displayName and cached quota.",
+    "Saved provider accounts and pools. With includeHost=true and a known project, hostIdentities contains selectable native logins by provider.",
     {
-      query: [field("agent", '"claude"|"codex"', "Optional provider filter.")],
+      query: [
+        field("agent", '"claude"|"codex"', "Optional provider filter."),
+        field(
+          "includeHost",
+          '"true"',
+          "Include selectable native login identities for the project.",
+        ),
+        field(
+          "project",
+          "string",
+          "Target project ID. Omitted or unknown returns managed profiles only.",
+        ),
+      ],
     },
   ),
   operation(
@@ -884,7 +907,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
       ],
       examples: [{ query: { includeCompleted: "true", view: "full" } }],
       response:
-        "SessionListView[] or { sessions, nextCursor } for summary; x-spur-lifecycle-instance-id header",
+        "SessionListView[] or { sessions, nextCursor } for summary; x-spur-lifecycle-instance-id header. Full and dashboard rows carry optional submitInputUnknown:true. Full, dashboard and summary rows include recoveryRestriction for unresolved or abandoned prelaunch handoff successors.",
     },
   ),
   operation(
@@ -995,6 +1018,61 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
       ),
     ],
   }),
+  operation(
+    "bind_jira_issue",
+    "POST",
+    "/backlog/jira/bindings",
+    "Bind an issue in a configured Jira Backlog to an existing or new task.",
+    {
+      body: body("BindJiraIssueRequest", [
+        field("project", "string", "Project containing the Jira backlog.", true),
+        field("backlogId", "string", "Backlog ID from list_backlog.", true),
+        field("externalId", "string", "Native Jira issue ID from list_backlog.", true),
+        field("action", '"link"|"take"', "link binds an existing task; take creates one.", true),
+        field("taskId", "string", "Task to bind; required for link, rejected for take."),
+      ]),
+      status: 201,
+      examples: [],
+      response:
+        '{binding:{provider:"jira",issueId,project,taskId,action},task:TaskView,replayed:boolean}. 200 replay, 201 first bind, 403 task_forbidden, 404 jira_backlog_not_configured|issue_not_in_backlog|task_not_found, 409 binding_conflict, 503 jira_unavailable|task_store_busy.',
+      source: "v2/src/backlog/jira-backlog.ts",
+      agentHidden: true,
+    },
+  ),
+  operation(
+    "list_linear_backlog",
+    "GET",
+    "/backlog/linear",
+    "Read the project's verified Linear Backlog issues live.",
+    {
+      query: [field("project", "string", "Project with linearBacklog configured.", true)],
+      examples: [],
+      response:
+        "{items:{externalId,key,title,url}[],truncated:boolean}. 404 linear_not_configured; 503 linear_unavailable {reason}.",
+      source: "v2/src/backlog/linear-backlog.ts",
+      agentHidden: true,
+    },
+  ),
+  operation(
+    "bind_linear_issue",
+    "POST",
+    "/backlog/linear/bindings",
+    "Bind a Linear Backlog issue to an existing task (link) or a new task (take); no session starts.",
+    {
+      body: body("BindLinearIssueRequest", [
+        field("project", "string", "Project with linearBacklog configured.", true),
+        field("externalId", "string", "externalId from list_linear_backlog.", true),
+        field("action", '"link"|"take"', "link binds an existing task; take creates one.", true),
+        field("taskId", "string", "Task to bind; required for link, rejected for take."),
+      ]),
+      status: 201,
+      examples: [],
+      response:
+        '{binding:{provider:"linear",organizationId,issueId,project,taskId,action},task:TaskView,replayed:boolean}. 201 first bind, 200 same replay. 409 binding_conflict; 404 linear_not_configured|issue_not_in_backlog|task_not_found; 503 linear_unavailable {reason}.',
+      source: "v2/src/backlog/linear-backlog.ts",
+      agentHidden: true,
+    },
+  ),
   operation("list_models", "GET", "/models", "Discover provider model catalog.", {
     query: [{ ...agent, required: true }],
     examples: [{ query: { agent: "codex" } }],
@@ -1094,7 +1172,10 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "GET",
     "/sessions/{sessionId}",
     "Read complete session state, lifecycle, services and artifacts. Active interface consent can coexist with nativePrompt.",
-    { response: "SessionView" },
+    {
+      response:
+        "SessionView with optional submitInputUnknown:true for uncertain current input and recoveryRestriction for an unresolved or abandoned prelaunch handoff successor",
+    },
   ),
   operation(
     "list_session_memory",
@@ -1350,7 +1431,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     {
       body: send,
       response:
-        "SessionView; explicit queue:false + interrupt:true adds sendOutcome: sent with interrupted:boolean, or queued with reason interrupt_guard (tail) / no_interrupt (head). Older queued messages follow a direct send; submitUnconfirmedAt means receipt is unconfirmed. Queued sends return 409 before cancelling a native dialog or storing attachments while interface consent awaits a decision. A human send (origin cli or ui, no caller header) on a Codex MCP permission dialog cancels the dialog and types directly; 409 code native_prompt_active when it stays up. Human wakeIfStopped:true returns {sessionId,queued:true} upon durable admission before native resume. Retry a 409 for an in-flight queue head without a native acknowledgement baseline after that delivery ends.",
+        "SessionView or {sessionId,queued:true} on durable human wake admission before native resume. Success or error can carry request-local sendOutcome: queued with optional reason interrupt_guard (tail) / no_interrupt (head), sent with interrupted:boolean and optional confirmed:boolean, or unknown. Only confirmed:true proves exact native acknowledgement. Inspect unknown delivery before retrying. Older queued messages follow a direct send; submitUnconfirmedAt means receipt is unconfirmed. Queued sends return 409 before cancelling a native dialog or storing attachments while interface consent awaits a decision. A human send (origin cli or ui, no caller header) on a Codex MCP permission dialog cancels the dialog and types directly; 409 code native_prompt_active when it stays up. An unresolved handoff successor blocks predecessor relaunch, returning 409 for direct send and keeping cold input queued. Retry a 409 for an in-flight queue head without a native acknowledgement baseline after that delivery ends.",
       examples: [
         { body: { message: "Continue", queue: true } },
         {
@@ -1464,19 +1545,19 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "submit_launch",
     "POST",
     "/sessions/{sessionId}/launch/submit",
-    "Submit a pending prompt; held text returns 409 while interface consent awaits a decision.",
+    "Submit a pending prompt; returns 409 for uncertain input or held text while interface consent awaits a decision.",
   ),
   operation(
     "retry_submit",
     "POST",
     "/sessions/{sessionId}/submit-failed/retry",
-    "Retry failed prompt submission.",
+    "Retry failed prompt submission; returns 409 while current input is uncertain.",
   ),
   operation(
     "dismiss_submit",
     "POST",
     "/sessions/{sessionId}/submit-failed/dismiss",
-    "Dismiss failed prompt submission.",
+    "Dismiss failed prompt submission; returns 409 while current input is uncertain.",
   ),
   operation(
     "reply_to_source",
@@ -1573,7 +1654,12 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "/sessions/{sessionId}/opened",
     "Mark session as opened.",
   ),
-  operation("pause_session", "POST", "/sessions/{sessionId}/pause", "Pause session."),
+  operation(
+    "pause_session",
+    "POST",
+    "/sessions/{sessionId}/pause",
+    "Pause session. An unresolved handoff successor cannot be paused.",
+  ),
   operation(
     "clear_session_rate_limit",
     "POST",
@@ -1727,9 +1813,178 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     ]),
     status: 201,
     examples: [{ body: { project: "api", title: "Fix login redirect", priority: "high" } }],
-    response: `{task:TaskView}. ${taskViewResponse}`,
+    response: `{task:TaskView}. Assigned creates: ${taskWriteAuth} ${taskViewResponse}`,
     source: "v2/src/tasks.ts",
   }),
+  operation(
+    "list_task_queue",
+    "GET",
+    "/tasks/{project}/queue",
+    "Read rank, dispatch state and history.",
+    {
+      query: [
+        field("limit", "integer 1..200", "Page size.", false, 50),
+        field("cursor", "string", "Cursor from previous page."),
+      ],
+      response:
+        "{rows,selectedNext,observations,occurrences,nextCursor?}. 409 queue_conflict for stale rank cursor.",
+      source: "v2/src/task-dispatcher.ts",
+    },
+  ),
+  operation(
+    "get_task_queue_policy",
+    "GET",
+    "/tasks/{project}/queue/policy",
+    "Read the dispatch policy.",
+    {
+      response: taskQueuePolicyResponse,
+      source: "v2/src/task-dispatcher.ts",
+    },
+  ),
+  operation(
+    "set_task_queue_policy",
+    "PUT",
+    "/tasks/{project}/queue/policy",
+    "Replace the policy in shadow.",
+    {
+      body: body("TaskQueuePolicyWrite", [
+        taskExpectedRevision,
+        field("order", '"priority"|"oldest"', "Queue ordering.", false, "priority"),
+        field(
+          "agingIntervalSeconds",
+          "integer 60..2592000",
+          "Priority aging interval; absent disables aging.",
+        ),
+        field(
+          "rules",
+          "QueueRule[]",
+          "At most 32 rules. Each identifies allowed statuses, ordered agent ids and a create, status_entry or interval trigger.",
+          true,
+        ),
+      ]),
+      response: `{policy}. ${taskOperatorAuth}`,
+      source: "v2/src/task-dispatcher.ts",
+      examples: [],
+      agentHidden: true,
+    },
+  ),
+  operation(
+    "preview_task_queue",
+    "POST",
+    "/tasks/{project}/queue/preview",
+    "Preview one policy revision.",
+    {
+      body: body("TaskQueueRevision", [taskExpectedRevision]),
+      response: `{previewId,revision,selectedNext}. ${taskOperatorAuth}`,
+      source: "v2/src/task-dispatcher.ts",
+      examples: [],
+      agentHidden: true,
+    },
+  ),
+  operation(
+    "activate_task_queue",
+    "POST",
+    "/tasks/{project}/queue/activate",
+    "Start a live epoch for a reviewed policy.",
+    {
+      body: body("TaskQueueActivation", [
+        taskExpectedRevision,
+        field("previewId", "string", "Unused preview for this policy revision.", true),
+        field(
+          "trustedControlPlaneAttested",
+          "true",
+          "The operator attests that the legacy control plane is confined to trusted callers.",
+          true,
+        ),
+      ]),
+      response: `{revision,epoch,activatedAt}. ${taskOperatorAuth}`,
+      source: "v2/src/task-dispatcher.ts",
+      examples: [],
+      agentHidden: true,
+    },
+  ),
+  operation(
+    "disable_task_queue",
+    "POST",
+    "/tasks/{project}/queue/disable",
+    "Stop new dispatches from the live epoch.",
+    {
+      body: body("TaskQueueRevision", [taskExpectedRevision]),
+      response: `{revision}. ${taskOperatorAuth}`,
+      source: "v2/src/task-dispatcher.ts",
+      examples: [],
+      agentHidden: true,
+    },
+  ),
+  operation(
+    "set_task_queue_order",
+    "PUT",
+    "/tasks/{project}/{taskId}/queue-order",
+    "Promote a task or clear its promotion.",
+    {
+      body: body("TaskQueueOrder", [
+        taskExpectedRevision,
+        field("promoted", "boolean", "Whether to promote the task.", true),
+      ]),
+      response: `{taskId,promoted,revision}. ${taskOperatorAuth}`,
+      source: "v2/src/task-dispatcher.ts",
+      examples: [],
+      agentHidden: true,
+    },
+  ),
+  operation(
+    "set_task_queue_enrollment",
+    "PUT",
+    "/tasks/{project}/{taskId}/queue-enrollment",
+    "Enroll a task for future dispatch or clear enrollment.",
+    {
+      body: body("TaskQueueEnrollment", [
+        taskExpectedRevision,
+        field("enrolled", "boolean", "Whether to enroll the task.", true),
+      ]),
+      response: `{taskId,enrolled,revision}. ${taskOperatorAuth}`,
+      source: "v2/src/task-dispatcher.ts",
+      examples: [],
+      agentHidden: true,
+    },
+  ),
+  operation(
+    "assign_task",
+    "PUT",
+    "/tasks/{project}/{taskId}/assignee",
+    "Assign one project member or agent, or clear assignment.",
+    {
+      body: body("TaskAssigneeWrite", [
+        taskExpectedRevision,
+        field(
+          "assignee",
+          'null|{kind:"agent"|"member",id:string}',
+          "Scoped assignee. Null clears.",
+          true,
+        ),
+      ]),
+      response: `{task:TaskView}. Verified operator or original task worker bearer required. ${taskViewResponse}`,
+      source: "v2/src/tasks.ts",
+      examples: [],
+      agentHidden: true,
+    },
+  ),
+  operation(
+    "list_my_tasks",
+    "GET",
+    "/tasks/{project}/assigned-to-me",
+    "List tasks assigned to the verified project member.",
+    {
+      query: [
+        field("limit", "integer 1..100", "Page size.", false, 50),
+        field("cursor", "string", "Cursor from previous page."),
+      ],
+      response: `{tasks:TaskView[],nextCursor?}. Verified member bearer required. ${taskViewResponse}`,
+      source: "v2/src/tasks.ts",
+      examples: [],
+      agentHidden: true,
+    },
+  ),
   operation(
     "list_task_statuses",
     "GET",
@@ -1896,7 +2151,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "update_task",
     "PATCH",
     "/tasks/{project}/{taskId}",
-    "Edit task fields under a revision check; status changes use change_task_status.",
+    `Edit task fields under a revision check. ${taskWriteAuth}`,
     {
       body: body("UpdateTaskRequest", [
         taskExpectedRevision,
@@ -1922,7 +2177,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "change_task_status",
     "POST",
     "/tasks/{project}/{taskId}/status",
-    "Move a task to any status of the project's effective status set.",
+    `Move a task to a status in the project's effective set. ${taskWriteAuth}`,
     {
       body: body("ChangeTaskStatusRequest", [
         taskExpectedRevision,
@@ -1954,7 +2209,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
         ),
       ]),
       examples: [],
-      response: `{task:TaskView}. CLI or UI origin without a session caller required. 409 task_not_final or revision_conflict. ${taskViewResponse}`,
+      response: `{task:TaskView}. CLI or UI origin without a session caller required. Protected projects require a verified operator bearer. Archiving retires unsent queue work. 409 task_not_final or revision_conflict. ${taskViewResponse}`,
       agentHidden: true,
       source: "v2/src/tasks.ts",
     },
@@ -2170,7 +2425,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "complete_session",
     "POST",
     "/sessions/{sessionId}/complete",
-    "Complete session or desk with explicit PR disposition and owned Telegram topic cleanup.",
+    "Complete session or desk with explicit PR disposition and owned Telegram topic cleanup. An unresolved handoff successor requires confirmed runtime exit.",
     {
       body: requestBodies.complete,
       examples: [
@@ -2183,13 +2438,13 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "self_destruct_session",
     "POST",
     "/sessions/{sessionId}/self-destruct",
-    "Perform session self-destruction.",
+    "Perform session self-destruction. An unresolved handoff successor requires confirmed runtime exit.",
   ),
   operation(
     "kill_session",
     "POST",
     "/sessions/{sessionId}/kill",
-    "Terminate session runtime and attempt owned Telegram topic deletion.",
+    "Terminate session runtime and attempt owned Telegram topic deletion. An unresolved handoff successor requires confirmed runtime exit, including with force.",
     {
       body: requestBodies.kill,
       examples: [{ body: { force: true, prAction: "leave_open" } }],
@@ -2199,18 +2454,21 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "restore_session",
     "POST",
     "/sessions/{sessionId}/restore",
-    "Restore stopped session runtime.",
+    "Restore stopped session runtime. Inspect an interrupted prelaunch successor even on a busy task worktree. An unresolved successor blocks predecessor activation. Recover an abandoned handoff through its predecessor.",
     { body: restore, examples: [{ body: { force: false, overrideTokenBudget: false } }] },
   ),
-  operation("reopen_session", "POST", "/sessions/{sessionId}/reopen", "Reopen completed session.", {
-    body: restore,
-    examples: [{ body: { force: false } }],
-  }),
+  operation(
+    "reopen_session",
+    "POST",
+    "/sessions/{sessionId}/reopen",
+    "Reopen a completed session. Recover an abandoned handoff through its predecessor.",
+    { body: restore, examples: [{ body: { force: false } }] },
+  ),
   operation(
     "handoff_session",
     "POST",
     "/sessions/{sessionId}/handoff",
-    "Hand task to another provider with its own Telegram topic via retained source/default; unresolved predecessor allocation refuses handoff.",
+    "Hand task to another provider with its own Telegram topic via retained source/default. Successful handoff cancels existing predecessor wakes. An unresolved allocation or successor blocks retry. A Codex refusal in a native turn error qualifies as stalled.",
     {
       body: requestBodies.handoff,
       examples: [{ body: { agent: "codex", notes: "Continue task" } }],
@@ -2222,7 +2480,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "respawn_session",
     "POST",
     "/sessions/{sessionId}/respawn",
-    "Create replacement session with provider and attachment options.",
+    "Create replacement session with provider and attachment options. Recover an abandoned handoff through its predecessor.",
     {
       body: requestBodies.respawn,
       examples: [{ body: { prompt: "Continue", agent: "codex", forceKillSource: false } }],
@@ -2449,7 +2707,8 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
         field("userGesture", "boolean", "Sent from a trusted user click; resets loop budgets."),
       ]),
       examples: [{ body: { message: "Suggest three films" } }],
-      response: "{sessionId:string}; 429 delivery budget, 503 page recovery budget.",
+      response:
+        "{sessionId:string,sendOutcome?:SendOutcome}. Success or error can carry unknown delivery; inspect the session before resending. No automatic replay. 429 delivery budget, 503 page recovery budget.",
       source: "v2/src/store-agent.ts",
     },
   ),

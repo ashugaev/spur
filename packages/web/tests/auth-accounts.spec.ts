@@ -68,7 +68,7 @@ async function mockAccounts(
   page: Page,
   reply: () => { status: number; body: unknown } = () => ({ status: 200, body: ACCOUNTS }),
 ) {
-  await page.route("/api/auth-accounts", async (route) => {
+  await page.route(/\/api\/auth-accounts(?:\?includeHost=true&project=[^&]+)?$/, async (route) => {
     if (route.request().method() !== "GET") return route.fallback();
     const { status, body } = reply();
     await route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) });
@@ -387,7 +387,8 @@ test.describe("Spawn account picker", () => {
     await page.goto("/");
     const choices = await openAccountChoices(page);
     const claude = choices.getByRole("group", { name: "Claude", exact: true });
-    await expect(claude.getByRole("menuitemradio", { name: /alek@x\.com Default/ })).toBeVisible();
+    await expect(claude.getByRole("menuitemradio", { name: "Claude Auto" })).toBeVisible();
+    await expect(claude.getByRole("menuitemradio", { name: /alek@x\.com/ })).toHaveCount(1);
     const home = claude.getByRole("menuitemradio", { name: /^home@x\.com/ });
     await expect(home).toBeEnabled();
     await home.click();
@@ -449,7 +450,7 @@ test.describe("Spawn account picker", () => {
     const choices = await openAccountChoices(page);
     const codex = choices.getByRole("group", { name: "Codex", exact: true });
     await expect(
-      codex.getByRole("menuitemradio", { name: "Codex Default", exact: true }),
+      codex.getByRole("menuitemradio", { name: "Codex Auto", exact: true }),
     ).toBeVisible();
     await expect(codex.getByRole("menuitemradio")).toHaveCount(1);
     await expect(choices.getByText("New Codex account")).toHaveCount(0);
