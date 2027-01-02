@@ -42242,14 +42242,20 @@ export class SessionService {
           }
 
           const operation = this.lifecycle.snapshot(sessionId).operation;
-          if (operation?.action === "restore" && operation.phase === "pending") {
-            // Restore owns readiness until its lifecycle operation settles.
+          if (
+            this.launchesInFlight.has(sessionId) ||
+            (operation?.action === "restore" && operation.phase === "pending")
+          ) {
+            // Launch and restore own readiness while they are in progress.
             await sleep(PIPELINE_POLL_INTERVAL_MS);
             continue;
           }
           const latest = readSession(this.config.dataDir, sessionId);
           if (latest && isInputConfirmationUnknown(latest)) return;
-          if (latest?.queuedMessages?.awaitingPrompt) {
+          if (
+            latest?.queuedMessages?.awaitingPrompt &&
+            latest.agentLaunchId === session.agentLaunchId
+          ) {
             writeSession(
               this.config.dataDir,
               withQueuedMessages(

@@ -18,6 +18,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join, matchesGlob, relative, sep } from "node:path";
+import { braceExpand, Minimatch } from "minimatch";
 import { AGENT_HISTORY_ARTIFACT_PREFIX } from "./agent-history-delta.js";
 import type {
   CloseoutManifest,
@@ -39,6 +40,7 @@ const TMP_PREFIX = ".tmp-";
 export const CLOSEOUT_VERSION = /^[1-9][0-9]*$/;
 // Every character matchesGlob treats as syntax, extglob prefixes and alternation included.
 const GLOB_MAGIC = /[*?[\]{}()!+@|]/;
+const DEPENDENCY_DIR = "node_modules";
 const DAY_MS = 86_400_000;
 
 export class CloseoutCorruptError extends Error {
@@ -97,20 +99,33 @@ interface Candidate {
   path: string;
   /** Pattern body, for the agent-history rule. */
   glob: string;
+  index: number;
+  implicit: boolean;
 }
 
 interface Pattern {
   root: CloseoutRoot;
   glob: string;
+  base: string[];
+  index: number;
+  explicit: DependencySelection[];
+  probed: Map<string, "ancestor" | "selected">;
 }
 
-function parsePattern(pattern: string): Pattern {
+function parsePattern(pattern: string, index: number): Pattern {
   const colon = pattern.indexOf(":");
-  return { root: pattern.slice(0, colon) as CloseoutRoot, glob: pattern.slice(colon + 1) };
+  const glob = pattern.slice(colon + 1);
+  return {
+    root: pattern.slice(0, colon) as CloseoutRoot,
+    glob,
+    base: literalBase(glob.split("/")),
+    index,
+    explicit: dependencySelections(glob),
+    probed: new Map(),
+  };
 }
 
-function literalBase(glob: string): string[] {
-  const segments = glob.split("/");
+function literalBase(segments: string[]): string[] {
   const base: string[] = [];
   for (const segment of segments) {
     if (GLOB_MAGIC.test(segment)) break;
@@ -119,7 +134,121 @@ function literalBase(glob: string): string[] {
   return base;
 }
 
-function byPath(a: Candidate, b: Candidate): number {
+interface DependencySelection {
+  prefix: string;
+  suffix: string[];
+  directories: Minimatch;
+  files: string;
+}
+
+interface NamedExtglob {
+  start: number;
+  end: number;
+  pattern: string;
+}
+
+interface ExtglobGroup {
+  parent: ExtglobGroup | null;
+  start: number;
+  armStart: number;
+  namedLiteral: boolean;
+  namedGroups: NamedExtglob[];
+  namedArms: string[];
+}
+
+function collectNamedArms(segment: string, group: ExtglobGroup, end: number): void {
+  if (group.namedLiteral) {
+    group.namedArms.push(segment.slice(group.armStart, end));
+  }
+  for (const named of group.namedGroups) {
+    group.namedArms.push(
+      segment.slice(group.armStart, named.start) + named.pattern + segment.slice(named.end, end),
+    );
+  }
+}
+
+function namesDependencyDirectory(segment: string): boolean {
+  if (segment === DEPENDENCY_DIR) return true;
+  if (!segment.includes(DEPENDENCY_DIR) || !matchesGlob(DEPENDENCY_DIR, segment)) return false;
+
+  const root: ExtglobGroup = {
+    parent: null,
+    start: 0,
+    armStart: 0,
+    namedLiteral: false,
+    namedGroups: [],
+    namedArms: [],
+  };
+  let group = root;
+  // Consume escapes and character classes whole so their delimiters cannot split an arm.
+  const tokens = new RegExp(
+    String.raw`\\[\s\S]|\[[!^]?\]?(?:\\[\s\S]|\[:[a-z]+:\]|[^\\\]])*\]|[?*+@!]\(|[|)]|${DEPENDENCY_DIR}`,
+    "g",
+  );
+  for (const { 0: token, index } of segment.matchAll(tokens)) {
+    if (token === DEPENDENCY_DIR) {
+      group.namedLiteral = true;
+    } else if (token[1] === "(" && "?*+@!".includes(token[0] ?? "")) {
+      group = {
+        parent: group,
+        start: index,
+        armStart: index + 2,
+        namedLiteral: false,
+        namedGroups: [],
+        namedArms: [],
+      };
+    } else if (token === "|" && group.parent) {
+      collectNamedArms(segment, group, index);
+      group.armStart = index + 1;
+      group.namedLiteral = false;
+      group.namedGroups = [];
+    } else if (token === ")" && group.parent) {
+      const { parent, start, namedArms } = group;
+      if (segment[start] !== "!") {
+        collectNamedArms(segment, group, index);
+        for (const arm of namedArms) {
+          // The named arm must consume the directory, even in an optional or repeated group.
+          parent.namedGroups.push({ start, end: index + 1, pattern: `@(${arm})` });
+        }
+      }
+      group = parent;
+    }
+  }
+  collectNamedArms(segment, root, segment.length);
+  return root.namedArms.some((pattern) => matchesGlob(DEPENDENCY_DIR, pattern));
+}
+
+function dependencySelections(glob: string): DependencySelection[] {
+  if (!glob.includes(DEPENDENCY_DIR)) return [];
+  const selections: DependencySelection[] = [];
+  for (const alternative of braceExpand(glob)) {
+    const parts = alternative.split("/");
+    // A terminal file wildcard cannot grant priority to a directory of the same name.
+    const dirs = parts.at(-1) === "**" ? parts : parts.slice(0, -1);
+    for (const [index, part] of dirs.entries()) {
+      if (!namesDependencyDirectory(part)) continue;
+      // Force this occurrence so a sibling extglob alternative cannot grant priority.
+      const named = parts.slice();
+      named[index] = DEPENDENCY_DIR;
+      const prefix = named.slice(0, index + 1);
+      const suffix = literalBase(prefix.slice().reverse()).reverse();
+      selections.push({
+        prefix: prefix.join("/"),
+        suffix,
+        directories: new Minimatch(named.slice(0, dirs.length).join("/"), {
+          nonegate: true,
+          nocomment: true,
+        }),
+        files: named.join("/"),
+      });
+    }
+  }
+  return selections;
+}
+
+function archiveOrder(a: Candidate, b: Candidate): number {
+  if (a.implicit !== b.implicit) return a.implicit ? 1 : -1;
+  if (a.index !== b.index) return a.index - b.index;
   return a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
 }
 
@@ -185,27 +314,61 @@ function nestedRoot(
   return path;
 }
 
-/** Carries what the walk collected before the entry budget ran out. */
-class WalkBudgetError extends Error {
-  constructor(readonly found: Candidate[]) {
-    super("walk budget exhausted");
+type WalkPhase = "direct" | "possible" | "implicit";
+
+interface ArchiveWalk {
+  sessionId: string;
+  roots: Record<CloseoutRoot, string | null>;
+  direct: Pattern[];
+  selected: Pattern[];
+  possible: Pattern[];
+  implicit: Pattern[];
+  left: number;
+  unreadable: CloseoutManifest["skipped"];
+  found: Candidate[];
+}
+
+function searches(walk: ArchiveWalk): Pattern[] {
+  return walk.selected.concat(walk.possible);
+}
+
+function directoryFit(
+  entries: Dirent[],
+  path: string[],
+  pattern: Pattern,
+  left: number,
+): "fits" | "exact" | "over" {
+  if (entries.length < left) return "fits";
+  if (!pattern.probed.size) return entries.length === left ? "exact" : "over";
+  const prefix = path.length ? path.join("/") + "/" : "";
+  for (const entry of entries) {
+    if (!pattern.probed.has(prefix + entry.name) && --left < 0) return "over";
   }
+  return left === 0 ? "exact" : "fits";
 }
 
 function collectCandidates(
-  sessionId: string,
-  root: CloseoutRoot,
-  rootDir: string,
-  glob: string,
-  budget: { left: number },
-  unreadable: CloseoutManifest["skipped"],
-): Candidate[] {
-  const found: Candidate[] = [];
-  const base = literalBase(glob);
-  const consider = (relPath: string): void => {
-    if (!matchesGlob(relPath, glob)) return;
-    const candidate = { root, path: relPath, glob };
-    if (!isForeignOrExcludedCapture(candidate, sessionId)) found.push(candidate);
+  pattern: Pattern,
+  walk: ArchiveWalk,
+  phase: WalkPhase,
+  { probeFrom, reserve, next = 0 }: { probeFrom?: number; reserve?: number; next?: number } = {},
+): "examined" | undefined {
+  const { root, glob, base, explicit, index } = pattern;
+  const rootDir = walk.roots[root];
+  if (rootDir === null) return;
+  const consider = (segments: string[], explicitOnly = false): boolean => {
+    const path = segments.join("/");
+    if (!matchesGlob(path, glob)) return false;
+    // A deferred walk can still discover an explicitly selected file through a globstar.
+    const implicit =
+      segments.slice(0, -1).includes(DEPENDENCY_DIR) &&
+      !explicit.some(({ files }) => matchesGlob(path, files));
+    const candidate = { root, path, glob, index, implicit };
+    if ((explicitOnly && implicit) || isForeignOrExcludedCapture(candidate, walk.sessionId)) {
+      return false;
+    }
+    walk.found.push(candidate);
+    return true;
   };
   // lstat every base segment: a symlink anywhere on the literal path ends the pattern.
   const baseKind = ((): "file" | "directory" | "other" => {
@@ -213,6 +376,14 @@ function collectCandidates(
       try {
         const stat = lstatSync(join(rootDir, ...base.slice(0, depth)));
         if (stat.isSymbolicLink()) return "other";
+        if (probeFrom !== undefined && depth > probeFrom) {
+          if (!stat.isDirectory()) return "other";
+          const path = base.slice(0, depth).join("/");
+          const seen = pattern.probed.get(path);
+          if (seen === "selected") return "other";
+          if (!seen && --walk.left < 0) return "other";
+          pattern.probed.set(path, depth === base.length ? "selected" : "ancestor");
+        }
         if (depth === base.length)
           return stat.isFile() ? "file" : stat.isDirectory() ? "directory" : "other";
         if (!stat.isDirectory()) return "other";
@@ -223,12 +394,17 @@ function collectCandidates(
     return "directory";
   })();
   if (baseKind === "file") {
-    consider(base.join("/"));
-    return found;
+    consider(base);
+    return;
   }
-  if (baseKind !== "directory") return found;
+  if (baseKind !== "directory") return;
+  if (probeFrom !== undefined) {
+    walk.selected.push(pattern);
+    return;
+  }
   const stack: string[][] = [base];
   while (stack.length > 0) {
+    if (reserve !== undefined && walk.left <= reserve) return;
     const dirSegments = stack.pop() as string[];
     let entries: Dirent[];
     try {
@@ -236,25 +412,91 @@ function collectCandidates(
     } catch {
       continue;
     }
-    for (const entry of entries) {
-      budget.left -= 1;
-      if (budget.left < 0) {
-        found.sort(byPath);
-        throw new WalkBudgetError(found);
+    // If this directory would consume the last entry, earlier selections still get a turn.
+    const fit =
+      phase !== "implicit" && reserve === undefined && walk.left > 0
+        ? directoryFit(entries, dirSegments, pattern, walk.left)
+        : "fits";
+    if (fit !== "fits") {
+      const before = walk.left;
+      // Only a named selection from an earlier include can claim the last entry.
+      const reserved = before === 1 ? 0 : Math.ceil(before / 2);
+      const queue = before === 1 ? walk.selected : searches(walk);
+      for (const [i, pending] of queue.entries()) {
+        if (i < next || (before === 1 && pending.index >= index)) continue;
+        if (walk.left <= reserved) break;
+        const share = Math.ceil((walk.left - reserved) / (queue.length - i));
+        const result = collectCandidates(pending, walk, "possible", { reserve: walk.left - share });
+        if (result === "examined") break;
       }
+      // Only reorder an exact fit that actually lost capacity. Its entries are bounded by
+      // the walk limit, including any previously charged probe paths.
+      if (fit === "exact" && walk.left < before) {
+        const matches: Dirent[] = [];
+        const rest: Dirent[] = [];
+        for (const entry of entries) {
+          const selected =
+            entry.isFile() && matchesGlob([...dirSegments, entry.name].join("/"), glob);
+          (selected ? matches : rest).push(entry);
+        }
+        entries = matches.concat(rest);
+      }
+    }
+    for (const entry of entries) {
+      if (reserve !== undefined && walk.left <= reserve) return;
       const segments = [...dirSegments, entry.name];
+      // Resume through intermediate directories to retain sibling matches. Count each edge once.
+      const seen = pattern.probed.size ? pattern.probed.get(segments.join("/")) : undefined;
+      if (seen === "selected") continue;
+      // A zero reserve offers one entry. An unmatched search leaves it for the direct walk.
+      if (!seen && reserve === 0) {
+        if (entry.isFile() && consider(segments, true)) walk.left -= 1;
+        return "examined";
+      }
+      if (!seen && --walk.left < 0) return;
       const kind = entryKind(entry, join(rootDir, ...segments));
       if (kind === "file") {
-        consider(segments.join("/"));
+        consider(segments);
       } else if (kind === "directory") {
-        if (!entry.name.startsWith(".")) stack.push(segments);
+        if (entry.name.startsWith(".")) continue;
+        const dependency = segments.indexOf(DEPENDENCY_DIR);
+        if (phase !== "implicit" && dependency !== -1) {
+          const path = segments.join("/");
+          const reachable = explicit.filter(({ directories }) => directories.match(path, true));
+          if (!reachable.length) {
+            walk.implicit.push({ ...pattern, base: segments });
+            continue;
+          }
+          // A wildcard ancestor may lead to a named tree, or have no matching child at all.
+          if (phase === "direct") {
+            const tree = segments.slice(0, dependency + 1).join("/");
+            if (!reachable.some(({ prefix }) => matchesGlob(tree, prefix))) {
+              // Check a concrete suffix before spending the walk budget searching wildcard paths.
+              for (const { prefix, suffix } of reachable) {
+                if (suffix.some((part) => !part || part.startsWith(".") || part.includes("\\"))) {
+                  continue;
+                }
+                const target = [...segments, ...suffix];
+                if (!matchesGlob(target.join("/"), prefix)) continue;
+                const probe = { ...pattern, base: target };
+                collectCandidates(probe, walk, "possible", { probeFrom: segments.length });
+                if (walk.left < 0) return;
+              }
+              walk.possible.push({ ...pattern, base: segments });
+              continue;
+            }
+            if (dependency >= base.length) {
+              walk.selected.push({ ...pattern, base: segments });
+              continue;
+            }
+          }
+        }
+        stack.push(segments);
       } else if (kind === "unknown") {
-        unreadable.push({ root, path: segments.join("/"), bytes: 0, reason: "unreadable" });
+        walk.unreadable.push({ root, path: segments.join("/"), bytes: 0, reason: "unreadable" });
       }
     }
   }
-  found.sort(byPath);
-  return found;
 }
 
 function isForeignOrExcludedCapture(candidate: Candidate, sessionId: string): boolean {
@@ -413,40 +655,35 @@ function buildArchive(
   const named = new Set(patterns.map((pattern) => pattern.root));
   manifest.missingRoots = CLOSEOUT_ROOTS.filter((root) => named.has(root) && roots[root] === null);
 
-  const budget = { left: CLOSEOUT_WALK_MAX_ENTRIES };
-  const seen = new Set<string>();
-  const ordered: Candidate[] = [];
-  const add = (found: Candidate[]): void => {
-    for (const candidate of found) {
-      const key = `${candidate.root}\u0000${candidate.path}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      ordered.push(candidate);
-    }
+  const walk: ArchiveWalk = {
+    sessionId: input.sessionId,
+    roots,
+    direct: patterns,
+    selected: [],
+    possible: [],
+    implicit: [],
+    left: CLOSEOUT_WALK_MAX_ENTRIES,
+    unreadable: manifest.skipped,
+    found: [],
   };
-  try {
-    for (const pattern of patterns) {
-      const rootDir = roots[pattern.root];
-      if (rootDir === null) continue;
-      add(
-        collectCandidates(
-          input.sessionId,
-          pattern.root,
-          rootDir,
-          pattern.glob,
-          budget,
-          manifest.skipped,
-        ),
-      );
+  passes: for (const phase of ["direct", "possible", "implicit"] as const) {
+    const queue = phase === "possible" ? searches(walk) : walk[phase];
+    for (const [i, pattern] of queue.entries()) {
+      collectCandidates(pattern, walk, phase, { next: phase === "possible" ? i + 1 : 0 });
+      if (walk.left < 0) {
+        problems.push(`Walk stopped after ${CLOSEOUT_WALK_MAX_ENTRIES} entries`);
+        break passes;
+      }
     }
-  } catch (error) {
-    if (!(error instanceof WalkBudgetError)) throw error;
-    add(error.found);
-    problems.push(`Walk stopped after ${CLOSEOUT_WALK_MAX_ENTRIES} entries`);
   }
 
+  // Deduplicate after sorting so the highest-priority selection owns each file.
+  const seen = new Set<string>();
   let remaining = input.maxBytes;
-  for (const candidate of ordered) {
+  for (const candidate of walk.found.sort(archiveOrder)) {
+    const key = `${candidate.root}\u0000${candidate.path}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
     const rootDir = roots[candidate.root] as string;
     const source = join(rootDir, ...candidate.path.split("/"));
     let read: BoundedRead;
