@@ -28783,6 +28783,8 @@ export class SessionService {
 
     const view = await this.enrich(session);
     const choices = buildTelegramChoices(sessionId, target, buttons, TELEGRAM_CHOICE_TTL_MS);
+    const choiceDataDir = this.config.dataDir;
+    const offerId = choices[0]?.offerId;
     let prepared = false;
     const result = await sendTelegramReply(source, target, message, {
       startRequest: (start, signal) =>
@@ -28805,9 +28807,9 @@ export class SessionService {
           if (!prepared) {
             if (this.telegramReplyTarget(current)?.statusMessageId !== target.statusMessageId)
               throw new InvalidSourceReplyInputError("Telegram placeholder changed before reply");
-            // Publish the captured keyboard and claim its placeholder only when HTTP is admitted.
+            // Stage the captured keyboard and claim its placeholder only when HTTP is admitted.
             if (choices.length > 0)
-              writeTelegramOffer(this.config.dataDir, target.projectId, target.sourceId, choices);
+              writeTelegramOffer(choiceDataDir, target.projectId, target.sourceId, choices, true);
             this.claimTelegramPlaceholder(sessionId, target);
             prepared = true;
           }
@@ -28825,6 +28827,8 @@ export class SessionService {
       ...(images.length > 0 ? { images } : {}),
     });
     const settledTarget = await this.withWorkspaceLifecycleLocks(sessionId, async () => {
+      if (result.keyboardAccepted && offerId !== undefined)
+        commitTelegramOffer(choiceDataDir, target.projectId, target.sourceId, offerId);
       if (!this.telegramAssignmentMatches(sessionId, target)) return null;
       // Never recreate published routing removed mid-send by unwatch or takeover.
       return this.recordTelegramSend(sessionId, target, result, { lastReplyAt: nowIso() });
