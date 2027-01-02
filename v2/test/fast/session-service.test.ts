@@ -105326,7 +105326,7 @@ describe("SessionService", () => {
     describe("automatic runtime recovery restore boundary", () => {
       describe("restore cancelled after agent launch", () => {
         async function cancelledAutomaticRestore() {
-          const record = {
+          const record: SessionRecord = {
             ...lostRecord(),
             agent: "codex" as const,
             useHostAuth: true,
@@ -105481,6 +105481,131 @@ describe("SessionService", () => {
             expect(
               terminateAgentProcessesMock.mock.calls.flatMap(([processes]) => processes),
             ).toEqual([]);
+          } finally {
+            await run.settle();
+            run.service.dispose();
+          }
+        });
+
+        it.each([
+          ["retains a subscription added", "native discovery", "add"],
+          ["does not resurrect a subscription removed", "native discovery", "remove"],
+          ["retains a subscription added", "final physical guard", "add"],
+          ["does not resurrect a subscription removed", "final physical guard", "remove"],
+        ] as const)("%s during cancelled %s", async (_title, boundary, change) => {
+          const run = await cancelledAutomaticRestore();
+          const guard = gate();
+          run.sessions.set("api-2", runningSession({ id: "api-2" }));
+          readCodexRolloutStateMock.mockResolvedValue({
+            ...nativeRecoveryObservation(false),
+            threadId: "cancelled-discovered-native",
+          });
+          const request = {
+            targetSessionId: "api-2",
+            states: ["error" as const],
+            message: "Retain this subscription",
+          };
+          const original =
+            change === "remove"
+              ? run.service.subscribeToSessionStates(run.record.id, request).record
+              : undefined;
+          const persist = writeSessionMock.getMockImplementation();
+          if (!persist) throw new Error("Missing fixture persistence");
+          let mutated = false;
+          const acceptedWrites: SessionRecord[] = [];
+          writeSessionMock.mockImplementation((dataDir, record) => {
+            if (mutated && record.id === run.record.id)
+              acceptedWrites.push(structuredClone(record));
+            persist(dataDir, record);
+          });
+          try {
+            run.launch.release();
+            await run.native.entered;
+            let pending: Promise<void> | undefined;
+            if (boundary === "final physical guard") {
+              let checks = 0;
+              readTmuxLaunchBindingMock.mockImplementation(async () => {
+                checks++;
+                if (checks === 3) {
+                  guard.enter();
+                  await guard.blocked;
+                }
+                return run.binding;
+              });
+              pending = run.settle();
+              await guard.entered;
+              expect(run.sessions.get(run.record.id)?.agentSessionId).toBe(
+                "cancelled-discovered-native",
+              );
+            }
+            const latest = run.sessions.get(run.record.id);
+            if (!latest) throw new Error("Missing adopted subscription owner");
+            const queuedMessages = {
+              messages: ["concurrent subscription input"],
+              awaitingPrompt: true,
+              coldInput: {
+                agentSessionId: "cancelled-discovered-native",
+                messages: ["concurrent subscription input"],
+                restoreAttempted: true as const,
+              },
+            };
+            run.sessions.set(run.record.id, { ...latest, queuedMessages });
+            const subscription =
+              change === "add"
+                ? run.service.subscribeToSessionStates(run.record.id, request).record
+                : original;
+            if (!subscription) throw new Error("Missing subscription mutation");
+            if (change === "remove")
+              expect(run.service.removeStateSubscription(run.record.id, subscription.id)).toEqual({
+                records: [],
+              });
+            mutated = true;
+            guard.release();
+            await (pending ?? run.settle());
+            const expected = change === "add" ? [subscription] : [];
+            expect(run.service.listStateSubscriptions(run.record.id).records).toEqual(expected);
+            expect(acceptedWrites.length).toBeGreaterThan(0);
+            for (const record of acceptedWrites) {
+              expect(record.stateSubscriptions).toEqual(change === "add" ? expected : undefined);
+              expect(record.queuedMessages).toEqual(queuedMessages);
+            }
+            expect(run.sessions.get(run.record.id)?.stateSubscriptions).toEqual(
+              change === "add" ? expected : undefined,
+            );
+            expect(run.sessions.get(run.record.id)?.agentSessionId).toBe(
+              "cancelled-discovered-native",
+            );
+            expect(run.claim.expected).toEqual(run.sessions.get(run.record.id));
+            expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+            expect(killBoundTmuxLaunchMock).not.toHaveBeenCalled();
+            expect(terminateAgentProcessesMock).toHaveBeenCalledTimes(
+              run.terminationsBeforeReconcile,
+            );
+          } finally {
+            guard.release();
+            await run.settle();
+            run.service.dispose();
+          }
+        });
+
+        it("does not replace a concurrently pinned native ID during cancelled discovery", async () => {
+          const run = await cancelledAutomaticRestore();
+          try {
+            run.launch.release();
+            await run.native.entered;
+            const latest = run.sessions.get(run.record.id);
+            if (!latest) throw new Error("Missing adopted native owner");
+            const pinned = { ...latest, agentSessionId: "concurrently-pinned-native" };
+            run.sessions.set(run.record.id, pinned);
+            writeSessionMock.mockClear();
+            await run.settle();
+            expect(run.sessions.get(run.record.id)).toEqual(pinned);
+            expect(writeSessionMock).not.toHaveBeenCalled();
+            expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+            expect(killBoundTmuxLaunchMock).not.toHaveBeenCalled();
+            expect(terminateAgentProcessesMock).toHaveBeenCalledTimes(
+              run.terminationsBeforeReconcile,
+            );
           } finally {
             await run.settle();
             run.service.dispose();

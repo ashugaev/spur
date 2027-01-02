@@ -39228,7 +39228,15 @@ export class SessionService {
           if (!(await stillOwnsPhysicalLaunch())) return;
           const afterCapture = readSession(this.config.dataDir, sessionId);
           if (!afterCapture || !stillOwnsAdoption(afterCapture)) return;
-          running = input.retainInput(discovered, afterCapture);
+          running = input.retainInput(
+            {
+              ...afterCapture,
+              ...(!afterCapture.agentSessionId && discovered.agentSessionId
+                ? { agentSessionId: discovered.agentSessionId }
+                : {}),
+            },
+            afterCapture,
+          );
           await input.commit(running, afterCapture, input.observePersistence);
           if (!(await stillOwnsPhysicalLaunch())) return;
           await this.refreshDashboardCacheEntry(running);

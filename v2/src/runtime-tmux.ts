@@ -1493,10 +1493,16 @@ export async function createTmuxSession(input: {
         input.sessionName,
         "-c",
         input.cwd,
-        ...(launchId ? ["-e", `SPUR_AGENT_LAUNCH_ID=${launchId}`] : []),
         buildAgentPaneShellCommand(scriptPath, envFile),
         ...(launchId
           ? [
+              ";",
+              "set-option",
+              "-p",
+              "-t",
+              exactPaneTarget(input.sessionName),
+              "@spur_launch_id",
+              launchId,
               ";",
               "set-option",
               "-p",
@@ -2431,7 +2437,7 @@ export async function readTmuxLaunchBinding(
       "-p",
       "-t",
       exactPaneTarget(sessionName),
-      "#{session_name}|#{session_id}|#{pane_id}|#{pane_pid}|#{SPUR_AGENT_LAUNCH_ID}|#{@spur_launch_pid}|#{pane_dead}",
+      "#{session_name}|#{session_id}|#{pane_id}|#{pane_pid}|#{@spur_launch_id}|#{@spur_launch_pid}|#{pane_dead}",
     );
     if (output.length > 1_024) return null;
     const fields = output.split("|");
@@ -2464,10 +2470,12 @@ export async function killBoundTmuxLaunch(binding: TmuxLaunchBinding): Promise<b
   const checks = [
     `#{==:#{session_id},${binding.sessionId}}`,
     `#{==:#{pane_id},${binding.paneId}}`,
-    `#{==:#{SPUR_AGENT_LAUNCH_ID},${binding.agentLaunchId}}`,
+    `#{==:#{@spur_launch_id},${binding.agentLaunchId}}`,
     `#{==:#{@spur_launch_pid},${binding.creationPid}}`,
     `#{==:#{pane_pid},${binding.panePid}}`,
     `#{==:#{pane_dead},${binding.dead ? 1 : 0}}`,
+    "#{==:#{session_windows},1}",
+    "#{==:#{window_panes},1}",
   ];
   const predicate = checks.reduce((left, right) => `#{&&:${left},${right}}`);
   try {
@@ -2477,11 +2485,11 @@ export async function killBoundTmuxLaunch(binding: TmuxLaunchBinding): Promise<b
       "-t",
       binding.paneId,
       predicate,
-      `kill-session -t '${binding.sessionId}' ; display-message -p 'INVENTORY:#{S:#{session_id};}'`,
+      `display-message -p GUARDED ; kill-session -t '${binding.sessionId}' ; list-sessions -F 'SESSION:#{session_id}'`,
       "display-message -p REFUSED",
     );
-    if (output.length > 65_536 || !/^INVENTORY:(?:\$\d+;)*$/.test(output)) return false;
-    return !output.slice("INVENTORY:".length).split(";").includes(binding.sessionId);
+    if (output.length > 65_536 || !/^GUARDED(?:\nSESSION:\$\d+)*$/.test(output)) return false;
+    return !output.split("\n").includes(`SESSION:${binding.sessionId}`);
   } catch {
     return false;
   } finally {
