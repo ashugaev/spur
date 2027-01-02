@@ -743,6 +743,115 @@ describe("Telegram message acceptance uncertainty", () => {
   const shortRateLimit = () =>
     Response.json({ ok: false, parameters: { retry_after: 1 } }, { status: 429 });
 
+  it.each([
+    [403, undefined, false],
+    [403, undefined, true],
+    [429, undefined, false],
+    [429, undefined, true],
+    [429, "invalid", false],
+    [429, "invalid", true],
+  ] as const)(
+    "proves terminal keyboard rejection status %s delay %s after photo %s without retry permission",
+    async (status, retryAfter, partial) => {
+      vi.mocked(fetch).mockImplementation(async () =>
+        Response.json(
+          {
+            ok: false,
+            description: "keyboard refused",
+            ...(retryAfter === undefined ? {} : { parameters: { retry_after: retryAfter } }),
+          },
+          { status },
+        ),
+      );
+      if (partial)
+        vi.mocked(fetch).mockResolvedValueOnce(
+          Response.json({ ok: true, result: { message_id: 11 } }),
+        );
+      const error: unknown = await sendTelegramReply(
+        config,
+        { chatId: -1001, messageThreadId: 7 },
+        "Approve?",
+        {
+          buttons: [{ text: "Approve", callbackData: "approve" }],
+          ...(partial ? { images: [photo] } : {}),
+        },
+      ).catch((failure: unknown) => failure);
+      expect(error).not.toBeInstanceOf(TelegramReplyRateLimitError);
+      if (partial) {
+        expect(error).toBeInstanceOf(TelegramReplyPartialError);
+        expect(error).toMatchObject({
+          messageIds: [11],
+          cause: expect.any(TelegramReplyKeyboardRejectedError),
+        });
+      } else {
+        expect(error).toBeInstanceOf(TelegramReplyKeyboardRejectedError);
+        expect(error).toMatchObject({
+          message: expect.stringContaining("keyboard refused"),
+          cause: expect.any(Error),
+        });
+      }
+      expect(fetch).toHaveBeenCalledTimes(partial ? 2 : 1);
+    },
+  );
+
+  it.each(["403", "429", "unknown"] as const)(
+    "classifies only terminal placeholder fallback keyboard outcome %s",
+    async (outcome) => {
+      vi.mocked(fetch)
+        .mockResolvedValueOnce(
+          Response.json({ ok: false, description: "edit refused" }, { status: 403 }),
+        )
+        .mockImplementationOnce(async () => {
+          if (outcome === "unknown") throw new Error("response lost");
+          return Response.json({ ok: false }, { status: Number(outcome) });
+        });
+      const error: unknown = await sendTelegramReply(
+        config,
+        { chatId: -1001, messageThreadId: 7, statusMessageId: 77 },
+        "Approve?",
+        { lifecycle: true, buttons: [{ text: "Approve", callbackData: "approve" }] },
+      ).catch((failure: unknown) => failure);
+      if (outcome === "unknown")
+        expect(error).not.toBeInstanceOf(TelegramReplyKeyboardRejectedError);
+      else expect(error).toBeInstanceOf(TelegramReplyKeyboardRejectedError);
+      expect(error).not.toBeInstanceOf(TelegramReplyRateLimitError);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(vi.mocked(fetch).mock.calls[1]?.[1]?.body).not.toContain('"parse_mode"');
+    },
+  );
+
+  it("proves a terminal first placeholder keyboard rejection without a retry deadline", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({ ok: false }, { status: 429 }));
+    await expect(
+      sendTelegramReply(
+        config,
+        { chatId: -1001, messageThreadId: 7, statusMessageId: 77 },
+        "Approve?",
+        { buttons: [{ text: "Approve", callbackData: "approve" }] },
+      ),
+    ).rejects.toBeInstanceOf(TelegramReplyKeyboardRejectedError);
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
+  it.each([408, 503, 403] as const)(
+    "does not prove keyboard rejection from untrusted status %s",
+    async (status) => {
+      vi.mocked(fetch).mockResolvedValueOnce(
+        Response.json({ ok: status === 403, result: {} }, { status }),
+      );
+      const error: unknown = await sendTelegramReply(
+        config,
+        { chatId: -1001, messageThreadId: 7 },
+        "Approve?",
+        { lifecycle: true, buttons: [{ text: "Approve", callbackData: "approve" }] },
+      ).catch((failure: unknown) => failure);
+      expect(error).toBeInstanceOf(Error);
+      expect(error).not.toBeInstanceOf(TelegramReplyKeyboardRejectedError);
+      expect(error).not.toBeInstanceOf(TelegramReplyRateLimitError);
+      expect(fetch).toHaveBeenCalledOnce();
+    },
+  );
+
   it.each(["photo", "album", "chunks", "placeholder"] as const)(
     "preserves %s progress while proving only the keyboard was rejected",
     async (kind) => {
@@ -792,33 +901,36 @@ describe("Telegram message acceptance uncertainty", () => {
     },
   );
 
-  it("proves keyboard rejection after a definite HTML parse fallback", async () => {
-    vi.useFakeTimers();
-    vi.mocked(fetch)
-      .mockImplementation(async () =>
-        Response.json({ ok: false, parameters: { retry_after: 0 } }, { status: 429 }),
-      )
-      .mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 11 } }))
-      .mockResolvedValueOnce(
-        Response.json(
-          { ok: false, description: "Bad Request: can't parse entities" },
-          { status: 400 },
-        ),
-      );
-    const result = sendTelegramReply(config, { chatId: -1001, messageThreadId: 7 }, "Approve?", {
-      lifecycle: true,
-      images: [photo],
-      buttons: [{ text: "Approve", callbackData: "approve" }],
-    }).catch((error: unknown) => error);
-    await vi.advanceTimersByTimeAsync(10);
-    expect(await result).toBeInstanceOf(TelegramReplyPartialError);
-    expect(await result).toMatchObject({
-      messageIds: [11],
-      cause: expect.any(TelegramReplyKeyboardRejectedError),
-    });
-    expect(fetch).toHaveBeenCalledTimes(5);
-    expect(vi.mocked(fetch).mock.calls.at(-1)?.[1]?.body).not.toContain('"parse_mode"');
-  });
+  it.each([429, 403] as const)(
+    "proves keyboard rejection after a definite HTML parse fallback status %s",
+    async (status) => {
+      vi.useFakeTimers();
+      vi.mocked(fetch)
+        .mockImplementation(async () =>
+          Response.json({ ok: false, parameters: { retry_after: 0 } }, { status }),
+        )
+        .mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 11 } }))
+        .mockResolvedValueOnce(
+          Response.json(
+            { ok: false, description: "Bad Request: can't parse entities" },
+            { status: 400 },
+          ),
+        );
+      const result = sendTelegramReply(config, { chatId: -1001, messageThreadId: 7 }, "Approve?", {
+        lifecycle: true,
+        images: [photo],
+        buttons: [{ text: "Approve", callbackData: "approve" }],
+      }).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(await result).toBeInstanceOf(TelegramReplyPartialError);
+      expect(await result).toMatchObject({
+        messageIds: [11],
+        cause: expect.any(TelegramReplyKeyboardRejectedError),
+      });
+      expect(fetch).toHaveBeenCalledTimes(status === 429 ? 5 : 3);
+      expect(vi.mocked(fetch).mock.calls.at(-1)?.[1]?.body).not.toContain('"parse_mode"');
+    },
+  );
 
   it.each(["throw", "retire"] as const)(
     "retains keyboard-only rejection across a later pre-HTTP guard %s",

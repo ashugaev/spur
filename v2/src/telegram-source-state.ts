@@ -187,7 +187,7 @@ export function telegramErrorDetail(error: unknown, token: string): string {
   return token ? text.split(token).join("<telegram-token>") : text;
 }
 
-function telegramMutationWasRejected(error: unknown): boolean {
+function telegramMutationWasRejected(error: unknown): error is TelegramApiError {
   return (
     error instanceof TelegramApiError &&
     error.rejected &&
@@ -721,13 +721,14 @@ export async function sendTelegramReply(
   } catch (error) {
     // Accepted earlier chunks/photos become PartialError below. A raw 429
     // reaches here only after definite rejections with no accepted mutation.
+    const rejection = error instanceof TelegramReplyKeyboardRejectedError ? error.cause : error;
     if (
-      telegramRateLimitWasRejected(error) &&
-      error.retryAfterMs !== undefined &&
-      Number.isFinite(error.retryAfterMs) &&
-      error.retryAfterMs >= 0
+      telegramRateLimitWasRejected(rejection) &&
+      rejection.retryAfterMs !== undefined &&
+      Number.isFinite(rejection.retryAfterMs) &&
+      rejection.retryAfterMs >= 0
     )
-      throw new TelegramReplyRateLimitError(error.retryAfterMs, error);
+      throw new TelegramReplyRateLimitError(rejection.retryAfterMs, rejection);
     throw error;
   }
 }
@@ -781,21 +782,23 @@ async function sendTelegramReplyWithTransport(
     await deleteTelegramMessage(config, target.chatId, target.statusMessageId).catch(() => {});
     return { ...replyResult(), statusMessageIdConsumed: true };
   };
+  const keyboardFailure = (error: unknown): unknown =>
+    !keyboardAccepted && currentMarkup && telegramMutationWasRejected(error)
+      ? new TelegramReplyKeyboardRejectedError(error)
+      : error;
   const partialFailure = (error: unknown): Error => {
     const cause = error instanceof Error ? error.message : String(error);
     return new TelegramReplyPartialError(
       `Telegram reply failed after ${images.length} photo(s) were sent (message ids: ${messageIds.join(", ")}); later text may have been accepted; nothing resent: ${cause}`,
       messageIds,
       {
-        cause:
-          !keyboardAccepted && currentMarkup && telegramRateLimitWasRejected(error)
-            ? new TelegramReplyKeyboardRejectedError(error)
-            : error,
+        cause: keyboardFailure(error),
       },
     );
   };
   if (target.statusMessageId !== undefined && images.length === 0) {
     let placeholderEdited = false;
+    currentMarkup = firstChunkMarkup;
     try {
       await editTelegramMessage(
         config,
@@ -816,7 +819,7 @@ async function sendTelegramReplyWithTransport(
         keyboardAccepted = firstChunkMarkup !== undefined;
       } else {
         if (!telegramMutationWasRejected(error)) throw error;
-        if (error instanceof TelegramApiError && error.status === 429) throw error;
+        if (error instanceof TelegramApiError && error.status === 429) throw keyboardFailure(error);
         // The edit failed for good: send new, as plain text (no second HTML attempt).
         try {
           collect(
@@ -833,7 +836,7 @@ async function sendTelegramReplyWithTransport(
           keyboardAccepted = firstChunkMarkup !== undefined;
         } catch (fallbackError) {
           if (fallbackError instanceof TelegramNoticeRetired) return settlePlaceholder();
-          throw fallbackError;
+          throw keyboardFailure(fallbackError);
         }
       }
     }
@@ -891,7 +894,7 @@ async function sendTelegramReplyWithTransport(
     }
   } catch (error) {
     if (error instanceof TelegramNoticeRetired) return settlePlaceholder();
-    if (images.length === 0 && messageIds.length === 0) throw error;
+    if (images.length === 0 && messageIds.length === 0) throw keyboardFailure(error);
     throw partialFailure(error);
   }
   if (target.statusMessageId !== undefined) return settlePlaceholder();

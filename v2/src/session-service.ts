@@ -1653,7 +1653,10 @@ function telegramConsentRetryServerHeld(retry: TelegramConsentRetry): boolean {
 }
 
 function telegramKeyboardWasRejected(error: unknown): boolean {
-  return error instanceof Error && error.cause instanceof TelegramReplyKeyboardRejectedError;
+  return (
+    error instanceof TelegramReplyKeyboardRejectedError ||
+    (error instanceof Error && error.cause instanceof TelegramReplyKeyboardRejectedError)
+  );
 }
 const TELEGRAM_FALLBACK_NOTICE_LIMIT = 50;
 const TELEGRAM_FALLBACK_LABEL_MAX = 200;
