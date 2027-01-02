@@ -5058,6 +5058,145 @@ describe("SessionService requests", () => {
         },
       );
 
+      it.each([
+        { status: 403, reusable: false },
+        { status: 429, reusable: false },
+        { status: 429, reusable: true },
+      ] as const)(
+        "recovers ordinary replies after rejected-create crash status=$status reusable=$reusable",
+        async ({ status, reusable }) => {
+          allowConsent();
+          let service = await telegramService();
+          const metadataModule = await import("../../src/metadata.js");
+          const finish = metadataModule.finishTelegramAllocation;
+          const crash = vi
+            .spyOn(metadataModule, "finishTelegramAllocation")
+            .mockImplementationOnce(() => {
+              throw new Error("crash before known rejection retirement");
+            });
+          try {
+            readTelegramReplyTargetMock.mockReturnValue({
+              ...readTelegramReplyTargetMock(),
+              messageThreadId: undefined,
+            });
+            await service.writeTaskStatus("api-1", consentDeclaration);
+            const fetch = vi
+              .spyOn(globalThis, "fetch")
+              .mockResolvedValueOnce(
+                Response.json({ ok: false, parameters: { retry_after: 120 } }, { status }),
+              );
+            createTelegramTopicMock.mockImplementation(telegramTransport.createTelegramTopic);
+            await (
+              await consentNotice(service)
+            )();
+            const proof = readTelegramConsentRetries(TEST_DATA_DIR, "api-1")[0];
+            if (!proof) throw new Error("missing known rejection fixture");
+            expect(metadataModule.readTelegramAllocation(TEST_DATA_DIR, "api-1")).toMatchObject({
+              phase: "creating",
+              attemptId: proof.allocationAttemptId,
+            });
+            crash.mockImplementation(finish);
+            service.dispose();
+            await service.settleBackgroundSpawns();
+            const record = readSessionMock(TEST_DATA_DIR, "api-1") as SessionRecord;
+            writeSessionMock(TEST_DATA_DIR, { ...record, taskStatus: undefined });
+            service = await createService();
+            if (reusable)
+              readTelegramReplyTargetMock.mockReturnValue({
+                ...readTelegramReplyTargetMock(),
+                messageThreadId: 55,
+              });
+            const reply = () => service.replyToSource("api-1", { message: "ordinary reply" });
+            const retained = [proof];
+            if (status === 429) {
+              retained.push(
+                recordTelegramConsentRetry(TEST_DATA_DIR, {
+                  kind: "delivery",
+                  sessionId: "api-1",
+                  requestId: "later-rejected-notice",
+                  route: proof.route,
+                  retryAt: Date.now() + 180_000,
+                }),
+              );
+              await expect(reply()).rejects.toThrow("retry in 180 seconds");
+              expect(metadataModule.readTelegramAllocation(TEST_DATA_DIR, "api-1")).toBeNull();
+              expect(readTelegramConsentRetries(TEST_DATA_DIR, "api-1")).toEqual(retained);
+              vi.setSystemTime(Date.now() + 119_999);
+              await expect(reply()).rejects.toThrow("Retry-After");
+              vi.setSystemTime(Date.now() + 1);
+              await expect(reply()).rejects.toThrow("retry in 60 seconds");
+              vi.setSystemTime(Date.now() + 59_999);
+              await expect(reply()).rejects.toThrow("retry in 1 seconds");
+              expect(createTelegramTopicMock).toHaveBeenCalledOnce();
+              expect(sendTelegramReplyMock).not.toHaveBeenCalled();
+              expect(fetch).toHaveBeenCalledOnce();
+              vi.setSystemTime(Date.now() + 1);
+            }
+            createTelegramTopicMock.mockImplementationOnce(async () => {
+              const next = metadataModule.readTelegramAllocation(TEST_DATA_DIR, "api-1");
+              expect(next?.phase).toBe("creating");
+              expect(next?.attemptId).not.toBe(proof.allocationAttemptId);
+              return 55;
+            });
+            sendTelegramReplyMock.mockResolvedValueOnce({ messageIds: [88] });
+            await expect(reply()).resolves.toMatchObject({
+              ok: true,
+              source: "telegram",
+              messageThreadId: 55,
+            });
+            expect(createTelegramTopicMock).toHaveBeenCalledTimes(reusable ? 1 : 2);
+            expect(sendTelegramReplyMock).toHaveBeenCalledOnce();
+            expect(fetch).toHaveBeenCalledOnce();
+            expect(metadataModule.readTelegramAllocation(TEST_DATA_DIR, "api-1")).toBeNull();
+            expect(readTelegramConsentRetries(TEST_DATA_DIR, "api-1")).toEqual(retained);
+          } finally {
+            service.dispose();
+            await service.settleBackgroundSpawns();
+          }
+        },
+      );
+
+      it.each(["unknown", "attempt", "route", "handoff"] as const)(
+        "preserves unresolved %s allocation custody on ordinary reply after restart",
+        async (change) => {
+          const first = await durableRateLimitFixture("create");
+          let service = first.service;
+          try {
+            const proof = readTelegramConsentRetries(TEST_DATA_DIR, "api-1")[0];
+            if (!proof?.allocationAttemptId) throw new Error("missing known rejection fixture");
+            const metadataModule = await import("../../src/metadata.js");
+            const journal = {
+              sessionId: "api-1",
+              attemptId: change === "attempt" ? "replacement-attempt" : proof.allocationAttemptId,
+              route:
+                change === "route"
+                  ? { ...proof.route, credentialHash: "b".repeat(64) }
+                  : proof.route,
+              phase: change === "unknown" ? ("unknown" as const) : ("creating" as const),
+              ...(change === "handoff" ? { handoffSourceId: "api-predecessor" } : {}),
+            };
+            metadataModule.writeTelegramAllocation(TEST_DATA_DIR, journal);
+            const record = readSessionMock(TEST_DATA_DIR, "api-1") as SessionRecord;
+            writeSessionMock(TEST_DATA_DIR, { ...record, taskStatus: undefined });
+            service.dispose();
+            await service.settleBackgroundSpawns();
+            service = await createService();
+            vi.setSystemTime(Date.now() + 120_000);
+            await expect(
+              service.replyToSource("api-1", { message: "ordinary reply" }),
+            ).rejects.toThrow(change === "handoff" ? "handoff" : "allocation outcome unknown");
+            expect(metadataModule.readTelegramAllocation(TEST_DATA_DIR, "api-1")).toEqual(journal);
+            expect(readTelegramConsentRetries(TEST_DATA_DIR, "api-1")).toEqual([proof]);
+            expect(createTelegramTopicMock).toHaveBeenCalledOnce();
+            expect(sendTelegramReplyMock).not.toHaveBeenCalled();
+            expect(first.fetch).toHaveBeenCalledOnce();
+          } finally {
+            service.dispose();
+            await service.settleBackgroundSpawns();
+          }
+        },
+      );
+
       it("retains the exact rejected journal when server-hold storage fails", async () => {
         allowConsent();
         const service = await telegramService();

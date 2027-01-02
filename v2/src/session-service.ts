@@ -28287,7 +28287,7 @@ export class SessionService {
       this.reconcileSucceededTelegramHandoff(sessionId, session.handoffSourceId)
     )
       pending = null;
-    if (pending?.phase === "creating" && consent) {
+    if (pending?.phase === "creating") {
       const creating = pending;
       const rejected = readTelegramConsentRetries(dataDir, sessionId).find(
         (retry) =>
@@ -28329,15 +28329,22 @@ export class SessionService {
     }
     const allocationRoute =
       route ?? this.telegramRouteSnapshot(provenance, stored || origin ? "retained" : "default");
-    if (
-      consent &&
-      readTelegramConsentRetries(dataDir, sessionId).some(
-        (retry) =>
-          telegramConsentRetryServerHeld(retry) &&
-          sameTelegramConsentRetryRoute(retry.route, allocationRoute),
-      )
-    )
-      return { kind: "disabled" };
+    const heldUntil = readTelegramConsentRetries(dataDir, sessionId).reduce(
+      (deadline, retry) =>
+        sameTelegramConsentRetryRoute(retry.route, allocationRoute)
+          ? Math.max(
+              deadline,
+              retry.kind === "delivery" ? retry.retryAt : (retry.serverRetryAt ?? 0),
+            )
+          : deadline,
+      0,
+    );
+    if (heldUntil > Date.now()) {
+      if (consent) return { kind: "disabled" };
+      throw new InvalidSourceReplyInputError(
+        `Telegram Retry-After is active; retry in ${Math.max(1, Math.ceil((heldUntil - Date.now()) / 1000))} seconds`,
+      );
+    }
     if (reusable) {
       retireTelegramLegacyState(this.config.dataDir, projectId, sourceId, sessionId, existing);
       return {
