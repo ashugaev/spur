@@ -4,19 +4,20 @@ import { setImmediate } from "node:timers/promises";
 import { afterEach, expect, it, vi } from "vitest";
 import { githubSourceModule } from "../../src/event-sources/github.js";
 import type { SourceHandle } from "../../src/event-sources/types.js";
-import { _resetGhUsageForTests } from "../../src/gh.js";
+import * as ghModule from "../../src/gh.js";
 import { listSessions, readGitHubCiHeads, writeSession } from "../../src/metadata.js";
 import { allowsPrAlertBatch } from "../../src/pr-alert-owner.js";
 import type { PersistedSendBatch, ReviewEventData, SessionRecord } from "../../src/types.js";
+import type * as workspaceModule from "../../src/workspace.js";
 import { createTempDir } from "../helpers/common.js";
 
 const { gh } = vi.hoisted(() => ({ gh: vi.fn() }));
 vi.mock("../../src/gh.js", async (original) => ({
-  ...(await original<typeof import("../../src/gh.js")>()),
+  ...(await original<typeof ghModule>()),
   gh,
 }));
 vi.mock("../../src/workspace.js", async (original) => ({
-  ...(await original<typeof import("../../src/workspace.js")>()),
+  ...(await original<typeof workspaceModule>()),
   readBranchPushUrl: async () => "https://github.com/acme/api.git",
 }));
 
@@ -29,7 +30,7 @@ afterEach(async () => {
   await Promise.all(handles.splice(0).map((handle) => handle.stop()));
   await Promise.all(directories.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
   gh.mockReset();
-  _resetGhUsageForTests();
+  ghModule._resetGhUsageForTests();
 });
 
 function check(name: string, state: string, suite = 1, app = 15368, incompleteProducer = false) {
