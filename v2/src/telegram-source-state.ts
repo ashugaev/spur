@@ -108,11 +108,11 @@ async function lifecycleTransport<T>(
 }
 
 function abortable<T>(task: Promise<T>, signal: AbortSignal): Promise<T> {
-  signal.throwIfAborted();
   return new Promise((resolve, reject) => {
     const aborted = (): void => reject(new Error("Telegram request timed out"));
-    signal.addEventListener("abort", aborted, { once: true });
     task.then(resolve, reject).finally(() => signal.removeEventListener("abort", aborted));
+    if (signal.aborted) reject(signal.reason);
+    else signal.addEventListener("abort", aborted, { once: true });
   });
 }
 
@@ -232,72 +232,104 @@ async function callTelegram<T>(
   } = {},
 ): Promise<T> {
   const lifecycleSignal = options.transport?.signal;
-  for (let attempt = 0; ; attempt += 1) {
-    const controller = lifecycleSignal ? new AbortController() : undefined;
-    const timer = controller ? setTimeout(() => controller.abort(), 10_000) : undefined;
-    const signal =
-      controller && lifecycleSignal
-        ? AbortSignal.any([controller.signal, lifecycleSignal])
-        : undefined;
-    try {
-      const start = () =>
-        fetch(
-          `https://api.telegram.org/bot${config.token}/${method}`,
-          body instanceof FormData
-            ? {
-                method: "POST",
-                body,
-                ...(signal ? { signal } : {}),
-              }
-            : {
-                method: "POST",
-                headers: { "content-type": "application/json" },
-                body: JSON.stringify(body),
-                ...(signal ? { signal } : {}),
-              },
-        );
-      const request = options.transport?.startRequest
-        ? (await options.transport.startRequest(start))?.request
-        : start();
-      if (!request) throw new TelegramNoticeRetired();
-      const response = await (signal ? abortable(request, signal) : request);
-      let payload: TelegramApiResponse<T> | null = null;
+  const retryState: { rejection?: { error: TelegramApiError; retryAt: number } } = {};
+  try {
+    for (let attempt = 0; ; attempt += 1) {
+      const controller = lifecycleSignal ? new AbortController() : undefined;
+      const timer = controller ? setTimeout(() => controller.abort(), 10_000) : undefined;
+      const signal =
+        controller && lifecycleSignal
+          ? AbortSignal.any([controller.signal, lifecycleSignal])
+          : undefined;
       try {
-        const parsed = response.json();
-        payload = (await (signal ? abortable(parsed, signal) : parsed)) as TelegramApiResponse<T>;
-      } catch {
         signal?.throwIfAborted();
-        // Use status text below.
+        const start = (): Promise<Response> => {
+          signal?.throwIfAborted();
+          retryState.rejection = undefined;
+          const request = fetch(
+            `https://api.telegram.org/bot${config.token}/${method}`,
+            body instanceof FormData
+              ? {
+                  method: "POST",
+                  body,
+                  ...(signal ? { signal } : {}),
+                }
+              : {
+                  method: "POST",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify(body),
+                  ...(signal ? { signal } : {}),
+                },
+          );
+          // A guarded start may abort before its request object reaches the caller.
+          void request.catch(() => undefined);
+          return request;
+        };
+        let request: Promise<Response> | undefined;
+        if (options.transport?.startRequest) {
+          const guarded = options.transport.startRequest(start);
+          request = (await (signal ? abortable(guarded, signal) : guarded))?.request;
+        } else request = start();
+        if (!request) throw new TelegramNoticeRetired();
+        const response = await (signal ? abortable(request, signal) : request);
+        let payload: TelegramApiResponse<T> | null = null;
+        try {
+          const parsed = response.json();
+          payload = (await (signal ? abortable(parsed, signal) : parsed)) as TelegramApiResponse<T>;
+        } catch {
+          signal?.throwIfAborted();
+          // Use status text below.
+        }
+        if (response.ok && payload?.ok === true && "result" in payload) {
+          return payload.result;
+        }
+        throw new TelegramApiError(
+          payload?.description ?? response.statusText,
+          response.status,
+          typeof payload?.parameters?.retry_after === "number"
+            ? payload.parameters.retry_after * 1_000
+            : undefined,
+          payload?.ok === false,
+        );
+      } catch (error) {
+        if (
+          options.rejectionOnlyRetry &&
+          error instanceof TelegramApiError &&
+          telegramMutationWasRejected(error) &&
+          error.status === 429 &&
+          error.retryAfterMs !== undefined &&
+          Number.isFinite(error.retryAfterMs) &&
+          error.retryAfterMs >= 0
+        )
+          retryState.rejection = { error, retryAt: Date.now() + error.retryAfterMs };
+        lifecycleSignal?.throwIfAborted();
+        const delayMs =
+          options.retry === false ||
+          error instanceof TelegramNoticeRetired ||
+          (lifecycleSignal && attempt >= 2) ||
+          (options.rejectionOnlyRetry &&
+            (attempt >= 2 ||
+              !telegramMutationWasRejected(error) ||
+              !(error instanceof TelegramApiError && error.status === 429)))
+            ? null
+            : retryDelay(error, attempt);
+        if (lifecycleSignal && delayMs !== null && delayMs > 5_000) throw error;
+        if (delayMs === null) throw error;
+        await sleep(delayMs, lifecycleSignal);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
       }
-      if (response.ok && payload?.ok === true && "result" in payload) {
-        return payload.result;
-      }
-      throw new TelegramApiError(
-        payload?.description ?? response.statusText,
-        response.status,
-        typeof payload?.parameters?.retry_after === "number"
-          ? payload.parameters.retry_after * 1_000
-          : undefined,
-        payload?.ok === false,
-      );
-    } catch (error) {
-      lifecycleSignal?.throwIfAborted();
-      const delayMs =
-        options.retry === false ||
-        error instanceof TelegramNoticeRetired ||
-        (lifecycleSignal && attempt >= 2) ||
-        (options.rejectionOnlyRetry &&
-          (attempt >= 2 ||
-            !telegramMutationWasRejected(error) ||
-            !(error instanceof TelegramApiError && error.status === 429)))
-          ? null
-          : retryDelay(error, attempt);
-      if (lifecycleSignal && delayMs !== null && delayMs > 5_000) throw error;
-      if (delayMs === null) throw error;
-      await sleep(delayMs, lifecycleSignal);
-    } finally {
-      if (timer !== undefined) clearTimeout(timer);
     }
+  } catch (error) {
+    const rejected = retryState.rejection;
+    if (rejected && error !== rejected.error)
+      throw new TelegramApiError(
+        rejected.error.description,
+        429,
+        Math.max(0, rejected.retryAt - Date.now()),
+        true,
+      );
+    throw error;
   }
 }
 

@@ -679,6 +679,195 @@ describe("Telegram message acceptance uncertainty", () => {
     vi.unstubAllGlobals();
   });
 
+  const shortRateLimit = () =>
+    Response.json({ ok: false, parameters: { retry_after: 1 } }, { status: 429 });
+
+  it.each(["throw", "retire"] as const)(
+    "retains a short definite rejection when the next guard chooses %s before HTTP",
+    async (fence) => {
+      vi.useFakeTimers();
+      vi.mocked(fetch).mockResolvedValueOnce(shortRateLimit());
+      let guards = 0;
+      const startRequest = vi.fn(async (start: () => Promise<Response>) => {
+        if (++guards === 1) return { request: start() };
+        if (fence === "retire") return null;
+        throw new Error("credential changed before retry");
+      });
+      const result = sendTelegramReply(
+        config,
+        { chatId: -1001, messageThreadId: 7, statusMessageId: 77 },
+        "Approve?",
+        { lifecycle: true, startRequest },
+      ).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(1000);
+      const failure = await result;
+      expect(failure).toBeInstanceOf(TelegramReplyRateLimitError);
+      expect(failure).toMatchObject({ retryAfterMs: 0 });
+      expect(fetch).toHaveBeenCalledOnce();
+      expect(startRequest).toHaveBeenCalledTimes(2);
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
+  it("bounds a waiting retry guard and observes its late aborted start", async () => {
+    vi.useFakeTimers();
+    vi.mocked(fetch).mockResolvedValueOnce(shortRateLimit());
+    let release: () => void = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let guards = 0;
+    const unhandled = vi.fn();
+    process.on("unhandledRejection", unhandled);
+    const startRequest = vi.fn(async (start: () => Promise<Response>) => {
+      if (++guards > 1) await held;
+      return { request: start() };
+    });
+    try {
+      const result = sendTelegramReply(config, { chatId: -1001, messageThreadId: 7 }, "Approve?", {
+        lifecycle: true,
+        startRequest,
+      }).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(1000);
+      const later = startRequest.mock.results[1];
+      if (later?.type !== "return") throw new Error("missing held guard");
+      const lateResult = later.value.catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(await result).toBeInstanceOf(TelegramReplyRateLimitError);
+      expect(await result).toMatchObject({ retryAfterMs: 0 });
+      release();
+      expect(await lateResult).toBeInstanceOf(Error);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fetch).toHaveBeenCalledOnce();
+      expect(unhandled).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      release();
+      process.off("unhandledRejection", unhandled);
+    }
+  });
+
+  it.each([false, true])(
+    "observes an aborted guard rejection after actual retry HTTP started=%s",
+    async (started) => {
+      vi.useFakeTimers();
+      vi.mocked(fetch)
+        .mockResolvedValueOnce(shortRateLimit())
+        .mockRejectedValueOnce(new Error("new request response lost"));
+      const unhandled = vi.fn();
+      process.on("unhandledRejection", unhandled);
+      let guards = 0;
+      const startRequest = vi.fn((start: () => Promise<Response>) => {
+        if (++guards === 1) return Promise.resolve({ request: start() });
+        if (started) void start();
+        vi.advanceTimersByTime(10_000);
+        return Promise.reject(new Error("guard rejected after abort"));
+      });
+      try {
+        const result = sendTelegramReply(
+          config,
+          { chatId: -1001, messageThreadId: 7 },
+          "Approve?",
+          { lifecycle: true, startRequest },
+        ).catch((error: unknown) => error);
+        await vi.advanceTimersByTimeAsync(1000);
+        const failure = await result;
+        expect(failure).toBeInstanceOf(Error);
+        if (started) expect(failure).not.toBeInstanceOf(TelegramReplyRateLimitError);
+        else {
+          expect(failure).toBeInstanceOf(TelegramReplyRateLimitError);
+          expect(failure).toMatchObject({ retryAfterMs: 0 });
+        }
+        await vi.advanceTimersByTimeAsync(0);
+        expect(fetch).toHaveBeenCalledTimes(started ? 2 : 1);
+        expect(unhandled).not.toHaveBeenCalled();
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        process.off("unhandledRejection", unhandled);
+      }
+    },
+  );
+
+  it.each(["network", "deadline", "5xx", "malformed"] as const)(
+    "discards prior rejection once retry HTTP starts and ends with %s",
+    async (outcome) => {
+      vi.useFakeTimers();
+      let release: (response: Response) => void = () => {};
+      const held = new Promise<Response>((resolve) => {
+        release = resolve;
+      });
+      const fetchMock = vi.mocked(fetch).mockResolvedValueOnce(shortRateLimit());
+      if (outcome === "network")
+        fetchMock.mockRejectedValueOnce(new Error("new request accepted; response lost"));
+      if (outcome === "deadline") fetchMock.mockImplementationOnce(() => held);
+      if (outcome === "5xx")
+        fetchMock.mockResolvedValueOnce(Response.json({ ok: false }, { status: 500 }));
+      if (outcome === "malformed")
+        fetchMock.mockResolvedValueOnce(Response.json({ ok: true, result: {} }));
+      try {
+        const result = sendTelegramReply(
+          config,
+          { chatId: -1001, messageThreadId: 7 },
+          "Approve?",
+          { lifecycle: true },
+        ).catch((error: unknown) => error);
+        await vi.advanceTimersByTimeAsync(1000);
+        if (outcome === "deadline") await vi.advanceTimersByTimeAsync(10_000);
+        const failure = await result;
+        expect(failure).toBeInstanceOf(Error);
+        expect(failure).not.toBeInstanceOf(TelegramReplyRateLimitError);
+        expect(fetch).toHaveBeenCalledTimes(2);
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        release(Response.json({ ok: true, result: { message_id: 55 } }));
+      }
+    },
+  );
+
+  it.each(["photo", "album", "chunks", "placeholder"] as const)(
+    "keeps accepted %s progress partial when a short-rejection retry is fenced",
+    async (kind) => {
+      vi.useFakeTimers();
+      const id = kind === "placeholder" ? 77 : 10;
+      vi.mocked(fetch)
+        .mockResolvedValueOnce(
+          Response.json({
+            ok: true,
+            result:
+              kind === "album" ? [{ message_id: 10 }, { message_id: 11 }] : { message_id: id },
+          }),
+        )
+        .mockResolvedValueOnce(shortRateLimit());
+      let guards = 0;
+      const startRequest = vi.fn(async (start: () => Promise<Response>) => {
+        if (++guards === 3) throw new Error("credential changed before retry");
+        return { request: start() };
+      });
+      const result = sendTelegramReply(
+        config,
+        {
+          chatId: -1001,
+          messageThreadId: 7,
+          ...(kind === "placeholder" ? { statusMessageId: 77 } : {}),
+        },
+        kind === "chunks" || kind === "placeholder" ? "x".repeat(5000) : "Approve?",
+        {
+          lifecycle: true,
+          startRequest,
+          images: kind === "album" ? [photo, photo] : kind === "photo" ? [photo] : [],
+        },
+      ).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(1000);
+      const failure = await result;
+      expect(failure).toBeInstanceOf(TelegramReplyPartialError);
+      expect(failure).not.toBeInstanceOf(TelegramReplyRateLimitError);
+      expect(failure).toMatchObject({ messageIds: kind === "album" ? [10, 11] : [id] });
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(startRequest).toHaveBeenCalledTimes(3);
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
   it.each(["photo", "album", "chunks", "placeholder"] as const)(
     "never claims keyboard acceptance when the guard retires after accepted %s",
     async (kind) => {
