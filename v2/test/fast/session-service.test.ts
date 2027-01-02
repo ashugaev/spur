@@ -66140,7 +66140,11 @@ describe("SessionService", () => {
     lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: process.pid });
     verifyPaneAgentLaunchMock.mockResolvedValue(true);
     readClaudeLaunchRegistrationMock.mockResolvedValue(true);
-    captureTmuxPaneMock.mockResolvedValue("────────\n❯\n────────");
+    captureTmuxPaneWithCursorMock.mockResolvedValue({
+      lines: ["────────", "❯", "────────"],
+      x: 2,
+      y: 1,
+    });
     mockTimerPromisesSleepWithFakeTimers();
     await service.get(id);
     // The recovered awaitingPrompt marker starts a runner even with no messages.
@@ -66223,7 +66227,11 @@ describe("SessionService", () => {
     lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: process.pid });
     verifyPaneAgentLaunchMock.mockResolvedValue(true);
     readClaudeLaunchRegistrationMock.mockResolvedValue(true);
-    captureTmuxPaneMock.mockResolvedValue("────────\n❯\n────────");
+    captureTmuxPaneWithCursorMock.mockResolvedValue({
+      lines: ["────────", "❯", "────────"],
+      x: 2,
+      y: 1,
+    });
     mockClaudeJsonlState("waiting");
     await service.get(id);
     expect(readClaudeLaunchRegistrationMock).toHaveBeenCalledWith(
@@ -66239,7 +66247,20 @@ describe("SessionService", () => {
   });
 
   describe("retained prompt readiness", () => {
-    const ready = "Claude Code\n────────\n❯\n────────\n  ⏵⏵ auto mode on";
+    const rule = "────────";
+    const ready = {
+      lines: [
+        "Claude Code",
+        rule,
+        "❯ ",
+        rule,
+        "  ⏵⏵ auto mode on",
+        "  ? for shortcuts",
+        "  status",
+      ],
+      x: 2,
+      y: 2,
+    };
     const captureFailureFor = (id: string) =>
       `tmux capture-pane failed while waiting for session "${id}" readiness`;
     const captureFailure = captureFailureFor("api-1");
@@ -66289,7 +66310,7 @@ describe("SessionService", () => {
           "scheduleDeliveryRunner",
         )
         .mockImplementation(() => {});
-      captureTmuxPaneMock.mockResolvedValue(ready);
+      captureTmuxPaneWithCursorMock.mockResolvedValue(ready);
       const result = await sessionServiceInternals(service).classifySessionRecord(record);
       expect(result.state).toBe("waiting");
       expect(readClaudeLaunchRegistrationMock).toHaveBeenCalledWith(
@@ -66299,7 +66320,7 @@ describe("SessionService", () => {
         }),
         process.pid,
       );
-      expect(captureTmuxPaneMock).toHaveBeenCalledWith(record.tmuxSession, 200, { fresh: true });
+      expect(captureTmuxPaneWithCursorMock).toHaveBeenCalledWith(record.tmuxSession);
       expect(sessions.get(record.id)?.error).toBeUndefined();
       expect(sessions.get(record.id)?.errorSource).toBeUndefined();
       expect(sessions.get(record.id)?.queuedMessages).toEqual({
@@ -66324,7 +66345,7 @@ describe("SessionService", () => {
         queuedMessages: { messages: ["pending"], awaitingPrompt: true },
       });
       const sessions = createSessionStore(record);
-      captureTmuxPaneMock.mockResolvedValue(ready);
+      captureTmuxPaneWithCursorMock.mockResolvedValue(ready);
       mockTimerPromisesSleepWithFakeTimers();
       const service = await createDisposedSessionService();
       const { deliveryRuns } = sessionServiceInternals(service);
@@ -66403,9 +66424,14 @@ describe("SessionService", () => {
 
     it.each([
       "dialog",
-      "unknown capture",
+      "missing or hidden cursor",
       "draft",
       "multiline draft",
+      "cursor on footer",
+      "prompt-shaped footer",
+      "cursor outside input column",
+      "indented prompt-shaped output",
+      "mismatched composer rules",
       "Codex continuation",
       "Codex blank first rows",
       "no registration",
@@ -66431,17 +66457,25 @@ describe("SessionService", () => {
       const service = await createDisposedSessionService({ realPaneGeneration: true });
       verifyPaneAgentLaunchMock.mockResolvedValue(scenario !== "unowned");
       readClaudeLaunchRegistrationMock.mockResolvedValue(scenario !== "no registration");
-      captureTmuxPaneWithCursorMock.mockResolvedValue({
-        lines:
-          scenario === "Codex blank first rows" ? ["›", "", "human draft"] : ["›", "other text"],
-        x: 2,
-        y: 0,
-      });
-      captureTmuxPaneMock.mockImplementation(async () => {
-        if (scenario === "dialog") return ready + "\nEnter to confirm · Esc to cancel";
-        if (scenario === "unknown capture") return null;
-        if (scenario === "draft") return ready + "\n❯ human draft";
-        if (scenario === "multiline draft") return "❯\nhuman draft\n────────\n? for shortcuts";
+      captureTmuxPaneWithCursorMock.mockImplementation(async () => {
+        if (scenario === "Codex continuation") return { lines: ["›", "other text"], x: 2, y: 0 };
+        if (scenario === "Codex blank first rows")
+          return { lines: ["›", "", "human draft"], x: 2, y: 0 };
+        if (scenario === "dialog")
+          return { ...ready, lines: [...ready.lines, "Enter to confirm · Esc to cancel"] };
+        if (scenario === "missing or hidden cursor") return null;
+        if (scenario === "draft")
+          return { ...ready, lines: ["Claude Code", rule, "❯ human draft", rule] };
+        if (scenario === "multiline draft")
+          return { ...ready, lines: ["Claude Code", rule, "❯ ", "  human draft", rule] };
+        if (scenario === "cursor on footer") return { ...ready, y: 4 };
+        if (scenario === "prompt-shaped footer")
+          return { ...ready, lines: [...ready.lines, "❯ ", rule], y: ready.lines.length };
+        if (scenario === "cursor outside input column") return { ...ready, x: 3 };
+        if (scenario === "indented prompt-shaped output")
+          return { ...ready, lines: ["Claude Code", rule, " ❯", rule] };
+        if (scenario === "mismatched composer rules")
+          return { ...ready, lines: ["Claude Code", rule, "❯ ", "────"] };
         if (scenario === "changed pane") {
           lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: process.ppid });
         }
@@ -66460,6 +66494,9 @@ describe("SessionService", () => {
       );
       if (scenario === "malformed native Claude root") {
         expect(readClaudeLaunchRegistrationMock).not.toHaveBeenCalled();
+      }
+      if (scenario === "changed pane") {
+        expect(captureTmuxPaneWithCursorMock).toHaveBeenCalledWith(record.tmuxSession);
       }
       expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
       expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();

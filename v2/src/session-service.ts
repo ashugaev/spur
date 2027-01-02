@@ -44832,17 +44832,18 @@ export class SessionService {
         !(await readClaudeLaunchRegistration(claudeRegistration, ownership.generation.panePid))
       )
         return false;
-      const pane = await captureTmuxPane(session.tmuxSession, 200, { fresh: true });
-      if (!pane || claudeStartupDialog(pane)) return false;
-      // The lower composer rule must immediately follow the empty input row.
-      const tail = pane
-        .trimEnd()
-        .split("\n")
-        .slice(-4)
-        .map((line) => line.trim())
-        .reverse();
-      const prompt = tail.findIndex((line) => line.startsWith("❯"));
-      if (tail[prompt] !== "❯" || !/^─+$/.test(tail[prompt - 1] ?? "")) return false;
+      const pane = await captureTmuxPaneWithCursor(session.tmuxSession);
+      if (!pane || pane.x !== 2) return false;
+      const rule = pane.lines[pane.y - 1]?.trimEnd();
+      if (
+        pane.lines[pane.y]?.trimEnd() !== "❯" ||
+        !rule ||
+        !/^─+$/.test(rule) ||
+        rule !== pane.lines[pane.y + 1]?.trimEnd() ||
+        claudeStartupDialog(pane.lines.join("\n"))
+      ) {
+        return false;
+      }
     } else {
       const pane = await captureTmuxPaneWithCursor(session.tmuxSession, { styled: true });
       if (!pane || pane.x !== 2) return false;
