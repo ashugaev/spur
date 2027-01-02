@@ -70,6 +70,23 @@ describe("durable Telegram consent retry authority", () => {
     expect(readTelegramConsentRetries(dataDir, "api-1")).toEqual([]);
   });
 
+  it("preserves newer request permission when a late rejected create records an older hold", () => {
+    const newer = recordTelegramConsentRetry(dataDir, {
+      ...delivery(),
+      requestId: "challenge-b",
+    });
+    const older = recordTelegramConsentRetry(dataDir, {
+      ...delivery(),
+      kind: "create",
+      allocationAttemptId: "old-allocation",
+      serverRetryAt: Date.now() + 120_000,
+    });
+    expect(readTelegramConsentRetries(dataDir, "api-1")).toEqual([newer, older]);
+    vi.setSystemTime(Date.now() + 120_000);
+    expect(consumeTelegramConsentRetry(dataDir, older)).toBe(true);
+    expect(readTelegramConsentRetries(dataDir, "api-1")).toEqual([newer]);
+  });
+
   it("retains route and credential deadlines without shortening an existing hold", () => {
     recordTelegramConsentRetry(dataDir, delivery());
     recordTelegramConsentRetry(dataDir, { ...delivery(), retryAt: Date.now() + 60_000 });

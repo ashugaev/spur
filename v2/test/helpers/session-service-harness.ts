@@ -989,6 +989,7 @@ vi.mock("../../src/metadata.js", async (importOriginal) => {
     findTelegramQuestionMessages: actual.findTelegramQuestionMessages,
     findTelegramChoice: actual.findTelegramChoice,
     takeTelegramChoice: actual.takeTelegramChoice,
+    commitTelegramOffer: actual.commitTelegramOffer,
     requestGitHubMergeConflictRestoreReplay: requestGitHubMergeConflictRestoreReplayMock,
     writeTelegramBindings: writeTelegramBindingsMock,
     writeTelegramReplyTarget: writeTelegramReplyTargetMock,

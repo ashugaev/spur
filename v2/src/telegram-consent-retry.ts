@@ -112,9 +112,9 @@ export function recordTelegramConsentRetry(
   writePersistedEntries(retryPath(dataDir, entry.sessionId), [
     ...previous.filter(
       (existing) =>
-        existing.requestId === entry.requestId &&
-        (existing.kind !== entry.kind ||
-          !sameTelegramConsentRetryRoute(existing.route, entry.route)),
+        existing.requestId !== entry.requestId ||
+        existing.kind !== entry.kind ||
+        !sameTelegramConsentRetryRoute(existing.route, entry.route),
     ),
     proof,
   ]);

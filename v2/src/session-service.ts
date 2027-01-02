@@ -467,6 +467,7 @@ import {
   retainTelegramGeneralQuestionRoutes,
   findTelegramQuestionMessages,
   writeTelegramOffer,
+  commitTelegramOffer,
   findTelegramChoice,
   takeTelegramChoice,
   retireTelegramSessionChoices,
@@ -14475,11 +14476,10 @@ export class SessionService {
           if (
             readTelegramConsentRetries(this.config.dataDir, sessionId).some(
               (retry) =>
-                retry.requestId === request.id &&
                 retry.retryAt > Date.now() &&
-                (retry.kind === "delivery" ||
-                  topic?.messageThreadId === undefined ||
-                  (retry.serverRetryAt ?? 0) > Date.now()) &&
+                ((retry.kind === "create" && (retry.serverRetryAt ?? 0) > Date.now()) ||
+                  (retry.requestId === request.id &&
+                    (retry.kind === "delivery" || topic?.messageThreadId === undefined))) &&
                 this.telegramConsentRouteMatches(session, retry.route),
             )
           )
@@ -15448,13 +15448,15 @@ export class SessionService {
         if (deliveryRetry && !consentPost) return null;
         if (deliveryRetry && deliveryRetry.retryAt > Date.now()) return null;
         if (consentRoute && attempt) {
-          const createRetry = this.telegramConsentRetryFor(
-            sessionId,
-            attempt.id,
-            "create",
-            consentRoute,
-          );
-          if ((createRetry?.serverRetryAt ?? 0) > Date.now()) return null;
+          if (
+            readTelegramConsentRetries(this.config.dataDir, sessionId).some(
+              (retry) =>
+                retry.kind === "create" &&
+                (retry.serverRetryAt ?? 0) > Date.now() &&
+                sameTelegramConsentRetryRoute(retry.route, consentRoute),
+            )
+          )
+            return null;
         }
         if (questionMarker !== undefined) {
           if (current.target.lastPostedQuestion === questionMarker) return null;
@@ -15488,7 +15490,13 @@ export class SessionService {
         });
         const choiceDataDir = this.config.dataDir;
         if (choices.length > 0)
-          writeTelegramOffer(choiceDataDir, target.projectId, target.sourceId, choices);
+          writeTelegramOffer(
+            choiceDataDir,
+            target.projectId,
+            target.sourceId,
+            choices,
+            attempt?.kind === "consent",
+          );
         this.claimTelegramPlaceholder(sessionId, target);
         return { ...current, target, choices, choiceDataDir, consentRoute, deliveryRetry };
       });
@@ -15513,6 +15521,15 @@ export class SessionService {
               )
                 return null;
               if (consentRoute && consentPost && attempt) {
+                if (
+                  !this.telegramConsentPostIsCurrent(
+                    sessionId,
+                    attempt.id,
+                    consentPost,
+                    consentRoute,
+                  )
+                )
+                  throw new Error("Telegram consent authority changed before request");
                 if (!deliveryRetryConsumed) {
                   const currentRetry = this.telegramConsentRetryFor(
                     sessionId,
@@ -15552,6 +15569,47 @@ export class SessionService {
             : {}),
           ...(options.images?.length ? { images: options.images } : {}),
         });
+        if (result.messageIds.length > 0 && attempt?.kind === "consent") {
+          const cleanup = await this.withWorkspaceLifecycleLocks(sessionId, async () => {
+            const offered = choices[0];
+            if (offered)
+              commitTelegramOffer(
+                choiceDataDir,
+                target.projectId,
+                target.sourceId,
+                offered.offerId,
+              );
+            const placeholder = deliveryRetry?.placeholder;
+            if (
+              !placeholder ||
+              placeholder.messageId === target.statusMessageId ||
+              placeholder.messageThreadId !== target.messageThreadId ||
+              !consentPost ||
+              !consentRoute ||
+              !this.telegramConsentPostIsCurrent(
+                sessionId,
+                attempt.id,
+                consentPost,
+                consentRoute,
+              ) ||
+              !this.telegramAssignmentMatches(sessionId, target) ||
+              readTelegramReplyTarget(this.config.dataDir, sessionId)?.statusMessageId ===
+                placeholder.messageId
+            )
+              return null;
+            return {
+              request: deleteTelegramMessage(source, target.chatId, placeholder.messageId),
+            };
+          });
+          if (cleanup)
+            await cleanup.request.catch((error: unknown) => {
+              this.logTelegramNoticeFailure(
+                sessionId,
+                "superseded placeholder deletion",
+                telegramErrorDetail(error, source.token),
+              );
+            });
+        }
       } catch (error) {
         if (
           attempt?.kind === "consent" &&
@@ -28230,21 +28288,14 @@ export class SessionService {
     )
       pending = null;
     if (pending?.phase === "creating" && consent) {
-      const rejected = this.telegramConsentRetryFor(
-        sessionId,
-        consent.requestId,
-        "create",
-        pending.route,
+      const creating = pending;
+      const rejected = readTelegramConsentRetries(dataDir, sessionId).find(
+        (retry) =>
+          retry.kind === "create" &&
+          retry.allocationAttemptId === creating.attemptId &&
+          sameTelegramConsentRetryRoute(retry.route, creating.route),
       );
-      if (
-        rejected?.allocationAttemptId === pending.attemptId &&
-        this.telegramConsentPostIsCurrent(
-          sessionId,
-          consent.requestId,
-          consent.posting,
-          pending.route,
-        )
-      ) {
+      if (rejected) {
         finishTelegramAllocation(dataDir, pending, "rejected");
         pending = null;
       }
@@ -28276,6 +28327,18 @@ export class SessionService {
         "Telegram source is not a configured forum; check chatId",
       );
     }
+    const allocationRoute =
+      route ?? this.telegramRouteSnapshot(provenance, stored || origin ? "retained" : "default");
+    if (
+      consent &&
+      readTelegramConsentRetries(dataDir, sessionId).some(
+        (retry) =>
+          retry.kind === "create" &&
+          (retry.serverRetryAt ?? 0) > Date.now() &&
+          sameTelegramConsentRetryRoute(retry.route, allocationRoute),
+      )
+    )
+      return { kind: "disabled" };
     if (reusable) {
       retireTelegramLegacyState(this.config.dataDir, projectId, sourceId, sessionId, existing);
       return {
@@ -28300,46 +28363,58 @@ export class SessionService {
       sessionId,
       attemptId: randomUUID(),
       ...(route && session.handoffSourceId ? { handoffSourceId: session.handoffSourceId } : {}),
-      route:
-        route ?? this.telegramRouteSnapshot(provenance, stored || origin ? "retained" : "default"),
+      route: allocationRoute,
       phase: "creating",
     };
     const createRetry = consent
       ? this.telegramConsentRetryFor(sessionId, consent.requestId, "create", allocation.route)
       : undefined;
     if (createRetry && createRetry.retryAt > Date.now()) return { kind: "disabled" };
-    writeTelegramAllocation(this.config.dataDir, allocation);
-    if (allocation.handoffSourceId)
-      writeTelegramHandoffAllocation(this.config.dataDir, allocation.handoffSourceId, allocation);
-    if (consent) {
-      if (createRetry && !consumeTelegramConsentRetry(dataDir, createRetry))
-        throw new Error("Telegram consent retry proof unavailable before topic creation");
-      if (
-        !this.telegramConsentPostIsCurrent(
-          sessionId,
-          consent.requestId,
-          consent.posting,
-          allocation.route,
-        )
-      )
-        throw new Error("Telegram consent authority changed before topic creation");
-    }
+    const ownsCreating = (): boolean => {
+      const current = readTelegramAllocation(dataDir, sessionId);
+      return current?.attemptId === allocation.attemptId && current.phase === "creating";
+    };
+    const finishUnsent = (): void => {
+      if (ownsCreating()) finishTelegramAllocation(dataDir, allocation, "rejected");
+    };
     let topicId: number;
+    let started = false;
     this.telegramTopicCreatesInFlight.add(sessionId);
     try {
+      writeTelegramAllocation(dataDir, allocation);
+      if (allocation.handoffSourceId)
+        writeTelegramHandoffAllocation(dataDir, allocation.handoffSourceId, allocation);
+      if (consent) {
+        if (
+          !this.telegramConsentPostIsCurrent(
+            sessionId,
+            consent.requestId,
+            consent.posting,
+            allocation.route,
+          )
+        )
+          throw new Error("Telegram consent authority changed before topic creation");
+        if (createRetry && !consumeTelegramConsentRetry(dataDir, createRetry))
+          throw new Error("Telegram consent retry proof unavailable before topic creation");
+        if (
+          !this.telegramConsentPostIsCurrent(
+            sessionId,
+            consent.requestId,
+            consent.posting,
+            allocation.route,
+          )
+        )
+          throw new Error("Telegram consent authority changed before topic creation");
+      }
+      started = true;
       topicId = await createTelegramTopic(creationSource, chatId, name);
     } catch (error) {
+      if (!started) {
+        finishUnsent();
+        throw error;
+      }
       if (telegramCreateWasRejected(error)) {
-        if (consent) {
-          if (
-            !this.telegramConsentPostIsCurrent(
-              sessionId,
-              consent.requestId,
-              consent.posting,
-              allocation.route,
-            )
-          )
-            throw error;
+        if (consent && ownsCreating()) {
           // Rejection certainty comes from the typed transport predicate above.
           const serverDelay =
             typeof error === "object" &&
@@ -28362,22 +28437,13 @@ export class SessionService {
             retryAt: now + Math.max(TELEGRAM_CONSENT_CREATE_RETRY_MS, serverDelay ?? 0),
             ...(serverDelay !== undefined ? { serverRetryAt: now + serverDelay } : {}),
           });
-          if (
-            !this.telegramConsentPostIsCurrent(
-              sessionId,
-              consent.requestId,
-              consent.posting,
-              allocation.route,
-            )
-          )
-            throw error;
         }
-        finishTelegramAllocation(this.config.dataDir, allocation, "rejected");
+        finishUnsent();
         throw new TelegramCreateRejectedError(allocation.route);
       }
       const detail = telegramErrorDetail(error, creationSource.token);
       if (telegramCreateNeverSent(error)) {
-        finishTelegramAllocation(this.config.dataDir, allocation, "rejected");
+        finishUnsent();
         throw new InvalidSourceReplyInputError(
           `Telegram topic creation not sent (${detail}); next notice retries`,
         );

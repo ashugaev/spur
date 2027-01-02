@@ -4688,22 +4688,44 @@ export function readTelegramChoices(
   projectId: string,
   sourceId: string,
 ): TelegramChoice[] {
+  return readTelegramChoiceStore(dataDir, projectId, sourceId).choices;
+}
+
+function readTelegramChoiceStore(
+  dataDir: string,
+  projectId: string,
+  sourceId: string,
+): { choices: TelegramChoice[]; pendingOfferIds: string[] } {
   const path = telegramChoiceFilePath(dataDir, projectId, sourceId);
-  if (!existsSync(path)) return [];
+  const empty = { choices: [], pendingOfferIds: [] };
+  if (!existsSync(path)) return empty;
   let parsed: unknown;
   try {
     parsed = JSON.parse(readFileSync(path, "utf-8"));
   } catch {
-    return [];
+    return empty;
   }
-  if (!parsed || typeof parsed !== "object") return [];
+  if (!parsed || typeof parsed !== "object") return empty;
   const choices = (parsed as { choices?: unknown }).choices;
-  if (!Array.isArray(choices)) return [];
+  if (!Array.isArray(choices)) return empty;
+  const pendingOfferIds = (parsed as { pendingOfferIds?: unknown }).pendingOfferIds;
+  if (
+    pendingOfferIds !== undefined &&
+    (!Array.isArray(pendingOfferIds) ||
+      !pendingOfferIds.every((id): id is string => typeof id === "string" && id.length > 0))
+  )
+    throw new Error("Invalid pending Telegram offers");
   const now = Date.now();
-  return choices.filter(
+  const live = choices.filter(
     (choice): choice is TelegramChoice =>
       isTelegramChoice(choice) && Date.parse(choice.expiresAt) > now,
   );
+  return {
+    choices: live,
+    pendingOfferIds: (pendingOfferIds ?? []).filter((id) =>
+      live.some((choice) => choice.offerId === id),
+    ),
+  };
 }
 
 function isRequestBoundChoice(choice: TelegramChoice): boolean {
@@ -4745,9 +4767,21 @@ function writeTelegramChoices(
   projectId: string,
   sourceId: string,
   choices: TelegramChoice[],
+  pendingOfferIds = readTelegramChoiceStore(dataDir, projectId, sourceId).pendingOfferIds,
 ): void {
+  const pending = new Set(
+    pendingOfferIds.filter((id) => choices.some((choice) => choice.offerId === id)),
+  );
+  const committed = new Set(
+    capTelegramChoices(choices.filter((choice) => !pending.has(choice.offerId))).map(
+      (choice) => choice.offerId,
+    ),
+  );
   writeJsonFile(telegramChoiceFilePath(dataDir, projectId, sourceId), {
-    choices: capTelegramChoices(choices),
+    choices: choices.filter(
+      (choice) => pending.has(choice.offerId) || committed.has(choice.offerId),
+    ),
+    pendingOfferIds: [...pending],
   });
 }
 
@@ -4760,11 +4794,34 @@ export function writeTelegramOffer(
   projectId: string,
   sourceId: string,
   choices: TelegramChoice[],
+  pending = false,
 ): void {
-  writeTelegramChoices(dataDir, projectId, sourceId, [
-    ...readTelegramChoices(dataDir, projectId, sourceId),
-    ...choices,
-  ]);
+  const current = readTelegramChoiceStore(dataDir, projectId, sourceId);
+  writeTelegramChoices(
+    dataDir,
+    projectId,
+    sourceId,
+    [...current.choices, ...choices],
+    [...current.pendingOfferIds, ...(pending ? choices.map((choice) => choice.offerId) : [])],
+  );
+}
+
+/** Commits an existing offer after delivery, without recreating a consumed offer. */
+export function commitTelegramOffer(
+  dataDir: string,
+  projectId: string,
+  sourceId: string,
+  offerId: string,
+): void {
+  const current = readTelegramChoiceStore(dataDir, projectId, sourceId);
+  if (!current.pendingOfferIds.includes(offerId)) return;
+  writeTelegramChoices(
+    dataDir,
+    projectId,
+    sourceId,
+    current.choices,
+    current.pendingOfferIds.filter((id) => id !== offerId),
+  );
 }
 
 /** Retires every choice of one session in one chat, request-bound included. */
