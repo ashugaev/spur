@@ -15522,7 +15522,7 @@ export class SessionService {
       try {
         result = await sendTelegramReply(source, target, text, {
           ...(attempt?.kind === "consent" ? { lifecycle: true } : {}),
-          startRequest: (start) =>
+          startRequest: (start, signal) =>
             this.withWorkspaceLifecycleLocks(sessionId, async () => {
               if (!(await requestIsCurrent()) || menuAnswered()) return null;
               if (!this.telegramAssignmentMatches(sessionId, target)) return null;
@@ -15554,6 +15554,7 @@ export class SessionService {
                   );
                   if (currentRetry?.id !== deliveryRetry?.id)
                     throw new Error("Telegram consent retry proof changed before request");
+                  signal?.throwIfAborted();
                   if (
                     deliveryRetry &&
                     !consumeTelegramConsentRetry(this.config.dataDir, deliveryRetry)

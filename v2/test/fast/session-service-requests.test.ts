@@ -5614,6 +5614,76 @@ describe("SessionService requests", () => {
         },
       );
 
+      it("keeps due retry proof after a queued guard expires and recovers after restart", async () => {
+        const first = await durableRateLimitFixture("delivery");
+        let service = first.service;
+        let release: () => void = () => {};
+        const held = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        let locked: () => void = () => {};
+        const acquired = new Promise<void>((resolve) => {
+          locked = resolve;
+        });
+        let blocking: Promise<void> | undefined;
+        let posting: Promise<void> | undefined;
+        const unhandled = vi.fn();
+        process.on("unhandledRejection", unhandled);
+        try {
+          vi.setSystemTime(Date.now() + 120_000);
+          const proof = readTelegramConsentRetries(TEST_DATA_DIR, "api-1");
+          const marker = readTelegramReplyTargetMock().attemptedNotices;
+          const internals = service as unknown as {
+            withWorkspaceLifecycleLocks<T>(id: string, task: () => Promise<T>): Promise<T>;
+          };
+          const realReply = sendTelegramReplyMock.getMockImplementation();
+          if (!realReply) throw new Error("missing real reply fixture");
+          sendTelegramReplyMock.mockImplementationOnce((source, target, text, options) => {
+            blocking = internals.withWorkspaceLifecycleLocks("api-1", async () => {
+              locked();
+              await held;
+            });
+            return realReply(source, target, text, options);
+          });
+          posting = (await consentNotice(service))();
+          await acquired;
+          await vi.advanceTimersByTimeAsync(10_000);
+          release();
+          await blocking;
+          await posting;
+          await service.settleBackgroundSpawns();
+          expect(first.fetch).toHaveBeenCalledOnce();
+          expect(readTelegramConsentRetries(TEST_DATA_DIR, "api-1")).toEqual(proof);
+          expect(readTelegramReplyTargetMock().attemptedNotices).toEqual(marker);
+          expect(unhandled).not.toHaveBeenCalled();
+          service.dispose();
+          await service.settleBackgroundSpawns();
+          service = await createService();
+          await useRealTelegramReplies();
+          first.fetch.mockResolvedValueOnce(
+            Response.json({ ok: true, result: { message_id: 55 } }),
+          );
+          const notify = await consentNotice(service);
+          await notify();
+          expect(first.fetch).toHaveBeenCalledTimes(2);
+          expect(readTelegramConsentRetries(TEST_DATA_DIR, "api-1")).toEqual([]);
+          await notify();
+          expect(first.fetch).toHaveBeenCalledTimes(2);
+          expect(unhandled).not.toHaveBeenCalled();
+        } finally {
+          release();
+          service.dispose();
+          try {
+            await blocking;
+            await posting;
+            await service.settleBackgroundSpawns();
+          } finally {
+            process.off("unhandledRejection", unhandled);
+          }
+          expect(vi.getTimerCount()).toBe(0);
+        }
+      });
+
       it.each(["request", "source", "credential", "job", "write failure"] as const)(
         "starts no HTTP when retry consumption encounters %s",
         async (change) => {

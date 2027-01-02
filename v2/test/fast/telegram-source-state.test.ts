@@ -717,11 +717,17 @@ describe("Telegram message acceptance uncertainty", () => {
       release = resolve;
     });
     let guards = 0;
+    const admissions = vi.fn();
     const unhandled = vi.fn();
     process.on("unhandledRejection", unhandled);
-    const startRequest = vi.fn(async (start: () => Promise<Response>) => {
+    const startRequest = vi.fn(async (start: () => Promise<Response>, signal?: AbortSignal) => {
       if (++guards > 1) await held;
-      return { request: start() };
+      expect(signal).toBeInstanceOf(AbortSignal);
+      signal?.throwIfAborted();
+      admissions();
+      const request = start();
+      expect(vi.mocked(fetch).mock.calls[0]?.[1]?.signal).toBe(signal);
+      return { request };
     });
     try {
       const result = sendTelegramReply(config, { chatId: -1001, messageThreadId: 7 }, "Approve?", {
@@ -735,10 +741,12 @@ describe("Telegram message acceptance uncertainty", () => {
       await vi.advanceTimersByTimeAsync(10_000);
       expect(await result).toBeInstanceOf(TelegramReplyRateLimitError);
       expect(await result).toMatchObject({ retryAfterMs: 0 });
+      expect(startRequest.mock.calls[1]?.[1]?.aborted).toBe(true);
       release();
       expect(await lateResult).toBeInstanceOf(Error);
       await vi.advanceTimersByTimeAsync(0);
       expect(fetch).toHaveBeenCalledOnce();
+      expect(admissions).toHaveBeenCalledOnce();
       expect(unhandled).not.toHaveBeenCalled();
       expect(vi.getTimerCount()).toBe(0);
     } finally {
