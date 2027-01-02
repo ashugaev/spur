@@ -2476,6 +2476,7 @@ export async function killBoundTmuxLaunch(binding: TmuxLaunchBinding): Promise<b
     `#{==:#{pane_dead},${binding.dead ? 1 : 0}}`,
     "#{==:#{session_windows},1}",
     "#{==:#{window_panes},1}",
+    "#{==:#{window_linked_sessions},1}",
   ];
   const predicate = checks.reduce((left, right) => `#{&&:${left},${right}}`);
   try {

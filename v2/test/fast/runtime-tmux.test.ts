@@ -660,6 +660,7 @@ describe("runtime-tmux", () => {
         expect(args?.[4]).toContain(`#{${value}}`);
       expect(args?.[4]).toContain("#{==:#{session_windows},1}");
       expect(args?.[4]).toContain("#{==:#{window_panes},1}");
+      expect(args?.[4]).toContain("#{==:#{window_linked_sessions},1}");
       expect(args?.[5]).toBe(
         "display-message -p GUARDED ; kill-session -t '$7' ; list-sessions -F 'SESSION:#{session_id}'",
       );
