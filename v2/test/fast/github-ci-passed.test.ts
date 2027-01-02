@@ -28,6 +28,7 @@ import type {
   SessionRecord,
 } from "../../src/types.js";
 import type * as workspaceModule from "../../src/workspace.js";
+import { writeWorkspaceState } from "../../src/workspace-store.js";
 import { createTempDir } from "../helpers/common.js";
 
 const { gh } = vi.hoisted(() => ({ gh: vi.fn() }));
@@ -128,15 +129,18 @@ async function fixture() {
   const input = {
     oid: head,
     state: "OPEN",
+    pr: owner.pr,
     headRepository: { nameWithOwner: "acme/api" } as { nameWithOwner: string } | null,
     checks: [check("Quality", "PENDING")],
     rules: async (): Promise<unknown> => requiredRules,
     classic: classicPolicy as unknown,
+    ciResponse: async () => {},
+    reviewResponse: async () => {},
   };
   const prReads = vi.fn();
   const ciReads = vi.fn();
   gh.mockImplementation(async (_cwd: string, ...args: string[]) => {
-    if (args.includes("repos/acme/api/rules/branches/main")) {
+    if (args.includes(`repos/${input.pr?.repo}/rules/branches/main`)) {
       expect(args).toEqual(expect.arrayContaining(["--method", "GET", "--paginate", "--slurp"]));
       return JSON.stringify(await input.rules());
     }
@@ -144,11 +148,11 @@ async function fixture() {
       return JSON.stringify(input.classic);
     if (args.some((arg) => arg.includes("query GitHubCiObservation"))) {
       ciReads();
-      return JSON.stringify({
+      const response = JSON.stringify({
         data: {
           r: {
             pullRequest: {
-              state: "OPEN",
+              state: input.state,
               mergeable: "MERGEABLE",
               headRefOid: input.oid,
               baseRefOid: "base",
@@ -163,16 +167,18 @@ async function fixture() {
           },
         },
       });
+      if (args.some((arg) => arg.includes("query GitHubCiObservation("))) await input.ciResponse();
+      return response;
     }
     if (!args.some((arg) => arg.includes("a0:pullRequest(")))
       throw new Error("Unexpected GitHub request");
     prReads();
-    return JSON.stringify({
+    const response = JSON.stringify({
       data: {
         r: {
           a0: {
             id: "PR_42",
-            ...owner.pr,
+            ...input.pr,
             title: "Keep CI green",
             state: input.state,
             isDraft: false,
@@ -187,6 +193,8 @@ async function fixture() {
         },
       },
     });
+    await input.reviewResponse();
+    return response;
   });
   return {
     owner,
@@ -719,6 +727,136 @@ it("retires an undelivered wake from a fresh terminal PR read even after the for
   await vi.waitFor(() => expect(pendingWake(test)).toBeUndefined());
   expect([...test.readHeads().values()]).toEqual([expect.objectContaining({ routes: [] })]);
   expect(deliver).not.toHaveBeenCalled();
+});
+
+it("recovers retirement after restart between the terminal snapshot and ledger writes", async () => {
+  const test = await fixture();
+  const source = await prepareReadyWake(test);
+  test.input.state = "CLOSED";
+  const metadata = await import("../../src/metadata.js");
+  const failRetirement = vi.spyOn(metadata, "writeGitHubCiHeads").mockImplementationOnce(() => {
+    throw new Error("Interrupted CI retirement");
+  });
+  try {
+    await test.poll(source);
+    expect(failRetirement).toHaveBeenCalledOnce();
+  } finally {
+    failRetirement.mockRestore();
+  }
+  await source.stop();
+  expect(
+    readReviewSourceSnapshot(test.dataDir, "github", "api", "pr-watch", test.owner.id)?.signals.has(
+      "closed:42",
+    ),
+  ).toBe(true);
+  expect([...test.readHeads().values()]).toEqual([expect.objectContaining({ routes: ["green"] })]);
+
+  const restarted = await test.start();
+  await test.poll(restarted);
+  expect([...test.readHeads().values()]).toEqual([expect.objectContaining({ routes: [] })]);
+  expect(test.wakes()).toHaveLength(1);
+});
+
+function holdResponse<T>(value: T) {
+  let release!: () => void;
+  const pending = new Promise<T>((resolve) => {
+    release = () => resolve(value);
+  });
+  return { respond: vi.fn(() => pending), release };
+}
+
+it.each(["CLOSED", "OPEN"])(
+  "rechecks a terminal snapshot when a wake arrives during the lookup and GitHub is %s",
+  async (currentState) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const test = await fixture();
+    const source = await test.start();
+    await test.poll(source);
+    expect([...test.readHeads().values()]).toEqual([null]);
+
+    const review = holdResponse(undefined);
+    const ci = holdResponse(undefined);
+    const policy = holdResponse(requiredRules);
+    test.input.checks = [check("Quality", "SUCCESS")];
+    if (currentState === "OPEN") test.input.rules = policy.respond;
+    else test.input.ciResponse = ci.respond;
+    try {
+      await test.poll(source);
+      expect(currentState === "OPEN" ? policy.respond : ci.respond).toHaveBeenCalledOnce();
+      test.input.state = "CLOSED";
+      test.input.reviewResponse = review.respond;
+      await test.poll(source);
+      expect(review.respond).toHaveBeenCalledOnce();
+      expect([...test.readHeads().values()]).toEqual([null]);
+
+      // Reopen while its earlier CLOSED response is still blocked. The detached
+      // CI lookup can now prove green on that same head.
+      test.input.state = currentState;
+      policy.release();
+      ci.release();
+      await vi.waitFor(() => expect(test.wakes()).toHaveLength(1));
+      expect([...test.readHeads().values()]).toEqual([
+        expect.objectContaining({ routes: ["green"] }),
+      ]);
+    } finally {
+      policy.release();
+      ci.release();
+      review.release();
+    }
+    await vi.waitFor(() =>
+      expect(
+        readReviewSourceSnapshot(
+          test.dataDir,
+          "github",
+          "api",
+          "pr-watch",
+          test.owner.id,
+        )?.signals.has("closed:42"),
+      ).toBe(true),
+    );
+    expect([...test.readHeads().values()]).toEqual([
+      expect.objectContaining({ routes: ["green"] }),
+    ]);
+
+    await source.stop();
+    await test.poll(await test.start());
+    const deliver = acceptingDelivery();
+    const controller = startCiTriggers(test, deliver);
+    if (currentState === "OPEN") {
+      await vi.waitFor(() => expect(pendingWake(test)?.batch.sessionId).toBe(test.owner.id));
+      passSendWindow();
+      controller.nudgeSession(test.owner.id);
+      await vi.waitFor(() => expect(pendingWake(test)).toBeUndefined());
+      expect(deliver).toHaveBeenCalledOnce();
+    } else {
+      expect([...test.readHeads().values()]).toEqual([expect.objectContaining({ routes: [] })]);
+      expect(pendingWake(test)).toBeUndefined();
+      expect(deliver).not.toHaveBeenCalled();
+    }
+    expect(test.wakes()).toHaveLength(1);
+  },
+);
+
+it("polls a rebound PR with the same number despite the previous repo's terminal snapshot", async () => {
+  const test = await fixture();
+  const source = await prepareReadyWake(test);
+  test.input.state = "CLOSED";
+  await test.poll(source);
+  expect([...test.readHeads().values()]).toEqual([expect.objectContaining({ routes: [] })]);
+
+  const pr = { number: 42, url: "https://github.com/acme/rebound/pull/42", repo: "acme/rebound" };
+  writeWorkspaceState(test.dataDir, test.owner.id, { pr });
+  test.input.pr = pr;
+  test.input.state = "OPEN";
+  test.input.checks = [check("Quality", "PENDING")];
+  await test.poll(source);
+  test.input.checks = [check("Quality", "SUCCESS")];
+  await test.poll(source);
+  expect(test.wakes()).toHaveLength(2);
+  expect([...test.readHeads().values()]).toEqual([
+    expect.objectContaining({ repo: "acme/api", routes: [] }),
+    expect.objectContaining({ repo: "acme/rebound", routes: ["green"] }),
+  ]);
 });
 
 it("admits a healthy wake and retries an unreadable earlier source independently", async () => {
