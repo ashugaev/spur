@@ -62,6 +62,7 @@ import type { InterfaceConsent } from "../../src/review-interface-consent.js";
 import type { SessionAttentionEvent } from "../../src/session-request.js";
 import {
   TelegramReplyPartialError,
+  type TelegramInlineButton,
   type TelegramPhoto,
   type createTelegramTopic,
   type sendTelegramReply,
@@ -211,6 +212,12 @@ const telegramSource = {
   chatId: -1001,
   allowedUsers: [123],
 };
+
+function requireApiProject(config: Awaited<ReturnType<typeof createService>>["config"]) {
+  const project = config.projects.api;
+  if (!project) throw new Error("missing api fixture project");
+  return project;
+}
 
 // Monitor-driven service bound to a forum topic; the first tick is the baseline.
 async function telegramService(record?: SessionRecord, consentAttempt?: string) {
@@ -4044,11 +4051,12 @@ describe("SessionService requests", () => {
   });
 
   describe("interface consent", () => {
+    const consentQuestion = { question: "Approve run --dry-run?", options: [], images: [] };
     const consentDeclaration = {
       state: "needs_input" as const,
       revision: 0,
       agentLaunchId: "launch-a",
-      questions: [{ question: "Approve run --dry-run?", options: [], images: [] }],
+      questions: [consentQuestion],
       interfaceManifest: {
         version: 1,
         repository: "owner/repo",
@@ -4100,9 +4108,9 @@ describe("SessionService requests", () => {
         const service = await telegramService();
         try {
           const config = service.config;
-          const sources = config.projects.api.sources;
+          const sources = requireApiProject(config).sources;
           const target = readTelegramReplyTargetMock();
-          config.projects.api.sources = {};
+          requireApiProject(config).sources = {};
           readTelegramReplyTargetMock.mockReturnValue(null);
           await service.writeTaskStatus("api-1", consentDeclaration);
           const original = await service.readTaskStatus("api-1");
@@ -4111,7 +4119,7 @@ describe("SessionService requests", () => {
           expect(sendTelegramReplyMock).not.toHaveBeenCalled();
           expect(writeTelegramOfferMock).not.toHaveBeenCalled();
 
-          config.projects.api.sources = sources;
+          requireApiProject(config).sources = sources;
           readTelegramReplyTargetMock.mockReturnValue(target);
           await advanceTicks(3);
           expect(sendTelegramReplyMock).toHaveBeenCalledOnce();
@@ -4352,7 +4360,7 @@ describe("SessionService requests", () => {
               .spyOn(globalThis, "fetch")
               .mockRejectedValue(new Error("unexpected request"))
               .mockImplementationOnce(async () => {
-                service.config.projects.api.sources.agentChat = {
+                requireApiProject(service.config).sources.agentChat = {
                   ...telegramSource,
                   token: "rotated",
                 };
@@ -4384,7 +4392,7 @@ describe("SessionService requests", () => {
               await service.settleBackgroundSpawns();
               service = await createService();
               await useRealTelegramReplies();
-              service.config.projects.api.sources.agentChat = {
+              requireApiProject(service.config).sources.agentChat = {
                 ...telegramSource,
                 token: "rotated",
               };
@@ -4393,7 +4401,7 @@ describe("SessionService requests", () => {
             await notify();
             expect(fetch).toHaveBeenCalledOnce();
             expect(readTelegramConsentRetries(TEST_DATA_DIR, "api-1")).toEqual(proof);
-            service.config.projects.api.sources.agentChat = telegramSource;
+            requireApiProject(service.config).sources.agentChat = telegramSource;
             fetch.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 55 } }));
             await notify();
             expect(fetch).toHaveBeenCalledTimes(2);
@@ -4421,14 +4429,14 @@ describe("SessionService requests", () => {
           writeTelegramOfferMock.mockImplementation(actual.writeTelegramOffer);
           await service.writeTaskStatus("api-1", {
             ...consentDeclaration,
-            questions: [{ ...consentDeclaration.questions[0], images: ["a.png"] }],
+            questions: [{ ...consentQuestion, images: ["a.png"] }],
           });
           const fetch = vi
             .spyOn(globalThis, "fetch")
             .mockRejectedValue(new Error("unexpected request"))
             .mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 10 } }))
             .mockImplementationOnce(async () => {
-              service.config.projects.api.sources.agentChat = {
+              requireApiProject(service.config).sources.agentChat = {
                 ...telegramSource,
                 token: "rotated",
               };
@@ -4448,7 +4456,7 @@ describe("SessionService requests", () => {
           ]);
           const choices = actual.readTelegramChoices(TEST_DATA_DIR, "api", "agentChat");
           expect(choices).toEqual([]);
-          service.config.projects.api.sources.agentChat = telegramSource;
+          requireApiProject(service.config).sources.agentChat = telegramSource;
           await notify();
           expect(fetch).toHaveBeenCalledTimes(2);
           expect(actual.readTelegramChoices(TEST_DATA_DIR, "api", "agentChat")).toEqual(choices);
@@ -4477,7 +4485,7 @@ describe("SessionService requests", () => {
             ).telegramConsentPosts;
             sendTelegramReplyMock.mockImplementationOnce((source, target, text, options) => {
               if (change === "credential")
-                service.config.projects.api.sources.agentChat = {
+                requireApiProject(service.config).sources.agentChat = {
                   ...telegramSource,
                   token: "rotated",
                 };
@@ -4487,7 +4495,7 @@ describe("SessionService requests", () => {
             await notify();
             expect(fetch).toHaveBeenCalledOnce();
             expect(readTelegramConsentRetries(TEST_DATA_DIR, "api-1")).toEqual(proof);
-            service.config.projects.api.sources.agentChat = telegramSource;
+            requireApiProject(service.config).sources.agentChat = telegramSource;
             posts.delete("api-1");
             fetch.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 55 } }));
             await notify();
@@ -4534,7 +4542,7 @@ describe("SessionService requests", () => {
             const posting = (await consentNotice(service))();
             await sending;
             if (change === "credential")
-              service.config.projects.api.sources.agentChat = {
+              requireApiProject(service.config).sources.agentChat = {
                 ...telegramSource,
                 token: "rotated",
               };
@@ -4556,7 +4564,7 @@ describe("SessionService requests", () => {
                 ...(status === 429 ? { serverRetryAt: Date.now() + 120_000 } : {}),
               }),
             ]);
-            service.config.projects.api.sources.agentChat = telegramSource;
+            requireApiProject(service.config).sources.agentChat = telegramSource;
             replaceConsentChallenge({
               ...original,
               challenge: "replacement-challenge",
@@ -4778,7 +4786,7 @@ describe("SessionService requests", () => {
             }
             fetch.mockImplementationOnce(async () => {
               if (change === "credential")
-                service.config.projects.api.sources.agentChat = {
+                requireApiProject(service.config).sources.agentChat = {
                   ...telegramSource,
                   token: "rotated",
                 };
@@ -4824,9 +4832,7 @@ describe("SessionService requests", () => {
             actual.writeTelegramOffer(TEST_DATA_DIR, "api", "agentChat", live);
             await service.writeTaskStatus("api-1", {
               ...consentDeclaration,
-              questions: [
-                { ...consentDeclaration.questions[0], images: kind === "photo" ? ["a.png"] : [] },
-              ],
+              questions: [{ ...consentQuestion, images: kind === "photo" ? ["a.png"] : [] }],
             });
             if (kind === "chunks") {
               const internals = service as unknown as {
@@ -5027,7 +5033,7 @@ describe("SessionService requests", () => {
           if (!offered) throw new Error("missing failed offer fixture");
           const newer = { ...offered, token: "newer-token", offerId: "newer-offer" };
           actual.writeTelegramOffer(TEST_DATA_DIR, "api", "agentChat", [newer]);
-          service.config.projects.api.sources = {};
+          requireApiProject(service.config).sources = {};
           release(Response.json({ ok: false, parameters: { retry_after: 120 } }, { status: 429 }));
           await posting;
           expect(actual.readTelegramChoices(TEST_DATA_DIR, "api", "agentChat")).toEqual([
@@ -5113,11 +5119,11 @@ describe("SessionService requests", () => {
             const notify = await consentNotice(service);
             vi.setSystemTime(Date.now() + 30_000);
             await notify();
-            const sources = service.config.projects.api.sources;
-            service.config.projects.api.sources = {};
+            const sources = requireApiProject(service.config).sources;
+            requireApiProject(service.config).sources = {};
             await notify();
             expect(readTelegramConsentRetries(TEST_DATA_DIR, "api-1")).toEqual(proof);
-            service.config.projects.api.sources = sources;
+            requireApiProject(service.config).sources = sources;
             vi.setSystemTime(Date.now() + 60_000);
             await notify();
             expect(first.fetch).toHaveBeenCalledOnce();
@@ -5256,7 +5262,7 @@ describe("SessionService requests", () => {
               });
             }
             if (change === "credential")
-              service.config.projects.api.sources.agentChat = {
+              requireApiProject(service.config).sources.agentChat = {
                 ...telegramSource,
                 token: "rotated",
               };
@@ -5339,7 +5345,7 @@ describe("SessionService requests", () => {
                   actual.writeTelegramOffer(TEST_DATA_DIR, "api", "agentChat", [newer], true);
                 }
                 if (outcome === "moved")
-                  service.config.projects.api.sources.agentChat = {
+                  requireApiProject(service.config).sources.agentChat = {
                     ...telegramSource,
                     chatId: -2002,
                   };
@@ -5517,7 +5523,7 @@ describe("SessionService requests", () => {
               if (init?.body instanceof FormData)
                 return Response.json({ ok: true, result: { message_id: 55 } });
               actual.writeTelegramOffer(TEST_DATA_DIR, "api", "agentChat", [newer], true);
-              service.config.projects.api.sources.agentChat = {
+              requireApiProject(service.config).sources.agentChat = {
                 ...telegramSource,
                 token: "rotated",
               };
@@ -5591,13 +5597,16 @@ describe("SessionService requests", () => {
           actual.writeTelegramOffer(TEST_DATA_DIR, "api", "agentChat", live);
           await service.writeTaskStatus("api-1", {
             ...consentDeclaration,
-            questions: [{ ...consentDeclaration.questions[0], images: ["a.png"] }],
+            questions: [{ ...consentQuestion, images: ["a.png"] }],
           });
           const challenge = readInterfaceConsentMock().challenge;
           const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
             if (init?.body instanceof FormData)
               return Response.json({ ok: true, result: { message_id: 55 } });
-            service.config.projects.api.sources.agentChat = { ...telegramSource, token: "rotated" };
+            requireApiProject(service.config).sources.agentChat = {
+              ...telegramSource,
+              token: "rotated",
+            };
             return Response.json(
               { ok: false, description: "can't parse entities" },
               { status: 400 },
@@ -5661,9 +5670,7 @@ describe("SessionService requests", () => {
             actual.writeTelegramOffer(TEST_DATA_DIR, "api", "agentChat", live);
             await service.writeTaskStatus("api-1", {
               ...consentDeclaration,
-              questions: [
-                { ...consentDeclaration.questions[0], ...(withPhoto ? { images: ["a.png"] } : {}) },
-              ],
+              questions: [{ ...consentQuestion, ...(withPhoto ? { images: ["a.png"] } : {}) }],
             });
             const challenge = readInterfaceConsentMock().challenge;
             const fetch = vi
@@ -5861,7 +5868,7 @@ describe("SessionService requests", () => {
             .mockRejectedValue(new Error("unexpected request"))
             .mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 55 } }))
             .mockImplementationOnce(async () => {
-              service.config.projects.api.sources.agentChat = {
+              requireApiProject(service.config).sources.agentChat = {
                 ...telegramSource,
                 token: "rotated",
               };
@@ -6138,7 +6145,8 @@ describe("SessionService requests", () => {
             expect(writeTelegramOfferMock).toHaveBeenCalledOnce();
             const offered = writeTelegramOfferMock.mock.calls[0]?.[3] as TelegramChoice[];
             expect(actual.readTelegramChoices(TEST_DATA_DIR, "api", "agentChat")).toEqual(offered);
-            const markup = sendTelegramReplyMock.mock.calls[0]?.[3]?.buttons;
+            const markup: TelegramInlineButton[] | undefined =
+              sendTelegramReplyMock.mock.calls[0]?.[3]?.buttons;
             expect(markup?.map((button) => button.callbackData.split(":").at(-1))).toEqual(
               offered.map((choice) => choice.token),
             );
@@ -6182,7 +6190,7 @@ describe("SessionService requests", () => {
                 retryAt: Date.now() + (change === "expired" ? 0 : 120_000),
               });
               if (change === "rotated credential")
-                service.config.projects.api.sources.agentChat = {
+                requireApiProject(service.config).sources.agentChat = {
                   ...telegramSource,
                   token: "rotated-token",
                 };
@@ -6586,7 +6594,7 @@ describe("SessionService requests", () => {
                   writeSessionMock(TEST_DATA_DIR, { ...record, taskStatus: undefined });
                 }
                 if (change === "source" || change === "credential")
-                  service.config.projects.api.sources =
+                  requireApiProject(service.config).sources =
                     change === "source"
                       ? {}
                       : {
@@ -6665,7 +6673,7 @@ describe("SessionService requests", () => {
                 if (entries.length !== 0) return write(path, entries, writer);
                 if (change === "write failure") throw new Error("proof consumption write failed");
                 write(path, entries, writer);
-                service.config.projects.api.sources = {};
+                requireApiProject(service.config).sources = {};
               },
             );
             await notify();
@@ -6796,7 +6804,7 @@ describe("SessionService requests", () => {
                 agentLaunchId: "launch-a",
               });
             if (change === "source" || change === "credential")
-              service.config.projects.api.sources = {
+              requireApiProject(service.config).sources = {
                 agentChat: {
                   ...telegramSource,
                   ...(change === "source" ? { chatId: -2002 } : { token: "replacement-token" }),
@@ -6857,7 +6865,7 @@ describe("SessionService requests", () => {
             const posting = (await consentNotice(service))();
             await sending;
             if (change === "credential")
-              service.config.projects.api.sources.agentChat = {
+              requireApiProject(service.config).sources.agentChat = {
                 ...telegramSource,
                 token: "rotated",
               };
@@ -6885,14 +6893,14 @@ describe("SessionService requests", () => {
             await useRealTelegramReplies();
             const notify = await consentNotice(service);
             if (change === "credential") {
-              service.config.projects.api.sources.agentChat = {
+              requireApiProject(service.config).sources.agentChat = {
                 ...telegramSource,
                 token: "rotated",
               };
               await notify();
               expect(fetch).toHaveBeenCalledOnce();
               expect(readTelegramConsentRetries(TEST_DATA_DIR, "api-1")).toEqual(proof);
-              service.config.projects.api.sources.agentChat = telegramSource;
+              requireApiProject(service.config).sources.agentChat = telegramSource;
             }
             await notify();
             vi.setSystemTime(Date.now() + 119_999);
@@ -6921,12 +6929,12 @@ describe("SessionService requests", () => {
             requestId: "stale-request",
             retryAt: Date.now() - 1,
           });
-          service.config.projects.api.sources = {};
+          requireApiProject(service.config).sources = {};
           vi.setSystemTime(Date.now() + 120_000);
           await notify();
           expect(readTelegramConsentRetries(TEST_DATA_DIR, "api-1")).toEqual([proof]);
           expect(fetch).toHaveBeenCalledOnce();
-          service.config.projects.api.sources.agentChat = telegramSource;
+          requireApiProject(service.config).sources.agentChat = telegramSource;
           fetch.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 55 } }));
           await notify();
           expect(fetch).toHaveBeenCalledTimes(2);
@@ -6985,7 +6993,7 @@ describe("SessionService requests", () => {
               ...consentDeclaration,
               questions: [
                 {
-                  ...consentDeclaration.questions[0],
+                  ...consentQuestion,
                   images: kind === "album" ? ["a.png", "b.png"] : ["a.png"],
                 },
               ],
@@ -7110,7 +7118,7 @@ describe("SessionService requests", () => {
           try {
             createTelegramTopicMock.mockResolvedValue(55);
             if (change === "route" || change === "credential") {
-              service.config.projects.api.sources = {
+              requireApiProject(service.config).sources = {
                 agentChat: {
                   ...telegramSource,
                   ...(change === "route" ? { chatId: -2002 } : { token: "replacement-token" }),
@@ -7276,25 +7284,28 @@ describe("SessionService requests", () => {
         }
       });
 
-      it.each<[string, Partial<SessionRecord>]>([
-        ["retired", { taskStatus: undefined }],
-        ["old launch", { agentLaunchId: "launch-b" }],
-        ["stopped", { status: "stopped" }],
-      ])("fences a stale consent event when the session is %s", async (_reason, changes) => {
-        allowConsent();
-        const service = await telegramService();
-        try {
-          await service.writeTaskStatus("api-1", consentDeclaration);
-          const notify = await consentNotice(service);
-          const record = readSessionMock(TEST_DATA_DIR, "api-1") as SessionRecord;
-          writeSessionMock(TEST_DATA_DIR, { ...record, ...changes });
-          await notify();
-          expect(sendTelegramReplyMock).not.toHaveBeenCalled();
-          expect(writeTelegramOfferMock).not.toHaveBeenCalled();
-        } finally {
-          service.dispose();
-        }
-      });
+      it.each(["retired", "old launch", "stopped"] as const)(
+        "fences a stale consent event when the session is %s",
+        async (reason) => {
+          allowConsent();
+          const service = await telegramService();
+          try {
+            await service.writeTaskStatus("api-1", consentDeclaration);
+            const notify = await consentNotice(service);
+            const record = readSessionMock(TEST_DATA_DIR, "api-1") as SessionRecord;
+            const updated = { ...record };
+            if (reason === "retired") delete updated.taskStatus;
+            if (reason === "old launch") updated.agentLaunchId = "launch-b";
+            if (reason === "stopped") updated.status = "stopped";
+            writeSessionMock(TEST_DATA_DIR, updated);
+            await notify();
+            expect(sendTelegramReplyMock).not.toHaveBeenCalled();
+            expect(writeTelegramOfferMock).not.toHaveBeenCalled();
+          } finally {
+            service.dispose();
+          }
+        },
+      );
 
       function foreignOwner(): void {
         readTelegramBindingsMock.mockReturnValue(
@@ -7310,9 +7321,9 @@ describe("SessionService requests", () => {
           try {
             await service.writeTaskStatus("api-1", consentDeclaration);
             const notify = await consentNotice(service);
-            if (reason === "removed source") service.config.projects.api.sources = {};
+            if (reason === "removed source") requireApiProject(service.config).sources = {};
             if (reason === "changed forum")
-              service.config.projects.api.sources = {
+              requireApiProject(service.config).sources = {
                 agentChat: { ...telegramSource, chatId: -2002 },
               };
             if (reason === "foreign owner") foreignOwner();
@@ -7344,7 +7355,7 @@ describe("SessionService requests", () => {
                   const record = readSessionMock(TEST_DATA_DIR, "api-1") as SessionRecord;
                   writeSessionMock(TEST_DATA_DIR, { ...record, taskStatus: undefined });
                 }
-                if (reason === "removed source") service.config.projects.api.sources = {};
+                if (reason === "removed source") requireApiProject(service.config).sources = {};
                 if (reason === "foreign owner") foreignOwner();
                 if (reason === "shutdown") service.dispose();
                 if (!options.startRequest) throw new Error("missing request-start guard");
