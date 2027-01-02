@@ -4047,16 +4047,21 @@ export function writeGitHubCiHeads(
 
 export function listGitHubCiSources(
   dataDir: string,
+  onProjectError: (projectId: string, error: unknown) => void,
 ): Array<{ projectId: string; sourceId: string }> {
   const root = join(dataDir, "source-state", "github-ci-heads");
   if (!existsSync(root)) return [];
-  return readdirSync(root, { withFileTypes: true }).flatMap((project) =>
-    project.isDirectory()
-      ? readdirSync(join(root, project.name), { withFileTypes: true })
-          .filter((source) => source.isFile() && source.name.endsWith(".json"))
-          .map((source) => ({ projectId: project.name, sourceId: source.name.slice(0, -5) }))
-      : [],
-  );
+  return readdirSync(root, { withFileTypes: true }).flatMap((project) => {
+    if (!project.isDirectory()) return [];
+    try {
+      return readdirSync(join(root, project.name), { withFileTypes: true })
+        .filter((source) => source.isFile() && source.name.endsWith(".json"))
+        .map((source) => ({ projectId: project.name, sourceId: source.name.slice(0, -5) }));
+    } catch (error) {
+      onProjectError(project.name, error);
+      return [];
+    }
+  });
 }
 
 export function retireGitHubCiRoute(

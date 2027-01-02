@@ -158,27 +158,15 @@ export function allowsCiWakeHead(
   pr: Pick<ReviewEventData, "prUrl" | "prNumber" | "repo">,
   head: string,
 ): boolean {
-  return ciWakeHeadState(dataDir, projectId, sourceId, sessionId, pr, head) === "current";
-}
-
-export function ciWakeHeadState(
-  dataDir: string,
-  projectId: string,
-  sourceId: string,
-  sessionId: string,
-  pr: Pick<ReviewEventData, "prUrl" | "prNumber" | "repo">,
-  head: string,
-): "current" | "stale" | "unknown" {
   const snapshot = readReviewSourceSnapshot(dataDir, "github", projectId, sourceId, sessionId);
-  if (snapshot === null || snapshot.labelEventsBaselined !== reviewPrIdentity(pr)) return "unknown";
-  if (
-    [...snapshot.signals.values()].some(
+  return (
+    snapshot !== null &&
+    snapshot.headRefOid === head &&
+    snapshot.labelEventsBaselined === reviewPrIdentity(pr) &&
+    ![...snapshot.signals.values()].some(
       (signal) => signal.kind === "merged" || signal.kind === "closed",
     )
-  )
-    return "stale";
-  if (!snapshot.headRefOid) return "unknown";
-  return snapshot.headRefOid === head ? "current" : "stale";
+  );
 }
 
 /** Review lane BLOCKED verdict recipient: the claimed PR alert owner, else the workspace founder line. */

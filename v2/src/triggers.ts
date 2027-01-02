@@ -12,7 +12,6 @@ import { writeStderr } from "./io.js";
 import {
   allowsCiWakeHead,
   allowsPrAlertBatch,
-  ciWakeHeadState,
   isOwnerGatedBatch,
   isPrAlertEvent,
   selectCiWakeOwner,
@@ -2909,6 +2908,65 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
     ciReconcilePending = false;
     let sessions: ReturnType<typeof listSessions> | undefined;
     let queue: ReturnType<typeof readPendingSendBatches> | undefined;
+    const reconcileSource = (projectId: string, sourceId: string): void => {
+      for (const [key, ready] of readGitHubCiHeads(deps.config.dataDir, projectId, sourceId)) {
+        if (!ready || typeof ready === "string") continue;
+        for (const triggerId of ready.routes) {
+          const project = deps.config.projects[projectId];
+          const trigger = project?.triggers[triggerId];
+          if (
+            !trigger ||
+            !isSendTrigger(trigger) ||
+            trigger.event !== GITHUB_CI_PASSED_EVENT ||
+            trigger.source !== sourceId ||
+            project.sources[sourceId]?.type !== "github"
+          ) {
+            retireGitHubCiRoute(deps.config.dataDir, projectId, sourceId, key, triggerId);
+            continue;
+          }
+          ciReconcilePending = true;
+          const queueKey = githubCiQueueKey(projectId, sourceId, triggerId, key);
+          if (sendAdmissions.has(queueKey)) continue;
+          sessions ??= listSessions(deps.config.dataDir);
+          const owner = selectCiWakeOwner(deps.config.dataDir, projectId, ready, sessions);
+          if (
+            !owner ||
+            !allowsSend(owner, triggerId) ||
+            !allowsCiWakeHead(deps.config.dataDir, projectId, sourceId, owner.id, ready, ready.head)
+          )
+            continue;
+          queue ??= readPendingSendBatches(deps.config.dataDir, { strict: true });
+          const existing = queue.get(queueKey);
+          if (existing?.batch.sessionId === owner.id) continue;
+          if (
+            existing?.claim &&
+            existing.claim.submission?.phase !== "preparing" &&
+            claimIsActive(existing.routeFingerprint ?? "", existing.claim)
+          )
+            continue;
+          const destination = { kind: "session" as const, sessionId: owner.id };
+          const route = buildAutoPingRoute(deps.config, projectId, triggerId, trigger, destination);
+          if (!route) continue;
+          stageSend(queueKey, {
+            projectId,
+            triggerId,
+            routeFingerprint: autoPingRouteFingerprint(route),
+            batch: {
+              kind: "review",
+              providerId: "github",
+              projectId,
+              sourceId,
+              sessionId: owner.id,
+              prUrl: ready.prUrl,
+              prNumber: ready.prNumber,
+              prTitle: ready.prTitle,
+              repo: ready.repo,
+              signals: [githubCiPassedSignal(ready)],
+            },
+          });
+        }
+      }
+    };
     try {
       if (ciRestorePending.size > 0) {
         queue = readPendingSendBatches(deps.config.dataDir, { strict: true });
@@ -2919,77 +2977,18 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         }
         ciReconcilePending = ciRestorePending.size > 0;
       }
-      for (const { projectId, sourceId } of listGitHubCiSources(deps.config.dataDir)) {
-        for (const [key, ready] of readGitHubCiHeads(deps.config.dataDir, projectId, sourceId)) {
-          if (!ready || typeof ready === "string") continue;
-          for (const triggerId of ready.routes) {
-            const project = deps.config.projects[projectId];
-            const trigger = project?.triggers[triggerId];
-            if (
-              !trigger ||
-              !isSendTrigger(trigger) ||
-              trigger.event !== GITHUB_CI_PASSED_EVENT ||
-              trigger.source !== sourceId ||
-              project.sources[sourceId]?.type !== "github"
-            ) {
-              retireGitHubCiRoute(deps.config.dataDir, projectId, sourceId, key, triggerId);
-              continue;
-            }
-            ciReconcilePending = true;
-            const queueKey = githubCiQueueKey(projectId, sourceId, triggerId, key);
-            if (sendAdmissions.has(queueKey)) continue;
-            sessions ??= listSessions(deps.config.dataDir);
-            const owner = selectCiWakeOwner(deps.config.dataDir, projectId, ready, sessions);
-            if (!owner) continue;
-            const state = ciWakeHeadState(
-              deps.config.dataDir,
-              projectId,
-              sourceId,
-              owner.id,
-              ready,
-              ready.head,
-            );
-            if (state === "stale") {
-              retireGitHubCiRoute(deps.config.dataDir, projectId, sourceId, key, triggerId);
-              continue;
-            }
-            if (state !== "current" || !allowsSend(owner, triggerId)) continue;
-            queue ??= readPendingSendBatches(deps.config.dataDir, { strict: true });
-            const existing = queue.get(queueKey);
-            if (existing?.batch.sessionId === owner.id) continue;
-            if (
-              existing?.claim &&
-              existing.claim.submission?.phase !== "preparing" &&
-              claimIsActive(existing.routeFingerprint ?? "", existing.claim)
-            )
-              continue;
-            const destination = { kind: "session" as const, sessionId: owner.id };
-            const route = buildAutoPingRoute(
-              deps.config,
-              projectId,
-              triggerId,
-              trigger,
-              destination,
-            );
-            if (!route) continue;
-            stageSend(queueKey, {
-              projectId,
-              triggerId,
-              routeFingerprint: autoPingRouteFingerprint(route),
-              batch: {
-                kind: "review",
-                providerId: "github",
-                projectId,
-                sourceId,
-                sessionId: owner.id,
-                prUrl: ready.prUrl,
-                prNumber: ready.prNumber,
-                prTitle: ready.prTitle,
-                repo: ready.repo,
-                signals: [githubCiPassedSignal(ready)],
-              },
-            });
-          }
+      const sources = listGitHubCiSources(deps.config.dataDir, (projectId, error) => {
+        ciReconcilePending = true;
+        logger.warn(`[trigger:${projectId}] failed to list CI wake sources: ${String(error)}`);
+      });
+      for (const { projectId, sourceId } of sources) {
+        try {
+          reconcileSource(projectId, sourceId);
+        } catch (error) {
+          ciReconcilePending = true;
+          logger.warn(
+            `[trigger:${projectId}/${sourceId}] failed to reconcile CI wakes: ${String(error)}`,
+          );
         }
       }
     } catch (error) {

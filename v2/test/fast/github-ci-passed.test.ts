@@ -1,4 +1,4 @@
-import { mkdir, rename, rm } from "node:fs/promises";
+import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { afterEach, expect, it, vi } from "vitest";
@@ -9,9 +9,12 @@ import type { SourceHandle } from "../../src/event-sources/types.js";
 import * as ghModule from "../../src/gh.js";
 import {
   listSessions,
+  listGitHubCiSources,
   readGitHubCiHeads,
   readPendingSendBatches,
+  readReviewSourceSnapshot,
   readSession,
+  writeReviewSourceSnapshot,
   writeSession,
 } from "../../src/metadata.js";
 import { allowsPrAlertBatch } from "../../src/pr-alert-owner.js";
@@ -124,6 +127,8 @@ async function fixture() {
   const emit = vi.fn<(name: string, data?: unknown) => void>();
   const input = {
     oid: head,
+    state: "OPEN",
+    headRepository: { nameWithOwner: "acme/api" } as { nameWithOwner: string } | null,
     checks: [check("Quality", "PENDING")],
     rules: async (): Promise<unknown> => requiredRules,
     classic: classicPolicy as unknown,
@@ -169,13 +174,13 @@ async function fixture() {
             id: "PR_42",
             ...owner.pr,
             title: "Keep CI green",
-            state: "OPEN",
+            state: input.state,
             isDraft: false,
             mergeable: "MERGEABLE",
             mergeStateStatus: "CLEAN",
             headRefName: owner.branch,
             headRefOid: input.oid,
-            headRepository: { nameWithOwner: "acme/api" },
+            headRepository: input.headRepository,
             baseRefName: "main",
             commits: commit(input.oid, input.checks),
           },
@@ -533,6 +538,53 @@ it("moves the same durable custody to the successor while definitely unsent", as
   expect(test.wakes()).toHaveLength(1);
 });
 
+it("preserves an undelivered wake while the successor still has the prior head", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const test = await fixture();
+  const source = await prepareReadyWake(test);
+  const deliver = acceptingDelivery();
+  const controller = startCiTriggers(test, deliver);
+  await vi.waitFor(() => expect(pendingWake(test)?.batch.sessionId).toBe(test.owner.id));
+
+  const successor = {
+    ...test.owner,
+    id: "api-b0b0",
+    workspaceId: "api-b0b0",
+    tmuxSession: "api-b0b0",
+  };
+  const snapshot = readReviewSourceSnapshot(
+    test.dataDir,
+    "github",
+    "api",
+    "pr-watch",
+    test.owner.id,
+  );
+  if (!snapshot) throw new Error("Expected owner PR snapshot");
+  writeReviewSourceSnapshot(test.dataDir, "github", "api", "pr-watch", successor.id, {
+    ...snapshot,
+    headRefOid: nextHead,
+  });
+  writeSession(test.dataDir, { ...test.owner, status: "stopped" });
+  writeSession(test.dataDir, successor);
+  controller.nudgeSession(successor.id);
+  await setImmediate();
+  expect([...test.readHeads().values()]).toEqual([expect.objectContaining({ routes: ["green"] })]);
+  expect(pendingWake(test)?.batch.sessionId).toBe(test.owner.id);
+
+  await test.poll(source);
+  controller.nudgeSession(successor.id);
+  await vi.waitFor(() => expect(pendingWake(test)?.batch.sessionId).toBe(successor.id));
+  passSendWindow();
+  controller.nudgeSession(successor.id);
+  await vi.waitFor(() => expect(pendingWake(test)).toBeUndefined());
+  expect(deliver).toHaveBeenCalledExactlyOnceWith(
+    successor.id,
+    expect.any(String),
+    expect.anything(),
+  );
+  expect(test.wakes()).toHaveLength(1);
+});
+
 it.each(["transport unknown", "post-input guard loss"])(
   "never transfers or replays a submitting wake after %s",
   async (outcome) => {
@@ -637,6 +689,9 @@ it("retires an unsubmitted wake when a newer head is observed", async () => {
   const controller = startCiTriggers(test, deliver);
   await vi.waitFor(() => expect(pendingWake(test)).toBeDefined());
   test.input.oid = nextHead;
+  test.input.rules = async () => {
+    throw new Error("Required check policy unavailable");
+  };
   await test.poll(source);
   controller.nudgeSession(test.owner.id);
   await vi.waitFor(() => expect(pendingWake(test)).toBeUndefined());
@@ -648,6 +703,50 @@ it("retires an unsubmitted wake when a newer head is observed", async () => {
   await setImmediate();
   expect(pendingWake(test)).toBeUndefined();
   expect(deliver).not.toHaveBeenCalled();
+});
+
+it("retires an undelivered wake from a fresh terminal PR read even after the fork disappears", async () => {
+  const test = await fixture();
+  const source = await prepareReadyWake(test);
+  const deliver = acceptingDelivery();
+  const controller = startCiTriggers(test, deliver);
+  await vi.waitFor(() => expect(pendingWake(test)).toBeDefined());
+
+  test.input.state = "CLOSED";
+  test.input.headRepository = null;
+  await test.poll(source);
+  controller.nudgeSession(test.owner.id);
+  await vi.waitFor(() => expect(pendingWake(test)).toBeUndefined());
+  expect([...test.readHeads().values()]).toEqual([expect.objectContaining({ routes: [] })]);
+  expect(deliver).not.toHaveBeenCalled();
+});
+
+it("admits a healthy wake and retries an unreadable earlier source independently", async () => {
+  const test = await fixture();
+  await prepareReadyWake(test);
+  const removed = join(test.dataDir, "source-state", "github-ci-heads", "api", "00-removed.json");
+  await writeFile(removed, "{invalid", "utf8");
+  const listSources = listGitHubCiSources;
+  const metadata = await import("../../src/metadata.js");
+  const ordered = vi
+    .spyOn(metadata, "listGitHubCiSources")
+    .mockImplementation((...args) =>
+      listSources(...args).sort((left, right) => left.sourceId.localeCompare(right.sourceId)),
+    );
+  try {
+    const deliver = acceptingDelivery();
+    const controller = startCiTriggers(test, deliver);
+    await vi.waitFor(() => expect(pendingWake(test)?.batch.sessionId).toBe(test.owner.id));
+    expect(ordered).toHaveBeenCalled();
+    await writeFile(removed, JSON.stringify(Object.fromEntries(test.readHeads())), "utf8");
+    controller.nudgeSession(test.owner.id);
+    expect([...readGitHubCiHeads(test.dataDir, "api", "00-removed").values()]).toEqual([
+      expect.objectContaining({ routes: [] }),
+    ]);
+    expect(pendingWake(test)?.batch.sessionId).toBe(test.owner.id);
+  } finally {
+    ordered.mockRestore();
+  }
 });
 
 it("keeps accepted custody until durable retirement succeeds", async () => {
