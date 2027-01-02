@@ -151,13 +151,14 @@ interface ExtglobGroup {
   parent: ExtglobGroup | null;
   start: number;
   armStart: number;
+  namedLiteral: boolean;
   namedGroups: NamedExtglob[];
   namedArms: string[];
 }
 
 function collectNamedArms(segment: string, group: ExtglobGroup, end: number): void {
-  if (segment.slice(group.armStart, end) === DEPENDENCY_DIR) {
-    group.namedArms.push(DEPENDENCY_DIR);
+  if (group.namedLiteral) {
+    group.namedArms.push(segment.slice(group.armStart, end));
   }
   for (const named of group.namedGroups) {
     group.namedArms.push(
@@ -174,18 +175,32 @@ function namesDependencyDirectory(segment: string): boolean {
     parent: null,
     start: 0,
     armStart: 0,
+    namedLiteral: false,
     namedGroups: [],
     namedArms: [],
   };
   let group = root;
   // Consume escapes and character classes whole so their delimiters cannot split an arm.
-  const tokens = /\\[\s\S]|\[[!^]?\]?(?:\\[\s\S]|\[:[a-z]+:\]|[^\\\]])*\]|[?*+@!]\(|[|)]/g;
+  const tokens = new RegExp(
+    String.raw`\\[\s\S]|\[[!^]?\]?(?:\\[\s\S]|\[:[a-z]+:\]|[^\\\]])*\]|[?*+@!]\(|[|)]|${DEPENDENCY_DIR}`,
+    "g",
+  );
   for (const { 0: token, index } of segment.matchAll(tokens)) {
-    if (token[1] === "(" && "?*+@!".includes(token[0] ?? "")) {
-      group = { parent: group, start: index, armStart: index + 2, namedGroups: [], namedArms: [] };
+    if (token === DEPENDENCY_DIR) {
+      group.namedLiteral = true;
+    } else if (token[1] === "(" && "?*+@!".includes(token[0] ?? "")) {
+      group = {
+        parent: group,
+        start: index,
+        armStart: index + 2,
+        namedLiteral: false,
+        namedGroups: [],
+        namedArms: [],
+      };
     } else if (token === "|" && group.parent) {
       collectNamedArms(segment, group, index);
       group.armStart = index + 1;
+      group.namedLiteral = false;
       group.namedGroups = [];
     } else if (token === ")" && group.parent) {
       const { parent, start, namedArms } = group;
