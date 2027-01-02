@@ -13,6 +13,7 @@ import {
   TelegramReplyPartialError,
   telegramTopicIsDeleting,
 } from "../../src/telegram-source-state.js";
+import { TelegramReplyRateLimitError } from "../../src/telegram-reply-error.js";
 import { presentConsent, proposeConsent } from "../../src/review-interface-consent.js";
 
 describe("terminal Telegram cleanup transport", () => {
@@ -678,7 +679,9 @@ describe("Telegram message acceptance uncertainty", () => {
     { method: "sendMessage", images: [], lifecycle: false },
     { method: "sendMessage", images: [], lifecycle: true },
     { method: "sendPhoto", images: [photo], lifecycle: false },
+    { method: "sendPhoto", images: [photo], lifecycle: true },
     { method: "sendMediaGroup", images: [photo, photo], lifecycle: false },
+    { method: "sendMediaGroup", images: [photo, photo], lifecycle: true },
   ])(
     "does not resend accepted messages after response loss: $method lifecycle=$lifecycle",
     async ({ method, images, lifecycle }) => {
@@ -798,6 +801,125 @@ describe("Telegram message acceptance uncertainty", () => {
       await expect(sent).rejects.toThrow("message ids: 77");
       await expect(sent).rejects.toMatchObject({ messageIds: [77] });
       expect(fetch).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it.each(["text", "photo", "album", "placeholder", "rejected edit"] as const)(
+    "reports zero-progress lifecycle rate limiting after %s",
+    async (kind) => {
+      vi.mocked(fetch).mockImplementation(async () =>
+        Response.json({ ok: false, parameters: { retry_after: 60 } }, { status: 429 }),
+      );
+      if (kind === "rejected edit")
+        vi.mocked(fetch).mockResolvedValueOnce(
+          Response.json({ ok: false, description: "message unavailable" }, { status: 400 }),
+        );
+      const failure: unknown = await sendTelegramReply(
+        config,
+        {
+          chatId: -1001,
+          messageThreadId: 7,
+          ...(kind === "placeholder" || kind === "rejected edit" ? { statusMessageId: 77 } : {}),
+        },
+        "Approve?",
+        {
+          lifecycle: true,
+          images: kind === "album" ? [photo, photo] : kind === "photo" ? [photo] : [],
+        },
+      ).catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(TelegramReplyRateLimitError);
+      expect(failure).toMatchObject({ retryAfterMs: 60_000 });
+      expect(fetch).toHaveBeenCalledTimes(kind === "rejected edit" ? 2 : 1);
+    },
+  );
+
+  it.each([
+    "unknown edit",
+    "accepted edit",
+    "accepted chunk",
+    "accepted photo",
+    "accepted album",
+    "network before 429",
+    "server before 429",
+    "malformed before 429",
+    "rate limit then unknown",
+  ] as const)("never reopens a whole notice after %s", async (kind) => {
+    vi.useFakeTimers();
+    const later429 = () =>
+      Response.json({ ok: false, parameters: { retry_after: 60 } }, { status: 429 });
+    vi.mocked(fetch).mockImplementation(async () => later429());
+    if (kind === "unknown edit" || kind === "network before 429")
+      vi.mocked(fetch).mockRejectedValueOnce(new Error("accepted request; response lost"));
+    else if (kind === "server before 429")
+      vi.mocked(fetch).mockResolvedValueOnce(Response.json({ ok: false }, { status: 500 }));
+    else if (kind === "malformed before 429")
+      vi.mocked(fetch).mockResolvedValueOnce(Response.json({ ok: true }));
+    else if (kind === "rate limit then unknown") {
+      vi.mocked(fetch)
+        .mockResolvedValueOnce(
+          Response.json({ ok: false, parameters: { retry_after: 0 } }, { status: 429 }),
+        )
+        .mockRejectedValueOnce(new Error("accepted retry; response lost"));
+    } else
+      vi.mocked(fetch).mockResolvedValueOnce(
+        Response.json({
+          ok: true,
+          result:
+            kind === "accepted album"
+              ? [{ message_id: 10 }, { message_id: 11 }]
+              : { message_id: 77 },
+        }),
+      );
+    const posting = sendTelegramReply(
+      config,
+      {
+        chatId: -1001,
+        messageThreadId: 7,
+        ...(kind.endsWith("edit") ? { statusMessageId: 77 } : {}),
+      },
+      "x".repeat(6000),
+      {
+        lifecycle: true,
+        images:
+          kind === "accepted album" ? [photo, photo] : kind === "accepted photo" ? [photo] : [],
+      },
+    ).catch((error: unknown) => error);
+    await vi.runAllTimersAsync();
+    const failure = await posting;
+    expect(failure).toBeInstanceOf(Error);
+    expect(failure).not.toBeInstanceOf(TelegramReplyRateLimitError);
+    expect(fetch).toHaveBeenCalledTimes(
+      kind.startsWith("accepted") || kind === "rate limit then unknown" ? 2 : 1,
+    );
+    if (kind.startsWith("accepted")) expect(failure).toBeInstanceOf(TelegramReplyPartialError);
+  });
+
+  it.each(["photo fetch", "photo body", "album fetch", "album body"] as const)(
+    "bounds lifecycle %s and preserves the request-start guard",
+    async (kind) => {
+      vi.useFakeTimers();
+      const signals: AbortSignal[] = [];
+      vi.mocked(fetch).mockImplementation((_url, init) => {
+        signals.push(init?.signal as AbortSignal);
+        if (kind.endsWith("fetch")) return new Promise(() => {});
+        const response = new Response("{}");
+        vi.spyOn(response, "json").mockImplementation(() => new Promise(() => {}));
+        return Promise.resolve(response);
+      });
+      const startRequest = vi.fn(async (start: () => Promise<Response>) => ({ request: start() }));
+      const posting = sendTelegramReply(config, { chatId: -1001, messageThreadId: 7 }, "Approve?", {
+        lifecycle: true,
+        images: kind.startsWith("album") ? [photo, photo] : [photo],
+        startRequest,
+      }).catch((error: unknown) => error);
+      await vi.runAllTimersAsync();
+      const failure = await posting;
+      expect(failure).toBeInstanceOf(Error);
+      expect(failure).not.toBeInstanceOf(TelegramReplyRateLimitError);
+      expect(startRequest).toHaveBeenCalledOnce();
+      expect(fetch).toHaveBeenCalledOnce();
+      expect(signals.every((signal) => signal.aborted)).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
     },
   );
 

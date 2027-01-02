@@ -404,6 +404,7 @@ import {
   TelegramReplyPartialError,
   type TelegramReplySendResult,
 } from "./telegram-source-state.js";
+import { TelegramReplyRateLimitError } from "./telegram-reply-error.js";
 import {
   projectSourceInfoDiagnostics,
   sourceInfoBindingRejection,
@@ -5847,9 +5848,14 @@ export class SessionService {
   private readonly telegramTopicCreatesInFlight = new Set<string>();
   private readonly telegramQuestionPosts = new Map<string, Promise<void>>();
   private readonly telegramConsentPosts = new Map<string, Promise<void>>();
-  private readonly telegramConsentCreateBackoff = new Map<
+  private readonly telegramConsentBackoff = new Map<
     string,
-    { requestId: string; route: TelegramRouteSnapshot; retryAt: number }
+    {
+      kind: "create" | "delivery";
+      requestId: string;
+      route: TelegramRouteSnapshot;
+      retryAt: number;
+    }
   >();
   private telegramTopicGcRunning = false;
   private telegramTopicGcClaimAt: number | null = null;
@@ -13101,8 +13107,8 @@ export class SessionService {
     for (const id of this.runtimeRecoveryRefused.keys())
       if (!liveIds.has(id)) this.runtimeRecoveryRefused.delete(id);
     this.codexRateLimitPoller.prune(liveIds);
-    for (const id of this.telegramConsentCreateBackoff.keys()) {
-      if (!liveIds.has(id)) this.telegramConsentCreateBackoff.delete(id);
+    for (const id of this.telegramConsentBackoff.keys()) {
+      if (!liveIds.has(id)) this.telegramConsentBackoff.delete(id);
     }
     for (const id of this.taskStatusWrites.keys()) {
       if (!liveIds.has(id)) this.taskStatusWrites.delete(id);
@@ -14467,22 +14473,22 @@ export class SessionService {
         if (!session || isTerminalSessionStatus(session.status)) return;
         const request = this.sessionRequestView(session, "needs_input", "task_status", undefined);
         if (request?.kind !== "consent") {
-          this.telegramConsentCreateBackoff.delete(sessionId);
+          this.telegramConsentBackoff.delete(sessionId);
           return;
         }
-        const retry = this.telegramConsentCreateBackoff.get(sessionId);
+        const retry = this.telegramConsentBackoff.get(sessionId);
         try {
           const topic = this.resolveTelegramNotice(sessionId)?.target;
           if (
             retry?.requestId === request.id &&
             retry.retryAt > Date.now() &&
-            topic?.messageThreadId === undefined &&
+            (retry.kind === "delivery" || topic?.messageThreadId === undefined) &&
             this.telegramConsentRouteMatches(session, retry.route)
           )
             return;
           await this.postTelegramRequest(sessionId, request);
-          if (this.telegramConsentCreateBackoff.get(sessionId) === retry)
-            this.telegramConsentCreateBackoff.delete(sessionId);
+          if (this.telegramConsentBackoff.get(sessionId) === retry)
+            this.telegramConsentBackoff.delete(sessionId);
         } catch (error) {
           const current = readSession(this.config.dataDir, sessionId);
           if (
@@ -14493,7 +14499,8 @@ export class SessionService {
             this.currentInterfaceConsent(current)?.challenge === request.id &&
             this.telegramConsentRouteMatches(current, error.route)
           )
-            this.telegramConsentCreateBackoff.set(sessionId, {
+            this.telegramConsentBackoff.set(sessionId, {
+              kind: "create",
               requestId: request.id,
               route: error.route,
               retryAt: Date.now() + TELEGRAM_CONSENT_CREATE_RETRY_MS,
@@ -15370,6 +15377,8 @@ export class SessionService {
   ): Promise<void> {
     const question = options.question;
     const attempt = options.noticeAttempt;
+    const consentPost =
+      attempt?.kind === "consent" ? this.telegramConsentPosts.get(sessionId) : undefined;
     const questionMarker = question && `${question.id}:${question.index}`;
     const requestIsCurrent = async (): Promise<boolean> => {
       if (this.isDeliveryStopped()) return false;
@@ -15432,6 +15441,16 @@ export class SessionService {
       });
       if (!resolved) return;
       const { target, source, choices } = resolved;
+      const consentRoute: TelegramRouteSnapshot | undefined =
+        attempt?.kind === "consent"
+          ? {
+              projectId: target.projectId,
+              sourceId: target.sourceId,
+              chatId: target.chatId,
+              credentialHash: createHash("sha256").update(source.token).digest("hex"),
+              provenance: "retained",
+            }
+          : undefined;
       let result: TelegramReplySendResult | undefined;
       try {
         result = await sendTelegramReply(source, target, text, {
@@ -15463,6 +15482,47 @@ export class SessionService {
           ...(options.images?.length ? { images: options.images } : {}),
         });
       } catch (error) {
+        if (
+          attempt?.kind === "consent" &&
+          consentPost &&
+          consentRoute &&
+          error instanceof TelegramReplyRateLimitError
+        ) {
+          await this.withWorkspaceLifecycleLocks(sessionId, async () => {
+            if (
+              !(await requestIsCurrent()) ||
+              this.isDeliveryStopped() ||
+              this.telegramConsentPosts.get(sessionId) !== consentPost ||
+              !this.telegramAssignmentMatches(sessionId, target)
+            )
+              return;
+            const current = readSession(this.config.dataDir, sessionId);
+            if (
+              !current ||
+              this.currentInterfaceConsent(current)?.challenge !== attempt.id ||
+              !this.telegramConsentRouteMatches(current, consentRoute)
+            )
+              return;
+            const previous = readTelegramReplyTarget(
+              this.config.dataDir,
+              sessionId,
+            )?.attemptedNotices;
+            if (!previous?.some((entry) => entry.kind === attempt.kind && entry.id === attempt.id))
+              return;
+            // Close admission before releasing only this definitely rejected attempt.
+            this.telegramConsentBackoff.set(sessionId, {
+              kind: "delivery",
+              requestId: attempt.id,
+              route: consentRoute,
+              retryAt: Date.now() + error.retryAfterMs,
+            });
+            this.patchTelegramReplyTarget(sessionId, {
+              attemptedNotices: previous.filter(
+                (entry) => entry.kind !== attempt.kind || entry.id !== attempt.id,
+              ),
+            });
+          });
+        }
         if (questionMarker !== undefined && error instanceof TelegramReplyPartialError)
           result = { messageIds: error.messageIds };
         throw error;

@@ -73,6 +73,13 @@ const telegramTransport = await vi.importActual<{
   createTelegramTopic: typeof createTelegramTopic;
 }>("../../src/telegram-source-state.js");
 
+async function useRealTelegramReplies(): Promise<void> {
+  const actual = await vi.importActual<{
+    sendTelegramReply: typeof sendTelegramReply;
+  }>("../../src/telegram-source-state.js");
+  sendTelegramReplyMock.mockImplementation(actual.sendTelegramReply);
+}
+
 const CODEX_DIALOG = [
   'Allow the docs MCP server to run tool "search"?',
   "› 1. Allow                   Run the tool and continue.",
@@ -4236,6 +4243,217 @@ describe("SessionService requests", () => {
         }
       });
 
+      it("retries zero-progress rate-limited consent after its deadline with a valid topic", async () => {
+        allowConsent();
+        const service = await telegramService();
+        try {
+          readTelegramReplyTargetMock.mockReturnValue({
+            ...readTelegramReplyTargetMock(),
+            attemptedNotices: [{ kind: "menu", id: "previous-menu" }],
+          });
+          await service.writeTaskStatus("api-1", consentDeclaration);
+          const notify = await consentNotice(service);
+          const fetch = vi
+            .spyOn(globalThis, "fetch")
+            .mockResolvedValueOnce(
+              Response.json({ ok: false, parameters: { retry_after: 60 } }, { status: 429 }),
+            )
+            .mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 55 } }));
+          await useRealTelegramReplies();
+          await notify();
+          expect(fetch).toHaveBeenCalledOnce();
+          expect(readTelegramReplyTargetMock().attemptedNotices).toEqual([
+            { kind: "menu", id: "previous-menu" },
+          ]);
+          expect(
+            (
+              service as unknown as { telegramConsentBackoff: Map<string, unknown> }
+            ).telegramConsentBackoff.get("api-1"),
+          ).toMatchObject({ kind: "delivery", retryAt: Date.now() + 60_000 });
+          vi.setSystemTime(Date.now() + 55_000);
+          await notify();
+          expect(fetch).toHaveBeenCalledOnce();
+          vi.setSystemTime(Date.now() + 5_000);
+          await notify();
+          expect(fetch).toHaveBeenCalledTimes(2);
+          expect(readTelegramReplyTargetMock().attemptedNotices).toEqual([
+            { kind: "menu", id: "previous-menu" },
+            { kind: "consent", id: readInterfaceConsentMock().challenge },
+          ]);
+          expect(
+            (service as unknown as { telegramConsentBackoff: Map<string, unknown> })
+              .telegramConsentBackoff.size,
+          ).toBe(0);
+        } finally {
+          service.dispose();
+        }
+      });
+
+      it.each(["request", "source", "credential", "shutdown", "job"] as const)(
+        "keeps rate-limited custody when its %s changes before rollback",
+        async (change) => {
+          allowConsent();
+          const service = await telegramService();
+          let release: (response: Response) => void = () => {};
+          const held = new Promise<Response>((resolve) => {
+            release = resolve;
+          });
+          let started: () => void = () => {};
+          const sending = new Promise<void>((resolve) => {
+            started = resolve;
+          });
+          const replacement = Promise.resolve();
+          try {
+            await service.writeTaskStatus("api-1", consentDeclaration);
+            const challenge = readInterfaceConsentMock().challenge;
+            vi.spyOn(globalThis, "fetch").mockImplementationOnce(() => {
+              started();
+              return held;
+            });
+            await useRealTelegramReplies();
+            const posting = (await consentNotice(service))();
+            await sending;
+            if (change === "request")
+              await service.writeTaskStatus("api-1", {
+                state: "clear",
+                revision: (await service.readTaskStatus("api-1")).revision,
+                agentLaunchId: "launch-a",
+              });
+            if (change === "source" || change === "credential")
+              service.config.projects.api.sources = {
+                agentChat: {
+                  ...telegramSource,
+                  ...(change === "source" ? { chatId: -2002 } : { token: "replacement-token" }),
+                },
+              };
+            if (change === "shutdown") service.dispose();
+            if (change === "job")
+              (
+                service as unknown as { telegramConsentPosts: Map<string, Promise<void>> }
+              ).telegramConsentPosts.set("api-1", replacement);
+            release(Response.json({ ok: false, parameters: { retry_after: 60 } }, { status: 429 }));
+            await posting;
+            expect(readTelegramReplyTargetMock().attemptedNotices).toEqual([
+              { kind: "consent", id: challenge },
+            ]);
+            expect(
+              (service as unknown as { telegramConsentBackoff: Map<string, unknown> })
+                .telegramConsentBackoff.size,
+            ).toBe(0);
+            if (change === "job")
+              expect(
+                (
+                  service as unknown as { telegramConsentPosts: Map<string, Promise<void>> }
+                ).telegramConsentPosts.get("api-1"),
+              ).toBe(replacement);
+          } finally {
+            release(Response.json({ ok: false }, { status: 429 }));
+            service.dispose();
+            await service.settleBackgroundSpawns();
+          }
+        },
+      );
+
+      it.each(["unknown", "partial"] as const)(
+        "keeps the durable consent attempt after %s delivery",
+        async (kind) => {
+          allowConsent();
+          const service = await telegramService();
+          try {
+            await service.writeTaskStatus("api-1", consentDeclaration);
+            sendTelegramReplyMock.mockRejectedValue(
+              kind === "partial"
+                ? new TelegramReplyPartialError("accepted photos before rejection", [11, 12])
+                : new Error("accepted notice; response lost"),
+            );
+            const notify = await consentNotice(service);
+            await notify();
+            vi.setSystemTime(Date.now() + 60_000);
+            await notify();
+            expect(sendTelegramReplyMock).toHaveBeenCalledOnce();
+            expect(readTelegramReplyTargetMock().attemptedNotices).toEqual([
+              { kind: "consent", id: readInterfaceConsentMock().challenge },
+            ]);
+            expect(
+              (service as unknown as { telegramConsentBackoff: Map<string, unknown> })
+                .telegramConsentBackoff.size,
+            ).toBe(0);
+          } finally {
+            service.dispose();
+          }
+        },
+      );
+
+      it.each(["photo", "album"] as const)(
+        "releases a stalled %s job for superseding consent without replaying the old request",
+        async (kind) => {
+          allowConsent();
+          const dir = await useRealArtifacts();
+          writeFileSync(join(dir, "a.png"), png(10, 10));
+          writeFileSync(join(dir, "b.png"), png(20, 10));
+          const service = await telegramService();
+          let release: (response: Response) => void = () => {};
+          const held = new Promise<Response>((resolve) => {
+            release = resolve;
+          });
+          let started: () => void = () => {};
+          const sending = new Promise<void>((resolve) => {
+            started = resolve;
+          });
+          try {
+            await service.writeTaskStatus("api-1", {
+              ...consentDeclaration,
+              questions: [
+                {
+                  ...consentDeclaration.questions[0],
+                  images: kind === "album" ? ["a.png", "b.png"] : ["a.png"],
+                },
+              ],
+            });
+            const oldChallenge = readInterfaceConsentMock().challenge;
+            const fetch = vi
+              .spyOn(globalThis, "fetch")
+              .mockImplementationOnce(() => {
+                started();
+                return held;
+              })
+              .mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 55 } }));
+            await useRealTelegramReplies();
+            const posting = (await consentNotice(service))();
+            await sending;
+            await service.writeTaskStatus("api-1", {
+              ...consentDeclaration,
+              interfaceManifest: {
+                ...consentDeclaration.interfaceManifest,
+                surfaces: [
+                  {
+                    ...consentDeclaration.interfaceManifest.surfaces[0],
+                    after: ["--replacement"],
+                  },
+                ],
+              },
+            });
+            const challenge = readInterfaceConsentMock().challenge;
+            expect(challenge).not.toBe(oldChallenge);
+            const notify = await consentNotice(service);
+            const coalesced = notify();
+            await vi.advanceTimersByTimeAsync(10_000);
+            await Promise.all([posting, coalesced]);
+            await notify();
+            expect(fetch).toHaveBeenCalledTimes(2);
+            expect((fetch.mock.calls[0]?.[1]?.signal as AbortSignal).aborted).toBe(true);
+            expect(readTelegramReplyTargetMock().attemptedNotices).toEqual([
+              { kind: "consent", id: oldChallenge },
+              { kind: "consent", id: challenge },
+            ]);
+          } finally {
+            release(Response.json({ ok: false }, { status: 500 }));
+            service.dispose();
+            await service.settleBackgroundSpawns();
+          }
+        },
+      );
+
       async function rejectedCreateFixture(target: "forum" | "legacy DM" = "forum") {
         allowConsent();
         const service = await telegramService();
@@ -4299,8 +4517,8 @@ describe("SessionService requests", () => {
               messageThreadId: 55,
             });
             expect(
-              (service as unknown as { telegramConsentCreateBackoff: Map<string, unknown> })
-                .telegramConsentCreateBackoff.size,
+              (service as unknown as { telegramConsentBackoff: Map<string, unknown> })
+                .telegramConsentBackoff.size,
             ).toBe(0);
           } finally {
             service.dispose();
@@ -4368,8 +4586,8 @@ describe("SessionService requests", () => {
           expect(createTelegramTopicMock).toHaveBeenCalledOnce();
           expect(sendTelegramReplyMock).toHaveBeenCalledOnce();
           expect(
-            (service as unknown as { telegramConsentCreateBackoff: Map<string, unknown> })
-              .telegramConsentCreateBackoff.size,
+            (service as unknown as { telegramConsentBackoff: Map<string, unknown> })
+              .telegramConsentBackoff.size,
           ).toBe(0);
         } finally {
           service.dispose();

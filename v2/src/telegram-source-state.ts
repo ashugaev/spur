@@ -1,5 +1,6 @@
 import { escapeTelegramHtml, renderTelegramHtml } from "./telegram-markdown.js";
 import type { TelegramReplyTarget, TelegramSourceConfig } from "./types.js";
+import { TelegramReplyRateLimitError } from "./telegram-reply-error.js";
 
 interface TelegramApiResponse<T> {
   ok: boolean;
@@ -657,20 +658,35 @@ export async function sendTelegramReply(
   text: string,
   options: TelegramReplyOptions = {},
 ): Promise<TelegramReplySendResult> {
-  return options.lifecycle
-    ? lifecycleTransport((transport) =>
-        sendTelegramReplyWithTransport(config, target, text, options, {
-          ...transport,
-          ...(options.startRequest ? { startRequest: options.startRequest } : {}),
-        }),
-      )
-    : sendTelegramReplyWithTransport(
-        config,
-        target,
-        text,
-        options,
-        options.startRequest ? { startRequest: options.startRequest } : undefined,
-      );
+  try {
+    return await (options.lifecycle
+      ? lifecycleTransport((transport) =>
+          sendTelegramReplyWithTransport(config, target, text, options, {
+            ...transport,
+            ...(options.startRequest ? { startRequest: options.startRequest } : {}),
+          }),
+        )
+      : sendTelegramReplyWithTransport(
+          config,
+          target,
+          text,
+          options,
+          options.startRequest ? { startRequest: options.startRequest } : undefined,
+        ));
+  } catch (error) {
+    // Accepted earlier chunks/photos become PartialError below. A raw 429
+    // reaches here only after definite rejections with no accepted mutation.
+    if (
+      error instanceof TelegramApiError &&
+      telegramMutationWasRejected(error) &&
+      error.status === 429 &&
+      error.retryAfterMs !== undefined &&
+      Number.isFinite(error.retryAfterMs) &&
+      error.retryAfterMs >= 0
+    )
+      throw new TelegramReplyRateLimitError(error.retryAfterMs, error);
+    throw error;
+  }
 }
 
 async function sendTelegramReplyWithTransport(
@@ -744,6 +760,7 @@ async function sendTelegramReplyWithTransport(
         placeholderEdited = true;
       } else {
         if (!telegramMutationWasRejected(error)) throw error;
+        if (error instanceof TelegramApiError && error.status === 429) throw error;
         // The edit failed for good: send new, as plain text (no second HTML attempt).
         try {
           collect(
@@ -791,13 +808,7 @@ async function sendTelegramReplyWithTransport(
   if (images.length > 0) {
     try {
       messageIds.push(
-        ...(await sendTelegramPhotos(
-          config,
-          target.chatId,
-          messageThreadId,
-          images,
-          transport?.startRequest ? { startRequest: transport.startRequest } : undefined,
-        )),
+        ...(await sendTelegramPhotos(config, target.chatId, messageThreadId, images, transport)),
       );
     } catch (error) {
       if (error instanceof TelegramNoticeRetired) return settlePlaceholder();
