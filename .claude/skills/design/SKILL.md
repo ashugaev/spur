@@ -1,6 +1,6 @@
 ---
 name: design
-description: Prepare proposed UI screenshots and approval evidence before visible packages/web changes. Use when producing UI previews or defining their handoff contract.
+description: Verifies Claude Artifact links and project exports. Use for design source retrieval, UI previews and approval evidence before visible packages/web changes. Excludes publishing.
 ---
 
 DESIGN: screenshot contract; workflow in docs/design-workflow.md.
@@ -18,7 +18,32 @@ CONTRAST: every actionable element (button, icon, link, control) and its label.
   Measure rendered pixels or computed colors, never token names.
   Fail: fix before handoff.
 
-USER DESIGN: design the user supplies (Figma, Claude Design export, HTML, screenshot) is the approved spec.
+CLAUDE ARTIFACTS
+
+  Preserve /artifact/<slug>#page-…, /code/artifact/… and chat URLs intact, including queries and fragments.
+  Use supplied ZIP immediately.
+  Save source read-only under HANDOFF. Never edit or publish upstream.
+  Reject proxy replies, HTTP 200 viewer shells and gallery listings as proof of source access.
+
+  WITHOUT SOURCE
+  - Use interactive Claude Code with eligible direct claude.ai login.
+  - Choose Design name → Hand off to Claude Code when offered, otherwise /artifacts or supported shared URL.
+  - Expect Artifacts off by default in terminal -p, Agent SDK and MCP server contexts.
+  - See https://code.claude.com/docs/en/artifacts.md#read-an-artifact-shared-with-you
+  - If unreadable, request Share or ⋯ → Export → Entire project (.zip) from current edited project.
+  - Skip migrated original exports missing later edits.
+
+  VERIFY BEFORE HANDOFF
+  - Verify every supplied hash against raw bytes before transformation.
+  - Stop on mismatch and request matching source.
+  - Inspect actual files. Check README omissions, canvas.json and spec.md when present.
+  - Prefer explicit current canvas/spec revisions over superseded boards.
+  - Render requested page. Resolve missing page IDs from available metadata and rendered content.
+  - Ask on unresolved page or revision. Never substitute stale archives.
+  - Record locator, source, revision, hashes, page evidence and uncertainty in design-spec.md.
+  - Never infer live revision from export snapshot.
+
+USER DESIGN: treat supplied designs (Figma, Claude Artifact, HTML, screenshot) as approved specs.
 
   Build pixel-perfect: sizes, spacing, radius, borders, type, colors, shadows, icons, every state shown.
   Measure the rendered design: computed styles, bounding boxes. Never estimate by eye.
