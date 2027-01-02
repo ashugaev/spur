@@ -96,6 +96,7 @@ type TelegramRequestStart = (
 interface TelegramTransport {
   signal?: AbortSignal;
   startRequest?: TelegramRequestStart;
+  keyboardRejection?: { error?: TelegramApiError };
 }
 
 class TelegramNoticeRetired extends Error {}
@@ -243,6 +244,9 @@ async function callTelegram<T>(
   } = {},
 ): Promise<T> {
   const lifecycleSignal = options.transport?.signal;
+  const keyboard =
+    !(body instanceof FormData) && body["reply_markup"] !== undefined ? true : undefined;
+  const keyboardRejection = keyboard ? options.transport?.keyboardRejection : undefined;
   const retryState: { rejection?: { error: TelegramApiError; retryAt: number } } = {};
   try {
     for (let attempt = 0; ; attempt += 1) {
@@ -257,6 +261,7 @@ async function callTelegram<T>(
         const start = (): Promise<Response> => {
           signal?.throwIfAborted();
           delete retryState.rejection;
+          if (keyboardRejection) delete keyboardRejection.error;
           const request = fetch(
             `https://api.telegram.org/bot${config.token}/${method}`,
             body instanceof FormData
@@ -278,8 +283,6 @@ async function callTelegram<T>(
         };
         let request: Promise<Response> | undefined;
         if (options.transport?.startRequest) {
-          const keyboard =
-            !(body instanceof FormData) && body["reply_markup"] !== undefined ? true : undefined;
           const guarded = options.transport.startRequest(start, signal, keyboard);
           request = (await (signal ? abortable(guarded, signal) : guarded))?.request;
         } else request = start();
@@ -305,6 +308,8 @@ async function callTelegram<T>(
           payload?.ok === false,
         );
       } catch (error) {
+        if (keyboardRejection && telegramMutationWasRejected(error))
+          keyboardRejection.error = error;
         if (
           options.rejectionOnlyRetry &&
           telegramRateLimitWasRejected(error) &&
@@ -340,6 +345,8 @@ async function callTelegram<T>(
         Math.max(0, rejected.retryAt - Date.now()),
         true,
       );
+    if (keyboardRejection?.error && error !== keyboardRejection.error)
+      throw new TelegramReplyKeyboardRejectedError(keyboardRejection.error);
     throw error;
   }
 }
@@ -740,6 +747,7 @@ async function sendTelegramReplyWithTransport(
   options: TelegramReplyOptions,
   transport?: TelegramTransport,
 ): Promise<TelegramReplySendResult> {
+  transport = { ...transport, keyboardRejection: {} };
   const messageThreadId = target.messageThreadId;
   const label =
     target.chatId < 0 && messageThreadId !== undefined ? "" : (options.sessionLabel ?? "");

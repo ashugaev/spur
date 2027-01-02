@@ -5497,6 +5497,151 @@ describe("SessionService requests", () => {
         },
       );
 
+      it.each(["edit", "HTML"] as const)(
+        "retires only its rejected ordinary keyboard when %s fallback loses authority before HTTP",
+        async (kind) => {
+          const service = await telegramService();
+          try {
+            const actual = await vi.importActual<typeof metadata>("../../src/metadata.js");
+            const errors = await import("../../src/telegram-reply-error.js");
+            writeTelegramOfferMock.mockImplementation(actual.writeTelegramOffer);
+            if (kind === "edit")
+              readTelegramReplyTargetMock.mockReturnValue({
+                ...readTelegramReplyTargetMock(),
+                statusMessageId: 77,
+              });
+            const live = [unrelatedOffer("live")];
+            const newer = { ...unrelatedOffer("newer"), sessionId: "api-later" };
+            actual.writeTelegramOffer(TEST_DATA_DIR, "api", "agentChat", live);
+            const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+              if (init?.body instanceof FormData)
+                return Response.json({ ok: true, result: { message_id: 55 } });
+              actual.writeTelegramOffer(TEST_DATA_DIR, "api", "agentChat", [newer], true);
+              service.config.projects.api.sources.agentChat = {
+                ...telegramSource,
+                token: "rotated",
+              };
+              return Response.json(
+                {
+                  ok: false,
+                  description: kind === "edit" ? "edit refused" : "can't parse entities",
+                },
+                { status: kind === "edit" ? 403 : 400 },
+              );
+            });
+            await useRealTelegramReplies();
+            const transport = await vi.importActual<typeof telegramSourceStateModule>(
+              "../../src/telegram-source-state.js",
+            );
+            const producer = sendTelegramReplyMock.getMockImplementation();
+            if (!producer) throw new Error("missing real reply fixture");
+            let produced: unknown;
+            sendTelegramReplyMock.mockImplementation((source, target, text, options) =>
+              producer(source, target, text, options).catch((error: unknown) => {
+                produced = error;
+                throw error;
+              }),
+            );
+            const error: unknown = await service
+              .replyToSource("api-1", {
+                message: "ordinary reply",
+                buttons: [{ text: "Yes", value: "yes" }],
+                ...(kind === "HTML"
+                  ? { images: [{ name: "a.png", data: png(10, 10).toString("base64") }] }
+                  : {}),
+              })
+              .catch((failure: unknown) => failure);
+            expect(error).toBe(produced);
+            if (kind === "edit")
+              expect(error).toBeInstanceOf(errors.TelegramReplyKeyboardRejectedError);
+            else {
+              expect(error).toBeInstanceOf(transport.TelegramReplyPartialError);
+              expect(error).toMatchObject({
+                messageIds: [55],
+                cause: expect.any(errors.TelegramReplyKeyboardRejectedError),
+              });
+            }
+            expect(error).not.toBeInstanceOf(errors.TelegramReplyRateLimitError);
+            expect(actual.readTelegramChoices(TEST_DATA_DIR, "api", "agentChat")).toEqual([
+              ...live,
+              newer,
+            ]);
+            expect(readTelegramConsentRetries(TEST_DATA_DIR, "api-1")).toEqual([]);
+            expect(readTelegramReplyTargetMock().attemptedNotices).toBeUndefined();
+            expect(fetch).toHaveBeenCalledTimes(kind === "edit" ? 1 : 2);
+            await service.settleBackgroundSpawns();
+            expect(fetch).toHaveBeenCalledTimes(kind === "edit" ? 1 : 2);
+          } finally {
+            service.dispose();
+            await service.settleBackgroundSpawns();
+          }
+        },
+      );
+
+      it("retires a rejected consent keyboard when its parse fallback loses authority before HTTP", async () => {
+        allowConsent();
+        const dir = await useRealArtifacts();
+        writeFileSync(join(dir, "a.png"), png(10, 10));
+        const service = await telegramService();
+        try {
+          const actual = await vi.importActual<typeof metadata>("../../src/metadata.js");
+          const errors = await import("../../src/telegram-reply-error.js");
+          writeTelegramOfferMock.mockImplementation(actual.writeTelegramOffer);
+          const live = [unrelatedOffer("live")];
+          actual.writeTelegramOffer(TEST_DATA_DIR, "api", "agentChat", live);
+          await service.writeTaskStatus("api-1", {
+            ...consentDeclaration,
+            questions: [{ ...consentDeclaration.questions[0], images: ["a.png"] }],
+          });
+          const challenge = readInterfaceConsentMock().challenge;
+          const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+            if (init?.body instanceof FormData)
+              return Response.json({ ok: true, result: { message_id: 55 } });
+            service.config.projects.api.sources.agentChat = { ...telegramSource, token: "rotated" };
+            return Response.json(
+              { ok: false, description: "can't parse entities" },
+              { status: 400 },
+            );
+          });
+          await useRealTelegramReplies();
+          const producer = sendTelegramReplyMock.getMockImplementation();
+          if (!producer) throw new Error("missing real reply fixture");
+          let produced: unknown;
+          sendTelegramReplyMock.mockImplementation((source, target, text, options) =>
+            producer(source, target, text, options).catch((error: unknown) => {
+              produced = error;
+              throw error;
+            }),
+          );
+          const transport = await vi.importActual<typeof telegramSourceStateModule>(
+            "../../src/telegram-source-state.js",
+          );
+          const notify = await consentNotice(service);
+          await notify();
+          expect(produced).toBeInstanceOf(transport.TelegramReplyPartialError);
+          expect(produced).toMatchObject({
+            messageIds: [55],
+            cause: expect.any(errors.TelegramReplyKeyboardRejectedError),
+          });
+          expect(produced).not.toBeInstanceOf(errors.TelegramReplyRateLimitError);
+          expect(actual.readTelegramChoices(TEST_DATA_DIR, "api", "agentChat")).toEqual(live);
+          expect(readTelegramReplyTargetMock().attemptedNotices).toEqual([
+            { kind: "consent", id: challenge },
+          ]);
+          expect(readTelegramConsentRetries(TEST_DATA_DIR, "api-1")).toEqual([]);
+          expect(fetch).toHaveBeenCalledTimes(2);
+          await notify();
+          expect(fetch).toHaveBeenCalledTimes(2);
+          expect(readTelegramConsentRetries(TEST_DATA_DIR, "api-1")).toEqual([]);
+          expect(readTelegramReplyTargetMock().attemptedNotices).toEqual([
+            { kind: "consent", id: challenge },
+          ]);
+        } finally {
+          service.dispose();
+          await service.settleBackgroundSpawns();
+        }
+      });
+
       it.each([
         [429, true],
         [403, true],
