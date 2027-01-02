@@ -28783,17 +28783,9 @@ export class SessionService {
 
     const view = await this.enrich(session);
     const choices = buildTelegramChoices(sessionId, target, buttons, TELEGRAM_CHOICE_TTL_MS);
-    // Persisted before the send: a click can only arrive once Telegram has the
-    // keyboard, and the row must already be there when it does.
-    await this.withWorkspaceLifecycleLocks(sessionId, async () => {
-      if (!this.telegramAssignmentMatches(sessionId, target))
-        throw new InvalidSourceReplyInputError("Telegram conversation changed before reply");
-      if (choices.length > 0)
-        writeTelegramOffer(this.config.dataDir, target.projectId, target.sourceId, choices);
-      this.claimTelegramPlaceholder(sessionId, target);
-    });
+    let prepared = false;
     const result = await sendTelegramReply(source, target, message, {
-      startRequest: (start) =>
+      startRequest: (start, signal) =>
         this.withWorkspaceLifecycleLocks(sessionId, async () => {
           const current = readSession(this.config.dataDir, sessionId);
           if (
@@ -28809,6 +28801,16 @@ export class SessionService {
             throw new InvalidSourceReplyInputError("Telegram conversation changed before reply");
           const holdError = this.telegramRetryHoldError(sessionId, replyRoute);
           if (holdError) throw holdError;
+          signal?.throwIfAborted();
+          if (!prepared) {
+            if (this.telegramReplyTarget(current)?.statusMessageId !== target.statusMessageId)
+              throw new InvalidSourceReplyInputError("Telegram placeholder changed before reply");
+            // Publish the captured keyboard and claim its placeholder only when HTTP is admitted.
+            if (choices.length > 0)
+              writeTelegramOffer(this.config.dataDir, target.projectId, target.sourceId, choices);
+            this.claimTelegramPlaceholder(sessionId, target);
+            prepared = true;
+          }
           return { request: start() };
         }),
       sessionLabel: telegramSessionLabel(view),

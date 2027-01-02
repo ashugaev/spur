@@ -14994,8 +14994,14 @@ describe("SessionService", () => {
     it("claims the placeholder before the send starts, so a concurrent inbound cannot overwrite the answer", async () => {
       readTelegramReplyTargetMock.mockReturnValue(replyTargetFor({ statusMessageId: 77 }));
       let writtenBeforeSend: unknown[] = [];
-      sendTelegramReplyMock.mockImplementation(async () => {
-        writtenBeforeSend = writeTelegramReplyTargetMock.mock.calls.map(([, target]) => target);
+      sendTelegramReplyMock.mockImplementation(async (_source, _target, _text, options) => {
+        if (!options?.startRequest) throw new Error("missing request admission fixture");
+        const admitted = await options.startRequest(() => {
+          writtenBeforeSend = writeTelegramReplyTargetMock.mock.calls.map(([, target]) => target);
+          return Promise.resolve(Response.json({ ok: true, result: { message_id: 77 } }));
+        });
+        if (!admitted) throw new Error("unexpected retired request fixture");
+        await admitted.request;
         return { statusMessageIdConsumed: true, messageIds: [77] };
       });
       const { service } = await serviceWithTelegramSession();
@@ -15389,6 +15395,16 @@ describe("SessionService", () => {
     const { SessionService } = await loadSessionServiceModule();
     const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
+    sendTelegramReplyMock.mockImplementation(async (_source, _target, _text, options) => {
+      if (!options?.startRequest) throw new Error("missing request admission fixture");
+      const admitted = await options.startRequest(() => {
+        expect(writeTelegramOfferMock).toHaveBeenCalledOnce();
+        return Promise.resolve(Response.json({ ok: true, result: { message_id: 55 } }));
+      });
+      if (!admitted) throw new Error("unexpected retired request fixture");
+      await admitted.request;
+      return { messageIds: [55] };
+    });
     const result = await service.replyToSource("api-1", {
       message: "Deploy now?",
       buttons: [
