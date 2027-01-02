@@ -1,12 +1,20 @@
-import { readSession } from "./metadata.js";
+import { isEligibleForSourcePoll } from "./event-sources/types.js";
+import { listSessions, readReviewSourceSnapshot, readSession } from "./metadata.js";
 import {
   githubFeedbackIdentity,
   isLaneVerdictKey,
   type LiveBranchRole,
 } from "./review-providers/github.js";
+import { reviewPrIdentity } from "./review-providers/shared.js";
 import { workspaceIdOf } from "./session-desk.js";
 import { readPrAlertOwnership, resolveWorkspaceState } from "./workspace-store.js";
-import type { PersistedSendBatch, ProjectConfig, ReviewEventData, SessionRecord } from "./types.js";
+import {
+  isTerminalSessionStatus,
+  type PersistedSendBatch,
+  type ProjectConfig,
+  type ReviewEventData,
+  type SessionRecord,
+} from "./types.js";
 
 export class PrAlertOwnerRequestError extends Error {
   readonly statusCode: 400 | 409;
@@ -47,7 +55,7 @@ export function assertPrAlertRoutes(
 export const PR_ALERT_KINDS = ["ci_failed", "merge_conflict", "out_of_date"] as const;
 
 export function isPrAlertEvent(event: string): boolean {
-  return PR_ALERT_KINDS.some((kind) => event === `github:${kind}`);
+  return event === "github:ci_passed" || PR_ALERT_KINDS.some((kind) => event === `github:${kind}`);
 }
 
 export function allowsPrAlertIdentity(
@@ -98,6 +106,45 @@ export function isWorkspaceFounderLine(dataDir: string, session: SessionRecord):
     }
   }
   return false;
+}
+
+export function selectPrAlertOwner(
+  dataDir: string,
+  identity: Pick<ReviewEventData, "prUrl" | "prNumber" | "repo">,
+  sessions: readonly SessionRecord[],
+): SessionRecord | undefined {
+  const explicit: SessionRecord[] = [];
+  const closeout: SessionRecord[] = [];
+  const founders: SessionRecord[] = [];
+  for (const candidate of sessions) {
+    if (
+      candidate.restrictWrites === true ||
+      isTerminalSessionStatus(candidate.status) ||
+      !isCurrentPr(dataDir, candidate, identity)
+    )
+      continue;
+    const ownership = readPrAlertOwnership(dataDir, workspaceIdOf(candidate));
+    if (ownership.state === "owned" && ownership.sessionId === candidate.id)
+      explicit.push(candidate);
+    if (ownership.state !== "unclaimed") continue;
+    if (candidate.closeoutOwner === true) closeout.push(candidate);
+    else if (isWorkspaceFounderLine(dataDir, candidate)) founders.push(candidate);
+  }
+  const candidates = explicit.length ? explicit : closeout.length ? closeout : founders;
+  return candidates.length === 1 ? candidates[0] : undefined;
+}
+
+export function selectCiWakeOwner(
+  dataDir: string,
+  projectId: string,
+  identity: Pick<ReviewEventData, "prUrl" | "prNumber" | "repo">,
+  sessions: readonly SessionRecord[],
+): SessionRecord | undefined {
+  return selectPrAlertOwner(
+    dataDir,
+    identity,
+    sessions.filter((candidate) => isEligibleForSourcePoll(candidate, projectId)),
+  );
 }
 
 /** Review lane BLOCKED verdict recipient: the claimed PR alert owner, else the workspace founder line. */
@@ -178,9 +225,33 @@ export function allowsPrAlertBatch(
   session: SessionRecord,
   batch: PersistedSendBatch,
 ): boolean {
-  if (batch.kind === "review" && batch.providerId === "github")
+  if (batch.kind === "review" && batch.providerId === "github") {
+    const wake = batch.signals.find((signal) => signal.kind === "ci_passed");
+    if (wake) {
+      if (
+        selectCiWakeOwner(dataDir, batch.projectId, batch, listSessions(dataDir))?.id !== session.id
+      )
+        return false;
+      const snapshot = readReviewSourceSnapshot(
+        dataDir,
+        "github",
+        batch.projectId,
+        batch.sourceId,
+        session.id,
+      );
+      return (
+        snapshot !== null &&
+        snapshot.labelEventsBaselined === reviewPrIdentity(batch) &&
+        snapshot.headRefOid !== undefined &&
+        snapshot.headRefOid === wake.changeKey &&
+        ![...snapshot.signals.values()].some(
+          (signal) => signal.kind === "merged" || signal.kind === "closed",
+        )
+      );
+    }
     return hasLaneVerdict(batch)
       ? allowsLaneVerdict(dataDir, session, batch)
       : allowsPrAlertIdentity(dataDir, session, batch);
+  }
   return readPrAlertOwnership(dataDir, workspaceIdOf(session)).state === "unclaimed";
 }

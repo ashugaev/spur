@@ -118,6 +118,11 @@ projects:
         event: github:ci_failed
         send:
           prompt: "Run $manager and $github. Fix failing CI on the active PR — own change or another agent's — then rerun checks and push. If not fixable, say why."
+      gh-ci-passed:
+        source: gh
+        event: github:ci_passed
+        send:
+          prompt: "CI is green on the current head. Re-read base MERGE AUTHORITY and, if approvals and consent are current, arm auto-merge."
       gh-comment:
         source: gh
         event: github:comment

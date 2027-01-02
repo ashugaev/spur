@@ -4632,6 +4632,20 @@ projects:
     );
   });
 
+  it("routes green required CI to the root project PR owner", async () => {
+    stubRootTelegramEnv();
+    const config = loadConfig(join(initialCwd, "..", "spur.yaml"));
+    expect(config.projects["sp"]?.triggers["gh-ci-passed"]).toEqual({
+      source: "gh",
+      event: "github:ci_passed",
+      send: {
+        interrupt: false,
+        prompt:
+          "CI is green on the current head. Re-read base MERGE AUTHORITY and, if approvals and consent are current, arm auto-merge.",
+      },
+    });
+  });
+
   it("sets launch defaults for the sp project", async () => {
     stubRootTelegramEnv();
     const config = loadConfig(join(initialCwd, "..", "spur.yaml"));

@@ -261,8 +261,7 @@ class ReviewSendBatch extends AutoPingAwareBatch implements SendBatch {
             this.sessionId,
           );
 
-    // A label event is an occurrence, not state: it outlives its eviction from the
-    // snapshot's timeline window until the send settles, and dies with the PR.
+    // Label occurrences outlive eviction from the timeline window, and die with the PR.
     const labelsLive =
       snapshot !== null &&
       snapshot.labelEventsBaselined ===
@@ -273,6 +272,8 @@ class ReviewSendBatch extends AutoPingAwareBatch implements SendBatch {
     // The snapshot lags a rebind until the next poll: the session's current binding decides.
     const bound = this.matchesPrBinding(pr);
     this.filterItems((item) => {
+      // The owner guard validates CI occurrences against the latest head at submission.
+      if (this.signals.get(item.key)?.kind === "ci_passed") return bound;
       if (this.isLabelItem(item.key)) {
         return bound && (labelsLive || (snapshot?.signals.has(item.key) ?? false));
       }
@@ -370,6 +371,7 @@ class ReviewSendBatch extends AutoPingAwareBatch implements SendBatch {
         return "until it changes";
       case "changes_requested":
       case "ci_failed":
+      case "ci_passed":
       case "ready_for_review":
       case "approved":
       case "review_requested":

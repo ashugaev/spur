@@ -119,6 +119,8 @@ export interface FakeGhState {
       title: string;
       url: string;
       headRefName?: string;
+      headRefOid?: string;
+      baseRefName?: string;
       headRepository?: string;
       reviewDecision?: string | null;
       mergeable?: string | null;
@@ -137,6 +139,8 @@ export interface FakeGhState {
       title: string;
       url: string;
       headRefName?: string;
+      headRefOid?: string;
+      baseRefName?: string;
       headRepository?: string;
       reviewDecision?: string | null;
       mergeable?: string | null;
@@ -149,6 +153,7 @@ export interface FakeGhState {
     }
   >;
   checksByPr?: Record<string, Array<{ name: string; state: string }>>;
+  requiredChecks?: string[];
   commentsByPr?: Record<
     string,
     Array<{ id: number; body: string; html_url?: string; user?: { login?: string | null } }>
@@ -922,7 +927,8 @@ function prFromNumber(state, prNumber) {
 function pullRequestNode(state, pr) {
   if (!pr) return null;
   const prNumber = String(pr.number || "");
-  const checks = (state.checksByPr?.[prNumber] || []).map((check) => ({
+  const checks = (state.checksByPr?.[prNumber] || []).map((check, index) => ({
+    id: "CHECK_" + prNumber + "_" + index,
     name: check.name,
     conclusion: check.state,
     status: check.state === "PENDING" ? "IN_PROGRESS" : "COMPLETED",
@@ -957,6 +963,8 @@ function pullRequestNode(state, pr) {
     headRefName: pr.headRefName || Object.keys(state.prsByBranch || {}).find(
       (branch) => state.prsByBranch[branch]?.number === pr.number,
     ) || null,
+    headRefOid: pr.headRefOid,
+    baseRefName: pr.baseRefName,
     headRepository: { nameWithOwner: pr.headRepository || "acme/api" },
     reviewDecision: pr.reviewDecision || null,
     mergeable: pr.mergeable || "MERGEABLE",
@@ -964,7 +972,12 @@ function pullRequestNode(state, pr) {
     isDraft: false,
     state: pr.state || "OPEN",
     commits: {
-      nodes: [{ commit: { statusCheckRollup: { contexts: connection(checks) } } }],
+      nodes: [{
+        commit: {
+          oid: pr.headRefOid,
+          statusCheckRollup: { contexts: { ...connection(checks), totalCount: checks.length } },
+        },
+      }],
     },
     reviewThreads: connection(reviewThreads),
     reviews: connection(reviews),
@@ -974,6 +987,16 @@ function pullRequestNode(state, pr) {
 
 const state = readState();
 const args = process.argv.slice(2);
+
+if (args[0] === "api" && args.some((arg) => arg.includes("/rules/branches/"))) {
+  print([[
+    {
+      type: "required_status_checks",
+      parameters: { required_status_checks: (state.requiredChecks || []).map((context) => ({ context })) },
+    },
+  ]]);
+  process.exit(0);
+}
 
 if (args[0] === "search" && args[1] === "prs") {
   print(state.searchPrs || []);
@@ -1008,6 +1031,10 @@ if (args[0] === "pr" && args[1] === "view") {
 
 if (args[0] === "api" && args.includes("graphql")) {
   const query = argValue(args, "query=") || "";
+  if (query.includes("branchProtectionRule")) {
+    print({ data: { r: { ref: { branchProtectionRule: null } } } });
+    process.exit(0);
+  }
   const repository = {
     nameWithOwner: (argValue(args, "owner=") || "acme") + "/" + (argValue(args, "name=") || "api"),
     isFork: false,

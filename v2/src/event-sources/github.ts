@@ -31,6 +31,7 @@ import {
   listIgnoredGitHubFeedbackSessions,
   markGitHubPollDisabledChecked,
   readGitHubPollDisabled,
+  readGitHubCiHeads,
   readLifecycleBaselinedSessions,
   readReviewSourceSnapshots,
   readPendingSendBatches,
@@ -39,6 +40,7 @@ import {
   recordLifecycleBaselinedSession,
   removeLifecycleBaselinedSession,
   writeGitHubPollDisabled,
+  writeGitHubCiHeads,
   writeReviewSourceSnapshot,
   type GitHubPollDisabledEntry,
   type StoredReviewSnapshot,
@@ -49,7 +51,12 @@ import {
   hasTerminalSignal,
   isLaneVerdictKey,
   isOwnerGatedSignal,
+  observeGitHubCi,
+  readGitHubRequiredChecks,
   stageGitHubSignalsBatch,
+  type GitHubCiObservation,
+  type GitHubRequiredCheck,
+  type GitHubSignalBatchResult,
 } from "../review-providers/github.js";
 import { reviewPrIdentity, reviewSignalChanged } from "../review-providers/shared.js";
 import { isRetryEntryExhausted, reviewRetryIdentity } from "../send-batches.js";
@@ -61,6 +68,7 @@ import {
   isPrAlertEvent,
   mayProvePrHeadByLiveBranch,
   PR_ALERT_KINDS,
+  selectCiWakeOwner,
 } from "../pr-alert-owner.js";
 import { emitWorkItemBacklog } from "./work-item-backlog.js";
 
@@ -284,6 +292,82 @@ function emitSignalsByKind(
     });
   }
 }
+
+async function stageCiWakes(
+  deps: SourceStartDeps<GitHubSourceConfig>,
+  sessions: readonly SessionRecord[],
+  pollable: readonly SessionRecord[],
+  results: ReadonlyMap<string, GitHubSignalBatchResult>,
+) {
+  let heads: Map<string, string | null> | undefined;
+  const policies = new Map<string, Promise<GitHubRequiredCheck[] | null>>();
+  const observations = new Map<string, { key: string; ci: GitHubCiObservation }>();
+  const directory = [deps.dataDir, deps.projectId, deps.sourceId] as const;
+  try {
+    await Promise.all(
+      pollable.map(async (session) => {
+        const result = results.get(session.id);
+        const collected = result?.status === "ok" ? result.collected : null;
+        if (!collected?.ciChecks || !collected.data.prUrl || !collected.data.repo) return;
+        const { ciChecks, data } = collected;
+        if (selectCiWakeOwner(deps.dataDir, deps.projectId, data, sessions)?.id !== session.id)
+          return;
+        const key = JSON.stringify([reviewPrIdentity(data), ciChecks.head]);
+        heads ??= readGitHubCiHeads(...directory);
+        if (typeof heads.get(key) === "string") return;
+
+        const host = new URL(collected.data.prUrl).hostname.toLowerCase();
+        const repo = collected.data.repo.toLowerCase();
+        const policyKey = JSON.stringify([host, repo, ciChecks.base]);
+        let policy = policies.get(policyKey);
+        if (!policy) {
+          policy = readGitHubRequiredChecks(session.worktreePath, host, repo, ciChecks.base);
+          policies.set(policyKey, policy);
+        }
+        const required = await policy;
+        const ci = required && observeGitHubCi(ciChecks, required);
+        if (ci) observations.set(session.id, { key, ci });
+      }),
+    );
+  } catch (error) {
+    deps.logger.warn?.(
+      `[source:${deps.projectId}/${deps.sourceId}] CI wake staging failed: ${String(error)}`,
+    );
+    observations.clear();
+    heads = undefined;
+  }
+  return { observations, heads };
+}
+
+function recordCiWake(
+  deps: SourceStartDeps<GitHubSourceConfig>,
+  heads: Map<string, string | null>,
+  key: string,
+  ci: GitHubCiObservation,
+): ReviewSignal | undefined {
+  const previous = heads.get(key);
+  if (ci.revision === null ? previous !== undefined : previous !== null) return undefined;
+  const next = new Map(heads).set(key, ci.revision);
+  try {
+    writeGitHubCiHeads(deps.dataDir, deps.projectId, deps.sourceId, next);
+  } catch (error) {
+    deps.logger.warn?.(
+      `[source:${deps.projectId}/${deps.sourceId}] CI wake persistence failed: ${String(error)}`,
+    );
+    return undefined;
+  }
+  heads.set(key, ci.revision);
+  return ci.revision === null
+    ? undefined
+    : {
+        kind: "ci_passed",
+        key: "ci_passed",
+        text: "Required CI checks passed.",
+        revision: ci.revision,
+        changeKey: ci.head,
+      };
+}
+
 export function tokenizeSearchQuery(query: string): string[] {
   const tokens: string[] = [];
   let current = "";
@@ -743,6 +827,12 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
           deps.config.ignoreChecks,
           (candidate) => mayProvePrHeadByLiveBranch(deps.dataDir, candidate, sessions, liveWinners),
         );
+      const { observations: ciObservations, heads: ciHeads } = await stageCiWakes(
+        deps,
+        allSessions,
+        pollableSessions,
+        collectedBySession,
+      );
       // The code below is synchronous, so this is its only abort point. An abandoned
       // poll must neither emit nor persist: a replacement generation may already hold a
       // newer baseline, and the next poll recomputes from the last persisted one.
@@ -752,6 +842,7 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
       // Cursors advance with the emit below: committed earlier, an abort between would skip
       // pages no generation delivered.
       commitReviewState();
+      const currentCiSessions = ciObservations.size > 0 ? listSessions(deps.dataDir) : [];
       // The loop below replaces entries of `snapshots`, never mutates them, so a shallow
       // copy is the exact cycle-start state: a handoff baseline is then independent of
       // session order.
@@ -1073,6 +1164,7 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
               : priorClearId;
           const nextSnapshot: StoredReviewSnapshot = {
             prNumber: collected.data.prNumber,
+            ...(collected.headRefOid ? { headRefOid: collected.headRefOid } : {}),
             signals: next,
             labelEventsBaselined: prIdentity,
             ...(nextGatedBaseline ? { gatedBaseline: nextGatedBaseline } : {}),
@@ -1190,6 +1282,22 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
                   allowsPrAlertIdentity(deps.dataDir, session, collected.data),
               ),
             );
+          }
+          const ci = ciObservations.get(session.id);
+          if (ci && ciHeads) {
+            const recipient = selectCiWakeOwner(
+              deps.dataDir,
+              deps.projectId,
+              collected.data,
+              currentCiSessions,
+            );
+            if (
+              recipient?.id === session.id &&
+              allowsPrAlertIdentity(deps.dataDir, recipient, collected.data)
+            ) {
+              const wake = recordCiWake(deps, ciHeads, ci.key, ci.ci);
+              if (wake) emitSignalsByKind(deps, collected.data, [wake]);
+            }
           }
         } catch (error) {
           const message = extractGithubErrorText(error);

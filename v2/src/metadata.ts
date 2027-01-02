@@ -153,6 +153,10 @@ function reviewPaginationFilePath(dataDir: string, projectId: string, sourceId: 
   return join(dataDir, "source-state", "github-review-pagination", projectId, `${sourceId}.json`);
 }
 
+function githubCiHeadsFilePath(dataDir: string, projectId: string, sourceId: string): string {
+  return join(dataDir, "source-state", "github-ci-heads", projectId, `${sourceId}.json`);
+}
+
 function lifecycleBaselineRegistryFilePath(
   dataDir: string,
   projectId: string,
@@ -1295,6 +1299,7 @@ function writePrivateJsonFile(path: string, value: unknown): void {
  * `gatedBaselineIdentity` is the PR identity the baseline was written under.
  */
 export type StoredReviewSnapshot = ReviewSnapshot & {
+  headRefOid?: string;
   gatedBaseline?: Map<string, ReviewSignal>;
   gatedBaselineIdentity?: string;
   gatedOwnedOnce?: true;
@@ -1329,6 +1334,7 @@ function parseReviewSnapshot(path: string): StoredReviewSnapshot {
   }
   return {
     prNumber,
+    ...(typeof envelope?.headRefOid === "string" ? { headRefOid: envelope.headRefOid } : {}),
     ...(mergeConflictClearId !== undefined ? { mergeConflictClearId } : {}),
     ...(ownerRollbackId !== undefined ? { ownerRollbackId } : {}),
     ...(typeof envelope?.labelEventsBaselined === "string" && envelope.labelEventsBaselined
@@ -3659,6 +3665,7 @@ export function writeReviewSourceSnapshot(
 ): void {
   writeJsonFile(reviewSnapshotFilePath(dataDir, providerId, projectId, sourceId, sessionId), {
     prNumber: snapshot.prNumber,
+    ...(snapshot.headRefOid !== undefined ? { headRefOid: snapshot.headRefOid } : {}),
     signals: [...snapshot.signals.values()],
     ...(snapshot.mergeConflictClearId !== undefined
       ? { mergeConflictClearId: snapshot.mergeConflictClearId }
@@ -3968,6 +3975,45 @@ export function writeGitHubReviewPagination(
   writeJsonFile(
     path,
     Object.fromEntries([...cursors].sort(([left], [right]) => left.localeCompare(right))),
+  );
+}
+
+// Keyed by PR identity and head, independent of its session owner.
+// null marks observed non-green CI; a revision marks a consumed wake.
+export function readGitHubCiHeads(
+  dataDir: string,
+  projectId: string,
+  sourceId: string,
+): Map<string, string | null> {
+  const path = githubCiHeadsFilePath(dataDir, projectId, sourceId);
+  if (!existsSync(path)) return new Map();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(path, "utf-8"));
+  } catch (error) {
+    throw new Error("Could not read GitHub CI head state", { cause: error });
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+    throw new Error("Invalid GitHub CI head state");
+  const heads = new Map<string, string | null>();
+  for (const [key, revision] of Object.entries(parsed)) {
+    if (revision !== null && typeof revision !== "string")
+      throw new Error("Invalid GitHub CI head revision");
+    heads.set(key, revision);
+  }
+  return heads;
+}
+
+export function writeGitHubCiHeads(
+  dataDir: string,
+  projectId: string,
+  sourceId: string,
+  heads: ReadonlyMap<string, string | null>,
+): void {
+  writeJsonFile(
+    githubCiHeadsFilePath(dataDir, projectId, sourceId),
+    Object.fromEntries(heads),
+    true,
   );
 }
 

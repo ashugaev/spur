@@ -92,7 +92,7 @@ CREATE OPEN PR
 AFTER PUSH
 
   Finish CLOSE-OUT GATE steps 5-8 and manager `self-verify`, then end turn. Never wait for CI inside turn: no `--watch`, poll loop, `sleep`, or background terminal kept alive for CI.
-  Spur triggers bring next step: `github:ci_failed`, `github:changes_requested`, `github:comment`, `github:approved`, `github:merge_conflict`, `github:out_of_date`, `github:merged`.
+  Spur owner wake triggers: [Events](../../../docs/configuration.md#events), `spur.yaml`.
   Re-request review once after each fix push. On a consent-only wake at unchanged H/B, follow MERGE AUTHORITY readback and reuse current lane evidence.
   `gh pr edit <n> --remove-label review:requested` (absent label: exit 0)
   `gh pr edit <n> --add-label review:requested`
