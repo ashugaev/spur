@@ -141,6 +141,68 @@ interface DependencySelection {
   files: string;
 }
 
+interface NamedExtglob {
+  start: number;
+  end: number;
+  pattern: string;
+}
+
+interface ExtglobGroup {
+  parent: ExtglobGroup | null;
+  start: number;
+  armStart: number;
+  namedGroups: NamedExtglob[];
+  namedArms: string[];
+}
+
+function collectNamedArms(segment: string, group: ExtglobGroup, end: number): void {
+  if (segment.slice(group.armStart, end) === DEPENDENCY_DIR) {
+    group.namedArms.push(DEPENDENCY_DIR);
+  }
+  for (const named of group.namedGroups) {
+    group.namedArms.push(
+      segment.slice(group.armStart, named.start) + named.pattern + segment.slice(named.end, end),
+    );
+  }
+}
+
+function namesDependencyDirectory(segment: string): boolean {
+  if (segment === DEPENDENCY_DIR) return true;
+  if (!segment.includes(DEPENDENCY_DIR) || !matchesGlob(DEPENDENCY_DIR, segment)) return false;
+
+  const root: ExtglobGroup = {
+    parent: null,
+    start: 0,
+    armStart: 0,
+    namedGroups: [],
+    namedArms: [],
+  };
+  let group = root;
+  // Consume escapes and character classes whole so their delimiters cannot split an arm.
+  const tokens = /\\[\s\S]|\[[!^]?\]?(?:\\[\s\S]|\[:[a-z]+:\]|[^\\\]])*\]|[?*+@!]\(|[|)]/g;
+  for (const { 0: token, index } of segment.matchAll(tokens)) {
+    if (token[1] === "(" && "?*+@!".includes(token[0] ?? "")) {
+      group = { parent: group, start: index, armStart: index + 2, namedGroups: [], namedArms: [] };
+    } else if (token === "|" && group.parent) {
+      collectNamedArms(segment, group, index);
+      group.armStart = index + 1;
+      group.namedGroups = [];
+    } else if (token === ")" && group.parent) {
+      const { parent, start, namedArms } = group;
+      if (segment[start] !== "!") {
+        collectNamedArms(segment, group, index);
+        for (const arm of namedArms) {
+          // The named arm must consume the directory, even in an optional or repeated group.
+          parent.namedGroups.push({ start, end: index + 1, pattern: `@(${arm})` });
+        }
+      }
+      group = parent;
+    }
+  }
+  collectNamedArms(segment, root, segment.length);
+  return root.namedArms.some((pattern) => matchesGlob(DEPENDENCY_DIR, pattern));
+}
+
 function dependencySelections(glob: string): DependencySelection[] {
   if (!glob.includes(DEPENDENCY_DIR)) return [];
   const selections: DependencySelection[] = [];
@@ -149,9 +211,7 @@ function dependencySelections(glob: string): DependencySelection[] {
     // A terminal file wildcard cannot grant priority to a directory of the same name.
     const dirs = parts.at(-1) === "**" ? parts : parts.slice(0, -1);
     for (const [index, part] of dirs.entries()) {
-      if (!part.split(/[()|]/).includes(DEPENDENCY_DIR) || !matchesGlob(DEPENDENCY_DIR, part)) {
-        continue;
-      }
+      if (!namesDependencyDirectory(part)) continue;
       // Force this occurrence so a sibling extglob alternative cannot grant priority.
       const named = parts.slice();
       named[index] = DEPENDENCY_DIR;

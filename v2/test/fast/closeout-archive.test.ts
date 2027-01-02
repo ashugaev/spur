@@ -562,6 +562,33 @@ describe("closeout archive", () => {
     expect(paths(write({ include, maxBytes: 1 }))).toEqual(["artifacts/report.md"]);
   });
 
+  it.each(["@(!(node_modules)|*)", "@(@(node_modules)x|*)", "?(node_modules)?*"])(
+    "defers a dependency when no positive extglob arm names it in %s",
+    (group) => {
+      put(join(work, "store", "node_modules", "dep.js"), "d");
+      put(join(artifacts, "report.md"), "a");
+      const include = [`work:**/${group}/**`, "artifacts:**"];
+      expect(paths(write({ include, maxBytes: 1 }))).toEqual(["artifacts/report.md"]);
+      expect(paths(write({ include }))).toEqual([
+        "artifacts/report.md",
+        "work/store/node_modules/dep.js",
+      ]);
+    },
+  );
+
+  it.each([
+    "@(node_modules|*)",
+    "@(@(node_modules)|*)",
+    "@(!(node_modules)|node_modules)",
+    "@([])]|node_modules)",
+    "?(node_modules)*(suffix)",
+  ])("prioritizes a dependency named by a matching positive extglob arm in %s", (group) => {
+    put(join(work, "store", "node_modules", "dep.js"), "d");
+    put(join(artifacts, "report.md"), "a");
+    const include = [`work:**/${group}/**`, "artifacts:**"];
+    expect(paths(write({ include, maxBytes: 1 }))).toEqual(["work/store/node_modules/dep.js"]);
+  });
+
   it("treats a leading hash in a dependency selection as a literal", () => {
     put(join(work, "#vendor", "node_modules", "pkg", "dep.js"), "d");
     put(join(artifacts, "report.md"), "a");
