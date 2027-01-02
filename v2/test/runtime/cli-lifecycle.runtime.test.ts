@@ -9,7 +9,7 @@ import { toCursorProjectPath } from "../../src/cursor-jsonl-state.js";
 import { cursorDeliveryInput, isCursorDeliveryId } from "../../src/agents/cursor-submit-ack.js";
 import { withSessionSlotInstructions } from "../../src/session-slots.js";
 import { readEventLog, sessionEventLogPath, type SpurLogEntry } from "../../src/event-log.js";
-import { readSession, writeSession } from "../../src/metadata.js";
+import { readInterfaceConsent, readSession, writeSession } from "../../src/metadata.js";
 import { listProcesses, readProcessEnvValue } from "../../src/process-tree.js";
 import type {
   RuntimeInfo,
@@ -5241,6 +5241,134 @@ source "$(dirname "$0")/claude-base"
       accept: (log) => log.includes("fixture dialog key: 4") && log.includes(request.message),
     });
     expect((await readdir(path)).filter((name) => name.endsWith("fixture.txt"))).toHaveLength(1);
+  });
+
+  it("approves an explicit consent challenge on a working handoff successor", async () => {
+    const port = await findFreePort();
+    const context = await createRuntimeTestContext(port);
+    const sessionPrefix = `rt-handoff-consent-${port}`;
+    activeContexts.push({ context, sessionPrefix });
+    const policy = join(context.rootDir, "consent-policy.json");
+    await writeFile(policy, JSON.stringify({ repositories: ["fixture/consent"] }));
+    context.env["SPUR_REVIEW_APP_CONFIG"] = policy;
+    await syncTmuxEnvironment({
+      HOME: context.env.HOME,
+      PATH: context.env.PATH,
+      SPUR_FAKE_AGENT_LOG_DIR: context.agentLogDir,
+    });
+    const config = await context.writeConfig(
+      "handoff-consent.yaml",
+      baseConfig(context, sessionPrefix),
+    );
+    const daemon = await context.startDaemon(config);
+    currentActiveContext().daemonPid = daemon.info.pid;
+    const predecessor = JSON.parse(
+      (await context.execCli(["--config", config, "spawn", "api", "initial task", "--json"]))
+        .stdout,
+    ) as SessionView;
+    await pollUntil(() => captureTmuxPane(predecessor.id), {
+      timeoutMs: 15_000,
+      accept: (pane) => pane.includes("ack: initial task"),
+    });
+    const successor = JSON.parse(
+      (
+        await context.execCli([
+          "--config",
+          config,
+          "handoff",
+          predecessor.id,
+          "--agent",
+          "codex",
+          "--json",
+        ])
+      ).stdout,
+    ) as SessionView;
+    expect(successor.id).not.toBe(predecessor.id);
+    expect(successor.workspaceId).toBe(predecessor.id);
+    const record = requireSessionRecord(context.dataDir, successor.id);
+    expect(record.handoffSourceId).toBe(predecessor.id);
+    if (!record.agentLaunchId) throw new Error("Missing successor launch ID");
+    await execFileAsync("git", [
+      "-C",
+      record.worktreePath,
+      "remote",
+      "set-url",
+      "origin",
+      "https://github.com/fixture/consent",
+    ]);
+    await context.fetchJson(`/sessions/${successor.id}/task-status`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-spur-caller-session": successor.id },
+      body: JSON.stringify({
+        state: "needs_input",
+        revision: record.taskStatusRevision ?? 0,
+        agentLaunchId: record.agentLaunchId,
+        questions: [{ question: "Allow the fixture flag?", options: [], images: [] }],
+        interfaceManifest: {
+          version: 1,
+          repository: "fixture/consent",
+          baseBranch: "main",
+          surfaces: [
+            {
+              kind: "CLI",
+              id: "run",
+              before: ["No flags"],
+              after: ["Accept flag"],
+              constraints: [],
+            },
+          ],
+        },
+      }),
+    });
+    const readConsent = () => readInterfaceConsent(context.dataDir, predecessor.id);
+    const pending = readConsent();
+    expect(pending).toMatchObject({
+      authority: predecessor.id,
+      session: successor.id,
+      decision: "pending",
+    });
+    if (!pending) throw new Error("Missing pending workspace consent");
+
+    const hookDir = join(context.dataDir, "session-agent-state");
+    await mkdir(hookDir, { recursive: true });
+    await writeFile(
+      join(hookDir, `${successor.id}.json`),
+      JSON.stringify({
+        state: "working",
+        updatedAt: new Date().toISOString(),
+        hookEvent: "PreToolUse",
+      }),
+    );
+    await pollUntil(() => context.fetchJson<SessionView>(`/sessions/${successor.id}`), {
+      timeoutMs: 10_000,
+      label: "working handoff successor without a projected request",
+      accept: (view) => view.state === "working" && view.request === undefined,
+    });
+
+    const approve = (session: string, challenge: string) =>
+      context.execCli([
+        "--config",
+        config,
+        "answer",
+        "--session",
+        session,
+        "--challenge",
+        challenge,
+        "--option",
+        "approved",
+        "--json",
+      ]);
+    await expect(approve(predecessor.id, pending.challenge)).rejects.toMatchObject({ code: 1 });
+    await expect(approve(successor.id, "wrong-challenge")).rejects.toMatchObject({ code: 1 });
+    expect(readConsent()).toEqual(pending);
+    const approval = await approve(successor.id, pending.challenge);
+    expect(JSON.parse(approval.stdout)).toEqual({ ok: true });
+    expect(readConsent()).toMatchObject({
+      authority: predecessor.id,
+      session: successor.id,
+      challenge: pending.challenge,
+      decision: "approved",
+    });
   });
 
   it("trims a completed codex session's tools to its rollouts and reopens the same thread", async () => {
