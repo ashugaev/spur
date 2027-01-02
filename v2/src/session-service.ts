@@ -15635,6 +15635,25 @@ export class SessionService {
           error instanceof TelegramReplyRateLimitError
         ) {
           await this.withWorkspaceLifecycleLocks(sessionId, async () => {
+            const previous = readTelegramReplyTarget(choiceDataDir, sessionId)?.attemptedNotices;
+            if (previous?.some((entry) => entry.kind === attempt.kind && entry.id === attempt.id))
+              recordTelegramConsentRetry(choiceDataDir, {
+                kind: "delivery",
+                sessionId,
+                requestId: attempt.id,
+                route: consentRoute,
+                retryAt: Date.now() + error.retryAfterMs,
+                ...(target.statusMessageId !== undefined
+                  ? {
+                      placeholder: {
+                        messageId: target.statusMessageId,
+                        ...(target.messageThreadId !== undefined
+                          ? { messageThreadId: target.messageThreadId }
+                          : {}),
+                      },
+                    }
+                  : {}),
+              });
             const offered = choices[0];
             if (offered) {
               const stored = findTelegramChoice(
@@ -15657,26 +15676,6 @@ export class SessionService {
                   offered.chatId,
                 );
             }
-            const previous = readTelegramReplyTarget(choiceDataDir, sessionId)?.attemptedNotices;
-            if (!previous?.some((entry) => entry.kind === attempt.kind && entry.id === attempt.id))
-              return;
-            recordTelegramConsentRetry(choiceDataDir, {
-              kind: "delivery",
-              sessionId,
-              requestId: attempt.id,
-              route: consentRoute,
-              retryAt: Date.now() + error.retryAfterMs,
-              ...(target.statusMessageId !== undefined
-                ? {
-                    placeholder: {
-                      messageId: target.statusMessageId,
-                      ...(target.messageThreadId !== undefined
-                        ? { messageThreadId: target.messageThreadId }
-                        : {}),
-                    },
-                  }
-                : {}),
-            });
           });
         }
         if (questionMarker !== undefined && error instanceof TelegramReplyPartialError)
@@ -28111,6 +28110,27 @@ export class SessionService {
     };
   }
 
+  private telegramRetryHoldError(
+    sessionId: string,
+    route: TelegramRouteSnapshot,
+  ): InvalidSourceReplyInputError | undefined {
+    const heldUntil = readTelegramConsentRetries(this.config.dataDir, sessionId).reduce(
+      (deadline, retry) =>
+        sameTelegramConsentRetryRoute(retry.route, route)
+          ? Math.max(
+              deadline,
+              retry.kind === "delivery" ? retry.retryAt : (retry.serverRetryAt ?? 0),
+            )
+          : deadline,
+      0,
+    );
+    if (heldUntil > Date.now())
+      return new InvalidSourceReplyInputError(
+        `Telegram Retry-After is active; retry in ${Math.max(1, Math.ceil((heldUntil - Date.now()) / 1000))} seconds`,
+      );
+    return undefined;
+  }
+
   private handoffTelegramRoute(
     session: SessionRecord,
     expected?: TelegramRouteSnapshot | null,
@@ -28329,21 +28349,10 @@ export class SessionService {
     }
     const allocationRoute =
       route ?? this.telegramRouteSnapshot(provenance, stored || origin ? "retained" : "default");
-    const heldUntil = readTelegramConsentRetries(dataDir, sessionId).reduce(
-      (deadline, retry) =>
-        sameTelegramConsentRetryRoute(retry.route, allocationRoute)
-          ? Math.max(
-              deadline,
-              retry.kind === "delivery" ? retry.retryAt : (retry.serverRetryAt ?? 0),
-            )
-          : deadline,
-      0,
-    );
-    if (heldUntil > Date.now()) {
+    const holdError = this.telegramRetryHoldError(sessionId, allocationRoute);
+    if (holdError) {
       if (consent) return { kind: "disabled" };
-      throw new InvalidSourceReplyInputError(
-        `Telegram Retry-After is active; retry in ${Math.max(1, Math.ceil((heldUntil - Date.now()) / 1000))} seconds`,
-      );
+      throw holdError;
     }
     if (reusable) {
       retireTelegramLegacyState(this.config.dataDir, projectId, sourceId, sessionId, existing);
@@ -28756,12 +28765,20 @@ export class SessionService {
     if (!target) {
       throw new InvalidSourceReplyInputError(`No Telegram reply target for ${sessionId}`);
     }
-    const source = this.config.projects[target.projectId]?.sources[target.sourceId];
-    if (!source || source.type !== "telegram") {
+    const configuredSource = this.config.projects[target.projectId]?.sources[target.sourceId];
+    if (!configuredSource || configuredSource.type !== "telegram") {
       throw new InvalidSourceReplyInputError(
         `Telegram source is not configured for ${target.projectId}/${target.sourceId}`,
       );
     }
+    const source = { ...configuredSource };
+    const replyRoute: TelegramRouteSnapshot = {
+      projectId: target.projectId,
+      sourceId: target.sourceId,
+      chatId: target.chatId,
+      credentialHash: createHash("sha256").update(source.token).digest("hex"),
+      provenance: "retained",
+    };
 
     const view = await this.enrich(session);
     const choices = buildTelegramChoices(sessionId, target, buttons, TELEGRAM_CHOICE_TTL_MS);
@@ -28775,6 +28792,24 @@ export class SessionService {
       this.claimTelegramPlaceholder(sessionId, target);
     });
     const result = await sendTelegramReply(source, target, message, {
+      startRequest: (start) =>
+        this.withWorkspaceLifecycleLocks(sessionId, async () => {
+          const current = readSession(this.config.dataDir, sessionId);
+          if (
+            this.isDeliveryStopped() ||
+            !current ||
+            isTerminalSessionStatus(current.status) ||
+            !this.telegramAssignmentMatches(sessionId, target) ||
+            !sameTelegramConsentRetryRoute(
+              replyRoute,
+              this.telegramRouteSnapshot(target, "retained"),
+            )
+          )
+            throw new InvalidSourceReplyInputError("Telegram conversation changed before reply");
+          const holdError = this.telegramRetryHoldError(sessionId, replyRoute);
+          if (holdError) throw holdError;
+          return { request: start() };
+        }),
       sessionLabel: telegramSessionLabel(view),
       ...(choices.length > 0
         ? {
