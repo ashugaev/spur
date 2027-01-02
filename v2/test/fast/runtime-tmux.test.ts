@@ -514,6 +514,194 @@ describe("runtime-tmux", () => {
     expect(sleepMock).not.toHaveBeenCalled();
   });
 
+  it("stamps only explicit launch identity and its initial pane PID in the creation queue", async () => {
+    process.env["SPUR_TMUX_SYSTEMD_SCOPE"] = "direct";
+    execFileAsyncMock.mockResolvedValue({ stdout: "", stderr: "" });
+    const { createTmuxSession } = await import("../../src/runtime-tmux.js");
+    await createTmuxSession({
+      sessionName: "bound",
+      cwd: "/tmp/worktree",
+      launchCommand: "sleep 30",
+      launchScriptDir: LAUNCH_SCRIPT_DIR,
+      env: { SPUR_AGENT_LAUNCH_ID: "owned-launch", PRIVATE_TOKEN: "private-fixture-value" },
+    });
+    const args = execFileAsyncMock.mock.calls[0]?.[1];
+    expect(args).not.toContain("-e");
+    expect(args?.slice(-15)).toEqual([
+      ";",
+      "set-option",
+      "-p",
+      "-t",
+      "=bound:",
+      "@spur_launch_id",
+      "owned-launch",
+      ";",
+      "set-option",
+      "-p",
+      "-t",
+      "=bound:",
+      "-F",
+      "@spur_launch_pid",
+      "#{pane_pid}",
+    ]);
+    expect(args?.filter((arg) => arg === "new-session")).toHaveLength(1);
+    expect(args?.join(" ")).not.toContain("private-fixture-value");
+    expect(execFileAsyncMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not derive creation metadata from an inherited ancestor launch identity", async () => {
+    const previous = process.env["SPUR_AGENT_LAUNCH_ID"];
+    process.env["SPUR_AGENT_LAUNCH_ID"] = "ancestor-launch";
+    process.env["SPUR_TMUX_SYSTEMD_SCOPE"] = "direct";
+    execFileAsyncMock.mockResolvedValue({ stdout: "", stderr: "" });
+    try {
+      const { createTmuxSession } = await import("../../src/runtime-tmux.js");
+      await createTmuxSession({
+        sessionName: "plain",
+        cwd: "/tmp/worktree",
+        launchCommand: "sleep 30",
+        launchScriptDir: LAUNCH_SCRIPT_DIR,
+      });
+      expect(execFileAsyncMock.mock.calls[0]?.[1]).not.toContain("@spur_launch_id");
+      expect(execFileAsyncMock.mock.calls[0]?.[1]).not.toContain("@spur_launch_pid");
+      expect(execFileAsyncMock.mock.calls[0]?.[1].join(" ")).not.toContain("ancestor-launch");
+    } finally {
+      if (previous === undefined) delete process.env["SPUR_AGENT_LAUNCH_ID"];
+      else process.env["SPUR_AGENT_LAUNCH_ID"] = previous;
+    }
+  });
+
+  it("rejects a failed duplicate creation without retagging its existing pane", async () => {
+    process.env["SPUR_TMUX_SYSTEMD_SCOPE"] = "direct";
+    execFileAsyncMock.mockRejectedValueOnce(new Error("duplicate session"));
+    const { createTmuxSession, readTmuxLaunchBinding } = await import("../../src/runtime-tmux.js");
+    await expect(
+      createTmuxSession({
+        sessionName: "bound",
+        cwd: "/tmp/worktree",
+        launchCommand: "sleep 30",
+        launchScriptDir: LAUNCH_SCRIPT_DIR,
+        env: { SPUR_AGENT_LAUNCH_ID: "unissued-launch" },
+      }),
+    ).rejects.toThrow("duplicate session");
+    expect(execFileAsyncMock).toHaveBeenCalledTimes(1);
+    execFileAsyncMock.mockResolvedValue({
+      stdout: "bound|$4|%4|400|replacement-launch|400|0",
+      stderr: "",
+    });
+    await expect(readTmuxLaunchBinding("bound", "unissued-launch")).resolves.toBeNull();
+  });
+
+  describe("creation-bound launch reads and removal", () => {
+    const binding = {
+      sessionName: "bound",
+      sessionId: "$7",
+      paneId: "%9",
+      panePid: 4242,
+      creationPid: 4242,
+      agentLaunchId: "owned-launch",
+      dead: false,
+    } as const;
+    it.each(["bound|$7|%9|4242|owned-launch|4242|0", "bound|$7|%9|4242|owned-launch|4242|1"])(
+      "reads a complete original creation marker: %s",
+      async (output) => {
+        execFileAsyncMock.mockResolvedValue({ stdout: output, stderr: "" });
+        const { readTmuxLaunchBinding } = await import("../../src/runtime-tmux.js");
+        await expect(readTmuxLaunchBinding("bound", "owned-launch")).resolves.toEqual({
+          ...binding,
+          dead: output.endsWith("1"),
+        });
+        expect(execFileAsyncMock.mock.calls[0]?.[1]).toContain(
+          "#{session_name}|#{session_id}|#{pane_id}|#{pane_pid}|#{@spur_launch_id}|#{@spur_launch_pid}|#{pane_dead}",
+        );
+        expect(execFileAsyncMock.mock.calls[0]?.[2]?.signal).toBeInstanceOf(AbortSignal);
+      },
+    );
+    it.each([
+      "",
+      "bound|$7|%9|4242||4242|0",
+      "bound|bad|%9|4242|owned-launch|4242|0",
+      "bound|$7|bad|4242|owned-launch|4242|0",
+      "bound|$7|%9|4243|owned-launch|4242|0",
+      "bound|$7|%9|4242|owned-launch||0",
+      "bound|$7|%9|4242|replacement-launch|4242|0",
+      "bound|$7|%9|0|owned-launch|0|1",
+      "bound|$7|%9|4242|owned-launch|4242|unknown",
+    ])("refuses a missing, replaced or respawned creation marker: %s", async (output) => {
+      execFileAsyncMock.mockResolvedValue({ stdout: output, stderr: "" });
+      const { readTmuxLaunchBinding } = await import("../../src/runtime-tmux.js");
+      await expect(readTmuxLaunchBinding("bound", "owned-launch")).resolves.toBeNull();
+    });
+    it.each([
+      ["GUARDED", true],
+      ["GUARDED\nSESSION:$1\nSESSION:$2", true],
+      ["GUARDED\nSESSION:$7", false],
+      ["REFUSED", false],
+      ["", false],
+      ["SESSION:$1", false],
+      ["GUARDED\nSESSION:$7;", false],
+      ["GUARDED\nSESSION:unknown", false],
+      ["GUARDED\nREFUSED", false],
+      ["REFUSED\nGUARDED", false],
+    ] as const)("accepts only positive readable removal inventory %s", async (output, removed) => {
+      execFileAsyncMock.mockResolvedValue({ stdout: output, stderr: "" });
+      const { killBoundTmuxLaunch } = await import("../../src/runtime-tmux.js");
+      await expect(killBoundTmuxLaunch(binding)).resolves.toBe(removed);
+      const args = execFileAsyncMock.mock.calls[0]?.[1];
+      expect(args?.slice(0, 4)).toEqual(["if-shell", "-F", "-t", "%9"]);
+      for (const value of [
+        "session_id",
+        "pane_id",
+        "@spur_launch_id",
+        "@spur_launch_pid",
+        "pane_pid",
+        "pane_dead",
+      ])
+        expect(args?.[4]).toContain(`#{${value}}`);
+      expect(args?.[4]).toContain("#{==:#{session_windows},1}");
+      expect(args?.[4]).toContain("#{==:#{window_panes},1}");
+      expect(args?.[4]).toContain("#{==:#{window_linked_sessions},1}");
+      expect(args?.[5]).toBe(
+        "display-message -p GUARDED ; kill-session -t '$7' ; list-sessions -F 'SESSION:#{session_id}'",
+      );
+      expect(args?.[5]).toContain("kill-session -t '$7'");
+      expect(args?.[5]).not.toContain("bound");
+      expect(execFileAsyncMock.mock.calls[0]?.[2]?.signal).toBeInstanceOf(AbortSignal);
+    });
+    it("fails closed on kill rejection, timeout and unreadable observation", async () => {
+      execFileAsyncMock.mockRejectedValue(new Error("tmux mutation rejected"));
+      const { killBoundTmuxLaunch, readTmuxLaunchBinding } =
+        await import("../../src/runtime-tmux.js");
+      await expect(killBoundTmuxLaunch(binding)).resolves.toBe(false);
+      await expect(readTmuxLaunchBinding("bound", "owned-launch")).resolves.toBeNull();
+    });
+    it("refuses a matched kill error even when its partial stdout contains the guard marker", async () => {
+      execFileAsyncMock.mockRejectedValue(
+        Object.assign(new Error("can't find session: $missing"), {
+          code: 1,
+          stdout: "GUARDED\n",
+          stderr: "can't find session: $missing\n",
+        }),
+      );
+      const { killBoundTmuxLaunch } = await import("../../src/runtime-tmux.js");
+      await expect(killBoundTmuxLaunch(binding)).resolves.toBe(false);
+    });
+    it("refuses oversized guard and session inventory output", async () => {
+      execFileAsyncMock.mockResolvedValue({
+        stdout: `GUARDED\n${"SESSION:$1\n".repeat(7_000)}`,
+        stderr: "",
+      });
+      const { killBoundTmuxLaunch } = await import("../../src/runtime-tmux.js");
+      await expect(killBoundTmuxLaunch(binding)).resolves.toBe(false);
+    });
+    it("requires the observed dead flag even if a new live pane reuses its numeric PID", async () => {
+      execFileAsyncMock.mockResolvedValue({ stdout: "REFUSED", stderr: "" });
+      const { killBoundTmuxLaunch } = await import("../../src/runtime-tmux.js");
+      await expect(killBoundTmuxLaunch({ ...binding, dead: true })).resolves.toBe(false);
+      expect(execFileAsyncMock.mock.calls[0]?.[1][4]).toContain("#{==:#{pane_dead},1}");
+    });
+  });
+
   // `new-session` carries no timeout while the `set-option`/`respawn-pane`
   // after it do, so a slow tmux can create the session and still reject the
   // call. `onCreated` is the caller's only way to tell that apart from a

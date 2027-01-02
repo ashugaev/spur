@@ -504,6 +504,8 @@ import {
   getTmuxSessionPresence,
   lookupTmuxPanePid,
   lookupTmuxSessionPanePids,
+  readTmuxLaunchBinding,
+  killBoundTmuxLaunch,
   probeTmuxProcessMatch,
   killTmuxSession,
   killTmuxSessionTree,
@@ -532,6 +534,7 @@ import {
   buildCommandSessionEnv,
   type TmuxPanePidLookup,
   type TmuxSessionPanesLookup,
+  type TmuxLaunchBinding,
 } from "./runtime-tmux.js";
 import { runScriptProcess } from "./event-sources/script-process.js";
 import {
@@ -34846,6 +34849,8 @@ export class SessionService {
       assertCurrent?: () => void;
       settleOwnedProcesses?: () => boolean;
       completedRespawnPanes?: CompletedRespawnSource["panes"];
+      boundLaunch?: TmuxLaunchBinding;
+      generationCurrent?: () => Promise<boolean>;
     },
   ): Promise<{ exitConfirmed: boolean }> {
     const dataDir = this.config.dataDir;
@@ -34856,6 +34861,32 @@ export class SessionService {
     };
     assertActive();
     const wait = <T>(pending: Promise<T>): Promise<T> => operation?.wait(pending) ?? pending;
+    if (options.boundLaunch) {
+      const binding = await readTmuxLaunchBinding(
+        session.tmuxSession,
+        options.boundLaunch.agentLaunchId,
+      );
+      assertActive();
+      if (!binding || !isDeepStrictEqual(binding, options.boundLaunch))
+        return { exitConfirmed: false };
+      const captured = await captureAgentProcessesForLaunch({
+        sessionId: session.id,
+        agentLaunchId: binding.agentLaunchId,
+        processMatchers: sessionProcessMatchers(session),
+      });
+      assertActive();
+      if (
+        captured.status !== "ok" ||
+        captured.processes.length !== 0 ||
+        (!binding.dead && !(await options.generationCurrent?.()))
+      )
+        return { exitConfirmed: false };
+      assertActive();
+      if (!(await killBoundTmuxLaunch(binding))) return { exitConfirmed: false };
+      assertActive();
+      if (dispatchRunId(session)) this.revokeTaskGrant(session, dataDir);
+      return { exitConfirmed: true };
+    }
     const expectedPanes = options.completedRespawnPanes;
     const paneLookup = await wait<TmuxSessionPanesLookup | TmuxPanePidLookup>(
       expectedPanes
@@ -36107,12 +36138,18 @@ export class SessionService {
     session: SessionRecord,
     timeoutMs: number,
     operation?: RestoreOperationContext,
-    allowWrite?: () => boolean,
+    allowWrite?: () => boolean | Promise<boolean>,
     observePersistence?: (session: SessionRecord) => void,
   ): Promise<SessionRecord> {
     operation?.assertActive();
     const discoveryRevision = this.lifecycle.snapshot(session.id).revision;
-    if (allowWrite?.() === false) return readSession(this.config.dataDir, session.id) ?? session;
+    const initialPermission = allowWrite?.();
+    if (initialPermission instanceof Promise) {
+      const allowed = await (operation?.wait(initialPermission) ?? initialPermission);
+      operation?.assertActive();
+      if (!allowed) return readSession(this.config.dataDir, session.id) ?? session;
+    } else if (initialPermission === false)
+      return readSession(this.config.dataDir, session.id) ?? session;
     if (!session.worktreePath) {
       return session;
     }
@@ -36146,7 +36183,13 @@ export class SessionService {
       });
       const agentSessionId = await (operation?.wait(pending) ?? pending);
       operation?.assertActive();
-      if (allowWrite?.() === false) return readSession(this.config.dataDir, session.id) ?? session;
+      const discoveryPermission = allowWrite?.();
+      if (discoveryPermission instanceof Promise) {
+        const allowed = await (operation?.wait(discoveryPermission) ?? discoveryPermission);
+        operation?.assertActive();
+        if (!allowed) return readSession(this.config.dataDir, session.id) ?? session;
+      } else if (discoveryPermission === false)
+        return readSession(this.config.dataDir, session.id) ?? session;
       if (agentSessionId) {
         if (agentSessionId === session.agentSessionId) {
           return session;
@@ -36165,6 +36208,12 @@ export class SessionService {
         // existsSync check and the readFileSync it guards, or momentarily
         // unparseable JSON mid-write) — treat that the same as a missing
         // record rather than let it escape into send()/deliver()/spawn().
+        const persistencePermission = allowWrite?.();
+        const mayPersist =
+          persistencePermission instanceof Promise
+            ? await (operation?.wait(persistencePermission) ?? persistencePermission)
+            : persistencePermission;
+        if (persistencePermission instanceof Promise) operation?.assertActive();
         let latest: SessionRecord | null;
         let readFailureReason: string | undefined;
         try {
@@ -36212,7 +36261,7 @@ export class SessionService {
           return latest;
         }
         operation?.assertActive();
-        if (allowWrite?.() === false) return latest;
+        if (mayPersist === false) return latest;
         const persisted = { ...latest, agentSessionId };
         try {
           writeSession(this.config.dataDir, persisted);
@@ -37792,8 +37841,10 @@ export class SessionService {
     let restoreGeneration: PaneGeneration | null = null;
     let restoreAgentLaunchId: string | null = null;
     let restoredAgentSessionId: string | undefined;
+    let knownRestoreNativeId: ((latest: SessionRecord) => string | undefined) | undefined;
     let restoredCloseoutOwner = false;
     let launched = false;
+    const provisionalPhase = { written: false };
     let codexStartupAttachments: Awaited<
       ReturnType<SessionService["captureCodexStartupAttachments"]>
     > = null;
@@ -37864,6 +37915,7 @@ export class SessionService {
     const writeRestoredSession = async (
       record: SessionRecord,
       latest: SessionRecord,
+      persisted?: (record: SessionRecord) => void,
     ): Promise<void> => {
       if (restoreAlertTransfer) {
         if (
@@ -37882,6 +37934,7 @@ export class SessionService {
         delete record.pendingRespawnArgvLaunch;
       }
       writeSession(this.config.dataDir, record);
+      persisted?.(record);
       if (restoreAlertTransfer && completedSource) this.clearCloseoutOwner(completedSource.id);
     };
 
@@ -37950,6 +38003,37 @@ export class SessionService {
         queuedMessages(previous),
         holdsRestoreInput(previous) || previous.queuedMessages?.awaitingPrompt === true,
       );
+    };
+
+    const cancelledRunningRecord = (latest: SessionRecord): SessionRecord => {
+      const { error: _error, errorSource: _source, ...base } = transferRestoreInput(latest);
+      const nativeId = knownRestoreNativeId?.(latest);
+      const running = this.applyReservedSidecars(
+        {
+          ...base,
+          ...(effortActivation.outcome ? { claudeEffort: effortActivation.outcome } : {}),
+          planMode: resolvePlanMode(current),
+          restrictWrites: resolveRestrictWrites(current),
+          launchCommand: restoredLaunchCommand,
+          ...(authRegistration ? { auth: publicAuthSession(authRegistration) } : {}),
+          ...(restoreAgentLaunchId ? { agentLaunchId: restoreAgentLaunchId } : {}),
+          ...(nativeId ? { agentSessionId: nativeId } : {}),
+          status: "running",
+          updatedAt: nowIso(),
+          ...(cursorRestoreBoundary ? { cursorRestoreBoundary } : {}),
+          ...(codexRestoreStartedAt ? { codexRestoreStartedAt } : {}),
+        },
+        mcpSidecarUpdate,
+      );
+      delete running.stopReason;
+      if (!holdsRestoreInput(running)) {
+        delete running.submitUnconfirmedAt;
+        delete running.submitInputReceipt;
+      }
+      delete running.queuedMessageTyped;
+      delete running.submitRequeuedMessage;
+      delete running.submitFailedMessage;
+      return retainRestoredSubmit(running, latest);
     };
 
     try {
@@ -38145,6 +38229,10 @@ export class SessionService {
       let restoreLaunchCommand = effectivePlan.launchCommand;
       let restoreReadyMarkers = effectivePlan.readyMarkers;
       let restoreClaudeRegistration = effectivePlan.claudeRegistration;
+      knownRestoreNativeId = (latest) =>
+        freshClaudeSessionId ??
+        (launchAttempt.checkpoint ? restoredAgentSessionId : undefined) ??
+        (latest.agentSessionId ? undefined : restoreClaudeRegistration?.sessionId);
       const pinnedClaudeId =
         current.agent === "claude" && current.agentSessionId ? current.agentSessionId : undefined;
       const pinnedOpenCodeId =
@@ -38407,10 +38495,7 @@ export class SessionService {
         ) {
           throw new Error(`Session ${sessionId} changed during restore launch`);
         }
-        const provisionalAgentSessionId =
-          freshClaudeSessionId ??
-          (launchAttempt.checkpoint ? restoredAgentSessionId : undefined) ??
-          (latest.agentSessionId ? undefined : restoreClaudeRegistration?.sessionId);
+        const provisionalAgentSessionId = knownRestoreNativeId?.(latest);
         const provisional = this.applyReservedSidecars(
           {
             ...transferRestoreInput(latest),
@@ -38478,7 +38563,10 @@ export class SessionService {
             delete persisted.prAlertTransfer;
           }
         }
-        if (!restoreAlertTransfer) writeSession(this.config.dataDir, persisted);
+        if (!restoreAlertTransfer) {
+          writeSession(this.config.dataDir, persisted);
+          provisionalPhase.written = true;
+        }
         if (completedSource && !restoreAlertTransfer) this.clearCloseoutOwner(completedSource.id);
         const normalized = readSession(this.config.dataDir, sessionId);
         if (!normalized) throw new Error(`Session ${sessionId} disappeared during restore launch`);
@@ -38682,7 +38770,44 @@ export class SessionService {
         this.logRestoreAuthorizationFailure(current, error);
         throw error;
       }
-      if (operation?.signal.aborted) throw operation.signal.reason;
+      if (operation?.signal.aborted) {
+        if (
+          !completedSource &&
+          restorePredecessor &&
+          restoreAgentLaunchId !== null &&
+          !provisionalPhase.written
+        ) {
+          await this.reconcileAbortedRestoreLaunch({
+            lifecycleIds,
+            claim,
+            restoreGeneration,
+            candidate: {
+              ...current,
+              launchCommand: restoredLaunchCommand,
+              agentLaunchId: restoreAgentLaunchId,
+            },
+            agentLaunchId: restoreAgentLaunchId,
+            predecessor: restorePredecessor,
+            runningRecord: cancelledRunningRecord,
+            commit: writeRestoredSession,
+            retainInput: (candidate, latest) =>
+              retainColdQueue(
+                retainRestoredSubmit(candidate, latest),
+                latest,
+                preserveRestoreFailureNotice,
+              ),
+            ...(automatic
+              ? {
+                  observePersistence: (persisted: SessionRecord) => {
+                    automatic.expected = persisted;
+                  },
+                }
+              : {}),
+            reason: operation.signal.reason,
+          });
+        }
+        throw operation.signal.reason;
+      }
       if (launchAttempt.checkpoint && (launchAttempt.issued || launched)) {
         const latest = readSession(this.config.dataDir, sessionId);
         if (latest?.pendingRespawnArgvLaunch) {
@@ -38992,6 +39117,186 @@ export class SessionService {
       }
       return this.enrich(restoredWithSidecars);
     }).finally(closeCodexStartupEvidence);
+  }
+
+  private async reconcileAbortedRestoreLaunch(input: {
+    lifecycleIds: readonly string[];
+    claim: SessionLifecycleStamp;
+    restoreGeneration: PaneGeneration | null;
+    candidate: SessionRecord;
+    agentLaunchId: string;
+    predecessor: SessionRecord;
+    runningRecord: (latest: SessionRecord) => SessionRecord;
+    commit: (
+      record: SessionRecord,
+      latest: SessionRecord,
+      persisted?: (record: SessionRecord) => void,
+    ) => Promise<void>;
+    retainInput: (record: SessionRecord, latest: SessionRecord) => SessionRecord;
+    observePersistence?: (record: SessionRecord) => void;
+    reason: unknown;
+  }): Promise<void> {
+    const { candidate } = input;
+    const sessionId = candidate.id;
+    let outcome = "untouched" as "adopted" | "pane_killed" | "untouched";
+    let reconcileError: string | undefined;
+    try {
+      await this.withSessionLifecycleLocks(input.lifecycleIds, async () => {
+        const ownsRecord = (record: SessionRecord | null) =>
+          record !== null &&
+          this.reopensInFlight.get(sessionId)?.invalidated !== true &&
+          this.lifecycleStateMatches(record, input.claim) &&
+          sameSessionRuntimeOwner(record, input.predecessor) &&
+          record.agentLaunchId === input.predecessor.agentLaunchId;
+        const latest = readSession(this.config.dataDir, sessionId);
+        if (!latest || !ownsRecord(latest)) return;
+        const binding = await readTmuxLaunchBinding(candidate.tmuxSession, input.agentLaunchId);
+        if (!binding) return;
+        const generation = input.restoreGeneration;
+        const liveGenerationMatches = async () =>
+          Boolean(
+            generation &&
+            Number.isSafeInteger(generation.panePid) &&
+            generation.panePid > 0 &&
+            Number.isSafeInteger(generation.processStarttime) &&
+            generation.processStarttime > 0 &&
+            generation.panePid === binding.panePid &&
+            (await this.paneGenerationMatches(candidate, generation, { fresh: true })),
+          );
+        if (!binding.dead && !(await liveGenerationMatches())) return;
+        const capture = await captureAgentProcessesForLaunch({
+          sessionId,
+          agentLaunchId: input.agentLaunchId,
+          processMatchers: sessionProcessMatchers(candidate),
+        });
+        if (capture.status !== "ok") return;
+        let alive: boolean | null = null;
+        if (!binding.dead) {
+          try {
+            alive = await agentProcessAlive(candidate, { fresh: true });
+          } catch {
+            alive = null;
+          }
+        }
+        const freshBinding = await readTmuxLaunchBinding(
+          candidate.tmuxSession,
+          input.agentLaunchId,
+        );
+        if (!freshBinding || !isDeepStrictEqual(freshBinding, binding)) return;
+        if (!binding.dead && capture.processes.length > 0 && alive === true) {
+          if (!(await liveGenerationMatches())) return;
+          const beforeAdoption = readSession(this.config.dataDir, sessionId);
+          if (!beforeAdoption || !ownsRecord(beforeAdoption)) return;
+          let running = input.retainInput(input.runningRecord(beforeAdoption), beforeAdoption);
+          running.restoredAt = nowIso();
+          const adoptedStamp = this.lifecycleStamp(running);
+          const adoptedRevision = this.lifecycle.snapshot(sessionId).revision;
+          const stillOwnsAdoption = (record: SessionRecord | null) =>
+            record !== null &&
+            this.reopensInFlight.get(sessionId)?.invalidated !== true &&
+            sameSessionRuntimeOwner(record, running) &&
+            record.agentLaunchId === input.agentLaunchId &&
+            this.lifecycleStateMatches(record, adoptedStamp) &&
+            this.lifecycle.snapshot(sessionId).revision === adoptedRevision;
+          await input.commit(running, beforeAdoption, (persisted) => {
+            outcome = "adopted";
+            running = persisted;
+            input.observePersistence?.(persisted);
+          });
+          const normalized = readSession(this.config.dataDir, sessionId);
+          if (!normalized)
+            throw new Error(`Session ${sessionId} disappeared during cancelled adoption`);
+          if (!stillOwnsAdoption(normalized)) return;
+          running = normalized;
+          input.observePersistence?.(running);
+          const stillOwnsPhysicalLaunch = async () => {
+            const fresh = await readTmuxLaunchBinding(candidate.tmuxSession, input.agentLaunchId);
+            if (!fresh || !isDeepStrictEqual(fresh, binding) || !(await liveGenerationMatches()))
+              return false;
+            return stillOwnsAdoption(readSession(this.config.dataDir, sessionId));
+          };
+          const discovered = await this.captureAgentSessionId(
+            running,
+            AGENT_SESSION_ID_REFRESH_WAIT_MS,
+            undefined,
+            stillOwnsPhysicalLaunch,
+            (persisted) => {
+              running = persisted;
+              input.observePersistence?.(persisted);
+            },
+          );
+          if (!(await stillOwnsPhysicalLaunch())) return;
+          const afterCapture = readSession(this.config.dataDir, sessionId);
+          if (!afterCapture || !stillOwnsAdoption(afterCapture)) return;
+          running = input.retainInput(
+            {
+              ...afterCapture,
+              ...(!afterCapture.agentSessionId && discovered.agentSessionId
+                ? { agentSessionId: discovered.agentSessionId }
+                : {}),
+            },
+            afterCapture,
+          );
+          await input.commit(running, afterCapture, input.observePersistence);
+          if (!(await stillOwnsPhysicalLaunch())) return;
+          await this.refreshDashboardCacheEntry(running);
+          if (!(await stillOwnsPhysicalLaunch())) return;
+          requestGitHubMergeConflictRestoreReplays(this.config, running.project, running.id);
+          this.stateCache.delete(sessionId);
+          if (this.shouldRunDelivery(running)) this.scheduleDeliveryRunner(running.id);
+          return;
+        }
+        if (
+          capture.processes.length !== 0 ||
+          (!binding.dead && alive !== false) ||
+          !(await this.confirmAgentExited(candidate))
+        )
+          return;
+        const removed = await this.killAgentPaneAndConfirmExit(candidate, {
+          failOnSurvivors: false,
+          boundLaunch: binding,
+          generationCurrent: liveGenerationMatches,
+          assertCurrent: () => {
+            if (!ownsRecord(readSession(this.config.dataDir, sessionId)))
+              throw new Error(`Session ${sessionId} changed during cancelled cleanup`);
+          },
+        });
+        if (!removed.exitConfirmed) return;
+        const afterRemoval = readSession(this.config.dataDir, sessionId);
+        if (!afterRemoval || !ownsRecord(afterRemoval)) return;
+        outcome = "pane_killed";
+        await this.cleanupSessionServices(afterRemoval);
+      });
+    } catch (error) {
+      reconcileError = error instanceof Error ? error.message : String(error);
+    }
+    if (outcome === "adopted") {
+      this.logEvent("session.restore.recovered", {
+        level: "warn",
+        sessionId,
+        projectId: candidate.project,
+        message: `Recovered ${sessionId} after restore was cancelled with a live owned agent`,
+        details: {
+          reason: "cancelled_after_launch",
+          agent: candidate.agent,
+          processAlive: true,
+          ...(reconcileError !== undefined ? { reconcileError } : {}),
+        },
+      });
+      return;
+    }
+    const message = input.reason instanceof Error ? input.reason.message : String(input.reason);
+    this.logEvent("session.restore.failed", {
+      level: "error",
+      sessionId,
+      projectId: candidate.project,
+      message: `Failed to restore ${sessionId}: ${message}`,
+      details: {
+        reason: "cancelled_after_launch",
+        outcome,
+        ...(reconcileError !== undefined ? { reconcileError } : {}),
+      },
+    });
   }
 
   // Brings a `completed` session back to life on the same id: rebuild the

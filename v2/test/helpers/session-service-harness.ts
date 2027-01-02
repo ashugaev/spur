@@ -248,6 +248,8 @@ const probeTmuxProcessMatchMock = vi.fn<
   }>
 >();
 const killTmuxSessionMock: Mock = vi.fn();
+const readTmuxLaunchBindingMock = vi.fn<typeof runtimeTmuxModule.readTmuxLaunchBinding>();
+const killBoundTmuxLaunchMock = vi.fn<typeof runtimeTmuxModule.killBoundTmuxLaunch>();
 const captureAgentProcessesForLaunchMock = vi.fn(() =>
   Promise.resolve<
     { status: "ok"; processes: AgentProcessRef[]; complete?: boolean } | { status: "unavailable" }
@@ -1196,6 +1198,8 @@ vi.mock("../../src/runtime-tmux.js", async (importOriginal) => {
     probeTmuxProcessMatch: probeTmuxProcessMatchMock,
     readTmuxServerPid: readTmuxServerPidMock,
     killTmuxSession: killTmuxSessionMock,
+    readTmuxLaunchBinding: readTmuxLaunchBindingMock,
+    killBoundTmuxLaunch: killBoundTmuxLaunchMock,
     killTmuxSessionTree: killTmuxSessionTreeMock,
     setTmuxSocketName: setTmuxSocketNameMock,
     sendMessageToTmux: sendMessageToTmuxMock,
@@ -2242,6 +2246,8 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
       return { alive, matchedByName: alive, unresponsive: false };
     });
   killTmuxSessionMock.mockReset().mockResolvedValue(undefined);
+  readTmuxLaunchBindingMock.mockReset().mockResolvedValue(null);
+  killBoundTmuxLaunchMock.mockReset().mockResolvedValue(false);
   captureAgentProcessesForLaunchMock.mockReset().mockResolvedValue({ status: "ok", processes: [] });
   capturePaneAgentProcessesMock.mockReset().mockResolvedValue({ status: "ok", processes: [] });
   verifyPaneAgentLaunchMock.mockReset().mockResolvedValue(false);
@@ -2625,6 +2631,8 @@ export {
   isProcessRunningInTmuxMock,
   probeTmuxProcessMatchMock,
   killTmuxSessionMock,
+  readTmuxLaunchBindingMock,
+  killBoundTmuxLaunchMock,
   captureAgentProcessesForLaunchMock,
   capturePaneAgentProcessesMock,
   verifyPaneAgentLaunchMock,
