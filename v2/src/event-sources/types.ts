@@ -104,6 +104,9 @@ export interface SourceStartDeps<TConfig extends SourceConfig = SourceConfig> {
   dataDir: string;
   config: TConfig;
   deferInitialSync?: boolean;
+  /** Configured GitHub CI success send routes for this source generation. */
+  githubCiPassedRoutes?: readonly string[];
+  githubCiPassedActivation?: Promise<boolean>;
   intakeJiraIssues?(issues: readonly JiraIssue[]): Promise<void>;
   listSessions?(): Promise<SourceSessionListItem[]>;
   /** One session by id, same inclusion as listSessions. */

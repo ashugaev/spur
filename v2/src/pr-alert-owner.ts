@@ -1,4 +1,5 @@
 import { isEligibleForSourcePoll } from "./event-sources/types.js";
+import { GITHUB_CI_PASSED_EVENT, githubCiWakeFromBatch } from "./github-ci-wakes.js";
 import { listSessions, readReviewSourceSnapshot, readSession } from "./metadata.js";
 import {
   githubFeedbackIdentity,
@@ -55,7 +56,9 @@ export function assertPrAlertRoutes(
 export const PR_ALERT_KINDS = ["ci_failed", "merge_conflict", "out_of_date"] as const;
 
 export function isPrAlertEvent(event: string): boolean {
-  return event === "github:ci_passed" || PR_ALERT_KINDS.some((kind) => event === `github:${kind}`);
+  return (
+    event === GITHUB_CI_PASSED_EVENT || PR_ALERT_KINDS.some((kind) => event === `github:${kind}`)
+  );
 }
 
 export function allowsPrAlertIdentity(
@@ -147,6 +150,37 @@ export function selectCiWakeOwner(
   );
 }
 
+export function allowsCiWakeHead(
+  dataDir: string,
+  projectId: string,
+  sourceId: string,
+  sessionId: string,
+  pr: Pick<ReviewEventData, "prUrl" | "prNumber" | "repo">,
+  head: string,
+): boolean {
+  return ciWakeHeadState(dataDir, projectId, sourceId, sessionId, pr, head) === "current";
+}
+
+export function ciWakeHeadState(
+  dataDir: string,
+  projectId: string,
+  sourceId: string,
+  sessionId: string,
+  pr: Pick<ReviewEventData, "prUrl" | "prNumber" | "repo">,
+  head: string,
+): "current" | "stale" | "unknown" {
+  const snapshot = readReviewSourceSnapshot(dataDir, "github", projectId, sourceId, sessionId);
+  if (snapshot === null || snapshot.labelEventsBaselined !== reviewPrIdentity(pr)) return "unknown";
+  if (
+    [...snapshot.signals.values()].some(
+      (signal) => signal.kind === "merged" || signal.kind === "closed",
+    )
+  )
+    return "stale";
+  if (!snapshot.headRefOid) return "unknown";
+  return snapshot.headRefOid === head ? "current" : "stale";
+}
+
 /** Review lane BLOCKED verdict recipient: the claimed PR alert owner, else the workspace founder line. */
 export function allowsLaneVerdict(
   dataDir: string,
@@ -226,27 +260,12 @@ export function allowsPrAlertBatch(
   batch: PersistedSendBatch,
 ): boolean {
   if (batch.kind === "review" && batch.providerId === "github") {
-    const wake = batch.signals.find((signal) => signal.kind === "ci_passed");
+    const wake = githubCiWakeFromBatch(batch);
     if (wake) {
-      if (
-        selectCiWakeOwner(dataDir, batch.projectId, batch, listSessions(dataDir))?.id !== session.id
-      )
-        return false;
-      const snapshot = readReviewSourceSnapshot(
-        dataDir,
-        "github",
-        batch.projectId,
-        batch.sourceId,
-        session.id,
-      );
       return (
-        snapshot !== null &&
-        snapshot.labelEventsBaselined === reviewPrIdentity(batch) &&
-        snapshot.headRefOid !== undefined &&
-        snapshot.headRefOid === wake.changeKey &&
-        ![...snapshot.signals.values()].some(
-          (signal) => signal.kind === "merged" || signal.kind === "closed",
-        )
+        selectCiWakeOwner(dataDir, batch.projectId, batch, listSessions(dataDir))?.id ===
+          session.id &&
+        allowsCiWakeHead(dataDir, batch.projectId, batch.sourceId, session.id, wake.pr, wake.head)
       );
     }
     return hasLaneVerdict(batch)

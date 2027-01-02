@@ -1,6 +1,7 @@
 import { clearInterval, setInterval as startInterval } from "node:timers";
 import { randomUUID } from "node:crypto";
 import { logSpurEvent } from "../event-log.js";
+import { githubCiHeadKey, githubCiPassedSignal } from "../github-ci-wakes.js";
 import { extractGithubErrorText, gh, isGitHubRateLimitError, runGhPollCycle } from "../gh.js";
 import {
   GITHUB_PR_LABEL_KINDS,
@@ -43,6 +44,7 @@ import {
   writeGitHubCiHeads,
   writeReviewSourceSnapshot,
   type GitHubPollDisabledEntry,
+  type GitHubCiReady,
   type StoredReviewSnapshot,
 } from "../metadata.js";
 import { hasRecentSessionUserAction } from "../user-action-log.js";
@@ -51,12 +53,9 @@ import {
   hasTerminalSignal,
   isLaneVerdictKey,
   isOwnerGatedSignal,
-  observeGitHubCi,
-  readGitHubRequiredChecks,
+  readGitHubCiObservation,
   stageGitHubSignalsBatch,
-  type GitHubCiObservation,
-  type GitHubRequiredCheck,
-  type GitHubSignalBatchResult,
+  type GitHubCiPolicyCache,
 } from "../review-providers/github.js";
 import { reviewPrIdentity, reviewSignalChanged } from "../review-providers/shared.js";
 import { isRetryEntryExhausted, reviewRetryIdentity } from "../send-batches.js";
@@ -64,6 +63,7 @@ import { readPrAlertOwnership, resolveWorkspaceState } from "../workspace-store.
 import { workspaceIdOf } from "../session-desk.js";
 import {
   allowsLaneVerdict,
+  allowsCiWakeHead,
   allowsPrAlertIdentity,
   isPrAlertEvent,
   mayProvePrHeadByLiveBranch,
@@ -101,6 +101,8 @@ const ADAPTIVE_ACTIVITY_ACTIONS = new Set(["session.send", "session.source_reply
 // After this many consecutive poll failures for the same session, its failures stop
 // counting toward the CI-active hysteresis flag (see consecutiveSessionPollErrors).
 const CI_HYSTERESIS_ERROR_TOLERANCE = 3;
+const CI_WAKE_POLL_LIMIT = 4;
+const CI_WAKE_POLL_MS = 20_000;
 
 interface GitHubSearchPrItem {
   number: number;
@@ -293,80 +295,7 @@ function emitSignalsByKind(
   }
 }
 
-async function stageCiWakes(
-  deps: SourceStartDeps<GitHubSourceConfig>,
-  sessions: readonly SessionRecord[],
-  pollable: readonly SessionRecord[],
-  results: ReadonlyMap<string, GitHubSignalBatchResult>,
-) {
-  let heads: Map<string, string | null> | undefined;
-  const policies = new Map<string, Promise<GitHubRequiredCheck[] | null>>();
-  const observations = new Map<string, { key: string; ci: GitHubCiObservation }>();
-  const directory = [deps.dataDir, deps.projectId, deps.sourceId] as const;
-  try {
-    await Promise.all(
-      pollable.map(async (session) => {
-        const result = results.get(session.id);
-        const collected = result?.status === "ok" ? result.collected : null;
-        if (!collected?.ciChecks || !collected.data.prUrl || !collected.data.repo) return;
-        const { ciChecks, data } = collected;
-        if (selectCiWakeOwner(deps.dataDir, deps.projectId, data, sessions)?.id !== session.id)
-          return;
-        const key = JSON.stringify([reviewPrIdentity(data), ciChecks.head]);
-        heads ??= readGitHubCiHeads(...directory);
-        if (typeof heads.get(key) === "string") return;
-
-        const host = new URL(collected.data.prUrl).hostname.toLowerCase();
-        const repo = collected.data.repo.toLowerCase();
-        const policyKey = JSON.stringify([host, repo, ciChecks.base]);
-        let policy = policies.get(policyKey);
-        if (!policy) {
-          policy = readGitHubRequiredChecks(session.worktreePath, host, repo, ciChecks.base);
-          policies.set(policyKey, policy);
-        }
-        const required = await policy;
-        const ci = required && observeGitHubCi(ciChecks, required);
-        if (ci) observations.set(session.id, { key, ci });
-      }),
-    );
-  } catch (error) {
-    deps.logger.warn?.(
-      `[source:${deps.projectId}/${deps.sourceId}] CI wake staging failed: ${String(error)}`,
-    );
-    observations.clear();
-    heads = undefined;
-  }
-  return { observations, heads };
-}
-
-function recordCiWake(
-  deps: SourceStartDeps<GitHubSourceConfig>,
-  heads: Map<string, string | null>,
-  key: string,
-  ci: GitHubCiObservation,
-): ReviewSignal | undefined {
-  const previous = heads.get(key);
-  if (ci.revision === null ? previous !== undefined : previous !== null) return undefined;
-  const next = new Map(heads).set(key, ci.revision);
-  try {
-    writeGitHubCiHeads(deps.dataDir, deps.projectId, deps.sourceId, next);
-  } catch (error) {
-    deps.logger.warn?.(
-      `[source:${deps.projectId}/${deps.sourceId}] CI wake persistence failed: ${String(error)}`,
-    );
-    return undefined;
-  }
-  heads.set(key, ci.revision);
-  return ci.revision === null
-    ? undefined
-    : {
-        kind: "ci_passed",
-        key: "ci_passed",
-        text: "Required CI checks passed.",
-        revision: ci.revision,
-        changeKey: ci.head,
-      };
-}
+type CiWakeCandidate = Pick<GitHubCiReady, "prUrl" | "prNumber" | "repo" | "prTitle" | "head">;
 
 export function tokenizeSearchQuery(query: string): string[] {
   const tokens: string[] = [];
@@ -773,6 +702,92 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
   };
 
   const isSourceAborted = (): boolean => deps.signal.aborted;
+  const ciAbort = new AbortController();
+  const ciRoutes = deps.githubCiPassedRoutes ?? [];
+  let ciActive = deps.githubCiPassedActivation === undefined;
+  let ciStartupCandidates: CiWakeCandidate[] = [];
+  let ciTask: Promise<void> | undefined;
+  let ciCursor = 0;
+  const startCiPoll = (candidates: CiWakeCandidate[]): void => {
+    if (ciTask || candidates.length === 0 || stopped || isSourceAborted()) return;
+    if (!ciActive) {
+      ciStartupCandidates = candidates;
+      return;
+    }
+    const directory = [deps.dataDir, deps.projectId, deps.sourceId] as const;
+    const signal = AbortSignal.any([
+      deps.signal,
+      ciAbort.signal,
+      AbortSignal.timeout(CI_WAKE_POLL_MS),
+    ]);
+    const ciCancelled = (): boolean => signal.aborted;
+    ciTask = runGhPollCycle(
+      { kind: "github_source", projectId: deps.projectId, sourceId: deps.sourceId },
+      async () => {
+        const heads = readGitHubCiHeads(...directory);
+        const pending = candidates.filter((candidate) => {
+          const prior = heads.get(githubCiHeadKey(candidate, candidate.head));
+          return prior === undefined || prior === null;
+        });
+        const policies: GitHubCiPolicyCache = new Map();
+        const count = Math.min(pending.length, CI_WAKE_POLL_LIMIT);
+        for (let index = 0; index < count && !ciCancelled(); index += 1) {
+          const candidate = pending[ciCursor % pending.length];
+          ciCursor += 1;
+          if (!candidate) continue;
+          const currentOwner = () =>
+            selectCiWakeOwner(deps.dataDir, deps.projectId, candidate, listSessions(deps.dataDir));
+          const owner = currentOwner();
+          if (!owner) continue;
+          const observation = await readGitHubCiObservation(owner.worktreePath, candidate, {
+            signal,
+            policies,
+          });
+          if (
+            signal.aborted ||
+            observation?.head !== candidate.head ||
+            currentOwner()?.id !== owner.id ||
+            !allowsCiWakeHead(
+              deps.dataDir,
+              deps.projectId,
+              deps.sourceId,
+              owner.id,
+              candidate,
+              candidate.head,
+            )
+          )
+            continue;
+
+          const fresh = readGitHubCiHeads(...directory);
+          const key = githubCiHeadKey(candidate, candidate.head);
+          const previous = fresh.get(key);
+          if (observation.revision === null) {
+            if (previous === undefined) writeGitHubCiHeads(...directory, fresh.set(key, null));
+          } else if (previous === null) {
+            const ready = { ...candidate, revision: observation.revision, routes: [...ciRoutes] };
+            writeGitHubCiHeads(...directory, fresh.set(key, ready));
+            const { prUrl, prNumber, prTitle, repo } = ready;
+            emitSignalsByKind(deps, { sessionId: owner.id, prUrl, prNumber, prTitle, repo }, [
+              githubCiPassedSignal(ready),
+            ]);
+          }
+        }
+      },
+    )
+      .catch((error: unknown) => {
+        deps.logger.warn?.(
+          `[source:${deps.projectId}/${deps.sourceId}] CI wake observation failed: ${String(error)}`,
+        );
+      })
+      .finally(() => {
+        ciTask = undefined;
+      });
+  };
+  void deps.githubCiPassedActivation?.then((active) => {
+    ciActive = active;
+    if (active) startCiPoll(ciStartupCandidates);
+    ciStartupCandidates = [];
+  });
 
   const pollSignals = async (emitInitial: boolean): Promise<void> => {
     if (stopped || deps.signal.aborted || polling || shouldSkipGitHubCalls()) return;
@@ -794,6 +809,7 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
       // and CI hysteresis below stay unconditional.
       const loggedBatchFailures = new Set<string>();
       const pollableSessions = [];
+      const ciCandidates: CiWakeCandidate[] = [];
 
       for (const session of sessions) {
         // Skip only when the session is bound to a PR and the snapshot's terminal
@@ -827,12 +843,6 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
           deps.config.ignoreChecks,
           (candidate) => mayProvePrHeadByLiveBranch(deps.dataDir, candidate, sessions, liveWinners),
         );
-      const { observations: ciObservations, heads: ciHeads } = await stageCiWakes(
-        deps,
-        allSessions,
-        pollableSessions,
-        collectedBySession,
-      );
       // The code below is synchronous, so this is its only abort point. An abandoned
       // poll must neither emit nor persist: a replacement generation may already hold a
       // newer baseline, and the next poll recomputes from the last persisted one.
@@ -842,7 +852,6 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
       // Cursors advance with the emit below: committed earlier, an abort between would skip
       // pages no generation delivered.
       commitReviewState();
-      const currentCiSessions = ciObservations.size > 0 ? listSessions(deps.dataDir) : [];
       // The loop below replaces entries of `snapshots`, never mutates them, so a shallow
       // copy is the exact cycle-start state: a handoff baseline is then independent of
       // session order.
@@ -1283,21 +1292,19 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
               ),
             );
           }
-          const ci = ciObservations.get(session.id);
-          if (ci && ciHeads) {
-            const recipient = selectCiWakeOwner(
-              deps.dataDir,
-              deps.projectId,
-              collected.data,
-              currentCiSessions,
-            );
-            if (
-              recipient?.id === session.id &&
-              allowsPrAlertIdentity(deps.dataDir, recipient, collected.data)
-            ) {
-              const wake = recordCiWake(deps, ciHeads, ci.key, ci.ci);
-              if (wake) emitSignalsByKind(deps, collected.data, [wake]);
-            }
+          const { prUrl, prNumber, prTitle, repo } = collected.data;
+          if (
+            ciRoutes.length > 0 &&
+            owner &&
+            alertReady &&
+            prUrl &&
+            repo &&
+            collected.headRefOid &&
+            !hasTerminalSignal(next, prNumber) &&
+            selectCiWakeOwner(deps.dataDir, deps.projectId, collected.data, allSessions)?.id ===
+              session.id
+          ) {
+            ciCandidates.push({ prUrl, prNumber, prTitle, repo, head: collected.headRefOid });
           }
         } catch (error) {
           const message = extractGithubErrorText(error);
@@ -1433,6 +1440,7 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
       for (const sessionId of [...transientPollBackoff.keys()]) {
         if (!currentSessionIds.has(sessionId)) transientPollBackoff.delete(sessionId);
       }
+      startCiPoll(ciCandidates);
     } finally {
       polling = false;
     }
@@ -1549,6 +1557,7 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
   return {
     async stop(): Promise<void> {
       stopped = true;
+      ciAbort.abort();
       clearInterval(timer);
       await activePoll;
     },

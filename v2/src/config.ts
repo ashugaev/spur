@@ -5,6 +5,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { parse as parseYaml, parseDocument } from "yaml";
 import { Cron } from "croner";
 import { deriveMinimumIntervalMs } from "./event-sources/cron.js";
+import { GITHUB_CI_PASSED_EVENT } from "./github-ci-wakes.js";
 import { JIRA_SEARCH_MAX_RESULTS, jiraSiteIdentity } from "./jira.js";
 import { CLOSEOUT_ROOTS } from "./closeout-archive.js";
 import { MAX_SNAPSHOT_BYTES_CEILING } from "./snapshots.js";
@@ -1967,6 +1968,9 @@ function parseTrigger(
   const hasSend = raw["send"] !== undefined;
   if (hasSpawn === hasSend) {
     throw new Error(`${label} must define exactly one of "spawn" or "send"`);
+  }
+  if (event === GITHUB_CI_PASSED_EVENT && !hasSend) {
+    throw new Error(`${label}.event ${GITHUB_CI_PASSED_EVENT} requires a send trigger`);
   }
   const spawnDeskGroup = asOptionalBoolean(raw["spawnDeskGroup"], `${label}.spawnDeskGroup`);
   const labels = asOptionalStringArray(raw["labels"], `${label}.labels`);

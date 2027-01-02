@@ -1320,6 +1320,7 @@ export async function startServer(
       nextSources = await startConfiguredSources({
         config,
         bus,
+        activation,
         intakeJiraIssues: (input) =>
           jiraBacklog.intake({
             ...input,

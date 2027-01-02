@@ -1,13 +1,29 @@
-import { mkdir, rm } from "node:fs/promises";
+import { mkdir, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { afterEach, expect, it, vi } from "vitest";
+import { AutoPingService } from "../../src/auto-ping.js";
+import { EventBus } from "../../src/event-bus.js";
 import { githubSourceModule } from "../../src/event-sources/github.js";
 import type { SourceHandle } from "../../src/event-sources/types.js";
 import * as ghModule from "../../src/gh.js";
-import { listSessions, readGitHubCiHeads, writeSession } from "../../src/metadata.js";
+import {
+  listSessions,
+  readGitHubCiHeads,
+  readPendingSendBatches,
+  readSession,
+  writeSession,
+} from "../../src/metadata.js";
 import { allowsPrAlertBatch } from "../../src/pr-alert-owner.js";
-import type { PersistedSendBatch, ReviewEventData, SessionRecord } from "../../src/types.js";
+import type { SessionService } from "../../src/session-service.js";
+import { SensitiveTmuxTransportError } from "../../src/runtime-tmux.js";
+import { startConfiguredTriggers } from "../../src/triggers.js";
+import type {
+  AppConfig,
+  PersistedSendBatch,
+  ReviewEventData,
+  SessionRecord,
+} from "../../src/types.js";
 import type * as workspaceModule from "../../src/workspace.js";
 import { createTempDir } from "../helpers/common.js";
 
@@ -31,6 +47,7 @@ afterEach(async () => {
   await Promise.all(directories.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
   gh.mockReset();
   ghModule._resetGhUsageForTests();
+  vi.useRealTimers();
 });
 
 function check(name: string, state: string, suite = 1, app = 15368, incompleteProducer = false) {
@@ -48,7 +65,7 @@ function check(name: string, state: string, suite = 1, app = 15368, incompletePr
   };
 }
 
-function commit(oid: string, checks: unknown[], totalCount = checks.length, previous = false) {
+function commit(oid: string, checks: unknown[]) {
   return {
     nodes: [
       {
@@ -56,9 +73,9 @@ function commit(oid: string, checks: unknown[], totalCount = checks.length, prev
           oid,
           statusCheckRollup: {
             contexts: {
-              totalCount,
+              totalCount: checks.length,
               nodes: checks,
-              pageInfo: { hasPreviousPage: previous, startCursor: previous ? "older" : null },
+              pageInfo: { hasPreviousPage: false },
             },
           },
         },
@@ -108,11 +125,11 @@ async function fixture() {
   const input = {
     oid: head,
     checks: [check("Quality", "PENDING")],
-    secondPage: undefined as ReturnType<typeof commit> | undefined,
     rules: async (): Promise<unknown> => requiredRules,
     classic: classicPolicy as unknown,
   };
   const prReads = vi.fn();
+  const ciReads = vi.fn();
   gh.mockImplementation(async (_cwd: string, ...args: string[]) => {
     if (args.includes("repos/acme/api/rules/branches/main")) {
       expect(args).toEqual(expect.arrayContaining(["--method", "GET", "--paginate", "--slurp"]));
@@ -120,8 +137,28 @@ async function fixture() {
     }
     if (args.some((arg) => arg.includes("branchProtectionRule")))
       return JSON.stringify(input.classic);
-    if (args.some((arg) => arg.includes("s0:node(")))
-      return JSON.stringify({ data: { s0: { commits: input.secondPage } } });
+    if (args.some((arg) => arg.includes("query GitHubCiObservation"))) {
+      ciReads();
+      return JSON.stringify({
+        data: {
+          r: {
+            pullRequest: {
+              state: "OPEN",
+              mergeable: "MERGEABLE",
+              headRefOid: input.oid,
+              baseRefOid: "base",
+              baseRefName: "main",
+              potentialMergeCommit: {
+                oid: "merge",
+                parents: { totalCount: 2, nodes: [{ oid: "base" }, { oid: input.oid }] },
+                statusCheckRollup: null,
+              },
+              commits: commit(input.oid, input.checks),
+            },
+          },
+        },
+      });
+    }
     if (!args.some((arg) => arg.includes("a0:pullRequest(")))
       throw new Error("Unexpected GitHub request");
     prReads();
@@ -140,12 +177,7 @@ async function fixture() {
             headRefOid: input.oid,
             headRepository: { nameWithOwner: "acme/api" },
             baseRefName: "main",
-            commits: commit(
-              input.oid,
-              input.checks,
-              input.checks.length + Number(!!input.secondPage),
-              !!input.secondPage,
-            ),
+            commits: commit(input.oid, input.checks),
           },
         },
       },
@@ -156,14 +188,17 @@ async function fixture() {
     dataDir,
     input,
     prReads,
+    ciReads,
+    emit,
     readHeads: () => readGitHubCiHeads(dataDir, "api", "pr-watch"),
     wakes: () => emit.mock.calls.filter(([name]) => name === "github:ci_passed"),
-    async start(signal = new AbortController().signal) {
+    async start(signal = new AbortController().signal, routes = ["green"]) {
       const handle = await githubSourceModule.start({
         sourceId: "pr-watch",
         projectId: "api",
         dataDir,
         config: { type: "github", intervalMs: 3_600_000, runOnStart: true, emitExisting: true },
+        githubCiPassedRoutes: routes,
         emit,
         signal,
         logger: {},
@@ -283,17 +318,34 @@ it("requires the full policy union and rejects ambiguous or non-success checks",
   expect(test.wakes()).toHaveLength(1);
 });
 
-it("rejects a complete-looking check page read from a different head", async () => {
+it("keeps ordinary feedback independent of a blocked CI policy read", async () => {
   const test = await fixture();
   const handle = await test.start();
+  let release!: (value: unknown) => void;
+  const rule = new Promise<unknown>((resolve) => {
+    release = resolve;
+  });
+  const rules = vi.fn(() => rule);
+  test.input.rules = rules;
+  try {
+    await test.poll(handle);
+    expect(rules).toHaveBeenCalledOnce();
+    test.input.checks = [check("Quality", "FAILURE")];
+    await test.poll(handle);
+    expect(test.emit).toHaveBeenCalledWith("github:ci_failed", expect.anything());
+    expect(rules).toHaveBeenCalledOnce();
+  } finally {
+    release(requiredRules);
+  }
+});
+
+it("does not read CI policy without a configured send route", async () => {
+  const test = await fixture();
+  const handle = await test.start(undefined, []);
+  test.input.checks = [check("Quality", "FAILURE")];
   await test.poll(handle);
-  test.input.checks = [check("optional", "SUCCESS")];
-  test.input.secondPage = commit(nextHead, [check("Quality", "SUCCESS")], 2);
-  await test.poll(handle);
-  expect(test.wakes()).toHaveLength(0);
-  test.input.secondPage = commit(head, [check("Quality", "SUCCESS")], 2);
-  await test.poll(handle);
-  expect(test.wakes()).toHaveLength(1);
+  expect(test.emit).toHaveBeenCalledWith("github:ci_failed", expect.anything());
+  expect(test.ciReads).not.toHaveBeenCalled();
 });
 
 it("does not write a retired poll's observation after its policy read", async () => {
@@ -314,6 +366,7 @@ it("does not write a retired poll's observation after its policy read", async ()
     resolvePolicy(requiredRules);
   }
   await retired.stop();
+  await setImmediate();
   expect(test.readHeads().size).toBe(0);
   expect(test.wakes()).toHaveLength(0);
 });
@@ -343,4 +396,285 @@ it("breaks recipient precedence ties safely and rechecks the head at delivery", 
   test.input.oid = nextHead;
   await test.poll(handle);
   expect(allowsPrAlertBatch(test.dataDir, test.owner, batch)).toBe(false);
+});
+
+type CiFixture = Awaited<ReturnType<typeof fixture>>;
+
+function startCiTriggers(
+  test: CiFixture,
+  deliver: SessionService["deliver"],
+  options: { route?: boolean; activation?: Promise<boolean> } = {},
+) {
+  const autoPing = new AutoPingService(test.dataDir);
+  const config = {
+    dataDir: test.dataDir,
+    projects: {
+      api: {
+        sources: { "pr-watch": { type: "github" } },
+        triggers:
+          options.route === false
+            ? {}
+            : {
+                green: {
+                  source: "pr-watch",
+                  event: "github:ci_passed",
+                  send: { interrupt: false },
+                },
+              },
+      },
+    },
+  } as unknown as AppConfig;
+  const controller = startConfiguredTriggers({
+    config,
+    autoPing,
+    bus: new EventBus(),
+    sessionService: {
+      get: async (sessionId: string) => {
+        const session = readSession(test.dataDir, sessionId);
+        if (!session) throw new Error("Unknown test session");
+        return {
+          ...session,
+          state: "waiting",
+          workspaceExists: true,
+          lastActivityAt: session.createdAt,
+        };
+      },
+      deliver,
+    } as unknown as SessionService,
+    ...(options.activation ? { activation: options.activation } : {}),
+    logger: { warn: vi.fn() },
+  });
+  handles.push({
+    stop: async () => {
+      await controller.stop();
+      autoPing.dispose();
+    },
+  });
+  return controller;
+}
+
+async function prepareReadyWake(test: CiFixture) {
+  const source = await test.start();
+  await test.poll(source);
+  test.input.checks = [check("Quality", "SUCCESS")];
+  await test.poll(source);
+  expect(test.wakes()).toHaveLength(1);
+  expect(readPendingSendBatches(test.dataDir).size).toBe(0);
+  return source;
+}
+
+function pendingWake(test: CiFixture) {
+  return [...readPendingSendBatches(test.dataDir).values()][0];
+}
+
+async function handOff(test: CiFixture, source: SourceHandle): Promise<SessionRecord> {
+  const successor = {
+    ...test.owner,
+    id: "api-b0b0",
+    workspaceId: "api-b0b0",
+    tmuxSession: "api-b0b0",
+  };
+  writeSession(test.dataDir, { ...test.owner, status: "stopped" });
+  writeSession(test.dataDir, successor);
+  await test.poll(source);
+  return successor;
+}
+
+function passSendWindow() {
+  vi.setSystemTime(Date.now() + 60_000);
+}
+
+function acceptingDelivery() {
+  return vi.fn<SessionService["deliver"]>(async (sessionId, _message, options) => {
+    expect(options?.allowDelivery?.()).toBe(true);
+    options?.observeDelivery?.("input-started");
+    options?.observeDelivery?.("accepted");
+    return { id: sessionId } as Awaited<ReturnType<SessionService["deliver"]>>;
+  });
+}
+
+it("admits a durable READY wake after restart without emitting another source event", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const test = await fixture();
+  await (await prepareReadyWake(test)).stop();
+  const deliver = acceptingDelivery();
+  const controller = startCiTriggers(test, deliver);
+  await vi.waitFor(() => expect(pendingWake(test)?.batch.sessionId).toBe(test.owner.id));
+  passSendWindow();
+  controller.nudgeSession(test.owner.id);
+  await vi.waitFor(() => expect(pendingWake(test)).toBeUndefined());
+  expect(deliver).toHaveBeenCalledOnce();
+  await controller.stop();
+  startCiTriggers(test, deliver).nudgeSession(test.owner.id);
+  expect(pendingWake(test)).toBeUndefined();
+  expect(test.wakes()).toHaveLength(1);
+});
+
+it("moves the same durable custody to the successor while definitely unsent", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const test = await fixture();
+  const source = await prepareReadyWake(test);
+  const deliver = acceptingDelivery();
+  const controller = startCiTriggers(test, deliver);
+  await vi.waitFor(() => expect(pendingWake(test)?.batch.sessionId).toBe(test.owner.id));
+  const key = pendingWake(test)?.queueKey;
+  const successor = await handOff(test, source);
+  controller.nudgeSession(successor.id);
+  await vi.waitFor(() => expect(pendingWake(test)?.batch.sessionId).toBe(successor.id));
+  expect([...readPendingSendBatches(test.dataDir).keys()]).toEqual([key]);
+  passSendWindow();
+  controller.nudgeSession(successor.id);
+  await vi.waitFor(() => expect(pendingWake(test)).toBeUndefined());
+  expect(deliver).toHaveBeenCalledExactlyOnceWith(
+    successor.id,
+    expect.any(String),
+    expect.anything(),
+  );
+  expect(test.wakes()).toHaveLength(1);
+});
+
+it.each(["transport unknown", "post-input guard loss"])(
+  "never transfers or replays a submitting wake after %s",
+  async (outcome) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const test = await fixture();
+    const source = await prepareReadyWake(test);
+    let release!: () => void;
+    const inFlight = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const deliver = vi.fn<SessionService["deliver"]>(async (sessionId, _message, options) => {
+      expect(options?.allowDelivery?.()).toBe(true);
+      options?.observeDelivery?.("input-started");
+      await inFlight;
+      if (outcome === "post-input guard loss") {
+        expect(options?.allowDelivery?.()).toBe(false);
+        return { id: sessionId } as Awaited<ReturnType<SessionService["deliver"]>>;
+      }
+      throw new SensitiveTmuxTransportError({
+        code: "TIMEOUT",
+        operation: "submit-key",
+        sessionName: sessionId,
+      });
+    });
+    const controller = startCiTriggers(test, deliver);
+    let successor: SessionRecord;
+    try {
+      await vi.waitFor(() => expect(pendingWake(test)).toBeDefined());
+      passSendWindow();
+      controller.nudgeSession(test.owner.id);
+      await vi.waitFor(() => expect(deliver).toHaveBeenCalledOnce());
+      successor = await handOff(test, source);
+      controller.nudgeSession(successor.id);
+      await setImmediate();
+      expect(pendingWake(test)?.batch.sessionId).toBe(test.owner.id);
+    } finally {
+      release();
+    }
+    await vi.waitFor(() => expect(pendingWake(test)).toBeUndefined());
+    await controller.stop();
+    startCiTriggers(test, deliver).nudgeSession(successor.id);
+    await setImmediate();
+    expect(pendingWake(test)).toBeUndefined();
+    expect(deliver).toHaveBeenCalledOnce();
+  },
+);
+
+it("holds a queued wake through a same-head rerun until fresh CI passes", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const test = await fixture();
+  await prepareReadyWake(test);
+  const deliver = acceptingDelivery();
+  const controller = startCiTriggers(test, deliver);
+  await vi.waitFor(() => expect(pendingWake(test)).toBeDefined());
+  test.input.checks = [check("Quality", "PENDING", 2)];
+  const priorReads = test.ciReads.mock.calls.length;
+  passSendWindow();
+  controller.nudgeSession(test.owner.id);
+  await vi.waitFor(() => expect(test.ciReads.mock.calls.length).toBeGreaterThan(priorReads));
+  await setImmediate();
+  expect(deliver).not.toHaveBeenCalled();
+  expect(pendingWake(test)?.claim).toBeUndefined();
+  test.input.checks = [check("Quality", "SUCCESS", 2)];
+  passSendWindow();
+  controller.nudgeSession(test.owner.id);
+  await vi.waitFor(() => expect(pendingWake(test)).toBeUndefined());
+  expect(deliver).toHaveBeenCalledOnce();
+  expect(test.wakes()).toHaveLength(1);
+});
+
+it("retires a removed route on activation and preserves it if config rolls back", async () => {
+  const test = await fixture();
+  await prepareReadyWake(test);
+  const deliver = acceptingDelivery();
+  const initial = startCiTriggers(test, deliver);
+  await vi.waitFor(() => expect(pendingWake(test)).toBeDefined());
+  await initial.stop();
+
+  let decide!: (active: boolean) => void;
+  const activation = new Promise<boolean>((resolve) => {
+    decide = resolve;
+  });
+  const rejected = startCiTriggers(test, deliver, { route: false, activation });
+  decide(false);
+  await rejected.stop();
+  expect(pendingWake(test)).toBeDefined();
+  expect([...test.readHeads().values()]).toEqual([expect.objectContaining({ routes: ["green"] })]);
+
+  await startCiTriggers(test, deliver, { route: false }).stop();
+  expect(pendingWake(test)).toBeUndefined();
+  expect([...test.readHeads().values()]).toEqual([expect.objectContaining({ routes: [] })]);
+  startCiTriggers(test, deliver).nudgeSession(test.owner.id);
+  await setImmediate();
+  expect(pendingWake(test)).toBeUndefined();
+  expect(deliver).not.toHaveBeenCalled();
+});
+
+it("retires an unsubmitted wake when a newer head is observed", async () => {
+  const test = await fixture();
+  const source = await prepareReadyWake(test);
+  const deliver = acceptingDelivery();
+  const controller = startCiTriggers(test, deliver);
+  await vi.waitFor(() => expect(pendingWake(test)).toBeDefined());
+  test.input.oid = nextHead;
+  await test.poll(source);
+  controller.nudgeSession(test.owner.id);
+  await vi.waitFor(() => expect(pendingWake(test)).toBeUndefined());
+  expect([...test.readHeads().values()]).toEqual([expect.objectContaining({ routes: [] })]);
+  test.input.oid = head;
+  await test.poll(source);
+  await controller.stop();
+  startCiTriggers(test, deliver).nudgeSession(test.owner.id);
+  await setImmediate();
+  expect(pendingWake(test)).toBeUndefined();
+  expect(deliver).not.toHaveBeenCalled();
+});
+
+it("keeps accepted custody until durable retirement succeeds", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const test = await fixture();
+  await prepareReadyWake(test);
+  const ledger = join(test.dataDir, "source-state", "github-ci-heads", "api", "pr-watch.json");
+  const deliver = vi.fn<SessionService["deliver"]>(async (sessionId, _message, options) => {
+    expect(options?.allowDelivery?.()).toBe(true);
+    options?.observeDelivery?.("input-started");
+    options?.observeDelivery?.("accepted");
+    await rename(ledger, `${ledger}.held`);
+    await mkdir(ledger);
+    return { id: sessionId } as Awaited<ReturnType<SessionService["deliver"]>>;
+  });
+  const controller = startCiTriggers(test, deliver);
+  await vi.waitFor(() => expect(pendingWake(test)).toBeDefined());
+  passSendWindow();
+  controller.nudgeSession(test.owner.id);
+  await vi.waitFor(() => expect(deliver).toHaveBeenCalledOnce());
+  await controller.stop();
+  expect(pendingWake(test)?.claim?.submission?.phase).toBe("submitting");
+  await rm(ledger, { recursive: true });
+  await rename(`${ledger}.held`, ledger);
+  const restored = startCiTriggers(test, deliver);
+  restored.nudgeSession(test.owner.id);
+  await vi.waitFor(() => expect(pendingWake(test)).toBeUndefined());
+  expect([...test.readHeads().values()]).toEqual([expect.objectContaining({ routes: [] })]);
+  expect(deliver).toHaveBeenCalledOnce();
 });

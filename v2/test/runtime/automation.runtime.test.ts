@@ -1209,11 +1209,13 @@ describe.skipIf(!tmuxOk)("Spur automation (runtime)", () => {
       url: "https://github.com/acme/api/pull/42",
       headRefOid: "a".repeat(40),
       baseRefName: "main",
+      baseRefOid: "b".repeat(40),
+      testMergeCommitOid: "c".repeat(40),
     };
     const ghState = (state: string) => ({
       prsByBranch: { [branch]: pr },
       requiredChecks: ["Quality"],
-      checksByPr: { "42": [{ name: "Quality", state }] },
+      checksByTestMergePr: { "42": [{ name: "Quality", state }] },
     });
     await context.writeGhState(ghState("PENDING"));
 
@@ -1236,10 +1238,29 @@ describe.skipIf(!tmuxOk)("Spur automation (runtime)", () => {
       const sourceConfig = config.projects.api?.sources["pr-watch"];
       if (sourceConfig?.type !== "github") throw new Error("Expected GitHub source");
       const bus = new EventBus();
-      const controller = startConfiguredTriggers({
+      const autoPing = new AutoPingService(config.dataDir);
+      const deliver = service.deliver.bind(service);
+      const permitted = vi.fn<(allowed: boolean) => void>();
+      const observed = vi.fn<(stage: "input-started" | "accepted") => void>();
+      const delivery = vi.spyOn(service, "deliver").mockImplementation((id, message, options) =>
+        deliver(id, message, {
+          ...options,
+          allowDelivery: () => {
+            const allowed = options?.allowDelivery?.() === true;
+            permitted(allowed);
+            return allowed;
+          },
+          observeDelivery: (stage) => {
+            observed(stage);
+            options?.observeDelivery?.(stage);
+          },
+        }),
+      );
+      const controller = startTriggerController({
         config,
         bus,
         sessionService: service,
+        autoPing,
         logger: { warn: () => {} },
       });
       const emit = vi.fn((name: string, data?: unknown) => {
@@ -1251,46 +1272,71 @@ describe.skipIf(!tmuxOk)("Spur automation (runtime)", () => {
           occurrenceId: randomUUID(),
         });
       });
-      const poll = async () => {
+      const poll = async (finished?: () => boolean) => {
         const handle = await githubSourceModule.start({
           sourceId: "pr-watch",
           projectId: "api",
           dataDir: context.dataDir,
           config: sourceConfig,
+          githubCiPassedRoutes: ["gh-ci-passed"],
           emit,
           signal: new AbortController().signal,
           logger: {},
           resolveWebBaseUrl: async () => null,
         });
-        await handle.stop();
+        try {
+          if (finished)
+            await pollUntil(async () => finished(), {
+              timeoutMs: 10_000,
+              accept: Boolean,
+            });
+        } finally {
+          await handle.stop();
+        }
       };
+      const wakes = () => emit.mock.calls.filter(([name]) => name === "github:ci_passed");
+      const deliveries = () =>
+        readEventLog(context.dataDir).filter(
+          (entry) =>
+            entry.event === "trigger.send.delivered" &&
+            entry.sessionId === session.id &&
+            entry.triggerId === "gh-ci-passed",
+        );
+      const heads = () => [...readGitHubCiHeads(context.dataDir, "api", "pr-watch").values()];
       try {
-        await poll();
-        expect([...readGitHubCiHeads(context.dataDir, "api", "pr-watch").values()]).toEqual([null]);
+        await poll(() => heads().length === 1);
+        expect(heads()).toEqual([null]);
         await context.writeGhState(ghState("SUCCESS"));
-        await poll();
-        await poll();
+        await poll(() => wakes().length > 0);
         const pane = await pollUntil(
           async () => (await captureTmuxPane(session.id)).replaceAll(/\s+/g, " "),
           { timeoutMs: 20_000, accept: (value) => value.includes(prompt) },
         );
         expect(pane).toContain("Required CI checks passed.");
-        const wakes = emit.mock.calls.filter(([name]) => name === "github:ci_passed");
-        expect(wakes).toHaveLength(1);
-        expect(wakes[0]?.[1]).toMatchObject({ sessionId: session.id });
-        const deliveries = await pollUntil(
-          async () =>
-            readEventLog(context.dataDir).filter(
-              (entry) =>
-                entry.event === "trigger.send.delivered" &&
-                entry.sessionId === session.id &&
-                entry.triggerId === "gh-ci-passed",
-            ),
-          { timeoutMs: 10_000, accept: (entries) => entries.length > 0 },
-        );
-        expect(deliveries).toHaveLength(1);
+        await pollUntil(async () => deliveries(), {
+          timeoutMs: 10_000,
+          accept: (entries) => entries.length > 0,
+        });
+        expect(heads()).toEqual([expect.objectContaining({ routes: [] })]);
+
+        // A newly observed comment proves the repeated green poll actually ran.
+        await context.writeGhState({
+          ...ghState("SUCCESS"),
+          commentsByPr: { "42": [{ id: 1, body: "Still green", user: { login: "reviewer" } }] },
+        });
+        await poll();
+        expect(emit.mock.calls.some(([name]) => name === "github:comment")).toBe(true);
+        expect(wakes()).toHaveLength(1);
+        expect(wakes()[0]?.[1]).toMatchObject({ sessionId: session.id });
+        expect(deliveries()).toHaveLength(1);
+        expect(delivery).toHaveBeenCalledTimes(1);
+        expect(permitted.mock.calls).toContainEqual([true]);
+        expect(observed.mock.calls).toEqual([["input-started"], ["accepted"]]);
+        expect(countOccurrences(await context.readAgentLog(session.id), prompt)).toBe(1);
       } finally {
         await controller.stop();
+        autoPing.dispose();
+        delivery.mockRestore();
       }
     });
   });

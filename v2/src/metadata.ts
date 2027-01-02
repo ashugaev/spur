@@ -3978,13 +3978,41 @@ export function writeGitHubReviewPagination(
   );
 }
 
-// Keyed by PR identity and head, independent of its session owner.
-// null marks observed non-green CI; a revision marks a consumed wake.
+export interface GitHubCiReady {
+  prUrl: string;
+  prNumber: number;
+  repo: string;
+  prTitle: string;
+  head: string;
+  revision: string;
+  routes: string[];
+}
+
+// null is an observed non-green head, string a legacy retired wake.
+// READY survives emission and admission until every original route is retired.
+type GitHubCiHead = null | string | GitHubCiReady;
+
+function isGitHubCiReady(value: unknown): value is GitHubCiReady {
+  return (
+    isRecord(value) &&
+    typeof value.prUrl === "string" &&
+    typeof value.prNumber === "number" &&
+    Number.isSafeInteger(value.prNumber) &&
+    value.prNumber > 0 &&
+    typeof value.repo === "string" &&
+    typeof value.prTitle === "string" &&
+    typeof value.head === "string" &&
+    typeof value.revision === "string" &&
+    Array.isArray(value.routes) &&
+    value.routes.every((id: unknown) => typeof id === "string")
+  );
+}
+
 export function readGitHubCiHeads(
   dataDir: string,
   projectId: string,
   sourceId: string,
-): Map<string, string | null> {
+): Map<string, GitHubCiHead> {
   const path = githubCiHeadsFilePath(dataDir, projectId, sourceId);
   if (!existsSync(path)) return new Map();
   let parsed: unknown;
@@ -3995,9 +4023,9 @@ export function readGitHubCiHeads(
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
     throw new Error("Invalid GitHub CI head state");
-  const heads = new Map<string, string | null>();
+  const heads = new Map<string, GitHubCiHead>();
   for (const [key, revision] of Object.entries(parsed)) {
-    if (revision !== null && typeof revision !== "string")
+    if (revision !== null && typeof revision !== "string" && !isGitHubCiReady(revision))
       throw new Error("Invalid GitHub CI head revision");
     heads.set(key, revision);
   }
@@ -4008,13 +4036,41 @@ export function writeGitHubCiHeads(
   dataDir: string,
   projectId: string,
   sourceId: string,
-  heads: ReadonlyMap<string, string | null>,
+  heads: ReadonlyMap<string, GitHubCiHead>,
 ): void {
   writeJsonFile(
     githubCiHeadsFilePath(dataDir, projectId, sourceId),
     Object.fromEntries(heads),
     true,
   );
+}
+
+export function listGitHubCiSources(
+  dataDir: string,
+): Array<{ projectId: string; sourceId: string }> {
+  const root = join(dataDir, "source-state", "github-ci-heads");
+  if (!existsSync(root)) return [];
+  return readdirSync(root, { withFileTypes: true }).flatMap((project) =>
+    project.isDirectory()
+      ? readdirSync(join(root, project.name), { withFileTypes: true })
+          .filter((source) => source.isFile() && source.name.endsWith(".json"))
+          .map((source) => ({ projectId: project.name, sourceId: source.name.slice(0, -5) }))
+      : [],
+  );
+}
+
+export function retireGitHubCiRoute(
+  dataDir: string,
+  projectId: string,
+  sourceId: string,
+  key: string,
+  triggerId: string,
+): void {
+  const heads = readGitHubCiHeads(dataDir, projectId, sourceId);
+  const ready = heads.get(key);
+  if (!ready || typeof ready === "string" || !ready.routes.includes(triggerId)) return;
+  heads.set(key, { ...ready, routes: ready.routes.filter((route) => route !== triggerId) });
+  writeGitHubCiHeads(dataDir, projectId, sourceId, heads);
 }
 
 // A session's poll-disable state. disabledAtMs and lastCheckedAtMs are 0 on a legacy
@@ -4424,14 +4480,20 @@ export function pendingTriggerSendWorkIds(dataDir: string, sessionId: string): s
   return workIds;
 }
 
-export function recordPendingSendBatch(dataDir: string, record: StoredPendingSendBatch): void {
+export function recordPendingSendBatch(
+  dataDir: string,
+  record: StoredPendingSendBatch,
+  options?: { ifAbsent: true },
+): boolean {
   const records = readPendingSendBatches(dataDir, { strict: true });
+  if (options?.ifAbsent && records.has(record.queueKey)) return false;
   records.set(record.queueKey, record);
   writePrivateJsonFile(pendingSendBatchesFilePath(dataDir), {
     records: [...records.values()].sort((left, right) =>
       left.queueKey.localeCompare(right.queueKey),
     ),
   });
+  return true;
 }
 
 export function deletePendingSendBatch(dataDir: string, queueKey: string): void {

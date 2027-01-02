@@ -4646,6 +4646,24 @@ projects:
     });
   });
 
+  it("rejects a spawn trigger for GitHub CI success", async () => {
+    const configPath = await writeConfig(`
+projects:
+  backend:
+    path: $REPO_PATH
+    sources:
+      gh:
+        type: github
+    triggers:
+      green:
+        source: gh
+        event: github:ci_passed
+        spawn:
+          prompt: "Review CI"
+`);
+    expect(() => loadConfig(configPath)).toThrow(/github:ci_passed requires a send trigger/);
+  });
+
   it("sets launch defaults for the sp project", async () => {
     stubRootTelegramEnv();
     const config = loadConfig(join(initialCwd, "..", "spur.yaml"));
