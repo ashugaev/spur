@@ -167,6 +167,7 @@ import {
   readClaudeJsonlStateMock,
   readClaudeConversationTailMock,
   readClaudeSessionStatusMock,
+  readClaudeLaunchRegistrationMock,
   ensureDefaultAccountMock,
   seedSessionHomeMock,
   swapSessionCredentialsMock,
@@ -63678,9 +63679,12 @@ describe("SessionService", () => {
 
     const service = await createDisposedSessionService();
     mockTimerPromisesSleepWithFakeTimers();
-    await service.restore("pg-films-ab12");
+    const restored = await service.restore("pg-films-ab12");
 
-    expect(buildAgentLaunchPlanMock).toHaveBeenCalledWith("claude", "page agent prompt", {});
+    expect(restored.agentSessionId).toEqual(expect.any(String));
+    expect(buildAgentLaunchPlanMock).toHaveBeenCalledWith("claude", "page agent prompt", {
+      agentSessionId: restored.agentSessionId,
+    });
     expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
     const sent = sendMessageToTmuxMock.mock.calls[0]?.[1];
     expect(sent).toContain("page agent prompt");
@@ -63947,10 +63951,11 @@ describe("SessionService", () => {
     mockTimerPromisesSleepWithFakeTimers();
     const restored = await service.restore("api-1");
 
+    expect(restored.agentSessionId).toEqual(expect.any(String));
     expect(buildAgentLaunchPlanMock).toHaveBeenCalledWith(
       "claude",
       'This session was restored after the agent exited. You are back in the same worktree and branch. Pull the latest main first, then check whether the original task is still needed — another agent may have already done it. If it is already done, run `"$SPUR_SESSION_TOOL_DIR/spur-self-destruct"` and close this session\'s pull request if it duplicates that work; if it is not a duplicate but only extends or overlaps work already merged, trim this PR down to the remaining necessary changes. Otherwise continue the original task. Original task:\n\nhello',
-      {},
+      { agentSessionId: restored.agentSessionId },
     );
     expect(buildAgentResumePlanMock).not.toHaveBeenCalled();
     expect(createTmuxSessionMock).toHaveBeenCalledWith({
@@ -64153,7 +64158,10 @@ describe("SessionService", () => {
 
     const restored = await service.restore("api-1");
 
-    expect(buildAgentLaunchPlanMock).toHaveBeenCalledWith("claude", "", {});
+    expect(restored.agentSessionId).toEqual(expect.any(String));
+    expect(buildAgentLaunchPlanMock).toHaveBeenCalledWith("claude", "", {
+      agentSessionId: restored.agentSessionId,
+    });
     expect(buildAgentResumePlanMock).not.toHaveBeenCalled();
     expect(withSessionSlotInstructionsMock).not.toHaveBeenCalled();
     expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
@@ -65245,9 +65253,12 @@ describe("SessionService", () => {
       const service = await createDisposedSessionService();
       mockTimerPromisesSleepWithFakeTimers();
 
-      await service.reopen("api-1");
+      const reopened = await service.reopen("api-1");
 
-      expect(buildAgentLaunchPlanMock).toHaveBeenCalledWith("claude", "", {});
+      expect(reopened.agentSessionId).toEqual(expect.any(String));
+      expect(buildAgentLaunchPlanMock).toHaveBeenCalledWith("claude", "", {
+        agentSessionId: reopened.agentSessionId,
+      });
       expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
       expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
     });
@@ -66090,20 +66101,8 @@ describe("SessionService", () => {
   });
 
   it("fails restore on a Claude startup dialog even when the agent process is live, without typing into it", async () => {
-    createSessionStore({
-      id: "api-1",
-      project: "api",
-      agent: "claude",
-      prompt: "hello",
-      branch: "api-1",
-      worktree: true,
-      worktreePath: "/tmp/spur-worktrees/api/api-1",
-      tmuxSession: "api-1",
-      launchCommand: "claude --dangerously-skip-permissions",
-      status: "stopped",
-      createdAt: "2026-03-18T10:00:00.000Z",
-      updatedAt: "2026-03-18T10:01:00.000Z",
-    });
+    const id = "api-legacy-dialog";
+    const sessions = createSessionStore(runningSession({ id, status: "stopped" }));
     let restoredTmuxCreated = false;
     createTmuxSessionMock.mockImplementation(async () => {
       restoredTmuxCreated = true;
@@ -66111,9 +66110,10 @@ describe("SessionService", () => {
     tmuxSessionExistsMock.mockImplementation(async () => restoredTmuxCreated);
     isProcessRunningInTmuxMock.mockResolvedValue(true);
     const { ClaudeStartupDialogError } = await import("../../src/runtime-tmux.js");
+    findAgentSessionIdMock.mockResolvedValue("resolved-native-id");
     waitForTmuxReadyMock.mockRejectedValueOnce(
       new ClaudeStartupDialogError({
-        sessionName: "api-1",
+        sessionName: id,
         screen: "resume summary prompt",
         capture: "",
       }),
@@ -66121,20 +66121,387 @@ describe("SessionService", () => {
 
     const service = await createDisposedSessionService();
 
-    await expect(service.restore("api-1")).rejects.toThrow("resume summary prompt");
+    await expect(service.restore(id)).rejects.toThrow("resume summary prompt");
     expect(waitForTmuxReadyMock).toHaveBeenCalledWith(
-      "api-1",
+      id,
       ["❯"],
       undefined,
       expect.objectContaining({
         agent: "claude",
         claudeRegistration: expect.objectContaining({
           sessionsDir: "/home/test/.claude/sessions",
+          sessionId: "resolved-native-id",
         }),
       }),
     );
+    const retained = sessions.get(id);
+    expect(retained?.agentSessionId).toBe("resolved-native-id");
+    expect(retained?.error).toContain("resume summary prompt");
+    lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: process.pid });
+    verifyPaneAgentLaunchMock.mockResolvedValue(true);
+    readClaudeLaunchRegistrationMock.mockResolvedValue(true);
+    captureTmuxPaneWithCursorMock.mockResolvedValue({
+      lines: ["────────", "❯", "────────"],
+      x: 2,
+      y: 1,
+    });
+    mockTimerPromisesSleepWithFakeTimers();
+    await service.get(id);
+    // The recovered awaitingPrompt marker starts a runner even with no messages.
+    const { deliveryRuns } = sessionServiceInternals(service);
+    service.dispose();
+    await deliveryRuns.get(id);
+    expect(deliveryRuns.has(id)).toBe(false);
+    expect(readClaudeLaunchRegistrationMock).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionId: "resolved-native-id" }),
+      process.pid,
+    );
+    expect(sessions.get(id)?.error).toBeUndefined();
     expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
     expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+  });
+
+  it("pins a fresh Claude launch before restore readiness fails and recovers its prompt", async () => {
+    const id = "api-fresh-dialog";
+    const record = runningSession({
+      id,
+      status: "stopped",
+      queuedMessages: { messages: ["pending"], awaitingPrompt: true },
+    });
+    const sessions = createSessionStore();
+    const service = await createDisposedSessionService();
+    sessions.set(id, record);
+    const schedule = vi
+      .spyOn(
+        service as unknown as { scheduleDeliveryRunner(id: string): void },
+        "scheduleDeliveryRunner",
+      )
+      .mockImplementation(() => {});
+    findAgentSessionIdMock.mockResolvedValue(null);
+    buildAgentRestorePlanMock.mockResolvedValue(null);
+    mockTimerPromisesSleepWithFakeTimers();
+    const agents = await vi.importActual<typeof agentIndexModule>("../../src/agents/index.js");
+    buildAgentLaunchPlanMock.mockImplementationOnce(agents.buildAgentLaunchPlan);
+    let restoredTmuxCreated = false;
+    createTmuxSessionMock.mockImplementation(async () => {
+      restoredTmuxCreated = true;
+    });
+    tmuxSessionExistsMock.mockImplementation(async () => restoredTmuxCreated);
+    isProcessRunningInTmuxMock.mockResolvedValue(true);
+    const { ClaudeStartupDialogError } = await import("../../src/runtime-tmux.js");
+    let nativeId: string | undefined;
+    waitForTmuxReadyMock.mockImplementationOnce(async (_name, _markers, _timeout, options) => {
+      const provisional = sessions.get(id);
+      nativeId = provisional?.agentSessionId;
+      expect(nativeId).toMatch(/^[\da-f-]{36}$/);
+      expect(provisional?.launchCommand).toContain(`--session-id '${nativeId}'`);
+      expect(provisional?.launchCommand).not.toContain("--resume");
+      expect(options?.claudeRegistration?.sessionId).toBe(nativeId);
+      throw new ClaudeStartupDialogError({
+        sessionName: id,
+        screen: "startup dialog",
+        capture: "Enter to confirm · Esc to cancel",
+      });
+    });
+
+    await expect(service.restore(id)).rejects.toThrow("startup dialog");
+    expect(buildAgentRestorePlanMock).toHaveBeenCalledWith(
+      "claude",
+      record.worktreePath,
+      expect.any(String),
+      expect.not.objectContaining({ agentSessionId: expect.anything() }),
+    );
+    expect(buildAgentResumePlanMock).not.toHaveBeenCalled();
+    expect(createTmuxSessionMock).toHaveBeenCalledWith(
+      expect.objectContaining({ launchCommand: sessions.get(id)?.launchCommand }),
+    );
+    expect(sessions.get(id)).toMatchObject({
+      status: "running",
+      agentSessionId: nativeId,
+      error: expect.stringContaining("startup dialog"),
+      queuedMessages: record.queuedMessages,
+    });
+    expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+    expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+
+    lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: process.pid });
+    verifyPaneAgentLaunchMock.mockResolvedValue(true);
+    readClaudeLaunchRegistrationMock.mockResolvedValue(true);
+    captureTmuxPaneWithCursorMock.mockResolvedValue({
+      lines: ["────────", "❯", "────────"],
+      x: 2,
+      y: 1,
+    });
+    mockClaudeJsonlState("waiting");
+    await service.get(id);
+    expect(readClaudeLaunchRegistrationMock).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionId: nativeId }),
+      process.pid,
+    );
+    expect(sessions.get(id)?.error).toBeUndefined();
+    expect(sessions.get(id)?.queuedMessages).toEqual(record.queuedMessages);
+    expect(schedule).toHaveBeenCalledWith(id);
+    expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+    expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+    service.dispose();
+  });
+
+  describe("retained prompt readiness", () => {
+    const rule = "────────";
+    const ready = {
+      lines: [
+        "Claude Code",
+        rule,
+        "❯ ",
+        rule,
+        "  ⏵⏵ auto mode on",
+        "  ? for shortcuts",
+        "  status",
+      ],
+      x: 2,
+      y: 2,
+    };
+    const captureFailureFor = (id: string) =>
+      `tmux capture-pane failed while waiting for session "${id}" readiness`;
+    const captureFailure = captureFailureFor("api-1");
+
+    beforeEach(() => {
+      lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: process.pid });
+      verifyPaneAgentLaunchMock.mockResolvedValue(true);
+      readClaudeLaunchRegistrationMock.mockResolvedValue(true);
+      isProcessRunningInTmuxMock.mockResolvedValue(true);
+      mockClaudeJsonlState("waiting");
+    });
+
+    it.each(["default", "recorded"])("recovers a dialog at the %s root", async (root) => {
+      const { ClaudeStartupDialogError } = await import("../../src/runtime-tmux.js");
+      const configDir = join(TEST_HOME, "native-readiness");
+      const id = "api-dialog-recovery";
+      const record = runningSession({
+        id,
+        agentLaunchId: "launch",
+        agentSessionId: "native-id",
+        error: new ClaudeStartupDialogError({
+          sessionName: id,
+          screen: "startup dialog",
+          capture: "Enter to confirm · Esc to cancel",
+        }).message,
+        errorSource: "other",
+        queuedMessages: { messages: ["pending"], awaitingPrompt: true },
+      });
+      if (root === "recorded") {
+        const claude = await vi.importActual<typeof claudeModule>("../../src/agents/claude.js");
+        const agents = await vi.importActual<typeof agentIndexModule>("../../src/agents/index.js");
+        buildAgentLaunchPlanMock.mockImplementationOnce(agents.buildAgentLaunchPlan);
+        record.useHostAuth = true;
+        record.launchCommand = claude.buildClaudePlan("", {
+          sessionId: "native-id",
+          nativeClaude: { homeDir: TEST_HOME, configDir },
+        }).launchCommand;
+        vi.stubEnv("CLAUDE_CONFIG_DIR", join(TEST_HOME, "daemon-root-after-restart"));
+      }
+      // applyConfig resumes persisted queues even with background loops deferred.
+      const sessions = createSessionStore();
+      const service = await createDisposedSessionService();
+      sessions.set(record.id, record);
+      const schedule = vi
+        .spyOn(
+          service as unknown as { scheduleDeliveryRunner(id: string): void },
+          "scheduleDeliveryRunner",
+        )
+        .mockImplementation(() => {});
+      captureTmuxPaneWithCursorMock.mockResolvedValue(ready);
+      const result = await sessionServiceInternals(service).classifySessionRecord(record);
+      expect(result.state).toBe("waiting");
+      expect(readClaudeLaunchRegistrationMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          sessionId: "native-id",
+          ...(root === "recorded" ? { sessionsDir: join(configDir, "sessions") } : {}),
+        }),
+        process.pid,
+      );
+      expect(captureTmuxPaneWithCursorMock).toHaveBeenCalledWith(record.tmuxSession);
+      expect(sessions.get(record.id)?.error).toBeUndefined();
+      expect(sessions.get(record.id)?.errorSource).toBeUndefined();
+      expect(sessions.get(record.id)?.queuedMessages).toEqual({
+        messages: ["pending"],
+        awaitingPrompt: true,
+      });
+      expect(sessionServiceInternals(service).deliveryRuns.has(record.id)).toBe(false);
+      expect(schedule).toHaveBeenCalledExactlyOnceWith(record.id);
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+      service.dispose();
+    });
+
+    it("delivers a persisted queue exactly once when startup recovers the prompt", async () => {
+      const id = "api-startup-delivery";
+      const record = runningSession({
+        id,
+        agentLaunchId: "launch",
+        agentSessionId: "native-id",
+        error: captureFailureFor(id),
+        errorSource: "other",
+        queuedMessages: { messages: ["pending"], awaitingPrompt: true },
+      });
+      const sessions = createSessionStore(record);
+      captureTmuxPaneWithCursorMock.mockResolvedValue(ready);
+      mockTimerPromisesSleepWithFakeTimers();
+      const service = await createDisposedSessionService();
+      const { deliveryRuns } = sessionServiceInternals(service);
+      await deliveryRuns.get(record.id);
+      expect(deliveryRuns.has(record.id)).toBe(false);
+      expect(sessions.get(record.id)?.error).toBeUndefined();
+      expect(sessions.get(record.id)?.queuedMessages).toBeUndefined();
+      expect(sendMessageToTmuxMock).toHaveBeenCalledExactlyOnceWith(record.id, "pending", {
+        agent: "claude",
+      });
+      expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+      service.dispose();
+    });
+
+    const codexPrompt = "\u001b[1m\u001b[39m›\u001b[0m ";
+
+    it("holds queued delivery over a Codex draft matching the hint with the cursor at Home", async () => {
+      const record = runningSession({
+        agent: "codex",
+        launchCommand: "codex",
+        agentLaunchId: "launch",
+        error: captureFailure,
+        errorSource: "other",
+        queuedMessages: { messages: ["pending"], awaitingPrompt: true },
+      });
+      const sessions = createSessionStore(record);
+      const service = await createDisposedSessionService();
+      captureTmuxPaneWithCursorMock.mockResolvedValue({
+        lines: ["────────", codexPrompt + "Ask Codex to do anything", "────────"],
+        x: 2,
+        y: 1,
+      });
+      const result = await sessionServiceInternals(service).classifySessionRecord(record);
+      expect(result.state).toBe("error");
+      expect(sessions.get(record.id)?.error).toBe(captureFailure);
+      expect(sessions.get(record.id)?.queuedMessages).toEqual(record.queuedMessages);
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+      service.dispose();
+    });
+
+    it.each(["plain", "ruled"])("clears a Codex readiness error on a %s prompt", async (style) => {
+      const border = style === "ruled" ? "─".repeat(80) : "";
+      const typedAt = new Date().toISOString();
+      const record = runningSession({
+        agent: "codex",
+        launchCommand: "codex",
+        agentLaunchId: "launch",
+        submitUnconfirmedAt: typedAt,
+        queuedMessageTyped: { message: "unconfirmed", typedAt },
+        error: captureFailure,
+        errorSource: "other",
+      });
+      const sessions = createSessionStore(record);
+      const service = await createDisposedSessionService();
+      captureTmuxPaneWithCursorMock.mockResolvedValue({
+        lines: [
+          border,
+          codexPrompt + "\u001b[2mAsk Codex to do anything\u001b[0m",
+          border,
+          "  ? for shortcuts",
+        ],
+        x: 2,
+        y: 1,
+      });
+      await sessionServiceInternals(service).classifySessionRecord(record);
+      expect(captureTmuxPaneWithCursorMock).toHaveBeenCalledWith(record.id, { styled: true });
+      expect(sessions.get(record.id)?.error).toBeUndefined();
+      expect(sessions.get(record.id)?.errorSource).toBeUndefined();
+      expect(sessions.get(record.id)?.submitUnconfirmedAt).toBe(typedAt);
+      expect(sessions.get(record.id)?.queuedMessageTyped).toEqual(record.queuedMessageTyped);
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+      service.dispose();
+    });
+
+    it.each([
+      "dialog",
+      "missing or hidden cursor",
+      "draft",
+      "multiline draft",
+      "cursor on footer",
+      "prompt-shaped footer",
+      "cursor outside input column",
+      "indented prompt-shaped output",
+      "mismatched composer rules",
+      "Codex continuation",
+      "Codex blank first rows",
+      "no registration",
+      "malformed native Claude root",
+      "unowned",
+      "changed pane",
+      "replaced",
+      "new error",
+      "other failure",
+      "no pane scan",
+    ])("keeps retained prompt errors for %s", async (scenario) => {
+      const record = runningSession({
+        agentLaunchId: "launch",
+        agentSessionId: "native-id",
+        ...(scenario.startsWith("Codex") ? { agent: "codex", launchCommand: "codex" } : {}),
+        ...(scenario === "malformed native Claude root"
+          ? { useHostAuth: true, launchCommand: "command env -u CLAUDE_CONFIG_DIR claude" }
+          : {}),
+        error: scenario === "other failure" ? "capture-pane failed during send" : captureFailure,
+        errorSource: "other",
+      });
+      const sessions = createSessionStore(record);
+      const service = await createDisposedSessionService({ realPaneGeneration: true });
+      verifyPaneAgentLaunchMock.mockResolvedValue(scenario !== "unowned");
+      readClaudeLaunchRegistrationMock.mockResolvedValue(scenario !== "no registration");
+      captureTmuxPaneWithCursorMock.mockImplementation(async () => {
+        if (scenario === "Codex continuation") return { lines: ["›", "other text"], x: 2, y: 0 };
+        if (scenario === "Codex blank first rows")
+          return { lines: ["›", "", "human draft"], x: 2, y: 0 };
+        if (scenario === "dialog")
+          return { ...ready, lines: [...ready.lines, "Enter to confirm · Esc to cancel"] };
+        if (scenario === "missing or hidden cursor") return null;
+        if (scenario === "draft")
+          return { ...ready, lines: ["Claude Code", rule, "❯ human draft", rule] };
+        if (scenario === "multiline draft")
+          return { ...ready, lines: ["Claude Code", rule, "❯ ", "  human draft", rule] };
+        if (scenario === "cursor on footer") return { ...ready, y: 4 };
+        if (scenario === "prompt-shaped footer")
+          return { ...ready, lines: [...ready.lines, "❯ ", rule], y: ready.lines.length };
+        if (scenario === "cursor outside input column") return { ...ready, x: 3 };
+        if (scenario === "indented prompt-shaped output")
+          return { ...ready, lines: ["Claude Code", rule, " ❯", rule] };
+        if (scenario === "mismatched composer rules")
+          return { ...ready, lines: ["Claude Code", rule, "❯ ", "────"] };
+        if (scenario === "changed pane") {
+          lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: process.ppid });
+        }
+        if (scenario === "replaced") sessions.set(record.id, { ...record, agentLaunchId: "new" });
+        if (scenario === "new error") sessions.set(record.id, { ...record, error: "failed" });
+        return ready;
+      });
+      await sessionServiceInternals(service).classifySessionRecord(record, {
+        scanPane: scenario !== "no pane scan",
+      });
+      expect(sessions.get(record.id)?.error).toBe(
+        scenario === "new error" ? "failed" : record.error,
+      );
+      expect(sessions.get(record.id)?.agentLaunchId).toBe(
+        scenario === "replaced" ? "new" : "launch",
+      );
+      if (scenario === "malformed native Claude root") {
+        expect(readClaudeLaunchRegistrationMock).not.toHaveBeenCalled();
+      }
+      if (scenario === "changed pane") {
+        expect(captureTmuxPaneWithCursorMock).toHaveBeenCalledWith(record.tmuxSession);
+      }
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+      service.dispose();
+    });
   });
 
   it("startSidecar rejects when project has no matching sidecar configured", async () => {

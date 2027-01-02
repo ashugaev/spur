@@ -65,7 +65,7 @@ import {
   type SessionRequestView,
 } from "./session-request.js";
 import { EventBus } from "./event-bus.js";
-import { isDeepStrictEqual } from "node:util";
+import { isDeepStrictEqual, stripVTControlCharacters } from "node:util";
 import {
   annotateLifecycleError,
   createRestoreOperation,
@@ -225,6 +225,7 @@ import {
   sessionFileForId as claudeSessionFileForId,
   DEFAULT_CLAUDE_MODEL,
   claudeCommand,
+  claudeStartupDialog,
 } from "./agents/claude.js";
 import {
   extractGithubErrorText,
@@ -299,7 +300,7 @@ import {
   type ClaudeJsonlReaderState,
   type ClaudePendingMenu,
 } from "./claude-jsonl-state.js";
-import { readClaudeSessionStatus } from "./claude-session-status.js";
+import { readClaudeLaunchRegistration, readClaudeSessionStatus } from "./claude-session-status.js";
 import { redactAutoPingHandles } from "./auto-ping.js";
 import { deleteMuteHistory } from "./auto-ping-history.js";
 import {
@@ -527,6 +528,7 @@ import {
   PromptReadyTimeoutError,
   TmuxProbeUnknownError,
   isHistoricalPsProbeDiagnostic,
+  isReadinessFailure,
   buildCommandSessionEnv,
   type TmuxPanePidLookup,
   type TmuxSessionPanesLookup,
@@ -12074,9 +12076,10 @@ export class SessionService {
   private async paneGenerationMatches(
     session: SessionRecord,
     expected: PaneGeneration,
+    options?: { fresh?: boolean },
   ): Promise<boolean> {
     if (session.tmuxSession !== expected.tmuxSession) return false;
-    const pane = await this.lookupPanePidQuietly(session.tmuxSession);
+    const pane = await this.lookupPanePidQuietly(session.tmuxSession, options);
     if (pane.status !== "ok" || pane.panePid !== expected.panePid) return false;
     return (await readProcessStarttime(pane.panePid)) === expected.processStarttime;
   }
@@ -26501,7 +26504,7 @@ export class SessionService {
     | { state: "unknown"; reason: string }
   > {
     const intent = record.spawnIntent;
-    if (!intent || !record.agentLaunchId || !record.launchCommand) {
+    if (!record.agentLaunchId || !record.launchCommand) {
       return { state: "unknown", reason: startupRecoveryMessage("incompleteOwner", record.id) };
     }
     const pane = await this.lookupPanePidQuietly(record.tmuxSession, { fresh: true });
@@ -26528,7 +26531,7 @@ export class SessionService {
     const starttime = await readProcessStarttime(pane.panePid);
     if (
       starttime === null ||
-      (intent.pane && (intent.pane.pid !== pane.panePid || intent.pane.starttime !== starttime))
+      (intent?.pane && (intent.pane.pid !== pane.panePid || intent.pane.starttime !== starttime))
     ) {
       return { state: "unknown", reason: startupRecoveryMessage("uncertainGeneration", record.id) };
     }
@@ -26553,6 +26556,22 @@ export class SessionService {
         processStarttime: starttime,
       },
     };
+  }
+
+  private recoveredLaunchPlan(record: SessionRecord) {
+    const nativeClaude = recordedNativeClaudeConfig(record);
+    if (nativeClaude === "malformed") return undefined;
+    const toolDir = join(this.config.dataDir, "session-tools", record.id);
+    const claudeConfigDir =
+      record.auth?.provider === "claude"
+        ? managedClaudeHomePath(toolDir)
+        : record.claudeAccountId
+          ? sessionClaudeHome(toolDir)
+          : undefined;
+    return buildAgentLaunchPlan(record.agent, "", {
+      ...(record.agentSessionId ? { agentSessionId: record.agentSessionId } : {}),
+      ...(nativeClaude ? { nativeClaude } : claudeConfigDir ? { claudeConfigDir } : {}),
+    });
   }
 
   private async scanCodexImageStartupReceipt(
@@ -26820,7 +26839,7 @@ export class SessionService {
       throw new Error(`OpenCode native launch identity remains uncertain for ${record.id}`);
     const { generation } = evidence;
     const verifyAgentLiveness = async (current: SessionRecord) => {
-      if (current.agentLaunchId !== record.agentLaunchId) return false;
+      if (!current.spawnIntent || current.agentLaunchId !== record.agentLaunchId) return false;
       const observed = await this.observeDurableRuntime(current);
       return (
         observed.state === "matching" &&
@@ -26847,22 +26866,12 @@ export class SessionService {
       const message = intent.submission.message;
       if (intent.submission.state === "pending" && message !== undefined) {
         if (message.trim()) {
-          const nativeClaude = recordedNativeClaudeConfig(record);
-          if (nativeClaude === "malformed")
+          const recoveredPlan = this.recoveredLaunchPlan(record);
+          if (!recoveredPlan)
             throw new SessionStartingError(
               `Native Claude launch root is unavailable for ${record.id}.`,
             );
-          const { readyMarkers, claudeRegistration } = buildAgentLaunchPlan(record.agent, "", {
-            ...(nativeClaude ? { nativeClaude } : {}),
-            ...(record.agentSessionId ? { agentSessionId: record.agentSessionId } : {}),
-            ...(record.auth?.provider === "claude"
-              ? {
-                  claudeConfigDir: managedClaudeHomePath(
-                    join(this.config.dataDir, "session-tools", record.id),
-                  ),
-                }
-              : {}),
-          });
+          const { readyMarkers, claudeRegistration } = recoveredPlan;
           await waitForTmuxReady(
             record.tmuxSession,
             readyMarkers,
@@ -38083,8 +38092,6 @@ export class SessionService {
             : this.resolveClaudeAuthPlanOptions(current)),
       };
       const resolvedModel = launchSelection.model;
-      const freshClaudeSessionId =
-        neverLaunchedRespawn && current.agent === "claude" ? randomUUID() : undefined;
       const launchPlanOptions = {
         ...planOptions,
         ...(startupImagePaths.length ? { startupImagePaths } : {}),
@@ -38093,11 +38100,9 @@ export class SessionService {
         // Claude may fall back to a fresh launch with the same --session-id
         // when its transcript is gone. OpenCode must never replace its stored
         // ses_ id with newest-session discovery from a shared worktree.
-        ...(freshClaudeSessionId
-          ? { agentSessionId: freshClaudeSessionId }
-          : (current.agent === "claude" || current.agent === "opencode") && current.agentSessionId
-            ? { agentSessionId: current.agentSessionId }
-            : {}),
+        ...((current.agent === "claude" || current.agent === "opencode") && current.agentSessionId
+          ? { agentSessionId: current.agentSessionId }
+          : {}),
       };
       claim = await withLocks(async () => {
         const latest = readSession(this.config.dataDir, sessionId);
@@ -38124,8 +38129,18 @@ export class SessionService {
               );
       if (authorization.requireNativeClaudeResume && !launchPlan)
         throw missingNativeClaudeTranscript();
+      const freshClaudeSessionId =
+        current.agent === "claude" &&
+        !launchPlan &&
+        (neverLaunchedRespawn || !current.agentSessionId)
+          ? randomUUID()
+          : undefined;
       const effectivePlan =
-        launchPlan ?? buildAgentLaunchPlan(current.agent, freshLaunchPrompt, launchPlanOptions);
+        launchPlan ??
+        buildAgentLaunchPlan(current.agent, freshLaunchPrompt, {
+          ...launchPlanOptions,
+          ...(freshClaudeSessionId ? { agentSessionId: freshClaudeSessionId } : {}),
+        });
       operation?.assertActive();
       let restoreLaunchCommand = effectivePlan.launchCommand;
       let restoreReadyMarkers = effectivePlan.readyMarkers;
@@ -38392,17 +38407,17 @@ export class SessionService {
         ) {
           throw new Error(`Session ${sessionId} changed during restore launch`);
         }
+        const provisionalAgentSessionId =
+          freshClaudeSessionId ??
+          (launchAttempt.checkpoint ? restoredAgentSessionId : undefined) ??
+          (latest.agentSessionId ? undefined : restoreClaudeRegistration?.sessionId);
         const provisional = this.applyReservedSidecars(
           {
             ...transferRestoreInput(latest),
             ...(effortActivation.outcome ? { claudeEffort: effortActivation.outcome } : {}),
             status: "running",
             ...(completedSource ? { closeoutOwner } : {}),
-            ...(freshClaudeSessionId
-              ? { agentSessionId: freshClaudeSessionId }
-              : launchAttempt.checkpoint && restoredAgentSessionId
-                ? { agentSessionId: restoredAgentSessionId }
-                : {}),
+            ...(provisionalAgentSessionId ? { agentSessionId: provisionalAgentSessionId } : {}),
             launchCommand: restoredLaunchCommand,
             ...(authRegistration ? { auth: publicAuthSession(authRegistration) } : {}),
             agentLaunchId: launchId,
@@ -44807,6 +44822,48 @@ export class SessionService {
     }
   }
 
+  private async retainedPromptReady(session: SessionRecord): Promise<boolean> {
+    const ownership = await this.observeDurableRuntime(session);
+    if (ownership.state !== "matching") return false;
+    if (session.agent === "claude") {
+      const claudeRegistration = this.recoveredLaunchPlan(session)?.claudeRegistration;
+      if (
+        !claudeRegistration ||
+        !(await readClaudeLaunchRegistration(claudeRegistration, ownership.generation.panePid))
+      )
+        return false;
+      const pane = await captureTmuxPaneWithCursor(session.tmuxSession);
+      if (!pane || pane.x !== 2) return false;
+      const rule = pane.lines[pane.y - 1]?.trimEnd();
+      if (
+        pane.lines[pane.y]?.trimEnd() !== "❯" ||
+        !rule ||
+        !/^─+$/.test(rule) ||
+        rule !== pane.lines[pane.y + 1]?.trimEnd() ||
+        claudeStartupDialog(pane.lines.join("\n"))
+      ) {
+        return false;
+      }
+    } else {
+      const pane = await captureTmuxPaneWithCursor(session.tmuxSession, { styled: true });
+      if (!pane || pane.x !== 2) return false;
+      const lines = pane.lines.map(stripVTControlCharacters);
+      const below = lines[pane.y + 1]?.trim();
+      if (below && (!/^─+$/.test(below) || below !== lines[pane.y - 1]?.trim())) return false;
+      const prompt = lines[pane.y]?.trimEnd();
+      // A draft at Home has the same cursor position. Only the hint is dim.
+      const hint = "Ask Codex to do anything";
+      if (
+        detectCodexMcpPermissionDialog(lines.join("\n")) ||
+        prompt !== `› ${hint}` ||
+        !pane.lines[pane.y]?.includes(`\u001b[2m${hint}`)
+      ) {
+        return false;
+      }
+    }
+    return this.paneGenerationMatches(session, ownership.generation, { fresh: true });
+  }
+
   private async handoffLaunchMayRemain(session: SessionRecord): Promise<boolean> {
     return (
       (await this.agentLaunchResourcesMayRemain(session)) ||
@@ -44997,6 +45054,25 @@ export class SessionService {
         agentActivityAt: null,
       };
     const workspace = probeWorkspace(session.worktreePath);
+    const liveRuntime =
+      !runtime.probeUnresponsive &&
+      runtime.runtimeAlive &&
+      runtime.paneUsable &&
+      runtime.processAlive &&
+      workspace.exists &&
+      !workspace.diagnostic &&
+      !session.serverErrorAt;
+    const promptRecovered =
+      liveRuntime &&
+      scanPane &&
+      session.status === "running" &&
+      (session.agent === "claude" || session.agent === "codex") &&
+      !session.spawnIntent &&
+      session.errorSource === "other" &&
+      !!session.error &&
+      isReadinessFailure(session.agent, session.tmuxSession, session.error) &&
+      matchesAckEntry(session) &&
+      (await this.retainedPromptReady(session));
     const observed = readSession(this.config.dataDir, session.id);
     if (
       observed &&
@@ -45123,12 +45199,8 @@ export class SessionService {
         );
     } else if (
       session.status !== "errored" &&
-      workspace.exists &&
-      runtime.runtimeAlive &&
-      runtime.paneUsable &&
-      runtime.processAlive &&
-      !session.serverErrorAt &&
-      recoverableRuntimeError(session)
+      liveRuntime &&
+      (promptRecovered || recoverableRuntimeError(session))
     ) {
       const latest = readSession(this.config.dataDir, session.id);
       if (!latest) throw new SessionResourceNotFoundError(`Session not found: ${session.id}`);
@@ -45141,7 +45213,9 @@ export class SessionService {
         latest.error === session.error &&
         latest.errorSource === session.errorSource &&
         !latest.serverErrorAt &&
-        recoverableRuntimeError(latest) &&
+        (promptRecovered
+          ? matchesAckEntry(latest) && !latest.spawnIntent && latest.updatedAt === session.updatedAt
+          : recoverableRuntimeError(latest)) &&
         !this.restoreOwnsRuntimeRecovery(session.id)
       ) {
         const { error: _ignoredError, errorSource: _ignoredErrorSource, ...recovered } = latest;
