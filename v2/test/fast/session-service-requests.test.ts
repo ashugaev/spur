@@ -4236,11 +4236,12 @@ describe("SessionService requests", () => {
         }
       });
 
-      async function rejectedCreateFixture() {
+      async function rejectedCreateFixture(target: "forum" | "legacy DM" = "forum") {
         allowConsent();
         const service = await telegramService();
         readTelegramReplyTargetMock.mockReturnValue({
           ...readTelegramReplyTargetMock(),
+          ...(target === "legacy DM" ? { chatId: 1234 } : {}),
           messageThreadId: undefined,
         });
         await service.writeTaskStatus("api-1", consentDeclaration);
@@ -4260,39 +4261,52 @@ describe("SessionService requests", () => {
         };
         await poll(true);
         expect(createTelegramTopicMock).toHaveBeenCalledOnce();
+        expect(createTelegramTopicMock).toHaveBeenCalledWith(
+          { token: telegramSource.token },
+          telegramSource.chatId,
+          expect.any(String),
+        );
         expect(fetch).toHaveBeenCalledOnce();
         expect(readTelegramReplyTargetMock().attemptedNotices).toBeUndefined();
         return { service, poll };
       }
 
-      it("backs off definite create rejection and recovers when permissions return", async () => {
-        const { service, poll } = await rejectedCreateFixture();
-        try {
-          for (let tick = 0; tick < 10; tick += 1) {
-            vi.setSystemTime(Date.now() + 5_000);
+      it.each(["forum", "legacy DM"] as const)(
+        "backs off definite create rejection for a %s target and recovers when permissions return",
+        async (target) => {
+          const { service, poll } = await rejectedCreateFixture(target);
+          try {
+            for (let tick = 0; tick < 10; tick += 1) {
+              vi.setSystemTime(Date.now() + 5_000);
+              await poll();
+            }
+            expect(createTelegramTopicMock).toHaveBeenCalledOnce();
+            expect(readTelegramReplyTargetMock().attemptedNotices).toBeUndefined();
+            expect(
+              logSpurEventMock.mock.calls.filter(
+                ([, entry]) =>
+                  (entry as { event?: string }).event === "source.telegram.notify_failed",
+              ),
+            ).toHaveLength(1);
+            createTelegramTopicMock.mockResolvedValue(55);
+            vi.setSystemTime(Date.now() + 10_000);
             await poll();
+            await poll();
+            expect(createTelegramTopicMock).toHaveBeenCalledTimes(2);
+            expect(sendTelegramReplyMock).toHaveBeenCalledOnce();
+            expect(sendTelegramReplyMock.mock.calls[0]?.[1]).toMatchObject({
+              chatId: telegramSource.chatId,
+              messageThreadId: 55,
+            });
+            expect(
+              (service as unknown as { telegramConsentCreateBackoff: Map<string, unknown> })
+                .telegramConsentCreateBackoff.size,
+            ).toBe(0);
+          } finally {
+            service.dispose();
           }
-          expect(createTelegramTopicMock).toHaveBeenCalledOnce();
-          expect(
-            logSpurEventMock.mock.calls.filter(
-              ([, entry]) =>
-                (entry as { event?: string }).event === "source.telegram.notify_failed",
-            ),
-          ).toHaveLength(1);
-          createTelegramTopicMock.mockResolvedValue(55);
-          vi.setSystemTime(Date.now() + 10_000);
-          await poll();
-          await poll();
-          expect(createTelegramTopicMock).toHaveBeenCalledTimes(2);
-          expect(sendTelegramReplyMock).toHaveBeenCalledOnce();
-          expect(
-            (service as unknown as { telegramConsentCreateBackoff: Map<string, unknown> })
-              .telegramConsentCreateBackoff.size,
-          ).toBe(0);
-        } finally {
-          service.dispose();
-        }
-      });
+        },
+      );
 
       it.each(["route", "credential", "request"] as const)(
         "bypasses stale rejection cooldown for a changed %s",

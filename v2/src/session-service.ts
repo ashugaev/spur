@@ -14523,7 +14523,6 @@ export class SessionService {
     return (
       target?.projectId === route.projectId &&
       target.sourceId === route.sourceId &&
-      target.chatId === route.chatId &&
       source?.type === "telegram" &&
       source.chatId === route.chatId &&
       createHash("sha256").update(source.token).digest("hex") === route.credentialHash
