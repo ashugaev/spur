@@ -14,6 +14,12 @@ const proofSchema = z
     retryAt: z.number().finite().nonnegative(),
     serverRetryAt: z.number().finite().nonnegative().optional(),
     allocationAttemptId: z.string().min(1).optional(),
+    placeholder: z
+      .object({
+        messageId: z.number().safe().positive(),
+        messageThreadId: z.number().safe().positive().optional(),
+      })
+      .optional(),
     route: z.object({
       projectId: z.string().min(1),
       sourceId: z.string().min(1),
@@ -25,7 +31,7 @@ const proofSchema = z
   .refine(
     (entry) =>
       (entry.kind === "create"
-        ? entry.allocationAttemptId !== undefined
+        ? entry.allocationAttemptId !== undefined && entry.placeholder === undefined
         : entry.allocationAttemptId === undefined) &&
       (entry.serverRetryAt === undefined || entry.serverRetryAt <= entry.retryAt),
   );
@@ -128,6 +134,8 @@ export function consumeTelegramConsentRetry(
     current.retryAt !== expected.retryAt ||
     current.serverRetryAt !== expected.serverRetryAt ||
     current.allocationAttemptId !== expected.allocationAttemptId ||
+    current.placeholder?.messageId !== expected.placeholder?.messageId ||
+    current.placeholder?.messageThreadId !== expected.placeholder?.messageThreadId ||
     current.retryAt > Date.now() ||
     !sameTelegramConsentRetryRoute(current.route, expected.route)
   )

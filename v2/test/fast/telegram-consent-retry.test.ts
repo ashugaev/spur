@@ -38,7 +38,10 @@ describe("durable Telegram consent retry authority", () => {
   });
 
   it("persists independent creation and delivery proof in a private document", () => {
-    const first = recordTelegramConsentRetry(dataDir, delivery());
+    const first = recordTelegramConsentRetry(dataDir, {
+      ...delivery(),
+      placeholder: { messageId: 77, messageThreadId: 7 },
+    });
     const creation = recordTelegramConsentRetry(dataDir, {
       ...delivery(),
       kind: "create",
@@ -90,6 +93,7 @@ describe("durable Telegram consent retry authority", () => {
     "duplicate authority",
     "duplicate create authority",
     "invalid deadline",
+    "invalid placeholder",
   ] as const)("fails closed for %s instead of treating damaged proof as absent", (kind) => {
     const proof = recordTelegramConsentRetry(dataDir, delivery());
     const other = { ...proof, id: "other-proof" };
@@ -101,18 +105,20 @@ describe("durable Telegram consent retry authority", () => {
           ]
         : kind === "foreign session"
           ? [{ ...proof, sessionId: "foreign" }]
-          : kind === "invalid deadline"
-            ? [{ ...proof, serverRetryAt: proof.retryAt + 1 }]
-            : [
-                proof,
-                kind === "duplicate id"
-                  ? proof
-                  : {
-                      ...other,
-                      route: { ...route, provenance: "default" },
-                      retryAt: proof.retryAt + 1,
-                    },
-              ];
+          : kind === "invalid placeholder"
+            ? [{ ...proof, placeholder: { messageId: 0, messageThreadId: 7 } }]
+            : kind === "invalid deadline"
+              ? [{ ...proof, serverRetryAt: proof.retryAt + 1 }]
+              : [
+                  proof,
+                  kind === "duplicate id"
+                    ? proof
+                    : {
+                        ...other,
+                        route: { ...route, provenance: "default" },
+                        retryAt: proof.retryAt + 1,
+                      },
+                ];
     writeFileSync(path(), kind === "malformed JSON" ? "{" : JSON.stringify({ schema: 1, entries }));
     expect(() => readTelegramConsentRetries(dataDir, "api-1")).toThrow(/consent retry proof/);
     expect(() => consumeTelegramConsentRetry(dataDir, proof)).toThrow(/consent retry proof/);

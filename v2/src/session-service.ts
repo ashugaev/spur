@@ -467,6 +467,8 @@ import {
   retainTelegramGeneralQuestionRoutes,
   findTelegramQuestionMessages,
   writeTelegramOffer,
+  findTelegramChoice,
+  takeTelegramChoice,
   retireTelegramSessionChoices,
   retireTelegramRequestChoices,
   readTelegramReplyTarget,
@@ -15467,7 +15469,13 @@ export class SessionService {
           if (!claimed)
             this.patchTelegramReplyTarget(sessionId, { attemptedNotices: [...previous, attempt] });
         }
-        const { target } = current;
+        const placeholder = deliveryRetry?.placeholder;
+        const target =
+          placeholder &&
+          current.target.statusMessageId === undefined &&
+          placeholder.messageThreadId === current.target.messageThreadId
+            ? { ...current.target, statusMessageId: placeholder.messageId }
+            : current.target;
         const buttons = options.buttons ?? [];
         const choices = buildTelegramChoices(
           sessionId,
@@ -15478,13 +15486,14 @@ export class SessionService {
           const { text: _text, value: _value, ...binding } = buttons[index] ?? {};
           return { ...choice, ...binding };
         });
+        const choiceDataDir = this.config.dataDir;
         if (choices.length > 0)
-          writeTelegramOffer(this.config.dataDir, target.projectId, target.sourceId, choices);
+          writeTelegramOffer(choiceDataDir, target.projectId, target.sourceId, choices);
         this.claimTelegramPlaceholder(sessionId, target);
-        return { ...current, choices, consentRoute, deliveryRetry };
+        return { ...current, target, choices, choiceDataDir, consentRoute, deliveryRetry };
       });
       if (!resolved) return;
-      const { target, source, choices, consentRoute, deliveryRetry } = resolved;
+      const { target, source, choices, choiceDataDir, consentRoute, deliveryRetry } = resolved;
       let deliveryRetryConsumed = false;
       let result: TelegramReplySendResult | undefined;
       try {
@@ -15551,6 +15560,28 @@ export class SessionService {
           error instanceof TelegramReplyRateLimitError
         ) {
           await this.withWorkspaceLifecycleLocks(sessionId, async () => {
+            const offered = choices[0];
+            if (offered) {
+              const stored = findTelegramChoice(
+                choiceDataDir,
+                target.projectId,
+                target.sourceId,
+                offered.token,
+                offered.chatId,
+              );
+              if (
+                stored?.offerId === offered.offerId &&
+                stored.sessionId === offered.sessionId &&
+                stored.messageThreadId === offered.messageThreadId
+              )
+                takeTelegramChoice(
+                  choiceDataDir,
+                  target.projectId,
+                  target.sourceId,
+                  offered.token,
+                  offered.chatId,
+                );
+            }
             if (
               !(await requestIsCurrent()) ||
               this.isDeliveryStopped() ||
@@ -15577,6 +15608,16 @@ export class SessionService {
               requestId: attempt.id,
               route: consentRoute,
               retryAt: Date.now() + error.retryAfterMs,
+              ...(target.statusMessageId !== undefined
+                ? {
+                    placeholder: {
+                      messageId: target.statusMessageId,
+                      ...(target.messageThreadId !== undefined
+                        ? { messageThreadId: target.messageThreadId }
+                        : {}),
+                    },
+                  }
+                : {}),
             });
           });
         }
