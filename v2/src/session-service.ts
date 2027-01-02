@@ -664,8 +664,8 @@ import {
 import {
   assertPrAlertRoutes,
   isCurrentPr,
-  isWorkspaceFounderLine,
   PrAlertOwnerRequestError,
+  selectPrAlertOwner,
 } from "./pr-alert-owner.js";
 import { effectiveAllowedTriggers, triggerSpawnIdentity } from "./trigger-permissions.js";
 import { normalizeSelfDestructConfig, withSelfDestructInstructions } from "./self-destruct.js";
@@ -15191,25 +15191,7 @@ export class SessionService {
       return;
 
     const identity = { prUrl: pr.url, prNumber: pr.number, repo: pr.repo };
-    const explicit: SessionRecord[] = [];
-    const closeout: SessionRecord[] = [];
-    const founders: SessionRecord[] = [];
-    for (const candidate of listSessions(dataDir)) {
-      if (
-        resolveRestrictWrites(candidate) ||
-        isTerminalSessionStatus(candidate.status) ||
-        !isCurrentPr(dataDir, candidate, identity)
-      )
-        continue;
-      const ownership = readPrAlertOwnership(dataDir, workspaceIdOf(candidate));
-      if (ownership.state === "owned" && ownership.sessionId === candidate.id)
-        explicit.push(candidate);
-      if (ownership.state !== "unclaimed") continue;
-      if (candidate.closeoutOwner === true) closeout.push(candidate);
-      else if (isWorkspaceFounderLine(dataDir, candidate)) founders.push(candidate);
-    }
-    const candidates = explicit.length ? explicit : closeout.length ? closeout : founders;
-    const owner = candidates.length === 1 ? candidates[0] : undefined;
+    const owner = selectPrAlertOwner(dataDir, identity, listSessions(dataDir));
     if (!owner) return;
 
     const message =

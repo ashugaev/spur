@@ -2,9 +2,21 @@ import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { AuthorizationCooldownError } from "./auth-accounts.js";
 import { autoPingRouteFingerprint, type AutoPingService } from "./auto-ping.js";
+import {
+  GITHUB_CI_PASSED_EVENT,
+  githubCiPassedSignal,
+  githubCiQueueKey,
+  githubCiWakeFromBatch,
+} from "./github-ci-wakes.js";
 import { writeStderr } from "./io.js";
-import { allowsPrAlertBatch, isOwnerGatedBatch, isPrAlertEvent } from "./pr-alert-owner.js";
-import { isLaneVerdictKey } from "./review-providers/github.js";
+import {
+  allowsCiWakeHead,
+  allowsPrAlertBatch,
+  isOwnerGatedBatch,
+  isPrAlertEvent,
+  selectCiWakeOwner,
+} from "./pr-alert-owner.js";
+import { isLaneVerdictKey, readGitHubCiObservation } from "./review-providers/github.js";
 import { resolveWorkspaceState } from "./workspace-store.js";
 import { isSensitiveSubmitRejected, isSensitiveSubmitUnknown } from "./runtime-tmux.js";
 import { renderSpawnPrompt } from "./prompt-template.js";
@@ -19,6 +31,9 @@ import {
 } from "./send-batches.js";
 import {
   deletePendingSendBatch,
+  listGitHubCiSources,
+  listSessions,
+  readGitHubCiHeads,
   readSession,
   readPendingSpawnWork,
   writePendingSpawnWork,
@@ -28,6 +43,7 @@ import {
   readPendingSendBatches,
   readWorkItemLifecycles,
   recordPendingSendBatch,
+  retireGitHubCiRoute,
   updatePendingSendBatchConditional,
   recordWorkItemLifecycle,
   type StoredPendingSendBatch,
@@ -174,6 +190,9 @@ const DEFAULT_TRIGGER_LOGGER: TriggerLogger = {
 // so worst case elapsed time is unbounded, not just the backoff sum.
 const DELIVERY_RETRY_BASE_MS = 10_000;
 const TRIGGER_POLL_MS = 5_000;
+const CI_WAKE_CHECK_RETRY_MS = 30_000;
+const CI_WAKE_PROOF_MS = 20_000;
+const CI_WAKE_CHECK_LIMIT = 2;
 const WORK_ITEM_SPAWN_MAX_ATTEMPTS = 8;
 // A person is waiting on an interactive batch (Telegram): it waits for the
 // agent to be idle this long, not the 30s review window. Two seconds still
@@ -1010,11 +1029,49 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
   let stopped = false;
   let automationReady = deps.activation === undefined;
   let restorePending = true;
+  let ciReconcilePending = false;
+  const ciRestorePending = new Set<string>();
+  const ciProofAbort = new AbortController();
+  const ciProofReads = new Set<string>();
+  const ciProofRetryAt = new Map<string, number>();
   const interactiveFlushTimers = new Set<NodeJS.Timeout>();
   const isStopped = (): boolean => stopped;
 
   const hasFlushWork = (): boolean =>
-    restorePending || sendAdmissions.size > 0 || pendingBatches.size > 0 || pendingSpawns.size > 0;
+    restorePending ||
+    ciReconcilePending ||
+    sendAdmissions.size > 0 ||
+    pendingBatches.size > 0 ||
+    pendingSpawns.size > 0;
+
+  const ciRouteOpen = (
+    route: Pick<StoredPendingSendBatch, "projectId" | "sourceId" | "triggerId">,
+    wake: NonNullable<ReturnType<typeof githubCiWakeFromBatch>>,
+  ): boolean => {
+    const ready = readGitHubCiHeads(deps.config.dataDir, route.projectId, route.sourceId).get(
+      wake.key,
+    );
+    return (
+      !!ready &&
+      typeof ready !== "string" &&
+      ready.revision === wake.revision &&
+      ready.routes.includes(route.triggerId)
+    );
+  };
+
+  const retireCiRoute = (
+    route: Pick<StoredPendingSendBatch, "projectId" | "sourceId" | "triggerId" | "batch">,
+  ): void => {
+    const wake = githubCiWakeFromBatch(route.batch);
+    if (wake)
+      retireGitHubCiRoute(
+        deps.config.dataDir,
+        route.projectId,
+        route.sourceId,
+        wake.key,
+        route.triggerId,
+      );
+  };
 
   const stopFlushIfIdle = (): void => {
     if (!flushTimer || hasFlushWork()) return;
@@ -1057,6 +1114,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
     }
     loggedSuppressions.delete(batch.workId);
     pendingBatches.delete(queueKey);
+    ciProofRetryAt.delete(queueKey);
     if (!options?.keepInterrupted) {
       interruptedKeys.delete(queueKey);
     }
@@ -1176,6 +1234,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       }
     }
     try {
+      if (!keep) retireCiRoute(record);
       const settled = keep
         ? updatePendingSendBatchConditional(deps.config.dataDir, expected, next)
         : deletePendingSendBatchConditional(deps.config.dataDir, expected);
@@ -1232,6 +1291,11 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
     const persisted = readQueuedBatch(queueKey, batch.workId);
     if (persisted === undefined) return null;
     if (persisted?.claim && claimIsActive(batch.routeFingerprint, persisted.claim)) return null;
+    const ciWake = persisted && githubCiWakeFromBatch(persisted.batch);
+    if (ciWake && !ciRouteOpen(persisted, ciWake)) {
+      clearBatch(queueKey, batch);
+      return null;
+    }
     const ready = persisted ? settleClaim(persisted) : null;
     if (ready === null) clearBatch(queueKey, batch, { deletePersisted: false });
     return ready && syncBatch(batch, ready) ? ready : null;
@@ -1242,6 +1306,8 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
     batch: PendingBatch,
     session: SessionView,
   ): boolean => {
+    if (batch.eventName === GITHUB_CI_PASSED_EVENT)
+      return !allowsPrAlertBatch(deps.config.dataDir, session, batch.batch.serialize());
     if (
       !isPrAlertEvent(batch.eventName) ||
       allowsPrAlertBatch(deps.config.dataDir, session, batch.batch.serialize())
@@ -1337,10 +1403,29 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
     session: SessionView,
   ): Promise<DeliveryOutcome> => {
     let activeClaimId: string | undefined;
+    const ciWake = githubCiWakeFromBatch(batch.batch.serialize());
+    if (batch.eventName === GITHUB_CI_PASSED_EVENT && !ciWake) return { status: "suppressed" };
+    let ciProofUntil = 0;
+    const ciStillEligible = (
+      current: SessionView | NonNullable<ReturnType<typeof readSession>>,
+    ) => {
+      try {
+        return (
+          !stopped &&
+          ciWake !== null &&
+          ciRouteOpen(batch, ciWake) &&
+          allowsPrAlertBatch(deps.config.dataDir, current, batch.batch.serialize())
+        );
+      } catch {
+        return false;
+      }
+    };
     const preparing = autoPing.withRouteLock(batch.routeFingerprint, async () => {
       if (stopped) return { outcome: { status: "suppressed" } as DeliveryOutcome };
       const persisted = readReadyBatch(queueKey, batch);
       if (!persisted) return { outcome: { status: "suppressed" } as DeliveryOutcome };
+      if (ciWake && !ciStillEligible(session))
+        return { outcome: { status: "suppressed" } as DeliveryOutcome };
       const now = Date.now();
       if (batch.admissionCapRetryAt !== undefined && now < batch.admissionCapRetryAt) {
         return { outcome: { status: "suppressed" } as DeliveryOutcome };
@@ -1395,6 +1480,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
           0,
           ...batch.retryAccounting.map((entry) => entry.deliveryAttempts),
         );
+        retireCiRoute(persisted);
         const deleted = deletePendingSendBatchConditional(deps.config.dataDir, {
           workId: batch.workId,
           ...claim,
@@ -1426,6 +1512,13 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         if (allTerminal()) dropTerminal();
         return { outcome: { status: "suppressed" } as DeliveryOutcome };
       }
+      if (
+        ciWake &&
+        (ciProofReads.size >= CI_WAKE_CHECK_LIMIT ||
+          ciProofReads.has(queueKey) ||
+          (ciProofRetryAt.get(queueKey) ?? 0) > now)
+      )
+        return { outcome: { status: "suppressed" } as DeliveryOutcome };
       const charge = (item: SendBatchItem): void => {
         const entry = accounting.get(item.itemKey);
         if (!entry) return;
@@ -1494,6 +1587,27 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         batch.revision = claimedRevision + 1;
         pendingBatches.set(queueKey, batch);
       };
+      if (ciWake) {
+        const signal = AbortSignal.any([
+          ciProofAbort.signal,
+          AbortSignal.timeout(CI_WAKE_PROOF_MS),
+        ]);
+        ciProofReads.add(queueKey);
+        try {
+          const observed = await readGitHubCiObservation(session.worktreePath, ciWake.pr, {
+            signal,
+          });
+          if (observed?.head === ciWake.head && observed.revision !== null && !signal.aborted)
+            ciProofUntil = Date.now() + CI_WAKE_PROOF_MS;
+        } finally {
+          ciProofReads.delete(queueKey);
+        }
+        if (!ciProofUntil || !ciStillEligible(session) || isStopped()) {
+          ciProofRetryAt.set(queueKey, Date.now() + CI_WAKE_CHECK_RETRY_MS);
+          persistResult();
+          return { outcome: { status: "suppressed" } as DeliveryOutcome };
+        }
+      }
       if (selectedComments.size > 0 && submission.refresh) {
         const results = await submission.refresh(deps.config.dataDir, session.pr);
         const deleted = new Set(
@@ -1620,6 +1734,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         );
       };
       let accepted = false;
+      let inputStarted = false;
       let denied = false;
       let permissionDenied = false;
       const ownerGated = isOwnerGatedBatch(batch.eventName, submission.serialize());
@@ -1640,7 +1755,9 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         if (!ownerGated && !labelWake) return true;
         const current = recipient();
         const allowed =
+          (!ciWake || (Date.now() < ciProofUntil && ciStillEligible(current))) &&
           (!ownerGated ||
+            ciWake !== null ||
             allowsPrAlertBatch(deps.config.dataDir, current, submission.serialize())) &&
           (!labelWake ||
             submission.matchesPrBinding?.(
@@ -1727,6 +1844,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
           : {}),
         ...(guarded ? { allowDelivery } : {}),
         observeDelivery: (stage) => {
+          if (stage === "input-started") inputStarted = true;
           if (stage === "accepted") accepted = true;
         },
       });
@@ -1738,6 +1856,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
             } catch (error) {
               if (
                 accepted ||
+                (ciWake && inputStarted) ||
                 isSensitiveSubmitUnknown(error) ||
                 isSensitiveSubmitRejected(error) ||
                 !guarded ||
@@ -1756,6 +1875,16 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
                   if (!syncBatch(batch, latest)) return { status: "suppressed" };
                   claimed = { ...latest, claim: latest.claim };
                   claimedRevision = latest.revision ?? 0;
+                }
+                if (ciWake) {
+                  if (inputStarted) {
+                    if (settleClaim(latest) === null)
+                      clearBatch(queueKey, batch, { deletePersisted: false });
+                  } else {
+                    refundSubmitted();
+                    persistResult();
+                  }
+                  return { status: "suppressed" };
                 }
                 if (permissionDenied || !laneVerdictBatch) {
                   if (moved) {
@@ -1814,6 +1943,16 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
               if (!syncBatch(batch, latest)) return { status: "suppressed" };
               claimed = { ...latest, claim: latest.claim };
               claimedRevision = latest.revision ?? 0;
+              if (ciWake && !accepted) {
+                if (inputStarted) {
+                  if (settleClaim(latest) === null)
+                    clearBatch(queueKey, batch, { deletePersisted: false });
+                } else {
+                  refundSubmitted();
+                  persistResult();
+                }
+                return { status: "suppressed" };
+              }
               batch.admissionCapRetryAt = undefined;
               batch.admissionCapDenials = undefined;
               if (batch.customPrompt !== undefined && !batch.customPromptRecorded) {
@@ -1920,7 +2059,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
                 if (remaining && syncBatch(batch, remaining)) pendingBatches.set(queueKey, batch);
                 return { status: "failed", error: error.message };
               }
-              if (accepted || isSensitiveSubmitUnknown(error)) {
+              if (accepted || isSensitiveSubmitUnknown(error) || (ciWake && inputStarted)) {
                 if (sendAdmissions.has(queueKey)) return { status: "suppressed" };
                 const remaining = settleClaim(latest);
                 if (remaining === null) clearBatch(queueKey, batch, { deletePersisted: false });
@@ -2012,6 +2151,12 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
                 persistResult();
                 return { status: "suppressed" };
               }
+              if (ciWake) {
+                refundSubmitted();
+                ciProofRetryAt.set(queueKey, Date.now() + CI_WAKE_CHECK_RETRY_MS);
+                persistResult();
+                return { status: "suppressed" };
+              }
               const message = error instanceof Error ? error.message : String(error);
               logTriggerEvent(deps.config.dataDir, "trigger.send.failed", {
                 level: "error",
@@ -2057,6 +2202,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       for (const work of pendingSpawns.values())
         enqueue(spawnQueueKey(work), () => flushSpawn(work));
       if (restorePending && !reloadPendingBatches()) return;
+      if (ciReconcilePending) reconcileCiWakes();
       for (const queueKey of sendAdmissions.keys()) scheduleAdmission(queueKey);
       for (const [queueKey, batch] of pendingBatches) {
         // One tick flush per key in flight: the batch stays pending, so a
@@ -2267,6 +2413,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       return await deps.sessionService.get(batch.batch.sessionId);
     } catch (error) {
       if (stopped) return null;
+      if (batch.eventName === GITHUB_CI_PASSED_EVENT) return null;
       const cleared = clearBatch(queueKey, batch, { expectedRevision });
       if (!cleared) return null;
       const message = error instanceof Error ? error.message : String(error);
@@ -2326,6 +2473,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
     // stopReason "memory_shed"; dropsQueuedSend exempts exactly that marker so
     // the shed's own pause does not destroy the batch.
     if (dropsQueuedSend(session)) {
+      if (batch.eventName === GITHUB_CI_PASSED_EVENT) return;
       clearBatch(queueKey, batch);
       logTriggerEvent(deps.config.dataDir, "trigger.send.dropped", {
         level: "warn",
@@ -2355,6 +2503,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
     }
 
     if (!allowsSend(session, batch.triggerId)) {
+      if (batch.eventName === GITHUB_CI_PASSED_EVENT) return;
       if (clearBatch(queueKey, batch)) logPermissionDrop(batch, session);
       return;
     }
@@ -2404,6 +2553,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
     storageOnly = false,
   ): Promise<void> => {
     const { projectId, triggerId, routeFingerprint } = entry;
+    const ciWake = githubCiWakeFromBatch(entry.batch);
     const candidateTrigger = deps.config.projects[projectId]?.triggers[triggerId];
     const trigger = candidateTrigger && isSendTrigger(candidateTrigger) ? candidateTrigger : null;
     const destination = { kind: "session" as const, sessionId: entry.batch.sessionId };
@@ -2430,6 +2580,10 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
           staged.shift();
           if (staged.length === 0) sendAdmissions.delete(queueKey);
         };
+        if (ciWake && !automationReady) {
+          retire();
+          return;
+        }
         if (restorePending && !reloadPendingBatches()) return;
         if (
           !trigger ||
@@ -2440,13 +2594,57 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
           retire();
           return;
         }
+        if (ciWake) {
+          const owner = selectCiWakeOwner(
+            deps.config.dataDir,
+            projectId,
+            ciWake.pr,
+            listSessions(deps.config.dataDir),
+          );
+          if (
+            trigger.event !== GITHUB_CI_PASSED_EVENT ||
+            !ciRouteOpen({ projectId, triggerId, sourceId: trigger.source }, ciWake) ||
+            owner?.id !== destination.sessionId ||
+            !allowsSend(owner, triggerId) ||
+            !allowsCiWakeHead(
+              deps.config.dataDir,
+              projectId,
+              trigger.source,
+              owner.id,
+              ciWake.pr,
+              ciWake.head,
+            )
+          ) {
+            retire();
+            return;
+          }
+        }
         const cached = pendingBatches.get(queueKey);
         const queue = readTriggerQueue(queueKey);
         if (!queue) return;
         let persisted = queue.get(queueKey);
+        if (ciWake && persisted?.batch.sessionId === destination.sessionId) {
+          if (!cached || cached.workId !== persisted.workId) restorePendingBatches([persisted]);
+          retire();
+          return;
+        }
+        if (ciWake && persisted?.claim && persisted.claim.submission?.phase !== "preparing") {
+          if (claimIsActive(persisted.routeFingerprint ?? "", persisted.claim)) {
+            retire();
+            return;
+          }
+          const settled = settleClaim(persisted);
+          if (settled === undefined) return;
+          if (settled === null) {
+            if (cached) clearBatch(queueKey, cached, { deletePersisted: false });
+            retire();
+            return;
+          }
+          persisted = settled;
+        }
         if (cached && !persisted) {
           clearBatch(queueKey, cached, { deletePersisted: false });
-        } else if (persisted && (!cached || persisted.workId !== cached.workId)) {
+        } else if (!ciWake && persisted && (!cached || persisted.workId !== cached.workId)) {
           restorePendingBatches([persisted]);
           return;
         }
@@ -2471,22 +2669,29 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
           },
         );
         if (sendBatch.isEmpty()) {
+          if (ciWake) retireCiRoute({ ...entry, sourceId: trigger.source });
           retire();
           return;
         }
-        const ownedClaim = persisted?.claim && claimIsActive(routeFingerprint, persisted.claim);
+        const ownedClaim =
+          !ciWake && persisted?.claim && claimIsActive(routeFingerprint, persisted.claim);
         // A legacy claim can only be retired as a whole. Preserve the new
         // event by settling the old generation before merging into it.
-        if (persisted?.claim && !ownedClaim && persisted.claim.submission?.phase !== "submitting") {
+        if (
+          !ciWake &&
+          persisted?.claim &&
+          !ownedClaim &&
+          persisted.claim.submission?.phase !== "submitting"
+        ) {
           const recovered = settleClaim(persisted);
           if (recovered === undefined) return;
           if (recovered === null && cached)
             clearBatch(queueKey, cached, { deletePersisted: false });
           persisted = recovered ?? undefined;
         }
-        merged = pendingBatches.has(queueKey);
-        const prior = pendingBatches.get(queueKey);
-        const authoritativeBatch = persisted ? restoreSendBatch(persisted.batch) : null;
+        merged = !ciWake && pendingBatches.has(queueKey);
+        const prior = merged ? pendingBatches.get(queueKey) : undefined;
+        const authoritativeBatch = merged && persisted ? restoreSendBatch(persisted.batch) : null;
         if (merged && (!prior || !authoritativeBatch)) return;
         const candidate = mergeIntoBatch(
           prior && authoritativeBatch
@@ -2510,7 +2715,15 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
           sendBatch,
           { routeFingerprint, destination, routeLeaseId },
         );
-        candidate.revision += merged ? 1 : 0;
+        if (ciWake && persisted) {
+          candidate.revision = (persisted.revision ?? 0) + 1;
+          candidate.retryAccounting = reconcileRetryAccounting(
+            candidate.batch,
+            persisted.retryAccounting ?? [],
+          );
+        } else if (merged) {
+          candidate.revision += 1;
+        }
         const record = {
           queueKey,
           workId: candidate.workId,
@@ -2527,7 +2740,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
               ? candidate.admissionCapRetryAt
               : undefined,
           admissionCapDenials: candidate.admissionCapDenials,
-          ...(persisted?.claim ? { claim: persisted.claim } : {}),
+          ...(!ciWake && persisted?.claim ? { claim: persisted.claim } : {}),
           ...(persisted?.suppressedHoldAt !== undefined
             ? { suppressedHoldAt: persisted.suppressedHoldAt }
             : {}),
@@ -2537,7 +2750,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
             !updatePendingSendBatchConditional(
               deps.config.dataDir,
               {
-                workId: candidate.workId,
+                workId: persisted.workId ?? candidate.workId,
                 revision: persisted.revision ?? 0,
                 ...(persisted.claim ? { claimId: persisted.claim.claimId } : {}),
               },
@@ -2545,8 +2758,14 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
             )
           )
             return;
+        } else if (ciWake) {
+          if (!recordPendingSendBatch(deps.config.dataDir, record, { ifAbsent: true })) return;
         } else {
           recordPendingSendBatch(deps.config.dataDir, record);
+        }
+        if (ciWake && persisted) {
+          interruptedKeys.delete(queueKey);
+          ciProofRetryAt.delete(queueKey);
         }
         pendingBatches.set(queueKey, candidate);
         retire();
@@ -2600,6 +2819,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
     // Same shed-pause exemption as flushPending: a memory_shed session is
     // deferred, not dropped.
     if (dropsQueuedSend(session)) {
+      if (ciWake) return;
       clearBatch(queueKey, batch);
       logTriggerEvent(deps.config.dataDir, "trigger.send.dropped", {
         level: "warn",
@@ -2631,6 +2851,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
     }
 
     if (!allowsSend(session, triggerId)) {
+      if (ciWake) return;
       if (clearBatch(queueKey, batch)) logPermissionDrop(batch, session);
       return;
     }
@@ -2674,9 +2895,135 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
     );
   };
 
+  const stageSend = (queueKey: string, entry: StagedSend): void => {
+    const staged = sendAdmissions.get(queueKey) ?? [];
+    staged.push(entry);
+    sendAdmissions.set(queueKey, staged);
+    scheduleAdmission(queueKey);
+    scheduleFlushLoop();
+  };
+
+  const reconcileCiWakes = (): void => {
+    if (stopped || !automationReady) return;
+    ciReconcilePending = false;
+    let sessions: ReturnType<typeof listSessions> | undefined;
+    let queue: ReturnType<typeof readPendingSendBatches> | undefined;
+    const reconcileSource = (projectId: string, sourceId: string): void => {
+      for (const [key, ready] of readGitHubCiHeads(deps.config.dataDir, projectId, sourceId)) {
+        if (!ready || typeof ready === "string") continue;
+        for (const triggerId of ready.routes) {
+          const project = deps.config.projects[projectId];
+          const trigger = project?.triggers[triggerId];
+          if (
+            !trigger ||
+            !isSendTrigger(trigger) ||
+            trigger.event !== GITHUB_CI_PASSED_EVENT ||
+            trigger.source !== sourceId ||
+            project.sources[sourceId]?.type !== "github"
+          ) {
+            retireGitHubCiRoute(deps.config.dataDir, projectId, sourceId, key, triggerId);
+            continue;
+          }
+          ciReconcilePending = true;
+          const queueKey = githubCiQueueKey(projectId, sourceId, triggerId, key);
+          if (sendAdmissions.has(queueKey)) continue;
+          sessions ??= listSessions(deps.config.dataDir);
+          const owner = selectCiWakeOwner(deps.config.dataDir, projectId, ready, sessions);
+          if (
+            !owner ||
+            !allowsSend(owner, triggerId) ||
+            !allowsCiWakeHead(deps.config.dataDir, projectId, sourceId, owner.id, ready, ready.head)
+          )
+            continue;
+          queue ??= readPendingSendBatches(deps.config.dataDir, { strict: true });
+          const existing = queue.get(queueKey);
+          if (existing?.batch.sessionId === owner.id) continue;
+          if (
+            existing?.claim &&
+            existing.claim.submission?.phase !== "preparing" &&
+            claimIsActive(existing.routeFingerprint ?? "", existing.claim)
+          )
+            continue;
+          const destination = { kind: "session" as const, sessionId: owner.id };
+          const route = buildAutoPingRoute(deps.config, projectId, triggerId, trigger, destination);
+          if (!route) continue;
+          stageSend(queueKey, {
+            projectId,
+            triggerId,
+            routeFingerprint: autoPingRouteFingerprint(route),
+            batch: {
+              kind: "review",
+              providerId: "github",
+              projectId,
+              sourceId,
+              sessionId: owner.id,
+              prUrl: ready.prUrl,
+              prNumber: ready.prNumber,
+              prTitle: ready.prTitle,
+              repo: ready.repo,
+              signals: [githubCiPassedSignal(ready)],
+            },
+          });
+        }
+      }
+    };
+    try {
+      if (ciRestorePending.size > 0) {
+        queue = readPendingSendBatches(deps.config.dataDir, { strict: true });
+        for (const queueKey of [...ciRestorePending]) {
+          ciRestorePending.delete(queueKey);
+          const record = queue.get(queueKey);
+          if (record) restorePendingBatches([record]);
+        }
+        ciReconcilePending = ciRestorePending.size > 0;
+      }
+      const sources = listGitHubCiSources(deps.config.dataDir, (projectId, error) => {
+        ciReconcilePending = true;
+        logger.warn(`[trigger:${projectId}] failed to list CI wake sources: ${String(error)}`);
+      });
+      for (const { projectId, sourceId } of sources) {
+        try {
+          reconcileSource(projectId, sourceId);
+        } catch (error) {
+          ciReconcilePending = true;
+          logger.warn(
+            `[trigger:${projectId}/${sourceId}] failed to reconcile CI wakes: ${String(error)}`,
+          );
+        }
+      }
+    } catch (error) {
+      ciReconcilePending = true;
+      logger.warn(`[trigger] failed to reconcile CI wakes: ${String(error)}`);
+    }
+    scheduleFlushLoop();
+  };
+
   const restorePendingBatches = (records: Iterable<StoredPendingSendBatch>): void => {
+    const deferCiRestore = (record: StoredPendingSendBatch, error?: unknown): void => {
+      ciRestorePending.add(record.queueKey);
+      ciReconcilePending = true;
+      if (error)
+        logger.warn(`[trigger] could not restore CI wake ${record.queueKey}: ${String(error)}`);
+    };
     const remove = (record: StoredPendingSendBatch): void => {
-      deletePendingSendBatch(deps.config.dataDir, record.queueKey);
+      try {
+        retireCiRoute(record);
+        if (record.workId) {
+          if (
+            !deletePendingSendBatchConditional(deps.config.dataDir, {
+              workId: record.workId,
+              ...(record.revision !== undefined ? { revision: record.revision } : {}),
+            })
+          )
+            return;
+        } else {
+          deletePendingSendBatch(deps.config.dataDir, record.queueKey);
+        }
+      } catch (error) {
+        if (!githubCiWakeFromBatch(record.batch)) throw error;
+        deferCiRestore(record, error);
+        return;
+      }
       if (record.workId && record.claim) {
         rejectedSends.delete(rejectionKey(record.workId, record.claim.claimId));
       }
@@ -2686,6 +3033,22 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       const trigger = project?.triggers[record.triggerId];
       const sendTrigger =
         trigger && isSendTrigger(trigger) && trigger.source === record.sourceId ? trigger : null;
+      const ciWake = githubCiWakeFromBatch(record.batch);
+      if (ciWake) {
+        if (!automationReady) {
+          deferCiRestore(record);
+          continue;
+        }
+        try {
+          if (sendTrigger?.event !== GITHUB_CI_PASSED_EVENT || !ciRouteOpen(record, ciWake)) {
+            remove(record);
+            continue;
+          }
+        } catch (error) {
+          deferCiRestore(record, error);
+          continue;
+        }
+      }
       const stored = sendTrigger ? restoreSendBatch(record.batch) : null;
       // The current trigger's label filter applies to queued items too: a config narrowed
       // since they were queued must not deliver an excluded label.
@@ -2827,11 +3190,18 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
   }
   autoPing.setConfiguredRouteAuthorities(configuredRouteAuthorities);
   reloadPendingBatches();
+  reconcileCiWakes();
   for (const queueKey of sendAdmissions.keys()) scheduleAdmission(queueKey);
   scheduleFlushLoop();
 
+  unsubscribers.push(
+    deps.bus.subscribe((event) => {
+      if (event.name === GITHUB_CI_PASSED_EVENT) reconcileCiWakes();
+    }),
+  );
   for (const [projectId, project] of Object.entries(deps.config.projects)) {
     for (const [triggerId, trigger] of Object.entries(project.triggers)) {
+      if (trigger.event === GITHUB_CI_PASSED_EVENT) continue;
       const source = project.sources[trigger.source];
       if (!source) continue;
       const parseSendBatch = createSendBatchParser(
@@ -2872,16 +3242,12 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
           });
           if (!route) return;
           const queueKey = createQueueKey(projectId, triggerId, sendBatch.sessionId);
-          const staged = sendAdmissions.get(queueKey) ?? [];
-          staged.push({
+          stageSend(queueKey, {
             projectId,
             triggerId,
             routeFingerprint: autoPingRouteFingerprint(route),
             batch: sendBatch.serialize(),
           });
-          sendAdmissions.set(queueKey, staged);
-          scheduleAdmission(queueKey);
-          scheduleFlushLoop();
           return;
         }
 
@@ -2936,6 +3302,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
   const startExecution = (): void => {
     if (stopped) return;
     automationReady = true;
+    reconcileCiWakes();
     for (const work of pendingSpawns.values()) enqueue(spawnQueueKey(work), () => flushSpawn(work));
     if (autoCloseChecks.length === 0) return;
     const checkAutoClose = (): void => {
@@ -2990,6 +3357,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
   return {
     nudgeSession(sessionId: string): void {
       if (stopped) return;
+      if (ciReconcilePending) reconcileCiWakes();
       for (const [queueKey, batch] of pendingBatches) {
         if (batch.batch.sessionId === sessionId)
           enqueue(queueKey, () => flushPending(queueKey, batch));
@@ -2998,6 +3366,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
     stop(options): Promise<void> {
       if (stopPromise) return stopPromise;
       stopped = true;
+      ciProofAbort.abort();
       for (const [queueKey, batch] of pendingBatches) {
         logTriggerEvent(deps.config.dataDir, "trigger.send.persisted_on_stop", {
           level: "info",

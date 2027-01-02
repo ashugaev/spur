@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import type { EventBus } from "../event-bus.js";
 import { logSpurEvent } from "../event-log.js";
+import { GITHUB_CI_PASSED_EVENT } from "../github-ci-wakes.js";
 import type { JiraIssue } from "../jira.js";
 import { resolveWebBaseUrl } from "../ports.js";
 import type {
@@ -35,6 +36,7 @@ import type {
 
 interface StartConfiguredSourcesDeps {
   config: AppConfig;
+  activation?: Promise<boolean>;
   bus: EventBus;
   logger?: SourceLogger;
   listSessions(): Promise<SourceSessionListItem[]>;
@@ -155,6 +157,19 @@ export async function startConfiguredSources(
           dataDir: deps.config.dataDir,
           config: source,
           deferInitialSync: true,
+          ...(source.type === "github"
+            ? {
+                ...(deps.activation ? { githubCiPassedActivation: deps.activation } : {}),
+                githubCiPassedRoutes: Object.entries(project.triggers)
+                  .filter(
+                    ([, trigger]) =>
+                      trigger.source === sourceId &&
+                      trigger.event === GITHUB_CI_PASSED_EVENT &&
+                      "send" in trigger,
+                  )
+                  .map(([triggerId]) => triggerId),
+              }
+            : {}),
           listSessions: deps.listSessions,
           getSession: deps.getSession,
           ...(deps.workbench ? { workbench: deps.workbench } : {}),

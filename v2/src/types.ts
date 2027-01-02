@@ -245,12 +245,9 @@ export const REVIEW_SIGNAL_KINDS = [
 ] as const;
 export type ReviewSignalKind = (typeof REVIEW_SIGNAL_KINDS)[number];
 
-// GitHub-only signal kinds that report an occurrence, not a lifecycle state.
-// They are exempt from the lifecycle filter a session's first poll applies, so
-// an occurrence already pending when the session is first baselined still
-// emits. A poll with no prior snapshot at all emits nothing unless the source
-// asks for it (`runOnStart`), same as every other kind.
-export const GITHUB_PR_OCCURRENCE_KINDS = ["review_requested"] as const;
+// GitHub-only occurrences. review_requested can emit on an initial runOnStart
+// poll. ci_passed requires a previous non-green observation of the same head.
+export const GITHUB_PR_OCCURRENCE_KINDS = ["review_requested", "ci_passed"] as const;
 export type GitHubPrOccurrenceKind = (typeof GITHUB_PR_OCCURRENCE_KINDS)[number];
 
 // GitHub-only signal kinds, one per PR timeline label event. Event id is the

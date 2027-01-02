@@ -61,6 +61,14 @@ const FAILING_GITHUB_CI_STATES = new Set([
   "STARTUP_FAILURE",
 ]);
 const IGNORED_GITHUB_CI_STATES = new Set(["SKIPPED", "NEUTRAL", "STALE"]);
+const PENDING_GITHUB_CI_STATES = new Set([
+  "EXPECTED",
+  "IN_PROGRESS",
+  "PENDING",
+  "QUEUED",
+  "REQUESTED",
+  "WAITING",
+]);
 const TERMINAL_GITHUB_CI_STATES = new Set([
   ...FAILING_GITHUB_CI_STATES,
   ...IGNORED_GITHUB_CI_STATES,
@@ -318,6 +326,7 @@ export type GitHubCollectedSignals = {
   mergeableUnknown: boolean;
   /** The session owns the PR head (or has no bound PR), so owner-gated signals are in `snapshot`. */
   ownsPr: boolean;
+  headRefOid: string;
   /**
    * Set only for a session that does not own the head but may (unproven live branch, or
    * superseded by a newer workspace member): the owner-gated signals an owner would see now.
@@ -479,9 +488,21 @@ export type GitHubRunProducer =
 
 export interface GitHubRunCheck extends GitHubCheck {
   producer?: GitHubRunProducer;
+  nodeId?: string;
+  appId?: number;
   // CheckRun: check suite createdAt. StatusContext: context createdAt.
   createdAt?: string;
 }
+
+interface GitHubRequiredCheck {
+  name: string;
+  appId: number | null;
+}
+
+/** Share one policy lookup per base branch within a single CI-only poll. */
+export type GitHubCiPolicyCache = Map<string, Promise<GitHubRequiredCheck[] | null>>;
+
+export type GitHubCiObservation = { head: string; revision: string | null };
 
 function checkRunKey(check: GitHubRunCheck, producer: GitHubRunProducer): string {
   return producer.kind === "status_context"
@@ -590,7 +611,7 @@ function selectPrSummary(prs: GitHubPrStatusSummary[]): GitHubPrStatusSummary | 
 }
 
 const GITHUB_REVIEW_THREAD_FIELDS = `id isResolved comments(last:100){nodes{databaseId body path line author{login}} pageInfo{hasPreviousPage startCursor}}`;
-const GITHUB_CHECK_CONTEXT_FIELDS = `... on CheckRun{name conclusion status checkSuite{databaseId createdAt app{databaseId} workflowRun{event workflow{databaseId}}}} ... on StatusContext{context state createdAt creator{login}}`;
+const GITHUB_CHECK_CONTEXT_FIELDS = `... on CheckRun{id name conclusion status checkSuite{databaseId createdAt app{databaseId} workflowRun{event workflow{databaseId}}}} ... on StatusContext{id context state createdAt creator{login}}`;
 const GITHUB_REVIEW_BATCH_PR_FIELDS = `id number title url headRefName headRefOid baseRef{target{oid}} headRepository{nameWithOwner} author{login} reviewDecision mergeable mergeStateStatus isDraft state
   commits(last:1){nodes{commit{statusCheckRollup{contexts(last:100){nodes{
     ${GITHUB_CHECK_CONTEXT_FIELDS}
@@ -637,35 +658,42 @@ function buildGitHubReviewBatchQuery(targets: GitHubBatchTarget[]): {
 }
 
 export function checksFromPrNode(value: Record<string, unknown>): GitHubRunCheck[] {
-  const commit = connectionNodes(value.commits).at(-1);
-  if (!isRecord(commit) || !isRecord(commit.commit) || !isRecord(commit.commit.statusCheckRollup)) {
-    return [];
-  }
-  return connectionNodes(commit.commit.statusCheckRollup.contexts).flatMap(
-    (raw): GitHubRunCheck[] => {
-      if (!isRecord(raw)) return [];
-      const checkName = readString(raw.name);
-      const name = checkName ?? readString(raw.context);
-      const state = readString(raw.conclusion) ?? readString(raw.state) ?? readString(raw.status);
-      if (!name || !state) return [];
-      const suite = isRecord(raw.checkSuite) ? raw.checkSuite : null;
-      const createdAt = readString(suite ? suite.createdAt : raw.createdAt);
-      const creator = isRecord(raw.creator) ? readString(raw.creator.login) : null;
-      const producer = checkName
-        ? checkRunProducer(suite)
-        : creator !== null
-          ? ({ kind: "status_context", creator } as const)
-          : null;
-      return [
-        {
-          name,
-          state,
-          ...(producer ? { producer } : {}),
-          ...(createdAt ? { createdAt } : {}),
-        },
-      ];
-    },
-  );
+  return checksFromContexts(connectionNodes(signalConnection(value, "checks")));
+}
+
+function checksFromContexts(nodes: readonly unknown[]): GitHubRunCheck[] {
+  return nodes.flatMap((raw): GitHubRunCheck[] => {
+    if (!isRecord(raw)) return [];
+    const checkName = readString(raw.name);
+    const name = checkName ?? readString(raw.context);
+    const state = readString(raw.conclusion) ?? readString(raw.state) ?? readString(raw.status);
+    if (!name || !state) return [];
+    const nodeId = readString(raw.id);
+    const suite = isRecord(raw.checkSuite) ? raw.checkSuite : null;
+    const appId = isRecord(suite?.app) ? readNumber(suite.app.databaseId) : null;
+    const createdAt = readString(suite ? suite.createdAt : raw.createdAt);
+    const creator = isRecord(raw.creator) ? readString(raw.creator.login) : null;
+    const producer = checkName
+      ? checkRunProducer(suite)
+      : creator !== null
+        ? ({ kind: "status_context", creator } as const)
+        : null;
+    return [
+      {
+        name,
+        state,
+        ...(nodeId ? { nodeId } : {}),
+        ...(appId !== null ? { appId } : {}),
+        ...(producer ? { producer } : {}),
+        ...(createdAt ? { createdAt } : {}),
+      },
+    ];
+  });
+}
+
+function lastPrCommit(pr: Record<string, unknown>): Record<string, unknown> | null {
+  const entry = connectionNodes(pr.commits).at(-1);
+  return isRecord(entry) && isRecord(entry.commit) ? entry.commit : null;
 }
 
 // Proven only with suite id, app id, and either workflowRun null (non-Actions)
@@ -1574,6 +1602,7 @@ function collectSignalsForOwnership(
     ciCheckFetchFailed: false,
     mergeableUnknown: isMergeabilityUnknown(pr) && !hasMergeConflict(pr),
     ownsPr,
+    headRefOid: pr.headRefOid,
   };
 }
 
@@ -1717,6 +1746,308 @@ function assertGraphqlEnvelopeSucceeded(envelope: Record<string, unknown>, conte
   if (Array.isArray(envelope.errors) && envelope.errors.length > 0) {
     throw new Error(`${context} returned GraphQL errors`);
   }
+}
+
+const GITHUB_CI_PR_REFS = "state mergeable headRefOid baseRefOid baseRefName";
+const GITHUB_CI_MERGE_REFS = "oid parents(first:2){totalCount nodes{oid}}";
+
+function ciCheckPageFields(before = ""): string {
+  return `statusCheckRollup{contexts(last:100${before}){totalCount nodes{${GITHUB_CHECK_CONTEXT_FIELDS}} pageInfo{hasPreviousPage startCursor}}}`;
+}
+
+function readCiCheckPage(
+  commit: Record<string, unknown>,
+): { count: number; nodes: unknown[]; before: string | null } | null {
+  if (commit.statusCheckRollup === null) return { count: 0, nodes: [], before: null };
+  const rollup = commit.statusCheckRollup;
+  const contexts = isRecord(rollup) ? rollup.contexts : null;
+  if (!isRecord(contexts) || !isRecord(contexts.pageInfo) || !Array.isArray(contexts.nodes))
+    return null;
+  const count = readNumber(contexts.totalCount);
+  const hasPrevious = contexts.pageInfo.hasPreviousPage;
+  const before = hasPrevious === true ? readString(contexts.pageInfo.startCursor) : null;
+  if (
+    count === null ||
+    !Number.isSafeInteger(count) ||
+    count < contexts.nodes.length ||
+    typeof hasPrevious !== "boolean" ||
+    (hasPrevious && (!before || contexts.nodes.length === 0))
+  )
+    return null;
+  return { count, nodes: contexts.nodes, before };
+}
+
+function readCiPrRefs(pr: unknown) {
+  if (!isRecord(pr) || pr.state !== "OPEN" || pr.mergeable !== "MERGEABLE") return null;
+  const head = readString(pr.headRefOid);
+  const base = readString(pr.baseRefName);
+  const baseOid = readString(pr.baseRefOid);
+  const merge = pr.potentialMergeCommit;
+  if (!head || !base || !baseOid || !isRecord(merge)) return null;
+  const mergeOid = readString(merge.oid);
+  const parents = connectionNodes(merge.parents);
+  if (
+    !mergeOid ||
+    !isRecord(merge.parents) ||
+    merge.parents.totalCount !== 2 ||
+    parents.length !== 2 ||
+    !isRecord(parents[0]) ||
+    !isRecord(parents[1]) ||
+    parents[0].oid !== baseOid ||
+    parents[1].oid !== head
+  )
+    return null;
+  return { pr, head, base, baseOid, merge, mergeOid };
+}
+
+function sameCiPrRefs(
+  before: NonNullable<ReturnType<typeof readCiPrRefs>>,
+  after: ReturnType<typeof readCiPrRefs>,
+): after is NonNullable<ReturnType<typeof readCiPrRefs>> {
+  return (
+    after?.head === before.head &&
+    after.base === before.base &&
+    after.baseOid === before.baseOid &&
+    after.mergeOid === before.mergeOid
+  );
+}
+
+/** Read CI independently of the ordinary PR feedback polling budget lock. */
+export async function readGitHubCiObservation(
+  cwd: string,
+  { prUrl, repo, prNumber }: Pick<ReviewEventData, "prUrl" | "repo" | "prNumber">,
+  { policies, signal }: { policies?: GitHubCiPolicyCache; signal?: AbortSignal } = {},
+): Promise<GitHubCiObservation | null> {
+  const repoName = repo ? parseRepoName(repo) : null;
+  if (!prUrl || !repoName || !Number.isSafeInteger(prNumber) || prNumber < 1) return null;
+  try {
+    const url = new URL(prUrl);
+    const { owner, name } = repoName;
+    if (
+      url.pathname.replace(/\/$/, "").toLowerCase() !==
+      `/${owner}/${name}/pull/${prNumber}`.toLowerCase()
+    )
+      return null;
+    const slug = { host: url.hostname.toLowerCase(), owner, name };
+    const variables = ["-f", `owner=${owner}`, "-f", `name=${name}`, "-F", `number=${prNumber}`];
+    const request = async (query: string, extra: string[] = []) => {
+      if (signal?.aborted || pollBudgetState().blocked) return null;
+      const envelope = await requestGraphqlEnvelope(cwd, [
+        "api",
+        "--hostname",
+        slug.host,
+        "graphql",
+        "-f",
+        `query=${query}`,
+        ...variables,
+        ...extra,
+      ]);
+      assertGraphqlEnvelopeSucceeded(envelope, "GitHub CI observation");
+      const repository = isRecord(envelope.data) ? envelope.data.r : null;
+      return isRecord(repository) ? repository : null;
+    };
+    const initial = readCiPrRefs(
+      (
+        await request(
+          `query GitHubCiObservationRefs($owner:String!,$name:String!,$number:Int!){rateLimit{cost remaining resetAt} r:repository(owner:$owner,name:$name){pullRequest(number:$number){${GITHUB_CI_PR_REFS} potentialMergeCommit{${GITHUB_CI_MERGE_REFS}}}}}`,
+        )
+      )?.pullRequest,
+    );
+    if (!initial) return null;
+    const policyKey = JSON.stringify([slug.host, `${owner}/${name}`.toLowerCase(), initial.base]);
+    let policy = policies?.get(policyKey);
+    if (!policy) {
+      policy = readGitHubRequiredChecks(cwd, slug, initial.base, signal);
+      policies?.set(policyKey, policy);
+    }
+    const required = await policy;
+    if (!required?.length) return null;
+
+    // Sample checks after the policy requests so a slow policy read cannot stale them.
+    const repository = await request(
+      `query GitHubCiObservation($owner:String!,$name:String!,$number:Int!){rateLimit{cost remaining resetAt} r:repository(owner:$owner,name:$name){pullRequest(number:$number){${GITHUB_CI_PR_REFS} potentialMergeCommit{${GITHUB_CI_MERGE_REFS} ${ciCheckPageFields()}} commits(last:1){nodes{commit{oid ${ciCheckPageFields()}}}}}}}`,
+    );
+    const refs = readCiPrRefs(repository?.pullRequest);
+    if (!sameCiPrRefs(initial, refs)) return null;
+    const mergePage = readCiCheckPage(refs.merge);
+    if (!mergePage) return null;
+    const useHead = mergePage.count === 0;
+    const oid = useHead ? refs.head : refs.mergeOid;
+    const commit = useHead ? lastPrCommit(refs.pr) : refs.merge;
+    if (commit?.oid !== oid) return null;
+    const page = useHead ? readCiCheckPage(commit) : mergePage;
+    if (!page) return null;
+    const nodes = [...page.nodes];
+    const cursors = new Set<string>();
+    let before = page.before;
+    while (before !== null) {
+      if (
+        cursors.has(before) ||
+        cursors.size >= GITHUB_REVIEW_PAGINATION_REQUEST_BUDGET ||
+        nodes.length >= page.count
+      )
+        return null;
+      cursors.add(before);
+      const result = await request(
+        `query GitHubCiObservationPage($owner:String!,$name:String!,$number:Int!,$oid:GitObjectID!,$before:String!){rateLimit{cost remaining resetAt} r:repository(owner:$owner,name:$name){pullRequest(number:$number){${GITHUB_CI_PR_REFS} potentialMergeCommit{${GITHUB_CI_MERGE_REFS} statusCheckRollup{contexts(first:1){totalCount}}}} commit:object(oid:$oid){... on Commit{oid ${ciCheckPageFields(",before:$before")}}}}}`,
+        ["-f", `oid=${oid}`, "-f", `before=${before}`],
+      );
+      const current = readCiPrRefs(result?.pullRequest);
+      const rollup = current?.merge.statusCheckRollup;
+      const mergeCount =
+        rollup === null
+          ? 0
+          : isRecord(rollup) && isRecord(rollup.contexts)
+            ? rollup.contexts.totalCount
+            : null;
+      if (
+        !sameCiPrRefs(refs, current) ||
+        mergeCount !== mergePage.count ||
+        !isRecord(result?.commit) ||
+        result.commit.oid !== oid
+      )
+        return null;
+      const next = readCiCheckPage(result.commit);
+      if (!next || next.count !== page.count) return null;
+      nodes.push(...next.nodes);
+      before = next.before;
+    }
+    const checks = checksFromContexts(nodes);
+    if (
+      nodes.length !== page.count ||
+      checks.length !== nodes.length ||
+      checks.some((check) => !check.nodeId) ||
+      new Set(checks.map((check) => check.nodeId)).size !== nodes.length ||
+      signal?.aborted
+    )
+      return null;
+    return observeGitHubCi(refs.head, checks, required);
+  } catch {
+    // Incomplete CI evidence must never interrupt ordinary PR feedback.
+    return null;
+  }
+}
+
+async function readGitHubRequiredChecks(
+  cwd: string,
+  { host, owner, name }: PrRepoSlug,
+  base: string,
+  signal?: AbortSignal,
+): Promise<GitHubRequiredCheck[] | null> {
+  try {
+    if (signal?.aborted || pollBudgetState().blocked) return null;
+    const pages = parseJson(
+      await gh(
+        cwd,
+        "api",
+        "--hostname",
+        host,
+        "--method",
+        "GET",
+        "--paginate",
+        "--slurp",
+        `repos/${owner}/${name}/rules/branches/${encodeURIComponent(base)}`,
+      ),
+    );
+    if (!Array.isArray(pages) || pages.length === 0) return null;
+    const required: GitHubRequiredCheck[] = [];
+    for (const page of pages) {
+      if (!Array.isArray(page)) return null;
+      for (const rule of page) {
+        if (!isRecord(rule) || typeof rule.type !== "string") return null;
+        // Required workflow rules can block a PR independently of named checks.
+        if (rule.type === "workflows") return null;
+        if (rule.type !== "required_status_checks") continue;
+        const checks = isRecord(rule.parameters) ? rule.parameters.required_status_checks : null;
+        if (!Array.isArray(checks)) return null;
+        for (const check of checks) {
+          if (!isRecord(check) || typeof check.context !== "string" || !check.context) return null;
+          const id = check.integration_id;
+          const anyApp = id === undefined || id === null || id === -1;
+          const appId = anyApp ? null : readNumber(id);
+          if (!anyApp && (appId === null || !Number.isSafeInteger(appId) || appId <= 0))
+            return null;
+          required.push({ name: check.context, appId });
+        }
+      }
+    }
+
+    if (signal?.aborted || pollBudgetState().blocked) return null;
+    const envelope = await requestGraphqlEnvelope(cwd, [
+      "api",
+      "--hostname",
+      host,
+      "graphql",
+      "-f",
+      "query=query($owner:String!,$name:String!,$ref:String!){rateLimit{cost remaining resetAt} r:repository(owner:$owner,name:$name){ref(qualifiedName:$ref){branchProtectionRule{requiresStatusChecks requiredStatusChecks{context app{databaseId}}}}}}",
+      "-f",
+      `owner=${owner}`,
+      "-f",
+      `name=${name}`,
+      "-f",
+      `ref=refs/heads/${base}`,
+    ]);
+    assertGraphqlEnvelopeSucceeded(envelope, "GitHub required status checks");
+    const repository = isRecord(envelope.data) ? envelope.data.r : null;
+    const ref = isRecord(repository) ? repository.ref : null;
+    if (!isRecord(ref)) return null;
+    const rule = ref.branchProtectionRule;
+    if (rule === null) return required;
+    if (!isRecord(rule) || typeof rule.requiresStatusChecks !== "boolean") return null;
+    if (!rule.requiresStatusChecks) return required;
+    if (!Array.isArray(rule.requiredStatusChecks) || rule.requiredStatusChecks.length === 0)
+      return null;
+    for (const check of rule.requiredStatusChecks) {
+      if (!isRecord(check) || typeof check.context !== "string" || !check.context) return null;
+      const appId = isRecord(check.app) ? readNumber(check.app.databaseId) : null;
+      if (check.app !== null && (appId === null || !Number.isSafeInteger(appId) || appId <= 0))
+        return null;
+      required.push({ name: check.context, appId });
+    }
+    return required;
+  } catch {
+    // Required policy is optional evidence for this event only.
+    return null;
+  }
+}
+
+function observeGitHubCi(
+  head: string,
+  checks: GitHubRunCheck[],
+  required: GitHubRequiredCheck[],
+): GitHubCiObservation | null {
+  if (required.length === 0) return null;
+  const latest = latestChecksByName(checks);
+  const provenance = new Set<string>();
+  let waiting = false;
+  let green = true;
+  for (const { name, appId } of required) {
+    const named = latest.filter((check) => check.name === name);
+    // StatusContext exposes a creator and isRequired, but neither proves the producing App.
+    if (appId !== null && named.some((check) => check.appId === undefined)) return null;
+    const matches = named.filter((check) => appId === null || check.appId === appId);
+    if (matches.length === 0) {
+      waiting = true;
+      green = false;
+    }
+    for (const check of matches) {
+      const state = normalizeReviewState(check.conclusion ?? check.state);
+      if (state !== "SUCCESS") {
+        green = false;
+        if (FAILING_GITHUB_CI_STATES.has(state) || PENDING_GITHUB_CI_STATES.has(state))
+          waiting = true;
+        continue;
+      }
+      if (check.producer?.kind === "check_run") provenance.add(`suite:${check.producer.suiteId}`);
+      else if (check.nodeId) provenance.add(check.nodeId);
+    }
+  }
+  if (green)
+    return {
+      head,
+      revision: JSON.stringify([head, ...[...provenance].sort()]),
+    };
+  return waiting ? { head, revision: null } : null;
 }
 
 function graphqlEnvelopeErrorMessage(errors: unknown): string {
@@ -2059,13 +2390,8 @@ function signalConnection(
   kind: PullRequestSignalConnection,
 ): Record<string, unknown> | null {
   if (kind !== "checks") return isRecord(pullRequest[kind]) ? pullRequest[kind] : null;
-  const commit = connectionNodes(pullRequest.commits).at(-1);
-  return isRecord(commit) &&
-    isRecord(commit.commit) &&
-    isRecord(commit.commit.statusCheckRollup) &&
-    isRecord(commit.commit.statusCheckRollup.contexts)
-    ? commit.commit.statusCheckRollup.contexts
-    : null;
+  const rollup = lastPrCommit(pullRequest)?.statusCheckRollup;
+  return isRecord(rollup) && isRecord(rollup.contexts) ? rollup.contexts : null;
 }
 
 function signalPageToFetch(

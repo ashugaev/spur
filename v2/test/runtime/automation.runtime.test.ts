@@ -9,6 +9,7 @@ import { AutoPingService } from "../../src/auto-ping.js";
 import { githubSourceModule } from "../../src/event-sources/github.js";
 import { _resetGhPathCacheForTests, pollBudgetState } from "../../src/gh.js";
 import {
+  readGitHubCiHeads,
   readGitHubSourceSnapshot,
   readPendingSendBatches,
   readSession,
@@ -1171,6 +1172,171 @@ describe.skipIf(!tmuxOk)("Spur automation (runtime)", () => {
         await controller.stop();
         service.dispose();
         currentService = undefined;
+      }
+    });
+  });
+
+  it("delivers github:ci_passed once to the PR owner", async () => {
+    const port = await findFreePort();
+    const context = await createRuntimeTestContext(port);
+    const sessionPrefix = `rt-gh-green-${port}`;
+    activeContexts.push({ context, sessionPrefix });
+    await syncAutomationTmuxEnvironment(context);
+    const prompt =
+      "CI is green on the current head. Re-read base MERGE AUTHORITY and, if approvals and consent are current, arm auto-merge.";
+    const configPath = await context.writeConfig(
+      "github-ci-passed.yaml",
+      automationConfig(
+        context,
+        sessionPrefix,
+        `    sources:
+      pr-watch:
+        type: github
+        intervalMs: 3600000
+    triggers:
+      gh-ci-passed:
+        source: pr-watch
+        event: github:ci_passed
+        send:
+          prompt: ${JSON.stringify(prompt)}
+`,
+      ),
+    );
+    const branch = "feature-runtime-ci-passed";
+    const pr = {
+      number: 42,
+      title: "Keep CI green",
+      url: "https://github.com/acme/api/pull/42",
+      headRefOid: "a".repeat(40),
+      baseRefName: "main",
+      baseRefOid: "b".repeat(40),
+      testMergeCommitOid: "c".repeat(40),
+    };
+    const ghState = (state: string) => ({
+      prsByBranch: { [branch]: pr },
+      requiredChecks: ["Quality"],
+      checksByTestMergePr: { "42": [{ name: "Quality", state }] },
+    });
+    await context.writeGhState(ghState("PENDING"));
+
+    await withRuntimeEnv(context, async () => {
+      const service = new SessionService(configPath, "2026-03-18T10:00:00.000Z");
+      currentService = service;
+      const session = await service.spawn({
+        project: "api",
+        agent: "claude",
+        branch,
+        prompt: "Wait for required CI",
+      });
+      await service.updateSlots(session.id, { links: [{ label: "pr", url: pr.url }] });
+      await pollUntil(async () => (await service.get(session.id)).state, {
+        timeoutMs: 20_000,
+        accept: (value) => value === "waiting",
+      });
+
+      const config = loadProjectConfig(configPath, loadConfig(configPath));
+      const sourceConfig = config.projects.api?.sources["pr-watch"];
+      if (sourceConfig?.type !== "github") throw new Error("Expected GitHub source");
+      const bus = new EventBus();
+      const autoPing = new AutoPingService(config.dataDir);
+      const deliver = service.deliver.bind(service);
+      const permitted = vi.fn<(allowed: boolean) => void>();
+      const observed = vi.fn<(stage: "input-started" | "accepted") => void>();
+      const delivery = vi.spyOn(service, "deliver").mockImplementation((id, message, options) =>
+        deliver(id, message, {
+          ...options,
+          allowDelivery: () => {
+            const allowed = options?.allowDelivery?.() === true;
+            permitted(allowed);
+            return allowed;
+          },
+          observeDelivery: (stage) => {
+            observed(stage);
+            options?.observeDelivery?.(stage);
+          },
+        }),
+      );
+      const controller = startTriggerController({
+        config,
+        bus,
+        sessionService: service,
+        autoPing,
+        logger: { warn: () => {} },
+      });
+      const emit = vi.fn((name: string, data?: unknown) => {
+        bus.emit({
+          name,
+          data,
+          projectId: "api",
+          sourceId: "pr-watch",
+          occurrenceId: randomUUID(),
+        });
+      });
+      const poll = async (finished?: () => boolean) => {
+        const handle = await githubSourceModule.start({
+          sourceId: "pr-watch",
+          projectId: "api",
+          dataDir: context.dataDir,
+          config: sourceConfig,
+          githubCiPassedRoutes: ["gh-ci-passed"],
+          emit,
+          signal: new AbortController().signal,
+          logger: {},
+          resolveWebBaseUrl: async () => null,
+        });
+        try {
+          if (finished)
+            await pollUntil(async () => finished(), {
+              timeoutMs: 10_000,
+              accept: Boolean,
+            });
+        } finally {
+          await handle.stop();
+        }
+      };
+      const wakes = () => emit.mock.calls.filter(([name]) => name === "github:ci_passed");
+      const deliveries = () =>
+        readEventLog(context.dataDir).filter(
+          (entry) =>
+            entry.event === "trigger.send.delivered" &&
+            entry.sessionId === session.id &&
+            entry.triggerId === "gh-ci-passed",
+        );
+      const heads = () => [...readGitHubCiHeads(context.dataDir, "api", "pr-watch").values()];
+      try {
+        await poll(() => heads().length === 1);
+        expect(heads()).toEqual([null]);
+        await context.writeGhState(ghState("SUCCESS"));
+        await poll(() => wakes().length > 0);
+        const pane = await pollUntil(
+          async () => (await captureTmuxPane(session.id)).replaceAll(/\s+/g, " "),
+          { timeoutMs: 20_000, accept: (value) => value.includes(prompt) },
+        );
+        expect(pane).toContain("Required CI checks passed.");
+        await pollUntil(async () => deliveries(), {
+          timeoutMs: 10_000,
+          accept: (entries) => entries.length > 0,
+        });
+        expect(heads()).toEqual([expect.objectContaining({ routes: [] })]);
+
+        // A newly observed comment proves the repeated green poll actually ran.
+        await context.writeGhState({
+          ...ghState("SUCCESS"),
+          commentsByPr: { "42": [{ id: 1, body: "Still green", user: { login: "reviewer" } }] },
+        });
+        await poll();
+        expect(emit.mock.calls.some(([name]) => name === "github:comment")).toBe(true);
+        expect(wakes()).toHaveLength(1);
+        expect(wakes()[0]?.[1]).toMatchObject({ sessionId: session.id });
+        expect(deliveries()).toHaveLength(1);
+        expect(delivery).toHaveBeenCalledTimes(1);
+        expect(permitted.mock.calls).toContainEqual([true]);
+        expect(observed.mock.calls).toEqual([["input-started"], ["accepted"]]);
+        expect(countOccurrences(await context.readAgentLog(session.id), prompt)).toBe(1);
+      } finally {
+        await controller.stop();
+        autoPing.dispose();
+        delivery.mockRestore();
       }
     });
   });

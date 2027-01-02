@@ -119,6 +119,10 @@ export interface FakeGhState {
       title: string;
       url: string;
       headRefName?: string;
+      headRefOid?: string;
+      baseRefName?: string;
+      baseRefOid?: string;
+      testMergeCommitOid?: string;
       headRepository?: string;
       reviewDecision?: string | null;
       mergeable?: string | null;
@@ -137,6 +141,10 @@ export interface FakeGhState {
       title: string;
       url: string;
       headRefName?: string;
+      headRefOid?: string;
+      baseRefName?: string;
+      baseRefOid?: string;
+      testMergeCommitOid?: string;
       headRepository?: string;
       reviewDecision?: string | null;
       mergeable?: string | null;
@@ -149,6 +157,8 @@ export interface FakeGhState {
     }
   >;
   checksByPr?: Record<string, Array<{ name: string; state: string }>>;
+  checksByTestMergePr?: FakeGhState["checksByPr"];
+  requiredChecks?: string[];
   commentsByPr?: Record<
     string,
     Array<{ id: number; body: string; html_url?: string; user?: { login?: string | null } }>
@@ -919,14 +929,27 @@ function prFromNumber(state, prNumber) {
   );
 }
 
-function pullRequestNode(state, pr) {
-  if (!pr) return null;
-  const prNumber = String(pr.number || "");
-  const checks = (state.checksByPr?.[prNumber] || []).map((check) => ({
+function commitWithChecks(oid, idPrefix, checks) {
+  const nodes = checks.map((check, index) => ({
+    id: idPrefix + index,
     name: check.name,
     conclusion: check.state,
     status: check.state === "PENDING" ? "IN_PROGRESS" : "COMPLETED",
   }));
+  return {
+    oid,
+    statusCheckRollup: { contexts: { ...connection(nodes), totalCount: nodes.length } },
+  };
+}
+
+function pullRequestNode(state, pr) {
+  if (!pr) return null;
+  const prNumber = String(pr.number || "");
+  const commit = commitWithChecks(pr.headRefOid, "CHECK_" + prNumber + "_", state.checksByPr?.[prNumber] || []);
+  const potentialMergeCommit = pr.testMergeCommitOid ? {
+    ...commitWithChecks(pr.testMergeCommitOid, "MERGE_CHECK_" + prNumber + "_", state.checksByTestMergePr?.[prNumber] || []),
+    parents: { totalCount: 2, nodes: [{ oid: pr.baseRefOid }, { oid: pr.headRefOid }] },
+  } : null;
   const issueComments = (state.commentsByPr?.[prNumber] || []).map((comment) => ({
     databaseId: comment.id,
     body: comment.body,
@@ -957,15 +980,17 @@ function pullRequestNode(state, pr) {
     headRefName: pr.headRefName || Object.keys(state.prsByBranch || {}).find(
       (branch) => state.prsByBranch[branch]?.number === pr.number,
     ) || null,
+    headRefOid: pr.headRefOid,
+    baseRefName: pr.baseRefName,
+    baseRefOid: pr.baseRefOid,
+    potentialMergeCommit,
     headRepository: { nameWithOwner: pr.headRepository || "acme/api" },
     reviewDecision: pr.reviewDecision || null,
     mergeable: pr.mergeable || "MERGEABLE",
     mergeStateStatus: pr.mergeStateStatus || "CLEAN",
     isDraft: false,
     state: pr.state || "OPEN",
-    commits: {
-      nodes: [{ commit: { statusCheckRollup: { contexts: connection(checks) } } }],
-    },
+    commits: { nodes: [{ commit }] },
     reviewThreads: connection(reviewThreads),
     reviews: connection(reviews),
     comments: connection(issueComments),
@@ -974,6 +999,16 @@ function pullRequestNode(state, pr) {
 
 const state = readState();
 const args = process.argv.slice(2);
+
+if (args[0] === "api" && args.some((arg) => arg.includes("/rules/branches/"))) {
+  print([[
+    {
+      type: "required_status_checks",
+      parameters: { required_status_checks: (state.requiredChecks || []).map((context) => ({ context })) },
+    },
+  ]]);
+  process.exit(0);
+}
 
 if (args[0] === "search" && args[1] === "prs") {
   print(state.searchPrs || []);
@@ -1008,6 +1043,15 @@ if (args[0] === "pr" && args[1] === "view") {
 
 if (args[0] === "api" && args.includes("graphql")) {
   const query = argValue(args, "query=") || "";
+  if (query.includes("branchProtectionRule")) {
+    print({ data: { r: { ref: { branchProtectionRule: null } } } });
+    process.exit(0);
+  }
+  if (query.includes("query GitHubCiObservation(") || query.includes("query GitHubCiObservationRefs(")) {
+    const pr = prFromNumber(state, argValue(args, "number="));
+    print({ data: { r: { pullRequest: pullRequestNode(state, pr) } } });
+    process.exit(0);
+  }
   const repository = {
     nameWithOwner: (argValue(args, "owner=") || "acme") + "/" + (argValue(args, "name=") || "api"),
     isFork: false,
