@@ -881,8 +881,9 @@ const SH_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 // The env a new pane receives: the daemon's non-empty process.env overlaid by
 // the per-call env. Values reach the pane through an env file (see
-// writePaneEnvFile), never tmux/systemd-run argv, which any local user can
-// read from /proc. Keys sh cannot export (an inherited `BASH_FUNC_x%%`) are
+// writePaneEnvFile), except the explicit non-secret launch identity recorded
+// at creation. Other values never reach tmux/systemd-run argv, which local
+// users can read from /proc. Keys sh cannot export (an inherited `BASH_FUNC_x%%`) are
 // skipped: failing the spawn on one would break every launch. A NUL byte
 // cannot be exported or passed on argv; fail fast, naming only the key.
 function buildPaneEnv(env?: Record<string, string>): Record<string, string> {
@@ -1480,6 +1481,7 @@ export async function createTmuxSession(input: {
     access?.filename,
   );
   try {
+    const launchId = input.env?.["SPUR_AGENT_LAUNCH_ID"];
     await runTmuxNewSession(
       [
         ...withTmuxSocketArgs([]),
@@ -1492,6 +1494,25 @@ export async function createTmuxSession(input: {
         "-c",
         input.cwd,
         buildAgentPaneShellCommand(scriptPath, envFile),
+        ...(launchId
+          ? [
+              ";",
+              "set-option",
+              "-p",
+              "-t",
+              exactPaneTarget(input.sessionName),
+              "@spur_launch_id",
+              launchId,
+              ";",
+              "set-option",
+              "-p",
+              "-t",
+              exactPaneTarget(input.sessionName),
+              "-F",
+              "@spur_launch_pid",
+              "#{pane_pid}",
+            ]
+          : []),
       ],
       input.operation,
       input.beforeLaunch,
@@ -2376,6 +2397,102 @@ export async function killTmuxSession(
   } catch {
     operation?.assertActive();
     // Best effort only.
+  } finally {
+    invalidateFleetProbeCaches();
+  }
+}
+
+export interface TmuxLaunchBinding {
+  readonly sessionName: string;
+  readonly sessionId: string;
+  readonly paneId: string;
+  readonly agentLaunchId: string;
+  readonly panePid: number;
+  readonly creationPid: number;
+  readonly dead: boolean;
+}
+
+function validTmuxLaunchBinding(binding: TmuxLaunchBinding): boolean {
+  return (
+    binding.sessionName.length > 0 &&
+    binding.sessionName.length <= 256 &&
+    !/[\r\n|]/.test(binding.sessionName) &&
+    /^\$\d+$/.test(binding.sessionId) &&
+    /^%\d+$/.test(binding.paneId) &&
+    /^[A-Za-z0-9_-]{1,128}$/.test(binding.agentLaunchId) &&
+    Number.isSafeInteger(binding.panePid) &&
+    binding.panePid > 0 &&
+    binding.creationPid === binding.panePid &&
+    typeof binding.dead === "boolean"
+  );
+}
+
+export async function readTmuxLaunchBinding(
+  sessionName: string,
+  agentLaunchId: string,
+): Promise<TmuxLaunchBinding | null> {
+  try {
+    const output = await tmuxRead(
+      "display-message",
+      "-p",
+      "-t",
+      exactPaneTarget(sessionName),
+      "#{session_name}|#{session_id}|#{pane_id}|#{pane_pid}|#{@spur_launch_id}|#{@spur_launch_pid}|#{pane_dead}",
+    );
+    if (output.length > 1_024) return null;
+    const fields = output.split("|");
+    if (
+      fields.length !== 7 ||
+      fields[0] !== sessionName ||
+      fields[4] !== agentLaunchId ||
+      !/^\d+$/.test(fields[3] ?? "") ||
+      !/^\d+$/.test(fields[5] ?? "") ||
+      (fields[6] !== "0" && fields[6] !== "1")
+    )
+      return null;
+    const binding: TmuxLaunchBinding = {
+      sessionName,
+      sessionId: fields[1] ?? "",
+      paneId: fields[2] ?? "",
+      agentLaunchId,
+      panePid: Number(fields[3]),
+      creationPid: Number(fields[5]),
+      dead: fields[6] === "1",
+    };
+    return validTmuxLaunchBinding(binding) ? binding : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function killBoundTmuxLaunch(binding: TmuxLaunchBinding): Promise<boolean> {
+  if (!validTmuxLaunchBinding(binding)) return false;
+  const checks = [
+    `#{==:#{session_id},${binding.sessionId}}`,
+    `#{==:#{pane_id},${binding.paneId}}`,
+    `#{==:#{@spur_launch_id},${binding.agentLaunchId}}`,
+    `#{==:#{@spur_launch_pid},${binding.creationPid}}`,
+    `#{==:#{pane_pid},${binding.panePid}}`,
+    `#{==:#{pane_dead},${binding.dead ? 1 : 0}}`,
+    "#{==:#{session_windows},1}",
+    "#{==:#{window_panes},1}",
+    "#{==:#{window_linked_sessions},1}",
+  ];
+  const predicate = checks.reduce((left, right) => `#{&&:${left},${right}}`);
+  try {
+    const output = await tmuxRead(
+      "if-shell",
+      "-F",
+      "-t",
+      binding.paneId,
+      predicate,
+      `display-message -p GUARDED ; kill-session -t '${binding.sessionId}' ; list-sessions -F 'SESSION:#{session_id}'`,
+      "display-message -p REFUSED",
+    );
+    if (output.length > 65_536 || !/^GUARDED(?:\nSESSION:\$\d+)*$/.test(output)) return false;
+    return !output.split("\n").includes(`SESSION:${binding.sessionId}`);
+  } catch {
+    return false;
   } finally {
     invalidateFleetProbeCaches();
   }
