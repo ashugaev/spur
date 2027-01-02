@@ -63679,9 +63679,12 @@ describe("SessionService", () => {
 
     const service = await createDisposedSessionService();
     mockTimerPromisesSleepWithFakeTimers();
-    await service.restore("pg-films-ab12");
+    const restored = await service.restore("pg-films-ab12");
 
-    expect(buildAgentLaunchPlanMock).toHaveBeenCalledWith("claude", "page agent prompt", {});
+    expect(restored.agentSessionId).toEqual(expect.any(String));
+    expect(buildAgentLaunchPlanMock).toHaveBeenCalledWith("claude", "page agent prompt", {
+      agentSessionId: restored.agentSessionId,
+    });
     expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
     const sent = sendMessageToTmuxMock.mock.calls[0]?.[1];
     expect(sent).toContain("page agent prompt");
@@ -63948,10 +63951,11 @@ describe("SessionService", () => {
     mockTimerPromisesSleepWithFakeTimers();
     const restored = await service.restore("api-1");
 
+    expect(restored.agentSessionId).toEqual(expect.any(String));
     expect(buildAgentLaunchPlanMock).toHaveBeenCalledWith(
       "claude",
       'This session was restored after the agent exited. You are back in the same worktree and branch. Pull the latest main first, then check whether the original task is still needed — another agent may have already done it. If it is already done, run `"$SPUR_SESSION_TOOL_DIR/spur-self-destruct"` and close this session\'s pull request if it duplicates that work; if it is not a duplicate but only extends or overlaps work already merged, trim this PR down to the remaining necessary changes. Otherwise continue the original task. Original task:\n\nhello',
-      {},
+      { agentSessionId: restored.agentSessionId },
     );
     expect(buildAgentResumePlanMock).not.toHaveBeenCalled();
     expect(createTmuxSessionMock).toHaveBeenCalledWith({
@@ -64154,7 +64158,10 @@ describe("SessionService", () => {
 
     const restored = await service.restore("api-1");
 
-    expect(buildAgentLaunchPlanMock).toHaveBeenCalledWith("claude", "", {});
+    expect(restored.agentSessionId).toEqual(expect.any(String));
+    expect(buildAgentLaunchPlanMock).toHaveBeenCalledWith("claude", "", {
+      agentSessionId: restored.agentSessionId,
+    });
     expect(buildAgentResumePlanMock).not.toHaveBeenCalled();
     expect(withSessionSlotInstructionsMock).not.toHaveBeenCalled();
     expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
@@ -65246,9 +65253,12 @@ describe("SessionService", () => {
       const service = await createDisposedSessionService();
       mockTimerPromisesSleepWithFakeTimers();
 
-      await service.reopen("api-1");
+      const reopened = await service.reopen("api-1");
 
-      expect(buildAgentLaunchPlanMock).toHaveBeenCalledWith("claude", "", {});
+      expect(reopened.agentSessionId).toEqual(expect.any(String));
+      expect(buildAgentLaunchPlanMock).toHaveBeenCalledWith("claude", "", {
+        agentSessionId: reopened.agentSessionId,
+      });
       expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
       expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
     });
@@ -66145,6 +66155,87 @@ describe("SessionService", () => {
     expect(sessions.get(id)?.error).toBeUndefined();
     expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
     expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+  });
+
+  it("pins a fresh Claude launch before restore readiness fails and recovers its prompt", async () => {
+    const id = "api-fresh-dialog";
+    const record = runningSession({
+      id,
+      status: "stopped",
+      queuedMessages: { messages: ["pending"], awaitingPrompt: true },
+    });
+    const sessions = createSessionStore();
+    const service = await createDisposedSessionService();
+    sessions.set(id, record);
+    const schedule = vi
+      .spyOn(
+        service as unknown as { scheduleDeliveryRunner(id: string): void },
+        "scheduleDeliveryRunner",
+      )
+      .mockImplementation(() => {});
+    findAgentSessionIdMock.mockResolvedValue(null);
+    buildAgentRestorePlanMock.mockResolvedValue(null);
+    mockTimerPromisesSleepWithFakeTimers();
+    const agents = await vi.importActual<typeof agentIndexModule>("../../src/agents/index.js");
+    buildAgentLaunchPlanMock.mockImplementationOnce(agents.buildAgentLaunchPlan);
+    let restoredTmuxCreated = false;
+    createTmuxSessionMock.mockImplementation(async () => {
+      restoredTmuxCreated = true;
+    });
+    tmuxSessionExistsMock.mockImplementation(async () => restoredTmuxCreated);
+    isProcessRunningInTmuxMock.mockResolvedValue(true);
+    const { ClaudeStartupDialogError } = await import("../../src/runtime-tmux.js");
+    let nativeId: string | undefined;
+    waitForTmuxReadyMock.mockImplementationOnce(async (_name, _markers, _timeout, options) => {
+      const provisional = sessions.get(id);
+      nativeId = provisional?.agentSessionId;
+      expect(nativeId).toMatch(/^[\da-f-]{36}$/);
+      expect(provisional?.launchCommand).toContain(`--session-id '${nativeId}'`);
+      expect(provisional?.launchCommand).not.toContain("--resume");
+      expect(options?.claudeRegistration?.sessionId).toBe(nativeId);
+      throw new ClaudeStartupDialogError({
+        sessionName: id,
+        screen: "startup dialog",
+        capture: "Enter to confirm · Esc to cancel",
+      });
+    });
+
+    await expect(service.restore(id)).rejects.toThrow("startup dialog");
+    expect(buildAgentRestorePlanMock).toHaveBeenCalledWith(
+      "claude",
+      record.worktreePath,
+      expect.any(String),
+      expect.not.objectContaining({ agentSessionId: expect.anything() }),
+    );
+    expect(buildAgentResumePlanMock).not.toHaveBeenCalled();
+    expect(createTmuxSessionMock).toHaveBeenCalledWith(
+      expect.objectContaining({ launchCommand: sessions.get(id)?.launchCommand }),
+    );
+    expect(sessions.get(id)).toMatchObject({
+      status: "running",
+      agentSessionId: nativeId,
+      error: expect.stringContaining("startup dialog"),
+      queuedMessages: record.queuedMessages,
+    });
+    expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+    expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+
+    lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: process.pid });
+    verifyPaneAgentLaunchMock.mockResolvedValue(true);
+    readClaudeLaunchRegistrationMock.mockResolvedValue(true);
+    captureTmuxPaneMock.mockResolvedValue("────────\n❯\n────────");
+    mockClaudeJsonlState("waiting");
+    await service.get(id);
+    expect(readClaudeLaunchRegistrationMock).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionId: nativeId }),
+      process.pid,
+    );
+    expect(sessions.get(id)?.error).toBeUndefined();
+    expect(sessions.get(id)?.queuedMessages).toEqual(record.queuedMessages);
+    expect(schedule).toHaveBeenCalledWith(id);
+    expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+    expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+    service.dispose();
   });
 
   describe("retained prompt readiness", () => {

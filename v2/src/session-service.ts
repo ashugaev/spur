@@ -38092,8 +38092,6 @@ export class SessionService {
             : this.resolveClaudeAuthPlanOptions(current)),
       };
       const resolvedModel = launchSelection.model;
-      const freshClaudeSessionId =
-        neverLaunchedRespawn && current.agent === "claude" ? randomUUID() : undefined;
       const launchPlanOptions = {
         ...planOptions,
         ...(startupImagePaths.length ? { startupImagePaths } : {}),
@@ -38102,11 +38100,9 @@ export class SessionService {
         // Claude may fall back to a fresh launch with the same --session-id
         // when its transcript is gone. OpenCode must never replace its stored
         // ses_ id with newest-session discovery from a shared worktree.
-        ...(freshClaudeSessionId
-          ? { agentSessionId: freshClaudeSessionId }
-          : (current.agent === "claude" || current.agent === "opencode") && current.agentSessionId
-            ? { agentSessionId: current.agentSessionId }
-            : {}),
+        ...((current.agent === "claude" || current.agent === "opencode") && current.agentSessionId
+          ? { agentSessionId: current.agentSessionId }
+          : {}),
       };
       claim = await withLocks(async () => {
         const latest = readSession(this.config.dataDir, sessionId);
@@ -38133,8 +38129,18 @@ export class SessionService {
               );
       if (authorization.requireNativeClaudeResume && !launchPlan)
         throw missingNativeClaudeTranscript();
+      const freshClaudeSessionId =
+        current.agent === "claude" &&
+        !launchPlan &&
+        (neverLaunchedRespawn || !current.agentSessionId)
+          ? randomUUID()
+          : undefined;
       const effectivePlan =
-        launchPlan ?? buildAgentLaunchPlan(current.agent, freshLaunchPrompt, launchPlanOptions);
+        launchPlan ??
+        buildAgentLaunchPlan(current.agent, freshLaunchPrompt, {
+          ...launchPlanOptions,
+          ...(freshClaudeSessionId ? { agentSessionId: freshClaudeSessionId } : {}),
+        });
       operation?.assertActive();
       let restoreLaunchCommand = effectivePlan.launchCommand;
       let restoreReadyMarkers = effectivePlan.readyMarkers;
