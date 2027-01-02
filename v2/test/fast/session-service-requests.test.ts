@@ -60,10 +60,15 @@ import type { SessionAttentionEvent } from "../../src/session-request.js";
 import {
   TelegramReplyPartialError,
   type TelegramPhoto,
+  type createTelegramTopic,
   type sendTelegramReply,
 } from "../../src/telegram-source-state.js";
 import type { SessionRecord, SessionView, TodoWaitTarget } from "../../src/types.js";
 import type { SessionLifecycleRegister } from "../../src/session-lifecycle.js";
+
+const telegramTransport = await vi.importActual<{
+  createTelegramTopic: typeof createTelegramTopic;
+}>("../../src/telegram-source-state.js");
 
 const CODEX_DIALOG = [
   'Allow the docs MCP server to run tool "search"?',
@@ -3694,9 +3699,10 @@ describe("SessionService requests", () => {
           });
           const posting = notify();
           await started;
-          await Promise.all([notify(), notify()]);
+          const racing = Promise.all([notify(), notify()]);
+          expect(sendTelegramReplyMock).toHaveBeenCalledOnce();
           failSend(new Error("Telegram response lost after request initiation"));
-          await posting;
+          await Promise.all([posting, racing]);
           await advanceTicks(2);
           service.dispose();
           const { SessionService } = await loadSessionServiceModule();
@@ -3711,6 +3717,245 @@ describe("SessionService requests", () => {
           service.dispose();
         }
       });
+
+      it("keeps other attention and future sweeps progressing while consent transport stalls", async () => {
+        allowConsent();
+        const service = await telegramService();
+        let release: () => void = () => {};
+        const held = new Promise<{ messageIds: number[] }>((resolve) => {
+          release = () => resolve({ messageIds: [] });
+        });
+        const poll = (baseline: boolean) =>
+          (
+            service as unknown as { pollAttentionStates(baseline: boolean): Promise<void> }
+          ).pollAttentionStates(baseline);
+        try {
+          await service.writeTaskStatus("api-1", consentDeclaration);
+          const current = readSessionMock(TEST_DATA_DIR, "api-1") as SessionRecord;
+          createSessionStore(
+            current,
+            runningSession({
+              id: "api-2",
+              workspaceId: "api-1",
+              tmuxSession: "api-2",
+              agentLaunchId: "launch-b",
+            }),
+          );
+          sendTelegramReplyMock.mockReturnValueOnce(held);
+          await poll(true);
+          await vi.waitFor(() => expect(sendTelegramReplyMock).toHaveBeenCalledOnce());
+          await service.writeTaskStatus("api-2", {
+            state: "needs_input",
+            revision: 0,
+            agentLaunchId: "launch-b",
+          });
+          await poll(false);
+          await poll(false);
+          expect(sendDesktopNotificationMock).toHaveBeenCalledOnce();
+          expect(
+            (service as unknown as { attentionStates: Map<string, string> }).attentionStates.has(
+              "api-2",
+            ),
+          ).toBe(true);
+          expect(
+            (service as unknown as { telegramConsentPosts: Map<string, Promise<void>> })
+              .telegramConsentPosts.size,
+          ).toBe(1);
+          expect(sendTelegramReplyMock).toHaveBeenCalledOnce();
+        } finally {
+          release();
+          service.dispose();
+          await service.settleBackgroundSpawns();
+        }
+      });
+
+      async function rejectedCreateFixture() {
+        allowConsent();
+        const service = await telegramService();
+        readTelegramReplyTargetMock.mockReturnValue({
+          ...readTelegramReplyTargetMock(),
+          messageThreadId: undefined,
+        });
+        await service.writeTaskStatus("api-1", consentDeclaration);
+        const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+          new Response(JSON.stringify({ ok: false, description: "not enough rights" }), {
+            status: 403,
+          }),
+        );
+        createTelegramTopicMock.mockImplementation(telegramTransport.createTelegramTopic);
+        const poll = async (baseline = false) => {
+          await (
+            service as unknown as {
+              pollAttentionStates(baseline: boolean): Promise<void>;
+            }
+          ).pollAttentionStates(baseline);
+          await service.settleBackgroundSpawns();
+        };
+        await poll(true);
+        expect(createTelegramTopicMock).toHaveBeenCalledOnce();
+        expect(fetch).toHaveBeenCalledOnce();
+        expect(readTelegramReplyTargetMock().attemptedNotices).toBeUndefined();
+        return { service, poll };
+      }
+
+      it("backs off definite create rejection and recovers when permissions return", async () => {
+        const { service, poll } = await rejectedCreateFixture();
+        try {
+          for (let tick = 0; tick < 10; tick += 1) {
+            vi.setSystemTime(Date.now() + 5_000);
+            await poll();
+          }
+          expect(createTelegramTopicMock).toHaveBeenCalledOnce();
+          expect(
+            logSpurEventMock.mock.calls.filter(
+              ([, entry]) =>
+                (entry as { event?: string }).event === "source.telegram.notify_failed",
+            ),
+          ).toHaveLength(1);
+          createTelegramTopicMock.mockResolvedValue(55);
+          vi.setSystemTime(Date.now() + 10_000);
+          await poll();
+          await poll();
+          expect(createTelegramTopicMock).toHaveBeenCalledTimes(2);
+          expect(sendTelegramReplyMock).toHaveBeenCalledOnce();
+          expect(
+            (service as unknown as { telegramConsentCreateBackoff: Map<string, unknown> })
+              .telegramConsentCreateBackoff.size,
+          ).toBe(0);
+        } finally {
+          service.dispose();
+        }
+      });
+
+      it.each(["route", "credential", "request"] as const)(
+        "bypasses stale rejection cooldown for a changed %s",
+        async (change) => {
+          const { service, poll } = await rejectedCreateFixture();
+          try {
+            createTelegramTopicMock.mockResolvedValue(55);
+            if (change === "route" || change === "credential") {
+              service.config.projects.api.sources = {
+                agentChat: {
+                  ...telegramSource,
+                  ...(change === "route" ? { chatId: -2002 } : { token: "replacement-token" }),
+                },
+              };
+            } else {
+              await service.writeTaskStatus("api-1", {
+                ...consentDeclaration,
+                interfaceManifest: {
+                  ...consentDeclaration.interfaceManifest,
+                  surfaces: [
+                    {
+                      ...consentDeclaration.interfaceManifest.surfaces[0],
+                      after: ["--replacement"],
+                    },
+                  ],
+                },
+              });
+            }
+            await poll();
+            expect(createTelegramTopicMock).toHaveBeenCalledTimes(2);
+            expect(sendTelegramReplyMock).toHaveBeenCalledOnce();
+          } finally {
+            service.dispose();
+          }
+        },
+      );
+
+      it("does not retry an unknown topic creation or its fallback across reconciliation", async () => {
+        allowConsent();
+        const service = await telegramService();
+        try {
+          readTelegramReplyTargetMock.mockReturnValue({
+            ...readTelegramReplyTargetMock(),
+            messageThreadId: undefined,
+          });
+          await service.writeTaskStatus("api-1", consentDeclaration);
+          createTelegramTopicMock.mockRejectedValue(new Error("response lost after create"));
+          const poll = async () => {
+            await (
+              service as unknown as {
+                pollAttentionStates(baseline: boolean): Promise<void>;
+              }
+            ).pollAttentionStates(true);
+            await service.settleBackgroundSpawns();
+          };
+          await poll();
+          await poll();
+          await poll();
+          expect(createTelegramTopicMock).toHaveBeenCalledOnce();
+          expect(sendTelegramReplyMock).toHaveBeenCalledOnce();
+          expect(
+            (service as unknown as { telegramConsentCreateBackoff: Map<string, unknown> })
+              .telegramConsentCreateBackoff.size,
+          ).toBe(0);
+        } finally {
+          service.dispose();
+        }
+      });
+
+      it("does not start deferred consent work after shutdown", async () => {
+        allowConsent();
+        const service = await telegramService();
+        await service.writeTaskStatus("api-1", consentDeclaration);
+        const posting = (
+          service as unknown as {
+            postTelegramConsent(sessionId: string): Promise<void>;
+          }
+        ).postTelegramConsent("api-1");
+        service.dispose();
+        await posting;
+        expect(sendTelegramReplyMock).not.toHaveBeenCalled();
+        expect(createTelegramTopicMock).not.toHaveBeenCalled();
+      });
+
+      it.each(["shutdown", "retirement"] as const)(
+        "does not allocate after a held lifecycle lock and %s",
+        async (change) => {
+          allowConsent();
+          const service = await telegramService();
+          let release: () => void = () => {};
+          let held: Promise<void> | undefined;
+          let lockHeld = false;
+          try {
+            readTelegramReplyTargetMock.mockReturnValue({
+              ...readTelegramReplyTargetMock(),
+              messageThreadId: undefined,
+            });
+            await service.writeTaskStatus("api-1", consentDeclaration);
+            const internals = service as unknown as {
+              withWorkspaceLifecycleLocks<T>(id: string, task: () => Promise<T>): Promise<T>;
+              postTelegramConsent(id: string): Promise<void>;
+            };
+            held = internals.withWorkspaceLifecycleLocks("api-1", () => {
+              lockHeld = true;
+              return new Promise<void>((resolve) => {
+                release = resolve;
+              });
+            });
+            await vi.waitFor(() => expect(lockHeld).toBe(true));
+            const admission = vi.spyOn(internals, "withWorkspaceLifecycleLocks");
+            const posting = internals.postTelegramConsent("api-1");
+            await vi.waitFor(() => expect(admission).toHaveBeenCalled());
+            if (change === "shutdown") service.dispose();
+            else {
+              const record = readSessionMock(TEST_DATA_DIR, "api-1") as SessionRecord;
+              writeSessionMock(TEST_DATA_DIR, { ...record, taskStatus: undefined });
+            }
+            release();
+            await held;
+            await posting;
+            expect(createTelegramTopicMock).not.toHaveBeenCalled();
+            expect(sendTelegramReplyMock).not.toHaveBeenCalled();
+          } finally {
+            release();
+            await held;
+            service.dispose();
+            await service.settleBackgroundSpawns();
+          }
+        },
+      );
 
       it("does not post a preexisting attempted consent identity during startup", async () => {
         allowConsent();
@@ -3807,7 +4052,7 @@ describe("SessionService requests", () => {
         },
       );
 
-      it.each(["retired request", "removed source", "foreign owner"] as const)(
+      it.each(["retired request", "removed source", "foreign owner", "shutdown"] as const)(
         "fences transport initiation after preparation for %s",
         async (reason) => {
           allowConsent();
@@ -3828,6 +4073,7 @@ describe("SessionService requests", () => {
                 }
                 if (reason === "removed source") service.config.projects.api.sources = {};
                 if (reason === "foreign owner") foreignOwner();
+                if (reason === "shutdown") service.dispose();
                 if (!options.startRequest) throw new Error("missing request-start guard");
                 const start = vi.fn(async () => new Response());
                 expect(await options.startRequest(start)).toBeNull();
