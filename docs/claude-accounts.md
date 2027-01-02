@@ -36,9 +36,16 @@ Select a profile with [`spawn --auth-account`](commands.md#spawn).
 An explicit profile stays pinned; omission uses Auto when the provider pool has a ready account.
 Omission with no ready account launches with host authorization.
 
+Spawn, Respawn and Desk list Spur profiles alongside any distinct system login.
+Matching provider and identity keeps the Spur profile when signed in.
+Custom or leased Codex authorization hides the Codex system login.
+Daemon environment or user settings that override Claude OAuth hide the Claude system login.
+Auto routes through the managed pool when ready.
+Selecting a system login uses native authorization for the session and its same-provider successors.
+
 Managed Claude/Codex sessions change account for the next request through
 [switch-auth](daemon-api.md#session-routes); current requests retain their account.
-Direct Claude sessions enter managed routing on explicit restore/respawn.
+Claude sessions that used implicit host fallback enter managed routing on explicit restore or respawn when a profile is ready.
 Managed Codex resumes require a saved `spur_managed` provider; incompatible or unverifiable native identity refuses restore without replacing the session.
 Recover direct Codex histories with [`spur handoff <sessionId> --agent codex`](commands.md#list).
 Handoff to the same provider keeps a pinned profile; another provider, Auto, or a removed profile gives Auto.

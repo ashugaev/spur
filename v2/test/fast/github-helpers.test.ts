@@ -39,6 +39,11 @@ vi.mock("../../src/workspace.js", () => ({
   isGitWorktree: isGitWorktreeMock,
 }));
 
+// No live-branch proof unless a test supplies one.
+beforeEach(() => {
+  readCurrentBranchMock.mockResolvedValue("HEAD");
+});
+
 const {
   shortText,
   parseRepoFromUrl,
@@ -240,6 +245,7 @@ function reviewPaginationPrNode(
     number,
     title: "Paged",
     url: `https://github.com/acme/api/pull/${number}`,
+    headRefName: "feature/test",
     reviewDecision: null,
     mergeable: "MERGEABLE",
     mergeStateStatus: "CLEAN",
@@ -1826,11 +1832,74 @@ describe("GitHub review batching", () => {
       pushUrl: "git@github.com:acme/api.git",
       owns: false,
       branch: "feature/other",
+      live: "feature/test",
+    },
+    {
+      name: "live branch on PR head",
+      head: "acme/api",
+      pushUrl: "git@github.com:acme/api.git",
+      owns: true,
+      sessionBranch: "feature/other-spawn",
+      live: "feature/test",
+    },
+    {
+      name: "live branch on PR head without matching push url",
+      head: "acme/api",
+      pushUrl: null,
+      owns: false,
+      sessionBranch: "feature/other-spawn",
+      live: "feature/test",
+    },
+    {
+      name: "live branch on PR head, session not the designated owner",
+      head: "acme/api",
+      pushUrl: "git@github.com:acme/api.git",
+      owns: false,
+      sessionBranch: "feature/other-spawn",
+      live: "feature/test",
+      liveOwner: false,
+    },
+    {
+      name: "live branch differs from PR head",
+      head: "acme/api",
+      pushUrl: "git@github.com:acme/api.git",
+      owns: false,
+      sessionBranch: "feature/other-spawn",
+      live: "feature/elsewhere",
+    },
+    {
+      name: "restricted worktree on PR head",
+      head: "acme/api",
+      pushUrl: "git@github.com:acme/api.git",
+      owns: false,
+      sessionBranch: "feature/other-spawn",
+      live: "feature/test",
+      restrictWrites: true,
+    },
+    {
+      name: "restricted shared checkout on PR head",
+      head: "acme/api",
+      pushUrl: "git@github.com:acme/api.git",
+      owns: false,
+      sessionBranch: "feature/other-spawn",
+      live: "feature/test",
+      restrictWrites: true,
+      worktree: false,
+    },
+    {
+      name: "writable shared checkout on PR head",
+      head: "acme/api",
+      pushUrl: "git@github.com:acme/api.git",
+      owns: false,
+      sessionBranch: "feature/other-spawn",
+      live: "feature/test",
+      worktree: false,
     },
     { name: "viewer author", head: null, pushUrl: null, owns: false, author: "review-bot" },
   ])("scopes bound fix signals by independent PR head identity: $name", async (case_) => {
     const dataDir = await makeDataDir();
     readBranchPushUrlMock.mockResolvedValue(case_.pushUrl);
+    readCurrentBranchMock.mockReset().mockResolvedValue(case_.live ?? "HEAD");
     ghMock.mockResolvedValueOnce(
       JSON.stringify({
         data: {
@@ -1866,11 +1935,25 @@ describe("GitHub review batching", () => {
       }),
     );
 
+    const session: SessionRecord = {
+      ...sourceSession("/tmp/api-1"),
+      branch: case_.sessionBranch ?? "feature/test",
+      ...(case_.restrictWrites !== undefined ? { restrictWrites: case_.restrictWrites } : {}),
+      ...(case_.worktree !== undefined ? { worktree: case_.worktree } : {}),
+    };
+    const mayProve = (candidate: SessionRecord): "owner" | "ineligible" =>
+      (case_.liveOwner ?? (candidate.worktree === true && candidate.restrictWrites !== true))
+        ? "owner"
+        : "ineligible";
     const result = await collectGitHubSignalsBatch(
-      [sourceSession("/tmp/api-1")],
+      [session],
       dataDir,
       "api",
       "pr-watch",
+      undefined,
+      undefined,
+      undefined,
+      mayProve,
     );
     const collected = result.get("api-1");
     expect(collected?.status).toBe("ok");
@@ -1879,8 +1962,47 @@ describe("GitHub review batching", () => {
       expect(collected.collected.snapshot.has(key), key).toBe(case_.owns);
     }
     expect(collected.collected.snapshot.has("comment:1")).toBe(true);
+    if (mayProve(session) === "ineligible") {
+      expect(readCurrentBranchMock).not.toHaveBeenCalled();
+    }
     expect(ghMock.mock.calls[0]?.join(" ")).toContain("headRepository{nameWithOwner}");
   });
+
+  it.each([
+    ["equals", "feature/test", 0],
+    ["differs from", "feature/other", 1],
+  ])(
+    "asks the live-branch owner predicate only when the spawn branch %s the PR head",
+    async (_name, headRefName, calls) => {
+      const dataDir = await makeDataDir();
+      readBranchPushUrlMock.mockResolvedValue("git@github.com:acme/api.git");
+      ghMock.mockResolvedValueOnce(
+        JSON.stringify({
+          data: {
+            rateLimit: { cost: 1, remaining: 4_900, resetAt: "2099-08-04T18:00:00.000Z" },
+            r: {
+              a0: fullPrNode(42, {
+                headRefName,
+                headRepository: { nameWithOwner: "acme/api" },
+              }),
+            },
+          },
+        }),
+      );
+      const liveBranchOwner = vi.fn((): "owner" => "owner");
+      await collectGitHubSignalsBatch(
+        [sourceSession("/tmp/api-1")],
+        dataDir,
+        "api",
+        "pr-watch",
+        undefined,
+        undefined,
+        undefined,
+        liveBranchOwner,
+      );
+      expect(liveBranchOwner).toHaveBeenCalledTimes(calls);
+    },
+  );
 
   it("checks two sessions bound to one PR against their own push destinations", async () => {
     const dataDir = await makeDataDir();
@@ -4059,6 +4181,7 @@ describe("github source rearm", () => {
           number: 42,
           title: "Keep branch mergeable",
           url: "https://github.com/acme/api/pull/42",
+          headRefName: "feature/test",
           reviewDecision: null,
           mergeable: "MERGEABLE",
           mergeStateStatus: "CLEAN",

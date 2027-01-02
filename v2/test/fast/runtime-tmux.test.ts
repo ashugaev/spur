@@ -406,6 +406,18 @@ describe("runtime-tmux", () => {
     }
   });
 
+  it("preserves prompt styling in the same capture as the visible cursor", async () => {
+    const line = "› \u001b[2mAsk Codex to do anything\u001b[0m";
+    execFileAsyncMock.mockResolvedValue({ stdout: `2 0 1 0\n${line}\n`, stderr: "" });
+    const { captureTmuxPaneWithCursor } = await import("../../src/runtime-tmux.js");
+    await expect(captureTmuxPaneWithCursor("api-1", { styled: true })).resolves.toEqual({
+      x: 2,
+      y: 0,
+      lines: [line],
+    });
+    expect(execFileAsyncMock.mock.calls[0]?.[1]).toContain("-e");
+  });
+
   it.each(["5 1 1 0", "5 1 0 0", "5 1 1 1", "unreadable"])(
     "captures only a visible ordinary pane cursor (%s)",
     async (position) => {
@@ -500,6 +512,156 @@ describe("runtime-tmux", () => {
       false,
     );
     expect(sleepMock).not.toHaveBeenCalled();
+  });
+
+  it("stamps only explicit launch identity and its initial pane PID in the creation queue", async () => {
+    process.env["SPUR_TMUX_SYSTEMD_SCOPE"] = "direct";
+    execFileAsyncMock.mockResolvedValue({ stdout: "", stderr: "" });
+    const { createTmuxSession } = await import("../../src/runtime-tmux.js");
+    await createTmuxSession({
+      sessionName: "bound",
+      cwd: "/tmp/worktree",
+      launchCommand: "sleep 30",
+      launchScriptDir: LAUNCH_SCRIPT_DIR,
+      env: { SPUR_AGENT_LAUNCH_ID: "owned-launch", PRIVATE_TOKEN: "private-fixture-value" },
+    });
+    const args = execFileAsyncMock.mock.calls[0]?.[1];
+    expect(args).toContain("SPUR_AGENT_LAUNCH_ID=owned-launch");
+    expect(args?.slice(-8)).toEqual([
+      ";",
+      "set-option",
+      "-p",
+      "-t",
+      "=bound:",
+      "-F",
+      "@spur_launch_pid",
+      "#{pane_pid}",
+    ]);
+    expect(args?.filter((arg) => arg === "new-session")).toHaveLength(1);
+    expect(args?.join(" ")).not.toContain("private-fixture-value");
+    expect(execFileAsyncMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not derive creation metadata from an inherited ancestor launch identity", async () => {
+    const previous = process.env["SPUR_AGENT_LAUNCH_ID"];
+    process.env["SPUR_AGENT_LAUNCH_ID"] = "ancestor-launch";
+    process.env["SPUR_TMUX_SYSTEMD_SCOPE"] = "direct";
+    execFileAsyncMock.mockResolvedValue({ stdout: "", stderr: "" });
+    try {
+      const { createTmuxSession } = await import("../../src/runtime-tmux.js");
+      await createTmuxSession({
+        sessionName: "plain",
+        cwd: "/tmp/worktree",
+        launchCommand: "sleep 30",
+        launchScriptDir: LAUNCH_SCRIPT_DIR,
+      });
+      expect(execFileAsyncMock.mock.calls[0]?.[1]).not.toContain("@spur_launch_pid");
+      expect(execFileAsyncMock.mock.calls[0]?.[1].join(" ")).not.toContain("ancestor-launch");
+    } finally {
+      if (previous === undefined) delete process.env["SPUR_AGENT_LAUNCH_ID"];
+      else process.env["SPUR_AGENT_LAUNCH_ID"] = previous;
+    }
+  });
+
+  it("rejects a failed duplicate creation without retagging its existing pane", async () => {
+    process.env["SPUR_TMUX_SYSTEMD_SCOPE"] = "direct";
+    execFileAsyncMock.mockRejectedValueOnce(new Error("duplicate session"));
+    const { createTmuxSession, readTmuxLaunchBinding } = await import("../../src/runtime-tmux.js");
+    await expect(
+      createTmuxSession({
+        sessionName: "bound",
+        cwd: "/tmp/worktree",
+        launchCommand: "sleep 30",
+        launchScriptDir: LAUNCH_SCRIPT_DIR,
+        env: { SPUR_AGENT_LAUNCH_ID: "unissued-launch" },
+      }),
+    ).rejects.toThrow("duplicate session");
+    expect(execFileAsyncMock).toHaveBeenCalledTimes(1);
+    execFileAsyncMock.mockResolvedValue({
+      stdout: "bound|$4|%4|400|replacement-launch|400|0",
+      stderr: "",
+    });
+    await expect(readTmuxLaunchBinding("bound", "unissued-launch")).resolves.toBeNull();
+  });
+
+  describe("creation-bound launch reads and removal", () => {
+    const binding = {
+      sessionName: "bound",
+      sessionId: "$7",
+      paneId: "%9",
+      panePid: 4242,
+      creationPid: 4242,
+      agentLaunchId: "owned-launch",
+      dead: false,
+    } as const;
+    it.each(["bound|$7|%9|4242|owned-launch|4242|0", "bound|$7|%9|4242|owned-launch|4242|1"])(
+      "reads a complete original creation marker: %s",
+      async (output) => {
+        execFileAsyncMock.mockResolvedValue({ stdout: output, stderr: "" });
+        const { readTmuxLaunchBinding } = await import("../../src/runtime-tmux.js");
+        await expect(readTmuxLaunchBinding("bound", "owned-launch")).resolves.toEqual({
+          ...binding,
+          dead: output.endsWith("1"),
+        });
+        expect(execFileAsyncMock.mock.calls[0]?.[2]?.signal).toBeInstanceOf(AbortSignal);
+      },
+    );
+    it.each([
+      "",
+      "bound|$7|%9|4242||4242|0",
+      "bound|bad|%9|4242|owned-launch|4242|0",
+      "bound|$7|bad|4242|owned-launch|4242|0",
+      "bound|$7|%9|4243|owned-launch|4242|0",
+      "bound|$7|%9|4242|owned-launch||0",
+      "bound|$7|%9|4242|replacement-launch|4242|0",
+      "bound|$7|%9|0|owned-launch|0|1",
+      "bound|$7|%9|4242|owned-launch|4242|unknown",
+    ])("refuses a missing, replaced or respawned creation marker: %s", async (output) => {
+      execFileAsyncMock.mockResolvedValue({ stdout: output, stderr: "" });
+      const { readTmuxLaunchBinding } = await import("../../src/runtime-tmux.js");
+      await expect(readTmuxLaunchBinding("bound", "owned-launch")).resolves.toBeNull();
+    });
+    it.each([
+      ["INVENTORY:", true],
+      ["INVENTORY:$1;$2;", true],
+      ["INVENTORY:$7;", false],
+      ["REFUSED", false],
+      ["", false],
+      ["INVENTORY:$7", false],
+      ["INVENTORY:unknown;", false],
+      ["INVENTORY:\nREFUSED", false],
+    ] as const)("accepts only positive readable removal inventory %s", async (output, removed) => {
+      execFileAsyncMock.mockResolvedValue({ stdout: output, stderr: "" });
+      const { killBoundTmuxLaunch } = await import("../../src/runtime-tmux.js");
+      await expect(killBoundTmuxLaunch(binding)).resolves.toBe(removed);
+      const args = execFileAsyncMock.mock.calls[0]?.[1];
+      expect(args?.slice(0, 4)).toEqual(["if-shell", "-F", "-t", "%9"]);
+      for (const value of [
+        "session_id",
+        "pane_id",
+        "SPUR_AGENT_LAUNCH_ID",
+        "@spur_launch_pid",
+        "pane_pid",
+        "pane_dead",
+      ])
+        expect(args?.[4]).toContain(`#{${value}}`);
+      expect(args?.[5]).toContain("kill-session -t '$7'");
+      expect(args?.[5]).not.toContain("bound");
+      expect(execFileAsyncMock.mock.calls[0]?.[2]?.signal).toBeInstanceOf(AbortSignal);
+    });
+    it("fails closed on kill rejection, timeout and unreadable observation", async () => {
+      execFileAsyncMock.mockRejectedValue(new Error("tmux mutation rejected"));
+      const { killBoundTmuxLaunch, readTmuxLaunchBinding } =
+        await import("../../src/runtime-tmux.js");
+      await expect(killBoundTmuxLaunch(binding)).resolves.toBe(false);
+      await expect(readTmuxLaunchBinding("bound", "owned-launch")).resolves.toBeNull();
+    });
+    it("requires the observed dead flag even if a new live pane reuses its numeric PID", async () => {
+      execFileAsyncMock.mockResolvedValue({ stdout: "REFUSED", stderr: "" });
+      const { killBoundTmuxLaunch } = await import("../../src/runtime-tmux.js");
+      await expect(killBoundTmuxLaunch({ ...binding, dead: true })).resolves.toBe(false);
+      expect(execFileAsyncMock.mock.calls[0]?.[1][4]).toContain("#{==:#{pane_dead},1}");
+    });
   });
 
   // `new-session` carries no timeout while the `set-option`/`respawn-pane`
@@ -1853,6 +2015,61 @@ describe("runtime-tmux", () => {
       "follow up",
       "Enter",
     ]);
+  });
+
+  it.each(["load-buffer", "paste-buffer", "Enter"] as const)(
+    "wraps the first buffered message bytes and cleans up after %s fails",
+    async (failedCommand) => {
+      const message = "First answer\nSecond answer";
+      let tempPath: string | undefined;
+      let buffer: string | undefined;
+      execFileAsyncMock.mockImplementation(async (_file, args) => {
+        if (args[0] === "load-buffer") {
+          buffer = args[2];
+          tempPath = args[3];
+          if (!tempPath) throw new Error("Missing load-buffer path");
+          expect(readFileSync(tempPath, "utf8")).toBe(message);
+        }
+        const command = args.at(-1) === "Enter" ? "Enter" : args[0];
+        if (command === failedCommand) throw new Error(`${failedCommand} failed`);
+        return { stdout: "", stderr: "" };
+      });
+      const writeMessageInput = vi.fn(async (write: () => Promise<void>) => {
+        expect(execFileAsyncMock.mock.calls.at(-1)?.[1][0]).toBe("load-buffer");
+        await write();
+      });
+      const { sendMessageToTmux } = await import("../../src/runtime-tmux.js");
+
+      await expect(sendMessageToTmux("api-1", message, { writeMessageInput })).rejects.toThrow(
+        `${failedCommand} failed`,
+      );
+      const commands = execFileAsyncMock.mock.calls.map(([, args]) => args);
+      const attempts = failedCommand === "load-buffer" ? 0 : 1;
+      expect(writeMessageInput).toHaveBeenCalledTimes(attempts);
+      expect(commands.filter((args) => args[0] === "paste-buffer")).toHaveLength(attempts);
+      const enterIndex = commands.findIndex((args) => args.includes("Enter"));
+      const cleanupIndex = commands.findIndex((args) => args[0] === "delete-buffer");
+      expect(commands[cleanupIndex]).toEqual(["delete-buffer", "-b", buffer]);
+      if (failedCommand === "Enter") expect(enterIndex).toBeGreaterThan(cleanupIndex);
+      else expect(enterIndex).toBe(-1);
+      if (!tempPath) throw new Error("No temporary buffer was created");
+      expect(existsSync(tempPath)).toBe(false);
+    },
+  );
+
+  it("wraps short literal bytes after C-u and before Enter", async () => {
+    execFileAsyncMock.mockResolvedValue({ stdout: "", stderr: "" });
+    const writeMessageInput = vi.fn(async (write: () => Promise<void>) => {
+      expect(execFileAsyncMock.mock.calls.at(-1)?.[1].at(-1)).toBe("C-u");
+      await write();
+      expect(execFileAsyncMock.mock.calls.at(-1)?.[1].slice(-2)).toEqual(["-l", "answer"]);
+    });
+    const { sendMessageToTmux } = await import("../../src/runtime-tmux.js");
+
+    await sendMessageToTmux("api-1", "answer", { writeMessageInput });
+
+    expect(writeMessageInput).toHaveBeenCalledOnce();
+    expect(execFileAsyncMock.mock.calls.at(-1)?.[1].at(-1)).toBe("Enter");
   });
 
   it("uses the default send path for cursor sends", async () => {

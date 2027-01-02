@@ -5,6 +5,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { parse as parseYaml, parseDocument } from "yaml";
 import { Cron } from "croner";
 import { deriveMinimumIntervalMs } from "./event-sources/cron.js";
+import { JIRA_SEARCH_MAX_RESULTS, jiraSiteIdentity } from "./jira.js";
 import { CLOSEOUT_ROOTS } from "./closeout-archive.js";
 import { MAX_SNAPSHOT_BYTES_CEILING } from "./snapshots.js";
 import {
@@ -32,6 +33,7 @@ import {
   type GitHubSourceConfig,
   type GitLabSourceConfig,
   type JiraSourceConfig,
+  type LinearBacklogConfig,
   type ProjectBranchNamingConfig,
   type ProjectCloseoutConfig,
   type ProjectConfig,
@@ -716,7 +718,7 @@ function expectedEventsForSource(source: SourceConfig): string[] {
     return [WEBHOOK_RECEIVED_EVENT];
   }
   if (source.type === "jira") {
-    return source.query !== undefined ? [JIRA_WORK_ITEM_NEW_EVENT] : [];
+    return source.query !== undefined && !source.taskIntake ? [JIRA_WORK_ITEM_NEW_EVENT] : [];
   }
   const events = VALID_REVIEW_SIGNAL_KINDS.map((kind) => `${source.type}:${kind}`);
   if (source.type === "github") {
@@ -954,19 +956,33 @@ function parseJiraSource(
 ): JiraSourceConfig {
   const label = `projects.${projectId}.sources.${sourceId}`;
   const query = asOptionalString(raw["query"], `${label}.query`);
+  const taskIntake = asOptionalBoolean(raw["taskIntake"], `${label}.taskIntake`) ?? false;
+  const baseUrl = asUrlString(
+    resolveRequiredEnvString(raw["baseUrl"], `${label}.baseUrl`, projectEnv),
+    `${label}.baseUrl`,
+  );
+  const maxResults =
+    asOptionalNumber(raw["maxResults"], `${label}.maxResults`) ?? JIRA_SEARCH_MAX_RESULTS;
+  if (taskIntake) {
+    if (query === undefined) throw new Error(`${label}.taskIntake requires a query`);
+    if (!jiraSiteIdentity(baseUrl))
+      throw new Error(
+        `${label}.taskIntake requires a Jira site URL without credentials, query, or fragment`,
+      );
+    if (!Number.isSafeInteger(maxResults))
+      throw new Error(`${label}.maxResults must be a positive safe integer for task intake`);
+  }
   return {
     type: "jira",
     runOnStart: asOptionalBoolean(raw["runOnStart"], `${label}.runOnStart`) ?? false,
-    baseUrl: asUrlString(
-      resolveRequiredEnvString(raw["baseUrl"], `${label}.baseUrl`, projectEnv),
-      `${label}.baseUrl`,
-    ),
+    baseUrl,
     email: resolveRequiredEnvString(raw["email"], `${label}.email`, projectEnv),
     token: resolveRequiredEnvString(raw["token"], `${label}.token`, projectEnv),
     ...(query !== undefined ? { query } : {}),
     intervalMs: asOptionalNumber(raw["intervalMs"], `${label}.intervalMs`) ?? 60_000,
     emitExisting: asOptionalBoolean(raw["emitExisting"], `${label}.emitExisting`) ?? false,
-    maxResults: asOptionalNumber(raw["maxResults"], `${label}.maxResults`) ?? 100,
+    maxResults,
+    ...(taskIntake ? { taskIntake } : {}),
   };
 }
 
@@ -1007,6 +1023,38 @@ function parseBacklog(
     hideLinkedTasksAfterClose:
       asOptionalBoolean(raw["hideLinkedTasksAfterClose"], `${label}.hideLinkedTasksAfterClose`) ??
       false,
+  };
+}
+
+const LINEAR_BACKLOG_KEYS = ["token", "organizationId", "teamId", "trackerProjectId", "stateIds"];
+
+function parseLinearBacklog(
+  projectId: string,
+  value: unknown,
+  projectEnv: Record<string, string>,
+): LinearBacklogConfig | undefined {
+  if (value === undefined) return undefined;
+  const label = `projects.${projectId}.linearBacklog`;
+  const raw = asObject(value, label);
+  const extraKeys = Object.keys(raw).filter((key) => !LINEAR_BACKLOG_KEYS.includes(key));
+  if (extraKeys.length > 0) {
+    throw new Error(`${label} has unknown keys: ${extraKeys.join(", ")}`);
+  }
+  const id = (value: unknown, field: string): string => {
+    const text = asString(value, field);
+    if (/\s/.test(text)) throw new Error(`${field} must not contain whitespace`);
+    return text;
+  };
+  const stateIds = asOptionalArray(raw["stateIds"], `${label}.stateIds`, "strings", id);
+  if (!stateIds?.length || new Set(stateIds).size !== stateIds.length) {
+    throw new Error(`${label}.stateIds must be a non-empty array of unique strings`);
+  }
+  return {
+    token: resolveRequiredEnvString(raw["token"], `${label}.token`, projectEnv),
+    organizationId: id(raw["organizationId"], `${label}.organizationId`),
+    teamId: id(raw["teamId"], `${label}.teamId`),
+    trackerProjectId: id(raw["trackerProjectId"], `${label}.trackerProjectId`),
+    stateIds,
   };
 }
 
@@ -2103,6 +2151,7 @@ function parseProject(configDir: string, projectId: string, value: unknown): Pro
   for (const [backlogId, backlogValue] of Object.entries(backlogRaw)) {
     backlog[backlogId] = parseBacklog(projectId, backlogId, backlogValue, sources);
   }
+  const linearBacklog = parseLinearBacklog(projectId, raw["linearBacklog"], projectEnv);
   const triggersRaw = raw["triggers"] ? asObject(raw["triggers"], `${label}.triggers`) : {};
   const triggers: Record<string, TriggerConfig> = {};
   const skippedTriggerIds = new Set<string>();
@@ -2203,6 +2252,7 @@ function parseProject(configDir: string, projectId: string, value: unknown): Pro
     ...(modes !== undefined ? { modes } : {}),
     sources,
     backlog,
+    ...(linearBacklog !== undefined ? { linearBacklog } : {}),
     triggers,
     ...(maxLiveSessions !== undefined ? { maxLiveSessions } : {}),
     ...(tokenBudget !== undefined ? { tokenBudget } : {}),
@@ -2762,7 +2812,11 @@ function parseConfigDocument(
       sessionScoped && projectValue && typeof projectValue === "object"
         ? Object.fromEntries(
             Object.entries(projectValue).filter(
-              ([key]) => key !== "sources" && key !== "triggers" && key !== "backlog",
+              ([key]) =>
+                key !== "sources" &&
+                key !== "triggers" &&
+                key !== "backlog" &&
+                key !== "linearBacklog",
             ),
           )
         : projectValue,

@@ -11,6 +11,7 @@ import {
   renderPageAgentPrompt,
 } from "./pages.js";
 import { SessionEndedError } from "./session-service.js";
+import { readSendOutcome, sendErrorOutcome } from "./send-outcome.js";
 import { parseActionEnvelope } from "./store-actions.js";
 import { StoreClosedError, StoreError, type StoreService, parseStoreId } from "./stores.js";
 import type {
@@ -18,6 +19,7 @@ import type {
   ConversationResponse,
   KillSessionRequest,
   SendMessageRequest,
+  SendOutcome,
   SessionRecord,
   SessionState,
   SpawnSessionRequest,
@@ -52,6 +54,11 @@ export type AgentStatusState =
 export interface AgentStatus {
   state: AgentStatusState;
   sessionId: string | null;
+}
+
+interface StoreAgentDelivery {
+  sessionId: string;
+  sendOutcome?: SendOutcome;
 }
 
 /** The slice of SessionService the store agent drives. */
@@ -131,7 +138,7 @@ export class StoreAgent {
     storeId: string,
     message: string,
     userGesture: boolean,
-  ): Promise<{ sessionId: string }> {
+  ): Promise<StoreAgentDelivery> {
     // Recorded after the delivery checks and before the send: a rejected send is not
     // chat, and a poll must never consume the message before it is known.
     const hash = chatHash(message);
@@ -152,7 +159,7 @@ export class StoreAgent {
       );
     } catch (error) {
       // A send that failed after recording is not chat. A hash recorded earlier stays.
-      if (chat.added) {
+      if (chat.added && !sendErrorOutcome(error)) {
         await this.host.stores.transactMeta(storeId, (meta) => {
           const stored = meta.get(META_CHAT);
           meta.set(
@@ -171,7 +178,7 @@ export class StoreAgent {
     message: string,
     userGesture: boolean,
     onAccepted?: () => Promise<unknown>,
-  ): Promise<{ sessionId: string }> {
+  ): Promise<StoreAgentDelivery> {
     const ref = parseStoreId(storeId);
     return this.serialize(storeId, async () => {
       if (ref.kind === "session") {
@@ -180,15 +187,33 @@ export class StoreAgent {
         if (TERMINAL.has(record.status)) throw new StoreClosedError(storeId);
         await this.chargeDelivery(storeId, userGesture);
         await onAccepted?.();
-        await this.host.sessions.send(
-          record.id,
-          { message, queue: true },
-          userGesture ? { human: true as const, keepDialog: true as const } : undefined,
-        );
-        return { sessionId: record.id };
+        return this.sendAccepted(record.id, message, userGesture);
       }
       return this.deliverToPage(ref.pageId, storeId, message, userGesture, onAccepted);
     });
+  }
+
+  private async sendAccepted(
+    sessionId: string,
+    message: string,
+    userGesture: boolean,
+  ): Promise<StoreAgentDelivery> {
+    try {
+      const result = await this.host.sessions.send(
+        sessionId,
+        { message, queue: true },
+        userGesture ? { human: true, keepDialog: true } : undefined,
+      );
+      const sendOutcome =
+        typeof result === "object" && result !== null && "sendOutcome" in result
+          ? readSendOutcome(result.sendOutcome)
+          : undefined;
+      return { sessionId, ...(sendOutcome ? { sendOutcome } : {}) };
+    } catch (error) {
+      const sendOutcome = sendErrorOutcome(error);
+      if (sendOutcome?.kind === "queued" || sendOutcome?.kind === "sent") return { sessionId };
+      throw error;
+    }
   }
 
   private async chargeDelivery(storeId: string, userGesture: boolean): Promise<void> {
@@ -258,7 +283,7 @@ export class StoreAgent {
     message: string,
     userGesture: boolean,
     onAccepted?: () => Promise<unknown>,
-  ): Promise<{ sessionId: string }> {
+  ): Promise<StoreAgentDelivery> {
     const page = readPageConfig(this.host.dataDir(), pageId);
     await this.chargeDelivery(storeId, userGesture);
     await onAccepted?.();
@@ -328,16 +353,13 @@ export class StoreAgent {
         if (view.state === "stopped") await charge();
         sessionId = record.id;
       }
-      const origin = userGesture ? { human: true as const, keepDialog: true as const } : undefined;
       try {
-        await sessions.send(sessionId, { message, queue: true }, origin);
+        return await this.sendAccepted(sessionId, message, userGesture);
       } catch (error) {
-        if (!(error instanceof SessionEndedError)) throw error;
+        if (sendErrorOutcome(error) || !(error instanceof SessionEndedError)) throw error;
         record = null;
-        sessionId = await spawnFresh();
-        await sessions.send(sessionId, { message, queue: true }, origin);
+        return await this.sendAccepted(await spawnFresh(), message, userGesture);
       }
-      return { sessionId };
     } finally {
       if (this.recovering.delete(pageId)) {
         void this.status(storeId)

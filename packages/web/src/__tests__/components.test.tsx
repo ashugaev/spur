@@ -2870,7 +2870,7 @@ describe("Dashboard", () => {
     const firstRender = render(<Dashboard />);
     await screen.findByRole("button", { name: "Spawn Session" });
     fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
-    chooseSpawnAccount(/Default/i, "Codex");
+    chooseSpawnAccount("Codex Auto", "Codex");
     if (spawnAgentTrigger().getAttribute("aria-expanded") !== "true")
       fireEvent.click(spawnAgentTrigger());
     fireEvent.click(await screen.findByRole("menuitemradio", { name: /GPT-5.6 Codex/ }));

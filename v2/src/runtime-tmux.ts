@@ -16,6 +16,7 @@ import { shellEscape } from "./agents/shell-escape.js";
 import { NPM_PIN_SANITIZE_ENV_KEYS } from "./npm-prefix.js";
 import { killProcessTree } from "./process-tree.js";
 import { resolveTempDir } from "./temp-dir.js";
+import { TASK_ACCESS_ENV } from "./task-authority.js";
 import type { AgentName } from "./types.js";
 
 // ── Session survival across daemon restarts ──
@@ -880,8 +881,9 @@ const SH_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 // The env a new pane receives: the daemon's non-empty process.env overlaid by
 // the per-call env. Values reach the pane through an env file (see
-// writePaneEnvFile), never tmux/systemd-run argv, which any local user can
-// read from /proc. Keys sh cannot export (an inherited `BASH_FUNC_x%%`) are
+// writePaneEnvFile), except the explicit non-secret launch identity recorded
+// at creation. Other values never reach tmux/systemd-run argv, which local
+// users can read from /proc. Keys sh cannot export (an inherited `BASH_FUNC_x%%`) are
 // skipped: failing the spawn on one would break every launch. A NUL byte
 // cannot be exported or passed on argv; fail fast, naming only the key.
 function buildPaneEnv(env?: Record<string, string>): Record<string, string> {
@@ -898,6 +900,7 @@ function buildPaneEnv(env?: Record<string, string>): Record<string, string> {
     if (
       CLAUDE_IDENTITY_ENV_KEYS.has(key) ||
       TMUX_MANAGED_ENV_KEYS.has(key) ||
+      key === TASK_ACCESS_ENV ||
       !SH_IDENTIFIER.test(key)
     ) {
       continue;
@@ -918,11 +921,16 @@ export const _buildPaneEnvForTests = buildPaneEnv;
 // the pane command. `command export` because a readonly name (PPID) makes a
 // bare `export` exit a POSIX-mode shell. Unique name + wx, so nothing ever
 // reuses or rewrites the path; chmod makes the mode umask-proof.
-function writePaneEnvFile(dir: string, paneEnv: Record<string, string>): string {
+function writePaneEnvFile(
+  dir: string,
+  paneEnv: Record<string, string>,
+  privateName?: string,
+): string {
   mkdirSync(dir, { recursive: true });
-  const envFile = join(dir, `${PANE_ENV_FILE_PREFIX}${randomUUID()}`);
+  const envFile = join(dir, privateName ?? `${PANE_ENV_FILE_PREFIX}${randomUUID()}`);
   const lines = [
-    `rm -f -- ${shellEscape(envFile)}`,
+    privateName ? `rm -- ${shellEscape(envFile)} || exit 1` : `rm -f -- ${shellEscape(envFile)}`,
+    `unset ${TASK_ACCESS_ENV}`,
     ...Object.entries(paneEnv).map(([key, value]) => `command export ${key}=${shellEscape(value)}`),
     'exec "$@"',
   ];
@@ -986,6 +994,7 @@ export function captureTmuxPane(
 
 export async function captureTmuxPaneWithCursor(
   sessionName: string,
+  options?: { styled?: boolean },
 ): Promise<{ lines: string[]; x: number; y: number } | null> {
   const target = exactPaneTarget(sessionName);
   try {
@@ -1002,6 +1011,7 @@ export async function captureTmuxPaneWithCursor(
         "-t",
         target,
         "-p",
+        ...(options?.styled ? ["-e"] : []),
       )
     ).split("\n");
     const match = position.match(/^(\d+) (\d+) 1 0$/);
@@ -1449,6 +1459,12 @@ export async function createTmuxSession(input: {
   /** Session tool dir; holds the launch script, removed with the session. */
   launchScriptDir: string;
   env?: Record<string, string>;
+  taskAccess?: {
+    token: string | undefined;
+    directory: string;
+    filename: string;
+    onLaunchFailure: () => void;
+  };
   operation?: RestoreOperationContext;
   beforeLaunch?: () => void;
 }): Promise<void> {
@@ -1457,8 +1473,15 @@ export async function createTmuxSession(input: {
   const scriptPath = writeAgentLaunchScript(input.launchScriptDir, input.launchCommand);
   // Env file lives in the session tool dir, so it goes away with the session
   // if the pane never starts; the pane deletes it on start otherwise.
-  const envFile = writePaneEnvFile(input.launchScriptDir, paneEnv);
+  const access = input.taskAccess;
+  if (access?.token) paneEnv[TASK_ACCESS_ENV] = access.token;
+  const envFile = writePaneEnvFile(
+    access?.directory ?? input.launchScriptDir,
+    paneEnv,
+    access?.filename,
+  );
   try {
+    const launchId = input.env?.["SPUR_AGENT_LAUNCH_ID"];
     await runTmuxNewSession(
       [
         ...withTmuxSocketArgs([]),
@@ -1470,14 +1493,28 @@ export async function createTmuxSession(input: {
         input.sessionName,
         "-c",
         input.cwd,
+        ...(launchId ? ["-e", `SPUR_AGENT_LAUNCH_ID=${launchId}`] : []),
         buildAgentPaneShellCommand(scriptPath, envFile),
+        ...(launchId
+          ? [
+              ";",
+              "set-option",
+              "-p",
+              "-t",
+              exactPaneTarget(input.sessionName),
+              "-F",
+              "@spur_launch_pid",
+              "#{pane_pid}",
+            ]
+          : []),
       ],
       input.operation,
       input.beforeLaunch,
     );
   } catch (error) {
     try {
-      rmSync(envFile, { force: true });
+      if (access) access.onLaunchFailure();
+      else rmSync(envFile, { force: true });
     } catch {
       // Preserve the launch/authorization failure when local cleanup also fails.
     }
@@ -1624,11 +1661,14 @@ export async function createTmuxCommandSession(input: {
   }
 }
 
+type WriteMessageInput = (write: () => Promise<void>) => Promise<void>;
+
 async function pasteLiteral(
   sessionName: string,
   payload: string,
   bracketed = false,
   operation?: RestoreOperationContext,
+  writeMessageInput?: WriteMessageInput,
 ): Promise<void> {
   operation?.assertActive();
   const target = exactPaneTarget(sessionName);
@@ -1641,7 +1681,9 @@ async function pasteLiteral(
     if (bracketed) {
       args.splice(1, 0, "-p");
     }
-    await mutateTmux(operation, ...args);
+    const write = () => mutateTmux(operation, ...args);
+    if (writeMessageInput) await writeMessageInput(write);
+    else await write();
   } finally {
     try {
       unlinkSync(tempPath);
@@ -1660,6 +1702,7 @@ async function sendLiteral(
   sessionName: string,
   message: string,
   operation?: RestoreOperationContext,
+  writeMessageInput?: WriteMessageInput,
 ): Promise<void> {
   const target = exactPaneTarget(sessionName);
   if (message.includes("\n") || message.length > 200) {
@@ -1667,11 +1710,13 @@ async function sendLiteral(
     // that enabled bracketed paste gets one paste event, so an embedded newline
     // never submits a partial turn; tmux sends plain text to panes that did not
     // enable it.
-    await pasteLiteral(sessionName, message, true, operation);
+    await pasteLiteral(sessionName, message, true, operation, writeMessageInput);
     return;
   }
 
-  await mutateTmux(operation, "send-keys", "-t", target, "-l", message);
+  const write = () => mutateTmux(operation, "send-keys", "-t", target, "-l", message);
+  if (writeMessageInput) await writeMessageInput(write);
+  else await write();
 }
 
 const DEFAULT_SUBMIT_DELAY_MS = 300;
@@ -2037,6 +2082,8 @@ export async function sendMessageToTmux(
     agent?: AgentName;
     interrupt?: false;
     operation?: RestoreOperationContext;
+    /** Wrap the first command that can put message text into the pane. */
+    writeMessageInput?: WriteMessageInput;
     // Pipeline steps only: look at the pane after the paste and send no Enter
     // when the text did not reach the composer.
     verifyPlacement?: true;
@@ -2066,14 +2113,14 @@ export async function sendMessageToTmux(
     // runs on plain tmux input to avoid losing the first resumed prompt send.
     // Submit with a real Enter key so delivery does not depend on newline characters
     // inside the pasted payload or on Codex's paste-burst heuristics.
-    await pasteLiteral(sessionName, message, true, operation);
+    await pasteLiteral(sessionName, message, true, operation, options.writeMessageInput);
     if (placeholder !== undefined && before !== null) {
       await assertPasteLanded(sessionName, message, placeholder, before, operation);
     }
     await mutateTmux(operation, "send-keys", "-t", target, "Enter");
     return;
   }
-  await sendLiteral(sessionName, message, operation);
+  await sendLiteral(sessionName, message, operation, options?.writeMessageInput);
   await waitMs(DEFAULT_SUBMIT_DELAY_MS, operation);
   if (placeholder !== undefined && before !== null) {
     await assertPasteLanded(sessionName, message, placeholder, before, operation);
@@ -2131,6 +2178,23 @@ export class PromptReadyTimeoutError extends Error {
   }
 }
 
+function readinessCaptureFailure(sessionName: string): string {
+  return `tmux capture-pane failed while waiting for session "${sessionName}" readiness`;
+}
+
+function claudeDialogFailure(sessionName: string, screen: string): string {
+  return `Claude ${screen} blocks the prompt in tmux session "${sessionName}"; answer it in the terminal or fix the Claude config, then retry`;
+}
+
+// Retained launch errors store the message without the exception type.
+export function isReadinessFailure(agent: AgentName, sessionName: string, error: string): boolean {
+  if (error === readinessCaptureFailure(sessionName)) return true;
+  const screen = /^Claude ([a-zA-Z ]+) blocks the prompt /.exec(error)?.[1];
+  if (agent !== "claude" || !screen) return false;
+  const message = claudeDialogFailure(sessionName, screen);
+  return error === message || error.startsWith(`${message}\nLast pane output:\n`);
+}
+
 // Claude sits on a startup dialog (bypass, trust, API key, resume, usage
 // limit). Not a PromptReadyTimeoutError: callers that continue after that one
 // (restore with a live agent) must not type into a dialog.
@@ -2141,9 +2205,7 @@ export class ClaudeStartupDialogError extends Error {
     const detail = args.capture.trim()
       ? `\nLast pane output:\n${args.capture.trimEnd().split("\n").slice(-40).join("\n")}`
       : "";
-    super(
-      `Claude ${args.screen} blocks the prompt in tmux session "${args.sessionName}"; answer it in the terminal or fix the Claude config, then retry${detail}`,
-    );
+    super(claudeDialogFailure(args.sessionName, args.screen) + detail);
     this.name = "ClaudeStartupDialogError";
     this.screen = args.screen;
   }
@@ -2189,9 +2251,7 @@ export async function waitForTmuxReady(
     options?.operation?.assertActive();
     const capture = await wait(captureTmuxPane(sessionName, 200, { fresh: true }));
     if (capture === null) {
-      throw new TmuxProbeUnknownError(
-        `tmux capture-pane failed while waiting for session "${sessionName}" readiness`,
-      );
+      throw new TmuxProbeUnknownError(readinessCaptureFailure(sessionName));
     }
     const paneChanged = capture !== lastCapture;
     lastCapture = capture;
@@ -2331,6 +2391,99 @@ export async function killTmuxSession(
   } catch {
     operation?.assertActive();
     // Best effort only.
+  } finally {
+    invalidateFleetProbeCaches();
+  }
+}
+
+export interface TmuxLaunchBinding {
+  readonly sessionName: string;
+  readonly sessionId: string;
+  readonly paneId: string;
+  readonly agentLaunchId: string;
+  readonly panePid: number;
+  readonly creationPid: number;
+  readonly dead: boolean;
+}
+
+function validTmuxLaunchBinding(binding: TmuxLaunchBinding): boolean {
+  return (
+    binding.sessionName.length > 0 &&
+    binding.sessionName.length <= 256 &&
+    !/[\r\n|]/.test(binding.sessionName) &&
+    /^\$\d+$/.test(binding.sessionId) &&
+    /^%\d+$/.test(binding.paneId) &&
+    /^[A-Za-z0-9_-]{1,128}$/.test(binding.agentLaunchId) &&
+    Number.isSafeInteger(binding.panePid) &&
+    binding.panePid > 0 &&
+    binding.creationPid === binding.panePid &&
+    typeof binding.dead === "boolean"
+  );
+}
+
+export async function readTmuxLaunchBinding(
+  sessionName: string,
+  agentLaunchId: string,
+): Promise<TmuxLaunchBinding | null> {
+  try {
+    const output = await tmuxRead(
+      "display-message",
+      "-p",
+      "-t",
+      exactPaneTarget(sessionName),
+      "#{session_name}|#{session_id}|#{pane_id}|#{pane_pid}|#{SPUR_AGENT_LAUNCH_ID}|#{@spur_launch_pid}|#{pane_dead}",
+    );
+    if (output.length > 1_024) return null;
+    const fields = output.split("|");
+    if (
+      fields.length !== 7 ||
+      fields[0] !== sessionName ||
+      fields[4] !== agentLaunchId ||
+      !/^\d+$/.test(fields[3] ?? "") ||
+      !/^\d+$/.test(fields[5] ?? "") ||
+      (fields[6] !== "0" && fields[6] !== "1")
+    )
+      return null;
+    const binding: TmuxLaunchBinding = {
+      sessionName,
+      sessionId: fields[1] ?? "",
+      paneId: fields[2] ?? "",
+      agentLaunchId,
+      panePid: Number(fields[3]),
+      creationPid: Number(fields[5]),
+      dead: fields[6] === "1",
+    };
+    return validTmuxLaunchBinding(binding) ? binding : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function killBoundTmuxLaunch(binding: TmuxLaunchBinding): Promise<boolean> {
+  if (!validTmuxLaunchBinding(binding)) return false;
+  const checks = [
+    `#{==:#{session_id},${binding.sessionId}}`,
+    `#{==:#{pane_id},${binding.paneId}}`,
+    `#{==:#{SPUR_AGENT_LAUNCH_ID},${binding.agentLaunchId}}`,
+    `#{==:#{@spur_launch_pid},${binding.creationPid}}`,
+    `#{==:#{pane_pid},${binding.panePid}}`,
+    `#{==:#{pane_dead},${binding.dead ? 1 : 0}}`,
+  ];
+  const predicate = checks.reduce((left, right) => `#{&&:${left},${right}}`);
+  try {
+    const output = await tmuxRead(
+      "if-shell",
+      "-F",
+      "-t",
+      binding.paneId,
+      predicate,
+      `kill-session -t '${binding.sessionId}' ; display-message -p 'INVENTORY:#{S:#{session_id};}'`,
+      "display-message -p REFUSED",
+    );
+    if (output.length > 65_536 || !/^INVENTORY:(?:\$\d+;)*$/.test(output)) return false;
+    return !output.slice("INVENTORY:".length).split(";").includes(binding.sessionId);
+  } catch {
+    return false;
   } finally {
     invalidateFleetProbeCaches();
   }

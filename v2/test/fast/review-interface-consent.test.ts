@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { capability } from "./review-feedback.fixture.js";
+import { capability, plan } from "./review-feedback.fixture.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -390,25 +390,58 @@ describe("semantic interface consent", () => {
       expect(record.boundPr).toEqual({ number: 1, headRepository });
     },
   );
-  it.each(["clean", "lost-reply", "revoke", "newer-rejection", "newer-blocked", "moved-head"])(
-    "reconciles actual approved evidence and outbox: %s",
+  it.each([
+    "clean",
+    "split",
+    "union",
+    "partial-union",
+    "unknown-scope",
+    "both-exempt",
+    "concurrent",
+    "concurrent-retry",
+    "requester-handoff",
+    "lost-reply",
+    "revoke",
+    "newer-rejection",
+    "newer-blocked",
+    "newer-pending",
+    "moved-head",
+    "moved-base",
+  ])(
+    "reconciles protected interface consent using current App reviews and serializes the outbox: %s",
     async (scenario) => {
-      let record: InterfaceConsent = {
-        ...proposal(),
-        decision: "approved",
-        decidedAt: new Date().toISOString(),
+      const extraSurface = {
+        kind: "config" as const,
+        id: "retry",
+        before: [],
+        after: ["retry enabled"],
+        constraints: [],
       };
+      const complete = {
+        ...manifest,
+        surfaces: [...manifest.surfaces, extraSurface],
+      };
+      const request = proposeConsent(
+        { ...proposal(), manifest: scenario === "union" ? complete : manifest },
+        null,
+        1000,
+      );
+      let record = decideConsent(request, click(request.challenge), 2000);
       vi.stubEnv("SPUR_REVIEW_APP_CONFIG", "fixture");
       vi.spyOn(metadata, "readInterfaceConsent").mockImplementation(() => record);
       vi.spyOn(metadata, "writeInterfaceConsent").mockImplementation((_dir, value) => {
         record = value;
       });
-      vi.spyOn(metadata, "readSession").mockReturnValue({
-        id: "task",
-        project: "project",
-        branch: "feature/change",
-        pr: { repo: "owner/repo", number: 1, url: "https://github.com/owner/repo/pull/1" },
-      } as SessionRecord);
+      vi.spyOn(metadata, "readSession").mockImplementation(
+        (_dir, id) =>
+          ({
+            id,
+            workspaceId: "task",
+            project: "project",
+            branch: "feature/change",
+            pr: { repo: "owner/repo", number: 1, url: "https://github.com/owner/repo/pull/1" },
+          }) as SessionRecord,
+      );
       vi.spyOn(github, "readJson").mockResolvedValue({
         repositories: ["owner/repo"],
         receiptRoot: "/fixture",
@@ -430,31 +463,46 @@ describe("semantic interface consent", () => {
       });
       const H = "a".repeat(40),
         B = "b".repeat(40);
-      const laneComments = (["code", "browser"] as const).map((lane, index) => ({
-        id: index + 1,
-        user: { login: `${lane}[bot]` },
-        body: state.stateBody({
-          version: 1,
-          lane,
-          repo: "owner/repo",
-          pr: 1,
-          session: `${lane}-session`,
-          attempt: "attempt",
-          H,
-          B,
-          status: "APPROVED",
-          evidenceDigest: "c".repeat(64),
-          reviewId: index + 11,
-          assessment: {
-            status: "required",
-            manifest,
-            dispositions: [
-              { path: "cli.ts", callers: [], surfaceIds: ["run"], evidence: ["fixture"] },
-            ],
-          },
-        }),
-      }));
-      if (scenario === "newer-blocked") {
+      const laneComments = (["code", "browser"] as const).map((lane, index) => {
+        const exempt = scenario === "both-exempt" || (scenario === "split" && lane === "browser");
+        const addsScope =
+          lane === "browser" && (scenario === "union" || scenario === "partial-union");
+        const laneManifest = exempt
+          ? { ...manifest, surfaces: [] }
+          : addsScope
+            ? { ...manifest, surfaces: [extraSurface] }
+            : manifest;
+        return {
+          id: index + 1,
+          user: { login: `${lane}[bot]` },
+          body: state.stateBody({
+            version: 1,
+            lane,
+            repo: "owner/repo",
+            pr: 1,
+            session: `${lane}-session`,
+            attempt: "attempt",
+            H,
+            B,
+            status: "APPROVED",
+            evidenceDigest: "c".repeat(64),
+            reviewId: index + 11,
+            assessment: {
+              status: exempt ? "N/A" : scenario === "unknown-scope" ? "unknown" : "required",
+              manifest: laneManifest,
+              dispositions: [
+                {
+                  path: "cli.ts",
+                  callers: [],
+                  surfaceIds: laneManifest.surfaces.map(({ id }) => id),
+                  evidence: ["fixture"],
+                },
+              ],
+            },
+          }),
+        };
+      });
+      if (scenario === "newer-blocked" || scenario === "newer-pending") {
         const first = laneComments[0];
         if (!first) throw new Error("missing fixture lane");
         laneComments.push({
@@ -462,8 +510,8 @@ describe("semantic interface consent", () => {
           id: 3,
           body: state.stateBody({
             ...state.readStateBody(first.body),
-            status: "BLOCKED",
-            feedback: capability,
+            status: scenario === "newer-blocked" ? "BLOCKED" : "PENDING",
+            feedback: scenario === "newer-blocked" ? capability : plan,
           }),
         });
       }
@@ -502,20 +550,36 @@ describe("semantic interface consent", () => {
       );
       let reads = 0,
         posts = 0;
+      let releasePost!: () => void;
+      const postRelease = new Promise<void>((resolve) => {
+        releasePost = resolve;
+      });
+      const handoff = scenario === "requester-handoff";
+      const concurrent = handoff || scenario === "concurrent" || scenario === "concurrent-retry";
       vi.spyOn(github.GitHubApp.prototype, "request").mockImplementation(
         async (path, method, body) => {
-          if (path.endsWith("/pulls/1"))
+          if (path.endsWith("/pulls/1")) {
+            reads++;
             return {
               state: "open",
               head: {
                 ref: "feature/change",
-                sha: scenario === "moved-head" && ++reads > 1 ? "d".repeat(40) : H,
+                sha: scenario === "moved-head" && reads > 1 ? "d".repeat(40) : H,
                 repo: { full_name: "owner/repo" },
               },
-              base: { ref: "main", sha: B, repo: { full_name: "owner/repo" } },
+              base: {
+                ref: "main",
+                sha: scenario === "moved-base" && reads > 1 ? "d".repeat(40) : B,
+                repo: { full_name: "owner/repo" },
+              },
             };
+          }
           if (method === "POST") {
             posts++;
+            if (concurrent && posts === 1) {
+              await postRelease;
+              if (scenario === "concurrent-retry") throw new Error("publication failed");
+            }
             publicRecord = {
               id: 10,
               user: { login: "code[bot]" },
@@ -528,7 +592,18 @@ describe("semantic interface consent", () => {
           throw new Error("unexpected fixture request");
         },
       );
-      if (["newer-rejection", "newer-blocked", "moved-head"].includes(scenario)) {
+      if (
+        [
+          "partial-union",
+          "unknown-scope",
+          "both-exempt",
+          "newer-rejection",
+          "newer-blocked",
+          "newer-pending",
+          "moved-head",
+          "moved-base",
+        ].includes(scenario)
+      ) {
         await expect(reconcileInterfaceConsent("unused", "task")).rejects.toThrow();
         expect(posts).toBe(0);
         expect(record.outbox).toBe("pending");
@@ -539,9 +614,39 @@ describe("semantic interface consent", () => {
         expect(record.outbox).toBe("pending");
         record = parseConsent(JSON.parse(JSON.stringify(record))); // daemon restart
       }
-      await reconcileInterfaceConsent("unused", "task");
-      expect(posts).toBe(1);
+      if (concurrent) {
+        const first = reconcileInterfaceConsent("unused", "task");
+        const firstOutcome = handoff
+          ? expect(first).rejects.toThrow("superseded during publication")
+          : scenario === "concurrent-retry"
+            ? expect(first).rejects.toThrow("publication failed")
+            : first;
+        await vi.waitFor(() => expect(posts).toBe(1));
+        if (handoff) {
+          const next = proposeConsent({ ...record, session: "sibling" }, record);
+          record = decideConsent(next, { ...click(next.challenge), session: "sibling" });
+        }
+        const replay = reconcileInterfaceConsent("unused", handoff ? "sibling" : "task");
+        try {
+          await new Promise((resolve) => setImmediate(resolve));
+          expect(posts).toBe(1);
+          expect(record.outbox).toBe("pending");
+        } finally {
+          releasePost();
+          await Promise.all([firstOutcome, replay]);
+        }
+      } else {
+        await reconcileInterfaceConsent("unused", "task");
+      }
+      expect(posts).toBe(handoff || scenario === "concurrent-retry" ? 2 : 1);
       expect(record.outbox).toBe("published");
+      expect(state.readConsentBody(publicRecord?.body ?? "")).toMatchObject({
+        challenge: record.challenge,
+        manifestDigest: record.manifestDigest,
+        baselineDigest: record.baselineDigest,
+        generation: record.generation,
+        decision: "approved",
+      });
       expect(publicRecord?.body).not.toContain("approverUserId");
       expect(publicRecord?.body).not.toContain("chatId");
       if (scenario === "revoke") {

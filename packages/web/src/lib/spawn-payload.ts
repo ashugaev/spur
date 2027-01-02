@@ -10,6 +10,15 @@ import { serializeReasoningIntent, type ReasoningIntent } from "@/lib/reasoning-
 
 type EncodedFileAttachment = ReturnType<typeof encodeFileAttachments>[number];
 
+export const HOST_AUTH_CHOICE = Symbol("host authorization");
+/** An account ID pins a Spur profile, null is Auto, and undefined inherits on Respawn. */
+export type SpawnAuthChoice = string | typeof HOST_AUTH_CHOICE | null | undefined;
+
+interface SpawnAuthOverride {
+  authAccountId?: string | null;
+  useHostAuth?: true;
+}
+
 export interface SpawnStep {
   id: number;
   value: string;
@@ -21,6 +30,7 @@ interface ComposerFields {
   attachments: FileAttachment[];
   model: string | null;
   prompt: string;
+  authChoice?: SpawnAuthChoice;
 }
 
 export interface SpawnPayloadFields extends ComposerFields {
@@ -35,8 +45,6 @@ export interface SpawnPayloadFields extends ComposerFields {
   trackerUrl: string | null;
   workspaceMode: WorkspaceMode;
   preflightBatchId: string | null;
-  /** Managed account; `null` is Auto. */
-  authAccountId: string | null;
 }
 
 export interface RespawnPayloadFields extends ComposerFields {
@@ -49,7 +57,7 @@ export interface DeskSpawnPayloadFields extends ComposerFields {
   steps: SpawnStep[];
 }
 
-export interface SpawnSessionPayload {
+export interface SpawnSessionPayload extends SpawnAuthOverride {
   reasoningEffort?: ProviderReasoningEffort;
   projectId: string;
   prompt: string;
@@ -67,10 +75,9 @@ export interface SpawnSessionPayload {
   overrides: SpawnOverrides;
   slots?: { links: [{ label: "tracker"; url: string }] };
   preflightBatchId?: string;
-  authAccountId?: string;
 }
 
-export interface RespawnSessionPayload {
+export interface RespawnSessionPayload extends SpawnAuthOverride {
   reasoningEffort?: ProviderReasoningEffort | null;
   prompt: string;
   startupAttachmentIds: string[];
@@ -80,7 +87,7 @@ export interface RespawnSessionPayload {
   model?: string;
 }
 
-export interface DeskSpawnPayload {
+export interface DeskSpawnPayload extends SpawnAuthOverride {
   reasoningEffort?: ProviderReasoningEffort;
   projectId: string;
   prompt: string;
@@ -109,6 +116,14 @@ function encodedAttachments(attachments: FileAttachment[]): EncodedFileAttachmen
   return encoded;
 }
 
+function authOverride(choice: SpawnAuthChoice, explicitAuto = false): SpawnAuthOverride {
+  if (choice === HOST_AUTH_CHOICE) return { useHostAuth: true };
+  if (typeof choice === "string" || (explicitAuto && choice === null)) {
+    return { authAccountId: choice };
+  }
+  return {};
+}
+
 export function buildSpawnOverrides(
   workspaceMode: WorkspaceMode,
   defaultBranch: string,
@@ -126,6 +141,7 @@ export function buildSpawnSessionPayload(fields: SpawnPayloadFields): SpawnSessi
     prompt: fields.prompt.trim(),
     agent: fields.agent,
     overrides: buildSpawnOverrides(fields.workspaceMode, fields.defaultBranch),
+    ...authOverride(fields.authChoice),
   };
   if (fields.model !== null) payload.model = fields.model;
   const effort = fields.reasoningIntent && serializeReasoningIntent(fields.reasoningIntent);
@@ -133,7 +149,6 @@ export function buildSpawnSessionPayload(fields: SpawnPayloadFields): SpawnSessi
   if (effort !== undefined) payload.reasoningEffort = effort;
   if (fields.preflightBatchId) payload.preflightBatchId = fields.preflightBatchId;
   if (fields.mode) payload.mode = fields.mode;
-  if (fields.authAccountId) payload.authAccountId = fields.authAccountId;
 
   const attachments = encodedAttachments(fields.attachments);
   if (attachments.length > 0) payload.attachments = attachments;
@@ -162,6 +177,7 @@ export function buildRespawnSessionPayload(
   const payload: RespawnSessionPayload = {
     prompt: fields.prompt.trim(),
     startupAttachmentIds: fields.startupAttachmentIds,
+    ...authOverride(fields.authChoice, true),
   };
   const attachments = encodedAttachments(fields.attachments);
   if (attachments.length > 0) payload.attachments = attachments;
@@ -183,6 +199,7 @@ export function buildDeskSpawnPayload(
     agent: fields.agent,
     reuseWorkspaceSessionId: session.id,
     overrides: { worktree: session.worktree },
+    ...authOverride(fields.authChoice),
   };
   if (fields.model !== null) payload.model = fields.model;
   const effort = fields.reasoningIntent && serializeReasoningIntent(fields.reasoningIntent);

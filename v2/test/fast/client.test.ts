@@ -5,6 +5,7 @@ import type * as ChildProcess from "node:child_process";
 import type * as Config from "../../src/config.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SPUR_DAEMON_API_VERSION } from "../../src/types.js";
+import { sendErrorOutcome } from "../../src/send-outcome.js";
 
 const spawnMock = vi.fn();
 const sleepMock = vi.fn().mockResolvedValue(undefined);
@@ -70,6 +71,7 @@ describe("client.ensureServer", () => {
     vi.stubEnv("XDG_CONFIG_HOME", undefined);
     isDefaultInstanceConfigPathMock.mockReset().mockReturnValue(false);
     vi.stubEnv("SPUR_DISABLE_AUTOSTART", undefined);
+    vi.stubEnv("SPUR_TASK_ACCESS_TOKEN", undefined);
     vi.stubEnv("SPUR_SESSION", "");
     vi.stubEnv("SPUR_SIDECAR_NAME", "");
     spawnMock.mockReset().mockReturnValue({ unref: vi.fn() });
@@ -147,6 +149,93 @@ describe("client.ensureServer", () => {
     },
   );
 
+  it.each(["queued", "unknown"] as const)(
+    "preserves received %s send evidence through HTTP error formatting without replay",
+    async (kind) => {
+      const payload = { error: "ps aborted after acceptance boundary", sendOutcome: { kind } };
+      vi.mocked(fetch)
+        .mockResolvedValueOnce(new Response(JSON.stringify(runtimeInfo())))
+        .mockResolvedValueOnce(new Response(JSON.stringify(payload), { status: 500 }));
+      const { postJson } = await loadClientModule();
+      const failure = await postJson(
+        "/tmp/dist/cli.js",
+        "/sessions/api-1/send",
+        { message: "once" },
+        "/tmp/spur.yaml",
+      ).catch((error: unknown) => error);
+      expect(failure).toMatchObject({ message: payload.error, statusCode: 500, payload });
+      expect(sendErrorOutcome(failure)).toEqual({ kind });
+      expect(
+        vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === "POST"),
+      ).toHaveLength(1);
+      expect(spawnMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps a received send 500 without evidence unknown without a second POST", async () => {
+    const payload = { error: "proxy response unavailable" };
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(new Response(JSON.stringify(runtimeInfo())))
+      .mockResolvedValueOnce(new Response(JSON.stringify(payload), { status: 500 }));
+    const { postJson } = await loadClientModule();
+    const failure = await postJson(
+      "/tmp/dist/cli.js",
+      "/sessions/api-1/send",
+      { message: "once" },
+      "/tmp/spur.yaml",
+    ).catch((error: unknown) => error);
+    expect(failure).toMatchObject({ statusCode: 500, payload });
+    expect(sendErrorOutcome(failure)).toEqual({ kind: "unknown" });
+    expect(vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(
+      1,
+    );
+    expect(spawnMock).not.toHaveBeenCalled();
+  });
+
+  it("retains the account cooldown error identity and send evidence on a 409", async () => {
+    const payload = {
+      code: "account_cooldown",
+      error: "account is cooling down",
+      provider: "claude",
+      cooldownUntil: null,
+      sendOutcome: { kind: "queued" },
+    };
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(new Response(JSON.stringify(runtimeInfo())))
+      .mockResolvedValueOnce(new Response(JSON.stringify(payload), { status: 409 }));
+    const { postJson } = await loadClientModule();
+    const { AuthorizationCooldownError } = await import("../../src/auth-accounts.js");
+
+    const failure = await postJson(
+      "/tmp/dist/cli.js",
+      "/sessions/api-1/send",
+      { message: "once" },
+      "/tmp/spur.yaml",
+    ).catch((error: unknown) => error);
+
+    expect(failure).toBeInstanceOf(AuthorizationCooldownError);
+    expect(failure).toMatchObject({ message: payload.error });
+    expect(sendErrorOutcome(failure)).toEqual({ kind: "queued" });
+  });
+
+  it("keeps lost send response unknown without a second POST", async () => {
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(new Response(JSON.stringify(runtimeInfo())))
+      .mockRejectedValueOnce(new TypeError("connection lost"));
+    const { postJson } = await loadClientModule();
+    const failure = await postJson(
+      "/tmp/dist/cli.js",
+      "/sessions/api-1/send",
+      { message: "once" },
+      "/tmp/spur.yaml",
+    ).catch((error: unknown) => error);
+    expect(sendErrorOutcome(failure)).toEqual({ kind: "unknown" });
+    expect(vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(
+      1,
+    );
+    expect(spawnMock).not.toHaveBeenCalled();
+  });
+
   it("reuses a compatible daemon without spawning a new one", async () => {
     vi.mocked(fetch).mockResolvedValue(
       new Response(JSON.stringify(runtimeInfo()), { status: 200 }),
@@ -159,25 +248,31 @@ describe("client.ensureServer", () => {
     expect(spawnMock).not.toHaveBeenCalled();
   });
 
-  it("auto-starts the daemon when the endpoint is unreachable", async () => {
-    vi.mocked(fetch)
-      .mockRejectedValueOnce(new Error("connect ECONNREFUSED"))
-      .mockRejectedValueOnce(new Error("still starting"))
-      .mockResolvedValue(new Response(JSON.stringify(runtimeInfo()), { status: 200 }));
+  it.each([undefined, "fixture-task-token".repeat(3)])(
+    "auto-starts the daemon without forwarding an operator credential",
+    async (token) => {
+      vi.stubEnv("SPUR_TASK_ACCESS_TOKEN", token);
+      vi.mocked(fetch)
+        .mockRejectedValueOnce(new Error("connect ECONNREFUSED"))
+        .mockRejectedValueOnce(new Error("still starting"))
+        .mockResolvedValue(new Response(JSON.stringify(runtimeInfo()), { status: 200 }));
 
-    const { ensureServer } = await loadClientModule();
-    const baseUrl = await ensureServer("/tmp/dist/cli.js", "/tmp/spur.yaml");
+      const { ensureServer } = await loadClientModule();
+      const baseUrl = await ensureServer("/tmp/dist/cli.js", "/tmp/spur.yaml");
 
-    expect(baseUrl).toBe("http://127.0.0.1:4310");
-    expect(spawnMock).toHaveBeenCalledWith(
-      process.execPath,
-      ["/tmp/dist/cli.js", "--config", "/tmp/spur.yaml", "daemon", "start"],
-      {
-        detached: true,
-        stdio: "ignore",
-      },
-    );
-  });
+      expect(baseUrl).toBe("http://127.0.0.1:4310");
+      expect(spawnMock).toHaveBeenCalledWith(
+        process.execPath,
+        ["/tmp/dist/cli.js", "--config", "/tmp/spur.yaml", "daemon", "start"],
+        {
+          detached: true,
+          stdio: "ignore",
+          ...(token === undefined ? {} : { env: expect.any(Object) }),
+        },
+      );
+      expect(spawnMock.mock.calls[0]?.[2].env?.SPUR_TASK_ACCESS_TOKEN).toBeUndefined();
+    },
+  );
 
   it("replaces an incompatible daemon before retrying", async () => {
     const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
@@ -659,6 +754,53 @@ describe("client.ensureServer", () => {
     await expect(
       postJson("/tmp/dist/cli.js", "/sessions/test/send", { message: "hello" }, "/tmp/spur.yaml"),
     ).rejects.toThrow("bad send");
+  });
+
+  it("scopes task credentials to the task endpoint and refuses redirects", async () => {
+    const token = "fixture-task-token".repeat(3);
+    vi.stubEnv("SPUR_TASK_ACCESS_TOKEN", token);
+    vi.mocked(fetch).mockImplementation(
+      async (url) =>
+        new Response(
+          JSON.stringify(typeof url === "string" && url.endsWith("/info") ? runtimeInfo() : {}),
+        ),
+    );
+    const { getJson, putJson } = await loadClientModule();
+
+    await putJson(
+      "/tmp/dist/cli.js",
+      "/tasks/api/7/assignee",
+      { expectedRevision: 3, assignee: null },
+      "/tmp/spur.yaml",
+    );
+    await getJson("/tmp/dist/cli.js", "/tasks?project=api", "/tmp/spur.yaml");
+    await getJson("/tmp/dist/cli.js", "/sessions/api-1", "/tmp/spur.yaml");
+    await getJson("/tmp/dist/cli.js", "/tasks/../sessions", "/tmp/spur.yaml");
+
+    const authorized = vi.mocked(fetch).mock.calls.flatMap(([url, init]) => {
+      const authorization = new Headers(init?.headers).get("authorization");
+      return authorization ? [{ url, authorization, redirect: init?.redirect }] : [];
+    });
+    const taskRequest = { authorization: `Bearer ${token}`, redirect: "error" };
+    expect(authorized).toEqual([
+      { url: "http://127.0.0.1:4310/tasks/api/7/assignee", ...taskRequest },
+      { url: "http://127.0.0.1:4310/tasks?project=api", ...taskRequest },
+    ]);
+  });
+
+  it("withholds task credentials from a non-loopback daemon", async () => {
+    vi.stubEnv("SPUR_TASK_ACCESS_TOKEN", "fixture-task-token".repeat(3));
+    loadConfigMock.mockReturnValue({
+      configPath: "/tmp/spur.yaml",
+      server: { host: "192.0.2.1", port: 4310 },
+    });
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify(runtimeInfo())));
+    const { getJson } = await loadClientModule();
+
+    await expect(
+      getJson("/tmp/dist/cli.js", "/tasks/api/assigned-to-me", "/tmp/spur.yaml"),
+    ).rejects.toThrow("Task credentials require a loopback daemon");
+    expect(vi.mocked(fetch).mock.calls.map(([url]) => url)).toEqual(["http://192.0.2.1:4310/info"]);
   });
 
   it("formats sidecar port conflicts with clear-port guidance", async () => {

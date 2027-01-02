@@ -26,6 +26,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as githubProviderModule from "../../src/review-providers/github.js";
 import type * as metadataModule from "../../src/metadata.js";
+import type { PersistedSendBatch } from "../../src/types.js";
 
 // The delivery path refreshes queued feedback through the GitHub provider; no
 // network in this test, every queued signal is still live.
@@ -125,6 +126,67 @@ function ciFailedEvent(sessionId: string, alert: number) {
 describe("closeout incident replay", () => {
   beforeEach(() => resetSessionServiceHarness(() => []));
   afterEach(disposeSessionServiceHarness);
+
+  it("warns the writable owner of the same PR across projects without Telegram", async () => {
+    const sessions = seedIncident();
+    const owner = sessions.get("api-1")!;
+    const reviewer = sessions.get("api-2")!;
+    const pr = { url: "https://github.com/acme/api/pull/42", number: 42, repo: "acme/api" };
+    sessions.set(owner.id, { ...owner, status: "running", closeoutOwner: false, pr });
+    sessions.set(reviewer.id, {
+      ...reviewer,
+      project: "review",
+      workspaceId: reviewer.id,
+      restrictWrites: true,
+      pr,
+    });
+    sessions.set("other-1", {
+      ...owner,
+      id: "other-1",
+      status: "running",
+      project: "other",
+      pr: { ...pr, url: "https://github.com/acme/other/pull/42", repo: "acme/other" },
+    });
+    sessions.set("other-2", {
+      ...owner,
+      id: "other-2",
+      status: "running",
+      project: "other",
+      closeoutOwner: false,
+      pr,
+    });
+    loadConfigMock.mockReturnValue(baseConfig());
+    const { SessionService } = await loadSessionServiceModule();
+    const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+    const batch: PersistedSendBatch = {
+      ...ciFailedEvent(reviewer.id, 1).data,
+      kind: "review",
+      providerId: "github",
+      projectId: "review",
+      sourceId: "pr-watch",
+    };
+    const warn = (dropped = batch) =>
+      service.noticePrOwnerBlockedTrigger(reviewer.id, "gh-review-requested", dropped);
+    try {
+      warn();
+      expect(sessions.get(owner.id)?.queuedMessages).toBeUndefined();
+      expect(sessions.get("other-2")?.queuedMessages).toBeUndefined();
+
+      sessions.delete("other-2");
+      warn({ ...batch, prNumber: 99 });
+      expect(sessions.get(owner.id)?.queuedMessages).toBeUndefined();
+      warn();
+      warn();
+      expect(sessions.get(owner.id)?.queuedMessages?.messages).toEqual([
+        expect.stringContaining(`gh-review-requested for session ${reviewer.id} on ${pr.url}`),
+      ]);
+      expect(sessions.get("other-1")?.queuedMessages).toBeUndefined();
+      expect(sessions.get(reviewer.id)?.queuedMessages).toBeUndefined();
+      expect(sendTelegramReplyMock).not.toHaveBeenCalled();
+    } finally {
+      service.dispose();
+    }
+  });
 
   it.each([[["gh-ci-failed"]], [[]]] as const)(
     "reuse spawn takes closeout and allowedTriggers %j shapes the owner's CI alerts",

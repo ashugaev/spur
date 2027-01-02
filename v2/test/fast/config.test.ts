@@ -3442,6 +3442,51 @@ projects:
     );
   });
 
+  const jiraIntake = (options: string) => `
+projects:
+  backend:
+    path: $REPO_PATH
+    sources:
+      jira:
+        type: jira
+        baseUrl: https://jira.example.com
+        email: bot@example.com
+        token: fixture-only
+        taskIntake: true
+${options}`;
+
+  it("opts Jira into task intake with a query and a default page size", async () => {
+    const path = await writeConfig(jiraIntake('        query: "project = WEBDEV"'));
+    expect(loadConfig(path).projects["backend"]?.sources["jira"]).toMatchObject({
+      taskIntake: true,
+      maxResults: 100,
+    });
+  });
+
+  it.each([
+    ["", "taskIntake requires a query"],
+    ['        query: "project = WEBDEV"\n        maxResults: 2.5', "positive safe integer"],
+    [
+      '        query: "project = WEBDEV"\n        maxResults: 9007199254740992',
+      "positive safe integer",
+    ],
+    ['        query: "project = WEBDEV"\n        maxResults: 0', "positive number"],
+    ['        query: "project = WEBDEV"\n        maxResults: -1', "positive number"],
+    [
+      `        query: "project = WEBDEV"
+    triggers:
+      pickup:
+        source: jira
+        event: jira:work_item.new
+        spawn:
+          prompt: "start work"`,
+      "unsupported event",
+    ],
+  ])("rejects invalid intake config %s", async (options, error) => {
+    const path = await writeConfig(jiraIntake(options));
+    expect(() => loadConfig(path)).toThrow(error);
+  });
+
   it("rejects a jira source whose auth cannot be resolved", async () => {
     const configPath = await writeConfig(`
 projects:
@@ -3526,6 +3571,64 @@ projects:
     expect(() => loadConfig(configPath)).toThrow(
       'projects.backend.backlog.features.source "cron-tick" is not a backlog-capable connection (type "cron")',
     );
+  });
+
+  describe("linearBacklog", () => {
+    const linearBlock = (extra = "", stateIds = "[ready, open]") => `
+projects:
+  backend:
+    path: $REPO_PATH
+    linearBacklog:
+      token: \${LINEAR_TOKEN}
+      organizationId: org-1
+      teamId: team-1
+      trackerProjectId: project-1
+      stateIds: ${stateIds}
+${extra}`;
+
+    it("parses a block with a resolved token and leaves it absent otherwise", async () => {
+      const configPath = await writeConfig(linearBlock());
+      await writeProjectEnv(configPath, "LINEAR_TOKEN=lin-secret\n");
+      expect(loadConfig(configPath).projects["backend"]?.linearBacklog).toEqual({
+        token: "lin-secret",
+        organizationId: "org-1",
+        teamId: "team-1",
+        trackerProjectId: "project-1",
+        stateIds: ["ready", "open"],
+      });
+      const plain = await writeConfig(`
+projects:
+  backend:
+    path: $REPO_PATH
+`);
+      expect(loadConfig(plain).projects["backend"]).not.toHaveProperty("linearBacklog");
+    });
+
+    it("rejects unknown keys, bad stateIds, whitespace ids and unresolved tokens", async () => {
+      const cases: [string, string][] = [
+        [linearBlock("      extra: 1\n"), "projects.backend.linearBacklog has unknown keys: extra"],
+        [linearBlock("", "[]"), "projects.backend.linearBacklog.stateIds"],
+        [linearBlock("", "[a, a]"), "projects.backend.linearBacklog.stateIds"],
+        [linearBlock("", '["a b"]'), "must not contain whitespace"],
+        [linearBlock().replace("org-1", '"org 1"'), "must not contain whitespace"],
+        [linearBlock().replace("      stateIds: [ready, open]\n", ""), "stateIds"],
+      ];
+      for (const [yaml, message] of cases) {
+        const configPath = await writeConfig(yaml);
+        await writeProjectEnv(configPath, "LINEAR_TOKEN=lin-secret\n");
+        expect(() => loadConfig(configPath)).toThrow(message);
+      }
+      const unresolved = await writeConfig(linearBlock());
+      expect(() => loadConfig(unresolved)).toThrow("could not be resolved from the environment");
+    });
+
+    it("is dropped by session-scoped loads", async () => {
+      const configPath = await writeConfig(linearBlock());
+      const project = loadProjectConfig(configPath, undefined, { sessionScoped: true }).projects[
+        "backend"
+      ];
+      expect(project).not.toHaveProperty("linearBacklog");
+    });
   });
 
   it("accepts a sentry:issue.new trigger with autoComplete", async () => {
@@ -4507,36 +4610,11 @@ projects:
       "git show origin/<base>:.claude/skills/github/references/agent-protocol.md",
     );
     expect(approval.send.prompt).toContain("never PR checkout");
-    expect(approval.send.prompt).toContain("review H/B equal current headRefOid/baseRefOid");
-    expect(approval.send.prompt).toContain(
-      "each lane's newest Spur review state comment (PENDING included) and receipt (<lane>.json in the PR receipt directory named by any lane's owner notification for this PR) APPROVED with matching H/B and reviewId",
+    expect(approval.send.prompt).toContain("arm auto-merge");
+    expect(approval.send.prompt).toContain("SP BOARD");
+    expect(approval.send.prompt).not.toMatch(
+      /needs_input|receiptRoot|headRefOid|Spur review state/,
     );
-    expect(approval.send.prompt).toContain("zero unresolved threads");
-    expect(approval.send.prompt).toContain(
-      "No receipt path received or receipt unreadable: no arm, report to operator via `$SPUR_STATUS_COMMAND needs_input --question`",
-    );
-    expect(approval.send.prompt).toContain(
-      "Lane readback fails while its native review is APPROVED (stale H/B, base moved, state comment PENDING/missing/mismatched, or receipt PENDING/mismatched): no arm",
-    );
-    expect(approval.send.prompt).toContain(
-      "Handoff spent for the pair and readback still fails: needs_input to operator",
-    );
-    expect(approval.send.prompt).not.toContain("receiptRoot");
-    expect(approval.send.prompt).toContain(
-      "once per lane per H/B pair, `spur subscribe <reviewer-session> --state waiting --state completed",
-    );
-    expect(approval.send.prompt).toContain(
-      "then `spur send <reviewer-session>` current H/B handoff, then run readback once; rerun on each wake, arm when it passes",
-    );
-    expect(approval.send.prompt).toContain(
-      "CHANGES_REQUESTED/BLOCKED at current H/B: fix flow, no handoff; at other H/B behind a current native APPROVED: mismatched, recover as above",
-    );
-    expect(approval.send.prompt).not.toContain("next approval wake");
-    expect(approval.send.prompt).toContain("gh pr merge <n> --auto --squash");
-    expect(approval.send.prompt).toContain("native auto-merge holds until required checks pass");
-    expect(approval.send.prompt).toContain("Board PRs: follow SP BOARD");
-    expect(approval.send.prompt).not.toContain("no required check failing");
-    expect(approval.send.prompt).not.toContain("caller-trusted");
   });
 
   it("parses the root PR-merged send trigger", async () => {

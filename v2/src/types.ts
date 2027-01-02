@@ -336,6 +336,7 @@ export type WorkItemLifecycleRecord = WorkItemLifecycleBase &
     | {
         state: "failed";
         error: string;
+        retryExhausted?: true;
       }
     | {
         state: "completed";
@@ -347,7 +348,14 @@ export type WorkItemLifecycleRecord = WorkItemLifecycleBase &
 export type PersistedSpawnBlock =
   | { birthKey: string; state: "pending" }
   | { birthKey: string; state: "succeeded"; sessionId: string }
-  | { birthKey: string; state: "failed"; error: string; sessionId?: string };
+  | {
+      birthKey: string;
+      state: "failed";
+      error: string;
+      sessionId?: string;
+      attempts?: number;
+      retryAt?: number;
+    };
 
 export interface PersistedSpawnWork {
   workId: string;
@@ -444,6 +452,7 @@ export interface JiraSourceConfig extends BaseSourceConfig {
   intervalMs: number;
   emitExisting: boolean;
   maxResults: number;
+  taskIntake?: boolean;
 }
 
 export interface BacklogConfig {
@@ -978,6 +987,15 @@ export interface ProjectMcpConfig {
   exclude: string[];
 }
 
+/** Verified Linear Backlog scope for manual Task binding. */
+export interface LinearBacklogConfig {
+  token: string;
+  organizationId: string;
+  teamId: string;
+  trackerProjectId: string;
+  stateIds: string[];
+}
+
 export interface ProjectConfig {
   name?: string;
   path: string;
@@ -999,6 +1017,7 @@ export interface ProjectConfig {
   mcp?: ProjectMcpConfig;
   sources: Record<string, SourceConfig>;
   backlog: Record<string, BacklogConfig>;
+  linearBacklog?: LinearBacklogConfig;
   triggers: Record<string, TriggerConfig>;
   maxLiveSessions?: number;
   tokenBudget?: number;
@@ -1526,6 +1545,8 @@ export interface SessionRecord {
   prAlertTransfer?: PrAlertTransfer;
   claudeAccountId?: string;
   auth?: AuthSession;
+  /** Native authorization explicitly selected at launch. */
+  useHostAuth?: true;
   allowedTriggers?: string[];
   /** Send trigger ids already announced to the owner; one notice per id. */
   blockedTriggerNotices?: string[];
@@ -1539,6 +1560,11 @@ export interface SessionRecord {
   startupAttachmentIds?: string[];
   spawnIntent?: DurableSpawnIntent & { keepClaudePreflightAuthorization?: boolean };
   spawnReceipt?: DurableSpawnReceipt;
+  /** A completed source whose successor has yet to launch. */
+  pendingCompletedRespawnSource?: CompletedRespawnSource;
+  /** A successor may have received its startup input on the launch command line. */
+  pendingRespawnArgvLaunch?: { agentLaunchId: string; launchCommand: string; auth?: AuthSession };
+  taskDispatchReceipt?: TaskDispatchReceipt;
   branch: string;
   branchSource?: BranchSource;
   pr?: SessionPrBinding;
@@ -1598,6 +1624,16 @@ export interface SessionRecord {
    * `launchUnconfirmedAt` on older records.
    */
   submitUnconfirmedAt?: string;
+  /**
+   * Internal association between the active hold and its requested input.
+   * Null retains malformed metadata fail-closed as unresolved input.
+   */
+  submitInputReceipt?: {
+    message: string;
+    at: string;
+    matchingFailedAt?: string;
+    restoreGenerationUnknown?: true;
+  } | null;
   /**
    * A message already typed into the pane (and so off the queue) whose
    * submit ack is still pending, or never came (with `submitUnconfirmedAt`).
@@ -1790,6 +1826,7 @@ export interface SessionView extends Omit<
   | "queuedMessageTyped"
   | "submitFailedMessage"
   | "finalQuestionAnswers"
+  | "submitInputReceipt"
   | "prAlertTransfer"
   | "agentLaunchId"
   | "claudeEffort"
@@ -1806,6 +1843,9 @@ export interface SessionView extends Omit<
   | "handoffLaunchUnconfirmed"
   | "blockedTriggerNotices"
   | "spawnIntent"
+  | "pendingCompletedRespawnSource"
+  | "pendingRespawnArgvLaunch"
+  | "taskDispatchReceipt"
   | "sidecarLaunches"
   | "tokenUsage"
   | "preflightTokenUsage"
@@ -1819,6 +1859,7 @@ export interface SessionView extends Omit<
   | "taskReminder"
   | "todoHoldWakes"
   | "authChangePing"
+  | "useHostAuth"
   | "pipeline"
 > {
   queuedMessageTyped?: Omit<
@@ -1830,7 +1871,10 @@ export interface SessionView extends Omit<
     "todoResumeWake" | "consentHeld"
   >;
   authChangePing?: Omit<NonNullable<SessionRecord["authChangePing"]>, "clearPending">;
-  spawnIntent?: Omit<DurableSpawnIntent, "closeoutTakenFrom" | "telegramRoute">;
+  spawnIntent?: Omit<
+    DurableSpawnIntent,
+    "closeoutTakenFrom" | "telegramRoute" | "completedRespawnSource"
+  >;
   /** The stored pipeline without its retry bookkeeping (`stepNotLanded`). */
   pipeline?: Omit<SessionPipelineState, "stepNotLanded">;
   lifecycle: SessionLifecycleSnapshot;
@@ -1840,6 +1884,8 @@ export interface SessionView extends Omit<
   recoveryRestriction?: SessionNotRestorablePayload;
   state: SessionState;
   stateSource?: StateSource;
+  /** The current input hold cannot safely be submitted. */
+  submitInputUnknown?: true;
   /** Pending question, Claude menu or interface consent the session waits on. */
   request?: SessionRequestView;
   /** Detected native dialog a human message cancels before delivery. */
@@ -1867,11 +1913,14 @@ export interface SessionView extends Omit<
    * not waiting.
    */
   queuedAheadReason?: "no_interrupt";
-  /** Explicit immediate-interrupt send response only; never persisted. */
-  sendOutcome?:
-    | { kind: "sent"; interrupted: boolean }
-    | { kind: "queued"; reason: "interrupt_guard" | "no_interrupt" };
+  /** Request-local delivery evidence; never persisted. */
+  sendOutcome?: SendOutcome;
 }
+
+export type SendOutcome =
+  | { kind: "sent"; interrupted: boolean; confirmed?: boolean }
+  | { kind: "queued"; reason?: "interrupt_guard" | "no_interrupt" }
+  | { kind: "unknown" };
 
 /**
  * Fields enrichDashboard strips: the runtime detail the dashboard listing never
@@ -1885,6 +1934,7 @@ export type DashboardOmittedField =
   | "queuedMessageTyped"
   | "submitFailedMessage"
   | "finalQuestionAnswers"
+  | "submitInputReceipt"
   | "prAlertTransfer"
   | "cursorRestoreBoundary"
   | "codexRestoreStartedAt"
@@ -1911,6 +1961,8 @@ export type DashboardOmittedField =
   | "handoffLaunchUnconfirmed"
   | "blockedTriggerNotices"
   | "spawnIntent"
+  | "pendingCompletedRespawnSource"
+  | "pendingRespawnArgvLaunch"
   | "sidecarLaunches"
   | "branchSource"
   | "tokenUsage"
@@ -1921,7 +1973,8 @@ export type DashboardOmittedField =
   | "runtimeRecovery"
   | "taskReminder"
   | "todoHoldWakes"
-  | "authChangePing";
+  | "authChangePing"
+  | "useHostAuth";
 
 export interface DashboardSessionView extends Omit<SessionRecord, DashboardOmittedField> {
   queuedMessageTyped?: SessionView["queuedMessageTyped"];
@@ -1934,6 +1987,7 @@ export interface DashboardSessionView extends Omit<SessionRecord, DashboardOmitt
   recoveryRestriction?: SessionNotRestorablePayload;
   state: SessionState;
   stateSource?: StateSource;
+  submitInputUnknown?: true;
   request?: SessionRequestView;
   nativePrompt?: "codex_mcp_permission";
   hasUnseenAttention?: boolean;
@@ -2045,6 +2099,8 @@ export interface SpawnSessionRequest {
   bootstrap?: boolean;
   /** Saved provider account; omitted or null selects the managed Auto pool. */
   authAccountId?: string | null;
+  /** Human selection of a distinct native Claude or Codex login. */
+  useHostAuth?: true;
   /** Compatibility alias for a Claude profile. */
   claudeAccountId?: string;
   subscriptions?: SubscribeSessionStatesRequest[];
@@ -2060,6 +2116,35 @@ export interface SpawnSessionResponse extends SessionView {
 export interface DurableSpawnReceipt {
   version: 1;
   acceptedAt: string;
+}
+
+export type TaskDispatchWorktreePlan =
+  | { kind: "fresh"; observed: string | null; homeId: string; branch: string }
+  | {
+      kind: "join";
+      observed: string | null;
+      homeId: string;
+      workspacePath: string;
+      checkoutIdentity: string;
+      branch: string;
+    };
+
+export interface TaskDispatchReceipt {
+  runId: string;
+  project: string;
+  taskId: string;
+  sessionId: string;
+  plan: TaskDispatchWorktreePlan;
+}
+
+export interface CompletedRespawnSource {
+  id: string;
+  project: string;
+  workspaceId: string;
+  tmuxSession: string;
+  createdAt: string;
+  agentLaunchId?: string;
+  panes: { pid: number; starttime: number }[];
 }
 
 export interface DurableSpawnIntent {
@@ -2084,6 +2169,7 @@ export interface DurableSpawnIntent {
   pane?: { pid: number; starttime: number };
   telegramOrigin?: TelegramSpawnOrigin;
   telegramRoute?: TelegramRouteSnapshot;
+  completedRespawnSource?: CompletedRespawnSource;
   /** Closeout owners this launch took; given back if the launch finally fails. */
   closeoutTakenFrom?: string[];
 }
@@ -2518,6 +2604,10 @@ export interface RespawnSessionRequest {
   agent?: AgentName;
   model?: string;
   reasoningEffort?: ProviderReasoningEffort | null;
+  /** Saved account or null for Auto. Omission preserves the source choice. */
+  authAccountId?: string | null;
+  /** Human selection of a distinct native Claude or Codex login. */
+  useHostAuth?: true;
   /** Human override: start on an account in quota cooldown and clear that cooldown. */
   forceQuota?: boolean;
 }

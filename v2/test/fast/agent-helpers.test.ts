@@ -3,6 +3,7 @@ import { buildOpenCodeConfig } from "../../src/agents/opencode.js";
 import {
   agentLaunchUsesForeignBinary,
   buildAgentLaunchPlan,
+  buildAgentResumePlan,
   agentProcessMatchers,
   agentSessionConfig,
   agentStateStrategy,
@@ -165,6 +166,18 @@ describe("agent helpers", () => {
 
   it("dedupes a direct launch to a single matcher", () => {
     expect(agentProcessMatchers("codex", "codex --model gpt-5.6")).toEqual(["codex"]);
+  });
+
+  it("finds the quoted Claude binary behind the native OAuth wrapper", () => {
+    vi.stubEnv("SPUR_CLAUDE_BIN", "/opt/Claude Tools/claude-wrap");
+    const options = { nativeClaude: { homeDir: "/checked/home", configDir: "/checked/config" } };
+    const { launchCommand } = buildAgentLaunchPlan("claude", "prompt", options);
+    const resume = buildAgentResumePlan("claude", "pinned", launchCommand, options);
+
+    expect(agentProcessMatchers("claude", launchCommand)).toEqual(["claude-wrap", "claude"]);
+    expect(resume.launchCommand).toContain("'/opt/Claude Tools/claude-wrap' --resume 'pinned'");
+    expect(resume.claudeRegistration?.sessionsDir).toBe("/checked/config/sessions");
+    expect(agentProcessMatchers("claude", "env -u OTHER_KEY claude")).toEqual(["env", "claude"]);
   });
 
   it("gates the pane-child fallback on a foreign launch binary", () => {

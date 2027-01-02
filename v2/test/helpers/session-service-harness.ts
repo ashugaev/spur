@@ -26,6 +26,7 @@ import type * as sessionSlotsModule from "../../src/session-slots.js";
 import type * as telegramSourceStateModule from "../../src/telegram-source-state.js";
 import type * as interfaceConsentModule from "../../src/review-interface-consent.js";
 import type * as claudeJsonlStateModule from "../../src/claude-jsonl-state.js";
+import type { readClaudeLaunchRegistration } from "../../src/claude-session-status.js";
 import type * as jsonlLogIoModule from "../../src/jsonl-log-io.js";
 import type * as agentsIndexModule from "../../src/agents/index.js";
 import type * as claudeModule from "../../src/agents/claude.js";
@@ -247,6 +248,8 @@ const probeTmuxProcessMatchMock = vi.fn<
   }>
 >();
 const killTmuxSessionMock: Mock = vi.fn();
+const readTmuxLaunchBindingMock = vi.fn<typeof runtimeTmuxModule.readTmuxLaunchBinding>();
+const killBoundTmuxLaunchMock = vi.fn<typeof runtimeTmuxModule.killBoundTmuxLaunch>();
 const captureAgentProcessesForLaunchMock = vi.fn(() =>
   Promise.resolve<
     { status: "ok"; processes: AgentProcessRef[]; complete?: boolean } | { status: "unavailable" }
@@ -407,6 +410,7 @@ const tryRotateMock: Mock = vi.fn();
 const readClaudeJsonlStateMock: Mock = vi.fn();
 const readClaudeConversationTailMock: Mock = vi.fn();
 const readClaudeSessionStatusMock: Mock = vi.fn();
+const readClaudeLaunchRegistrationMock = vi.fn<typeof readClaudeLaunchRegistration>();
 const listAccountsMock: Mock = vi.fn();
 const findAccountMock: Mock = vi.fn();
 const isAccountAuthenticatedMock: Mock = vi.fn();
@@ -658,6 +662,7 @@ vi.mock("../../src/claude-jsonl-state.js", async (importOriginal) => ({
 
 vi.mock("../../src/claude-session-status.js", () => ({
   readClaudeSessionStatus: readClaudeSessionStatusMock,
+  readClaudeLaunchRegistration: readClaudeLaunchRegistrationMock,
 }));
 
 vi.mock("../../src/claude-accounts.js", () => ({
@@ -703,9 +708,7 @@ vi.mock("../../src/auth-accounts.js", async (importOriginal) => ({
 }));
 
 vi.mock("../../src/auth-proxy.js", async (importOriginal) => ({
-  authSessionSchema: (await importOriginal<typeof authProxyModule>()).authSessionSchema,
-  newPreflightAuthorizationId: (await importOriginal<typeof authProxyModule>())
-    .newPreflightAuthorizationId,
+  ...(await importOriginal<typeof authProxyModule>()),
   authProxyBinaryPath: () => "/fixture/auth-proxy",
   AuthProxy: class {
     constructor(
@@ -917,6 +920,7 @@ vi.mock("../../src/metadata.js", async (importOriginal) => {
   actualMetadataModule = actual;
   return {
     observeSessionWrites: actual.observeSessionWrites,
+    consumeCommittedSessionWrite: actual.consumeCommittedSessionWrite,
     deletePendingSendBatch: actual.deletePendingSendBatch,
     deletePendingSendBatchConditional: actual.deletePendingSendBatchConditional,
     deletePendingSpawnWork: actual.deletePendingSpawnWork,
@@ -1170,6 +1174,7 @@ vi.mock("../../src/runtime-tmux.js", async (importOriginal) => {
     isSensitiveSubmitUnknown: actual.isSensitiveSubmitUnknown,
     isSensitiveSubmitRejected: actual.isSensitiveSubmitRejected,
     isHistoricalPsProbeDiagnostic: actual.isHistoricalPsProbeDiagnostic,
+    isReadinessFailure: actual.isReadinessFailure,
     captureTmuxPane: captureTmuxPaneMock,
     captureTmuxPaneWithCursor: captureTmuxPaneWithCursorMock,
     captureTmuxPaneOrEmpty: captureTmuxPaneOrEmptyMock,
@@ -1193,6 +1198,8 @@ vi.mock("../../src/runtime-tmux.js", async (importOriginal) => {
     probeTmuxProcessMatch: probeTmuxProcessMatchMock,
     readTmuxServerPid: readTmuxServerPidMock,
     killTmuxSession: killTmuxSessionMock,
+    readTmuxLaunchBinding: readTmuxLaunchBindingMock,
+    killBoundTmuxLaunch: killBoundTmuxLaunchMock,
     killTmuxSessionTree: killTmuxSessionTreeMock,
     setTmuxSocketName: setTmuxSocketNameMock,
     sendMessageToTmux: sendMessageToTmuxMock,
@@ -2037,6 +2044,7 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
   readAgentHookStateMock.mockReset().mockReturnValue(null);
   findLatestClaudeSessionFileMock.mockReset().mockResolvedValue(null);
   readClaudeSessionStatusMock.mockReset().mockResolvedValue(null);
+  readClaudeLaunchRegistrationMock.mockReset().mockResolvedValue(false);
   readClaudeJsonlStateMock.mockReset().mockResolvedValue(null);
   readClaudeConversationTailMock.mockReset().mockResolvedValue(null);
   readCursorJsonlStateMock.mockReset().mockResolvedValue(null);
@@ -2238,6 +2246,8 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
       return { alive, matchedByName: alive, unresponsive: false };
     });
   killTmuxSessionMock.mockReset().mockResolvedValue(undefined);
+  readTmuxLaunchBindingMock.mockReset().mockResolvedValue(null);
+  killBoundTmuxLaunchMock.mockReset().mockResolvedValue(false);
   captureAgentProcessesForLaunchMock.mockReset().mockResolvedValue({ status: "ok", processes: [] });
   capturePaneAgentProcessesMock.mockReset().mockResolvedValue({ status: "ok", processes: [] });
   verifyPaneAgentLaunchMock.mockReset().mockResolvedValue(false);
@@ -2328,6 +2338,7 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
   flushEventLogCollapseMock.mockReset();
   tryRotateMock.mockReset();
   sendDesktopNotificationMock.mockReset().mockResolvedValue(undefined);
+  codexHookHomePathMock.mockReset();
   findLatestCodexSessionFileMock.mockReset().mockResolvedValue(null);
   readCodexRolloutStateMock.mockReset().mockResolvedValue({ rollout: null, rateLimit: null });
   codexRateLimitPermissionMock.mockReset().mockReturnValue(null);
@@ -2620,6 +2631,8 @@ export {
   isProcessRunningInTmuxMock,
   probeTmuxProcessMatchMock,
   killTmuxSessionMock,
+  readTmuxLaunchBindingMock,
+  killBoundTmuxLaunchMock,
   captureAgentProcessesForLaunchMock,
   capturePaneAgentProcessesMock,
   verifyPaneAgentLaunchMock,
@@ -2691,6 +2704,7 @@ export {
   readClaudeJsonlStateMock,
   readClaudeConversationTailMock,
   readClaudeSessionStatusMock,
+  readClaudeLaunchRegistrationMock,
   listAccountsMock,
   isAccountReadyMock,
   removeAccountMock,

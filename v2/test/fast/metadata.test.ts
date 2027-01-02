@@ -3,16 +3,21 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  readdirSync,
   renameSync,
   statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
+import type * as NodeFs from "node:fs";
 import { mkdir, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { dirname, join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   archiveSessions,
+  decodeTaskDispatchEnvelope,
+  inspectTaskDispatchSession,
   listArchivedSessions,
   listTelegramTopicSessionIds,
   listUnboundManagedTelegramTopics,
@@ -33,6 +38,7 @@ import {
   deleteWorkItemLifecycle,
   hasPendingTelegramSend,
   pendingTriggerSendWorkIds,
+  publishTaskDispatchSession,
   listSessions,
   clearGitHubPollDisabledSession,
   listGitHubPollDisabledEntries,
@@ -62,6 +68,7 @@ import {
   writePendingSpawnWork,
   deletePendingSpawnWork,
   readSession,
+  sessionFilePath,
   readWorkItemRegistry,
   recordCommentSeen,
   recordPendingSendBatch,
@@ -81,6 +88,7 @@ import {
   updatePendingSendBatchConditional,
 } from "../../src/metadata.js";
 import { appendEventLog, readEventLog } from "../../src/event-log.js";
+import { SessionRecordBusyError, withSessionRecordLock } from "../../src/session-record-lock.js";
 import type {
   DurableSpawnIntent,
   FinalQuestionAnswerBinding,
@@ -88,10 +96,41 @@ import type {
   PersistedSpawnWork,
   SessionRecord,
   SubmitAckBaseline,
+  TaskDispatchReceipt,
   TelegramChoice,
   WorkItemLifecycleRecord,
 } from "../../src/types.js";
 import { createTempDir } from "../helpers/common.js";
+
+const dispatchIo = vi.hoisted(() => ({
+  observe: undefined as ((action: "rename" | "sync", path: string) => void) | undefined,
+}));
+
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof NodeFs>();
+  const openPaths = new Map<number, string>();
+  return {
+    ...actual,
+    renameSync: ((oldPath, newPath) => {
+      actual.renameSync(oldPath, newPath);
+      if (typeof newPath === "string") dispatchIo.observe?.("rename", newPath);
+    }) satisfies typeof actual.renameSync,
+    openSync: ((path, flags, mode) => {
+      const fd = actual.openSync(path, flags, mode);
+      if (dispatchIo.observe && typeof path === "string") openPaths.set(fd, path);
+      return fd;
+    }) satisfies typeof actual.openSync,
+    closeSync: ((fd) => {
+      openPaths.delete(fd);
+      actual.closeSync(fd);
+    }) satisfies typeof actual.closeSync,
+    fsyncSync: ((fd) => {
+      const path = openPaths.get(fd);
+      if (path) dispatchIo.observe?.("sync", path);
+      actual.fsyncSync(fd);
+    }) satisfies typeof actual.fsyncSync,
+  };
+});
 
 const tempDirs: string[] = [];
 
@@ -460,6 +499,32 @@ describe("final question answer metadata", () => {
     return { session, binding };
   }
 
+  it.each(["legacy", "captured", "unproved restore"] as const)(
+    "round-trips a private input receipt beside identical failure history (%s)",
+    async (mode) => {
+      const dataDir = await newDataDir();
+      const { session } = fixture(dataDir);
+      const submitInputReceipt = {
+        message: "repeated prompt",
+        at: session.updatedAt,
+        ...(mode === "legacy" ? {} : { matchingFailedAt: session.createdAt }),
+        ...(mode === "unproved restore" ? { restoreGenerationUnknown: true as const } : {}),
+      };
+      const submitFailedMessage = { message: submitInputReceipt.message, at: session.createdAt };
+      writeSession(dataDir, {
+        ...session,
+        submitUnconfirmedAt: submitInputReceipt.at,
+        submitInputReceipt,
+        submitFailedMessage,
+      });
+      const restored = readSession(dataDir, session.id);
+      expect(restored?.submitInputReceipt).toEqual(submitInputReceipt);
+      expect(restored?.submitFailedMessage).toEqual(submitFailedMessage);
+      expect(restored?.submitUnconfirmedAt).toBe(submitInputReceipt.at);
+      expect(restored?.queuedMessageTyped).toBeUndefined();
+    },
+  );
+
   it("keeps durable held-send stamps after the matching queue binding drains", async () => {
     const dataDir = await newDataDir();
     const { session } = fixture(dataDir);
@@ -547,6 +612,36 @@ describe("final question answer metadata", () => {
     writeSession(dataDir, stored);
     expect(readSession(dataDir, session.id)?.finalQuestionAnswers).toBeNull();
   });
+
+  it.each(["exact", "missing-message", "invalid-time", "invalid"] as const)(
+    "retains bound input custody evidence through disk normalization: %s",
+    async (state) => {
+      const dataDir = await newDataDir();
+      const { session, binding } = fixture(dataDir);
+      const at = session.updatedAt;
+      const receipt = { message: binding.message, at };
+      writeRawSession(dataDir, session.id, {
+        ...session,
+        finalQuestionAnswers: [binding],
+        queuedMessages: { messages: [binding.message], awaitingPrompt: true },
+        submitUnconfirmedAt: at,
+        submitInputReceipt:
+          state === "invalid"
+            ? []
+            : state === "missing-message"
+              ? { at }
+              : state === "invalid-time"
+                ? { ...receipt, at: "not a time" }
+                : receipt,
+      });
+      const stored = readSession(dataDir, session.id);
+      if (!stored) throw new Error("missing fixture session");
+      const expected = state === "exact" ? receipt : null;
+      expect(stored.submitInputReceipt).toEqual(expected);
+      writeSession(dataDir, stored);
+      expect(readSession(dataDir, session.id)?.submitInputReceipt).toEqual(expected);
+    },
+  );
 
   it("rejects duplicate content keys and malformed owner generations without dropping queued text", async () => {
     const dataDir = await newDataDir();
@@ -666,6 +761,56 @@ describe("work-item registry", () => {
     expect(
       readReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1")?.labelEventsBaselined,
     ).toBeUndefined();
+  });
+
+  it("round-trips the gated baseline and persists the owned-once marker only as the literal true", async () => {
+    const dataDir = await newDataDir();
+    const conflict = {
+      key: "merge_conflict",
+      kind: "merge_conflict" as const,
+      text: "conflict",
+      revision: "h1:b1",
+    };
+    const snapshot = {
+      prNumber: 42,
+      signals: new Map(),
+      gatedBaseline: new Map([[conflict.key, conflict]]),
+      gatedBaselineIdentity: "github.com/acme/api#42",
+      gatedOwnedOnce: true as const,
+    };
+    writeReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1", snapshot);
+    expect(readReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1")).toEqual(
+      snapshot,
+    );
+    writeReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1", {
+      prNumber: 42,
+      signals: new Map(),
+      gatedBaseline: new Map(),
+    });
+    const empty = readReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1");
+    expect(empty?.gatedBaseline).toEqual(new Map());
+    expect(empty?.gatedOwnedOnce).toBeUndefined();
+    for (const value of [false, "true", 1]) {
+      writeReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1", {
+        prNumber: 42,
+        signals: new Map(),
+        gatedOwnedOnce: value as unknown as true,
+      });
+      const read = readReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1");
+      expect(read?.gatedOwnedOnce).toBeUndefined();
+      expect(read?.gatedBaseline).toBeUndefined();
+    }
+    for (const value of ["", 7]) {
+      writeReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1", {
+        prNumber: 42,
+        signals: new Map(),
+        gatedBaselineIdentity: value as unknown as string,
+      });
+      expect(
+        readReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1")
+          ?.gatedBaselineIdentity,
+      ).toBeUndefined();
+    }
   });
 
   it("round-trips confirmed conflict clear IDs and rejects malformed IDs", async () => {
@@ -1849,6 +1994,19 @@ describe("pending send batches", () => {
   });
 });
 
+const completedRespawnSource = {
+  id: "api-completed",
+  project: "api",
+  workspaceId: "api-desk",
+  tmuxSession: "api-completed",
+  createdAt: "2026-10-14T09:00:00.000Z",
+  agentLaunchId: "source-launch",
+  panes: [
+    { pid: 123, starttime: 456 },
+    { pid: 124, starttime: 457 },
+  ],
+} satisfies NonNullable<DurableSpawnIntent["completedRespawnSource"]>;
+
 describe("durable spawn metadata", () => {
   function acceptedSession(): SessionRecord & { spawnIntent: DurableSpawnIntent } {
     const at = "2026-10-14T10:00:00.000Z";
@@ -1968,6 +2126,254 @@ describe("durable spawn metadata", () => {
     },
   );
 
+  it("round-trips the completed Respawn fence for a queued successor", async () => {
+    const dataDir = await newDataDir();
+    const session = acceptedSession();
+    session.spawnIntent.completedRespawnSource = completedRespawnSource;
+
+    writeSession(dataDir, session);
+
+    expect(readSession(dataDir, session.id)?.spawnIntent?.completedRespawnSource).toEqual(
+      completedRespawnSource,
+    );
+    expect(listSessions(dataDir)[0]?.spawnIntent?.completedRespawnSource).toEqual(
+      completedRespawnSource,
+    );
+  });
+
+  it.each(["budget_limited", "errored"] as const)(
+    "keeps the pending completed Respawn fence after retiring a %s successor's intent",
+    async (status) => {
+      const dataDir = await newDataDir();
+      const { spawnIntent: _intent, ...accepted } = acceptedSession();
+      const session: SessionRecord = {
+        ...accepted,
+        status,
+        ...(status === "budget_limited"
+          ? { stopReason: "token_budget" }
+          : { error: "Replacement launch refused", errorSource: "other" }),
+        closeoutOwner: false,
+        pendingCompletedRespawnSource: completedRespawnSource,
+      };
+
+      writeSession(dataDir, session);
+
+      const stored = readSession(dataDir, session.id);
+      expect(stored).toMatchObject({
+        status,
+        pendingCompletedRespawnSource: completedRespawnSource,
+      });
+      expect(stored).not.toHaveProperty("spawnIntent");
+      expect(listSessions(dataDir)[0]?.pendingCompletedRespawnSource).toEqual(
+        completedRespawnSource,
+      );
+    },
+  );
+
+  describe("pending Respawn argv issuance", () => {
+    const issuance = {
+      agentLaunchId: "retry-launch",
+      launchCommand: "opencode run",
+    };
+    const codexIssuance = { ...issuance, launchCommand: "codex" };
+    const codexAuth = {
+      sessionId: "api-1",
+      provider: "codex",
+      mode: "auto",
+      accountId: null,
+      effectiveAccountId: "account",
+      generation: 1,
+    } as const;
+
+    function pendingSession(): SessionRecord {
+      const { spawnIntent: _intent, claudeAccountId: _account, ...accepted } = acceptedSession();
+      return {
+        ...accepted,
+        agent: "opencode",
+        status: "errored",
+        errorSource: "other",
+        closeoutOwner: false,
+        pendingCompletedRespawnSource: completedRespawnSource,
+        pendingRespawnArgvLaunch: issuance,
+      };
+    }
+
+    it.each([
+      { agent: "opencode", launch: issuance },
+      { agent: "codex", launch: { ...codexIssuance, auth: codexAuth } },
+    ] as const)(
+      "round-trips $agent issuance without recording a verified launch or active authorization",
+      async ({ agent, launch }) => {
+        const dataDir = await newDataDir();
+        const session = { ...pendingSession(), agent, pendingRespawnArgvLaunch: launch };
+        writeSession(dataDir, session);
+
+        const stored = readSession(dataDir, session.id);
+        expect(stored).toMatchObject({
+          pendingCompletedRespawnSource: completedRespawnSource,
+          pendingRespawnArgvLaunch: launch,
+          launchCommand: "",
+        });
+        expect(stored).not.toHaveProperty("agentLaunchId");
+        expect(stored).not.toHaveProperty("agentSessionId");
+        expect(stored).not.toHaveProperty("auth");
+        expect(listSessions(dataDir)[0]?.pendingRespawnArgvLaunch).toEqual(launch);
+      },
+    );
+
+    it("normalizes a legacy OpenCode issuance to the private argv receipt on read", async () => {
+      const dataDir = await newDataDir();
+      const { pendingRespawnArgvLaunch: legacy, ...session } = pendingSession();
+      writeSession(dataDir, session);
+      writeFileSync(
+        sessionFilePath(dataDir, session.project, session.id),
+        JSON.stringify({ ...session, pendingRespawnOpenCodeLaunch: legacy }),
+      );
+      const stored = readSession(dataDir, session.id);
+      expect(stored?.pendingRespawnArgvLaunch).toEqual(issuance);
+      expect(stored).not.toHaveProperty("pendingRespawnOpenCodeLaunch");
+      expect(listSessions(dataDir)[0]?.pendingRespawnArgvLaunch).toEqual(issuance);
+    });
+
+    const { spawnIntent: acceptedIntent } = acceptedSession();
+    const { claudeAccountId: _account, ...acceptedRequest } = acceptedIntent.request;
+    it.each([
+      {
+        label: "missing launch ID",
+        patch: { pendingRespawnArgvLaunch: { launchCommand: issuance.launchCommand } },
+      },
+      {
+        label: "missing launch command",
+        patch: { pendingRespawnArgvLaunch: { agentLaunchId: issuance.agentLaunchId } },
+      },
+      {
+        label: "invalid launch ID",
+        patch: { pendingRespawnArgvLaunch: { ...issuance, agentLaunchId: 123 } },
+      },
+      {
+        label: "blank launch command",
+        patch: { pendingRespawnArgvLaunch: { ...issuance, launchCommand: " " } },
+      },
+      { label: "wrong agent", patch: { agent: "claude" } },
+      {
+        label: "managed authorization on OpenCode",
+        patch: { pendingRespawnArgvLaunch: { ...issuance, auth: codexAuth } },
+      },
+      {
+        label: "authorization for another provider",
+        patch: {
+          agent: "codex",
+          pendingRespawnArgvLaunch: {
+            ...codexIssuance,
+            auth: { ...codexAuth, provider: "claude" },
+          },
+        },
+      },
+      {
+        label: "authorization for another session",
+        patch: {
+          agent: "codex",
+          pendingRespawnArgvLaunch: {
+            ...codexIssuance,
+            auth: { ...codexAuth, sessionId: completedRespawnSource.id },
+          },
+        },
+      },
+      { label: "duplicate legacy issuance", patch: { pendingRespawnOpenCodeLaunch: issuance } },
+      {
+        label: "legacy issuance on Codex",
+        patch: {
+          agent: "codex",
+          pendingRespawnArgvLaunch: undefined,
+          pendingRespawnOpenCodeLaunch: issuance,
+        },
+      },
+      { label: "missing source fence", patch: { pendingCompletedRespawnSource: undefined } },
+      { label: "verified launch ID", patch: { agentLaunchId: "already-launched" } },
+      { label: "verified agent session ID", patch: { agentSessionId: "provider-session" } },
+      { label: "verified launch command", patch: { launchCommand: "opencode run" } },
+      {
+        label: "active spawn intent",
+        patch: {
+          spawnIntent: { ...acceptedIntent, request: { ...acceptedRequest, agent: "opencode" } },
+        },
+      },
+    ])("rejects unresolved issuance with $label on write and recovery", async ({ patch }) => {
+      const dataDir = await newDataDir();
+      const session = pendingSession();
+      const corrupt = { ...session, ...patch };
+      const error = "Invalid durable spawn metadata: pending Respawn argv launch";
+
+      expect(() => writeSession(dataDir, corrupt as SessionRecord)).toThrow(error);
+      writeSession(dataDir, session);
+      writeFileSync(sessionFilePath(dataDir, session.project, session.id), JSON.stringify(corrupt));
+      expect(() => readSession(dataDir, session.id)).toThrow(error);
+      expect(() => listSessions(dataDir)).toThrow(error);
+    });
+  });
+
+  it.each([
+    { label: "self predecessor", patch: { id: "api-1" } },
+    {
+      label: "duplicate pane PID",
+      patch: {
+        panes: [
+          { pid: 123, starttime: 456 },
+          { pid: 123, starttime: 457 },
+        ],
+      },
+    },
+  ])("rejects a pending completed Respawn fence with $label", async ({ patch }) => {
+    const dataDir = await newDataDir();
+    const { spawnIntent: _intent, ...accepted } = acceptedSession();
+    const session: SessionRecord = {
+      ...accepted,
+      status: "budget_limited",
+      stopReason: "token_budget",
+      closeoutOwner: false,
+    };
+    const corrupt = {
+      ...session,
+      pendingCompletedRespawnSource: { ...completedRespawnSource, ...patch },
+    };
+    const error = "Invalid durable spawn metadata: completed respawn source";
+
+    expect(() => writeSession(dataDir, corrupt)).toThrow(error);
+    writeSession(dataDir, session);
+    writeFileSync(sessionFilePath(dataDir, session.project, session.id), JSON.stringify(corrupt));
+    expect(() => readSession(dataDir, session.id)).toThrow(error);
+    expect(() => listSessions(dataDir)).toThrow(error);
+  });
+
+  it.each([
+    { label: "invalid pane PID", panes: [{ pid: 0, starttime: 456 }] },
+    { label: "invalid pane starttime", panes: [{ pid: 123, starttime: -1 }] },
+    {
+      label: "duplicate pane PID",
+      panes: [
+        { pid: 123, starttime: 456 },
+        { pid: 123, starttime: 457 },
+      ],
+    },
+  ])("rejects a completed Respawn fence with $label on write and recovery", async ({ panes }) => {
+    const dataDir = await newDataDir();
+    const session = acceptedSession();
+    const corrupt = {
+      ...session,
+      spawnIntent: {
+        ...session.spawnIntent,
+        completedRespawnSource: { ...completedRespawnSource, panes },
+      },
+    };
+    const error = "Invalid durable spawn metadata: completed respawn source";
+
+    expect(() => writeSession(dataDir, corrupt)).toThrow(error);
+    writeSession(dataDir, session);
+    writeFileSync(sessionFilePath(dataDir, session.project, session.id), JSON.stringify(corrupt));
+    expect(() => readSession(dataDir, session.id)).toThrow(error);
+    expect(() => listSessions(dataDir)).toThrow(error);
+  });
+
   it.each(["owner", "suppressed"] as const)(
     "round-trips explicit PR alert intent and internal %s provenance",
     async (kind) => {
@@ -2072,6 +2478,25 @@ describe("durable spawn metadata", () => {
       }
     },
   );
+
+  it("round-trips explicit native authorization in the record and accepted spawn intent", async () => {
+    const dataDir = await newDataDir();
+    const session = acceptedSession();
+    delete session.claudeAccountId;
+    delete session.spawnIntent.request.claudeAccountId;
+    session.useHostAuth = true;
+    session.spawnIntent.request.useHostAuth = true;
+    writeSession(dataDir, session);
+    expect(readSession(dataDir, session.id)).toMatchObject({
+      useHostAuth: true,
+      spawnIntent: { request: { useHostAuth: true } },
+    });
+    expect(listSessions(dataDir)[0]?.useHostAuth).toBe(true);
+    session.spawnIntent.request.authAccountId = null;
+    expect(() => writeSession(dataDir, session)).toThrow(
+      "Invalid durable spawn metadata: request native authorization",
+    );
+  });
 
   it.each(["", "   ", 1, false, {}, []])(
     "rejects invalid managed account selection %j before write and on recovery",
@@ -2259,6 +2684,413 @@ describe("durable spawn metadata", () => {
     );
     expect(archived).toMatchObject({ status: "killed", spawnReceipt: terminal.spawnReceipt });
     expect(archived).not.toHaveProperty("spawnIntent");
+  });
+});
+
+describe("task dispatch publication", () => {
+  function queuedSession(): SessionRecord & {
+    taskDispatchReceipt: TaskDispatchReceipt;
+    spawnIntent: DurableSpawnIntent;
+  } {
+    const at = "2026-12-31T10:00:00.000Z";
+    const id = "api-dispatch";
+    return {
+      id,
+      project: "api",
+      workspaceId: id,
+      taskId: "7",
+      triggerBirthKey: "task-dispatch:dispatch-run",
+      triggerBirthRequest: { project: "api", agent: "codex", taskId: "7" },
+      agent: "codex",
+      prompt: "work on task",
+      branch: id,
+      worktree: true,
+      worktreePath: "/tmp/worktrees/api-dispatch",
+      tmuxSession: id,
+      launchCommand: "",
+      status: "spawning",
+      createdAt: at,
+      updatedAt: at,
+      spawnReceipt: { version: 1, acceptedAt: at },
+      spawnIntent: {
+        version: 1,
+        phase: "queued",
+        request: { project: "api", agent: "codex", taskId: "7" },
+        defaultBranch: "main",
+        preflightBatchId: "batch",
+        startupAttachments: [],
+        launchSelection: {},
+        submission: { state: "pending" },
+      },
+      taskDispatchReceipt: {
+        runId: "dispatch-run",
+        project: "api",
+        taskId: "7",
+        sessionId: id,
+        plan: { kind: "fresh", observed: null, homeId: id, branch: id },
+      },
+    };
+  }
+
+  it("rejects a completed Respawn fence on a task dispatch envelope", () => {
+    const session = queuedSession();
+    session.spawnIntent.completedRespawnSource = completedRespawnSource;
+
+    expect(() => decodeTaskDispatchEnvelope(JSON.stringify(session))).toThrow(
+      "Invalid durable spawn metadata: completed respawn source",
+    );
+  });
+
+  it("rejects a pending completed Respawn fence on a retired task dispatch record", async () => {
+    const dataDir = await newDataDir();
+    const { spawnIntent: _intent, ...accepted } = queuedSession();
+    const session: SessionRecord = {
+      ...accepted,
+      status: "errored",
+      errorSource: "other",
+      closeoutOwner: false,
+    };
+    const corrupt = { ...session, pendingCompletedRespawnSource: completedRespawnSource };
+    const error = "Invalid durable spawn metadata: completed respawn source";
+
+    expect(() => writeSession(dataDir, corrupt)).toThrow(error);
+    writeSession(dataDir, session);
+    writeFileSync(sessionFilePath(dataDir, session.project, session.id), JSON.stringify(corrupt));
+    expect(() => readSession(dataDir, session.id)).toThrow(error);
+  });
+
+  it("decodes the immutable queued plan for both new and adopted homes", () => {
+    const session = queuedSession();
+    const joinPlan = {
+      kind: "join",
+      observed: null,
+      homeId: "previous-desk",
+      workspacePath: session.worktreePath,
+      checkoutIdentity: "2049:315619",
+      branch: session.branch,
+    };
+    expect(decodeTaskDispatchEnvelope(JSON.stringify(session))).toMatchObject(session);
+    expect(
+      decodeTaskDispatchEnvelope(
+        JSON.stringify({
+          ...session,
+          taskDispatchReceipt: { ...session.taskDispatchReceipt, plan: joinPlan },
+        }),
+      ).taskDispatchReceipt?.plan,
+    ).toEqual(joinPlan);
+    expect(() =>
+      decodeTaskDispatchEnvelope(
+        JSON.stringify({
+          ...session,
+          taskDispatchReceipt: {
+            ...session.taskDispatchReceipt,
+            plan: { ...joinPlan, checkoutIdentity: "invalid" },
+          },
+        }),
+      ),
+    ).toThrow("task dispatch join worktree plan");
+    expect(() =>
+      decodeTaskDispatchEnvelope(JSON.stringify({ ...session, worktreePath: "relative/path" })),
+    ).toThrow("queued task dispatch envelope");
+    expect(() =>
+      decodeTaskDispatchEnvelope(JSON.stringify({ ...session, agentLaunchId: "already-launched" })),
+    ).toThrow("queued task dispatch envelope");
+    expect(() =>
+      decodeTaskDispatchEnvelope(
+        JSON.stringify({
+          ...session,
+          spawnIntent: {
+            ...session.spawnIntent,
+            request: { ...session.spawnIntent.request, taskId: "8" },
+          },
+        }),
+      ),
+    ).toThrow("queued task dispatch envelope");
+    expect(() => decodeTaskDispatchEnvelope("{")).toThrow("Invalid task dispatch envelope JSON");
+  });
+
+  it("publishes once and returns the exact later live and archived winner without a write", async () => {
+    const dataDir = await newDataDir();
+    const candidate = queuedSession();
+    const livePath = sessionFilePath(dataDir, candidate.project, candidate.id);
+    const archivePath = join(
+      dataDir,
+      "sessions-archive",
+      candidate.project,
+      `${candidate.id}.json`,
+    );
+    const indexPath = join(dataDir, "sessions", ".index.json");
+    const statuses: SessionRecord["status"][] = [];
+    const unregister = observeSessionWrites(dataDir, (record) => statuses.push(record.status));
+    const onUnexpectedCreate = () => {
+      throw new Error("Existing receipt must not recreate");
+    };
+    try {
+      const created = publishTaskDispatchSession(dataDir, candidate, () => {
+        expect(existsSync(livePath)).toBe(false);
+        expect(existsSync(archivePath)).toBe(false);
+        expect(() => withSessionRecordLock(dataDir, candidate, 0, () => {})).toThrow(
+          SessionRecordBusyError,
+        );
+      });
+      expect(created).toMatchObject({ kind: "created", record: candidate });
+      const publishedInode = statSync(livePath).ino;
+      const indexedInode = statSync(indexPath).ino;
+      expect(publishTaskDispatchSession(dataDir, candidate, onUnexpectedCreate)).toEqual({
+        kind: "live",
+        record: created.record,
+      });
+      expect(statSync(livePath).ino).toBe(publishedInode);
+      expect(statSync(indexPath).ino).toBe(indexedInode);
+      expect(statuses).toEqual(["spawning"]);
+
+      const { spawnIntent: _intent, ...published } = created.record;
+      writeSession(dataDir, { ...published, status: "killed" });
+      expect(publishTaskDispatchSession(dataDir, candidate, onUnexpectedCreate)).toMatchObject({
+        kind: "live",
+        record: { status: "killed", taskDispatchReceipt: candidate.taskDispatchReceipt },
+      });
+      expect(archiveSessions(dataDir, [published]).archivedIds).toEqual([candidate.id]);
+      const archivedInode = statSync(archivePath).ino;
+      expect(publishTaskDispatchSession(dataDir, candidate, onUnexpectedCreate)).toMatchObject({
+        kind: "archived",
+        record: { status: "killed", taskDispatchReceipt: candidate.taskDispatchReceipt },
+      });
+      expect(statSync(archivePath).ino).toBe(archivedInode);
+      expect(existsSync(livePath)).toBe(false);
+      expect(statuses).toEqual(["spawning", "killed"]);
+    } finally {
+      unregister();
+    }
+  });
+
+  it("leaves the public Session and index absent when the caller refuses creation", async () => {
+    const dataDir = await newDataDir();
+    const candidate = queuedSession();
+    expect(() =>
+      publishTaskDispatchSession(dataDir, candidate, () => {
+        throw new Error("Stale accepted plan");
+      }),
+    ).toThrow("Stale accepted plan");
+    expect(readSession(dataDir, candidate.id)).toBeNull();
+    expect(existsSync(join(dataDir, "sessions", ".index.json"))).toBe(false);
+    expect(publishTaskDispatchSession(dataDir, candidate, () => false)).toBeNull();
+    expect(readSession(dataDir, candidate.id)).toBeNull();
+    expect(publishTaskDispatchSession(dataDir, candidate, () => {}).kind).toBe("created");
+    expect(publishTaskDispatchSession(dataDir, candidate, () => false)?.kind).toBe("live");
+  });
+
+  it("publishes only the saved binding from a resolved joined authorization", async () => {
+    const dataDir = await newDataDir();
+    const candidate = queuedSession();
+    candidate.taskDispatchReceipt.plan = {
+      kind: "join",
+      observed: null,
+      homeId: "api-home",
+      workspacePath: candidate.worktreePath,
+      checkoutIdentity: "1:2",
+      branch: candidate.branch,
+    };
+    const auth = {
+      sessionId: candidate.id,
+      provider: "codex",
+      mode: "auto",
+      accountId: null,
+      effectiveAccountId: "account",
+      generation: 1,
+    } as const;
+    const registration = { ...auth, token: "in-memory-token", endpoint: "http://127.0.0.1:1" };
+
+    expect(
+      publishTaskDispatchSession(dataDir, { ...candidate, auth: registration }, () => {}),
+    ).toMatchObject({ kind: "created", record: { auth } });
+    expect(readSession(dataDir, candidate.id)?.auth).toEqual(auth);
+    const saved = readFileSync(sessionFilePath(dataDir, candidate.project, candidate.id), "utf8");
+    expect(saved).not.toContain(registration.token);
+    expect(saved).not.toContain(registration.endpoint);
+  });
+
+  it("syncs the staged and installed Session before the create result and observer", async () => {
+    const dataDir = await newDataDir();
+    const candidate = queuedSession();
+    const target = sessionFilePath(dataDir, candidate.project, candidate.id);
+    const writes: string[] = [];
+    const unregister = observeSessionWrites(dataDir, () => writes.push("observer"));
+    dispatchIo.observe = (action, path) => {
+      if (path.startsWith(`${target}.tmp.`)) writes.push(`${action}:stage`);
+      else if (path === target) writes.push(`${action}:file`);
+      else if (action === "sync") writes.push(path);
+    };
+    try {
+      expect(publishTaskDispatchSession(dataDir, candidate, () => {}).kind).toBe("created");
+      expect(writes).toEqual([
+        "sync:stage",
+        "rename:file",
+        "sync:file",
+        dirname(target),
+        join(dataDir, "sessions"),
+        dataDir,
+        "observer",
+      ]);
+    } finally {
+      dispatchIo.observe = undefined;
+      unregister();
+    }
+  });
+
+  it("keeps staged and installed sync failures recoverable without acknowledging the outbox", async () => {
+    const dataDir = await newDataDir();
+    const candidate = queuedSession();
+    const target = sessionFilePath(dataDir, candidate.project, candidate.id);
+    let mayAcknowledge = false;
+    const publish = () => {
+      const result = publishTaskDispatchSession(dataDir, candidate, () => {});
+      mayAcknowledge = true;
+      return result;
+    };
+    dispatchIo.observe = (action, path) => {
+      if (action === "sync" && path.startsWith(`${target}.tmp.`))
+        throw new Error("Stage sync failed");
+    };
+    try {
+      expect(publish).toThrow("Stage sync failed");
+      expect(mayAcknowledge).toBe(false);
+      expect(readdirSync(dirname(target))).toEqual([]);
+      dispatchIo.observe = (action, path) => {
+        if (action === "sync" && path === dirname(target))
+          throw new Error("Publication sync failed");
+      };
+      expect(publish).toThrow("Publication sync failed");
+      expect(mayAcknowledge).toBe(false);
+      const installed = statSync(target).ino;
+      expect(publish).toThrow("Publication sync failed");
+      expect(mayAcknowledge).toBe(false);
+      const synced: string[] = [];
+      dispatchIo.observe = (action, path) => synced.push(`${action}:${path}`);
+      expect(publish()).toMatchObject({ kind: "live", record: candidate });
+      expect(mayAcknowledge).toBe(true);
+      expect(statSync(target).ino).toBe(installed);
+      expect(synced).toEqual(
+        [target, dirname(target), join(dataDir, "sessions"), dataDir].map((path) => `sync:${path}`),
+      );
+    } finally {
+      dispatchIo.observe = undefined;
+    }
+  });
+
+  it("confirms both sides of an archive rename before returning a rediscovered Session", async () => {
+    const dataDir = await newDataDir();
+    const candidate = queuedSession();
+    expect(inspectTaskDispatchSession(dataDir, candidate)).toBeNull();
+    expect(existsSync(sessionFilePath(dataDir, candidate.project, candidate.id))).toBe(false);
+    const { record } = publishTaskDispatchSession(dataDir, candidate, () => {});
+    dispatchIo.observe = () => {
+      throw new Error("Receipt inspection must not sync or write");
+    };
+    try {
+      expect(inspectTaskDispatchSession(dataDir, candidate)).toEqual({ kind: "live", record });
+    } finally {
+      dispatchIo.observe = undefined;
+    }
+    const { spawnIntent: _intent, ...terminal } = record;
+    writeSession(dataDir, { ...terminal, status: "killed" });
+    expect(archiveSessions(dataDir, [record]).archivedIds).toEqual([record.id]);
+    const archive = join(dataDir, "sessions-archive", candidate.project, `${candidate.id}.json`);
+    const formerProject = join(dataDir, "sessions", candidate.project);
+    const synced: string[] = [];
+    dispatchIo.observe = (action, path) => {
+      if (action !== "sync") throw new Error("Rediscovery must not rewrite the record");
+      synced.push(path);
+    };
+    try {
+      expect(inspectTaskDispatchSession(dataDir, candidate)).toMatchObject({
+        kind: "archived",
+        record: { status: "killed", taskDispatchReceipt: candidate.taskDispatchReceipt },
+      });
+      expect(synced).toEqual([]);
+      expect(publishTaskDispatchSession(dataDir, candidate)).toMatchObject({
+        kind: "archived",
+        record: { status: "killed", taskDispatchReceipt: candidate.taskDispatchReceipt },
+      });
+      expect(synced).toEqual([
+        archive,
+        dirname(archive),
+        join(dataDir, "sessions-archive"),
+        formerProject,
+        join(dataDir, "sessions"),
+        dataDir,
+      ]);
+    } finally {
+      dispatchIo.observe = undefined;
+    }
+  });
+
+  it.each(["live", "archived"] as const)(
+    "preserves the %s namespace after invalid, linked, or conflicting records",
+    async (location) => {
+      const dataDir = await newDataDir();
+      const candidate = queuedSession();
+      const root = location === "live" ? "sessions" : "sessions-archive";
+      const projectDir = join(dataDir, root, candidate.project);
+      const path = join(projectDir, `${candidate.id}.json`);
+      mkdirSync(projectDir, { recursive: true });
+      const noCreate = () => {
+        throw new Error("Unexpected create");
+      };
+      writeFileSync(path, "{");
+      expect(() => publishTaskDispatchSession(dataDir, candidate, noCreate)).toThrow(
+        "Invalid session metadata JSON",
+      );
+      expect(readFileSync(path, "utf8")).toBe("{");
+      await rm(path);
+      symlinkSync(join(dataDir, "missing-target"), path);
+      expect(() => publishTaskDispatchSession(dataDir, candidate, noCreate)).toThrow(
+        "Invalid task dispatch publication file",
+      );
+      await rm(path);
+      const conflicting = JSON.stringify({
+        ...candidate,
+        triggerBirthKey: "task-dispatch:different-run",
+        taskDispatchReceipt: { ...candidate.taskDispatchReceipt, runId: "different-run" },
+      });
+      writeFileSync(path, conflicting);
+      expect(() => inspectTaskDispatchSession(dataDir, candidate)).toThrow(
+        "Task dispatch session receipt mismatch",
+      );
+      expect(() => publishTaskDispatchSession(dataDir, candidate, noCreate)).toThrow(
+        "Task dispatch session receipt mismatch",
+      );
+      expect(readFileSync(path, "utf8")).toBe(conflicting);
+    },
+  );
+
+  it("rejects a linked project directory and refuses to resolve competing live and archive files", async () => {
+    const dataDir = await newDataDir();
+    const candidate = queuedSession();
+    const root = join(dataDir, "sessions");
+    const linkedProject = join(root, candidate.project);
+    const noCreate = () => {
+      throw new Error("Unexpected create");
+    };
+    mkdirSync(root, { recursive: true });
+    symlinkSync(join(dataDir, "missing-project"), linkedProject);
+    expect(() => publishTaskDispatchSession(dataDir, candidate, noCreate)).toThrow(
+      "Invalid task dispatch publication directory",
+    );
+    await rm(linkedProject);
+    expect(publishTaskDispatchSession(dataDir, candidate, () => {}).kind).toBe("created");
+    const archive = join(dataDir, "sessions-archive", candidate.project);
+    mkdirSync(archive, { recursive: true });
+    writeFileSync(join(archive, `${candidate.id}.json`), JSON.stringify(candidate));
+    expect(() => inspectTaskDispatchSession(dataDir, candidate)).toThrow(
+      "Task dispatch session exists both live and archived",
+    );
+    expect(() => publishTaskDispatchSession(dataDir, candidate, noCreate)).toThrow(
+      "Task dispatch session exists both live and archived",
+    );
+    expect(readSession(dataDir, candidate.id)?.taskDispatchReceipt).toEqual(
+      candidate.taskDispatchReceipt,
+    );
   });
 });
 

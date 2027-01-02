@@ -229,9 +229,15 @@ async function resolveWorkspaceLockPath(repoPath: string): Promise<string> {
   return join(realpathSync(gitCommonDir), WORKSPACE_LOCK_FILE);
 }
 
-export async function withWorkspaceGitLock<T>(repoPath: string, run: () => Promise<T>): Promise<T> {
+export async function withWorkspaceGitLock<T>(
+  repoPath: string,
+  run: () => Promise<T>,
+  waitMs = WORKSPACE_LOCK_TIMEOUT_MS,
+): Promise<T> {
   const queueKey = realpathSync(repoPath);
-  const previous = workspaceGitLockTails.get(queueKey) ?? Promise.resolve();
+  const queued = workspaceGitLockTails.get(queueKey);
+  if (queued && waitMs === 0) throw new Error("Workspace Git metadata is busy");
+  const previous = queued ?? Promise.resolve();
   let release: () => void = () => {};
   const current = new Promise<void>((resolve) => {
     release = resolve;
@@ -247,12 +253,12 @@ export async function withWorkspaceGitLock<T>(repoPath: string, run: () => Promi
   try {
     await withTimeout(
       previous,
-      WORKSPACE_LOCK_TIMEOUT_MS,
+      waitMs,
       `Timed out waiting for workspace git metadata queue: ${queueKey}`,
     );
 
     const lockPath = await resolveWorkspaceLockPath(repoPath);
-    const deadline = Date.now() + WORKSPACE_LOCK_TIMEOUT_MS;
+    const deadline = Date.now() + waitMs;
 
     for (;;) {
       try {
