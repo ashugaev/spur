@@ -24,6 +24,7 @@ describe("visible wait text lint rule", () => {
   }, 20000);
 
   it.each([
+    "AgentDefinitionEditor",
     "CronJobEditor",
     "PagesCatalog",
     "ChatVoiceControls",

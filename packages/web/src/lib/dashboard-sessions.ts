@@ -2,6 +2,8 @@ import type { AgentName } from "./agents";
 import { readApiErrorMessage } from "./json-payload";
 import type { SpurSessionsResponse, SpurSessionView } from "./types";
 
+export const PROJECTS_QUERY_KEY = ["dashboard-projects"] as const;
+
 export async function readDashboardSessions(
   project: string,
   search: string,

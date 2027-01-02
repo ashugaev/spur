@@ -966,6 +966,46 @@ describe("useVoiceInput", () => {
     await waitFor(() => expect(onTranscribed).toHaveBeenCalledExactlyOnceWith("new draft"));
   });
 
+  it("isolates agent takes and late transcripts by field, project and draft", async () => {
+    const original = 'task-agent:name:["one",1]' as const;
+    const prompt = 'task-agent:prompt:["one",1]' as const;
+    fakeIndexedDb.seed(prompt, "insert");
+    let finish!: (response: Response) => void;
+    const fetch = vi.spyOn(global, "fetch").mockImplementation(async (input) => {
+      if (String(input) === "/api/runtime/voice") {
+        return Response.json({ available: true, language: "auto" });
+      }
+      return new Promise<Response>((resolve) => {
+        finish = resolve;
+      });
+    });
+    const onTranscribed = vi.fn();
+    const { result, rerender } = renderHook(
+      ({ contextKey }: { contextKey: Parameters<typeof useVoiceInput>[0]["contextKey"] }) =>
+        useVoiceInput({ contextKey, onTranscribed }),
+      { initialProps: { contextKey: original } },
+    );
+    await waitFor(() => expect(result.current.canUseVoice).toBe(true));
+    expect(result.current.hasRetainedTake).toBe(false);
+    await act(async () => result.current.toggleRecording());
+    act(() => result.current.toggleRecording());
+    expect(fetch.mock.calls.some(([input]) => String(input).endsWith("/transcribe"))).toBe(true);
+
+    rerender({ contextKey: prompt });
+    await waitFor(() => expect(result.current.hasRetainedTake).toBe(true));
+    await act(async () => finish(Response.json({ text: "Old name transcript" })));
+    expect(onTranscribed).not.toHaveBeenCalled();
+    for (const contextKey of [
+      'task-agent:prompt:["two",1]',
+      'task-agent:prompt:["one",2]',
+    ] as const) {
+      await act(async () => rerender({ contextKey }));
+      expect(result.current.hasRetainedTake).toBe(false);
+    }
+    rerender({ contextKey: prompt });
+    await waitFor(() => expect(result.current.hasRetainedTake).toBe(true));
+  });
+
   it("drops a delayed local send callback when switching chat context", async () => {
     const stopped: Array<() => void> = [];
     class DelayedStopRecorder extends MockMediaRecorder {

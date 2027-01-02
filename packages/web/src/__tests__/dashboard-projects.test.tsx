@@ -498,6 +498,10 @@ describe("Dashboard project create/delete", () => {
     );
     const pages = screen.getByRole("menuitem", { name: "Pages" });
     expect(pages).toHaveAttribute("href", "/pages?project=api");
+    expect(screen.getByRole("menuitem", { name: "Agent definitions" })).toHaveAttribute(
+      "href",
+      "/agents?project=api",
+    );
     expect(screen.getByRole("menuitem", { name: /New project/ })).toBeInTheDocument();
     pages.addEventListener("click", (event) => event.preventDefault());
     fireEvent.click(pages);

@@ -10,6 +10,7 @@ import {
   type ReactNode,
 } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import Link from "next/link";
 import { useRequestAnswers } from "@/hooks/useRequestAnswers";
 import { canOpenRequest, requestAnswers } from "@/lib/request-answers";
 import { AttentionZone } from "@/components/AttentionZone";
@@ -58,6 +59,7 @@ import { matchesSessionSearch } from "@/lib/session-search";
 import {
   findLastUsedModel,
   mergeDashboardRows,
+  PROJECTS_QUERY_KEY,
   readDashboardResource,
   readDashboardSession,
   readDashboardSessions,
@@ -125,7 +127,6 @@ import { CronJobsModal } from "@/components/CronJobsModal";
 
 const SESSIONS_POLL_INTERVAL_MS = 5_000;
 const CLOSED_SESSIONS_QUERY_KEY = ["sessions", "closed"] as const;
-const PROJECTS_QUERY_KEY = ["dashboard-projects"] as const;
 const BACKLOG_QUERY_KEY = ["dashboard-backlog"] as const;
 const LANE_ORDER_SET: ReadonlySet<string> = new Set(ATTENTION_ZONE_ORDER);
 const DEFAULT_COLLAPSED_MOBILE_CATEGORIES: AttentionLevel[] = ["stopped"];
@@ -740,6 +741,28 @@ function ProjectMenu({
             </svg>
             Pages
           </a>
+          <Link
+            href={
+              selectedProjectId
+                ? `/agents?project=${encodeURIComponent(selectedProjectId)}`
+                : "/agents"
+            }
+            role="menuitem"
+            onClick={popover.dismiss}
+            className={`flex items-center gap-2 px-2 py-1.5 font-bold uppercase text-[var(--color-text-primary)]! transition hover:text-[var(--color-accent)]! hover:no-underline! ${FOCUS_RING_CLASS}`}
+          >
+            <svg
+              aria-hidden="true"
+              className="h-4 w-4"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.5"
+            >
+              <path d="M4 4h16v16H4zM8 8h8M8 12h8M8 16h5" />
+            </svg>
+            Agent definitions
+          </Link>
           <button
             className="mt-2 w-full bg-[var(--color-accent)] px-2 py-1.5 text-left font-bold uppercase text-[var(--color-text-inverse)] transition hover:bg-[var(--color-accent-hover)]"
             onClick={() => {

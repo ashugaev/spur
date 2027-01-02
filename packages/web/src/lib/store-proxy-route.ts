@@ -10,7 +10,7 @@ export const SSE_RESPONSE_HEADERS = {
   "x-accel-buffering": "no",
 } as const;
 
-const MUTATING = new Set(["POST", "PATCH", "DELETE"]);
+const JSON_WRITES = new Set(["POST", "PATCH", "PUT"]);
 const FORWARDED_RESPONSE_HEADERS = ["content-type", "content-length", "cache-control"] as const;
 
 function hostnameOf(value: string): string | null {
@@ -23,7 +23,8 @@ function hostnameOf(value: string): string | null {
 
 /** 403 for a cross-site mutation, 415 for a non-JSON body; null when the request may pass. */
 export function checkMutationGuard(request: Request): Response | null {
-  if (!MUTATING.has(request.method)) return null;
+  const hasBody = JSON_WRITES.has(request.method);
+  if (!hasBody && request.method !== "DELETE") return null;
   const headers = request.headers;
   const fetchSite = headers.get("sec-fetch-site");
   if (fetchSite !== null) {
@@ -40,7 +41,7 @@ export function checkMutationGuard(request: Request): Response | null {
       }
     }
   }
-  if (request.method !== "DELETE") {
+  if (hasBody) {
     const type = headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
     if (type !== "application/json") {
       return NextResponse.json({ error: "Content-Type must be application/json" }, { status: 415 });
@@ -68,7 +69,7 @@ export async function forwardToDaemon(
     if (value !== null) headers[name] = value;
   }
   let body: string | undefined;
-  if (request.method === "POST" || request.method === "PATCH") {
+  if (JSON_WRITES.has(request.method)) {
     body = await request.text();
     if (options.transformBody) {
       let parsed: unknown;

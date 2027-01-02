@@ -7,21 +7,25 @@ export function AgentSelect({
   value,
   onChange,
   ariaLabel = "Agent",
+  className = INPUT_CLASS,
+  formatLabel = getAgentDisplayName,
 }: {
   value: AgentName;
   onChange: (next: AgentName) => void;
   ariaLabel?: string;
+  className?: string;
+  formatLabel?: (agent: AgentName) => string;
 }) {
   return (
     <select
       aria-label={ariaLabel}
-      className={INPUT_CLASS}
+      className={className}
       onChange={(event) => onChange(event.target.value as AgentName)}
       value={value}
     >
       {AGENT_OPTIONS.map((agent) => (
         <option key={agent} value={agent}>
-          {getAgentDisplayName(agent)}
+          {formatLabel(agent)}
         </option>
       ))}
     </select>
